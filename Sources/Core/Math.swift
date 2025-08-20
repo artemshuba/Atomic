@@ -34,6 +34,14 @@ extension float4x4 {
                         SIMD4<Float>(-s,0, c,0),
                         SIMD4<Float>( 0,0, 0,1))
     }
+    
+    static func rotationZ(_ a: Float) -> float4x4 {
+        let c = cos(a), s = sin(a)
+        return float4x4(SIMD4<Float>( c,-s,0,0),
+                        SIMD4<Float>( s, c,0,0),
+                        SIMD4<Float>( 0, 0,1,0),
+                        SIMD4<Float>( 0, 0,0,1))
+    }
     static func translation(_ t: SIMD3<Float>) -> float4x4 {
         var m = matrix_identity_float4x4
         m.columns.3 = SIMD4<Float>(t, 1); return m

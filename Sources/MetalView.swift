@@ -9,6 +9,8 @@ import SwiftUI
 import MetalKit
 
 struct MetalView: NSViewRepresentable { // use UIViewRepresentable on iOS
+    typealias NSViewType = MTKView
+    
     final class Coordinator: NSObject, MTKViewDelegate {
         private var renderer: Renderer?
 
@@ -19,6 +21,7 @@ struct MetalView: NSViewRepresentable { // use UIViewRepresentable on iOS
             }
             view.device = dev
             view.colorPixelFormat = .bgra8Unorm
+            view.depthStencilPixelFormat = .depth32Float  // Enable depth buffer
             view.preferredFramesPerSecond = 60
             view.enableSetNeedsDisplay = false
             view.isPaused = false
