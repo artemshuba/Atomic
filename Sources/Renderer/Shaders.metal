@@ -58,6 +58,19 @@ fragment float4 fragment_main(VSOut in [[stage_in]],
     constexpr sampler textureSampler(mag_filter::linear, min_filter::linear);
     float4 textureColor = texture.sample(textureSampler, in.uv);
     
-    // Return pure texture color without vertex color blending
-    return textureColor;
+    // Calculate lighting
+    float3 normal = normalize(in.normal);
+    float3 lightDir = normalize(uniforms.lightDir);
+    
+    // Ambient lighting
+    float ambient = 0.3;
+    
+    // Diffuse lighting
+    float diffuse = max(dot(normal, lightDir), 0.0);
+    
+    // Combine lighting with texture
+    float3 lighting = ambient + diffuse * 0.7;
+    float4 finalColor = textureColor * float4(lighting, 1.0);
+    
+    return finalColor;
 }

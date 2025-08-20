@@ -10,33 +10,43 @@ class ModelManager {
         self.device = device
     }
     
-    /// Load a model from file name, returns cached version if already loaded
+        /// Load a model from file name, returns cached version if already loaded
     func loadModel(named fileName: String) async throws -> Model {
         // Return cached model if available
         if let cachedModel = loadedModels[fileName] {
             return cachedModel
         }
+
+        // Try to load as BSP first, then as OBJ
+        let mesh: OBJLoader.LoadedMesh
         
-        // Load new model
-        let mesh = try await OBJLoader.loadMesh(from: fileName)
-        
+        if fileName.hasSuffix(".bsp") {
+            // Load BSP map
+            let bspMap = try await BSPLoader.loadMap(from: String(fileName.dropLast(4)))
+            mesh = BSPLoader.convertToMesh(bspMap)
+            print("Loaded BSP map '\(fileName)': \(mesh.vertices.count) vertices, \(mesh.indices.count) indices")
+        } else {
+            // Load OBJ model
+            mesh = try await OBJLoader.loadMesh(from: fileName)
+            print("Loaded OBJ model '\(fileName)': \(mesh.vertices.count) vertices")
+        }
+
         // Create Metal buffers
         let vertexBuffer = try createVertexBuffer(from: mesh.vertices)
         let indexBuffer = try createIndexBuffer(from: mesh.indices)
-        
+
         // Calculate bounding box
         let boundingBox = calculateBoundingBox(from: mesh.vertices)
-        
+
         // Create and cache model
         let model = Model(name: fileName,
                          vertexBuffer: vertexBuffer,
                          indexBuffer: indexBuffer,
                          indexCount: mesh.indices.count,
                          boundingBox: boundingBox)
-        
+
         loadedModels[fileName] = model
-        print("Loaded model '\(fileName)': \(mesh.vertices.count) vertices")
-        
+
         return model
     }
     

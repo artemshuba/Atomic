@@ -1,7 +1,7 @@
 import Foundation
 
-/// Manages all objects in the 3D scene
-class GameScene {
+/// Manages all objects in the 3D scene/world
+class World {
     private var objects: [UUID: SceneObject] = [:]
     
     /// Add an object to the scene

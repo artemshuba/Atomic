@@ -27,25 +27,39 @@ enum RendererError: Error {
 
 final class Renderer {
     private let device: MTLDevice
-    private let queue: MTLCommandQueue
-    private let pipeline: MTLRenderPipelineState
+    private let commandQueue: MTLCommandQueue
+    private let pipelineState: MTLRenderPipelineState
     private let depthStencilState: MTLDepthStencilState
     private let uniformBuffer: MTLBuffer
     private let texture: MTLTexture!
     
     // Scene and model management
-    private let scene: GameScene
+    private let scene: World
     private let modelManager: ModelManager
     
     // Camera properties
-    private var cameraPosition: SIMD3<Float> = SIMD3<Float>(0, 0, 0)
-    private var cameraTarget: SIMD3<Float> = SIMD3<Float>(0, 0, -1)
+    private var cameraPosition: SIMD3<Float> = SIMD3<Float>(0, 0, 2) // Closer to the map
+    private var cameraTarget: SIMD3<Float> = SIMD3<Float>(0, 0, 0)   // Look at origin
     private var cameraUp: SIMD3<Float> = SIMD3<Float>(0, 1, 0)
+    
+    // Camera movement
+    private var cameraSpeed: Float = 0.05  // Reduced from 0.1 to 0.05
+    private var mouseSensitivity: Float = 0.0005  // Much lower sensitivity
+    private var lastMousePosition: CGPoint = .zero
+    private var cameraYaw: Float = 0
+    private var cameraPitch: Float = 0
+    
+    // View and projection matrices
+    private var viewMatrix: float4x4 = matrix_identity_float4x4
+    private var projectionMatrix: float4x4 = matrix_identity_float4x4
+    
+    // Debug options
+    private var wireframeMode: Bool = false  // Disable wireframe to see lighting
 
     init(device: MTLDevice, backbufferFormat: MTLPixelFormat) throws {
         self.device = device
         guard let q = device.makeCommandQueue() else { throw RendererError.makeQueueFailed }
-        self.queue = q
+        self.commandQueue = q
 
         guard let lib = try? device.makeDefaultLibrary(bundle: .main) else { throw RendererError.makeLibraryFailed }
 
@@ -58,7 +72,7 @@ final class Renderer {
         desc.depthAttachmentPixelFormat = .depth32Float
 
         do {
-            self.pipeline = try device.makeRenderPipelineState(descriptor: desc)
+            self.pipelineState = try device.makeRenderPipelineState(descriptor: desc)
         } catch {
             throw RendererError.makePipelineFailed("BasicPipeline")
         }
@@ -80,7 +94,7 @@ final class Renderer {
         self.uniformBuffer = ub
         
         // Initialize scene and model manager
-        self.scene = GameScene()
+        self.scene = World()
         self.modelManager = ModelManager(device: device)
         
         // Load crate texture from Assets
@@ -89,6 +103,15 @@ final class Renderer {
         }
         tex.label = "CrateTexture"
         self.texture = tex
+        
+        // Initialize camera angles based on initial direction (looking towards origin)
+        let initialDirection = normalize(cameraTarget - cameraPosition)
+        self.cameraYaw = atan2(initialDirection.x, initialDirection.z)
+        self.cameraPitch = asin(initialDirection.y)
+        
+        // Initialize view and projection matrices
+        self.viewMatrix = float4x4.lookAt(eye: cameraPosition, center: cameraTarget, up: cameraUp)
+        self.projectionMatrix = float4x4.perspective(fovY: 65 * .pi / 180, aspect: 16.0/9.0, near: 0.1, far: 100)
     }
     
 
@@ -106,6 +129,71 @@ final class Renderer {
     /// Remove an object from the scene
     func removeObject(withId id: UUID) {
         scene.removeObject(withId: id)
+    }
+    
+    // MARK: - Camera Control
+    
+    func handleKeyPress(_ key: String) {
+        // Calculate forward direction from yaw and pitch (same as in mouse movement)
+        let forward = SIMD3<Float>(
+            sin(cameraYaw) * cos(cameraPitch),
+            sin(cameraPitch),
+            cos(cameraYaw) * cos(cameraPitch)
+        )
+        let right = normalize(cross(forward, cameraUp))
+        let up = cameraUp
+        
+        switch key.lowercased() {
+        case "w":
+            cameraPosition += forward * cameraSpeed
+        case "s":
+            cameraPosition -= forward * cameraSpeed
+        case "a":
+            cameraPosition -= right * cameraSpeed
+        case "d":
+            cameraPosition += right * cameraSpeed
+        case "q":
+            cameraPosition += up * cameraSpeed
+        case "e":
+            cameraPosition -= up * cameraSpeed
+        default:
+            break
+        }
+        
+        // Update camera target based on new position and current yaw/pitch
+        cameraTarget = cameraPosition + forward
+        
+        // Update view matrix after camera movement
+        viewMatrix = float4x4.lookAt(eye: cameraPosition, center: cameraTarget, up: cameraUp)
+    }
+    
+    func handleMouseMovement(deltaX: Float, deltaY: Float) {
+        cameraYaw += deltaX * mouseSensitivity
+        cameraPitch -= deltaY * mouseSensitivity  // Invert Y for natural mouse look
+        
+        // Clamp pitch to avoid gimbal lock (more restrictive)
+        cameraPitch = max(-Float.pi/3, min(Float.pi/3, cameraPitch))  // Limit to ±60 degrees
+        
+        // Normalize yaw to keep it in reasonable range
+        while cameraYaw > Float.pi {
+            cameraYaw -= 2 * Float.pi
+        }
+        while cameraYaw < -Float.pi {
+            cameraYaw += 2 * Float.pi
+        }
+        
+        // Calculate forward direction from yaw and pitch
+        let forward = SIMD3<Float>(
+            sin(cameraYaw) * cos(cameraPitch),
+            sin(cameraPitch),
+            cos(cameraYaw) * cos(cameraPitch)
+        )
+        
+        // Update camera target to be 1 unit away in the forward direction
+        cameraTarget = cameraPosition + forward
+        
+        // Update view matrix after mouse movement
+        viewMatrix = float4x4.lookAt(eye: cameraPosition, center: cameraTarget, up: cameraUp)
     }
     
     /// Load texture from Assets
@@ -126,87 +214,88 @@ final class Renderer {
         }
     }
 
-    func draw(into view: MTKView) {
-        guard let drawable = view.currentDrawable else { return }
-        guard let cb = queue.makeCommandBuffer() else { return }
-
-        let rp = MTLRenderPassDescriptor()
-        rp.colorAttachments[0].texture = drawable.texture
-        rp.colorAttachments[0].loadAction = .clear
-        rp.colorAttachments[0].clearColor = MTLClearColorMake(0.08, 0.09, 0.11, 1)
-        rp.colorAttachments[0].storeAction = .store
+    func draw(in view: MTKView) {
+        guard let drawable = view.currentDrawable,
+              let renderPassDescriptor = view.currentRenderPassDescriptor else { return }
         
-        // Enable depth testing
-        rp.depthAttachment.texture = view.depthStencilTexture
-        rp.depthAttachment.loadAction = .clear
-        rp.depthAttachment.clearDepth = 1.0
-        rp.depthAttachment.storeAction = .store
-
-        if let enc = cb.makeRenderCommandEncoder(descriptor: rp) {
-            enc.setRenderPipelineState(pipeline)
-            enc.setDepthStencilState(depthStencilState)
-            enc.setCullMode(.back)
-            
-            // Get all objects from scene
-            let objects = scene.allObjects
-            
-            // Only render if we have objects
-            guard !objects.isEmpty else {
-                // Clear screen while loading
-                enc.endEncoding()
-                cb.present(drawable)
-                cb.commit()
-                return
+        let commandBuffer = commandQueue.makeCommandBuffer()!
+        let renderEncoder = commandBuffer.makeRenderCommandEncoder(descriptor: renderPassDescriptor)!
+        
+        renderEncoder.setRenderPipelineState(pipelineState)
+        renderEncoder.setDepthStencilState(depthStencilState)
+        renderEncoder.setCullMode(MTLCullMode.back)
+        
+        // Set texture
+        renderEncoder.setFragmentTexture(texture, index: 0)
+        
+        // Render all objects in the scene
+        let objectCount = scene.allObjects.count
+        print("Rendering \(objectCount) objects")
+        
+        for (i, object) in scene.allObjects.enumerated() {
+            guard let model = object.model else { 
+                print("  Object \(i): no model")
+                continue 
             }
             
-            // Render each object in the scene
-            for object in objects {
-                guard let model = object.model else { continue }
-                
-                                   enc.setVertexBuffer(model.vertexBuffer, offset: 0, index: 0)
-                   enc.setVertexBuffer(uniformBuffer, offset: 0, index: 1)
-                   
-                   // Set texture
-                   enc.setFragmentTexture(texture, index: 0)
-                
-                // Update uniforms with animation
-                let time = Float(CACurrentMediaTime())
-                
-                // Animate rotation
-                var animatedTransform = object.transform
-                animatedTransform.rotation.y = time * 0.5
-                animatedTransform.rotation.z = time * 0.3
-                
-                let modelMatrix = animatedTransform.matrix
-                let viewMatrix = float4x4.lookAt(eye: cameraPosition, center: cameraTarget, up: cameraUp)
-                let projMatrix = float4x4.perspective(fovY: 65 * .pi / 180, aspect: Float(view.bounds.width / view.bounds.height), near: 0.1, far: 100)
-                
-                let uniforms = Uniforms(
-                    mvp: projMatrix * viewMatrix * modelMatrix,
-                    normalMatrix: animatedTransform.normalMatrix,
-                    lightDir: normalize([1, 1, 1]),
-                    baseColor: [1, 1, 1]
+            print("  Object \(i): model '\(model.name)', indices: \(model.indexCount)")
+            
+            // Calculate MVP matrix
+            let mvp = projectionMatrix * viewMatrix * object.worldMatrix
+            let normalMatrix = object.worldNormalMatrix
+            
+            // Debug: print transformation matrices
+            if i == 0 { // Only print for first object to avoid spam
+                print("  Camera position: \(cameraPosition)")
+                print("  Camera target: \(cameraTarget)")
+                print("  Object position: \(object.transform.position)")
+                print("  Object scale: \(object.transform.scale)")
+                print("  View matrix: \(viewMatrix)")
+                print("  Projection matrix: \(projectionMatrix)")
+                print("  Object world matrix: \(object.worldMatrix)")
+                print("  MVP matrix: \(mvp)")
+            }
+            
+            // Update uniform buffer
+            var uniforms = Uniforms(
+                mvp: mvp,
+                normalMatrix: normalMatrix,
+                lightDir: normalize(SIMD3<Float>(1, 1, 1)),  // Light from diagonal direction
+                baseColor: SIMD3<Float>(1, 1, 1),
+                pad: 0
+            )
+            uniformBuffer.contents().copyMemory(from: &uniforms, byteCount: MemoryLayout<Uniforms>.size)
+            
+            // Set buffers
+            renderEncoder.setVertexBuffer(model.vertexBuffer, offset: 0, index: 0)
+            renderEncoder.setVertexBuffer(uniformBuffer, offset: 0, index: 1)
+            renderEncoder.setFragmentBuffer(uniformBuffer, offset: 0, index: 1)
+            
+            // Draw
+            if wireframeMode {
+                // Wireframe mode - draw lines instead of triangles
+                renderEncoder.drawIndexedPrimitives(
+                    type: MTLPrimitiveType.line,
+                    indexCount: model.indexCount,
+                    indexType: MTLIndexType.uint32,
+                    indexBuffer: model.indexBuffer,
+                    indexBufferOffset: 0
                 )
-                
-                let uniformData = uniformBuffer.contents().assumingMemoryBound(to: Uniforms.self)
-                uniformData.pointee = uniforms
-                
-                // Set uniform buffer for fragment shader
-                enc.setFragmentBuffer(uniformBuffer, offset: 0, index: 1)
-                
-                // Draw model
-                enc.drawIndexedPrimitives(type: .triangle, 
-                                        indexCount: model.indexCount, 
-                                        indexType: .uint32, 
-                                        indexBuffer: model.indexBuffer, 
-                                        indexBufferOffset: 0)
+            } else {
+                // Normal triangle mode
+                renderEncoder.drawIndexedPrimitives(
+                    type: MTLPrimitiveType.triangle,
+                    indexCount: model.indexCount,
+                    indexType: MTLIndexType.uint32,
+                    indexBuffer: model.indexBuffer,
+                    indexBufferOffset: 0
+                )
             }
-            
-            enc.endEncoding()
         }
-
-        cb.present(drawable)
-        cb.commit()
+        
+        renderEncoder.endEncoding()
+        commandBuffer.present(drawable)
+        commandBuffer.commit()
     }
     
 

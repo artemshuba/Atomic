@@ -21,11 +21,11 @@ struct ContentView: View {
     
     private func loadModels(with renderer: Renderer) async {
         do {
-            // Load teapot at default position
-            try await renderer.addModel(named: "cube", at: SIMD3<Float>(0, 0, -3))
-            print("Successfully loaded teapot model")
+            // Load BSP map at default position
+            try await renderer.addModel(named: "dm1.bsp", at: SIMD3<Float>(0, 0, -10))
+            print("Successfully loaded BSP map")
         } catch {
-            print("Failed to load teapot model: \(error)")
+            print("Failed to load BSP map: \(error)")
         }
     }
 }
