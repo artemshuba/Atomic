@@ -5,6 +5,7 @@ struct VertexIn {
     float3 pos;      // 3D position
     float4 color;
     float3 normal;   // Surface normal
+    float2 uv;       // Texture coordinates
 };
 
 struct VSOut {
@@ -12,6 +13,7 @@ struct VSOut {
     float4 color;
     float3 worldPos;
     float3 normal;
+    float2 uv;       // Pass UV coordinates to fragment shader
 };
 
 // Uniform buffer structure matching Swift code
@@ -38,16 +40,24 @@ vertex VSOut vertex_main(uint vid [[vertex_id]],
     // Calculate world position for lighting
     o.worldPos = v.pos;
     
-    // Transform normal from object space to world space
-    // Invert normals to fix rendering issues
-    o.normal = normalize(uniforms.normalMatrix * v.normal);
-    o.normal = -o.normal;  // Invert the final normal
+               // Transform normal from object space to world space
+           // Invert normals to fix rendering issues
+           o.normal = normalize(uniforms.normalMatrix * v.normal);
+           o.normal = -o.normal;  // Invert the final normal
+           
+           // Pass UV coordinates through
+           o.uv = v.uv;
     
     return o;
 }
 
 fragment float4 fragment_main(VSOut in [[stage_in]],
-                             const device Uniforms& uniforms [[buffer(1)]]) {
-    // No lighting - just return the pure vertex color
-    return in.color;
+                                     const device Uniforms& uniforms [[buffer(1)]],
+                                     texture2d<float> texture [[texture(0)]]) {
+    // Sample texture using UV coordinates
+    constexpr sampler textureSampler(mag_filter::linear, min_filter::linear);
+    float4 textureColor = texture.sample(textureSampler, in.uv);
+    
+    // Return pure texture color without vertex color blending
+    return textureColor;
 }

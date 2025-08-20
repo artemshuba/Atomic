@@ -13,6 +13,7 @@ struct Vertex {
     var pos: SIMD3<Float>      // 3D position
     var color: SIMD4<Float>    // Color
     var normal: SIMD3<Float>   // Surface normal
+    var uv: SIMD2<Float>       // Texture coordinates
 }
 
 struct OBJLoader {
@@ -169,11 +170,14 @@ struct OBJLoader {
             // Cross product gives us the face normal
             let faceNormal = normalize(cross(edge1, edge2))
             
-            // Add vertices for this triangle with the calculated normal
+            // Generate UV coordinates for cube faces
+            let uvs = generateCubeUVs(for: faceIdx)
+            
+            // Add vertices for this triangle with the calculated normal and UVs
             // Invert winding order to fix normal direction
-            vertices.append(Vertex(pos: v0, color: color, normal: faceNormal))
-            vertices.append(Vertex(pos: v2, color: color, normal: faceNormal))  // Swapped v1 and v2
-            vertices.append(Vertex(pos: v1, color: color, normal: faceNormal))
+            vertices.append(Vertex(pos: v0, color: color, normal: faceNormal, uv: uvs[0]))
+            vertices.append(Vertex(pos: v2, color: color, normal: faceNormal, uv: uvs[1]))  // Swapped v1 and v2
+            vertices.append(Vertex(pos: v1, color: color, normal: faceNormal, uv: uvs[2]))
             
             // Add indices
             indices.append(vertexIndex)
@@ -184,6 +188,60 @@ struct OBJLoader {
         }
         
         return LoadedMesh(vertices: vertices, indices: indices)
+    }
+    
+    /// Generate UV coordinates for cube faces
+    private static func generateCubeUVs(for faceIndex: Int) -> [SIMD2<Float>] {
+        // Each face gets a different UV mapping
+        // This creates a simple UV layout where each face gets the full texture
+        let uvs: [SIMD2<Float>]
+        
+        switch faceIndex / 2 { // 2 triangles per face
+        case 0: // Front face
+            uvs = [
+                SIMD2<Float>(0, 0),   // Bottom-left
+                SIMD2<Float>(1, 1),   // Top-right
+                SIMD2<Float>(0, 1)    // Top-left
+            ]
+        case 1: // Back face
+            uvs = [
+                SIMD2<Float>(1, 0),   // Bottom-right
+                SIMD2<Float>(0, 1),   // Top-left
+                SIMD2<Float>(1, 1)    // Top-right
+            ]
+        case 2: // Left face
+            uvs = [
+                SIMD2<Float>(1, 0),   // Bottom-right
+                SIMD2<Float>(0, 1),   // Top-left
+                SIMD2<Float>(0, 0)    // Bottom-left
+            ]
+        case 3: // Right face
+            uvs = [
+                SIMD2<Float>(0, 0),   // Bottom-left
+                SIMD2<Float>(1, 1),   // Top-right
+                SIMD2<Float>(1, 0)    // Bottom-right
+            ]
+        case 4: // Top face
+            uvs = [
+                SIMD2<Float>(0, 1),   // Top-left
+                SIMD2<Float>(1, 0),   // Bottom-right
+                SIMD2<Float>(0, 0)    // Bottom-left
+            ]
+        case 5: // Bottom face
+            uvs = [
+                SIMD2<Float>(0, 0),   // Bottom-left
+                SIMD2<Float>(1, 1),   // Top-right
+                SIMD2<Float>(1, 0)    // Bottom-right
+            ]
+        default:
+            uvs = [
+                SIMD2<Float>(0, 0),
+                SIMD2<Float>(1, 1),
+                SIMD2<Float>(0, 1)
+            ]
+        }
+        
+        return uvs
     }
     
     // Legacy function for small files (kept for compatibility)

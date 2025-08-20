@@ -31,6 +31,7 @@ final class Renderer {
     private let pipeline: MTLRenderPipelineState
     private let depthStencilState: MTLDepthStencilState
     private let uniformBuffer: MTLBuffer
+    private let texture: MTLTexture!
     
     // Scene and model management
     private let scene: GameScene
@@ -81,6 +82,13 @@ final class Renderer {
         // Initialize scene and model manager
         self.scene = GameScene()
         self.modelManager = ModelManager(device: device)
+        
+        // Load crate texture from Assets
+        guard let tex = Self.loadTexture(named: "crate", device: device) else {
+            throw RendererError.makeBufferFailed("Texture")
+        }
+        tex.label = "CrateTexture"
+        self.texture = tex
     }
     
 
@@ -98,6 +106,24 @@ final class Renderer {
     /// Remove an object from the scene
     func removeObject(withId id: UUID) {
         scene.removeObject(withId: id)
+    }
+    
+    /// Load texture from Assets
+    private static func loadTexture(named name: String, device: MTLDevice) -> MTLTexture? {
+        // Use MTKTextureLoader to load from Assets catalog
+        let textureLoader = MTKTextureLoader(device: device)
+        let options: [MTKTextureLoader.Option: Any] = [
+            .textureUsage: MTLTextureUsage.shaderRead.rawValue,
+            .generateMipmaps: true
+        ]
+        
+        do {
+            let texture = try textureLoader.newTexture(name: name, scaleFactor: 1.0, bundle: Bundle.main, options: options)
+            return texture
+        } catch {
+            print("Failed to create texture from \(name): \(error)")
+            return nil
+        }
     }
 
     func draw(into view: MTKView) {
@@ -137,8 +163,11 @@ final class Renderer {
             for object in objects {
                 guard let model = object.model else { continue }
                 
-                enc.setVertexBuffer(model.vertexBuffer, offset: 0, index: 0)
-                enc.setVertexBuffer(uniformBuffer, offset: 0, index: 1)
+                                   enc.setVertexBuffer(model.vertexBuffer, offset: 0, index: 0)
+                   enc.setVertexBuffer(uniformBuffer, offset: 0, index: 1)
+                   
+                   // Set texture
+                   enc.setFragmentTexture(texture, index: 0)
                 
                 // Update uniforms with animation
                 let time = Float(CACurrentMediaTime())
