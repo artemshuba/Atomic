@@ -1,12 +1,28 @@
 import Foundation
 
 /// Manages all objects in the 3D scene/world
-class World {
+class Scene {
     private var objects: [UUID: SceneObject] = [:]
+    
+    /// Main camera for the scene
+    var camera: Camera
+    
+    // MARK: - Initialization
+    
+    init(camera: Camera = Camera(position: SIMD3<Float>(0, 0, 10))) {
+        self.camera = camera
+    }
     
     /// Add an object to the scene
     func addObject(_ object: SceneObject) {
         objects[object.id] = object
+    }
+    
+    /// Add multiple objects to the scene
+    func addObjects(_ objects: [SceneObject]) {
+        for object in objects {
+            self.objects[object.id] = object
+        }
     }
     
     /// Remove an object from the scene

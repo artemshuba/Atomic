@@ -8,19 +8,13 @@
 import Foundation
 import simd
 
-// Vertex structure matching the one in Renderer
-struct Vertex { 
-    var pos: SIMD3<Float>      // 3D position
-    var color: SIMD4<Float>    // Color
-    var normal: SIMD3<Float>   // Surface normal
-    var uv: SIMD2<Float>       // Texture coordinates
-}
+// Vertex structure is now defined in Vertex.swift
 
 struct OBJLoader {
-    // Structure to hold loaded mesh data
-    struct LoadedMesh {
+    // Internal structure for parsing (not exposed outside)
+    private struct ParsedMesh {
         let vertices: [Vertex]
-        let indices: [UInt32]  // Changed from UInt16 to UInt32 for large models
+        let indices: [UInt32]
     }
     
     enum OBJError: Error {
@@ -29,18 +23,19 @@ struct OBJLoader {
         case parseError(String)
     }
     
-    static func loadMesh(from fileName: String) async throws -> LoadedMesh {
+    static func loadMesh(from fileName: String) async throws -> Mesh {
         // Find the file in the app bundle
         guard let url = Bundle.main.url(forResource: fileName, withExtension: "obj") else {
             throw OBJError.fileNotFound("Could not find \(fileName).obj in bundle")
         }
 
         // Use streaming approach for large files
-        return try await parseMeshFromFile(at: url)
+        let parsedMesh = try await parseMeshFromFile(at: url)
+        return Mesh(name: fileName, vertices: parsedMesh.vertices, indices: parsedMesh.indices)
     }
     
         // Stream-based parsing for large OBJ files
-    static func parseMeshFromFile(at url: URL) async throws -> LoadedMesh {
+    private static func parseMeshFromFile(at url: URL) async throws -> Mesh {
         var positions: [SIMD3<Float>] = []
         var faces: [(Int, Int, Int)] = []
 
@@ -83,7 +78,8 @@ struct OBJLoader {
         print("Parsed OBJ: \(positions.count) vertices, \(faces.count) faces")
 
         // Convert to our vertex format with proper normal calculation
-        return try buildMeshFromParsedData(positions: positions, faces: faces)
+        let parsedMesh = try buildMeshFromParsedData(positions: positions, faces: faces)
+        return Mesh(name: "streamed", vertices: parsedMesh.vertices, indices: parsedMesh.indices)
     }
     
     // Process a single OBJ line
@@ -136,7 +132,7 @@ struct OBJLoader {
     }
     
     // Build final mesh from parsed data
-    private static func buildMeshFromParsedData(positions: [SIMD3<Float>], faces: [(Int, Int, Int)]) throws -> LoadedMesh {
+    private static func buildMeshFromParsedData(positions: [SIMD3<Float>], faces: [(Int, Int, Int)]) throws -> ParsedMesh {
         // For now, we'll assign colors based on face index to differentiate faces
         let faceColors: [SIMD4<Float>] = [
             [1, 0, 0, 1], // Red
@@ -187,7 +183,7 @@ struct OBJLoader {
             vertexIndex += 3
         }
         
-        return LoadedMesh(vertices: vertices, indices: indices)
+        return ParsedMesh(vertices: vertices, indices: indices)
     }
     
     /// Generate UV coordinates for cube faces
@@ -245,7 +241,7 @@ struct OBJLoader {
     }
     
     // Legacy function for small files (kept for compatibility)
-    static func parseMesh(from content: String) throws -> LoadedMesh {
+    static func parseMesh(from content: String) throws -> Mesh {
         var positions: [SIMD3<Float>] = []
         var faces: [(Int, Int, Int)] = []
         
@@ -255,6 +251,7 @@ struct OBJLoader {
             try processOBJLine(line, positions: &positions, faces: &faces)
         }
         
-        return try buildMeshFromParsedData(positions: positions, faces: faces)
+        let parsedMesh = try buildMeshFromParsedData(positions: positions, faces: faces)
+        return Mesh(name: "legacy", vertices: parsedMesh.vertices, indices: parsedMesh.indices)
     }
 }
