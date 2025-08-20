@@ -46,6 +46,13 @@ extension float4x4 {
         var m = matrix_identity_float4x4
         m.columns.3 = SIMD4<Float>(t, 1); return m
     }
+    
+    static func scale(_ s: Float) -> float4x4 {
+        return float4x4(SIMD4<Float>(s, 0, 0, 0),
+                        SIMD4<Float>(0, s, 0, 0),
+                        SIMD4<Float>(0, 0, s, 0),
+                        SIMD4<Float>(0, 0, 0, 1))
+    }
     var upperLeft3x3: float3x3 {
         float3x3(columns:(SIMD3<Float>(columns.0.x, columns.0.y, columns.0.z),
                           SIMD3<Float>(columns.1.x, columns.1.y, columns.1.z),

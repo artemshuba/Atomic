@@ -4,6 +4,7 @@ using namespace metal;
 struct VertexIn {
     float3 pos;      // 3D position
     float4 color;
+    float3 normal;   // Surface normal
 };
 
 struct VSOut {
@@ -37,15 +38,10 @@ vertex VSOut vertex_main(uint vid [[vertex_id]],
     // Calculate world position for lighting
     o.worldPos = v.pos;
     
-    // For a cube, use the largest component to determine face normal
-    float3 absPos = abs(v.pos);
-    if (absPos.x > absPos.y && absPos.x > absPos.z) {
-        o.normal = float3(sign(v.pos.x), 0, 0);
-    } else if (absPos.y > absPos.z) {
-        o.normal = float3(0, sign(v.pos.y), 0);
-    } else {
-        o.normal = float3(0, 0, sign(v.pos.z));
-    }
+    // Transform normal from object space to world space
+    // Invert normals to fix rendering issues
+    o.normal = normalize(uniforms.normalMatrix * v.normal);
+    o.normal = -o.normal;  // Invert the final normal
     
     return o;
 }
