@@ -28,29 +28,29 @@ struct OBJLoader {
         case parseError(String)
     }
     
-    static func loadMesh(from fileName: String) throws -> LoadedMesh {
+    static func loadMesh(from fileName: String) async throws -> LoadedMesh {
         // Find the file in the app bundle
         guard let url = Bundle.main.url(forResource: fileName, withExtension: "obj") else {
             throw OBJError.fileNotFound("Could not find \(fileName).obj in bundle")
         }
-        
+
         // Use streaming approach for large files
-        return try parseMeshFromFile(at: url)
+        return try await parseMeshFromFile(at: url)
     }
     
-    // Stream-based parsing for large OBJ files
-    static func parseMeshFromFile(at url: URL) throws -> LoadedMesh {
+        // Stream-based parsing for large OBJ files
+    static func parseMeshFromFile(at url: URL) async throws -> LoadedMesh {
         var positions: [SIMD3<Float>] = []
         var faces: [(Int, Int, Int)] = []
-        
+
         // Pre-allocate arrays with reasonable capacity for large models
         positions.reserveCapacity(100000)  // Most models have < 100k vertices
         faces.reserveCapacity(200000)      // Most models have < 200k faces
-        
+
         // Use FileHandle for streaming read
         let fileHandle = try FileHandle(forReadingFrom: url)
         defer { try? fileHandle.close() }
-        
+
         // Read file line by line to avoid memory issues
         var buffer = ""
         let chunkSize = 8192  // 8KB chunks for efficient reading
@@ -58,24 +58,29 @@ struct OBJLoader {
         while let data = try? fileHandle.read(upToCount: chunkSize) {
             if let chunk = String(data: data, encoding: .utf8) {
                 buffer += chunk
-                
+
                 // Process complete lines
                 while let newlineRange = buffer.range(of: "\n") {
                     let line = String(buffer[..<newlineRange.lowerBound])
                     buffer.removeSubrange(..<newlineRange.upperBound)
-                    
+
                     try processOBJLine(line, positions: &positions, faces: &faces)
                 }
             }
+            
+            // Yield to allow other tasks to run periodically
+            if positions.count % 10000 == 0 {
+                await Task.yield()
+            }
         }
-        
+
         // Process remaining buffer content
         if !buffer.isEmpty {
             try processOBJLine(buffer, positions: &positions, faces: &faces)
         }
-        
+
         print("Parsed OBJ: \(positions.count) vertices, \(faces.count) faces")
-        
+
         // Convert to our vertex format with proper normal calculation
         return try buildMeshFromParsedData(positions: positions, faces: faces)
     }

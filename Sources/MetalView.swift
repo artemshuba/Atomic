@@ -11,8 +11,19 @@ import MetalKit
 struct MetalView: NSViewRepresentable { // use UIViewRepresentable on iOS
     typealias NSViewType = MTKView
     
+    let onRendererReady: ((Renderer) -> Void)?
+    
+    init(onRendererReady: ((Renderer) -> Void)? = nil) {
+        self.onRendererReady = onRendererReady
+    }
+    
     final class Coordinator: NSObject, MTKViewDelegate {
         private var renderer: Renderer?
+        private let onRendererReady: ((Renderer) -> Void)?
+        
+        init(onRendererReady: ((Renderer) -> Void)?) {
+            self.onRendererReady = onRendererReady
+        }
 
         func configure(view: MTKView) {
             let device = MTLCreateSystemDefaultDevice()
@@ -30,6 +41,9 @@ struct MetalView: NSViewRepresentable { // use UIViewRepresentable on iOS
                 let r = try Renderer(device: dev, backbufferFormat: view.colorPixelFormat)
                 renderer = r
                 view.delegate = self
+                
+                // Notify that renderer is ready
+                onRendererReady?(r)
             } catch {
                 print("Renderer init failed: \(error)")
                 view.isPaused = true
@@ -40,7 +54,7 @@ struct MetalView: NSViewRepresentable { // use UIViewRepresentable on iOS
         func draw(in view: MTKView) { renderer?.draw(into: view) }
     }
 
-    func makeCoordinator() -> Coordinator { Coordinator() }
+    func makeCoordinator() -> Coordinator { Coordinator(onRendererReady: onRendererReady) }
 
     func makeNSView(context: Context) -> MTKView {
         let v = MTKView(frame: .zero)

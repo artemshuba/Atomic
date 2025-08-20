@@ -53,6 +53,21 @@ extension float4x4 {
                         SIMD4<Float>(0, 0, s, 0),
                         SIMD4<Float>(0, 0, 0, 1))
     }
+    
+    static func scale(_ x: Float, _ y: Float, _ z: Float) -> float4x4 {
+        return float4x4(SIMD4<Float>(x, 0, 0, 0),
+                        SIMD4<Float>(0, y, 0, 0),
+                        SIMD4<Float>(0, 0, z, 0),
+                        SIMD4<Float>(0, 0, 0, 1))
+    }
+    
+    static func rotationX(_ a: Float) -> float4x4 {
+        let c = cos(a), s = sin(a)
+        return float4x4(SIMD4<Float>(1, 0, 0, 0),
+                        SIMD4<Float>(0, c,-s, 0),
+                        SIMD4<Float>(0, s, c, 0),
+                        SIMD4<Float>(0, 0, 0, 1))
+    }
     var upperLeft3x3: float3x3 {
         float3x3(columns:(SIMD3<Float>(columns.0.x, columns.0.y, columns.0.z),
                           SIMD3<Float>(columns.1.x, columns.1.y, columns.1.z),
