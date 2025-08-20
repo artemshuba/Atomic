@@ -19,7 +19,7 @@ struct OBJLoader {
     // Structure to hold loaded mesh data
     struct LoadedMesh {
         let vertices: [Vertex]
-        let indices: [UInt16]
+        let indices: [UInt32]  // Changed from UInt16 to UInt32 for large models
     }
     
     enum OBJError: Error {
@@ -34,66 +34,103 @@ struct OBJLoader {
             throw OBJError.fileNotFound("Could not find \(fileName).obj in bundle")
         }
         
-        // Read the file content
-        let content = try String(contentsOf: url, encoding: .utf8)
-        return try parseMesh(from: content)
+        // Use streaming approach for large files
+        return try parseMeshFromFile(at: url)
     }
     
-    static func parseMesh(from content: String) throws -> LoadedMesh {
+    // Stream-based parsing for large OBJ files
+    static func parseMeshFromFile(at url: URL) throws -> LoadedMesh {
         var positions: [SIMD3<Float>] = []
         var faces: [(Int, Int, Int)] = []
         
-        let lines = content.components(separatedBy: .newlines)
+        // Pre-allocate arrays with reasonable capacity for large models
+        positions.reserveCapacity(100000)  // Most models have < 100k vertices
+        faces.reserveCapacity(200000)      // Most models have < 200k faces
         
-        for line in lines {
-            let trimmed = line.trimmingCharacters(in: .whitespaces)
-            
-            // Skip empty lines and comments
-            if trimmed.isEmpty || trimmed.hasPrefix("#") {
-                continue
-            }
-            
-            let components = trimmed.components(separatedBy: .whitespaces)
-            
-            if components[0] == "v" {
-                // Parse vertex position
-                guard components.count >= 4,
-                      let x = Float(components[1]),
-                      let y = Float(components[2]),
-                      let z = Float(components[3]) else {
-                    throw OBJError.parseError("Invalid vertex format: \(line)")
-                }
-                positions.append(SIMD3<Float>(x, y, z))
+        // Use FileHandle for streaming read
+        let fileHandle = try FileHandle(forReadingFrom: url)
+        defer { try? fileHandle.close() }
+        
+        // Read file line by line to avoid memory issues
+        var buffer = ""
+        let chunkSize = 8192  // 8KB chunks for efficient reading
+        
+        while let data = try? fileHandle.read(upToCount: chunkSize) {
+            if let chunk = String(data: data, encoding: .utf8) {
+                buffer += chunk
                 
-            } else if components[0] == "f" {
-                // Parse face (triangle)
-                guard components.count >= 4 else {
-                    throw OBJError.parseError("Invalid face format: \(line)")
-                }
-                
-                // Parse vertex indices (OBJ uses 1-based indexing)
-                var faceIndices: [Int] = []
-                for i in 1..<components.count {
-                    let indexStr = components[i].components(separatedBy: "/")[0] // Handle v/vt/vn format
-                    guard let index = Int(indexStr) else {
-                        throw OBJError.parseError("Invalid face index: \(components[i])")
-                    }
-                    faceIndices.append(index - 1) // Convert to 0-based indexing
-                }
-                
-                // Convert quad to triangles if needed
-                if faceIndices.count == 3 {
-                    // Triangle
-                    faces.append((faceIndices[0], faceIndices[1], faceIndices[2]))
-                } else if faceIndices.count == 4 {
-                    // Quad -> two triangles
-                    faces.append((faceIndices[0], faceIndices[1], faceIndices[2]))
-                    faces.append((faceIndices[0], faceIndices[2], faceIndices[3]))
+                // Process complete lines
+                while let newlineRange = buffer.range(of: "\n") {
+                    let line = String(buffer[..<newlineRange.lowerBound])
+                    buffer.removeSubrange(..<newlineRange.upperBound)
+                    
+                    try processOBJLine(line, positions: &positions, faces: &faces)
                 }
             }
         }
         
+        // Process remaining buffer content
+        if !buffer.isEmpty {
+            try processOBJLine(buffer, positions: &positions, faces: &faces)
+        }
+        
+        print("Parsed OBJ: \(positions.count) vertices, \(faces.count) faces")
+        
         // Convert to our vertex format with proper normal calculation
+        return try buildMeshFromParsedData(positions: positions, faces: faces)
+    }
+    
+    // Process a single OBJ line
+    private static func processOBJLine(_ line: String, positions: inout [SIMD3<Float>], faces: inout [(Int, Int, Int)]) throws {
+        let trimmed = line.trimmingCharacters(in: .whitespaces)
+        
+        // Skip empty lines and comments
+        if trimmed.isEmpty || trimmed.hasPrefix("#") {
+            return
+        }
+        
+        let components = trimmed.components(separatedBy: .whitespaces)
+        
+        if components[0] == "v" {
+            // Parse vertex position
+            guard components.count >= 4,
+                  let x = Float(components[1]),
+                  let y = Float(components[2]),
+                  let z = Float(components[3]) else {
+                throw OBJError.parseError("Invalid vertex format: \(line)")
+            }
+            positions.append(SIMD3<Float>(x, y, z))
+            
+        } else if components[0] == "f" {
+            // Parse face (triangle)
+            guard components.count >= 4 else {
+                throw OBJError.parseError("Invalid face format: \(line)")
+            }
+            
+            // Parse vertex indices (OBJ uses 1-based indexing)
+            var faceIndices: [Int] = []
+            for i in 1..<components.count {
+                let indexStr = components[i].components(separatedBy: "/")[0] // Handle v/vt/vn format
+                guard let index = Int(indexStr) else {
+                    throw OBJError.parseError("Invalid face index: \(components[i])")
+                }
+                faceIndices.append(index - 1) // Convert to 0-based indexing
+            }
+            
+            // Convert quad to triangles if needed
+            if faceIndices.count == 3 {
+                // Triangle
+                faces.append((faceIndices[0], faceIndices[1], faceIndices[2]))
+            } else if faceIndices.count == 4 {
+                // Quad -> two triangles
+                faces.append((faceIndices[0], faceIndices[1], faceIndices[2]))
+                faces.append((faceIndices[0], faceIndices[2], faceIndices[3]))
+            }
+        }
+    }
+    
+    // Build final mesh from parsed data
+    private static func buildMeshFromParsedData(positions: [SIMD3<Float>], faces: [(Int, Int, Int)]) throws -> LoadedMesh {
         // For now, we'll assign colors based on face index to differentiate faces
         let faceColors: [SIMD4<Float>] = [
             [1, 0, 0, 1], // Red
@@ -105,8 +142,12 @@ struct OBJLoader {
         ]
         
         var vertices: [Vertex] = []
-        var indices: [UInt16] = []
-        var vertexIndex: UInt16 = 0
+        var indices: [UInt32] = []
+        var vertexIndex: UInt32 = 0
+        
+        // Pre-allocate arrays for efficiency
+        vertices.reserveCapacity(faces.count * 3)
+        indices.reserveCapacity(faces.count * 3)
         
         for (faceIdx, face) in faces.enumerated() {
             let color = faceColors[faceIdx / 2 % faceColors.count] // 2 triangles per face
@@ -138,5 +179,19 @@ struct OBJLoader {
         }
         
         return LoadedMesh(vertices: vertices, indices: indices)
+    }
+    
+    // Legacy function for small files (kept for compatibility)
+    static func parseMesh(from content: String) throws -> LoadedMesh {
+        var positions: [SIMD3<Float>] = []
+        var faces: [(Int, Int, Int)] = []
+        
+        let lines = content.components(separatedBy: .newlines)
+        
+        for line in lines {
+            try processOBJLine(line, positions: &positions, faces: &faces)
+        }
+        
+        return try buildMeshFromParsedData(positions: positions, faces: faces)
     }
 }
