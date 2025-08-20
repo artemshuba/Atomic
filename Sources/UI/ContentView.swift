@@ -40,9 +40,9 @@ struct ContentView: View {
                 object.materials = [material]
             }
             
-            // Add objects to renderer
+            // Add objects to scene
             for object in sceneObjects {
-                renderer.addMesh(object.mesh!, at: object.transform.position, materials: object.materials)
+                renderer.scene.addObject(object)
             }
         } catch {
             print("Failed to load assets: \(error)")

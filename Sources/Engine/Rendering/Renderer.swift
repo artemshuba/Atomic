@@ -34,7 +34,7 @@ final class Renderer {
 
     
     // Scene and model management
-    private let scene: Scene
+    let scene: Scene
     
     // Debug options
     private var wireframeMode: Bool = false  // Disable wireframe to see lighting
@@ -83,7 +83,7 @@ final class Renderer {
 
     
     /// Add a mesh to the scene
-    func addMesh(_ mesh: Mesh, at position: SIMD3<Float> = SIMD3<Float>(0, 0, 0), materials: [Material] = [Material.default]) {
+    func addMesh(_ mesh: Mesh, at position: Vector3 = Vector3.zero, materials: [Material] = [Material.default]) {
         let sceneObject = SceneObject(transform: Transform(position: position), mesh: mesh, materials: materials)
         scene.addObject(sceneObject)
     }
@@ -153,8 +153,8 @@ final class Renderer {
             
             // Calculate MVP matrix using camera from Scene
             let camera = scene.camera
-            let mvp = camera.viewProjectionMatrix * object.worldMatrix
-            let normalMatrix = object.worldNormalMatrix
+            let mvp = camera.viewProjectionMatrix * object.transform.matrix
+            let normalMatrix = object.transform.normalMatrix
             
             // Debug: print transformation matrices
             if i == 0 { // Only print for first object to avoid spam
@@ -164,7 +164,7 @@ final class Renderer {
                 print("  Object scale: \(object.transform.scale)")
                 print("  View matrix: \(camera.viewMatrix)")
                 print("  Projection matrix: \(camera.projectionMatrix)")
-                print("  Object world matrix: \(object.worldMatrix)")
+                print("  Object world matrix: \(object.transform.matrix)")
                 print("  MVP matrix: \(mvp)")
                 
                 // Additional debug info
@@ -178,10 +178,10 @@ final class Renderer {
             
             // Update uniform buffer
             var uniforms = Uniforms(
-                mvp: mvp,
-                normalMatrix: normalMatrix,
-                lightDir: normalize(SIMD3<Float>(1, 1, 1)),  // Light from diagonal direction
-                baseColor: SIMD3<Float>(1, 1, 1),
+                mvp: mvp.toSIMD,
+                normalMatrix: normalMatrix.simd,
+                lightDir: normalize(Vector3(1, 1, 1)).toSIMD,  // Light from diagonal direction
+                baseColor: Vector3(1, 1, 1).toSIMD,
                 pad: 0
             )
             uniformBuffer.contents().copyMemory(from: &uniforms, byteCount: MemoryLayout<Uniforms>.size)

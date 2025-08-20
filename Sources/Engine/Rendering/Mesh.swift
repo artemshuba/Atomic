@@ -27,35 +27,36 @@ struct Mesh {
     }
     
     /// Calculate bounding box for this mesh
-    var boundingBox: (min: SIMD3<Float>, max: SIMD3<Float>) {
+    var boundingBox: (min: Vector3, max: Vector3) {
         guard !vertices.isEmpty else {
-            return (SIMD3<Float>(0, 0, 0), SIMD3<Float>(0, 0, 0))
+            return (Vector3.zero, Vector3.zero)
         }
         
-        var minPos = vertices[0].pos
-        var maxPos = vertices[0].pos
+        var minPos = Vector3(vertices[0].pos)
+        var maxPos = Vector3(vertices[0].pos)
         
         for vertex in vertices {
-            minPos.x = min(minPos.x, vertex.pos.x)
-            minPos.y = min(minPos.y, vertex.pos.y)
-            minPos.z = min(minPos.z, vertex.pos.z)
+            let pos = Vector3(vertex.pos)
+            minPos.x = min(minPos.x, pos.x)
+            minPos.y = min(minPos.y, pos.y)
+            minPos.z = min(minPos.z, pos.z)
             
-            maxPos.x = max(maxPos.x, vertex.pos.x)
-            maxPos.y = max(maxPos.y, vertex.pos.y)
-            maxPos.z = max(maxPos.z, vertex.pos.z)
+            maxPos.x = max(maxPos.x, pos.x)
+            maxPos.y = max(maxPos.y, pos.y)
+            maxPos.z = max(maxPos.z, pos.z)
         }
         
         return (minPos, maxPos)
     }
     
     /// Calculate center of the mesh
-    var center: SIMD3<Float> {
+    var center: Vector3 {
         let (min, max) = boundingBox
         return (min + max) * 0.5
     }
     
     /// Calculate size of the mesh
-    var size: SIMD3<Float> {
+    var size: Vector3 {
         let (min, max) = boundingBox
         return max - min
     }

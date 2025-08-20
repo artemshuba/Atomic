@@ -1,15 +1,14 @@
 import Foundation
-import simd
 
 /// Camera represents a viewport into the 3D scene
 class Camera {
     // MARK: - Properties
     
     /// Camera position in world space
-    var position: SIMD3<Float>
+    var position: Vector3
     
-    /// Camera rotation in radians (pitch, yaw, roll)
-    var rotation: SIMD3<Float>
+    /// Camera rotation as quaternion
+    var rotation: Quaternion
     
     /// Field of view in radians
     var fov: Float
@@ -25,8 +24,8 @@ class Camera {
     
     // MARK: - Initialization
     
-    init(position: SIMD3<Float> = SIMD3<Float>(0, 0, 5),
-         rotation: SIMD3<Float> = SIMD3<Float>(0, 0, 0),
+    init(position: Vector3 = Vector3(0, 0, 5),
+         rotation: Quaternion = Quaternion.identity,
          fov: Float = .pi / 3, // 60 degrees
          nearPlane: Float = 0.1,
          farPlane: Float = 1000.0,
@@ -39,25 +38,36 @@ class Camera {
         self.aspectRatio = aspectRatio
     }
     
+    /// Initialize with Euler angles (convenience)
+    init(position: Vector3 = Vector3(0, 0, 5),
+         eulerRotation: Vector3 = Vector3.zero,
+         fov: Float = .pi / 3,
+         nearPlane: Float = 0.1,
+         farPlane: Float = 1000.0,
+         aspectRatio: Float = 16.0 / 9.0) {
+        self.position = position
+        self.rotation = Quaternion(euler: eulerRotation)
+        self.fov = fov
+        self.nearPlane = nearPlane
+        self.farPlane = farPlane
+        self.aspectRatio = aspectRatio
+    }
+    
     // MARK: - Computed Properties
     
     /// View matrix for camera transformation
-    var viewMatrix: float4x4 {
-        let translation = float4x4(translation: -position)
-        let rotationX = float4x4(rotationX: -rotation.x)
-        let rotationY = float4x4(rotationY: -rotation.y)
-        let rotationZ = float4x4(rotationZ: -rotation.z)
-        
-        return translation * rotationY * rotationX * rotationZ
+    var viewMatrix: Matrix4 {
+        let target = position + forward
+        return Matrix4.lookAt(eye: position, target: target, up: Vector3.up)
     }
     
     /// Projection matrix for perspective projection
-    var projectionMatrix: float4x4 {
-        return float4x4.perspective(fovY: fov, aspect: aspectRatio, near: nearPlane, far: farPlane)
+    var projectionMatrix: Matrix4 {
+        return Matrix4.perspective(fov: fov, aspectRatio: aspectRatio, near: nearPlane, far: farPlane)
     }
     
     /// Combined view-projection matrix
-    var viewProjectionMatrix: float4x4 {
+    var viewProjectionMatrix: Matrix4 {
         return projectionMatrix * viewMatrix
     }
     
@@ -65,125 +75,67 @@ class Camera {
     
     /// Move camera forward relative to its current orientation
     func moveForward(_ distance: Float) {
-        let direction = SIMD3<Float>(
-            -sin(rotation.y),
-            0,
-            -cos(rotation.y)
-        )
-        position += direction * distance
+        position += forward * distance
     }
     
     /// Move camera right relative to its current orientation
     func moveRight(_ distance: Float) {
-        let direction = SIMD3<Float>(
-            cos(rotation.y),
-            0,
-            -sin(rotation.y)
-        )
-        position += direction * distance
+        position += right * distance
     }
     
     /// Move camera up/down in world space
     func moveUp(_ distance: Float) {
-        position.y += distance
+        position += Vector3.up * distance
     }
     
     // MARK: - Rotation Methods
     
     /// Rotate camera by pitch and yaw (mouse look)
     func rotate(pitch: Float, yaw: Float) {
-        rotation.x += pitch
-        rotation.y += yaw
+        // Create rotation quaternions
+        let pitchRotation = Quaternion(axis: Vector3.right, angle: pitch)
+        let yawRotation = Quaternion(axis: Vector3.up, angle: yaw)
         
-        // Clamp pitch to prevent gimbal lock
-        rotation.x = max(-.pi/2 + 0.01, min(.pi/2 - 0.01, rotation.x))
+        // Apply rotations
+        rotation = yawRotation * rotation * pitchRotation
         
-        // Keep yaw in reasonable range
-        if rotation.y > .pi * 2 {
-            rotation.y -= .pi * 2
-        } else if rotation.y < 0 {
-            rotation.y += .pi * 2
-        }
+        // Normalize to prevent drift
+        rotation.normalize()
     }
     
     /// Set camera to look at a specific point
-    func lookAt(target: SIMD3<Float>) {
+    func lookAt(target: Vector3) {
         let direction = normalize(target - position)
-        
-        // Calculate rotation from direction vector
-        rotation.y = atan2(direction.x, direction.z)
-        rotation.x = asin(-direction.y)
-        rotation.z = 0
+        rotation = Quaternion(from: Vector3.forward, to: -direction)
     }
     
     /// Get forward direction vector
-    var forward: SIMD3<Float> {
-        return SIMD3<Float>(
-            -sin(rotation.y) * cos(rotation.x),
-            sin(rotation.x),
-            -cos(rotation.y) * cos(rotation.x)
-        )
+    var forward: Vector3 {
+        return rotation.forward
     }
     
     /// Get right direction vector
-    var right: SIMD3<Float> {
-        return SIMD3<Float>(
-            cos(rotation.y),
-            0,
-            -sin(rotation.y)
-        )
+    var right: Vector3 {
+        return rotation.right
     }
     
     /// Get up direction vector
-    var up: SIMD3<Float> {
-        return cross(right, forward)
+    var up: Vector3 {
+        return rotation.up
     }
 }
 
-// MARK: - Matrix Extensions
+// MARK: - Legacy Support Extensions
 
-extension float4x4 {
-    /// Create translation matrix
-    init(translation: SIMD3<Float>) {
-        self = matrix_identity_float4x4
-        self.columns.3.x = translation.x
-        self.columns.3.y = translation.y
-        self.columns.3.z = translation.z
+extension Camera {
+    /// Get Euler angles for backward compatibility
+    var eulerRotation: Vector3 {
+        return rotation.eulerAngles
     }
     
-    /// Create rotation matrix around X axis
-    init(rotationX angle: Float) {
-        let c = cos(angle)
-        let s = sin(angle)
-        
-        self = matrix_identity_float4x4
-        self.columns.1.y = c
-        self.columns.1.z = s
-        self.columns.2.y = -s
-        self.columns.2.z = c
-    }
-    
-    /// Create rotation matrix around Y axis
-    init(rotationY angle: Float) {
-        let c = cos(angle)
-        let s = sin(angle)
-        
-        self = matrix_identity_float4x4
-        self.columns.0.x = c
-        self.columns.0.z = -s
-        self.columns.2.x = s
-        self.columns.2.z = c
-    }
-    
-    /// Create rotation matrix around Z axis
-    init(rotationZ angle: Float) {
-        let c = cos(angle)
-        let s = sin(angle)
-        
-        self = matrix_identity_float4x4
-        self.columns.0.x = c
-        self.columns.0.y = s
-        self.columns.1.x = -s
-        self.columns.1.y = c
+    /// Set Euler angles for backward compatibility
+    func setEulerRotation(_ euler: Vector3) {
+        rotation = Quaternion(euler: euler)
     }
 }
+
