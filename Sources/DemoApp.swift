@@ -1,6 +1,6 @@
 //
-//  GameEngineApp.swift
-//  GameEngine
+//  DemoApp.swift
+//  DemoApp
 //
 //  Created by Artem Shuba on 15/08/2025.
 //
@@ -8,7 +8,7 @@
 import SwiftUI
 
 @main
-struct GameEngineApp: App {
+struct DemoApp: App {
     var body: some Scene {
         WindowGroup {
             ContentView()
