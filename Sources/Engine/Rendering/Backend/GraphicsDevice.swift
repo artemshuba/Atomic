@@ -1,4 +1,5 @@
 import Foundation
+import Metal
 
 /// Abstract graphics device interface for cross-platform rendering
 /// This allows the engine to work with any graphics API (Metal, OpenGL, Vulkan, DirectX)
@@ -40,6 +41,9 @@ protocol Texture {
     var width: Int { get }
     var height: Int { get }
     var isLoaded: Bool { get }
+    
+    /// Get the underlying Metal texture (for Metal-specific code)
+    var metalTexture: MTLTexture? { get }
 }
 
 /// Abstract shader interface

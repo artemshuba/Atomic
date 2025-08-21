@@ -150,8 +150,9 @@ class MetalRenderer: GraphicsRenderer {
             
             // Set material texture if available
             if let firstMaterial = object.materials.first,
-               let texture = firstMaterial.texture {
-                renderEncoder.setFragmentTexture(texture, index: 0)
+               let texture = firstMaterial.texture,
+               let metalTexture = texture.metalTexture {
+                renderEncoder.setFragmentTexture(metalTexture, index: 0)
             }
             
             // Draw the mesh

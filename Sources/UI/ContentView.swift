@@ -57,15 +57,7 @@ struct ContentView: View {
     private func loadAssets(with engine: Engine) async {
         do {
             // Load assets through AssetManager
-            // For now, we need MTLDevice for AssetManager, so we'll get it from the renderer
-            guard let metalRenderer = engine.currentRenderer as? MetalRenderer,
-                  let metalDevice = metalRenderer.graphicsDevice as? MetalGraphicsDevice,
-                  let mtlDevice = metalDevice.metalDevice else {
-                print("Failed to get MTLDevice from renderer")
-                return
-            }
-            
-            let assetManager = AssetManager(device: mtlDevice)
+            let assetManager = AssetManager(graphicsDevice: engine.graphicsDevice)
             
             // Load BSP map as scene objects
             let sceneObjects = try await assetManager.loadBspMap(from: "dm1.bsp")
@@ -75,6 +67,9 @@ struct ContentView: View {
             for object in sceneObjects {
                 engine.currentScene.addObject(object)
             }
+            
+            print("Successfully added \(sceneObjects.count) objects to scene")
+            
         } catch {
             print("Failed to load assets: \(error)")
         }

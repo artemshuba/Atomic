@@ -115,6 +115,7 @@ class MetalTexture: Texture {
     var width: Int { return texture?.width ?? 0 }
     var height: Int { return texture?.height ?? 0 }
     var isLoaded: Bool { return texture != nil }
+    var metalTexture: MTLTexture? { return texture }
     
     init(texture: MTLTexture?) {
         self.texture = texture
