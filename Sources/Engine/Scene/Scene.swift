@@ -9,7 +9,7 @@ class Scene {
     
     // MARK: - Initialization
     
-    init(camera: Camera = Camera(position: Vector3(0, 0, 10), rotation: Quaternion.identity)) {
+    init(camera: Camera = Camera(position: Vector3(32, 150, -1328), rotation: Quaternion.identity)) {
         self.camera = camera
     }
     

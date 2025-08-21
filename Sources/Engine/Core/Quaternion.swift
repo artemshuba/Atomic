@@ -112,6 +112,23 @@ struct Quaternion {
     /// Identity quaternion (no rotation)
     static let identity = Quaternion()
     
+    /// Create quaternion from Euler angles (pitch, yaw, roll)
+    init(pitch: Float, yaw: Float, roll: Float) {
+        let cy = cos(yaw * 0.5)
+        let sy = sin(yaw * 0.5)
+        let cp = cos(pitch * 0.5)
+        let sp = sin(pitch * 0.5)
+        let cr = cos(roll * 0.5)
+        let sr = sin(roll * 0.5)
+        
+        let w = cr * cp * cy + sr * sp * sy
+        let x = sr * cp * cy - cr * sp * sy
+        let y = cr * sp * cy + sr * cp * sy
+        let z = cr * cp * sy - sr * sp * cy
+        
+        self.simd = simd_quatf(real: w, imag: SIMD3<Float>(x, y, z))
+    }
+    
     // MARK: - Properties
     
     /// Length (magnitude) of the quaternion
@@ -278,6 +295,35 @@ extension Quaternion: Codable {
         try container.encode(y, forKey: .y)
         try container.encode(z, forKey: .z)
         try container.encode(w, forKey: .w)
+    }
+    
+    /// Convert quaternion to Euler angles (pitch, yaw, roll)
+    func toEulerAngles() -> Vector3 {
+        let w = simd.real
+        let x = simd.imag.x
+        let y = simd.imag.y
+        let z = simd.imag.z
+        
+        // Calculate pitch (x-axis rotation)
+        let sinr_cosp = 2 * (w * x + y * z)
+        let cosr_cosp = 1 - 2 * (x * x + y * y)
+        let pitch = atan2(sinr_cosp, cosr_cosp)
+        
+        // Calculate yaw (y-axis rotation)
+        let sinp = 2 * (w * y - z * x)
+        let yaw: Float
+        if abs(sinp) >= 1 {
+            yaw = copysign(.pi / 2, sinp) // Use 90 degrees if out of range
+        } else {
+            yaw = asin(sinp)
+        }
+        
+        // Calculate roll (z-axis rotation)
+        let siny_cosp = 2 * (w * z + x * y)
+        let cosy_cosp = 1 - 2 * (y * y + z * z)
+        let roll = atan2(siny_cosp, cosy_cosp)
+        
+        return Vector3(pitch, yaw, roll)
     }
 }
 

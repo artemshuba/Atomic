@@ -90,16 +90,25 @@ class Camera {
     
     // MARK: - Rotation Methods
     
+    // Simple pitch and yaw angles for free-flying camera
+    private var pitch: Float = 0.0
+    private var yaw: Float = 0.0
+    
     /// Rotate camera by pitch and yaw (mouse look)
     func rotate(pitch: Float, yaw: Float) {
-        // Create rotation quaternions
-        let pitchRotation = Quaternion(axis: Vector3.right, angle: pitch)
-        let yawRotation = Quaternion(axis: Vector3.up, angle: yaw)
+        // Update pitch and yaw directly
+        self.pitch += pitch
+        self.yaw += yaw
         
-        // Apply rotations
-        rotation = yawRotation * rotation * pitchRotation
+        // Clamp pitch to prevent over-rotation
+        self.pitch = max(-Float.pi/2 + 0.1, min(Float.pi/2 - 0.1, self.pitch))
         
-        // Normalize to prevent drift
+        // Create rotation from pitch and yaw
+        let pitchQuat = Quaternion(axis: Vector3.right, angle: self.pitch)
+        let yawQuat = Quaternion(axis: Vector3.up, angle: self.yaw)
+        
+        // Combine rotations: pitch first, then yaw (standard FPS order)
+        rotation = pitchQuat * yawQuat
         rotation.normalize()
     }
     

@@ -37,7 +37,7 @@ final class Renderer {
     let scene: Scene
     
     // Debug options
-    private var wireframeMode: Bool = false  // Disable wireframe to see lighting
+    private var wireframeMode: Bool = false  // Disable wireframe
 
     init(device: MTLDevice, backbufferFormat: MTLPixelFormat) throws {
         self.device = device
@@ -99,7 +99,7 @@ final class Renderer {
     
     func handleKeyPress(_ key: String) {
         let camera = scene.camera
-        let speed: Float = 0.05
+        let speed: Float = 5.0
         
         switch key.lowercased() {
         case "w":
@@ -114,6 +114,10 @@ final class Renderer {
             camera.moveUp(speed)
         case "e":
             camera.moveUp(-speed)
+        case "r":
+            camera.moveUp(speed)  // R key for moving up (like in quake_bsp_viewer)
+        case "f":
+            camera.moveUp(-speed) // F key for moving down (like in quake_bsp_viewer)
         default:
             break
         }
@@ -137,52 +141,40 @@ final class Renderer {
         renderEncoder.setDepthStencilState(depthStencilState)
         renderEncoder.setCullMode(MTLCullMode.back)
         
-
+        // Log camera and map positions every frame
+        let camera = scene.camera
+        print("Camera position: \(camera.position)")
+        print("Camera rotation: \(camera.rotation)")
+        print("Camera forward: \(camera.forward)")
+        
+        // Log map bounds and center if we have objects
+        if !scene.allObjects.isEmpty {
+            let firstObject = scene.allObjects[0]
+            if let mesh = firstObject.mesh {
+                let bounds = mesh.boundingBox
+                let center = mesh.center
+                print("Map bounds: min(\(bounds.min.x), \(bounds.min.y), \(bounds.min.z)) max(\(bounds.max.x), \(bounds.max.y), \(bounds.max.z))")
+                print("Map center: \(center)")
+            }
+        }
         
         // Render all objects in the scene
-        let objectCount = scene.allObjects.count
-        print("Rendering \(objectCount) objects")
-        
         for (i, object) in scene.allObjects.enumerated() {
             guard let mesh = object.mesh else { 
-                print("  Object \(i): no mesh")
                 continue 
             }
-            
-            print("  Object \(i): mesh '\(mesh.name)', indices: \(mesh.indices.count)")
             
             // Calculate MVP matrix using camera from Scene
             let camera = scene.camera
             let mvp = camera.viewProjectionMatrix * object.transform.matrix
             let normalMatrix = object.transform.normalMatrix
             
-            // Debug: print transformation matrices
-            if i == 0 { // Only print for first object to avoid spam
-                print("  Camera position: \(camera.position)")
-                print("  Camera rotation: \(camera.rotation)")
-                print("  Object position: \(object.transform.position)")
-                print("  Object scale: \(object.transform.scale)")
-                print("  View matrix: \(camera.viewMatrix)")
-                print("  Projection matrix: \(camera.projectionMatrix)")
-                print("  Object world matrix: \(object.transform.matrix)")
-                print("  MVP matrix: \(mvp)")
-                
-                // Additional debug info
-                print("  Camera forward: \(camera.forward)")
-                print("  Camera right: \(camera.right)")
-                print("  Camera up: \(camera.up)")
-                print("  Object bounds: \(mesh.boundingBox)")
-                print("  Object center: \(mesh.center)")
-                print("  Object size: \(mesh.size)")
-            }
-            
             // Update uniform buffer
             var uniforms = Uniforms(
                 mvp: mvp.toSIMD,
                 normalMatrix: normalMatrix.simd,
                 lightDir: normalize(Vector3(1, 1, 1)).toSIMD,  // Light from diagonal direction
-                baseColor: Vector3(1, 1, 1).toSIMD,
-                pad: 0
+                baseColor: Vector3(1, 1, 1).toSIMD
             )
             uniformBuffer.contents().copyMemory(from: &uniforms, byteCount: MemoryLayout<Uniforms>.size)
             

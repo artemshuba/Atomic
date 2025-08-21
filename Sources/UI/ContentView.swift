@@ -32,13 +32,8 @@ struct ContentView: View {
             let sceneObjects = try await assetManager.loadBspMap(from: "dm1.bsp")
             print("Successfully loaded BSP map: \(sceneObjects.count) objects")
             
-            // Create material with texture
-            let material = Material.textured(name: "crate_material", texture: texture)
-            
-            // Apply material to all scene objects
-            for object in sceneObjects {
-                object.materials = [material]
-            }
+            // BSP objects already have their own materials with textures from the BSP file
+            // No need to override them with crate texture
             
             // Add objects to scene
             for object in sceneObjects {
