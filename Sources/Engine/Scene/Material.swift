@@ -5,10 +5,10 @@ import Metal
 struct Material {
     let name: String
     let texture: MTLTexture?
-    let color: SIMD3<Float>
+    let color: Vector3
     let shininess: Float
     
-    init(name: String, texture: MTLTexture? = nil, color: SIMD3<Float> = SIMD3<Float>(1, 1, 1), shininess: Float = 32.0) {
+    init(name: String, texture: MTLTexture? = nil, color: Vector3 = Vector3(1, 1, 1), shininess: Float = 32.0) {
         self.name = name
         self.texture = texture
         self.color = color

@@ -11,66 +11,70 @@ import MetalKit
 struct MetalView: NSViewRepresentable { // use UIViewRepresentable on iOS
     typealias NSViewType = MTKView
     
-    let onEngineReady: ((Engine) -> Void)?
+    let engine: Engine
+    let onReady: (() -> Void)?
     
-    init(onEngineReady: ((Engine) -> Void)? = nil) {
-        self.onEngineReady = onEngineReady
+    init(engine: Engine, onReady: (() -> Void)? = nil) {
+        self.engine = engine
+        self.onReady = onReady
     }
     
     final class Coordinator: NSObject, MTKViewDelegate {
-        private var engine: Engine?
-        private let onEngineReady: ((Engine) -> Void)?
+        private let engine: Engine
+        private let onReady: (() -> Void)?
         private var lastMousePosition: CGPoint = .zero
         
-        init(onEngineReady: ((Engine) -> Void)?) {
-            self.onEngineReady = onEngineReady
+        init(engine: Engine, onReady: (() -> Void)?) {
+            self.engine = engine
+            self.onReady = onReady
         }
 
         func configure(view: MTKView) {
-            do {
-                let engine = try Engine()
-                self.engine = engine
-                
-                // Set Metal device for the view (CRITICAL!)
-                view.device = engine.currentRenderer.device
-                view.colorPixelFormat = .bgra8Unorm
-                view.depthStencilPixelFormat = .depth32Float  // Enable depth buffer
-                view.preferredFramesPerSecond = 60
-                view.enableSetNeedsDisplay = false
-                view.isPaused = false
-                view.delegate = self
-                
-                // Notify that engine is ready
-                onEngineReady?(engine)
-            } catch {
-                print("Engine init failed: \(error)")
+            // Get Metal device from the engine's renderer
+            guard let metalRenderer = engine.currentRenderer as? MetalRenderer,
+                  let metalDevice = metalRenderer.graphicsDevice as? MetalGraphicsDevice,
+                  let mtlDevice = metalDevice.metalDevice else {
+                print("Failed to get MTLDevice from engine")
                 view.isPaused = true
+                return
             }
+            
+            // Configure the view
+            view.device = mtlDevice
+            view.colorPixelFormat = .bgra8Unorm
+            view.depthStencilPixelFormat = .depth32Float
+            view.preferredFramesPerSecond = 60
+            view.enableSetNeedsDisplay = false
+            view.isPaused = false
+            view.delegate = self
+            
+            // Notify that view is ready
+            onReady?()
         }
 
         func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {}
         func draw(in view: MTKView) { 
             // Update logic and render
-            engine?.update(deltaTime: 1.0 / 60.0)
-            engine?.render(in: view)
+            engine.update(deltaTime: 1.0 / 60.0)
+            engine.render(in: view)
         }
         
         // MARK: - Input Handling
         
         func handleKeyPress(_ key: String) {
-            engine?.currentScene.inputManager.handleKeyPress(key)
+            engine.currentScene.inputManager.handleKeyPress(key)
         }
         
         func handleKeyRelease(_ key: String) {
-            engine?.currentScene.inputManager.handleKeyRelease(key)
+            engine.currentScene.inputManager.handleKeyRelease(key)
         }
         
         func handleMouseMovement(deltaX: Float, deltaY: Float) {
-            engine?.currentScene.inputManager.handleMouseMovement(deltaX: deltaX, deltaY: deltaY)
+            engine.currentScene.inputManager.handleMouseMovement(deltaX: deltaX, deltaY: deltaY)
         }
     }
 
-    func makeCoordinator() -> Coordinator { Coordinator(onEngineReady: onEngineReady) }
+    func makeCoordinator() -> Coordinator { Coordinator(engine: engine, onReady: onReady) }
 
     func makeNSView(context: Context) -> MTKView {
         let v = MTKView(frame: .zero)

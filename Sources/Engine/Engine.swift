@@ -1,63 +1,63 @@
-import MetalKit
 import Foundation
+import MetalKit
+import QuartzCore
 
-/// Main engine coordinator - manages all systems and main loop
+/// Main engine class that coordinates all systems
+/// This class is completely platform-agnostic and doesn't know about Metal, OpenGL, etc.
 class Engine {
-    // MARK: - Properties
-    
     private let scene: Scene
-    private let renderer: MetalRenderer
-    private let device: MTLDevice
+    private let renderer: GraphicsRenderer
     
-    // Timestep configuration
-    private let fixedTimestep: Float = 1.0 / 60.0  // 60 FPS for physics
-    private let maxDeltaTime: Float = 1.0 / 30.0   // Max 30 FPS for logic
-    private var accumulatedTime: Float = 0
+    // Timestep management
+    private var lastUpdateTime: CFTimeInterval = 0
+    private var accumulatedTime: CFTimeInterval = 0
+    private let fixedTimestep: CFTimeInterval = 1.0 / 60.0  // 60 FPS for physics
+    private let maxDeltaTime: CFTimeInterval = 1.0 / 30.0   // Cap at 30 FPS minimum
     
-    // MARK: - Initialization
-    
-    init() throws {
-        // Create Metal device
-        guard let device = MTLCreateSystemDefaultDevice() else {
-            throw EngineError.noMetalDevice
-        }
-        self.device = device
+    /// Initialize engine with abstract renderer and scene
+    /// The app is responsible for creating the concrete renderer (Metal, OpenGL, etc.)
+    init(renderer: GraphicsRenderer, scene: Scene) {
+        self.renderer = renderer
+        self.scene = scene
         
-        // Create scene with camera positioned in center of typical BSP map
-        let camera = Camera(position: Vector3(224, 1100, 40), rotation: Quaternion.identity)
-        self.scene = Scene(camera: camera)
+        // Set the scene in the renderer
+        self.renderer.setScene(scene)
         
-        // Create renderer
-        self.renderer = try MetalRenderer(device: device, scene: scene)
+        // Initialize time
+        lastUpdateTime = CACurrentMediaTime()
     }
     
-    // MARK: - Main Loop
-    
-    func update(deltaTime: Float) {
-        // Fixed timestep for physics
-        accumulatedTime += deltaTime
+    /// Update game logic with variable timestep (clamped)
+    func update(deltaTime: CFTimeInterval) {
+        // Clamp delta time to prevent spiral of death
+        let clampedDeltaTime = min(deltaTime, maxDeltaTime)
+        
+        // Update scene logic
+        scene.update(deltaTime: Float(clampedDeltaTime))
+        
+        // Accumulate time for fixed timestep physics
+        accumulatedTime += clampedDeltaTime
+        
+        // Update physics at fixed timestep
         while accumulatedTime >= fixedTimestep {
-            scene.updatePhysics(timestep: fixedTimestep)
+            scene.updatePhysics(timestep: Float(fixedTimestep))
             accumulatedTime -= fixedTimestep
         }
-        
-        // Variable timestep for logic (with clamping)
-        let clampedDeltaTime = min(deltaTime, maxDeltaTime)
-        scene.update(deltaTime: clampedDeltaTime)
     }
     
+    /// Render the current frame
     func render(in view: MTKView) {
         renderer.draw(in: view)
     }
     
-    // MARK: - Public API
+    // MARK: - Public Accessors
     
-    var currentScene: Scene { return self.scene }
-    var currentRenderer: Renderer { return self.renderer }
-}
-
-// MARK: - Errors
-
-enum EngineError: Error {
-    case noMetalDevice
+    /// Get the current scene
+    var currentScene: Scene { return scene }
+    
+    /// Get the current renderer
+    var currentRenderer: GraphicsRenderer { return renderer }
+    
+    /// Get the graphics device from the renderer
+    var graphicsDevice: GraphicsDevice { return renderer.graphicsDevice }
 }

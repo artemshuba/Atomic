@@ -6,7 +6,6 @@
 //
 
 import Foundation
-import simd
 
 // Vertex structure is now defined in Vertex.swift
 
@@ -36,7 +35,7 @@ struct OBJLoader {
     
         // Stream-based parsing for large OBJ files
     private static func parseMeshFromFile(at url: URL) async throws -> Mesh {
-        var positions: [SIMD3<Float>] = []
+        var positions: [Vector3] = []
         var faces: [(Int, Int, Int)] = []
 
         // Pre-allocate arrays with reasonable capacity for large models
@@ -83,7 +82,7 @@ struct OBJLoader {
     }
     
     // Process a single OBJ line
-    private static func processOBJLine(_ line: String, positions: inout [SIMD3<Float>], faces: inout [(Int, Int, Int)]) throws {
+    private static func processOBJLine(_ line: String, positions: inout [Vector3], faces: inout [(Int, Int, Int)]) throws {
         let trimmed = line.trimmingCharacters(in: .whitespaces)
         
         // Skip empty lines and comments
@@ -101,7 +100,7 @@ struct OBJLoader {
                   let z = Float(components[3]) else {
                 throw OBJError.parseError("Invalid vertex format: \(line)")
             }
-            positions.append(SIMD3<Float>(x, y, z))
+            positions.append(Vector3(x, y, z))
             
         } else if components[0] == "f" {
             // Parse face (triangle)
@@ -132,15 +131,15 @@ struct OBJLoader {
     }
     
     // Build final mesh from parsed data
-    private static func buildMeshFromParsedData(positions: [SIMD3<Float>], faces: [(Int, Int, Int)]) throws -> ParsedMesh {
+    private static func buildMeshFromParsedData(positions: [Vector3], faces: [(Int, Int, Int)]) throws -> ParsedMesh {
         // For now, we'll assign colors based on face index to differentiate faces
-        let faceColors: [SIMD4<Float>] = [
-            [1, 0, 0, 1], // Red
-            [0, 1, 0, 1], // Green
-            [0, 0, 1, 1], // Blue
-            [1, 1, 0, 1], // Yellow
-            [1, 0, 1, 1], // Magenta
-            [0, 1, 1, 1], // Cyan
+        let faceColors: [Vector4] = [
+            Vector4(1, 0, 0, 1), // Red
+            Vector4(0, 1, 0, 1), // Green
+            Vector4(0, 0, 1, 1), // Blue
+            Vector4(1, 1, 0, 1), // Yellow
+            Vector4(1, 0, 1, 1), // Magenta
+            Vector4(0, 1, 1, 1), // Cyan
         ]
         
         var vertices: [Vertex] = []
@@ -171,9 +170,9 @@ struct OBJLoader {
             
             // Add vertices for this triangle with the calculated normal and UVs
             // Invert winding order to fix normal direction
-            vertices.append(Vertex(pos: v0, color: color, normal: faceNormal, uv: uvs[0]))
-            vertices.append(Vertex(pos: v2, color: color, normal: faceNormal, uv: uvs[1]))  // Swapped v1 and v2
-            vertices.append(Vertex(pos: v1, color: color, normal: faceNormal, uv: uvs[2]))
+            vertices.append(Vertex(pos: v0.toSIMD, color: color.toSIMD, normal: faceNormal.toSIMD, uv: uvs[0].toSIMD))
+            vertices.append(Vertex(pos: v2.toSIMD, color: color.toSIMD, normal: faceNormal.toSIMD, uv: uvs[1].toSIMD))  // Swapped v1 and v2
+            vertices.append(Vertex(pos: v1.toSIMD, color: color.toSIMD, normal: faceNormal.toSIMD, uv: uvs[2].toSIMD))
             
             // Add indices
             indices.append(vertexIndex)
@@ -187,53 +186,53 @@ struct OBJLoader {
     }
     
     /// Generate UV coordinates for cube faces
-    private static func generateCubeUVs(for faceIndex: Int) -> [SIMD2<Float>] {
+    private static func generateCubeUVs(for faceIndex: Int) -> [Vector2] {
         // Each face gets a different UV mapping
         // This creates a simple UV layout where each face gets the full texture
-        let uvs: [SIMD2<Float>]
+        let uvs: [Vector2]
         
         switch faceIndex / 2 { // 2 triangles per face
         case 0: // Front face
             uvs = [
-                SIMD2<Float>(0, 0),   // Bottom-left
-                SIMD2<Float>(1, 1),   // Top-right
-                SIMD2<Float>(0, 1)    // Top-left
+                Vector2(0, 0),   // Bottom-left
+                Vector2(1, 1),   // Top-right
+                Vector2(0, 1)    // Top-left
             ]
         case 1: // Back face
             uvs = [
-                SIMD2<Float>(1, 0),   // Bottom-right
-                SIMD2<Float>(0, 1),   // Top-left
-                SIMD2<Float>(1, 1)    // Top-right
+                Vector2(1, 0),   // Bottom-right
+                Vector2(0, 1),   // Top-left
+                Vector2(1, 1)    // Top-right
             ]
         case 2: // Left face
             uvs = [
-                SIMD2<Float>(1, 0),   // Bottom-right
-                SIMD2<Float>(0, 1),   // Top-left
-                SIMD2<Float>(0, 0)    // Bottom-left
+                Vector2(1, 0),   // Bottom-right
+                Vector2(0, 1),   // Top-left
+                Vector2(0, 0)    // Bottom-left
             ]
         case 3: // Right face
             uvs = [
-                SIMD2<Float>(0, 0),   // Bottom-left
-                SIMD2<Float>(1, 1),   // Top-right
-                SIMD2<Float>(1, 0)    // Bottom-right
+                Vector2(0, 0),   // Bottom-left
+                Vector2(1, 1),   // Top-right
+                Vector2(1, 0)    // Bottom-right
             ]
         case 4: // Top face
             uvs = [
-                SIMD2<Float>(0, 1),   // Top-left
-                SIMD2<Float>(1, 0),   // Bottom-right
-                SIMD2<Float>(0, 0)    // Bottom-left
+                Vector2(0, 1),   // Top-left
+                Vector2(1, 0),   // Bottom-right
+                Vector2(0, 0)    // Bottom-left
             ]
         case 5: // Bottom face
             uvs = [
-                SIMD2<Float>(0, 0),   // Bottom-left
-                SIMD2<Float>(1, 1),   // Top-right
-                SIMD2<Float>(1, 0)    // Bottom-right
+                Vector2(0, 0),   // Bottom-left
+                Vector2(1, 1),   // Top-right
+                Vector2(1, 0)    // Bottom-right
             ]
         default:
             uvs = [
-                SIMD2<Float>(0, 0),
-                SIMD2<Float>(1, 1),
-                SIMD2<Float>(0, 1)
+                Vector2(0, 0),
+                Vector2(1, 1),
+                Vector2(0, 1)
             ]
         }
         
@@ -242,7 +241,7 @@ struct OBJLoader {
     
     // Legacy function for small files (kept for compatibility)
     static func parseMesh(from content: String) throws -> Mesh {
-        var positions: [SIMD3<Float>] = []
+        var positions: [Vector3] = []
         var faces: [(Int, Int, Int)] = []
         
         let lines = content.components(separatedBy: .newlines)

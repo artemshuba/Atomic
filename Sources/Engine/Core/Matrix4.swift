@@ -263,25 +263,7 @@ extension Matrix4: CustomStringConvertible {
     }
 }
 
-// MARK: - Vector4 Support Type
-
-/// A 4D vector to support Matrix4 operations
-struct Vector4 {
-    internal var simd: SIMD4<Float>
-    
-    init(_ x: Float, _ y: Float, _ z: Float, _ w: Float) {
-        self.simd = SIMD4<Float>(x, y, z, w)
-    }
-    
-    internal init(_ simd: SIMD4<Float>) {
-        self.simd = simd
-    }
-    
-    var x: Float { simd.x }
-    var y: Float { simd.y }
-    var z: Float { simd.z }
-    var w: Float { simd.w }
-}
+// Vector4 is now defined in Vector4.swift
 
 // MARK: - Metal/SIMD Compatibility
 
