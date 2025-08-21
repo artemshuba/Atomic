@@ -7,6 +7,9 @@ class Scene {
     /// Main camera for the scene
     var camera: Camera
     
+    /// Camera controller for handling camera behavior
+    var cameraController: CameraController
+    
     /// Input manager for handling keyboard and mouse input
     var inputManager: InputManager
     
@@ -14,7 +17,19 @@ class Scene {
     
     init(camera: Camera = Camera(position: Vector3(32, 150, -1328), rotation: Quaternion.identity)) {
         self.camera = camera
-        self.inputManager = InputManager(camera: camera)
+        
+        // Create a first-person camera controller by default
+        self.cameraController = FirstPersonCameraController(camera: camera)
+        
+        // Initialize input manager with the camera controller
+        self.inputManager = InputManager(cameraController: cameraController)
+    }
+    
+    /// Initialize with a specific camera controller
+    init(camera: Camera, cameraController: CameraController) {
+        self.camera = camera
+        self.cameraController = cameraController
+        self.inputManager = InputManager(cameraController: cameraController)
     }
     
     /// Add an object to the scene
@@ -51,8 +66,7 @@ class Scene {
     
     /// Update all scene systems (call every frame)
     func update(deltaTime: Float) {
-        inputManager.updateMovementInput()
-        camera.updateMovement(deltaTime: deltaTime)
+        inputManager.update(deltaTime: deltaTime)
     }
     
     /// Update physics systems with fixed timestep
@@ -62,8 +76,9 @@ class Scene {
         // collision.update(timestep)
     }
     
-    /// Update input state (call every frame) - deprecated, use update() instead
-    func updateInput() {
-        inputManager.updateMovementInput()
+    /// Set a new camera controller
+    func setCameraController(_ controller: CameraController) {
+        self.cameraController = controller
+        self.inputManager.setCameraController(controller)
     }
 }

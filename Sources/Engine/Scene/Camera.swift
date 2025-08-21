@@ -33,7 +33,7 @@ class Camera {
          nearPlane: Float = 0.1,
          farPlane: Float = 1000.0,
          aspectRatio: Float = 16.0 / 9.0,
-         movementSpeed: Float = 35.0) {
+         movementSpeed: Float = 95.0) {
         self.position = position
         self.rotation = rotation
         self.fov = fov
@@ -50,7 +50,7 @@ class Camera {
          nearPlane: Float = 0.1,
          farPlane: Float = 1000.0,
          aspectRatio: Float = 16.0 / 9.0,
-         movementSpeed: Float = 35.0) {
+         movementSpeed: Float = 95.0) {
         self.position = position
         self.rotation = Quaternion(euler: eulerRotation)
         self.fov = fov
@@ -78,46 +78,7 @@ class Camera {
         return projectionMatrix * viewMatrix
     }
     
-    // MARK: - Movement Methods
-    
-    /// Move camera forward relative to its current orientation
-    func moveForward(_ distance: Float) {
-        position += forward * distance
-    }
-    
-    /// Move camera right relative to its current orientation
-    func moveRight(_ distance: Float) {
-        position += right * distance
-    }
-    
-    /// Move camera up/down in world space
-    func moveUp(_ distance: Float) {
-        position += Vector3.up * distance
-    }
-    
-    // MARK: - Smooth Movement System
-    
-    /// Movement input state for smooth movement
-    private var movementInput = Vector3.zero
-    
-    /// Set movement input for smooth movement (call this every frame)
-    func setMovementInput(forward: Float, right: Float, up: Float) {
-        movementInput = Vector3(forward, up, right)
-    }
-    
-    /// Update smooth movement (call this every frame)
-    func updateMovement(deltaTime: Float) {
-        let movement = Vector3(
-            movementInput.x * movementSpeed * deltaTime,  // Forward/backward
-            movementInput.y * movementSpeed * deltaTime,  // Up/down
-            movementInput.z * movementSpeed * deltaTime   // Right/left
-        )
-        
-        // Apply movement relative to camera orientation
-        position += forward * movement.x
-        position += right * movement.z
-        position += Vector3.up * movement.y
-    }
+
     
     // MARK: - Rotation Methods
     
@@ -155,11 +116,7 @@ class Camera {
         rotate(pitch: angle, yaw: 0)
     }
     
-    /// Handle mouse movement with clear parameter names
-    func handleMouseMovement(horizontalDelta: Float, verticalDelta: Float, sensitivity: Float = 0.0005) {
-        rotateHorizontal(horizontalDelta * sensitivity)
-        rotateVertical(-verticalDelta * sensitivity) // Negative for intuitive mouse movement
-    }
+
     
     /// Set camera to look at a specific point
     func lookAt(target: Vector3) {

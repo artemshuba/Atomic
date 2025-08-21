@@ -4,16 +4,21 @@ import Foundation
 class InputManager {
     // MARK: - Properties
     
-    /// Reference to the camera for movement updates
-    private weak var camera: Camera?
+    /// Reference to the current camera controller
+    private var cameraController: CameraController?
     
     /// Track which keys are currently pressed
     private var pressedKeys: Set<String> = []
     
     // MARK: - Initialization
     
-    init(camera: Camera) {
-        self.camera = camera
+    init(cameraController: CameraController? = nil) {
+        self.cameraController = cameraController
+    }
+    
+    /// Set the active camera controller
+    func setCameraController(_ controller: CameraController) {
+        self.cameraController = controller
     }
     
     // MARK: - Input Handling
@@ -21,38 +26,45 @@ class InputManager {
     /// Handle key press event
     func handleKeyPress(_ key: String) {
         pressedKeys.insert(key.lowercased())
+        
+        // Convert string key to KeyCode and forward to camera controller
+        let keyCode = stringToKeyCode(key.lowercased())
+        cameraController?.handleKeyPress(keyCode)
     }
     
     /// Handle key release event
     func handleKeyRelease(_ key: String) {
         pressedKeys.remove(key.lowercased())
+        
+        // Convert string key to KeyCode and forward to camera controller
+        let keyCode = stringToKeyCode(key.lowercased())
+        cameraController?.handleKeyRelease(keyCode)
     }
     
     /// Handle mouse movement
     func handleMouseMovement(deltaX: Float, deltaY: Float) {
-        camera?.handleMouseMovement(horizontalDelta: deltaX, verticalDelta: deltaY)
+        cameraController?.handleMouseMovement(deltaX: deltaX, deltaY: deltaY)
     }
     
-    /// Update movement input based on currently pressed keys (call every frame)
-    func updateMovementInput() {
-        guard let camera = camera else { return }
-        
-        var forward: Float = 0
-        var right: Float = 0
-        var up: Float = 0
-        
-        // Check which keys are pressed and set movement direction
-        if pressedKeys.contains("w") { forward += 1 }
-        if pressedKeys.contains("s") { forward -= 1 }
-        if pressedKeys.contains("a") { right -= 1 }
-        if pressedKeys.contains("d") { right += 1 }
-        if pressedKeys.contains("q") { up += 1 }
-        if pressedKeys.contains("e") { up -= 1 }
-        if pressedKeys.contains("r") { up += 1 }
-        if pressedKeys.contains("f") { up -= 1 }
-        
-        // Set movement input for smooth movement
-        camera.setMovementInput(forward: forward, right: right, up: up)
+    /// Update input (call every frame)
+    func update(deltaTime: Float) {
+        cameraController?.update(deltaTime: deltaTime, input: self)
+    }
+    
+    // MARK: - Private Helper Methods
+    
+    /// Convert string key to KeyCode enum
+    private func stringToKeyCode(_ key: String) -> KeyCode {
+        switch key {
+        case "w": return .w
+        case "a": return .a
+        case "s": return .s
+        case "d": return .d
+        case " ": return .space
+        case "shift": return .shift
+        case "escape": return .escape
+        default: return .unknown
+        }
     }
     
     // MARK: - Utility Methods

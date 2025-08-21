@@ -7,6 +7,7 @@
 
 import SwiftUI
 import MetalKit
+import QuartzCore
 
 struct MetalView: NSViewRepresentable { // use UIViewRepresentable on iOS
     typealias NSViewType = MTKView
@@ -23,10 +24,12 @@ struct MetalView: NSViewRepresentable { // use UIViewRepresentable on iOS
         private let engine: Engine
         private let onReady: (() -> Void)?
         private var lastMousePosition: CGPoint = .zero
+        private var lastFrameTime: CFTimeInterval = 0
         
         init(engine: Engine, onReady: (() -> Void)?) {
             self.engine = engine
             self.onReady = onReady
+            self.lastFrameTime = CACurrentMediaTime()
         }
 
         func configure(view: MTKView) {
@@ -54,8 +57,15 @@ struct MetalView: NSViewRepresentable { // use UIViewRepresentable on iOS
 
         func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {}
         func draw(in view: MTKView) { 
-            // Update logic and render
-            engine.update(deltaTime: 1.0 / 60.0)
+            // Calculate delta time
+            let currentTime = CACurrentMediaTime()
+            let deltaTime = currentTime - lastFrameTime
+            lastFrameTime = currentTime
+            
+            // Update engine with real delta time
+            engine.update(deltaTime: deltaTime)
+            
+            // Render the frame
             engine.render(in: view)
         }
         
