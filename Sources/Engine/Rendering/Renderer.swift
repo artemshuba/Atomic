@@ -6,26 +6,20 @@
 //
 
 
+import Metal
 import MetalKit
+import Foundation
 import simd
 
-// MARK: - Errors
-
-enum RendererError: Error {
-    case noDevice
-    case makeQueueFailed
-    case makeLibraryFailed
-    case makePipelineFailed(String)
-    case makeBufferFailed(String)
-    case makeDepthStateFailed
-    case assetNotFound(String)
-    case vertexDescriptorFailed
-    case meshLoadFailed(String)
+/// Abstract renderer protocol - engine can work with any renderer implementation
+protocol Renderer {
+    func draw(in view: MTKView)
+    func setScene(_ scene: Scene)
+    var device: MTLDevice { get } // Need device for asset loading
 }
 
-// MARK: - Renderer (tiny, safe)
-
-final class Renderer {
+/// Metal-specific renderer implementation
+class MetalRenderer: Renderer {
     let device: MTLDevice  // Made public for asset loading
     private let commandQueue: MTLCommandQueue
     private let pipelineState: MTLRenderPipelineState
@@ -33,7 +27,7 @@ final class Renderer {
     private let uniformBuffer: MTLBuffer
 
     // Scene and model management
-    let scene: Scene
+    private var scene: Scene
     
     // Debug options
     private var wireframeMode: Bool = false  // Disable wireframe
@@ -181,4 +175,24 @@ final class Renderer {
         commandBuffer.present(drawable)
         commandBuffer.commit()
     }
+    
+    // MARK: - Renderer Protocol Implementation
+    
+    func setScene(_ scene: Scene) {
+        self.scene = scene
+    }
+}
+
+// MARK: - Errors
+
+enum RendererError: Error {
+    case noDevice
+    case makeQueueFailed
+    case makeLibraryFailed
+    case makePipelineFailed(String)
+    case makeBufferFailed(String)
+    case makeDepthStateFailed
+    case assetNotFound(String)
+    case vertexDescriptorFailed
+    case meshLoadFailed(String)
 }

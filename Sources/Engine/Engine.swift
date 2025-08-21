@@ -6,7 +6,7 @@ class Engine {
     // MARK: - Properties
     
     private let scene: Scene
-    private let renderer: Renderer
+    private let renderer: MetalRenderer
     private let device: MTLDevice
     
     // Timestep configuration
@@ -28,7 +28,7 @@ class Engine {
         self.scene = Scene(camera: camera)
         
         // Create renderer
-        self.renderer = try Renderer(device: device, scene: scene)
+        self.renderer = try MetalRenderer(device: device, scene: scene)
     }
     
     // MARK: - Main Loop
