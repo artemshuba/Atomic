@@ -18,8 +18,6 @@ struct MetalBackend {
     }
 }
 
-
-
 /// Factory for creating graphics backends
 /// This allows the app to choose which graphics API to use
 enum GraphicsBackendFactory {

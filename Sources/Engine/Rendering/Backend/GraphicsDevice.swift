@@ -9,13 +9,7 @@ protocol GraphicsDevice {
     
     /// Create a shader from source code
     func createShader(from source: String, type: ShaderType) -> Shader
-    
-    /// Create a vertex buffer from vertex data
-    func createVertexBuffer<T>(from data: [T]) -> Buffer
-    
-    /// Create an index buffer from index data
-    func createIndexBuffer(from indices: [UInt32]) -> Buffer
-    
+
     /// Begin a new frame
     func beginFrame()
     
@@ -55,14 +49,7 @@ protocol Shader {
     func setUniform(_ name: String, value: Any)
 }
 
-/// Abstract buffer interface
-protocol Buffer {
-    var size: Int { get }
-    var isCreated: Bool { get }
-    
-    func bind()
-    func update<T>(with data: [T])
-}
+
 
 /// Abstract render command interface
 protocol RenderCommand {

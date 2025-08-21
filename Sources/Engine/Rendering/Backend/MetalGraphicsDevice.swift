@@ -1,6 +1,7 @@
 import Foundation
 import Metal
 import MetalKit
+import simd
 
 /// Metal-specific implementation of GraphicsDevice
 class MetalGraphicsDevice: GraphicsDevice {
@@ -66,20 +67,35 @@ class MetalGraphicsDevice: GraphicsDevice {
         }
     }
     
-    func createVertexBuffer<T>(from data: [T]) -> Buffer {
+    // MARK: - Private Buffer Creation Methods
+    
+    private func createVertexBuffer<T>(from data: [T]) -> MTLBuffer? {
         let size = data.count * MemoryLayout<T>.stride
-        guard let buffer = device.makeBuffer(bytes: data, length: size, options: []) else {
-            return MetalBuffer.invalid
-        }
-        return MetalBuffer(buffer: buffer)
+        return device.makeBuffer(bytes: data, length: size, options: [])
     }
     
-    func createIndexBuffer(from indices: [UInt32]) -> Buffer {
+    private func createIndexBuffer(from indices: [UInt32]) -> MTLBuffer? {
         let size = indices.count * MemoryLayout<UInt32>.stride
-        guard let buffer = device.makeBuffer(bytes: indices, length: size, options: []) else {
-            return MetalBuffer.invalid
+        return device.makeBuffer(bytes: indices, length: size, options: [])
+    }
+    
+    func createMeshBuffers(from mesh: Mesh) -> (vertexBuffer: MTLBuffer, indexBuffer: MTLBuffer)? {
+        // Convert Core types to SIMD for Metal
+        let metalVertices = mesh.vertices.map { vertex in
+            MetalVertex(
+                pos: SIMD3<Float>(vertex.pos.x, vertex.pos.y, vertex.pos.z),
+                color: SIMD4<Float>(vertex.color.x, vertex.color.y, vertex.color.z, vertex.color.w),
+                normal: SIMD3<Float>(vertex.normal.x, vertex.normal.y, vertex.normal.z),
+                uv: SIMD2<Float>(vertex.uv.x, vertex.uv.y)
+            )
         }
-        return MetalBuffer(buffer: buffer)
+        
+        guard let vertexBuffer = createVertexBuffer(from: metalVertices),
+              let indexBuffer = createIndexBuffer(from: mesh.indices) else {
+            return nil
+        }
+        
+        return (vertexBuffer: vertexBuffer, indexBuffer: indexBuffer)
     }
     
     func beginFrame() {
@@ -103,6 +119,47 @@ class MetalGraphicsDevice: GraphicsDevice {
         for command in commands {
             command.execute(device: self)
         }
+    }
+    
+    // MARK: - Type Conversion
+    
+    /// Convert Vector3 to SIMD3<Float> for Metal
+    func convert(_ vector: Vector3) -> SIMD3<Float> {
+        SIMD3<Float>(vector.x, vector.y, vector.z)
+    }
+    
+    /// Convert Vector4 to SIMD4<Float> for Metal
+    func convert(_ vector: Vector4) -> SIMD4<Float> {
+        SIMD4<Float>(vector.x, vector.y, vector.z, vector.w)
+    }
+    
+    /// Convert Matrix4 to simd_float4x4 for Metal
+    func convert(_ matrix: Matrix4) -> simd_float4x4 {
+        simd_float4x4(
+            SIMD4<Float>(matrix.elements[0], matrix.elements[1], matrix.elements[2], matrix.elements[3]),    // column 0
+            SIMD4<Float>(matrix.elements[4], matrix.elements[5], matrix.elements[6], matrix.elements[7]),    // column 1
+            SIMD4<Float>(matrix.elements[8], matrix.elements[9], matrix.elements[10], matrix.elements[11]),  // column 2
+            SIMD4<Float>(matrix.elements[12], matrix.elements[13], matrix.elements[14], matrix.elements[15]) // column 3
+        )
+    }
+    
+    /// Convert Quaternion to simd_quatf for Metal
+    func convert(_ quaternion: Quaternion) -> simd_quatf {
+        simd_quatf(ix: quaternion.x, iy: quaternion.y, iz: quaternion.z, r: quaternion.w)
+    }
+    
+    /// Convert Matrix3 to simd_float3x3 for Metal
+    func convert(_ matrix: Matrix3) -> simd_float3x3 {
+        simd_float3x3(
+            SIMD3<Float>(matrix.columns.0.x, matrix.columns.0.y, matrix.columns.0.z),
+            SIMD3<Float>(matrix.columns.1.x, matrix.columns.1.y, matrix.columns.1.z),
+            SIMD3<Float>(matrix.columns.2.x, matrix.columns.2.y, matrix.columns.2.z)
+        )
+    }
+    
+    /// Convert Vector3 to SIMD3<Float> for Vertex creation
+    func convertToVertex(_ vector: Vector3) -> SIMD3<Float> {
+        SIMD3<Float>(vector.x, vector.y, vector.z)
     }
 }
 
@@ -149,33 +206,21 @@ class MetalShader: Shader {
     static let invalid = MetalShader(function: nil, type: .vertex)
 }
 
-/// Metal buffer implementation
-class MetalBuffer: Buffer {
-    let buffer: MTLBuffer?
-    
-    var size: Int { return buffer?.length ?? 0 }
-    var isCreated: Bool { return buffer != nil }
-    
-    init(buffer: MTLBuffer?) {
-        self.buffer = buffer
-    }
-    
-    func bind() {
-        // Metal handles buffer binding through render command encoder
-        // This will be implemented when we add render command encoding
-    }
-    
-    func update<T>(with data: [T]) {
-        guard let buffer = buffer else { return }
-        let size = data.count * MemoryLayout<T>.stride
-        buffer.contents().copyMemory(from: data, byteCount: size)
-    }
-    
-    static let invalid = MetalBuffer(buffer: nil)
-}
+
 
 // MARK: - Errors
 
 enum MetalGraphicsDeviceError: Error {
     case failedToCreateCommandQueue
+}
+
+// MARK: - Metal Vertex Structure
+
+/// Metal-specific vertex structure for GPU buffers
+/// This is the SIMD version that gets sent to Metal
+struct MetalVertex {
+    var pos: SIMD3<Float>      // 3D position
+    var color: SIMD4<Float>    // Color (RGBA)
+    var normal: SIMD3<Float>   // Surface normal
+    var uv: SIMD2<Float>       // Texture coordinates (UV)
 }

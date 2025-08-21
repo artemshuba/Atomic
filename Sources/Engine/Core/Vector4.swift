@@ -1,4 +1,6 @@
-import simd
+
+
+import Foundation
 
 /// 4D vector for colors (RGBA) and homogeneous coordinates
 struct Vector4 {
@@ -63,23 +65,7 @@ struct Vector4 {
         set { w = newValue }
     }
     
-    // MARK: - SIMD Conversion
-    
-    var toSIMD: SIMD4<Float> {
-        return SIMD4<Float>(x, y, z, w)
-    }
-    
-    /// Internal SIMD access for Matrix4 compatibility
-    internal var simd: SIMD4<Float> {
-        return SIMD4<Float>(x, y, z, w)
-    }
-    
-    init(_ simd: SIMD4<Float>) {
-        self.x = simd.x
-        self.y = simd.y
-        self.z = simd.z
-        self.w = simd.w
-    }
+
     
     // MARK: - Vector Operations
     
@@ -171,3 +157,7 @@ extension Vector4: CustomStringConvertible {
         return "Vector4(\(x), \(y), \(z), \(w))"
     }
 }
+
+
+
+

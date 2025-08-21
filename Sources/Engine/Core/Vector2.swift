@@ -1,4 +1,5 @@
-import simd
+
+import Foundation
 
 /// 2D vector for UV coordinates and 2D positions
 struct Vector2 {
@@ -24,16 +25,7 @@ struct Vector2 {
     static let up = Vector2(0, 1)
     static let right = Vector2(1, 0)
     
-    // MARK: - SIMD Conversion
-    
-    var toSIMD: SIMD2<Float> {
-        return SIMD2<Float>(x, y)
-    }
-    
-    init(_ simd: SIMD2<Float>) {
-        self.x = simd.x
-        self.y = simd.y
-    }
+
     
     // MARK: - Vector Operations
     
@@ -111,3 +103,7 @@ extension Vector2: CustomStringConvertible {
         return "Vector2(\(x), \(y))"
     }
 }
+
+
+
+

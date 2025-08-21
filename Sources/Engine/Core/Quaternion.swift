@@ -1,31 +1,41 @@
 import Foundation
-import simd
 
 /// A beautiful, Swifty quaternion type for rotations
 struct Quaternion {
     // MARK: - Internal Storage
-    internal var simd: simd_quatf
+    var x: Float  // i component
+    var y: Float  // j component
+    var z: Float  // k component
+    var w: Float  // real component
     
     // MARK: - Initialization
     
     /// Create identity quaternion (no rotation)
     init() {
-        self.simd = simd_quatf(ix: 0, iy: 0, iz: 0, r: 1)
+        self.x = 0
+        self.y = 0
+        self.z = 0
+        self.w = 1
     }
     
     /// Create quaternion with x, y, z, w components
     init(x: Float, y: Float, z: Float, w: Float) {
-        self.simd = simd_quatf(ix: x, iy: y, iz: z, r: w)
-    }
-    
-    /// Create from SIMD quaternion (internal use)
-    internal init(_ simd: simd_quatf) {
-        self.simd = simd
+        self.x = x
+        self.y = y
+        self.z = z
+        self.w = w
     }
     
     /// Create from axis and angle (in radians)
     init(axis: Vector3, angle: Float) {
-        self.simd = simd_quatf(angle: angle, axis: axis.simd)
+        let halfAngle = angle * 0.5
+        let sin = Foundation.sin(halfAngle)
+        let cos = Foundation.cos(halfAngle)
+        
+        self.x = axis.x * sin
+        self.y = axis.y * sin
+        self.z = axis.z * sin
+        self.w = cos
     }
     
     /// Create from Euler angles (in radians)
@@ -48,7 +58,10 @@ struct Quaternion {
         let y = cosX * sinY * cosZ + sinX * cosY * sinZ
         let z = cosX * cosY * sinZ - sinX * sinY * cosZ
         
-        self.simd = simd_quatf(ix: x, iy: y, iz: z, r: w)
+        self.x = x
+        self.y = y
+        self.z = z
+        self.w = w
     }
     
     /// Create rotation from one vector to another
@@ -81,31 +94,7 @@ struct Quaternion {
         self.init(axis: axis, angle: angle)
     }
     
-    // MARK: - Components
-    
-    /// X component (i)
-    var x: Float {
-        get { simd.imag.x }
-        set { simd.imag.x = newValue }
-    }
-    
-    /// Y component (j)
-    var y: Float {
-        get { simd.imag.y }
-        set { simd.imag.y = newValue }
-    }
-    
-    /// Z component (k)
-    var z: Float {
-        get { simd.imag.z }
-        set { simd.imag.z = newValue }
-    }
-    
-    /// W component (real)
-    var w: Float {
-        get { simd.real }
-        set { simd.real = newValue }
-    }
+    // MARK: - Components (now stored directly)
     
     // MARK: - Common Quaternions
     
@@ -126,40 +115,64 @@ struct Quaternion {
         let y = cr * sp * cy + sr * cp * sy
         let z = cr * cp * sy - sr * sp * cy
         
-        self.simd = simd_quatf(real: w, imag: SIMD3<Float>(x, y, z))
+        self.x = x
+        self.y = y
+        self.z = z
+        self.w = w
     }
     
     // MARK: - Properties
     
     /// Length (magnitude) of the quaternion
     var length: Float {
-        return simd_length(simd)
+        return sqrt(x * x + y * y + z * z + w * w)
     }
     
     /// Squared length of the quaternion
     var lengthSquared: Float {
-        return simd_dot(simd, simd)
+        return x * x + y * y + z * z + w * w
     }
     
     /// Normalized version of this quaternion
     var normalized: Quaternion {
-        return Quaternion(simd_normalize(simd))
+        let len = length
+        guard len > Float.ulpOfOne else { return Quaternion() }
+        return Quaternion(x: x / len, y: y / len, z: z / len, w: w / len)
     }
     
     /// Conjugate of the quaternion
     var conjugate: Quaternion {
-        return Quaternion(simd_conjugate(simd))
+        return Quaternion(x: -x, y: -y, z: -z, w: w)
     }
     
     /// Inverse of the quaternion
     var inverse: Quaternion {
-        return Quaternion(simd_inverse(simd))
+        let lenSq = lengthSquared
+        guard lenSq > Float.ulpOfOne else { return Quaternion() }
+        let conj = conjugate
+        return Quaternion(x: conj.x / lenSq, y: conj.y / lenSq, z: conj.z / lenSq, w: conj.w / lenSq)
     }
     
     /// Convert to rotation matrix
     var matrix: Matrix4 {
-        let rotationMatrix = simd_matrix4x4(simd)
-        return Matrix4(rotationMatrix)
+        let xx = x * x
+        let yy = y * y
+        let zz = z * z
+        let xy = x * y
+        let xz = x * z
+        let yz = y * z
+        let wx = w * x
+        let wy = w * y
+        let wz = w * z
+        
+        let elements: [Float] = [
+            1 - 2 * (yy + zz),     2 * (xy - wz),      2 * (xz + wy),      0,
+            2 * (xy + wz),         1 - 2 * (xx + zz),  2 * (yz - wx),      0,
+            2 * (xz - wy),         2 * (yz + wx),      1 - 2 * (xx + yy),  0,
+            0,                     0,                  0,                  1
+        ]
+        
+        return Matrix4(elements: elements)
     }
     
     /// Convert to Euler angles (in radians)
@@ -214,17 +227,31 @@ struct Quaternion {
     
     /// Normalize this quaternion in place
     mutating func normalize() {
-        self.simd = simd_normalize(simd)
+        let len = length
+        if len > 0 {
+            x /= len
+            y /= len
+            z /= len
+            w /= len
+        }
     }
     
     /// Dot product with another quaternion
     func dot(_ other: Quaternion) -> Float {
-        return simd_dot(simd, other.simd)
+        return x * other.x + y * other.y + z * other.z + w * other.w
     }
     
     /// Spherical linear interpolation to another quaternion
     func slerp(to other: Quaternion, t: Float) -> Quaternion {
-        return Quaternion(simd_slerp(simd, other.simd, t))
+        // TODO: Implement native slerp
+        // For now, use simple linear interpolation as placeholder
+        let result = Quaternion(
+            x: x + t * (other.x - x),
+            y: y + t * (other.y - y),
+            z: z + t * (other.z - z),
+            w: w + t * (other.w - w)
+        )
+        return result.normalized
     }
     
     /// Angle between this quaternion and another (in radians)
@@ -239,18 +266,29 @@ struct Quaternion {
 extension Quaternion {
     /// Multiply two quaternions (compose rotations)
     static func * (lhs: Quaternion, rhs: Quaternion) -> Quaternion {
-        return Quaternion(lhs.simd * rhs.simd)
+        return Quaternion(
+            x: lhs.w * rhs.x + lhs.x * rhs.w + lhs.y * rhs.z - lhs.z * rhs.y,
+            y: lhs.w * rhs.y - lhs.x * rhs.z + lhs.y * rhs.w + lhs.z * rhs.x,
+            z: lhs.w * rhs.z + lhs.x * rhs.y - lhs.y * rhs.x + lhs.z * rhs.w,
+            w: lhs.w * rhs.w - lhs.x * rhs.x - lhs.y * rhs.y - lhs.z * rhs.z
+        )
     }
     
     /// Rotate a vector by quaternion
     static func * (lhs: Quaternion, rhs: Vector3) -> Vector3 {
-        let result = lhs.simd.act(rhs.simd)
-        return Vector3(result)
+        // Convert vector to quaternion with w=0
+        let vecQuat = Quaternion(x: rhs.x, y: rhs.y, z: rhs.z, w: 0)
+        
+        // Apply rotation: q * v * q_conjugate
+        let rotated = lhs * vecQuat * lhs.conjugate
+        
+        // Extract the vector part
+        return Vector3(rotated.x, rotated.y, rotated.z)
     }
     
     /// Multiply and assign
     static func *= (lhs: inout Quaternion, rhs: Quaternion) {
-        lhs.simd = lhs.simd * rhs.simd
+        lhs = lhs * rhs
     }
 }
 
@@ -299,10 +337,10 @@ extension Quaternion: Codable {
     
     /// Convert quaternion to Euler angles (pitch, yaw, roll)
     func toEulerAngles() -> Vector3 {
-        let w = simd.real
-        let x = simd.imag.x
-        let y = simd.imag.y
-        let z = simd.imag.z
+        let w = self.w
+        let x = self.x
+        let y = self.y
+        let z = self.z
         
         // Calculate pitch (x-axis rotation)
         let sinr_cosp = 2 * (w * x + y * z)
@@ -338,6 +376,8 @@ func slerp(_ a: Quaternion, _ b: Quaternion, t: Float) -> Quaternion {
 func dot(_ a: Quaternion, _ b: Quaternion) -> Float {
     return a.dot(b)
 }
+
+
 
 /// Angle between two quaternions (in radians)
 func angle(_ a: Quaternion, _ b: Quaternion) -> Float {

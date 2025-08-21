@@ -133,17 +133,16 @@ class MetalRenderer: GraphicsRenderer {
             
             // Update uniform buffer
             var uniforms = Uniforms(
-                mvp: mvp.toSIMD,
-                normalMatrix: normalMatrix.simd,
-                lightDir: normalize(Vector3(1, 1, 1)).toSIMD,
-                baseColor: Vector3(1, 1, 1).toSIMD
+                mvp: metalGraphicsDevice.convert(mvp),
+                normalMatrix: metalGraphicsDevice.convert(normalMatrix),
+                lightDir: metalGraphicsDevice.convert(normalize(Vector3(1, 1, 1))),
+                baseColor: metalGraphicsDevice.convert(Vector3(1, 1, 1))
             )
             uniformBuffer.contents().copyMemory(from: &uniforms, byteCount: MemoryLayout<Uniforms>.size)
             
             // Create Metal buffers for this mesh
-            let (vertexBuffer, indexBuffer) = try! mesh.createMetalBuffers(device: metalGraphicsDevice.metalDevice!)
+            guard let (vertexBuffer, indexBuffer) = metalGraphicsDevice.createMeshBuffers(from: mesh) else { continue }
             
-            // Set buffers
             renderEncoder.setVertexBuffer(vertexBuffer, offset: 0, index: 0)
             renderEncoder.setVertexBuffer(uniformBuffer, offset: 0, index: 1)
             renderEncoder.setFragmentBuffer(uniformBuffer, offset: 0, index: 1)
@@ -169,6 +168,15 @@ class MetalRenderer: GraphicsRenderer {
         commandBuffer.present(drawable)
         commandBuffer.commit()
     }
+}
+
+/// Uniforms structure for Metal shaders
+/// This must use SIMD types for Metal compatibility and match Metal's memory layout exactly
+struct Uniforms {
+    var mvp: simd_float4x4           // 64 bytes (4x4 float)
+    var normalMatrix: simd_float3x3  // 48 bytes (3x3 float with padding)
+    var lightDir: SIMD3<Float>       // 12 bytes
+    var baseColor: SIMD3<Float>      // 12 bytes
 }
 
 // MARK: - Errors

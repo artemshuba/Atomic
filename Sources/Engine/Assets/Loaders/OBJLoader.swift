@@ -170,9 +170,9 @@ struct OBJLoader {
             
             // Add vertices for this triangle with the calculated normal and UVs
             // Invert winding order to fix normal direction
-            vertices.append(Vertex(pos: v0.toSIMD, color: color.toSIMD, normal: faceNormal.toSIMD, uv: uvs[0].toSIMD))
-            vertices.append(Vertex(pos: v2.toSIMD, color: color.toSIMD, normal: faceNormal.toSIMD, uv: uvs[1].toSIMD))  // Swapped v1 and v2
-            vertices.append(Vertex(pos: v1.toSIMD, color: color.toSIMD, normal: faceNormal.toSIMD, uv: uvs[2].toSIMD))
+            vertices.append(Vertex(position: v0, color: color, normal: faceNormal, uv: uvs[0]))
+            vertices.append(Vertex(position: v2, color: color, normal: faceNormal, uv: uvs[1]))  // Swapped v1 and v2
+            vertices.append(Vertex(position: v1, color: color, normal: faceNormal, uv: uvs[2]))
             
             // Add indices
             indices.append(vertexIndex)
