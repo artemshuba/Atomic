@@ -39,7 +39,7 @@ vertex VSOut vertex_main(uint vid [[vertex_id]],
     // Calculate world position for lighting
     o.worldPos = v.pos;
     
-       // Transform normal from object space to world space
+    // Transform normal from object space to world space
    // Invert normals to fix rendering issues
    o.normal = normalize(uniforms.normalMatrix * v.normal);
    o.normal = -o.normal;  // Invert the final normal
@@ -59,13 +59,6 @@ fragment float4 fragment_main(VSOut in [[stage_in]],
                                    address::repeat);  // Enable UV wrapping like Quake
     float4 textureColor = texture.sample(textureSampler, in.uv);
     
-    // Debug: Show UV coordinates as colors to debug texture mapping
-    //return float4(in.uv.x, in.uv.y, 0.0, 1.0);
-    
-    // Add subtle tinting based on base color to distinguish similar textures
-//    float4 materialTint = float4(uniforms.baseColor, 1.0);
-//    textureColor = mix(textureColor, materialTint, 0.2); // 20% tint
-    
     // Calculate lighting
     float3 normal = normalize(in.normal);
     float3 lightDir = normalize(uniforms.lightDir);
@@ -78,32 +71,7 @@ fragment float4 fragment_main(VSOut in [[stage_in]],
     
     // Combine lighting with texture
     float3 lighting = ambient + diffuse * 0.7;
-    float4 finalColor = textureColor;// * float4(lighting, 1.0);
+    float4 finalColor = textureColor * float4(lighting, 1.0);
     
     return finalColor;
-}
-
-// MARK: - Texture Viewer Shaders
-
-struct TextureViewerVertex {
-    float2 position [[attribute(0)]];
-    float2 uv [[attribute(1)]];
-};
-
-struct TextureViewerVSOut {
-    float4 position [[position]];
-    float2 uv;
-};
-
-vertex TextureViewerVSOut texture_viewer_vertex(TextureViewerVertex in [[stage_in]]) {
-    TextureViewerVSOut out;
-    out.position = float4(in.position, 0.0, 1.0);
-    out.uv = in.uv;
-    return out;
-}
-
-fragment float4 texture_viewer_fragment(TextureViewerVSOut in [[stage_in]],
-                                      texture2d<float> texture [[texture(0)]]) {
-    constexpr sampler textureSampler(mag_filter::nearest, min_filter::nearest);
-    return texture.sample(textureSampler, in.uv);
 }

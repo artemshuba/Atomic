@@ -7,10 +7,14 @@ class Scene {
     /// Main camera for the scene
     var camera: Camera
     
+    /// Input manager for handling keyboard and mouse input
+    var inputManager: InputManager
+    
     // MARK: - Initialization
     
     init(camera: Camera = Camera(position: Vector3(32, 150, -1328), rotation: Quaternion.identity)) {
         self.camera = camera
+        self.inputManager = InputManager(camera: camera)
     }
     
     /// Add an object to the scene
@@ -43,5 +47,23 @@ class Scene {
     /// Clear all objects from the scene
     func clear() {
         objects.removeAll()
+    }
+    
+    /// Update all scene systems (call every frame)
+    func update(deltaTime: Float) {
+        inputManager.updateMovementInput()
+        camera.updateMovement(deltaTime: deltaTime)
+    }
+    
+    /// Update physics systems with fixed timestep
+    func updatePhysics(timestep: Float) {
+        // TODO: Add physics update when physics system is implemented
+        // physics.update(timestep)
+        // collision.update(timestep)
+    }
+    
+    /// Update input state (call every frame) - deprecated, use update() instead
+    func updateInput() {
+        inputManager.updateMovementInput()
     }
 }

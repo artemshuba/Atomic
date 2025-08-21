@@ -10,23 +10,19 @@ import AppKit
 
 struct ContentView: View {
     var body: some View {
-        MetalView { renderer in
-            // Load models after renderer is initialized
+        MetalView { engine in
+            // Load models after engine is initialized
             Task {
-                await loadModels(with: renderer)
+                await loadModels(with: engine)
             }
         }
         .ignoresSafeArea()
     }
     
-    private func loadModels(with renderer: Renderer) async {
+    private func loadModels(with engine: Engine) async {
         do {
             // Load assets through AssetManager
-            let assetManager = AssetManager(device: renderer.device)
-            
-            // Load texture
-            let texture = try await assetManager.loadTexture(named: "crate")
-            print("Successfully loaded texture")
+            let assetManager = AssetManager(device: engine.currentRenderer.device)
             
             // Load BSP map as scene objects
             let sceneObjects = try await assetManager.loadBspMap(from: "dm1.bsp")
@@ -37,7 +33,7 @@ struct ContentView: View {
             
             // Add objects to scene
             for object in sceneObjects {
-                renderer.scene.addObject(object)
+                engine.currentScene.addObject(object)
             }
         } catch {
             print("Failed to load assets: \(error)")

@@ -11,61 +11,66 @@ import MetalKit
 struct MetalView: NSViewRepresentable { // use UIViewRepresentable on iOS
     typealias NSViewType = MTKView
     
-    let onRendererReady: ((Renderer) -> Void)?
+    let onEngineReady: ((Engine) -> Void)?
     
-    init(onRendererReady: ((Renderer) -> Void)? = nil) {
-        self.onRendererReady = onRendererReady
+    init(onEngineReady: ((Engine) -> Void)? = nil) {
+        self.onEngineReady = onEngineReady
     }
     
     final class Coordinator: NSObject, MTKViewDelegate {
-        private var renderer: Renderer?
-        private let onRendererReady: ((Renderer) -> Void)?
+        private var engine: Engine?
+        private let onEngineReady: ((Engine) -> Void)?
         private var lastMousePosition: CGPoint = .zero
         
-        init(onRendererReady: ((Renderer) -> Void)?) {
-            self.onRendererReady = onRendererReady
+        init(onEngineReady: ((Engine) -> Void)?) {
+            self.onEngineReady = onEngineReady
         }
 
         func configure(view: MTKView) {
-            let device = MTLCreateSystemDefaultDevice()
-            guard let dev = device else {
-                print("No Metal device available"); view.isPaused = true; return
-            }
-            view.device = dev
-            view.colorPixelFormat = .bgra8Unorm
-            view.depthStencilPixelFormat = .depth32Float  // Enable depth buffer
-            view.preferredFramesPerSecond = 60
-            view.enableSetNeedsDisplay = false
-            view.isPaused = false
-
             do {
-                let r = try Renderer(device: dev, backbufferFormat: view.colorPixelFormat)
-                renderer = r
+                let engine = try Engine()
+                self.engine = engine
+                
+                // Set Metal device for the view (CRITICAL!)
+                view.device = engine.currentRenderer.device
+                view.colorPixelFormat = .bgra8Unorm
+                view.depthStencilPixelFormat = .depth32Float  // Enable depth buffer
+                view.preferredFramesPerSecond = 60
+                view.enableSetNeedsDisplay = false
+                view.isPaused = false
                 view.delegate = self
                 
-                // Notify that renderer is ready
-                onRendererReady?(r)
+                // Notify that engine is ready
+                onEngineReady?(engine)
             } catch {
-                print("Renderer init failed: \(error)")
+                print("Engine init failed: \(error)")
                 view.isPaused = true
             }
         }
 
         func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {}
-        func draw(in view: MTKView) { renderer?.draw(in: view) }
+        func draw(in view: MTKView) { 
+            // Update logic and render
+            engine?.update(deltaTime: 1.0 / 60.0)
+            engine?.render(in: view)
+        }
         
         // MARK: - Input Handling
         
         func handleKeyPress(_ key: String) {
-            renderer?.handleKeyPress(key)
+            engine?.currentScene.inputManager.handleKeyPress(key)
+        }
+        
+        func handleKeyRelease(_ key: String) {
+            engine?.currentScene.inputManager.handleKeyRelease(key)
         }
         
         func handleMouseMovement(deltaX: Float, deltaY: Float) {
-            renderer?.handleMouseMovement(deltaX: deltaX, deltaY: deltaY)
+            engine?.currentScene.inputManager.handleMouseMovement(deltaX: deltaX, deltaY: deltaY)
         }
     }
 
-    func makeCoordinator() -> Coordinator { Coordinator(onRendererReady: onRendererReady) }
+    func makeCoordinator() -> Coordinator { Coordinator(onEngineReady: onEngineReady) }
 
     func makeNSView(context: Context) -> MTKView {
         let v = MTKView(frame: .zero)
@@ -106,6 +111,11 @@ class InputHandlingView: NSView {
     override func keyDown(with event: NSEvent) {
         let key = event.charactersIgnoringModifiers ?? ""
         coordinator.handleKeyPress(key)
+    }
+    
+    override func keyUp(with event: NSEvent) {
+        let key = event.charactersIgnoringModifiers ?? ""
+        coordinator.handleKeyRelease(key)
     }
     
     override func mouseDragged(with event: NSEvent) {

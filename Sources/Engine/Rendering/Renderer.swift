@@ -32,15 +32,16 @@ final class Renderer {
     private let depthStencilState: MTLDepthStencilState
     private let uniformBuffer: MTLBuffer
 
-    
     // Scene and model management
     let scene: Scene
     
     // Debug options
     private var wireframeMode: Bool = false  // Disable wireframe
 
-    init(device: MTLDevice, backbufferFormat: MTLPixelFormat) throws {
+    init(device: MTLDevice, scene: Scene) throws {
         self.device = device
+        self.scene = scene
+        
         guard let q = device.makeCommandQueue() else { throw RendererError.makeQueueFailed }
         self.commandQueue = q
 
@@ -49,7 +50,7 @@ final class Renderer {
         let desc = MTLRenderPipelineDescriptor()
         desc.vertexFunction   = lib.makeFunction(name: "vertex_main")
         desc.fragmentFunction = lib.makeFunction(name: "fragment_main")
-        desc.colorAttachments[0].pixelFormat = backbufferFormat
+        desc.colorAttachments[0].pixelFormat = .bgra8Unorm  // Use default format
         
         // Enable depth testing for 3D rendering
         desc.depthAttachmentPixelFormat = .depth32Float
@@ -75,9 +76,6 @@ final class Renderer {
         else { throw RendererError.makeBufferFailed("UniformBuffer") }
         ub.label = "UniformBuffer"
         self.uniformBuffer = ub
-        
-        // Initialize scene with default camera
-        self.scene = Scene()
     }
     
 
@@ -94,41 +92,6 @@ final class Renderer {
     func removeObject(withId id: UUID) {
         scene.removeObject(withId: id)
     }
-    
-    // MARK: - Camera Control (delegated to Scene.camera)
-    
-    func handleKeyPress(_ key: String) {
-        let camera = scene.camera
-        let speed: Float = 5.0
-        
-        switch key.lowercased() {
-        case "w":
-            camera.moveForward(speed)
-        case "s":
-            camera.moveForward(-speed)
-        case "a":
-            camera.moveRight(-speed)
-        case "d":
-            camera.moveRight(speed)
-        case "q":
-            camera.moveUp(speed)
-        case "e":
-            camera.moveUp(-speed)
-        case "r":
-            camera.moveUp(speed)  // R key for moving up (like in quake_bsp_viewer)
-        case "f":
-            camera.moveUp(-speed) // F key for moving down (like in quake_bsp_viewer)
-        default:
-            break
-        }
-    }
-    
-    func handleMouseMovement(deltaX: Float, deltaY: Float) {
-        let sensitivity: Float = 0.0005
-        scene.camera.rotate(pitch: -deltaY * sensitivity, yaw: deltaX * sensitivity)
-    }
-    
-
 
     func draw(in view: MTKView) {
         guard let drawable = view.currentDrawable,
@@ -159,8 +122,8 @@ final class Renderer {
         }
         
         // Render all objects in the scene
-        for (i, object) in scene.allObjects.enumerated() {
-            guard let mesh = object.mesh else { 
+        for (_, object) in scene.allObjects.enumerated() {
+            guard let mesh = object.mesh else {
                 continue 
             }
             
@@ -218,6 +181,4 @@ final class Renderer {
         commandBuffer.present(drawable)
         commandBuffer.commit()
     }
-    
-
 }
