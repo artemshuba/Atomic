@@ -1,4 +1,5 @@
 import Foundation
+import HardcoreCore
 
 /// Represents an object in the 3D scene
 class SceneObject {

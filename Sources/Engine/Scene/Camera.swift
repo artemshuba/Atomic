@@ -1,4 +1,5 @@
 import Foundation
+import HardcoreCore
 
 /// Camera represents a viewport into the 3D scene
 class Camera {

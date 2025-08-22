@@ -1,14 +1,14 @@
 import Foundation
 
 /// A beautiful, Swifty 4x4 matrix type that is completely API-independent
-struct Matrix4 {
+public struct Matrix4: Sendable {
     // MARK: - Internal Storage (column-major order)
-    internal var elements: [Float] // 16 elements in column-major order
+    public var elements: [Float] // 16 elements in column-major order
     
     // MARK: - Initialization
     
     /// Create identity matrix
-    init() {
+    public init() {
         self.elements = [
             1, 0, 0, 0,  // column 0
             0, 1, 0, 0,  // column 1
@@ -17,16 +17,14 @@ struct Matrix4 {
         ]
     }
     
-
-    
     /// Create from 16 elements in column-major order
-    init(elements: [Float]) {
+    public init(elements: [Float]) {
         precondition(elements.count == 16, "Matrix4 requires exactly 16 elements")
         self.elements = elements
     }
     
     /// Create from 4 column vectors
-    init(columns: (Vector4, Vector4, Vector4, Vector4)) {
+    public init(columns: (Vector4, Vector4, Vector4, Vector4)) {
         self.elements = [
             columns.0.x, columns.0.y, columns.0.z, columns.0.w,
             columns.1.x, columns.1.y, columns.1.z, columns.1.w,
@@ -38,13 +36,13 @@ struct Matrix4 {
     // MARK: - Static Constructors
     
     /// Identity matrix
-    static let identity = Matrix4()
+    public static let identity = Matrix4()
     
     /// Zero matrix
-    static let zero = Matrix4(elements: Array(repeating: 0.0, count: 16))
+    public static let zero = Matrix4(elements: Array(repeating: 0.0, count: 16))
     
     /// Create translation matrix
-    static func translation(_ translation: Vector3) -> Matrix4 {
+    public static func translation(_ translation: Vector3) -> Matrix4 {
         var result = Matrix4.identity
         result.elements[12] = translation.x  // column 3, row 0
         result.elements[13] = translation.y  // column 3, row 1
@@ -53,7 +51,7 @@ struct Matrix4 {
     }
     
     /// Create scale matrix
-    static func scale(_ scale: Vector3) -> Matrix4 {
+    public static func scale(_ scale: Vector3) -> Matrix4 {
         var result = Matrix4.identity
         result.elements[0] = scale.x   // column 0, row 0
         result.elements[5] = scale.y   // column 1, row 1
@@ -62,12 +60,12 @@ struct Matrix4 {
     }
     
     /// Create uniform scale matrix
-    static func scale(_ scale: Float) -> Matrix4 {
+    public static func scale(_ scale: Float) -> Matrix4 {
         return Matrix4.scale(Vector3(scale))
     }
     
     /// Create rotation matrix around X axis
-    static func rotationX(_ angle: Float) -> Matrix4 {
+    public static func rotationX(_ angle: Float) -> Matrix4 {
         let c = cos(angle)
         let s = sin(angle)
         
@@ -80,7 +78,7 @@ struct Matrix4 {
     }
     
     /// Create rotation matrix around Y axis
-    static func rotationY(_ angle: Float) -> Matrix4 {
+    public static func rotationY(_ angle: Float) -> Matrix4 {
         let c = cos(angle)
         let s = sin(angle)
         
@@ -93,7 +91,7 @@ struct Matrix4 {
     }
     
     /// Create rotation matrix around Z axis
-    static func rotationZ(_ angle: Float) -> Matrix4 {
+    public static func rotationZ(_ angle: Float) -> Matrix4 {
         let c = cos(angle)
         let s = sin(angle)
         
@@ -106,7 +104,7 @@ struct Matrix4 {
     }
     
     /// Create rotation matrix from Euler angles (in radians)
-    static func rotation(_ rotation: Vector3) -> Matrix4 {
+    public static func rotation(_ rotation: Vector3) -> Matrix4 {
         let rotX = rotationX(rotation.x)
         let rotY = rotationY(rotation.y)
         let rotZ = rotationZ(rotation.z)
@@ -114,7 +112,7 @@ struct Matrix4 {
     }
     
     /// Create perspective projection matrix
-    static func perspective(fov: Float, aspectRatio: Float, near: Float, far: Float) -> Matrix4 {
+    public static func perspective(fov: Float, aspectRatio: Float, near: Float, far: Float) -> Matrix4 {
         let tanHalfFov = tan(fov * 0.5)
         
         var elements = Array(repeating: Float(0), count: 16)
@@ -129,7 +127,7 @@ struct Matrix4 {
     }
     
     /// Create orthographic projection matrix
-    static func orthographic(left: Float, right: Float, bottom: Float, top: Float, near: Float, far: Float) -> Matrix4 {
+    public static func orthographic(left: Float, right: Float, bottom: Float, top: Float, near: Float, far: Float) -> Matrix4 {
         let width = right - left
         let height = top - bottom
         let depth = far - near
@@ -147,10 +145,10 @@ struct Matrix4 {
     }
     
     /// Create look-at view matrix
-    static func lookAt(eye: Vector3, target: Vector3, up: Vector3) -> Matrix4 {
+    public static func lookAt(eye: Vector3, target: Vector3, up: Vector3) -> Matrix4 {
         let forward = normalize(target - eye)
         let right = normalize(cross(forward, up))
-        let newUp = cross(right, forward)
+        let newUp = normalize(cross(right, forward))
         
         var elements = Array(repeating: Float(0), count: 16)
         
@@ -184,7 +182,7 @@ struct Matrix4 {
     // MARK: - Properties
     
     /// Get translation component
-    var translation: Vector3 {
+    public var translation: Vector3 {
         get {
             return Vector3(elements[12], elements[13], elements[14]) // column 3 (translation)
         }
@@ -196,7 +194,7 @@ struct Matrix4 {
     }
     
     /// Get upper-left 3x3 matrix (useful for normals)
-    var upperLeft3x3: Matrix3 {
+    public var upperLeft3x3: Matrix3 {
         return Matrix3(
             Vector3(elements[0], elements[1], elements[2]),
             Vector3(elements[4], elements[5], elements[6]),
@@ -205,21 +203,21 @@ struct Matrix4 {
     }
     
     /// Determinant of the matrix
-    var determinant: Float {
+    public var determinant: Float {
         // TODO: Implement native determinant calculation
         // For now, return 1.0 as a placeholder
         return 1.0
     }
     
     /// Inverse of the matrix (if it exists)
-    var inverse: Matrix4? {
+    public var inverse: Matrix4? {
         // TODO: Implement native matrix inversion
         // For now, return identity as a placeholder
         return Matrix4.identity
     }
     
     /// Transpose of the matrix
-    var transpose: Matrix4 {
+    public var transpose: Matrix4 {
         var result = Matrix4.zero
         for i in 0..<4 {
             for j in 0..<4 {
@@ -232,21 +230,21 @@ struct Matrix4 {
     // MARK: - Methods
     
     /// Transform a Vector3 point (applies translation)
-    func transformPoint(_ point: Vector3) -> Vector3 {
+    public func transformPoint(_ point: Vector3) -> Vector3 {
         let v = Vector4(point.x, point.y, point.z, 1.0)
         let result = self * v
         return Vector3(result.x, result.y, result.z)
     }
     
     /// Transform a Vector3 direction (ignores translation)
-    func transformDirection(_ direction: Vector3) -> Vector3 {
+    public func transformDirection(_ direction: Vector3) -> Vector3 {
         let v = Vector4(direction.x, direction.y, direction.z, 0.0)
         let result = self * v
         return Vector3(result.x, result.y, result.z)
     }
     
     /// Extract scale from transformation matrix
-    func extractScale() -> Vector3 {
+    public func extractScale() -> Vector3 {
         let scaleX = Vector3(elements[0], elements[1], elements[2]).length
         let scaleY = Vector3(elements[4], elements[5], elements[6]).length
         let scaleZ = Vector3(elements[8], elements[9], elements[10]).length
@@ -258,7 +256,7 @@ struct Matrix4 {
 
 extension Matrix4 {
     /// Multiply two matrices
-    static func * (lhs: Matrix4, rhs: Matrix4) -> Matrix4 {
+    public static func * (lhs: Matrix4, rhs: Matrix4) -> Matrix4 {
         // For now, use a simple implementation - this can be optimized later
         var result = Matrix4.zero
         
@@ -276,7 +274,7 @@ extension Matrix4 {
     }
     
     /// Multiply matrix by vector
-    static func * (lhs: Matrix4, rhs: Vector4) -> Vector4 {
+    public static func * (lhs: Matrix4, rhs: Vector4) -> Vector4 {
         let x = lhs.elements[0] * rhs.x + lhs.elements[4] * rhs.y + lhs.elements[8] * rhs.z + lhs.elements[12] * rhs.w
         let y = lhs.elements[1] * rhs.x + lhs.elements[5] * rhs.y + lhs.elements[9] * rhs.z + lhs.elements[13] * rhs.w
         let z = lhs.elements[2] * rhs.x + lhs.elements[6] * rhs.y + lhs.elements[10] * rhs.z + lhs.elements[14] * rhs.w
@@ -293,7 +291,7 @@ extension Matrix4 {
 // MARK: - Equatable
 
 extension Matrix4: Equatable {
-    static func == (lhs: Matrix4, rhs: Matrix4) -> Bool {
+    public static func == (lhs: Matrix4, rhs: Matrix4) -> Bool {
         for i in 0..<16 {
             if abs(lhs.elements[i] - rhs.elements[i]) > Float.ulpOfOne {
                 return false
@@ -306,7 +304,7 @@ extension Matrix4: Equatable {
 // MARK: - CustomStringConvertible
 
 extension Matrix4: CustomStringConvertible {
-    var description: String {
+    public var description: String {
         return """
         Matrix4(
           [\(elements[0]), \(elements[4]), \(elements[8]), \(elements[12])]
@@ -315,16 +313,5 @@ extension Matrix4: CustomStringConvertible {
           [\(elements[3]), \(elements[7]), \(elements[11]), \(elements[15])]
         )
         """
-    }
-}
-
-// MARK: - Matrix3 Support Type
-
-/// A 3x3 matrix for normal transformations
-struct Matrix3 {
-    internal var columns: (Vector3, Vector3, Vector3)
-    
-    init(_ col0: Vector3, _ col1: Vector3, _ col2: Vector3) {
-        self.columns = (col0, col1, col2)
     }
 }

@@ -5,10 +5,10 @@
 //  Created by Artem Shuba on 19/08/2025.
 //
 
-
 import Foundation
 import Metal
 import MetalKit
+import HardcoreCore
 
 /// Abstract renderer protocol - engine can work with any renderer implementation
 protocol Renderer {
@@ -103,15 +103,13 @@ class MetalRenderer: GraphicsRenderer {
         print("Camera rotation: \(camera.rotation)")
         print("Camera forward: \(camera.forward)")
         
-        // Log map bounds and center if we have objects
-        if !scene.allObjects.isEmpty {
-            let firstObject = scene.allObjects[0]
-            if let mesh = firstObject.mesh {
-                let bounds = mesh.boundingBox
-                let center = mesh.center
-                print("Map bounds: min(\(bounds.min.x), \(bounds.min.y), \(bounds.min.z)) max(\(bounds.max.x), \(bounds.max.y), \(bounds.max.z))")
-                print("Map center: \(center)")
-            }
+        // Log map bounds and center if we have geometry
+        if !scene.geometry.isEmpty {
+            let firstGeometry = scene.geometry[0]
+            let bounds = firstGeometry.bounds
+            let center = bounds.center
+            print("Map bounds: min(\(bounds.min.x), \(bounds.min.y), \(bounds.min.z)) max(\(bounds.max.x), \(bounds.max.y), \(bounds.max.z))")
+            print("Map center: \(center)")
         }
         
         // Create command buffer and render encoder
@@ -122,20 +120,22 @@ class MetalRenderer: GraphicsRenderer {
         renderEncoder.setDepthStencilState(depthStencilState)
         renderEncoder.setCullMode(.back)
         
-        // Render all objects in the scene
-        for object in scene.allObjects {
-            guard let mesh = object.mesh else { continue }
+        // Get visible geometry from scene (uses spatial indexing)
+        let visibleGeometry = scene.getVisibleGeometry(from: camera)
+        
+        // Render all visible geometry
+        for geometry in visibleGeometry {
+            let mesh = geometry.mesh
             
             // Calculate MVP matrix
-            let camera = scene.camera
-            let mvp = camera.viewProjectionMatrix * object.transform.matrix
-            let normalMatrix = object.transform.normalMatrix
+            let mvp = camera.viewProjectionMatrix * geometry.transform.matrix
+            let normalMatrix = geometry.transform.normalMatrix
             
             // Update uniform buffer
             var uniforms = Uniforms(
                 mvp: metalGraphicsDevice.convert(mvp),
                 normalMatrix: metalGraphicsDevice.convert(normalMatrix),
-                lightDir: metalGraphicsDevice.convert(normalize(Vector3(1, 1, 1))),
+                lightDir: metalGraphicsDevice.convert(Vector3(1, 1, 1).normalized),
                 baseColor: metalGraphicsDevice.convert(Vector3(1, 1, 1))
             )
             uniformBuffer.contents().copyMemory(from: &uniforms, byteCount: MemoryLayout<Uniforms>.size)
@@ -148,8 +148,7 @@ class MetalRenderer: GraphicsRenderer {
             renderEncoder.setFragmentBuffer(uniformBuffer, offset: 0, index: 1)
             
             // Set material texture if available
-            if let firstMaterial = object.materials.first,
-               let texture = firstMaterial.texture,
+            if let texture = geometry.material.texture,
                let metalTexture = texture.metalTexture {
                 renderEncoder.setFragmentTexture(metalTexture, index: 0)
             }

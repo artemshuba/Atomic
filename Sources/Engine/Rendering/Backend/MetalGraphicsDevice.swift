@@ -2,6 +2,7 @@ import Foundation
 import Metal
 import MetalKit
 import simd
+import HardcoreCore
 
 /// Metal-specific implementation of GraphicsDevice
 class MetalGraphicsDevice: GraphicsDevice {
@@ -83,7 +84,7 @@ class MetalGraphicsDevice: GraphicsDevice {
         // Convert Core types to SIMD for Metal
         let metalVertices = mesh.vertices.map { vertex in
             MetalVertex(
-                pos: SIMD3<Float>(vertex.pos.x, vertex.pos.y, vertex.pos.z),
+                pos: SIMD3<Float>(vertex.position.x, vertex.position.y, vertex.position.z),
                 color: SIMD4<Float>(vertex.color.x, vertex.color.y, vertex.color.z, vertex.color.w),
                 normal: SIMD3<Float>(vertex.normal.x, vertex.normal.y, vertex.normal.z),
                 uv: SIMD2<Float>(vertex.uv.x, vertex.uv.y)

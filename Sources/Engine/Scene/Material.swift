@@ -1,4 +1,5 @@
 import Foundation
+import HardcoreCore
 
 /// Material defines the visual appearance of a mesh
 struct Material {

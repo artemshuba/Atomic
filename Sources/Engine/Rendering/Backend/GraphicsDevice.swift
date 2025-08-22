@@ -1,5 +1,6 @@
 import Foundation
 import Metal
+import HardcoreCore
 
 /// Abstract graphics device interface for cross-platform rendering
 /// This allows the engine to work with any graphics API (Metal, OpenGL, Vulkan, DirectX)

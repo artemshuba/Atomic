@@ -6,8 +6,7 @@
 //
 
 import Foundation
-
-// Vertex structure is now defined in Vertex.swift
+import HardcoreCore
 
 struct OBJLoader {
     // Internal structure for parsing (not exposed outside)

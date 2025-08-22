@@ -1,4 +1,5 @@
 import Foundation
+import HardcoreCore
 
 /// First-person camera controller for FPS-style games
 /// Provides mouse look and WASD movement controls

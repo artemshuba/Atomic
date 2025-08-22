@@ -7,6 +7,7 @@
 
 import SwiftUI
 import AppKit
+import HardcoreCore
 
 struct ContentView: View {
     @State private var engine: Engine?
@@ -40,7 +41,7 @@ struct ContentView: View {
             let metalBackend = try GraphicsBackendFactory.createMetalBackend()
             
             // Create scene with camera
-            let camera = Camera(position: Vector3(224, 1100, 40), rotation: Quaternion.identity)
+            let camera = Camera(position: Vector3(224, 1100, -1140), rotation: Quaternion.identity)
             let scene = Scene(camera: camera)
             
             // Create engine
@@ -56,19 +57,15 @@ struct ContentView: View {
     
     private func loadAssets(with engine: Engine) async {
         do {
-            // Load assets through AssetManager
-            let assetManager = AssetManager(graphicsDevice: engine.graphicsDevice)
+            // Load BSP map using new SceneGeometry system
+            let bspLoader = BSPLoader(graphicsDevice: engine.graphicsDevice)
+            let sceneGeometry = try await bspLoader.loadBspMapAsGeometry(from: "dm1")
+            print("Successfully loaded BSP map: \(sceneGeometry.count) geometry pieces")
             
-            // Load BSP map as scene objects
-            let sceneObjects = try await assetManager.loadBspMap(from: "dm1.bsp")
-            print("Successfully loaded BSP map: \(sceneObjects.count) objects")
+            // Load geometry into scene (Scene creates SpatialIndex automatically)
+            engine.currentScene.loadGeometry(sceneGeometry)
             
-            // Add objects to scene
-            for object in sceneObjects {
-                engine.currentScene.addObject(object)
-            }
-            
-            print("Successfully added \(sceneObjects.count) objects to scene")
+            print("Successfully loaded geometry into scene with spatial indexing")
             
         } catch {
             print("Failed to load assets: \(error)")

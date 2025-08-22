@@ -1,4 +1,5 @@
 import Foundation
+import HardcoreCore
 
 /// Manages all objects in the 3D scene/world
 class Scene {
@@ -12,6 +13,12 @@ class Scene {
     
     /// Input manager for handling keyboard and mouse input
     var inputManager: InputManager
+    
+    /// Scene geometry loaded from maps
+    var geometry: [SceneGeometry] = []
+    
+    /// Spatial index for optimizing rendering and physics
+    var spatialIndex: SpatialIndex?
     
     // MARK: - Initialization
     
@@ -80,5 +87,18 @@ class Scene {
     func setCameraController(_ controller: CameraController) {
         self.cameraController = controller
         self.inputManager.setCameraController(controller)
+    }
+    
+    // MARK: - Map Loading
+    
+    /// Load geometry from map data
+    func loadGeometry(_ geometry: [SceneGeometry]) {
+        self.geometry = geometry
+        self.spatialIndex = SpatialIndex(geometry: geometry)
+    }
+    
+    /// Get visible geometry from camera using spatial index
+    func getVisibleGeometry(from camera: Camera) -> [SceneGeometry] {
+        return spatialIndex?.getVisibleGeometry(from: camera) ?? geometry
     }
 }

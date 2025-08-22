@@ -1,17 +1,17 @@
 import Foundation
 
 /// A beautiful, Swifty quaternion type for rotations
-struct Quaternion {
+public struct Quaternion: Sendable {
     // MARK: - Internal Storage
-    var x: Float  // i component
-    var y: Float  // j component
-    var z: Float  // k component
-    var w: Float  // real component
+    public var x: Float  // i component
+    public var y: Float  // j component
+    public var z: Float  // k component
+    public var w: Float  // real component
     
     // MARK: - Initialization
     
     /// Create identity quaternion (no rotation)
-    init() {
+    public init() {
         self.x = 0
         self.y = 0
         self.z = 0
@@ -19,7 +19,7 @@ struct Quaternion {
     }
     
     /// Create quaternion with x, y, z, w components
-    init(x: Float, y: Float, z: Float, w: Float) {
+    public init(x: Float, y: Float, z: Float, w: Float) {
         self.x = x
         self.y = y
         self.z = z
@@ -27,7 +27,7 @@ struct Quaternion {
     }
     
     /// Create from axis and angle (in radians)
-    init(axis: Vector3, angle: Float) {
+    public init(axis: Vector3, angle: Float) {
         let halfAngle = angle * 0.5
         let sin = Foundation.sin(halfAngle)
         let cos = Foundation.cos(halfAngle)
@@ -39,7 +39,7 @@ struct Quaternion {
     }
     
     /// Create from Euler angles (in radians)
-    init(euler: Vector3) {
+    public init(euler: Vector3) {
         // Convert Euler angles to quaternion
         // Order: Y (yaw) * X (pitch) * Z (roll)
         let halfX = euler.x * 0.5
@@ -65,7 +65,7 @@ struct Quaternion {
     }
     
     /// Create rotation from one vector to another
-    init(from: Vector3, to: Vector3) {
+    public init(from: Vector3, to: Vector3) {
         let fromNorm = from.normalized
         let toNorm = to.normalized
         
@@ -94,15 +94,13 @@ struct Quaternion {
         self.init(axis: axis, angle: angle)
     }
     
-    // MARK: - Components (now stored directly)
-    
     // MARK: - Common Quaternions
     
     /// Identity quaternion (no rotation)
-    static let identity = Quaternion()
+    public static let identity = Quaternion()
     
     /// Create quaternion from Euler angles (pitch, yaw, roll)
-    init(pitch: Float, yaw: Float, roll: Float) {
+    public init(pitch: Float, yaw: Float, roll: Float) {
         let cy = cos(yaw * 0.5)
         let sy = sin(yaw * 0.5)
         let cp = cos(pitch * 0.5)
@@ -124,29 +122,29 @@ struct Quaternion {
     // MARK: - Properties
     
     /// Length (magnitude) of the quaternion
-    var length: Float {
-        return sqrt(x * x + y * y + z * z + w * w)
+    public var length: Float {
+        sqrt(x * x + y * y + z * z + w * w)
     }
     
     /// Squared length of the quaternion
-    var lengthSquared: Float {
-        return x * x + y * y + z * z + w * w
+    public var lengthSquared: Float {
+        x * x + y * y + z * z + w * w
     }
     
     /// Normalized version of this quaternion
-    var normalized: Quaternion {
+    public var normalized: Quaternion {
         let len = length
         guard len > Float.ulpOfOne else { return Quaternion() }
         return Quaternion(x: x / len, y: y / len, z: z / len, w: w / len)
     }
     
     /// Conjugate of the quaternion
-    var conjugate: Quaternion {
-        return Quaternion(x: -x, y: -y, z: -z, w: w)
+    public var conjugate: Quaternion {
+        Quaternion(x: -x, y: -y, z: -z, w: w)
     }
     
     /// Inverse of the quaternion
-    var inverse: Quaternion {
+    public var inverse: Quaternion {
         let lenSq = lengthSquared
         guard lenSq > Float.ulpOfOne else { return Quaternion() }
         let conj = conjugate
@@ -154,7 +152,7 @@ struct Quaternion {
     }
     
     /// Convert to rotation matrix
-    var matrix: Matrix4 {
+    public var matrix: Matrix4 {
         let xx = x * x
         let yy = y * y
         let zz = z * z
@@ -176,7 +174,7 @@ struct Quaternion {
     }
     
     /// Convert to Euler angles (in radians)
-    var eulerAngles: Vector3 {
+    public var eulerAngles: Vector3 {
         // Extract Euler angles from quaternion
         let test = x * y + z * w
         
@@ -209,53 +207,102 @@ struct Quaternion {
     }
     
     /// Get forward direction vector
-    var forward: Vector3 {
-        return self * Vector3.forward
+    public var forward: Vector3 {
+        self * Vector3.forward
     }
     
     /// Get right direction vector
-    var right: Vector3 {
-        return self * Vector3.right
+    public var right: Vector3 {
+        self * Vector3.right
     }
     
     /// Get up direction vector
-    var up: Vector3 {
-        return self * Vector3.up
+    public var up: Vector3 {
+        self * Vector3.up
     }
     
     // MARK: - Methods
     
     /// Normalize this quaternion in place
-    mutating func normalize() {
-        let len = length
-        if len > 0 {
-            x /= len
-            y /= len
-            z /= len
-            w /= len
-        }
+    public mutating func normalize() {
+        let l = length
+        guard l > 0 else { return }
+        
+        x /= l
+        y /= l
+        z /= l
+        w /= l
     }
     
     /// Dot product with another quaternion
-    func dot(_ other: Quaternion) -> Float {
-        return x * other.x + y * other.y + z * other.z + w * other.w
+    public func dot(_ other: Quaternion) -> Float {
+        x * other.x + y * other.y + z * other.z + w * other.w
     }
     
     /// Spherical linear interpolation to another quaternion
-    func slerp(to other: Quaternion, t: Float) -> Quaternion {
-        // TODO: Implement native slerp
-        // For now, use simple linear interpolation as placeholder
+    public func slerp(to other: Quaternion, t: Float) -> Quaternion {
+        // Ensure both quaternions are normalized
+        let q1 = self.normalized
+        let q2 = other.normalized
+        
+        // Calculate dot product to determine the shortest path
+        var dotProduct = q1.dot(q2)
+        
+        // If dot product is negative, we need to negate one quaternion
+        // to take the shorter path
+        let q2Adjusted: Quaternion
+        if dotProduct < 0 {
+            q2Adjusted = Quaternion(x: -q2.x, y: -q2.y, z: -q2.z, w: -q2.w)
+            dotProduct = -dotProduct
+        } else {
+            q2Adjusted = q2
+        }
+        
+        // Clamp dot product to avoid numerical issues
+        dotProduct = min(1.0, max(-1.0, dotProduct))
+        
+        // Calculate the angle between quaternions
+        let theta = acos(dotProduct)
+        
+        // If quaternions are very close, use linear interpolation
+        if theta < Float.ulpOfOne {
+            return q1
+        }
+        
+        // If quaternions are opposite, create a perpendicular rotation
+        if theta > .pi - Float.ulpOfOne {
+            // Create a perpendicular axis and rotate by π
+            var axis = Vector3(-q1.y, q1.x, 0)
+            if axis.lengthSquared < 0.000001 {
+                axis = Vector3(0, -q1.z, q1.y)
+            }
+            axis = axis.normalized
+            
+            let halfRotation = Quaternion(axis: axis, angle: .pi)
+            return q1 * halfRotation
+        }
+        
+        // Calculate slerp coefficients
+        let sinTheta = sin(theta)
+        let sinThetaT = sin(theta * t)
+        let sinThetaOneMinusT = sin(theta * (1 - t))
+        
+        let coeff1 = sinThetaOneMinusT / sinTheta
+        let coeff2 = sinThetaT / sinTheta
+        
+        // Interpolate and return normalized result
         let result = Quaternion(
-            x: x + t * (other.x - x),
-            y: y + t * (other.y - y),
-            z: z + t * (other.z - z),
-            w: w + t * (other.w - w)
+            x: coeff1 * q1.x + coeff2 * q2Adjusted.x,
+            y: coeff1 * q1.y + coeff2 * q2Adjusted.y,
+            z: coeff1 * q1.z + coeff2 * q2Adjusted.z,
+            w: coeff1 * q1.w + coeff2 * q2Adjusted.w
         )
+        
         return result.normalized
     }
     
     /// Angle between this quaternion and another (in radians)
-    func angle(to other: Quaternion) -> Float {
+    public func angle(to other: Quaternion) -> Float {
         let dotProduct = abs(dot(other))
         return 2 * acos(min(1.0, dotProduct))
     }
@@ -265,8 +312,8 @@ struct Quaternion {
 
 extension Quaternion {
     /// Multiply two quaternions (compose rotations)
-    static func * (lhs: Quaternion, rhs: Quaternion) -> Quaternion {
-        return Quaternion(
+    public static func * (lhs: Quaternion, rhs: Quaternion) -> Quaternion {
+        Quaternion(
             x: lhs.w * rhs.x + lhs.x * rhs.w + lhs.y * rhs.z - lhs.z * rhs.y,
             y: lhs.w * rhs.y - lhs.x * rhs.z + lhs.y * rhs.w + lhs.z * rhs.x,
             z: lhs.w * rhs.z + lhs.x * rhs.y - lhs.y * rhs.x + lhs.z * rhs.w,
@@ -275,7 +322,7 @@ extension Quaternion {
     }
     
     /// Rotate a vector by quaternion
-    static func * (lhs: Quaternion, rhs: Vector3) -> Vector3 {
+    public static func * (lhs: Quaternion, rhs: Vector3) -> Vector3 {
         // Convert vector to quaternion with w=0
         let vecQuat = Quaternion(x: rhs.x, y: rhs.y, z: rhs.z, w: 0)
         
@@ -287,7 +334,7 @@ extension Quaternion {
     }
     
     /// Multiply and assign
-    static func *= (lhs: inout Quaternion, rhs: Quaternion) {
+    public static func *= (lhs: inout Quaternion, rhs: Quaternion) {
         lhs = lhs * rhs
     }
 }
@@ -295,19 +342,19 @@ extension Quaternion {
 // MARK: - Equatable
 
 extension Quaternion: Equatable {
-    static func == (lhs: Quaternion, rhs: Quaternion) -> Bool {
-        return abs(lhs.x - rhs.x) < Float.ulpOfOne &&
-               abs(lhs.y - rhs.y) < Float.ulpOfOne &&
-               abs(lhs.z - rhs.z) < Float.ulpOfOne &&
-               abs(lhs.w - rhs.w) < Float.ulpOfOne
+    public static func == (lhs: Quaternion, rhs: Quaternion) -> Bool {
+        abs(lhs.x - rhs.x) < Float.ulpOfOne &&
+        abs(lhs.y - rhs.y) < Float.ulpOfOne &&
+        abs(lhs.z - rhs.z) < Float.ulpOfOne &&
+        abs(lhs.w - rhs.w) < Float.ulpOfOne
     }
 }
 
 // MARK: - CustomStringConvertible
 
 extension Quaternion: CustomStringConvertible {
-    var description: String {
-        return "Quaternion(x: \(x), y: \(y), z: \(z), w: \(w))"
+    public var description: String {
+        "Quaternion(x: \(x), y: \(y), z: \(z), w: \(w))"
     }
 }
 
@@ -318,7 +365,7 @@ extension Quaternion: Codable {
         case x, y, z, w
     }
     
-    init(from decoder: Decoder) throws {
+    public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         let x = try container.decode(Float.self, forKey: .x)
         let y = try container.decode(Float.self, forKey: .y)
@@ -327,7 +374,7 @@ extension Quaternion: Codable {
         self.init(x: x, y: y, z: z, w: w)
     }
     
-    func encode(to encoder: Encoder) throws {
+    public func encode(to encoder: Encoder) throws {
         var container = encoder.container(keyedBy: CodingKeys.self)
         try container.encode(x, forKey: .x)
         try container.encode(y, forKey: .y)
@@ -336,7 +383,7 @@ extension Quaternion: Codable {
     }
     
     /// Convert quaternion to Euler angles (pitch, yaw, roll)
-    func toEulerAngles() -> Vector3 {
+    public func toEulerAngles() -> Vector3 {
         let w = self.w
         let x = self.x
         let y = self.y
@@ -368,18 +415,16 @@ extension Quaternion: Codable {
 // MARK: - Global Functions
 
 /// Spherical linear interpolation between two quaternions
-func slerp(_ a: Quaternion, _ b: Quaternion, t: Float) -> Quaternion {
-    return a.slerp(to: b, t: t)
+public func slerp(_ a: Quaternion, _ b: Quaternion, t: Float) -> Quaternion {
+    a.slerp(to: b, t: t)
 }
 
 /// Dot product of two quaternions
-func dot(_ a: Quaternion, _ b: Quaternion) -> Float {
-    return a.dot(b)
+public func dot(_ a: Quaternion, _ b: Quaternion) -> Float {
+    a.dot(b)
 }
 
-
-
 /// Angle between two quaternions (in radians)
-func angle(_ a: Quaternion, _ b: Quaternion) -> Float {
-    return a.angle(to: b)
+public func angle(_ a: Quaternion, _ b: Quaternion) -> Float {
+    a.angle(to: b)
 }

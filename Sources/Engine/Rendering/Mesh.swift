@@ -1,4 +1,5 @@
 import Foundation
+import HardcoreCore
 
 /// Represents a generic 3D mesh that can be rendered
 /// This is the common interface that all loaders convert their data to
@@ -19,11 +20,11 @@ struct Mesh {
             return (Vector3.zero, Vector3.zero)
         }
         
-        var minPos = vertices[0].pos
-        var maxPos = vertices[0].pos
+        var minPos = vertices[0].position
+        var maxPos = vertices[0].position
         
         for vertex in vertices {
-            let pos = vertex.pos
+            let pos = vertex.position
             minPos.x = min(minPos.x, pos.x)
             minPos.y = min(minPos.y, pos.y)
             minPos.z = min(minPos.z, pos.z)
