@@ -41,7 +41,7 @@ public struct Quaternion: Sendable {
     /// Create from Euler angles (in radians)
     public init(euler: Vector3) {
         // Convert Euler angles to quaternion
-        // Order: Y (yaw) * X (pitch) * Z (roll)
+        // Order: X (pitch) * Y (yaw) * Z (roll) - matching eulerAngles property
         let halfX = euler.x * 0.5
         let halfY = euler.y * 0.5
         let halfZ = euler.z * 0.5
@@ -53,15 +53,19 @@ public struct Quaternion: Sendable {
         let cosZ = cos(halfZ)
         let sinZ = sin(halfZ)
         
-        let w = cosX * cosY * cosZ + sinX * sinY * sinZ
-        let x = sinX * cosY * cosZ - cosX * sinY * sinZ
-        let y = cosX * sinY * cosZ + sinX * cosY * sinZ
-        let z = cosX * cosY * sinZ - sinX * sinY * cosZ
+        let w = cosX * cosY * cosZ - sinX * sinY * sinZ
+        let x = sinX * cosY * cosZ + cosX * sinY * sinZ
+        let y = cosX * sinY * cosZ - sinX * cosY * sinZ
+        let z = cosX * cosY * sinZ + sinX * sinY * cosZ
         
-        self.x = x
-        self.y = y
-        self.z = z
-        self.w = w
+        // Normalize to prevent numerical drift
+        let length = sqrt(w * w + x * x + y * y + z * z)
+        guard length > Float.ulpOfOne else {
+            self.init()
+            return
+        }
+        
+        self.init(x: x / length, y: y / length, z: z / length, w: w / length)
     }
     
     /// Create rotation from one vector to another
@@ -101,22 +105,31 @@ public struct Quaternion: Sendable {
     
     /// Create quaternion from Euler angles (pitch, yaw, roll)
     public init(pitch: Float, yaw: Float, roll: Float) {
-        let cy = cos(yaw * 0.5)
-        let sy = sin(yaw * 0.5)
-        let cp = cos(pitch * 0.5)
-        let sp = sin(pitch * 0.5)
-        let cr = cos(roll * 0.5)
-        let sr = sin(roll * 0.5)
+        // Use the same order as eulerAngles: X (pitch) * Y (yaw) * Z (roll)
+        let halfX = pitch * 0.5
+        let halfY = yaw * 0.5
+        let halfZ = roll * 0.5
         
-        let w = cr * cp * cy + sr * sp * sy
-        let x = sr * cp * cy - cr * sp * sy
-        let y = cr * sp * cy + sr * cp * sy
-        let z = cr * cp * sy - sr * sp * cy
+        let cosX = cos(halfX)
+        let sinX = sin(halfX)
+        let cosY = cos(halfY)
+        let sinY = sin(halfY)
+        let cosZ = cos(halfZ)
+        let sinZ = sin(halfZ)
         
-        self.x = x
-        self.y = y
-        self.z = z
-        self.w = w
+        let w = cosX * cosY * cosZ - sinX * sinY * sinZ
+        let x = sinX * cosY * cosZ + cosX * sinY * sinZ
+        let y = cosX * sinY * cosZ - sinX * cosY * sinZ
+        let z = cosX * cosY * sinZ + sinX * sinY * cosZ
+        
+        // Normalize to prevent numerical drift
+        let length = sqrt(w * w + x * x + y * y + z * z)
+        guard length > Float.ulpOfOne else {
+            self.init()
+            return
+        }
+        
+        self.init(x: x / length, y: y / length, z: z / length, w: w / length)
     }
     
     // MARK: - Properties
@@ -174,6 +187,7 @@ public struct Quaternion: Sendable {
     }
     
     /// Convert to Euler angles (in radians)
+    /// Order: X (pitch) * Y (yaw) * Z (roll)
     public var eulerAngles: Vector3 {
         // Extract Euler angles from quaternion
         let test = x * y + z * w
@@ -199,8 +213,11 @@ public struct Quaternion: Sendable {
         let sqy = y * y
         let sqz = z * z
         
+        // Clamp test value to prevent asin domain errors
+        let clampedTest = max(-1.0, min(1.0, test))
+        
         let yaw = atan2(2 * y * w - 2 * x * z, 1 - 2 * sqy - 2 * sqz)
-        let pitch = asin(2 * test)
+        let pitch = asin(2 * clampedTest)
         let roll = atan2(2 * x * w - 2 * y * z, 1 - 2 * sqx - 2 * sqz)
         
         return Vector3(pitch, yaw, roll)

@@ -83,22 +83,13 @@ class Camera {
     
     // MARK: - Rotation Methods
     
-    // Simple pitch and yaw angles for free-flying camera
-    private var pitch: Float = 0.0
-    private var yaw: Float = 0.0
-    
     /// Rotate camera by pitch and yaw (mouse look)
+    /// DEPRECATED: This method can cause gimbal lock issues
+    /// Use direct quaternion manipulation in FirstPersonCameraController instead
     func rotate(pitch: Float, yaw: Float) {
-        // Update pitch and yaw directly
-        self.pitch += pitch
-        self.yaw += yaw
-        
-        // Clamp pitch to prevent over-rotation
-        self.pitch = max(-Float.pi/2 + 0.1, min(Float.pi/2 - 0.1, self.pitch))
-        
         // Create rotation from pitch and yaw
-        let pitchQuat = Quaternion(axis: Vector3.right, angle: self.pitch)
-        let yawQuat = Quaternion(axis: Vector3.up, angle: self.yaw)
+        let pitchQuat = Quaternion(axis: Vector3.right, angle: pitch)
+        let yawQuat = Quaternion(axis: Vector3.up, angle: yaw)
         
         // Combine rotations: pitch first, then yaw (standard FPS order)
         rotation = pitchQuat * yawQuat
@@ -109,12 +100,17 @@ class Camera {
     
     /// Rotate camera horizontally (left/right) - like Unity's RotateY or Unreal's AddYawInput
     func rotateHorizontal(_ angle: Float) {
-        rotate(pitch: 0, yaw: angle)
+        let yawQuat = Quaternion(axis: Vector3.up, angle: angle)
+        rotation = yawQuat * rotation
+        rotation.normalize()
     }
     
     /// Rotate camera vertically (up/down) - like Unity's RotateX or Unreal's AddPitchInput
     func rotateVertical(_ angle: Float) {
-        rotate(pitch: angle, yaw: 0)
+        let rightAxis = rotation * Vector3.right
+        let pitchQuat = Quaternion(axis: rightAxis, angle: angle)
+        rotation = pitchQuat * rotation
+        rotation.normalize()
     }
     
 

@@ -43,27 +43,90 @@ class FirstPersonCameraController: CameraController {
     }
     
     func handleMouseMovement(deltaX: Float, deltaY: Float) {
+        // Ignore very small movements to prevent jitter
+        let minDelta: Float = 0.001
+        if abs(deltaX) < minDelta && abs(deltaY) < minDelta {
+            return
+        }
+        
+        // Store original rotation for validation
+        let originalRotation = camera.rotation
+        
         // Convert mouse delta to rotation
         let yawDelta = -deltaX * mouseSensitivity
         let pitchDelta = -deltaY * mouseSensitivity
         
-        // Get current Euler angles
-        let currentEuler = camera.rotation.toEulerAngles()
+        // Clamp deltas to prevent extreme rotations in a single frame
+        let maxDeltaPerFrame: Float = 0.5 // Maximum 0.5 radians per frame
+        let clampedYawDelta = max(-maxDeltaPerFrame, min(maxDeltaPerFrame, yawDelta))
+        let clampedPitchDelta = max(-maxDeltaPerFrame, min(maxDeltaPerFrame, pitchDelta))
         
-        // Apply yaw (horizontal rotation)
-        let newYaw = currentEuler.y + yawDelta
+        // Create rotation quaternions for the deltas
+        let yawRotation = Quaternion(axis: Vector3.up, angle: clampedYawDelta)
         
-        // Apply pitch (vertical rotation) with optional constraints
-        var newPitch = currentEuler.x + pitchDelta
-        if constrainPitch {
-            newPitch = max(-maxPitchAngle, min(maxPitchAngle, newPitch))
+        // Apply yaw rotation first (around world up axis)
+        camera.rotation = yawRotation * camera.rotation
+        
+        // Apply pitch rotation (around local right axis)
+        // We need to rotate around the camera's current right vector
+        let rightAxis = camera.rotation * Vector3.right
+        let pitchRotationLocal = Quaternion(axis: rightAxis, angle: clampedPitchDelta)
+        
+        // Apply pitch rotation
+        camera.rotation = pitchRotationLocal * camera.rotation
+        
+        // Ensure the quaternion stays normalized
+        camera.rotation.normalize()
+        
+        // Validate quaternion to prevent NaN or invalid values
+        if camera.rotation.x.isNaN || camera.rotation.y.isNaN || 
+           camera.rotation.z.isNaN || camera.rotation.w.isNaN ||
+           camera.rotation.length < 0.9 || camera.rotation.length > 1.1 {
+            // Reset to original rotation if quaternion becomes invalid
+            camera.rotation = originalRotation
+            return
         }
         
-        // Keep roll at zero for FPS camera
-        let newRoll: Float = 0
+        // Apply pitch constraints using quaternion-based approach (no Euler angles!)
+        if constrainPitch {
+            // Get the current forward vector
+            let currentForward = camera.rotation.forward
+            
+            // Calculate the angle between current forward and horizontal plane
+            let horizontalForward = Vector3(currentForward.x, 0, currentForward.z).normalized
+            let pitchAngle = acos(currentForward.dot(horizontalForward))
+            
+            // Determine if we're looking up or down
+            let isLookingUp = currentForward.y > 0
+            let actualPitch = isLookingUp ? pitchAngle : -pitchAngle
+            
+            // Check if we need to clamp
+            if abs(actualPitch) > maxPitchAngle {
+                // Calculate the maximum allowed Y component
+                let maxY = sin(maxPitchAngle) * (isLookingUp ? 1 : -1)
+                
+                // Create a new forward vector with clamped Y
+                let clampedForward = Vector3(
+                    currentForward.x,
+                    maxY,
+                    currentForward.z
+                ).normalized
+                
+                // Create rotation from current forward to clamped forward
+                let correctionRotation = Quaternion(from: currentForward, to: clampedForward)
+                camera.rotation = correctionRotation * camera.rotation
+                camera.rotation.normalize()
+            }
+        }
         
-        // Update camera rotation
-        camera.rotation = Quaternion(euler: Vector3(newPitch, newYaw, newRoll))
+        // Final validation - ensure the quaternion is still valid
+        if camera.rotation.x.isNaN || camera.rotation.y.isNaN || 
+           camera.rotation.z.isNaN || camera.rotation.w.isNaN ||
+           camera.rotation.length < 0.9 || camera.rotation.length > 1.1 {
+            // If final result is invalid, revert to original
+            camera.rotation = originalRotation
+            return
+        }
     }
     
     func handleKeyPress(_ key: KeyCode) {
