@@ -382,7 +382,7 @@ extension Quaternion: Codable {
         case x, y, z, w
     }
     
-    public init(from decoder: Decoder) throws {
+    public init(from decoder: any Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         let x = try container.decode(Float.self, forKey: .x)
         let y = try container.decode(Float.self, forKey: .y)
@@ -391,7 +391,7 @@ extension Quaternion: Codable {
         self.init(x: x, y: y, z: z, w: w)
     }
     
-    public func encode(to encoder: Encoder) throws {
+    public func encode(to encoder: any Encoder) throws {
         var container = encoder.container(keyedBy: CodingKeys.self)
         try container.encode(x, forKey: .x)
         try container.encode(y, forKey: .y)

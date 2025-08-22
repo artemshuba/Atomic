@@ -152,9 +152,9 @@ class MetalGraphicsDevice: GraphicsDevice {
     /// Convert Matrix3 to simd_float3x3 for Metal
     func convert(_ matrix: Matrix3) -> simd_float3x3 {
         simd_float3x3(
-            SIMD3<Float>(matrix.columns.0.x, matrix.columns.0.y, matrix.columns.0.z),
-            SIMD3<Float>(matrix.columns.1.x, matrix.columns.1.y, matrix.columns.1.z),
-            SIMD3<Float>(matrix.columns.2.x, matrix.columns.2.y, matrix.columns.2.z)
+            SIMD3<Float>(matrix.elements[0], matrix.elements[1], matrix.elements[2]),
+            SIMD3<Float>(matrix.elements[3], matrix.elements[4], matrix.elements[5]),
+            SIMD3<Float>(matrix.elements[6], matrix.elements[7], matrix.elements[8])
         )
     }
     

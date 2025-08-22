@@ -1,9 +1,17 @@
 import Foundation
 
-/// A beautiful, Swifty 3D vector type that is completely API-independent
+/// Provides comprehensive 3D vector mathematics including common operations,
+/// transformations, and utility functions for game development and 3D graphics.
 public struct Vector3: Sendable {
+    // MARK: - Properties
+    
+    /// X component of the vector
     public var x: Float
+    
+    /// Y component of the vector
     public var y: Float
+    
+    /// Z component of the vector
     public var z: Float
     
     // MARK: - Initialization
@@ -27,13 +35,6 @@ public struct Vector3: Sendable {
         self.x = value
         self.y = value
         self.z = value
-    }
-    
-    /// Create from SIMD3<Float> (for compatibility with Vertex)
-    public init(_ simd: SIMD3<Float>) {
-        self.x = simd.x
-        self.y = simd.y
-        self.z = simd.z
     }
 
     // MARK: - Common Vectors
@@ -77,7 +78,7 @@ public struct Vector3: Sendable {
     /// Normalized version of this vector
     public var normalized: Vector3 {
         let len = length
-        guard len > 0 else { return Vector3.zero }
+        guard len > Float.ulpOfOne else { return Vector3.zero }
             
         return Vector3(x / len, y / len, z / len)
     }
@@ -92,7 +93,7 @@ public struct Vector3: Sendable {
     /// Normalize this vector in place
     public mutating func normalize() {
         let len = length
-        guard len > 0 else { return }
+        guard len > Float.ulpOfOne else { return }
         
         x /= len
         y /= len
@@ -139,6 +140,30 @@ public struct Vector3: Sendable {
             Swift.max(min, Swift.min(max, y)),
             Swift.max(min, Swift.min(max, z))
         )
+    }
+    
+    /// Reflect this vector around a normal vector
+    public func reflected(around normal: Vector3) -> Vector3 {
+        let normalizedNormal = normal.normalized
+        let dotProduct = self.dot(normalizedNormal)
+        return self - 2 * dotProduct * normalizedNormal
+    }
+    
+    /// Project this vector onto another vector
+    public func projected(onto other: Vector3) -> Vector3 {
+        let normalizedOther = other.normalized
+        let dotProduct = self.dot(normalizedOther)
+        return dotProduct * normalizedOther
+    }
+    
+    /// Get the angle between this vector and another (in radians)
+    public func angle(to other: Vector3) -> Float {
+        let dotProduct = self.dot(other)
+        let magnitudes = self.length * other.length
+        guard magnitudes > Float.ulpOfOne else { return 0 }
+        
+        let clampedDot = max(-1.0, min(1.0, dotProduct / magnitudes))
+        return acos(clampedDot)
     }
 }
 
@@ -229,7 +254,7 @@ extension Vector3: Codable {
         case x, y, z
     }
     
-    public init(from decoder: Decoder) throws {
+    public init(from decoder: any Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         let x = try container.decode(Float.self, forKey: .x)
         let y = try container.decode(Float.self, forKey: .y)
@@ -237,7 +262,7 @@ extension Vector3: Codable {
         self.init(x, y, z)
     }
     
-    public func encode(to encoder: Encoder) throws {
+    public func encode(to encoder: any Encoder) throws {
         var container = encoder.container(keyedBy: CodingKeys.self)
         try container.encode(x, forKey: .x)
         try container.encode(y, forKey: .y)
@@ -270,4 +295,19 @@ public func distance(_ a: Vector3, _ b: Vector3) -> Float {
 /// Linear interpolation between two vectors
 public func lerp(_ a: Vector3, _ b: Vector3, t: Float) -> Vector3 {
     a.lerp(to: b, t: t)
+}
+
+/// Reflect a vector around a normal
+public func reflect(_ vector: Vector3, around normal: Vector3) -> Vector3 {
+    vector.reflected(around: normal)
+}
+
+/// Project a vector onto another vector
+public func project(_ vector: Vector3, onto other: Vector3) -> Vector3 {
+    vector.projected(onto: other)
+}
+
+/// Get the angle between two vectors (in radians)
+public func angle(_ a: Vector3, _ b: Vector3) -> Float {
+    a.angle(to: b)
 }

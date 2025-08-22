@@ -1,0 +1,194 @@
+# =============================================================================
+# HARDCORE ENGINE - GITIGNORE
+# =============================================================================
+
+# =============================================================================
+# XCODE & SWIFT PACKAGES
+# =============================================================================
+
+# Xcode
+*.xcodeproj/xcuserdata/
+*.xcodeproj/project.xcworkspace/xcuserdata/
+*.xcodeproj/project.xcworkspace/xcshareddata/
+*.xcworkspace/xcuserdata/
+*.xcworkspace/xcshareddata/
+
+# Swift Package Manager
+.build/
+.swiftpm/
+Packages/
+*.xcodeproj/project.xcworkspace/xcshareddata/xcswiftpm/
+*.xcworkspace/xcshareddata/xcswiftpm/
+
+# Derived Data
+DerivedData/
+*.xcodeproj/project.xcworkspace/xcshareddata/IDEWorkspaceChecks.plist
+
+# =============================================================================
+# SYSTEM FILES
+# =============================================================================
+
+# macOS
+.DS_Store
+.DS_Store?
+._*
+.Spotlight-V100
+.Trashes
+ehthumbs.db
+Thumbs.db
+
+# =============================================================================
+# BUILD & TEMPORARY FILES
+# =============================================================================
+
+# Build artifacts
+*.o
+*.pyc
+*.pyo
+*.pyd
+.Python
+*.so
+*.dylib
+*.dll
+*.exe
+*.app
+*.ipa
+*.dmg
+
+# Temporary files
+*.tmp
+*.temp
+*.swp
+*.swo
+*~
+
+# =============================================================================
+# LOGS & DEBUG
+# =============================================================================
+
+# Logs
+*.log
+*.log.*
+logs/
+log/
+
+# Debug files
+*.dSYM.zip
+*.dSYM
+
+# =============================================================================
+# USER-SPECIFIC FILES
+# =============================================================================
+
+# User settings
+*.xcuserstate
+*.xcuserdatad/
+*.xcuserdatad/UserInterfaceState.xcuserstate
+
+# Breakpoints
+*.xcbkptlist
+*.xcbreakpoint
+
+# =============================================================================
+# DEPENDENCIES & EXTERNAL
+# =============================================================================
+
+# External dependencies (if any)
+Pods/
+Carthage/
+vendor/
+
+# =============================================================================
+# IDE & EDITOR
+# =============================================================================
+
+# VSCode
+.vscode/
+*.code-workspace
+
+# JetBrains IDEs
+.idea/
+*.iml
+*.ipr
+*.iws
+
+# Vim
+*.swp
+*.swo
+
+# =============================================================================
+# TESTING & COVERAGE
+# =============================================================================
+
+# Test results
+test-results/
+coverage/
+*.coverage
+*.lcov
+
+# =============================================================================
+# ASSETS & RESOURCES (if needed)
+# =============================================================================
+
+# Large binary files (uncomment if needed)
+# *.psd
+# *.ai
+# *.sketch
+# *.blend
+# *.fbx
+# *.obj
+# *.dae
+# *.3ds
+# *.max
+
+# =============================================================================
+# ENVIRONMENT & CONFIG
+# =============================================================================
+
+# Environment variables
+.env
+.env.local
+.env.*.local
+
+# Configuration files with secrets
+config.json
+secrets.json
+*.key
+*.pem
+*.p12
+
+# =============================================================================
+# BACKUP & ARCHIVE
+# =============================================================================
+
+# Backup files
+*.bak
+*.backup
+*.old
+*.orig
+
+# Archives
+*.zip
+*.tar.gz
+*.rar
+*.7z
+
+# =============================================================================
+# GIT
+# =============================================================================
+
+# Git
+.git/
+.gitignore~
+.gitattributes~
+
+# =============================================================================
+# CUSTOM PROJECT FILES
+# =============================================================================
+
+# Project-specific ignores
+# Add any project-specific files here
+
+# =============================================================================
+# END OF GITIGNORE
+# =============================================================================
