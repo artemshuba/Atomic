@@ -1,13 +1,14 @@
 import Foundation
+import HardcoreCore
 
 /// Abstract camera controller protocol
 /// Defines how camera responds to input and updates over time
-protocol CameraController {
+public protocol CameraController: SceneComponent {
     /// The camera this controller manages
     var camera: Camera { get }
     
-    /// Update camera based on input and time
-    func update(deltaTime: Float, input: InputManager)
+    /// Update camera.
+    func update(deltaTime: Float, context: SceneContext)
     
     /// Handle mouse movement (for look controls)
     func handleMouseMovement(deltaX: Float, deltaY: Float)
@@ -18,7 +19,7 @@ protocol CameraController {
 }
 
 /// Key codes for camera input
-enum KeyCode {
+public enum KeyCode {
     case w, a, s, d
     case space, shift
     case escape

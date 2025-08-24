@@ -4,6 +4,8 @@ import HardcoreCore
 /// First-person camera controller for FPS-style games
 /// Provides mouse look and WASD movement controls
 class FirstPersonCameraController: CameraController {
+    var id: UUID = UUID()
+    
     // MARK: - Properties
     
     /// The camera this controller manages
@@ -38,7 +40,11 @@ class FirstPersonCameraController: CameraController {
     
     // MARK: - CameraController Protocol
     
-    func update(deltaTime: Float, input: InputManager) {
+    func setup(withContext context: SceneContext) {
+        
+    }
+    
+    func update(deltaTime: Float, context: SceneContext) {
         updateMovement(deltaTime: deltaTime)
     }
     

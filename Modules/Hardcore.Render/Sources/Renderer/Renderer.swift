@@ -3,7 +3,6 @@ import MetalKit
 import HardcoreCore
 
 /// Abstract renderer interface for cross-platform rendering
-/// This allows the engine to work with any rendering backend (Metal, OpenGL, Vulkan, DirectX)
 protocol GraphicsRenderer {
     /// Draw the current scene
     func draw(in view: MTKView)
