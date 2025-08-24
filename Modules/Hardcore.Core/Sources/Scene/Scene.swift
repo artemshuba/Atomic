@@ -13,11 +13,15 @@ public class Scene {
 
     }
 
-    public func addComponent<T: SceneComponent>(_ component: T) {
+    public init(with components: any SceneComponent...) {
+        addComponents(components)
+    }
+    
+    public func addComponent(_ component: SceneComponent) {
         context.addComponent(component)
     }
     
-    public func addComponents<T: SceneComponent>(_ components: [T]) {
+    public func addComponents(_ components: [any SceneComponent]) {
         for component in components {
             addComponent(component)
         }
@@ -57,3 +61,4 @@ public class Scene {
         self.geometry = geometry
     }
 }
+

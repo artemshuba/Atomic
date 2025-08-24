@@ -11,7 +11,7 @@ import SwiftUI
 struct DemoApp: App {
     var body: some SwiftUI.Scene {
         WindowGroup {
-            ContentView()
+            MainView()
         }
     }
 }

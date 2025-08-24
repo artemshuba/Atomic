@@ -14,8 +14,6 @@ import HardcoreInput
 import HardcoreMetal
 
 public struct MetalView: NSViewRepresentable {
-//    typealias NSViewType = MTKView
-    
     let engine: Engine
     let onReady: (() -> Void)?
     
@@ -55,9 +53,7 @@ public struct MetalView: NSViewRepresentable {
             view.enableSetNeedsDisplay = false
             view.isPaused = false
             view.delegate = self
-            
-            self.inputManager = engine.currentScene.component(ofType: InputManager.self)
-            
+
             // Notify that view is ready
             onReady?()
         }
@@ -79,14 +75,18 @@ public struct MetalView: NSViewRepresentable {
         // MARK: - Input Handling
         
         func handleKeyPress(_ key: String) {
+            // TODO: cache
+            let inputManager = engine.scene?.component(ofType: InputManager.self)
             inputManager?.handleKeyPress(key)
         }
         
         func handleKeyRelease(_ key: String) {
+            let inputManager = engine.scene?.component(ofType: InputManager.self)
             inputManager?.handleKeyRelease(key)
         }
         
         func handleMouseMovement(deltaX: Float, deltaY: Float) {
+            let inputManager = engine.scene?.component(ofType: InputManager.self)
             inputManager?.handleMouseMovement(deltaX: deltaX, deltaY: deltaY)
         }
     }

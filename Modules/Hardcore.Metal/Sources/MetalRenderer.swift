@@ -101,10 +101,10 @@ public class MetalRenderer: GraphicsRenderer {
               let renderPassDescriptor = view.currentRenderPassDescriptor else { return }
         
         // Log camera and map positions every frame
-        guard let camera = scene.component(ofType: Camera.self) else { return }
-        print("Camera position: \(camera.position)")
-        print("Camera rotation: \(camera.rotation)")
-        print("Camera forward: \(camera.forward)")
+        let camera = scene.component(ofType: Camera.self)
+//        print("Camera position: \(camera.position)")
+//        print("Camera rotation: \(camera.rotation)")
+//        print("Camera forward: \(camera.forward)")
         
         // Log map bounds and center if we have geometry
 //        if !scene.geometry.isEmpty {
@@ -131,7 +131,7 @@ public class MetalRenderer: GraphicsRenderer {
             let mesh = geometry.mesh
             
             // Calculate MVP matrix
-            let mvp = camera.viewProjectionMatrix * geometry.transform.matrix
+            let mvp = (camera?.viewProjectionMatrix ?? .identity) * geometry.transform.matrix
             let normalMatrix = geometry.transform.normalMatrix
             
             // Update uniform buffer

@@ -7,7 +7,6 @@ import HardcoreCore
 /// Main engine class that coordinates all systems
 /// This class is completely platform-agnostic and doesn't know about Metal, OpenGL, etc.
 public class Engine {
-    private let scene: Scene
     private let renderer: GraphicsRenderer
     
     // Timestep management
@@ -16,17 +15,36 @@ public class Engine {
     private let fixedTimestep: CFTimeInterval = 1.0 / 60.0  // 60 FPS for physics
     private let maxDeltaTime: CFTimeInterval = 1.0 / 30.0   // Cap at 30 FPS minimum
     
+    
+    // MARK: - Public Accessors
+    
+    /// Get the current scene
+    public private(set) var scene: Scene?
+    
+    /// Get the current renderer
+    public var currentRenderer: GraphicsRenderer {
+        renderer
+    }
+    
+    /// Get the graphics device from the renderer
+    public var graphicsDevice: GraphicsDevice {
+        renderer.graphicsDevice
+    }
+    
     /// Initialize engine with abstract renderer and scene
     /// The app is responsible for creating the concrete renderer (Metal, OpenGL, etc.)
-    public init(renderer: GraphicsRenderer, scene: Scene) {
+    public init(renderer: GraphicsRenderer) {
         self.renderer = renderer
-        self.scene = scene
-        
-        // Set the scene in the renderer
-        self.renderer.setScene(scene)
         
         // Initialize time
         lastUpdateTime = CACurrentMediaTime()
+    }
+    
+    public func setScene(_ scene: Scene) {
+        scene.setup()
+        
+        self.scene = scene
+        self.renderer.setScene(scene)
     }
     
     /// Update game logic with variable timestep (clamped)
@@ -35,7 +53,7 @@ public class Engine {
         let clampedDeltaTime = min(deltaTime, maxDeltaTime)
         
         // Update scene logic
-        scene.update(deltaTime: Float(clampedDeltaTime))
+        scene?.update(deltaTime: Float(clampedDeltaTime))
         
         // Accumulate time for fixed timestep physics
         accumulatedTime += clampedDeltaTime
@@ -51,15 +69,4 @@ public class Engine {
     public func render(in view: MTKView) {
         renderer.draw(in: view)
     }
-    
-    // MARK: - Public Accessors
-    
-    /// Get the current scene
-    public var currentScene: Scene { scene }
-    
-    /// Get the current renderer
-    public var currentRenderer: GraphicsRenderer { renderer }
-    
-    /// Get the graphics device from the renderer
-    public var graphicsDevice: GraphicsDevice { renderer.graphicsDevice }
 }
