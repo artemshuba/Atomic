@@ -9,6 +9,9 @@ import SwiftUI
 import AppKit
 import HardcoreCore
 import HardcoreRender
+import HardcoreMetal
+import HardcoreEngine
+import HardcoreInput
 
 struct ContentView: View {
     @State private var engine: Engine?

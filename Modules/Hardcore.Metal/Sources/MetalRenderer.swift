@@ -20,7 +20,7 @@ protocol Renderer {
 
 /// Metal-specific renderer implementation
 /// This renderer uses MetalGraphicsDevice for all graphics operations
-class MetalRenderer: GraphicsRenderer {
+public class MetalRenderer: GraphicsRenderer {
     private let metalGraphicsDevice: MetalGraphicsDevice
     private var scene: Scene?
     
@@ -30,9 +30,11 @@ class MetalRenderer: GraphicsRenderer {
     private let depthStencilState: MTLDepthStencilState
     private let uniformBuffer: MTLBuffer
     
-    var graphicsDevice: GraphicsDevice { return metalGraphicsDevice }
+    public var graphicsDevice: GraphicsDevice {
+        metalGraphicsDevice
+    }
     
-    init(device: MetalGraphicsDevice) throws {
+    public init(device: MetalGraphicsDevice) throws {
         self.metalGraphicsDevice = device
         
         // Get the underlying Metal device
@@ -89,11 +91,11 @@ class MetalRenderer: GraphicsRenderer {
     
     // MARK: - Renderer Protocol Implementation
     
-    func setScene(_ scene: Scene) {
+    public func setScene(_ scene: Scene) {
         self.scene = scene
     }
     
-    func draw(in view: MTKView) {
+    public func draw(in view: MTKView) {
         guard let scene = scene,
               let drawable = view.currentDrawable,
               let renderPassDescriptor = view.currentRenderPassDescriptor else { return }

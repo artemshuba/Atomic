@@ -3,28 +3,17 @@ import Metal
 import HardcoreRender
 
 /// Type-safe Metal backend container
-/// This provides direct access to Metal types without casting
-struct MetalBackend {
-    let graphicsDevice: GraphicsDevice
-    let renderer: GraphicsRenderer
-    let metalDevice: MTLDevice
-    
-    // Convenience accessors for Metal-specific types
-    var metalRenderer: MetalRenderer { 
-        return renderer as! MetalRenderer 
-    }
-    
-    var metalGraphicsDevice: MetalGraphicsDevice { 
-        return graphicsDevice as! MetalGraphicsDevice 
-    }
+public struct MetalBackend {
+    public let graphicsDevice: MetalGraphicsDevice
+    public let renderer: MetalRenderer
 }
 
 /// Factory for creating graphics backends
 /// This allows the app to choose which graphics API to use
-enum GraphicsBackendFactory {
+public enum GraphicsBackendFactory {
     
     /// Create a Metal backend
-    static func createMetalBackend() throws -> MetalBackend {
+    public static func createMetalBackend() throws -> MetalBackend {
         // Create Metal device
         guard let metalDevice = MTLCreateSystemDefaultDevice() else {
             throw GraphicsBackendError.failedToCreateMetalDevice
@@ -38,12 +27,9 @@ enum GraphicsBackendFactory {
         
         return MetalBackend(
             graphicsDevice: graphicsDevice,
-            renderer: renderer,
-            metalDevice: metalDevice
+            renderer: renderer
         )
     }
-    
-
 }
 
 // MARK: - Errors

@@ -6,7 +6,7 @@ import HardcoreCore
 
 /// Main engine class that coordinates all systems
 /// This class is completely platform-agnostic and doesn't know about Metal, OpenGL, etc.
-class Engine {
+public class Engine {
     private let scene: Scene
     private let renderer: GraphicsRenderer
     
@@ -18,7 +18,7 @@ class Engine {
     
     /// Initialize engine with abstract renderer and scene
     /// The app is responsible for creating the concrete renderer (Metal, OpenGL, etc.)
-    init(renderer: GraphicsRenderer, scene: Scene) {
+    public init(renderer: GraphicsRenderer, scene: Scene) {
         self.renderer = renderer
         self.scene = scene
         
@@ -30,7 +30,7 @@ class Engine {
     }
     
     /// Update game logic with variable timestep (clamped)
-    func update(deltaTime: CFTimeInterval) {
+    public func update(deltaTime: CFTimeInterval) {
         // Clamp delta time to prevent spiral of death
         let clampedDeltaTime = min(deltaTime, maxDeltaTime)
         
@@ -48,18 +48,18 @@ class Engine {
     }
     
     /// Render the current frame
-    func render(in view: MTKView) {
+    public func render(in view: MTKView) {
         renderer.draw(in: view)
     }
     
     // MARK: - Public Accessors
     
     /// Get the current scene
-    var currentScene: Scene { scene }
+    public var currentScene: Scene { scene }
     
     /// Get the current renderer
-    var currentRenderer: GraphicsRenderer { renderer }
+    public var currentRenderer: GraphicsRenderer { renderer }
     
     /// Get the graphics device from the renderer
-    var graphicsDevice: GraphicsDevice { renderer.graphicsDevice }
+    public var graphicsDevice: GraphicsDevice { renderer.graphicsDevice }
 }

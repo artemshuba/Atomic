@@ -2,7 +2,7 @@ import Foundation
 import Metal
 import HardcoreCore
 
-/// Abstract graphics device interface for cross-platform rendering
+/// Abstract graphics device interface for cross-platform rendering.
 public protocol GraphicsDevice {
     /// Create a texture from image data
     func createTexture(from data: Data, width: Int, height: Int) -> Texture
@@ -29,13 +29,13 @@ public protocol RenderCommand {
 }
 
 /// Draw mesh command
-struct DrawMeshCommand: RenderCommand {
-    let mesh: Mesh
-    let material: Material?
-    let transform: Matrix4
-    
-    func execute(device: GraphicsDevice) {
-        // This will be implemented by concrete backends
-        // For now, it's a placeholder
-    }
-}
+//struct DrawMeshCommand: RenderCommand {
+//    let mesh: Mesh
+//    let material: Material?
+//    let transform: Matrix4
+//    
+//    func execute(device: GraphicsDevice) {
+//        // This will be implemented by concrete backends
+//        // For now, it's a placeholder
+//    }
+//}

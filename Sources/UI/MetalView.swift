@@ -9,19 +9,22 @@ import SwiftUI
 import MetalKit
 import QuartzCore
 import HardcoreCore
+import HardcoreEngine
+import HardcoreInput
+import HardcoreMetal
 
-struct MetalView: NSViewRepresentable { // use UIViewRepresentable on iOS
-    typealias NSViewType = MTKView
+public struct MetalView: NSViewRepresentable {
+//    typealias NSViewType = MTKView
     
     let engine: Engine
     let onReady: (() -> Void)?
     
-    init(engine: Engine, onReady: (() -> Void)? = nil) {
+    public init(engine: Engine, onReady: (() -> Void)? = nil) {
         self.engine = engine
         self.onReady = onReady
     }
     
-    final class Coordinator: NSObject, MTKViewDelegate {
+    public final class Coordinator: NSObject, MTKViewDelegate {
         private let engine: Engine
         private var inputManager: InputManager?
         private let onReady: (() -> Void)?
@@ -59,8 +62,8 @@ struct MetalView: NSViewRepresentable { // use UIViewRepresentable on iOS
             onReady?()
         }
 
-        func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {}
-        func draw(in view: MTKView) { 
+        public func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {}
+        public func draw(in view: MTKView) {
             // Calculate delta time
             let currentTime = CACurrentMediaTime()
             let deltaTime = currentTime - lastFrameTime
@@ -88,9 +91,11 @@ struct MetalView: NSViewRepresentable { // use UIViewRepresentable on iOS
         }
     }
 
-    func makeCoordinator() -> Coordinator { Coordinator(engine: engine, onReady: onReady) }
+    public func makeCoordinator() -> Coordinator {
+        Coordinator(engine: engine, onReady: onReady)
+    }
 
-    func makeNSView(context: Context) -> MTKView {
+    public func makeNSView(context: Context) -> MTKView {
         let v = MTKView(frame: .zero)
         context.coordinator.configure(view: v)
         
@@ -103,7 +108,7 @@ struct MetalView: NSViewRepresentable { // use UIViewRepresentable on iOS
         return v
     }
 
-    func updateNSView(_ nsView: MTKView, context: Context) {}
+    public func updateNSView(_ nsView: MTKView, context: Context) {}
 }
 
 // MARK: - Input Handling View

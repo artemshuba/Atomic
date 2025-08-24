@@ -1,6 +1,6 @@
 
 /// Shader types supported by the graphics device
-public enum ShaderType {
+public enum ShaderType: Sendable {
     case vertex
     case fragment
     case compute

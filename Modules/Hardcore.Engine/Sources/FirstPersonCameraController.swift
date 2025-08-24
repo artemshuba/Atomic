@@ -1,24 +1,23 @@
 import Foundation
 import HardcoreCore
 import HardcoreRender
+import HardcoreInput
 
 /// First-person camera controller for FPS-style games
 /// Provides mouse look and WASD movement controls
-class FirstPersonCameraController: CameraController {
+public class FirstPersonCameraController: CameraController {
     private var inputManager: InputManager?
-    
-    let id = UUID()
     
     // MARK: - Properties
     
     /// The camera this controller manages
-    let camera: Camera
+    public let camera: Camera
     
     /// Mouse sensitivity for look controls
     var mouseSensitivity: Float = 0.002
     
     /// Movement speed in units per second
-    var movementSpeed: Float = 10.0
+    var movementSpeed: Float = 120.0
     
     /// Whether to constrain vertical look (prevent flipping upside down)
     var constrainPitch: Bool = true
@@ -37,11 +36,11 @@ class FirstPersonCameraController: CameraController {
     
     // MARK: - Initialization
     
-    init(camera: Camera) {
+    public init(camera: Camera) {
         self.camera = camera
     }
     
-    func setup(withContext context: SceneContext) {
+    public func setup(withContext context: SceneContext) {
         self.inputManager = context.component(ofType: InputManager.self)
         
         // TODO: make it event based, so that multiple components could subscribe to this
@@ -52,15 +51,19 @@ class FirstPersonCameraController: CameraController {
         self.inputManager?.onKeyReleased = { [weak self] key in
             self?.handleKeyRelease(key)
         }
+        
+        self.inputManager?.onMouseMoved = { [weak self] deltaX, deltaY in
+            self?.handleMouseMovement(deltaX: deltaX, deltaY: deltaY)
+        }
     }
     
     // MARK: - CameraController Protocol
     
-    func update(deltaTime: Float, context: SceneContext) {
+    public func update(deltaTime: Float, context: SceneContext) {
         updateMovement(deltaTime: deltaTime)
     }
     
-    func handleMouseMovement(deltaX: Float, deltaY: Float) {
+    public func handleMouseMovement(deltaX: Float, deltaY: Float) {
         // Ignore very small movements to prevent jitter
         let minDelta: Float = 0.001
         if abs(deltaX) < minDelta && abs(deltaY) < minDelta {
@@ -147,7 +150,7 @@ class FirstPersonCameraController: CameraController {
         }
     }
     
-    func handleKeyPress(_ key: KeyCode) {
+    public func handleKeyPress(_ key: KeyCode) {
         switch key {
         case .w:
             moveForward = true
@@ -166,7 +169,7 @@ class FirstPersonCameraController: CameraController {
         }
     }
     
-    func handleKeyRelease(_ key: KeyCode) {
+    public func handleKeyRelease(_ key: KeyCode) {
         switch key {
         case .w:
             moveForward = false

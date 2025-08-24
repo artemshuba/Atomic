@@ -1,19 +1,19 @@
 import Foundation
-import Metal
+@preconcurrency import Metal
 import MetalKit
 import simd
 import HardcoreCore
 import HardcoreRender
 
 /// Metal-specific implementation of GraphicsDevice
-class MetalGraphicsDevice: GraphicsDevice {
+public class MetalGraphicsDevice: GraphicsDevice {
     private let device: MTLDevice
     private let commandQueue: MTLCommandQueue
     private var currentCommandBuffer: MTLCommandBuffer?
     private var currentRenderPassDescriptor: MTLRenderPassDescriptor?
     
     // Expose the Metal device for Metal-specific operations
-    var metalDevice: MTLDevice? { return device }
+    public var metalDevice: MTLDevice? { device }
     
     init(device: MTLDevice) throws {
         self.device = device
@@ -25,7 +25,7 @@ class MetalGraphicsDevice: GraphicsDevice {
     
     // MARK: - GraphicsDevice Implementation
     
-    func createTexture(from data: Data, width: Int, height: Int) -> Texture {
+    public func createTexture(from data: Data, width: Int, height: Int) -> Texture {
         let descriptor = MTLTextureDescriptor.texture2DDescriptor(
             pixelFormat: .rgba8Unorm,
             width: width,
@@ -45,35 +45,23 @@ class MetalGraphicsDevice: GraphicsDevice {
         return MetalTexture(texture: texture)
     }
     
-    func createShader(from source: String, type: ShaderType) -> Shader {
-        let metalType: MTLFunctionType
-        switch type {
-        case .vertex:
-            metalType = .vertex
-        case .fragment:
-            metalType = .fragment
-        case .compute:
-            metalType = .kernel
-        }
-        
-        do {
-            guard let library = try device.makeDefaultLibrary() else {
-                return MetalShader.invalid
-            }
-            guard let function = library.makeFunction(name: source) else {
-                return MetalShader.invalid
-            }
-            return MetalShader(function: function, type: type)
-        } catch {
+    public func createShader(from source: String, type: ShaderType) -> Shader {
+        guard let library = device.makeDefaultLibrary() else {
             return MetalShader.invalid
         }
+        guard let function = library.makeFunction(name: source) else {
+            return MetalShader.invalid
+        }
+        return MetalShader(function: function, type: type)
     }
     
     // MARK: - Private Buffer Creation Methods
     
     private func createVertexBuffer<T>(from data: [T]) -> MTLBuffer? {
-        let size = data.count * MemoryLayout<T>.stride
-        return device.makeBuffer(bytes: data, length: size, options: [])
+        data.withUnsafeBytes { bufferPtr in
+            guard let base = bufferPtr.baseAddress else { return nil }
+            return device.makeBuffer(bytes: base, length: bufferPtr.count, options: [])
+        }
     }
     
     private func createIndexBuffer(from indices: [UInt32]) -> MTLBuffer? {
@@ -100,23 +88,23 @@ class MetalGraphicsDevice: GraphicsDevice {
         return (vertexBuffer: vertexBuffer, indexBuffer: indexBuffer)
     }
     
-    func beginFrame() {
+    public func beginFrame() {
         currentCommandBuffer = commandQueue.makeCommandBuffer()
         currentRenderPassDescriptor = MTLRenderPassDescriptor()
     }
     
-    func endFrame() {
+    public func endFrame() {
         currentCommandBuffer?.commit()
         currentCommandBuffer = nil
         currentRenderPassDescriptor = nil
     }
     
-    func clear(color: Vector4) {
+    public func clear(color: Vector4) {
         // Metal handles clearing through render pass descriptor
         // This will be implemented when we add render target support
     }
     
-    func submit(_ commands: [RenderCommand]) {
+    public func submit(_ commands: [RenderCommand]) {
         // Execute all render commands
         for command in commands {
             command.execute(device: self)
@@ -168,7 +156,7 @@ class MetalGraphicsDevice: GraphicsDevice {
 // MARK: - Metal-Specific Implementations
 
 /// Metal texture implementation
-class MetalTexture: Texture {
+final class MetalTexture: Texture {
     let texture: MTLTexture?
     
     var width: Int { return texture?.width ?? 0 }
@@ -184,7 +172,7 @@ class MetalTexture: Texture {
 }
 
 /// Metal shader implementation
-class MetalShader: Shader {
+final class MetalShader: Shader, Sendable {
     let function: MTLFunction?
     let type: ShaderType
     
@@ -226,3 +214,4 @@ struct MetalVertex {
     var normal: SIMD3<Float>   // Surface normal
     var uv: SIMD2<Float>       // Texture coordinates (UV)
 }
+

@@ -1,66 +1,53 @@
 import Foundation
-import HardcoreRender
 import HardcoreCore
 
 /// Manages all input handling (keyboard, mouse) for the engine
-class InputManager: SceneComponent {
-    let id = UUID()
-    
+public class InputManager: SceneComponent {
     // MARK: - Properties
-    
-    /// Reference to the current camera controller
-//    private var cameraController: CameraController?
     
     /// Track which keys are currently pressed
     private var pressedKeys: Set<String> = []
     
-    var onKeyPressed: ((KeyCode) -> Void)?
-    var onKeyReleased: ((KeyCode) -> Void)?
+    public var onKeyPressed: ((KeyCode) -> Void)?
+    public var onKeyReleased: ((KeyCode) -> Void)?
+    public var onMouseMoved: ((Float, Float) -> Void)?
     
     // MARK: - Initialization
     
-    init(/*cameraController: CameraController? = nil*/) {
-//        self.cameraController = cameraController
-    }
-    
-    /// Set the active camera controller
-    func setCameraController(_ controller: CameraController) {
-//        self.cameraController = controller
+    public init() {
     }
     
     // MARK: - Input Handling
     
     /// Handle key press event
-    func handleKeyPress(_ key: String) {
+    public func handleKeyPress(_ key: String) {
         pressedKeys.insert(key.lowercased())
         
         // Convert string key to KeyCode and forward to camera controller
         let keyCode = stringToKeyCode(key.lowercased())
-//        cameraController?.handleKeyPress(keyCode)
         onKeyPressed?(keyCode)
     }
     
     /// Handle key release event
-    func handleKeyRelease(_ key: String) {
+    public func handleKeyRelease(_ key: String) {
         pressedKeys.remove(key.lowercased())
         
         // Convert string key to KeyCode and forward to camera controller
         let keyCode = stringToKeyCode(key.lowercased())
-//        cameraController?.handleKeyRelease(keyCode)
         onKeyReleased?(keyCode)
     }
     
     /// Handle mouse movement
-    func handleMouseMovement(deltaX: Float, deltaY: Float) {
-//        cameraController?.handleMouseMovement(deltaX: deltaX, deltaY: deltaY)
+    public func handleMouseMovement(deltaX: Float, deltaY: Float) {
+        onMouseMoved?(deltaX, deltaY)
     }
     
     /// Update input (call every frame)
-    func update(deltaTime: Float, context: SceneContext) {
-//        cameraController?.update(deltaTime: deltaTime, context: context)
+    public func update(deltaTime: Float, context: SceneContext) {
+
     }
     
-    func setup(withContext context: HardcoreCore.SceneContext) {
+    public func setup(withContext context: HardcoreCore.SceneContext) {
         
     }
     
@@ -83,17 +70,17 @@ class InputManager: SceneComponent {
     // MARK: - Utility Methods
     
     /// Check if a specific key is currently pressed
-    func isKeyPressed(_ key: String) -> Bool {
+    public func isKeyPressed(_ key: String) -> Bool {
         pressedKeys.contains(key.lowercased())
     }
     
     /// Get all currently pressed keys
-    var currentPressedKeys: Set<String> {
+    public var currentPressedKeys: Set<String> {
         pressedKeys
     }
     
     /// Clear all pressed keys (useful for resetting input state)
-    func clearAllKeys() {
+    public func clearAllKeys() {
         pressedKeys.removeAll()
     }
 }
