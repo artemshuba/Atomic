@@ -1,6 +1,6 @@
 import Foundation
 
-/// Represents geometry in the scene with all necessary data for rendering and physics
+/// Represents geometry in the scene with all necessary data for rendering and physics.
 public struct SceneGeometry {
     public var mesh: Mesh
     public var material: Material

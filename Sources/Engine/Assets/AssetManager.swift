@@ -1,4 +1,6 @@
 import Foundation
+import HardcoreRender
+import HardcoreCore
 
 /// Manages loading and caching of all game assets (meshes, textures, shaders)
 /// This class is completely graphics API agnostic
@@ -38,21 +40,7 @@ class AssetManager {
         
         return mesh
     }
-    
-    /// Load BSP map and return scene objects
-    func loadBspMap(from fileName: String) async throws -> [SceneObject] {
-        // Remove .bsp extension since BSPLoader.loadMap expects filename without extension
-        let fileNameWithoutExtension = String(fileName.dropLast(4))
-        
-        // Create BSPLoader with graphics device
-        let bspLoader = BSPLoader(graphicsDevice: graphicsDevice)
-        
-        // Load and convert BSP to SceneObjects
-        let objects = try await bspLoader.load(from: fileNameWithoutExtension)
-        
-        return objects
-    }
-    
+
     // MARK: - Texture Loading
     
     /// Load a texture from file name, returns cached version if already loaded

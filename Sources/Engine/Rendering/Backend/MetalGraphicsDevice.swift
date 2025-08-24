@@ -3,6 +3,7 @@ import Metal
 import MetalKit
 import simd
 import HardcoreCore
+import HardcoreRender
 
 /// Metal-specific implementation of GraphicsDevice
 class MetalGraphicsDevice: GraphicsDevice {

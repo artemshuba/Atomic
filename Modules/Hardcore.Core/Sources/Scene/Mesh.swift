@@ -46,11 +46,4 @@ public struct Mesh {
         let (min, max) = boundingBox
         return max - min
     }
-    
-    /// Calculate optimal scale to fit mesh in viewport
-    public var optimalScale: Float {
-        let maxDimension = max(size.x, max(size.y, size.z))
-        let targetSize: Float = 4.0 // Scale to fit in [-2, 2] cube
-        return maxDimension > 0 ? targetSize / maxDimension : 1.0
-    }
 }

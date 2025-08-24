@@ -1,5 +1,6 @@
 import Foundation
 import Metal
+import HardcoreRender
 
 /// Type-safe Metal backend container
 /// This provides direct access to Metal types without casting

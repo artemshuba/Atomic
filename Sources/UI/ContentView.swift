@@ -8,6 +8,7 @@
 import SwiftUI
 import AppKit
 import HardcoreCore
+import HardcoreRender
 
 struct ContentView: View {
     @State private var engine: Engine?
@@ -42,7 +43,16 @@ struct ContentView: View {
             
             // Create scene with camera
             let camera = Camera(position: Vector3(224, 1100, -1140), rotation: Quaternion.identity)
-            let scene = Scene(camera: camera)
+            let cameraController = FirstPersonCameraController(camera: camera)
+            let scene = Scene(/*camera: camera*/)
+            let inputManager = InputManager()
+            
+            scene.addComponent(inputManager)
+            scene.addComponent(camera)
+            scene.addComponent(cameraController)
+            
+            // TODO: move to inside Engine or Renderer
+            scene.setup()
             
             // Create engine
             let engine = Engine(renderer: metalBackend.renderer, scene: scene)
@@ -63,7 +73,7 @@ struct ContentView: View {
             print("Successfully loaded BSP map: \(sceneGeometry.count) geometry pieces")
             
             // Load geometry into scene (Scene creates SpatialIndex automatically)
-            engine.currentScene.loadGeometry(sceneGeometry)
+            engine.currentScene.addGeometry(sceneGeometry)
             
             print("Successfully loaded geometry into scene with spatial indexing")
             

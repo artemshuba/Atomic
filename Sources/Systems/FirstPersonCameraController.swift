@@ -1,10 +1,13 @@
 import Foundation
 import HardcoreCore
+import HardcoreRender
 
 /// First-person camera controller for FPS-style games
 /// Provides mouse look and WASD movement controls
 class FirstPersonCameraController: CameraController {
-    var id: UUID = UUID()
+    private var inputManager: InputManager?
+    
+    let id = UUID()
     
     // MARK: - Properties
     
@@ -38,11 +41,20 @@ class FirstPersonCameraController: CameraController {
         self.camera = camera
     }
     
-    // MARK: - CameraController Protocol
-    
     func setup(withContext context: SceneContext) {
+        self.inputManager = context.component(ofType: InputManager.self)
         
+        // TODO: make it event based, so that multiple components could subscribe to this
+        self.inputManager?.onKeyPressed = { [weak self] key in
+            self?.handleKeyPress(key)
+        }
+        
+        self.inputManager?.onKeyReleased = { [weak self] key in
+            self?.handleKeyRelease(key)
+        }
     }
+    
+    // MARK: - CameraController Protocol
     
     func update(deltaTime: Float, context: SceneContext) {
         updateMovement(deltaTime: deltaTime)

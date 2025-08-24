@@ -3,7 +3,7 @@ import MetalKit
 import HardcoreCore
 
 /// Abstract renderer interface for cross-platform rendering
-protocol GraphicsRenderer {
+public protocol GraphicsRenderer {
     /// Draw the current scene
     func draw(in view: MTKView)
     
@@ -19,7 +19,7 @@ class GenericRenderer<T: GraphicsDevice>: GraphicsRenderer {
     private let device: T
     private var scene: Scene?
     
-    var graphicsDevice: GraphicsDevice { return device }
+    var graphicsDevice: GraphicsDevice { device }
     
     init(device: T) {
         self.device = device
@@ -52,16 +52,16 @@ class GenericRenderer<T: GraphicsDevice>: GraphicsRenderer {
         var commands: [RenderCommand] = []
         
         // Create draw commands for each object in the scene
-        for object in scene.allObjects {
-            guard let mesh = object.mesh else { continue }
-            
-            let command = DrawMeshCommand(
-                mesh: mesh,
-                material: object.materials.first ?? Material.default,
-                transform: object.transform.matrix
-            )
-            commands.append(command)
-        }
+//        for object in scene.components(ofType: MeshObject.self) {
+//            guard let mesh = object.mesh else { continue }
+//            
+//            let command = DrawMeshCommand(
+//                mesh: mesh,
+//                material: object.materials.first,
+//                transform: object.transform.matrix
+//            )
+//            commands.append(command)
+//        }
         
         return commands
     }

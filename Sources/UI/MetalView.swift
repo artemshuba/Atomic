@@ -8,6 +8,7 @@
 import SwiftUI
 import MetalKit
 import QuartzCore
+import HardcoreCore
 
 struct MetalView: NSViewRepresentable { // use UIViewRepresentable on iOS
     typealias NSViewType = MTKView
@@ -22,6 +23,7 @@ struct MetalView: NSViewRepresentable { // use UIViewRepresentable on iOS
     
     final class Coordinator: NSObject, MTKViewDelegate {
         private let engine: Engine
+        private var inputManager: InputManager?
         private let onReady: (() -> Void)?
         private var lastMousePosition: CGPoint = .zero
         private var lastFrameTime: CFTimeInterval = 0
@@ -51,6 +53,8 @@ struct MetalView: NSViewRepresentable { // use UIViewRepresentable on iOS
             view.isPaused = false
             view.delegate = self
             
+            self.inputManager = engine.currentScene.component(ofType: InputManager.self)
+            
             // Notify that view is ready
             onReady?()
         }
@@ -72,15 +76,15 @@ struct MetalView: NSViewRepresentable { // use UIViewRepresentable on iOS
         // MARK: - Input Handling
         
         func handleKeyPress(_ key: String) {
-            engine.currentScene.inputManager.handleKeyPress(key)
+            inputManager?.handleKeyPress(key)
         }
         
         func handleKeyRelease(_ key: String) {
-            engine.currentScene.inputManager.handleKeyRelease(key)
+            inputManager?.handleKeyRelease(key)
         }
         
         func handleMouseMovement(deltaX: Float, deltaY: Float) {
-            engine.currentScene.inputManager.handleMouseMovement(deltaX: deltaX, deltaY: deltaY)
+            inputManager?.handleMouseMovement(deltaX: deltaX, deltaY: deltaY)
         }
     }
 

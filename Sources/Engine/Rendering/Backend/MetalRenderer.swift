@@ -9,6 +9,7 @@ import Foundation
 import Metal
 import MetalKit
 import HardcoreCore
+import HardcoreRender
 
 /// Abstract renderer protocol - engine can work with any renderer implementation
 protocol Renderer {
@@ -98,19 +99,19 @@ class MetalRenderer: GraphicsRenderer {
               let renderPassDescriptor = view.currentRenderPassDescriptor else { return }
         
         // Log camera and map positions every frame
-        let camera = scene.camera
+        guard let camera = scene.component(ofType: Camera.self) else { return }
         print("Camera position: \(camera.position)")
         print("Camera rotation: \(camera.rotation)")
         print("Camera forward: \(camera.forward)")
         
         // Log map bounds and center if we have geometry
-        if !scene.geometry.isEmpty {
-            let firstGeometry = scene.geometry[0]
-            let bounds = firstGeometry.bounds
-            let center = bounds.center
-            print("Map bounds: min(\(bounds.min.x), \(bounds.min.y), \(bounds.min.z)) max(\(bounds.max.x), \(bounds.max.y), \(bounds.max.z))")
-            print("Map center: \(center)")
-        }
+//        if !scene.geometry.isEmpty {
+//            let firstGeometry = scene.geometry[0]
+//            let bounds = firstGeometry.bounds
+//            let center = bounds.center
+//            print("Map bounds: min(\(bounds.min.x), \(bounds.min.y), \(bounds.min.z)) max(\(bounds.max.x), \(bounds.max.y), \(bounds.max.z))")
+//            print("Map center: \(center)")
+//        }
         
         // Create command buffer and render encoder
         let commandBuffer = commandQueue.makeCommandBuffer()!
@@ -121,7 +122,7 @@ class MetalRenderer: GraphicsRenderer {
         renderEncoder.setCullMode(.back)
         
         // Get visible geometry from scene (uses spatial indexing)
-        let visibleGeometry = scene.getVisibleGeometry(from: camera)
+        let visibleGeometry = scene.geometry //scene.getVisibleGeometry(from: camera)
         
         // Render all visible geometry
         for geometry in visibleGeometry {
@@ -148,7 +149,7 @@ class MetalRenderer: GraphicsRenderer {
             renderEncoder.setFragmentBuffer(uniformBuffer, offset: 0, index: 1)
             
             // Set material texture if available
-            if let texture = geometry.material.texture,
+            if let texture = geometry.material.texture as? MetalTexture,
                let metalTexture = texture.metalTexture {
                 renderEncoder.setFragmentTexture(metalTexture, index: 0)
             }

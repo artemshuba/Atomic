@@ -20,7 +20,8 @@ let package = Package(
         ),
         .testTarget(
             name: "HardcoreCoreTests",
-            dependencies: ["HardcoreCore"]
+            dependencies: ["HardcoreCore"],
+            path: "Tests"
         )
     ]
 )

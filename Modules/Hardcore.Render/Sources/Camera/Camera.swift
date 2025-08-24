@@ -89,32 +89,15 @@ public class Camera: SceneComponent {
     public var viewProjectionMatrix: Matrix4 {
         projectionMatrix * viewMatrix
     }
-    
-    // MARK: - Rotation Methods
-    
-    /// Rotate camera by pitch and yaw (mouse look)
-    /// DEPRECATED: This method can cause gimbal lock issues
-    /// Use direct quaternion manipulation in FirstPersonCameraController instead
-    public func rotate(pitch: Float, yaw: Float) {
-        // Create rotation from pitch and yaw
-        let pitchQuat = Quaternion(axis: Vector3.right, angle: pitch)
-        let yawQuat = Quaternion(axis: Vector3.up, angle: yaw)
-        
-        // Combine rotations: pitch first, then yaw (standard FPS order)
-        rotation = pitchQuat * yawQuat
-        rotation.normalize()
-    }
-    
-    // MARK: - Clear API Methods (like Unity/Unreal)
-    
-    /// Rotate camera horizontally (left/right) - like Unity's RotateY or Unreal's AddYawInput
+
+    /// Rotate camera horizontally (left/right)
     public func rotateHorizontal(_ angle: Float) {
         let yawQuat = Quaternion(axis: Vector3.up, angle: angle)
         rotation = yawQuat * rotation
         rotation.normalize()
     }
     
-    /// Rotate camera vertically (up/down) - like Unity's RotateX or Unreal's AddPitchInput
+    /// Rotate camera vertically (up/down)
     public func rotateVertical(_ angle: Float) {
         let rightAxis = rotation * Vector3.right
         let pitchQuat = Quaternion(axis: rightAxis, angle: angle)
@@ -130,17 +113,17 @@ public class Camera: SceneComponent {
     
     /// Get forward direction vector
     public var forward: Vector3 {
-        return rotation.forward
+        rotation.forward
     }
     
     /// Get right direction vector
     public var right: Vector3 {
-        return rotation.right
+        rotation.right
     }
     
     /// Get up direction vector
     public var up: Vector3 {
-        return rotation.up
+        rotation.up
     }
 }
 
@@ -149,7 +132,7 @@ public class Camera: SceneComponent {
 extension Camera {
     /// Get Euler angles for backward compatibility
     public var eulerRotation: Vector3 {
-        return rotation.eulerAngles
+        rotation.eulerAngles
     }
     
     /// Set Euler angles for backward compatibility

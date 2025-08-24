@@ -1,6 +1,8 @@
 import Foundation
 import MetalKit
 import QuartzCore
+import HardcoreRender
+import HardcoreCore
 
 /// Main engine class that coordinates all systems
 /// This class is completely platform-agnostic and doesn't know about Metal, OpenGL, etc.
@@ -40,7 +42,7 @@ class Engine {
         
         // Update physics at fixed timestep
         while accumulatedTime >= fixedTimestep {
-            scene.updatePhysics(timestep: Float(fixedTimestep))
+//            scene.updatePhysics(timestep: Float(fixedTimestep))
             accumulatedTime -= fixedTimestep
         }
     }
@@ -53,11 +55,11 @@ class Engine {
     // MARK: - Public Accessors
     
     /// Get the current scene
-    var currentScene: Scene { return scene }
+    var currentScene: Scene { scene }
     
     /// Get the current renderer
-    var currentRenderer: GraphicsRenderer { return renderer }
+    var currentRenderer: GraphicsRenderer { renderer }
     
     /// Get the graphics device from the renderer
-    var graphicsDevice: GraphicsDevice { return renderer.graphicsDevice }
+    var graphicsDevice: GraphicsDevice { renderer.graphicsDevice }
 }

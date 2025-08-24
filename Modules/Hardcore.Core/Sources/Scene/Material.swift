@@ -1,5 +1,4 @@
 import Foundation
-import HardcoreCore
 
 /// Material defines the visual appearance of a mesh
 public struct Material: Sendable {
@@ -13,13 +12,5 @@ public struct Material: Sendable {
         self.texture = texture
         self.color = color
         self.shininess = shininess
-    }
-    
-    /// Default white material
-    public static let `default` = Material(name: "default")
-    
-    /// Default material with texture
-    public static func textured(name: String, texture: Texture) -> Material {
-        Material(name: name, texture: texture)
     }
 }

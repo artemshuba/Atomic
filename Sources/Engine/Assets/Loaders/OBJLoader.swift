@@ -7,6 +7,7 @@
 
 import Foundation
 import HardcoreCore
+import HardcoreRender
 
 struct OBJLoader {
     // Internal structure for parsing (not exposed outside)

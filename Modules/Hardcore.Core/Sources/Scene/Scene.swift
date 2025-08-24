@@ -2,90 +2,58 @@ import Foundation
 
 /// Manages all objects in the 3D scene/world
 public class Scene {
-    private var components: [SceneComponent] = []
-    
-    /// Main camera for the scene
-//    var camera: Camera
-    
-    /// Camera controller for handling camera behavior
-//    var cameraController: CameraController
-    
-    /// Input manager for handling keyboard and mouse input
-//    var inputManager: InputManager
+    private let context = SceneContext()
     
     /// Scene geometry loaded from maps
     public private(set) var geometry: [SceneGeometry] = []
-    
-    /// Spatial index for optimizing rendering and physics
-//    var spatialIndex: SpatialIndex?
     
     // MARK: - Initialization
     
     public init() {
 
     }
-    
-    /// Initialize with a specific camera controller
-//    init(camera: Camera, cameraController: CameraController) {
-//        self.camera = camera
-//        self.cameraController = cameraController
-//        self.inputManager = InputManager(cameraController: cameraController)
-//    }
-//    
 
     public func addComponent<T: SceneComponent>(_ component: T) {
-        components.append(component)
+        context.addComponent(component)
+    }
+    
+    public func addComponents<T: SceneComponent>(_ components: [T]) {
+        for component in components {
+            addComponent(component)
+        }
     }
     
     public func removeComponent(withId id: UUID) {
-        components.removeAll(where: { $0.id == id })
+        context.removeComponent(withId: id)
     }
     
     public func component<T>(ofType type: T.Type) -> T? {
-        components.first(where: { $0 is T }) as? T
+        context.component(ofType: type)
     }
 
     public func components<T>(ofType type: T.Type) -> [T] {
-        components.compactMap { $0 as? T }
+        context.components(ofType: type)
     }
     
     /// Clear all objects from the scene
     public func clear() {
-        components.removeAll()
+        context.clear()
     }
     
     /// Update all scene systems (call every frame)
     public func update(deltaTime: Float) {
-        for component in components {
-            component.update(deltaTime: deltaTime)
+        for component in context.components.values {
+            component.update(deltaTime: deltaTime, context: context)
         }
-//        inputManager.update(deltaTime: deltaTime)
     }
-    
-    /// Update physics systems with fixed timestep
-    public func updatePhysics(timestep: Float) {
-        // TODO: Add physics update when physics system is implemented
-        // physics.update(timestep)
-        // collision.update(timestep)
+
+    public func setup() {
+        for component in context.components.values {
+            component.setup(withContext: context)
+        }
     }
-    
-    /// Set a new camera controller
-//    public func setCameraController(_ controller: CameraController) {
-//        self.cameraController = controller
-//        self.inputManager.setCameraController(controller)
-//    }
-    
-    // MARK: - Map Loading
-    
-    /// Load geometry from map data
-    public func loadGeometry(_ geometry: [SceneGeometry]) {
-//        self.geometry = geometry
-//        self.spatialIndex = SpatialIndex(geometry: geometry)
+
+    public func addGeometry(_ geometry: [SceneGeometry]) {
+        self.geometry = geometry
     }
-    
-    /// Get visible geometry from camera using spatial index
-//    public func getVisibleGeometry(from camera: Camera) -> [SceneGeometry] {
-//        spatialIndex?.getVisibleGeometry(from: camera) ?? geometry
-//        []
-//    }
 }

@@ -1,13 +1,13 @@
 
 /// Shader types supported by the graphics device
-enum ShaderType {
+public enum ShaderType {
     case vertex
     case fragment
     case compute
 }
 
 /// Abstract shader interface
-protocol Shader {
+public protocol Shader {
     var type: ShaderType { get }
     var isCompiled: Bool { get }
     
