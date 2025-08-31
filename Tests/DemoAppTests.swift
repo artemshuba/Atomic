@@ -1,5 +1,5 @@
 //
-//  DemoAppTests.swift
+//  MathConventionsTests.swift
 //  DemoAppTests
 //
 //  Created by Artem Shuba on 31/08/2025.
@@ -7,7 +7,7 @@
 
 import Testing
 import simd
-@testable import Hardcore_Engine // имя твоего модуля (проверь точное)
+@testable import HardcoreEngine
 
 @Suite("Math & GPU Conventions")
 struct MathConventionsTests {
@@ -105,7 +105,7 @@ struct MathConventionsTests {
 
     @Test("toSIMD(P) * toSIMD(V) == toSIMD(V * P)")
     func compositionOrderWithTranspose() {
-        var cam = Camera()
+        let cam = Camera()
         cam.position = Vector3(0,0,-3)
         cam.target   = Vector3(0,0,0)
         cam.aspect   = 16.0/9.0
@@ -125,7 +125,7 @@ struct MathConventionsTests {
 
     @Test("Clip.w != 0 for triangle vertex with default camera")
     func clipWNotZero() {
-        var cam = Camera()
+        let cam = Camera()
         cam.position = Vector3(0,0,-3)
         cam.target   = Vector3(0,0,0)
         cam.aspect   = 16.0/9.0
