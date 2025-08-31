@@ -12,21 +12,11 @@ let package = Package(
             targets: ["HardcoreEngine"]
         ),
     ],
-    dependencies: [
-        .package(path: "../Hardcore.Core"),
-        .package(path: "../Hardcore.Render"),
-        .package(path: "../Hardcore.Input")
-    ],
     targets: [
         // Targets are the basic building blocks of a package, defining a module or a test suite.
         // Targets can depend on other targets in this package and products from dependencies.
         .target(
-            name: "HardcoreEngine",
-            dependencies: [
-                "Hardcore.Core",
-                "Hardcore.Render",
-                "Hardcore.Input"
-            ]
-        ),
+            name: "HardcoreEngine"
+        )
     ]
 )
