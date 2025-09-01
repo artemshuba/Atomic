@@ -27,7 +27,22 @@ struct MainView: View {
     private let engine: Engine
     
     @State
+    private var cameraX: Float = 0
+    
+    @State
+    private var cameraY: Float = 0
+    
+    @State
+    private var cameraZ: Float = -3
+    
+    @State
     private var selectedDemo: Demos = .primitives
+    
+    @State
+    private var showInspector: Bool = true
+    
+    @State
+    private var enableWireframe: Bool = false
     
     init() {
         renderer = try! MetalRenderer()
@@ -35,41 +50,67 @@ struct MainView: View {
     }
     
     var body: some View {
-        NavigationSplitView {
-            List(Demos.allCases, id: \.self, selection: $selectedDemo) { demo in
-                Text(demo.description)
+        EngineHostView(engine: engine, renderer: renderer)
+            .inspector(isPresented: $showInspector) {
+                List {
+                    Section("Demo") {
+                        Picker("Selected demo", selection: $selectedDemo) {
+                            ForEach(Demos.allCases, id: \.self) { demo in
+                                Text(demo.description)
+                            }
+                        }
+                    }
+                    
+                    Section("Camera position") {
+                        HStack {
+                            TextField("X", value: $cameraX, format: .number)
+                                .onSubmit {
+                                    updateCameraPosition()
+                                }
+                            TextField("Y", value: $cameraY, format: .number)
+                                .onSubmit {
+                                    updateCameraPosition()
+                                }
+                            TextField("Z", value: $cameraZ, format: .number)
+                                .onSubmit {
+                                    updateCameraPosition()
+                                }
+                        }
+                    }
+                    
+                    Section("Wireframe") {
+                        Toggle(isOn: $enableWireframe) {
+                            Text("Enable Wireframe Mode")
+                        }
+                        .onChange(of: enableWireframe) { _, _ in
+                            renderer.isWireframeModeEnabled = enableWireframe
+                        }
+                    }
+                }
+                .listStyle(.sidebar)
             }
-        } detail: {
-            EngineHostView(engine: engine, renderer: renderer)
-        }
-        .navigationSplitViewStyle(.prominentDetail)
-        .onAppear {
-            setupBasicScene()
-        }
-        .onChange(of: selectedDemo) {
-            
-        }
+            .onAppear {
+                setupBasicScene()
+            }
+            .onChange(of: selectedDemo) {
+                
+            }
     }
     
     private func setupBasicScene() {
         let cam = Camera()
-        cam.position = Vector3(0, 0, -3)   // камеру чуть назад
+        cam.position = Vector3(cameraX, cameraY, cameraZ)
         cam.target   = Vector3(0, 0, 0)
 
         let scene = Scene(camera: cam)
-        let triangle = RenderItem(mesh: makeTriangle(), transform: Transform())
-        scene.items = [triangle]
+        scene.items = [
+            RenderItem(mesh: Primitives.cube(), transform: Transform())
+        ]
         
         engine.setScene(scene)
     }
     
-    private func makeTriangle() -> Mesh {
-        let v: [Vertex] = [
-            Vertex(position: Vector3(0,  1, 0), color: Vector3(1, 0, 0)), // красный верх
-            Vertex(position: Vector3(-1, -1, 0), color: Vector3(0, 1, 0)), // зелёный низ слева
-            Vertex(position: Vector3(1, -1, 0), color: Vector3(0, 0, 1)), // синий низ справа
-        ]
-        let i: [UInt16] = [0, 1, 2] // один треугольник
-        return Mesh(vertices: v, indices: i)
+    private func updateCameraPosition() {
+        engine.scene?.camera.position = Vector3(cameraX, cameraY, cameraZ)
     }
 }

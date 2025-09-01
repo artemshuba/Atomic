@@ -14,6 +14,8 @@ public enum MetalRendererError: Error {
 
 @MainActor
 public final class MetalRenderer: @MainActor Renderer {
+    public var isWireframeModeEnabled = false
+    
     private struct GPUVertex {
         var position: SIMD3<Float>
         var color:    SIMD3<Float>
@@ -94,24 +96,17 @@ public final class MetalRenderer: @MainActor Renderer {
               let enc = cmd.makeRenderCommandEncoder(descriptor: rpd),
               let pipeline
         else { return }
-        
-        // Явно очищаем цвет и depth
-         rpd.colorAttachments[0].loadAction = .clear
-         rpd.colorAttachments[0].storeAction = .store
-         rpd.depthAttachment.texture = depthTexture
-         rpd.depthAttachment.loadAction  = .clear
-         rpd.depthAttachment.clearDepth  = 1.0
-         rpd.depthAttachment.storeAction = .dontCare  // можно .store, но не обязательно
 
         enc.setRenderPipelineState(pipeline)
         enc.setDepthStencilState(depthState)
+        enc.setFrontFacing(.counterClockwise)
+        enc.setCullMode(.back)
+        enc.setTriangleFillMode(isWireframeModeEnabled ? .lines : .fill)
         
-        enc.setCullMode(.none)
-
         let p = toSIMD(scene.camera.projection)   // transpose(P_row) → P_col
         let v = toSIMD(scene.camera.view)         // transpose(V_row) → V_col
         let vp = p * v
-        var frameU = GPUFrameUniforms(viewProj: p * v)
+        var frameU = GPUFrameUniforms(viewProj: vp)
         enc.setVertexBytes(&frameU, length: MemoryLayout<GPUFrameUniforms>.stride, index: 1)
 
         for item in scene.items {
