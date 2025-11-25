@@ -7,6 +7,7 @@
 
 import Foundation
 
+@MainActor
 public final class Engine {
     private let renderer: Renderer
     
@@ -16,11 +17,15 @@ public final class Engine {
     
     public private(set) var scene: Scene?
 
+    public private(set) var currentScene: Scene?
+    public private(set) var bspMap: BSPMap?
+    public private(set) var collisionSystem: BSPCollision?
+    
+    private var currentDrawableSize: CGSize = .zero
+    
     public init(renderer: Renderer) {
         self.renderer = renderer
     }
-    
-    private var currentDrawableSize: CGSize = .zero
     
     public func updateDrawableSize(to size: CGSize) {
         currentDrawableSize = size
@@ -38,11 +43,19 @@ public final class Engine {
         }
     }
 
+    public func setBSPMap(_ map: BSPMap, scale: Float = 1.0) {
+        self.bspMap = map
+        self.collisionSystem = BSPCollision(map: map, scale: scale)
+    }
+
     public func tick(_ deltaTime: Float) {
-        guard let scene else { return }
+        // Clamp deltaTime to avoid physics explosions on first frame or lag spikes
+        let dt = min(deltaTime, 0.1)
+        
+        guard let scene = scene else { return }
         
         // --- Update (fixed step) ---
-        let clampedDelta = min(deltaTime, maxFrameDelta)
+        let clampedDelta = min(dt, maxFrameDelta)
         deltaAccumulator += clampedDelta
         while deltaAccumulator >= fixedDelta {
             scene.update(fixedDelta)

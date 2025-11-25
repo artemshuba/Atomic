@@ -127,7 +127,7 @@ struct MainView: View {
         let cameraNode = Node(name: "Camera")
         cameraNode.position = Vector3(0, 2, 0) // Start slightly up
         cameraNode.addComponent(CameraComponent())
-        cameraNode.addComponent(FlyCameraScript())
+        // Script added after map load
         root.addChild(cameraNode)
         scene.activeCamera = cameraNode
         
@@ -137,33 +137,36 @@ struct MainView: View {
         Task {
             do {
                 let bspMap = try await BSPLoader.loadMap(from: "dm1.bsp")
-                let textureLoader = TextureLoader(device: renderer.device)
-                let mapNode = BSPLoader.createSceneNode(from: bspMap, textureLoader: textureLoader)
-                
-                // Rotate map to be upright (Quake uses Z-up, we use Y-up usually)
-                // CoordinateSystemConverter now handles this!
-                // mapNode.rotation = Vector3(-Float.pi / 2, 0, 0) // REMOVED
                 
                 // Scale down (Quake units are inches, 1 unit ~ 2.54cm. If 1 engine unit = 1m, scale should be ~0.0254)
                 let scale: Float = 0.03
-                mapNode.scale = Vector3(scale, scale, scale)
                 
-                // Find player start
-                if let playerStart = bspMap.entities.first(where: { $0.classname == "info_player_start" }),
-                   let origin = playerStart.origin {
+                await MainActor.run {
+                    engine.setBSPMap(bspMap, scale: scale)
                     
-                    // Convert Quake origin to Metal coordinates using our converter
-                    let metalOrigin = CoordinateSystemConverter.quakeToMetal(origin)
+                    let textureLoader = TextureLoader(device: renderer.device)
+                    let mapNode = BSPLoader.createSceneNode(from: bspMap, textureLoader: textureLoader)
+                    mapNode.scale = Vector3(scale, scale, scale)
                     
-                    // Apply scale
-                    let cameraPos = metalOrigin * scale
-                    
-                    await MainActor.run {
+                    // Find player start
+                    if let playerStart = bspMap.entities.first(where: { $0.classname == "info_player_start" }),
+                       let origin = playerStart.origin {
+                        
+                        // Convert Quake origin to Metal coordinates using our converter
+                        let metalOrigin = CoordinateSystemConverter.quakeToMetal(origin)
+                        
+                        // Apply scale
+                        let cameraPos = metalOrigin * scale
+                        print("Player Start Origin (Quake): \(origin)")
+                        print("Player Start Metal: \(metalOrigin)")
+                        print("Camera Pos (Scaled): \(cameraPos)")
+                        
                         cameraNode.position = cameraPos
-                        // Adjust for eye height (Quake player eyes are ~22 units above origin?)
-                        // Origin is usually floor.
-                        // 22 units * 0.03 = 0.66m
-                        cameraNode.position.y += 0.7
+                        // Adjust for eye height.
+                        // Try 1.0m to be safe (approx 33 units).
+                        // Hull 1 floor is expanded by 24 units. We need > 24 units above origin.
+                        cameraNode.position.y += 1.0
+                        print("Final Camera Pos: \(cameraNode.position)")
                         
                         if let angle = playerStart.angle {
                             // Quake angle is yaw in degrees (0 = East/X, 90 = North/Y).
@@ -176,9 +179,11 @@ struct MainView: View {
                         }
                         
                         root.addChild(mapNode)
-                    }
-                } else {
-                    await MainActor.run {
+                        
+                        // Add FPS Controller
+                        let fpsScript = FPSCameraScript(collisionSystem: engine.collisionSystem)
+                        cameraNode.addComponent(fpsScript)
+                    } else {
                         root.addChild(mapNode)
                     }
                 }

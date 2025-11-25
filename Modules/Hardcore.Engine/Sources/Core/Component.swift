@@ -7,6 +7,7 @@
 
 import Foundation
 
+@MainActor
 public protocol Component: AnyObject {
     var node: Node? { get set }
     func update(deltaTime: Float)

@@ -7,6 +7,7 @@
 
 import Foundation
 
+@MainActor
 public class Scene {
     public var root: Node
     public var activeCamera: Node?
