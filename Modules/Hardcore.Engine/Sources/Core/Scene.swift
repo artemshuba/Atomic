@@ -7,26 +7,15 @@
 
 import Foundation
 
-public struct RenderItem {
-    public var mesh: Mesh
-    public var transform: Transform
-    
-    public init(mesh: Mesh, transform: Transform) {
-        self.mesh = mesh
-        self.transform = transform
-    }
-}
-
 public class Scene {
-    public var camera: Camera
-    public var items: [RenderItem]
+    public var root: Node
+    public var activeCamera: Node?
     
-    public init(camera: Camera, items: [RenderItem] = []) {
-        self.camera = camera
-        self.items = items
+    public init(root: Node = Node(name: "Root")) {
+        self.root = root
     }
     
     func update(_ deltaTime: Float) {
-        
+        root.update(deltaTime: deltaTime)
     }
 }

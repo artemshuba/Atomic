@@ -20,15 +20,22 @@ public final class Engine {
         self.renderer = renderer
     }
     
+    private var currentDrawableSize: CGSize = .zero
+    
     public func updateDrawableSize(to size: CGSize) {
+        currentDrawableSize = size
         // Updating camera aspect
-        if let scene = scene {
-            scene.camera.aspect = Float(size.width / max(size.height, 1))
+        if let scene = scene, let cameraNode = scene.activeCamera, let camera = cameraNode.getComponent(CameraComponent.self) {
+            camera.aspect = Float(size.width / max(size.height, 1))
         }
     }
     
     public func setScene(_ scene: Scene) {
         self.scene = scene
+        // Apply current aspect ratio to the new scene's camera
+        if currentDrawableSize.width > 0 && currentDrawableSize.height > 0 {
+            updateDrawableSize(to: currentDrawableSize)
+        }
     }
 
     public func tick(_ deltaTime: Float) {

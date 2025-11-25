@@ -107,7 +107,7 @@ struct MathConventionsTests {
     func compositionOrderWithTranspose() {
         let cam = Camera()
         cam.position = Vector3(0,0,-3)
-        cam.target   = Vector3(0,0,0)
+        cam.rotation = Vector3(0,0,0)  // Looking forward
         cam.aspect   = 16.0/9.0
 
         let Prow = cam.projection
@@ -127,7 +127,7 @@ struct MathConventionsTests {
     func clipWNotZero() {
         let cam = Camera()
         cam.position = Vector3(0,0,-3)
-        cam.target   = Vector3(0,0,0)
+        cam.rotation = Vector3(0,0,0)  // Looking forward
         cam.aspect   = 16.0/9.0
 
         let P = toSIMD(cam.projection)

@@ -6,6 +6,7 @@
 //
 
 import Foundation
+import simd
 
 public struct Matrix4x4 {
     public var m: [Float] = Array(repeating: 0, count: 16)
@@ -79,8 +80,8 @@ public struct Matrix4x4 {
         return Matrix4x4([
             f/aspect, 0,  0,                         0,
             0,        f,  0,                         0,
-            0,        0,  far/(near - far),         -1,
-            0,        0,  (far*near)/(near - far),   0
+            0,        0,  far/(near - far),          (far*near)/(near - far),
+            0,        0,  -1,                        0
         ])
     }
     
@@ -116,5 +117,23 @@ public struct Matrix4x4 {
         let z = lhs.m[8]*rhs.x  + lhs.m[9]*rhs.y  + lhs.m[10]*rhs.z + lhs.m[11]*rhs.w
         let w = lhs.m[12]*rhs.x + lhs.m[13]*rhs.y + lhs.m[14]*rhs.z + lhs.m[15]*rhs.w
         return Vector4(x, y, z, w)
+    }
+    public var inverse: Matrix4x4 {
+        let m = self.m
+        let col1 = SIMD4<Float>(m[0], m[1], m[2], m[3])
+        let col2 = SIMD4<Float>(m[4], m[5], m[6], m[7])
+        let col3 = SIMD4<Float>(m[8], m[9], m[10], m[11])
+        let col4 = SIMD4<Float>(m[12], m[13], m[14], m[15])
+        
+        let matrix = simd_float4x4(columns: (col1, col2, col3, col4))
+        let inverted = matrix.inverse
+        
+        var result = [Float](repeating: 0, count: 16)
+        result[0] = inverted.columns.0.x; result[1] = inverted.columns.0.y; result[2] = inverted.columns.0.z; result[3] = inverted.columns.0.w
+        result[4] = inverted.columns.1.x; result[5] = inverted.columns.1.y; result[6] = inverted.columns.1.z; result[7] = inverted.columns.1.w
+        result[8] = inverted.columns.2.x; result[9] = inverted.columns.2.y; result[10] = inverted.columns.2.z; result[11] = inverted.columns.2.w
+        result[12] = inverted.columns.3.x; result[13] = inverted.columns.3.y; result[14] = inverted.columns.3.z; result[15] = inverted.columns.3.w
+        
+        return Matrix4x4(result)
     }
 }

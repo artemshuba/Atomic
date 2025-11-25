@@ -19,6 +19,8 @@ public final class MetalRenderer: @MainActor Renderer {
     private struct GPUVertex {
         var position: SIMD3<Float>
         var color:    SIMD3<Float>
+        var normal:   SIMD3<Float>
+        var uv:       SIMD2<Float>
     }
     
     private struct GPUFrameUniforms {
@@ -29,12 +31,13 @@ public final class MetalRenderer: @MainActor Renderer {
         var model:   simd_float4x4
     }
 
-    private let device: MTLDevice
+    public let device: MTLDevice
     private let queue:  MTLCommandQueue
     
     private var pipeline: MTLRenderPipelineState?
     private var depthState: MTLDepthStencilState?
     private var depthTexture: MTLTexture?
+    private var defaultSamplerState: MTLSamplerState?
     
     private weak var view: MTKView?
     
@@ -62,10 +65,18 @@ public final class MetalRenderer: @MainActor Renderer {
         vdesc.attributes[0].bufferIndex = 0
 
         vdesc.attributes[1].format = .float3
-        vdesc.attributes[1].offset = MemoryLayout<SIMD3<Float>>.stride // 12
+        vdesc.attributes[1].offset = 12 // MemoryLayout<Vector3>.stride
         vdesc.attributes[1].bufferIndex = 0
 
-        vdesc.layouts[0].stride = MemoryLayout<GPUVertex>.stride       // 24
+        vdesc.attributes[2].format = .float3
+        vdesc.attributes[2].offset = 24 // MemoryLayout<Vector3>.stride * 2
+        vdesc.attributes[2].bufferIndex = 0
+
+        vdesc.attributes[3].format = .float2
+        vdesc.attributes[3].offset = 36 // MemoryLayout<Vector3>.stride * 3
+        vdesc.attributes[3].bufferIndex = 0
+
+        vdesc.layouts[0].stride = 44 // MemoryLayout<Vertex>.stride
         vdesc.layouts[0].stepRate = 1
         vdesc.layouts[0].stepFunction = .perVertex
         
@@ -81,6 +92,15 @@ public final class MetalRenderer: @MainActor Renderer {
         depthDesc.depthCompareFunction = .less
         depthDesc.isDepthWriteEnabled  = true
         self.depthState = device.makeDepthStencilState(descriptor: depthDesc)
+        
+        // Create Default Sampler State
+        let samplerDesc = MTLSamplerDescriptor()
+        samplerDesc.minFilter = .linear
+        samplerDesc.magFilter = .linear
+        samplerDesc.mipFilter = .linear
+        samplerDesc.sAddressMode = .repeat
+        samplerDesc.tAddressMode = .repeat
+        self.defaultSamplerState = device.makeSamplerState(descriptor: samplerDesc)
 
         resizeDepthTexture(to: view.drawableSize)
     }
@@ -101,43 +121,77 @@ public final class MetalRenderer: @MainActor Renderer {
         enc.setDepthStencilState(depthState)
         enc.setFrontFacing(.counterClockwise)
         enc.setCullMode(.back)
+        
+        // Set Default Sampler State (Repeat, Linear)
+        if let sampler = defaultSamplerState {
+            enc.setFragmentSamplerState(sampler, index: 0)
+        }
+        
+        // Set Viewport
+        enc.setViewport(MTLViewport(
+            originX: 0, originY: 0,
+            width: Double(view?.drawableSize.width ?? 0),
+            height: Double(view?.drawableSize.height ?? 0),
+            znear: 0, zfar: 1
+        ))
         enc.setTriangleFillMode(isWireframeModeEnabled ? .lines : .fill)
         
-        let p = toSIMD(scene.camera.projection)   // transpose(P_row) → P_col
-        let v = toSIMD(scene.camera.view)         // transpose(V_row) → V_col
+        guard let cameraNode = scene.activeCamera,
+              let camera = cameraNode.getComponent(CameraComponent.self) else { return }
+        
+        let p = toSIMD(camera.projectionMatrix)
+        let v = toSIMD(camera.viewMatrix)
         let vp = p * v
         var frameU = GPUFrameUniforms(viewProj: vp)
         enc.setVertexBytes(&frameU, length: MemoryLayout<GPUFrameUniforms>.stride, index: 1)
-
-        for item in scene.items {
-            let gpuVerts: [GPUVertex] = item.mesh.vertices.map {
-                GPUVertex(position: .init($0.position.x, $0.position.y, $0.position.z),
-                          color:    .init($0.color.x,    $0.color.y,    $0.color.z))
+        
+        // Traverse scene graph
+        var stack: [Node] = [scene.root]
+        while !stack.isEmpty {
+            let node = stack.removeLast()
+            
+            if let meshComponent = node.getComponent(MeshComponent.self) {
+                drawMesh(component: meshComponent, encoder: enc)
             }
-            let vbuf = device.makeBuffer(bytes: gpuVerts,
-                                         length: MemoryLayout<GPUVertex>.stride * gpuVerts.count,
-                                         options: .storageModeShared)
-            enc.setVertexBuffer(vbuf, offset: 0, index: 0)
-
-            var drawU = GPUDrawUniforms(model: toSIMD(item.transform.localMatrix))
-            enc.setVertexBytes(&drawU, length: MemoryLayout<GPUDrawUniforms>.stride, index: 2)
-
-            if item.mesh.indices.isEmpty {
-                enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: gpuVerts.count)
-            } else {
-                let ibuf = device.makeBuffer(bytes: item.mesh.indices,
-                                             length: MemoryLayout<UInt16>.stride * item.mesh.indices.count,
-                                             options: .storageModeShared)
-                enc.drawIndexedPrimitives(type: .triangle,
-                                          indexCount: item.mesh.indices.count,
-                                          indexType: .uint16,
-                                          indexBuffer: ibuf!, indexBufferOffset: 0)
-            }
+            
+            stack.append(contentsOf: node.children)
         }
 
         enc.endEncoding()
         cmd.present(drawable)
         cmd.commit()
+    }
+    
+    private func drawMesh(component: MeshComponent, encoder: MTLRenderCommandEncoder) {
+        guard let node = component.node else { return }
+        let mesh = component.mesh
+        guard !mesh.vertices.isEmpty else { return }
+        
+        // Bind Material
+        var hasTexture = false
+        if let material = component.material {
+            material.bind(encoder: encoder)
+            if material is TextureMaterial {
+                hasTexture = true
+            }
+        }
+        encoder.setFragmentBytes(&hasTexture, length: MemoryLayout<Bool>.stride, index: 0)
+        
+        var modelMatrix = toSIMD(node.worldMatrix)
+        var drawU = GPUDrawUniforms(model: modelMatrix)
+        encoder.setVertexBytes(&drawU, length: MemoryLayout<GPUDrawUniforms>.stride, index: 2)
+        
+        if let vertexBuffer = device.makeBuffer(bytes: mesh.vertices, length: mesh.vertices.count * MemoryLayout<Vertex>.stride, options: .storageModeShared) {
+            encoder.setVertexBuffer(vertexBuffer, offset: 0, index: 0)
+        }
+        
+        if !mesh.indices.isEmpty {
+            let indexCount = mesh.indices.count
+            let indexBuffer = device.makeBuffer(bytes: mesh.indices, length: indexCount * MemoryLayout<UInt16>.stride, options: [])
+            encoder.drawIndexedPrimitives(type: .triangle, indexCount: indexCount, indexType: .uint16, indexBuffer: indexBuffer!, indexBufferOffset: 0)
+        } else {
+            encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: mesh.vertices.count)
+        }
     }
     
     private func resizeDepthTexture(to size: CGSize) {
@@ -163,6 +217,6 @@ extension MetalRenderer {
             SIMD4(m.m[8],  m.m[9],  m.m[10], m.m[11]),
             SIMD4(m.m[12], m.m[13], m.m[14], m.m[15]),
         ])
-        return rows.transpose
+        return rows
     }
 }

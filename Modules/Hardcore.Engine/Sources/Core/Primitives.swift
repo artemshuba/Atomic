@@ -10,12 +10,12 @@ import Foundation
 public enum Primitives {
     public static func triangle() -> Mesh {
         let v: [Vertex] = [
-            .init(position: .init( 0,  1, 0), color: .init(1, 0, 0)),   // top
-            .init(position: .init(-1, -1, 0), color: .init(0, 1, 0)),   // bottom-left
-            .init(position: .init( 1, -1, 0), color: .init(0, 0, 1)),   // bottom-right
+            .init(position: .init( 0,  1, 0), color: .init(1, 0, 0), normal: .init(0, 0, 1), uv: .init(0.5, 1)),   // top
+            .init(position: .init(-1, -1, 0), color: .init(0, 1, 0), normal: .init(0, 0, 1), uv: .init(0, 0)),   // bottom-left
+            .init(position: .init( 1, -1, 0), color: .init(0, 0, 1), normal: .init(0, 0, 1), uv: .init(1, 0)),   // bottom-right
         ]
-        // CCW winding (top → right → left)
-        let i: [UInt16] = [0, 2, 1]
+        // CCW winding (top → left → right)
+        let i: [UInt16] = [0, 1, 2]
         return Mesh(vertices: v, indices: i)
     }
     
@@ -23,68 +23,93 @@ public enum Primitives {
         let h = size * 0.5
         // CCW: (−x,−y) → (−x,+y) → (+x,+y) → (+x,−y)
         let v: [Vertex] = [
-            .init(position: .init(-h, -h, 0), color: .init(1, 0, 0)), // 0
-            .init(position: .init(-h,  h, 0), color: .init(0, 1, 0)), // 1
-            .init(position: .init( h,  h, 0), color: .init(0, 0, 1)), // 2
-            .init(position: .init( h, -h, 0), color: .init(1, 1, 0)), // 3
+            .init(position: .init(-h, -h, 0), color: .init(1, 0, 0), normal: .init(0, 0, 1), uv: .init(0, 0)), // 0
+            .init(position: .init(-h,  h, 0), color: .init(0, 1, 0), normal: .init(0, 0, 1), uv: .init(0, 1)), // 1
+            .init(position: .init( h,  h, 0), color: .init(0, 0, 1), normal: .init(0, 0, 1), uv: .init(1, 1)), // 2
+            .init(position: .init( h, -h, 0), color: .init(1, 1, 0), normal: .init(0, 0, 1), uv: .init(1, 0)), // 3
         ]
         let i: [UInt16] = [
-            0, 1, 2,  // upper triangle
-            0, 2, 3,  // lower triangle
+            0, 2, 1,  // upper triangle (0->2->1 is CCW)
+            0, 3, 2,  // lower triangle (0->3->2 is CCW)
         ]
         return Mesh(vertices: v, indices: i)
     }
     public static func cube(size: Float = 1) -> Mesh {
         let h = size * 0.5
 
-            // 24 positions: 6 faces × 4 verts each (front, right, back, left, top, bottom)
-            let p: [Vector3] = [
-                // FRONT (+Z)
-                .init(-h,-h, h), .init(-h, h, h), .init( h, h, h), .init( h,-h, h),
-                // RIGHT (+X)
-                .init( h,-h, h), .init( h, h, h), .init( h, h,-h), .init( h,-h,-h),
-                // BACK  (-Z)
-                .init( h,-h,-h), .init( h, h,-h), .init(-h, h,-h), .init(-h,-h,-h),
-                // LEFT  (-X)
-                .init(-h,-h,-h), .init(-h, h,-h), .init(-h, h, h), .init(-h,-h, h),
-                // TOP   (+Y)
-                .init(-h, h, h), .init( h, h, h), .init( h, h,-h), .init(-h, h,-h),
-                // BOTTOM(-Y)
-                .init(-h,-h,-h), .init( h,-h,-h), .init( h,-h, h), .init(-h,-h, h),
-            ]
+        // 24 positions: 6 faces × 4 verts each (front, right, back, left, top, bottom)
+        let p: [Vector3] = [
+            // FRONT (+Z)
+            .init(-h,-h, h), .init(-h, h, h), .init( h, h, h), .init( h,-h, h),
+            // RIGHT (+X)
+            .init( h,-h, h), .init( h, h, h), .init( h, h,-h), .init( h,-h,-h),
+            // BACK  (-Z)
+            .init( h,-h,-h), .init( h, h,-h), .init(-h, h,-h), .init(-h,-h,-h),
+            // LEFT  (-X)
+            .init(-h,-h,-h), .init(-h, h,-h), .init(-h, h, h), .init(-h,-h, h),
+            // TOP   (+Y)
+            .init(-h, h, h), .init( h, h, h), .init( h, h,-h), .init(-h, h,-h),
+            // BOTTOM(-Y)
+            .init(-h,-h,-h), .init( h,-h,-h), .init( h,-h, h), .init(-h,-h, h),
+        ]
 
-            // Per-face solid colors (front, right, back, left, top, bottom)
-            let face: [Vector3] = [
-                .init(1,0,1), // front  magenta
-                .init(1,1,0), // right  yellow
-                .init(0,1,1), // back   cyan
-                .init(0,1,0), // left   green
-                .init(1,0,0), // top    red
-                .init(0,0,1), // bottom blue
-            ]
-            var colors: [Vector3] = []
-            colors.reserveCapacity(24)
-            for f in 0..<6 { for _ in 0..<4 { colors.append(face[f]) } }
+        // Per-face normals
+        let normals: [Vector3] = [
+            .init(0,0,1),  // front  +Z
+            .init(1,0,0),  // right  +X
+            .init(0,0,-1), // back   -Z
+            .init(-1,0,0), // left   -X
+            .init(0,1,0),  // top    +Y
+            .init(0,-1,0), // bottom -Y
+        ]
+        var faceNormals: [Vector3] = []
+        faceNormals.reserveCapacity(24)
+        for f in 0..<6 { for _ in 0..<4 { faceNormals.append(normals[f]) } }
 
-            let verts: [Vertex] = (0..<24).map { i in Vertex(position: p[i], color: colors[i]) }
+        // Per-face solid colors (front, right, back, left, top, bottom)
+        let face: [Vector3] = [
+            .init(1,0,1), // front  magenta
+            .init(1,1,0), // right  yellow
+            .init(0,1,1), // back   cyan
+            .init(0,1,0), // left   green
+            .init(1,0,0), // top    red
+            .init(0,0,1), // bottom blue
+        ]
+        var colors: [Vector3] = []
+        colors.reserveCapacity(24)
+        for f in 0..<6 { for _ in 0..<4 { colors.append(face[f]) } }
 
-            // Indices: CW outward (derived from a known-good 8-vertex cube, mapped to 24-vertex layout)
-            let idx: [UInt16] = [
-                // FRONT  (0..3)
-                0,3,2,  0,2,1,
-                // RIGHT  (4..7)
-                4,7,6,  4,6,5,
-                // BACK   (8..11)
-                8,11,10, 8,10,9,
-                // LEFT   (12..15)
-                12,15,14, 12,14,13,
-                // TOP    (16..19)
-                16,17,18, 16,18,19,
-                // BOTTOM (20..23)
-                20,21,22, 20,22,23,
-            ]
+        // UV coordinates for each face (0,0 to 1,1)
+        let uvs: [Vector2] = [
+            .init(0,0), .init(0,1), .init(1,1), .init(1,0), // front
+            .init(0,0), .init(0,1), .init(1,1), .init(1,0), // right
+            .init(0,0), .init(0,1), .init(1,1), .init(1,0), // back
+            .init(0,0), .init(0,1), .init(1,1), .init(1,0), // left
+            .init(0,0), .init(0,1), .init(1,1), .init(1,0), // top
+            .init(0,0), .init(0,1), .init(1,1), .init(1,0), // bottom
+        ]
 
-            return Mesh(vertices: verts, indices: idx)
+        let verts: [Vertex] = (0..<24).map { i in 
+            Vertex(position: p[i], color: colors[i], normal: faceNormals[i], uv: uvs[i]) 
+        }
+
+        // Indices: CW outward (derived from a known-good 8-vertex cube, mapped to 24-vertex layout)
+        let idx: [UInt16] = [
+            // FRONT  (0..3)
+            0,3,2,  0,2,1,
+            // RIGHT  (4..7)
+            4,7,6,  4,6,5,
+            // BACK   (8..11)
+            8,11,10, 8,10,9,
+            // LEFT   (12..15)
+            12,15,14, 12,14,13,
+            // TOP    (16..19)
+            16,17,18, 16,18,19,
+            // BOTTOM (20..23)
+            20,21,22, 20,22,23,
+        ]
+
+        return Mesh(vertices: verts, indices: idx)
     }
     
     public static func plane(width: Float = 1, depth: Float = 1,
@@ -106,7 +131,9 @@ public enum Primitives {
                 let tx = Float(x) / Float(segmentsX)
                 let posX = -hx + tx * width
                 let col = Vector3(tx, 1 - max(tx, tz), tz)
-                vertices.append(.init(position: .init(posX, 0, posZ), color: col))
+                let uv = Vector2(tx, tz)
+                let normal = Vector3(0, 1, 0) // Y-up normal
+                vertices.append(.init(position: .init(posX, 0, posZ), color: col, normal: normal, uv: uv))
             }
         }
 
