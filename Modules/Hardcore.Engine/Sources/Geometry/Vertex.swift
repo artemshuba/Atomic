@@ -7,7 +7,7 @@
 
 import Foundation
 
-public struct Vertex {
+public struct Vertex: Sendable {
     public var position: Vector3
     public var color: Vector3
     public var normal: Vector3

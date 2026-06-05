@@ -1,0 +1,118 @@
+import Foundation
+
+public struct MeshAsset: Sendable {
+    public var vertices: [Vertex]
+    public var indices: [UInt16]
+
+    public init(vertices: [Vertex], indices: [UInt16] = []) {
+        self.vertices = vertices
+        self.indices = indices
+    }
+
+    public init(mesh: Mesh) {
+        self.init(vertices: mesh.vertices, indices: mesh.indices)
+    }
+
+    public func makeMesh() -> Mesh {
+        Mesh(vertices: vertices, indices: indices)
+    }
+}
+
+public enum MaterialAsset: Sendable {
+    case basic(BasicMaterialDescriptor)
+    case textured(TextureMaterialDescriptor)
+
+    public func makeMaterial() -> any Material {
+        switch self {
+        case .basic(let descriptor):
+            return BasicMaterial(
+                color: descriptor.color,
+                isEmissive: descriptor.isEmissive,
+                lightingEnabled: descriptor.lightingEnabled,
+                usesVertexColor: descriptor.usesVertexColor
+            )
+        case .textured(let descriptor):
+            return TextureMaterial(
+                color: descriptor.color,
+                diffuse: descriptor.diffuseTexture,
+                specular: descriptor.specularTexture,
+                normal: descriptor.normalTexture,
+                lightingEnabled: descriptor.lightingEnabled
+            )
+        }
+    }
+}
+
+public struct BasicMaterialDescriptor: Sendable {
+    public var color: Vector3
+    public var isEmissive: Bool
+    public var lightingEnabled: Bool
+    public var usesVertexColor: Bool
+
+    public init(
+        color: Vector3 = Vector3(1, 1, 1),
+        isEmissive: Bool = false,
+        lightingEnabled: Bool = true,
+        usesVertexColor: Bool = false
+    ) {
+        self.color = color
+        self.isEmissive = isEmissive
+        self.lightingEnabled = lightingEnabled
+        self.usesVertexColor = usesVertexColor
+    }
+}
+
+public struct TextureMaterialDescriptor: Sendable {
+    public var color: Vector3
+    public var diffuseTexture: TextureReference?
+    public var specularTexture: TextureReference?
+    public var normalTexture: TextureReference?
+    public var lightingEnabled: Bool
+
+    public init(
+        color: Vector3 = Vector3(1, 1, 1),
+        diffuseTexture: TextureReference? = nil,
+        specularTexture: TextureReference? = nil,
+        normalTexture: TextureReference? = nil,
+        lightingEnabled: Bool = true
+    ) {
+        self.color = color
+        self.diffuseTexture = diffuseTexture
+        self.specularTexture = specularTexture
+        self.normalTexture = normalTexture
+        self.lightingEnabled = lightingEnabled
+    }
+}
+
+public struct SceneAsset: Sendable {
+    public var meshes: [SceneMeshAsset]
+
+    public init(meshes: [SceneMeshAsset] = []) {
+        self.meshes = meshes
+    }
+}
+
+public struct SceneMeshAsset: Sendable {
+    public var name: String
+    public var mesh: MeshAsset
+    public var material: MaterialAsset?
+    public var position: Vector3
+    public var rotation: Vector3
+    public var scale: Vector3
+
+    public init(
+        name: String,
+        mesh: MeshAsset,
+        material: MaterialAsset? = nil,
+        position: Vector3 = .zero,
+        rotation: Vector3 = .zero,
+        scale: Vector3 = Vector3(1, 1, 1)
+    ) {
+        self.name = name
+        self.mesh = mesh
+        self.material = material
+        self.position = position
+        self.rotation = rotation
+        self.scale = scale
+    }
+}

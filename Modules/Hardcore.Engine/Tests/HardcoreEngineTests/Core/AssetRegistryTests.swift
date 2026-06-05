@@ -27,7 +27,7 @@ final class AssetRegistryTests: XCTestCase {
 
     func testThrowsWhenLoadedAssetKindDoesNotMatchRequest() async throws {
         let registry = AssetRegistry()
-        registry.register(StubAssetLoader(extensions: ["mesh"], asset: .mesh(Primitives.triangle())))
+        registry.register(StubAssetLoader(extensions: ["mesh"], asset: .mesh(MeshAsset(mesh: Primitives.triangle()))))
 
         let renderer = try XCTUnwrap(StubRenderer())
         let context = AssetLoadingContext(renderer: renderer, registry: registry)
@@ -61,7 +61,7 @@ private final class StubAssetLoader: AssetLoader {
     let supportedFileExtensions: Set<String>
     let asset: EngineAsset
 
-    init(extensions: Set<String>, asset: EngineAsset = .mesh(Primitives.triangle())) {
+    init(extensions: Set<String>, asset: EngineAsset = .mesh(MeshAsset(mesh: Primitives.triangle()))) {
         self.supportedFileExtensions = extensions
         self.asset = asset
     }

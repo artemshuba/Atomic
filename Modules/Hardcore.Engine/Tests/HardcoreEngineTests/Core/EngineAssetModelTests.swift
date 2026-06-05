@@ -1,0 +1,73 @@
+import XCTest
+import HardcoreEngine
+
+final class EngineAssetModelTests: XCTestCase {
+    func testMeshAssetConvertsToRuntimeMesh() {
+        let sourceMesh = Primitives.triangle()
+        let asset = MeshAsset(mesh: sourceMesh)
+        let mesh = asset.makeMesh()
+
+        XCTAssertEqual(mesh.vertices.count, sourceMesh.vertices.count)
+        XCTAssertEqual(mesh.indices, sourceMesh.indices)
+        XCTAssertNotEqual(mesh.id, sourceMesh.id)
+    }
+
+    func testBasicMaterialAssetConvertsToRuntimeMaterial() throws {
+        let asset = MaterialAsset.basic(
+            BasicMaterialDescriptor(
+                color: Vector3(0.2, 0.3, 0.4),
+                isEmissive: true,
+                lightingEnabled: false,
+                usesVertexColor: true
+            )
+        )
+
+        let material = try XCTUnwrap(asset.makeMaterial() as? BasicMaterial)
+
+        XCTAssertEqual(material.color.x, 0.2)
+        XCTAssertEqual(material.color.y, 0.3)
+        XCTAssertEqual(material.color.z, 0.4)
+        XCTAssertTrue(material.isEmissive)
+        XCTAssertFalse(material.lightingEnabled)
+        XCTAssertTrue(material.usesVertexColor)
+    }
+
+    func testTextureMaterialAssetConvertsToRuntimeMaterial() throws {
+        let diffuse = TextureReference.file(URL(fileURLWithPath: "/tmp/diffuse.png"))
+        let asset = MaterialAsset.textured(
+            TextureMaterialDescriptor(
+                color: Vector3(0.8, 0.7, 0.6),
+                diffuseTexture: diffuse,
+                lightingEnabled: false
+            )
+        )
+
+        let material = try XCTUnwrap(asset.makeMaterial() as? TextureMaterial)
+
+        XCTAssertEqual(material.color.x, 0.8)
+        XCTAssertEqual(material.color.y, 0.7)
+        XCTAssertEqual(material.color.z, 0.6)
+        XCTAssertEqual(material.diffuseTexture, diffuse)
+        XCTAssertNil(material.specularTexture)
+        XCTAssertNil(material.normalTexture)
+        XCTAssertFalse(material.lightingEnabled)
+    }
+
+    func testSceneAssetStoresNativeMeshEntriesWithoutRuntimeNodes() {
+        let mesh = MeshAsset(mesh: Primitives.triangle())
+        let material = MaterialAsset.basic(BasicMaterialDescriptor(color: Vector3(1, 0, 0)))
+        let entry = SceneMeshAsset(
+            name: "Triangle",
+            mesh: mesh,
+            material: material,
+            position: Vector3(1, 2, 3)
+        )
+        let sceneAsset = SceneAsset(meshes: [entry])
+
+        XCTAssertEqual(sceneAsset.meshes.count, 1)
+        XCTAssertEqual(sceneAsset.meshes[0].name, "Triangle")
+        XCTAssertEqual(sceneAsset.meshes[0].position.x, 1)
+        XCTAssertEqual(sceneAsset.meshes[0].position.y, 2)
+        XCTAssertEqual(sceneAsset.meshes[0].position.z, 3)
+    }
+}

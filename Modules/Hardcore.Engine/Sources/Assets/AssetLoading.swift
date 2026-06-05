@@ -23,10 +23,10 @@ public enum EngineAsset {
         case material
     }
 
-    case mesh(Mesh)
-    case scene(Scene)
+    case mesh(MeshAsset)
+    case scene(SceneAsset)
     case texture(TextureReference)
-    case material(any Material)
+    case material(MaterialAsset)
 
     public var kind: Kind {
         switch self {
