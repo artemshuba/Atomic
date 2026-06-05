@@ -1,0 +1,57 @@
+import MetalKit
+import XCTest
+import HardcoreEngine
+
+final class RendererStatsTests: XCTestCase {
+    func testRendererStatsDefaultsRepresentNoRenderedFrame() {
+        let stats = RendererStats()
+
+        XCTAssertEqual(stats.frameIndex, 0)
+        XCTAssertFalse(stats.didRenderFrame)
+        XCTAssertEqual(stats.cpuFrameTimeSeconds, 0)
+        XCTAssertEqual(stats.drawCallCount, 0)
+        XCTAssertEqual(stats.meshUploadCount, 0)
+        XCTAssertEqual(stats.meshBufferCacheCount, 0)
+    }
+
+    @MainActor
+    func testRendererStatsArePartOfPublicRendererContract() throws {
+        let renderer = StatsPublishingRenderer()
+        let erased: any Renderer = renderer
+
+        renderer.publishedStats = RendererStats(
+            frameIndex: 7,
+            didRenderFrame: true,
+            cpuFrameTimeSeconds: 0.001,
+            visitedNodeCount: 4,
+            drawCallCount: 2,
+            meshCacheHitCount: 1,
+            meshCacheMissCount: 1,
+            meshUploadCount: 1,
+            meshBufferCacheCount: 2,
+            lightCount: 1
+        )
+
+        XCTAssertEqual(erased.stats.frameIndex, 7)
+        XCTAssertTrue(erased.stats.didRenderFrame)
+        XCTAssertEqual(erased.stats.drawCallCount, 2)
+        XCTAssertEqual(erased.stats.meshBufferCacheCount, 2)
+    }
+}
+
+@MainActor
+private final class StatsPublishingRenderer: Renderer {
+    let device: MTLDevice = MTLCreateSystemDefaultDevice()!
+    var isWireframeModeEnabled = false
+    var publishedStats = RendererStats()
+
+    var stats: RendererStats {
+        publishedStats
+    }
+
+    func attachTo(view: MTKView) throws {}
+
+    func updateDrawableSize(to size: CGSize) {}
+
+    func render(scene: HardcoreEngine.Scene) {}
+}

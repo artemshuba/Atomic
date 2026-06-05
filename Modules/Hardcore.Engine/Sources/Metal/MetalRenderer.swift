@@ -7,6 +7,7 @@
 
 import Foundation
 import MetalKit
+import QuartzCore
 
 public enum MetalRendererError: Error {
     case deviceInitFailed
@@ -15,6 +16,7 @@ public enum MetalRendererError: Error {
 @MainActor
 public final class MetalRenderer: @MainActor Renderer {
     public var isWireframeModeEnabled = false
+    public private(set) var stats = RendererStats()
     private static let maxLights = 8
     
     private struct GPUVertex {
@@ -137,9 +139,21 @@ public final class MetalRenderer: @MainActor Renderer {
 
     public func clearResourceCache() {
         meshBufferCache.removeAll()
+        stats.meshBufferCacheCount = 0
     }
 
     public func render(scene: Scene) {
+        let frameStart = CACurrentMediaTime()
+        var frameStats = RendererStats(frameIndex: stats.frameIndex + 1)
+        defer {
+            frameStats.cpuFrameTimeSeconds = CACurrentMediaTime() - frameStart
+            frameStats.meshBufferCacheCount = meshBufferCache.count
+            stats = frameStats
+        }
+
+        guard let cameraNode = scene.activeCamera,
+              let camera = cameraNode.getComponent(CameraComponent.self) else { return }
+
         guard let drawable = view?.currentDrawable,
               let rpd = view?.currentRenderPassDescriptor,
               let cmd = queue.makeCommandBuffer(),
@@ -165,10 +179,7 @@ public final class MetalRenderer: @MainActor Renderer {
             znear: 0, zfar: 1
         ))
         enc.setTriangleFillMode(isWireframeModeEnabled ? .lines : .fill)
-        
-        guard let cameraNode = scene.activeCamera,
-              let camera = cameraNode.getComponent(CameraComponent.self) else { return }
-        
+
         // Update time
         time += 0.01 // Simple increment per frame
         
@@ -177,6 +188,7 @@ public final class MetalRenderer: @MainActor Renderer {
         let vp = p * v
         let cameraPosition = cameraNode.worldPosition
         let lighting = collectLights(in: scene)
+        frameStats.lightCount = lighting.lights.count
         var frameU = GPUFrameUniforms(
             viewProj: vp,
             cameraPositionAndTime: SIMD4<Float>(cameraPosition.x, cameraPosition.y, cameraPosition.z, time),
@@ -201,20 +213,22 @@ public final class MetalRenderer: @MainActor Renderer {
         var stack: [Node] = [scene.root]
         while !stack.isEmpty {
             let node = stack.removeLast()
+            frameStats.visitedNodeCount += 1
             
             if let meshComponent = node.getComponent(MeshComponent.self) {
-                drawMesh(component: meshComponent, encoder: enc)
+                drawMesh(component: meshComponent, encoder: enc, stats: &frameStats)
             }
             
             stack.append(contentsOf: node.children)
         }
 
+        frameStats.didRenderFrame = true
         enc.endEncoding()
         cmd.present(drawable)
         cmd.commit()
     }
     
-    private func drawMesh(component: MeshComponent, encoder: MTLRenderCommandEncoder) {
+    private func drawMesh(component: MeshComponent, encoder: MTLRenderCommandEncoder, stats: inout RendererStats) {
         guard let node = component.node else { return }
         let mesh = component.mesh
         guard !mesh.vertices.isEmpty else { return }
@@ -236,7 +250,7 @@ public final class MetalRenderer: @MainActor Renderer {
         var drawU = GPUDrawUniforms(model: modelMatrix)
         encoder.setVertexBytes(&drawU, length: MemoryLayout<GPUDrawUniforms>.stride, index: 2)
         
-        guard let buffers = buffers(for: mesh) else { return }
+        guard let buffers = buffers(for: mesh, stats: &stats) else { return }
         encoder.setVertexBuffer(buffers.vertexBuffer, offset: 0, index: 0)
         
         if let indexBuffer = buffers.indexBuffer {
@@ -244,12 +258,15 @@ public final class MetalRenderer: @MainActor Renderer {
         } else {
             encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: buffers.vertexCount)
         }
+        stats.drawCallCount += 1
     }
 
-    private func buffers(for mesh: Mesh) -> GPUMeshBuffers? {
+    private func buffers(for mesh: Mesh, stats: inout RendererStats) -> GPUMeshBuffers? {
         if let cached = meshBufferCache[mesh.id] {
+            stats.meshCacheHitCount += 1
             return cached
         }
+        stats.meshCacheMissCount += 1
 
         guard let vertexBuffer = device.makeBuffer(
             bytes: mesh.vertices,
@@ -277,6 +294,7 @@ public final class MetalRenderer: @MainActor Renderer {
             indexCount: mesh.indices.count
         )
         meshBufferCache[mesh.id] = buffers
+        stats.meshUploadCount += 1
         return buffers
     }
 

@@ -15,11 +15,49 @@ public struct RenderConfiguration {
         self.clearColor = clearColor
     }
 }
+
+public struct RendererStats: Equatable, Sendable {
+    public var frameIndex: UInt64
+    public var didRenderFrame: Bool
+    public var cpuFrameTimeSeconds: Double
+    public var visitedNodeCount: Int
+    public var drawCallCount: Int
+    public var meshCacheHitCount: Int
+    public var meshCacheMissCount: Int
+    public var meshUploadCount: Int
+    public var meshBufferCacheCount: Int
+    public var lightCount: Int
+
+    public init(
+        frameIndex: UInt64 = 0,
+        didRenderFrame: Bool = false,
+        cpuFrameTimeSeconds: Double = 0,
+        visitedNodeCount: Int = 0,
+        drawCallCount: Int = 0,
+        meshCacheHitCount: Int = 0,
+        meshCacheMissCount: Int = 0,
+        meshUploadCount: Int = 0,
+        meshBufferCacheCount: Int = 0,
+        lightCount: Int = 0
+    ) {
+        self.frameIndex = frameIndex
+        self.didRenderFrame = didRenderFrame
+        self.cpuFrameTimeSeconds = cpuFrameTimeSeconds
+        self.visitedNodeCount = visitedNodeCount
+        self.drawCallCount = drawCallCount
+        self.meshCacheHitCount = meshCacheHitCount
+        self.meshCacheMissCount = meshCacheMissCount
+        self.meshUploadCount = meshUploadCount
+        self.meshBufferCacheCount = meshBufferCacheCount
+        self.lightCount = lightCount
+    }
+}
  
 @MainActor
 public protocol Renderer: AnyObject {
     var device: MTLDevice { get }
     var isWireframeModeEnabled: Bool { get set }
+    var stats: RendererStats { get }
     
     func attachTo(view: MTKView) throws
     func updateDrawableSize(to size: CGSize)
@@ -28,5 +66,7 @@ public protocol Renderer: AnyObject {
 }
 
 public extension Renderer {
+    var stats: RendererStats { RendererStats() }
+
     func clearResourceCache() {}
 }
