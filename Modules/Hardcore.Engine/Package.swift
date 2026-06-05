@@ -27,7 +27,10 @@ let package = Package(
         ),
         .testTarget(
             name: "HardcoreEngineTests",
-            dependencies: ["HardcoreEngine"]
+            dependencies: ["HardcoreEngine"],
+            resources: [
+                .process("Resources")
+            ]
         )
     ]
 )
