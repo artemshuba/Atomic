@@ -127,21 +127,20 @@ public struct Matrix4x4 {
         return Vector4(x, y, z, w)
     }
     public var inverse: Matrix4x4 {
-        let m = self.m
-        let col1 = SIMD4<Float>(m[0], m[1], m[2], m[3])
-        let col2 = SIMD4<Float>(m[4], m[5], m[6], m[7])
-        let col3 = SIMD4<Float>(m[8], m[9], m[10], m[11])
-        let col4 = SIMD4<Float>(m[12], m[13], m[14], m[15])
-        
-        let matrix = simd_float4x4(columns: (col1, col2, col3, col4))
+        let matrix = simd_float4x4(rows: [
+            SIMD4<Float>(m[0],  m[1],  m[2],  m[3]),
+            SIMD4<Float>(m[4],  m[5],  m[6],  m[7]),
+            SIMD4<Float>(m[8],  m[9],  m[10], m[11]),
+            SIMD4<Float>(m[12], m[13], m[14], m[15])
+        ])
         let inverted = matrix.inverse
-        
-        var result = [Float](repeating: 0, count: 16)
-        result[0] = inverted.columns.0.x; result[1] = inverted.columns.0.y; result[2] = inverted.columns.0.z; result[3] = inverted.columns.0.w
-        result[4] = inverted.columns.1.x; result[5] = inverted.columns.1.y; result[6] = inverted.columns.1.z; result[7] = inverted.columns.1.w
-        result[8] = inverted.columns.2.x; result[9] = inverted.columns.2.y; result[10] = inverted.columns.2.z; result[11] = inverted.columns.2.w
-        result[12] = inverted.columns.3.x; result[13] = inverted.columns.3.y; result[14] = inverted.columns.3.z; result[15] = inverted.columns.3.w
-        
-        return Matrix4x4(result)
+        let rows = inverted.transpose.columns
+
+        return Matrix4x4([
+            rows.0.x, rows.0.y, rows.0.z, rows.0.w,
+            rows.1.x, rows.1.y, rows.1.z, rows.1.w,
+            rows.2.x, rows.2.y, rows.2.z, rows.2.w,
+            rows.3.x, rows.3.y, rows.3.z, rows.3.w
+        ])
     }
 }

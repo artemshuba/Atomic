@@ -38,24 +38,72 @@ public class MeshComponent: Component {
 
 public class CameraComponent: Component {
     public weak var node: Node?
-    
-    public var fov: Float = 65.0
-    public var near: Float = 0.1
-    public var far: Float = 1000.0
-    public var aspect: Float = 1.0
-    
+
+    public var projection = CameraProjection()
+
+    public var fieldOfViewYDegrees: Float {
+        get { projection.fieldOfViewYDegrees }
+        set { projection.fieldOfViewYDegrees = newValue }
+    }
+
+    public var fieldOfViewYRadians: Float {
+        get { projection.fieldOfViewYRadians }
+        set { projection.fieldOfViewYRadians = newValue }
+    }
+
+    public var fov: Float {
+        get { fieldOfViewYDegrees }
+        set { fieldOfViewYDegrees = newValue }
+    }
+
+    public var near: Float {
+        get { projection.nearClip }
+        set { projection.nearClip = newValue }
+    }
+
+    public var far: Float {
+        get { projection.farClip }
+        set { projection.farClip = newValue }
+    }
+
+    public var aspect: Float {
+        get { projection.aspectRatio }
+        set { projection.aspectRatio = newValue }
+    }
+
     public var projectionMatrix: Matrix4x4 {
-        let fovRadians = fov * .pi / 180.0
-        return Matrix4x4.perspective(fovY: fovRadians, aspect: aspect, near: near, far: far)
+        projection.matrix
     }
     
     public var viewMatrix: Matrix4x4 {
         guard let node = node else { return .identity() }
-        // View matrix is the inverse of the camera's world matrix
-        // But for simple FPS camera, we often construct it from position and rotation
-        // Let's use the node's world matrix inverse
         return node.worldMatrix.inverse
     }
     
-    public init() {}
+    public init(
+        fieldOfViewYDegrees: Float = CameraProjection.defaultFieldOfViewYDegrees,
+        near: Float = CameraProjection.defaultNearClip,
+        far: Float = CameraProjection.defaultFarClip,
+        aspect: Float = CameraProjection.defaultAspectRatio
+    ) {
+        self.projection = CameraProjection(
+            fieldOfViewYDegrees: fieldOfViewYDegrees,
+            aspectRatio: aspect,
+            nearClip: near,
+            farClip: far
+        )
+    }
+
+    public convenience init(
+        fov: Float,
+        near: Float = CameraProjection.defaultNearClip,
+        far: Float = CameraProjection.defaultFarClip,
+        aspect: Float = CameraProjection.defaultAspectRatio
+    ) {
+        self.init(fieldOfViewYDegrees: fov, near: near, far: far, aspect: aspect)
+    }
+
+    public func setAspect(width: Float, height: Float) {
+        projection.setAspect(width: width, height: height)
+    }
 }

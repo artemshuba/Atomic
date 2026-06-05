@@ -15,6 +15,10 @@ public struct EngineView: View {
         self.runtime = runtime
     }
 
+    public init(sceneBuilder: EngineSceneBuilder? = nil) throws {
+        self.runtime = try EngineRuntime(sceneBuilder: sceneBuilder)
+    }
+
     public var body: some View {
         EngineMetalContainerView(runtime: runtime)
     }

@@ -169,10 +169,6 @@ public final class MetalRenderer: @MainActor Renderer {
         guard let cameraNode = scene.activeCamera,
               let camera = cameraNode.getComponent(CameraComponent.self) else { return }
         
-        // Update aspect ratio
-        let aspect = Float(view?.drawableSize.width ?? 1) / Float(view?.drawableSize.height ?? 1)
-        camera.aspect = aspect
-        
         // Update time
         time += 0.01 // Simple increment per frame
         

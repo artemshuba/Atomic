@@ -55,6 +55,23 @@ final class MathTests: XCTestCase {
         XCTAssertEqual(result.z, 30)
         XCTAssertEqual(result.w, 1)
     }
+
+    func testInverseUsesRowMajorConvention() {
+        let transform = Matrix4x4.translation(Vector3(10, 20, 30)) * Matrix4x4.rotationY(.pi / 2)
+        let inverse = transform.inverse
+
+        let identity = transform * inverse
+        XCTAssertEqual(identity.m[0], 1, accuracy: 0.001)
+        XCTAssertEqual(identity.m[5], 1, accuracy: 0.001)
+        XCTAssertEqual(identity.m[10], 1, accuracy: 0.001)
+        XCTAssertEqual(identity.m[15], 1, accuracy: 0.001)
+
+        let translatedOrigin = Matrix4x4.translation(Vector3(10, 20, 30)).inverse * Vector4(10, 20, 30, 1)
+        XCTAssertEqual(translatedOrigin.x, 0, accuracy: 0.001)
+        XCTAssertEqual(translatedOrigin.y, 0, accuracy: 0.001)
+        XCTAssertEqual(translatedOrigin.z, 0, accuracy: 0.001)
+        XCTAssertEqual(translatedOrigin.w, 1, accuracy: 0.001)
+    }
     
     func testPerspectiveMatrix() {
         let fov: Float = 90 * .pi / 180

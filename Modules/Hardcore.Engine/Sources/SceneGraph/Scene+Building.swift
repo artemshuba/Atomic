@@ -18,10 +18,7 @@ public extension Scene {
             node.lookAt(target: target)
         }
 
-        let camera = CameraComponent()
-        camera.fov = fov
-        camera.near = near
-        camera.far = far
+        let camera = CameraComponent(fov: fov, near: near, far: far)
         node.addComponent(camera)
 
         root.addChild(node)
