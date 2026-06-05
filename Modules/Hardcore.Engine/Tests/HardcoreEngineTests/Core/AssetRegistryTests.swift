@@ -43,6 +43,18 @@ final class AssetRegistryTests: XCTestCase {
             XCTAssertEqual(error, .loadedUnexpectedKind(expected: .scene, actual: .mesh))
         }
     }
+
+    func testTextureAssetUsesTextureReference() {
+        let reference = TextureReference.file(URL(fileURLWithPath: "/tmp/wall.png"))
+        let asset = EngineAsset.texture(reference)
+
+        XCTAssertEqual(asset.kind, .texture)
+        if case .texture(let loadedReference) = asset {
+            XCTAssertEqual(loadedReference, reference)
+        } else {
+            XCTFail("Expected texture asset")
+        }
+    }
 }
 
 private final class StubAssetLoader: AssetLoader {

@@ -25,7 +25,7 @@ public enum EngineAsset {
 
     case mesh(Mesh)
     case scene(Scene)
-    case texture(MTLTexture)
+    case texture(TextureReference)
     case material(any Material)
 
     public var kind: Kind {

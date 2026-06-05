@@ -14,6 +14,10 @@ final class RendererStatsTests: XCTestCase {
         XCTAssertEqual(stats.drawCallCount, 0)
         XCTAssertEqual(stats.meshUploadCount, 0)
         XCTAssertEqual(stats.meshBufferCacheCount, 0)
+        XCTAssertEqual(stats.textureCacheHitCount, 0)
+        XCTAssertEqual(stats.textureCacheMissCount, 0)
+        XCTAssertEqual(stats.textureUploadCount, 0)
+        XCTAssertEqual(stats.textureResourceCacheCount, 0)
     }
 
     @MainActor
@@ -33,6 +37,10 @@ final class RendererStatsTests: XCTestCase {
             meshCacheMissCount: 1,
             meshUploadCount: 1,
             meshBufferCacheCount: 2,
+            textureCacheHitCount: 3,
+            textureCacheMissCount: 1,
+            textureUploadCount: 1,
+            textureResourceCacheCount: 1,
             lightCount: 1
         )
 
@@ -42,6 +50,7 @@ final class RendererStatsTests: XCTestCase {
         XCTAssertEqual(erased.stats.framesPerSecond, 60)
         XCTAssertEqual(erased.stats.drawCallCount, 2)
         XCTAssertEqual(erased.stats.meshBufferCacheCount, 2)
+        XCTAssertEqual(erased.stats.textureResourceCacheCount, 1)
     }
 }
 

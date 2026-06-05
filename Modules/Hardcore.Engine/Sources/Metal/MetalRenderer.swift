@@ -67,6 +67,8 @@ public final class MetalRenderer: @MainActor Renderer {
     private weak var view: MTKView?
     private var time: Float = 0.0
     private var meshBufferCache: [UUID: GPUMeshBuffers] = [:]
+    private var textureResourceCache: [TextureReference: MTLTexture] = [:]
+    private var failedTextureReferences: Set<TextureReference> = []
     private var previousFrameStartTime: CFTimeInterval?
     
     public init(configuration: RenderConfiguration = RenderConfiguration()) throws {
@@ -150,7 +152,10 @@ public final class MetalRenderer: @MainActor Renderer {
 
     public func clearResourceCache() {
         meshBufferCache.removeAll()
+        textureResourceCache.removeAll()
+        failedTextureReferences.removeAll()
         stats.meshBufferCacheCount = 0
+        stats.textureResourceCacheCount = 0
     }
 
     public func render(scene: Scene) {
@@ -160,6 +165,7 @@ public final class MetalRenderer: @MainActor Renderer {
         defer {
             frameStats.cpuFrameTimeSeconds = CACurrentMediaTime() - frameStart
             frameStats.meshBufferCacheCount = meshBufferCache.count
+            frameStats.textureResourceCacheCount = textureResourceCache.count
             stats = frameStats
         }
 
@@ -278,13 +284,7 @@ public final class MetalRenderer: @MainActor Renderer {
         let mesh = component.mesh
         guard !mesh.vertices.isEmpty else { return }
         
-        // Bind Material
-        if let material = component.material {
-            material.bind(encoder: encoder)
-        } else {
-            var uniforms = MaterialUniforms.surface()
-            encoder.setFragmentBytes(&uniforms, length: MemoryLayout<MaterialUniforms>.stride, index: 0)
-        }
+        bindMaterial(component.material, encoder: encoder, stats: &stats)
         
         let modelMatrix = toSIMD(node.worldMatrix)
         var drawU = GPUDrawUniforms(model: modelMatrix)
@@ -299,6 +299,83 @@ public final class MetalRenderer: @MainActor Renderer {
             encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: buffers.vertexCount)
         }
         stats.drawCallCount += 1
+    }
+
+    private func bindMaterial(_ material: (any Material)?, encoder: MTLRenderCommandEncoder, stats: inout RendererStats) {
+        guard let material else {
+            bindDefaultMaterial(encoder: encoder)
+            return
+        }
+
+        switch material {
+        case let material as BasicMaterial:
+            bindBasicMaterial(material, encoder: encoder)
+        case let material as TextureMaterial:
+            bindTextureMaterial(material, encoder: encoder, stats: &stats)
+        default:
+            bindDefaultMaterial(encoder: encoder)
+        }
+    }
+
+    private func bindBasicMaterial(_ material: BasicMaterial, encoder: MTLRenderCommandEncoder) {
+        var uniforms = MaterialUniforms.surface(
+            color: material.color,
+            lightingEnabled: material.lightingEnabled,
+            isEmissive: material.isEmissive,
+            usesVertexColor: material.usesVertexColor
+        )
+        encoder.setFragmentBytes(&uniforms, length: MemoryLayout<MaterialUniforms>.stride, index: 0)
+    }
+
+    private func bindTextureMaterial(_ material: TextureMaterial, encoder: MTLRenderCommandEncoder, stats: inout RendererStats) {
+        let diffuseTexture = resolveTexture(material.diffuseTexture, stats: &stats)
+        let specularTexture = resolveTexture(material.specularTexture, stats: &stats)
+        let normalTexture = resolveTexture(material.normalTexture, stats: &stats)
+
+        if let diffuseTexture {
+            encoder.setFragmentTexture(diffuseTexture, index: 0)
+        }
+        if let specularTexture {
+            encoder.setFragmentTexture(specularTexture, index: 1)
+        }
+        if let normalTexture {
+            encoder.setFragmentTexture(normalTexture, index: 2)
+        }
+
+        var uniforms = MaterialUniforms.surface(
+            color: material.color,
+            hasDiffuseTexture: diffuseTexture != nil,
+            hasSpecularTexture: specularTexture != nil,
+            hasNormalTexture: normalTexture != nil,
+            lightingEnabled: material.lightingEnabled
+        )
+        encoder.setFragmentBytes(&uniforms, length: MemoryLayout<MaterialUniforms>.stride, index: 0)
+    }
+
+    private func bindDefaultMaterial(encoder: MTLRenderCommandEncoder) {
+        var uniforms = MaterialUniforms.surface()
+        encoder.setFragmentBytes(&uniforms, length: MemoryLayout<MaterialUniforms>.stride, index: 0)
+    }
+
+    private func resolveTexture(_ reference: TextureReference?, stats: inout RendererStats) -> MTLTexture? {
+        guard let reference else { return nil }
+        guard !failedTextureReferences.contains(reference) else { return nil }
+
+        if let cached = textureResourceCache[reference] {
+            stats.textureCacheHitCount += 1
+            return cached
+        }
+
+        stats.textureCacheMissCount += 1
+        let loader = TextureLoader(device: device)
+        guard let texture = try? loader.loadTexture(from: reference.url) else {
+            failedTextureReferences.insert(reference)
+            return nil
+        }
+
+        textureResourceCache[reference] = texture
+        stats.textureUploadCount += 1
+        return texture
     }
 
     private func buffers(for mesh: Mesh, stats: inout RendererStats) -> GPUMeshBuffers? {

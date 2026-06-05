@@ -111,6 +111,9 @@ private struct RendererStatsOverlay: View {
                 statRow("Mesh Cache", "\(stats.meshBufferCacheCount)")
                 statRow("Hits/Misses", "\(stats.meshCacheHitCount)/\(stats.meshCacheMissCount)")
                 statRow("Uploads", "\(stats.meshUploadCount)")
+                statRow("Tex Cache", "\(stats.textureResourceCacheCount)")
+                statRow("Tex H/M", "\(stats.textureCacheHitCount)/\(stats.textureCacheMissCount)")
+                statRow("Tex Uploads", "\(stats.textureUploadCount)")
             }
             .font(.system(size: 12, weight: .medium, design: .monospaced))
             .foregroundColor(.white)
@@ -125,7 +128,7 @@ private struct RendererStatsOverlay: View {
         HStack(spacing: 10) {
             Text(label)
                 .foregroundColor(.white.opacity(0.72))
-                .frame(width: 84, alignment: .leading)
+                .frame(width: 88, alignment: .leading)
             Text(value)
                 .frame(minWidth: 54, alignment: .trailing)
         }

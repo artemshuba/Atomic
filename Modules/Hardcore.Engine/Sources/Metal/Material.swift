@@ -6,11 +6,8 @@
 //
 
 import Foundation
-import MetalKit
 
-public protocol Material {
-    func bind(encoder: MTLRenderCommandEncoder)
-}
+public protocol Material {}
 
 public class BasicMaterial: Material {
     public var color: Vector3
@@ -29,15 +26,17 @@ public class BasicMaterial: Material {
         self.lightingEnabled = lightingEnabled
         self.usesVertexColor = usesVertexColor
     }
-    
-    public func bind(encoder: MTLRenderCommandEncoder) {
-        var uniforms = MaterialUniforms.surface(
-            color: color,
-            lightingEnabled: lightingEnabled,
-            isEmissive: isEmissive,
-            usesVertexColor: usesVertexColor
-        )
-        encoder.setFragmentBytes(&uniforms, length: MemoryLayout<MaterialUniforms>.stride, index: 0)
+}
+
+public struct TextureReference: Hashable, Sendable {
+    public var url: URL
+
+    public init(url: URL) {
+        self.url = url
+    }
+
+    public static func file(_ url: URL) -> TextureReference {
+        TextureReference(url: url)
     }
 }
 
@@ -74,40 +73,23 @@ struct MaterialUniforms {
 }
 
 public class TextureMaterial: Material {
-    public var diffuseTexture: MTLTexture?
-    public var specularTexture: MTLTexture?
-    public var normalTexture: MTLTexture?
+    public var color: Vector3
+    public var diffuseTexture: TextureReference?
+    public var specularTexture: TextureReference?
+    public var normalTexture: TextureReference?
     public var lightingEnabled: Bool
     
     public init(
-        diffuse: MTLTexture?,
-        specular: MTLTexture? = nil,
-        normal: MTLTexture? = nil,
+        color: Vector3 = Vector3(1, 1, 1),
+        diffuse: TextureReference? = nil,
+        specular: TextureReference? = nil,
+        normal: TextureReference? = nil,
         lightingEnabled: Bool = true
     ) {
+        self.color = color
         self.diffuseTexture = diffuse
         self.specularTexture = specular
         self.normalTexture = normal
         self.lightingEnabled = lightingEnabled
-    }
-    
-    public func bind(encoder: MTLRenderCommandEncoder) {
-        if let texture = diffuseTexture {
-            encoder.setFragmentTexture(texture, index: 0)
-        }
-        if let texture = specularTexture {
-            encoder.setFragmentTexture(texture, index: 1)
-        }
-        if let texture = normalTexture {
-            encoder.setFragmentTexture(texture, index: 2)
-        }
-        
-        var uniforms = MaterialUniforms.surface(
-            hasDiffuseTexture: diffuseTexture != nil,
-            hasSpecularTexture: specularTexture != nil,
-            hasNormalTexture: normalTexture != nil,
-            lightingEnabled: lightingEnabled
-        )
-        encoder.setFragmentBytes(&uniforms, length: MemoryLayout<MaterialUniforms>.stride, index: 0)
     }
 }
