@@ -46,9 +46,12 @@ struct MainView: View {
 
     private func setupRuntime() {
         do {
-            runtime = try EngineRuntime { _ in
-                Self.makeScene()
+            let resources = AssetRegistry(loaders: [EngineMeshAssetLoader()])
+            let runtime = try EngineRuntime(resources: resources) { _ in
+                Self.makeScene(loadedMesh: nil)
             }
+            self.runtime = runtime
+            loadDemoAsset(into: runtime)
         } catch {
             initializationError = "Failed to initialize engine: \(error)"
             print(initializationError ?? "")
@@ -56,7 +59,26 @@ struct MainView: View {
     }
 
     @MainActor
-    private static func makeScene() -> HardcoreEngine.Scene {
+    private func loadDemoAsset(into runtime: EngineRuntime) {
+        Task { @MainActor in
+            guard let url = Bundle.main.url(forResource: "demo_triangle", withExtension: "hmesh") else {
+                initializationError = "Failed to find demo_triangle.hmesh in app bundle"
+                print(initializationError ?? "")
+                return
+            }
+
+            do {
+                let mesh = try await runtime.loadMeshAsset(at: url)
+                runtime.setScene(Self.makeScene(loadedMesh: mesh))
+            } catch {
+                initializationError = "Failed to load demo asset: \(error)"
+                print(initializationError ?? "")
+            }
+        }
+    }
+
+    @MainActor
+    private static func makeScene(loadedMesh: MeshAsset?) -> HardcoreEngine.Scene {
         let scene = HardcoreEngine.Scene()
 
         scene.addCamera(
@@ -80,6 +102,22 @@ struct MainView: View {
             position: Vector3(0, 0.5, 0)
         )
         cube.addComponent(RotationComponent(speed: Vector3(0.5, 1.0, 0.0)))
+
+        if let loadedMesh {
+            scene.addMesh(
+                name: "Loaded .hmesh Triangle",
+                meshAsset: loadedMesh,
+                material: .basic(
+                    BasicMaterialDescriptor(
+                        color: Vector3(1, 1, 1),
+                        lightingEnabled: false,
+                        usesVertexColor: true
+                    )
+                ),
+                position: Vector3(-1.6, 0.65, 0),
+                scale: Vector3(0.75, 0.75, 0.75)
+            )
+        }
 
         scene.addMesh(
             name: "Floor",
