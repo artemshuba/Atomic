@@ -17,12 +17,7 @@ public final class Engine {
     
     public private(set) var scene: Scene?
 
-    public private(set) var currentScene: Scene?
     public private(set) var currentLevel: Level?
-    
-    // Deprecated: bspMap and collisionSystem are now part of currentLevel
-    // public private(set) var bspMap: BSPMap?
-    // public private(set) var collisionSystem: BSPCollision?
     
     private var currentDrawableSize: CGSize = .zero
     
@@ -39,7 +34,6 @@ public final class Engine {
     
     public func setScene(_ scene: Scene) {
         self.scene = scene
-        self.currentScene = scene
         renderer.clearResourceCache()
         if currentDrawableSize.width > 0 && currentDrawableSize.height > 0 {
             updateDrawableSize(to: currentDrawableSize)

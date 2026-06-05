@@ -13,8 +13,8 @@ public final class Input {
     public static let shared = Input()
     
     private var keysPressed: Set<UInt16> = []
-    public var mouseDelta: Vector2 = .zero
-    public var isLeftMouseButtonPressed: Bool = false
+    private var mouseDelta: Vector2 = .zero
+    public private(set) var isLeftMouseButtonPressed: Bool = false
     
     private init() {}
     
@@ -22,7 +22,7 @@ public final class Input {
         return keysPressed.contains(keyCode)
     }
     
-    public func setKeyPressed(_ keyCode: UInt16, pressed: Bool) {
+    func setKeyPressed(_ keyCode: UInt16, pressed: Bool) {
         if pressed {
             keysPressed.insert(keyCode)
         } else {
@@ -30,11 +30,11 @@ public final class Input {
         }
     }
     
-    public func setMouseDelta(_ delta: Vector2) {
+    func setMouseDelta(_ delta: Vector2) {
         mouseDelta = delta
     }
     
-    public func setLeftMouseButtonPressed(_ pressed: Bool) {
+    func setLeftMouseButtonPressed(_ pressed: Bool) {
         isLeftMouseButtonPressed = pressed
     }
     

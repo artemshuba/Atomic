@@ -92,8 +92,3 @@ public final class Camera {
         return rz * (ry * rx)
     }
 }
-
-public extension Float {
-    var toDegrees: Float { self * 180 / .pi }
-    var toRadians: Float { self * .pi / 180 }
-}
