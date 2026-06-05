@@ -18,12 +18,8 @@ public struct TraceResult {
 
 public enum CollisionShape {
     case point
-    /// Generic box shape. BSP collision maps this to Quake clip hull 1 for now.
     case box(halfExtents: Vector3)
-    /// Generic capsule shape. BSP collision maps this to Quake clip hull 1 for now.
     case capsule(radius: Float, height: Float)
-    /// Legacy BSP hull index: 0 = visual hull, 1/2/3 = Quake clip hulls.
-    case hull(Int)
 }
 
 public protocol CollisionSystem {

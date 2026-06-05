@@ -22,8 +22,7 @@ let package = Package(
             name: "HardcoreEngine",
             path: "Sources",
             resources: [
-                .process("Metal/Shaders.metal"),
-                .process("Metal/RayTracing.metal")
+                .process("Metal/Shaders.metal")
             ]
         ),
         .testTarget(

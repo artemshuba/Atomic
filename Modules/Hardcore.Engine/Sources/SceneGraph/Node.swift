@@ -8,7 +8,7 @@
 import Foundation
 
 @MainActor
-open class Node {
+public final class Node {
     public var name: String
     
     public var position: Vector3 = Vector3(0, 0, 0) { didSet { isDirty = true } }
@@ -116,7 +116,7 @@ open class Node {
     
     // MARK: - Update
     
-    open func update(deltaTime: Float) {
+    func update(deltaTime: Float) {
         for component in components {
             component.update(deltaTime: deltaTime)
         }

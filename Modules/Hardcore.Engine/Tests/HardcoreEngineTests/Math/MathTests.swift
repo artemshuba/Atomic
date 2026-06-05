@@ -140,10 +140,14 @@ final class MathTests: XCTestCase {
         XCTAssertEqual(pointInFront.z, -1, accuracy: 0.001)
     }
 
-    func testCameraDefaultViewLooksDownNegativeZ() {
-        let camera = Camera()
-        let pointInFront = camera.view * Vector4(0, 0, -1, 1)
-        let pointBehind = camera.view * Vector4(0, 0, 1, 1)
+    @MainActor
+    func testCameraComponentDefaultViewLooksDownNegativeZ() {
+        let node = Node(name: "Camera")
+        let camera = CameraComponent()
+        node.addComponent(camera)
+
+        let pointInFront = camera.viewMatrix * Vector4(0, 0, -1, 1)
+        let pointBehind = camera.viewMatrix * Vector4(0, 0, 1, 1)
 
         XCTAssertEqual(pointInFront.z, -1, accuracy: 0.001)
         XCTAssertEqual(pointBehind.z, 1, accuracy: 0.001)

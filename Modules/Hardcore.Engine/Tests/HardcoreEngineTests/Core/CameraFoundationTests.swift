@@ -3,24 +3,15 @@ import MetalKit
 @testable import HardcoreEngine
 
 final class CameraFoundationTests: XCTestCase {
-    func testStandaloneCameraProjectionAliasesUseSameState() {
-        let camera = Camera()
-        camera.fieldOfViewYDegrees = 90
-        camera.aspect = 16.0 / 9.0
-        camera.near = 0.1
-        camera.far = 500
+    func testCameraProjectionAliasesUseSameState() {
+        var projection = CameraProjection()
+        projection.fieldOfViewYDegrees = 90
+        projection.aspectRatio = 16.0 / 9.0
+        projection.nearClip = 0.1
+        projection.farClip = 500
 
-        XCTAssertEqual(camera.fovY, Float.pi / 2, accuracy: 0.001)
-        XCTAssertEqual(camera.projection.m[0], 1 / camera.aspect, accuracy: 0.001)
-    }
-
-    func testStandaloneCameraLookAtAlignsForward() {
-        let camera = Camera(position: Vector3(0, 0, 0))
-        camera.lookAt(target: Vector3(10, 0, 0))
-
-        XCTAssertEqual(camera.forward.x, 1, accuracy: 0.001)
-        XCTAssertEqual(camera.forward.y, 0, accuracy: 0.001)
-        XCTAssertEqual(camera.forward.z, 0, accuracy: 0.001)
+        XCTAssertEqual(projection.fieldOfViewYRadians, Float.pi / 2, accuracy: 0.001)
+        XCTAssertEqual(projection.matrix.m[0], 1 / projection.aspectRatio, accuracy: 0.001)
     }
 
     @MainActor

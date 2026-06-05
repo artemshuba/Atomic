@@ -10,70 +10,47 @@ import simd
 @testable import HardcoreEngine
 
 final class ShaderAlignmentTests: XCTestCase {
-    
-    func testLightDataAlignment() {
-        let size = MemoryLayout<LightData>.size
-        let stride = MemoryLayout<LightData>.stride
-        let alignment = MemoryLayout<LightData>.alignment
-        
-        print("LightData: Size=\(size), Stride=\(stride), Alignment=\(alignment)")
-        
-        // Expected: 4 float4s (position, color) + 2 floats + 2 floats padding = 16 + 16 + 4 + 4 + 8 = 48 bytes?
-        // Wait:
-        // position: float4 (16)
-        // color: float4 (16)
-        // intensity: float (4)
-        // range: float (4)
-        // padding: float2 (8)
-        // Total: 48 bytes.
-        // Alignment: 16 (due to float4)
-        // Stride: 48.
-        
-        XCTAssertEqual(size, 48, "LightData size should be 48 bytes")
-        XCTAssertEqual(stride, 48, "LightData stride should be 48 bytes")
-        XCTAssertEqual(alignment, 16, "LightData alignment should be 16 bytes")
-        
-        // Verify offsets
-        XCTAssertEqual(MemoryLayout<LightData>.offset(of: \.position), 0)
-        XCTAssertEqual(MemoryLayout<LightData>.offset(of: \.color), 16)
-        XCTAssertEqual(MemoryLayout<LightData>.offset(of: \.intensity), 32)
-        XCTAssertEqual(MemoryLayout<LightData>.offset(of: \.range), 36)
-        XCTAssertEqual(MemoryLayout<LightData>.offset(of: \.padding), 40)
+    func testMaterialUniformsAlignment() {
+        XCTAssertEqual(MemoryLayout<MaterialUniforms>.size, 48)
+        XCTAssertEqual(MemoryLayout<MaterialUniforms>.stride, 48)
+        XCTAssertEqual(MemoryLayout<MaterialUniforms>.alignment, 16)
+
+        XCTAssertEqual(MemoryLayout<MaterialUniforms>.offset(of: \.color), 0)
+        XCTAssertEqual(MemoryLayout<MaterialUniforms>.offset(of: \.flags), 16)
+        XCTAssertEqual(MemoryLayout<MaterialUniforms>.offset(of: \.extra), 32)
     }
-    
-    func testInstanceDataAlignment() {
-        // struct InstanceData {
-        //     var transformationMatrix: simd_float4x4 // 64
-        //     var vertexBuffer: UInt64 // 8
-        //     var indexBuffer: UInt64 // 8
-        //     var textureIndex: Int32 // 4
-        //     var padding: Int32 // 4
-        // }
-        // Total: 88 bytes?
-        // Alignment: 16 (due to float4x4)
-        // Stride: 96 (must be multiple of 16)
-        
-        let size = MemoryLayout<InstanceData>.size
-        let stride = MemoryLayout<InstanceData>.stride
-        let alignment = MemoryLayout<InstanceData>.alignment
-        
-        print("InstanceData: Size=\(size), Stride=\(stride), Alignment=\(alignment)")
-        
-        XCTAssertEqual(stride % 16, 0, "InstanceData stride must be multiple of 16")
+
+    func testRasterFrameUniformsAlignment() {
+        XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.size, 96)
+        XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.stride, 96)
+        XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.alignment, 16)
     }
-    
-    func testUniformsAlignment() {
-        // struct RayTracingUniforms {
-        //     var viewInverse: simd_float4x4 // 64
-        //     var projectionInverse: simd_float4x4 // 64
-        //     var resolution: SIMD2<UInt32> // 8
-        //     var lightCount: UInt32 // 4
-        // }
-        // Total: 140 bytes.
-        // Alignment: 16.
-        // Stride: 144 (multiple of 16).
-        
-        let stride = MemoryLayout<RayTracingUniforms>.stride
-        XCTAssertEqual(stride % 16, 0, "RayTracingUniforms stride must be multiple of 16")
+
+    func testRasterDrawUniformsAlignment() {
+        XCTAssertEqual(MemoryLayout<RasterDrawUniformsLayout>.size, 64)
+        XCTAssertEqual(MemoryLayout<RasterDrawUniformsLayout>.stride, 64)
+        XCTAssertEqual(MemoryLayout<RasterDrawUniformsLayout>.alignment, 16)
     }
+
+    func testSceneLightShaderLayout() {
+        XCTAssertEqual(MemoryLayout<SceneLightLayout>.size, 48)
+        XCTAssertEqual(MemoryLayout<SceneLightLayout>.stride, 48)
+        XCTAssertEqual(MemoryLayout<SceneLightLayout>.alignment, 16)
+    }
+}
+
+private struct RasterFrameUniformsLayout {
+    var viewProj: simd_float4x4
+    var cameraPositionAndTime: SIMD4<Float>
+    var ambientColorAndLightCount: SIMD4<Float>
+}
+
+private struct RasterDrawUniformsLayout {
+    var model: simd_float4x4
+}
+
+private struct SceneLightLayout {
+    var positionAndType: SIMD4<Float>
+    var directionAndRange: SIMD4<Float>
+    var colorAndIntensity: SIMD4<Float>
 }
