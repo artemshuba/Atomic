@@ -16,8 +16,17 @@ public struct RenderConfiguration {
     }
 }
 
+public enum RendererFrameStatus: Equatable, Sendable {
+    case idle
+    case rendered
+    case skippedNoActiveCamera
+    case skippedDrawableUnavailable
+    case skippedRendererNotReady
+}
+
 public struct RendererStats: Equatable, Sendable {
     public var frameIndex: UInt64
+    public var frameStatus: RendererFrameStatus
     public var didRenderFrame: Bool
     public var framesPerSecond: Double
     public var cpuFrameTimeSeconds: Double
@@ -31,6 +40,7 @@ public struct RendererStats: Equatable, Sendable {
 
     public init(
         frameIndex: UInt64 = 0,
+        frameStatus: RendererFrameStatus = .idle,
         didRenderFrame: Bool = false,
         framesPerSecond: Double = 0,
         cpuFrameTimeSeconds: Double = 0,
@@ -43,6 +53,7 @@ public struct RendererStats: Equatable, Sendable {
         lightCount: Int = 0
     ) {
         self.frameIndex = frameIndex
+        self.frameStatus = frameStatus
         self.didRenderFrame = didRenderFrame
         self.framesPerSecond = framesPerSecond
         self.cpuFrameTimeSeconds = cpuFrameTimeSeconds

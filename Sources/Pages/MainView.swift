@@ -102,6 +102,7 @@ private struct RendererStatsOverlay: View {
 
             VStack(alignment: .leading, spacing: 4) {
                 statRow("Frame", "\(stats.frameIndex)")
+                statRow("Status", formatFrameStatus(stats.frameStatus))
                 statRow("FPS", formatFramesPerSecond(stats.framesPerSecond))
                 statRow("CPU", formatMilliseconds(stats.cpuFrameTimeSeconds))
                 statRow("Draws", "\(stats.drawCallCount)")
@@ -136,5 +137,20 @@ private struct RendererStatsOverlay: View {
 
     private func formatFramesPerSecond(_ framesPerSecond: Double) -> String {
         framesPerSecond > 0 ? String(format: "%.1f", framesPerSecond) : "-"
+    }
+
+    private func formatFrameStatus(_ status: RendererFrameStatus) -> String {
+        switch status {
+        case .idle:
+            return "idle"
+        case .rendered:
+            return "rendered"
+        case .skippedNoActiveCamera:
+            return "no camera"
+        case .skippedDrawableUnavailable:
+            return "no drawable"
+        case .skippedRendererNotReady:
+            return "not ready"
+        }
     }
 }

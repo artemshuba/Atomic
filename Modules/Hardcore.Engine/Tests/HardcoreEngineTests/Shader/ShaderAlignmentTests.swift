@@ -20,6 +20,22 @@ final class ShaderAlignmentTests: XCTestCase {
         XCTAssertEqual(MemoryLayout<MaterialUniforms>.offset(of: \.extra), 32)
     }
 
+    func testMaterialUniformsSurfaceEncoding() {
+        let uniforms = MaterialUniforms.surface(
+            color: Vector3(0.2, 0.3, 0.4),
+            hasDiffuseTexture: true,
+            hasSpecularTexture: true,
+            hasNormalTexture: true,
+            lightingEnabled: false,
+            isEmissive: true,
+            usesVertexColor: true
+        )
+
+        XCTAssertEqual(uniforms.color, SIMD4<Float>(0.2, 0.3, 0.4, 1.0))
+        XCTAssertEqual(uniforms.flags, SIMD4<Float>(1.0, 1.0, 1.0, 0.0))
+        XCTAssertEqual(uniforms.extra, SIMD4<Float>(1.0, 1.0, 0.0, 0.0))
+    }
+
     func testRasterFrameUniformsAlignment() {
         XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.size, 96)
         XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.stride, 96)

@@ -80,14 +80,23 @@ public final class MetalRenderer: @MainActor Renderer {
 
     public func attachTo(view: MTKView) throws {
         self.view = view
-        
+
+        configure(view: view)
+        let lib = try device.makeDefaultLibrary(bundle: .module)
+        pipeline = try makePipelineState(library: lib, view: view)
+        depthState = makeDepthState()
+        defaultSamplerState = makeDefaultSamplerState()
+        resizeDepthTexture(to: view.drawableSize)
+    }
+
+    private func configure(view: MTKView) {
         view.device = device
         view.colorPixelFormat = .bgra8Unorm
         view.depthStencilPixelFormat = .depth32Float
         view.clearColor = configuration.clearColor
+    }
 
-        let lib = try device.makeDefaultLibrary(bundle: .module)
-        
+    private func makePipelineState(library: MTLLibrary, view: MTKView) throws -> MTLRenderPipelineState {
         let vdesc = MTLVertexDescriptor()
         vdesc.attributes[0].format = .float3
         vdesc.attributes[0].offset = 0
@@ -111,27 +120,28 @@ public final class MetalRenderer: @MainActor Renderer {
         
         let desc = MTLRenderPipelineDescriptor()
         desc.vertexDescriptor = vdesc
-        desc.vertexFunction   = lib.makeFunction(name: "v_main")
-        desc.fragmentFunction = lib.makeFunction(name: "f_main")
+        desc.vertexFunction   = library.makeFunction(name: "v_main")
+        desc.fragmentFunction = library.makeFunction(name: "f_main")
         desc.colorAttachments[0].pixelFormat = view.colorPixelFormat
         desc.depthAttachmentPixelFormat      = view.depthStencilPixelFormat
-        self.pipeline = try device.makeRenderPipelineState(descriptor: desc)
+        return try device.makeRenderPipelineState(descriptor: desc)
+    }
 
+    private func makeDepthState() -> MTLDepthStencilState? {
         let depthDesc = MTLDepthStencilDescriptor()
         depthDesc.depthCompareFunction = .less
         depthDesc.isDepthWriteEnabled  = true
-        self.depthState = device.makeDepthStencilState(descriptor: depthDesc)
-        
-        // Create Default Sampler State
+        return device.makeDepthStencilState(descriptor: depthDesc)
+    }
+
+    private func makeDefaultSamplerState() -> MTLSamplerState? {
         let samplerDesc = MTLSamplerDescriptor()
         samplerDesc.minFilter = .linear
         samplerDesc.magFilter = .linear
         samplerDesc.mipFilter = .linear
         samplerDesc.sAddressMode = .repeat
         samplerDesc.tAddressMode = .repeat
-        self.defaultSamplerState = device.makeSamplerState(descriptor: samplerDesc)
-
-        resizeDepthTexture(to: view.drawableSize)
+        return device.makeSamplerState(descriptor: samplerDesc)
     }
 
     public func updateDrawableSize(to size: CGSize) {
@@ -154,14 +164,24 @@ public final class MetalRenderer: @MainActor Renderer {
         }
 
         guard let cameraNode = scene.activeCamera,
-              let camera = cameraNode.getComponent(CameraComponent.self) else { return }
+              let camera = cameraNode.getComponent(CameraComponent.self) else {
+            frameStats.frameStatus = .skippedNoActiveCamera
+            return
+        }
+
+        guard let pipeline else {
+            frameStats.frameStatus = .skippedRendererNotReady
+            return
+        }
 
         guard let drawable = view?.currentDrawable,
               let rpd = view?.currentRenderPassDescriptor,
               let cmd = queue.makeCommandBuffer(),
-              let enc = cmd.makeRenderCommandEncoder(descriptor: rpd),
-              let pipeline
-        else { return }
+              let enc = cmd.makeRenderCommandEncoder(descriptor: rpd)
+        else {
+            frameStats.frameStatus = .skippedDrawableUnavailable
+            return
+        }
 
         enc.setRenderPipelineState(pipeline)
         enc.setDepthStencilState(depthState)
@@ -225,6 +245,7 @@ public final class MetalRenderer: @MainActor Renderer {
         }
 
         frameStats.didRenderFrame = true
+        frameStats.frameStatus = .rendered
         enc.endEncoding()
         cmd.present(drawable)
         cmd.commit()
@@ -261,12 +282,7 @@ public final class MetalRenderer: @MainActor Renderer {
         if let material = component.material {
             material.bind(encoder: encoder)
         } else {
-            // Fallback default material
-            var uniforms = MaterialUniforms(
-                color: SIMD4<Float>(1, 1, 1, 1),
-                flags: SIMD4<Float>(0, 0, 0, 0),
-                extra: SIMD4<Float>(0, 0, 0, 0)
-            )
+            var uniforms = MaterialUniforms.surface()
             encoder.setFragmentBytes(&uniforms, length: MemoryLayout<MaterialUniforms>.stride, index: 0)
         }
         

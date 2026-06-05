@@ -7,6 +7,7 @@ final class RendererStatsTests: XCTestCase {
         let stats = RendererStats()
 
         XCTAssertEqual(stats.frameIndex, 0)
+        XCTAssertEqual(stats.frameStatus, .idle)
         XCTAssertFalse(stats.didRenderFrame)
         XCTAssertEqual(stats.framesPerSecond, 0)
         XCTAssertEqual(stats.cpuFrameTimeSeconds, 0)
@@ -22,6 +23,7 @@ final class RendererStatsTests: XCTestCase {
 
         renderer.publishedStats = RendererStats(
             frameIndex: 7,
+            frameStatus: .rendered,
             didRenderFrame: true,
             framesPerSecond: 60,
             cpuFrameTimeSeconds: 0.001,
@@ -35,6 +37,7 @@ final class RendererStatsTests: XCTestCase {
         )
 
         XCTAssertEqual(erased.stats.frameIndex, 7)
+        XCTAssertEqual(erased.stats.frameStatus, .rendered)
         XCTAssertTrue(erased.stats.didRenderFrame)
         XCTAssertEqual(erased.stats.framesPerSecond, 60)
         XCTAssertEqual(erased.stats.drawCallCount, 2)

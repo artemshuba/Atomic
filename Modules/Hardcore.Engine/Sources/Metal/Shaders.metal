@@ -50,7 +50,7 @@ vertex VSOut v_main(VSIn in                  [[stage_in]],
 struct MaterialUniforms {
     float4 color;
     float4 flags; // x=hasDiffuse, y=hasSpecular, z=hasNormal, w=lightingEnabled
-    float4 extra; // x=isEmissive, y=isSky, z=isAtmosphereEnabled, w=usesVertexColor
+    float4 extra; // x=isEmissive, y=usesVertexColor, z/w=reserved
 };
 
 struct SceneLight {
@@ -79,47 +79,6 @@ float3x3 cotangent_frame(float3 N, float3 p, float2 uv) {
     return float3x3(T * invmax, B * invmax, N);
 }
 
-// MARK: - Noise Functions
-
-float hash(float n) {
-    return fract(sin(n) * 43758.5453);
-}
-
-float noise(float3 x) {
-    float3 p = floor(x);
-    float3 f = fract(x);
-    f = f * f * (3.0 - 2.0 * f);
-    float n = p.x + p.y * 57.0 + 113.0 * p.z;
-    return mix(mix(mix(hash(n + 0.0), hash(n + 1.0), f.x),
-                   mix(hash(n + 57.0), hash(n + 58.0), f.x), f.y),
-               mix(mix(hash(n + 113.0), hash(n + 114.0), f.x),
-                   mix(hash(n + 170.0), hash(n + 171.0), f.x), f.y), f.z);
-}
-
-// Turbulent noise for smoke density
-float getDensity(float3 p) {
-    float f = 0.0;
-    float a = 0.5;
-    for (int i = 0; i < 5; i++) {
-        f += a * abs(noise(p) * 2.0 - 1.0); // Billowy turbulence
-        p *= 2.0;
-        a *= 0.5;
-    }
-    return f;
-}
-
-float fbm(float3 x) {
-    float v = 0.0;
-    float a = 0.5;
-    float3 shift = float3(100.0);
-    for (int i = 0; i < 5; ++i) {
-        v += a * noise(x);
-        x = x * 2.0 + shift;
-        a *= 0.5;
-    }
-    return v;
-}
-
 // MARK: - Fragment Shader
 
 fragment float4 f_main(VSOut in [[stage_in]],
@@ -137,72 +96,7 @@ fragment float4 f_main(VSOut in [[stage_in]],
     bool lightingEnabled = material.flags.w > 0.5;
     
     bool isEmissive = material.extra.x > 0.5;
-    bool isSky      = material.extra.y > 0.5;
-    bool usesVertexColor = material.extra.w > 0.5;
-    
-    // Sky Shader
-    if (isSky) {
-        float3 dir = normalize(in.worldPos);
-        
-        // Stars (Static)
-        float starNoise = noise(dir * 300.0);
-        float stars = step(0.99, starNoise);
-        stars *= (starNoise - 0.99) * 100.0;
-        
-        float starNoise2 = noise(dir * 100.0 + float3(12.0));
-        float stars2 = step(0.995, starNoise2);
-        stars2 *= (starNoise2 - 0.995) * 200.0;
-        
-        float totalStars = stars + stars2;
-        
-        // Soft Gaseous Nebula (No Normals/Plastic)
-        // 1. Density Field
-        float3 p = dir * 2.5;
-        float density = getDensity(p);
-        
-        // Add detail
-        float detail = getDensity(p * 4.0 + float3(5.2));
-        density = density * 0.6 + detail * 0.4;
-        
-        // 2. Color Mapping (Density -> Color)
-        // No surface lighting. Just pure emission/scattering.
-        
-        // Palette
-        float3 cDeep = float3(0.0, 0.02, 0.05);  // Deep Space Blue
-        float3 cMid  = float3(0.0, 0.3, 0.25);   // Teal
-        float3 cHigh = float3(0.2, 0.8, 0.6);    // Bright Cyan/Green
-        
-        // Map density to color
-        // Low density = transparent/deep background
-        // High density = bright/scattering
-        float3 nebulaColor = mix(cDeep, cMid, smoothstep(0.1, 0.5, density));
-        nebulaColor = mix(nebulaColor, cHigh, smoothstep(0.5, 1.0, density));
-        
-        // 3. Sun Influence (Glow)
-        // Sun is at (0,0,0). We are looking at 'dir'.
-        // If we look towards the sun? Wait, the sky sphere surrounds us.
-        // The Sun object is at (0,0,0).
-        // The "Sun" in the skybox isn't rendered by this shader (it's a mesh).
-        // But we can simulate the sun's light influencing the gas.
-        // Since the sun is central, and gas is spherical shell,
-        // the gas is uniformly lit from the inside.
-        // But to add variation, let's say the gas glows more where it's thicker.
-        
-        // Boost brightness for thick parts (simulating internal scattering)
-        nebulaColor *= (0.5 + density * 1.5);
-        
-        // 4. Soft Masking
-        float mask = smoothstep(0.3, 0.8, fbm(dir * 1.0));
-        nebulaColor *= mask;
-        
-        // Final Composition
-        // Add stars on top of background, but maybe obscured by thick gas?
-        // Let's say thick gas hides stars.
-        float gasOpacity = smoothstep(0.2, 0.8, density * mask);
-        float3 finalColor = totalStars * (1.0 - gasOpacity) + nebulaColor;
-        
-        return float4(finalColor, 1.0);
-    }
+    bool usesVertexColor = material.extra.y > 0.5;
     
     float4 baseColor = material.color;
     if (usesVertexColor) {
@@ -264,26 +158,5 @@ fragment float4 f_main(VSOut in [[stage_in]],
             litColor += radiance * specular;
         }
     }
-    
-    // Atmospheric Glow (Fresnel)
-    bool isAtmosphereEnabled = material.extra.z > 0.5;
-    if (isAtmosphereEnabled) {
-        // Fresnel
-        float fresnel = pow(1.0 - max(dot(N, viewDir), 0.0), 3.0);
-        
-        // Glow Color (Cyan/Blue)
-        float3 glowColor = float3(0.2, 0.6, 1.0);
-        
-        // Only glow on the lit side? Or all around?
-        // Usually atmosphere glows all around, but brighter on rim.
-        // Let's add it additively.
-        
-        // Mask by light direction to avoid glowing too much on the dark side?
-        // Real atmosphere scatters light, so it glows on the rim even on dark side (scattering from back).
-        // But for simple effect, let's just add it.
-        
-        litColor += glowColor * fresnel * 1.5;
-    }
-    
     return float4(litColor, baseColor.a);
 }

@@ -9,12 +9,10 @@ import Foundation
 import MetalKit
 
 public protocol Material {
-    var pipelineState: MTLRenderPipelineState? { get set }
     func bind(encoder: MTLRenderCommandEncoder)
 }
 
 public class BasicMaterial: Material {
-    public var pipelineState: MTLRenderPipelineState?
     public var color: Vector3
     public var isEmissive: Bool
     public var lightingEnabled: Bool
@@ -33,20 +31,11 @@ public class BasicMaterial: Material {
     }
     
     public func bind(encoder: MTLRenderCommandEncoder) {
-        var uniforms = MaterialUniforms(
-            color: SIMD4<Float>(color.x, color.y, color.z, 1.0),
-            flags: SIMD4<Float>(
-                0.0, // hasDiffuse
-                0.0, // hasSpecular
-                0.0, // hasNormal
-                lightingEnabled ? 1.0 : 0.0
-            ),
-            extra: SIMD4<Float>(
-                isEmissive ? 1.0 : 0.0,
-                0.0, // isSky
-                0.0,
-                usesVertexColor ? 1.0 : 0.0
-            )
+        var uniforms = MaterialUniforms.surface(
+            color: color,
+            lightingEnabled: lightingEnabled,
+            isEmissive: isEmissive,
+            usesVertexColor: usesVertexColor
         )
         encoder.setFragmentBytes(&uniforms, length: MemoryLayout<MaterialUniforms>.stride, index: 0)
     }
@@ -55,28 +44,50 @@ public class BasicMaterial: Material {
 struct MaterialUniforms {
     var color: SIMD4<Float>
     var flags: SIMD4<Float> // x=hasDiffuse, y=hasSpecular, z=hasNormal, w=lightingEnabled
-    var extra: SIMD4<Float> // x=isEmissive, y=isSky, z=isAtmosphereEnabled, w=usesVertexColor
+    var extra: SIMD4<Float> // x=isEmissive, y=usesVertexColor, z/w=reserved
+
+    static func surface(
+        color: Vector3 = Vector3(1, 1, 1),
+        hasDiffuseTexture: Bool = false,
+        hasSpecularTexture: Bool = false,
+        hasNormalTexture: Bool = false,
+        lightingEnabled: Bool = true,
+        isEmissive: Bool = false,
+        usesVertexColor: Bool = false
+    ) -> MaterialUniforms {
+        MaterialUniforms(
+            color: SIMD4<Float>(color.x, color.y, color.z, 1.0),
+            flags: SIMD4<Float>(
+                hasDiffuseTexture ? 1.0 : 0.0,
+                hasSpecularTexture ? 1.0 : 0.0,
+                hasNormalTexture ? 1.0 : 0.0,
+                lightingEnabled ? 1.0 : 0.0
+            ),
+            extra: SIMD4<Float>(
+                isEmissive ? 1.0 : 0.0,
+                usesVertexColor ? 1.0 : 0.0,
+                0.0,
+                0.0
+            )
+        )
+    }
 }
 
 public class TextureMaterial: Material {
-    public var pipelineState: MTLRenderPipelineState?
     public var diffuseTexture: MTLTexture?
     public var specularTexture: MTLTexture?
     public var normalTexture: MTLTexture?
-    public var isAtmosphereEnabled: Bool
     public var lightingEnabled: Bool
     
     public init(
         diffuse: MTLTexture?,
         specular: MTLTexture? = nil,
         normal: MTLTexture? = nil,
-        isAtmosphereEnabled: Bool = false,
         lightingEnabled: Bool = true
     ) {
         self.diffuseTexture = diffuse
         self.specularTexture = specular
         self.normalTexture = normal
-        self.isAtmosphereEnabled = isAtmosphereEnabled
         self.lightingEnabled = lightingEnabled
     }
     
@@ -91,45 +102,11 @@ public class TextureMaterial: Material {
             encoder.setFragmentTexture(texture, index: 2)
         }
         
-        var uniforms = MaterialUniforms(
-            color: SIMD4<Float>(1, 1, 1, 1),
-            flags: SIMD4<Float>(
-                diffuseTexture != nil ? 1.0 : 0.0,
-                specularTexture != nil ? 1.0 : 0.0,
-                normalTexture != nil ? 1.0 : 0.0,
-                lightingEnabled ? 1.0 : 0.0
-            ),
-            extra: SIMD4<Float>(
-                0.0, // isEmissive
-                0.0, // isSky
-                isAtmosphereEnabled ? 1.0 : 0.0,
-                0.0
-            )
-        )
-        encoder.setFragmentBytes(&uniforms, length: MemoryLayout<MaterialUniforms>.stride, index: 0)
-    }
-}
-
-public class ProceduralSkyMaterial: Material {
-    public var pipelineState: MTLRenderPipelineState?
-    
-    public init() {}
-    
-    public func bind(encoder: MTLRenderCommandEncoder) {
-        var uniforms = MaterialUniforms(
-            color: SIMD4<Float>(1, 1, 1, 1),
-            flags: SIMD4<Float>(
-                0.0, // hasDiffuse
-                0.0, // hasSpecular
-                0.0, // hasNormal
-                0.0  // lightingEnabled
-            ),
-            extra: SIMD4<Float>(
-                1.0, // isEmissive
-                1.0, // isSky
-                0.0,
-                0.0
-            )
+        var uniforms = MaterialUniforms.surface(
+            hasDiffuseTexture: diffuseTexture != nil,
+            hasSpecularTexture: specularTexture != nil,
+            hasNormalTexture: normalTexture != nil,
+            lightingEnabled: lightingEnabled
         )
         encoder.setFragmentBytes(&uniforms, length: MemoryLayout<MaterialUniforms>.stride, index: 0)
     }
