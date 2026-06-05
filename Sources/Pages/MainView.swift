@@ -24,14 +24,20 @@ struct MainView: View {
                     .padding()
             }
 
-            Text("Hardcore Engine Foundation")
-                .font(.headline)
-                .foregroundColor(.white)
-                .padding(.horizontal, 14)
-                .padding(.vertical, 10)
-                .background(Color.black.opacity(0.55))
-                .cornerRadius(8)
-                .padding()
+            VStack(alignment: .leading, spacing: 10) {
+                Text("Hardcore Engine Foundation")
+                    .font(.headline)
+                    .foregroundColor(.white)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 10)
+                    .background(Color.black.opacity(0.55))
+                    .cornerRadius(8)
+
+                if let runtime {
+                    RendererStatsOverlay(runtime: runtime)
+                }
+            }
+            .padding()
         }
         .onAppear {
             setupRuntime()
@@ -84,5 +90,46 @@ struct MainView: View {
         )
 
         return scene
+    }
+}
+
+private struct RendererStatsOverlay: View {
+    let runtime: EngineRuntime
+
+    var body: some View {
+        TimelineView(.periodic(from: .now, by: 0.25)) { _ in
+            let stats = runtime.renderer.stats
+
+            VStack(alignment: .leading, spacing: 4) {
+                statRow("Frame", "\(stats.frameIndex)")
+                statRow("CPU", formatMilliseconds(stats.cpuFrameTimeSeconds))
+                statRow("Draws", "\(stats.drawCallCount)")
+                statRow("Nodes", "\(stats.visitedNodeCount)")
+                statRow("Lights", "\(stats.lightCount)")
+                statRow("Mesh Cache", "\(stats.meshBufferCacheCount)")
+                statRow("Hits/Misses", "\(stats.meshCacheHitCount)/\(stats.meshCacheMissCount)")
+                statRow("Uploads", "\(stats.meshUploadCount)")
+            }
+            .font(.system(size: 12, weight: .medium, design: .monospaced))
+            .foregroundColor(.white)
+            .padding(10)
+            .background(Color.black.opacity(0.55))
+            .cornerRadius(8)
+            .accessibilityLabel("Renderer statistics")
+        }
+    }
+
+    private func statRow(_ label: String, _ value: String) -> some View {
+        HStack(spacing: 10) {
+            Text(label)
+                .foregroundColor(.white.opacity(0.72))
+                .frame(width: 84, alignment: .leading)
+            Text(value)
+                .frame(minWidth: 54, alignment: .trailing)
+        }
+    }
+
+    private func formatMilliseconds(_ seconds: Double) -> String {
+        String(format: "%.2f ms", seconds * 1000)
     }
 }
