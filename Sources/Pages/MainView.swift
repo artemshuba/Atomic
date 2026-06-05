@@ -102,6 +102,7 @@ private struct RendererStatsOverlay: View {
 
             VStack(alignment: .leading, spacing: 4) {
                 statRow("Frame", "\(stats.frameIndex)")
+                statRow("FPS", formatFramesPerSecond(stats.framesPerSecond))
                 statRow("CPU", formatMilliseconds(stats.cpuFrameTimeSeconds))
                 statRow("Draws", "\(stats.drawCallCount)")
                 statRow("Nodes", "\(stats.visitedNodeCount)")
@@ -131,5 +132,9 @@ private struct RendererStatsOverlay: View {
 
     private func formatMilliseconds(_ seconds: Double) -> String {
         String(format: "%.2f ms", seconds * 1000)
+    }
+
+    private func formatFramesPerSecond(_ framesPerSecond: Double) -> String {
+        framesPerSecond > 0 ? String(format: "%.1f", framesPerSecond) : "-"
     }
 }

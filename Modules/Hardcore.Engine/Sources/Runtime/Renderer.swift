@@ -19,6 +19,7 @@ public struct RenderConfiguration {
 public struct RendererStats: Equatable, Sendable {
     public var frameIndex: UInt64
     public var didRenderFrame: Bool
+    public var framesPerSecond: Double
     public var cpuFrameTimeSeconds: Double
     public var visitedNodeCount: Int
     public var drawCallCount: Int
@@ -31,6 +32,7 @@ public struct RendererStats: Equatable, Sendable {
     public init(
         frameIndex: UInt64 = 0,
         didRenderFrame: Bool = false,
+        framesPerSecond: Double = 0,
         cpuFrameTimeSeconds: Double = 0,
         visitedNodeCount: Int = 0,
         drawCallCount: Int = 0,
@@ -42,6 +44,7 @@ public struct RendererStats: Equatable, Sendable {
     ) {
         self.frameIndex = frameIndex
         self.didRenderFrame = didRenderFrame
+        self.framesPerSecond = framesPerSecond
         self.cpuFrameTimeSeconds = cpuFrameTimeSeconds
         self.visitedNodeCount = visitedNodeCount
         self.drawCallCount = drawCallCount

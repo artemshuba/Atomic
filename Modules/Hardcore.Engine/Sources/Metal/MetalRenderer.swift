@@ -67,6 +67,7 @@ public final class MetalRenderer: @MainActor Renderer {
     private weak var view: MTKView?
     private var time: Float = 0.0
     private var meshBufferCache: [UUID: GPUMeshBuffers] = [:]
+    private var previousFrameStartTime: CFTimeInterval?
     
     public init(configuration: RenderConfiguration = RenderConfiguration()) throws {
         guard let device = MTLCreateSystemDefaultDevice(),
@@ -144,7 +145,8 @@ public final class MetalRenderer: @MainActor Renderer {
 
     public func render(scene: Scene) {
         let frameStart = CACurrentMediaTime()
-        var frameStats = RendererStats(frameIndex: stats.frameIndex + 1)
+        let framesPerSecond = measuredFramesPerSecond(at: frameStart)
+        var frameStats = RendererStats(frameIndex: stats.frameIndex + 1, framesPerSecond: framesPerSecond)
         defer {
             frameStats.cpuFrameTimeSeconds = CACurrentMediaTime() - frameStart
             frameStats.meshBufferCacheCount = meshBufferCache.count
@@ -226,6 +228,28 @@ public final class MetalRenderer: @MainActor Renderer {
         enc.endEncoding()
         cmd.present(drawable)
         cmd.commit()
+    }
+
+    private func measuredFramesPerSecond(at frameStart: CFTimeInterval) -> Double {
+        defer {
+            previousFrameStartTime = frameStart
+        }
+
+        guard let previousFrameStartTime else {
+            return 0
+        }
+
+        let frameInterval = frameStart - previousFrameStartTime
+        guard frameInterval > 0 else {
+            return stats.framesPerSecond
+        }
+
+        let instantaneousFramesPerSecond = 1 / frameInterval
+        guard stats.framesPerSecond > 0 else {
+            return instantaneousFramesPerSecond
+        }
+
+        return stats.framesPerSecond * 0.9 + instantaneousFramesPerSecond * 0.1
     }
     
     private func drawMesh(component: MeshComponent, encoder: MTLRenderCommandEncoder, stats: inout RendererStats) {

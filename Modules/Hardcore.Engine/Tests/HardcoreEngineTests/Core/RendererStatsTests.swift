@@ -8,6 +8,7 @@ final class RendererStatsTests: XCTestCase {
 
         XCTAssertEqual(stats.frameIndex, 0)
         XCTAssertFalse(stats.didRenderFrame)
+        XCTAssertEqual(stats.framesPerSecond, 0)
         XCTAssertEqual(stats.cpuFrameTimeSeconds, 0)
         XCTAssertEqual(stats.drawCallCount, 0)
         XCTAssertEqual(stats.meshUploadCount, 0)
@@ -22,6 +23,7 @@ final class RendererStatsTests: XCTestCase {
         renderer.publishedStats = RendererStats(
             frameIndex: 7,
             didRenderFrame: true,
+            framesPerSecond: 60,
             cpuFrameTimeSeconds: 0.001,
             visitedNodeCount: 4,
             drawCallCount: 2,
@@ -34,6 +36,7 @@ final class RendererStatsTests: XCTestCase {
 
         XCTAssertEqual(erased.stats.frameIndex, 7)
         XCTAssertTrue(erased.stats.didRenderFrame)
+        XCTAssertEqual(erased.stats.framesPerSecond, 60)
         XCTAssertEqual(erased.stats.drawCallCount, 2)
         XCTAssertEqual(erased.stats.meshBufferCacheCount, 2)
     }
