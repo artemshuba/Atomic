@@ -19,8 +19,7 @@ struct MainView: View {
         var description: String { rawValue }
     }
     
-    @State private var renderer: Renderer?
-    @State private var engine: Engine?
+    @State private var runtime: EngineRuntime?
     
     @State
     private var selectedDemo: DemoType
@@ -46,10 +45,10 @@ struct MainView: View {
     var body: some View {
         ZStack {
             // Game View
-            if let engine = engine, let renderer = renderer {
-                EngineHostView(engine: engine, renderer: renderer)
+            if let runtime {
+                EngineView(runtime: runtime)
                     .edgesIgnoringSafeArea(.all)
-                    .id(ObjectIdentifier(renderer)) // Force recreation when renderer changes
+                    .id(ObjectIdentifier(runtime.renderer as AnyObject)) // Force recreation when renderer changes
             } else {
                 Text("Initializing Engine...")
             }
@@ -142,24 +141,22 @@ struct MainView: View {
     
     private func setupRenderer() {
         do {
+            let selectedRenderer: any Renderer
             if useRayTracing {
                 if #available(macOS 13.0, *) {
-                    // Try to create RayTracingRenderer
-                    // Note: This might fail if device doesn't support it
-                    let rtRenderer = try RayTracingRenderer()
-                    self.renderer = rtRenderer
+                    selectedRenderer = try RayTracingRenderer()
                     print("Switched to RayTracingRenderer")
                 } else {
                     print("Ray Tracing not supported on this OS version")
                     useRayTracing = false
-                    self.renderer = try MetalRenderer()
+                    selectedRenderer = try MetalRenderer()
                 }
             } else {
-                self.renderer = try MetalRenderer()
+                selectedRenderer = try MetalRenderer()
                 print("Switched to MetalRenderer")
             }
             
-            self.engine = Engine(renderer: self.renderer!)
+            self.runtime = try EngineRuntime(renderer: selectedRenderer)
             setupScene()
             
         } catch {
@@ -173,7 +170,7 @@ struct MainView: View {
     }
     
     private func setupScene() {
-        guard let renderer = renderer else { return }
+        guard let renderer = runtime?.renderer else { return }
         
         switch selectedDemo {
         case .primitives:
@@ -190,41 +187,43 @@ struct MainView: View {
     }
     
     private func setupBasicScene() {
-        guard let engine = engine else { return }
-        let root = Node(name: "Root")
-        let scene = Scene(root: root)
+        guard let runtime else { return }
+        let scene = Scene()
         
-        // Camera
-        let cameraNode = Node(name: "Camera")
-        cameraNode.position = Vector3(0, 0, 3)
-        cameraNode.addComponent(CameraComponent())
+        let cameraNode = scene.addCamera(position: Vector3(0, 1.5, 5))
         cameraNode.addComponent(FlyCameraScript())
-        root.addChild(cameraNode)
-        scene.activeCamera = cameraNode
-        
-        // Cube
-        let cubeNode = Node(name: "Cube")
-        let material = BasicMaterial(color: Vector3(1, 0.5, 0))
-        cubeNode.addComponent(MeshComponent(mesh: Primitives.cube(), material: material))
+
+        scene.addLight(
+            name: "Key Light",
+            type: .directional,
+            color: Vector3(1.0, 0.96, 0.9),
+            intensity: 1.4,
+            rotation: Vector3(-0.6, -0.7, 0)
+        )
+        scene.addLight(type: .ambient, color: Vector3(0.2, 0.25, 0.3), intensity: 0.35)
+
+        let cubeNode = scene.addMesh(
+            name: "Cube",
+            mesh: Primitives.cube(),
+            material: BasicMaterial(color: Vector3(1, 0.5, 0)),
+            position: Vector3(0, 0.5, 0)
+        )
         cubeNode.addComponent(RotationScript(speed: Vector3(0.5, 1.0, 0.0)))
-        root.addChild(cubeNode)
-        
-        // Floor
-        let floorNode = Node(name: "Floor")
-        floorNode.position = Vector3(0, -2, 0)
-        floorNode.scale = Vector3(10, 0.1, 10)
-        let floorMaterial = BasicMaterial(color: Vector3(0.2, 0.2, 0.2))
-        floorNode.addComponent(MeshComponent(mesh: Primitives.cube(), material: floorMaterial))
-        root.addChild(floorNode)
-        
-        // Animate cube
-        // We could add a rotation script here if we had one, or just let it be static
-        
-        engine.setScene(scene)
+
+        scene.addMesh(
+            name: "Floor",
+            mesh: Primitives.cube(),
+            material: BasicMaterial(color: Vector3(0.45, 0.45, 0.42)),
+            position: Vector3(0, -0.55, 0),
+            scale: Vector3(8, 0.08, 8)
+        )
+
+        runtime.setScene(scene)
     }
     
     private func setupBSPScene() {
-        guard let renderer = renderer, let engine = engine else { return }
+        guard let runtime else { return }
+        let renderer = runtime.renderer
         // Camera
         let cameraNode = Node(name: "Camera")
         cameraNode.addComponent(CameraComponent())
@@ -242,7 +241,7 @@ struct MainView: View {
                     let textureLoader = TextureLoader(device: renderer.device)
                     let level = BSPLevel(map: bspMap, scale: scale, textureLoader: textureLoader)
                     
-                    engine.loadLevel(level)
+                    runtime.loadLevel(level)
                     
                     // Find player start
                     if let playerStart = bspMap.entities.first(where: { $0.classname == "info_player_start" }),
@@ -295,7 +294,8 @@ struct MainView: View {
     }
     
     private func setupTerrainScene() {
-        guard let renderer = renderer, let engine = engine else { return }
+        guard let runtime else { return }
+        let renderer = runtime.renderer
         let root = Node(name: "Root")
         let scene = Scene(root: root)
         
@@ -320,14 +320,15 @@ struct MainView: View {
         // Sun Light (Directional)
         // We don't have a light component yet, but our shader uses a fixed light direction.
         
-        engine.setScene(scene)
+        runtime.setScene(scene)
     }
     
     private func setupSpaceScene() {
-        guard let renderer = renderer, let engine = engine else { return }
+        guard let runtime else { return }
+        let renderer = runtime.renderer
         
         let level = SolarSystemLevel(device: renderer.device)
-        engine.loadLevel(level)
+        runtime.loadLevel(level)
         
         // Camera
         let cameraNode = Node(name: "Camera")

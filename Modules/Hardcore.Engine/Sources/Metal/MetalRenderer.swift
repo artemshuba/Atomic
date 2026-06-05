@@ -15,6 +15,7 @@ public enum MetalRendererError: Error {
 @MainActor
 public final class MetalRenderer: @MainActor Renderer {
     public var isWireframeModeEnabled = false
+    private static let maxLights = 8
     
     private struct GPUVertex {
         var position: SIMD3<Float>
@@ -25,23 +26,36 @@ public final class MetalRenderer: @MainActor Renderer {
     
     private struct GPUFrameUniforms {
         var viewProj: simd_float4x4
-        var time: Float
-        var padding: SIMD3<Float> // Align to 16 bytes if needed, but float4x4 is 64 bytes (aligned).
-        // float is 4 bytes. Total 68.
-        // Metal buffer struct alignment rules usually require 16-byte alignment for float4, etc.
-        // Let's just add padding to be safe, or check Metal alignment.
-        // float4x4 is 64 bytes.
-        // float is 4 bytes.
-        // Total 68. Next 16-byte boundary is 80.
-        // Padding of 12 bytes (3 floats) makes it 80.
+        var cameraPositionAndTime: SIMD4<Float>
+        var ambientColorAndLightCount: SIMD4<Float>
     }
     
     private struct GPUDrawUniforms  {
         var model:   simd_float4x4
     }
 
+    private struct GPULight {
+        var positionAndType: SIMD4<Float>
+        var directionAndRange: SIMD4<Float>
+        var colorAndIntensity: SIMD4<Float>
+
+        static let empty = GPULight(
+            positionAndType: SIMD4<Float>(0, 0, 0, 0),
+            directionAndRange: SIMD4<Float>(0, -1, 0, 1),
+            colorAndIntensity: SIMD4<Float>(0, 0, 0, 0)
+        )
+    }
+
+    private struct GPUMeshBuffers {
+        var vertexBuffer: MTLBuffer
+        var indexBuffer: MTLBuffer?
+        var vertexCount: Int
+        var indexCount: Int
+    }
+
     public let device: MTLDevice
     private let queue:  MTLCommandQueue
+    private let configuration: RenderConfiguration
     
     private var pipeline: MTLRenderPipelineState?
     private var depthState: MTLDepthStencilState?
@@ -50,13 +64,15 @@ public final class MetalRenderer: @MainActor Renderer {
     
     private weak var view: MTKView?
     private var time: Float = 0.0
+    private var meshBufferCache: [UUID: GPUMeshBuffers] = [:]
     
-    public init() throws {
+    public init(configuration: RenderConfiguration = RenderConfiguration()) throws {
         guard let device = MTLCreateSystemDefaultDevice(),
               let commandQueue = device.makeCommandQueue() else { throw MetalRendererError.deviceInitFailed }
         
         self.device = device
         self.queue = commandQueue
+        self.configuration = configuration
     }
 
     public func attachTo(view: MTKView) throws {
@@ -65,7 +81,7 @@ public final class MetalRenderer: @MainActor Renderer {
         view.device = device
         view.colorPixelFormat = .bgra8Unorm
         view.depthStencilPixelFormat = .depth32Float
-        view.clearColor = MTLClearColor(red: 0.07, green: 0.07, blue: 0.09, alpha: 1)
+        view.clearColor = configuration.clearColor
 
         let lib = try device.makeDefaultLibrary(bundle: .module)
         
@@ -119,6 +135,10 @@ public final class MetalRenderer: @MainActor Renderer {
         resizeDepthTexture(to: size)
     }
 
+    public func clearResourceCache() {
+        meshBufferCache.removeAll()
+    }
+
     public func render(scene: Scene) {
         guard let drawable = view?.currentDrawable,
               let rpd = view?.currentRenderPassDescriptor,
@@ -159,15 +179,27 @@ public final class MetalRenderer: @MainActor Renderer {
         let p = toSIMD(camera.projectionMatrix)
         let v = toSIMD(camera.viewMatrix)
         let vp = p * v
-        var frameU = GPUFrameUniforms(viewProj: vp, time: time, padding: SIMD3<Float>(0,0,0))
+        let cameraPosition = cameraNode.worldPosition
+        let lighting = collectLights(in: scene)
+        var frameU = GPUFrameUniforms(
+            viewProj: vp,
+            cameraPositionAndTime: SIMD4<Float>(cameraPosition.x, cameraPosition.y, cameraPosition.z, time),
+            ambientColorAndLightCount: SIMD4<Float>(
+                lighting.ambient.x,
+                lighting.ambient.y,
+                lighting.ambient.z,
+                Float(lighting.lights.count)
+            )
+        )
         enc.setVertexBytes(&frameU, length: MemoryLayout<GPUFrameUniforms>.stride, index: 1)
-        // Also set for Fragment Shader if needed?
-        // Usually FrameUniforms are constant across the frame.
-        // Let's bind it to buffer 1 for Fragment as well if we want to access it there.
-        // But Shaders.metal v_main uses buffer(1).
-        // f_main uses buffer(0) for Material.
-        // We can add FrameUniforms to f_main at buffer(1) as well.
         enc.setFragmentBytes(&frameU, length: MemoryLayout<GPUFrameUniforms>.stride, index: 1)
+
+        let gpuLights = lighting.lights.isEmpty ? [GPULight.empty] : lighting.lights
+        gpuLights.withUnsafeBytes { bytes in
+            if let baseAddress = bytes.baseAddress {
+                enc.setFragmentBytes(baseAddress, length: bytes.count, index: 2)
+            }
+        }
         
         // Traverse scene graph
         var stack: [Node] = [scene.root]
@@ -204,21 +236,98 @@ public final class MetalRenderer: @MainActor Renderer {
             encoder.setFragmentBytes(&uniforms, length: MemoryLayout<MaterialUniforms>.stride, index: 0)
         }
         
-        var modelMatrix = toSIMD(node.worldMatrix)
+        let modelMatrix = toSIMD(node.worldMatrix)
         var drawU = GPUDrawUniforms(model: modelMatrix)
         encoder.setVertexBytes(&drawU, length: MemoryLayout<GPUDrawUniforms>.stride, index: 2)
         
-        if let vertexBuffer = device.makeBuffer(bytes: mesh.vertices, length: mesh.vertices.count * MemoryLayout<Vertex>.stride, options: .storageModeShared) {
-            encoder.setVertexBuffer(vertexBuffer, offset: 0, index: 0)
-        }
+        guard let buffers = buffers(for: mesh) else { return }
+        encoder.setVertexBuffer(buffers.vertexBuffer, offset: 0, index: 0)
         
-        if !mesh.indices.isEmpty {
-            let indexCount = mesh.indices.count
-            let indexBuffer = device.makeBuffer(bytes: mesh.indices, length: indexCount * MemoryLayout<UInt16>.stride, options: [])
-            encoder.drawIndexedPrimitives(type: .triangle, indexCount: indexCount, indexType: .uint16, indexBuffer: indexBuffer!, indexBufferOffset: 0)
+        if let indexBuffer = buffers.indexBuffer {
+            encoder.drawIndexedPrimitives(type: .triangle, indexCount: buffers.indexCount, indexType: .uint16, indexBuffer: indexBuffer, indexBufferOffset: 0)
         } else {
-            encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: mesh.vertices.count)
+            encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: buffers.vertexCount)
         }
+    }
+
+    private func buffers(for mesh: Mesh) -> GPUMeshBuffers? {
+        if let cached = meshBufferCache[mesh.id] {
+            return cached
+        }
+
+        guard let vertexBuffer = device.makeBuffer(
+            bytes: mesh.vertices,
+            length: mesh.vertices.count * MemoryLayout<Vertex>.stride,
+            options: .storageModeShared
+        ) else {
+            return nil
+        }
+
+        let indexBuffer: MTLBuffer?
+        if mesh.indices.isEmpty {
+            indexBuffer = nil
+        } else {
+            indexBuffer = device.makeBuffer(
+                bytes: mesh.indices,
+                length: mesh.indices.count * MemoryLayout<UInt16>.stride,
+                options: .storageModeShared
+            )
+        }
+
+        let buffers = GPUMeshBuffers(
+            vertexBuffer: vertexBuffer,
+            indexBuffer: indexBuffer,
+            vertexCount: mesh.vertices.count,
+            indexCount: mesh.indices.count
+        )
+        meshBufferCache[mesh.id] = buffers
+        return buffers
+    }
+
+    private func collectLights(in scene: Scene) -> (lights: [GPULight], ambient: SIMD3<Float>) {
+        var lights: [GPULight] = []
+        var ambient = SIMD3<Float>(repeating: 0.08)
+        var stack: [Node] = [scene.root]
+
+        while let node = stack.popLast() {
+            if let light = node.getComponent(LightComponent.self) {
+                switch light.type {
+                case .ambient:
+                    ambient += SIMD3<Float>(
+                        light.color.x * light.intensity,
+                        light.color.y * light.intensity,
+                        light.color.z * light.intensity
+                    )
+                case .point, .directional:
+                    if lights.count < Self.maxLights {
+                        lights.append(gpuLight(from: light, node: node))
+                    }
+                }
+            }
+
+            stack.append(contentsOf: node.children)
+        }
+
+        return (
+            lights,
+            SIMD3<Float>(
+                min(ambient.x, 1.0),
+                min(ambient.y, 1.0),
+                min(ambient.z, 1.0)
+            )
+        )
+    }
+
+    private func gpuLight(from light: LightComponent, node: Node) -> GPULight {
+        let position = node.worldPosition
+        let direction = node.forward
+        let type: Float = light.type == .directional ? 1.0 : 0.0
+
+        return GPULight(
+            positionAndType: SIMD4<Float>(position.x, position.y, position.z, type),
+            directionAndRange: SIMD4<Float>(direction.x, direction.y, direction.z, max(light.range, 0.001)),
+            colorAndIntensity: SIMD4<Float>(light.color.x, light.color.y, light.color.z, light.intensity)
+        )
     }
     
     private func resizeDepthTexture(to size: CGSize) {

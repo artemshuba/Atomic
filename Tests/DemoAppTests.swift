@@ -22,14 +22,13 @@ struct MathConventionsTests {
     }
 
     private func toSIMD(_ m: Matrix4x4) -> simd_float4x4 {
-        // row-major → column-major
-        let rows = simd_float4x4(rows: [
+        // Engine upload convention: preserve row-major storage with rows, no transpose.
+        simd_float4x4(rows: [
             SIMD4(m.m[0],  m.m[1],  m.m[2],  m.m[3]),
             SIMD4(m.m[4],  m.m[5],  m.m[6],  m.m[7]),
             SIMD4(m.m[8],  m.m[9],  m.m[10], m.m[11]),
             SIMD4(m.m[12], m.m[13], m.m[14], m.m[15]),
         ])
-        return rows.transpose
     }
 
     // MARK: - Row-major basics
@@ -85,8 +84,8 @@ struct MathConventionsTests {
         #expect(approx(P[0], f/aspect))
         #expect(approx(P[5], f))
         #expect(approx(P[10], far/(near - far)))
-        #expect(P[11] == -1)
-        #expect(approx(P[14], (far*near)/(near - far)))
+        #expect(approx(P[11], (far*near)/(near - far)))
+        #expect(P[14] == -1)
         #expect(P[15] == 0)
     }
 
@@ -103,8 +102,8 @@ struct MathConventionsTests {
 
     // MARK: - CPU→GPU convention (transpose each, multiply as P*V*M)
 
-    @Test("toSIMD(P) * toSIMD(V) == toSIMD(V * P)")
-    func compositionOrderWithTranspose() {
+    @Test("toSIMD(P) * toSIMD(V) == toSIMD(P * V)")
+    func compositionOrderWithRowUpload() {
         let cam = Camera()
         cam.position = Vector3(0,0,-3)
         cam.rotation = Vector3(0,0,0)  // Looking forward
@@ -114,7 +113,7 @@ struct MathConventionsTests {
         let Vrow = cam.view
 
         let lhs = toSIMD(Prow) * toSIMD(Vrow)   // P_col * V_col
-        let rhs = toSIMD(Vrow * Prow)           // transpose(P*V) with reversed order inside
+        let rhs = toSIMD(Prow * Vrow)
         // сравним все элементы
         for r in 0..<4 {
             for c in 0..<4 {

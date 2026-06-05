@@ -25,8 +25,8 @@ struct VSOut {
 
 struct FrameUniforms {
     float4x4 viewProj;
-    float time;
-    float3 padding;
+    float4 cameraPositionAndTime;
+    float4 ambientColorAndLightCount;
 };
 
 struct DrawUniforms {
@@ -50,7 +50,13 @@ vertex VSOut v_main(VSIn in                  [[stage_in]],
 struct MaterialUniforms {
     float4 color;
     float4 flags; // x=hasDiffuse, y=hasSpecular, z=hasNormal, w=lightingEnabled
-    float4 extra; // x=isEmissive, y=isSky, z=isAtmosphereEnabled
+    float4 extra; // x=isEmissive, y=isSky, z=isAtmosphereEnabled, w=usesVertexColor
+};
+
+struct SceneLight {
+    float4 positionAndType;     // xyz=world position, w=0 point / 1 directional
+    float4 directionAndRange;   // xyz=world direction light travels, w=range
+    float4 colorAndIntensity;   // rgb=color, w=intensity
 };
 
 // Derivative-based TBN calculation (Perturb Normal)
@@ -122,7 +128,8 @@ fragment float4 f_main(VSOut in [[stage_in]],
                        texture2d<float> normalTexture [[texture(2)]],
                        sampler textureSampler [[sampler(0)]],
                        constant MaterialUniforms& material [[buffer(0)]],
-                       constant FrameUniforms& frame [[buffer(1)]]) {
+                       constant FrameUniforms& frame [[buffer(1)]],
+                       constant SceneLight* lights [[buffer(2)]]) {
     
     bool hasDiffuse  = material.flags.x > 0.5;
     bool hasSpecular = material.flags.y > 0.5;
@@ -131,6 +138,7 @@ fragment float4 f_main(VSOut in [[stage_in]],
     
     bool isEmissive = material.extra.x > 0.5;
     bool isSky      = material.extra.y > 0.5;
+    bool usesVertexColor = material.extra.w > 0.5;
     
     // Sky Shader
     if (isSky) {
@@ -196,9 +204,10 @@ fragment float4 f_main(VSOut in [[stage_in]],
         return float4(finalColor, 1.0);
     }
     
-    // Standard Material Logic
-    // Combine material color with vertex color
-    float4 baseColor = material.color * float4(in.color, 1.0);
+    float4 baseColor = material.color;
+    if (usesVertexColor) {
+        baseColor *= float4(in.color, 1.0);
+    }
     
     // Diffuse Map
     if (hasDiffuse) {
@@ -222,65 +231,45 @@ fragment float4 f_main(VSOut in [[stage_in]],
         N = normalize(TBN * mapNormal);
     }
     
-    // Lighting
-    // Simple Point Light at (0,0,0) - The Sun
-    float3 lightPos = float3(0, 0, 0);
-    float3 lightDir = normalize(lightPos - in.worldPos);
-    float3 viewDir = normalize(-in.worldPos); // Camera is at origin in view space? No, worldPos is world space. Camera pos?
-    // We don't pass camera pos. But view matrix transforms world to view.
-    // For specular, we need view direction.
-    // Since we don't have camera pos uniform, let's assume camera is at (0,0,5) or similar?
-    // No, we need correct view dir.
-    // Wait, `in.position` is clip space. `in.worldPos` is world space.
-    // We can get view dir if we pass camera pos.
-    // OR, we can just use the view vector from the view matrix?
-    // Let's approximate viewDir as -normalize(worldPos) if camera is far? No.
-    // Let's just use diffuse for now if we can't get viewDir easily.
-    // Actually, we can pass camera position in FrameUniforms!
-    // But for now let's just use Blinn-Phong with a fixed view dir or just diffuse.
-    // Wait, the user wants specular map. Specular needs view dir.
-    // Let's add cameraPos to FrameUniforms later.
-    // For now, let's assume viewDir is -normalize(in.worldPos) (assuming camera is at 0,0,0? No).
-    // Let's hack it: viewDir = normalize(float3(0,0,10) - in.worldPos);
-    
-    float diffuse = max(dot(N, lightDir), 0.0);
-    
-    // Specular
-    float specular = 0.0;
-    if (hasSpecular) {
-        // Sample specular intensity (red channel)
-        float specIntensity = specularTexture.sample(textureSampler, in.uv).r;
-        
-        if (diffuse > 0.0) {
-            // Half vector
-            // We need real view dir.
-            // Let's try to use the view matrix from FrameUniforms to get camera pos?
-            // Inverse view matrix gives camera pos.
-            // But we don't have inverse view.
-            // Let's just use lightDir as viewDir (retro-reflective) for testing? No.
-            // Let's use a constant view dir for now, or just skip specular if we can't do it right.
-            // Actually, we can just use the reflection vector.
-            // Let's assume view is along Z for now.
-            float3 V = normalize(float3(0, 0, 10) - in.worldPos); // Hack
-            float3 H = normalize(lightDir + V);
-            specular = pow(max(dot(N, H), 0.0), 32.0) * specIntensity;
+    float3 cameraPosition = frame.cameraPositionAndTime.xyz;
+    float3 viewDir = normalize(cameraPosition - in.worldPos);
+    float3 litColor = baseColor.rgb * frame.ambientColorAndLightCount.rgb;
+    uint lightCount = min((uint)frame.ambientColorAndLightCount.w, 8u);
+
+    for (uint i = 0; i < lightCount; ++i) {
+        SceneLight light = lights[i];
+        bool isDirectional = light.positionAndType.w > 0.5;
+
+        float3 lightDir;
+        float attenuation = 1.0;
+        if (isDirectional) {
+            lightDir = normalize(-light.directionAndRange.xyz);
+        } else {
+            float3 toLight = light.positionAndType.xyz - in.worldPos;
+            float distanceToLight = length(toLight);
+            lightDir = distanceToLight > 0.0001 ? toLight / distanceToLight : float3(0, 1, 0);
+            float range = max(light.directionAndRange.w, 0.0001);
+            float normalizedDistance = saturate(distanceToLight / range);
+            attenuation = (1.0 - normalizedDistance) * (1.0 - normalizedDistance);
+        }
+
+        float diffuse = max(dot(N, lightDir), 0.0);
+        float3 radiance = light.colorAndIntensity.rgb * light.colorAndIntensity.w * attenuation;
+        litColor += baseColor.rgb * diffuse * radiance;
+
+        if (hasSpecular && diffuse > 0.0) {
+            float specIntensity = specularTexture.sample(textureSampler, in.uv).r;
+            float3 halfVector = normalize(lightDir + viewDir);
+            float specular = pow(max(dot(N, halfVector), 0.0), 32.0) * specIntensity;
+            litColor += radiance * specular;
         }
     }
-    
-    float ambient = 0.05;
-    
-    float3 finalLight = baseColor.rgb * (diffuse + ambient) + float3(1.0) * specular;
     
     // Atmospheric Glow (Fresnel)
     bool isAtmosphereEnabled = material.extra.z > 0.5;
     if (isAtmosphereEnabled) {
-        // View direction (approximate for now, assuming camera is somewhat far)
-        // Ideally we need camera position uniform.
-        // Using the same hack as specular for now:
-        float3 V = normalize(float3(0, 0, 30) - in.worldPos); 
-        
         // Fresnel
-        float fresnel = pow(1.0 - max(dot(N, V), 0.0), 3.0);
+        float fresnel = pow(1.0 - max(dot(N, viewDir), 0.0), 3.0);
         
         // Glow Color (Cyan/Blue)
         float3 glowColor = float3(0.2, 0.6, 1.0);
@@ -293,8 +282,8 @@ fragment float4 f_main(VSOut in [[stage_in]],
         // Real atmosphere scatters light, so it glows on the rim even on dark side (scattering from back).
         // But for simple effect, let's just add it.
         
-        finalLight += glowColor * fresnel * 1.5;
+        litColor += glowColor * fresnel * 1.5;
     }
     
-    return float4(finalLight, baseColor.a);
+    return float4(litColor, baseColor.a);
 }

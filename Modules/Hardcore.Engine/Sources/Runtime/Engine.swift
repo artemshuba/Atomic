@@ -40,6 +40,7 @@ public final class Engine {
     
     public func setScene(_ scene: Scene) {
         self.scene = scene
+        renderer.clearResourceCache()
         // Apply current aspect ratio to the new scene's camera
         if currentDrawableSize.width > 0 && currentDrawableSize.height > 0 {
             updateDrawableSize(to: currentDrawableSize)

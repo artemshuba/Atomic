@@ -1,0 +1,75 @@
+import MetalKit
+import XCTest
+@testable import HardcoreEngine
+
+@MainActor
+final class AssetRegistryTests: XCTestCase {
+    func testFindsLoaderByFileExtension() {
+        let registry = AssetRegistry()
+        let loader = StubAssetLoader(extensions: ["mesh"])
+        registry.register(loader)
+
+        let request = AssetLoadRequest(url: URL(fileURLWithPath: "/tmp/chair.mesh"))
+
+        XCTAssertTrue(registry.loader(for: request) === loader)
+    }
+
+    func testReplacesSameLoaderInstanceWhenRegisteredAgain() {
+        let registry = AssetRegistry()
+        let loader = StubAssetLoader(extensions: ["mesh"])
+
+        registry.register(loader)
+        registry.register(loader)
+
+        let request = AssetLoadRequest(url: URL(fileURLWithPath: "/tmp/chair.mesh"))
+        XCTAssertTrue(registry.loader(for: request) === loader)
+    }
+
+    func testThrowsWhenLoadedAssetKindDoesNotMatchRequest() async throws {
+        let registry = AssetRegistry()
+        registry.register(StubAssetLoader(extensions: ["mesh"], asset: .mesh(Primitives.triangle())))
+
+        let renderer = try XCTUnwrap(StubRenderer())
+        let context = AssetLoadingContext(renderer: renderer, registry: registry)
+        let request = AssetLoadRequest(
+            url: URL(fileURLWithPath: "/tmp/chair.mesh"),
+            requestedKind: .scene
+        )
+
+        do {
+            _ = try await registry.load(request, context: context)
+            XCTFail("Expected kind mismatch")
+        } catch let error as AssetRegistryError {
+            XCTAssertEqual(error, .loadedUnexpectedKind(expected: .scene, actual: .mesh))
+        }
+    }
+}
+
+private final class StubAssetLoader: AssetLoader {
+    let supportedFileExtensions: Set<String>
+    let asset: EngineAsset
+
+    init(extensions: Set<String>, asset: EngineAsset = .mesh(Primitives.triangle())) {
+        self.supportedFileExtensions = extensions
+        self.asset = asset
+    }
+
+    func load(_ request: AssetLoadRequest, context: AssetLoadingContext) async throws -> EngineAsset {
+        asset
+    }
+}
+
+@MainActor
+private final class StubRenderer: Renderer {
+    let device: MTLDevice
+    var isWireframeModeEnabled = false
+
+    init?() {
+        guard let device = MTLCreateSystemDefaultDevice() else { return nil }
+        self.device = device
+    }
+
+    func attachTo(view: MTKView) throws {}
+    func updateDrawableSize(to size: CGSize) {}
+    func render(scene: Scene) {}
+}

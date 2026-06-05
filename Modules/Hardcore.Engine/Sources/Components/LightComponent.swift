@@ -7,7 +7,7 @@
 
 import Foundation
 
-public enum LightType {
+public enum LightType: Equatable {
     case point
     case directional
     case ambient

@@ -8,6 +8,7 @@
 import Foundation
 import Testing
 import HardcoreEngine
+@testable import DemoApp
 
 @Suite("Coordinate System Converter Tests")
 struct CoordinateSystemTests {
@@ -282,4 +283,3 @@ struct CoordinateSystemTests {
         #expect(backConverted.z == large.z)
     }
 }
-

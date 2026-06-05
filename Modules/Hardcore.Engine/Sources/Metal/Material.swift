@@ -18,11 +18,18 @@ public class BasicMaterial: Material {
     public var color: Vector3
     public var isEmissive: Bool
     public var lightingEnabled: Bool
+    public var usesVertexColor: Bool
     
-    public init(color: Vector3 = Vector3(1, 1, 1), isEmissive: Bool = false, lightingEnabled: Bool = false) {
+    public init(
+        color: Vector3 = Vector3(1, 1, 1),
+        isEmissive: Bool = false,
+        lightingEnabled: Bool = true,
+        usesVertexColor: Bool = false
+    ) {
         self.color = color
         self.isEmissive = isEmissive
         self.lightingEnabled = lightingEnabled
+        self.usesVertexColor = usesVertexColor
     }
     
     public func bind(encoder: MTLRenderCommandEncoder) {
@@ -38,7 +45,7 @@ public class BasicMaterial: Material {
                 isEmissive ? 1.0 : 0.0,
                 0.0, // isSky
                 0.0,
-                0.0
+                usesVertexColor ? 1.0 : 0.0
             )
         )
         encoder.setFragmentBytes(&uniforms, length: MemoryLayout<MaterialUniforms>.stride, index: 0)
@@ -48,7 +55,7 @@ public class BasicMaterial: Material {
 struct MaterialUniforms {
     var color: SIMD4<Float>
     var flags: SIMD4<Float> // x=hasDiffuse, y=hasSpecular, z=hasNormal, w=lightingEnabled
-    var extra: SIMD4<Float> // x=isEmissive, y=isSky, z=isAtmosphereEnabled
+    var extra: SIMD4<Float> // x=isEmissive, y=isSky, z=isAtmosphereEnabled, w=usesVertexColor
 }
 
 public class TextureMaterial: Material {
