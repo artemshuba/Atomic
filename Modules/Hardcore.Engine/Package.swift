@@ -5,6 +5,9 @@ import PackageDescription
 
 let package = Package(
     name: "Hardcore.Engine",
+    platforms: [
+        .macOS(.v13)
+    ],
     products: [
         // Products define the executables and libraries a package produces, making them visible to other packages.
         .library(
@@ -18,7 +21,10 @@ let package = Package(
         .target(
             name: "HardcoreEngine",
             path: "Sources",
-            resources: [.process("Metal/Shaders.metal")]
+            resources: [
+                .process("Metal/Shaders.metal"),
+                .process("Metal/RayTracing.metal")
+            ]
         ),
         .testTarget(
             name: "HardcoreEngineTests",

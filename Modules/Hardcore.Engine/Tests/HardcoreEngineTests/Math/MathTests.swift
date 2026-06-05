@@ -105,6 +105,32 @@ final class MathTests: XCTestCase {
         XCTAssertGreaterThan(ndc.z, 0)
         XCTAssertLessThan(ndc.z, 1)
     }
+
+    func testLookAtUsesRowMajorColumnVectorConvention() {
+        let view = Matrix4x4.lookAt(
+            eye: Vector3(0, 0, 5),
+            target: Vector3(0, 0, 4),
+            up: Vector3(0, 1, 0)
+        )
+
+        let cameraOrigin = view * Vector4(0, 0, 5, 1)
+        XCTAssertEqual(cameraOrigin.x, 0, accuracy: 0.001)
+        XCTAssertEqual(cameraOrigin.y, 0, accuracy: 0.001)
+        XCTAssertEqual(cameraOrigin.z, 0, accuracy: 0.001)
+        XCTAssertEqual(cameraOrigin.w, 1, accuracy: 0.001)
+
+        let pointInFront = view * Vector4(0, 0, 4, 1)
+        XCTAssertEqual(pointInFront.z, -1, accuracy: 0.001)
+    }
+
+    func testCameraDefaultViewLooksDownNegativeZ() {
+        let camera = Camera()
+        let pointInFront = camera.view * Vector4(0, 0, -1, 1)
+        let pointBehind = camera.view * Vector4(0, 0, 1, 1)
+
+        XCTAssertEqual(pointInFront.z, -1, accuracy: 0.001)
+        XCTAssertEqual(pointBehind.z, 1, accuracy: 0.001)
+    }
     
     func testMatrixMultiplicationOrder() {
         // T * R vs R * T

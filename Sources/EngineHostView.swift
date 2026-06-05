@@ -11,9 +11,9 @@ import HardcoreEngine
 
 struct EngineHostView: View {
     private let engine: Engine
-    private let renderer: MetalRenderer
+    private let renderer: Renderer
     
-    init(engine: Engine, renderer: MetalRenderer) {
+    init(engine: Engine, renderer: Renderer) {
         self.engine = engine
         self.renderer = renderer
     }
@@ -31,7 +31,7 @@ typealias PlatformVR = NSViewRepresentable
 
 private struct MetalContainerView: PlatformVR {
     let engine: Engine
-    let renderer: MetalRenderer
+    let renderer: Renderer
     
     func makeCoordinator() -> Coordinator { Coordinator(engine: engine, renderer: renderer) }
 
@@ -67,6 +67,21 @@ class GameMTKView: MTKView {
     
     override func keyUp(with event: NSEvent) {
         Input.shared.setKeyPressed(event.keyCode, pressed: false)
+    }
+    
+    override func flagsChanged(with event: NSEvent) {
+        // Track Shift (56)
+        // We can check event.modifierFlags.contains(.shift)
+        // But to fit our Input system which tracks keyCodes, we can just check the specific key code of the event
+        // flagsChanged events still have a keyCode for the modifier that changed.
+        
+        // However, flagsChanged doesn't tell us if it was pressed or released directly via a simple bool property like isARepeat
+        // We have to check the flags.
+        
+        let isShiftPressed = event.modifierFlags.contains(.shift)
+        Input.shared.setKeyPressed(KeyCode.shift, pressed: isShiftPressed)
+        
+        // We could add others if needed (Ctrl, Opt, Cmd)
     }
     
     override func mouseDown(with event: NSEvent) {
@@ -106,10 +121,10 @@ class GameMTKView: MTKView {
 extension MetalContainerView {
     final class Coordinator: NSObject, MTKViewDelegate {
         private let engine: Engine
-        private let renderer: MetalRenderer
+        private let renderer: Renderer
         private var last: CFTimeInterval = CACurrentMediaTime()
 
-        init(engine: Engine, renderer: MetalRenderer) {
+        init(engine: Engine, renderer: Renderer) {
             self.engine = engine
             self.renderer = renderer
         }

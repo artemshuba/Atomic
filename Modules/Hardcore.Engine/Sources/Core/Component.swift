@@ -13,6 +13,14 @@ public protocol Component: AnyObject {
     func update(deltaTime: Float)
 }
 
+public protocol ComponentAttachable: Component {
+    func onAttach()
+}
+
+public protocol ComponentDetachable: Component {
+    func onDetach()
+}
+
 extension Component {
     public func update(deltaTime: Float) {}
 }

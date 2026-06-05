@@ -13,7 +13,9 @@ public class FlyCameraScript: Component {
     public var moveSpeed: Float = 10.0
     public var rotationSpeed: Float = 0.002
     
-    public init() {}
+    public init(speed: Float = 10.0) {
+        self.moveSpeed = speed
+    }
     
     public func update(deltaTime: Float) {
         guard let node = node else { return }
@@ -28,15 +30,12 @@ public class FlyCameraScript: Component {
         // Clamp pitch
         node.rotation.x = max(-1.5, min(1.5, node.rotation.x))
         
-        // Movement
         var moveDir = Vector3(0, 0, 0)
-        let rotation = node.rotation
+        let forward = node.forward
+        let right = node.right
         
-        let forward = Vector3(sin(rotation.y), 0, cos(rotation.y))
-        let right = Vector3(cos(rotation.y), 0, -sin(rotation.y))
-        
-        if Input.shared.isKeyPressed(KeyCode.w) { moveDir = moveDir - forward }
-        if Input.shared.isKeyPressed(KeyCode.s) { moveDir = moveDir + forward }
+        if Input.shared.isKeyPressed(KeyCode.w) { moveDir = moveDir + forward }
+        if Input.shared.isKeyPressed(KeyCode.s) { moveDir = moveDir - forward }
         if Input.shared.isKeyPressed(KeyCode.a) { moveDir = moveDir - right }
         if Input.shared.isKeyPressed(KeyCode.d) { moveDir = moveDir + right }
         

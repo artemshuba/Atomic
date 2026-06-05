@@ -42,6 +42,23 @@ open class Node {
         return modelMatrix
     }
     
+    public var worldPosition: Vector3 {
+        let m = worldMatrix
+        return Vector3(m.m[3], m.m[7], m.m[11])
+    }
+
+    public var forward: Vector3 {
+        worldDirection(local: Vector3(0, 0, -1))
+    }
+
+    public var right: Vector3 {
+        worldDirection(local: Vector3(1, 0, 0))
+    }
+
+    public var up: Vector3 {
+        worldDirection(local: Vector3(0, 1, 0))
+    }
+    
     public init(name: String = "Node") {
         self.name = name
     }
@@ -70,8 +87,17 @@ open class Node {
     // MARK: - Components
     
     public func addComponent(_ component: Component) {
-        components.append(component)
+        if components.contains(where: { $0 === component }) {
+            return
+        }
+
+        component.node?.removeComponent(component)
         component.node = self
+        components.append(component)
+
+        if let attachable = component as? ComponentAttachable {
+            attachable.onAttach()
+        }
     }
     
     public func getComponent<T: Component>(_ type: T.Type) -> T? {
@@ -81,6 +107,9 @@ open class Node {
     public func removeComponent(_ component: Component) {
         if let index = components.firstIndex(where: { $0 === component }) {
             components.remove(at: index)
+            if let detachable = component as? ComponentDetachable {
+                detachable.onDetach()
+            }
             component.node = nil
         }
     }
@@ -95,5 +124,21 @@ open class Node {
         for child in children {
             child.update(deltaTime: deltaTime)
         }
+    }
+    // MARK: - Transform Helpers
+
+    public func worldDirection(local direction: Vector3) -> Vector3 {
+        let transformed = worldMatrix * Vector4(direction.x, direction.y, direction.z, 0)
+        return Vector3(transformed.x, transformed.y, transformed.z).normalized()
+    }
+    
+    /// Rotates this unparented node so its local `-Z` axis points at `target`.
+    public func lookAt(target: Vector3, up: Vector3 = Vector3(0, 1, 0)) {
+        let forward = (target - position).normalized()
+        guard forward.length() > 0 else { return }
+
+        let yaw = atan2(-forward.x, -forward.z)
+        let pitch = asin(forward.y)
+        self.rotation = Vector3(pitch, yaw, 0)
     }
 }

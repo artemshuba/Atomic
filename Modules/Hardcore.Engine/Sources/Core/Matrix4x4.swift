@@ -8,6 +8,14 @@
 import Foundation
 import simd
 
+/// Row-major 4x4 matrix used with column vectors (`Matrix4x4 * Vector4`).
+///
+/// Engine transform convention:
+/// - vectors are multiplied as column vectors on the right side of the matrix;
+/// - translation lives in the last column: `m[3]`, `m[7]`, `m[11]`;
+/// - local model transform composition is `T * Rz * Ry * Rx * S`;
+/// - camera/world forward is local `-Z`, right is local `+X`, up is local `+Y`;
+/// - upload to Metal uses `simd_float4x4(rows:)` to preserve this layout.
 public struct Matrix4x4 {
     public var m: [Float] = Array(repeating: 0, count: 16)
     
@@ -90,10 +98,10 @@ public struct Matrix4x4 {
         let s = Vector3.cross(f, up.normalized()).normalized()
         let u = Vector3.cross(s, f)
         return Matrix4x4([
-            s.x,  u.x, -f.x, 0,
-            s.y,  u.y, -f.y, 0,
-            s.z,  u.z, -f.z, 0,
-           -Vector3.dot(s, eye), -Vector3.dot(u, eye), Vector3.dot(f, eye), 1
+            s.x,  s.y,  s.z, -Vector3.dot(s, eye),
+            u.x,  u.y,  u.z, -Vector3.dot(u, eye),
+           -f.x, -f.y, -f.z,  Vector3.dot(f, eye),
+            0,    0,    0,    1
         ])
     }
     

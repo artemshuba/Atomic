@@ -19,9 +19,9 @@ struct CoordinateSystemTests {
         let quakePos = Vector3(1, 2, 3)
         let metalPos = CoordinateSystemConverter.quakeToMetal(quakePos)
         
-        #expect(metalPos.x == 1)   // X remains the same
-        #expect(metalPos.y == 3)   // Y in Metal = Z in Quake
-        #expect(metalPos.z == -2)  // Z in Metal = -Y in Quake
+        #expect(metalPos.x == -2)  // Metal X = -Quake Y
+        #expect(metalPos.y == 3)   // Metal Y = Quake Z
+        #expect(metalPos.z == -1)  // Metal Z = -Quake X
     }
     
     @Test("Metal to Quake position conversion")
@@ -29,9 +29,9 @@ struct CoordinateSystemTests {
         let metalPos = Vector3(1, 3, -2)
         let quakePos = CoordinateSystemConverter.metalToQuake(metalPos)
         
-        #expect(quakePos.x == 1)   // X remains the same
-        #expect(quakePos.y == 2)   // Y in Quake = -Z in Metal
-        #expect(quakePos.z == 3)   // Z in Quake = Y in Metal
+        #expect(quakePos.x == -(-2)) // Quake X = -Metal Z
+        #expect(quakePos.y == -1)    // Quake Y = -Metal X
+        #expect(quakePos.z == 3)     // Quake Z = Metal Y
     }
     
     @Test("Position conversion is reversible")
@@ -50,22 +50,22 @@ struct CoordinateSystemTests {
     
     @Test("Quake to Metal normal conversion")
     func quakeToMetalNormal() {
-        let quakeNormal = Vector3(0, 1, 0) // Up in Quake
+        let quakeNormal = Vector3(0, 0, 1) // Up in Quake
         let metalNormal = CoordinateSystemConverter.quakeNormalToMetal(quakeNormal)
         
-        #expect(metalNormal.x == 0)   // X remains the same
-        #expect(metalNormal.y == 0)   // Y in Metal = Z in Quake
-        #expect(metalNormal.z == -1)  // Z in Metal = -Y in Quake
+        #expect(metalNormal.x == 0)
+        #expect(metalNormal.y == 1)   // Up in Metal
+        #expect(metalNormal.z == 0)
     }
     
     @Test("Metal to Quake normal conversion")
     func metalToQuakeNormal() {
-        let metalNormal = Vector3(0, 0, -1) // Up in Metal
+        let metalNormal = Vector3(0, 1, 0) // Up in Metal
         let quakeNormal = CoordinateSystemConverter.metalNormalToQuake(metalNormal)
         
-        #expect(quakeNormal.x == 0)   // X remains the same
-        #expect(quakeNormal.y == 1)   // Y in Quake = -Z in Metal
-        #expect(quakeNormal.z == 0)   // Z in Quake = Y in Metal
+        #expect(quakeNormal.x == 0)
+        #expect(quakeNormal.y == 0)
+        #expect(quakeNormal.z == 1)   // Up in Quake
     }
     
     @Test("Normal conversion preserves length")
@@ -108,9 +108,9 @@ struct CoordinateSystemTests {
         let metalPositions = CoordinateSystemConverter.quakeToMetal(quakePositions)
         
         #expect(metalPositions.count == quakePositions.count)
-        #expect(metalPositions[0].x == 1)
+        #expect(metalPositions[0].x == -2)
         #expect(metalPositions[0].y == 3)
-        #expect(metalPositions[0].z == -2)
+        #expect(metalPositions[0].z == -1)
         
         let backConverted = CoordinateSystemConverter.metalToQuake(metalPositions)
         for i in 0..<quakePositions.count {
@@ -131,9 +131,9 @@ struct CoordinateSystemTests {
         let metalNormals = CoordinateSystemConverter.quakeNormalsToMetal(quakeNormals)
         
         #expect(metalNormals.count == quakeNormals.count)
-        #expect(metalNormals[0].x == 1)   // Right remains
-        #expect(metalNormals[1].z == -1)  // Up becomes -Z
-        #expect(metalNormals[2].y == 1)   // Forward becomes Y
+        #expect(metalNormals[0].z == -1)  // Right (Quake X=Forward) -> Metal -Z (Forward)
+        #expect(metalNormals[1].x == -1)  // Up (Quake Y=Left) -> Metal -X (Left)
+        #expect(metalNormals[2].y == 1)   // Forward (Quake Z=Up) -> Metal Y (Up)
     }
     
     @Test("Batch UV conversion")
@@ -166,12 +166,12 @@ struct CoordinateSystemTests {
         
         let metalVertex = CoordinateSystemConverter.quakeBSPVertexToMetal(quakeVertex)
         
-        #expect(metalVertex.position.x == 1)
+        #expect(metalVertex.position.x == -2)
         #expect(metalVertex.position.y == 3)
-        #expect(metalVertex.position.z == -2)
-        #expect(metalVertex.normal.x == 0)
+        #expect(metalVertex.position.z == -1)
+        #expect(metalVertex.normal.x == -1)
         #expect(metalVertex.normal.y == 0)
-        #expect(metalVertex.normal.z == -1)
+        #expect(metalVertex.normal.z == 0)
         #expect(metalVertex.uv.x == 0.5)
         #expect(metalVertex.uv.y == 0.5)
         #expect(metalVertex.color.x == 1) // Color unchanged
@@ -211,10 +211,9 @@ struct CoordinateSystemTests {
         let metalVertices = CoordinateSystemConverter.quakeBSPVerticesToMetal(quakeVertices)
         
         #expect(metalVertices.count == quakeVertices.count)
-        #expect(metalVertices[0].position.x == 1)  // Right remains
-        #expect(metalVertices[1].position.y == 0)  // Up becomes Z=0
-        #expect(metalVertices[1].position.z == -1) // Up becomes -Y
-        #expect(metalVertices[2].position.y == 1)  // Forward becomes Y
+        #expect(metalVertices[0].position.z == -1) // Quake X(Forward) -> Metal -Z(Forward)
+        #expect(metalVertices[1].position.x == -1) // Quake Y(Left) -> Metal -X(Left)
+        #expect(metalVertices[2].position.y == 1)  // Quake Z(Up) -> Metal Y(Up)
     }
     
     // MARK: - System Information Tests
@@ -225,13 +224,13 @@ struct CoordinateSystemTests {
         
         #expect(quakeSystem.name == "Quake")
         #expect(quakeSystem.upAxis.x == 0)
-        #expect(quakeSystem.upAxis.y == 1)
-        #expect(quakeSystem.upAxis.z == 0)
-        #expect(quakeSystem.forwardAxis.x == 0)
+        #expect(quakeSystem.upAxis.y == 0)
+        #expect(quakeSystem.upAxis.z == 1)
+        #expect(quakeSystem.forwardAxis.x == 1)
         #expect(quakeSystem.forwardAxis.y == 0)
-        #expect(quakeSystem.forwardAxis.z == 1)
-        #expect(quakeSystem.rightAxis.x == 1)
-        #expect(quakeSystem.rightAxis.y == 0)
+        #expect(quakeSystem.forwardAxis.z == 0)
+        #expect(quakeSystem.rightAxis.x == 0)
+        #expect(quakeSystem.rightAxis.y == -1)
         #expect(quakeSystem.rightAxis.z == 0)
         #expect(quakeSystem.isRightHanded == true)
     }
@@ -275,9 +274,9 @@ struct CoordinateSystemTests {
         let converted = CoordinateSystemConverter.quakeToMetal(large)
         let backConverted = CoordinateSystemConverter.metalToQuake(converted)
         
-        #expect(converted.x == 1000)
-        #expect(converted.y == 3000)
-        #expect(converted.z == 2000)
+        #expect(converted.x == 2000) // -(-2000)
+        #expect(converted.y == 3000) // 3000
+        #expect(converted.z == -1000) // -1000
         #expect(backConverted.x == large.x)
         #expect(backConverted.y == large.y)
         #expect(backConverted.z == large.z)

@@ -11,6 +11,8 @@ public struct Mesh {
     public var vertices: [Vertex]
     public var indices: [UInt16]
     
+    public let id = UUID()
+    
     public init(vertices: [Vertex], indices: [UInt16] = []) {
         self.vertices = vertices; self.indices = indices
     }

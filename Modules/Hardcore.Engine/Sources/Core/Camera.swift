@@ -20,8 +20,8 @@ public final class Camera {
     /// View = lookAt(eye, eye + forward, up), where forward/up derived from rotation.
     public var view: Matrix4x4 {
         let R = rotationMatrixZYX(rotation)              // world rotation of the camera
-        let f4 = R * Vector4(0, 0, 1, 0)                // camera forward in world (w = 0 for directions)
-        let u4 = R * Vector4(0, 1,  0, 0)                // camera up in world
+        let f4 = R * Vector4(0, 0, -1, 0)               // camera forward in world (w = 0 for directions)
+        let u4 = R * Vector4(0, 1,  0, 0)               // camera up in world
         let forward = Vector3(f4.x, f4.y, f4.z).normalized()
         let up      = Vector3(u4.x, u4.y, u4.z).normalized()
         return .lookAt(eye: position, target: position + forward, up: up)

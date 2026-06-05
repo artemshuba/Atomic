@@ -18,8 +18,11 @@ public final class Engine {
     public private(set) var scene: Scene?
 
     public private(set) var currentScene: Scene?
-    public private(set) var bspMap: BSPMap?
-    public private(set) var collisionSystem: BSPCollision?
+    public private(set) var currentLevel: Level?
+    
+    // Deprecated: bspMap and collisionSystem are now part of currentLevel
+    // public private(set) var bspMap: BSPMap?
+    // public private(set) var collisionSystem: BSPCollision?
     
     private var currentDrawableSize: CGSize = .zero
     
@@ -43,9 +46,9 @@ public final class Engine {
         }
     }
 
-    public func setBSPMap(_ map: BSPMap, scale: Float = 1.0) {
-        self.bspMap = map
-        self.collisionSystem = BSPCollision(map: map, scale: scale)
+    public func loadLevel(_ level: Level) {
+        self.currentLevel = level
+        self.setScene(level.scene)
     }
 
     public func tick(_ deltaTime: Float) {

@@ -25,6 +25,15 @@ public final class MetalRenderer: @MainActor Renderer {
     
     private struct GPUFrameUniforms {
         var viewProj: simd_float4x4
+        var time: Float
+        var padding: SIMD3<Float> // Align to 16 bytes if needed, but float4x4 is 64 bytes (aligned).
+        // float is 4 bytes. Total 68.
+        // Metal buffer struct alignment rules usually require 16-byte alignment for float4, etc.
+        // Let's just add padding to be safe, or check Metal alignment.
+        // float4x4 is 64 bytes.
+        // float is 4 bytes.
+        // Total 68. Next 16-byte boundary is 80.
+        // Padding of 12 bytes (3 floats) makes it 80.
     }
     
     private struct GPUDrawUniforms  {
@@ -40,6 +49,7 @@ public final class MetalRenderer: @MainActor Renderer {
     private var defaultSamplerState: MTLSamplerState?
     
     private weak var view: MTKView?
+    private var time: Float = 0.0
     
     public init() throws {
         guard let device = MTLCreateSystemDefaultDevice(),
@@ -139,11 +149,25 @@ public final class MetalRenderer: @MainActor Renderer {
         guard let cameraNode = scene.activeCamera,
               let camera = cameraNode.getComponent(CameraComponent.self) else { return }
         
+        // Update aspect ratio
+        let aspect = Float(view?.drawableSize.width ?? 1) / Float(view?.drawableSize.height ?? 1)
+        camera.aspect = aspect
+        
+        // Update time
+        time += 0.01 // Simple increment per frame
+        
         let p = toSIMD(camera.projectionMatrix)
         let v = toSIMD(camera.viewMatrix)
         let vp = p * v
-        var frameU = GPUFrameUniforms(viewProj: vp)
+        var frameU = GPUFrameUniforms(viewProj: vp, time: time, padding: SIMD3<Float>(0,0,0))
         enc.setVertexBytes(&frameU, length: MemoryLayout<GPUFrameUniforms>.stride, index: 1)
+        // Also set for Fragment Shader if needed?
+        // Usually FrameUniforms are constant across the frame.
+        // Let's bind it to buffer 1 for Fragment as well if we want to access it there.
+        // But Shaders.metal v_main uses buffer(1).
+        // f_main uses buffer(0) for Material.
+        // We can add FrameUniforms to f_main at buffer(1) as well.
+        enc.setFragmentBytes(&frameU, length: MemoryLayout<GPUFrameUniforms>.stride, index: 1)
         
         // Traverse scene graph
         var stack: [Node] = [scene.root]
@@ -168,14 +192,17 @@ public final class MetalRenderer: @MainActor Renderer {
         guard !mesh.vertices.isEmpty else { return }
         
         // Bind Material
-        var hasTexture = false
         if let material = component.material {
             material.bind(encoder: encoder)
-            if material is TextureMaterial {
-                hasTexture = true
-            }
+        } else {
+            // Fallback default material
+            var uniforms = MaterialUniforms(
+                color: SIMD4<Float>(1, 1, 1, 1),
+                flags: SIMD4<Float>(0, 0, 0, 0),
+                extra: SIMD4<Float>(0, 0, 0, 0)
+            )
+            encoder.setFragmentBytes(&uniforms, length: MemoryLayout<MaterialUniforms>.stride, index: 0)
         }
-        encoder.setFragmentBytes(&hasTexture, length: MemoryLayout<Bool>.stride, index: 0)
         
         var modelMatrix = toSIMD(node.worldMatrix)
         var drawU = GPUDrawUniforms(model: modelMatrix)
