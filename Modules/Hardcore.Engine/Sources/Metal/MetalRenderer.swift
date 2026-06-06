@@ -34,6 +34,7 @@ public final class MetalRenderer: @MainActor Renderer {
     
     private struct GPUDrawUniforms  {
         var model:   simd_float4x4
+        var normalMatrix: simd_float3x3
     }
 
     private struct GPULight {
@@ -305,8 +306,11 @@ public final class MetalRenderer: @MainActor Renderer {
         encoder.setCullMode(metalCullMode(for: component.material?.cullMode ?? .back))
         bindMaterial(component.material, encoder: encoder, stats: &stats)
         
-        let modelMatrix = toSIMD(node.worldMatrix)
-        var drawU = GPUDrawUniforms(model: modelMatrix)
+        let worldMatrix = node.worldMatrix
+        var drawU = GPUDrawUniforms(
+            model: toSIMD(worldMatrix),
+            normalMatrix: worldMatrix.normalMatrix
+        )
         encoder.setVertexBytes(&drawU, length: MemoryLayout<GPUDrawUniforms>.stride, index: 2)
         
         guard let buffers = buffers(for: mesh, stats: &stats) else { return }

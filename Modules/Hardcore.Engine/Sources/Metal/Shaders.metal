@@ -31,6 +31,7 @@ struct FrameUniforms {
 
 struct DrawUniforms {
     float4x4 model;
+    float3x3 normalMatrix;
 };
 
 vertex VSOut v_main(VSIn in                  [[stage_in]],
@@ -42,7 +43,7 @@ vertex VSOut v_main(VSIn in                  [[stage_in]],
     out.position = F.viewProj * worldPos;
     out.worldPos = worldPos.xyz;
     out.color = in.color;
-    out.normal = normalize((D.model * float4(in.normal, 0.0)).xyz);
+    out.normal = normalize(D.normalMatrix * in.normal);
     out.uv = in.uv;
     return out;
 }

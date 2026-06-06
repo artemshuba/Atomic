@@ -47,4 +47,34 @@ final class MatrixConversionTests: XCTestCase {
         
         // So correct behavior is NOT to transpose.
     }
+
+    func testNormalMatrixUsesInverseTransposeForNonUniformScale() {
+        let transform = Matrix4x4.scale(Vector3(2, 1, 1))
+        let normal = SIMD3<Float>(1, 0, 1)
+
+        let transformedNormal = simd_normalize(transform.normalMatrix * normal)
+
+        XCTAssertEqual(transformedNormal.x, 0.447, accuracy: 0.001)
+        XCTAssertEqual(transformedNormal.y, 0.000, accuracy: 0.001)
+        XCTAssertEqual(transformedNormal.z, 0.894, accuracy: 0.001)
+    }
+
+    func testNormalMatrixIgnoresTranslation() {
+        let transform = Matrix4x4.translation(Vector3(10, 20, 30)) * Matrix4x4.rotationY(.pi / 2)
+        let normal = SIMD3<Float>(0, 0, 1)
+
+        let transformedNormal = simd_normalize(transform.normalMatrix * normal)
+
+        XCTAssertEqual(transformedNormal.x, 1, accuracy: 0.001)
+        XCTAssertEqual(transformedNormal.y, 0, accuracy: 0.001)
+        XCTAssertEqual(transformedNormal.z, 0, accuracy: 0.001)
+    }
+
+    func testNormalMatrixFallsBackToIdentityForSingularScale() {
+        let transform = Matrix4x4.scale(Vector3(1, 0, 1))
+
+        XCTAssertEqual(transform.normalMatrix.columns.0, SIMD3<Float>(1, 0, 0))
+        XCTAssertEqual(transform.normalMatrix.columns.1, SIMD3<Float>(0, 1, 0))
+        XCTAssertEqual(transform.normalMatrix.columns.2, SIMD3<Float>(0, 0, 1))
+    }
 }

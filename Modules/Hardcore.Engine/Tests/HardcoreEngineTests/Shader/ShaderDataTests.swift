@@ -41,9 +41,11 @@ final class ShaderDataTests: XCTestCase {
     func testGPUDrawUniformsLayout() {
         // struct DrawUniforms {
         //     float4x4 model;
+        //     float3x3 normalMatrix;
         // };
-        // Size: 64 bytes
+        // Size: 112 bytes
         
         XCTAssertEqual(MemoryLayout<simd_float4x4>.size, 64)
+        XCTAssertEqual(MemoryLayout<simd_float3x3>.size, 48)
     }
 }

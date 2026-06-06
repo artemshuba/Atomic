@@ -143,4 +143,19 @@ public struct Matrix4x4: Sendable {
             rows.3.x, rows.3.y, rows.3.z, rows.3.w
         ])
     }
+
+    var normalMatrix: simd_float3x3 {
+        let linearTransform = simd_float3x3(rows: [
+            SIMD3<Float>(m[0], m[1], m[2]),
+            SIMD3<Float>(m[4], m[5], m[6]),
+            SIMD3<Float>(m[8], m[9], m[10])
+        ])
+
+        let determinant = simd_determinant(linearTransform)
+        guard determinant.isFinite, abs(determinant) > 0.000001 else {
+            return matrix_identity_float3x3
+        }
+
+        return linearTransform.inverse.transpose
+    }
 }
