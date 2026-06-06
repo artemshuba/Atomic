@@ -40,11 +40,17 @@ public struct RendererStats: Equatable, Sendable {
     public var meshCacheMissCount: Int
     public var meshUploadCount: Int
     public var meshBufferCacheCount: Int
+    public var meshBufferMemoryByteCount: Int
     public var textureCacheHitCount: Int
     public var textureCacheMissCount: Int
     public var textureUploadCount: Int
     public var textureResourceCacheCount: Int
+    public var textureResourceMemoryByteCount: Int
     public var lightCount: Int
+
+    public var totalResourceMemoryByteCount: Int {
+        meshBufferMemoryByteCount + textureResourceMemoryByteCount
+    }
 
     public init(
         frameIndex: UInt64 = 0,
@@ -62,10 +68,12 @@ public struct RendererStats: Equatable, Sendable {
         meshCacheMissCount: Int = 0,
         meshUploadCount: Int = 0,
         meshBufferCacheCount: Int = 0,
+        meshBufferMemoryByteCount: Int = 0,
         textureCacheHitCount: Int = 0,
         textureCacheMissCount: Int = 0,
         textureUploadCount: Int = 0,
         textureResourceCacheCount: Int = 0,
+        textureResourceMemoryByteCount: Int = 0,
         lightCount: Int = 0
     ) {
         self.frameIndex = frameIndex
@@ -83,10 +91,12 @@ public struct RendererStats: Equatable, Sendable {
         self.meshCacheMissCount = meshCacheMissCount
         self.meshUploadCount = meshUploadCount
         self.meshBufferCacheCount = meshBufferCacheCount
+        self.meshBufferMemoryByteCount = meshBufferMemoryByteCount
         self.textureCacheHitCount = textureCacheHitCount
         self.textureCacheMissCount = textureCacheMissCount
         self.textureUploadCount = textureUploadCount
         self.textureResourceCacheCount = textureResourceCacheCount
+        self.textureResourceMemoryByteCount = textureResourceMemoryByteCount
         self.lightCount = lightCount
     }
 }

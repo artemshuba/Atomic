@@ -100,11 +100,14 @@ private struct RendererStatsOverlay: View {
                 statRow("Nodes", "\(stats.visitedNodeCount)")
                 statRow("Lights", "\(stats.lightCount)")
                 statRow("Mesh Cache", "\(stats.meshBufferCacheCount)")
+                statRow("Mesh Mem", formatBytes(stats.meshBufferMemoryByteCount))
                 statRow("Hits/Misses", "\(stats.meshCacheHitCount)/\(stats.meshCacheMissCount)")
                 statRow("Uploads", "\(stats.meshUploadCount)")
                 statRow("Tex Cache", "\(stats.textureResourceCacheCount)")
+                statRow("Tex Mem", formatBytes(stats.textureResourceMemoryByteCount))
                 statRow("Tex H/M", "\(stats.textureCacheHitCount)/\(stats.textureCacheMissCount)")
                 statRow("Tex Uploads", "\(stats.textureUploadCount)")
+                statRow("GPU Mem", formatBytes(stats.totalResourceMemoryByteCount))
             }
             .font(.system(size: 12, weight: .medium, design: .monospaced))
             .foregroundColor(.white)
@@ -127,6 +130,14 @@ private struct RendererStatsOverlay: View {
 
     private func formatMilliseconds(_ seconds: Double) -> String {
         String(format: "%.2f ms", seconds * 1000)
+    }
+
+    private func formatBytes(_ byteCount: Int) -> String {
+        let kilobytes = Double(byteCount) / 1024
+        guard kilobytes >= 1024 else {
+            return String(format: "%.1f KB", kilobytes)
+        }
+        return String(format: "%.2f MB", kilobytes / 1024)
     }
 
     private func formatFramesPerSecond(_ framesPerSecond: Double) -> String {

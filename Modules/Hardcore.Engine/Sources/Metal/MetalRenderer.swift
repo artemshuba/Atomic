@@ -53,6 +53,7 @@ public final class MetalRenderer: @MainActor Renderer {
         var indexBuffer: MTLBuffer?
         var vertexCount: Int
         var indexCount: Int
+        var memoryByteCount: Int
     }
 
     public let device: MTLDevice
@@ -155,7 +156,9 @@ public final class MetalRenderer: @MainActor Renderer {
         textureResourceCache.removeAll()
         failedTextureReferences.removeAll()
         stats.meshBufferCacheCount = 0
+        stats.meshBufferMemoryByteCount = 0
         stats.textureResourceCacheCount = 0
+        stats.textureResourceMemoryByteCount = 0
     }
 
     public func render(scene: Scene) {
@@ -165,7 +168,9 @@ public final class MetalRenderer: @MainActor Renderer {
         defer {
             frameStats.cpuFrameTimeSeconds = CACurrentMediaTime() - frameStart
             frameStats.meshBufferCacheCount = meshBufferCache.count
+            frameStats.meshBufferMemoryByteCount = meshBufferMemoryByteCount()
             frameStats.textureResourceCacheCount = textureResourceCache.count
+            frameStats.textureResourceMemoryByteCount = textureResourceMemoryByteCount()
             stats = frameStats
         }
 
@@ -440,11 +445,20 @@ public final class MetalRenderer: @MainActor Renderer {
             vertexBuffer: vertexBuffer,
             indexBuffer: indexBuffer,
             vertexCount: mesh.vertices.count,
-            indexCount: mesh.indices.count
+            indexCount: mesh.indices.count,
+            memoryByteCount: vertexBuffer.length + (indexBuffer?.length ?? 0)
         )
         meshBufferCache[mesh.id] = buffers
         stats.meshUploadCount += 1
         return buffers
+    }
+
+    private func meshBufferMemoryByteCount() -> Int {
+        meshBufferCache.values.reduce(0) { $0 + $1.memoryByteCount }
+    }
+
+    private func textureResourceMemoryByteCount() -> Int {
+        textureResourceCache.values.reduce(0) { $0 + $1.allocatedSize }
     }
 
     private func pruneMeshBufferCache(retaining activeMeshIDs: Set<UUID>) {
