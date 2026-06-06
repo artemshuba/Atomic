@@ -73,7 +73,7 @@ final class ScenePickingTests: XCTestCase {
     }
 
     @MainActor
-    func testObjectFocusSelectionHighlightsSelectedNodeAndFocusesCamera() {
+    func testObjectFocusSelectionHighlightsSelectedNodeAndFocusesCamera() throws {
         let scene = Scene()
         let cameraNode = scene.addCamera(position: Vector3(0, 1, 5), lookAt: .zero)
         let cameraController = OrbitCameraControllerComponent(
@@ -97,11 +97,14 @@ final class ScenePickingTests: XCTestCase {
         XCTAssertTrue(selector.selectedNode === cube)
         assertEqual(cameraController.rig.target, Vector3(2, 0, 0), accuracy: 0.001)
         XCTAssertFalse((cube.getComponent(MeshComponent.self)?.material as? BasicMaterial) === originalMaterial)
+        let boundsNode = try XCTUnwrap(scene.root.children.first { $0.name == "Selection Bounds" })
+        XCTAssertFalse(try XCTUnwrap(boundsNode.getComponent(MeshComponent.self)).isSelectable)
 
         selector.clearSelection()
 
         XCTAssertNil(selector.selectedNode)
         XCTAssertTrue((cube.getComponent(MeshComponent.self)?.material as? BasicMaterial) === originalMaterial)
+        XCTAssertFalse(scene.root.children.contains { $0.name == "Selection Bounds" })
     }
 
     private func assertEqual(

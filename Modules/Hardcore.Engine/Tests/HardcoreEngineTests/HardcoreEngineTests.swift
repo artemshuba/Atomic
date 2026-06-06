@@ -33,6 +33,18 @@ final class HardcoreEngineTests: XCTestCase {
 
         XCTAssertTrue(grid.vertices.contains { $0.color == majorColor })
     }
+
+    func testPrimitivesBoundsCreatesEdgeGeometry() {
+        let boundsMesh = Primitives.bounds(
+            AxisAlignedBoundingBox(min: Vector3(-1, -2, -3), max: Vector3(1, 2, 3)),
+            lineWidth: 0.1,
+            color: Vector3(1, 0, 0)
+        )
+
+        XCTAssertEqual(boundsMesh.vertices.count, 288)
+        XCTAssertEqual(boundsMesh.indices.count, 432)
+        XCTAssertTrue(boundsMesh.vertices.allSatisfy { $0.color == Vector3(1, 0, 0) })
+    }
     
     func testMatrixIdentity() {
         let m = Matrix4x4.identity()

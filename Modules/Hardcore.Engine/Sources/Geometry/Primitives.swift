@@ -200,6 +200,58 @@ public enum Primitives {
         return Mesh(vertices: vertices, indices: indices)
     }
 
+    public static func bounds(
+        _ bounds: AxisAlignedBoundingBox,
+        lineWidth: Float = 0.03,
+        color: Vector3 = Vector3(1.0, 0.82, 0.24)
+    ) -> Mesh {
+        precondition(lineWidth > 0)
+
+        let halfWidth = lineWidth * 0.5
+        var vertices: [Vertex] = []
+        var indices: [UInt16] = []
+        vertices.reserveCapacity(12 * 24)
+        indices.reserveCapacity(12 * 36)
+
+        for y in [bounds.min.y, bounds.max.y] {
+            for z in [bounds.min.z, bounds.max.z] {
+                appendCuboid(
+                    min: Vector3(bounds.min.x, y - halfWidth, z - halfWidth),
+                    max: Vector3(bounds.max.x, y + halfWidth, z + halfWidth),
+                    color: color,
+                    vertices: &vertices,
+                    indices: &indices
+                )
+            }
+        }
+
+        for x in [bounds.min.x, bounds.max.x] {
+            for z in [bounds.min.z, bounds.max.z] {
+                appendCuboid(
+                    min: Vector3(x - halfWidth, bounds.min.y, z - halfWidth),
+                    max: Vector3(x + halfWidth, bounds.max.y, z + halfWidth),
+                    color: color,
+                    vertices: &vertices,
+                    indices: &indices
+                )
+            }
+        }
+
+        for x in [bounds.min.x, bounds.max.x] {
+            for y in [bounds.min.y, bounds.max.y] {
+                appendCuboid(
+                    min: Vector3(x - halfWidth, y - halfWidth, bounds.min.z),
+                    max: Vector3(x + halfWidth, y + halfWidth, bounds.max.z),
+                    color: color,
+                    vertices: &vertices,
+                    indices: &indices
+                )
+            }
+        }
+
+        return Mesh(vertices: vertices, indices: indices)
+    }
+
     private static func appendGridLine(
         from start: Vector3,
         to end: Vector3,
@@ -224,5 +276,52 @@ public enum Primitives {
         vertices.append(Vertex(position: end - perpendicular, color: color, normal: normal, uv: Vector2(1, 1)))
         vertices.append(Vertex(position: start - perpendicular, color: color, normal: normal, uv: Vector2(0, 1)))
         indices.append(contentsOf: [base, base + 1, base + 2, base, base + 2, base + 3])
+    }
+
+    private static func appendCuboid(
+        min: Vector3,
+        max: Vector3,
+        color: Vector3,
+        vertices: inout [Vertex],
+        indices: inout [UInt16]
+    ) {
+        guard vertices.count <= Int(UInt16.max) - 24 else { return }
+        guard min.x < max.x, min.y < max.y, min.z < max.z else { return }
+
+        let p: [Vector3] = [
+            Vector3(min.x, min.y, max.z), Vector3(min.x, max.y, max.z), Vector3(max.x, max.y, max.z), Vector3(max.x, min.y, max.z),
+            Vector3(max.x, min.y, max.z), Vector3(max.x, max.y, max.z), Vector3(max.x, max.y, min.z), Vector3(max.x, min.y, min.z),
+            Vector3(max.x, min.y, min.z), Vector3(max.x, max.y, min.z), Vector3(min.x, max.y, min.z), Vector3(min.x, min.y, min.z),
+            Vector3(min.x, min.y, min.z), Vector3(min.x, max.y, min.z), Vector3(min.x, max.y, max.z), Vector3(min.x, min.y, max.z),
+            Vector3(min.x, max.y, max.z), Vector3(max.x, max.y, max.z), Vector3(max.x, max.y, min.z), Vector3(min.x, max.y, min.z),
+            Vector3(min.x, min.y, min.z), Vector3(max.x, min.y, min.z), Vector3(max.x, min.y, max.z), Vector3(min.x, min.y, max.z),
+        ]
+        let normals: [Vector3] = [
+            Vector3(0, 0, 1), Vector3(1, 0, 0), Vector3(0, 0, -1),
+            Vector3(-1, 0, 0), Vector3(0, 1, 0), Vector3(0, -1, 0),
+        ]
+        let uvs = [
+            Vector2(0, 0), Vector2(0, 1), Vector2(1, 1), Vector2(1, 0),
+            Vector2(0, 0), Vector2(0, 1), Vector2(1, 1), Vector2(1, 0),
+            Vector2(0, 0), Vector2(0, 1), Vector2(1, 1), Vector2(1, 0),
+            Vector2(0, 0), Vector2(0, 1), Vector2(1, 1), Vector2(1, 0),
+            Vector2(0, 0), Vector2(0, 1), Vector2(1, 1), Vector2(1, 0),
+            Vector2(0, 0), Vector2(0, 1), Vector2(1, 1), Vector2(1, 0),
+        ]
+
+        let base = UInt16(vertices.count)
+        for index in 0..<24 {
+            vertices.append(Vertex(position: p[index], color: color, normal: normals[index / 4], uv: uvs[index]))
+        }
+
+        let localIndices: [UInt16] = [
+            0,3,2, 0,2,1,
+            4,7,6, 4,6,5,
+            8,11,10, 8,10,9,
+            12,15,14, 12,14,13,
+            16,17,18, 16,18,19,
+            20,21,22, 20,22,23,
+        ]
+        indices.append(contentsOf: localIndices.map { base + $0 })
     }
 }
