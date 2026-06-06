@@ -16,8 +16,6 @@ public final class Engine {
     private var maxFrameDelta: Float = 1.0 / 10.0
     
     public private(set) var scene: Scene?
-
-    public private(set) var currentLevel: Level?
     
     private var currentDrawableSize: CGSize = .zero
     
@@ -40,13 +38,7 @@ public final class Engine {
         }
     }
 
-    public func loadLevel(_ level: Level) {
-        self.currentLevel = level
-        self.setScene(level.scene)
-    }
-
     public func tick(_ deltaTime: Float) {
-        // Clamp deltaTime to avoid physics explosions on first frame or lag spikes
         let dt = min(deltaTime, 0.1)
         
         guard let scene = scene else { return }

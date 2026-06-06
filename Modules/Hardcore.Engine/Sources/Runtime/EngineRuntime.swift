@@ -50,10 +50,6 @@ public final class EngineRuntime {
         engine.setScene(scene)
     }
 
-    public func loadLevel(_ level: Level) {
-        engine.loadLevel(level)
-    }
-
     public func rebuildScene(using builder: EngineSceneBuilder) throws {
         let scene = try builder(context)
         setScene(scene)

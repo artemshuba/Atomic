@@ -18,16 +18,8 @@ final class ShaderDataTests: XCTestCase {
         // stride: 44
         
         XCTAssertEqual(MemoryLayout<Vertex>.stride, 44)
-        
-        var v = Vertex(position: .zero, color: .zero, normal: .zero, uv: .zero)
-        withUnsafeBytes(of: &v) { ptr in
-            let base = ptr.baseAddress!
-            
-            // We can't easily get offsets of struct members in Swift without Mirror or unsafe pointer arithmetic on specific fields
-            // But we can verify the size of components
-            XCTAssertEqual(MemoryLayout<Vector3>.stride, 12) // Packed float3
-            XCTAssertEqual(MemoryLayout<Vector2>.stride, 8)  // Packed float2
-        }
+        XCTAssertEqual(MemoryLayout<Vector3>.stride, 12)
+        XCTAssertEqual(MemoryLayout<Vector2>.stride, 8)
     }
     
     func testGPUFrameUniformsLayout() {
