@@ -46,12 +46,15 @@ struct MainView: View {
 
     private func setupRuntime() {
         do {
-            let resources = AssetRegistry(loaders: [EngineMeshAssetLoader()])
+            let resources = AssetRegistry(loaders: [
+                EngineMeshAssetLoader(),
+                EngineSceneAssetLoader()
+            ])
             let runtime = try EngineRuntime(resources: resources) { _ in
-                InteriorDemoScene.makeScene(displayAssetCube: nil)
+                InteriorDemoScene.makeLoadingScene()
             }
             self.runtime = runtime
-            loadDemoAssets(into: runtime)
+            loadDemoScene(into: runtime)
         } catch {
             initializationError = "Failed to initialize engine: \(error)"
             print(initializationError ?? "")
@@ -59,19 +62,22 @@ struct MainView: View {
     }
 
     @MainActor
-    private func loadDemoAssets(into runtime: EngineRuntime) {
+    private func loadDemoScene(into runtime: EngineRuntime) {
         Task { @MainActor in
-            guard let cubeURL = Bundle.main.url(forResource: "demo_cube", withExtension: "hmesh") else {
-                initializationError = "Failed to find demo_cube.hmesh in app bundle"
+            guard let sceneURL = Bundle.main.url(forResource: "interior_demo", withExtension: "hscene") else {
+                initializationError = "Failed to find interior_demo.hscene in app bundle"
                 print(initializationError ?? "")
                 return
             }
 
             do {
-                let cube = try await runtime.loadMeshAsset(at: cubeURL)
-                runtime.setScene(InteriorDemoScene.makeScene(displayAssetCube: cube))
+                let sceneAsset = try await runtime.loadSceneAsset(at: sceneURL)
+                let scene = HardcoreEngine.Scene()
+                scene.addSceneAsset(sceneAsset)
+                InteriorDemoScene.addViewerControls(to: scene)
+                runtime.setScene(scene)
             } catch {
-                initializationError = "Failed to load demo assets: \(error)"
+                initializationError = "Failed to load demo scene: \(error)"
                 print(initializationError ?? "")
             }
         }

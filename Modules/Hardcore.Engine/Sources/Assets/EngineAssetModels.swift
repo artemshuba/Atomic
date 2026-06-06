@@ -85,10 +85,77 @@ public struct TextureMaterialDescriptor: Sendable {
 }
 
 public struct SceneAsset: Sendable {
+    public var cameras: [SceneCameraAsset]
+    public var lights: [SceneLightAsset]
     public var meshes: [SceneMeshAsset]
 
-    public init(meshes: [SceneMeshAsset] = []) {
+    public init(
+        cameras: [SceneCameraAsset] = [],
+        lights: [SceneLightAsset] = [],
+        meshes: [SceneMeshAsset] = []
+    ) {
+        self.cameras = cameras
+        self.lights = lights
         self.meshes = meshes
+    }
+}
+
+public struct SceneCameraAsset: Sendable {
+    public var name: String
+    public var position: Vector3
+    public var rotation: Vector3
+    public var lookAt: Vector3?
+    public var fov: Float
+    public var near: Float
+    public var far: Float
+    public var isActive: Bool
+
+    public init(
+        name: String = "Camera",
+        position: Vector3,
+        rotation: Vector3 = .zero,
+        lookAt: Vector3? = nil,
+        fov: Float = 65,
+        near: Float = 0.1,
+        far: Float = 1000,
+        isActive: Bool = false
+    ) {
+        self.name = name
+        self.position = position
+        self.rotation = rotation
+        self.lookAt = lookAt
+        self.fov = fov
+        self.near = near
+        self.far = far
+        self.isActive = isActive
+    }
+}
+
+public struct SceneLightAsset: Sendable {
+    public var name: String
+    public var type: LightType
+    public var color: Vector3
+    public var intensity: Float
+    public var range: Float
+    public var position: Vector3
+    public var rotation: Vector3
+
+    public init(
+        name: String = "Light",
+        type: LightType = .point,
+        color: Vector3 = Vector3(1, 1, 1),
+        intensity: Float = 1,
+        range: Float = 10,
+        position: Vector3 = .zero,
+        rotation: Vector3 = .zero
+    ) {
+        self.name = name
+        self.type = type
+        self.color = color
+        self.intensity = intensity
+        self.range = range
+        self.position = position
+        self.rotation = rotation
     }
 }
 

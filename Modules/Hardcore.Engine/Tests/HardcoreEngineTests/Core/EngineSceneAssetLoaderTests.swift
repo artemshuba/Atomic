@@ -1,0 +1,161 @@
+import MetalKit
+import XCTest
+@testable import HardcoreEngine
+
+@MainActor
+final class EngineSceneAssetLoaderTests: XCTestCase {
+    func testLoadsSceneFileWithReferencedMeshCameraAndLights() async throws {
+        let directory = try makeTemporaryDirectory()
+        let meshURL = directory.appendingPathComponent("cube.hmesh")
+        let sceneURL = directory.appendingPathComponent("room.hscene")
+
+        try Data(Self.meshJSON.utf8).write(to: meshURL)
+        try Data(Self.sceneJSON.utf8).write(to: sceneURL)
+
+        let registry = AssetRegistry(loaders: [
+            EngineMeshAssetLoader(),
+            EngineSceneAssetLoader()
+        ])
+        let renderer = try XCTUnwrap(SceneLoaderStubRenderer())
+        let context = AssetLoadingContext(renderer: renderer, registry: registry)
+
+        let asset = try await registry.load(
+            AssetLoadRequest(url: sceneURL, requestedKind: .scene),
+            context: context
+        )
+
+        guard case .scene(let sceneAsset) = asset else {
+            return XCTFail("Expected scene asset")
+        }
+
+        XCTAssertEqual(sceneAsset.cameras.count, 1)
+        XCTAssertEqual(sceneAsset.cameras[0].name, "Viewer Camera")
+        XCTAssertEqual(sceneAsset.cameras[0].position.z, 5, accuracy: 0.001)
+        XCTAssertEqual(sceneAsset.cameras[0].lookAt?.y ?? -1, 0.5, accuracy: 0.001)
+        XCTAssertTrue(sceneAsset.cameras[0].isActive)
+
+        XCTAssertEqual(sceneAsset.lights.count, 2)
+        XCTAssertEqual(sceneAsset.lights[0].type, .directional)
+        XCTAssertEqual(sceneAsset.lights[1].type, .ambient)
+
+        XCTAssertEqual(sceneAsset.meshes.count, 1)
+        XCTAssertEqual(sceneAsset.meshes[0].name, "Scene Cube")
+        XCTAssertEqual(sceneAsset.meshes[0].mesh.vertices.count, 8)
+        XCTAssertEqual(sceneAsset.meshes[0].position.x, 1, accuracy: 0.001)
+        XCTAssertEqual(sceneAsset.meshes[0].scale.y, 2, accuracy: 0.001)
+        let material = try XCTUnwrap(sceneAsset.meshes[0].material)
+        guard case .basic(let descriptor) = material else {
+            return XCTFail("Expected basic material")
+        }
+        XCTAssertEqual(descriptor.color.x, 0.25, accuracy: 0.001)
+        XCTAssertFalse(descriptor.lightingEnabled)
+    }
+
+    func testAssemblesLoadedSceneAssetIntoRuntimeScene() async throws {
+        let directory = try makeTemporaryDirectory()
+        let meshURL = directory.appendingPathComponent("cube.hmesh")
+        let sceneURL = directory.appendingPathComponent("room.hscene")
+
+        try Data(Self.meshJSON.utf8).write(to: meshURL)
+        try Data(Self.sceneJSON.utf8).write(to: sceneURL)
+
+        let renderer = try XCTUnwrap(SceneLoaderStubRenderer())
+        let runtime = try EngineRuntime(
+            renderer: renderer,
+            resources: AssetRegistry(loaders: [
+                EngineMeshAssetLoader(),
+                EngineSceneAssetLoader()
+            ])
+        )
+
+        let sceneAsset = try await runtime.loadSceneAsset(at: sceneURL)
+        let scene = Scene()
+        let meshNodes = scene.addSceneAsset(sceneAsset)
+
+        XCTAssertEqual(meshNodes.count, 1)
+        XCTAssertEqual(meshNodes[0].name, "Scene Cube")
+        XCTAssertNotNil(scene.activeCamera)
+        XCTAssertEqual(scene.root.children.filter { $0.getComponent(LightComponent.self) != nil }.count, 2)
+        XCTAssertEqual(scene.root.children.filter { $0.getComponent(CameraComponent.self) != nil }.count, 1)
+    }
+
+    private func makeTemporaryDirectory() throws -> URL {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        return directory
+    }
+
+    private static let meshJSON = """
+    {
+      "vertices": [
+        { "position": [-0.5, -0.5, -0.5] },
+        { "position": [0.5, -0.5, -0.5] },
+        { "position": [0.5, 0.5, -0.5] },
+        { "position": [-0.5, 0.5, -0.5] },
+        { "position": [-0.5, -0.5, 0.5] },
+        { "position": [0.5, -0.5, 0.5] },
+        { "position": [0.5, 0.5, 0.5] },
+        { "position": [-0.5, 0.5, 0.5] }
+      ],
+      "indices": [0, 1, 2, 0, 2, 3]
+    }
+    """
+
+    private static let sceneJSON = """
+    {
+      "cameras": [
+        {
+          "name": "Viewer Camera",
+          "position": [0, 1.5, 5],
+          "lookAt": [0, 0.5, 0],
+          "fov": 55,
+          "active": true
+        }
+      ],
+      "lights": [
+        {
+          "name": "Key Light",
+          "type": "directional",
+          "color": [1, 0.95, 0.85],
+          "intensity": 1.2,
+          "rotation": [-0.7, -0.4, 0]
+        },
+        {
+          "name": "Ambient",
+          "type": "ambient",
+          "color": [0.2, 0.24, 0.28],
+          "intensity": 0.5
+        }
+      ],
+      "meshes": [
+        {
+          "name": "Scene Cube",
+          "mesh": "cube.hmesh",
+          "position": [1, 0, -1],
+          "scale": [1, 2, 1],
+          "material": {
+            "type": "basic",
+            "color": [0.25, 0.5, 0.75],
+            "lightingEnabled": false
+          }
+        }
+      ]
+    }
+    """
+}
+
+@MainActor
+private final class SceneLoaderStubRenderer: Renderer {
+    let device: MTLDevice
+    var isWireframeModeEnabled = false
+
+    init?() {
+        guard let device = MTLCreateSystemDefaultDevice() else { return nil }
+        self.device = device
+    }
+
+    func attachTo(view: MTKView) throws {}
+    func updateDrawableSize(to size: CGSize) {}
+    func render(scene: Scene) {}
+}

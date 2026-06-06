@@ -24,7 +24,38 @@ public extension Scene {
 
     @discardableResult
     func addSceneAsset(_ asset: SceneAsset, parent: Node? = nil) -> [Node] {
-        asset.meshes.map { entry in
+        let cameraNodes = asset.cameras.map { camera in
+            addCamera(
+                name: camera.name,
+                position: camera.position,
+                lookAt: camera.lookAt,
+                rotation: camera.rotation,
+                fov: camera.fov,
+                near: camera.near,
+                far: camera.far
+            )
+        }
+
+        if let activeIndex = asset.cameras.firstIndex(where: { $0.isActive }) {
+            activeCamera = cameraNodes[activeIndex]
+        } else if activeCamera == nil {
+            activeCamera = cameraNodes.first
+        }
+
+        for light in asset.lights {
+            addLight(
+                name: light.name,
+                type: light.type,
+                color: light.color,
+                intensity: light.intensity,
+                range: light.range,
+                position: light.position,
+                rotation: light.rotation,
+                parent: parent
+            )
+        }
+
+        return asset.meshes.map { entry in
             addMesh(
                 name: entry.name,
                 meshAsset: entry.mesh,
