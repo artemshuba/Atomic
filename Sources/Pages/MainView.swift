@@ -25,7 +25,7 @@ struct MainView: View {
             }
 
             VStack(alignment: .leading, spacing: 10) {
-                Text("Hardcore Engine Foundation")
+                Text("Hardcore Interior Viewer")
                     .font(.headline)
                     .foregroundColor(.white)
                     .padding(.horizontal, 14)
@@ -48,7 +48,7 @@ struct MainView: View {
         do {
             let resources = AssetRegistry(loaders: [EngineMeshAssetLoader()])
             let runtime = try EngineRuntime(resources: resources) { _ in
-                Self.makeScene(loadedTriangle: nil, loadedCube: nil)
+                InteriorDemoScene.makeScene(displayAssetCube: nil)
             }
             self.runtime = runtime
             loadDemoAssets(into: runtime)
@@ -61,11 +61,6 @@ struct MainView: View {
     @MainActor
     private func loadDemoAssets(into runtime: EngineRuntime) {
         Task { @MainActor in
-            guard let triangleURL = Bundle.main.url(forResource: "demo_triangle", withExtension: "hmesh") else {
-                initializationError = "Failed to find demo_triangle.hmesh in app bundle"
-                print(initializationError ?? "")
-                return
-            }
             guard let cubeURL = Bundle.main.url(forResource: "demo_cube", withExtension: "hmesh") else {
                 initializationError = "Failed to find demo_cube.hmesh in app bundle"
                 print(initializationError ?? "")
@@ -74,68 +69,12 @@ struct MainView: View {
 
             do {
                 let cube = try await runtime.loadMeshAsset(at: cubeURL)
-                let triangle = try await runtime.loadMeshAsset(at: triangleURL)
-                runtime.setScene(Self.makeScene(loadedTriangle: triangle, loadedCube: cube))
+                runtime.setScene(InteriorDemoScene.makeScene(displayAssetCube: cube))
             } catch {
                 initializationError = "Failed to load demo assets: \(error)"
                 print(initializationError ?? "")
             }
         }
-    }
-
-    @MainActor
-    private static func makeScene(loadedTriangle: MeshAsset?, loadedCube: MeshAsset?) -> HardcoreEngine.Scene {
-        let scene = HardcoreEngine.Scene()
-
-        scene.addCamera(
-            position: Vector3(0, 1.5, 5),
-            lookAt: Vector3(0, 0.5, 0)
-        )
-
-        scene.addLight(
-            name: "Key Light",
-            type: .directional,
-            color: Vector3(1.0, 0.96, 0.9),
-            intensity: 1.4,
-            rotation: Vector3(-0.6, -0.7, 0)
-        )
-        scene.addLight(type: .ambient, color: Vector3(0.2, 0.25, 0.3), intensity: 0.35)
-
-        if let loadedCube {
-            let cube = scene.addMesh(
-                name: "Loaded .hmesh Cube",
-                meshAsset: loadedCube,
-                material: .basic(BasicMaterialDescriptor(color: Vector3(1, 0.5, 0))),
-                position: Vector3(0, 0.5, 0)
-            )
-            cube.addComponent(RotationComponent(speed: Vector3(0.5, 1.0, 0.0)))
-        }
-
-        if let loadedTriangle {
-            scene.addMesh(
-                name: "Loaded .hmesh Triangle",
-                meshAsset: loadedTriangle,
-                material: .basic(
-                    BasicMaterialDescriptor(
-                        color: Vector3(1, 1, 1),
-                        lightingEnabled: false,
-                        usesVertexColor: true
-                    )
-                ),
-                position: Vector3(-1.6, 0.65, 0),
-                scale: Vector3(0.75, 0.75, 0.75)
-            )
-        }
-
-        scene.addMesh(
-            name: "Floor",
-            mesh: Primitives.cube(),
-            material: BasicMaterial(color: Vector3(0.45, 0.45, 0.42)),
-            position: Vector3(0, -0.55, 0),
-            scale: Vector3(8, 0.08, 8)
-        )
-
-        return scene
     }
 }
 
