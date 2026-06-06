@@ -2,8 +2,10 @@ import Foundation
 
 public enum EngineSceneAssetLoaderError: Error, Equatable, Sendable {
     case invalidVectorLength(field: String, expected: Int, actual: Int)
+    case invalidMeshSource(name: String?)
     case unsupportedLightType(String)
     case unsupportedMaterialType(String)
+    case unsupportedPrimitiveType(String)
     case loadedUnexpectedAssetKind(URL)
 }
 
@@ -22,9 +24,14 @@ public final class EngineSceneAssetLoader: AssetLoader {
         let cameras = try file.cameras.map { try $0.makeCamera() }
         let lights = try file.lights.map { try $0.makeLight() }
         var meshes: [SceneMeshAsset] = []
+        var primitiveCache: [EngineScenePrimitiveFile: MeshAsset] = [:]
         meshes.reserveCapacity(file.meshes.count)
         for entry in file.meshes {
-            let mesh = try await entry.makeMesh(baseURL: baseURL, context: context)
+            let mesh = try await entry.makeMesh(
+                baseURL: baseURL,
+                context: context,
+                primitiveCache: &primitiveCache
+            )
             meshes.append(mesh)
         }
 
@@ -112,34 +119,102 @@ private struct EngineSceneLightFile: Decodable {
 
 private struct EngineSceneMeshFile: Decodable {
     var name: String?
-    var mesh: String
+    var mesh: String?
+    var primitive: EngineScenePrimitiveFile?
     var material: EngineSceneMaterialFile?
     var position: Vector3Value?
     var rotation: Vector3Value?
     var scale: Vector3Value?
 
     @MainActor
-    func makeMesh(baseURL: URL, context: AssetLoadingContext) async throws -> SceneMeshAsset {
-        let meshURL = baseURL
-            .appendingPathComponent(mesh)
-            .standardizedFileURL
-        let asset = try await context.registry.load(
-            AssetLoadRequest(url: meshURL, requestedKind: .mesh),
-            context: context
+    func makeMesh(
+        baseURL: URL,
+        context: AssetLoadingContext,
+        primitiveCache: inout [EngineScenePrimitiveFile: MeshAsset]
+    ) async throws -> SceneMeshAsset {
+        let meshAsset = try await makeMeshAsset(
+            baseURL: baseURL,
+            context: context,
+            primitiveCache: &primitiveCache
         )
 
-        guard case .mesh(let meshAsset) = asset else {
-            throw EngineSceneAssetLoaderError.loadedUnexpectedAssetKind(meshURL)
-        }
-
         return try SceneMeshAsset(
-            name: name ?? meshURL.deletingPathExtension().lastPathComponent,
+            name: name ?? defaultName,
             mesh: meshAsset,
             material: material?.makeMaterial(baseURL: baseURL),
             position: position?.makeVector(field: "mesh.position") ?? .zero,
             rotation: rotation?.makeVector(field: "mesh.rotation") ?? .zero,
             scale: scale?.makeVector(field: "mesh.scale") ?? Vector3(1, 1, 1)
         )
+    }
+
+    private var defaultName: String {
+        if let mesh {
+            return URL(fileURLWithPath: mesh).deletingPathExtension().lastPathComponent
+        }
+        return primitive?.type ?? "Primitive"
+    }
+
+    @MainActor
+    private func makeMeshAsset(
+        baseURL: URL,
+        context: AssetLoadingContext,
+        primitiveCache: inout [EngineScenePrimitiveFile: MeshAsset]
+    ) async throws -> MeshAsset {
+        switch (mesh, primitive) {
+        case (.some(let mesh), .none):
+            let meshURL = baseURL
+                .appendingPathComponent(mesh)
+                .standardizedFileURL
+            let asset = try await context.registry.load(
+                AssetLoadRequest(url: meshURL, requestedKind: .mesh),
+                context: context
+            )
+
+            guard case .mesh(let meshAsset) = asset else {
+                throw EngineSceneAssetLoaderError.loadedUnexpectedAssetKind(meshURL)
+            }
+
+            return meshAsset
+        case (.none, .some(let primitive)):
+            if let cached = primitiveCache[primitive] {
+                return cached
+            }
+            let meshAsset = try primitive.makeMeshAsset()
+            primitiveCache[primitive] = meshAsset
+            return meshAsset
+        case (.some, .some), (.none, .none):
+            throw EngineSceneAssetLoaderError.invalidMeshSource(name: name)
+        }
+    }
+}
+
+private struct EngineScenePrimitiveFile: Decodable, Hashable {
+    var type: String
+    var size: Float?
+    var width: Float?
+    var depth: Float?
+    var segmentsX: Int?
+    var segmentsZ: Int?
+
+    func makeMeshAsset() throws -> MeshAsset {
+        switch type {
+        case "cube":
+            return MeshAsset(mesh: Primitives.cube(size: size ?? 1))
+        case "quad":
+            return MeshAsset(mesh: Primitives.quad(size: size ?? 1))
+        case "plane":
+            return MeshAsset(
+                mesh: Primitives.plane(
+                    width: width ?? size ?? 1,
+                    depth: depth ?? size ?? 1,
+                    segmentsX: segmentsX ?? 1,
+                    segmentsZ: segmentsZ ?? 1
+                )
+            )
+        case let value:
+            throw EngineSceneAssetLoaderError.unsupportedPrimitiveType(value)
+        }
     }
 }
 

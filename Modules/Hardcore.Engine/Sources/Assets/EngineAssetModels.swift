@@ -1,20 +1,22 @@
 import Foundation
 
 public struct MeshAsset: Sendable {
+    public var id: UUID
     public var vertices: [Vertex]
     public var indices: [UInt16]
 
-    public init(vertices: [Vertex], indices: [UInt16] = []) {
+    public init(id: UUID = UUID(), vertices: [Vertex], indices: [UInt16] = []) {
+        self.id = id
         self.vertices = vertices
         self.indices = indices
     }
 
     public init(mesh: Mesh) {
-        self.init(vertices: mesh.vertices, indices: mesh.indices)
+        self.init(id: mesh.id, vertices: mesh.vertices, indices: mesh.indices)
     }
 
     public func makeMesh() -> Mesh {
-        Mesh(vertices: vertices, indices: indices)
+        Mesh(id: id, vertices: vertices, indices: indices)
     }
 }
 

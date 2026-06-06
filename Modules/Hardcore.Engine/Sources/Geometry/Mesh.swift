@@ -8,12 +8,13 @@
 import Foundation
 
 public struct Mesh {
+    public let id: UUID
     public var vertices: [Vertex]
     public var indices: [UInt16]
-    
-    public let id = UUID()
-    
-    public init(vertices: [Vertex], indices: [UInt16] = []) {
-        self.vertices = vertices; self.indices = indices
+
+    public init(id: UUID = UUID(), vertices: [Vertex], indices: [UInt16] = []) {
+        self.id = id
+        self.vertices = vertices
+        self.indices = indices
     }
 }

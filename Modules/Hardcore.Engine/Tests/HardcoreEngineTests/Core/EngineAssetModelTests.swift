@@ -9,7 +9,15 @@ final class EngineAssetModelTests: XCTestCase {
 
         XCTAssertEqual(mesh.vertices.count, sourceMesh.vertices.count)
         XCTAssertEqual(mesh.indices, sourceMesh.indices)
-        XCTAssertNotEqual(mesh.id, sourceMesh.id)
+        XCTAssertEqual(mesh.id, sourceMesh.id)
+    }
+
+    func testMeshAssetMakeMeshKeepsStableResourceIdentity() {
+        let asset = MeshAsset(mesh: Primitives.triangle())
+        let firstMesh = asset.makeMesh()
+        let secondMesh = asset.makeMesh()
+
+        XCTAssertEqual(firstMesh.id, secondMesh.id)
     }
 
     func testBasicMaterialAssetConvertsToRuntimeMaterial() throws {

@@ -79,6 +79,56 @@ final class EngineSceneAssetLoaderTests: XCTestCase {
         XCTAssertEqual(scene.root.children.filter { $0.getComponent(CameraComponent.self) != nil }.count, 1)
     }
 
+    func testReusesMeshIdentityForRepeatedFileReference() async throws {
+        let directory = try makeTemporaryDirectory()
+        let meshURL = directory.appendingPathComponent("cube.hmesh")
+        let sceneURL = directory.appendingPathComponent("repeated.hscene")
+
+        try Data(Self.meshJSON.utf8).write(to: meshURL)
+        try Data(Self.repeatedFileSceneJSON.utf8).write(to: sceneURL)
+
+        let renderer = try XCTUnwrap(SceneLoaderStubRenderer())
+        let runtime = try EngineRuntime(
+            renderer: renderer,
+            resources: AssetRegistry(loaders: [
+                EngineMeshAssetLoader(),
+                EngineSceneAssetLoader()
+            ])
+        )
+
+        let sceneAsset = try await runtime.loadSceneAsset(at: sceneURL)
+        XCTAssertEqual(sceneAsset.meshes.count, 2)
+        XCTAssertEqual(sceneAsset.meshes[0].mesh.id, sceneAsset.meshes[1].mesh.id)
+
+        let scene = Scene()
+        let meshNodes = scene.addSceneAsset(sceneAsset)
+        let firstMesh = try XCTUnwrap(meshNodes[0].getComponent(MeshComponent.self)?.mesh)
+        let secondMesh = try XCTUnwrap(meshNodes[1].getComponent(MeshComponent.self)?.mesh)
+        XCTAssertEqual(firstMesh.id, secondMesh.id)
+    }
+
+    func testLoadsPrimitiveSceneMeshesWithoutExternalMeshFile() async throws {
+        let directory = try makeTemporaryDirectory()
+        let sceneURL = directory.appendingPathComponent("procedural.hscene")
+
+        try Data(Self.primitiveSceneJSON.utf8).write(to: sceneURL)
+
+        let renderer = try XCTUnwrap(SceneLoaderStubRenderer())
+        let runtime = try EngineRuntime(
+            renderer: renderer,
+            resources: AssetRegistry(loaders: [
+                EngineSceneAssetLoader()
+            ])
+        )
+
+        let sceneAsset = try await runtime.loadSceneAsset(at: sceneURL)
+
+        XCTAssertEqual(sceneAsset.meshes.count, 2)
+        XCTAssertEqual(sceneAsset.meshes[0].mesh.vertices.count, 24)
+        XCTAssertEqual(sceneAsset.meshes[0].mesh.indices.count, 36)
+        XCTAssertEqual(sceneAsset.meshes[0].mesh.id, sceneAsset.meshes[1].mesh.id)
+    }
+
     private func makeTemporaryDirectory() throws -> URL {
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent(UUID().uuidString, isDirectory: true)
@@ -139,6 +189,42 @@ final class EngineSceneAssetLoaderTests: XCTestCase {
             "color": [0.25, 0.5, 0.75],
             "lightingEnabled": false
           }
+        }
+      ]
+    }
+    """
+
+    private static let repeatedFileSceneJSON = """
+    {
+      "meshes": [
+        {
+          "name": "First Cube",
+          "mesh": "cube.hmesh",
+          "position": [0, 0, 0]
+        },
+        {
+          "name": "Second Cube",
+          "mesh": "cube.hmesh",
+          "position": [1, 0, 0]
+        }
+      ]
+    }
+    """
+
+    private static let primitiveSceneJSON = """
+    {
+      "meshes": [
+        {
+          "name": "Generated Wall",
+          "primitive": { "type": "cube" },
+          "position": [0, 0, 0],
+          "scale": [2, 1, 0.1]
+        },
+        {
+          "name": "Generated Cabinet",
+          "primitive": { "type": "cube" },
+          "position": [1, 0, 0],
+          "scale": [0.5, 0.8, 0.5]
         }
       ]
     }
