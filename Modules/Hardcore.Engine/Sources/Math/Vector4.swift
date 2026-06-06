@@ -7,7 +7,7 @@
 
 import Foundation
 
-public struct Vector4 {
+public struct Vector4: Sendable, Equatable {
     public var x, y, z, w: Float
     
     public init(_ x: Float, _ y: Float, _ z: Float, _ w: Float) {
