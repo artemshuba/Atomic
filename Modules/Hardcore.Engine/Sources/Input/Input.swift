@@ -14,7 +14,9 @@ public final class Input {
     
     private var keysPressed: Set<UInt16> = []
     private var mouseDelta: Vector2 = .zero
+    private var scrollDelta: Float = 0
     public private(set) var isLeftMouseButtonPressed: Bool = false
+    public private(set) var isRightMouseButtonPressed: Bool = false
     
     private init() {}
     
@@ -31,16 +33,30 @@ public final class Input {
     }
     
     func setMouseDelta(_ delta: Vector2) {
-        mouseDelta = delta
+        mouseDelta = mouseDelta + delta
     }
     
     func setLeftMouseButtonPressed(_ pressed: Bool) {
         isLeftMouseButtonPressed = pressed
     }
+
+    func setRightMouseButtonPressed(_ pressed: Bool) {
+        isRightMouseButtonPressed = pressed
+    }
+
+    func addScrollDelta(_ delta: Float) {
+        scrollDelta += delta
+    }
     
     public func getMouseDelta() -> Vector2 {
         let delta = mouseDelta
         mouseDelta = Vector2(0, 0) // Reset after reading
+        return delta
+    }
+
+    public func getScrollDelta() -> Float {
+        let delta = scrollDelta
+        scrollDelta = 0
         return delta
     }
 }

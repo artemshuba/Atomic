@@ -5,10 +5,20 @@ enum InteriorDemoScene {
     static func makeScene(displayAssetCube assetCube: MeshAsset?) -> HardcoreEngine.Scene {
         let scene = HardcoreEngine.Scene()
 
-        scene.addCamera(
-            position: Vector3(4.1, 2.4, 5.1),
-            lookAt: Vector3(0, 0.8, 0),
+        let cameraPosition = Vector3(4.1, 2.4, 5.1)
+        let cameraTarget = Vector3(0, 0.8, 0)
+        let camera = scene.addCamera(
+            position: cameraPosition,
+            lookAt: cameraTarget,
             fov: 55
+        )
+        camera.addComponent(
+            OrbitCameraControllerComponent(
+                cameraPosition: cameraPosition,
+                target: cameraTarget,
+                minDistance: 1.5,
+                maxDistance: 12
+            )
         )
 
         scene.addLight(

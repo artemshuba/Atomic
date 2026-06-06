@@ -93,6 +93,14 @@ private final class EngineMTKView: MTKView {
         Input.shared.setLeftMouseButtonPressed(false)
     }
 
+    override func rightMouseDown(with event: NSEvent) {
+        Input.shared.setRightMouseButtonPressed(true)
+    }
+
+    override func rightMouseUp(with event: NSEvent) {
+        Input.shared.setRightMouseButtonPressed(false)
+    }
+
     override func mouseMoved(with event: NSEvent) {
         guard window?.isKeyWindow == true else { return }
         Input.shared.setMouseDelta(Vector2(Float(event.deltaX), Float(event.deltaY)))
@@ -103,9 +111,20 @@ private final class EngineMTKView: MTKView {
         Input.shared.setMouseDelta(Vector2(Float(event.deltaX), Float(event.deltaY)))
     }
 
+    override func rightMouseDragged(with event: NSEvent) {
+        guard window?.isKeyWindow == true else { return }
+        Input.shared.setMouseDelta(Vector2(Float(event.deltaX), Float(event.deltaY)))
+    }
+
+    override func scrollWheel(with event: NSEvent) {
+        guard window?.isKeyWindow == true else { return }
+        Input.shared.addScrollDelta(Float(event.scrollingDeltaY))
+    }
+
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
         window?.acceptsMouseMovedEvents = true
+        window?.makeFirstResponder(self)
     }
     #endif
 }
