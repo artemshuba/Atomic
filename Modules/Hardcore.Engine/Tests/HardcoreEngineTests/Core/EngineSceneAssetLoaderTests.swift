@@ -130,6 +130,43 @@ final class EngineSceneAssetLoaderTests: XCTestCase {
         XCTAssertEqual(sceneAsset.meshes[0].mesh.id, sceneAsset.meshes[1].mesh.id)
     }
 
+    func testLoadsTexturedMaterialWithRelativeTextureReferences() async throws {
+        let directory = try makeTemporaryDirectory()
+        let sceneURL = directory.appendingPathComponent("textured.hscene")
+        try Data(Self.texturedMaterialSceneJSON.utf8).write(to: sceneURL)
+
+        let renderer = try XCTUnwrap(SceneLoaderStubRenderer())
+        let runtime = try EngineRuntime(
+            renderer: renderer,
+            resources: AssetRegistry(loaders: [
+                EngineSceneAssetLoader()
+            ])
+        )
+
+        let sceneAsset = try await runtime.loadSceneAsset(at: sceneURL)
+        let material = try XCTUnwrap(sceneAsset.meshes.first?.material)
+
+        guard case .textured(let descriptor) = material else {
+            return XCTFail("Expected textured material")
+        }
+
+        XCTAssertEqual(descriptor.color.x, 0.8, accuracy: 0.001)
+        XCTAssertEqual(descriptor.color.y, 0.9, accuracy: 0.001)
+        XCTAssertEqual(descriptor.color.z, 1.0, accuracy: 0.001)
+        XCTAssertFalse(descriptor.lightingEnabled)
+        XCTAssertEqual(descriptor.cullMode, .none)
+        XCTAssertEqual(
+            descriptor.diffuseTexture?.url.lastPathComponent,
+            "checker_albedo.png"
+        )
+        XCTAssertEqual(
+            descriptor.diffuseTexture?.url,
+            directory.appendingPathComponent("textures/checker_albedo.png").standardizedFileURL
+        )
+        XCTAssertNil(descriptor.specularTexture)
+        XCTAssertNil(descriptor.normalTexture)
+    }
+
     func testLoadsProceduralSceneMeshFromRegisteredGenerator() async throws {
         let directory = try makeTemporaryDirectory()
         let sceneURL = directory.appendingPathComponent("custom-procedural.hscene")
@@ -381,6 +418,24 @@ final class EngineSceneAssetLoaderTests: XCTestCase {
             }
           },
           "position": [0, 0, 0]
+        }
+      ]
+    }
+    """
+
+    private static let texturedMaterialSceneJSON = """
+    {
+      "meshes": [
+        {
+          "name": "Textured Panel",
+          "procedural": { "type": "cube" },
+          "material": {
+            "type": "textured",
+            "color": [0.8, 0.9, 1.0],
+            "diffuseTexture": "textures/checker_albedo.png",
+            "lightingEnabled": false,
+            "cullMode": "none"
+          }
         }
       ]
     }
