@@ -12,6 +12,10 @@ final class RendererStatsTests: XCTestCase {
         XCTAssertEqual(stats.framesPerSecond, 0)
         XCTAssertEqual(stats.cpuFrameTimeSeconds, 0)
         XCTAssertEqual(stats.drawCallCount, 0)
+        XCTAssertEqual(stats.drawnVertexCount, 0)
+        XCTAssertEqual(stats.drawnTriangleCount, 0)
+        XCTAssertEqual(stats.sceneVertexCount, 0)
+        XCTAssertEqual(stats.sceneTriangleCount, 0)
         XCTAssertEqual(stats.meshUploadCount, 0)
         XCTAssertEqual(stats.meshBufferCacheCount, 0)
         XCTAssertEqual(stats.textureCacheHitCount, 0)
@@ -33,6 +37,10 @@ final class RendererStatsTests: XCTestCase {
             cpuFrameTimeSeconds: 0.001,
             visitedNodeCount: 4,
             drawCallCount: 2,
+            drawnVertexCount: 24,
+            drawnTriangleCount: 12,
+            sceneVertexCount: 30,
+            sceneTriangleCount: 14,
             meshCacheHitCount: 1,
             meshCacheMissCount: 1,
             meshUploadCount: 1,
@@ -49,6 +57,10 @@ final class RendererStatsTests: XCTestCase {
         XCTAssertTrue(erased.stats.didRenderFrame)
         XCTAssertEqual(erased.stats.framesPerSecond, 60)
         XCTAssertEqual(erased.stats.drawCallCount, 2)
+        XCTAssertEqual(erased.stats.drawnVertexCount, 24)
+        XCTAssertEqual(erased.stats.drawnTriangleCount, 12)
+        XCTAssertEqual(erased.stats.sceneVertexCount, 30)
+        XCTAssertEqual(erased.stats.sceneTriangleCount, 14)
         XCTAssertEqual(erased.stats.meshBufferCacheCount, 2)
         XCTAssertEqual(erased.stats.textureResourceCacheCount, 1)
     }

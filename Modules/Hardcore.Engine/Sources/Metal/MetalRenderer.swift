@@ -244,6 +244,7 @@ public final class MetalRenderer: @MainActor Renderer {
             frameStats.visitedNodeCount += 1
             
             if let meshComponent = node.getComponent(MeshComponent.self) {
+                recordSceneGeometry(for: meshComponent.mesh, stats: &frameStats)
                 drawMesh(component: meshComponent, encoder: enc, stats: &frameStats)
             }
             
@@ -300,6 +301,20 @@ public final class MetalRenderer: @MainActor Renderer {
             encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: buffers.vertexCount)
         }
         stats.drawCallCount += 1
+        stats.drawnVertexCount += mesh.vertices.count
+        stats.drawnTriangleCount += triangleCount(for: mesh)
+    }
+
+    private func recordSceneGeometry(for mesh: Mesh, stats: inout RendererStats) {
+        stats.sceneVertexCount += mesh.vertices.count
+        stats.sceneTriangleCount += triangleCount(for: mesh)
+    }
+
+    private func triangleCount(for mesh: Mesh) -> Int {
+        if mesh.indices.isEmpty {
+            return mesh.vertices.count / 3
+        }
+        return mesh.indices.count / 3
     }
 
     private func bindMaterial(_ material: (any Material)?, encoder: MTLRenderCommandEncoder, stats: inout RendererStats) {

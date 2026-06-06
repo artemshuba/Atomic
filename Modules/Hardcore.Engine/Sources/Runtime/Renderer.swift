@@ -32,6 +32,10 @@ public struct RendererStats: Equatable, Sendable {
     public var cpuFrameTimeSeconds: Double
     public var visitedNodeCount: Int
     public var drawCallCount: Int
+    public var drawnVertexCount: Int
+    public var drawnTriangleCount: Int
+    public var sceneVertexCount: Int
+    public var sceneTriangleCount: Int
     public var meshCacheHitCount: Int
     public var meshCacheMissCount: Int
     public var meshUploadCount: Int
@@ -50,6 +54,10 @@ public struct RendererStats: Equatable, Sendable {
         cpuFrameTimeSeconds: Double = 0,
         visitedNodeCount: Int = 0,
         drawCallCount: Int = 0,
+        drawnVertexCount: Int = 0,
+        drawnTriangleCount: Int = 0,
+        sceneVertexCount: Int = 0,
+        sceneTriangleCount: Int = 0,
         meshCacheHitCount: Int = 0,
         meshCacheMissCount: Int = 0,
         meshUploadCount: Int = 0,
@@ -67,6 +75,10 @@ public struct RendererStats: Equatable, Sendable {
         self.cpuFrameTimeSeconds = cpuFrameTimeSeconds
         self.visitedNodeCount = visitedNodeCount
         self.drawCallCount = drawCallCount
+        self.drawnVertexCount = drawnVertexCount
+        self.drawnTriangleCount = drawnTriangleCount
+        self.sceneVertexCount = sceneVertexCount
+        self.sceneTriangleCount = sceneTriangleCount
         self.meshCacheHitCount = meshCacheHitCount
         self.meshCacheMissCount = meshCacheMissCount
         self.meshUploadCount = meshUploadCount
