@@ -46,17 +46,17 @@ final class ScenePickingTests: XCTestCase {
     }
 
     @MainActor
-    func testScenePickerSkipsNonPickableMeshes() {
+    func testScenePickerSkipsNonSelectableMeshes() {
         let scene = Scene()
         scene.addCamera(position: Vector3(0, 0, 5), lookAt: .zero)
 
-        let nonPickableNear = scene.addMesh(
+        let nonSelectableNear = scene.addMesh(
             name: "Debug Grid",
             mesh: Primitives.cube(),
             position: Vector3(0, 0, 1),
-            isPickable: false
+            isSelectable: false
         )
-        let pickableFar = scene.addMesh(
+        let selectableFar = scene.addMesh(
             name: "Selectable Cube",
             mesh: Primitives.cube(),
             position: Vector3(0, 0, -1)
@@ -68,8 +68,8 @@ final class ScenePickingTests: XCTestCase {
             viewportSize: Vector2(100, 100)
         )
 
-        XCTAssertTrue(result?.node === pickableFar)
-        XCTAssertFalse(result?.node === nonPickableNear)
+        XCTAssertTrue(result?.node === selectableFar)
+        XCTAssertFalse(result?.node === nonSelectableNear)
     }
 
     @MainActor

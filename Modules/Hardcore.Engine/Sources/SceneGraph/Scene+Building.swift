@@ -34,14 +34,14 @@ public extension Scene {
         position: Vector3 = .zero,
         rotation: Vector3 = .zero,
         scale: Vector3 = Vector3(1, 1, 1),
-        isPickable: Bool = true,
+        isSelectable: Bool = true,
         parent: Node? = nil
     ) -> Node {
         let node = Node(name: name)
         node.position = position
         node.rotation = rotation
         node.scale = scale
-        node.addComponent(MeshComponent(mesh: mesh, material: material, isPickable: isPickable))
+        node.addComponent(MeshComponent(mesh: mesh, material: material, isSelectable: isSelectable))
         (parent ?? root).addChild(node)
         return node
     }

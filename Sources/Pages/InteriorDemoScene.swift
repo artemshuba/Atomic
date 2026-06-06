@@ -44,7 +44,7 @@ enum InteriorDemoScene {
                 cullMode: .none
             ),
             position: Vector3(0, 0.018, 0),
-            isPickable: false
+            isSelectable: false
         )
     }
 }

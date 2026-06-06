@@ -29,12 +29,12 @@ public class MeshComponent: Component {
     public weak var node: Node?
     public var mesh: Mesh
     public var material: Material? // Will be defined later
-    public var isPickable: Bool
+    public var isSelectable: Bool
     
-    public init(mesh: Mesh, material: Material? = nil, isPickable: Bool = true) {
+    public init(mesh: Mesh, material: Material? = nil, isSelectable: Bool = true) {
         self.mesh = mesh
         self.material = material
-        self.isPickable = isPickable
+        self.isSelectable = isSelectable
     }
 }
 

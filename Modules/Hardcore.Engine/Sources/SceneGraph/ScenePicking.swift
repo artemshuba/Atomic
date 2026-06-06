@@ -59,7 +59,7 @@ public enum ScenePicker {
         while !stack.isEmpty {
             let node = stack.removeLast()
             if let meshComponent = node.getComponent(MeshComponent.self),
-               meshComponent.isPickable,
+               meshComponent.isSelectable,
                let localBounds = meshComponent.mesh.bounds {
                 let worldBounds = localBounds.transformed(by: node.worldMatrix)
                 if let distance = worldBounds.intersectionDistance(with: ray),
