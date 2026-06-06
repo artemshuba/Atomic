@@ -21,6 +21,7 @@ public final class ObjectFocusSelectionComponent: Component {
 
     private var originalMaterial: (node: Node, material: (any Material)?)?
     private weak var boundsHighlightNode: Node?
+    private var boundsHighlightMeshSize: Vector3?
 
     public init(
         sceneRoot: Node,
@@ -28,7 +29,7 @@ public final class ObjectFocusSelectionComponent: Component {
         highlightColor: Vector3 = Vector3(1.0, 0.82, 0.24),
         materialHighlightMode: MaterialHighlightMode = .none,
         showsBoundsHighlight: Bool = true,
-        boundsHighlightLineWidth: Float = 0.03
+        boundsHighlightLineWidth: Float = 0.04
     ) {
         self.sceneRoot = sceneRoot
         self.cameraController = cameraController
@@ -120,7 +121,11 @@ public final class ObjectFocusSelectionComponent: Component {
     private func applyBoundsHighlight(to bounds: AxisAlignedBoundingBox) {
         guard let sceneRoot else { return }
 
-        let boundsMesh = Primitives.bounds(bounds, lineWidth: boundsHighlightLineWidth, color: highlightColor)
+        let boundsSize = Vector3(
+            bounds.max.x - bounds.min.x,
+            bounds.max.y - bounds.min.y,
+            bounds.max.z - bounds.min.z
+        )
         let material = BasicMaterial(
             color: Vector3(1, 1, 1),
             isEmissive: true,
@@ -131,20 +136,27 @@ public final class ObjectFocusSelectionComponent: Component {
 
         if let boundsHighlightNode,
            let meshComponent = boundsHighlightNode.getComponent(MeshComponent.self) {
-            meshComponent.mesh = boundsMesh
+            if shouldRebuildBoundsHighlightMesh(for: boundsSize) {
+                meshComponent.mesh = makeBoundsHighlightMesh(size: boundsSize)
+                boundsHighlightMeshSize = boundsSize
+            }
             meshComponent.material = material
+            boundsHighlightNode.position = bounds.center
             return
         }
 
         let helper = Node(name: "Selection Bounds")
-        helper.addComponent(MeshComponent(mesh: boundsMesh, material: material, isSelectable: false))
+        helper.position = bounds.center
+        helper.addComponent(MeshComponent(mesh: makeBoundsHighlightMesh(size: boundsSize), material: material, isSelectable: false))
         sceneRoot.addChild(helper)
         boundsHighlightNode = helper
+        boundsHighlightMeshSize = boundsSize
     }
 
     private func removeBoundsHighlight() {
         boundsHighlightNode?.removeFromParent()
         boundsHighlightNode = nil
+        boundsHighlightMeshSize = nil
     }
 
     private func restoreOriginalMaterial() {
@@ -156,5 +168,19 @@ public final class ObjectFocusSelectionComponent: Component {
 
         mesh.material = originalMaterial.material
         self.originalMaterial = nil
+    }
+
+    private func shouldRebuildBoundsHighlightMesh(for size: Vector3) -> Bool {
+        guard let boundsHighlightMeshSize else { return true }
+
+        return abs(boundsHighlightMeshSize.x - size.x) > 0.0001
+            || abs(boundsHighlightMeshSize.y - size.y) > 0.0001
+            || abs(boundsHighlightMeshSize.z - size.z) > 0.0001
+    }
+
+    private func makeBoundsHighlightMesh(size: Vector3) -> Mesh {
+        let halfSize = size * 0.5
+        let localBounds = AxisAlignedBoundingBox(min: -halfSize, max: halfSize)
+        return Primitives.bounds(localBounds, lineWidth: boundsHighlightLineWidth, color: highlightColor)
     }
 }

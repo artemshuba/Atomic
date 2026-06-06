@@ -175,6 +175,35 @@ final class ScenePickingTests: XCTestCase {
         assertEqual(cameraController.rig.target, Vector3(3, 0.5, -2), accuracy: 0.001)
     }
 
+    @MainActor
+    func testObjectFocusSelectionReusesBoundsHighlightMeshForPositionOnlyChanges() throws {
+        let scene = Scene()
+        let cameraNode = scene.addCamera(position: Vector3(0, 1, 5), lookAt: .zero)
+        let cameraController = OrbitCameraControllerComponent(
+            cameraPosition: cameraNode.position,
+            target: .zero
+        )
+
+        let cube = scene.addMesh(
+            name: "Selectable Cube",
+            mesh: Primitives.cube(),
+            position: Vector3(0, 0, 0)
+        )
+        let selector = ObjectFocusSelectionComponent(sceneRoot: scene.root, cameraController: cameraController)
+        let initialBounds = try XCTUnwrap(cube.getComponent(MeshComponent.self)?.mesh.bounds?.transformed(by: cube.worldMatrix))
+
+        selector.select(ScenePickResult(node: cube, distance: 1, worldBounds: initialBounds))
+        let boundsNode = try XCTUnwrap(scene.root.children.first { $0.name == "Selection Bounds" })
+        let initialHighlightMeshID = try XCTUnwrap(boundsNode.getComponent(MeshComponent.self)?.mesh.id)
+
+        cube.position = Vector3(2, 0, -1)
+        XCTAssertTrue(selector.refreshSelectionBounds())
+
+        let updatedHighlightMeshID = try XCTUnwrap(boundsNode.getComponent(MeshComponent.self)?.mesh.id)
+        XCTAssertEqual(updatedHighlightMeshID, initialHighlightMeshID)
+        assertEqual(boundsNode.position, Vector3(2, 0, -1), accuracy: 0.001)
+    }
+
     private func assertEqual(
         _ actual: Vector3,
         _ expected: Vector3,
