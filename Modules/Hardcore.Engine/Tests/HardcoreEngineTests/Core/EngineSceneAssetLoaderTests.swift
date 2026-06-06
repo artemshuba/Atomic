@@ -129,6 +129,31 @@ final class EngineSceneAssetLoaderTests: XCTestCase {
         XCTAssertEqual(sceneAsset.meshes[0].mesh.id, sceneAsset.meshes[1].mesh.id)
     }
 
+    func testLoadsProceduralSceneMeshFromRegisteredGenerator() async throws {
+        let directory = try makeTemporaryDirectory()
+        let sceneURL = directory.appendingPathComponent("custom-procedural.hscene")
+
+        try Data(Self.customProceduralSceneJSON.utf8).write(to: sceneURL)
+
+        let proceduralMeshes = ProceduralMeshGeneratorRegistry()
+        proceduralMeshes.register(TestPanelMeshGenerator())
+
+        let renderer = try XCTUnwrap(SceneLoaderStubRenderer())
+        let runtime = try EngineRuntime(
+            renderer: renderer,
+            resources: AssetRegistry(loaders: [
+                EngineSceneAssetLoader(proceduralMeshes: proceduralMeshes)
+            ])
+        )
+
+        let sceneAsset = try await runtime.loadSceneAsset(at: sceneURL)
+
+        XCTAssertEqual(sceneAsset.meshes.count, 1)
+        XCTAssertEqual(sceneAsset.meshes[0].name, "Generated Panel")
+        XCTAssertEqual(sceneAsset.meshes[0].mesh.vertices.count, 4)
+        XCTAssertEqual(sceneAsset.meshes[0].mesh.indices.count, 6)
+    }
+
     private func makeTemporaryDirectory() throws -> URL {
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent(UUID().uuidString, isDirectory: true)
@@ -229,6 +254,24 @@ final class EngineSceneAssetLoaderTests: XCTestCase {
       ]
     }
     """
+
+    private static let customProceduralSceneJSON = """
+    {
+      "meshes": [
+        {
+          "name": "Generated Panel",
+          "procedural": {
+            "type": "test.panel",
+            "data": {
+              "width": 2,
+              "height": 1
+            }
+          },
+          "position": [0, 0, 0]
+        }
+      ]
+    }
+    """
 }
 
 @MainActor
@@ -244,4 +287,27 @@ private final class SceneLoaderStubRenderer: Renderer {
     func attachTo(view: MTKView) throws {}
     func updateDrawableSize(to size: CGSize) {}
     func render(scene: Scene) {}
+}
+
+@MainActor
+private final class TestPanelMeshGenerator: ProceduralMeshGenerator {
+    let type = "test.panel"
+
+    func makeMeshAsset(from source: ProceduralMeshSource) throws -> MeshAsset {
+        let parameters = try source.decodeParameters(as: Parameters.self)
+        let halfWidth = parameters.width * 0.5
+        let halfHeight = parameters.height * 0.5
+        let vertices = [
+            Vertex(position: Vector3(-halfWidth, -halfHeight, 0), color: Vector3(1, 1, 1), normal: Vector3(0, 0, 1)),
+            Vertex(position: Vector3(-halfWidth, halfHeight, 0), color: Vector3(1, 1, 1), normal: Vector3(0, 0, 1)),
+            Vertex(position: Vector3(halfWidth, halfHeight, 0), color: Vector3(1, 1, 1), normal: Vector3(0, 0, 1)),
+            Vertex(position: Vector3(halfWidth, -halfHeight, 0), color: Vector3(1, 1, 1), normal: Vector3(0, 0, 1))
+        ]
+        return MeshAsset(vertices: vertices, indices: [0, 3, 2, 0, 2, 1])
+    }
+
+    private struct Parameters: Decodable {
+        var width: Float
+        var height: Float
+    }
 }

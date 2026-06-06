@@ -5,15 +5,19 @@ public enum EngineSceneAssetLoaderError: Error, Equatable, Sendable {
     case invalidMeshSource(name: String?)
     case unsupportedLightType(String)
     case unsupportedMaterialType(String)
-    case unsupportedPrimitiveType(String)
     case loadedUnexpectedAssetKind(URL)
 }
 
 public final class EngineSceneAssetLoader: AssetLoader {
     public let supportedFileExtensions: Set<String>
+    private let proceduralMeshes: ProceduralMeshGeneratorRegistry
 
-    public init(supportedFileExtensions: Set<String> = ["hscene"]) {
+    public init(
+        supportedFileExtensions: Set<String> = ["hscene"],
+        proceduralMeshes: ProceduralMeshGeneratorRegistry = .builtIn()
+    ) {
         self.supportedFileExtensions = supportedFileExtensions
+        self.proceduralMeshes = proceduralMeshes
     }
 
     public func load(_ request: AssetLoadRequest, context: AssetLoadingContext) async throws -> EngineAsset {
@@ -24,13 +28,14 @@ public final class EngineSceneAssetLoader: AssetLoader {
         let cameras = try file.cameras.map { try $0.makeCamera() }
         let lights = try file.lights.map { try $0.makeLight() }
         var meshes: [SceneMeshAsset] = []
-        var primitiveCache: [EngineScenePrimitiveFile: MeshAsset] = [:]
+        var proceduralCache: [ProceduralMeshSource: MeshAsset] = [:]
         meshes.reserveCapacity(file.meshes.count)
         for entry in file.meshes {
             let mesh = try await entry.makeMesh(
                 baseURL: baseURL,
                 context: context,
-                primitiveCache: &primitiveCache
+                proceduralMeshes: proceduralMeshes,
+                proceduralCache: &proceduralCache
             )
             meshes.append(mesh)
         }
@@ -120,7 +125,8 @@ private struct EngineSceneLightFile: Decodable {
 private struct EngineSceneMeshFile: Decodable {
     var name: String?
     var mesh: String?
-    var primitive: EngineScenePrimitiveFile?
+    var primitive: ProceduralMeshSource?
+    var procedural: ProceduralMeshSource?
     var material: EngineSceneMaterialFile?
     var position: Vector3Value?
     var rotation: Vector3Value?
@@ -130,12 +136,14 @@ private struct EngineSceneMeshFile: Decodable {
     func makeMesh(
         baseURL: URL,
         context: AssetLoadingContext,
-        primitiveCache: inout [EngineScenePrimitiveFile: MeshAsset]
+        proceduralMeshes: ProceduralMeshGeneratorRegistry,
+        proceduralCache: inout [ProceduralMeshSource: MeshAsset]
     ) async throws -> SceneMeshAsset {
         let meshAsset = try await makeMeshAsset(
             baseURL: baseURL,
             context: context,
-            primitiveCache: &primitiveCache
+            proceduralMeshes: proceduralMeshes,
+            proceduralCache: &proceduralCache
         )
 
         return try SceneMeshAsset(
@@ -152,16 +160,25 @@ private struct EngineSceneMeshFile: Decodable {
         if let mesh {
             return URL(fileURLWithPath: mesh).deletingPathExtension().lastPathComponent
         }
-        return primitive?.type ?? "Primitive"
+        return proceduralSource?.type ?? "Procedural Mesh"
+    }
+
+    private var proceduralSource: ProceduralMeshSource? {
+        procedural ?? primitive
     }
 
     @MainActor
     private func makeMeshAsset(
         baseURL: URL,
         context: AssetLoadingContext,
-        primitiveCache: inout [EngineScenePrimitiveFile: MeshAsset]
+        proceduralMeshes: ProceduralMeshGeneratorRegistry,
+        proceduralCache: inout [ProceduralMeshSource: MeshAsset]
     ) async throws -> MeshAsset {
-        switch (mesh, primitive) {
+        guard primitive == nil || procedural == nil else {
+            throw EngineSceneAssetLoaderError.invalidMeshSource(name: name)
+        }
+
+        switch (mesh, proceduralSource) {
         case (.some(let mesh), .none):
             let meshURL = baseURL
                 .appendingPathComponent(mesh)
@@ -176,44 +193,15 @@ private struct EngineSceneMeshFile: Decodable {
             }
 
             return meshAsset
-        case (.none, .some(let primitive)):
-            if let cached = primitiveCache[primitive] {
+        case (.none, .some(let source)):
+            if let cached = proceduralCache[source] {
                 return cached
             }
-            let meshAsset = try primitive.makeMeshAsset()
-            primitiveCache[primitive] = meshAsset
+            let meshAsset = try proceduralMeshes.makeMeshAsset(from: source)
+            proceduralCache[source] = meshAsset
             return meshAsset
         case (.some, .some), (.none, .none):
             throw EngineSceneAssetLoaderError.invalidMeshSource(name: name)
-        }
-    }
-}
-
-private struct EngineScenePrimitiveFile: Decodable, Hashable {
-    var type: String
-    var size: Float?
-    var width: Float?
-    var depth: Float?
-    var segmentsX: Int?
-    var segmentsZ: Int?
-
-    func makeMeshAsset() throws -> MeshAsset {
-        switch type {
-        case "cube":
-            return MeshAsset(mesh: Primitives.cube(size: size ?? 1))
-        case "quad":
-            return MeshAsset(mesh: Primitives.quad(size: size ?? 1))
-        case "plane":
-            return MeshAsset(
-                mesh: Primitives.plane(
-                    width: width ?? size ?? 1,
-                    depth: depth ?? size ?? 1,
-                    segmentsX: segmentsX ?? 1,
-                    segmentsZ: segmentsZ ?? 1
-                )
-            )
-        case let value:
-            throw EngineSceneAssetLoaderError.unsupportedPrimitiveType(value)
         }
     }
 }
