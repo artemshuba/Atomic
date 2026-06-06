@@ -154,11 +154,94 @@ final class EngineSceneAssetLoaderTests: XCTestCase {
         XCTAssertEqual(sceneAsset.meshes[0].mesh.indices.count, 6)
     }
 
+    func testReportsPathForMeshEntryWithoutSource() async throws {
+        do {
+            _ = try await loadSceneAsset(Self.missingMeshSourceSceneJSON)
+            XCTFail("Expected invalid mesh source error")
+        } catch let error as EngineSceneAssetLoaderError {
+            XCTAssertEqual(error, .invalidMeshSource(path: "meshes[0]", name: "Missing Source"))
+        }
+    }
+
+    func testReportsPathForMeshEntryWithMultipleSources() async throws {
+        do {
+            _ = try await loadSceneAsset(Self.multipleMeshSourcesSceneJSON)
+            XCTFail("Expected invalid mesh source error")
+        } catch let error as EngineSceneAssetLoaderError {
+            XCTAssertEqual(error, .invalidMeshSource(path: "meshes[0]", name: "Ambiguous Source"))
+        }
+    }
+
+    func testReportsPathForUnsupportedProceduralType() async throws {
+        do {
+            _ = try await loadSceneAsset(Self.unknownProceduralSceneJSON)
+            XCTFail("Expected unsupported procedural type error")
+        } catch let error as EngineSceneAssetLoaderError {
+            XCTAssertEqual(
+                error,
+                .unsupportedProceduralType(
+                    path: "meshes[0].procedural.type",
+                    type: "missing.generator",
+                    name: "Unknown Procedural"
+                )
+            )
+        }
+    }
+
+    func testReportsPathForInvalidMeshVectorLength() async throws {
+        do {
+            _ = try await loadSceneAsset(Self.invalidMeshVectorSceneJSON)
+            XCTFail("Expected invalid vector length error")
+        } catch let error as EngineSceneAssetLoaderError {
+            XCTAssertEqual(error, .invalidVectorLength(path: "meshes[0].position", expected: 3, actual: 2))
+        }
+    }
+
+    func testReportsPathForUnsupportedMaterialType() async throws {
+        do {
+            _ = try await loadSceneAsset(Self.unsupportedMaterialSceneJSON)
+            XCTFail("Expected unsupported material type error")
+        } catch let error as EngineSceneAssetLoaderError {
+            XCTAssertEqual(
+                error,
+                .unsupportedMaterialType(path: "meshes[0].material.type", type: "toon", name: "Bad Material")
+            )
+        }
+    }
+
+    func testReportsPathForUnsupportedLightType() async throws {
+        do {
+            _ = try await loadSceneAsset(Self.unsupportedLightSceneJSON)
+            XCTFail("Expected unsupported light type error")
+        } catch let error as EngineSceneAssetLoaderError {
+            XCTAssertEqual(
+                error,
+                .unsupportedLightType(path: "lights[0].type", type: "spot", name: "Bad Light")
+            )
+        }
+    }
+
     private func makeTemporaryDirectory() throws -> URL {
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent(UUID().uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         return directory
+    }
+
+    private func loadSceneAsset(
+        _ sceneJSON: String,
+        loaders: [any AssetLoader]? = nil
+    ) async throws -> SceneAsset {
+        let directory = try makeTemporaryDirectory()
+        let sceneURL = directory.appendingPathComponent("invalid.hscene")
+        try Data(sceneJSON.utf8).write(to: sceneURL)
+
+        let renderer = try XCTUnwrap(SceneLoaderStubRenderer())
+        let runtime = try EngineRuntime(
+            renderer: renderer,
+            resources: AssetRegistry(loaders: loaders ?? [EngineSceneAssetLoader()])
+        )
+        return try await runtime.loadSceneAsset(at: sceneURL)
     }
 
     private static let meshJSON = """
@@ -268,6 +351,75 @@ final class EngineSceneAssetLoaderTests: XCTestCase {
             }
           },
           "position": [0, 0, 0]
+        }
+      ]
+    }
+    """
+
+    private static let missingMeshSourceSceneJSON = """
+    {
+      "meshes": [
+        {
+          "name": "Missing Source",
+          "position": [0, 0, 0]
+        }
+      ]
+    }
+    """
+
+    private static let multipleMeshSourcesSceneJSON = """
+    {
+      "meshes": [
+        {
+          "name": "Ambiguous Source",
+          "mesh": "cube.hmesh",
+          "procedural": { "type": "cube" }
+        }
+      ]
+    }
+    """
+
+    private static let unknownProceduralSceneJSON = """
+    {
+      "meshes": [
+        {
+          "name": "Unknown Procedural",
+          "procedural": { "type": "missing.generator" }
+        }
+      ]
+    }
+    """
+
+    private static let invalidMeshVectorSceneJSON = """
+    {
+      "meshes": [
+        {
+          "name": "Bad Position",
+          "procedural": { "type": "cube" },
+          "position": [1, 2]
+        }
+      ]
+    }
+    """
+
+    private static let unsupportedMaterialSceneJSON = """
+    {
+      "meshes": [
+        {
+          "name": "Bad Material",
+          "procedural": { "type": "cube" },
+          "material": { "type": "toon" }
+        }
+      ]
+    }
+    """
+
+    private static let unsupportedLightSceneJSON = """
+    {
+      "lights": [
+        {
+          "name": "Bad Light",
+          "type": "spot"
         }
       ]
     }

@@ -1,11 +1,12 @@
 import Foundation
 
 public enum EngineSceneAssetLoaderError: Error, Equatable, Sendable {
-    case invalidVectorLength(field: String, expected: Int, actual: Int)
-    case invalidMeshSource(name: String?)
-    case unsupportedLightType(String)
-    case unsupportedMaterialType(String)
-    case loadedUnexpectedAssetKind(URL)
+    case invalidVectorLength(path: String, expected: Int, actual: Int)
+    case invalidMeshSource(path: String, name: String?)
+    case unsupportedLightType(path: String, type: String, name: String?)
+    case unsupportedMaterialType(path: String, type: String, name: String?)
+    case unsupportedProceduralType(path: String, type: String, name: String?)
+    case loadedUnexpectedAssetKind(path: String, url: URL)
 }
 
 public final class EngineSceneAssetLoader: AssetLoader {
@@ -25,13 +26,18 @@ public final class EngineSceneAssetLoader: AssetLoader {
         let file = try JSONDecoder().decode(EngineSceneAssetFile.self, from: data)
         let baseURL = request.url.deletingLastPathComponent()
 
-        let cameras = try file.cameras.map { try $0.makeCamera() }
-        let lights = try file.lights.map { try $0.makeLight() }
+        let cameras = try file.cameras.enumerated().map { index, camera in
+            try camera.makeCamera(path: "cameras[\(index)]")
+        }
+        let lights = try file.lights.enumerated().map { index, light in
+            try light.makeLight(path: "lights[\(index)]")
+        }
         var meshes: [SceneMeshAsset] = []
         var proceduralCache: [ProceduralMeshSource: MeshAsset] = [:]
         meshes.reserveCapacity(file.meshes.count)
-        for entry in file.meshes {
+        for (index, entry) in file.meshes.enumerated() {
             let mesh = try await entry.makeMesh(
+                path: "meshes[\(index)]",
                 baseURL: baseURL,
                 context: context,
                 proceduralMeshes: proceduralMeshes,
@@ -73,12 +79,12 @@ private struct EngineSceneCameraFile: Decodable {
     var far: Float?
     var active: Bool?
 
-    func makeCamera() throws -> SceneCameraAsset {
+    func makeCamera(path: String) throws -> SceneCameraAsset {
         try SceneCameraAsset(
             name: name ?? "Camera",
-            position: position.makeVector(field: "camera.position"),
-            rotation: rotation?.makeVector(field: "camera.rotation") ?? .zero,
-            lookAt: lookAt?.makeVector(field: "camera.lookAt"),
+            position: position.makeVector(path: "\(path).position"),
+            rotation: rotation?.makeVector(path: "\(path).rotation") ?? .zero,
+            lookAt: lookAt?.makeVector(path: "\(path).lookAt"),
             fov: fov ?? 65,
             near: near ?? 0.1,
             far: far ?? 1000,
@@ -96,19 +102,19 @@ private struct EngineSceneLightFile: Decodable {
     var position: Vector3Value?
     var rotation: Vector3Value?
 
-    func makeLight() throws -> SceneLightAsset {
+    func makeLight(path: String) throws -> SceneLightAsset {
         try SceneLightAsset(
             name: name ?? "Light",
-            type: makeLightType(),
-            color: color?.makeVector(field: "light.color") ?? Vector3(1, 1, 1),
+            type: makeLightType(path: "\(path).type"),
+            color: color?.makeVector(path: "\(path).color") ?? Vector3(1, 1, 1),
             intensity: intensity ?? 1,
             range: range ?? 10,
-            position: position?.makeVector(field: "light.position") ?? .zero,
-            rotation: rotation?.makeVector(field: "light.rotation") ?? .zero
+            position: position?.makeVector(path: "\(path).position") ?? .zero,
+            rotation: rotation?.makeVector(path: "\(path).rotation") ?? .zero
         )
     }
 
-    private func makeLightType() throws -> LightType {
+    private func makeLightType(path: String) throws -> LightType {
         switch type ?? "point" {
         case "ambient":
             return .ambient
@@ -117,7 +123,7 @@ private struct EngineSceneLightFile: Decodable {
         case "point":
             return .point
         case let value:
-            throw EngineSceneAssetLoaderError.unsupportedLightType(value)
+            throw EngineSceneAssetLoaderError.unsupportedLightType(path: path, type: value, name: name)
         }
     }
 }
@@ -134,12 +140,14 @@ private struct EngineSceneMeshFile: Decodable {
 
     @MainActor
     func makeMesh(
+        path: String,
         baseURL: URL,
         context: AssetLoadingContext,
         proceduralMeshes: ProceduralMeshGeneratorRegistry,
         proceduralCache: inout [ProceduralMeshSource: MeshAsset]
     ) async throws -> SceneMeshAsset {
         let meshAsset = try await makeMeshAsset(
+            path: path,
             baseURL: baseURL,
             context: context,
             proceduralMeshes: proceduralMeshes,
@@ -149,10 +157,10 @@ private struct EngineSceneMeshFile: Decodable {
         return try SceneMeshAsset(
             name: name ?? defaultName,
             mesh: meshAsset,
-            material: material?.makeMaterial(baseURL: baseURL),
-            position: position?.makeVector(field: "mesh.position") ?? .zero,
-            rotation: rotation?.makeVector(field: "mesh.rotation") ?? .zero,
-            scale: scale?.makeVector(field: "mesh.scale") ?? Vector3(1, 1, 1)
+            material: material?.makeMaterial(baseURL: baseURL, path: "\(path).material", ownerName: name),
+            position: position?.makeVector(path: "\(path).position") ?? .zero,
+            rotation: rotation?.makeVector(path: "\(path).rotation") ?? .zero,
+            scale: scale?.makeVector(path: "\(path).scale") ?? Vector3(1, 1, 1)
         )
     }
 
@@ -160,22 +168,29 @@ private struct EngineSceneMeshFile: Decodable {
         if let mesh {
             return URL(fileURLWithPath: mesh).deletingPathExtension().lastPathComponent
         }
-        return proceduralSource?.type ?? "Procedural Mesh"
+        return proceduralSource?.source.type ?? "Procedural Mesh"
     }
 
-    private var proceduralSource: ProceduralMeshSource? {
-        procedural ?? primitive
+    private var proceduralSource: (field: String, source: ProceduralMeshSource)? {
+        if let procedural {
+            return ("procedural", procedural)
+        }
+        if let primitive {
+            return ("primitive", primitive)
+        }
+        return nil
     }
 
     @MainActor
     private func makeMeshAsset(
+        path: String,
         baseURL: URL,
         context: AssetLoadingContext,
         proceduralMeshes: ProceduralMeshGeneratorRegistry,
         proceduralCache: inout [ProceduralMeshSource: MeshAsset]
     ) async throws -> MeshAsset {
         guard primitive == nil || procedural == nil else {
-            throw EngineSceneAssetLoaderError.invalidMeshSource(name: name)
+            throw EngineSceneAssetLoaderError.invalidMeshSource(path: path, name: name)
         }
 
         switch (mesh, proceduralSource) {
@@ -189,19 +204,29 @@ private struct EngineSceneMeshFile: Decodable {
             )
 
             guard case .mesh(let meshAsset) = asset else {
-                throw EngineSceneAssetLoaderError.loadedUnexpectedAssetKind(meshURL)
+                throw EngineSceneAssetLoaderError.loadedUnexpectedAssetKind(path: "\(path).mesh", url: meshURL)
             }
 
             return meshAsset
-        case (.none, .some(let source)):
+        case (.none, .some(let procedural)):
+            let source = procedural.source
             if let cached = proceduralCache[source] {
                 return cached
             }
-            let meshAsset = try proceduralMeshes.makeMeshAsset(from: source)
+            let meshAsset: MeshAsset
+            do {
+                meshAsset = try proceduralMeshes.makeMeshAsset(from: source)
+            } catch ProceduralMeshGeneratorError.unsupportedType(let type) {
+                throw EngineSceneAssetLoaderError.unsupportedProceduralType(
+                    path: "\(path).\(procedural.field).type",
+                    type: type,
+                    name: name
+                )
+            }
             proceduralCache[source] = meshAsset
             return meshAsset
         case (.some, .some), (.none, .none):
-            throw EngineSceneAssetLoaderError.invalidMeshSource(name: name)
+            throw EngineSceneAssetLoaderError.invalidMeshSource(path: path, name: name)
         }
     }
 }
@@ -216,12 +241,12 @@ private struct EngineSceneMaterialFile: Decodable {
     var specularTexture: String?
     var normalTexture: String?
 
-    func makeMaterial(baseURL: URL) throws -> MaterialAsset {
+    func makeMaterial(baseURL: URL, path: String, ownerName: String?) throws -> MaterialAsset {
         switch type ?? "basic" {
         case "basic":
             return try .basic(
                 BasicMaterialDescriptor(
-                    color: color?.makeVector(field: "material.color") ?? Vector3(1, 1, 1),
+                    color: color?.makeVector(path: "\(path).color") ?? Vector3(1, 1, 1),
                     isEmissive: isEmissive ?? false,
                     lightingEnabled: lightingEnabled ?? true,
                     usesVertexColor: usesVertexColor ?? false
@@ -230,7 +255,7 @@ private struct EngineSceneMaterialFile: Decodable {
         case "textured":
             return try .textured(
                 TextureMaterialDescriptor(
-                    color: color?.makeVector(field: "material.color") ?? Vector3(1, 1, 1),
+                    color: color?.makeVector(path: "\(path).color") ?? Vector3(1, 1, 1),
                     diffuseTexture: makeTextureReference(diffuseTexture, baseURL: baseURL),
                     specularTexture: makeTextureReference(specularTexture, baseURL: baseURL),
                     normalTexture: makeTextureReference(normalTexture, baseURL: baseURL),
@@ -238,7 +263,11 @@ private struct EngineSceneMaterialFile: Decodable {
                 )
             )
         case let value:
-            throw EngineSceneAssetLoaderError.unsupportedMaterialType(value)
+            throw EngineSceneAssetLoaderError.unsupportedMaterialType(
+                path: "\(path).type",
+                type: value,
+                name: ownerName
+            )
         }
     }
 
@@ -256,10 +285,10 @@ private struct Vector3Value: Decodable {
         values = try container.decode([Float].self)
     }
 
-    func makeVector(field: String) throws -> Vector3 {
+    func makeVector(path: String) throws -> Vector3 {
         guard values.count == 3 else {
             throw EngineSceneAssetLoaderError.invalidVectorLength(
-                field: field,
+                path: path,
                 expected: 3,
                 actual: values.count
             )
