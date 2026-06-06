@@ -11,6 +11,8 @@ import HardcoreEngine
 struct MainView: View {
     @State private var runtime: EngineRuntime?
     @State private var viewerControls: InteriorViewerControls?
+    @State private var isInspectorPresented = true
+    @State private var showsRendererStats = true
     @State private var initializationError: String?
 
     var body: some View {
@@ -25,26 +27,38 @@ struct MainView: View {
                     .padding()
             }
 
-            VStack(alignment: .leading, spacing: 10) {
-                Text("Hardcore Interior Viewer")
-                    .font(.headline)
-                    .foregroundColor(.white)
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 10)
-                    .background(Color.black.opacity(0.55))
-                    .cornerRadius(8)
-
-                if let runtime {
+            if showsRendererStats, let runtime {
+                VStack(alignment: .leading, spacing: 10) {
                     RendererStatsOverlay(runtime: runtime)
                 }
+                .padding()
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
             }
-            .padding()
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        }
+        .toolbar {
+            ToolbarItemGroup {
+                Button {
+                    showsRendererStats.toggle()
+                } label: {
+                    Label("Renderer Stats", systemImage: showsRendererStats ? "chart.bar.xaxis" : "chart.bar.xaxis.ascending")
+                }
+                .help(showsRendererStats ? "Hide renderer stats" : "Show renderer stats")
 
+                Button {
+                    isInspectorPresented.toggle()
+                } label: {
+                    Label("Inspector", systemImage: "sidebar.right")
+                }
+                .help(isInspectorPresented ? "Hide inspector" : "Show inspector")
+            }
+        }
+        .inspector(isPresented: $isInspectorPresented) {
             if let viewerControls {
-                SelectionTransformOverlay(controls: viewerControls)
-                    .padding()
-                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
+                SelectionTransformInspector(controls: viewerControls)
+            } else {
+                Text("Loading")
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
         .onAppear {
@@ -91,7 +105,7 @@ struct MainView: View {
     }
 }
 
-private struct SelectionTransformOverlay: View {
+private struct SelectionTransformInspector: View {
     let controls: InteriorViewerControls
 
     @State private var baselineTransforms: [ObjectIdentifier: TransformSnapshot] = [:]
@@ -105,106 +119,125 @@ private struct SelectionTransformOverlay: View {
             let selectedNode = controls.selection.selectedNode
             let selectedNodeID = selectedNode.map(ObjectIdentifier.init)
 
-            VStack(alignment: .leading, spacing: 10) {
-                HStack {
-                    Text("Transform")
-                        .font(.headline)
-                    Spacer()
-                    Button {
-                        resetSelectedNode()
-                    } label: {
-                        Image(systemName: "arrow.uturn.backward")
+            Form {
+                Section("Selection") {
+                    LabeledContent("Object") {
+                        Text(selectedNode?.name ?? "None")
+                            .lineLimit(1)
+                            .truncationMode(.middle)
                     }
-                    .help("Reset selected transform")
+
+                    if let selectedNode {
+                        transformReadout(for: selectedNode)
+                    }
+                }
+
+                Section("Transform") {
+                    HStack {
+                        Button {
+                            resetSelectedNode()
+                        } label: {
+                            Label("Reset", systemImage: "arrow.uturn.backward")
+                        }
+                        .help("Reset selected transform")
+                        .disabled(selectedNode == nil)
+
+                        Spacer()
+                    }
+
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("Move")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+
+                        movementPad
+                    }
+                    .disabled(selectedNode == nil)
+
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("Rotate")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+
+                        HStack(spacing: 8) {
+                            iconButton(systemImage: "arrow.counterclockwise") {
+                                rotateSelectedNodeY(by: -rotationStep)
+                            }
+                            iconButton(systemImage: "arrow.clockwise") {
+                                rotateSelectedNodeY(by: rotationStep)
+                            }
+                        }
+                    }
                     .disabled(selectedNode == nil)
                 }
-
-                Text(selectedNode?.name ?? "No selection")
-                    .font(.subheadline.weight(.medium))
-                    .foregroundColor(.white.opacity(selectedNode == nil ? 0.58 : 0.9))
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-
-                if let selectedNode {
-                    transformReadout(for: selectedNode)
-                } else {
-                    Text("Click an object to edit it.")
-                        .font(.caption)
-                        .foregroundColor(.white.opacity(0.62))
-                }
-
-                Divider()
-                    .overlay(Color.white.opacity(0.18))
-
-                HStack(alignment: .top, spacing: 12) {
-                    movementPad
-                    VStack(spacing: 6) {
-                        labeledIconButton("Y+", systemImage: "arrow.up") {
-                            translateSelectedNode(by: Vector3(0, verticalStep, 0))
-                        }
-                        labeledIconButton("Y-", systemImage: "arrow.down") {
-                            translateSelectedNode(by: Vector3(0, -verticalStep, 0))
-                        }
-                    }
-                    VStack(spacing: 6) {
-                        iconButton(systemImage: "arrow.counterclockwise") {
-                            rotateSelectedNodeY(by: -rotationStep)
-                        }
-                        iconButton(systemImage: "arrow.clockwise") {
-                            rotateSelectedNodeY(by: rotationStep)
-                        }
-                    }
-                }
-                .disabled(selectedNode == nil)
             }
-            .font(.system(size: 12, weight: .medium))
-            .foregroundColor(.white)
-            .padding(12)
-            .frame(width: 245)
-            .background(Color.black.opacity(0.58))
-            .cornerRadius(8)
-            .buttonStyle(.bordered)
+            .formStyle(.grouped)
             .onAppear {
                 captureBaselineIfNeeded(for: selectedNode)
             }
-            .onChange(of: selectedNodeID) { _ in
+            .onChange(of: selectedNodeID) { _, _ in
                 captureBaselineIfNeeded(for: selectedNode)
             }
         }
     }
 
     private var movementPad: some View {
-        VStack(spacing: 6) {
-            labeledButton("Z-") {
-                translateSelectedNode(by: Vector3(0, 0, -moveStep))
+        Grid(horizontalSpacing: 8, verticalSpacing: 8) {
+            GridRow {
+                Spacer()
+                labeledButton("Z-") {
+                    translateSelectedNode(by: Vector3(0, 0, -moveStep))
+                }
+                Spacer()
             }
-            HStack(spacing: 6) {
+
+            GridRow {
                 labeledButton("X-") {
                     translateSelectedNode(by: Vector3(-moveStep, 0, 0))
+                }
+                labeledIconButton("Y+", systemImage: "arrow.up") {
+                    translateSelectedNode(by: Vector3(0, verticalStep, 0))
                 }
                 labeledButton("X+") {
                     translateSelectedNode(by: Vector3(moveStep, 0, 0))
                 }
             }
-            labeledButton("Z+") {
-                translateSelectedNode(by: Vector3(0, 0, moveStep))
+
+            GridRow {
+                Spacer()
+                labeledButton("Z+") {
+                    translateSelectedNode(by: Vector3(0, 0, moveStep))
+                }
+                Spacer()
+            }
+
+            GridRow {
+                Spacer()
+                labeledIconButton("Y-", systemImage: "arrow.down") {
+                    translateSelectedNode(by: Vector3(0, -verticalStep, 0))
+                }
+                Spacer()
             }
         }
     }
 
     private func transformReadout(for node: Node) -> some View {
-        VStack(alignment: .leading, spacing: 3) {
-            Text("Pos \(format(node.position.x)), \(format(node.position.y)), \(format(node.position.z))")
-            Text("Rot Y \(format(radiansToDegrees(node.rotation.y)))°")
+        Group {
+            LabeledContent("Position") {
+                Text("\(format(node.position.x)), \(format(node.position.y)), \(format(node.position.z))")
+                    .monospacedDigit()
+            }
+            LabeledContent("Rotation Y") {
+                Text("\(format(radiansToDegrees(node.rotation.y)))°")
+                    .monospacedDigit()
+            }
         }
-        .font(.system(size: 11, weight: .medium, design: .monospaced))
-        .foregroundColor(.white.opacity(0.72))
     }
 
     private func labeledButton(_ title: String, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Text(title)
-                .frame(width: 38)
+                .frame(width: 48)
         }
         .help(title)
     }
@@ -213,7 +246,7 @@ private struct SelectionTransformOverlay: View {
         Button(action: action) {
             Label(title, systemImage: systemImage)
                 .labelStyle(.titleAndIcon)
-                .frame(width: 52)
+                .frame(width: 58)
         }
         .help(title)
     }
@@ -221,7 +254,7 @@ private struct SelectionTransformOverlay: View {
     private func iconButton(systemImage: String, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Image(systemName: systemImage)
-                .frame(width: 34)
+                .frame(width: 42)
         }
         .help(systemImage == "arrow.clockwise" ? "Rotate Y clockwise" : "Rotate Y counterclockwise")
     }
