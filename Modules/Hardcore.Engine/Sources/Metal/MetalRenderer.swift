@@ -237,6 +237,8 @@ public final class MetalRenderer: @MainActor Renderer {
             }
         }
         
+        var activeMeshIDs = Set<UUID>()
+
         // Traverse scene graph
         var stack: [Node] = [scene.root]
         while !stack.isEmpty {
@@ -244,12 +246,15 @@ public final class MetalRenderer: @MainActor Renderer {
             frameStats.visitedNodeCount += 1
             
             if let meshComponent = node.getComponent(MeshComponent.self) {
+                activeMeshIDs.insert(meshComponent.mesh.id)
                 recordSceneGeometry(for: meshComponent.mesh, stats: &frameStats)
                 drawMesh(component: meshComponent, encoder: enc, stats: &frameStats)
             }
             
             stack.append(contentsOf: node.children)
         }
+
+        pruneMeshBufferCache(retaining: activeMeshIDs)
 
         frameStats.didRenderFrame = true
         frameStats.frameStatus = .rendered
@@ -440,6 +445,10 @@ public final class MetalRenderer: @MainActor Renderer {
         meshBufferCache[mesh.id] = buffers
         stats.meshUploadCount += 1
         return buffers
+    }
+
+    private func pruneMeshBufferCache(retaining activeMeshIDs: Set<UUID>) {
+        meshBufferCache = meshBufferCache.filter { activeMeshIDs.contains($0.key) }
     }
 
     private func collectLights(in scene: Scene) -> (lights: [GPULight], ambient: SIMD3<Float>) {
