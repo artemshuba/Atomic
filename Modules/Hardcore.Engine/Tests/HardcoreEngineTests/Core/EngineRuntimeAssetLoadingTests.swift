@@ -29,6 +29,57 @@ final class EngineRuntimeAssetLoadingTests: XCTestCase {
         XCTAssertEqual(meshComponent.mesh.vertices.count, 3)
         XCTAssertEqual(meshComponent.mesh.indices, [0, 1, 2])
     }
+
+    func testRuntimeLoadsAndSetsSceneFileThroughPublicAPI() async throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let sceneURL = directory.appendingPathComponent("viewer.hscene")
+        try Data(Self.sceneJSON.utf8).write(to: sceneURL)
+
+        let renderer = try XCTUnwrap(RuntimeAssetLoadingStubRenderer())
+        let resources = AssetRegistry(loaders: [EngineSceneAssetLoader()])
+        let runtime = try EngineRuntime(renderer: renderer, resources: resources)
+        var didConfigureScene = false
+
+        let scene = try await runtime.loadAndSetScene(at: sceneURL) { _, asset in
+            XCTAssertEqual(asset.meshes.count, 1)
+            didConfigureScene = true
+        }
+
+        XCTAssertTrue(runtime.engine.scene === scene)
+        XCTAssertTrue(didConfigureScene)
+        XCTAssertNotNil(scene.activeCamera)
+        XCTAssertEqual(scene.root.children.filter { $0.getComponent(MeshComponent.self) != nil }.count, 1)
+        XCTAssertEqual(scene.root.children.filter { $0.getComponent(LightComponent.self) != nil }.count, 1)
+    }
+
+    private static let sceneJSON = """
+    {
+      "version": 1,
+      "cameras": [
+        {
+          "name": "Scene Camera",
+          "position": [0, 1, 4],
+          "lookAt": [0, 0, 0],
+          "active": true
+        }
+      ],
+      "lights": [
+        {
+          "name": "Ambient",
+          "type": "ambient",
+          "intensity": 0.4
+        }
+      ],
+      "meshes": [
+        {
+          "name": "Generated Cube",
+          "procedural": { "type": "cube" }
+        }
+      ]
+    }
+    """
 }
 
 @MainActor

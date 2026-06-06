@@ -154,6 +154,22 @@ final class EngineSceneAssetLoaderTests: XCTestCase {
         XCTAssertEqual(sceneAsset.meshes[0].mesh.indices.count, 6)
     }
 
+    func testLoadsExplicitVersionOneSceneFile() async throws {
+        let sceneAsset = try await loadSceneAsset(Self.versionedSceneJSON)
+
+        XCTAssertEqual(sceneAsset.meshes.count, 1)
+        XCTAssertEqual(sceneAsset.meshes[0].name, "Versioned Cube")
+    }
+
+    func testReportsPathForUnsupportedSceneVersion() async throws {
+        do {
+            _ = try await loadSceneAsset(Self.unsupportedVersionSceneJSON)
+            XCTFail("Expected unsupported scene version error")
+        } catch let error as EngineSceneAssetLoaderError {
+            XCTAssertEqual(error, .unsupportedSceneVersion(path: "version", version: 2))
+        }
+    }
+
     func testReportsPathForMeshEntryWithoutSource() async throws {
         do {
             _ = try await loadSceneAsset(Self.missingMeshSourceSceneJSON)
@@ -351,6 +367,30 @@ final class EngineSceneAssetLoaderTests: XCTestCase {
             }
           },
           "position": [0, 0, 0]
+        }
+      ]
+    }
+    """
+
+    private static let versionedSceneJSON = """
+    {
+      "version": 1,
+      "meshes": [
+        {
+          "name": "Versioned Cube",
+          "procedural": { "type": "cube" }
+        }
+      ]
+    }
+    """
+
+    private static let unsupportedVersionSceneJSON = """
+    {
+      "version": 2,
+      "meshes": [
+        {
+          "name": "Future Cube",
+          "procedural": { "type": "cube" }
         }
       ]
     }

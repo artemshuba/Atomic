@@ -1,6 +1,7 @@
 import Foundation
 
 public enum EngineSceneAssetLoaderError: Error, Equatable, Sendable {
+    case unsupportedSceneVersion(path: String, version: Int)
     case invalidVectorLength(path: String, expected: Int, actual: Int)
     case invalidMeshSource(path: String, name: String?)
     case unsupportedLightType(path: String, type: String, name: String?)
@@ -24,6 +25,7 @@ public final class EngineSceneAssetLoader: AssetLoader {
     public func load(_ request: AssetLoadRequest, context: AssetLoadingContext) async throws -> EngineAsset {
         let data = try Data(contentsOf: request.url)
         let file = try JSONDecoder().decode(EngineSceneAssetFile.self, from: data)
+        try file.validateVersion()
         let baseURL = request.url.deletingLastPathComponent()
 
         let cameras = try file.cameras.enumerated().map { index, camera in
@@ -51,11 +53,15 @@ public final class EngineSceneAssetLoader: AssetLoader {
 }
 
 private struct EngineSceneAssetFile: Decodable {
+    static let currentVersion = 1
+
+    var version: Int
     var cameras: [EngineSceneCameraFile]
     var lights: [EngineSceneLightFile]
     var meshes: [EngineSceneMeshFile]
 
     private enum CodingKeys: String, CodingKey {
+        case version
         case cameras
         case lights
         case meshes
@@ -63,9 +69,16 @@ private struct EngineSceneAssetFile: Decodable {
 
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
+        version = try container.decodeIfPresent(Int.self, forKey: .version) ?? Self.currentVersion
         cameras = try container.decodeIfPresent([EngineSceneCameraFile].self, forKey: .cameras) ?? []
         lights = try container.decodeIfPresent([EngineSceneLightFile].self, forKey: .lights) ?? []
         meshes = try container.decodeIfPresent([EngineSceneMeshFile].self, forKey: .meshes) ?? []
+    }
+
+    func validateVersion() throws {
+        guard version == Self.currentVersion else {
+            throw EngineSceneAssetLoaderError.unsupportedSceneVersion(path: "version", version: version)
+        }
     }
 }
 

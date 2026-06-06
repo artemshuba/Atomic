@@ -71,11 +71,9 @@ struct MainView: View {
             }
 
             do {
-                let sceneAsset = try await runtime.loadSceneAsset(at: sceneURL)
-                let scene = HardcoreEngine.Scene()
-                scene.addSceneAsset(sceneAsset)
-                InteriorDemoScene.addViewerControls(to: scene)
-                runtime.setScene(scene)
+                try await runtime.loadAndSetScene(at: sceneURL) { scene, _ in
+                    InteriorDemoScene.addViewerControls(to: scene)
+                }
             } catch {
                 initializationError = "Failed to load demo scene: \(error)"
                 print(initializationError ?? "")

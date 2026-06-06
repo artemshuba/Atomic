@@ -1,5 +1,7 @@
 import Foundation
 
+public typealias EngineLoadedSceneConfigurator = @MainActor (_ scene: Scene, _ asset: SceneAsset) throws -> Void
+
 public extension EngineRuntime {
     func loadAsset(_ request: AssetLoadRequest) async throws -> EngineAsset {
         let loadingContext = AssetLoadingContext(renderer: renderer, registry: resources)
@@ -39,6 +41,29 @@ public extension EngineRuntime {
         guard case .scene(let scene) = asset else {
             throw AssetRegistryError.loadedUnexpectedKind(expected: .scene, actual: asset.kind)
         }
+        return scene
+    }
+
+    func loadScene(
+        at url: URL,
+        cachePolicy: AssetCachePolicy = .useCached,
+        configure: EngineLoadedSceneConfigurator? = nil
+    ) async throws -> Scene {
+        let sceneAsset = try await loadSceneAsset(at: url, cachePolicy: cachePolicy)
+        let scene = Scene()
+        scene.addSceneAsset(sceneAsset)
+        try configure?(scene, sceneAsset)
+        return scene
+    }
+
+    @discardableResult
+    func loadAndSetScene(
+        at url: URL,
+        cachePolicy: AssetCachePolicy = .useCached,
+        configure: EngineLoadedSceneConfigurator? = nil
+    ) async throws -> Scene {
+        let scene = try await loadScene(at: url, cachePolicy: cachePolicy, configure: configure)
+        setScene(scene)
         return scene
     }
 
