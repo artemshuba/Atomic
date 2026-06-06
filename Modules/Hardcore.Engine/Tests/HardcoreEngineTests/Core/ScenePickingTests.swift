@@ -73,7 +73,7 @@ final class ScenePickingTests: XCTestCase {
     }
 
     @MainActor
-    func testObjectFocusSelectionHighlightsSelectedNodeAndFocusesCamera() throws {
+    func testObjectFocusSelectionAddsBoundsHighlightWithoutMutatingMaterialAndFocusesCamera() throws {
         let scene = Scene()
         let cameraNode = scene.addCamera(position: Vector3(0, 1, 5), lookAt: .zero)
         let cameraController = OrbitCameraControllerComponent(
@@ -95,16 +95,53 @@ final class ScenePickingTests: XCTestCase {
         selector.select(ScenePickResult(node: cube, distance: 1, worldBounds: worldBounds))
 
         XCTAssertTrue(selector.selectedNode === cube)
+        XCTAssertNotNil(selector.selectedWorldBounds)
+        assertEqual(selector.selectedFocusPoint ?? .zero, Vector3(2, 0, 0), accuracy: 0.001)
         assertEqual(cameraController.rig.target, Vector3(2, 0, 0), accuracy: 0.001)
-        XCTAssertFalse((cube.getComponent(MeshComponent.self)?.material as? BasicMaterial) === originalMaterial)
+        XCTAssertTrue((cube.getComponent(MeshComponent.self)?.material as? BasicMaterial) === originalMaterial)
         let boundsNode = try XCTUnwrap(scene.root.children.first { $0.name == "Selection Bounds" })
         XCTAssertFalse(try XCTUnwrap(boundsNode.getComponent(MeshComponent.self)).isSelectable)
 
         selector.clearSelection()
 
         XCTAssertNil(selector.selectedNode)
+        XCTAssertNil(selector.selectedWorldBounds)
+        XCTAssertNil(selector.selectedFocusPoint)
         XCTAssertTrue((cube.getComponent(MeshComponent.self)?.material as? BasicMaterial) === originalMaterial)
         XCTAssertFalse(scene.root.children.contains { $0.name == "Selection Bounds" })
+    }
+
+    @MainActor
+    func testObjectFocusSelectionMaterialHighlightModeRestoresOriginalMaterial() throws {
+        let scene = Scene()
+        let cameraNode = scene.addCamera(position: Vector3(0, 1, 5), lookAt: .zero)
+        let cameraController = OrbitCameraControllerComponent(
+            cameraPosition: cameraNode.position,
+            target: .zero
+        )
+
+        let originalMaterial = BasicMaterial(color: Vector3(0.2, 0.3, 0.4))
+        let cube = scene.addMesh(
+            name: "Selectable Cube",
+            mesh: Primitives.cube(),
+            material: originalMaterial,
+            position: Vector3(2, 0, 0)
+        )
+        let selector = ObjectFocusSelectionComponent(
+            sceneRoot: scene.root,
+            cameraController: cameraController,
+            materialHighlightMode: .replaceWithColor(Vector3(1, 0.8, 0.2)),
+            showsBoundsHighlight: false
+        )
+        let worldBounds = cube.getComponent(MeshComponent.self)!.mesh.bounds!.transformed(by: cube.worldMatrix)
+
+        selector.select(ScenePickResult(node: cube, distance: 1, worldBounds: worldBounds))
+
+        XCTAssertFalse((cube.getComponent(MeshComponent.self)?.material as? BasicMaterial) === originalMaterial)
+
+        selector.clearSelection()
+
+        XCTAssertTrue((cube.getComponent(MeshComponent.self)?.material as? BasicMaterial) === originalMaterial)
     }
 
     private func assertEqual(

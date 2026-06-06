@@ -2,12 +2,20 @@ import Foundation
 
 @MainActor
 public final class ObjectFocusSelectionComponent: Component {
+    public enum MaterialHighlightMode: Sendable, Equatable {
+        case none
+        case replaceWithColor(Vector3)
+    }
+
     public weak var node: Node?
     public weak var sceneRoot: Node?
     public weak var cameraController: OrbitCameraControllerComponent?
 
     public private(set) weak var selectedNode: Node?
+    public private(set) var selectedWorldBounds: AxisAlignedBoundingBox?
+    public private(set) var selectedFocusPoint: Vector3?
     public var highlightColor: Vector3
+    public var materialHighlightMode: MaterialHighlightMode
     public var showsBoundsHighlight: Bool
     public var boundsHighlightLineWidth: Float
 
@@ -18,12 +26,14 @@ public final class ObjectFocusSelectionComponent: Component {
         sceneRoot: Node,
         cameraController: OrbitCameraControllerComponent,
         highlightColor: Vector3 = Vector3(1.0, 0.82, 0.24),
+        materialHighlightMode: MaterialHighlightMode = .none,
         showsBoundsHighlight: Bool = true,
         boundsHighlightLineWidth: Float = 0.03
     ) {
         self.sceneRoot = sceneRoot
         self.cameraController = cameraController
         self.highlightColor = highlightColor
+        self.materialHighlightMode = materialHighlightMode
         self.showsBoundsHighlight = showsBoundsHighlight
         self.boundsHighlightLineWidth = boundsHighlightLineWidth
     }
@@ -52,9 +62,14 @@ public final class ObjectFocusSelectionComponent: Component {
         restoreOriginalMaterial()
         removeBoundsHighlight()
         selectedNode = nil
+        selectedWorldBounds = nil
+        selectedFocusPoint = nil
     }
 
     public func select(_ pick: ScenePickResult) {
+        selectedWorldBounds = pick.worldBounds
+        selectedFocusPoint = pick.focusPoint
+
         if selectedNode !== pick.node {
             restoreOriginalMaterial()
             selectedNode = pick.node
@@ -69,8 +84,14 @@ public final class ObjectFocusSelectionComponent: Component {
 
     private func applyHighlight(to node: Node) {
         guard let mesh = node.getComponent(MeshComponent.self) else { return }
+
+        guard case let .replaceWithColor(color) = materialHighlightMode else {
+            originalMaterial = nil
+            return
+        }
+
         originalMaterial = (node, mesh.material)
-        mesh.material = BasicMaterial(color: highlightColor)
+        mesh.material = BasicMaterial(color: color)
     }
 
     private func applyBoundsHighlight(to bounds: AxisAlignedBoundingBox) {
