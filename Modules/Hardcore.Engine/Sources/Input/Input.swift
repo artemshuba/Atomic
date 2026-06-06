@@ -8,6 +8,16 @@
 import Foundation
 import CoreGraphics
 
+public struct PointerClick: Sendable, Equatable {
+    public var position: Vector2
+    public var viewportSize: Vector2
+
+    public init(position: Vector2, viewportSize: Vector2) {
+        self.position = position
+        self.viewportSize = viewportSize
+    }
+}
+
 @MainActor
 public final class Input {
     public static let shared = Input()
@@ -15,6 +25,9 @@ public final class Input {
     private var keysPressed: Set<UInt16> = []
     private var mouseDelta: Vector2 = .zero
     private var scrollDelta: Float = 0
+    private var primaryClick: PointerClick?
+    public private(set) var mousePosition: Vector2 = .zero
+    public private(set) var viewportSize: Vector2 = .zero
     public private(set) var isLeftMouseButtonPressed: Bool = false
     public private(set) var isRightMouseButtonPressed: Bool = false
     
@@ -35,6 +48,11 @@ public final class Input {
     func setMouseDelta(_ delta: Vector2) {
         mouseDelta = mouseDelta + delta
     }
+
+    func setMousePosition(_ position: Vector2, viewportSize: Vector2) {
+        mousePosition = position
+        self.viewportSize = viewportSize
+    }
     
     func setLeftMouseButtonPressed(_ pressed: Bool) {
         isLeftMouseButtonPressed = pressed
@@ -47,6 +65,10 @@ public final class Input {
     func addScrollDelta(_ delta: Float) {
         scrollDelta += delta
     }
+
+    func addPrimaryClick(position: Vector2, viewportSize: Vector2) {
+        primaryClick = PointerClick(position: position, viewportSize: viewportSize)
+    }
     
     public func getMouseDelta() -> Vector2 {
         let delta = mouseDelta
@@ -58,6 +80,18 @@ public final class Input {
         let delta = scrollDelta
         scrollDelta = 0
         return delta
+    }
+
+    public func getPrimaryClick() -> PointerClick? {
+        let click = primaryClick
+        primaryClick = nil
+        return click
+    }
+
+    public func resetTransientState() {
+        mouseDelta = .zero
+        scrollDelta = 0
+        primaryClick = nil
     }
 }
 

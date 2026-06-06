@@ -164,6 +164,11 @@ public final class OrbitCameraControllerComponent: Component {
         applyRigToNode()
     }
 
+    public func focus(on target: Vector3) {
+        rig.target = target
+        applyRigToNode()
+    }
+
     private func applyRigToNode() {
         guard let node else { return }
         node.position = rig.cameraPosition

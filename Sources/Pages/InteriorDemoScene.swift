@@ -12,14 +12,14 @@ enum InteriorDemoScene {
             lookAt: cameraTarget,
             fov: 55
         )
-        camera.addComponent(
-            OrbitCameraControllerComponent(
-                cameraPosition: cameraPosition,
-                target: cameraTarget,
-                minDistance: 1.5,
-                maxDistance: 12
-            )
+        let cameraController = OrbitCameraControllerComponent(
+            cameraPosition: cameraPosition,
+            target: cameraTarget,
+            minDistance: 1.5,
+            maxDistance: 12
         )
+        camera.addComponent(cameraController)
+        camera.addComponent(ObjectFocusSelectionComponent(sceneRoot: scene.root, cameraController: cameraController))
 
         scene.addLight(
             name: "Window Key Light",

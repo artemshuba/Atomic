@@ -1,0 +1,91 @@
+import XCTest
+@testable import HardcoreEngine
+
+final class ScenePickingTests: XCTestCase {
+    @MainActor
+    func testScenePickerRayUsesCameraForwardAtScreenCenter() {
+        let scene = Scene()
+        let cameraNode = scene.addCamera(position: Vector3(0, 0, 5), lookAt: .zero)
+        let camera = cameraNode.getComponent(CameraComponent.self)!
+
+        let ray = ScenePicker.makeRay(
+            cameraNode: cameraNode,
+            camera: camera,
+            screenPoint: Vector2(50, 50),
+            viewportSize: Vector2(100, 100)
+        )
+
+        XCTAssertNotNil(ray)
+        assertEqual(ray?.direction ?? .zero, Vector3(0, 0, -1), accuracy: 0.001)
+    }
+
+    @MainActor
+    func testScenePickerReturnsClosestMeshHit() {
+        let scene = Scene()
+        scene.addCamera(position: Vector3(0, 0, 5), lookAt: .zero)
+
+        let far = scene.addMesh(
+            name: "Far Cube",
+            mesh: Primitives.cube(),
+            position: Vector3(0, 0, -1)
+        )
+        let near = scene.addMesh(
+            name: "Near Cube",
+            mesh: Primitives.cube(),
+            position: Vector3(0, 0, 1)
+        )
+
+        let result = ScenePicker.pick(
+            in: scene,
+            screenPoint: Vector2(50, 50),
+            viewportSize: Vector2(100, 100)
+        )
+
+        XCTAssertTrue(result?.node === near)
+        XCTAssertFalse(result?.node === far)
+    }
+
+    @MainActor
+    func testObjectFocusSelectionHighlightsSelectedNodeAndFocusesCamera() {
+        let scene = Scene()
+        let cameraNode = scene.addCamera(position: Vector3(0, 1, 5), lookAt: .zero)
+        let cameraController = OrbitCameraControllerComponent(
+            cameraPosition: cameraNode.position,
+            target: .zero
+        )
+        cameraNode.addComponent(cameraController)
+
+        let originalMaterial = BasicMaterial(color: Vector3(0.2, 0.3, 0.4))
+        let cube = scene.addMesh(
+            name: "Selectable Cube",
+            mesh: Primitives.cube(),
+            material: originalMaterial,
+            position: Vector3(2, 0, 0)
+        )
+        let selector = ObjectFocusSelectionComponent(sceneRoot: scene.root, cameraController: cameraController)
+        let worldBounds = cube.getComponent(MeshComponent.self)!.mesh.bounds!.transformed(by: cube.worldMatrix)
+
+        selector.select(ScenePickResult(node: cube, distance: 1, worldBounds: worldBounds))
+
+        XCTAssertTrue(selector.selectedNode === cube)
+        assertEqual(cameraController.rig.target, Vector3(2, 0, 0), accuracy: 0.001)
+        XCTAssertFalse((cube.getComponent(MeshComponent.self)?.material as? BasicMaterial) === originalMaterial)
+
+        selector.clearSelection()
+
+        XCTAssertNil(selector.selectedNode)
+        XCTAssertTrue((cube.getComponent(MeshComponent.self)?.material as? BasicMaterial) === originalMaterial)
+    }
+
+    private func assertEqual(
+        _ actual: Vector3,
+        _ expected: Vector3,
+        accuracy: Float = 0.001,
+        file: StaticString = #filePath,
+        line: UInt = #line
+    ) {
+        XCTAssertEqual(actual.x, expected.x, accuracy: accuracy, file: file, line: line)
+        XCTAssertEqual(actual.y, expected.y, accuracy: accuracy, file: file, line: line)
+        XCTAssertEqual(actual.z, expected.z, accuracy: accuracy, file: file, line: line)
+    }
+}
