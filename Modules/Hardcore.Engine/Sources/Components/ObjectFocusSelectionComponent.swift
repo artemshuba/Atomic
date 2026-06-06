@@ -82,6 +82,29 @@ public final class ObjectFocusSelectionComponent: Component {
         cameraController?.focus(on: pick.focusPoint)
     }
 
+    @discardableResult
+    public func refreshSelectionBounds(focusCamera: Bool = false) -> Bool {
+        guard let selectedNode,
+              let mesh = selectedNode.getComponent(MeshComponent.self),
+              let localBounds = mesh.mesh.bounds else {
+            clearSelection()
+            return false
+        }
+
+        let worldBounds = localBounds.transformed(by: selectedNode.worldMatrix)
+        selectedWorldBounds = worldBounds
+        selectedFocusPoint = worldBounds.center
+
+        if showsBoundsHighlight {
+            applyBoundsHighlight(to: worldBounds)
+        }
+        if focusCamera {
+            cameraController?.focus(on: worldBounds.center)
+        }
+
+        return true
+    }
+
     private func applyHighlight(to node: Node) {
         guard let mesh = node.getComponent(MeshComponent.self) else { return }
 

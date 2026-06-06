@@ -1,6 +1,11 @@
 import HardcoreEngine
 
 @MainActor
+struct InteriorViewerControls {
+    let selection: ObjectFocusSelectionComponent
+}
+
+@MainActor
 enum InteriorDemoScene {
     static func makeLoadingScene() -> HardcoreEngine.Scene {
         let scene = HardcoreEngine.Scene()
@@ -9,10 +14,11 @@ enum InteriorDemoScene {
         return scene
     }
 
-    static func addViewerControls(to scene: HardcoreEngine.Scene) {
+    @discardableResult
+    static func addViewerControls(to scene: HardcoreEngine.Scene) -> InteriorViewerControls? {
         addDebugGrid(to: scene)
 
-        guard let camera = scene.activeCamera else { return }
+        guard let camera = scene.activeCamera else { return nil }
         let cameraPosition = camera.position
         let cameraTarget = Vector3(0, 0.8, 0)
         let cameraController = OrbitCameraControllerComponent(
@@ -21,8 +27,12 @@ enum InteriorDemoScene {
             minDistance: 1.5,
             maxDistance: 12
         )
+        let selection = ObjectFocusSelectionComponent(sceneRoot: scene.root, cameraController: cameraController)
+
         camera.addComponent(cameraController)
-        camera.addComponent(ObjectFocusSelectionComponent(sceneRoot: scene.root, cameraController: cameraController))
+        camera.addComponent(selection)
+
+        return InteriorViewerControls(selection: selection)
     }
 
     private static func addDebugGrid(to scene: HardcoreEngine.Scene) {

@@ -10,10 +10,11 @@ import HardcoreEngine
 
 struct MainView: View {
     @State private var runtime: EngineRuntime?
+    @State private var viewerControls: InteriorViewerControls?
     @State private var initializationError: String?
 
     var body: some View {
-        ZStack(alignment: .topLeading) {
+        ZStack {
             if let runtime {
                 EngineView(runtime: runtime)
                     .ignoresSafeArea()
@@ -38,6 +39,13 @@ struct MainView: View {
                 }
             }
             .padding()
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+
+            if let viewerControls {
+                SelectionTransformOverlay(controls: viewerControls)
+                    .padding()
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
+            }
         }
         .onAppear {
             setupRuntime()
@@ -71,14 +79,202 @@ struct MainView: View {
             }
 
             do {
+                viewerControls = nil
                 try await runtime.loadAndSetScene(at: sceneURL) { scene, _ in
-                    InteriorDemoScene.addViewerControls(to: scene)
+                    viewerControls = InteriorDemoScene.addViewerControls(to: scene)
                 }
             } catch {
                 initializationError = "Failed to load demo scene: \(error)"
                 print(initializationError ?? "")
             }
         }
+    }
+}
+
+private struct SelectionTransformOverlay: View {
+    let controls: InteriorViewerControls
+
+    @State private var baselineTransforms: [ObjectIdentifier: TransformSnapshot] = [:]
+
+    private let moveStep: Float = 0.25
+    private let verticalStep: Float = 0.1
+    private let rotationStep: Float = .pi / 12
+
+    var body: some View {
+        TimelineView(.periodic(from: .now, by: 0.15)) { _ in
+            let selectedNode = controls.selection.selectedNode
+            let selectedNodeID = selectedNode.map(ObjectIdentifier.init)
+
+            VStack(alignment: .leading, spacing: 10) {
+                HStack {
+                    Text("Transform")
+                        .font(.headline)
+                    Spacer()
+                    Button {
+                        resetSelectedNode()
+                    } label: {
+                        Image(systemName: "arrow.uturn.backward")
+                    }
+                    .help("Reset selected transform")
+                    .disabled(selectedNode == nil)
+                }
+
+                Text(selectedNode?.name ?? "No selection")
+                    .font(.subheadline.weight(.medium))
+                    .foregroundColor(.white.opacity(selectedNode == nil ? 0.58 : 0.9))
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+
+                if let selectedNode {
+                    transformReadout(for: selectedNode)
+                } else {
+                    Text("Click an object to edit it.")
+                        .font(.caption)
+                        .foregroundColor(.white.opacity(0.62))
+                }
+
+                Divider()
+                    .overlay(Color.white.opacity(0.18))
+
+                HStack(alignment: .top, spacing: 12) {
+                    movementPad
+                    VStack(spacing: 6) {
+                        labeledIconButton("Y+", systemImage: "arrow.up") {
+                            translateSelectedNode(by: Vector3(0, verticalStep, 0))
+                        }
+                        labeledIconButton("Y-", systemImage: "arrow.down") {
+                            translateSelectedNode(by: Vector3(0, -verticalStep, 0))
+                        }
+                    }
+                    VStack(spacing: 6) {
+                        iconButton(systemImage: "arrow.counterclockwise") {
+                            rotateSelectedNodeY(by: -rotationStep)
+                        }
+                        iconButton(systemImage: "arrow.clockwise") {
+                            rotateSelectedNodeY(by: rotationStep)
+                        }
+                    }
+                }
+                .disabled(selectedNode == nil)
+            }
+            .font(.system(size: 12, weight: .medium))
+            .foregroundColor(.white)
+            .padding(12)
+            .frame(width: 245)
+            .background(Color.black.opacity(0.58))
+            .cornerRadius(8)
+            .buttonStyle(.bordered)
+            .onAppear {
+                captureBaselineIfNeeded(for: selectedNode)
+            }
+            .onChange(of: selectedNodeID) { _ in
+                captureBaselineIfNeeded(for: selectedNode)
+            }
+        }
+    }
+
+    private var movementPad: some View {
+        VStack(spacing: 6) {
+            labeledButton("Z-") {
+                translateSelectedNode(by: Vector3(0, 0, -moveStep))
+            }
+            HStack(spacing: 6) {
+                labeledButton("X-") {
+                    translateSelectedNode(by: Vector3(-moveStep, 0, 0))
+                }
+                labeledButton("X+") {
+                    translateSelectedNode(by: Vector3(moveStep, 0, 0))
+                }
+            }
+            labeledButton("Z+") {
+                translateSelectedNode(by: Vector3(0, 0, moveStep))
+            }
+        }
+    }
+
+    private func transformReadout(for node: Node) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text("Pos \(format(node.position.x)), \(format(node.position.y)), \(format(node.position.z))")
+            Text("Rot Y \(format(radiansToDegrees(node.rotation.y)))°")
+        }
+        .font(.system(size: 11, weight: .medium, design: .monospaced))
+        .foregroundColor(.white.opacity(0.72))
+    }
+
+    private func labeledButton(_ title: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(title)
+                .frame(width: 38)
+        }
+        .help(title)
+    }
+
+    private func labeledIconButton(_ title: String, systemImage: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Label(title, systemImage: systemImage)
+                .labelStyle(.titleAndIcon)
+                .frame(width: 52)
+        }
+        .help(title)
+    }
+
+    private func iconButton(systemImage: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: systemImage)
+                .frame(width: 34)
+        }
+        .help(systemImage == "arrow.clockwise" ? "Rotate Y clockwise" : "Rotate Y counterclockwise")
+    }
+
+    private func translateSelectedNode(by delta: Vector3) {
+        guard let node = controls.selection.selectedNode else { return }
+        captureBaselineIfNeeded(for: node)
+        node.position = node.position + delta
+        controls.selection.refreshSelectionBounds(focusCamera: true)
+    }
+
+    private func rotateSelectedNodeY(by delta: Float) {
+        guard let node = controls.selection.selectedNode else { return }
+        captureBaselineIfNeeded(for: node)
+        node.rotation = Vector3(node.rotation.x, node.rotation.y + delta, node.rotation.z)
+        controls.selection.refreshSelectionBounds(focusCamera: true)
+    }
+
+    private func resetSelectedNode() {
+        guard let node = controls.selection.selectedNode else { return }
+        let nodeID = ObjectIdentifier(node)
+        guard let baseline = baselineTransforms[nodeID] else { return }
+        node.position = baseline.position
+        node.rotation = baseline.rotation
+        node.scale = baseline.scale
+        controls.selection.refreshSelectionBounds(focusCamera: true)
+    }
+
+    private func captureBaselineIfNeeded(for node: Node?) {
+        guard let node else { return }
+        let nodeID = ObjectIdentifier(node)
+        guard baselineTransforms[nodeID] == nil else { return }
+        baselineTransforms[nodeID] = TransformSnapshot(node: node)
+    }
+
+    private func format(_ value: Float) -> String {
+        String(format: "%.2f", value)
+    }
+
+    private func radiansToDegrees(_ value: Float) -> Float {
+        value * 180 / .pi
+    }
+}
+
+private struct TransformSnapshot {
+    var position: Vector3
+    var rotation: Vector3
+    var scale: Vector3
+
+    init(node: Node) {
+        position = node.position
+        rotation = node.rotation
+        scale = node.scale
     }
 }
 
