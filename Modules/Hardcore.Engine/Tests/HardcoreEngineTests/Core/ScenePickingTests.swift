@@ -46,6 +46,33 @@ final class ScenePickingTests: XCTestCase {
     }
 
     @MainActor
+    func testScenePickerSkipsNonPickableMeshes() {
+        let scene = Scene()
+        scene.addCamera(position: Vector3(0, 0, 5), lookAt: .zero)
+
+        let nonPickableNear = scene.addMesh(
+            name: "Debug Grid",
+            mesh: Primitives.cube(),
+            position: Vector3(0, 0, 1),
+            isPickable: false
+        )
+        let pickableFar = scene.addMesh(
+            name: "Selectable Cube",
+            mesh: Primitives.cube(),
+            position: Vector3(0, 0, -1)
+        )
+
+        let result = ScenePicker.pick(
+            in: scene,
+            screenPoint: Vector2(50, 50),
+            viewportSize: Vector2(100, 100)
+        )
+
+        XCTAssertTrue(result?.node === pickableFar)
+        XCTAssertFalse(result?.node === nonPickableNear)
+    }
+
+    @MainActor
     func testObjectFocusSelectionHighlightsSelectedNodeAndFocusesCamera() {
         let scene = Scene()
         let cameraNode = scene.addCamera(position: Vector3(0, 1, 5), lookAt: .zero)

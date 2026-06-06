@@ -7,7 +7,7 @@
 
 import Foundation
 
-public struct Vector3 : Sendable {
+public struct Vector3 : Sendable, Equatable {
     public var x: Float
     public var y: Float
     public var z: Float

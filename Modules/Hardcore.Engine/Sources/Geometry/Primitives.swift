@@ -153,4 +153,81 @@ public enum Primitives {
 
         return Mesh(vertices: vertices, indices: indices)
     }
+
+    public static func grid(
+        size: Float = 10,
+        divisions: Int = 10,
+        lineWidth: Float = 0.01,
+        color: Vector3 = Vector3(0.55, 0.58, 0.60),
+        majorLineEvery: Int? = nil,
+        majorColor: Vector3 = Vector3(0.78, 0.80, 0.82)
+    ) -> Mesh {
+        precondition(size > 0)
+        precondition(divisions >= 1)
+        precondition(lineWidth > 0)
+
+        let halfSize = size * 0.5
+        let step = size / Float(divisions)
+        let majorInterval = majorLineEvery ?? divisions
+        let clampedLineWidth = min(lineWidth, step)
+        var vertices: [Vertex] = []
+        var indices: [UInt16] = []
+        vertices.reserveCapacity((divisions + 1) * 8)
+        indices.reserveCapacity((divisions + 1) * 24)
+
+        for index in 0...divisions {
+            let offset = -halfSize + Float(index) * step
+            let isMajor = majorInterval > 0 && (index == 0 || index == divisions || index % majorInterval == 0)
+            let lineColor = isMajor ? majorColor : color
+            appendGridLine(
+                from: Vector3(offset, 0, -halfSize),
+                to: Vector3(offset, 0, halfSize),
+                width: clampedLineWidth,
+                color: lineColor,
+                vertices: &vertices,
+                indices: &indices
+            )
+            appendGridLine(
+                from: Vector3(-halfSize, 0, offset),
+                to: Vector3(halfSize, 0, offset),
+                width: clampedLineWidth,
+                color: lineColor,
+                vertices: &vertices,
+                indices: &indices
+            )
+        }
+
+        return Mesh(vertices: vertices, indices: indices)
+    }
+
+    private static func appendGridLine(
+        from start: Vector3,
+        to end: Vector3,
+        width: Float,
+        color: Vector3,
+        vertices: inout [Vertex],
+        indices: inout [UInt16]
+    ) {
+        guard vertices.count <= Int(UInt16.max) - 4 else { return }
+
+        let direction = end - start
+        let length = sqrt(direction.x * direction.x + direction.z * direction.z)
+        guard length > 0 else { return }
+
+        let halfWidth = width * 0.5
+        let perpendicular = Vector3(-direction.z / length * halfWidth, 0, direction.x / length * halfWidth)
+        let normal = Vector3(0, 1, 0)
+        let base = UInt16(vertices.count)
+
+        vertices.append(Vertex(position: start + perpendicular, color: color, normal: normal, uv: Vector2(0, 0)))
+        vertices.append(Vertex(position: end + perpendicular, color: color, normal: normal, uv: Vector2(1, 0)))
+        vertices.append(Vertex(position: end - perpendicular, color: color, normal: normal, uv: Vector2(1, 1)))
+        vertices.append(Vertex(position: start - perpendicular, color: color, normal: normal, uv: Vector2(0, 1)))
+        indices.append(contentsOf: [
+            base, base + 1, base + 2,
+            base, base + 2, base + 3,
+            base, base + 2, base + 1,
+            base, base + 3, base + 2,
+        ])
+    }
 }

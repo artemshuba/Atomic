@@ -10,6 +10,8 @@ enum InteriorDemoScene {
     }
 
     static func addViewerControls(to scene: HardcoreEngine.Scene) {
+        addDebugGrid(to: scene)
+
         guard let camera = scene.activeCamera else { return }
         let cameraPosition = camera.position
         let cameraTarget = Vector3(0, 0.8, 0)
@@ -21,5 +23,27 @@ enum InteriorDemoScene {
         )
         camera.addComponent(cameraController)
         camera.addComponent(ObjectFocusSelectionComponent(sceneRoot: scene.root, cameraController: cameraController))
+    }
+
+    private static func addDebugGrid(to scene: HardcoreEngine.Scene) {
+        scene.addMesh(
+            name: "Viewer Debug Grid",
+            mesh: Primitives.grid(
+                size: 8,
+                divisions: 16,
+                lineWidth: 0.015,
+                color: Vector3(0.24, 0.28, 0.30),
+                majorLineEvery: 4,
+                majorColor: Vector3(0.34, 0.38, 0.40)
+            ),
+            material: BasicMaterial(
+                color: Vector3(1, 1, 1),
+                isEmissive: true,
+                lightingEnabled: false,
+                usesVertexColor: true
+            ),
+            position: Vector3(0, 0.018, 0),
+            isPickable: false
+        )
     }
 }
