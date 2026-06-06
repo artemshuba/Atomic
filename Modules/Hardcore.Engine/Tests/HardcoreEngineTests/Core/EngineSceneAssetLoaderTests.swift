@@ -50,6 +50,8 @@ final class EngineSceneAssetLoaderTests: XCTestCase {
         XCTAssertEqual(descriptor.color.x, 0.25, accuracy: 0.001)
         XCTAssertFalse(descriptor.lightingEnabled)
         XCTAssertEqual(descriptor.cullMode, .none)
+        XCTAssertEqual(descriptor.specularStrength, 0.25, accuracy: 0.001)
+        XCTAssertEqual(descriptor.shininess, 48, accuracy: 0.001)
     }
 
     func testAssemblesLoadedSceneAssetIntoRuntimeScene() async throws {
@@ -154,6 +156,8 @@ final class EngineSceneAssetLoaderTests: XCTestCase {
         XCTAssertEqual(descriptor.color.y, 0.9, accuracy: 0.001)
         XCTAssertEqual(descriptor.color.z, 1.0, accuracy: 0.001)
         XCTAssertFalse(descriptor.lightingEnabled)
+        XCTAssertEqual(descriptor.specularStrength, 0.45, accuracy: 0.001)
+        XCTAssertEqual(descriptor.shininess, 64, accuracy: 0.001)
         XCTAssertEqual(descriptor.cullMode, .none)
         XCTAssertEqual(
             descriptor.diffuseTexture?.url.lastPathComponent,
@@ -362,6 +366,8 @@ final class EngineSceneAssetLoaderTests: XCTestCase {
             "type": "basic",
             "color": [0.25, 0.5, 0.75],
             "lightingEnabled": false,
+            "specularStrength": 0.25,
+            "shininess": 48,
             "cullMode": "none"
           }
         }
@@ -434,6 +440,8 @@ final class EngineSceneAssetLoaderTests: XCTestCase {
             "color": [0.8, 0.9, 1.0],
             "diffuseTexture": "textures/checker_albedo.png",
             "lightingEnabled": false,
+            "specularStrength": 0.45,
+            "shininess": 64,
             "cullMode": "none"
           }
         }

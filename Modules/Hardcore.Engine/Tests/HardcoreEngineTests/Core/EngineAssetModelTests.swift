@@ -27,6 +27,8 @@ final class EngineAssetModelTests: XCTestCase {
                 isEmissive: true,
                 lightingEnabled: false,
                 usesVertexColor: true,
+                specularStrength: 0.3,
+                shininess: 48,
                 cullMode: .none
             )
         )
@@ -39,6 +41,8 @@ final class EngineAssetModelTests: XCTestCase {
         XCTAssertTrue(material.isEmissive)
         XCTAssertFalse(material.lightingEnabled)
         XCTAssertTrue(material.usesVertexColor)
+        XCTAssertEqual(material.specularStrength, 0.3)
+        XCTAssertEqual(material.shininess, 48)
         XCTAssertEqual(material.cullMode, .none)
     }
 
@@ -49,6 +53,8 @@ final class EngineAssetModelTests: XCTestCase {
                 color: Vector3(0.8, 0.7, 0.6),
                 diffuseTexture: diffuse,
                 lightingEnabled: false,
+                specularStrength: 0.5,
+                shininess: 64,
                 cullMode: .front
             )
         )
@@ -62,6 +68,8 @@ final class EngineAssetModelTests: XCTestCase {
         XCTAssertNil(material.specularTexture)
         XCTAssertNil(material.normalTexture)
         XCTAssertFalse(material.lightingEnabled)
+        XCTAssertEqual(material.specularStrength, 0.5)
+        XCTAssertEqual(material.shininess, 64)
         XCTAssertEqual(material.cullMode, .front)
     }
 

@@ -251,6 +251,8 @@ private struct EngineSceneMaterialFile: Decodable {
     var isEmissive: Bool?
     var lightingEnabled: Bool?
     var usesVertexColor: Bool?
+    var specularStrength: Float?
+    var shininess: Float?
     var cullMode: String?
     var diffuseTexture: String?
     var specularTexture: String?
@@ -267,6 +269,8 @@ private struct EngineSceneMaterialFile: Decodable {
                     isEmissive: isEmissive ?? false,
                     lightingEnabled: lightingEnabled ?? true,
                     usesVertexColor: usesVertexColor ?? false,
+                    specularStrength: specularStrength ?? 0,
+                    shininess: shininess ?? 32,
                     cullMode: materialCullMode
                 )
             )
@@ -278,6 +282,8 @@ private struct EngineSceneMaterialFile: Decodable {
                     specularTexture: makeTextureReference(specularTexture, baseURL: baseURL),
                     normalTexture: makeTextureReference(normalTexture, baseURL: baseURL),
                     lightingEnabled: lightingEnabled ?? true,
+                    specularStrength: specularStrength ?? 0,
+                    shininess: shininess ?? 32,
                     cullMode: materialCullMode
                 )
             )

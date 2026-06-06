@@ -28,12 +28,14 @@ final class ShaderAlignmentTests: XCTestCase {
             hasNormalTexture: true,
             lightingEnabled: false,
             isEmissive: true,
-            usesVertexColor: true
+            usesVertexColor: true,
+            specularStrength: 0.35,
+            shininess: 48
         )
 
         XCTAssertEqual(uniforms.color, SIMD4<Float>(0.2, 0.3, 0.4, 1.0))
         XCTAssertEqual(uniforms.flags, SIMD4<Float>(1.0, 1.0, 1.0, 0.0))
-        XCTAssertEqual(uniforms.extra, SIMD4<Float>(1.0, 1.0, 0.0, 0.0))
+        XCTAssertEqual(uniforms.extra, SIMD4<Float>(1.0, 1.0, 0.35, 48.0))
     }
 
     func testRasterFrameUniformsAlignment() {

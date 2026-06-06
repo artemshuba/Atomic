@@ -26,6 +26,8 @@ public class BasicMaterial: Material {
     public var isEmissive: Bool
     public var lightingEnabled: Bool
     public var usesVertexColor: Bool
+    public var specularStrength: Float
+    public var shininess: Float
     public var cullMode: MaterialCullMode
     
     public init(
@@ -33,12 +35,16 @@ public class BasicMaterial: Material {
         isEmissive: Bool = false,
         lightingEnabled: Bool = true,
         usesVertexColor: Bool = false,
+        specularStrength: Float = 0,
+        shininess: Float = 32,
         cullMode: MaterialCullMode = .back
     ) {
         self.color = color
         self.isEmissive = isEmissive
         self.lightingEnabled = lightingEnabled
         self.usesVertexColor = usesVertexColor
+        self.specularStrength = max(0, specularStrength)
+        self.shininess = max(1, shininess)
         self.cullMode = cullMode
     }
 }
@@ -58,7 +64,7 @@ public struct TextureReference: Hashable, Sendable {
 struct MaterialUniforms {
     var color: SIMD4<Float>
     var flags: SIMD4<Float> // x=hasDiffuse, y=hasSpecular, z=hasNormal, w=lightingEnabled
-    var extra: SIMD4<Float> // x=isEmissive, y=usesVertexColor, z/w=reserved
+    var extra: SIMD4<Float> // x=isEmissive, y=usesVertexColor, z=specularStrength, w=shininess
 
     static func surface(
         color: Vector3 = Vector3(1, 1, 1),
@@ -67,7 +73,9 @@ struct MaterialUniforms {
         hasNormalTexture: Bool = false,
         lightingEnabled: Bool = true,
         isEmissive: Bool = false,
-        usesVertexColor: Bool = false
+        usesVertexColor: Bool = false,
+        specularStrength: Float = 0,
+        shininess: Float = 32
     ) -> MaterialUniforms {
         MaterialUniforms(
             color: SIMD4<Float>(color.x, color.y, color.z, 1.0),
@@ -80,8 +88,8 @@ struct MaterialUniforms {
             extra: SIMD4<Float>(
                 isEmissive ? 1.0 : 0.0,
                 usesVertexColor ? 1.0 : 0.0,
-                0.0,
-                0.0
+                max(0, specularStrength),
+                max(1, shininess)
             )
         )
     }
@@ -93,6 +101,8 @@ public class TextureMaterial: Material {
     public var specularTexture: TextureReference?
     public var normalTexture: TextureReference?
     public var lightingEnabled: Bool
+    public var specularStrength: Float
+    public var shininess: Float
     public var cullMode: MaterialCullMode
     
     public init(
@@ -101,6 +111,8 @@ public class TextureMaterial: Material {
         specular: TextureReference? = nil,
         normal: TextureReference? = nil,
         lightingEnabled: Bool = true,
+        specularStrength: Float = 0,
+        shininess: Float = 32,
         cullMode: MaterialCullMode = .back
     ) {
         self.color = color
@@ -108,6 +120,8 @@ public class TextureMaterial: Material {
         self.specularTexture = specular
         self.normalTexture = normal
         self.lightingEnabled = lightingEnabled
+        self.specularStrength = max(0, specularStrength)
+        self.shininess = max(1, shininess)
         self.cullMode = cullMode
     }
 }

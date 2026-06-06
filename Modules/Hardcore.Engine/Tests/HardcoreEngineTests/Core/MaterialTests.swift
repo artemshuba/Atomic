@@ -12,7 +12,9 @@ final class MaterialTests: XCTestCase {
             diffuse: diffuse,
             specular: specular,
             normal: normal,
-            lightingEnabled: false
+            lightingEnabled: false,
+            specularStrength: 0.4,
+            shininess: 64
         )
 
         XCTAssertEqual(material.color.x, 0.8)
@@ -22,6 +24,8 @@ final class MaterialTests: XCTestCase {
         XCTAssertEqual(material.specularTexture, specular)
         XCTAssertEqual(material.normalTexture, normal)
         XCTAssertFalse(material.lightingEnabled)
+        XCTAssertEqual(material.specularStrength, 0.4)
+        XCTAssertEqual(material.shininess, 64)
     }
 
     func testMaterialsDefaultToBackfaceCulling() {
@@ -30,8 +34,24 @@ final class MaterialTests: XCTestCase {
     }
 
     func testBasicMaterialStoresCullMode() {
-        let material = BasicMaterial(cullMode: .none)
+        let material = BasicMaterial(
+            specularStrength: 0.2,
+            shininess: 48,
+            cullMode: .none
+        )
 
         XCTAssertEqual(material.cullMode, .none)
+        XCTAssertEqual(material.specularStrength, 0.2)
+        XCTAssertEqual(material.shininess, 48)
+    }
+
+    func testMaterialSpecularValuesAreClampedToUsableRanges() {
+        let basic = BasicMaterial(specularStrength: -1, shininess: 0)
+        let textured = TextureMaterial(specularStrength: -2, shininess: -4)
+
+        XCTAssertEqual(basic.specularStrength, 0)
+        XCTAssertEqual(basic.shininess, 1)
+        XCTAssertEqual(textured.specularStrength, 0)
+        XCTAssertEqual(textured.shininess, 1)
     }
 }

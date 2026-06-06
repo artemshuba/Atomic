@@ -32,6 +32,8 @@ public enum MaterialAsset: Sendable {
                 isEmissive: descriptor.isEmissive,
                 lightingEnabled: descriptor.lightingEnabled,
                 usesVertexColor: descriptor.usesVertexColor,
+                specularStrength: descriptor.specularStrength,
+                shininess: descriptor.shininess,
                 cullMode: descriptor.cullMode
             )
         case .textured(let descriptor):
@@ -41,6 +43,8 @@ public enum MaterialAsset: Sendable {
                 specular: descriptor.specularTexture,
                 normal: descriptor.normalTexture,
                 lightingEnabled: descriptor.lightingEnabled,
+                specularStrength: descriptor.specularStrength,
+                shininess: descriptor.shininess,
                 cullMode: descriptor.cullMode
             )
         }
@@ -52,6 +56,8 @@ public struct BasicMaterialDescriptor: Sendable {
     public var isEmissive: Bool
     public var lightingEnabled: Bool
     public var usesVertexColor: Bool
+    public var specularStrength: Float
+    public var shininess: Float
     public var cullMode: MaterialCullMode
 
     public init(
@@ -59,12 +65,16 @@ public struct BasicMaterialDescriptor: Sendable {
         isEmissive: Bool = false,
         lightingEnabled: Bool = true,
         usesVertexColor: Bool = false,
+        specularStrength: Float = 0,
+        shininess: Float = 32,
         cullMode: MaterialCullMode = .back
     ) {
         self.color = color
         self.isEmissive = isEmissive
         self.lightingEnabled = lightingEnabled
         self.usesVertexColor = usesVertexColor
+        self.specularStrength = max(0, specularStrength)
+        self.shininess = max(1, shininess)
         self.cullMode = cullMode
     }
 }
@@ -75,6 +85,8 @@ public struct TextureMaterialDescriptor: Sendable {
     public var specularTexture: TextureReference?
     public var normalTexture: TextureReference?
     public var lightingEnabled: Bool
+    public var specularStrength: Float
+    public var shininess: Float
     public var cullMode: MaterialCullMode
 
     public init(
@@ -83,6 +95,8 @@ public struct TextureMaterialDescriptor: Sendable {
         specularTexture: TextureReference? = nil,
         normalTexture: TextureReference? = nil,
         lightingEnabled: Bool = true,
+        specularStrength: Float = 0,
+        shininess: Float = 32,
         cullMode: MaterialCullMode = .back
     ) {
         self.color = color
@@ -90,6 +104,8 @@ public struct TextureMaterialDescriptor: Sendable {
         self.specularTexture = specularTexture
         self.normalTexture = normalTexture
         self.lightingEnabled = lightingEnabled
+        self.specularStrength = max(0, specularStrength)
+        self.shininess = max(1, shininess)
         self.cullMode = cullMode
     }
 }

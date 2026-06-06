@@ -350,7 +350,9 @@ public final class MetalRenderer: @MainActor Renderer {
             color: material.color,
             lightingEnabled: material.lightingEnabled,
             isEmissive: material.isEmissive,
-            usesVertexColor: material.usesVertexColor
+            usesVertexColor: material.usesVertexColor,
+            specularStrength: material.specularStrength,
+            shininess: material.shininess
         )
         encoder.setFragmentBytes(&uniforms, length: MemoryLayout<MaterialUniforms>.stride, index: 0)
     }
@@ -375,7 +377,9 @@ public final class MetalRenderer: @MainActor Renderer {
             hasDiffuseTexture: diffuseTexture != nil,
             hasSpecularTexture: specularTexture != nil,
             hasNormalTexture: normalTexture != nil,
-            lightingEnabled: material.lightingEnabled
+            lightingEnabled: material.lightingEnabled,
+            specularStrength: material.specularStrength,
+            shininess: material.shininess
         )
         encoder.setFragmentBytes(&uniforms, length: MemoryLayout<MaterialUniforms>.stride, index: 0)
     }

@@ -50,7 +50,7 @@ vertex VSOut v_main(VSIn in                  [[stage_in]],
 struct MaterialUniforms {
     float4 color;
     float4 flags; // x=hasDiffuse, y=hasSpecular, z=hasNormal, w=lightingEnabled
-    float4 extra; // x=isEmissive, y=usesVertexColor, z/w=reserved
+    float4 extra; // x=isEmissive, y=usesVertexColor, z=specularStrength, w=shininess
 };
 
 struct SceneLight {
@@ -97,6 +97,8 @@ fragment float4 f_main(VSOut in [[stage_in]],
     
     bool isEmissive = material.extra.x > 0.5;
     bool usesVertexColor = material.extra.y > 0.5;
+    float specularStrength = max(material.extra.z, 0.0);
+    float shininess = max(material.extra.w, 1.0);
     
     float4 baseColor = material.color;
     if (usesVertexColor) {
@@ -151,10 +153,13 @@ fragment float4 f_main(VSOut in [[stage_in]],
         float3 radiance = light.colorAndIntensity.rgb * light.colorAndIntensity.w * attenuation;
         litColor += baseColor.rgb * diffuse * radiance;
 
-        if (hasSpecular && diffuse > 0.0) {
-            float specIntensity = specularTexture.sample(textureSampler, in.uv).r;
+        if (specularStrength > 0.0 && diffuse > 0.0) {
+            float specIntensity = specularStrength;
+            if (hasSpecular) {
+                specIntensity *= specularTexture.sample(textureSampler, in.uv).r;
+            }
             float3 halfVector = normalize(lightDir + viewDir);
-            float specular = pow(max(dot(N, halfVector), 0.0), 32.0) * specIntensity;
+            float specular = pow(max(dot(N, halfVector), 0.0), shininess) * specIntensity;
             litColor += radiance * specular;
         }
     }
