@@ -6,36 +6,58 @@ public extension EngineRuntime {
         return try await resources.load(request, context: loadingContext)
     }
 
-    func loadAsset(at url: URL, requestedKind: EngineAsset.Kind? = nil) async throws -> EngineAsset {
-        try await loadAsset(AssetLoadRequest(url: url, requestedKind: requestedKind))
+    func loadAsset(
+        at url: URL,
+        requestedKind: EngineAsset.Kind? = nil,
+        cachePolicy: AssetCachePolicy = .useCached
+    ) async throws -> EngineAsset {
+        try await loadAsset(
+            AssetLoadRequest(
+                url: url,
+                requestedKind: requestedKind,
+                cachePolicy: cachePolicy
+            )
+        )
     }
 
-    func loadMeshAsset(at url: URL) async throws -> MeshAsset {
-        let asset = try await loadAsset(at: url, requestedKind: .mesh)
+    func loadMeshAsset(
+        at url: URL,
+        cachePolicy: AssetCachePolicy = .useCached
+    ) async throws -> MeshAsset {
+        let asset = try await loadAsset(at: url, requestedKind: .mesh, cachePolicy: cachePolicy)
         guard case .mesh(let mesh) = asset else {
             throw AssetRegistryError.loadedUnexpectedKind(expected: .mesh, actual: asset.kind)
         }
         return mesh
     }
 
-    func loadSceneAsset(at url: URL) async throws -> SceneAsset {
-        let asset = try await loadAsset(at: url, requestedKind: .scene)
+    func loadSceneAsset(
+        at url: URL,
+        cachePolicy: AssetCachePolicy = .useCached
+    ) async throws -> SceneAsset {
+        let asset = try await loadAsset(at: url, requestedKind: .scene, cachePolicy: cachePolicy)
         guard case .scene(let scene) = asset else {
             throw AssetRegistryError.loadedUnexpectedKind(expected: .scene, actual: asset.kind)
         }
         return scene
     }
 
-    func loadMaterialAsset(at url: URL) async throws -> MaterialAsset {
-        let asset = try await loadAsset(at: url, requestedKind: .material)
+    func loadMaterialAsset(
+        at url: URL,
+        cachePolicy: AssetCachePolicy = .useCached
+    ) async throws -> MaterialAsset {
+        let asset = try await loadAsset(at: url, requestedKind: .material, cachePolicy: cachePolicy)
         guard case .material(let material) = asset else {
             throw AssetRegistryError.loadedUnexpectedKind(expected: .material, actual: asset.kind)
         }
         return material
     }
 
-    func loadTextureReference(at url: URL) async throws -> TextureReference {
-        let asset = try await loadAsset(at: url, requestedKind: .texture)
+    func loadTextureReference(
+        at url: URL,
+        cachePolicy: AssetCachePolicy = .useCached
+    ) async throws -> TextureReference {
+        let asset = try await loadAsset(at: url, requestedKind: .texture, cachePolicy: cachePolicy)
         guard case .texture(let reference) = asset else {
             throw AssetRegistryError.loadedUnexpectedKind(expected: .texture, actual: asset.kind)
         }

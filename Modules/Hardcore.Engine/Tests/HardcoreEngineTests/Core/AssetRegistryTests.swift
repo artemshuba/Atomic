@@ -55,11 +55,95 @@ final class AssetRegistryTests: XCTestCase {
             XCTFail("Expected texture asset")
         }
     }
+
+    func testCachesLoadedAssetForSameRequest() async throws {
+        let registry = AssetRegistry()
+        let loader = StubAssetLoader(extensions: ["mesh"])
+        registry.register(loader)
+
+        let renderer = try XCTUnwrap(StubRenderer())
+        let context = AssetLoadingContext(renderer: renderer, registry: registry)
+        let request = AssetLoadRequest(
+            url: URL(fileURLWithPath: "/tmp/cached.mesh"),
+            requestedKind: .mesh
+        )
+
+        _ = try await registry.load(request, context: context)
+        _ = try await registry.load(request, context: context)
+
+        XCTAssertEqual(loader.loadCount, 1)
+        XCTAssertEqual(registry.cachedAssetCount, 1)
+    }
+
+    func testReloadIgnoringCacheCallsLoaderAgain() async throws {
+        let registry = AssetRegistry()
+        let loader = StubAssetLoader(extensions: ["mesh"])
+        registry.register(loader)
+
+        let renderer = try XCTUnwrap(StubRenderer())
+        let context = AssetLoadingContext(renderer: renderer, registry: registry)
+        let url = URL(fileURLWithPath: "/tmp/reload.mesh")
+
+        _ = try await registry.load(
+            AssetLoadRequest(url: url, requestedKind: .mesh),
+            context: context
+        )
+        _ = try await registry.load(
+            AssetLoadRequest(url: url, requestedKind: .mesh, cachePolicy: .reloadIgnoringCache),
+            context: context
+        )
+
+        XCTAssertEqual(loader.loadCount, 2)
+        XCTAssertEqual(registry.cachedAssetCount, 1)
+    }
+
+    func testClearCacheForcesNextLoadToCallLoader() async throws {
+        let registry = AssetRegistry()
+        let loader = StubAssetLoader(extensions: ["mesh"])
+        registry.register(loader)
+
+        let renderer = try XCTUnwrap(StubRenderer())
+        let context = AssetLoadingContext(renderer: renderer, registry: registry)
+        let request = AssetLoadRequest(
+            url: URL(fileURLWithPath: "/tmp/clear.mesh"),
+            requestedKind: .mesh
+        )
+
+        _ = try await registry.load(request, context: context)
+        registry.clearCache()
+        _ = try await registry.load(request, context: context)
+
+        XCTAssertEqual(loader.loadCount, 2)
+        XCTAssertEqual(registry.cachedAssetCount, 1)
+    }
+
+    func testRequestedKindIsPartOfCacheKey() async throws {
+        let registry = AssetRegistry()
+        let loader = StubAssetLoader(extensions: ["mesh"])
+        registry.register(loader)
+
+        let renderer = try XCTUnwrap(StubRenderer())
+        let context = AssetLoadingContext(renderer: renderer, registry: registry)
+        let url = URL(fileURLWithPath: "/tmp/kind.mesh")
+
+        _ = try await registry.load(
+            AssetLoadRequest(url: url, requestedKind: nil),
+            context: context
+        )
+        _ = try await registry.load(
+            AssetLoadRequest(url: url, requestedKind: .mesh),
+            context: context
+        )
+
+        XCTAssertEqual(loader.loadCount, 2)
+        XCTAssertEqual(registry.cachedAssetCount, 2)
+    }
 }
 
 private final class StubAssetLoader: AssetLoader {
     let supportedFileExtensions: Set<String>
     let asset: EngineAsset
+    private(set) var loadCount = 0
 
     init(extensions: Set<String>, asset: EngineAsset = .mesh(MeshAsset(mesh: Primitives.triangle()))) {
         self.supportedFileExtensions = extensions
@@ -67,7 +151,8 @@ private final class StubAssetLoader: AssetLoader {
     }
 
     func load(_ request: AssetLoadRequest, context: AssetLoadingContext) async throws -> EngineAsset {
-        asset
+        loadCount += 1
+        return asset
     }
 }
 
