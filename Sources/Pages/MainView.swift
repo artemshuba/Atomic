@@ -48,10 +48,10 @@ struct MainView: View {
         do {
             let resources = AssetRegistry(loaders: [EngineMeshAssetLoader()])
             let runtime = try EngineRuntime(resources: resources) { _ in
-                Self.makeScene(loadedMesh: nil)
+                Self.makeScene(loadedTriangle: nil, loadedCube: nil)
             }
             self.runtime = runtime
-            loadDemoAsset(into: runtime)
+            loadDemoAssets(into: runtime)
         } catch {
             initializationError = "Failed to initialize engine: \(error)"
             print(initializationError ?? "")
@@ -59,26 +59,32 @@ struct MainView: View {
     }
 
     @MainActor
-    private func loadDemoAsset(into runtime: EngineRuntime) {
+    private func loadDemoAssets(into runtime: EngineRuntime) {
         Task { @MainActor in
-            guard let url = Bundle.main.url(forResource: "demo_triangle", withExtension: "hmesh") else {
+            guard let triangleURL = Bundle.main.url(forResource: "demo_triangle", withExtension: "hmesh") else {
                 initializationError = "Failed to find demo_triangle.hmesh in app bundle"
+                print(initializationError ?? "")
+                return
+            }
+            guard let cubeURL = Bundle.main.url(forResource: "demo_cube", withExtension: "hmesh") else {
+                initializationError = "Failed to find demo_cube.hmesh in app bundle"
                 print(initializationError ?? "")
                 return
             }
 
             do {
-                let mesh = try await runtime.loadMeshAsset(at: url)
-                runtime.setScene(Self.makeScene(loadedMesh: mesh))
+                let cube = try await runtime.loadMeshAsset(at: cubeURL)
+                let triangle = try await runtime.loadMeshAsset(at: triangleURL)
+                runtime.setScene(Self.makeScene(loadedTriangle: triangle, loadedCube: cube))
             } catch {
-                initializationError = "Failed to load demo asset: \(error)"
+                initializationError = "Failed to load demo assets: \(error)"
                 print(initializationError ?? "")
             }
         }
     }
 
     @MainActor
-    private static func makeScene(loadedMesh: MeshAsset?) -> HardcoreEngine.Scene {
+    private static func makeScene(loadedTriangle: MeshAsset?, loadedCube: MeshAsset?) -> HardcoreEngine.Scene {
         let scene = HardcoreEngine.Scene()
 
         scene.addCamera(
@@ -95,18 +101,20 @@ struct MainView: View {
         )
         scene.addLight(type: .ambient, color: Vector3(0.2, 0.25, 0.3), intensity: 0.35)
 
-        let cube = scene.addMesh(
-            name: "Cube",
-            mesh: Primitives.cube(),
-            material: BasicMaterial(color: Vector3(1, 0.5, 0)),
-            position: Vector3(0, 0.5, 0)
-        )
-        cube.addComponent(RotationComponent(speed: Vector3(0.5, 1.0, 0.0)))
+        if let loadedCube {
+            let cube = scene.addMesh(
+                name: "Loaded .hmesh Cube",
+                meshAsset: loadedCube,
+                material: .basic(BasicMaterialDescriptor(color: Vector3(1, 0.5, 0))),
+                position: Vector3(0, 0.5, 0)
+            )
+            cube.addComponent(RotationComponent(speed: Vector3(0.5, 1.0, 0.0)))
+        }
 
-        if let loadedMesh {
+        if let loadedTriangle {
             scene.addMesh(
                 name: "Loaded .hmesh Triangle",
-                meshAsset: loadedMesh,
+                meshAsset: loadedTriangle,
                 material: .basic(
                     BasicMaterialDescriptor(
                         color: Vector3(1, 1, 1),
