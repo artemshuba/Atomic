@@ -11,7 +11,8 @@ import HardcoreEngine
 struct MainView: View {
     @State private var runtime: EngineRuntime?
     @State private var viewerControls: InteriorViewerControls?
-    @State private var isInspectorPresented = true
+    @State private var selectedNode: Node?
+    @State private var isInspectorPresented = false
     @State private var showsRendererStats = true
     @State private var initializationError: String?
 
@@ -34,6 +35,20 @@ struct MainView: View {
                 .padding()
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
             }
+
+            if let viewerControls {
+                SelectionStateObserver(controls: viewerControls) { node in
+                    let previousID = selectedNode.map(ObjectIdentifier.init)
+                    let nextID = node.map(ObjectIdentifier.init)
+
+                    selectedNode = node
+                    if node == nil {
+                        isInspectorPresented = false
+                    } else if previousID != nextID {
+                        isInspectorPresented = true
+                    }
+                }
+            }
         }
         .toolbar {
             ToolbarItemGroup {
@@ -50,9 +65,10 @@ struct MainView: View {
                     Label("Inspector", systemImage: "sidebar.right")
                 }
                 .help(isInspectorPresented ? "Hide inspector" : "Show inspector")
+                .disabled(selectedNode == nil)
             }
         }
-        .inspector(isPresented: $isInspectorPresented) {
+        .inspector(isPresented: inspectorPresentationBinding) {
             if let viewerControls {
                 SelectionTransformInspector(controls: viewerControls)
             } else {
@@ -97,11 +113,24 @@ struct MainView: View {
                 try await runtime.loadAndSetScene(at: sceneURL) { scene, _ in
                     viewerControls = InteriorDemoScene.addViewerControls(to: scene)
                 }
+                selectedNode = nil
+                isInspectorPresented = false
             } catch {
                 initializationError = "Failed to load demo scene: \(error)"
                 print(initializationError ?? "")
             }
         }
+    }
+
+    private var inspectorPresentationBinding: Binding<Bool> {
+        Binding(
+            get: {
+                isInspectorPresented && selectedNode != nil
+            },
+            set: { newValue in
+                isInspectorPresented = newValue
+            }
+        )
     }
 }
 
@@ -109,10 +138,6 @@ private struct SelectionTransformInspector: View {
     let controls: InteriorViewerControls
 
     @State private var baselineTransforms: [ObjectIdentifier: TransformSnapshot] = [:]
-
-    private let moveStep: Float = 0.25
-    private let verticalStep: Float = 0.1
-    private let rotationStep: Float = .pi / 12
 
     var body: some View {
         TimelineView(.periodic(from: .now, by: 0.15)) { _ in
@@ -128,7 +153,10 @@ private struct SelectionTransformInspector: View {
                     }
 
                     if let selectedNode {
-                        transformReadout(for: selectedNode)
+                        LabeledContent("Bounds Center") {
+                            Text(formatVector(controls.selection.selectedFocusPoint ?? selectedNode.worldPosition))
+                                .monospacedDigit()
+                        }
                     }
                 }
 
@@ -145,30 +173,29 @@ private struct SelectionTransformInspector: View {
                         Spacer()
                     }
 
-                    VStack(alignment: .leading, spacing: 8) {
-                        Text("Move")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
+                    if selectedNode != nil {
+                        TransformVectorFields(
+                            title: "Position",
+                            x: positionBinding(axis: \.x),
+                            y: positionBinding(axis: \.y),
+                            z: positionBinding(axis: \.z)
+                        )
 
-                        movementPad
+                        TransformVectorFields(
+                            title: "Rotation",
+                            x: rotationDegreesBinding(axis: \.x),
+                            y: rotationDegreesBinding(axis: \.y),
+                            z: rotationDegreesBinding(axis: \.z),
+                            valueSuffix: "°"
+                        )
+
+                        TransformVectorFields(
+                            title: "Scale",
+                            x: scaleBinding(axis: \.x),
+                            y: scaleBinding(axis: \.y),
+                            z: scaleBinding(axis: \.z)
+                        )
                     }
-                    .disabled(selectedNode == nil)
-
-                    VStack(alignment: .leading, spacing: 8) {
-                        Text("Rotate")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-
-                        HStack(spacing: 8) {
-                            iconButton(systemImage: "arrow.counterclockwise") {
-                                rotateSelectedNodeY(by: -rotationStep)
-                            }
-                            iconButton(systemImage: "arrow.clockwise") {
-                                rotateSelectedNodeY(by: rotationStep)
-                            }
-                        }
-                    }
-                    .disabled(selectedNode == nil)
                 }
             }
             .formStyle(.grouped)
@@ -181,96 +208,56 @@ private struct SelectionTransformInspector: View {
         }
     }
 
-    private var movementPad: some View {
-        Grid(horizontalSpacing: 8, verticalSpacing: 8) {
-            GridRow {
-                Spacer()
-                labeledButton("Z-") {
-                    translateSelectedNode(by: Vector3(0, 0, -moveStep))
-                }
-                Spacer()
-            }
+    private func positionBinding(axis: WritableKeyPath<Vector3, Float>) -> Binding<Float> {
+        Binding(
+            get: {
+                controls.selection.selectedNode?.position[keyPath: axis] ?? 0
+            },
+            set: { value in
+                guard let node = controls.selection.selectedNode else { return }
+                captureBaselineIfNeeded(for: node)
 
-            GridRow {
-                labeledButton("X-") {
-                    translateSelectedNode(by: Vector3(-moveStep, 0, 0))
-                }
-                labeledIconButton("Y+", systemImage: "arrow.up") {
-                    translateSelectedNode(by: Vector3(0, verticalStep, 0))
-                }
-                labeledButton("X+") {
-                    translateSelectedNode(by: Vector3(moveStep, 0, 0))
-                }
+                var position = node.position
+                position[keyPath: axis] = value
+                node.position = position
+                controls.selection.refreshSelectionBounds(focusCamera: true)
             }
-
-            GridRow {
-                Spacer()
-                labeledButton("Z+") {
-                    translateSelectedNode(by: Vector3(0, 0, moveStep))
-                }
-                Spacer()
-            }
-
-            GridRow {
-                Spacer()
-                labeledIconButton("Y-", systemImage: "arrow.down") {
-                    translateSelectedNode(by: Vector3(0, -verticalStep, 0))
-                }
-                Spacer()
-            }
-        }
+        )
     }
 
-    private func transformReadout(for node: Node) -> some View {
-        Group {
-            LabeledContent("Position") {
-                Text("\(format(node.position.x)), \(format(node.position.y)), \(format(node.position.z))")
-                    .monospacedDigit()
+    private func rotationDegreesBinding(axis: WritableKeyPath<Vector3, Float>) -> Binding<Float> {
+        Binding(
+            get: {
+                guard let rotation = controls.selection.selectedNode?.rotation else { return 0 }
+                return radiansToDegrees(rotation[keyPath: axis])
+            },
+            set: { value in
+                guard let node = controls.selection.selectedNode else { return }
+                captureBaselineIfNeeded(for: node)
+
+                var rotation = node.rotation
+                rotation[keyPath: axis] = degreesToRadians(value)
+                node.rotation = rotation
+                controls.selection.refreshSelectionBounds(focusCamera: true)
             }
-            LabeledContent("Rotation Y") {
-                Text("\(format(radiansToDegrees(node.rotation.y)))°")
-                    .monospacedDigit()
+        )
+    }
+
+    private func scaleBinding(axis: WritableKeyPath<Vector3, Float>) -> Binding<Float> {
+        Binding(
+            get: {
+                controls.selection.selectedNode?.scale[keyPath: axis] ?? 1
+            },
+            set: { value in
+                guard let node = controls.selection.selectedNode else { return }
+                captureBaselineIfNeeded(for: node)
+
+                var scale = node.scale
+                scale[keyPath: axis] = max(0.001, value)
+                node.scale = scale
+                controls.selection.refreshSelectionBounds(focusCamera: true)
             }
-        }
-    }
-
-    private func labeledButton(_ title: String, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            Text(title)
-                .frame(width: 48)
-        }
-        .help(title)
-    }
-
-    private func labeledIconButton(_ title: String, systemImage: String, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            Label(title, systemImage: systemImage)
-                .labelStyle(.titleAndIcon)
-                .frame(width: 58)
-        }
-        .help(title)
-    }
-
-    private func iconButton(systemImage: String, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            Image(systemName: systemImage)
-                .frame(width: 42)
-        }
-        .help(systemImage == "arrow.clockwise" ? "Rotate Y clockwise" : "Rotate Y counterclockwise")
-    }
-
-    private func translateSelectedNode(by delta: Vector3) {
-        guard let node = controls.selection.selectedNode else { return }
-        captureBaselineIfNeeded(for: node)
-        node.position = node.position + delta
-        controls.selection.refreshSelectionBounds(focusCamera: true)
-    }
-
-    private func rotateSelectedNodeY(by delta: Float) {
-        guard let node = controls.selection.selectedNode else { return }
-        captureBaselineIfNeeded(for: node)
-        node.rotation = Vector3(node.rotation.x, node.rotation.y + delta, node.rotation.z)
-        controls.selection.refreshSelectionBounds(focusCamera: true)
+        )
     }
 
     private func resetSelectedNode() {
@@ -290,12 +277,91 @@ private struct SelectionTransformInspector: View {
         baselineTransforms[nodeID] = TransformSnapshot(node: node)
     }
 
+    private func formatVector(_ value: Vector3) -> String {
+        "\(format(value.x)), \(format(value.y)), \(format(value.z))"
+    }
+
     private func format(_ value: Float) -> String {
         String(format: "%.2f", value)
     }
 
     private func radiansToDegrees(_ value: Float) -> Float {
         value * 180 / .pi
+    }
+
+    private func degreesToRadians(_ value: Float) -> Float {
+        value * .pi / 180
+    }
+}
+
+private struct SelectionStateObserver: View {
+    let controls: InteriorViewerControls
+    let onSelectionChange: (Node?) -> Void
+
+    var body: some View {
+        TimelineView(.periodic(from: .now, by: 0.15)) { _ in
+            let selectedNode = controls.selection.selectedNode
+            let selectedNodeID = selectedNode.map(ObjectIdentifier.init)
+
+            Color.clear
+                .frame(width: 0, height: 0)
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
+                .onAppear {
+                    onSelectionChange(selectedNode)
+                }
+                .onChange(of: selectedNodeID) { _, _ in
+                    onSelectionChange(selectedNode)
+                }
+        }
+    }
+}
+
+private struct TransformVectorFields: View {
+    let title: String
+    @Binding var x: Float
+    @Binding var y: Float
+    @Binding var z: Float
+    var valueSuffix = ""
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(title)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+
+            Grid(horizontalSpacing: 8, verticalSpacing: 8) {
+                GridRow {
+                    axisField("X", value: $x)
+                    axisField("Y", value: $y)
+                    axisField("Z", value: $z)
+                }
+            }
+        }
+    }
+
+    private func axisField(_ label: String, value: Binding<Float>) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text(label)
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+
+            HStack(spacing: 2) {
+                TextField(
+                    label,
+                    value: value,
+                    format: .number.precision(.fractionLength(2))
+                )
+                .textFieldStyle(.roundedBorder)
+                .monospacedDigit()
+                .frame(minWidth: 64)
+
+                if !valueSuffix.isEmpty {
+                    Text(valueSuffix)
+                        .foregroundStyle(.secondary)
+                }
+            }
+        }
     }
 }
 
