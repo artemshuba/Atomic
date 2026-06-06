@@ -68,6 +68,7 @@ public final class MetalRenderer: @MainActor Renderer {
     private weak var view: MTKView?
     private var time: Float = 0.0
     private var meshBufferCache: [UUID: GPUMeshBuffers] = [:]
+    private var meshBufferCacheIndex = MeshBufferCacheIndex()
     private var textureResourceCache: [TextureReference: MTLTexture] = [:]
     private var failedTextureReferences: Set<TextureReference> = []
     private var previousFrameStartTime: CFTimeInterval?
@@ -153,6 +154,7 @@ public final class MetalRenderer: @MainActor Renderer {
 
     public func clearResourceCache() {
         meshBufferCache.removeAll()
+        meshBufferCacheIndex.removeAll()
         textureResourceCache.removeAll()
         failedTextureReferences.removeAll()
         stats.meshBufferCacheCount = 0
@@ -167,8 +169,8 @@ public final class MetalRenderer: @MainActor Renderer {
         var frameStats = RendererStats(frameIndex: stats.frameIndex + 1, framesPerSecond: framesPerSecond)
         defer {
             frameStats.cpuFrameTimeSeconds = CACurrentMediaTime() - frameStart
-            frameStats.meshBufferCacheCount = meshBufferCache.count
-            frameStats.meshBufferMemoryByteCount = meshBufferMemoryByteCount()
+            frameStats.meshBufferCacheCount = meshBufferCacheIndex.count
+            frameStats.meshBufferMemoryByteCount = meshBufferCacheIndex.memoryByteCount
             frameStats.textureResourceCacheCount = textureResourceCache.count
             frameStats.textureResourceMemoryByteCount = textureResourceMemoryByteCount()
             stats = frameStats
@@ -449,12 +451,9 @@ public final class MetalRenderer: @MainActor Renderer {
             memoryByteCount: vertexBuffer.length + (indexBuffer?.length ?? 0)
         )
         meshBufferCache[mesh.id] = buffers
+        meshBufferCacheIndex.insert(mesh.id, memoryByteCount: buffers.memoryByteCount)
         stats.meshUploadCount += 1
         return buffers
-    }
-
-    private func meshBufferMemoryByteCount() -> Int {
-        meshBufferCache.values.reduce(0) { $0 + $1.memoryByteCount }
     }
 
     private func textureResourceMemoryByteCount() -> Int {
@@ -462,7 +461,10 @@ public final class MetalRenderer: @MainActor Renderer {
     }
 
     private func pruneMeshBufferCache(retaining activeMeshIDs: Set<UUID>) {
-        meshBufferCache = meshBufferCache.filter { activeMeshIDs.contains($0.key) }
+        let staleIDs = meshBufferCacheIndex.prune(retaining: activeMeshIDs)
+        for id in staleIDs {
+            meshBufferCache.removeValue(forKey: id)
+        }
     }
 
     private func collectLights(in scene: Scene) -> (lights: [GPULight], ambient: SIMD3<Float>) {
