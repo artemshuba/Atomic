@@ -7,24 +7,39 @@
 
 import Foundation
 
-public protocol Material {}
+public enum MaterialCullMode: String, Sendable, Equatable {
+    case none
+    case front
+    case back
+}
+
+public protocol Material {
+    var cullMode: MaterialCullMode { get }
+}
+
+public extension Material {
+    var cullMode: MaterialCullMode { .back }
+}
 
 public class BasicMaterial: Material {
     public var color: Vector3
     public var isEmissive: Bool
     public var lightingEnabled: Bool
     public var usesVertexColor: Bool
+    public var cullMode: MaterialCullMode
     
     public init(
         color: Vector3 = Vector3(1, 1, 1),
         isEmissive: Bool = false,
         lightingEnabled: Bool = true,
-        usesVertexColor: Bool = false
+        usesVertexColor: Bool = false,
+        cullMode: MaterialCullMode = .back
     ) {
         self.color = color
         self.isEmissive = isEmissive
         self.lightingEnabled = lightingEnabled
         self.usesVertexColor = usesVertexColor
+        self.cullMode = cullMode
     }
 }
 
@@ -78,18 +93,21 @@ public class TextureMaterial: Material {
     public var specularTexture: TextureReference?
     public var normalTexture: TextureReference?
     public var lightingEnabled: Bool
+    public var cullMode: MaterialCullMode
     
     public init(
         color: Vector3 = Vector3(1, 1, 1),
         diffuse: TextureReference? = nil,
         specular: TextureReference? = nil,
         normal: TextureReference? = nil,
-        lightingEnabled: Bool = true
+        lightingEnabled: Bool = true,
+        cullMode: MaterialCullMode = .back
     ) {
         self.color = color
         self.diffuseTexture = diffuse
         self.specularTexture = specular
         self.normalTexture = normal
         self.lightingEnabled = lightingEnabled
+        self.cullMode = cullMode
     }
 }

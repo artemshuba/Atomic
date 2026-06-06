@@ -23,4 +23,15 @@ final class MaterialTests: XCTestCase {
         XCTAssertEqual(material.normalTexture, normal)
         XCTAssertFalse(material.lightingEnabled)
     }
+
+    func testMaterialsDefaultToBackfaceCulling() {
+        XCTAssertEqual(BasicMaterial().cullMode, .back)
+        XCTAssertEqual(TextureMaterial().cullMode, .back)
+    }
+
+    func testBasicMaterialStoresCullMode() {
+        let material = BasicMaterial(cullMode: .none)
+
+        XCTAssertEqual(material.cullMode, .none)
+    }
 }

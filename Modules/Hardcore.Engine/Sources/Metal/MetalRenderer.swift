@@ -284,6 +284,7 @@ public final class MetalRenderer: @MainActor Renderer {
         let mesh = component.mesh
         guard !mesh.vertices.isEmpty else { return }
         
+        encoder.setCullMode(metalCullMode(for: component.material?.cullMode ?? .back))
         bindMaterial(component.material, encoder: encoder, stats: &stats)
         
         let modelMatrix = toSIMD(node.worldMatrix)
@@ -355,6 +356,17 @@ public final class MetalRenderer: @MainActor Renderer {
     private func bindDefaultMaterial(encoder: MTLRenderCommandEncoder) {
         var uniforms = MaterialUniforms.surface()
         encoder.setFragmentBytes(&uniforms, length: MemoryLayout<MaterialUniforms>.stride, index: 0)
+    }
+
+    private func metalCullMode(for mode: MaterialCullMode) -> MTLCullMode {
+        switch mode {
+        case .none:
+            return .none
+        case .front:
+            return .front
+        case .back:
+            return .back
+        }
     }
 
     private func resolveTexture(_ reference: TextureReference?, stats: inout RendererStats) -> MTLTexture? {

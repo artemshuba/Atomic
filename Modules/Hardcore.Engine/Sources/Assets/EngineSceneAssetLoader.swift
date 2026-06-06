@@ -6,6 +6,7 @@ public enum EngineSceneAssetLoaderError: Error, Equatable, Sendable {
     case invalidMeshSource(path: String, name: String?)
     case unsupportedLightType(path: String, type: String, name: String?)
     case unsupportedMaterialType(path: String, type: String, name: String?)
+    case unsupportedMaterialCullMode(path: String, mode: String, name: String?)
     case unsupportedProceduralType(path: String, type: String, name: String?)
     case loadedUnexpectedAssetKind(path: String, url: URL)
 }
@@ -250,11 +251,14 @@ private struct EngineSceneMaterialFile: Decodable {
     var isEmissive: Bool?
     var lightingEnabled: Bool?
     var usesVertexColor: Bool?
+    var cullMode: String?
     var diffuseTexture: String?
     var specularTexture: String?
     var normalTexture: String?
 
     func makeMaterial(baseURL: URL, path: String, ownerName: String?) throws -> MaterialAsset {
+        let materialCullMode = try makeCullMode(path: "\(path).cullMode", ownerName: ownerName)
+
         switch type ?? "basic" {
         case "basic":
             return try .basic(
@@ -262,7 +266,8 @@ private struct EngineSceneMaterialFile: Decodable {
                     color: color?.makeVector(path: "\(path).color") ?? Vector3(1, 1, 1),
                     isEmissive: isEmissive ?? false,
                     lightingEnabled: lightingEnabled ?? true,
-                    usesVertexColor: usesVertexColor ?? false
+                    usesVertexColor: usesVertexColor ?? false,
+                    cullMode: materialCullMode
                 )
             )
         case "textured":
@@ -272,7 +277,8 @@ private struct EngineSceneMaterialFile: Decodable {
                     diffuseTexture: makeTextureReference(diffuseTexture, baseURL: baseURL),
                     specularTexture: makeTextureReference(specularTexture, baseURL: baseURL),
                     normalTexture: makeTextureReference(normalTexture, baseURL: baseURL),
-                    lightingEnabled: lightingEnabled ?? true
+                    lightingEnabled: lightingEnabled ?? true,
+                    cullMode: materialCullMode
                 )
             )
         case let value:
@@ -282,6 +288,18 @@ private struct EngineSceneMaterialFile: Decodable {
                 name: ownerName
             )
         }
+    }
+
+    private func makeCullMode(path: String, ownerName: String?) throws -> MaterialCullMode {
+        guard let cullMode else { return .back }
+        guard let mode = MaterialCullMode(rawValue: cullMode) else {
+            throw EngineSceneAssetLoaderError.unsupportedMaterialCullMode(
+                path: path,
+                mode: cullMode,
+                name: ownerName
+            )
+        }
+        return mode
     }
 
     private func makeTextureReference(_ path: String?, baseURL: URL) -> TextureReference? {

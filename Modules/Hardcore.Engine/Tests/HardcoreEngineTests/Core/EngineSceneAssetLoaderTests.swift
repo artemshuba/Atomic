@@ -49,6 +49,7 @@ final class EngineSceneAssetLoaderTests: XCTestCase {
         }
         XCTAssertEqual(descriptor.color.x, 0.25, accuracy: 0.001)
         XCTAssertFalse(descriptor.lightingEnabled)
+        XCTAssertEqual(descriptor.cullMode, .none)
     }
 
     func testAssemblesLoadedSceneAssetIntoRuntimeScene() async throws {
@@ -225,6 +226,18 @@ final class EngineSceneAssetLoaderTests: XCTestCase {
         }
     }
 
+    func testReportsPathForUnsupportedMaterialCullMode() async throws {
+        do {
+            _ = try await loadSceneAsset(Self.unsupportedMaterialCullModeSceneJSON)
+            XCTFail("Expected unsupported material cull mode error")
+        } catch let error as EngineSceneAssetLoaderError {
+            XCTAssertEqual(
+                error,
+                .unsupportedMaterialCullMode(path: "meshes[0].material.cullMode", mode: "both", name: "Bad Cull")
+            )
+        }
+    }
+
     func testReportsPathForUnsupportedLightType() async throws {
         do {
             _ = try await loadSceneAsset(Self.unsupportedLightSceneJSON)
@@ -311,7 +324,8 @@ final class EngineSceneAssetLoaderTests: XCTestCase {
           "material": {
             "type": "basic",
             "color": [0.25, 0.5, 0.75],
-            "lightingEnabled": false
+            "lightingEnabled": false,
+            "cullMode": "none"
           }
         }
       ]
@@ -449,6 +463,18 @@ final class EngineSceneAssetLoaderTests: XCTestCase {
           "name": "Bad Material",
           "procedural": { "type": "cube" },
           "material": { "type": "toon" }
+        }
+      ]
+    }
+    """
+
+    private static let unsupportedMaterialCullModeSceneJSON = """
+    {
+      "meshes": [
+        {
+          "name": "Bad Cull",
+          "procedural": { "type": "cube" },
+          "material": { "type": "basic", "cullMode": "both" }
         }
       ]
     }

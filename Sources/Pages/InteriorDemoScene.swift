@@ -40,7 +40,8 @@ enum InteriorDemoScene {
                 color: Vector3(1, 1, 1),
                 isEmissive: true,
                 lightingEnabled: false,
-                usesVertexColor: true
+                usesVertexColor: true,
+                cullMode: .none
             ),
             position: Vector3(0, 0.018, 0),
             isPickable: false

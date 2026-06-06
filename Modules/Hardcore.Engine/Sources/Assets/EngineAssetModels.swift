@@ -31,7 +31,8 @@ public enum MaterialAsset: Sendable {
                 color: descriptor.color,
                 isEmissive: descriptor.isEmissive,
                 lightingEnabled: descriptor.lightingEnabled,
-                usesVertexColor: descriptor.usesVertexColor
+                usesVertexColor: descriptor.usesVertexColor,
+                cullMode: descriptor.cullMode
             )
         case .textured(let descriptor):
             return TextureMaterial(
@@ -39,7 +40,8 @@ public enum MaterialAsset: Sendable {
                 diffuse: descriptor.diffuseTexture,
                 specular: descriptor.specularTexture,
                 normal: descriptor.normalTexture,
-                lightingEnabled: descriptor.lightingEnabled
+                lightingEnabled: descriptor.lightingEnabled,
+                cullMode: descriptor.cullMode
             )
         }
     }
@@ -50,17 +52,20 @@ public struct BasicMaterialDescriptor: Sendable {
     public var isEmissive: Bool
     public var lightingEnabled: Bool
     public var usesVertexColor: Bool
+    public var cullMode: MaterialCullMode
 
     public init(
         color: Vector3 = Vector3(1, 1, 1),
         isEmissive: Bool = false,
         lightingEnabled: Bool = true,
-        usesVertexColor: Bool = false
+        usesVertexColor: Bool = false,
+        cullMode: MaterialCullMode = .back
     ) {
         self.color = color
         self.isEmissive = isEmissive
         self.lightingEnabled = lightingEnabled
         self.usesVertexColor = usesVertexColor
+        self.cullMode = cullMode
     }
 }
 
@@ -70,19 +75,22 @@ public struct TextureMaterialDescriptor: Sendable {
     public var specularTexture: TextureReference?
     public var normalTexture: TextureReference?
     public var lightingEnabled: Bool
+    public var cullMode: MaterialCullMode
 
     public init(
         color: Vector3 = Vector3(1, 1, 1),
         diffuseTexture: TextureReference? = nil,
         specularTexture: TextureReference? = nil,
         normalTexture: TextureReference? = nil,
-        lightingEnabled: Bool = true
+        lightingEnabled: Bool = true,
+        cullMode: MaterialCullMode = .back
     ) {
         self.color = color
         self.diffuseTexture = diffuseTexture
         self.specularTexture = specularTexture
         self.normalTexture = normalTexture
         self.lightingEnabled = lightingEnabled
+        self.cullMode = cullMode
     }
 }
 

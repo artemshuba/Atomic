@@ -173,7 +173,7 @@ public enum Primitives {
         var vertices: [Vertex] = []
         var indices: [UInt16] = []
         vertices.reserveCapacity((divisions + 1) * 8)
-        indices.reserveCapacity((divisions + 1) * 24)
+        indices.reserveCapacity((divisions + 1) * 12)
 
         for index in 0...divisions {
             let offset = -halfSize + Float(index) * step
@@ -223,11 +223,6 @@ public enum Primitives {
         vertices.append(Vertex(position: end + perpendicular, color: color, normal: normal, uv: Vector2(1, 0)))
         vertices.append(Vertex(position: end - perpendicular, color: color, normal: normal, uv: Vector2(1, 1)))
         vertices.append(Vertex(position: start - perpendicular, color: color, normal: normal, uv: Vector2(0, 1)))
-        indices.append(contentsOf: [
-            base, base + 1, base + 2,
-            base, base + 2, base + 3,
-            base, base + 2, base + 1,
-            base, base + 3, base + 2,
-        ])
+        indices.append(contentsOf: [base, base + 1, base + 2, base, base + 2, base + 3])
     }
 }

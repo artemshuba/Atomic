@@ -26,7 +26,8 @@ final class EngineAssetModelTests: XCTestCase {
                 color: Vector3(0.2, 0.3, 0.4),
                 isEmissive: true,
                 lightingEnabled: false,
-                usesVertexColor: true
+                usesVertexColor: true,
+                cullMode: .none
             )
         )
 
@@ -38,6 +39,7 @@ final class EngineAssetModelTests: XCTestCase {
         XCTAssertTrue(material.isEmissive)
         XCTAssertFalse(material.lightingEnabled)
         XCTAssertTrue(material.usesVertexColor)
+        XCTAssertEqual(material.cullMode, .none)
     }
 
     func testTextureMaterialAssetConvertsToRuntimeMaterial() throws {
@@ -46,7 +48,8 @@ final class EngineAssetModelTests: XCTestCase {
             TextureMaterialDescriptor(
                 color: Vector3(0.8, 0.7, 0.6),
                 diffuseTexture: diffuse,
-                lightingEnabled: false
+                lightingEnabled: false,
+                cullMode: .front
             )
         )
 
@@ -59,6 +62,7 @@ final class EngineAssetModelTests: XCTestCase {
         XCTAssertNil(material.specularTexture)
         XCTAssertNil(material.normalTexture)
         XCTAssertFalse(material.lightingEnabled)
+        XCTAssertEqual(material.cullMode, .front)
     }
 
     func testSceneAssetStoresNativeMeshEntriesWithoutRuntimeNodes() {

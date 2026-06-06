@@ -16,7 +16,7 @@ final class HardcoreEngineTests: XCTestCase {
         let grid = Primitives.grid(size: 2, divisions: 2, lineWidth: 0.05)
 
         XCTAssertEqual(grid.vertices.count, 24)
-        XCTAssertEqual(grid.indices.count, 72)
+        XCTAssertEqual(grid.indices.count, 36)
         XCTAssertTrue(grid.vertices.allSatisfy { $0.position.y == 0 })
     }
 
