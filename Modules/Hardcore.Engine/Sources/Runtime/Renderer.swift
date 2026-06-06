@@ -32,6 +32,7 @@ public struct RendererStats: Equatable, Sendable {
     public var cpuFrameTimeSeconds: Double
     public var visitedNodeCount: Int
     public var drawCallCount: Int
+    public var culledMeshCount: Int
     public var drawnVertexCount: Int
     public var drawnTriangleCount: Int
     public var sceneVertexCount: Int
@@ -60,6 +61,7 @@ public struct RendererStats: Equatable, Sendable {
         cpuFrameTimeSeconds: Double = 0,
         visitedNodeCount: Int = 0,
         drawCallCount: Int = 0,
+        culledMeshCount: Int = 0,
         drawnVertexCount: Int = 0,
         drawnTriangleCount: Int = 0,
         sceneVertexCount: Int = 0,
@@ -83,6 +85,7 @@ public struct RendererStats: Equatable, Sendable {
         self.cpuFrameTimeSeconds = cpuFrameTimeSeconds
         self.visitedNodeCount = visitedNodeCount
         self.drawCallCount = drawCallCount
+        self.culledMeshCount = culledMeshCount
         self.drawnVertexCount = drawnVertexCount
         self.drawnTriangleCount = drawnTriangleCount
         self.sceneVertexCount = sceneVertexCount

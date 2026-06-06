@@ -221,6 +221,7 @@ public final class MetalRenderer: @MainActor Renderer {
         let p = toSIMD(camera.projectionMatrix)
         let v = toSIMD(camera.viewMatrix)
         let vp = p * v
+        let cullingFrustum = Frustum(viewProjectionMatrix: camera.projectionMatrix * camera.viewMatrix)
         let cameraPosition = cameraNode.worldPosition
         let lighting = collectLights(in: scene)
         frameStats.lightCount = lighting.lights.count
@@ -255,7 +256,11 @@ public final class MetalRenderer: @MainActor Renderer {
             if let meshComponent = node.getComponent(MeshComponent.self) {
                 activeMeshIDs.insert(meshComponent.mesh.id)
                 recordSceneGeometry(for: meshComponent.mesh, stats: &frameStats)
-                drawMesh(component: meshComponent, encoder: enc, stats: &frameStats)
+                if isCulled(meshComponent, by: cullingFrustum) {
+                    frameStats.culledMeshCount += 1
+                } else {
+                    drawMesh(component: meshComponent, encoder: enc, stats: &frameStats)
+                }
             }
             
             stack.append(contentsOf: node.children)
@@ -315,6 +320,16 @@ public final class MetalRenderer: @MainActor Renderer {
         stats.drawCallCount += 1
         stats.drawnVertexCount += mesh.vertices.count
         stats.drawnTriangleCount += triangleCount(for: mesh)
+    }
+
+    private func isCulled(_ component: MeshComponent, by frustum: Frustum) -> Bool {
+        guard let node = component.node,
+              let localBounds = component.mesh.bounds else {
+            return false
+        }
+
+        let worldBounds = localBounds.transformed(by: node.worldMatrix)
+        return !frustum.intersects(worldBounds)
     }
 
     private func recordSceneGeometry(for mesh: Mesh, stats: inout RendererStats) {

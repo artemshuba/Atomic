@@ -390,6 +390,7 @@ private struct RendererStatsOverlay: View {
                 statRow("FPS", formatFramesPerSecond(stats.framesPerSecond))
                 statRow("CPU", formatMilliseconds(stats.cpuFrameTimeSeconds))
                 statRow("Draws", "\(stats.drawCallCount)")
+                statRow("Culled", "\(stats.culledMeshCount)")
                 statRow("Draw V/T", "\(stats.drawnVertexCount)/\(stats.drawnTriangleCount)")
                 statRow("Scene V/T", "\(stats.sceneVertexCount)/\(stats.sceneTriangleCount)")
                 statRow("Nodes", "\(stats.visitedNodeCount)")

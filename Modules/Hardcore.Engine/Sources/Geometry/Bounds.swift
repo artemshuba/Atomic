@@ -23,6 +23,19 @@ public struct AxisAlignedBoundingBox: Sendable {
         (min + max) * 0.5
     }
 
+    public var corners: [Vector3] {
+        [
+            Vector3(min.x, min.y, min.z),
+            Vector3(max.x, min.y, min.z),
+            Vector3(min.x, max.y, min.z),
+            Vector3(max.x, max.y, min.z),
+            Vector3(min.x, min.y, max.z),
+            Vector3(max.x, min.y, max.z),
+            Vector3(min.x, max.y, max.z),
+            Vector3(max.x, max.y, max.z)
+        ]
+    }
+
     public static func enclosing(vertices: [Vertex]) -> AxisAlignedBoundingBox? {
         guard let first = vertices.first else { return nil }
         var minimum = first.position
@@ -45,17 +58,6 @@ public struct AxisAlignedBoundingBox: Sendable {
     }
 
     public func transformed(by matrix: Matrix4x4) -> AxisAlignedBoundingBox {
-        let corners = [
-            Vector3(min.x, min.y, min.z),
-            Vector3(max.x, min.y, min.z),
-            Vector3(min.x, max.y, min.z),
-            Vector3(max.x, max.y, min.z),
-            Vector3(min.x, min.y, max.z),
-            Vector3(max.x, min.y, max.z),
-            Vector3(min.x, max.y, max.z),
-            Vector3(max.x, max.y, max.z)
-        ]
-
         let transformedCorners = corners.map { corner -> Vector3 in
             let point = matrix * Vector4(corner.x, corner.y, corner.z, 1)
             return Vector3(point.x, point.y, point.z)

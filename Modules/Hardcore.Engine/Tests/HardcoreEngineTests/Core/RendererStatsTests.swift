@@ -12,6 +12,7 @@ final class RendererStatsTests: XCTestCase {
         XCTAssertEqual(stats.framesPerSecond, 0)
         XCTAssertEqual(stats.cpuFrameTimeSeconds, 0)
         XCTAssertEqual(stats.drawCallCount, 0)
+        XCTAssertEqual(stats.culledMeshCount, 0)
         XCTAssertEqual(stats.drawnVertexCount, 0)
         XCTAssertEqual(stats.drawnTriangleCount, 0)
         XCTAssertEqual(stats.sceneVertexCount, 0)
@@ -40,6 +41,7 @@ final class RendererStatsTests: XCTestCase {
             cpuFrameTimeSeconds: 0.001,
             visitedNodeCount: 4,
             drawCallCount: 2,
+            culledMeshCount: 3,
             drawnVertexCount: 24,
             drawnTriangleCount: 12,
             sceneVertexCount: 30,
@@ -62,6 +64,7 @@ final class RendererStatsTests: XCTestCase {
         XCTAssertTrue(erased.stats.didRenderFrame)
         XCTAssertEqual(erased.stats.framesPerSecond, 60)
         XCTAssertEqual(erased.stats.drawCallCount, 2)
+        XCTAssertEqual(erased.stats.culledMeshCount, 3)
         XCTAssertEqual(erased.stats.drawnVertexCount, 24)
         XCTAssertEqual(erased.stats.drawnTriangleCount, 12)
         XCTAssertEqual(erased.stats.sceneVertexCount, 30)

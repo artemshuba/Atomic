@@ -16,7 +16,7 @@ import simd
 /// - local model transform composition is `T * Rz * Ry * Rx * S`;
 /// - camera/world forward is local `-Z`, right is local `+X`, up is local `+Y`;
 /// - upload to Metal uses `simd_float4x4(rows:)` to preserve this layout.
-public struct Matrix4x4 {
+public struct Matrix4x4: Sendable {
     public var m: [Float] = Array(repeating: 0, count: 16)
     
     public init(_ m: [Float]) {
