@@ -1,0 +1,115 @@
+import MetalKit
+import XCTest
+@testable import AtomicFoundation
+
+@MainActor
+final class MaterialXMaterialAssetLoaderTests: XCTestCase {
+    func testLoadsStandardSurfaceTextureSetAsMaterialAsset() async throws {
+        let directory = try makeTemporaryDirectory()
+        let materialURL = directory.appendingPathComponent("wood.mtlx")
+        try Data(Self.materialX.utf8).write(to: materialURL)
+
+        let renderer = try XCTUnwrap(MaterialXStubRenderer())
+        let registry = AssetRegistry(loaders: [MaterialXMaterialAssetLoader()])
+        let context = AssetLoadingContext(renderer: renderer, registry: registry)
+
+        let asset = try await registry.load(
+            AssetLoadRequest(url: materialURL, requestedKind: .material),
+            context: context
+        )
+
+        guard case .material(.textured(let descriptor)) = asset else {
+            return XCTFail("Expected textured material asset")
+        }
+
+        XCTAssertEqual(descriptor.diffuseTexture?.url, directory.appendingPathComponent("wood_BaseColor.jpg").standardizedFileURL)
+        XCTAssertEqual(descriptor.diffuseTexture?.colorEncoding, .sRGB)
+        XCTAssertEqual(descriptor.normalTexture?.url, directory.appendingPathComponent("wood_Normal.png").standardizedFileURL)
+        XCTAssertEqual(descriptor.normalTexture?.colorEncoding, .linear)
+        XCTAssertEqual(descriptor.roughnessTexture?.url, directory.appendingPathComponent("wood_Roughness.jpg").standardizedFileURL)
+        XCTAssertEqual(descriptor.roughnessTexture?.colorEncoding, .linear)
+        XCTAssertEqual(descriptor.metallicTexture?.url, directory.appendingPathComponent("wood_Metallic.jpg").standardizedFileURL)
+        XCTAssertEqual(descriptor.metallicTexture?.colorEncoding, .linear)
+        XCTAssertEqual(descriptor.specularStrength, 1, accuracy: 0.001)
+        XCTAssertEqual(descriptor.roughness, 0.35, accuracy: 0.001)
+        XCTAssertEqual(descriptor.metallic, 0, accuracy: 0.001)
+    }
+
+    func testThrowsWhenMaterialXHasNoSupportedTextureInputs() async throws {
+        let directory = try makeTemporaryDirectory()
+        let materialURL = directory.appendingPathComponent("empty.mtlx")
+        try Data("<materialx version=\"1.38\"/>".utf8).write(to: materialURL)
+
+        let renderer = try XCTUnwrap(MaterialXStubRenderer())
+        let registry = AssetRegistry(loaders: [MaterialXMaterialAssetLoader()])
+        let context = AssetLoadingContext(renderer: renderer, registry: registry)
+
+        do {
+            _ = try await registry.load(
+                AssetLoadRequest(url: materialURL, requestedKind: .material),
+                context: context
+            )
+            XCTFail("Expected noSupportedMaterial error")
+        } catch let error as MaterialXMaterialAssetLoaderError {
+            XCTAssertEqual(error, .noSupportedMaterial(materialURL))
+        }
+    }
+
+    private func makeTemporaryDirectory() throws -> URL {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        return directory
+    }
+
+    static let materialX = """
+    <?xml version="1.0"?>
+    <materialx version="1.38">
+      <nodegraph name="Wood_NG">
+        <tiledimage name="BaseColor_Map" type="color3">
+          <input name="file" type="filename" value="wood_BaseColor.jpg" colorspace="srgb_texture"/>
+        </tiledimage>
+        <output name="BaseColor_Map_out" type="color3" nodename="BaseColor_Map"/>
+        <tiledimage name="Metallic_Map" type="float">
+          <input name="file" type="filename" value="wood_Metallic.jpg" colorspace="linear_texture"/>
+        </tiledimage>
+        <output name="Metallic_Map_out" type="float" nodename="Metallic_Map"/>
+        <tiledimage name="Normal_Map" type="vector3">
+          <input name="file" type="filename" value="wood_Normal.png" colorspace="srgb_texture"/>
+        </tiledimage>
+        <normalmap name="Normalmap" type="vector3">
+          <input name="in" type="vector3" nodename="Normal_Map"/>
+        </normalmap>
+        <output name="Normalmap_out" type="vector3" nodename="Normalmap"/>
+        <tiledimage name="Roughness_Map" type="float">
+          <input name="file" type="filename" value="wood_Roughness.jpg" colorspace="linear_texture"/>
+        </tiledimage>
+        <output name="Roughness_Map_out" type="float" nodename="Roughness_Map"/>
+      </nodegraph>
+      <standard_surface name="Wood" type="surfaceshader">
+        <input name="base_color" type="color3" nodegraph="Wood_NG" output="BaseColor_Map_out"/>
+        <input name="metalness" type="float" value="0" nodegraph="Wood_NG" output="Metallic_Map_out"/>
+        <input name="metalness" type="float" value="0"/>
+        <input name="specular" type="float" value="1"/>
+        <input name="specular_roughness" type="float" value="0.35" nodegraph="Wood_NG" output="Roughness_Map_out"/>
+        <input name="specular_roughness" type="float" value="0.35"/>
+        <input name="normal" type="vector3" nodegraph="Wood_NG" output="Normalmap_out"/>
+      </standard_surface>
+    </materialx>
+    """
+}
+
+@MainActor
+private final class MaterialXStubRenderer: Renderer {
+    let device: MTLDevice
+    var isWireframeModeEnabled = false
+
+    init?() {
+        guard let device = MTLCreateSystemDefaultDevice() else { return nil }
+        self.device = device
+    }
+
+    func attachTo(view: MTKView) throws {}
+    func updateDrawableSize(to size: CGSize) {}
+    func render(scene: Scene) {}
+}

@@ -190,6 +190,7 @@ struct MainView: View {
         do {
             let resources = AssetRegistry(loaders: [
                 EngineMeshAssetLoader(),
+                MaterialXMaterialAssetLoader(),
                 EngineSceneAssetLoader()
             ])
             let runtime = try EngineRuntime(resources: resources) { _ in

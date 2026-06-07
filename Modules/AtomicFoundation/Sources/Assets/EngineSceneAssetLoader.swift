@@ -295,11 +295,17 @@ private struct EngineSceneMeshFile: Decodable {
             proceduralMeshes: proceduralMeshes,
             proceduralCache: &proceduralCache
         )
+        let materialAsset = try await material?.makeMaterial(
+            baseURL: baseURL,
+            context: context,
+            path: "\(path).material",
+            ownerName: name
+        )
 
         return try SceneMeshAsset(
             name: name ?? defaultName,
             mesh: meshAsset,
-            material: material?.makeMaterial(baseURL: baseURL, path: "\(path).material", ownerName: name),
+            material: materialAsset,
             position: position?.makeVector(path: "\(path).position") ?? .zero,
             rotation: rotation?.makeVector(path: "\(path).rotation") ?? .zero,
             scale: scale?.makeVector(path: "\(path).scale") ?? Vector3(1, 1, 1)
@@ -411,6 +417,17 @@ private struct EngineSceneNodeFile: Decodable {
                 proceduralCache: &proceduralCache
             ))
         }
+        let materialAsset: MaterialAsset?
+        if meshAsset != nil {
+            materialAsset = try await material?.makeMaterial(
+                baseURL: baseURL,
+                context: context,
+                path: "\(path).material",
+                ownerName: name
+            )
+        } else {
+            materialAsset = nil
+        }
 
         return try SceneNodeAsset(
             name: name ?? defaultName,
@@ -418,7 +435,7 @@ private struct EngineSceneNodeFile: Decodable {
             rotation: rotation?.makeVector(path: "\(path).rotation") ?? .zero,
             scale: scale?.makeVector(path: "\(path).scale") ?? Vector3(1, 1, 1),
             mesh: meshAsset,
-            material: meshAsset == nil ? nil : material?.makeMaterial(baseURL: baseURL, path: "\(path).material", ownerName: name),
+            material: materialAsset,
             children: childNodes
         )
     }
@@ -496,6 +513,7 @@ private struct EngineSceneNodeFile: Decodable {
 }
 
 private struct EngineSceneMaterialFile: Decodable {
+    var asset: String?
     var type: String?
     var color: Vector3Value?
     var isEmissive: Bool?
@@ -512,7 +530,29 @@ private struct EngineSceneMaterialFile: Decodable {
     var roughnessTexture: String?
     var metallicTexture: String?
 
-    func makeMaterial(baseURL: URL, path: String, ownerName: String?) throws -> MaterialAsset {
+    @MainActor
+    func makeMaterial(
+        baseURL: URL,
+        context: AssetLoadingContext,
+        path: String,
+        ownerName: String?
+    ) async throws -> MaterialAsset {
+        if let asset {
+            let materialURL = baseURL
+                .appendingPathComponent(asset)
+                .standardizedFileURL
+            let loaded = try await context.registry.load(
+                AssetLoadRequest(url: materialURL, requestedKind: .material),
+                context: context
+            )
+
+            guard case .material(let materialAsset) = loaded else {
+                throw EngineSceneAssetLoaderError.loadedUnexpectedAssetKind(path: "\(path).asset", url: materialURL)
+            }
+
+            return materialAsset
+        }
+
         let materialCullMode = try makeCullMode(path: "\(path).cullMode", ownerName: ownerName)
 
         switch type ?? "basic" {

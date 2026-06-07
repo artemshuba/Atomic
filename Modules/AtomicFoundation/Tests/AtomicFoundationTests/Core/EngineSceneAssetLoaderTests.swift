@@ -239,6 +239,35 @@ final class EngineSceneAssetLoaderTests: XCTestCase {
         XCTAssertEqual(descriptor.metallicTexture?.colorEncoding, .linear)
     }
 
+    func testLoadsMaterialAssetReferenceThroughRegistry() async throws {
+        let directory = try makeTemporaryDirectory()
+        let sceneURL = directory.appendingPathComponent("external-material.hscene")
+        let materialURL = directory.appendingPathComponent("material.mtlx")
+        try Data(Self.externalMaterialSceneJSON.utf8).write(to: sceneURL)
+        try Data(MaterialXMaterialAssetLoaderTests.materialX.utf8).write(to: materialURL)
+
+        let renderer = try XCTUnwrap(SceneLoaderStubRenderer())
+        let runtime = try EngineRuntime(
+            renderer: renderer,
+            resources: AssetRegistry(loaders: [
+                MaterialXMaterialAssetLoader(),
+                EngineSceneAssetLoader()
+            ])
+        )
+
+        let sceneAsset = try await runtime.loadSceneAsset(at: sceneURL)
+        let material = try XCTUnwrap(sceneAsset.meshes.first?.material)
+
+        guard case .textured(let descriptor) = material else {
+            return XCTFail("Expected textured material from external asset")
+        }
+
+        XCTAssertEqual(descriptor.diffuseTexture?.url, directory.appendingPathComponent("wood_BaseColor.jpg").standardizedFileURL)
+        XCTAssertEqual(descriptor.normalTexture?.url, directory.appendingPathComponent("wood_Normal.png").standardizedFileURL)
+        XCTAssertEqual(descriptor.roughnessTexture?.url, directory.appendingPathComponent("wood_Roughness.jpg").standardizedFileURL)
+        XCTAssertEqual(descriptor.metallicTexture?.url, directory.appendingPathComponent("wood_Metallic.jpg").standardizedFileURL)
+    }
+
     func testLoadsProceduralSceneMeshFromRegisteredGenerator() async throws {
         let directory = try makeTemporaryDirectory()
         let sceneURL = directory.appendingPathComponent("custom-procedural.hscene")
@@ -578,6 +607,20 @@ final class EngineSceneAssetLoaderTests: XCTestCase {
             "metallic": 0.2,
             "shininess": 64,
             "cullMode": "none"
+          }
+        }
+      ]
+    }
+    """
+
+    private static let externalMaterialSceneJSON = """
+    {
+      "meshes": [
+        {
+          "name": "Material Asset Cube",
+          "procedural": { "type": "cube" },
+          "material": {
+            "asset": "material.mtlx"
           }
         }
       ]
