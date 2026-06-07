@@ -43,6 +43,7 @@ public final class MetalRenderer: @MainActor Renderer {
         var cameraPositionAndTime: SIMD4<Float>
         var ambientColorAndLightCount: SIMD4<Float>
         var rendererOptions: SIMD4<Float>
+        var environmentLighting: SIMD4<Float>
         var shadowViewProj: simd_float4x4
         var shadowOptions: SIMD4<Float>
     }
@@ -321,6 +322,7 @@ public final class MetalRenderer: @MainActor Renderer {
                 Float(toneMappingMode.rawValue),
                 Float(shadowFrame.lightIndex)
             ),
+            environmentLighting: environmentLightingUniform(from: submission.environment),
             shadowViewProj: toSIMD(shadowFrame.lightViewProjection),
             shadowOptions: SIMD4<Float>(
                 shadowFrame.isEnabled && shadowSettings.isEnabled ? 1.0 : 0.0,
@@ -734,6 +736,21 @@ public final class MetalRenderer: @MainActor Renderer {
                 alpha: 1
             )
         }
+    }
+
+    private func environmentLightingUniform(from environment: SceneEnvironment) -> SIMD4<Float> {
+        guard let lighting = environment.lighting, lighting.intensity > 0 else {
+            return SIMD4<Float>(0, 0, 0, 0)
+        }
+
+        let linearColor = lighting.colorEncoding.decodeToLinear(lighting.color)
+        let intensity = max(0, lighting.intensity)
+        return SIMD4<Float>(
+            linearColor.x * intensity,
+            linearColor.y * intensity,
+            linearColor.z * intensity,
+            intensity
+        )
     }
 
     private func resolveTexture(_ reference: TextureReference?, stats: inout RendererStats) -> MTLTexture? {

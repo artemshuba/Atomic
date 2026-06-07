@@ -61,16 +61,17 @@ final class ShaderAlignmentTests: XCTestCase {
     }
 
     func testRasterFrameUniformsAlignment() {
-        XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.size, 192)
-        XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.stride, 192)
+        XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.size, 208)
+        XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.stride, 208)
         XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.alignment, 16)
 
         XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.offset(of: \.viewProj), 0)
         XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.offset(of: \.cameraPositionAndTime), 64)
         XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.offset(of: \.ambientColorAndLightCount), 80)
         XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.offset(of: \.rendererOptions), 96)
-        XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.offset(of: \.shadowViewProj), 112)
-        XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.offset(of: \.shadowOptions), 176)
+        XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.offset(of: \.environmentLighting), 112)
+        XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.offset(of: \.shadowViewProj), 128)
+        XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.offset(of: \.shadowOptions), 192)
     }
 
     func testRasterDrawUniformsAlignment() {
@@ -91,6 +92,7 @@ private struct RasterFrameUniformsLayout {
     var cameraPositionAndTime: SIMD4<Float>
     var ambientColorAndLightCount: SIMD4<Float>
     var rendererOptions: SIMD4<Float>
+    var environmentLighting: SIMD4<Float>
     var shadowViewProj: simd_float4x4
     var shadowOptions: SIMD4<Float>
 }

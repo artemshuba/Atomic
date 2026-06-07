@@ -107,12 +107,41 @@ private struct EngineSceneAssetFile: Decodable {
 private struct EngineSceneEnvironmentFile: Decodable {
     var background: EngineSceneBackgroundFile?
     var ambient: Vector3Value?
+    var lighting: EngineSceneEnvironmentLightingFile?
 
     func makeEnvironment(path: String) throws -> SceneEnvironment {
         try SceneEnvironment(
             background: background?.makeBackground(path: "\(path).background") ?? .rendererDefault,
-            ambientLight: ambient?.makeVector(path: "\(path).ambient")
+            ambientLight: ambient?.makeVector(path: "\(path).ambient"),
+            lighting: lighting?.makeLighting(path: "\(path).lighting")
         )
+    }
+}
+
+private struct EngineSceneEnvironmentLightingFile: Decodable {
+    var color: Vector3Value?
+    var colorEncoding: String?
+    var intensity: Float?
+
+    func makeLighting(path: String) throws -> SceneEnvironmentLighting {
+        try SceneEnvironmentLighting(
+            color: color?.makeVector(path: "\(path).color") ?? Vector3(1, 1, 1),
+            colorEncoding: makeColorEncoding(path: "\(path).colorEncoding"),
+            intensity: intensity ?? 0
+        )
+    }
+
+    private func makeColorEncoding(path: String) throws -> ColorEncoding {
+        switch colorEncoding {
+        case nil:
+            return .sRGB
+        case "sRGB", "srgb":
+            return .sRGB
+        case "linear":
+            return .linear
+        case let value?:
+            throw EngineSceneAssetLoaderError.unsupportedColorEncoding(path: path, encoding: value)
+        }
     }
 }
 

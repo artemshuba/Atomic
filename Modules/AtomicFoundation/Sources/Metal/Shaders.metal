@@ -29,6 +29,7 @@ struct FrameUniforms {
     float4 cameraPositionAndTime;
     float4 ambientColorAndLightCount;
     float4 rendererOptions; // x=debug view mode, y=exposure stops, z=tone mapping mode, w=shadowed light index
+    float4 environmentLighting; // rgb=linear radiance approximation, w=intensity
     float4x4 shadowViewProj;
     float4 shadowOptions; // x=enabled, y=texel size, z=bias, w=strength
 };
@@ -302,8 +303,11 @@ fragment float4 f_main(VSOut in [[stage_in]],
     float3 cameraPosition = frame.cameraPositionAndTime.xyz;
     float3 viewDir = normalize(cameraPosition - in.worldPos);
     float NdotV = max(dot(N, viewDir), 0.0001);
-    float3 litColor = diffuseColor * frame.ambientColorAndLightCount.rgb;
-    float3 lightingOnlyColor = frame.ambientColorAndLightCount.rgb;
+    float3 environmentRadiance = max(frame.environmentLighting.rgb, float3(0.0));
+    float3 indirectDiffuse = frame.ambientColorAndLightCount.rgb + environmentRadiance;
+    float3 indirectSpecular = F0 * environmentRadiance * (1.0 - roughness * 0.75);
+    float3 litColor = diffuseColor * indirectDiffuse + indirectSpecular;
+    float3 lightingOnlyColor = indirectDiffuse + indirectSpecular;
     uint lightCount = min((uint)frame.ambientColorAndLightCount.w, 8u);
 
     for (uint i = 0; i < lightCount; ++i) {

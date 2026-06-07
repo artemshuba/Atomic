@@ -77,7 +77,12 @@ final class SceneRenderCollectorTests: XCTestCase {
     func testCollectsSceneEnvironment() throws {
         let scene = Scene(environment: SceneEnvironment(
             background: .color(Vector3(0.1, 0.2, 0.3), colorEncoding: .linear),
-            ambientLight: Vector3(0.2, 0.3, 0.4)
+            ambientLight: Vector3(0.2, 0.3, 0.4),
+            lighting: SceneEnvironmentLighting(
+                color: Vector3(0.8, 0.9, 1.0),
+                colorEncoding: .sRGB,
+                intensity: 0.25
+            )
         ))
         let cameraNode = scene.addCamera(position: Vector3(0, 0, 5), lookAt: Vector3(0, 0, 0))
         let camera = try XCTUnwrap(cameraNode.getComponent(CameraComponent.self))
@@ -86,6 +91,7 @@ final class SceneRenderCollectorTests: XCTestCase {
         let submission = SceneRenderCollector().collect(scene: scene, camera: camera)
 
         XCTAssertEqual(submission.environment, scene.environment)
+        XCTAssertEqual(submission.environment.lighting?.intensity ?? -1, 0.25, accuracy: 0.000_001)
         XCTAssertEqual(submission.ambientLight.x, 0.25, accuracy: 0.000_001)
         XCTAssertEqual(submission.ambientLight.y, 0.35, accuracy: 0.000_001)
         XCTAssertEqual(submission.ambientLight.z, 0.45, accuracy: 0.000_001)

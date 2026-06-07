@@ -358,6 +358,29 @@ private struct SceneEnvironmentInspector: View {
                             z: ambientLightBinding(axis: \.z)
                         )
                     }
+
+                    MaterialToggle("Environment Lighting", isOn: environmentLightingBinding)
+
+                    if scene.environment.lighting != nil {
+                        Picker("Lighting Encoding", selection: environmentLightingEncodingBinding) {
+                            Text("sRGB").tag(ColorEncoding.sRGB)
+                            Text("Linear").tag(ColorEncoding.linear)
+                        }
+                        .pickerStyle(.segmented)
+
+                        MaterialVectorFields(
+                            title: "Lighting Color",
+                            x: environmentLightingColorBinding(axis: \.x),
+                            y: environmentLightingColorBinding(axis: \.y),
+                            z: environmentLightingColorBinding(axis: \.z)
+                        )
+
+                        MaterialScalarField(
+                            title: "Lighting Intensity",
+                            value: environmentLightingIntensityBinding,
+                            range: 0...2
+                        )
+                    }
                 }
             }
             .padding(16)
@@ -425,6 +448,34 @@ private struct SceneEnvironmentInspector: View {
         )
     }
 
+    private var environmentLightingBinding: Binding<Bool> {
+        Binding(
+            get: {
+                scene.environment.lighting != nil
+            },
+            set: { isEnabled in
+                mutateEnvironment { environment in
+                    environment.lighting = isEnabled ? currentEnvironmentLighting() : nil
+                }
+            }
+        )
+    }
+
+    private var environmentLightingEncodingBinding: Binding<ColorEncoding> {
+        Binding(
+            get: {
+                currentEnvironmentLighting().colorEncoding
+            },
+            set: { colorEncoding in
+                mutateEnvironment { environment in
+                    var lighting = currentEnvironmentLighting()
+                    lighting.colorEncoding = colorEncoding
+                    environment.lighting = lighting
+                }
+            }
+        )
+    }
+
     private func backgroundColorBinding(axis: WritableKeyPath<Vector3, Float>) -> Binding<Float> {
         Binding(
             get: {
@@ -450,6 +501,36 @@ private struct SceneEnvironmentInspector: View {
                     var ambient = currentAmbientLight()
                     ambient[keyPath: axis] = max(0, value)
                     environment.ambientLight = ambient
+                }
+            }
+        )
+    }
+
+    private func environmentLightingColorBinding(axis: WritableKeyPath<Vector3, Float>) -> Binding<Float> {
+        Binding(
+            get: {
+                currentEnvironmentLighting().color[keyPath: axis]
+            },
+            set: { value in
+                mutateEnvironment { environment in
+                    var lighting = currentEnvironmentLighting()
+                    lighting.color[keyPath: axis] = max(0, min(1, value))
+                    environment.lighting = lighting
+                }
+            }
+        )
+    }
+
+    private var environmentLightingIntensityBinding: Binding<Float> {
+        Binding(
+            get: {
+                currentEnvironmentLighting().intensity
+            },
+            set: { value in
+                mutateEnvironment { environment in
+                    var lighting = currentEnvironmentLighting()
+                    lighting.intensity = max(0, value)
+                    environment.lighting = lighting
                 }
             }
         )
@@ -485,6 +566,14 @@ private struct SceneEnvironmentInspector: View {
 
     private func currentAmbientLight() -> Vector3 {
         scene.environment.ambientLight ?? Vector3(0.08, 0.09, 0.1)
+    }
+
+    private func currentEnvironmentLighting() -> SceneEnvironmentLighting {
+        scene.environment.lighting ?? SceneEnvironmentLighting(
+            color: Vector3(0.8, 0.9, 1.0),
+            colorEncoding: .sRGB,
+            intensity: 0.15
+        )
     }
 }
 

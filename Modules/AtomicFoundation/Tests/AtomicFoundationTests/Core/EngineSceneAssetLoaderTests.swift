@@ -30,6 +30,9 @@ final class EngineSceneAssetLoaderTests: XCTestCase {
 
         XCTAssertEqual(sceneAsset.environment.background, .color(Vector3(0.03, 0.05, 0.08), colorEncoding: .linear))
         XCTAssertEqual(sceneAsset.environment.ambientLight, Vector3(0.05, 0.06, 0.07))
+        XCTAssertEqual(sceneAsset.environment.lighting?.color, Vector3(0.9, 0.95, 1.0))
+        XCTAssertEqual(sceneAsset.environment.lighting?.colorEncoding, .sRGB)
+        XCTAssertEqual(sceneAsset.environment.lighting?.intensity ?? -1, 0.18, accuracy: 0.001)
 
         XCTAssertEqual(sceneAsset.cameras.count, 1)
         XCTAssertEqual(sceneAsset.cameras[0].name, "Viewer Camera")
@@ -82,6 +85,7 @@ final class EngineSceneAssetLoaderTests: XCTestCase {
 
         XCTAssertEqual(scene.environment.background, .color(Vector3(0.03, 0.05, 0.08), colorEncoding: .linear))
         XCTAssertEqual(scene.environment.ambientLight, Vector3(0.05, 0.06, 0.07))
+        XCTAssertEqual(scene.environment.lighting, sceneAsset.environment.lighting)
         XCTAssertEqual(meshNodes.count, 1)
         XCTAssertEqual(meshNodes[0].name, "Scene Cube")
         XCTAssertNotNil(scene.activeCamera)
@@ -408,7 +412,12 @@ final class EngineSceneAssetLoaderTests: XCTestCase {
           "color": [0.03, 0.05, 0.08],
           "colorEncoding": "linear"
         },
-        "ambient": [0.05, 0.06, 0.07]
+        "ambient": [0.05, 0.06, 0.07],
+        "lighting": {
+          "color": [0.9, 0.95, 1.0],
+          "colorEncoding": "sRGB",
+          "intensity": 0.18
+        }
       },
       "cameras": [
         {
