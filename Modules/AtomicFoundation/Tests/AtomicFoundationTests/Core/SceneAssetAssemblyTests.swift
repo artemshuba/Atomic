@@ -46,7 +46,12 @@ final class SceneAssetAssemblyTests: XCTestCase {
         let parent = Node(name: "Imported Model")
         scene.root.addChild(parent)
 
-        let asset = SceneAsset(meshes: [
+        let asset = SceneAsset(
+            environment: SceneEnvironment(
+                background: .color(Vector3(0.1, 0.2, 0.3), colorEncoding: .linear),
+                ambientLight: Vector3(0.04, 0.05, 0.06)
+            ),
+            meshes: [
             SceneMeshAsset(
                 name: "Body",
                 mesh: MeshAsset(mesh: Primitives.triangle()),
@@ -63,6 +68,7 @@ final class SceneAssetAssemblyTests: XCTestCase {
 
         let nodes = scene.addSceneAsset(asset, parent: parent)
 
+        XCTAssertEqual(scene.environment, asset.environment)
         XCTAssertEqual(nodes.count, 2)
         XCTAssertEqual(parent.children.count, 2)
         XCTAssertTrue(parent.children.contains { $0 === nodes[0] })

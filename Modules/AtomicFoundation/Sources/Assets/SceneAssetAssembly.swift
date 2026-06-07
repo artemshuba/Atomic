@@ -24,6 +24,8 @@ public extension Scene {
 
     @discardableResult
     func addSceneAsset(_ asset: SceneAsset, parent: Node? = nil) -> [Node] {
+        environment = asset.environment
+
         let cameraNodes = asset.cameras.map { camera in
             addCamera(
                 name: camera.name,

@@ -207,11 +207,31 @@ public final class MetalRenderer: @MainActor Renderer {
             return
         }
 
+        // Update time
+        time += 0.01 // Simple increment per frame
+        
+        let p = toSIMD(camera.projectionMatrix)
+        let v = toSIMD(camera.viewMatrix)
+        let vp = p * v
+        let cameraPosition = cameraNode.worldPosition
+        let submission = sceneRenderCollector.collect(scene: scene, camera: camera)
+        frameStats.visitedNodeCount = submission.visitedNodeCount
+        frameStats.culledMeshCount = submission.culledMeshCount
+        frameStats.sceneVertexCount = submission.sceneVertexCount
+        frameStats.sceneTriangleCount = submission.sceneTriangleCount
+        frameStats.lightCount = submission.lights.count
+
         guard let drawable = view?.currentDrawable,
               let rpd = view?.currentRenderPassDescriptor,
-              let cmd = queue.makeCommandBuffer(),
-              let enc = cmd.makeRenderCommandEncoder(descriptor: rpd)
+              let cmd = queue.makeCommandBuffer()
         else {
+            frameStats.frameStatus = .skippedDrawableUnavailable
+            return
+        }
+
+        rpd.colorAttachments[0].clearColor = clearColor(for: submission.environment.background)
+
+        guard let enc = cmd.makeRenderCommandEncoder(descriptor: rpd) else {
             frameStats.frameStatus = .skippedDrawableUnavailable
             return
         }
@@ -235,19 +255,6 @@ public final class MetalRenderer: @MainActor Renderer {
         ))
         enc.setTriangleFillMode(isWireframeModeEnabled ? .lines : .fill)
 
-        // Update time
-        time += 0.01 // Simple increment per frame
-        
-        let p = toSIMD(camera.projectionMatrix)
-        let v = toSIMD(camera.viewMatrix)
-        let vp = p * v
-        let cameraPosition = cameraNode.worldPosition
-        let submission = sceneRenderCollector.collect(scene: scene, camera: camera)
-        frameStats.visitedNodeCount = submission.visitedNodeCount
-        frameStats.culledMeshCount = submission.culledMeshCount
-        frameStats.sceneVertexCount = submission.sceneVertexCount
-        frameStats.sceneTriangleCount = submission.sceneTriangleCount
-        frameStats.lightCount = submission.lights.count
         var frameU = GPUFrameUniforms(
             viewProj: vp,
             cameraPositionAndTime: SIMD4<Float>(cameraPosition.x, cameraPosition.y, cameraPosition.z, time),
@@ -456,6 +463,21 @@ public final class MetalRenderer: @MainActor Renderer {
             return .front
         case .back:
             return .back
+        }
+    }
+
+    private func clearColor(for background: SceneBackground) -> MTLClearColor {
+        switch background {
+        case .rendererDefault:
+            return configuration.clearColor
+        case .color(let color, let colorEncoding):
+            let linearColor = colorEncoding.decodeToLinear(color)
+            return MTLClearColor(
+                red: Double(linearColor.x),
+                green: Double(linearColor.y),
+                blue: Double(linearColor.z),
+                alpha: 1
+            )
         }
     }
 

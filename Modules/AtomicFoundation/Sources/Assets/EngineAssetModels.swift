@@ -181,15 +181,18 @@ public struct TextureMaterialDescriptor: Sendable {
 }
 
 public struct SceneAsset: Sendable {
+    public var environment: SceneEnvironment
     public var cameras: [SceneCameraAsset]
     public var lights: [SceneLightAsset]
     public var meshes: [SceneMeshAsset]
 
     public init(
+        environment: SceneEnvironment = SceneEnvironment(),
         cameras: [SceneCameraAsset] = [],
         lights: [SceneLightAsset] = [],
         meshes: [SceneMeshAsset] = []
     ) {
+        self.environment = environment
         self.cameras = cameras
         self.lights = lights
         self.meshes = meshes

@@ -28,6 +28,9 @@ final class EngineSceneAssetLoaderTests: XCTestCase {
             return XCTFail("Expected scene asset")
         }
 
+        XCTAssertEqual(sceneAsset.environment.background, .color(Vector3(0.03, 0.05, 0.08), colorEncoding: .linear))
+        XCTAssertEqual(sceneAsset.environment.ambientLight, Vector3(0.05, 0.06, 0.07))
+
         XCTAssertEqual(sceneAsset.cameras.count, 1)
         XCTAssertEqual(sceneAsset.cameras[0].name, "Viewer Camera")
         XCTAssertEqual(sceneAsset.cameras[0].position.z, 5, accuracy: 0.001)
@@ -77,6 +80,8 @@ final class EngineSceneAssetLoaderTests: XCTestCase {
         let scene = Scene()
         let meshNodes = scene.addSceneAsset(sceneAsset)
 
+        XCTAssertEqual(scene.environment.background, .color(Vector3(0.03, 0.05, 0.08), colorEncoding: .linear))
+        XCTAssertEqual(scene.environment.ambientLight, Vector3(0.05, 0.06, 0.07))
         XCTAssertEqual(meshNodes.count, 1)
         XCTAssertEqual(meshNodes[0].name, "Scene Cube")
         XCTAssertNotNil(scene.activeCamera)
@@ -304,6 +309,18 @@ final class EngineSceneAssetLoaderTests: XCTestCase {
         }
     }
 
+    func testReportsPathForUnsupportedBackgroundColorEncoding() async throws {
+        do {
+            _ = try await loadSceneAsset(Self.unsupportedBackgroundColorEncodingSceneJSON)
+            XCTFail("Expected unsupported color encoding error")
+        } catch let error as EngineSceneAssetLoaderError {
+            XCTAssertEqual(
+                error,
+                .unsupportedColorEncoding(path: "environment.background.colorEncoding", encoding: "display-p3")
+            )
+        }
+    }
+
     private func makeTemporaryDirectory() throws -> URL {
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent(UUID().uuidString, isDirectory: true)
@@ -345,6 +362,14 @@ final class EngineSceneAssetLoaderTests: XCTestCase {
 
     private static let sceneJSON = """
     {
+      "environment": {
+        "background": {
+          "type": "color",
+          "color": [0.03, 0.05, 0.08],
+          "colorEncoding": "linear"
+        },
+        "ambient": [0.05, 0.06, 0.07]
+      },
       "cameras": [
         {
           "name": "Viewer Camera",
@@ -568,6 +593,18 @@ final class EngineSceneAssetLoaderTests: XCTestCase {
           "type": "spot"
         }
       ]
+    }
+    """
+
+    private static let unsupportedBackgroundColorEncodingSceneJSON = """
+    {
+      "environment": {
+        "background": {
+          "type": "color",
+          "color": [0.1, 0.2, 0.3],
+          "colorEncoding": "display-p3"
+        }
+      }
     }
     """
 }

@@ -72,6 +72,24 @@ final class SceneRenderCollectorTests: XCTestCase {
     }
 
     @MainActor
+    func testCollectsSceneEnvironment() throws {
+        let scene = Scene(environment: SceneEnvironment(
+            background: .color(Vector3(0.1, 0.2, 0.3), colorEncoding: .linear),
+            ambientLight: Vector3(0.2, 0.3, 0.4)
+        ))
+        let cameraNode = scene.addCamera(position: Vector3(0, 0, 5), lookAt: Vector3(0, 0, 0))
+        let camera = try XCTUnwrap(cameraNode.getComponent(CameraComponent.self))
+        scene.addLight(type: .ambient, color: Vector3(0.1, 0.1, 0.1), intensity: 0.5)
+
+        let submission = SceneRenderCollector().collect(scene: scene, camera: camera)
+
+        XCTAssertEqual(submission.environment, scene.environment)
+        XCTAssertEqual(submission.ambientLight.x, 0.25, accuracy: 0.000_001)
+        XCTAssertEqual(submission.ambientLight.y, 0.35, accuracy: 0.000_001)
+        XCTAssertEqual(submission.ambientLight.z, 0.45, accuracy: 0.000_001)
+    }
+
+    @MainActor
     func testCanKeepSceneTraversalRenderItemOrder() throws {
         let scene = Scene()
         let cameraNode = scene.addCamera(position: Vector3(0, 0, 5), lookAt: Vector3(0, 0, 0), fov: 90, far: 20)

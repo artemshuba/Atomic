@@ -62,6 +62,7 @@ public struct RenderLight {
 public struct SceneRenderSubmission {
     public var renderItems: [RenderItem]
     public var lights: [RenderLight]
+    public var environment: SceneEnvironment
     public var ambientLight: Vector3
     public var activeMeshIDs: Set<UUID>
     public var visitedNodeCount: Int
@@ -72,6 +73,7 @@ public struct SceneRenderSubmission {
     public init(
         renderItems: [RenderItem] = [],
         lights: [RenderLight] = [],
+        environment: SceneEnvironment = SceneEnvironment(),
         ambientLight: Vector3 = Vector3(0.08, 0.08, 0.08),
         activeMeshIDs: Set<UUID> = [],
         visitedNodeCount: Int = 0,
@@ -81,6 +83,7 @@ public struct SceneRenderSubmission {
     ) {
         self.renderItems = renderItems
         self.lights = lights
+        self.environment = environment
         self.ambientLight = ambientLight
         self.activeMeshIDs = activeMeshIDs
         self.visitedNodeCount = visitedNodeCount
@@ -108,7 +111,10 @@ public final class SceneRenderCollector {
 
     public func collect(scene: Scene, camera: CameraComponent) -> SceneRenderSubmission {
         let frustum = Frustum(viewProjectionMatrix: camera.projectionMatrix * camera.viewMatrix)
-        var submission = SceneRenderSubmission(ambientLight: defaultAmbientLight)
+        var submission = SceneRenderSubmission(
+            environment: scene.environment,
+            ambientLight: scene.environment.ambientLight ?? defaultAmbientLight
+        )
         var stack: [Node] = [scene.root]
 
         while let node = stack.popLast() {

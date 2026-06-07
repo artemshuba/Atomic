@@ -5,6 +5,8 @@ public enum EngineSceneAssetLoaderError: Error, Equatable, Sendable {
     case invalidVectorLength(path: String, expected: Int, actual: Int)
     case invalidMeshSource(path: String, name: String?)
     case unsupportedLightType(path: String, type: String, name: String?)
+    case unsupportedBackgroundType(path: String, type: String)
+    case unsupportedColorEncoding(path: String, encoding: String)
     case unsupportedMaterialType(path: String, type: String, name: String?)
     case unsupportedMaterialCullMode(path: String, mode: String, name: String?)
     case unsupportedProceduralType(path: String, type: String, name: String?)
@@ -28,6 +30,7 @@ public final class EngineSceneAssetLoader: AssetLoader {
         let file = try JSONDecoder().decode(EngineSceneAssetFile.self, from: data)
         try file.validateVersion()
         let baseURL = request.url.deletingLastPathComponent()
+        let environment = try file.environment.makeEnvironment(path: "environment")
 
         let cameras = try file.cameras.enumerated().map { index, camera in
             try camera.makeCamera(path: "cameras[\(index)]")
@@ -49,7 +52,7 @@ public final class EngineSceneAssetLoader: AssetLoader {
             meshes.append(mesh)
         }
 
-        return .scene(SceneAsset(cameras: cameras, lights: lights, meshes: meshes))
+        return .scene(SceneAsset(environment: environment, cameras: cameras, lights: lights, meshes: meshes))
     }
 }
 
@@ -57,12 +60,14 @@ private struct EngineSceneAssetFile: Decodable {
     static let currentVersion = 1
 
     var version: Int
+    var environment: EngineSceneEnvironmentFile
     var cameras: [EngineSceneCameraFile]
     var lights: [EngineSceneLightFile]
     var meshes: [EngineSceneMeshFile]
 
     private enum CodingKeys: String, CodingKey {
         case version
+        case environment
         case cameras
         case lights
         case meshes
@@ -71,6 +76,7 @@ private struct EngineSceneAssetFile: Decodable {
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         version = try container.decodeIfPresent(Int.self, forKey: .version) ?? Self.currentVersion
+        environment = try container.decodeIfPresent(EngineSceneEnvironmentFile.self, forKey: .environment) ?? EngineSceneEnvironmentFile()
         cameras = try container.decodeIfPresent([EngineSceneCameraFile].self, forKey: .cameras) ?? []
         lights = try container.decodeIfPresent([EngineSceneLightFile].self, forKey: .lights) ?? []
         meshes = try container.decodeIfPresent([EngineSceneMeshFile].self, forKey: .meshes) ?? []
@@ -79,6 +85,51 @@ private struct EngineSceneAssetFile: Decodable {
     func validateVersion() throws {
         guard version == Self.currentVersion else {
             throw EngineSceneAssetLoaderError.unsupportedSceneVersion(path: "version", version: version)
+        }
+    }
+}
+
+private struct EngineSceneEnvironmentFile: Decodable {
+    var background: EngineSceneBackgroundFile?
+    var ambient: Vector3Value?
+
+    func makeEnvironment(path: String) throws -> SceneEnvironment {
+        try SceneEnvironment(
+            background: background?.makeBackground(path: "\(path).background") ?? .rendererDefault,
+            ambientLight: ambient?.makeVector(path: "\(path).ambient")
+        )
+    }
+}
+
+private struct EngineSceneBackgroundFile: Decodable {
+    var type: String?
+    var color: Vector3Value?
+    var colorEncoding: String?
+
+    func makeBackground(path: String) throws -> SceneBackground {
+        switch type ?? "color" {
+        case "rendererDefault":
+            return .rendererDefault
+        case "color":
+            return try .color(
+                color?.makeVector(path: "\(path).color") ?? Vector3(0, 0, 0),
+                colorEncoding: makeColorEncoding(path: "\(path).colorEncoding")
+            )
+        case let value:
+            throw EngineSceneAssetLoaderError.unsupportedBackgroundType(path: "\(path).type", type: value)
+        }
+    }
+
+    private func makeColorEncoding(path: String) throws -> ColorEncoding {
+        switch colorEncoding {
+        case nil:
+            return .sRGB
+        case "sRGB", "srgb":
+            return .sRGB
+        case "linear":
+            return .linear
+        case let value?:
+            throw EngineSceneAssetLoaderError.unsupportedColorEncoding(path: path, encoding: value)
         }
     }
 }

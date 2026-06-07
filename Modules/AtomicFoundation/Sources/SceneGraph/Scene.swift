@@ -11,9 +11,14 @@ import Foundation
 public class Scene {
     public var root: Node
     public var activeCamera: Node?
+    public var environment: SceneEnvironment
     
-    public init(root: Node = Node(name: "Root")) {
+    public init(
+        root: Node = Node(name: "Root"),
+        environment: SceneEnvironment = SceneEnvironment()
+    ) {
         self.root = root
+        self.environment = environment
     }
     
     func update(_ deltaTime: Float) {
