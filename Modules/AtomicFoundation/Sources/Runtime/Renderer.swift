@@ -27,17 +27,11 @@ public enum RendererToneMappingMode: Int, CaseIterable, Sendable, Equatable {
 }
 
 public struct RendererQualitySettings: Equatable, Sendable {
-    public var exposure: Float
-    public var toneMappingMode: RendererToneMappingMode
     public var shadowSettings: RendererShadowSettings
 
     public init(
-        exposure: Float,
-        toneMappingMode: RendererToneMappingMode,
         shadowSettings: RendererShadowSettings
     ) {
-        self.exposure = max(-10, min(10, exposure))
-        self.toneMappingMode = toneMappingMode
         self.shadowSettings = shadowSettings.sanitized()
     }
 }
@@ -51,30 +45,24 @@ public enum RendererQualityPreset: String, CaseIterable, Sendable, Equatable {
         switch self {
         case .performance:
             return RendererQualitySettings(
-                exposure: 0,
-                toneMappingMode: .reinhard,
                 shadowSettings: RendererShadowSettings(
                     isEnabled: true,
                     mapSize: 1024,
                     bias: 0.0035,
-                    strength: 0.65
+                    strength: 0.85
                 )
             )
         case .balanced:
             return RendererQualitySettings(
-                exposure: 0,
-                toneMappingMode: .reinhard,
                 shadowSettings: RendererShadowSettings()
             )
         case .quality:
             return RendererQualitySettings(
-                exposure: 0,
-                toneMappingMode: .acesApproximation,
                 shadowSettings: RendererShadowSettings(
                     isEnabled: true,
                     mapSize: 4096,
                     bias: 0.0015,
-                    strength: 0.9
+                    strength: 0.85
                 )
             )
         }
@@ -145,14 +133,12 @@ public struct RenderConfiguration {
         self.colorPixelFormat = colorPixelFormat
         self.debugViewMode = debugViewMode
         self.qualityPreset = qualityPreset
+        self.exposure = exposure
+        self.toneMappingMode = toneMappingMode
         if let qualityPreset {
             let settings = qualityPreset.settings
-            self.exposure = settings.exposure
-            self.toneMappingMode = settings.toneMappingMode
             self.shadowSettings = settings.shadowSettings
         } else {
-            self.exposure = exposure
-            self.toneMappingMode = toneMappingMode
             self.shadowSettings = shadowSettings.sanitized()
         }
     }
@@ -316,8 +302,6 @@ public extension Renderer {
     func applyQualityPreset(_ preset: RendererQualityPreset) {
         let settings = preset.settings
         qualityPreset = preset
-        exposure = settings.exposure
-        toneMappingMode = settings.toneMappingMode
         shadowSettings = settings.shadowSettings
     }
 }

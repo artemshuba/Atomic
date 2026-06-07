@@ -198,10 +198,9 @@ struct MainView: View {
             runtime.renderer.debugViewMode = rendererDebugViewMode
             if let rendererQualityPreset {
                 applyRendererQualityPreset(rendererQualityPreset, to: runtime.renderer)
-            } else {
-                runtime.renderer.toneMappingMode = rendererToneMappingMode
-                runtime.renderer.exposure = rendererExposure
             }
+            runtime.renderer.toneMappingMode = rendererToneMappingMode
+            runtime.renderer.exposure = rendererExposure
             self.runtime = runtime
             loadDemoScene(into: runtime)
         } catch {
@@ -262,7 +261,6 @@ struct MainView: View {
                 rendererToneMappingMode
             },
             set: { mode in
-                markRendererQualityCustom()
                 rendererToneMappingMode = mode
                 runtime?.renderer.toneMappingMode = mode
             }
@@ -273,10 +271,7 @@ struct MainView: View {
         String(format: "%+.2f EV", rendererExposure)
     }
 
-    private func setRendererExposure(_ exposure: Float, marksCustom: Bool = true) {
-        if marksCustom {
-            markRendererQualityCustom()
-        }
+    private func setRendererExposure(_ exposure: Float) {
         rendererExposure = max(-4, min(4, exposure))
         runtime?.renderer.exposure = rendererExposure
     }
@@ -284,9 +279,6 @@ struct MainView: View {
     private func applyRendererQualityPreset(_ preset: RendererQualityPreset) {
         guard let renderer = runtime?.renderer else {
             rendererQualityPreset = preset
-            let settings = preset.settings
-            rendererToneMappingMode = settings.toneMappingMode
-            rendererExposure = settings.exposure
             return
         }
 
@@ -296,9 +288,6 @@ struct MainView: View {
     private func applyRendererQualityPreset(_ preset: RendererQualityPreset, to renderer: any Renderer) {
         renderer.applyQualityPreset(preset)
         rendererQualityPreset = preset
-        let settings = preset.settings
-        rendererToneMappingMode = settings.toneMappingMode
-        rendererExposure = settings.exposure
     }
 
     private func markRendererQualityCustom() {
