@@ -51,6 +51,8 @@ final class EngineSceneAssetLoaderTests: XCTestCase {
         XCTAssertFalse(descriptor.lightingEnabled)
         XCTAssertEqual(descriptor.cullMode, .none)
         XCTAssertEqual(descriptor.specularStrength, 0.25, accuracy: 0.001)
+        XCTAssertEqual(descriptor.roughness, SurfaceProperties.roughness(fromShininess: 48), accuracy: 0.001)
+        XCTAssertEqual(descriptor.metallic, 0, accuracy: 0.001)
         XCTAssertEqual(descriptor.shininess, 48, accuracy: 0.001)
     }
 
@@ -157,7 +159,9 @@ final class EngineSceneAssetLoaderTests: XCTestCase {
         XCTAssertEqual(descriptor.color.z, 1.0, accuracy: 0.001)
         XCTAssertFalse(descriptor.lightingEnabled)
         XCTAssertEqual(descriptor.specularStrength, 0.45, accuracy: 0.001)
-        XCTAssertEqual(descriptor.shininess, 64, accuracy: 0.001)
+        XCTAssertEqual(descriptor.roughness, 0.65, accuracy: 0.001)
+        XCTAssertEqual(descriptor.metallic, 0.2, accuracy: 0.001)
+        XCTAssertEqual(descriptor.shininess, SurfaceProperties.shininess(fromRoughness: 0.65), accuracy: 0.001)
         XCTAssertEqual(descriptor.cullMode, .none)
         XCTAssertEqual(
             descriptor.diffuseTexture?.url.lastPathComponent,
@@ -452,6 +456,8 @@ final class EngineSceneAssetLoaderTests: XCTestCase {
             "normalTexture": "textures/checker_normal.png",
             "lightingEnabled": false,
             "specularStrength": 0.45,
+            "roughness": 0.65,
+            "metallic": 0.2,
             "shininess": 64,
             "cullMode": "none"
           }

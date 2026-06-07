@@ -30,6 +30,8 @@ final class EngineAssetModelTests: XCTestCase {
                 usesVertexColor: true,
                 specularStrength: 0.3,
                 shininess: 48,
+                roughness: 0.2,
+                metallic: 0.4,
                 cullMode: .none
             )
         )
@@ -44,7 +46,9 @@ final class EngineAssetModelTests: XCTestCase {
         XCTAssertFalse(material.lightingEnabled)
         XCTAssertTrue(material.usesVertexColor)
         XCTAssertEqual(material.specularStrength, 0.3)
-        XCTAssertEqual(material.shininess, 48)
+        XCTAssertEqual(material.roughness, 0.2, accuracy: 0.000001)
+        XCTAssertEqual(material.metallic, 0.4)
+        XCTAssertEqual(material.shininess, 48, accuracy: 0.0001)
         XCTAssertEqual(material.cullMode, .none)
     }
 
@@ -58,6 +62,8 @@ final class EngineAssetModelTests: XCTestCase {
                 lightingEnabled: false,
                 specularStrength: 0.5,
                 shininess: 64,
+                roughness: 0.3,
+                metallic: 0.7,
                 cullMode: .front
             )
         )
@@ -73,7 +79,9 @@ final class EngineAssetModelTests: XCTestCase {
         XCTAssertNil(material.normalTexture)
         XCTAssertFalse(material.lightingEnabled)
         XCTAssertEqual(material.specularStrength, 0.5)
-        XCTAssertEqual(material.shininess, 64)
+        XCTAssertEqual(material.roughness, 0.3, accuracy: 0.000001)
+        XCTAssertEqual(material.metallic, 0.7)
+        XCTAssertEqual(material.shininess, SurfaceProperties.shininess(fromRoughness: 0.3), accuracy: 0.0001)
         XCTAssertEqual(material.cullMode, .front)
     }
 

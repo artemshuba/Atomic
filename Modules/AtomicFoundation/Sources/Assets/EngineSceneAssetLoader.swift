@@ -253,6 +253,8 @@ private struct EngineSceneMaterialFile: Decodable {
     var usesVertexColor: Bool?
     var specularStrength: Float?
     var shininess: Float?
+    var roughness: Float?
+    var metallic: Float?
     var cullMode: String?
     var diffuseTexture: String?
     var specularTexture: String?
@@ -271,6 +273,8 @@ private struct EngineSceneMaterialFile: Decodable {
                     usesVertexColor: usesVertexColor ?? false,
                     specularStrength: specularStrength ?? 0,
                     shininess: shininess ?? 32,
+                    roughness: roughness,
+                    metallic: metallic ?? 0,
                     cullMode: materialCullMode
                 )
             )
@@ -284,6 +288,8 @@ private struct EngineSceneMaterialFile: Decodable {
                     lightingEnabled: lightingEnabled ?? true,
                     specularStrength: specularStrength ?? 0,
                     shininess: shininess ?? 32,
+                    roughness: roughness,
+                    metallic: metallic ?? 0,
                     cullMode: materialCullMode
                 )
             )

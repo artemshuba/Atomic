@@ -28,40 +28,61 @@ public enum MaterialAsset: Sendable {
         switch self {
         case .basic(let descriptor):
             return BasicMaterial(
-                color: descriptor.color,
-                colorEncoding: descriptor.colorEncoding,
                 isEmissive: descriptor.isEmissive,
                 lightingEnabled: descriptor.lightingEnabled,
                 usesVertexColor: descriptor.usesVertexColor,
-                specularStrength: descriptor.specularStrength,
-                shininess: descriptor.shininess,
-                cullMode: descriptor.cullMode
+                cullMode: descriptor.cullMode,
+                surface: descriptor.surface
             )
         case .textured(let descriptor):
             return TextureMaterial(
-                color: descriptor.color,
-                colorEncoding: descriptor.colorEncoding,
                 diffuse: descriptor.diffuseTexture,
                 specular: descriptor.specularTexture,
                 normal: descriptor.normalTexture,
                 lightingEnabled: descriptor.lightingEnabled,
-                specularStrength: descriptor.specularStrength,
-                shininess: descriptor.shininess,
-                cullMode: descriptor.cullMode
+                cullMode: descriptor.cullMode,
+                surface: descriptor.surface
             )
         }
     }
 }
 
 public struct BasicMaterialDescriptor: Sendable {
-    public var color: Vector3
-    public var colorEncoding: ColorEncoding
+    public var surface: SurfaceProperties
     public var isEmissive: Bool
     public var lightingEnabled: Bool
     public var usesVertexColor: Bool
-    public var specularStrength: Float
-    public var shininess: Float
     public var cullMode: MaterialCullMode
+
+    public var color: Vector3 {
+        get { surface.baseColor }
+        set { surface.baseColor = newValue }
+    }
+
+    public var colorEncoding: ColorEncoding {
+        get { surface.colorEncoding }
+        set { surface.colorEncoding = newValue }
+    }
+
+    public var roughness: Float {
+        get { surface.roughness }
+        set { surface.roughness = newValue }
+    }
+
+    public var metallic: Float {
+        get { surface.metallic }
+        set { surface.metallic = newValue }
+    }
+
+    public var specularStrength: Float {
+        get { surface.specularStrength }
+        set { surface.specularStrength = newValue }
+    }
+
+    public var shininess: Float {
+        get { surface.shininess }
+        set { surface.roughness = SurfaceProperties.roughness(fromShininess: newValue) }
+    }
 
     public init(
         color: Vector3 = Vector3(1, 1, 1),
@@ -71,29 +92,63 @@ public struct BasicMaterialDescriptor: Sendable {
         usesVertexColor: Bool = false,
         specularStrength: Float = 0,
         shininess: Float = 32,
-        cullMode: MaterialCullMode = .back
+        roughness: Float? = nil,
+        metallic: Float = 0,
+        cullMode: MaterialCullMode = .back,
+        surface: SurfaceProperties? = nil
     ) {
-        self.color = color
-        self.colorEncoding = colorEncoding
+        self.surface = surface ?? SurfaceProperties(
+            color: color,
+            colorEncoding: colorEncoding,
+            specularStrength: specularStrength,
+            shininess: shininess,
+            roughness: roughness,
+            metallic: metallic
+        )
         self.isEmissive = isEmissive
         self.lightingEnabled = lightingEnabled
         self.usesVertexColor = usesVertexColor
-        self.specularStrength = max(0, specularStrength)
-        self.shininess = max(1, shininess)
         self.cullMode = cullMode
     }
 }
 
 public struct TextureMaterialDescriptor: Sendable {
-    public var color: Vector3
-    public var colorEncoding: ColorEncoding
+    public var surface: SurfaceProperties
     public var diffuseTexture: TextureReference?
     public var specularTexture: TextureReference?
     public var normalTexture: TextureReference?
     public var lightingEnabled: Bool
-    public var specularStrength: Float
-    public var shininess: Float
     public var cullMode: MaterialCullMode
+
+    public var color: Vector3 {
+        get { surface.baseColor }
+        set { surface.baseColor = newValue }
+    }
+
+    public var colorEncoding: ColorEncoding {
+        get { surface.colorEncoding }
+        set { surface.colorEncoding = newValue }
+    }
+
+    public var roughness: Float {
+        get { surface.roughness }
+        set { surface.roughness = newValue }
+    }
+
+    public var metallic: Float {
+        get { surface.metallic }
+        set { surface.metallic = newValue }
+    }
+
+    public var specularStrength: Float {
+        get { surface.specularStrength }
+        set { surface.specularStrength = newValue }
+    }
+
+    public var shininess: Float {
+        get { surface.shininess }
+        set { surface.roughness = SurfaceProperties.roughness(fromShininess: newValue) }
+    }
 
     public init(
         color: Vector3 = Vector3(1, 1, 1),
@@ -104,16 +159,23 @@ public struct TextureMaterialDescriptor: Sendable {
         lightingEnabled: Bool = true,
         specularStrength: Float = 0,
         shininess: Float = 32,
-        cullMode: MaterialCullMode = .back
+        roughness: Float? = nil,
+        metallic: Float = 0,
+        cullMode: MaterialCullMode = .back,
+        surface: SurfaceProperties? = nil
     ) {
-        self.color = color
-        self.colorEncoding = colorEncoding
+        self.surface = surface ?? SurfaceProperties(
+            color: color,
+            colorEncoding: colorEncoding,
+            specularStrength: specularStrength,
+            shininess: shininess,
+            roughness: roughness,
+            metallic: metallic
+        )
         self.diffuseTexture = diffuseTexture
         self.specularTexture = specularTexture
         self.normalTexture = normalTexture
         self.lightingEnabled = lightingEnabled
-        self.specularStrength = max(0, specularStrength)
-        self.shininess = max(1, shininess)
         self.cullMode = cullMode
     }
 }

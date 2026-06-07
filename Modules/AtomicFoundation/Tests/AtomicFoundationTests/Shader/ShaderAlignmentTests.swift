@@ -11,19 +11,22 @@ import simd
 
 final class ShaderAlignmentTests: XCTestCase {
     func testMaterialUniformsAlignment() {
-        XCTAssertEqual(MemoryLayout<MaterialUniforms>.size, 48)
-        XCTAssertEqual(MemoryLayout<MaterialUniforms>.stride, 48)
+        XCTAssertEqual(MemoryLayout<MaterialUniforms>.size, 64)
+        XCTAssertEqual(MemoryLayout<MaterialUniforms>.stride, 64)
         XCTAssertEqual(MemoryLayout<MaterialUniforms>.alignment, 16)
 
         XCTAssertEqual(MemoryLayout<MaterialUniforms>.offset(of: \.color), 0)
         XCTAssertEqual(MemoryLayout<MaterialUniforms>.offset(of: \.flags), 16)
         XCTAssertEqual(MemoryLayout<MaterialUniforms>.offset(of: \.extra), 32)
+        XCTAssertEqual(MemoryLayout<MaterialUniforms>.offset(of: \.surface), 48)
     }
 
     func testMaterialUniformsSurfaceEncoding() {
         let uniforms = MaterialUniforms.surface(
             color: Vector3(0.2, 0.3, 0.4),
             colorEncoding: .linear,
+            roughness: 0.2,
+            metallic: 0.3,
             hasDiffuseTexture: true,
             hasSpecularTexture: true,
             hasNormalTexture: true,
@@ -36,7 +39,8 @@ final class ShaderAlignmentTests: XCTestCase {
 
         XCTAssertEqual(uniforms.color, SIMD4<Float>(0.2, 0.3, 0.4, 1.0))
         XCTAssertEqual(uniforms.flags, SIMD4<Float>(1.0, 1.0, 1.0, 0.0))
-        XCTAssertEqual(uniforms.extra, SIMD4<Float>(1.0, 1.0, 0.35, 48.0))
+        XCTAssertEqual(uniforms.extra, SIMD4<Float>(1.0, 1.0, 0.0, 0.0))
+        XCTAssertEqual(uniforms.surface, SIMD4<Float>(0.2, 0.3, 0.35, 48.0))
     }
 
     func testMaterialUniformsConvertSRGBColorsToLinear() {

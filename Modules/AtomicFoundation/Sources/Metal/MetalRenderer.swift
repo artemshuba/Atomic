@@ -389,6 +389,8 @@ public final class MetalRenderer: @MainActor Renderer {
         var uniforms = MaterialUniforms.surface(
             color: material.color,
             colorEncoding: material.colorEncoding,
+            roughness: material.roughness,
+            metallic: material.metallic,
             lightingEnabled: material.lightingEnabled,
             isEmissive: material.isEmissive,
             usesVertexColor: material.usesVertexColor,
@@ -416,6 +418,8 @@ public final class MetalRenderer: @MainActor Renderer {
         var uniforms = MaterialUniforms.surface(
             color: material.color,
             colorEncoding: material.colorEncoding,
+            roughness: material.roughness,
+            metallic: material.metallic,
             hasDiffuseTexture: diffuseTexture != nil,
             hasSpecularTexture: specularTexture != nil,
             hasNormalTexture: normalTexture != nil,

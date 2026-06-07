@@ -28,6 +28,43 @@ final class MaterialTests: XCTestCase {
         XCTAssertEqual(material.shininess, 64)
     }
 
+    func testSurfacePropertiesClampToUsableViewportRanges() {
+        let surface = SurfaceProperties(
+            baseColor: Vector3(1, 1, 1),
+            roughness: -1,
+            metallic: 2,
+            specularStrength: -3
+        )
+
+        XCTAssertEqual(surface.roughness, SurfaceProperties.minimumRoughness)
+        XCTAssertEqual(surface.metallic, 1)
+        XCTAssertEqual(surface.specularStrength, 0)
+    }
+
+    func testSurfacePropertiesConvertBetweenLegacyShininessAndRoughness() {
+        let roughness = SurfaceProperties.roughness(fromShininess: 48)
+        let shininess = SurfaceProperties.shininess(fromRoughness: roughness)
+
+        XCTAssertEqual(roughness, 0.2, accuracy: 0.000001)
+        XCTAssertEqual(shininess, 48, accuracy: 0.0001)
+    }
+
+    func testMaterialsExposeSurfaceVocabularyAndLegacyAliases() {
+        let material = BasicMaterial(
+            color: Vector3(0.4, 0.5, 0.6),
+            specularStrength: 0.25,
+            roughness: 0.35,
+            metallic: 0.8
+        )
+
+        XCTAssertEqual(material.surface.baseColor, Vector3(0.4, 0.5, 0.6))
+        XCTAssertEqual(material.roughness, 0.35)
+        XCTAssertEqual(material.metallic, 0.8)
+        XCTAssertEqual(material.specularStrength, 0.25)
+        material.shininess = 48
+        XCTAssertEqual(material.roughness, 0.2, accuracy: 0.000001)
+    }
+
     func testMaterialsDefaultToSRGBAuthoredColors() {
         XCTAssertEqual(BasicMaterial().colorEncoding, .sRGB)
         XCTAssertEqual(TextureMaterial().colorEncoding, .sRGB)
@@ -57,7 +94,7 @@ final class MaterialTests: XCTestCase {
 
         XCTAssertEqual(material.cullMode, .none)
         XCTAssertEqual(material.specularStrength, 0.2)
-        XCTAssertEqual(material.shininess, 48)
+        XCTAssertEqual(material.shininess, 48, accuracy: 0.0001)
     }
 
     func testMaterialSpecularValuesAreClampedToUsableRanges() {

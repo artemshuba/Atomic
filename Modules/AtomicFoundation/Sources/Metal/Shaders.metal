@@ -51,7 +51,8 @@ vertex VSOut v_main(VSIn in                  [[stage_in]],
 struct MaterialUniforms {
     float4 color;
     float4 flags; // x=hasDiffuse, y=hasSpecular, z=hasNormal, w=lightingEnabled
-    float4 extra; // x=isEmissive, y=usesVertexColor, z=specularStrength, w=shininess
+    float4 extra; // x=isEmissive, y=usesVertexColor
+    float4 surface; // x=roughness, y=metallic, z=specularStrength, w=shininess
 };
 
 struct SceneLight {
@@ -106,8 +107,9 @@ fragment float4 f_main(VSOut in [[stage_in]],
     
     bool isEmissive = material.extra.x > 0.5;
     bool usesVertexColor = material.extra.y > 0.5;
-    float specularStrength = max(material.extra.z, 0.0);
-    float shininess = max(material.extra.w, 1.0);
+    float metallic = saturate(material.surface.y);
+    float specularStrength = max(material.surface.z, 0.0);
+    float shininess = max(material.surface.w, 1.0);
     
     float4 baseColor = material.color;
     if (usesVertexColor) {
@@ -136,9 +138,12 @@ fragment float4 f_main(VSOut in [[stage_in]],
         N = normalize(TBN * mapNormal);
     }
     
+    float3 diffuseColor = baseColor.rgb * (1.0 - metallic);
+    float3 specularColor = mix(float3(1.0), baseColor.rgb, metallic);
+
     float3 cameraPosition = frame.cameraPositionAndTime.xyz;
     float3 viewDir = normalize(cameraPosition - in.worldPos);
-    float3 litColor = baseColor.rgb * frame.ambientColorAndLightCount.rgb;
+    float3 litColor = diffuseColor * frame.ambientColorAndLightCount.rgb;
     uint lightCount = min((uint)frame.ambientColorAndLightCount.w, 8u);
 
     for (uint i = 0; i < lightCount; ++i) {
@@ -160,7 +165,7 @@ fragment float4 f_main(VSOut in [[stage_in]],
 
         float diffuse = max(dot(N, lightDir), 0.0);
         float3 radiance = light.colorAndIntensity.rgb * light.colorAndIntensity.w * attenuation;
-        litColor += baseColor.rgb * diffuse * radiance;
+        litColor += diffuseColor * diffuse * radiance;
 
         if (specularStrength > 0.0 && diffuse > 0.0) {
             float specIntensity = specularStrength;
@@ -169,7 +174,7 @@ fragment float4 f_main(VSOut in [[stage_in]],
             }
             float3 halfVector = normalize(lightDir + viewDir);
             float specular = pow(max(dot(N, halfVector), 0.0), shininess) * specIntensity;
-            litColor += radiance * specular;
+            litColor += radiance * specular * specularColor;
         }
     }
     return float4(max(litColor, float3(0.0)), baseColor.a);

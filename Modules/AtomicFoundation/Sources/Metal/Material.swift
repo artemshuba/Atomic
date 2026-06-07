@@ -7,16 +7,16 @@
 
 import Foundation
 
-public enum ColorEncoding: String, Sendable, Equatable {
+public enum ColorEncoding: String, Sendable, Hashable {
     case linear
     case sRGB
 
     public func decodeToLinear(_ value: Float) -> Float {
-        let clamped = max(0, min(1, value))
         switch self {
         case .linear:
-            return clamped
+            return max(0, value)
         case .sRGB:
+            let clamped = max(0, min(1, value))
             if clamped <= 0.04045 {
                 return clamped / 12.92
             }
@@ -30,6 +30,76 @@ public enum ColorEncoding: String, Sendable, Equatable {
             decodeToLinear(color.y),
             decodeToLinear(color.z)
         )
+    }
+}
+
+public struct SurfaceProperties: Sendable, Equatable {
+    public static let minimumRoughness: Float = 0.04
+    public static let maximumShininess: Float = 512
+
+    public var baseColor: Vector3
+    public var colorEncoding: ColorEncoding
+    public var roughness: Float {
+        didSet { roughness = Self.sanitizeRoughness(roughness) }
+    }
+    public var metallic: Float {
+        didSet { metallic = Self.saturate(metallic) }
+    }
+    public var specularStrength: Float {
+        didSet { specularStrength = max(0, specularStrength) }
+    }
+
+    public var shininess: Float {
+        Self.shininess(fromRoughness: roughness)
+    }
+
+    public init(
+        baseColor: Vector3 = Vector3(1, 1, 1),
+        colorEncoding: ColorEncoding = .sRGB,
+        roughness: Float = 0.5,
+        metallic: Float = 0,
+        specularStrength: Float = 0
+    ) {
+        self.baseColor = baseColor
+        self.colorEncoding = colorEncoding
+        self.roughness = Self.sanitizeRoughness(roughness)
+        self.metallic = Self.saturate(metallic)
+        self.specularStrength = max(0, specularStrength)
+    }
+
+    public init(
+        color: Vector3 = Vector3(1, 1, 1),
+        colorEncoding: ColorEncoding = .sRGB,
+        specularStrength: Float = 0,
+        shininess: Float = 32,
+        roughness: Float? = nil,
+        metallic: Float = 0
+    ) {
+        self.init(
+            baseColor: color,
+            colorEncoding: colorEncoding,
+            roughness: roughness ?? Self.roughness(fromShininess: shininess),
+            metallic: metallic,
+            specularStrength: specularStrength
+        )
+    }
+
+    public static func roughness(fromShininess shininess: Float) -> Float {
+        let safeShininess = max(1, min(maximumShininess, shininess))
+        return sanitizeRoughness(sqrt(2 / (safeShininess + 2)))
+    }
+
+    public static func shininess(fromRoughness roughness: Float) -> Float {
+        let safeRoughness = sanitizeRoughness(roughness)
+        return max(1, min(maximumShininess, (2 / (safeRoughness * safeRoughness)) - 2))
+    }
+
+    private static func sanitizeRoughness(_ value: Float) -> Float {
+        max(minimumRoughness, min(1, value))
+    }
+
+    private static func saturate(_ value: Float) -> Float {
+        max(0, min(1, value))
     }
 }
 
@@ -48,15 +118,42 @@ public extension Material {
 }
 
 public class BasicMaterial: Material {
-    public var color: Vector3
-    public var colorEncoding: ColorEncoding
+    public var surface: SurfaceProperties
     public var isEmissive: Bool
     public var lightingEnabled: Bool
     public var usesVertexColor: Bool
-    public var specularStrength: Float
-    public var shininess: Float
     public var cullMode: MaterialCullMode
-    
+
+    public var color: Vector3 {
+        get { surface.baseColor }
+        set { surface.baseColor = newValue }
+    }
+
+    public var colorEncoding: ColorEncoding {
+        get { surface.colorEncoding }
+        set { surface.colorEncoding = newValue }
+    }
+
+    public var roughness: Float {
+        get { surface.roughness }
+        set { surface.roughness = newValue }
+    }
+
+    public var metallic: Float {
+        get { surface.metallic }
+        set { surface.metallic = newValue }
+    }
+
+    public var specularStrength: Float {
+        get { surface.specularStrength }
+        set { surface.specularStrength = newValue }
+    }
+
+    public var shininess: Float {
+        get { surface.shininess }
+        set { surface.roughness = SurfaceProperties.roughness(fromShininess: newValue) }
+    }
+
     public init(
         color: Vector3 = Vector3(1, 1, 1),
         colorEncoding: ColorEncoding = .sRGB,
@@ -65,15 +162,22 @@ public class BasicMaterial: Material {
         usesVertexColor: Bool = false,
         specularStrength: Float = 0,
         shininess: Float = 32,
-        cullMode: MaterialCullMode = .back
+        roughness: Float? = nil,
+        metallic: Float = 0,
+        cullMode: MaterialCullMode = .back,
+        surface: SurfaceProperties? = nil
     ) {
-        self.color = color
-        self.colorEncoding = colorEncoding
+        self.surface = surface ?? SurfaceProperties(
+            color: color,
+            colorEncoding: colorEncoding,
+            specularStrength: specularStrength,
+            shininess: shininess,
+            roughness: roughness,
+            metallic: metallic
+        )
         self.isEmissive = isEmissive
         self.lightingEnabled = lightingEnabled
         self.usesVertexColor = usesVertexColor
-        self.specularStrength = max(0, specularStrength)
-        self.shininess = max(1, shininess)
         self.cullMode = cullMode
     }
 }
@@ -95,11 +199,14 @@ public struct TextureReference: Hashable, Sendable {
 struct MaterialUniforms {
     var color: SIMD4<Float>
     var flags: SIMD4<Float> // x=hasDiffuse, y=hasSpecular, z=hasNormal, w=lightingEnabled
-    var extra: SIMD4<Float> // x=isEmissive, y=usesVertexColor, z=specularStrength, w=shininess
+    var extra: SIMD4<Float> // x=isEmissive, y=usesVertexColor
+    var surface: SIMD4<Float> // x=roughness, y=metallic, z=specularStrength, w=shininess
 
     static func surface(
         color: Vector3 = Vector3(1, 1, 1),
         colorEncoding: ColorEncoding = .sRGB,
+        roughness: Float? = nil,
+        metallic: Float = 0,
         hasDiffuseTexture: Bool = false,
         hasSpecularTexture: Bool = false,
         hasNormalTexture: Bool = false,
@@ -107,9 +214,12 @@ struct MaterialUniforms {
         isEmissive: Bool = false,
         usesVertexColor: Bool = false,
         specularStrength: Float = 0,
-        shininess: Float = 32
+        shininess: Float? = nil
     ) -> MaterialUniforms {
         let linearColor = colorEncoding.decodeToLinear(color)
+        let resolvedRoughness = roughness ?? shininess.map(SurfaceProperties.roughness(fromShininess:)) ?? 0.5
+        let safeRoughness = max(SurfaceProperties.minimumRoughness, min(1, resolvedRoughness))
+        let derivedShininess = shininess ?? SurfaceProperties.shininess(fromRoughness: safeRoughness)
         return MaterialUniforms(
             color: SIMD4<Float>(linearColor.x, linearColor.y, linearColor.z, 1.0),
             flags: SIMD4<Float>(
@@ -121,24 +231,57 @@ struct MaterialUniforms {
             extra: SIMD4<Float>(
                 isEmissive ? 1.0 : 0.0,
                 usesVertexColor ? 1.0 : 0.0,
+                0.0,
+                0.0
+            ),
+            surface: SIMD4<Float>(
+                safeRoughness,
+                max(0, min(1, metallic)),
                 max(0, specularStrength),
-                max(1, shininess)
+                max(1, derivedShininess)
             )
         )
     }
 }
 
 public class TextureMaterial: Material {
-    public var color: Vector3
-    public var colorEncoding: ColorEncoding
+    public var surface: SurfaceProperties
     public var diffuseTexture: TextureReference?
     public var specularTexture: TextureReference?
     public var normalTexture: TextureReference?
     public var lightingEnabled: Bool
-    public var specularStrength: Float
-    public var shininess: Float
     public var cullMode: MaterialCullMode
-    
+
+    public var color: Vector3 {
+        get { surface.baseColor }
+        set { surface.baseColor = newValue }
+    }
+
+    public var colorEncoding: ColorEncoding {
+        get { surface.colorEncoding }
+        set { surface.colorEncoding = newValue }
+    }
+
+    public var roughness: Float {
+        get { surface.roughness }
+        set { surface.roughness = newValue }
+    }
+
+    public var metallic: Float {
+        get { surface.metallic }
+        set { surface.metallic = newValue }
+    }
+
+    public var specularStrength: Float {
+        get { surface.specularStrength }
+        set { surface.specularStrength = newValue }
+    }
+
+    public var shininess: Float {
+        get { surface.shininess }
+        set { surface.roughness = SurfaceProperties.roughness(fromShininess: newValue) }
+    }
+
     public init(
         color: Vector3 = Vector3(1, 1, 1),
         colorEncoding: ColorEncoding = .sRGB,
@@ -148,16 +291,23 @@ public class TextureMaterial: Material {
         lightingEnabled: Bool = true,
         specularStrength: Float = 0,
         shininess: Float = 32,
-        cullMode: MaterialCullMode = .back
+        roughness: Float? = nil,
+        metallic: Float = 0,
+        cullMode: MaterialCullMode = .back,
+        surface: SurfaceProperties? = nil
     ) {
-        self.color = color
-        self.colorEncoding = colorEncoding
+        self.surface = surface ?? SurfaceProperties(
+            color: color,
+            colorEncoding: colorEncoding,
+            specularStrength: specularStrength,
+            shininess: shininess,
+            roughness: roughness,
+            metallic: metallic
+        )
         self.diffuseTexture = diffuse
         self.specularTexture = specular
         self.normalTexture = normal
         self.lightingEnabled = lightingEnabled
-        self.specularStrength = max(0, specularStrength)
-        self.shininess = max(1, shininess)
         self.cullMode = cullMode
     }
 }
