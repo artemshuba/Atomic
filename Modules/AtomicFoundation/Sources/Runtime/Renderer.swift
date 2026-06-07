@@ -8,17 +8,28 @@
 import Metal
 import MetalKit
 
+public enum RendererDebugViewMode: Int, CaseIterable, Sendable, Equatable {
+    case shaded = 0
+    case albedo = 1
+    case normals = 2
+    case uv = 3
+    case lightingOnly = 4
+}
+
 public struct RenderConfiguration {
     public var clearColor: MTLClearColor
     public var colorPixelFormat: MTLPixelFormat
+    public var debugViewMode: RendererDebugViewMode
 
     public init(
         clearColor: MTLClearColor = MTLClearColor(red: 0.07, green: 0.07, blue: 0.09, alpha: 1),
         clearColorEncoding: ColorEncoding = .sRGB,
-        colorPixelFormat: MTLPixelFormat = .bgra8Unorm_srgb
+        colorPixelFormat: MTLPixelFormat = .bgra8Unorm_srgb,
+        debugViewMode: RendererDebugViewMode = .shaded
     ) {
         self.clearColor = clearColorEncoding.decodeToLinear(clearColor)
         self.colorPixelFormat = colorPixelFormat
+        self.debugViewMode = debugViewMode
     }
 }
 
@@ -134,6 +145,7 @@ public struct RendererStats: Equatable, Sendable {
 public protocol Renderer: AnyObject {
     var device: MTLDevice { get }
     var isWireframeModeEnabled: Bool { get set }
+    var debugViewMode: RendererDebugViewMode { get set }
     var stats: RendererStats { get }
     
     func attachTo(view: MTKView) throws
@@ -143,6 +155,11 @@ public protocol Renderer: AnyObject {
 }
 
 public extension Renderer {
+    var debugViewMode: RendererDebugViewMode {
+        get { .shaded }
+        set {}
+    }
+
     var stats: RendererStats { RendererStats() }
 
     func clearResourceCache() {}

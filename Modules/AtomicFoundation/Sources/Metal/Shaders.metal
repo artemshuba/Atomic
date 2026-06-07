@@ -27,6 +27,7 @@ struct FrameUniforms {
     float4x4 viewProj;
     float4 cameraPositionAndTime;
     float4 ambientColorAndLightCount;
+    float4 rendererOptions; // x=debug view mode
 };
 
 struct DrawUniforms {
@@ -60,6 +61,11 @@ struct SceneLight {
     float4 directionAndRange;   // xyz=world direction light travels, w=range
     float4 colorAndIntensity;   // rgb=color, w=intensity
 };
+
+constant uint debugViewAlbedo = 1;
+constant uint debugViewNormals = 2;
+constant uint debugViewUV = 3;
+constant uint debugViewLightingOnly = 4;
 
 // Derivative-based TBN calculation (Perturb Normal)
 // http://www.thetenthplanet.de/archives/1180
@@ -110,6 +116,7 @@ fragment float4 f_main(VSOut in [[stage_in]],
     float metallic = saturate(material.surface.y);
     float specularStrength = max(material.surface.z, 0.0);
     float shininess = max(material.surface.w, 1.0);
+    uint debugViewMode = (uint)round(frame.rendererOptions.x);
     
     float4 baseColor = material.color;
     if (usesVertexColor) {
@@ -121,21 +128,36 @@ fragment float4 f_main(VSOut in [[stage_in]],
         float4 textureColor = diffuseTexture.sample(textureSampler, in.uv);
         baseColor *= textureColor;
     }
-    
-    // If emissive or lighting disabled, return base color
-    if (isEmissive || !lightingEnabled) {
-        return float4(max(baseColor.rgb, float3(0.0)), baseColor.a);
-    }
-    
+
     // Normal Mapping
     float3 N = normalize(in.normal);
     if (hasNormal) {
         float3 mapNormal = normalTexture.sample(textureSampler, in.uv).rgb;
         mapNormal = mapNormal * 2.0 - 1.0; // Unpack [0,1] to [-1,1]
-        
+
         // Calculate TBN matrix on the fly
         float3x3 TBN = cotangent_frame(N, -in.worldPos, in.uv);
         N = normalize(TBN * mapNormal);
+    }
+
+    if (debugViewMode == debugViewAlbedo) {
+        return float4(max(baseColor.rgb, float3(0.0)), baseColor.a);
+    }
+
+    if (debugViewMode == debugViewNormals) {
+        return float4(N * 0.5 + 0.5, baseColor.a);
+    }
+
+    if (debugViewMode == debugViewUV) {
+        return float4(fract(in.uv), 0.0, 1.0);
+    }
+    
+    // If emissive or lighting disabled, return base color
+    if (isEmissive || !lightingEnabled) {
+        if (debugViewMode == debugViewLightingOnly) {
+            return float4(0.0, 0.0, 0.0, baseColor.a);
+        }
+        return float4(max(baseColor.rgb, float3(0.0)), baseColor.a);
     }
     
     float3 diffuseColor = baseColor.rgb * (1.0 - metallic);
@@ -144,6 +166,7 @@ fragment float4 f_main(VSOut in [[stage_in]],
     float3 cameraPosition = frame.cameraPositionAndTime.xyz;
     float3 viewDir = normalize(cameraPosition - in.worldPos);
     float3 litColor = diffuseColor * frame.ambientColorAndLightCount.rgb;
+    float3 lightingOnlyColor = frame.ambientColorAndLightCount.rgb;
     uint lightCount = min((uint)frame.ambientColorAndLightCount.w, 8u);
 
     for (uint i = 0; i < lightCount; ++i) {
@@ -166,6 +189,7 @@ fragment float4 f_main(VSOut in [[stage_in]],
         float diffuse = max(dot(N, lightDir), 0.0);
         float3 radiance = light.colorAndIntensity.rgb * light.colorAndIntensity.w * attenuation;
         litColor += diffuseColor * diffuse * radiance;
+        lightingOnlyColor += diffuse * radiance;
 
         if (specularStrength > 0.0 && diffuse > 0.0) {
             float specIntensity = specularStrength;
@@ -175,7 +199,11 @@ fragment float4 f_main(VSOut in [[stage_in]],
             float3 halfVector = normalize(lightDir + viewDir);
             float specular = pow(max(dot(N, halfVector), 0.0), shininess) * specIntensity;
             litColor += radiance * specular * specularColor;
+            lightingOnlyColor += radiance * specular;
         }
+    }
+    if (debugViewMode == debugViewLightingOnly) {
+        return float4(max(lightingOnlyColor, float3(0.0)), baseColor.a);
     }
     return float4(max(litColor, float3(0.0)), baseColor.a);
 }

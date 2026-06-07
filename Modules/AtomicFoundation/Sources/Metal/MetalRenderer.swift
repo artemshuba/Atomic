@@ -16,6 +16,7 @@ public enum MetalRendererError: Error {
 @MainActor
 public final class MetalRenderer: @MainActor Renderer {
     public var isWireframeModeEnabled = false
+    public var debugViewMode: RendererDebugViewMode
     public private(set) var stats = RendererStats()
     private static let maxLights = 8
     
@@ -30,6 +31,7 @@ public final class MetalRenderer: @MainActor Renderer {
         var viewProj: simd_float4x4
         var cameraPositionAndTime: SIMD4<Float>
         var ambientColorAndLightCount: SIMD4<Float>
+        var rendererOptions: SIMD4<Float>
     }
     
     private struct GPUDrawUniforms  {
@@ -90,6 +92,7 @@ public final class MetalRenderer: @MainActor Renderer {
         self.device = device
         self.queue = commandQueue
         self.configuration = configuration
+        self.debugViewMode = configuration.debugViewMode
         self.sceneRenderCollector = SceneRenderCollector(maxLights: Self.maxLights)
     }
 
@@ -249,6 +252,12 @@ public final class MetalRenderer: @MainActor Renderer {
                 submission.ambientLight.y,
                 submission.ambientLight.z,
                 Float(submission.lights.count)
+            ),
+            rendererOptions: SIMD4<Float>(
+                Float(debugViewMode.rawValue),
+                0,
+                0,
+                0
             )
         )
         enc.setVertexBytes(&frameU, length: MemoryLayout<GPUFrameUniforms>.stride, index: 1)

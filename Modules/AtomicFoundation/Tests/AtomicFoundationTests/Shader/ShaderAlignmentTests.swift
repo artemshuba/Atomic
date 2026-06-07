@@ -53,8 +53,8 @@ final class ShaderAlignmentTests: XCTestCase {
     }
 
     func testRasterFrameUniformsAlignment() {
-        XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.size, 96)
-        XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.stride, 96)
+        XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.size, 112)
+        XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.stride, 112)
         XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.alignment, 16)
     }
 
@@ -75,6 +75,7 @@ private struct RasterFrameUniformsLayout {
     var viewProj: simd_float4x4
     var cameraPositionAndTime: SIMD4<Float>
     var ambientColorAndLightCount: SIMD4<Float>
+    var rendererOptions: SIMD4<Float>
 }
 
 private struct RasterDrawUniformsLayout {

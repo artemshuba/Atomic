@@ -14,6 +14,7 @@ struct MainView: View {
     @State private var selectedNode: Node?
     @State private var isInspectorPresented = false
     @State private var showsRendererStats = true
+    @State private var rendererDebugViewMode: RendererDebugViewMode = .shaded
     @State private var initializationError: String?
 
     var body: some View {
@@ -52,6 +53,17 @@ struct MainView: View {
         }
         .toolbar {
             ToolbarItemGroup {
+                Picker(selection: rendererDebugViewModeBinding) {
+                    ForEach(RendererDebugViewMode.allCases, id: \.self) { mode in
+                        Text(mode.title).tag(mode)
+                    }
+                } label: {
+                    Label(rendererDebugViewMode.title, systemImage: "eye")
+                }
+                .pickerStyle(.menu)
+                .help("Renderer debug view")
+                .disabled(runtime == nil)
+
                 Button {
                     showsRendererStats.toggle()
                 } label: {
@@ -91,6 +103,7 @@ struct MainView: View {
             let runtime = try EngineRuntime(resources: resources) { _ in
                 InteriorDemoScene.makeLoadingScene()
             }
+            runtime.renderer.debugViewMode = rendererDebugViewMode
             self.runtime = runtime
             loadDemoScene(into: runtime)
         } catch {
@@ -131,6 +144,35 @@ struct MainView: View {
                 isInspectorPresented = newValue
             }
         )
+    }
+
+    private var rendererDebugViewModeBinding: Binding<RendererDebugViewMode> {
+        Binding(
+            get: {
+                rendererDebugViewMode
+            },
+            set: { mode in
+                rendererDebugViewMode = mode
+                runtime?.renderer.debugViewMode = mode
+            }
+        )
+    }
+}
+
+private extension RendererDebugViewMode {
+    var title: String {
+        switch self {
+        case .shaded:
+            return "Shaded"
+        case .albedo:
+            return "Albedo"
+        case .normals:
+            return "Normals"
+        case .uv:
+            return "UV"
+        case .lightingOnly:
+            return "Lighting"
+        }
     }
 }
 
