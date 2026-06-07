@@ -52,6 +52,12 @@ final class ShaderAlignmentTests: XCTestCase {
         XCTAssertEqual(uniforms.color.w, 1.0)
     }
 
+    func testMaterialUniformsDefaultToDielectricSpecularStrength() {
+        let uniforms = MaterialUniforms.surface()
+
+        XCTAssertEqual(uniforms.surface.z, 0.5)
+    }
+
     func testRasterFrameUniformsAlignment() {
         XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.size, 192)
         XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.stride, 192)

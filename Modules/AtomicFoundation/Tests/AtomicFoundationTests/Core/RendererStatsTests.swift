@@ -63,6 +63,18 @@ final class RendererStatsTests: XCTestCase {
         XCTAssertEqual(settings.strength, 1)
     }
 
+    func testRendererDebugViewModesKeepShaderRawValues() {
+        XCTAssertEqual(RendererDebugViewMode.shaded.rawValue, 0)
+        XCTAssertEqual(RendererDebugViewMode.albedo.rawValue, 1)
+        XCTAssertEqual(RendererDebugViewMode.normals.rawValue, 2)
+        XCTAssertEqual(RendererDebugViewMode.uv.rawValue, 3)
+        XCTAssertEqual(RendererDebugViewMode.lightingOnly.rawValue, 4)
+        XCTAssertEqual(RendererDebugViewMode.shadows.rawValue, 5)
+        XCTAssertEqual(RendererDebugViewMode.roughness.rawValue, 6)
+        XCTAssertEqual(RendererDebugViewMode.metallic.rawValue, 7)
+        XCTAssertEqual(RendererDebugViewMode.specular.rawValue, 8)
+    }
+
     func testRendererStatsDefaultsRepresentNoRenderedFrame() {
         let stats = RendererStats()
 

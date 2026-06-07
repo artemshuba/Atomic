@@ -15,6 +15,9 @@ public enum RendererDebugViewMode: Int, CaseIterable, Sendable, Equatable {
     case uv = 3
     case lightingOnly = 4
     case shadows = 5
+    case roughness = 6
+    case metallic = 7
+    case specular = 8
 }
 
 public enum RendererToneMappingMode: Int, CaseIterable, Sendable, Equatable {

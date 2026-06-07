@@ -58,7 +58,7 @@ public struct SurfaceProperties: Sendable, Equatable {
         colorEncoding: ColorEncoding = .sRGB,
         roughness: Float = 0.5,
         metallic: Float = 0,
-        specularStrength: Float = 0
+        specularStrength: Float = 0.5
     ) {
         self.baseColor = baseColor
         self.colorEncoding = colorEncoding
@@ -70,7 +70,7 @@ public struct SurfaceProperties: Sendable, Equatable {
     public init(
         color: Vector3 = Vector3(1, 1, 1),
         colorEncoding: ColorEncoding = .sRGB,
-        specularStrength: Float = 0,
+        specularStrength: Float = 0.5,
         shininess: Float = 32,
         roughness: Float? = nil,
         metallic: Float = 0
@@ -160,7 +160,7 @@ public class BasicMaterial: Material {
         isEmissive: Bool = false,
         lightingEnabled: Bool = true,
         usesVertexColor: Bool = false,
-        specularStrength: Float = 0,
+        specularStrength: Float = 0.5,
         shininess: Float = 32,
         roughness: Float? = nil,
         metallic: Float = 0,
@@ -213,7 +213,7 @@ struct MaterialUniforms {
         lightingEnabled: Bool = true,
         isEmissive: Bool = false,
         usesVertexColor: Bool = false,
-        specularStrength: Float = 0,
+        specularStrength: Float = 0.5,
         shininess: Float? = nil
     ) -> MaterialUniforms {
         let linearColor = colorEncoding.decodeToLinear(color)
@@ -289,7 +289,7 @@ public class TextureMaterial: Material {
         specular: TextureReference? = nil,
         normal: TextureReference? = nil,
         lightingEnabled: Bool = true,
-        specularStrength: Float = 0,
+        specularStrength: Float = 0.5,
         shininess: Float = 32,
         roughness: Float? = nil,
         metallic: Float = 0,

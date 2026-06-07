@@ -78,8 +78,12 @@ constant uint debugViewNormals = 2;
 constant uint debugViewUV = 3;
 constant uint debugViewLightingOnly = 4;
 constant uint debugViewShadows = 5;
+constant uint debugViewRoughness = 6;
+constant uint debugViewMetallic = 7;
+constant uint debugViewSpecular = 8;
 constant uint toneMappingReinhard = 1;
 constant uint toneMappingACESApproximation = 2;
+constant float pi = 3.14159265359;
 
 // Derivative-based TBN calculation (Perturb Normal)
 // http://www.thetenthplanet.de/archives/1180
@@ -135,6 +139,28 @@ float3 apply_view_transform(float3 linearColor, constant FrameUniforms& frame) {
     return exposedColor;
 }
 
+float distribution_ggx(float NdotH, float roughness) {
+    float alpha = max(roughness, 0.04);
+    float alpha2 = alpha * alpha;
+    float denom = (NdotH * NdotH) * (alpha2 - 1.0) + 1.0;
+    return alpha2 / max(pi * denom * denom, 0.0001);
+}
+
+float geometry_schlick_ggx(float NdotV, float roughness) {
+    float r = roughness + 1.0;
+    float k = (r * r) / 8.0;
+    return NdotV / max(NdotV * (1.0 - k) + k, 0.0001);
+}
+
+float geometry_smith(float NdotV, float NdotL, float roughness) {
+    return geometry_schlick_ggx(NdotV, roughness) * geometry_schlick_ggx(NdotL, roughness);
+}
+
+float3 fresnel_schlick(float cosTheta, float3 F0) {
+    float clamped = saturate(1.0 - cosTheta);
+    return F0 + (1.0 - F0) * pow(clamped, 5.0);
+}
+
 float sample_directional_shadow(float4 shadowPosition,
                                 depth2d<float> shadowTexture,
                                 sampler shadowSampler,
@@ -188,9 +214,9 @@ fragment float4 f_main(VSOut in [[stage_in]],
     
     bool isEmissive = material.extra.x > 0.5;
     bool usesVertexColor = material.extra.y > 0.5;
+    float roughness = clamp(material.surface.x, 0.04, 1.0);
     float metallic = saturate(material.surface.y);
     float specularStrength = max(material.surface.z, 0.0);
-    float shininess = max(material.surface.w, 1.0);
     uint debugViewMode = (uint)round(frame.rendererOptions.x);
     
     float4 baseColor = material.color;
@@ -231,6 +257,25 @@ fragment float4 f_main(VSOut in [[stage_in]],
         float shadowVisibility = sample_directional_shadow(in.shadowPosition, shadowTexture, shadowSampler, frame);
         return float4(float3(shadowVisibility), baseColor.a);
     }
+
+    float specularIntensity = specularStrength;
+    if (hasSpecular) {
+        specularIntensity *= specularTexture.sample(textureSampler, in.uv).r;
+    }
+    float3 dielectricF0 = float3(0.08 * specularIntensity);
+    float3 F0 = mix(dielectricF0, baseColor.rgb, metallic);
+
+    if (debugViewMode == debugViewRoughness) {
+        return float4(float3(roughness), baseColor.a);
+    }
+
+    if (debugViewMode == debugViewMetallic) {
+        return float4(float3(metallic), baseColor.a);
+    }
+
+    if (debugViewMode == debugViewSpecular) {
+        return float4(F0, baseColor.a);
+    }
     
     // If emissive or lighting disabled, return base color
     if (isEmissive || !lightingEnabled) {
@@ -241,10 +286,10 @@ fragment float4 f_main(VSOut in [[stage_in]],
     }
     
     float3 diffuseColor = baseColor.rgb * (1.0 - metallic);
-    float3 specularColor = mix(float3(1.0), baseColor.rgb, metallic);
 
     float3 cameraPosition = frame.cameraPositionAndTime.xyz;
     float3 viewDir = normalize(cameraPosition - in.worldPos);
+    float NdotV = max(dot(N, viewDir), 0.0001);
     float3 litColor = diffuseColor * frame.ambientColorAndLightCount.rgb;
     float3 lightingOnlyColor = frame.ambientColorAndLightCount.rgb;
     uint lightCount = min((uint)frame.ambientColorAndLightCount.w, 8u);
@@ -266,25 +311,30 @@ fragment float4 f_main(VSOut in [[stage_in]],
             attenuation = (1.0 - normalizedDistance) * (1.0 - normalizedDistance);
         }
 
-        float diffuse = max(dot(N, lightDir), 0.0);
+        float NdotL = max(dot(N, lightDir), 0.0);
         float3 radiance = light.colorAndIntensity.rgb * light.colorAndIntensity.w * attenuation;
         uint shadowedLightIndex = (uint)round(frame.rendererOptions.w);
         float shadowVisibility = (i == shadowedLightIndex && isDirectional)
             ? sample_directional_shadow(in.shadowPosition, shadowTexture, shadowSampler, frame)
             : 1.0;
         radiance *= shadowVisibility;
-        litColor += diffuseColor * diffuse * radiance;
-        lightingOnlyColor += diffuse * radiance;
 
-        if (specularStrength > 0.0 && diffuse > 0.0) {
-            float specIntensity = specularStrength;
-            if (hasSpecular) {
-                specIntensity *= specularTexture.sample(textureSampler, in.uv).r;
-            }
+        if (NdotL > 0.0) {
             float3 halfVector = normalize(lightDir + viewDir);
-            float specular = pow(max(dot(N, halfVector), 0.0), shininess) * specIntensity;
-            litColor += radiance * specular * specularColor;
-            lightingOnlyColor += radiance * specular;
+            float NdotH = max(dot(N, halfVector), 0.0);
+            float HdotV = max(dot(halfVector, viewDir), 0.0);
+
+            float D = distribution_ggx(NdotH, roughness);
+            float G = geometry_smith(NdotV, NdotL, roughness);
+            float3 F = fresnel_schlick(HdotV, F0);
+
+            float3 specularBRDF = (D * G * F) / max(4.0 * NdotV * NdotL, 0.0001);
+            float3 kD = (1.0 - F) * (1.0 - metallic);
+            float3 diffuseBRDF = kD * baseColor.rgb / pi;
+            float3 contribution = (diffuseBRDF + specularBRDF) * radiance * NdotL;
+
+            litColor += contribution;
+            lightingOnlyColor += contribution;
         }
     }
     if (debugViewMode == debugViewLightingOnly) {

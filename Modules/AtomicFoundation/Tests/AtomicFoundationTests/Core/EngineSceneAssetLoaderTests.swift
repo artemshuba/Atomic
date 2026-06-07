@@ -151,6 +151,11 @@ final class EngineSceneAssetLoaderTests: XCTestCase {
         XCTAssertEqual(sceneAsset.nodes[0].children[0].name, "Seat")
         XCTAssertNotNil(sceneAsset.nodes[0].children[0].mesh)
         XCTAssertEqual(sceneAsset.nodes[0].children[0].position.y, 0.5, accuracy: 0.001)
+        let seatMaterial = try XCTUnwrap(sceneAsset.nodes[0].children[0].material)
+        guard case .basic(let descriptor) = seatMaterial else {
+            return XCTFail("Expected basic material")
+        }
+        XCTAssertEqual(descriptor.specularStrength, 0.5, accuracy: 0.001)
 
         let scene = Scene()
         let topLevelNodes = scene.addSceneAsset(sceneAsset)

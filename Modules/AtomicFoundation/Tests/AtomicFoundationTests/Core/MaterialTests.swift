@@ -70,6 +70,12 @@ final class MaterialTests: XCTestCase {
         XCTAssertEqual(TextureMaterial().colorEncoding, .sRGB)
     }
 
+    func testMaterialsDefaultToDielectricSpecularStrength() {
+        XCTAssertEqual(SurfaceProperties().specularStrength, 0.5)
+        XCTAssertEqual(BasicMaterial().specularStrength, 0.5)
+        XCTAssertEqual(TextureMaterial().specularStrength, 0.5)
+    }
+
     func testTextureReferenceColorEncodingParticipatesInIdentity() {
         let url = URL(fileURLWithPath: "/tmp/shared.png")
         let srgb = TextureReference.file(url, colorEncoding: .sRGB)

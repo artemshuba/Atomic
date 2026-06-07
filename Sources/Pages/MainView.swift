@@ -276,6 +276,12 @@ private extension RendererDebugViewMode {
             return "Lighting"
         case .shadows:
             return "Shadows"
+        case .roughness:
+            return "Roughness"
+        case .metallic:
+            return "Metallic"
+        case .specular:
+            return "Specular"
         }
     }
 }
