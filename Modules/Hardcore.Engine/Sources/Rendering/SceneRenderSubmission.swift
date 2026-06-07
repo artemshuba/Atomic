@@ -1,0 +1,172 @@
+import Foundation
+import simd
+
+public struct RenderItem {
+    public var node: Node
+    public var mesh: Mesh
+    public var material: (any Material)?
+    public var worldMatrix: Matrix4x4
+    public var normalMatrix: simd_float3x3
+    public var worldBounds: AxisAlignedBoundingBox?
+
+    public init(
+        node: Node,
+        mesh: Mesh,
+        material: (any Material)?,
+        worldMatrix: Matrix4x4,
+        normalMatrix: simd_float3x3,
+        worldBounds: AxisAlignedBoundingBox?
+    ) {
+        self.node = node
+        self.mesh = mesh
+        self.material = material
+        self.worldMatrix = worldMatrix
+        self.normalMatrix = normalMatrix
+        self.worldBounds = worldBounds
+    }
+}
+
+public struct RenderLight {
+    public var type: LightType
+    public var position: Vector3
+    public var direction: Vector3
+    public var color: Vector3
+    public var intensity: Float
+    public var range: Float
+
+    public init(
+        type: LightType,
+        position: Vector3,
+        direction: Vector3,
+        color: Vector3,
+        intensity: Float,
+        range: Float
+    ) {
+        self.type = type
+        self.position = position
+        self.direction = direction
+        self.color = color
+        self.intensity = intensity
+        self.range = range
+    }
+}
+
+public struct SceneRenderSubmission {
+    public var renderItems: [RenderItem]
+    public var lights: [RenderLight]
+    public var ambientLight: Vector3
+    public var activeMeshIDs: Set<UUID>
+    public var visitedNodeCount: Int
+    public var culledMeshCount: Int
+    public var sceneVertexCount: Int
+    public var sceneTriangleCount: Int
+
+    public init(
+        renderItems: [RenderItem] = [],
+        lights: [RenderLight] = [],
+        ambientLight: Vector3 = Vector3(0.08, 0.08, 0.08),
+        activeMeshIDs: Set<UUID> = [],
+        visitedNodeCount: Int = 0,
+        culledMeshCount: Int = 0,
+        sceneVertexCount: Int = 0,
+        sceneTriangleCount: Int = 0
+    ) {
+        self.renderItems = renderItems
+        self.lights = lights
+        self.ambientLight = ambientLight
+        self.activeMeshIDs = activeMeshIDs
+        self.visitedNodeCount = visitedNodeCount
+        self.culledMeshCount = culledMeshCount
+        self.sceneVertexCount = sceneVertexCount
+        self.sceneTriangleCount = sceneTriangleCount
+    }
+}
+
+@MainActor
+public final class SceneRenderCollector {
+    public var maxLights: Int
+    public var defaultAmbientLight: Vector3
+
+    public init(maxLights: Int = 8, defaultAmbientLight: Vector3 = Vector3(0.08, 0.08, 0.08)) {
+        self.maxLights = max(0, maxLights)
+        self.defaultAmbientLight = defaultAmbientLight
+    }
+
+    public func collect(scene: Scene, camera: CameraComponent) -> SceneRenderSubmission {
+        let frustum = Frustum(viewProjectionMatrix: camera.projectionMatrix * camera.viewMatrix)
+        var submission = SceneRenderSubmission(ambientLight: defaultAmbientLight)
+        var stack: [Node] = [scene.root]
+
+        while let node = stack.popLast() {
+            submission.visitedNodeCount += 1
+
+            if let meshComponent = node.getComponent(MeshComponent.self) {
+                collectMesh(from: meshComponent, node: node, frustum: frustum, submission: &submission)
+            }
+
+            if let lightComponent = node.getComponent(LightComponent.self) {
+                collectLight(from: lightComponent, node: node, submission: &submission)
+            }
+
+            stack.append(contentsOf: node.children)
+        }
+
+        submission.ambientLight = Vector3(
+            min(submission.ambientLight.x, 1.0),
+            min(submission.ambientLight.y, 1.0),
+            min(submission.ambientLight.z, 1.0)
+        )
+        return submission
+    }
+
+    private func collectMesh(
+        from meshComponent: MeshComponent,
+        node: Node,
+        frustum: Frustum,
+        submission: inout SceneRenderSubmission
+    ) {
+        let mesh = meshComponent.mesh
+        submission.activeMeshIDs.insert(mesh.id)
+        submission.sceneVertexCount += mesh.vertices.count
+        submission.sceneTriangleCount += triangleCount(for: mesh)
+
+        let worldBounds = meshComponent.worldBounds
+        if let worldBounds, !frustum.intersects(worldBounds) {
+            submission.culledMeshCount += 1
+            return
+        }
+
+        submission.renderItems.append(RenderItem(
+            node: node,
+            mesh: mesh,
+            material: meshComponent.material,
+            worldMatrix: node.worldMatrix,
+            normalMatrix: node.worldNormalMatrix,
+            worldBounds: worldBounds
+        ))
+    }
+
+    private func collectLight(from lightComponent: LightComponent, node: Node, submission: inout SceneRenderSubmission) {
+        switch lightComponent.type {
+        case .ambient:
+            submission.ambientLight = submission.ambientLight + lightComponent.color * lightComponent.intensity
+        case .point, .directional:
+            guard submission.lights.count < maxLights else { return }
+            submission.lights.append(RenderLight(
+                type: lightComponent.type,
+                position: node.worldPosition,
+                direction: node.forward,
+                color: lightComponent.color,
+                intensity: lightComponent.intensity,
+                range: lightComponent.range
+            ))
+        }
+    }
+
+    private func triangleCount(for mesh: Mesh) -> Int {
+        if mesh.indices.isEmpty {
+            return mesh.vertices.count / 3
+        }
+        return mesh.indices.count / 3
+    }
+}

@@ -81,6 +81,7 @@ public final class MetalRenderer: @MainActor Renderer {
     private var previousFrameStartTime: CFTimeInterval?
     private var cpuFrameTimeSamples: [(timestamp: CFTimeInterval, duration: Double)] = []
     private let cpuFrameTimeSampleWindowSeconds: CFTimeInterval = 1.0
+    private let sceneRenderCollector: SceneRenderCollector
     
     public init(configuration: RenderConfiguration = RenderConfiguration()) throws {
         guard let device = MTLCreateSystemDefaultDevice(),
@@ -89,6 +90,7 @@ public final class MetalRenderer: @MainActor Renderer {
         self.device = device
         self.queue = commandQueue
         self.configuration = configuration
+        self.sceneRenderCollector = SceneRenderCollector(maxLights: Self.maxLights)
     }
 
     public func attachTo(view: MTKView) throws {
@@ -232,52 +234,38 @@ public final class MetalRenderer: @MainActor Renderer {
         let p = toSIMD(camera.projectionMatrix)
         let v = toSIMD(camera.viewMatrix)
         let vp = p * v
-        let cullingFrustum = Frustum(viewProjectionMatrix: camera.projectionMatrix * camera.viewMatrix)
         let cameraPosition = cameraNode.worldPosition
-        let lighting = collectLights(in: scene)
-        frameStats.lightCount = lighting.lights.count
+        let submission = sceneRenderCollector.collect(scene: scene, camera: camera)
+        frameStats.visitedNodeCount = submission.visitedNodeCount
+        frameStats.culledMeshCount = submission.culledMeshCount
+        frameStats.sceneVertexCount = submission.sceneVertexCount
+        frameStats.sceneTriangleCount = submission.sceneTriangleCount
+        frameStats.lightCount = submission.lights.count
         var frameU = GPUFrameUniforms(
             viewProj: vp,
             cameraPositionAndTime: SIMD4<Float>(cameraPosition.x, cameraPosition.y, cameraPosition.z, time),
             ambientColorAndLightCount: SIMD4<Float>(
-                lighting.ambient.x,
-                lighting.ambient.y,
-                lighting.ambient.z,
-                Float(lighting.lights.count)
+                submission.ambientLight.x,
+                submission.ambientLight.y,
+                submission.ambientLight.z,
+                Float(submission.lights.count)
             )
         )
         enc.setVertexBytes(&frameU, length: MemoryLayout<GPUFrameUniforms>.stride, index: 1)
         enc.setFragmentBytes(&frameU, length: MemoryLayout<GPUFrameUniforms>.stride, index: 1)
 
-        let gpuLights = lighting.lights.isEmpty ? [GPULight.empty] : lighting.lights
+        let gpuLights = submission.lights.isEmpty ? [GPULight.empty] : submission.lights.map(gpuLight(from:))
         gpuLights.withUnsafeBytes { bytes in
             if let baseAddress = bytes.baseAddress {
                 enc.setFragmentBytes(baseAddress, length: bytes.count, index: 2)
             }
         }
         
-        var activeMeshIDs = Set<UUID>()
-
-        // Traverse scene graph
-        var stack: [Node] = [scene.root]
-        while !stack.isEmpty {
-            let node = stack.removeLast()
-            frameStats.visitedNodeCount += 1
-            
-            if let meshComponent = node.getComponent(MeshComponent.self) {
-                activeMeshIDs.insert(meshComponent.mesh.id)
-                recordSceneGeometry(for: meshComponent.mesh, stats: &frameStats)
-                if isCulled(meshComponent, by: cullingFrustum) {
-                    frameStats.culledMeshCount += 1
-                } else {
-                    drawMesh(component: meshComponent, encoder: enc, stats: &frameStats)
-                }
-            }
-            
-            stack.append(contentsOf: node.children)
+        for item in submission.renderItems {
+            drawMesh(item: item, encoder: enc, stats: &frameStats)
         }
 
-        pruneMeshBufferCache(retaining: activeMeshIDs)
+        pruneMeshBufferCache(retaining: submission.activeMeshIDs)
 
         frameStats.didRenderFrame = true
         frameStats.frameStatus = .rendered
@@ -348,18 +336,16 @@ public final class MetalRenderer: @MainActor Renderer {
         return stats.framesPerSecond * 0.9 + instantaneousFramesPerSecond * 0.1
     }
     
-    private func drawMesh(component: MeshComponent, encoder: MTLRenderCommandEncoder, stats: inout RendererStats) {
-        guard let node = component.node else { return }
-        let mesh = component.mesh
+    private func drawMesh(item: RenderItem, encoder: MTLRenderCommandEncoder, stats: inout RendererStats) {
+        let mesh = item.mesh
         guard !mesh.vertices.isEmpty else { return }
         
-        encoder.setCullMode(metalCullMode(for: component.material?.cullMode ?? .back))
-        bindMaterial(component.material, encoder: encoder, stats: &stats)
+        encoder.setCullMode(metalCullMode(for: item.material?.cullMode ?? .back))
+        bindMaterial(item.material, encoder: encoder, stats: &stats)
         
-        let worldMatrix = node.worldMatrix
         var drawU = GPUDrawUniforms(
-            model: toSIMD(worldMatrix),
-            normalMatrix: node.worldNormalMatrix
+            model: toSIMD(item.worldMatrix),
+            normalMatrix: item.normalMatrix
         )
         encoder.setVertexBytes(&drawU, length: MemoryLayout<GPUDrawUniforms>.stride, index: 2)
         
@@ -374,19 +360,6 @@ public final class MetalRenderer: @MainActor Renderer {
         stats.drawCallCount += 1
         stats.drawnVertexCount += mesh.vertices.count
         stats.drawnTriangleCount += triangleCount(for: mesh)
-    }
-
-    private func isCulled(_ component: MeshComponent, by frustum: Frustum) -> Bool {
-        guard let worldBounds = component.worldBounds else {
-            return false
-        }
-
-        return !frustum.intersects(worldBounds)
-    }
-
-    private func recordSceneGeometry(for mesh: Mesh, stats: inout RendererStats) {
-        stats.sceneVertexCount += mesh.vertices.count
-        stats.sceneTriangleCount += triangleCount(for: mesh)
     }
 
     private func triangleCount(for mesh: Mesh) -> Int {
@@ -538,48 +511,12 @@ public final class MetalRenderer: @MainActor Renderer {
         }
     }
 
-    private func collectLights(in scene: Scene) -> (lights: [GPULight], ambient: SIMD3<Float>) {
-        var lights: [GPULight] = []
-        var ambient = SIMD3<Float>(repeating: 0.08)
-        var stack: [Node] = [scene.root]
-
-        while let node = stack.popLast() {
-            if let light = node.getComponent(LightComponent.self) {
-                switch light.type {
-                case .ambient:
-                    ambient += SIMD3<Float>(
-                        light.color.x * light.intensity,
-                        light.color.y * light.intensity,
-                        light.color.z * light.intensity
-                    )
-                case .point, .directional:
-                    if lights.count < Self.maxLights {
-                        lights.append(gpuLight(from: light, node: node))
-                    }
-                }
-            }
-
-            stack.append(contentsOf: node.children)
-        }
-
-        return (
-            lights,
-            SIMD3<Float>(
-                min(ambient.x, 1.0),
-                min(ambient.y, 1.0),
-                min(ambient.z, 1.0)
-            )
-        )
-    }
-
-    private func gpuLight(from light: LightComponent, node: Node) -> GPULight {
-        let position = node.worldPosition
-        let direction = node.forward
+    private func gpuLight(from light: RenderLight) -> GPULight {
         let type: Float = light.type == .directional ? 1.0 : 0.0
 
         return GPULight(
-            positionAndType: SIMD4<Float>(position.x, position.y, position.z, type),
-            directionAndRange: SIMD4<Float>(direction.x, direction.y, direction.z, max(light.range, 0.001)),
+            positionAndType: SIMD4<Float>(light.position.x, light.position.y, light.position.z, type),
+            directionAndRange: SIMD4<Float>(light.direction.x, light.direction.y, light.direction.z, max(light.range, 0.001)),
             colorAndIntensity: SIMD4<Float>(light.color.x, light.color.y, light.color.z, light.intensity)
         )
     }
