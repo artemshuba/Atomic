@@ -449,20 +449,20 @@ private struct MaterialInspectorSection: View {
     private func materialToggles(for material: any AtomicFoundation.Material) -> some View {
         switch material {
         case let basic as BasicMaterial:
-            Toggle("Lighting", isOn: Binding(
+            MaterialToggle("Lighting", isOn: Binding(
                 get: { basic.lightingEnabled },
                 set: { basic.lightingEnabled = $0 }
             ))
-            Toggle("Emissive", isOn: Binding(
+            MaterialToggle("Emissive", isOn: Binding(
                 get: { basic.isEmissive },
                 set: { basic.isEmissive = $0 }
             ))
-            Toggle("Vertex Color", isOn: Binding(
+            MaterialToggle("Vertex Color", isOn: Binding(
                 get: { basic.usesVertexColor },
                 set: { basic.usesVertexColor = $0 }
             ))
         case let textured as TextureMaterial:
-            Toggle("Lighting", isOn: Binding(
+            MaterialToggle("Lighting", isOn: Binding(
                 get: { textured.lightingEnabled },
                 set: { textured.lightingEnabled = $0 }
             ))
@@ -638,6 +638,39 @@ private struct MaterialScalarField: View {
 
     private func clamped(_ value: Float) -> Float {
         max(range.lowerBound, min(range.upperBound, value))
+    }
+}
+
+private struct MaterialToggle: View {
+    let title: String
+    @Binding var isOn: Bool
+    @State private var displayedValue: Bool?
+
+    init(_ title: String, isOn: Binding<Bool>) {
+        self.title = title
+        self._isOn = isOn
+    }
+
+    var body: some View {
+        Toggle(title, isOn: toggleBinding)
+            .onAppear {
+                displayedValue = isOn
+            }
+            .onChange(of: isOn) { _, newValue in
+                displayedValue = newValue
+            }
+    }
+
+    private var toggleBinding: Binding<Bool> {
+        Binding(
+            get: {
+                displayedValue ?? isOn
+            },
+            set: { newValue in
+                displayedValue = newValue
+                isOn = newValue
+            }
+        )
     }
 }
 
