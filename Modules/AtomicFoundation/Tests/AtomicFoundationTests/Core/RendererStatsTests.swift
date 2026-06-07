@@ -120,6 +120,7 @@ final class RendererStatsTests: XCTestCase {
         XCTAssertEqual(RendererDebugViewMode.roughness.rawValue, 6)
         XCTAssertEqual(RendererDebugViewMode.metallic.rawValue, 7)
         XCTAssertEqual(RendererDebugViewMode.specular.rawValue, 8)
+        XCTAssertEqual(RendererDebugViewMode.ambientOcclusion.rawValue, 9)
     }
 
     func testRendererStatsDefaultsRepresentNoRenderedFrame() {

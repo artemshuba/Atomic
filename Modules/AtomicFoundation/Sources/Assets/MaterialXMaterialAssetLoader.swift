@@ -57,8 +57,18 @@ private struct MaterialXDocument {
             baseURL: baseURL,
             colorEncoding: .linear
         )
+        let ambientOcclusion = textureReference(
+            surfaceInputNames: ["ambient_occlusion", "occlusion"],
+            fallbackTokens: ["ambientocclusion", "ambient_occlusion", "occlusion", "ao"],
+            baseURL: baseURL,
+            colorEncoding: .linear
+        )
+        let uvTransform = materialUVTransform(
+            surfaceInputNames: ["base_color"],
+            fallbackTokens: ["basecolor", "base_color", "albedo", "diffuse"]
+        )
 
-        guard baseColor != nil || normal != nil || roughness != nil || metallic != nil else {
+        guard baseColor != nil || normal != nil || roughness != nil || metallic != nil || ambientOcclusion != nil else {
             return nil
         }
 
@@ -69,6 +79,8 @@ private struct MaterialXDocument {
             normalTexture: normal,
             roughnessTexture: roughness,
             metallicTexture: metallic,
+            ambientOcclusionTexture: ambientOcclusion,
+            uvTransform: uvTransform,
             lightingEnabled: true,
             specularStrength: scalarSurfaceInput(["specular"]) ?? 0.5,
             roughness: scalarSurfaceInput(["specular_roughness", "roughness"]),
@@ -103,6 +115,25 @@ private struct MaterialXDocument {
         return nil
     }
 
+    private func materialUVTransform(
+        surfaceInputNames: [String],
+        fallbackTokens: [String]
+    ) -> MaterialUVTransform {
+        for inputName in surfaceInputNames {
+            for input in surfaceInputs[inputName] ?? [] {
+                if let image = imageNode(for: input) {
+                    return image.uvTransform
+                }
+            }
+        }
+
+        if let image = imageMatching(tokens: fallbackTokens) {
+            return image.uvTransform
+        }
+
+        return MaterialUVTransform()
+    }
+
     private func imageNode(for input: MaterialXSurfaceInput) -> MaterialXImageNode? {
         if let output = input.output,
            let nodeName = outputs[output],
@@ -118,11 +149,11 @@ private struct MaterialXDocument {
     }
 
     private func imageNode(named nodeName: String) -> MaterialXImageNode? {
-        if let image = images[nodeName] {
+        if let image = images[nodeName], !image.file.isEmpty {
             return image
         }
 
-        if let normalInputNode = normalMaps[nodeName], let image = images[normalInputNode] {
+        if let normalInputNode = normalMaps[nodeName], let image = images[normalInputNode], !image.file.isEmpty {
             return image
         }
 
@@ -131,6 +162,7 @@ private struct MaterialXDocument {
 
     private func imageMatching(tokens: [String]) -> MaterialXImageNode? {
         images.values.first { image in
+            guard !image.file.isEmpty else { return false }
             let haystack = "\(image.name) \(image.file)"
                 .lowercased()
                 .replacingOccurrences(of: "-", with: "")
@@ -156,6 +188,7 @@ private struct MaterialXDocument {
 private struct MaterialXImageNode {
     var name: String
     var file: String
+    var uvTransform: MaterialUVTransform = MaterialUVTransform()
 }
 
 private struct MaterialXSurfaceInput {
@@ -237,8 +270,25 @@ private final class MaterialXDocumentParser: NSObject, XMLParserDelegate {
 
         switch currentNode {
         case .tiledImage(let nodeName):
-            guard inputName == "file", let file = attributes["value"], !file.isEmpty else { return }
-            document.images[nodeName] = MaterialXImageNode(name: nodeName, file: file)
+            guard let inputName else { return }
+            updateImageNode(named: nodeName) { image in
+                switch inputName {
+                case "file":
+                    if let file = attributes["value"], !file.isEmpty {
+                        image.file = file
+                    }
+                case "uvtiling", "uvscale", "scale":
+                    if let value = attributes["value"], let scale = Self.parseVector2(value) {
+                        image.uvTransform.scale = scale
+                    }
+                case "uvoffset", "uv_offset", "offset":
+                    if let value = attributes["value"], let offset = Self.parseVector2(value) {
+                        image.uvTransform.offset = offset
+                    }
+                default:
+                    break
+                }
+            }
         case .normalMap(let nodeName):
             guard inputName == "in", let imageNode = attributes["nodename"] else { return }
             document.normalMaps[nodeName] = imageNode
@@ -253,5 +303,22 @@ private final class MaterialXDocumentParser: NSObject, XMLParserDelegate {
             nodeName: attributes["nodename"]
         )
         document.surfaceInputs[inputName, default: []].append(input)
+    }
+
+    private func updateImageNode(named nodeName: String, update: (inout MaterialXImageNode) -> Void) {
+        var image = document.images[nodeName] ?? MaterialXImageNode(name: nodeName, file: "")
+        update(&image)
+        document.images[nodeName] = image
+    }
+
+    private static func parseVector2(_ value: String) -> Vector2? {
+        let components = value
+            .split { character in
+                character == "," || character == " " || character == "\t" || character == "\n"
+            }
+            .compactMap { Float($0.trimmingCharacters(in: .whitespacesAndNewlines)) }
+
+        guard components.count >= 2 else { return nil }
+        return Vector2(components[0], components[1])
     }
 }

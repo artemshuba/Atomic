@@ -333,6 +333,8 @@ private extension RendererDebugViewMode {
             return "Metallic"
         case .specular:
             return "Specular"
+        case .ambientOcclusion:
+            return "AO"
         }
     }
 }
@@ -1130,6 +1132,16 @@ private struct MaterialInspectorSection: View {
 
                 if let textureMaterial = material as? TextureMaterial {
                     textureRows(for: textureMaterial)
+                    MaterialVector2Fields(
+                        title: "UV Scale",
+                        x: textureUVScaleBinding(textureMaterial, axis: \.x),
+                        y: textureUVScaleBinding(textureMaterial, axis: \.y)
+                    )
+                    MaterialVector2Fields(
+                        title: "UV Offset",
+                        x: textureUVOffsetBinding(textureMaterial, axis: \.x),
+                        y: textureUVOffsetBinding(textureMaterial, axis: \.y)
+                    )
                 }
             } else {
                 Text("No material")
@@ -1268,6 +1280,29 @@ private struct MaterialInspectorSection: View {
                 .lineLimit(1)
                 .truncationMode(.middle)
         }
+        LabeledContent("AO") {
+            Text(textureName(material.ambientOcclusionTexture))
+                .lineLimit(1)
+                .truncationMode(.middle)
+        }
+    }
+
+    private func textureUVScaleBinding(_ material: TextureMaterial, axis: WritableKeyPath<Vector2, Float>) -> Binding<Float> {
+        Binding(
+            get: { material.uvTransform.scale[keyPath: axis] },
+            set: { value in
+                material.uvTransform.scale[keyPath: axis] = max(0.001, value)
+            }
+        )
+    }
+
+    private func textureUVOffsetBinding(_ material: TextureMaterial, axis: WritableKeyPath<Vector2, Float>) -> Binding<Float> {
+        Binding(
+            get: { material.uvTransform.offset[keyPath: axis] },
+            set: { value in
+                material.uvTransform.offset[keyPath: axis] = value
+            }
+        )
     }
 
     private func materialTypeName(_ material: any AtomicFoundation.Material) -> String {
@@ -1712,6 +1747,44 @@ private struct MaterialToggle: View {
                 isOn = newValue
             }
         )
+    }
+}
+
+private struct MaterialVector2Fields: View {
+    let title: String
+    @Binding var x: Float
+    @Binding var y: Float
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(title)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+
+            Grid(horizontalSpacing: 8, verticalSpacing: 8) {
+                GridRow {
+                    axisField("U", value: $x)
+                    axisField("V", value: $y)
+                }
+            }
+        }
+    }
+
+    private func axisField(_ label: String, value: Binding<Float>) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text(label)
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+
+            TextField(
+                label,
+                value: value,
+                format: .number.precision(.fractionLength(2))
+            )
+            .textFieldStyle(.roundedBorder)
+            .monospacedDigit()
+            .frame(minWidth: 64)
+        }
     }
 }
 

@@ -30,6 +30,10 @@ final class MaterialXMaterialAssetLoaderTests: XCTestCase {
         XCTAssertEqual(descriptor.roughnessTexture?.colorEncoding, .linear)
         XCTAssertEqual(descriptor.metallicTexture?.url, directory.appendingPathComponent("wood_Metallic.jpg").standardizedFileURL)
         XCTAssertEqual(descriptor.metallicTexture?.colorEncoding, .linear)
+        XCTAssertEqual(descriptor.ambientOcclusionTexture?.url, directory.appendingPathComponent("wood_AmbientOcclusion.jpg").standardizedFileURL)
+        XCTAssertEqual(descriptor.ambientOcclusionTexture?.colorEncoding, .linear)
+        XCTAssertEqual(descriptor.uvTransform.scale, Vector2(2, 3))
+        XCTAssertEqual(descriptor.uvTransform.offset, Vector2(0.25, 0.5))
         XCTAssertEqual(descriptor.specularStrength, 1, accuracy: 0.001)
         XCTAssertEqual(descriptor.roughness, 0.35, accuracy: 0.001)
         XCTAssertEqual(descriptor.metallic, 0, accuracy: 0.001)
@@ -68,8 +72,15 @@ final class MaterialXMaterialAssetLoaderTests: XCTestCase {
       <nodegraph name="Wood_NG">
         <tiledimage name="BaseColor_Map" type="color3">
           <input name="file" type="filename" value="wood_BaseColor.jpg" colorspace="srgb_texture"/>
+          <input name="uvtiling" type="vector2" value="2, 3"/>
+          <input name="uvoffset" type="vector2" value="0.25, 0.5"/>
         </tiledimage>
         <output name="BaseColor_Map_out" type="color3" nodename="BaseColor_Map"/>
+        <tiledimage name="AmbientOcclusion_Map" type="color3">
+          <input name="file" type="filename" value="wood_AmbientOcclusion.jpg" colorspace="linear_texture"/>
+          <input name="uvtiling" type="vector2" value="2, 3"/>
+        </tiledimage>
+        <output name="AmbientOcclusion_Map_out" type="color3" nodename="AmbientOcclusion_Map"/>
         <tiledimage name="Metallic_Map" type="float">
           <input name="file" type="filename" value="wood_Metallic.jpg" colorspace="linear_texture"/>
         </tiledimage>
@@ -88,6 +99,7 @@ final class MaterialXMaterialAssetLoaderTests: XCTestCase {
       </nodegraph>
       <standard_surface name="Wood" type="surfaceshader">
         <input name="base_color" type="color3" nodegraph="Wood_NG" output="BaseColor_Map_out"/>
+        <input name="ambient_occlusion" type="color3" nodegraph="Wood_NG" output="AmbientOcclusion_Map_out"/>
         <input name="metalness" type="float" value="0" nodegraph="Wood_NG" output="Metallic_Map_out"/>
         <input name="metalness" type="float" value="0"/>
         <input name="specular" type="float" value="1"/>

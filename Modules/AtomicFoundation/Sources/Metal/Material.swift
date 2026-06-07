@@ -196,11 +196,26 @@ public struct TextureReference: Hashable, Sendable {
     }
 }
 
+public struct MaterialUVTransform: Sendable, Equatable {
+    public var offset: Vector2
+    public var scale: Vector2
+
+    public init(
+        offset: Vector2 = .zero,
+        scale: Vector2 = Vector2(1, 1)
+    ) {
+        self.offset = offset
+        self.scale = scale
+    }
+}
+
 struct MaterialUniforms {
     var color: SIMD4<Float>
     var flags: SIMD4<Float> // x=hasDiffuse, y=hasSpecular, z=hasNormal, w=lightingEnabled
     var extra: SIMD4<Float> // x=isEmissive, y=usesVertexColor, z=hasRoughness, w=hasMetallic
     var surface: SIMD4<Float> // x=roughness, y=metallic, z=specularStrength, w=shininess
+    var textureOptions: SIMD4<Float> // x=hasAmbientOcclusion, yzw=reserved
+    var uvTransform: SIMD4<Float> // xy=offset, zw=scale
 
     static func surface(
         color: Vector3 = Vector3(1, 1, 1),
@@ -212,6 +227,8 @@ struct MaterialUniforms {
         hasNormalTexture: Bool = false,
         hasRoughnessTexture: Bool = false,
         hasMetallicTexture: Bool = false,
+        hasAmbientOcclusionTexture: Bool = false,
+        uvTransform: MaterialUVTransform = MaterialUVTransform(),
         lightingEnabled: Bool = true,
         isEmissive: Bool = false,
         usesVertexColor: Bool = false,
@@ -241,6 +258,18 @@ struct MaterialUniforms {
                 max(0, min(1, metallic)),
                 max(0, specularStrength),
                 max(1, derivedShininess)
+            ),
+            textureOptions: SIMD4<Float>(
+                hasAmbientOcclusionTexture ? 1.0 : 0.0,
+                0.0,
+                0.0,
+                0.0
+            ),
+            uvTransform: SIMD4<Float>(
+                uvTransform.offset.x,
+                uvTransform.offset.y,
+                uvTransform.scale.x,
+                uvTransform.scale.y
             )
         )
     }
@@ -253,6 +282,8 @@ public class TextureMaterial: Material {
     public var normalTexture: TextureReference?
     public var roughnessTexture: TextureReference?
     public var metallicTexture: TextureReference?
+    public var ambientOcclusionTexture: TextureReference?
+    public var uvTransform: MaterialUVTransform
     public var lightingEnabled: Bool
     public var cullMode: MaterialCullMode
 
@@ -294,6 +325,8 @@ public class TextureMaterial: Material {
         normal: TextureReference? = nil,
         roughnessTexture: TextureReference? = nil,
         metallicTexture: TextureReference? = nil,
+        ambientOcclusionTexture: TextureReference? = nil,
+        uvTransform: MaterialUVTransform = MaterialUVTransform(),
         lightingEnabled: Bool = true,
         specularStrength: Float = 0.5,
         shininess: Float = 32,
@@ -315,6 +348,8 @@ public class TextureMaterial: Material {
         self.normalTexture = normal
         self.roughnessTexture = roughnessTexture
         self.metallicTexture = metallicTexture
+        self.ambientOcclusionTexture = ambientOcclusionTexture
+        self.uvTransform = uvTransform
         self.lightingEnabled = lightingEnabled
         self.cullMode = cullMode
     }

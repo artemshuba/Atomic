@@ -8,6 +8,8 @@ final class MaterialTests: XCTestCase {
         let normal = TextureReference.file(URL(fileURLWithPath: "/tmp/normal.png"))
         let roughness = TextureReference.file(URL(fileURLWithPath: "/tmp/roughness.png"), colorEncoding: .linear)
         let metallic = TextureReference.file(URL(fileURLWithPath: "/tmp/metallic.png"), colorEncoding: .linear)
+        let ambientOcclusion = TextureReference.file(URL(fileURLWithPath: "/tmp/ao.png"), colorEncoding: .linear)
+        let uvTransform = MaterialUVTransform(offset: Vector2(0.25, 0.5), scale: Vector2(2, 3))
 
         let material = TextureMaterial(
             color: Vector3(0.8, 0.7, 0.6),
@@ -16,6 +18,8 @@ final class MaterialTests: XCTestCase {
             normal: normal,
             roughnessTexture: roughness,
             metallicTexture: metallic,
+            ambientOcclusionTexture: ambientOcclusion,
+            uvTransform: uvTransform,
             lightingEnabled: false,
             specularStrength: 0.4,
             shininess: 64
@@ -29,6 +33,8 @@ final class MaterialTests: XCTestCase {
         XCTAssertEqual(material.normalTexture, normal)
         XCTAssertEqual(material.roughnessTexture, roughness)
         XCTAssertEqual(material.metallicTexture, metallic)
+        XCTAssertEqual(material.ambientOcclusionTexture, ambientOcclusion)
+        XCTAssertEqual(material.uvTransform, uvTransform)
         XCTAssertFalse(material.lightingEnabled)
         XCTAssertEqual(material.specularStrength, 0.4)
         XCTAssertEqual(material.shininess, 64)

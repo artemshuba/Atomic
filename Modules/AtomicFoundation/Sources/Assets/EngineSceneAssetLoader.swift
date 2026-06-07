@@ -529,6 +529,8 @@ private struct EngineSceneMaterialFile: Decodable {
     var normalTexture: String?
     var roughnessTexture: String?
     var metallicTexture: String?
+    var ambientOcclusionTexture: String?
+    var uvTransform: EngineSceneUVTransformFile?
 
     @MainActor
     func makeMaterial(
@@ -579,6 +581,8 @@ private struct EngineSceneMaterialFile: Decodable {
                     normalTexture: makeTextureReference(normalTexture, baseURL: baseURL, colorEncoding: .linear),
                     roughnessTexture: makeTextureReference(roughnessTexture, baseURL: baseURL, colorEncoding: .linear),
                     metallicTexture: makeTextureReference(metallicTexture, baseURL: baseURL, colorEncoding: .linear),
+                    ambientOcclusionTexture: makeTextureReference(ambientOcclusionTexture, baseURL: baseURL, colorEncoding: .linear),
+                    uvTransform: try uvTransform?.makeUVTransform(path: "\(path).uvTransform") ?? MaterialUVTransform(),
                     lightingEnabled: lightingEnabled ?? true,
                     specularStrength: specularStrength ?? 0.5,
                     shininess: shininess ?? 32,
@@ -617,6 +621,18 @@ private struct EngineSceneMaterialFile: Decodable {
     }
 }
 
+private struct EngineSceneUVTransformFile: Decodable {
+    var offset: Vector2Value?
+    var scale: Vector2Value?
+
+    func makeUVTransform(path: String) throws -> MaterialUVTransform {
+        try MaterialUVTransform(
+            offset: offset?.makeVector(path: "\(path).offset") ?? .zero,
+            scale: scale?.makeVector(path: "\(path).scale") ?? Vector2(1, 1)
+        )
+    }
+}
+
 private struct Vector3Value: Decodable {
     var values: [Float]
 
@@ -635,5 +651,26 @@ private struct Vector3Value: Decodable {
         }
 
         return Vector3(values[0], values[1], values[2])
+    }
+}
+
+private struct Vector2Value: Decodable {
+    var values: [Float]
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        values = try container.decode([Float].self)
+    }
+
+    func makeVector(path: String) throws -> Vector2 {
+        guard values.count == 2 else {
+            throw EngineSceneAssetLoaderError.invalidVectorLength(
+                path: path,
+                expected: 2,
+                actual: values.count
+            )
+        }
+
+        return Vector2(values[0], values[1])
     }
 }

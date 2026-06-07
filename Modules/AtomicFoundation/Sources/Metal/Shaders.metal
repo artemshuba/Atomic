@@ -68,6 +68,8 @@ struct MaterialUniforms {
     float4 flags; // x=hasDiffuse, y=hasSpecular, z=hasNormal, w=lightingEnabled
     float4 extra; // x=isEmissive, y=usesVertexColor, z=hasRoughness, w=hasMetallic
     float4 surface; // x=roughness, y=metallic, z=specularStrength, w=shininess
+    float4 textureOptions; // x=hasAmbientOcclusion, yzw=reserved
+    float4 uvTransform; // xy=offset, zw=scale
 };
 
 struct SceneLight {
@@ -84,6 +86,7 @@ constant uint debugViewShadows = 5;
 constant uint debugViewRoughness = 6;
 constant uint debugViewMetallic = 7;
 constant uint debugViewSpecular = 8;
+constant uint debugViewAmbientOcclusion = 9;
 constant uint toneMappingReinhard = 1;
 constant uint toneMappingACESApproximation = 2;
 constant float pi = 3.14159265359;
@@ -211,6 +214,7 @@ fragment float4 f_main(VSOut in [[stage_in]],
                        depth2d<float> shadowTexture [[texture(3)]],
                        texture2d<float> roughnessTexture [[texture(4)]],
                        texture2d<float> metallicTexture [[texture(5)]],
+                       texture2d<float> ambientOcclusionTexture [[texture(6)]],
                        sampler textureSampler [[sampler(0)]],
                        sampler shadowSampler [[sampler(1)]],
                        constant MaterialUniforms& material [[buffer(0)]],
@@ -226,10 +230,12 @@ fragment float4 f_main(VSOut in [[stage_in]],
     bool usesVertexColor = material.extra.y > 0.5;
     bool hasRoughness = material.extra.z > 0.5;
     bool hasMetallic = material.extra.w > 0.5;
+    bool hasAmbientOcclusion = material.textureOptions.x > 0.5;
     float roughness = clamp(material.surface.x, 0.04, 1.0);
     float metallic = saturate(material.surface.y);
     float specularStrength = max(material.surface.z, 0.0);
     uint debugViewMode = (uint)round(frame.rendererOptions.x);
+    float2 materialUV = in.uv * material.uvTransform.zw + material.uvTransform.xy;
     
     float4 baseColor = material.color;
     if (usesVertexColor) {
@@ -238,26 +244,30 @@ fragment float4 f_main(VSOut in [[stage_in]],
     
     // Diffuse Map
     if (hasDiffuse) {
-        float4 textureColor = diffuseTexture.sample(textureSampler, in.uv);
+        float4 textureColor = diffuseTexture.sample(textureSampler, materialUV);
         baseColor *= textureColor;
     }
 
     if (hasRoughness) {
-        roughness = clamp(roughnessTexture.sample(textureSampler, in.uv).r, 0.04, 1.0);
+        roughness = clamp(roughnessTexture.sample(textureSampler, materialUV).r, 0.04, 1.0);
     }
 
     if (hasMetallic) {
-        metallic = saturate(metallicTexture.sample(textureSampler, in.uv).r);
+        metallic = saturate(metallicTexture.sample(textureSampler, materialUV).r);
     }
+
+    float ambientOcclusion = hasAmbientOcclusion
+        ? saturate(ambientOcclusionTexture.sample(textureSampler, materialUV).r)
+        : 1.0;
 
     // Normal Mapping
     float3 N = normalize(in.normal);
     if (hasNormal) {
-        float3 mapNormal = normalTexture.sample(textureSampler, in.uv).rgb;
+        float3 mapNormal = normalTexture.sample(textureSampler, materialUV).rgb;
         mapNormal = mapNormal * 2.0 - 1.0; // Unpack [0,1] to [-1,1]
 
         // Calculate TBN matrix on the fly
-        float3x3 TBN = cotangent_frame(N, -in.worldPos, in.uv);
+        float3x3 TBN = cotangent_frame(N, -in.worldPos, materialUV);
         N = normalize(TBN * mapNormal);
     }
 
@@ -270,7 +280,11 @@ fragment float4 f_main(VSOut in [[stage_in]],
     }
 
     if (debugViewMode == debugViewUV) {
-        return float4(fract(in.uv), 0.0, 1.0);
+        return float4(fract(materialUV), 0.0, 1.0);
+    }
+
+    if (debugViewMode == debugViewAmbientOcclusion) {
+        return float4(float3(ambientOcclusion), baseColor.a);
     }
 
     uint lightCount = min((uint)frame.ambientColorAndLightCount.w, 8u);
@@ -294,7 +308,7 @@ fragment float4 f_main(VSOut in [[stage_in]],
 
     float specularIntensity = specularStrength;
     if (hasSpecular) {
-        specularIntensity *= specularTexture.sample(textureSampler, in.uv).r;
+        specularIntensity *= specularTexture.sample(textureSampler, materialUV).r;
     }
     float3 dielectricF0 = float3(0.08 * specularIntensity);
     float3 F0 = mix(dielectricF0, baseColor.rgb, metallic);
@@ -326,8 +340,8 @@ fragment float4 f_main(VSOut in [[stage_in]],
     float NdotV = max(dot(N, viewDir), 0.0001);
     float3 environmentDiffuse = max(frame.environmentLighting.rgb, float3(0.0));
     float3 environmentSpecular = max(frame.environmentSpecularLighting.rgb, float3(0.0));
-    float3 indirectDiffuse = frame.ambientColorAndLightCount.rgb + environmentDiffuse;
-    float3 indirectSpecular = F0 * environmentSpecular * (1.0 - roughness * 0.75);
+    float3 indirectDiffuse = (frame.ambientColorAndLightCount.rgb + environmentDiffuse) * ambientOcclusion;
+    float3 indirectSpecular = F0 * environmentSpecular * (1.0 - roughness * 0.75) * ambientOcclusion;
     float3 litColor = diffuseColor * indirectDiffuse + indirectSpecular;
     float3 lightingOnlyColor = indirectDiffuse + indirectSpecular;
 

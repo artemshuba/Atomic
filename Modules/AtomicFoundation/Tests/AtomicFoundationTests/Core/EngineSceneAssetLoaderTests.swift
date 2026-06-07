@@ -237,6 +237,13 @@ final class EngineSceneAssetLoaderTests: XCTestCase {
             directory.appendingPathComponent("textures/checker_metallic.png").standardizedFileURL
         )
         XCTAssertEqual(descriptor.metallicTexture?.colorEncoding, .linear)
+        XCTAssertEqual(
+            descriptor.ambientOcclusionTexture?.url,
+            directory.appendingPathComponent("textures/checker_ao.png").standardizedFileURL
+        )
+        XCTAssertEqual(descriptor.ambientOcclusionTexture?.colorEncoding, .linear)
+        XCTAssertEqual(descriptor.uvTransform.scale, Vector2(2, 3))
+        XCTAssertEqual(descriptor.uvTransform.offset, Vector2(0.25, 0.5))
     }
 
     func testLoadsMaterialAssetReferenceThroughRegistry() async throws {
@@ -601,6 +608,11 @@ final class EngineSceneAssetLoaderTests: XCTestCase {
             "normalTexture": "textures/checker_normal.png",
             "roughnessTexture": "textures/checker_roughness.png",
             "metallicTexture": "textures/checker_metallic.png",
+            "ambientOcclusionTexture": "textures/checker_ao.png",
+            "uvTransform": {
+              "scale": [2, 3],
+              "offset": [0.25, 0.5]
+            },
             "lightingEnabled": false,
             "specularStrength": 0.45,
             "roughness": 0.65,
