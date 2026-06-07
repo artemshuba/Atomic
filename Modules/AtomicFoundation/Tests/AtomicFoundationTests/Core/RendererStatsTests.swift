@@ -3,6 +3,29 @@ import XCTest
 import AtomicFoundation
 
 final class RendererStatsTests: XCTestCase {
+    func testRenderConfigurationDefaultsToSRGBOutputWithLinearClearColor() {
+        let configuration = RenderConfiguration()
+
+        XCTAssertEqual(configuration.colorPixelFormat, .bgra8Unorm_srgb)
+        XCTAssertEqual(configuration.clearColor.red, 0.005981, accuracy: 0.000001)
+        XCTAssertEqual(configuration.clearColor.green, 0.005981, accuracy: 0.000001)
+        XCTAssertEqual(configuration.clearColor.blue, 0.008540, accuracy: 0.000001)
+        XCTAssertEqual(configuration.clearColor.alpha, 1.0)
+    }
+
+    func testRenderConfigurationCanAcceptLinearClearColor() {
+        let configuration = RenderConfiguration(
+            clearColor: MTLClearColor(red: 0.2, green: 0.3, blue: 0.4, alpha: 1),
+            clearColorEncoding: .linear,
+            colorPixelFormat: .bgra8Unorm
+        )
+
+        XCTAssertEqual(configuration.colorPixelFormat, .bgra8Unorm)
+        XCTAssertEqual(configuration.clearColor.red, 0.2, accuracy: 0.000001)
+        XCTAssertEqual(configuration.clearColor.green, 0.3, accuracy: 0.000001)
+        XCTAssertEqual(configuration.clearColor.blue, 0.4, accuracy: 0.000001)
+    }
+
     func testRendererStatsDefaultsRepresentNoRenderedFrame() {
         let stats = RendererStats()
 

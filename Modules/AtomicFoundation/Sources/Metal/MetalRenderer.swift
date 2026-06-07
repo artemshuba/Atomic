@@ -106,7 +106,7 @@ public final class MetalRenderer: @MainActor Renderer {
 
     private func configure(view: MTKView) {
         view.device = device
-        view.colorPixelFormat = .bgra8Unorm
+        view.colorPixelFormat = configuration.colorPixelFormat
         view.depthStencilPixelFormat = .depth32Float
         view.clearColor = configuration.clearColor
     }
@@ -388,6 +388,7 @@ public final class MetalRenderer: @MainActor Renderer {
     private func bindBasicMaterial(_ material: BasicMaterial, encoder: MTLRenderCommandEncoder) {
         var uniforms = MaterialUniforms.surface(
             color: material.color,
+            colorEncoding: material.colorEncoding,
             lightingEnabled: material.lightingEnabled,
             isEmissive: material.isEmissive,
             usesVertexColor: material.usesVertexColor,
@@ -414,6 +415,7 @@ public final class MetalRenderer: @MainActor Renderer {
 
         var uniforms = MaterialUniforms.surface(
             color: material.color,
+            colorEncoding: material.colorEncoding,
             hasDiffuseTexture: diffuseTexture != nil,
             hasSpecularTexture: specularTexture != nil,
             hasNormalTexture: normalTexture != nil,
@@ -451,7 +453,7 @@ public final class MetalRenderer: @MainActor Renderer {
 
         stats.textureCacheMissCount += 1
         let loader = TextureLoader(device: device)
-        guard let texture = try? loader.loadTexture(from: reference.url) else {
+        guard let texture = try? loader.loadTexture(from: reference.url, colorEncoding: reference.colorEncoding) else {
             failedTextureReferences.insert(reference)
             return nil
         }

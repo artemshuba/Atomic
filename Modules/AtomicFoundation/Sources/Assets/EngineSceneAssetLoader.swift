@@ -278,9 +278,9 @@ private struct EngineSceneMaterialFile: Decodable {
             return try .textured(
                 TextureMaterialDescriptor(
                     color: color?.makeVector(path: "\(path).color") ?? Vector3(1, 1, 1),
-                    diffuseTexture: makeTextureReference(diffuseTexture, baseURL: baseURL),
-                    specularTexture: makeTextureReference(specularTexture, baseURL: baseURL),
-                    normalTexture: makeTextureReference(normalTexture, baseURL: baseURL),
+                    diffuseTexture: makeTextureReference(diffuseTexture, baseURL: baseURL, colorEncoding: .sRGB),
+                    specularTexture: makeTextureReference(specularTexture, baseURL: baseURL, colorEncoding: .linear),
+                    normalTexture: makeTextureReference(normalTexture, baseURL: baseURL, colorEncoding: .linear),
                     lightingEnabled: lightingEnabled ?? true,
                     specularStrength: specularStrength ?? 0,
                     shininess: shininess ?? 32,
@@ -308,9 +308,12 @@ private struct EngineSceneMaterialFile: Decodable {
         return mode
     }
 
-    private func makeTextureReference(_ path: String?, baseURL: URL) -> TextureReference? {
+    private func makeTextureReference(_ path: String?, baseURL: URL, colorEncoding: ColorEncoding) -> TextureReference? {
         guard let path else { return nil }
-        return TextureReference(url: baseURL.appendingPathComponent(path).standardizedFileURL)
+        return TextureReference(
+            url: baseURL.appendingPathComponent(path).standardizedFileURL,
+            colorEncoding: colorEncoding
+        )
     }
 }
 

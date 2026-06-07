@@ -7,6 +7,32 @@
 
 import Foundation
 
+public enum ColorEncoding: String, Sendable, Equatable {
+    case linear
+    case sRGB
+
+    public func decodeToLinear(_ value: Float) -> Float {
+        let clamped = max(0, min(1, value))
+        switch self {
+        case .linear:
+            return clamped
+        case .sRGB:
+            if clamped <= 0.04045 {
+                return clamped / 12.92
+            }
+            return pow((clamped + 0.055) / 1.055, 2.4)
+        }
+    }
+
+    public func decodeToLinear(_ color: Vector3) -> Vector3 {
+        Vector3(
+            decodeToLinear(color.x),
+            decodeToLinear(color.y),
+            decodeToLinear(color.z)
+        )
+    }
+}
+
 public enum MaterialCullMode: String, Sendable, Equatable {
     case none
     case front
@@ -23,6 +49,7 @@ public extension Material {
 
 public class BasicMaterial: Material {
     public var color: Vector3
+    public var colorEncoding: ColorEncoding
     public var isEmissive: Bool
     public var lightingEnabled: Bool
     public var usesVertexColor: Bool
@@ -32,6 +59,7 @@ public class BasicMaterial: Material {
     
     public init(
         color: Vector3 = Vector3(1, 1, 1),
+        colorEncoding: ColorEncoding = .sRGB,
         isEmissive: Bool = false,
         lightingEnabled: Bool = true,
         usesVertexColor: Bool = false,
@@ -40,6 +68,7 @@ public class BasicMaterial: Material {
         cullMode: MaterialCullMode = .back
     ) {
         self.color = color
+        self.colorEncoding = colorEncoding
         self.isEmissive = isEmissive
         self.lightingEnabled = lightingEnabled
         self.usesVertexColor = usesVertexColor
@@ -51,13 +80,15 @@ public class BasicMaterial: Material {
 
 public struct TextureReference: Hashable, Sendable {
     public var url: URL
+    public var colorEncoding: ColorEncoding
 
-    public init(url: URL) {
+    public init(url: URL, colorEncoding: ColorEncoding = .sRGB) {
         self.url = url
+        self.colorEncoding = colorEncoding
     }
 
-    public static func file(_ url: URL) -> TextureReference {
-        TextureReference(url: url)
+    public static func file(_ url: URL, colorEncoding: ColorEncoding = .sRGB) -> TextureReference {
+        TextureReference(url: url, colorEncoding: colorEncoding)
     }
 }
 
@@ -68,6 +99,7 @@ struct MaterialUniforms {
 
     static func surface(
         color: Vector3 = Vector3(1, 1, 1),
+        colorEncoding: ColorEncoding = .sRGB,
         hasDiffuseTexture: Bool = false,
         hasSpecularTexture: Bool = false,
         hasNormalTexture: Bool = false,
@@ -77,8 +109,9 @@ struct MaterialUniforms {
         specularStrength: Float = 0,
         shininess: Float = 32
     ) -> MaterialUniforms {
-        MaterialUniforms(
-            color: SIMD4<Float>(color.x, color.y, color.z, 1.0),
+        let linearColor = colorEncoding.decodeToLinear(color)
+        return MaterialUniforms(
+            color: SIMD4<Float>(linearColor.x, linearColor.y, linearColor.z, 1.0),
             flags: SIMD4<Float>(
                 hasDiffuseTexture ? 1.0 : 0.0,
                 hasSpecularTexture ? 1.0 : 0.0,
@@ -97,6 +130,7 @@ struct MaterialUniforms {
 
 public class TextureMaterial: Material {
     public var color: Vector3
+    public var colorEncoding: ColorEncoding
     public var diffuseTexture: TextureReference?
     public var specularTexture: TextureReference?
     public var normalTexture: TextureReference?
@@ -107,6 +141,7 @@ public class TextureMaterial: Material {
     
     public init(
         color: Vector3 = Vector3(1, 1, 1),
+        colorEncoding: ColorEncoding = .sRGB,
         diffuse: TextureReference? = nil,
         specular: TextureReference? = nil,
         normal: TextureReference? = nil,
@@ -116,6 +151,7 @@ public class TextureMaterial: Material {
         cullMode: MaterialCullMode = .back
     ) {
         self.color = color
+        self.colorEncoding = colorEncoding
         self.diffuseTexture = diffuse
         self.specularTexture = specular
         self.normalTexture = normal

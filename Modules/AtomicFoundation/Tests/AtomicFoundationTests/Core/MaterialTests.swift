@@ -28,6 +28,21 @@ final class MaterialTests: XCTestCase {
         XCTAssertEqual(material.shininess, 64)
     }
 
+    func testMaterialsDefaultToSRGBAuthoredColors() {
+        XCTAssertEqual(BasicMaterial().colorEncoding, .sRGB)
+        XCTAssertEqual(TextureMaterial().colorEncoding, .sRGB)
+    }
+
+    func testTextureReferenceColorEncodingParticipatesInIdentity() {
+        let url = URL(fileURLWithPath: "/tmp/shared.png")
+        let srgb = TextureReference.file(url, colorEncoding: .sRGB)
+        let linear = TextureReference.file(url, colorEncoding: .linear)
+
+        XCTAssertEqual(srgb.url, linear.url)
+        XCTAssertNotEqual(srgb, linear)
+        XCTAssertEqual(linear.colorEncoding, .linear)
+    }
+
     func testMaterialsDefaultToBackfaceCulling() {
         XCTAssertEqual(BasicMaterial().cullMode, .back)
         XCTAssertEqual(TextureMaterial().cullMode, .back)

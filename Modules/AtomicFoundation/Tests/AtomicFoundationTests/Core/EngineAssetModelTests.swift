@@ -24,6 +24,7 @@ final class EngineAssetModelTests: XCTestCase {
         let asset = MaterialAsset.basic(
             BasicMaterialDescriptor(
                 color: Vector3(0.2, 0.3, 0.4),
+                colorEncoding: .linear,
                 isEmissive: true,
                 lightingEnabled: false,
                 usesVertexColor: true,
@@ -38,6 +39,7 @@ final class EngineAssetModelTests: XCTestCase {
         XCTAssertEqual(material.color.x, 0.2)
         XCTAssertEqual(material.color.y, 0.3)
         XCTAssertEqual(material.color.z, 0.4)
+        XCTAssertEqual(material.colorEncoding, .linear)
         XCTAssertTrue(material.isEmissive)
         XCTAssertFalse(material.lightingEnabled)
         XCTAssertTrue(material.usesVertexColor)
@@ -51,6 +53,7 @@ final class EngineAssetModelTests: XCTestCase {
         let asset = MaterialAsset.textured(
             TextureMaterialDescriptor(
                 color: Vector3(0.8, 0.7, 0.6),
+                colorEncoding: .linear,
                 diffuseTexture: diffuse,
                 lightingEnabled: false,
                 specularStrength: 0.5,
@@ -64,6 +67,7 @@ final class EngineAssetModelTests: XCTestCase {
         XCTAssertEqual(material.color.x, 0.8)
         XCTAssertEqual(material.color.y, 0.7)
         XCTAssertEqual(material.color.z, 0.6)
+        XCTAssertEqual(material.colorEncoding, .linear)
         XCTAssertEqual(material.diffuseTexture, diffuse)
         XCTAssertNil(material.specularTexture)
         XCTAssertNil(material.normalTexture)

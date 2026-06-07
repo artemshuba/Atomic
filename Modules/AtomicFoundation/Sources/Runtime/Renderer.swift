@@ -10,9 +10,26 @@ import MetalKit
 
 public struct RenderConfiguration {
     public var clearColor: MTLClearColor
+    public var colorPixelFormat: MTLPixelFormat
 
-    public init(clearColor: MTLClearColor = MTLClearColor(red: 0.07, green: 0.07, blue: 0.09, alpha: 1)) {
-        self.clearColor = clearColor
+    public init(
+        clearColor: MTLClearColor = MTLClearColor(red: 0.07, green: 0.07, blue: 0.09, alpha: 1),
+        clearColorEncoding: ColorEncoding = .sRGB,
+        colorPixelFormat: MTLPixelFormat = .bgra8Unorm_srgb
+    ) {
+        self.clearColor = clearColorEncoding.decodeToLinear(clearColor)
+        self.colorPixelFormat = colorPixelFormat
+    }
+}
+
+public extension ColorEncoding {
+    func decodeToLinear(_ color: MTLClearColor) -> MTLClearColor {
+        MTLClearColor(
+            red: Double(decodeToLinear(Float(color.red))),
+            green: Double(decodeToLinear(Float(color.green))),
+            blue: Double(decodeToLinear(Float(color.blue))),
+            alpha: color.alpha
+        )
     }
 }
 

@@ -80,6 +80,14 @@ float3x3 cotangent_frame(float3 N, float3 p, float2 uv) {
     return float3x3(T * invmax, B * invmax, N);
 }
 
+// Convert authored sRGB values to linear before lighting math. Texture samples from
+// sRGB Metal textures are decoded by hardware, but vertex colors are plain attributes.
+float3 srgb_to_linear(float3 color) {
+    float3 low = color / 12.92;
+    float3 high = pow((color + 0.055) / 1.055, float3(2.4));
+    return select(high, low, color <= float3(0.04045));
+}
+
 // MARK: - Fragment Shader
 
 fragment float4 f_main(VSOut in [[stage_in]],
@@ -103,7 +111,7 @@ fragment float4 f_main(VSOut in [[stage_in]],
     
     float4 baseColor = material.color;
     if (usesVertexColor) {
-        baseColor *= float4(in.color, 1.0);
+        baseColor *= float4(srgb_to_linear(in.color), 1.0);
     }
     
     // Diffuse Map
@@ -114,7 +122,7 @@ fragment float4 f_main(VSOut in [[stage_in]],
     
     // If emissive or lighting disabled, return base color
     if (isEmissive || !lightingEnabled) {
-        return baseColor;
+        return float4(max(baseColor.rgb, float3(0.0)), baseColor.a);
     }
     
     // Normal Mapping
@@ -164,5 +172,5 @@ fragment float4 f_main(VSOut in [[stage_in]],
             litColor += radiance * specular;
         }
     }
-    return float4(litColor, baseColor.a);
+    return float4(max(litColor, float3(0.0)), baseColor.a);
 }

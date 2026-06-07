@@ -29,6 +29,7 @@ public enum MaterialAsset: Sendable {
         case .basic(let descriptor):
             return BasicMaterial(
                 color: descriptor.color,
+                colorEncoding: descriptor.colorEncoding,
                 isEmissive: descriptor.isEmissive,
                 lightingEnabled: descriptor.lightingEnabled,
                 usesVertexColor: descriptor.usesVertexColor,
@@ -39,6 +40,7 @@ public enum MaterialAsset: Sendable {
         case .textured(let descriptor):
             return TextureMaterial(
                 color: descriptor.color,
+                colorEncoding: descriptor.colorEncoding,
                 diffuse: descriptor.diffuseTexture,
                 specular: descriptor.specularTexture,
                 normal: descriptor.normalTexture,
@@ -53,6 +55,7 @@ public enum MaterialAsset: Sendable {
 
 public struct BasicMaterialDescriptor: Sendable {
     public var color: Vector3
+    public var colorEncoding: ColorEncoding
     public var isEmissive: Bool
     public var lightingEnabled: Bool
     public var usesVertexColor: Bool
@@ -62,6 +65,7 @@ public struct BasicMaterialDescriptor: Sendable {
 
     public init(
         color: Vector3 = Vector3(1, 1, 1),
+        colorEncoding: ColorEncoding = .sRGB,
         isEmissive: Bool = false,
         lightingEnabled: Bool = true,
         usesVertexColor: Bool = false,
@@ -70,6 +74,7 @@ public struct BasicMaterialDescriptor: Sendable {
         cullMode: MaterialCullMode = .back
     ) {
         self.color = color
+        self.colorEncoding = colorEncoding
         self.isEmissive = isEmissive
         self.lightingEnabled = lightingEnabled
         self.usesVertexColor = usesVertexColor
@@ -81,6 +86,7 @@ public struct BasicMaterialDescriptor: Sendable {
 
 public struct TextureMaterialDescriptor: Sendable {
     public var color: Vector3
+    public var colorEncoding: ColorEncoding
     public var diffuseTexture: TextureReference?
     public var specularTexture: TextureReference?
     public var normalTexture: TextureReference?
@@ -91,6 +97,7 @@ public struct TextureMaterialDescriptor: Sendable {
 
     public init(
         color: Vector3 = Vector3(1, 1, 1),
+        colorEncoding: ColorEncoding = .sRGB,
         diffuseTexture: TextureReference? = nil,
         specularTexture: TextureReference? = nil,
         normalTexture: TextureReference? = nil,
@@ -100,6 +107,7 @@ public struct TextureMaterialDescriptor: Sendable {
         cullMode: MaterialCullMode = .back
     ) {
         self.color = color
+        self.colorEncoding = colorEncoding
         self.diffuseTexture = diffuseTexture
         self.specularTexture = specularTexture
         self.normalTexture = normalTexture

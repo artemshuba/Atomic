@@ -17,18 +17,18 @@ public class TextureLoader {
         self.textureLoader = MTKTextureLoader(device: device)
     }
     
-    public func loadTexture(from url: URL) throws -> MTLTexture {
+    public func loadTexture(from url: URL, colorEncoding: ColorEncoding = .sRGB) throws -> MTLTexture {
         let options: [MTKTextureLoader.Option: Any] = [
             .generateMipmaps: true,
-            .SRGB: true
+            .SRGB: colorEncoding == .sRGB
         ]
         return try textureLoader.newTexture(URL: url, options: options)
     }
     
-    public func loadTexture(from data: Data, name: String? = nil) throws -> MTLTexture {
+    public func loadTexture(from data: Data, name: String? = nil, colorEncoding: ColorEncoding = .sRGB) throws -> MTLTexture {
         let options: [MTKTextureLoader.Option: Any] = [
             .generateMipmaps: true,
-            .SRGB: true
+            .SRGB: colorEncoding == .sRGB
         ]
         return try textureLoader.newTexture(data: data, options: options)
     }

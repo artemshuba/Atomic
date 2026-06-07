@@ -23,6 +23,7 @@ final class ShaderAlignmentTests: XCTestCase {
     func testMaterialUniformsSurfaceEncoding() {
         let uniforms = MaterialUniforms.surface(
             color: Vector3(0.2, 0.3, 0.4),
+            colorEncoding: .linear,
             hasDiffuseTexture: true,
             hasSpecularTexture: true,
             hasNormalTexture: true,
@@ -36,6 +37,15 @@ final class ShaderAlignmentTests: XCTestCase {
         XCTAssertEqual(uniforms.color, SIMD4<Float>(0.2, 0.3, 0.4, 1.0))
         XCTAssertEqual(uniforms.flags, SIMD4<Float>(1.0, 1.0, 1.0, 0.0))
         XCTAssertEqual(uniforms.extra, SIMD4<Float>(1.0, 1.0, 0.35, 48.0))
+    }
+
+    func testMaterialUniformsConvertSRGBColorsToLinear() {
+        let uniforms = MaterialUniforms.surface(color: Vector3(0.5, 0.5, 0.5))
+
+        XCTAssertEqual(uniforms.color.x, 0.21404114, accuracy: 0.000001)
+        XCTAssertEqual(uniforms.color.y, 0.21404114, accuracy: 0.000001)
+        XCTAssertEqual(uniforms.color.z, 0.21404114, accuracy: 0.000001)
+        XCTAssertEqual(uniforms.color.w, 1.0)
     }
 
     func testRasterFrameUniformsAlignment() {
