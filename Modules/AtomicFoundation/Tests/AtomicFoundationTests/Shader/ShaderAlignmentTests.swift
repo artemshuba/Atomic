@@ -53,9 +53,16 @@ final class ShaderAlignmentTests: XCTestCase {
     }
 
     func testRasterFrameUniformsAlignment() {
-        XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.size, 112)
-        XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.stride, 112)
+        XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.size, 192)
+        XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.stride, 192)
         XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.alignment, 16)
+
+        XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.offset(of: \.viewProj), 0)
+        XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.offset(of: \.cameraPositionAndTime), 64)
+        XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.offset(of: \.ambientColorAndLightCount), 80)
+        XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.offset(of: \.rendererOptions), 96)
+        XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.offset(of: \.shadowViewProj), 112)
+        XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.offset(of: \.shadowOptions), 176)
     }
 
     func testRasterDrawUniformsAlignment() {
@@ -76,6 +83,8 @@ private struct RasterFrameUniformsLayout {
     var cameraPositionAndTime: SIMD4<Float>
     var ambientColorAndLightCount: SIMD4<Float>
     var rendererOptions: SIMD4<Float>
+    var shadowViewProj: simd_float4x4
+    var shadowOptions: SIMD4<Float>
 }
 
 private struct RasterDrawUniformsLayout {

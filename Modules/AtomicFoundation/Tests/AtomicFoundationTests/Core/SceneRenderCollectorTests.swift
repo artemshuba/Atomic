@@ -18,9 +18,11 @@ final class SceneRenderCollectorTests: XCTestCase {
 
         XCTAssertEqual(submission.visitedNodeCount, 4)
         XCTAssertEqual(submission.renderItems.count, 1)
+        XCTAssertEqual(submission.shadowItems.count, 2)
         XCTAssertTrue(submission.renderItems[0].node === visibleNode)
         XCTAssertEqual(submission.renderItems[0].mesh.id, visibleMesh.id)
         XCTAssertTrue((submission.renderItems[0].material as? BasicMaterial) === material)
+        XCTAssertEqual(Set(submission.shadowItems.map(\.mesh.id)), Set([visibleMesh.id, culledMesh.id]))
         XCTAssertEqual(submission.culledMeshCount, 1)
         XCTAssertEqual(submission.activeMeshIDs, Set([visibleMesh.id, culledMesh.id]))
         XCTAssertEqual(submission.sceneVertexCount, visibleMesh.vertices.count + culledMesh.vertices.count)

@@ -21,6 +21,9 @@ public final class MetalRenderer: @MainActor Renderer {
     public var toneMappingMode: RendererToneMappingMode
     public private(set) var stats = RendererStats()
     private static let maxLights = 8
+    private static let shadowMapSize = 2048
+    private static let shadowBias: Float = 0.0025
+    private static let shadowStrength: Float = 0.7
     
     private struct GPUVertex {
         var position: SIMD3<Float>
@@ -34,6 +37,8 @@ public final class MetalRenderer: @MainActor Renderer {
         var cameraPositionAndTime: SIMD4<Float>
         var ambientColorAndLightCount: SIMD4<Float>
         var rendererOptions: SIMD4<Float>
+        var shadowViewProj: simd_float4x4
+        var shadowOptions: SIMD4<Float>
     }
     
     private struct GPUDrawUniforms  {
@@ -67,14 +72,24 @@ public final class MetalRenderer: @MainActor Renderer {
         var maximum: Double
     }
 
+    private struct ShadowFrame {
+        var lightViewProjection: Matrix4x4
+        var isEnabled: Bool
+        var lightIndex: Int
+    }
+
     public let device: MTLDevice
     private let queue:  MTLCommandQueue
     private let configuration: RenderConfiguration
     
     private var pipeline: MTLRenderPipelineState?
+    private var shadowPipeline: MTLRenderPipelineState?
     private var depthState: MTLDepthStencilState?
+    private var shadowDepthState: MTLDepthStencilState?
     private var depthTexture: MTLTexture?
     private var defaultSamplerState: MTLSamplerState?
+    private var shadowSamplerState: MTLSamplerState?
+    private var shadowDepthTexture: MTLTexture?
     
     private weak var view: MTKView?
     private var time: Float = 0.0
@@ -106,9 +121,13 @@ public final class MetalRenderer: @MainActor Renderer {
         configure(view: view)
         let lib = try device.makeDefaultLibrary(bundle: .module)
         pipeline = try makePipelineState(library: lib, view: view)
+        shadowPipeline = try makeShadowPipelineState(library: lib)
         depthState = makeDepthState()
+        shadowDepthState = makeShadowDepthState()
         defaultSamplerState = makeDefaultSamplerState()
+        shadowSamplerState = makeShadowSamplerState()
         resizeDepthTexture(to: view.drawableSize)
+        resizeShadowDepthTexture()
     }
 
     private func configure(view: MTKView) {
@@ -149,10 +168,47 @@ public final class MetalRenderer: @MainActor Renderer {
         return try device.makeRenderPipelineState(descriptor: desc)
     }
 
+    private func makeShadowPipelineState(library: MTLLibrary) throws -> MTLRenderPipelineState {
+        let vdesc = MTLVertexDescriptor()
+        vdesc.attributes[0].format = .float3
+        vdesc.attributes[0].offset = 0
+        vdesc.attributes[0].bufferIndex = 0
+
+        vdesc.attributes[1].format = .float3
+        vdesc.attributes[1].offset = 12
+        vdesc.attributes[1].bufferIndex = 0
+
+        vdesc.attributes[2].format = .float3
+        vdesc.attributes[2].offset = 24
+        vdesc.attributes[2].bufferIndex = 0
+
+        vdesc.attributes[3].format = .float2
+        vdesc.attributes[3].offset = 36
+        vdesc.attributes[3].bufferIndex = 0
+
+        vdesc.layouts[0].stride = 44
+        vdesc.layouts[0].stepRate = 1
+        vdesc.layouts[0].stepFunction = .perVertex
+
+        let desc = MTLRenderPipelineDescriptor()
+        desc.vertexDescriptor = vdesc
+        desc.vertexFunction = library.makeFunction(name: "v_shadow")
+        desc.fragmentFunction = nil
+        desc.depthAttachmentPixelFormat = .depth32Float
+        return try device.makeRenderPipelineState(descriptor: desc)
+    }
+
     private func makeDepthState() -> MTLDepthStencilState? {
         let depthDesc = MTLDepthStencilDescriptor()
         depthDesc.depthCompareFunction = .less
         depthDesc.isDepthWriteEnabled  = true
+        return device.makeDepthStencilState(descriptor: depthDesc)
+    }
+
+    private func makeShadowDepthState() -> MTLDepthStencilState? {
+        let depthDesc = MTLDepthStencilDescriptor()
+        depthDesc.depthCompareFunction = .less
+        depthDesc.isDepthWriteEnabled = true
         return device.makeDepthStencilState(descriptor: depthDesc)
     }
 
@@ -163,6 +219,17 @@ public final class MetalRenderer: @MainActor Renderer {
         samplerDesc.mipFilter = .linear
         samplerDesc.sAddressMode = .repeat
         samplerDesc.tAddressMode = .repeat
+        return device.makeSamplerState(descriptor: samplerDesc)
+    }
+
+    private func makeShadowSamplerState() -> MTLSamplerState? {
+        let samplerDesc = MTLSamplerDescriptor()
+        samplerDesc.minFilter = .linear
+        samplerDesc.magFilter = .linear
+        samplerDesc.mipFilter = .notMipmapped
+        samplerDesc.sAddressMode = .clampToEdge
+        samplerDesc.tAddressMode = .clampToEdge
+        samplerDesc.compareFunction = .lessEqual
         return device.makeSamplerState(descriptor: samplerDesc)
     }
 
@@ -220,6 +287,7 @@ public final class MetalRenderer: @MainActor Renderer {
         frameStats.sceneVertexCount = submission.sceneVertexCount
         frameStats.sceneTriangleCount = submission.sceneTriangleCount
         frameStats.lightCount = submission.lights.count
+        let shadowFrame = makeShadowFrame(from: submission)
 
         guard let drawable = view?.currentDrawable,
               let rpd = view?.currentRenderPassDescriptor,
@@ -230,6 +298,39 @@ public final class MetalRenderer: @MainActor Renderer {
         }
 
         rpd.colorAttachments[0].clearColor = clearColor(for: submission.environment.background)
+
+        var frameU = GPUFrameUniforms(
+            viewProj: vp,
+            cameraPositionAndTime: SIMD4<Float>(cameraPosition.x, cameraPosition.y, cameraPosition.z, time),
+            ambientColorAndLightCount: SIMD4<Float>(
+                submission.ambientLight.x,
+                submission.ambientLight.y,
+                submission.ambientLight.z,
+                Float(submission.lights.count)
+            ),
+            rendererOptions: SIMD4<Float>(
+                Float(debugViewMode.rawValue),
+                exposure,
+                Float(toneMappingMode.rawValue),
+                Float(shadowFrame.lightIndex)
+            ),
+            shadowViewProj: toSIMD(shadowFrame.lightViewProjection),
+            shadowOptions: SIMD4<Float>(
+                shadowFrame.isEnabled ? 1.0 : 0.0,
+                1.0 / Float(Self.shadowMapSize),
+                Self.shadowBias,
+                Self.shadowStrength
+            )
+        )
+
+        if shadowFrame.isEnabled {
+            renderShadowMap(
+                submission: submission,
+                frameUniforms: frameU,
+                commandBuffer: cmd,
+                stats: &frameStats
+            )
+        }
 
         guard let enc = cmd.makeRenderCommandEncoder(descriptor: rpd) else {
             frameStats.frameStatus = .skippedDrawableUnavailable
@@ -245,6 +346,12 @@ public final class MetalRenderer: @MainActor Renderer {
         if let sampler = defaultSamplerState {
             enc.setFragmentSamplerState(sampler, index: 0)
         }
+        if let shadowSamplerState {
+            enc.setFragmentSamplerState(shadowSamplerState, index: 1)
+        }
+        if let shadowDepthTexture {
+            enc.setFragmentTexture(shadowDepthTexture, index: 3)
+        }
         
         // Set Viewport
         enc.setViewport(MTLViewport(
@@ -255,22 +362,6 @@ public final class MetalRenderer: @MainActor Renderer {
         ))
         enc.setTriangleFillMode(isWireframeModeEnabled ? .lines : .fill)
 
-        var frameU = GPUFrameUniforms(
-            viewProj: vp,
-            cameraPositionAndTime: SIMD4<Float>(cameraPosition.x, cameraPosition.y, cameraPosition.z, time),
-            ambientColorAndLightCount: SIMD4<Float>(
-                submission.ambientLight.x,
-                submission.ambientLight.y,
-                submission.ambientLight.z,
-                Float(submission.lights.count)
-            ),
-            rendererOptions: SIMD4<Float>(
-                Float(debugViewMode.rawValue),
-                exposure,
-                Float(toneMappingMode.rawValue),
-                0
-            )
-        )
         enc.setVertexBytes(&frameU, length: MemoryLayout<GPUFrameUniforms>.stride, index: 1)
         enc.setFragmentBytes(&frameU, length: MemoryLayout<GPUFrameUniforms>.stride, index: 1)
 
@@ -292,6 +383,153 @@ public final class MetalRenderer: @MainActor Renderer {
         enc.endEncoding()
         cmd.present(drawable)
         cmd.commit()
+    }
+
+    private func renderShadowMap(
+        submission: SceneRenderSubmission,
+        frameUniforms: GPUFrameUniforms,
+        commandBuffer: MTLCommandBuffer,
+        stats: inout RendererStats
+    ) {
+        guard let shadowPipeline,
+              let shadowDepthState,
+              let shadowDepthTexture
+        else { return }
+
+        let descriptor = MTLRenderPassDescriptor()
+        descriptor.depthAttachment.texture = shadowDepthTexture
+        descriptor.depthAttachment.loadAction = .clear
+        descriptor.depthAttachment.storeAction = .store
+        descriptor.depthAttachment.clearDepth = 1.0
+
+        guard let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: descriptor) else { return }
+        encoder.setRenderPipelineState(shadowPipeline)
+        encoder.setDepthStencilState(shadowDepthState)
+        encoder.setFrontFacing(.counterClockwise)
+        encoder.setCullMode(.none)
+        encoder.setViewport(MTLViewport(
+            originX: 0,
+            originY: 0,
+            width: Double(Self.shadowMapSize),
+            height: Double(Self.shadowMapSize),
+            znear: 0,
+            zfar: 1
+        ))
+
+        var shadowFrameUniforms = frameUniforms
+        encoder.setVertexBytes(&shadowFrameUniforms, length: MemoryLayout<GPUFrameUniforms>.stride, index: 1)
+
+        for item in submission.shadowItems where castsShadow(item) {
+            drawShadowMesh(item: item, encoder: encoder, stats: &stats)
+        }
+
+        encoder.endEncoding()
+    }
+
+    private func drawShadowMesh(item: RenderItem, encoder: MTLRenderCommandEncoder, stats: inout RendererStats) {
+        let mesh = item.mesh
+        guard !mesh.vertices.isEmpty else { return }
+
+        encoder.setCullMode(.none)
+        var drawU = GPUDrawUniforms(
+            model: toSIMD(item.worldMatrix),
+            normalMatrix: item.normalMatrix
+        )
+        encoder.setVertexBytes(&drawU, length: MemoryLayout<GPUDrawUniforms>.stride, index: 2)
+
+        guard let buffers = buffers(for: mesh, stats: &stats) else { return }
+        encoder.setVertexBuffer(buffers.vertexBuffer, offset: 0, index: 0)
+
+        if let indexBuffer = buffers.indexBuffer {
+            encoder.drawIndexedPrimitives(type: .triangle, indexCount: buffers.indexCount, indexType: .uint16, indexBuffer: indexBuffer, indexBufferOffset: 0)
+        } else {
+            encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: buffers.vertexCount)
+        }
+    }
+
+    private func castsShadow(_ item: RenderItem) -> Bool {
+        switch item.material {
+        case let material as BasicMaterial:
+            return material.lightingEnabled && !material.isEmissive
+        case let material as TextureMaterial:
+            return material.lightingEnabled
+        case nil:
+            return true
+        default:
+            return true
+        }
+    }
+
+    private func makeShadowFrame(from submission: SceneRenderSubmission) -> ShadowFrame {
+        guard let lightIndex = submission.lights.firstIndex(where: { $0.type == .directional }),
+              let sceneBounds = shadowSceneBounds(from: submission.shadowItems)
+        else {
+            return ShadowFrame(lightViewProjection: .identity(), isEnabled: false, lightIndex: 0)
+        }
+
+        let directionalLight = submission.lights[lightIndex]
+        let lightDirection = sanitizedLightDirection(directionalLight.direction)
+        let sceneCenter = sceneBounds.center
+        let sceneSize = sceneBounds.max - sceneBounds.min
+        let sceneRadius = max(sceneSize.length() * 0.5, 1.0)
+        let eye = sceneCenter - lightDirection * max(sceneRadius * 2.5, 6.0)
+        let up = abs(Vector3.dot(lightDirection, Vector3(0, 1, 0))) > 0.92
+            ? Vector3(0, 0, 1)
+            : Vector3(0, 1, 0)
+        let lightView = Matrix4x4.lookAt(eye: eye, target: sceneCenter, up: up)
+        let lightSpaceBounds = sceneBounds.transformed(by: lightView)
+        let padding = max(sceneRadius * 0.08, 0.25)
+
+        let left = lightSpaceBounds.min.x - padding
+        let right = lightSpaceBounds.max.x + padding
+        let bottom = lightSpaceBounds.min.y - padding
+        let top = lightSpaceBounds.max.y + padding
+        let nearDistance = max(0.01, -lightSpaceBounds.max.z - padding)
+        let farDistance = max(nearDistance + 1.0, -lightSpaceBounds.min.z + padding)
+
+        let lightProjection = orthographicProjection(
+            left: left,
+            right: right,
+            bottom: bottom,
+            top: top,
+            near: nearDistance,
+            far: farDistance
+        )
+
+        return ShadowFrame(lightViewProjection: lightProjection * lightView, isEnabled: true, lightIndex: lightIndex)
+    }
+
+    private func shadowSceneBounds(from items: [RenderItem]) -> AxisAlignedBoundingBox? {
+        let points = items
+            .filter(castsShadow)
+            .compactMap(\.worldBounds)
+            .flatMap(\.corners)
+        return AxisAlignedBoundingBox.enclosing(points: points)
+    }
+
+    private func sanitizedLightDirection(_ direction: Vector3) -> Vector3 {
+        let normalized = direction.normalized()
+        return normalized.length() > 0.0001 ? normalized : Vector3(0, -1, 0)
+    }
+
+    private func orthographicProjection(
+        left: Float,
+        right: Float,
+        bottom: Float,
+        top: Float,
+        near: Float,
+        far: Float
+    ) -> Matrix4x4 {
+        let safeWidth = max(right - left, 0.001)
+        let safeHeight = max(top - bottom, 0.001)
+        let safeDepth = max(far - near, 0.001)
+
+        return Matrix4x4([
+            2 / safeWidth, 0, 0, -(right + left) / safeWidth,
+            0, 2 / safeHeight, 0, -(top + bottom) / safeHeight,
+            0, 0, -1 / safeDepth, -near / safeDepth,
+            0, 0, 0, 1
+        ])
     }
 
     private func updateCPUFrameTimeAggregate(for stats: inout RendererStats, at timestamp: CFTimeInterval) {
@@ -542,7 +780,7 @@ public final class MetalRenderer: @MainActor Renderer {
     }
 
     private func textureResourceMemoryByteCount() -> Int {
-        textureResourceCache.values.reduce(0) { $0 + $1.allocatedSize }
+        textureResourceCache.values.reduce(shadowDepthTexture?.allocatedSize ?? 0) { $0 + $1.allocatedSize }
     }
 
     private func pruneMeshBufferCache(retaining activeMeshIDs: Set<UUID>) {
@@ -574,6 +812,18 @@ public final class MetalRenderer: @MainActor Renderer {
         desc.usage = .renderTarget
         
         depthTexture = device.makeTexture(descriptor: desc)
+    }
+
+    private func resizeShadowDepthTexture() {
+        let desc = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: .depth32Float,
+            width: Self.shadowMapSize,
+            height: Self.shadowMapSize,
+            mipmapped: false
+        )
+        desc.storageMode = .private
+        desc.usage = [.renderTarget, .shaderRead]
+        shadowDepthTexture = device.makeTexture(descriptor: desc)
     }
 }
 

@@ -17,6 +17,7 @@ struct VSIn {
 
 struct VSOut {
     float4 position [[position]];
+    float4 shadowPosition;
     float3 worldPos;
     float3 color;
     float3 normal;
@@ -27,7 +28,9 @@ struct FrameUniforms {
     float4x4 viewProj;
     float4 cameraPositionAndTime;
     float4 ambientColorAndLightCount;
-    float4 rendererOptions; // x=debug view mode, y=exposure stops, z=tone mapping mode
+    float4 rendererOptions; // x=debug view mode, y=exposure stops, z=tone mapping mode, w=shadowed light index
+    float4x4 shadowViewProj;
+    float4 shadowOptions; // x=enabled, y=texel size, z=bias, w=strength
 };
 
 struct DrawUniforms {
@@ -42,11 +45,19 @@ vertex VSOut v_main(VSIn in                  [[stage_in]],
     VSOut out;
     float4 worldPos = D.model * float4(in.position, 1.0);
     out.position = F.viewProj * worldPos;
+    out.shadowPosition = F.shadowViewProj * worldPos;
     out.worldPos = worldPos.xyz;
     out.color = in.color;
     out.normal = normalize(D.normalMatrix * in.normal);
     out.uv = in.uv;
     return out;
+}
+
+vertex float4 v_shadow(VSIn in [[stage_in]],
+                       constant FrameUniforms& F [[buffer(1)]],
+                       constant DrawUniforms& D [[buffer(2)]]) {
+    float4 worldPos = D.model * float4(in.position, 1.0);
+    return F.shadowViewProj * worldPos;
 }
 
 struct MaterialUniforms {
@@ -123,13 +134,48 @@ float3 apply_view_transform(float3 linearColor, constant FrameUniforms& frame) {
     return exposedColor;
 }
 
+float sample_directional_shadow(float4 shadowPosition,
+                                depth2d<float> shadowTexture,
+                                sampler shadowSampler,
+                                constant FrameUniforms& frame) {
+    if (frame.shadowOptions.x <= 0.5) {
+        return 1.0;
+    }
+
+    float3 projected = shadowPosition.xyz / max(shadowPosition.w, 0.00001);
+    if (projected.x < -1.0 || projected.x > 1.0 ||
+        projected.y < -1.0 || projected.y > 1.0 ||
+        projected.z < 0.0 || projected.z > 1.0) {
+        return 1.0;
+    }
+
+    float2 uv = projected.xy * 0.5 + 0.5;
+    uv.y = 1.0 - uv.y;
+
+    float visibility = 0.0;
+    float texelSize = max(frame.shadowOptions.y, 0.000001);
+    float compareDepth = projected.z - frame.shadowOptions.z;
+
+    for (int y = -1; y <= 1; ++y) {
+        for (int x = -1; x <= 1; ++x) {
+            float2 offset = float2((float)x, (float)y) * texelSize;
+            visibility += shadowTexture.sample_compare(shadowSampler, uv + offset, compareDepth);
+        }
+    }
+
+    visibility /= 9.0;
+    return mix(1.0 - saturate(frame.shadowOptions.w), 1.0, visibility);
+}
+
 // MARK: - Fragment Shader
 
 fragment float4 f_main(VSOut in [[stage_in]],
                        texture2d<float> diffuseTexture [[texture(0)]],
                        texture2d<float> specularTexture [[texture(1)]],
                        texture2d<float> normalTexture [[texture(2)]],
+                       depth2d<float> shadowTexture [[texture(3)]],
                        sampler textureSampler [[sampler(0)]],
+                       sampler shadowSampler [[sampler(1)]],
                        constant MaterialUniforms& material [[buffer(0)]],
                        constant FrameUniforms& frame [[buffer(1)]],
                        constant SceneLight* lights [[buffer(2)]]) {
@@ -216,6 +262,11 @@ fragment float4 f_main(VSOut in [[stage_in]],
 
         float diffuse = max(dot(N, lightDir), 0.0);
         float3 radiance = light.colorAndIntensity.rgb * light.colorAndIntensity.w * attenuation;
+        uint shadowedLightIndex = (uint)round(frame.rendererOptions.w);
+        float shadowVisibility = (i == shadowedLightIndex && isDirectional)
+            ? sample_directional_shadow(in.shadowPosition, shadowTexture, shadowSampler, frame)
+            : 1.0;
+        radiance *= shadowVisibility;
         litColor += diffuseColor * diffuse * radiance;
         lightingOnlyColor += diffuse * radiance;
 

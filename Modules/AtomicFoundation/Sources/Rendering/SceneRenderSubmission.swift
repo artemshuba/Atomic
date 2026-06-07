@@ -61,6 +61,7 @@ public struct RenderLight {
 
 public struct SceneRenderSubmission {
     public var renderItems: [RenderItem]
+    public var shadowItems: [RenderItem]
     public var lights: [RenderLight]
     public var environment: SceneEnvironment
     public var ambientLight: Vector3
@@ -72,6 +73,7 @@ public struct SceneRenderSubmission {
 
     public init(
         renderItems: [RenderItem] = [],
+        shadowItems: [RenderItem] = [],
         lights: [RenderLight] = [],
         environment: SceneEnvironment = SceneEnvironment(),
         ambientLight: Vector3 = Vector3(0.08, 0.08, 0.08),
@@ -82,6 +84,7 @@ public struct SceneRenderSubmission {
         sceneTriangleCount: Int = 0
     ) {
         self.renderItems = renderItems
+        self.shadowItems = shadowItems
         self.lights = lights
         self.environment = environment
         self.ambientLight = ambientLight
@@ -152,20 +155,25 @@ public final class SceneRenderCollector {
         submission.sceneTriangleCount += triangleCount(for: mesh)
 
         let worldBounds = meshComponent.worldBounds
-        if let worldBounds, !frustum.intersects(worldBounds) {
-            submission.culledMeshCount += 1
-            return
-        }
-
-        submission.renderItems.append(RenderItem(
+        let renderItem = RenderItem(
             node: node,
             mesh: mesh,
             material: meshComponent.material,
             worldMatrix: node.worldMatrix,
             normalMatrix: node.worldNormalMatrix,
             worldBounds: worldBounds,
-            traversalIndex: submission.renderItems.count
-        ))
+            traversalIndex: submission.shadowItems.count
+        )
+        submission.shadowItems.append(renderItem)
+
+        if let worldBounds, !frustum.intersects(worldBounds) {
+            submission.culledMeshCount += 1
+            return
+        }
+
+        var visibleRenderItem = renderItem
+        visibleRenderItem.traversalIndex = submission.renderItems.count
+        submission.renderItems.append(visibleRenderItem)
     }
 
     private func collectLight(from lightComponent: LightComponent, node: Node, submission: inout SceneRenderSubmission) {
