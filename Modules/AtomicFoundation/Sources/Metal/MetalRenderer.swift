@@ -17,6 +17,7 @@ public enum MetalRendererError: Error {
 public final class MetalRenderer: @MainActor Renderer {
     public var isWireframeModeEnabled = false
     public var debugViewMode: RendererDebugViewMode
+    public var qualityPreset: RendererQualityPreset?
     public var exposure: Float
     public var toneMappingMode: RendererToneMappingMode
     public var shadowSettings: RendererShadowSettings {
@@ -117,6 +118,7 @@ public final class MetalRenderer: @MainActor Renderer {
         self.queue = commandQueue
         self.configuration = configuration
         self.debugViewMode = configuration.debugViewMode
+        self.qualityPreset = configuration.qualityPreset
         self.exposure = configuration.exposure
         self.toneMappingMode = configuration.toneMappingMode
         self.shadowSettings = configuration.shadowSettings.sanitized()

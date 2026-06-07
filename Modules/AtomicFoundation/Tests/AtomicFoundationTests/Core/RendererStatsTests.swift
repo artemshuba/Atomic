@@ -8,6 +8,7 @@ final class RendererStatsTests: XCTestCase {
 
         XCTAssertEqual(configuration.colorPixelFormat, .bgra8Unorm_srgb)
         XCTAssertEqual(configuration.debugViewMode, .shaded)
+        XCTAssertNil(configuration.qualityPreset)
         XCTAssertEqual(configuration.exposure, 0)
         XCTAssertEqual(configuration.toneMappingMode, .none)
         XCTAssertTrue(configuration.shadowSettings.isEnabled)
@@ -26,6 +27,7 @@ final class RendererStatsTests: XCTestCase {
             clearColorEncoding: .linear,
             colorPixelFormat: .bgra8Unorm,
             debugViewMode: .normals,
+            qualityPreset: nil,
             exposure: 0.75,
             toneMappingMode: .acesApproximation,
             shadowSettings: RendererShadowSettings(
@@ -38,6 +40,7 @@ final class RendererStatsTests: XCTestCase {
 
         XCTAssertEqual(configuration.colorPixelFormat, .bgra8Unorm)
         XCTAssertEqual(configuration.debugViewMode, .normals)
+        XCTAssertNil(configuration.qualityPreset)
         XCTAssertEqual(configuration.exposure, 0.75)
         XCTAssertEqual(configuration.toneMappingMode, .acesApproximation)
         XCTAssertFalse(configuration.shadowSettings.isEnabled)
@@ -61,6 +64,37 @@ final class RendererStatsTests: XCTestCase {
         XCTAssertEqual(settings.mapSize, 2048)
         XCTAssertEqual(settings.bias, 0)
         XCTAssertEqual(settings.strength, 1)
+    }
+
+    func testRenderConfigurationAppliesQualityPresetWhenProvided() {
+        let configuration = RenderConfiguration(
+            qualityPreset: .quality,
+            exposure: -2,
+            toneMappingMode: .none,
+            shadowSettings: RendererShadowSettings(
+                isEnabled: false,
+                mapSize: 1024,
+                bias: 0.02,
+                strength: 0.1
+            )
+        )
+
+        XCTAssertEqual(configuration.qualityPreset, .quality)
+        XCTAssertEqual(configuration.exposure, RendererQualityPreset.quality.settings.exposure)
+        XCTAssertEqual(configuration.toneMappingMode, .acesApproximation)
+        XCTAssertTrue(configuration.shadowSettings.isEnabled)
+        XCTAssertEqual(configuration.shadowSettings.mapSize, 4096)
+        XCTAssertEqual(configuration.shadowSettings.bias, 0.0015, accuracy: 0.000001)
+        XCTAssertEqual(configuration.shadowSettings.strength, 0.9, accuracy: 0.000001)
+    }
+
+    func testRendererQualityPresetsExposeStableSettings() {
+        XCTAssertEqual(RendererQualityPreset.performance.settings.shadowSettings.mapSize, 1024)
+        XCTAssertEqual(RendererQualityPreset.balanced.settings.shadowSettings.mapSize, 2048)
+        XCTAssertEqual(RendererQualityPreset.quality.settings.shadowSettings.mapSize, 4096)
+        XCTAssertEqual(RendererQualityPreset.performance.settings.toneMappingMode, .reinhard)
+        XCTAssertEqual(RendererQualityPreset.balanced.settings.toneMappingMode, .reinhard)
+        XCTAssertEqual(RendererQualityPreset.quality.settings.toneMappingMode, .acesApproximation)
     }
 
     func testRendererDebugViewModesKeepShaderRawValues() {
@@ -109,14 +143,7 @@ final class RendererStatsTests: XCTestCase {
         let erased: any Renderer = renderer
 
         erased.debugViewMode = .uv
-        erased.exposure = -0.5
-        erased.toneMappingMode = .reinhard
-        erased.shadowSettings = RendererShadowSettings(
-            isEnabled: false,
-            mapSize: 1024,
-            bias: 0.001,
-            strength: 0.4
-        )
+        erased.applyQualityPreset(.performance)
         renderer.publishedStats = RendererStats(
             frameIndex: 7,
             frameStatus: .rendered,
@@ -147,12 +174,13 @@ final class RendererStatsTests: XCTestCase {
         )
 
         XCTAssertEqual(erased.debugViewMode, .uv)
-        XCTAssertEqual(erased.exposure, -0.5)
+        XCTAssertEqual(erased.qualityPreset, .performance)
+        XCTAssertEqual(erased.exposure, 0)
         XCTAssertEqual(erased.toneMappingMode, .reinhard)
         XCTAssertEqual(erased.shadowSettings.mapSize, 1024)
-        XCTAssertEqual(erased.shadowSettings.bias, 0.001, accuracy: 0.000001)
-        XCTAssertEqual(erased.shadowSettings.strength, 0.4, accuracy: 0.000001)
-        XCTAssertFalse(erased.shadowSettings.isEnabled)
+        XCTAssertEqual(erased.shadowSettings.bias, 0.0035, accuracy: 0.000001)
+        XCTAssertEqual(erased.shadowSettings.strength, 0.65, accuracy: 0.000001)
+        XCTAssertTrue(erased.shadowSettings.isEnabled)
         XCTAssertEqual(erased.stats.frameIndex, 7)
         XCTAssertEqual(erased.stats.frameStatus, .rendered)
         XCTAssertTrue(erased.stats.didRenderFrame)
@@ -180,6 +208,7 @@ private final class StatsPublishingRenderer: Renderer {
     let device: MTLDevice = MTLCreateSystemDefaultDevice()!
     var isWireframeModeEnabled = false
     var debugViewMode: RendererDebugViewMode = .shaded
+    var qualityPreset: RendererQualityPreset?
     var exposure: Float = 0
     var toneMappingMode: RendererToneMappingMode = .none
     var shadowSettings = RendererShadowSettings()

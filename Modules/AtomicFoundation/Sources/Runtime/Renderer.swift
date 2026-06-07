@@ -26,6 +26,61 @@ public enum RendererToneMappingMode: Int, CaseIterable, Sendable, Equatable {
     case acesApproximation = 2
 }
 
+public struct RendererQualitySettings: Equatable, Sendable {
+    public var exposure: Float
+    public var toneMappingMode: RendererToneMappingMode
+    public var shadowSettings: RendererShadowSettings
+
+    public init(
+        exposure: Float,
+        toneMappingMode: RendererToneMappingMode,
+        shadowSettings: RendererShadowSettings
+    ) {
+        self.exposure = max(-10, min(10, exposure))
+        self.toneMappingMode = toneMappingMode
+        self.shadowSettings = shadowSettings.sanitized()
+    }
+}
+
+public enum RendererQualityPreset: String, CaseIterable, Sendable, Equatable {
+    case performance
+    case balanced
+    case quality
+
+    public var settings: RendererQualitySettings {
+        switch self {
+        case .performance:
+            return RendererQualitySettings(
+                exposure: 0,
+                toneMappingMode: .reinhard,
+                shadowSettings: RendererShadowSettings(
+                    isEnabled: true,
+                    mapSize: 1024,
+                    bias: 0.0035,
+                    strength: 0.65
+                )
+            )
+        case .balanced:
+            return RendererQualitySettings(
+                exposure: 0,
+                toneMappingMode: .reinhard,
+                shadowSettings: RendererShadowSettings()
+            )
+        case .quality:
+            return RendererQualitySettings(
+                exposure: 0,
+                toneMappingMode: .acesApproximation,
+                shadowSettings: RendererShadowSettings(
+                    isEnabled: true,
+                    mapSize: 4096,
+                    bias: 0.0015,
+                    strength: 0.9
+                )
+            )
+        }
+    }
+}
+
 public struct RendererShadowSettings: Equatable, Sendable {
     public var isEnabled: Bool
     public var mapSize: Int
@@ -71,6 +126,7 @@ public struct RenderConfiguration {
     public var clearColor: MTLClearColor
     public var colorPixelFormat: MTLPixelFormat
     public var debugViewMode: RendererDebugViewMode
+    public var qualityPreset: RendererQualityPreset?
     public var exposure: Float
     public var toneMappingMode: RendererToneMappingMode
     public var shadowSettings: RendererShadowSettings
@@ -80,6 +136,7 @@ public struct RenderConfiguration {
         clearColorEncoding: ColorEncoding = .sRGB,
         colorPixelFormat: MTLPixelFormat = .bgra8Unorm_srgb,
         debugViewMode: RendererDebugViewMode = .shaded,
+        qualityPreset: RendererQualityPreset? = nil,
         exposure: Float = 0,
         toneMappingMode: RendererToneMappingMode = .none,
         shadowSettings: RendererShadowSettings = RendererShadowSettings()
@@ -87,9 +144,17 @@ public struct RenderConfiguration {
         self.clearColor = clearColorEncoding.decodeToLinear(clearColor)
         self.colorPixelFormat = colorPixelFormat
         self.debugViewMode = debugViewMode
-        self.exposure = exposure
-        self.toneMappingMode = toneMappingMode
-        self.shadowSettings = shadowSettings.sanitized()
+        self.qualityPreset = qualityPreset
+        if let qualityPreset {
+            let settings = qualityPreset.settings
+            self.exposure = settings.exposure
+            self.toneMappingMode = settings.toneMappingMode
+            self.shadowSettings = settings.shadowSettings
+        } else {
+            self.exposure = exposure
+            self.toneMappingMode = toneMappingMode
+            self.shadowSettings = shadowSettings.sanitized()
+        }
     }
 }
 
@@ -206,6 +271,7 @@ public protocol Renderer: AnyObject {
     var device: MTLDevice { get }
     var isWireframeModeEnabled: Bool { get set }
     var debugViewMode: RendererDebugViewMode { get set }
+    var qualityPreset: RendererQualityPreset? { get set }
     var exposure: Float { get set }
     var toneMappingMode: RendererToneMappingMode { get set }
     var shadowSettings: RendererShadowSettings { get set }
@@ -220,6 +286,11 @@ public protocol Renderer: AnyObject {
 public extension Renderer {
     var debugViewMode: RendererDebugViewMode {
         get { .shaded }
+        set {}
+    }
+
+    var qualityPreset: RendererQualityPreset? {
+        get { nil }
         set {}
     }
 
@@ -241,4 +312,12 @@ public extension Renderer {
     var stats: RendererStats { RendererStats() }
 
     func clearResourceCache() {}
+
+    func applyQualityPreset(_ preset: RendererQualityPreset) {
+        let settings = preset.settings
+        qualityPreset = preset
+        exposure = settings.exposure
+        toneMappingMode = settings.toneMappingMode
+        shadowSettings = settings.shadowSettings
+    }
 }

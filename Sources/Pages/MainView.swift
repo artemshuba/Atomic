@@ -16,6 +16,7 @@ struct MainView: View {
     @State private var showsSceneHierarchy = true
     @State private var showsRendererStats = true
     @State private var rendererDebugViewMode: RendererDebugViewMode = .shaded
+    @State private var rendererQualityPreset: RendererQualityPreset? = .balanced
     @State private var rendererToneMappingMode: RendererToneMappingMode = .reinhard
     @State private var rendererExposure: Float = 0
     @State private var initializationError: String?
@@ -92,6 +93,29 @@ struct MainView: View {
                 .disabled(runtime == nil)
 
                 Menu {
+                    ForEach(RendererQualityPreset.allCases, id: \.self) { preset in
+                        Button {
+                            applyRendererQualityPreset(preset)
+                        } label: {
+                            if rendererQualityPreset == preset {
+                                Label(preset.title, systemImage: "checkmark")
+                            } else {
+                                Text(preset.title)
+                            }
+                        }
+                    }
+
+                    if rendererQualityPreset == nil {
+                        Divider()
+                        Label("Custom", systemImage: "slider.horizontal.3")
+                    }
+                } label: {
+                    Label(rendererQualityPreset?.title ?? "Custom", systemImage: "speedometer")
+                }
+                .help("Viewport quality preset: \(rendererQualityPreset?.title ?? "Custom")")
+                .disabled(runtime == nil)
+
+                Menu {
                     Picker("Tone Mapping", selection: rendererToneMappingModeBinding) {
                         ForEach(RendererToneMappingMode.allCases, id: \.self) { mode in
                             Text(mode.title).tag(mode)
@@ -145,6 +169,7 @@ struct MainView: View {
                     SelectionTransformInspector(
                         controls: viewerControls,
                         renderer: runtime?.renderer,
+                        onRendererSettingsChanged: markRendererQualityCustom,
                         selectedNode: selectedNode
                     )
                 } else {
@@ -171,8 +196,12 @@ struct MainView: View {
                 InteriorDemoScene.makeLoadingScene()
             }
             runtime.renderer.debugViewMode = rendererDebugViewMode
-            runtime.renderer.toneMappingMode = rendererToneMappingMode
-            runtime.renderer.exposure = rendererExposure
+            if let rendererQualityPreset {
+                applyRendererQualityPreset(rendererQualityPreset, to: runtime.renderer)
+            } else {
+                runtime.renderer.toneMappingMode = rendererToneMappingMode
+                runtime.renderer.exposure = rendererExposure
+            }
             self.runtime = runtime
             loadDemoScene(into: runtime)
         } catch {
@@ -233,6 +262,7 @@ struct MainView: View {
                 rendererToneMappingMode
             },
             set: { mode in
+                markRendererQualityCustom()
                 rendererToneMappingMode = mode
                 runtime?.renderer.toneMappingMode = mode
             }
@@ -243,9 +273,37 @@ struct MainView: View {
         String(format: "%+.2f EV", rendererExposure)
     }
 
-    private func setRendererExposure(_ exposure: Float) {
+    private func setRendererExposure(_ exposure: Float, marksCustom: Bool = true) {
+        if marksCustom {
+            markRendererQualityCustom()
+        }
         rendererExposure = max(-4, min(4, exposure))
         runtime?.renderer.exposure = rendererExposure
+    }
+
+    private func applyRendererQualityPreset(_ preset: RendererQualityPreset) {
+        guard let renderer = runtime?.renderer else {
+            rendererQualityPreset = preset
+            let settings = preset.settings
+            rendererToneMappingMode = settings.toneMappingMode
+            rendererExposure = settings.exposure
+            return
+        }
+
+        applyRendererQualityPreset(preset, to: renderer)
+    }
+
+    private func applyRendererQualityPreset(_ preset: RendererQualityPreset, to renderer: any Renderer) {
+        renderer.applyQualityPreset(preset)
+        rendererQualityPreset = preset
+        let settings = preset.settings
+        rendererToneMappingMode = settings.toneMappingMode
+        rendererExposure = settings.exposure
+    }
+
+    private func markRendererQualityCustom() {
+        rendererQualityPreset = nil
+        runtime?.renderer.qualityPreset = nil
     }
 
     private func selectSceneFromHierarchy() {
@@ -295,6 +353,19 @@ private extension RendererToneMappingMode {
             return "Reinhard"
         case .acesApproximation:
             return "ACES"
+        }
+    }
+}
+
+private extension RendererQualityPreset {
+    var title: String {
+        switch self {
+        case .performance:
+            return "Performance"
+        case .balanced:
+            return "Balanced"
+        case .quality:
+            return "Quality"
         }
     }
 }
@@ -580,6 +651,7 @@ private struct SceneEnvironmentInspector: View {
 private struct SelectionTransformInspector: View {
     let controls: InteriorViewerControls
     let renderer: (any Renderer)?
+    let onRendererSettingsChanged: () -> Void
     let selectedNode: Node?
 
     @State private var baselineTransforms: [ObjectIdentifier: TransformSnapshot] = [:]
@@ -646,7 +718,11 @@ private struct SelectionTransformInspector: View {
                 NodeDetailsInspectorSection(node: selectedNode)
 
                 if let light = selectedNode.getComponent(LightComponent.self) {
-                    LightInspectorSection(light: light, renderer: renderer)
+                    LightInspectorSection(
+                        light: light,
+                        renderer: renderer,
+                        onRendererSettingsChanged: onRendererSettingsChanged
+                    )
                 }
 
                 if let camera = selectedNode.getComponent(CameraComponent.self) {
@@ -1008,6 +1084,7 @@ private struct NodeDetailsInspectorSection: View {
 private struct LightInspectorSection: View {
     let light: LightComponent
     let renderer: (any Renderer)?
+    let onRendererSettingsChanged: () -> Void
 
     var body: some View {
         InspectorPanel(title: "Light") {
@@ -1108,6 +1185,7 @@ private struct LightInspectorSection: View {
             },
             set: { value in
                 guard let renderer else { return }
+                onRendererSettingsChanged()
                 var settings = renderer.shadowSettings
                 settings.isEnabled = value
                 renderer.shadowSettings = settings
@@ -1122,6 +1200,7 @@ private struct LightInspectorSection: View {
             },
             set: { value in
                 guard let renderer else { return }
+                onRendererSettingsChanged()
                 var settings = renderer.shadowSettings
                 settings.strength = value
                 renderer.shadowSettings = settings
@@ -1136,6 +1215,7 @@ private struct LightInspectorSection: View {
             },
             set: { value in
                 guard let renderer else { return }
+                onRendererSettingsChanged()
                 var settings = renderer.shadowSettings
                 settings.bias = value
                 renderer.shadowSettings = settings
@@ -1150,6 +1230,7 @@ private struct LightInspectorSection: View {
             },
             set: { value in
                 guard let renderer else { return }
+                onRendererSettingsChanged()
                 var settings = renderer.shadowSettings
                 settings.mapSize = value
                 renderer.shadowSettings = settings
