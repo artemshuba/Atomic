@@ -30,6 +30,9 @@ public struct RendererStats: Equatable, Sendable {
     public var didRenderFrame: Bool
     public var framesPerSecond: Double
     public var cpuFrameTimeSeconds: Double
+    public var cpuAverageFrameTimeSeconds: Double
+    public var cpuMinimumFrameTimeSeconds: Double
+    public var cpuMaximumFrameTimeSeconds: Double
     public var visitedNodeCount: Int
     public var drawCallCount: Int
     public var culledMeshCount: Int
@@ -59,6 +62,9 @@ public struct RendererStats: Equatable, Sendable {
         didRenderFrame: Bool = false,
         framesPerSecond: Double = 0,
         cpuFrameTimeSeconds: Double = 0,
+        cpuAverageFrameTimeSeconds: Double = 0,
+        cpuMinimumFrameTimeSeconds: Double = 0,
+        cpuMaximumFrameTimeSeconds: Double = 0,
         visitedNodeCount: Int = 0,
         drawCallCount: Int = 0,
         culledMeshCount: Int = 0,
@@ -83,6 +89,9 @@ public struct RendererStats: Equatable, Sendable {
         self.didRenderFrame = didRenderFrame
         self.framesPerSecond = framesPerSecond
         self.cpuFrameTimeSeconds = cpuFrameTimeSeconds
+        self.cpuAverageFrameTimeSeconds = cpuAverageFrameTimeSeconds
+        self.cpuMinimumFrameTimeSeconds = cpuMinimumFrameTimeSeconds
+        self.cpuMaximumFrameTimeSeconds = cpuMaximumFrameTimeSeconds
         self.visitedNodeCount = visitedNodeCount
         self.drawCallCount = drawCallCount
         self.culledMeshCount = culledMeshCount

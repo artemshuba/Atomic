@@ -57,6 +57,12 @@ public final class MetalRenderer: @MainActor Renderer {
         var memoryByteCount: Int
     }
 
+    private struct CPUFrameTimeAggregate {
+        var average: Double
+        var minimum: Double
+        var maximum: Double
+    }
+
     public let device: MTLDevice
     private let queue:  MTLCommandQueue
     private let configuration: RenderConfiguration
@@ -73,6 +79,8 @@ public final class MetalRenderer: @MainActor Renderer {
     private var textureResourceCache: [TextureReference: MTLTexture] = [:]
     private var failedTextureReferences: Set<TextureReference> = []
     private var previousFrameStartTime: CFTimeInterval?
+    private var cpuFrameTimeSamples: [(timestamp: CFTimeInterval, duration: Double)] = []
+    private let cpuFrameTimeSampleWindowSeconds: CFTimeInterval = 1.0
     
     public init(configuration: RenderConfiguration = RenderConfiguration()) throws {
         guard let device = MTLCreateSystemDefaultDevice(),
@@ -169,7 +177,9 @@ public final class MetalRenderer: @MainActor Renderer {
         let framesPerSecond = measuredFramesPerSecond(at: frameStart)
         var frameStats = RendererStats(frameIndex: stats.frameIndex + 1, framesPerSecond: framesPerSecond)
         defer {
-            frameStats.cpuFrameTimeSeconds = CACurrentMediaTime() - frameStart
+            let frameEnd = CACurrentMediaTime()
+            frameStats.cpuFrameTimeSeconds = frameEnd - frameStart
+            updateCPUFrameTimeAggregate(for: &frameStats, at: frameEnd)
             frameStats.meshBufferCacheCount = meshBufferCacheIndex.count
             frameStats.meshBufferMemoryByteCount = meshBufferCacheIndex.memoryByteCount
             frameStats.textureResourceCacheCount = textureResourceCache.count
@@ -274,6 +284,46 @@ public final class MetalRenderer: @MainActor Renderer {
         enc.endEncoding()
         cmd.present(drawable)
         cmd.commit()
+    }
+
+    private func updateCPUFrameTimeAggregate(for stats: inout RendererStats, at timestamp: CFTimeInterval) {
+        guard stats.didRenderFrame else {
+            stats.cpuAverageFrameTimeSeconds = self.stats.cpuAverageFrameTimeSeconds
+            stats.cpuMinimumFrameTimeSeconds = self.stats.cpuMinimumFrameTimeSeconds
+            stats.cpuMaximumFrameTimeSeconds = self.stats.cpuMaximumFrameTimeSeconds
+            return
+        }
+
+        let cutoff = timestamp - cpuFrameTimeSampleWindowSeconds
+        cpuFrameTimeSamples.append((timestamp, stats.cpuFrameTimeSeconds))
+        cpuFrameTimeSamples.removeAll { $0.timestamp < cutoff }
+
+        let aggregate = cpuFrameTimeAggregate()
+        stats.cpuAverageFrameTimeSeconds = aggregate.average
+        stats.cpuMinimumFrameTimeSeconds = aggregate.minimum
+        stats.cpuMaximumFrameTimeSeconds = aggregate.maximum
+    }
+
+    private func cpuFrameTimeAggregate() -> CPUFrameTimeAggregate {
+        guard let first = cpuFrameTimeSamples.first else {
+            return CPUFrameTimeAggregate(average: 0, minimum: 0, maximum: 0)
+        }
+
+        var total = 0.0
+        var minimum = first.duration
+        var maximum = first.duration
+
+        for sample in cpuFrameTimeSamples {
+            total += sample.duration
+            minimum = min(minimum, sample.duration)
+            maximum = max(maximum, sample.duration)
+        }
+
+        return CPUFrameTimeAggregate(
+            average: total / Double(cpuFrameTimeSamples.count),
+            minimum: minimum,
+            maximum: maximum
+        )
     }
 
     private func measuredFramesPerSecond(at frameStart: CFTimeInterval) -> Double {

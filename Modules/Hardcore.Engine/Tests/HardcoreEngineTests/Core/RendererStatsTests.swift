@@ -11,6 +11,9 @@ final class RendererStatsTests: XCTestCase {
         XCTAssertFalse(stats.didRenderFrame)
         XCTAssertEqual(stats.framesPerSecond, 0)
         XCTAssertEqual(stats.cpuFrameTimeSeconds, 0)
+        XCTAssertEqual(stats.cpuAverageFrameTimeSeconds, 0)
+        XCTAssertEqual(stats.cpuMinimumFrameTimeSeconds, 0)
+        XCTAssertEqual(stats.cpuMaximumFrameTimeSeconds, 0)
         XCTAssertEqual(stats.drawCallCount, 0)
         XCTAssertEqual(stats.culledMeshCount, 0)
         XCTAssertEqual(stats.drawnVertexCount, 0)
@@ -39,6 +42,9 @@ final class RendererStatsTests: XCTestCase {
             didRenderFrame: true,
             framesPerSecond: 60,
             cpuFrameTimeSeconds: 0.001,
+            cpuAverageFrameTimeSeconds: 0.002,
+            cpuMinimumFrameTimeSeconds: 0.001,
+            cpuMaximumFrameTimeSeconds: 0.004,
             visitedNodeCount: 4,
             drawCallCount: 2,
             culledMeshCount: 3,
@@ -63,6 +69,10 @@ final class RendererStatsTests: XCTestCase {
         XCTAssertEqual(erased.stats.frameStatus, .rendered)
         XCTAssertTrue(erased.stats.didRenderFrame)
         XCTAssertEqual(erased.stats.framesPerSecond, 60)
+        XCTAssertEqual(erased.stats.cpuFrameTimeSeconds, 0.001)
+        XCTAssertEqual(erased.stats.cpuAverageFrameTimeSeconds, 0.002)
+        XCTAssertEqual(erased.stats.cpuMinimumFrameTimeSeconds, 0.001)
+        XCTAssertEqual(erased.stats.cpuMaximumFrameTimeSeconds, 0.004)
         XCTAssertEqual(erased.stats.drawCallCount, 2)
         XCTAssertEqual(erased.stats.culledMeshCount, 3)
         XCTAssertEqual(erased.stats.drawnVertexCount, 24)
