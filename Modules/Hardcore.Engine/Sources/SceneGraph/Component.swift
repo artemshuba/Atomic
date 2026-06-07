@@ -27,9 +27,42 @@ extension Component {
 
 public class MeshComponent: Component {
     public weak var node: Node?
-    public var mesh: Mesh
+    public var mesh: Mesh {
+        didSet {
+            cachedWorldBounds = nil
+            cachedWorldBoundsNode = nil
+            cachedWorldBoundsMeshID = nil
+            cachedWorldBoundsTransformVersion = nil
+        }
+    }
     public var material: Material? // Will be defined later
     public var isSelectable: Bool
+
+    private var cachedWorldBounds: AxisAlignedBoundingBox?
+    private weak var cachedWorldBoundsNode: Node?
+    private var cachedWorldBoundsMeshID: UUID?
+    private var cachedWorldBoundsTransformVersion: UInt64?
+
+    public var worldBounds: AxisAlignedBoundingBox? {
+        guard let node,
+              let localBounds = mesh.bounds else {
+            return nil
+        }
+
+        if cachedWorldBoundsNode === node,
+           cachedWorldBoundsMeshID == mesh.id,
+           cachedWorldBoundsTransformVersion == node.worldTransformVersion,
+           let cachedWorldBounds {
+            return cachedWorldBounds
+        }
+
+        let worldBounds = localBounds.transformed(by: node.worldMatrix)
+        cachedWorldBounds = worldBounds
+        cachedWorldBoundsNode = node
+        cachedWorldBoundsMeshID = mesh.id
+        cachedWorldBoundsTransformVersion = node.worldTransformVersion
+        return worldBounds
+    }
     
     public init(mesh: Mesh, material: Material? = nil, isSelectable: Bool = true) {
         self.mesh = mesh

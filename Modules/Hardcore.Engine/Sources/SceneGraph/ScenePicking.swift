@@ -60,8 +60,7 @@ public enum ScenePicker {
             let node = stack.removeLast()
             if let meshComponent = node.getComponent(MeshComponent.self),
                meshComponent.isSelectable,
-               let localBounds = meshComponent.mesh.bounds {
-                let worldBounds = localBounds.transformed(by: node.worldMatrix)
+               let worldBounds = meshComponent.worldBounds {
                 if let distance = worldBounds.intersectionDistance(with: ray),
                    distance >= 0,
                    closest == nil || distance < (closest?.distance ?? .greatestFiniteMagnitude) {

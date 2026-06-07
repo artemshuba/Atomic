@@ -6,40 +6,56 @@
 //
 
 import Foundation
+import simd
 
 @MainActor
 public final class Node {
     public var name: String
     
-    public var position: Vector3 = Vector3(0, 0, 0) { didSet { isDirty = true } }
-    public var rotation: Vector3 = Vector3(0, 0, 0) { didSet { isDirty = true } } // Euler angles in radians
-    public var scale: Vector3 = Vector3(1, 1, 1) { didSet { isDirty = true } }
+    public var position: Vector3 = Vector3(0, 0, 0) { didSet { markLocalTransformDirty() } }
+    public var rotation: Vector3 = Vector3(0, 0, 0) { didSet { markLocalTransformDirty() } } // Euler angles in radians
+    public var scale: Vector3 = Vector3(1, 1, 1) { didSet { markLocalTransformDirty() } }
     
     public private(set) weak var parent: Node?
     public private(set) var children: [Node] = []
     public private(set) var components: [Component] = []
+    public private(set) var worldTransformVersion: UInt64 = 0
     
-    private var isDirty = true
-    private var _modelMatrix: Matrix4x4 = .identity()
+    private var isLocalTransformDirty = true
+    private var isWorldTransformDirty = true
+    private var cachedModelMatrix: Matrix4x4 = .identity()
+    private var cachedWorldMatrix: Matrix4x4 = .identity()
+    private var cachedWorldNormalMatrix = matrix_identity_float3x3
     
     public var modelMatrix: Matrix4x4 {
-        if isDirty {
+        if isLocalTransformDirty {
             let t = Matrix4x4.translation(position)
             let rX = Matrix4x4.rotationX(rotation.x)
             let rY = Matrix4x4.rotationY(rotation.y)
             let rZ = Matrix4x4.rotationZ(rotation.z)
             let s = Matrix4x4.scale(scale)
-            _modelMatrix = t * (rZ * rY * rX) * s
-            isDirty = false
+            cachedModelMatrix = t * (rZ * rY * rX) * s
+            isLocalTransformDirty = false
         }
-        return _modelMatrix
+        return cachedModelMatrix
     }
     
     public var worldMatrix: Matrix4x4 {
-        if let parent = parent {
-            return parent.worldMatrix * modelMatrix
+        if isWorldTransformDirty {
+            if let parent {
+                cachedWorldMatrix = parent.worldMatrix * modelMatrix
+            } else {
+                cachedWorldMatrix = modelMatrix
+            }
+            cachedWorldNormalMatrix = cachedWorldMatrix.normalMatrix
+            isWorldTransformDirty = false
         }
-        return modelMatrix
+        return cachedWorldMatrix
+    }
+
+    public var worldNormalMatrix: simd_float3x3 {
+        _ = worldMatrix
+        return cachedWorldNormalMatrix
     }
     
     public var worldPosition: Vector3 {
@@ -71,12 +87,14 @@ public final class Node {
         }
         children.append(node)
         node.parent = self
+        node.markWorldTransformDirty()
     }
     
     public func removeChild(_ node: Node) {
         if let index = children.firstIndex(where: { $0 === node }) {
             children.remove(at: index)
             node.parent = nil
+            node.markWorldTransformDirty()
         }
     }
     
@@ -140,5 +158,19 @@ public final class Node {
         let yaw = atan2(-forward.x, -forward.z)
         let pitch = asin(forward.y)
         self.rotation = Vector3(pitch, yaw, 0)
+    }
+
+    private func markLocalTransformDirty() {
+        isLocalTransformDirty = true
+        markWorldTransformDirty()
+    }
+
+    private func markWorldTransformDirty() {
+        worldTransformVersion &+= 1
+        isWorldTransformDirty = true
+
+        for child in children {
+            child.markWorldTransformDirty()
+        }
     }
 }

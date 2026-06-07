@@ -359,7 +359,7 @@ public final class MetalRenderer: @MainActor Renderer {
         let worldMatrix = node.worldMatrix
         var drawU = GPUDrawUniforms(
             model: toSIMD(worldMatrix),
-            normalMatrix: worldMatrix.normalMatrix
+            normalMatrix: node.worldNormalMatrix
         )
         encoder.setVertexBytes(&drawU, length: MemoryLayout<GPUDrawUniforms>.stride, index: 2)
         
@@ -377,12 +377,10 @@ public final class MetalRenderer: @MainActor Renderer {
     }
 
     private func isCulled(_ component: MeshComponent, by frustum: Frustum) -> Bool {
-        guard let node = component.node,
-              let localBounds = component.mesh.bounds else {
+        guard let worldBounds = component.worldBounds else {
             return false
         }
 
-        let worldBounds = localBounds.transformed(by: node.worldMatrix)
         return !frustum.intersects(worldBounds)
     }
 

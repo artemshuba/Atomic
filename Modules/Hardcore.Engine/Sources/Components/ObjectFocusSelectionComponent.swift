@@ -87,12 +87,11 @@ public final class ObjectFocusSelectionComponent: Component {
     public func refreshSelectionBounds(focusCamera: Bool = false) -> Bool {
         guard let selectedNode,
               let mesh = selectedNode.getComponent(MeshComponent.self),
-              let localBounds = mesh.mesh.bounds else {
+              let worldBounds = mesh.worldBounds else {
             clearSelection()
             return false
         }
 
-        let worldBounds = localBounds.transformed(by: selectedNode.worldMatrix)
         selectedWorldBounds = worldBounds
         selectedFocusPoint = worldBounds.center
 
