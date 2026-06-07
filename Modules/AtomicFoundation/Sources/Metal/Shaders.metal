@@ -1,0 +1,168 @@
+//
+//  Shaders.metal
+//  AtomicFoundation
+//
+//  Created by Artem Shuba on 31/08/2025.
+//
+
+#include <metal_stdlib>
+using namespace metal;
+
+struct VSIn {
+    float3 position [[attribute(0)]];
+    float3 color    [[attribute(1)]];
+    float3 normal   [[attribute(2)]];
+    float2 uv       [[attribute(3)]];
+};
+
+struct VSOut {
+    float4 position [[position]];
+    float3 worldPos;
+    float3 color;
+    float3 normal;
+    float2 uv;
+};
+
+struct FrameUniforms {
+    float4x4 viewProj;
+    float4 cameraPositionAndTime;
+    float4 ambientColorAndLightCount;
+};
+
+struct DrawUniforms {
+    float4x4 model;
+    float3x3 normalMatrix;
+};
+
+vertex VSOut v_main(VSIn in                  [[stage_in]],
+                    constant FrameUniforms& F [[buffer(1)]],
+                    constant DrawUniforms&  D [[buffer(2)]])
+{
+    VSOut out;
+    float4 worldPos = D.model * float4(in.position, 1.0);
+    out.position = F.viewProj * worldPos;
+    out.worldPos = worldPos.xyz;
+    out.color = in.color;
+    out.normal = normalize(D.normalMatrix * in.normal);
+    out.uv = in.uv;
+    return out;
+}
+
+struct MaterialUniforms {
+    float4 color;
+    float4 flags; // x=hasDiffuse, y=hasSpecular, z=hasNormal, w=lightingEnabled
+    float4 extra; // x=isEmissive, y=usesVertexColor, z=specularStrength, w=shininess
+};
+
+struct SceneLight {
+    float4 positionAndType;     // xyz=world position, w=0 point / 1 directional
+    float4 directionAndRange;   // xyz=world direction light travels, w=range
+    float4 colorAndIntensity;   // rgb=color, w=intensity
+};
+
+// Derivative-based TBN calculation (Perturb Normal)
+// http://www.thetenthplanet.de/archives/1180
+float3x3 cotangent_frame(float3 N, float3 p, float2 uv) {
+    // get edge vectors of the pixel triangle
+    float3 dp1 = dfdx(p);
+    float3 dp2 = dfdy(p);
+    float2 duv1 = dfdx(uv);
+    float2 duv2 = dfdy(uv);
+    
+    // solve the linear system
+    float3 dp2perp = cross(dp2, N);
+    float3 dp1perp = cross(N, dp1);
+    float3 T = dp2perp * duv1.x + dp1perp * duv2.x;
+    float3 B = dp2perp * duv1.y + dp1perp * duv2.y;
+    
+    // construct a scale-invariant frame
+    float invmax = rsqrt(max(dot(T,T), dot(B,B)));
+    return float3x3(T * invmax, B * invmax, N);
+}
+
+// MARK: - Fragment Shader
+
+fragment float4 f_main(VSOut in [[stage_in]],
+                       texture2d<float> diffuseTexture [[texture(0)]],
+                       texture2d<float> specularTexture [[texture(1)]],
+                       texture2d<float> normalTexture [[texture(2)]],
+                       sampler textureSampler [[sampler(0)]],
+                       constant MaterialUniforms& material [[buffer(0)]],
+                       constant FrameUniforms& frame [[buffer(1)]],
+                       constant SceneLight* lights [[buffer(2)]]) {
+    
+    bool hasDiffuse  = material.flags.x > 0.5;
+    bool hasSpecular = material.flags.y > 0.5;
+    bool hasNormal   = material.flags.z > 0.5;
+    bool lightingEnabled = material.flags.w > 0.5;
+    
+    bool isEmissive = material.extra.x > 0.5;
+    bool usesVertexColor = material.extra.y > 0.5;
+    float specularStrength = max(material.extra.z, 0.0);
+    float shininess = max(material.extra.w, 1.0);
+    
+    float4 baseColor = material.color;
+    if (usesVertexColor) {
+        baseColor *= float4(in.color, 1.0);
+    }
+    
+    // Diffuse Map
+    if (hasDiffuse) {
+        float4 textureColor = diffuseTexture.sample(textureSampler, in.uv);
+        baseColor *= textureColor;
+    }
+    
+    // If emissive or lighting disabled, return base color
+    if (isEmissive || !lightingEnabled) {
+        return baseColor;
+    }
+    
+    // Normal Mapping
+    float3 N = normalize(in.normal);
+    if (hasNormal) {
+        float3 mapNormal = normalTexture.sample(textureSampler, in.uv).rgb;
+        mapNormal = mapNormal * 2.0 - 1.0; // Unpack [0,1] to [-1,1]
+        
+        // Calculate TBN matrix on the fly
+        float3x3 TBN = cotangent_frame(N, -in.worldPos, in.uv);
+        N = normalize(TBN * mapNormal);
+    }
+    
+    float3 cameraPosition = frame.cameraPositionAndTime.xyz;
+    float3 viewDir = normalize(cameraPosition - in.worldPos);
+    float3 litColor = baseColor.rgb * frame.ambientColorAndLightCount.rgb;
+    uint lightCount = min((uint)frame.ambientColorAndLightCount.w, 8u);
+
+    for (uint i = 0; i < lightCount; ++i) {
+        SceneLight light = lights[i];
+        bool isDirectional = light.positionAndType.w > 0.5;
+
+        float3 lightDir;
+        float attenuation = 1.0;
+        if (isDirectional) {
+            lightDir = normalize(-light.directionAndRange.xyz);
+        } else {
+            float3 toLight = light.positionAndType.xyz - in.worldPos;
+            float distanceToLight = length(toLight);
+            lightDir = distanceToLight > 0.0001 ? toLight / distanceToLight : float3(0, 1, 0);
+            float range = max(light.directionAndRange.w, 0.0001);
+            float normalizedDistance = saturate(distanceToLight / range);
+            attenuation = (1.0 - normalizedDistance) * (1.0 - normalizedDistance);
+        }
+
+        float diffuse = max(dot(N, lightDir), 0.0);
+        float3 radiance = light.colorAndIntensity.rgb * light.colorAndIntensity.w * attenuation;
+        litColor += baseColor.rgb * diffuse * radiance;
+
+        if (specularStrength > 0.0 && diffuse > 0.0) {
+            float specIntensity = specularStrength;
+            if (hasSpecular) {
+                specIntensity *= specularTexture.sample(textureSampler, in.uv).r;
+            }
+            float3 halfVector = normalize(lightDir + viewDir);
+            float specular = pow(max(dot(N, halfVector), 0.0), shininess) * specIntensity;
+            litColor += radiance * specular;
+        }
+    }
+    return float4(litColor, baseColor.a);
+}

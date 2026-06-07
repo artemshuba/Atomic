@@ -1,12 +1,12 @@
 //
 //  MainView.swift
-//  DemoApp
+//  AtomicDemoApp
 //
 //  Created by Artem Shuba on 24/08/2025.
 //
 
 import SwiftUI
-import HardcoreEngine
+import AtomicFoundation
 
 struct MainView: View {
     @State private var runtime: EngineRuntime?

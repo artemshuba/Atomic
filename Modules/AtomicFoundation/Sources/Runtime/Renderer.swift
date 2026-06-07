@@ -1,0 +1,132 @@
+//
+//  Renderer.swift
+//  AtomicFoundation
+//
+//  Created by Artem Shuba on 31/08/2025.
+//
+
+import Metal
+import MetalKit
+
+public struct RenderConfiguration {
+    public var clearColor: MTLClearColor
+
+    public init(clearColor: MTLClearColor = MTLClearColor(red: 0.07, green: 0.07, blue: 0.09, alpha: 1)) {
+        self.clearColor = clearColor
+    }
+}
+
+public enum RendererFrameStatus: Equatable, Sendable {
+    case idle
+    case rendered
+    case skippedNoActiveCamera
+    case skippedDrawableUnavailable
+    case skippedRendererNotReady
+}
+
+public struct RendererStats: Equatable, Sendable {
+    public var frameIndex: UInt64
+    public var frameStatus: RendererFrameStatus
+    public var didRenderFrame: Bool
+    public var framesPerSecond: Double
+    public var cpuFrameTimeSeconds: Double
+    public var cpuAverageFrameTimeSeconds: Double
+    public var cpuMinimumFrameTimeSeconds: Double
+    public var cpuMaximumFrameTimeSeconds: Double
+    public var visitedNodeCount: Int
+    public var drawCallCount: Int
+    public var culledMeshCount: Int
+    public var drawnVertexCount: Int
+    public var drawnTriangleCount: Int
+    public var sceneVertexCount: Int
+    public var sceneTriangleCount: Int
+    public var meshCacheHitCount: Int
+    public var meshCacheMissCount: Int
+    public var meshUploadCount: Int
+    public var meshBufferCacheCount: Int
+    public var meshBufferMemoryByteCount: Int
+    public var textureCacheHitCount: Int
+    public var textureCacheMissCount: Int
+    public var textureUploadCount: Int
+    public var textureResourceCacheCount: Int
+    public var textureResourceMemoryByteCount: Int
+    public var lightCount: Int
+
+    public var totalResourceMemoryByteCount: Int {
+        meshBufferMemoryByteCount + textureResourceMemoryByteCount
+    }
+
+    public init(
+        frameIndex: UInt64 = 0,
+        frameStatus: RendererFrameStatus = .idle,
+        didRenderFrame: Bool = false,
+        framesPerSecond: Double = 0,
+        cpuFrameTimeSeconds: Double = 0,
+        cpuAverageFrameTimeSeconds: Double = 0,
+        cpuMinimumFrameTimeSeconds: Double = 0,
+        cpuMaximumFrameTimeSeconds: Double = 0,
+        visitedNodeCount: Int = 0,
+        drawCallCount: Int = 0,
+        culledMeshCount: Int = 0,
+        drawnVertexCount: Int = 0,
+        drawnTriangleCount: Int = 0,
+        sceneVertexCount: Int = 0,
+        sceneTriangleCount: Int = 0,
+        meshCacheHitCount: Int = 0,
+        meshCacheMissCount: Int = 0,
+        meshUploadCount: Int = 0,
+        meshBufferCacheCount: Int = 0,
+        meshBufferMemoryByteCount: Int = 0,
+        textureCacheHitCount: Int = 0,
+        textureCacheMissCount: Int = 0,
+        textureUploadCount: Int = 0,
+        textureResourceCacheCount: Int = 0,
+        textureResourceMemoryByteCount: Int = 0,
+        lightCount: Int = 0
+    ) {
+        self.frameIndex = frameIndex
+        self.frameStatus = frameStatus
+        self.didRenderFrame = didRenderFrame
+        self.framesPerSecond = framesPerSecond
+        self.cpuFrameTimeSeconds = cpuFrameTimeSeconds
+        self.cpuAverageFrameTimeSeconds = cpuAverageFrameTimeSeconds
+        self.cpuMinimumFrameTimeSeconds = cpuMinimumFrameTimeSeconds
+        self.cpuMaximumFrameTimeSeconds = cpuMaximumFrameTimeSeconds
+        self.visitedNodeCount = visitedNodeCount
+        self.drawCallCount = drawCallCount
+        self.culledMeshCount = culledMeshCount
+        self.drawnVertexCount = drawnVertexCount
+        self.drawnTriangleCount = drawnTriangleCount
+        self.sceneVertexCount = sceneVertexCount
+        self.sceneTriangleCount = sceneTriangleCount
+        self.meshCacheHitCount = meshCacheHitCount
+        self.meshCacheMissCount = meshCacheMissCount
+        self.meshUploadCount = meshUploadCount
+        self.meshBufferCacheCount = meshBufferCacheCount
+        self.meshBufferMemoryByteCount = meshBufferMemoryByteCount
+        self.textureCacheHitCount = textureCacheHitCount
+        self.textureCacheMissCount = textureCacheMissCount
+        self.textureUploadCount = textureUploadCount
+        self.textureResourceCacheCount = textureResourceCacheCount
+        self.textureResourceMemoryByteCount = textureResourceMemoryByteCount
+        self.lightCount = lightCount
+    }
+}
+ 
+@MainActor
+public protocol Renderer: AnyObject {
+    var device: MTLDevice { get }
+    var isWireframeModeEnabled: Bool { get set }
+    var stats: RendererStats { get }
+    
+    func attachTo(view: MTKView) throws
+    func updateDrawableSize(to size: CGSize)
+    func clearResourceCache()
+    func render(scene: Scene)
+}
+
+public extension Renderer {
+    var stats: RendererStats { RendererStats() }
+
+    func clearResourceCache() {}
+}

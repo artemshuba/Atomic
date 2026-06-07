@@ -1,0 +1,63 @@
+//
+//  Vector3.swift
+//  AtomicFoundation
+//
+//  Created by Artem Shuba on 31/08/2025.
+//
+
+import Foundation
+
+public struct Vector3 : Sendable, Equatable {
+    public var x: Float
+    public var y: Float
+    public var z: Float
+    
+    public static let zero: Vector3 = .init(0, 0, 0)
+    
+    public init(_ x: Float, _ y: Float, _ z: Float) {
+        self.x = x
+        self.y = y
+        self.z = z
+    }
+    
+    public static func + (lhs: Vector3, rhs: Vector3) -> Vector3 {
+        Vector3(lhs.x + rhs.x, lhs.y + rhs.y, lhs.z + rhs.z)
+    }
+    
+    public static func - (lhs: Vector3, rhs: Vector3) -> Vector3 {
+        Vector3(lhs.x - rhs.x, lhs.y - rhs.y, lhs.z - rhs.z)
+    }
+    
+    public static prefix func - (v: Vector3) -> Vector3 {
+        Vector3(-v.x, -v.y, -v.z)
+    }
+    
+    public static func * (lhs: Vector3, rhs: Float) -> Vector3 {
+        Vector3(lhs.x * rhs, lhs.y * rhs, lhs.z * rhs)
+    }
+    
+    public static func / (lhs: Vector3, rhs: Float) -> Vector3 {
+        Vector3(lhs.x / rhs, lhs.y / rhs, lhs.z / rhs)
+    }
+    
+    public func length() -> Float {
+        sqrt(x*x + y*y + z*z)
+    }
+    
+    public func normalized() -> Vector3 {
+        let len = length()
+        return len > 0 ? self / len : self
+    }
+    
+    public static func dot(_ a: Vector3, _ b: Vector3) -> Float {
+        a.x*b.x + a.y*b.y + a.z*b.z
+    }
+    
+    public static func cross(_ a: Vector3, _ b: Vector3) -> Vector3 {
+        Vector3(
+            a.y*b.z - a.z*b.y,
+            a.z*b.x - a.x*b.z,
+            a.x*b.y - a.y*b.x
+        )
+    }
+}

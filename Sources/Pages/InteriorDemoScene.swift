@@ -1,4 +1,4 @@
-import HardcoreEngine
+import AtomicFoundation
 
 @MainActor
 struct InteriorViewerControls {
@@ -7,15 +7,15 @@ struct InteriorViewerControls {
 
 @MainActor
 enum InteriorDemoScene {
-    static func makeLoadingScene() -> HardcoreEngine.Scene {
-        let scene = HardcoreEngine.Scene()
+    static func makeLoadingScene() -> AtomicFoundation.Scene {
+        let scene = AtomicFoundation.Scene()
         scene.addCamera(position: Vector3(4.1, 2.4, 5.1), lookAt: Vector3(0, 0.8, 0), fov: 55)
         scene.addLight(type: .ambient, color: Vector3(0.2, 0.24, 0.28), intensity: 0.5)
         return scene
     }
 
     @discardableResult
-    static func addViewerControls(to scene: HardcoreEngine.Scene) -> InteriorViewerControls? {
+    static func addViewerControls(to scene: AtomicFoundation.Scene) -> InteriorViewerControls? {
         addDebugGrid(to: scene)
 
         guard let camera = scene.activeCamera else { return nil }
@@ -35,7 +35,7 @@ enum InteriorDemoScene {
         return InteriorViewerControls(selection: selection)
     }
 
-    private static func addDebugGrid(to scene: HardcoreEngine.Scene) {
+    private static func addDebugGrid(to scene: AtomicFoundation.Scene) {
         scene.addMesh(
             name: "Viewer Debug Grid",
             mesh: Primitives.grid(
