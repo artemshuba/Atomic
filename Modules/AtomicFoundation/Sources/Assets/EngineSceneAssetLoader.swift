@@ -108,12 +108,14 @@ private struct EngineSceneEnvironmentFile: Decodable {
     var background: EngineSceneBackgroundFile?
     var ambient: Vector3Value?
     var lighting: EngineSceneEnvironmentLightingFile?
+    var imageBasedLighting: EngineSceneImageBasedLightingFile?
 
     func makeEnvironment(path: String) throws -> SceneEnvironment {
         try SceneEnvironment(
             background: background?.makeBackground(path: "\(path).background") ?? .rendererDefault,
             ambientLight: ambient?.makeVector(path: "\(path).ambient"),
-            lighting: lighting?.makeLighting(path: "\(path).lighting")
+            lighting: lighting?.makeLighting(path: "\(path).lighting"),
+            imageBasedLighting: imageBasedLighting?.makeImageBasedLighting(path: "\(path).imageBasedLighting")
         )
     }
 }
@@ -128,6 +130,37 @@ private struct EngineSceneEnvironmentLightingFile: Decodable {
             color: color?.makeVector(path: "\(path).color") ?? Vector3(1, 1, 1),
             colorEncoding: makeColorEncoding(path: "\(path).colorEncoding"),
             intensity: intensity ?? 0
+        )
+    }
+
+    private func makeColorEncoding(path: String) throws -> ColorEncoding {
+        switch colorEncoding {
+        case nil:
+            return .sRGB
+        case "sRGB", "srgb":
+            return .sRGB
+        case "linear":
+            return .linear
+        case let value?:
+            throw EngineSceneAssetLoaderError.unsupportedColorEncoding(path: path, encoding: value)
+        }
+    }
+}
+
+private struct EngineSceneImageBasedLightingFile: Decodable {
+    var diffuseColor: Vector3Value?
+    var specularColor: Vector3Value?
+    var colorEncoding: String?
+    var diffuseIntensity: Float?
+    var specularIntensity: Float?
+
+    func makeImageBasedLighting(path: String) throws -> SceneImageBasedLighting {
+        try SceneImageBasedLighting(
+            diffuseColor: diffuseColor?.makeVector(path: "\(path).diffuseColor") ?? Vector3(1, 1, 1),
+            specularColor: specularColor?.makeVector(path: "\(path).specularColor") ?? Vector3(1, 1, 1),
+            colorEncoding: makeColorEncoding(path: "\(path).colorEncoding"),
+            diffuseIntensity: diffuseIntensity ?? 0,
+            specularIntensity: specularIntensity ?? 0
         )
     }
 

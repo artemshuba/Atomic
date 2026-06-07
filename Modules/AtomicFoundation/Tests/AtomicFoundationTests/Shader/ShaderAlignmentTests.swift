@@ -61,8 +61,8 @@ final class ShaderAlignmentTests: XCTestCase {
     }
 
     func testRasterFrameUniformsAlignment() {
-        XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.size, 224)
-        XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.stride, 224)
+        XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.size, 240)
+        XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.stride, 240)
         XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.alignment, 16)
 
         XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.offset(of: \.viewProj), 0)
@@ -70,9 +70,10 @@ final class ShaderAlignmentTests: XCTestCase {
         XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.offset(of: \.ambientColorAndLightCount), 80)
         XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.offset(of: \.rendererOptions), 96)
         XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.offset(of: \.environmentLighting), 112)
-        XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.offset(of: \.shadowViewProj), 128)
-        XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.offset(of: \.shadowOptions), 192)
-        XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.offset(of: \.shadowParameters), 208)
+        XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.offset(of: \.environmentSpecularLighting), 128)
+        XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.offset(of: \.shadowViewProj), 144)
+        XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.offset(of: \.shadowOptions), 208)
+        XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.offset(of: \.shadowParameters), 224)
     }
 
     func testRasterDrawUniformsAlignment() {
@@ -94,6 +95,7 @@ private struct RasterFrameUniformsLayout {
     var ambientColorAndLightCount: SIMD4<Float>
     var rendererOptions: SIMD4<Float>
     var environmentLighting: SIMD4<Float>
+    var environmentSpecularLighting: SIMD4<Float>
     var shadowViewProj: simd_float4x4
     var shadowOptions: SIMD4<Float>
     var shadowParameters: SIMD4<Float>

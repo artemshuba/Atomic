@@ -441,6 +441,44 @@ private struct SceneEnvironmentInspector: View {
                             range: 0...2
                         )
                     }
+
+                    Divider()
+
+                    MaterialToggle("IBL Probe", isOn: imageBasedLightingBinding)
+
+                    if scene.environment.imageBasedLighting != nil {
+                        Picker("IBL Encoding", selection: imageBasedLightingEncodingBinding) {
+                            Text("sRGB").tag(ColorEncoding.sRGB)
+                            Text("Linear").tag(ColorEncoding.linear)
+                        }
+                        .pickerStyle(.segmented)
+
+                        MaterialVectorFields(
+                            title: "Diffuse",
+                            x: imageBasedLightingDiffuseColorBinding(axis: \.x),
+                            y: imageBasedLightingDiffuseColorBinding(axis: \.y),
+                            z: imageBasedLightingDiffuseColorBinding(axis: \.z)
+                        )
+
+                        MaterialScalarField(
+                            title: "Diffuse Intensity",
+                            value: imageBasedLightingDiffuseIntensityBinding,
+                            range: 0...2
+                        )
+
+                        MaterialVectorFields(
+                            title: "Specular",
+                            x: imageBasedLightingSpecularColorBinding(axis: \.x),
+                            y: imageBasedLightingSpecularColorBinding(axis: \.y),
+                            z: imageBasedLightingSpecularColorBinding(axis: \.z)
+                        )
+
+                        MaterialScalarField(
+                            title: "Specular Intensity",
+                            value: imageBasedLightingSpecularIntensityBinding,
+                            range: 0...2
+                        )
+                    }
                 }
             }
             .padding(16)
@@ -521,6 +559,19 @@ private struct SceneEnvironmentInspector: View {
         )
     }
 
+    private var imageBasedLightingBinding: Binding<Bool> {
+        Binding(
+            get: {
+                scene.environment.imageBasedLighting != nil
+            },
+            set: { isEnabled in
+                mutateEnvironment { environment in
+                    environment.imageBasedLighting = isEnabled ? currentImageBasedLighting() : nil
+                }
+            }
+        )
+    }
+
     private var environmentLightingEncodingBinding: Binding<ColorEncoding> {
         Binding(
             get: {
@@ -531,6 +582,21 @@ private struct SceneEnvironmentInspector: View {
                     var lighting = currentEnvironmentLighting()
                     lighting.colorEncoding = colorEncoding
                     environment.lighting = lighting
+                }
+            }
+        )
+    }
+
+    private var imageBasedLightingEncodingBinding: Binding<ColorEncoding> {
+        Binding(
+            get: {
+                currentImageBasedLighting().colorEncoding
+            },
+            set: { colorEncoding in
+                mutateEnvironment { environment in
+                    var lighting = currentImageBasedLighting()
+                    lighting.colorEncoding = colorEncoding
+                    environment.imageBasedLighting = lighting
                 }
             }
         )
@@ -581,6 +647,36 @@ private struct SceneEnvironmentInspector: View {
         )
     }
 
+    private func imageBasedLightingDiffuseColorBinding(axis: WritableKeyPath<Vector3, Float>) -> Binding<Float> {
+        Binding(
+            get: {
+                currentImageBasedLighting().diffuseColor[keyPath: axis]
+            },
+            set: { value in
+                mutateEnvironment { environment in
+                    var lighting = currentImageBasedLighting()
+                    lighting.diffuseColor[keyPath: axis] = max(0, min(1, value))
+                    environment.imageBasedLighting = lighting
+                }
+            }
+        )
+    }
+
+    private func imageBasedLightingSpecularColorBinding(axis: WritableKeyPath<Vector3, Float>) -> Binding<Float> {
+        Binding(
+            get: {
+                currentImageBasedLighting().specularColor[keyPath: axis]
+            },
+            set: { value in
+                mutateEnvironment { environment in
+                    var lighting = currentImageBasedLighting()
+                    lighting.specularColor[keyPath: axis] = max(0, min(1, value))
+                    environment.imageBasedLighting = lighting
+                }
+            }
+        )
+    }
+
     private var environmentLightingIntensityBinding: Binding<Float> {
         Binding(
             get: {
@@ -591,6 +687,36 @@ private struct SceneEnvironmentInspector: View {
                     var lighting = currentEnvironmentLighting()
                     lighting.intensity = max(0, value)
                     environment.lighting = lighting
+                }
+            }
+        )
+    }
+
+    private var imageBasedLightingDiffuseIntensityBinding: Binding<Float> {
+        Binding(
+            get: {
+                currentImageBasedLighting().diffuseIntensity
+            },
+            set: { value in
+                mutateEnvironment { environment in
+                    var lighting = currentImageBasedLighting()
+                    lighting.diffuseIntensity = max(0, value)
+                    environment.imageBasedLighting = lighting
+                }
+            }
+        )
+    }
+
+    private var imageBasedLightingSpecularIntensityBinding: Binding<Float> {
+        Binding(
+            get: {
+                currentImageBasedLighting().specularIntensity
+            },
+            set: { value in
+                mutateEnvironment { environment in
+                    var lighting = currentImageBasedLighting()
+                    lighting.specularIntensity = max(0, value)
+                    environment.imageBasedLighting = lighting
                 }
             }
         )
@@ -633,6 +759,16 @@ private struct SceneEnvironmentInspector: View {
             color: Vector3(0.8, 0.9, 1.0),
             colorEncoding: .sRGB,
             intensity: 0.15
+        )
+    }
+
+    private func currentImageBasedLighting() -> SceneImageBasedLighting {
+        scene.environment.imageBasedLighting ?? SceneImageBasedLighting(
+            diffuseColor: Vector3(0.72, 0.82, 1.0),
+            specularColor: Vector3(1.0, 0.95, 0.86),
+            colorEncoding: .sRGB,
+            diffuseIntensity: 0.1,
+            specularIntensity: 0.35
         )
     }
 }

@@ -45,6 +45,7 @@ public final class MetalRenderer: @MainActor Renderer {
         var ambientColorAndLightCount: SIMD4<Float>
         var rendererOptions: SIMD4<Float>
         var environmentLighting: SIMD4<Float>
+        var environmentSpecularLighting: SIMD4<Float>
         var shadowViewProj: simd_float4x4
         var shadowOptions: SIMD4<Float>
         var shadowParameters: SIMD4<Float>
@@ -310,6 +311,7 @@ public final class MetalRenderer: @MainActor Renderer {
 
         rpd.colorAttachments[0].clearColor = clearColor(for: submission.environment.background)
 
+        let environmentUniforms = environmentLightingUniforms(from: submission.environment)
         var frameU = GPUFrameUniforms(
             viewProj: vp,
             cameraPositionAndTime: SIMD4<Float>(cameraPosition.x, cameraPosition.y, cameraPosition.z, time),
@@ -325,7 +327,8 @@ public final class MetalRenderer: @MainActor Renderer {
                 Float(toneMappingMode.rawValue),
                 Float(shadowFrame.lightIndex)
             ),
-            environmentLighting: environmentLightingUniform(from: submission.environment),
+            environmentLighting: environmentUniforms.diffuse,
+            environmentSpecularLighting: environmentUniforms.specular,
             shadowViewProj: toSIMD(shadowFrame.lightViewProjection),
             shadowOptions: SIMD4<Float>(
                 shadowFrame.isEnabled && shadowSettings.isEnabled ? 1.0 : 0.0,
@@ -747,19 +750,41 @@ public final class MetalRenderer: @MainActor Renderer {
         }
     }
 
-    private func environmentLightingUniform(from environment: SceneEnvironment) -> SIMD4<Float> {
+    private func environmentLightingUniforms(from environment: SceneEnvironment) -> (diffuse: SIMD4<Float>, specular: SIMD4<Float>) {
+        if let imageBasedLighting = environment.imageBasedLighting {
+            let diffuse = imageBasedLighting.colorEncoding.decodeToLinear(imageBasedLighting.diffuseColor)
+            let specular = imageBasedLighting.colorEncoding.decodeToLinear(imageBasedLighting.specularColor)
+            let diffuseIntensity = max(0, imageBasedLighting.diffuseIntensity)
+            let specularIntensity = max(0, imageBasedLighting.specularIntensity)
+            return (
+                SIMD4<Float>(
+                    diffuse.x * diffuseIntensity,
+                    diffuse.y * diffuseIntensity,
+                    diffuse.z * diffuseIntensity,
+                    diffuseIntensity
+                ),
+                SIMD4<Float>(
+                    specular.x * specularIntensity,
+                    specular.y * specularIntensity,
+                    specular.z * specularIntensity,
+                    specularIntensity
+                )
+            )
+        }
+
         guard let lighting = environment.lighting, lighting.intensity > 0 else {
-            return SIMD4<Float>(0, 0, 0, 0)
+            return (SIMD4<Float>(0, 0, 0, 0), SIMD4<Float>(0, 0, 0, 0))
         }
 
         let linearColor = lighting.colorEncoding.decodeToLinear(lighting.color)
         let intensity = max(0, lighting.intensity)
-        return SIMD4<Float>(
+        let radiance = SIMD4<Float>(
             linearColor.x * intensity,
             linearColor.y * intensity,
             linearColor.z * intensity,
             intensity
         )
+        return (radiance, radiance)
     }
 
     private func resolveTexture(_ reference: TextureReference?, stats: inout RendererStats) -> MTLTexture? {

@@ -33,6 +33,11 @@ final class EngineSceneAssetLoaderTests: XCTestCase {
         XCTAssertEqual(sceneAsset.environment.lighting?.color, Vector3(0.9, 0.95, 1.0))
         XCTAssertEqual(sceneAsset.environment.lighting?.colorEncoding, .sRGB)
         XCTAssertEqual(sceneAsset.environment.lighting?.intensity ?? -1, 0.18, accuracy: 0.001)
+        XCTAssertEqual(sceneAsset.environment.imageBasedLighting?.diffuseColor, Vector3(0.6, 0.7, 0.8))
+        XCTAssertEqual(sceneAsset.environment.imageBasedLighting?.specularColor, Vector3(1.0, 0.9, 0.75))
+        XCTAssertEqual(sceneAsset.environment.imageBasedLighting?.colorEncoding, .sRGB)
+        XCTAssertEqual(sceneAsset.environment.imageBasedLighting?.diffuseIntensity ?? -1, 0.12, accuracy: 0.001)
+        XCTAssertEqual(sceneAsset.environment.imageBasedLighting?.specularIntensity ?? -1, 0.32, accuracy: 0.001)
 
         XCTAssertEqual(sceneAsset.cameras.count, 1)
         XCTAssertEqual(sceneAsset.cameras[0].name, "Viewer Camera")
@@ -86,6 +91,7 @@ final class EngineSceneAssetLoaderTests: XCTestCase {
         XCTAssertEqual(scene.environment.background, .color(Vector3(0.03, 0.05, 0.08), colorEncoding: .linear))
         XCTAssertEqual(scene.environment.ambientLight, Vector3(0.05, 0.06, 0.07))
         XCTAssertEqual(scene.environment.lighting, sceneAsset.environment.lighting)
+        XCTAssertEqual(scene.environment.imageBasedLighting, sceneAsset.environment.imageBasedLighting)
         XCTAssertEqual(meshNodes.count, 1)
         XCTAssertEqual(meshNodes[0].name, "Scene Cube")
         XCTAssertNotNil(scene.activeCamera)
@@ -417,6 +423,13 @@ final class EngineSceneAssetLoaderTests: XCTestCase {
           "color": [0.9, 0.95, 1.0],
           "colorEncoding": "sRGB",
           "intensity": 0.18
+        },
+        "imageBasedLighting": {
+          "diffuseColor": [0.6, 0.7, 0.8],
+          "specularColor": [1.0, 0.9, 0.75],
+          "colorEncoding": "sRGB",
+          "diffuseIntensity": 0.12,
+          "specularIntensity": 0.32
         }
       },
       "cameras": [

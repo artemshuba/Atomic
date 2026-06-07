@@ -82,6 +82,13 @@ final class SceneRenderCollectorTests: XCTestCase {
                 color: Vector3(0.8, 0.9, 1.0),
                 colorEncoding: .sRGB,
                 intensity: 0.25
+            ),
+            imageBasedLighting: SceneImageBasedLighting(
+                diffuseColor: Vector3(0.6, 0.7, 0.8),
+                specularColor: Vector3(1.0, 0.9, 0.75),
+                colorEncoding: .sRGB,
+                diffuseIntensity: 0.12,
+                specularIntensity: 0.32
             )
         ))
         let cameraNode = scene.addCamera(position: Vector3(0, 0, 5), lookAt: Vector3(0, 0, 0))
@@ -92,6 +99,7 @@ final class SceneRenderCollectorTests: XCTestCase {
 
         XCTAssertEqual(submission.environment, scene.environment)
         XCTAssertEqual(submission.environment.lighting?.intensity ?? -1, 0.25, accuracy: 0.000_001)
+        XCTAssertEqual(submission.environment.imageBasedLighting?.specularIntensity ?? -1, 0.32, accuracy: 0.000_001)
         XCTAssertEqual(submission.ambientLight.x, 0.25, accuracy: 0.000_001)
         XCTAssertEqual(submission.ambientLight.y, 0.35, accuracy: 0.000_001)
         XCTAssertEqual(submission.ambientLight.z, 0.45, accuracy: 0.000_001)
