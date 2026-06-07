@@ -176,6 +176,39 @@ final class ScenePickingTests: XCTestCase {
     }
 
     @MainActor
+    func testObjectFocusSelectionCanSelectGroupNodeBounds() throws {
+        let scene = Scene()
+        let cameraNode = scene.addCamera(position: Vector3(0, 1, 5), lookAt: .zero)
+        let cameraController = OrbitCameraControllerComponent(
+            cameraPosition: cameraNode.position,
+            target: .zero
+        )
+
+        let group = scene.addNode(name: "Group")
+        scene.addMesh(
+            name: "Left Part",
+            mesh: Primitives.cube(),
+            position: Vector3(-1, 0, 0),
+            parent: group
+        )
+        scene.addMesh(
+            name: "Right Part",
+            mesh: Primitives.cube(),
+            position: Vector3(1, 0, 0),
+            parent: group
+        )
+
+        let selector = ObjectFocusSelectionComponent(sceneRoot: scene.root, cameraController: cameraController)
+        selector.select(node: group)
+
+        XCTAssertTrue(selector.selectedNode === group)
+        assertEqual(selector.selectedWorldBounds?.min ?? .zero, Vector3(-1.5, -0.5, -0.5), accuracy: 0.001)
+        assertEqual(selector.selectedWorldBounds?.max ?? .zero, Vector3(1.5, 0.5, 0.5), accuracy: 0.001)
+        assertEqual(selector.selectedFocusPoint ?? .zero, Vector3(0, 0, 0), accuracy: 0.001)
+        XCTAssertNotNil(scene.root.children.first { $0.name == "Selection Bounds" })
+    }
+
+    @MainActor
     func testObjectFocusSelectionReusesBoundsHighlightMeshForPositionOnlyChanges() throws {
         let scene = Scene()
         let cameraNode = scene.addCamera(position: Vector3(0, 1, 5), lookAt: .zero)

@@ -57,7 +57,7 @@ public extension Scene {
             )
         }
 
-        return asset.meshes.map { entry in
+        var nodes = asset.meshes.map { entry in
             addMesh(
                 name: entry.name,
                 meshAsset: entry.mesh,
@@ -68,5 +68,32 @@ public extension Scene {
                 parent: parent
             )
         }
+
+        nodes.append(contentsOf: asset.nodes.map { entry in
+            addSceneNode(entry, parent: parent)
+        })
+
+        return nodes
+    }
+
+    @discardableResult
+    private func addSceneNode(_ asset: SceneNodeAsset, parent: Node?) -> Node {
+        let node = addNode(
+            name: asset.name,
+            position: asset.position,
+            rotation: asset.rotation,
+            scale: asset.scale,
+            parent: parent
+        )
+
+        if let mesh = asset.mesh {
+            node.addComponent(MeshComponent(mesh: mesh.makeMesh(), material: asset.material?.makeMaterial()))
+        }
+
+        for child in asset.children {
+            addSceneNode(child, parent: node)
+        }
+
+        return node
     }
 }

@@ -51,8 +51,20 @@ public final class EngineSceneAssetLoader: AssetLoader {
             )
             meshes.append(mesh)
         }
+        var nodes: [SceneNodeAsset] = []
+        nodes.reserveCapacity(file.nodes.count)
+        for (index, entry) in file.nodes.enumerated() {
+            let node = try await entry.makeNode(
+                path: "nodes[\(index)]",
+                baseURL: baseURL,
+                context: context,
+                proceduralMeshes: proceduralMeshes,
+                proceduralCache: &proceduralCache
+            )
+            nodes.append(node)
+        }
 
-        return .scene(SceneAsset(environment: environment, cameras: cameras, lights: lights, meshes: meshes))
+        return .scene(SceneAsset(environment: environment, cameras: cameras, lights: lights, meshes: meshes, nodes: nodes))
     }
 }
 
@@ -64,6 +76,7 @@ private struct EngineSceneAssetFile: Decodable {
     var cameras: [EngineSceneCameraFile]
     var lights: [EngineSceneLightFile]
     var meshes: [EngineSceneMeshFile]
+    var nodes: [EngineSceneNodeFile]
 
     private enum CodingKeys: String, CodingKey {
         case version
@@ -71,6 +84,7 @@ private struct EngineSceneAssetFile: Decodable {
         case cameras
         case lights
         case meshes
+        case nodes
     }
 
     init(from decoder: Decoder) throws {
@@ -80,6 +94,7 @@ private struct EngineSceneAssetFile: Decodable {
         cameras = try container.decodeIfPresent([EngineSceneCameraFile].self, forKey: .cameras) ?? []
         lights = try container.decodeIfPresent([EngineSceneLightFile].self, forKey: .lights) ?? []
         meshes = try container.decodeIfPresent([EngineSceneMeshFile].self, forKey: .meshes) ?? []
+        nodes = try container.decodeIfPresent([EngineSceneNodeFile].self, forKey: .nodes) ?? []
     }
 
     func validateVersion() throws {
@@ -292,6 +307,128 @@ private struct EngineSceneMeshFile: Decodable {
             return meshAsset
         case (.some, .some), (.none, .none):
             throw EngineSceneAssetLoaderError.invalidMeshSource(path: path, name: name)
+        }
+    }
+}
+
+private struct EngineSceneNodeFile: Decodable {
+    var name: String?
+    var mesh: String?
+    var primitive: ProceduralMeshSource?
+    var procedural: ProceduralMeshSource?
+    var material: EngineSceneMaterialFile?
+    var position: Vector3Value?
+    var rotation: Vector3Value?
+    var scale: Vector3Value?
+    var children: [EngineSceneNodeFile]?
+
+    @MainActor
+    func makeNode(
+        path: String,
+        baseURL: URL,
+        context: AssetLoadingContext,
+        proceduralMeshes: ProceduralMeshGeneratorRegistry,
+        proceduralCache: inout [ProceduralMeshSource: MeshAsset]
+    ) async throws -> SceneNodeAsset {
+        let meshAsset = try await makeOptionalMeshAsset(
+            path: path,
+            baseURL: baseURL,
+            context: context,
+            proceduralMeshes: proceduralMeshes,
+            proceduralCache: &proceduralCache
+        )
+
+        var childNodes: [SceneNodeAsset] = []
+        childNodes.reserveCapacity(children?.count ?? 0)
+        for (index, child) in (children ?? []).enumerated() {
+            childNodes.append(try await child.makeNode(
+                path: "\(path).children[\(index)]",
+                baseURL: baseURL,
+                context: context,
+                proceduralMeshes: proceduralMeshes,
+                proceduralCache: &proceduralCache
+            ))
+        }
+
+        return try SceneNodeAsset(
+            name: name ?? defaultName,
+            position: position?.makeVector(path: "\(path).position") ?? .zero,
+            rotation: rotation?.makeVector(path: "\(path).rotation") ?? .zero,
+            scale: scale?.makeVector(path: "\(path).scale") ?? Vector3(1, 1, 1),
+            mesh: meshAsset,
+            material: meshAsset == nil ? nil : material?.makeMaterial(baseURL: baseURL, path: "\(path).material", ownerName: name),
+            children: childNodes
+        )
+    }
+
+    private var defaultName: String {
+        if let mesh {
+            return URL(fileURLWithPath: mesh).deletingPathExtension().lastPathComponent
+        }
+        if let proceduralSource {
+            return proceduralSource.source.type
+        }
+        return "Node"
+    }
+
+    private var proceduralSource: (field: String, source: ProceduralMeshSource)? {
+        if let procedural {
+            return ("procedural", procedural)
+        }
+        if let primitive {
+            return ("primitive", primitive)
+        }
+        return nil
+    }
+
+    @MainActor
+    private func makeOptionalMeshAsset(
+        path: String,
+        baseURL: URL,
+        context: AssetLoadingContext,
+        proceduralMeshes: ProceduralMeshGeneratorRegistry,
+        proceduralCache: inout [ProceduralMeshSource: MeshAsset]
+    ) async throws -> MeshAsset? {
+        guard primitive == nil || procedural == nil else {
+            throw EngineSceneAssetLoaderError.invalidMeshSource(path: path, name: name)
+        }
+
+        switch (mesh, proceduralSource) {
+        case (.some(let mesh), .none):
+            let meshURL = baseURL
+                .appendingPathComponent(mesh)
+                .standardizedFileURL
+            let asset = try await context.registry.load(
+                AssetLoadRequest(url: meshURL, requestedKind: .mesh),
+                context: context
+            )
+
+            guard case .mesh(let meshAsset) = asset else {
+                throw EngineSceneAssetLoaderError.loadedUnexpectedAssetKind(path: "\(path).mesh", url: meshURL)
+            }
+
+            return meshAsset
+        case (.none, .some(let procedural)):
+            let source = procedural.source
+            if let cached = proceduralCache[source] {
+                return cached
+            }
+            let meshAsset: MeshAsset
+            do {
+                meshAsset = try proceduralMeshes.makeMeshAsset(from: source)
+            } catch ProceduralMeshGeneratorError.unsupportedType(let type) {
+                throw EngineSceneAssetLoaderError.unsupportedProceduralType(
+                    path: "\(path).\(procedural.field).type",
+                    type: type,
+                    name: name
+                )
+            }
+            proceduralCache[source] = meshAsset
+            return meshAsset
+        case (.some, .some):
+            throw EngineSceneAssetLoaderError.invalidMeshSource(path: path, name: name)
+        case (.none, .none):
+            return nil
         }
     }
 }

@@ -83,23 +83,44 @@ public final class ObjectFocusSelectionComponent: Component {
         cameraController?.focus(on: pick.focusPoint)
     }
 
+    public func select(node: Node, focusCamera: Bool = true) {
+        if selectedNode !== node {
+            restoreOriginalMaterial()
+            selectedNode = node
+            applyHighlight(to: node)
+        }
+
+        selectedWorldBounds = subtreeWorldBounds(for: node)
+        selectedFocusPoint = selectedWorldBounds?.center ?? node.worldPosition
+
+        if showsBoundsHighlight, let selectedWorldBounds {
+            applyBoundsHighlight(to: selectedWorldBounds)
+        } else {
+            removeBoundsHighlight()
+        }
+
+        if focusCamera, let selectedFocusPoint {
+            cameraController?.focus(on: selectedFocusPoint)
+        }
+    }
+
     @discardableResult
     public func refreshSelectionBounds(focusCamera: Bool = false) -> Bool {
-        guard let selectedNode,
-              let mesh = selectedNode.getComponent(MeshComponent.self),
-              let worldBounds = mesh.worldBounds else {
+        guard let selectedNode else {
             clearSelection()
             return false
         }
 
-        selectedWorldBounds = worldBounds
-        selectedFocusPoint = worldBounds.center
+        selectedWorldBounds = subtreeWorldBounds(for: selectedNode)
+        selectedFocusPoint = selectedWorldBounds?.center ?? selectedNode.worldPosition
 
-        if showsBoundsHighlight {
+        if showsBoundsHighlight, let worldBounds = selectedWorldBounds {
             applyBoundsHighlight(to: worldBounds)
+        } else {
+            removeBoundsHighlight()
         }
-        if focusCamera {
-            cameraController?.focus(on: worldBounds.center)
+        if focusCamera, let selectedFocusPoint {
+            cameraController?.focus(on: selectedFocusPoint)
         }
 
         return true
@@ -167,6 +188,23 @@ public final class ObjectFocusSelectionComponent: Component {
 
         mesh.material = originalMaterial.material
         self.originalMaterial = nil
+    }
+
+    private func subtreeWorldBounds(for node: Node) -> AxisAlignedBoundingBox? {
+        var bounds: [AxisAlignedBoundingBox] = []
+        collectWorldBounds(from: node, into: &bounds)
+        return AxisAlignedBoundingBox.enclosing(points: bounds.flatMap(\.corners))
+    }
+
+    private func collectWorldBounds(from node: Node, into bounds: inout [AxisAlignedBoundingBox]) {
+        if let mesh = node.getComponent(MeshComponent.self),
+           let worldBounds = mesh.worldBounds {
+            bounds.append(worldBounds)
+        }
+
+        for child in node.children {
+            collectWorldBounds(from: child, into: &bounds)
+        }
     }
 
     private func shouldRebuildBoundsHighlightMesh(for size: Vector3) -> Bool {

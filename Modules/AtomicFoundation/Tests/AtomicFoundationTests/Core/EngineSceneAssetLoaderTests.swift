@@ -139,6 +139,31 @@ final class EngineSceneAssetLoaderTests: XCTestCase {
         XCTAssertEqual(sceneAsset.meshes[0].mesh.id, sceneAsset.meshes[1].mesh.id)
     }
 
+    func testLoadsAndAssemblesHierarchicalSceneNodes() async throws {
+        let sceneAsset = try await loadSceneAsset(Self.hierarchicalSceneJSON)
+
+        XCTAssertEqual(sceneAsset.meshes.count, 0)
+        XCTAssertEqual(sceneAsset.nodes.count, 1)
+        XCTAssertEqual(sceneAsset.nodes[0].name, "Furniture Group")
+        XCTAssertEqual(sceneAsset.nodes[0].position.x, 1, accuracy: 0.001)
+        XCTAssertNil(sceneAsset.nodes[0].mesh)
+        XCTAssertEqual(sceneAsset.nodes[0].children.count, 2)
+        XCTAssertEqual(sceneAsset.nodes[0].children[0].name, "Seat")
+        XCTAssertNotNil(sceneAsset.nodes[0].children[0].mesh)
+        XCTAssertEqual(sceneAsset.nodes[0].children[0].position.y, 0.5, accuracy: 0.001)
+
+        let scene = Scene()
+        let topLevelNodes = scene.addSceneAsset(sceneAsset)
+        let group = try XCTUnwrap(topLevelNodes.first)
+        let seat = try XCTUnwrap(group.children.first { $0.name == "Seat" })
+
+        XCTAssertEqual(topLevelNodes.count, 1)
+        XCTAssertEqual(group.children.count, 2)
+        XCTAssertNotNil(seat.getComponent(MeshComponent.self))
+        XCTAssertEqual(seat.worldPosition.x, 1, accuracy: 0.001)
+        XCTAssertEqual(seat.worldPosition.y, 0.5, accuracy: 0.001)
+    }
+
     func testLoadsTexturedMaterialWithRelativeTextureReferences() async throws {
         let directory = try makeTemporaryDirectory()
         let sceneURL = directory.appendingPathComponent("textured.hscene")
@@ -444,6 +469,35 @@ final class EngineSceneAssetLoaderTests: XCTestCase {
           "primitive": { "type": "cube" },
           "position": [1, 0, 0],
           "scale": [0.5, 0.8, 0.5]
+        }
+      ]
+    }
+    """
+
+    private static let hierarchicalSceneJSON = """
+    {
+      "nodes": [
+        {
+          "name": "Furniture Group",
+          "position": [1, 0, 0],
+          "children": [
+            {
+              "name": "Seat",
+              "procedural": { "type": "cube" },
+              "position": [0, 0.5, 0],
+              "scale": [2, 0.5, 1],
+              "material": {
+                "type": "basic",
+                "color": [0.2, 0.4, 0.8]
+              }
+            },
+            {
+              "name": "Back",
+              "procedural": { "type": "cube" },
+              "position": [0, 1, -0.45],
+              "scale": [2, 1, 0.1]
+            }
+          ]
         }
       ]
     }

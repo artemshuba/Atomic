@@ -13,6 +13,7 @@ struct MainView: View {
     @State private var viewerControls: InteriorViewerControls?
     @State private var selectedNode: Node?
     @State private var isInspectorPresented = false
+    @State private var showsSceneHierarchy = true
     @State private var showsRendererStats = true
     @State private var rendererDebugViewMode: RendererDebugViewMode = .shaded
     @State private var rendererToneMappingMode: RendererToneMappingMode = .reinhard
@@ -36,7 +37,25 @@ struct MainView: View {
                     RendererStatsOverlay(runtime: runtime)
                 }
                 .padding()
+                .padding(.leading, showsSceneHierarchy && viewerControls != nil ? 280 : 0)
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            }
+
+            if showsSceneHierarchy, let viewerControls {
+                HStack {
+                    SceneHierarchySidebar(
+                        scene: viewerControls.scene,
+                        selectedNode: selectedNode,
+                        onSelectScene: selectSceneFromHierarchy,
+                        onSelectNode: selectNodeFromHierarchy
+                    )
+                    .frame(width: 260)
+
+                    Spacer(minLength: 0)
+                }
+                .padding(12)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                .allowsHitTesting(true)
             }
 
             if let viewerControls {
@@ -53,6 +72,14 @@ struct MainView: View {
         }
         .toolbar {
             ToolbarItemGroup {
+                Button {
+                    showsSceneHierarchy.toggle()
+                } label: {
+                    Label("Scene Hierarchy", systemImage: "sidebar.left")
+                }
+                .help(showsSceneHierarchy ? "Hide scene hierarchy" : "Show scene hierarchy")
+                .disabled(viewerControls == nil)
+
                 Picker(selection: rendererDebugViewModeBinding) {
                     ForEach(RendererDebugViewMode.allCases, id: \.self) { mode in
                         Text(mode.title).tag(mode)
@@ -215,6 +242,18 @@ struct MainView: View {
     private func setRendererExposure(_ exposure: Float) {
         rendererExposure = max(-4, min(4, exposure))
         runtime?.renderer.exposure = rendererExposure
+    }
+
+    private func selectSceneFromHierarchy() {
+        viewerControls?.selection.clearSelection()
+        selectedNode = nil
+        isInspectorPresented = true
+    }
+
+    private func selectNodeFromHierarchy(_ node: Node) {
+        viewerControls?.selection.select(node: node)
+        selectedNode = node
+        isInspectorPresented = true
     }
 }
 
@@ -501,8 +540,20 @@ private struct SelectionTransformInspector: View {
                 }
             }
 
-            if selectedNode != nil {
-                MaterialInspectorSection(material: selectedMaterial)
+            if let selectedNode {
+                NodeDetailsInspectorSection(node: selectedNode)
+
+                if let light = selectedNode.getComponent(LightComponent.self) {
+                    LightInspectorSection(light: light)
+                }
+
+                if let camera = selectedNode.getComponent(CameraComponent.self) {
+                    CameraInspectorSection(camera: camera)
+                }
+
+                if selectedMaterial != nil {
+                    MaterialInspectorSection(material: selectedMaterial)
+                }
             }
             }
             .padding(16)
@@ -809,6 +860,156 @@ private struct MaterialInspectorSection: View {
     }
 }
 
+private struct NodeDetailsInspectorSection: View {
+    let node: Node
+
+    var body: some View {
+        InspectorPanel(title: "Node") {
+            LabeledContent("Children") {
+                Text("\(node.children.count)")
+                    .monospacedDigit()
+            }
+
+            LabeledContent("Components") {
+                Text(componentSummary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+            }
+        }
+    }
+
+    private var componentSummary: String {
+        var names: [String] = []
+        if node.getComponent(CameraComponent.self) != nil {
+            names.append("Camera")
+        }
+        if node.getComponent(LightComponent.self) != nil {
+            names.append("Light")
+        }
+        if node.getComponent(MeshComponent.self) != nil {
+            names.append("Mesh")
+        }
+        return names.isEmpty ? "None" : names.joined(separator: ", ")
+    }
+}
+
+private struct LightInspectorSection: View {
+    let light: LightComponent
+
+    var body: some View {
+        InspectorPanel(title: "Light") {
+            Picker("Type", selection: typeBinding) {
+                Text("Point").tag(LightType.point)
+                Text("Directional").tag(LightType.directional)
+                Text("Ambient").tag(LightType.ambient)
+            }
+            .pickerStyle(.segmented)
+
+            MaterialVectorFields(
+                title: "Color",
+                x: colorBinding(axis: \.x),
+                y: colorBinding(axis: \.y),
+                z: colorBinding(axis: \.z)
+            )
+
+            MaterialScalarField(
+                title: "Intensity",
+                value: intensityBinding,
+                range: 0...8
+            )
+
+            if light.type == .point {
+                MaterialScalarField(
+                    title: "Range",
+                    value: rangeBinding,
+                    range: 0.1...50
+                )
+            }
+        }
+    }
+
+    private var typeBinding: Binding<LightType> {
+        Binding(
+            get: { light.type },
+            set: { light.type = $0 }
+        )
+    }
+
+    private func colorBinding(axis: WritableKeyPath<Vector3, Float>) -> Binding<Float> {
+        Binding(
+            get: {
+                light.color[keyPath: axis]
+            },
+            set: { value in
+                var color = light.color
+                color[keyPath: axis] = max(0, min(1, value))
+                light.color = color
+            }
+        )
+    }
+
+    private var intensityBinding: Binding<Float> {
+        Binding(
+            get: { light.intensity },
+            set: { light.intensity = max(0, $0) }
+        )
+    }
+
+    private var rangeBinding: Binding<Float> {
+        Binding(
+            get: { light.range },
+            set: { light.range = max(0.1, $0) }
+        )
+    }
+}
+
+private struct CameraInspectorSection: View {
+    let camera: CameraComponent
+
+    var body: some View {
+        InspectorPanel(title: "Camera") {
+            MaterialScalarField(
+                title: "FOV",
+                value: fovBinding,
+                range: 1...140
+            )
+
+            MaterialScalarField(
+                title: "Near",
+                value: nearBinding,
+                range: 0.01...10
+            )
+
+            MaterialScalarField(
+                title: "Far",
+                value: farBinding,
+                range: 1...5000
+            )
+        }
+    }
+
+    private var fovBinding: Binding<Float> {
+        Binding(
+            get: { camera.fieldOfViewYDegrees },
+            set: { camera.fieldOfViewYDegrees = $0 }
+        )
+    }
+
+    private var nearBinding: Binding<Float> {
+        Binding(
+            get: { camera.near },
+            set: { camera.near = $0 }
+        )
+    }
+
+    private var farBinding: Binding<Float> {
+        Binding(
+            get: { camera.far },
+            set: { camera.far = $0 }
+        )
+    }
+}
+
 private struct InspectorPanel<Content: View>: View {
     let title: String
     @ViewBuilder var content: Content
@@ -1057,7 +1258,7 @@ private struct RendererStatsOverlay: View {
                 statRow("Draw V/T", "\(stats.drawnVertexCount)/\(stats.drawnTriangleCount)")
                 statRow("Scene V/T", "\(stats.sceneVertexCount)/\(stats.sceneTriangleCount)")
                 statRow("Nodes", "\(stats.visitedNodeCount)")
-                statRow("Lights", "\(stats.lightCount)")
+                statRow("GPU Lights", "\(stats.lightCount)")
                 statRow("Mesh Cache", "\(stats.meshBufferCacheCount)")
                 statRow("Mesh Mem", formatBytes(stats.meshBufferMemoryByteCount))
                 statRow("Hits/Misses", "\(stats.meshCacheHitCount)/\(stats.meshCacheMissCount)")

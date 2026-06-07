@@ -185,17 +185,20 @@ public struct SceneAsset: Sendable {
     public var cameras: [SceneCameraAsset]
     public var lights: [SceneLightAsset]
     public var meshes: [SceneMeshAsset]
+    public var nodes: [SceneNodeAsset]
 
     public init(
         environment: SceneEnvironment = SceneEnvironment(),
         cameras: [SceneCameraAsset] = [],
         lights: [SceneLightAsset] = [],
-        meshes: [SceneMeshAsset] = []
+        meshes: [SceneMeshAsset] = [],
+        nodes: [SceneNodeAsset] = []
     ) {
         self.environment = environment
         self.cameras = cameras
         self.lights = lights
         self.meshes = meshes
+        self.nodes = nodes
     }
 }
 
@@ -280,5 +283,33 @@ public struct SceneMeshAsset: Sendable {
         self.position = position
         self.rotation = rotation
         self.scale = scale
+    }
+}
+
+public struct SceneNodeAsset: Sendable {
+    public var name: String
+    public var position: Vector3
+    public var rotation: Vector3
+    public var scale: Vector3
+    public var mesh: MeshAsset?
+    public var material: MaterialAsset?
+    public var children: [SceneNodeAsset]
+
+    public init(
+        name: String,
+        position: Vector3 = .zero,
+        rotation: Vector3 = .zero,
+        scale: Vector3 = Vector3(1, 1, 1),
+        mesh: MeshAsset? = nil,
+        material: MaterialAsset? = nil,
+        children: [SceneNodeAsset] = []
+    ) {
+        self.name = name
+        self.position = position
+        self.rotation = rotation
+        self.scale = scale
+        self.mesh = mesh
+        self.material = material
+        self.children = children
     }
 }
