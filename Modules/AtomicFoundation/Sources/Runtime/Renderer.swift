@@ -16,20 +16,32 @@ public enum RendererDebugViewMode: Int, CaseIterable, Sendable, Equatable {
     case lightingOnly = 4
 }
 
+public enum RendererToneMappingMode: Int, CaseIterable, Sendable, Equatable {
+    case none = 0
+    case reinhard = 1
+    case acesApproximation = 2
+}
+
 public struct RenderConfiguration {
     public var clearColor: MTLClearColor
     public var colorPixelFormat: MTLPixelFormat
     public var debugViewMode: RendererDebugViewMode
+    public var exposure: Float
+    public var toneMappingMode: RendererToneMappingMode
 
     public init(
         clearColor: MTLClearColor = MTLClearColor(red: 0.07, green: 0.07, blue: 0.09, alpha: 1),
         clearColorEncoding: ColorEncoding = .sRGB,
         colorPixelFormat: MTLPixelFormat = .bgra8Unorm_srgb,
-        debugViewMode: RendererDebugViewMode = .shaded
+        debugViewMode: RendererDebugViewMode = .shaded,
+        exposure: Float = 0,
+        toneMappingMode: RendererToneMappingMode = .none
     ) {
         self.clearColor = clearColorEncoding.decodeToLinear(clearColor)
         self.colorPixelFormat = colorPixelFormat
         self.debugViewMode = debugViewMode
+        self.exposure = exposure
+        self.toneMappingMode = toneMappingMode
     }
 }
 
@@ -146,6 +158,8 @@ public protocol Renderer: AnyObject {
     var device: MTLDevice { get }
     var isWireframeModeEnabled: Bool { get set }
     var debugViewMode: RendererDebugViewMode { get set }
+    var exposure: Float { get set }
+    var toneMappingMode: RendererToneMappingMode { get set }
     var stats: RendererStats { get }
     
     func attachTo(view: MTKView) throws
@@ -157,6 +171,16 @@ public protocol Renderer: AnyObject {
 public extension Renderer {
     var debugViewMode: RendererDebugViewMode {
         get { .shaded }
+        set {}
+    }
+
+    var exposure: Float {
+        get { 0 }
+        set {}
+    }
+
+    var toneMappingMode: RendererToneMappingMode {
+        get { .none }
         set {}
     }
 

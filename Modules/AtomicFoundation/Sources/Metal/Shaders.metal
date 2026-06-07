@@ -27,7 +27,7 @@ struct FrameUniforms {
     float4x4 viewProj;
     float4 cameraPositionAndTime;
     float4 ambientColorAndLightCount;
-    float4 rendererOptions; // x=debug view mode
+    float4 rendererOptions; // x=debug view mode, y=exposure stops, z=tone mapping mode
 };
 
 struct DrawUniforms {
@@ -66,6 +66,8 @@ constant uint debugViewAlbedo = 1;
 constant uint debugViewNormals = 2;
 constant uint debugViewUV = 3;
 constant uint debugViewLightingOnly = 4;
+constant uint toneMappingReinhard = 1;
+constant uint toneMappingACESApproximation = 2;
 
 // Derivative-based TBN calculation (Perturb Normal)
 // http://www.thetenthplanet.de/archives/1180
@@ -93,6 +95,32 @@ float3 srgb_to_linear(float3 color) {
     float3 low = color / 12.92;
     float3 high = pow((color + 0.055) / 1.055, float3(2.4));
     return select(high, low, color <= float3(0.04045));
+}
+
+float3 aces_fitted_approximation(float3 color) {
+    // Narkowicz 2015 ACES approximation for viewport display, not a full ACES pipeline.
+    const float a = 2.51;
+    const float b = 0.03;
+    const float c = 2.43;
+    const float d = 0.59;
+    const float e = 0.14;
+    return saturate((color * (a * color + b)) / (color * (c * color + d) + e));
+}
+
+float3 apply_view_transform(float3 linearColor, constant FrameUniforms& frame) {
+    uint toneMappingMode = (uint)round(frame.rendererOptions.z);
+    float exposureMultiplier = exp2(clamp(frame.rendererOptions.y, -10.0, 10.0));
+    float3 exposedColor = max(linearColor, float3(0.0)) * exposureMultiplier;
+
+    if (toneMappingMode == toneMappingReinhard) {
+        return exposedColor / (exposedColor + float3(1.0));
+    }
+
+    if (toneMappingMode == toneMappingACESApproximation) {
+        return aces_fitted_approximation(exposedColor);
+    }
+
+    return exposedColor;
 }
 
 // MARK: - Fragment Shader
@@ -157,7 +185,7 @@ fragment float4 f_main(VSOut in [[stage_in]],
         if (debugViewMode == debugViewLightingOnly) {
             return float4(0.0, 0.0, 0.0, baseColor.a);
         }
-        return float4(max(baseColor.rgb, float3(0.0)), baseColor.a);
+        return float4(apply_view_transform(baseColor.rgb, frame), baseColor.a);
     }
     
     float3 diffuseColor = baseColor.rgb * (1.0 - metallic);
@@ -205,5 +233,5 @@ fragment float4 f_main(VSOut in [[stage_in]],
     if (debugViewMode == debugViewLightingOnly) {
         return float4(max(lightingOnlyColor, float3(0.0)), baseColor.a);
     }
-    return float4(max(litColor, float3(0.0)), baseColor.a);
+    return float4(apply_view_transform(litColor, frame), baseColor.a);
 }

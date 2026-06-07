@@ -8,6 +8,8 @@ final class RendererStatsTests: XCTestCase {
 
         XCTAssertEqual(configuration.colorPixelFormat, .bgra8Unorm_srgb)
         XCTAssertEqual(configuration.debugViewMode, .shaded)
+        XCTAssertEqual(configuration.exposure, 0)
+        XCTAssertEqual(configuration.toneMappingMode, .none)
         XCTAssertEqual(configuration.clearColor.red, 0.005981, accuracy: 0.000001)
         XCTAssertEqual(configuration.clearColor.green, 0.005981, accuracy: 0.000001)
         XCTAssertEqual(configuration.clearColor.blue, 0.008540, accuracy: 0.000001)
@@ -19,11 +21,15 @@ final class RendererStatsTests: XCTestCase {
             clearColor: MTLClearColor(red: 0.2, green: 0.3, blue: 0.4, alpha: 1),
             clearColorEncoding: .linear,
             colorPixelFormat: .bgra8Unorm,
-            debugViewMode: .normals
+            debugViewMode: .normals,
+            exposure: 0.75,
+            toneMappingMode: .acesApproximation
         )
 
         XCTAssertEqual(configuration.colorPixelFormat, .bgra8Unorm)
         XCTAssertEqual(configuration.debugViewMode, .normals)
+        XCTAssertEqual(configuration.exposure, 0.75)
+        XCTAssertEqual(configuration.toneMappingMode, .acesApproximation)
         XCTAssertEqual(configuration.clearColor.red, 0.2, accuracy: 0.000001)
         XCTAssertEqual(configuration.clearColor.green, 0.3, accuracy: 0.000001)
         XCTAssertEqual(configuration.clearColor.blue, 0.4, accuracy: 0.000001)
@@ -63,6 +69,8 @@ final class RendererStatsTests: XCTestCase {
         let erased: any Renderer = renderer
 
         erased.debugViewMode = .uv
+        erased.exposure = -0.5
+        erased.toneMappingMode = .reinhard
         renderer.publishedStats = RendererStats(
             frameIndex: 7,
             frameStatus: .rendered,
@@ -93,6 +101,8 @@ final class RendererStatsTests: XCTestCase {
         )
 
         XCTAssertEqual(erased.debugViewMode, .uv)
+        XCTAssertEqual(erased.exposure, -0.5)
+        XCTAssertEqual(erased.toneMappingMode, .reinhard)
         XCTAssertEqual(erased.stats.frameIndex, 7)
         XCTAssertEqual(erased.stats.frameStatus, .rendered)
         XCTAssertTrue(erased.stats.didRenderFrame)
@@ -120,6 +130,8 @@ private final class StatsPublishingRenderer: Renderer {
     let device: MTLDevice = MTLCreateSystemDefaultDevice()!
     var isWireframeModeEnabled = false
     var debugViewMode: RendererDebugViewMode = .shaded
+    var exposure: Float = 0
+    var toneMappingMode: RendererToneMappingMode = .none
     var publishedStats = RendererStats()
 
     var stats: RendererStats {

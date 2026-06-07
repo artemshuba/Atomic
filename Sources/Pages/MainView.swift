@@ -15,6 +15,8 @@ struct MainView: View {
     @State private var isInspectorPresented = false
     @State private var showsRendererStats = true
     @State private var rendererDebugViewMode: RendererDebugViewMode = .shaded
+    @State private var rendererToneMappingMode: RendererToneMappingMode = .reinhard
+    @State private var rendererExposure: Float = 0
     @State private var initializationError: String?
 
     var body: some View {
@@ -64,6 +66,38 @@ struct MainView: View {
                 .help("Renderer debug view")
                 .disabled(runtime == nil)
 
+                Menu {
+                    Picker("Tone Mapping", selection: rendererToneMappingModeBinding) {
+                        ForEach(RendererToneMappingMode.allCases, id: \.self) { mode in
+                            Text(mode.title).tag(mode)
+                        }
+                    }
+
+                    Divider()
+
+                    Button {
+                        setRendererExposure(rendererExposure - 0.25)
+                    } label: {
+                        Label("Decrease Exposure", systemImage: "minus.circle")
+                    }
+
+                    Button {
+                        setRendererExposure(0)
+                    } label: {
+                        Label("Reset Exposure", systemImage: "arrow.counterclockwise")
+                    }
+
+                    Button {
+                        setRendererExposure(rendererExposure + 0.25)
+                    } label: {
+                        Label("Increase Exposure", systemImage: "plus.circle")
+                    }
+                } label: {
+                    Label(rendererToneMappingMode.title, systemImage: "camera.aperture")
+                }
+                .help("Tone mapping: \(rendererToneMappingMode.title), exposure \(formattedExposure)")
+                .disabled(runtime == nil)
+
                 Button {
                     showsRendererStats.toggle()
                 } label: {
@@ -104,6 +138,8 @@ struct MainView: View {
                 InteriorDemoScene.makeLoadingScene()
             }
             runtime.renderer.debugViewMode = rendererDebugViewMode
+            runtime.renderer.toneMappingMode = rendererToneMappingMode
+            runtime.renderer.exposure = rendererExposure
             self.runtime = runtime
             loadDemoScene(into: runtime)
         } catch {
@@ -157,6 +193,27 @@ struct MainView: View {
             }
         )
     }
+
+    private var rendererToneMappingModeBinding: Binding<RendererToneMappingMode> {
+        Binding(
+            get: {
+                rendererToneMappingMode
+            },
+            set: { mode in
+                rendererToneMappingMode = mode
+                runtime?.renderer.toneMappingMode = mode
+            }
+        )
+    }
+
+    private var formattedExposure: String {
+        String(format: "%+.2f EV", rendererExposure)
+    }
+
+    private func setRendererExposure(_ exposure: Float) {
+        rendererExposure = max(-4, min(4, exposure))
+        runtime?.renderer.exposure = rendererExposure
+    }
 }
 
 private extension RendererDebugViewMode {
@@ -172,6 +229,19 @@ private extension RendererDebugViewMode {
             return "UV"
         case .lightingOnly:
             return "Lighting"
+        }
+    }
+}
+
+private extension RendererToneMappingMode {
+    var title: String {
+        switch self {
+        case .none:
+            return "No Tone Map"
+        case .reinhard:
+            return "Reinhard"
+        case .acesApproximation:
+            return "ACES"
         }
     }
 }

@@ -17,6 +17,8 @@ public enum MetalRendererError: Error {
 public final class MetalRenderer: @MainActor Renderer {
     public var isWireframeModeEnabled = false
     public var debugViewMode: RendererDebugViewMode
+    public var exposure: Float
+    public var toneMappingMode: RendererToneMappingMode
     public private(set) var stats = RendererStats()
     private static let maxLights = 8
     
@@ -93,6 +95,8 @@ public final class MetalRenderer: @MainActor Renderer {
         self.queue = commandQueue
         self.configuration = configuration
         self.debugViewMode = configuration.debugViewMode
+        self.exposure = configuration.exposure
+        self.toneMappingMode = configuration.toneMappingMode
         self.sceneRenderCollector = SceneRenderCollector(maxLights: Self.maxLights)
     }
 
@@ -255,8 +259,8 @@ public final class MetalRenderer: @MainActor Renderer {
             ),
             rendererOptions: SIMD4<Float>(
                 Float(debugViewMode.rawValue),
-                0,
-                0,
+                exposure,
+                Float(toneMappingMode.rawValue),
                 0
             )
         )
