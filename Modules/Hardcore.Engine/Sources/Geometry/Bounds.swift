@@ -10,7 +10,7 @@ public struct Ray: Sendable {
     }
 }
 
-public struct AxisAlignedBoundingBox: Sendable {
+public struct AxisAlignedBoundingBox: Sendable, Equatable {
     public var min: Vector3
     public var max: Vector3
 
@@ -37,20 +37,24 @@ public struct AxisAlignedBoundingBox: Sendable {
     }
 
     public static func enclosing(vertices: [Vertex]) -> AxisAlignedBoundingBox? {
-        guard let first = vertices.first else { return nil }
-        var minimum = first.position
-        var maximum = first.position
+        enclosing(points: vertices.map(\.position))
+    }
 
-        for vertex in vertices.dropFirst() {
+    public static func enclosing(points: [Vector3]) -> AxisAlignedBoundingBox? {
+        guard let first = points.first else { return nil }
+        var minimum = first
+        var maximum = first
+
+        for point in points.dropFirst() {
             minimum = Vector3(
-                Swift.min(minimum.x, vertex.position.x),
-                Swift.min(minimum.y, vertex.position.y),
-                Swift.min(minimum.z, vertex.position.z)
+                Swift.min(minimum.x, point.x),
+                Swift.min(minimum.y, point.y),
+                Swift.min(minimum.z, point.z)
             )
             maximum = Vector3(
-                Swift.max(maximum.x, vertex.position.x),
-                Swift.max(maximum.y, vertex.position.y),
-                Swift.max(maximum.z, vertex.position.z)
+                Swift.max(maximum.x, point.x),
+                Swift.max(maximum.y, point.y),
+                Swift.max(maximum.z, point.z)
             )
         }
 
@@ -63,11 +67,7 @@ public struct AxisAlignedBoundingBox: Sendable {
             return Vector3(point.x, point.y, point.z)
         }
 
-        return AxisAlignedBoundingBox.enclosing(
-            vertices: transformedCorners.map {
-                Vertex(position: $0, color: .zero, normal: .zero, uv: .zero)
-            }
-        ) ?? self
+        return AxisAlignedBoundingBox.enclosing(points: transformedCorners) ?? self
     }
 
     public func intersectionDistance(with ray: Ray) -> Float? {
@@ -109,11 +109,5 @@ public struct AxisAlignedBoundingBox: Sendable {
         tMin = Swift.max(tMin, near)
         tMax = Swift.min(tMax, far)
         return tMin <= tMax
-    }
-}
-
-public extension Mesh {
-    var bounds: AxisAlignedBoundingBox? {
-        AxisAlignedBoundingBox.enclosing(vertices: vertices)
     }
 }

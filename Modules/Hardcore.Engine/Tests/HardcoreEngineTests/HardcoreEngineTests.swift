@@ -45,6 +45,54 @@ final class HardcoreEngineTests: XCTestCase {
         XCTAssertEqual(boundsMesh.indices.count, 432)
         XCTAssertTrue(boundsMesh.vertices.allSatisfy { $0.color == Vector3(1, 0, 0) })
     }
+
+    func testMeshCachesBoundsAtInitialization() {
+        let mesh = Mesh(vertices: [
+            Vertex(position: Vector3(-1, 2, 0), color: .zero),
+            Vertex(position: Vector3(3, -4, 5), color: .zero)
+        ])
+
+        XCTAssertEqual(mesh.bounds?.min, Vector3(-1, -4, 0))
+        XCTAssertEqual(mesh.bounds?.max, Vector3(3, 2, 5))
+    }
+
+    func testMeshRefreshesCachedBoundsWhenVerticesChange() {
+        var mesh = Mesh(vertices: [
+            Vertex(position: Vector3(-1, -1, -1), color: .zero),
+            Vertex(position: Vector3(1, 1, 1), color: .zero)
+        ])
+
+        mesh.vertices = [
+            Vertex(position: Vector3(2, 3, 4), color: .zero),
+            Vertex(position: Vector3(5, 6, 7), color: .zero)
+        ]
+
+        XCTAssertEqual(mesh.bounds?.min, Vector3(2, 3, 4))
+        XCTAssertEqual(mesh.bounds?.max, Vector3(5, 6, 7))
+    }
+
+    func testMeshRefreshesCachedBoundsWhenVertexElementChanges() {
+        var mesh = Mesh(vertices: [
+            Vertex(position: Vector3(-1, -1, -1), color: .zero),
+            Vertex(position: Vector3(1, 1, 1), color: .zero)
+        ])
+
+        mesh.vertices[1] = Vertex(position: Vector3(4, 5, 6), color: .zero)
+
+        XCTAssertEqual(mesh.bounds?.min, Vector3(-1, -1, -1))
+        XCTAssertEqual(mesh.bounds?.max, Vector3(4, 5, 6))
+    }
+
+    func testMeshCachedBoundsBecomeNilWhenVerticesBecomeEmpty() {
+        var mesh = Mesh(vertices: [
+            Vertex(position: Vector3(-1, -1, -1), color: .zero),
+            Vertex(position: Vector3(1, 1, 1), color: .zero)
+        ])
+
+        mesh.vertices = []
+
+        XCTAssertNil(mesh.bounds)
+    }
     
     func testMatrixIdentity() {
         let m = Matrix4x4.identity()
