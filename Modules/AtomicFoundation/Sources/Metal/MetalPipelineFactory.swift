@@ -1,0 +1,79 @@
+import MetalKit
+
+@MainActor
+enum MetalPipelineFactory {
+    static func makeForwardPipelineState(
+        device: MTLDevice,
+        library: MTLLibrary,
+        view: MTKView
+    ) throws -> MTLRenderPipelineState {
+        let descriptor = MTLRenderPipelineDescriptor()
+        descriptor.vertexDescriptor = makeVertexDescriptor()
+        descriptor.vertexFunction = library.makeFunction(name: "v_main")
+        descriptor.fragmentFunction = library.makeFunction(name: "f_main")
+        descriptor.colorAttachments[0].pixelFormat = view.colorPixelFormat
+        descriptor.depthAttachmentPixelFormat = view.depthStencilPixelFormat
+        return try device.makeRenderPipelineState(descriptor: descriptor)
+    }
+
+    static func makeShadowPipelineState(device: MTLDevice, library: MTLLibrary) throws -> MTLRenderPipelineState {
+        let descriptor = MTLRenderPipelineDescriptor()
+        descriptor.vertexDescriptor = makeVertexDescriptor()
+        descriptor.vertexFunction = library.makeFunction(name: "v_shadow")
+        descriptor.fragmentFunction = nil
+        descriptor.depthAttachmentPixelFormat = .depth32Float
+        return try device.makeRenderPipelineState(descriptor: descriptor)
+    }
+
+    static func makeDepthState(device: MTLDevice) -> MTLDepthStencilState? {
+        let descriptor = MTLDepthStencilDescriptor()
+        descriptor.depthCompareFunction = .less
+        descriptor.isDepthWriteEnabled = true
+        return device.makeDepthStencilState(descriptor: descriptor)
+    }
+
+    static func makeDefaultSamplerState(device: MTLDevice) -> MTLSamplerState? {
+        let descriptor = MTLSamplerDescriptor()
+        descriptor.minFilter = .linear
+        descriptor.magFilter = .linear
+        descriptor.mipFilter = .linear
+        descriptor.sAddressMode = .repeat
+        descriptor.tAddressMode = .repeat
+        return device.makeSamplerState(descriptor: descriptor)
+    }
+
+    static func makeShadowSamplerState(device: MTLDevice) -> MTLSamplerState? {
+        let descriptor = MTLSamplerDescriptor()
+        descriptor.minFilter = .linear
+        descriptor.magFilter = .linear
+        descriptor.mipFilter = .notMipmapped
+        descriptor.sAddressMode = .clampToEdge
+        descriptor.tAddressMode = .clampToEdge
+        descriptor.compareFunction = .lessEqual
+        return device.makeSamplerState(descriptor: descriptor)
+    }
+
+    private static func makeVertexDescriptor() -> MTLVertexDescriptor {
+        let descriptor = MTLVertexDescriptor()
+        descriptor.attributes[0].format = .float3
+        descriptor.attributes[0].offset = 0
+        descriptor.attributes[0].bufferIndex = 0
+
+        descriptor.attributes[1].format = .float3
+        descriptor.attributes[1].offset = 12
+        descriptor.attributes[1].bufferIndex = 0
+
+        descriptor.attributes[2].format = .float3
+        descriptor.attributes[2].offset = 24
+        descriptor.attributes[2].bufferIndex = 0
+
+        descriptor.attributes[3].format = .float2
+        descriptor.attributes[3].offset = 36
+        descriptor.attributes[3].bufferIndex = 0
+
+        descriptor.layouts[0].stride = 44
+        descriptor.layouts[0].stepRate = 1
+        descriptor.layouts[0].stepFunction = .perVertex
+        return descriptor
+    }
+}

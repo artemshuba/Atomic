@@ -1,0 +1,56 @@
+import Metal
+import simd
+
+struct GPUFrameUniforms {
+    var viewProj: simd_float4x4
+    var cameraPositionAndTime: SIMD4<Float>
+    var ambientColorAndLightCount: SIMD4<Float>
+    var rendererOptions: SIMD4<Float>
+    var environmentLighting: SIMD4<Float>
+    var environmentSpecularLighting: SIMD4<Float>
+    var shadowViewProj: simd_float4x4
+    var shadowOptions: SIMD4<Float>
+    var shadowParameters: SIMD4<Float>
+}
+
+struct GPUDrawUniforms {
+    var model: simd_float4x4
+    var normalMatrix: simd_float3x3
+}
+
+struct GPULight {
+    var positionAndType: SIMD4<Float>
+    var directionAndRange: SIMD4<Float>
+    var colorAndIntensity: SIMD4<Float>
+
+    static let empty = GPULight(
+        positionAndType: SIMD4<Float>(0, 0, 0, 0),
+        directionAndRange: SIMD4<Float>(0, -1, 0, 1),
+        colorAndIntensity: SIMD4<Float>(0, 0, 0, 0)
+    )
+}
+
+struct GPUMeshBuffers {
+    var vertexBuffer: MTLBuffer
+    var indexBuffer: MTLBuffer?
+    var vertexCount: Int
+    var indexCount: Int
+    var memoryByteCount: Int
+}
+
+struct MetalShadowFrame {
+    var lightViewProjection: Matrix4x4
+    var isEnabled: Bool
+    var lightIndex: Int
+}
+
+extension Matrix4x4 {
+    var metalSIMD: simd_float4x4 {
+        simd_float4x4(rows: [
+            SIMD4(m[0],  m[1],  m[2],  m[3]),
+            SIMD4(m[4],  m[5],  m[6],  m[7]),
+            SIMD4(m[8],  m[9],  m[10], m[11]),
+            SIMD4(m[12], m[13], m[14], m[15]),
+        ])
+    }
+}
