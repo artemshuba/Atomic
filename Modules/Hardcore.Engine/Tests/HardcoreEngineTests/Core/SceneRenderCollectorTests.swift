@@ -70,4 +70,47 @@ final class SceneRenderCollectorTests: XCTestCase {
         XCTAssertEqual(submission.lights[1].position, Vector3(4, 5, 6))
         XCTAssertEqual(submission.lights[1].intensity, 2)
     }
+
+    @MainActor
+    func testCanKeepSceneTraversalRenderItemOrder() throws {
+        let scene = Scene()
+        let cameraNode = scene.addCamera(position: Vector3(0, 0, 5), lookAt: Vector3(0, 0, 0), fov: 90, far: 20)
+        let camera = try XCTUnwrap(cameraNode.getComponent(CameraComponent.self))
+
+        scene.addMesh(name: "First", mesh: Primitives.cube(), position: Vector3(-1, 0, 0))
+        scene.addMesh(name: "Second", mesh: Primitives.cube(), position: Vector3(1, 0, 0))
+
+        let submission = SceneRenderCollector(renderItemSortMode: .sceneTraversal).collect(scene: scene, camera: camera)
+
+        XCTAssertEqual(submission.renderItems.map(\.node.name), ["Second", "First"])
+        XCTAssertEqual(submission.renderItems.map(\.traversalIndex), [0, 1])
+    }
+
+    @MainActor
+    func testRenderStateSortGroupsItemsBeforeTraversalTieBreak() throws {
+        let scene = Scene()
+        let cameraNode = scene.addCamera(position: Vector3(0, 0, 8), lookAt: Vector3(0, 0, 0), fov: 90, far: 20)
+        let camera = try XCTUnwrap(cameraNode.getComponent(CameraComponent.self))
+        let sharedMesh = Primitives.cube()
+        let sharedBasic = BasicMaterial(color: Vector3(0.2, 0.4, 0.6))
+        let cullNoneMaterial = BasicMaterial(color: Vector3(1, 1, 1), cullMode: .none)
+        let textureMaterial = TextureMaterial(color: Vector3(0.8, 0.8, 0.8))
+
+        scene.addMesh(name: "Cull None", mesh: sharedMesh, material: cullNoneMaterial, position: Vector3(-3, 0, 0))
+        scene.addMesh(name: "Texture", mesh: sharedMesh, material: textureMaterial, position: Vector3(-1, 0, 0))
+        scene.addMesh(name: "Default", mesh: sharedMesh, position: Vector3(0, 0, 0))
+        scene.addMesh(name: "Basic A", mesh: sharedMesh, material: sharedBasic, position: Vector3(1, 0, 0))
+        scene.addMesh(name: "Basic B", mesh: sharedMesh, material: sharedBasic, position: Vector3(3, 0, 0))
+
+        let submission = SceneRenderCollector(renderItemSortMode: .byRenderState).collect(scene: scene, camera: camera)
+
+        XCTAssertEqual(submission.renderItems.map(\.node.name), [
+            "Default",
+            "Basic B",
+            "Basic A",
+            "Texture",
+            "Cull None"
+        ])
+        XCTAssertEqual(submission.renderItems.map(\.traversalIndex), [2, 0, 1, 3, 4])
+    }
 }

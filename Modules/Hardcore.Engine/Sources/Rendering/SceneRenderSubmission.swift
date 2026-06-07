@@ -1,6 +1,11 @@
 import Foundation
 import simd
 
+public enum RenderItemSortMode: Sendable, Equatable {
+    case sceneTraversal
+    case byRenderState
+}
+
 public struct RenderItem {
     public var node: Node
     public var mesh: Mesh
@@ -8,6 +13,7 @@ public struct RenderItem {
     public var worldMatrix: Matrix4x4
     public var normalMatrix: simd_float3x3
     public var worldBounds: AxisAlignedBoundingBox?
+    public var traversalIndex: Int
 
     public init(
         node: Node,
@@ -15,7 +21,8 @@ public struct RenderItem {
         material: (any Material)?,
         worldMatrix: Matrix4x4,
         normalMatrix: simd_float3x3,
-        worldBounds: AxisAlignedBoundingBox?
+        worldBounds: AxisAlignedBoundingBox?,
+        traversalIndex: Int = 0
     ) {
         self.node = node
         self.mesh = mesh
@@ -23,6 +30,7 @@ public struct RenderItem {
         self.worldMatrix = worldMatrix
         self.normalMatrix = normalMatrix
         self.worldBounds = worldBounds
+        self.traversalIndex = traversalIndex
     }
 }
 
@@ -86,10 +94,16 @@ public struct SceneRenderSubmission {
 public final class SceneRenderCollector {
     public var maxLights: Int
     public var defaultAmbientLight: Vector3
+    public var renderItemSortMode: RenderItemSortMode
 
-    public init(maxLights: Int = 8, defaultAmbientLight: Vector3 = Vector3(0.08, 0.08, 0.08)) {
+    public init(
+        maxLights: Int = 8,
+        defaultAmbientLight: Vector3 = Vector3(0.08, 0.08, 0.08),
+        renderItemSortMode: RenderItemSortMode = .byRenderState
+    ) {
         self.maxLights = max(0, maxLights)
         self.defaultAmbientLight = defaultAmbientLight
+        self.renderItemSortMode = renderItemSortMode
     }
 
     public func collect(scene: Scene, camera: CameraComponent) -> SceneRenderSubmission {
@@ -111,6 +125,7 @@ public final class SceneRenderCollector {
             stack.append(contentsOf: node.children)
         }
 
+        sortRenderItems(&submission.renderItems)
         submission.ambientLight = Vector3(
             min(submission.ambientLight.x, 1.0),
             min(submission.ambientLight.y, 1.0),
@@ -142,7 +157,8 @@ public final class SceneRenderCollector {
             material: meshComponent.material,
             worldMatrix: node.worldMatrix,
             normalMatrix: node.worldNormalMatrix,
-            worldBounds: worldBounds
+            worldBounds: worldBounds,
+            traversalIndex: submission.renderItems.count
         ))
     }
 
@@ -168,5 +184,63 @@ public final class SceneRenderCollector {
             return mesh.vertices.count / 3
         }
         return mesh.indices.count / 3
+    }
+
+    private func sortRenderItems(_ renderItems: inout [RenderItem]) {
+        switch renderItemSortMode {
+        case .sceneTraversal:
+            return
+        case .byRenderState:
+            renderItems.sort(by: renderStateSortPrecedes)
+        }
+    }
+
+    private func renderStateSortPrecedes(_ lhs: RenderItem, _ rhs: RenderItem) -> Bool {
+        let lhsCullRank = cullRank(for: lhs.material?.cullMode ?? .back)
+        let rhsCullRank = cullRank(for: rhs.material?.cullMode ?? .back)
+        if lhsCullRank != rhsCullRank {
+            return lhsCullRank < rhsCullRank
+        }
+
+        let lhsMaterialKey = materialSortKey(for: lhs.material)
+        let rhsMaterialKey = materialSortKey(for: rhs.material)
+        if lhsMaterialKey.kindRank != rhsMaterialKey.kindRank {
+            return lhsMaterialKey.kindRank < rhsMaterialKey.kindRank
+        }
+        if lhsMaterialKey.identity != rhsMaterialKey.identity {
+            return lhsMaterialKey.identity < rhsMaterialKey.identity
+        }
+
+        let lhsMeshID = lhs.mesh.id.uuidString
+        let rhsMeshID = rhs.mesh.id.uuidString
+        if lhsMeshID != rhsMeshID {
+            return lhsMeshID < rhsMeshID
+        }
+
+        return lhs.traversalIndex < rhs.traversalIndex
+    }
+
+    private func cullRank(for mode: MaterialCullMode) -> Int {
+        switch mode {
+        case .back:
+            return 0
+        case .front:
+            return 1
+        case .none:
+            return 2
+        }
+    }
+
+    private func materialSortKey(for material: (any Material)?) -> (kindRank: Int, identity: String) {
+        switch material {
+        case nil:
+            return (0, "")
+        case let material as BasicMaterial:
+            return (1, String(describing: ObjectIdentifier(material)))
+        case let material as TextureMaterial:
+            return (2, String(describing: ObjectIdentifier(material)))
+        case .some(let material):
+            return (3, String(describing: type(of: material)))
+        }
     }
 }
