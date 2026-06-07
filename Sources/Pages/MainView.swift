@@ -70,7 +70,7 @@ struct MainView: View {
         }
         .inspector(isPresented: inspectorPresentationBinding) {
             if let viewerControls {
-                SelectionTransformInspector(controls: viewerControls)
+                SelectionTransformInspector(controls: viewerControls, selectedNode: selectedNode)
             } else {
                 Text("Loading")
                     .foregroundStyle(.secondary)
@@ -136,76 +136,87 @@ struct MainView: View {
 
 private struct SelectionTransformInspector: View {
     let controls: InteriorViewerControls
+    let selectedNode: Node?
 
     @State private var baselineTransforms: [ObjectIdentifier: TransformSnapshot] = [:]
 
     var body: some View {
-        TimelineView(.periodic(from: .now, by: 0.15)) { _ in
-            let selectedNode = controls.selection.selectedNode
-            let selectedNodeID = selectedNode.map(ObjectIdentifier.init)
+        let selectedNodeID = selectedNode.map(ObjectIdentifier.init)
 
-            Form {
-                Section("Selection") {
-                    LabeledContent("Object") {
-                        Text(selectedNode?.name ?? "None")
-                            .lineLimit(1)
-                            .truncationMode(.middle)
-                    }
-
-                    if let selectedNode {
-                        LabeledContent("Bounds Center") {
-                            Text(formatVector(controls.selection.selectedFocusPoint ?? selectedNode.worldPosition))
-                                .monospacedDigit()
-                        }
-                    }
+        ScrollView {
+            VStack(alignment: .leading, spacing: 16) {
+                InspectorPanel(title: "Selection") {
+                LabeledContent("Object") {
+                    Text(selectedNode?.name ?? "None")
+                        .lineLimit(1)
+                        .truncationMode(.middle)
                 }
 
-                Section("Transform") {
-                    HStack {
-                        Button {
-                            resetSelectedNode()
-                        } label: {
-                            Label("Reset", systemImage: "arrow.uturn.backward")
-                        }
-                        .help("Reset selected transform")
-                        .disabled(selectedNode == nil)
-
-                        Spacer()
-                    }
-
-                    if selectedNode != nil {
-                        TransformVectorFields(
-                            title: "Position",
-                            x: positionBinding(axis: \.x),
-                            y: positionBinding(axis: \.y),
-                            z: positionBinding(axis: \.z)
-                        )
-
-                        TransformVectorFields(
-                            title: "Rotation",
-                            x: rotationDegreesBinding(axis: \.x),
-                            y: rotationDegreesBinding(axis: \.y),
-                            z: rotationDegreesBinding(axis: \.z),
-                            valueSuffix: "°"
-                        )
-
-                        TransformVectorFields(
-                            title: "Scale",
-                            x: scaleBinding(axis: \.x),
-                            y: scaleBinding(axis: \.y),
-                            z: scaleBinding(axis: \.z)
-                        )
+                if let selectedNode {
+                    LabeledContent("Bounds Center") {
+                        Text(formatVector(controls.selection.selectedFocusPoint ?? selectedNode.worldPosition))
+                            .monospacedDigit()
                     }
                 }
             }
-            .formStyle(.grouped)
-            .onAppear {
-                captureBaselineIfNeeded(for: selectedNode)
+
+                InspectorPanel(title: "Transform") {
+                HStack {
+                    Button {
+                        resetSelectedNode()
+                    } label: {
+                        Label("Reset", systemImage: "arrow.uturn.backward")
+                    }
+                    .help("Reset selected transform")
+                    .disabled(selectedNode == nil)
+
+                    Spacer()
+                }
+
+                if selectedNode != nil {
+                    TransformVectorFields(
+                        title: "Position",
+                        x: positionBinding(axis: \.x),
+                        y: positionBinding(axis: \.y),
+                        z: positionBinding(axis: \.z)
+                    )
+
+                    TransformVectorFields(
+                        title: "Rotation",
+                        x: rotationDegreesBinding(axis: \.x),
+                        y: rotationDegreesBinding(axis: \.y),
+                        z: rotationDegreesBinding(axis: \.z),
+                        valueSuffix: "°"
+                    )
+
+                    TransformVectorFields(
+                        title: "Scale",
+                        x: scaleBinding(axis: \.x),
+                        y: scaleBinding(axis: \.y),
+                        z: scaleBinding(axis: \.z)
+                    )
+                }
             }
-            .onChange(of: selectedNodeID) { _, _ in
-                captureBaselineIfNeeded(for: selectedNode)
+
+            if selectedNode != nil {
+                MaterialInspectorSection(material: selectedMaterial)
             }
+            }
+            .padding(16)
+            .frame(maxWidth: .infinity, alignment: .topLeading)
         }
+        .background(Color(nsColor: .windowBackgroundColor).ignoresSafeArea())
+        .id(selectedNodeID)
+        .onAppear {
+            captureBaselineIfNeeded(for: selectedNode)
+        }
+        .onChange(of: selectedNodeID) { _, _ in
+            captureBaselineIfNeeded(for: selectedNode)
+        }
+    }
+
+    private var selectedMaterial: (any AtomicFoundation.Material)? {
+        selectedNode?.getComponent(MeshComponent.self)?.material
     }
 
     private func positionBinding(axis: WritableKeyPath<Vector3, Float>) -> Binding<Float> {
@@ -294,6 +305,228 @@ private struct SelectionTransformInspector: View {
     }
 }
 
+private struct MaterialInspectorSection: View {
+    let material: (any AtomicFoundation.Material)?
+
+    var body: some View {
+        InspectorPanel(title: "Material") {
+            if let material {
+                LabeledContent("Type") {
+                    Text(materialTypeName(material))
+                }
+
+                MaterialVectorFields(
+                    title: "Base Color",
+                    x: materialColorBinding(axis: \.x),
+                    y: materialColorBinding(axis: \.y),
+                    z: materialColorBinding(axis: \.z)
+                )
+
+                MaterialScalarField(
+                    title: "Roughness",
+                    value: materialScalarBinding(
+                        get: { $0.roughness },
+                        set: { $0.roughness = $1 }
+                    ),
+                    range: SurfaceProperties.minimumRoughness...1
+                )
+
+                MaterialScalarField(
+                    title: "Metallic",
+                    value: materialScalarBinding(
+                        get: { $0.metallic },
+                        set: { $0.metallic = $1 }
+                    ),
+                    range: 0...1
+                )
+
+                MaterialScalarField(
+                    title: "Specular",
+                    value: materialScalarBinding(
+                        get: { $0.specularStrength },
+                        set: { $0.specularStrength = $1 }
+                    ),
+                    range: 0...2
+                )
+
+                Picker("Cull Mode", selection: cullModeBinding) {
+                    Text("Back").tag(MaterialCullMode.back)
+                    Text("Front").tag(MaterialCullMode.front)
+                    Text("None").tag(MaterialCullMode.none)
+                }
+                .pickerStyle(.segmented)
+
+                materialToggles(for: material)
+
+                if let textureMaterial = material as? TextureMaterial {
+                    textureRows(for: textureMaterial)
+                }
+            } else {
+                Text("No material")
+                    .foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    private var cullModeBinding: Binding<MaterialCullMode> {
+        Binding(
+            get: {
+                switch material {
+                case let basic as BasicMaterial:
+                    return basic.cullMode
+                case let textured as TextureMaterial:
+                    return textured.cullMode
+                default:
+                    return .back
+                }
+            },
+            set: { value in
+                switch material {
+                case let basic as BasicMaterial:
+                    basic.cullMode = value
+                case let textured as TextureMaterial:
+                    textured.cullMode = value
+                default:
+                    break
+                }
+            }
+        )
+    }
+
+    private func materialColorBinding(axis: WritableKeyPath<Vector3, Float>) -> Binding<Float> {
+        Binding(
+            get: {
+                materialSurface?.baseColor[keyPath: axis] ?? 0
+            },
+            set: { value in
+                guard var surface = materialSurface else { return }
+                surface.baseColor[keyPath: axis] = max(0, min(1, value))
+                setMaterialSurface(surface)
+            }
+        )
+    }
+
+    private func materialScalarBinding(
+        get: @escaping (SurfaceProperties) -> Float,
+        set: @escaping (inout SurfaceProperties, Float) -> Void
+    ) -> Binding<Float> {
+        Binding(
+            get: {
+                guard let surface = materialSurface else { return 0 }
+                return get(surface)
+            },
+            set: { value in
+                guard var surface = materialSurface else { return }
+                set(&surface, value)
+                setMaterialSurface(surface)
+            }
+        )
+    }
+
+    private var materialSurface: SurfaceProperties? {
+        switch material {
+        case let basic as BasicMaterial:
+            return basic.surface
+        case let textured as TextureMaterial:
+            return textured.surface
+        default:
+            return nil
+        }
+    }
+
+    private func setMaterialSurface(_ surface: SurfaceProperties) {
+        switch material {
+        case let basic as BasicMaterial:
+            basic.surface = surface
+        case let textured as TextureMaterial:
+            textured.surface = surface
+        default:
+            break
+        }
+    }
+
+    @ViewBuilder
+    private func materialToggles(for material: any AtomicFoundation.Material) -> some View {
+        switch material {
+        case let basic as BasicMaterial:
+            Toggle("Lighting", isOn: Binding(
+                get: { basic.lightingEnabled },
+                set: { basic.lightingEnabled = $0 }
+            ))
+            Toggle("Emissive", isOn: Binding(
+                get: { basic.isEmissive },
+                set: { basic.isEmissive = $0 }
+            ))
+            Toggle("Vertex Color", isOn: Binding(
+                get: { basic.usesVertexColor },
+                set: { basic.usesVertexColor = $0 }
+            ))
+        case let textured as TextureMaterial:
+            Toggle("Lighting", isOn: Binding(
+                get: { textured.lightingEnabled },
+                set: { textured.lightingEnabled = $0 }
+            ))
+        default:
+            EmptyView()
+        }
+    }
+
+    @ViewBuilder
+    private func textureRows(for material: TextureMaterial) -> some View {
+        LabeledContent("Diffuse") {
+            Text(textureName(material.diffuseTexture))
+                .lineLimit(1)
+                .truncationMode(.middle)
+        }
+        LabeledContent("Specular") {
+            Text(textureName(material.specularTexture))
+                .lineLimit(1)
+                .truncationMode(.middle)
+        }
+        LabeledContent("Normal") {
+            Text(textureName(material.normalTexture))
+                .lineLimit(1)
+                .truncationMode(.middle)
+        }
+    }
+
+    private func materialTypeName(_ material: any AtomicFoundation.Material) -> String {
+        switch material {
+        case is BasicMaterial:
+            return "Basic"
+        case is TextureMaterial:
+            return "Textured"
+        default:
+            return "Custom"
+        }
+    }
+
+    private func textureName(_ reference: TextureReference?) -> String {
+        reference?.url.lastPathComponent ?? "None"
+    }
+}
+
+private struct InspectorPanel<Content: View>: View {
+    let title: String
+    @ViewBuilder var content: Content
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text(title)
+                .font(.headline)
+                .foregroundStyle(.secondary)
+
+            VStack(alignment: .leading, spacing: 12) {
+                content
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(12)
+            .background(Color(nsColor: .controlBackgroundColor))
+            .clipShape(RoundedRectangle(cornerRadius: 8))
+        }
+    }
+}
+
 private struct SelectionStateObserver: View {
     let controls: InteriorViewerControls
     let onSelectionChange: (Node?) -> Void
@@ -314,6 +547,97 @@ private struct SelectionStateObserver: View {
                     onSelectionChange(selectedNode)
                 }
         }
+    }
+}
+
+private struct MaterialVectorFields: View {
+    let title: String
+    @Binding var x: Float
+    @Binding var y: Float
+    @Binding var z: Float
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(title)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+
+            Grid(horizontalSpacing: 8, verticalSpacing: 8) {
+                GridRow {
+                    channelField("R", value: $x)
+                    channelField("G", value: $y)
+                    channelField("B", value: $z)
+                }
+            }
+        }
+    }
+
+    private func channelField(_ label: String, value: Binding<Float>) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text(label)
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+
+            TextField(
+                label,
+                value: value,
+                format: .number.precision(.fractionLength(2))
+            )
+            .textFieldStyle(.roundedBorder)
+            .monospacedDigit()
+            .frame(minWidth: 64)
+        }
+    }
+}
+
+private struct MaterialScalarField: View {
+    let title: String
+    @Binding var value: Float
+    let range: ClosedRange<Float>
+    @State private var displayedValue: Float?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Text(title)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Spacer()
+                TextField(
+                    title,
+                    value: fieldValueBinding,
+                    format: .number.precision(.fractionLength(2))
+                )
+                .textFieldStyle(.roundedBorder)
+                .monospacedDigit()
+                .frame(width: 72)
+            }
+
+            Slider(value: fieldValueBinding, in: range)
+        }
+        .onAppear {
+            displayedValue = clamped(value)
+        }
+        .onChange(of: value) { _, newValue in
+            displayedValue = clamped(newValue)
+        }
+    }
+
+    private var fieldValueBinding: Binding<Float> {
+        Binding(
+            get: {
+                displayedValue ?? value
+            },
+            set: { newValue in
+                let safeValue = clamped(newValue)
+                displayedValue = safeValue
+                value = safeValue
+            }
+        )
+    }
+
+    private func clamped(_ value: Float) -> Float {
+        max(range.lowerBound, min(range.upperBound, value))
     }
 }
 
