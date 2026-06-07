@@ -34,6 +34,25 @@ final class AtomicFoundationTests: XCTestCase {
         XCTAssertTrue(grid.vertices.contains { $0.color == majorColor })
     }
 
+    func testPrimitivesSphereCreatesUvSphereGeometry() {
+        let latitudeSegments = 8
+        let longitudeSegments = 12
+        let sphere = Primitives.sphere(
+            radius: 2,
+            latitudeSegments: latitudeSegments,
+            longitudeSegments: longitudeSegments
+        )
+
+        XCTAssertEqual(sphere.vertices.count, (latitudeSegments + 1) * (longitudeSegments + 1))
+        XCTAssertEqual(sphere.indices.count, latitudeSegments * longitudeSegments * 6)
+        XCTAssertTrue(sphere.vertices.allSatisfy { vertex in
+            abs(vertex.normal.length() - 1) < 0.001
+        })
+        XCTAssertTrue(sphere.vertices.allSatisfy { vertex in
+            vertex.uv.x >= 0 && vertex.uv.x <= 1 && vertex.uv.y >= 0 && vertex.uv.y <= 1
+        })
+    }
+
     func testPrimitivesBoundsCreatesEdgeGeometry() {
         let boundsMesh = Primitives.bounds(
             AxisAlignedBoundingBox(min: Vector3(-1, -2, -3), max: Vector3(1, 2, 3)),

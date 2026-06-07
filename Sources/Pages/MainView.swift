@@ -24,8 +24,11 @@ struct MainView: View {
     var body: some View {
         ZStack {
             if let runtime {
-                EngineView(runtime: runtime)
-                    .ignoresSafeArea()
+                ZStack {
+                    EngineView(runtime: runtime)
+                    InputCaptureView()
+                }
+                .ignoresSafeArea()
             } else {
                 Color.black.ignoresSafeArea()
                 Text(initializationError ?? "Initializing Engine...")
@@ -963,6 +966,107 @@ private struct SelectionTransformInspector: View {
     }
 }
 
+private struct MaterialPreviewView: View {
+    let material: any AtomicFoundation.Material
+
+    @State private var runtime: EngineRuntime?
+    @State private var errorMessage: String?
+
+    private var materialIdentity: ObjectIdentifier {
+        ObjectIdentifier(material as AnyObject)
+    }
+
+    var body: some View {
+        ZStack {
+            Color.black
+
+            if let runtime {
+                EngineView(runtime: runtime)
+                    .allowsHitTesting(false)
+            } else if let errorMessage {
+                Text(errorMessage)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+                    .padding(8)
+            } else {
+                ProgressView()
+                    .controlSize(.small)
+            }
+        }
+        .task(id: materialIdentity) {
+            configureRuntime()
+        }
+    }
+
+    @MainActor
+    private func configureRuntime() {
+        do {
+            runtime = try makeRuntime()
+            errorMessage = nil
+        } catch {
+            runtime = nil
+            errorMessage = "Preview unavailable"
+        }
+    }
+
+    @MainActor
+    private func makeRuntime() throws -> EngineRuntime {
+        let runtime = try EngineRuntime()
+        runtime.renderer.toneMappingMode = .acesApproximation
+        runtime.renderer.exposure = -0.1
+        runtime.renderer.applyQualityPreset(.performance)
+
+        let scene = Scene(environment: SceneEnvironment(
+            background: .color(Vector3(0.015, 0.015, 0.018), colorEncoding: .linear),
+            ambientLight: Vector3(0.015, 0.016, 0.018),
+            lighting: SceneEnvironmentLighting(
+                color: Vector3(0.05, 0.06, 0.07),
+                colorEncoding: .linear,
+                intensity: 0.4
+            ),
+            imageBasedLighting: SceneImageBasedLighting(
+                diffuseColor: Vector3(0.55, 0.62, 0.72),
+                specularColor: Vector3(1.0, 0.94, 0.84),
+                colorEncoding: .sRGB,
+                diffuseIntensity: 0.18,
+                specularIntensity: 0.9
+            )
+        ))
+        scene.addCamera(
+            name: "Preview Camera",
+            position: Vector3(0, 0.05, 3.1),
+            lookAt: Vector3(0, 0, 0),
+            fov: 32,
+            near: 0.05,
+            far: 20
+        )
+        scene.addLight(
+            name: "Preview Key Light",
+            type: .directional,
+            color: Vector3(1, 0.95, 0.85),
+            intensity: 2.6,
+            rotation: Vector3(-0.75, -0.65, 0)
+        )
+        scene.addLight(
+            name: "Preview Fill Light",
+            type: .point,
+            color: Vector3(0.42, 0.55, 1),
+            intensity: 0.55,
+            range: 5,
+            position: Vector3(-1.8, 1.5, 2.2)
+        )
+        scene.addMesh(
+            name: "Material Preview Sphere",
+            mesh: Primitives.sphere(radius: 1, latitudeSegments: 48, longitudeSegments: 96),
+            material: material,
+            isSelectable: false
+        )
+        runtime.setScene(scene)
+        return runtime
+    }
+}
+
 private struct MaterialInspectorSection: View {
     let material: (any AtomicFoundation.Material)?
 
@@ -972,6 +1076,14 @@ private struct MaterialInspectorSection: View {
                 LabeledContent("Type") {
                     Text(materialTypeName(material))
                 }
+
+                MaterialPreviewView(material: material)
+                    .frame(height: 180)
+                    .clipShape(RoundedRectangle(cornerRadius: 6))
+                    .overlay {
+                        RoundedRectangle(cornerRadius: 6)
+                            .stroke(.secondary.opacity(0.25), lineWidth: 1)
+                    }
 
                 MaterialVectorFields(
                     title: "Base Color",

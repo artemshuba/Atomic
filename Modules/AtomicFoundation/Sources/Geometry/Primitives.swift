@@ -154,6 +154,60 @@ public enum Primitives {
         return Mesh(vertices: vertices, indices: indices)
     }
 
+    public static func sphere(
+        radius: Float = 1,
+        latitudeSegments: Int = 32,
+        longitudeSegments: Int = 64,
+        color: Vector3 = Vector3(1, 1, 1)
+    ) -> Mesh {
+        precondition(radius > 0)
+        precondition(latitudeSegments >= 3)
+        precondition(longitudeSegments >= 3)
+        precondition((latitudeSegments + 1) * (longitudeSegments + 1) <= Int(UInt16.max))
+
+        var vertices: [Vertex] = []
+        var indices: [UInt16] = []
+        vertices.reserveCapacity((latitudeSegments + 1) * (longitudeSegments + 1))
+        indices.reserveCapacity(latitudeSegments * longitudeSegments * 6)
+
+        for latitude in 0...latitudeSegments {
+            let v = Float(latitude) / Float(latitudeSegments)
+            let phi = v * .pi
+            let sinPhi = sin(phi)
+            let cosPhi = cos(phi)
+
+            for longitude in 0...longitudeSegments {
+                let u = Float(longitude) / Float(longitudeSegments)
+                let theta = u * .pi * 2
+                let normal = Vector3(
+                    sinPhi * cos(theta),
+                    cosPhi,
+                    sinPhi * sin(theta)
+                )
+                vertices.append(Vertex(
+                    position: normal * radius,
+                    color: color,
+                    normal: normal,
+                    uv: Vector2(u, 1 - v)
+                ))
+            }
+        }
+
+        let rowStride = longitudeSegments + 1
+        for latitude in 0..<latitudeSegments {
+            for longitude in 0..<longitudeSegments {
+                let a = UInt16(latitude * rowStride + longitude)
+                let b = UInt16(latitude * rowStride + longitude + 1)
+                let c = UInt16((latitude + 1) * rowStride + longitude)
+                let d = UInt16((latitude + 1) * rowStride + longitude + 1)
+
+                indices += [a, c, b, b, c, d]
+            }
+        }
+
+        return Mesh(vertices: vertices, indices: indices)
+    }
+
     public static func grid(
         size: Float = 10,
         divisions: Int = 10,
