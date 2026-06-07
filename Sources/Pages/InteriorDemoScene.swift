@@ -2,6 +2,7 @@ import AtomicFoundation
 
 @MainActor
 struct InteriorViewerControls {
+    let scene: AtomicFoundation.Scene
     let selection: ObjectFocusSelectionComponent
 }
 
@@ -32,7 +33,7 @@ enum InteriorDemoScene {
         camera.addComponent(cameraController)
         camera.addComponent(selection)
 
-        return InteriorViewerControls(selection: selection)
+        return InteriorViewerControls(scene: scene, selection: selection)
     }
 
     private static func addDebugGrid(to scene: AtomicFoundation.Scene) {

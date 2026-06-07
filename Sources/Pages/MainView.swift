@@ -45,9 +45,7 @@ struct MainView: View {
                     let nextID = node.map(ObjectIdentifier.init)
 
                     selectedNode = node
-                    if node == nil {
-                        isInspectorPresented = false
-                    } else if previousID != nextID {
+                    if node != nil, previousID != nextID {
                         isInspectorPresented = true
                     }
                 }
@@ -111,12 +109,16 @@ struct MainView: View {
                     Label("Inspector", systemImage: "sidebar.right")
                 }
                 .help(isInspectorPresented ? "Hide inspector" : "Show inspector")
-                .disabled(selectedNode == nil)
+                .disabled(viewerControls == nil)
             }
         }
         .inspector(isPresented: inspectorPresentationBinding) {
             if let viewerControls {
-                SelectionTransformInspector(controls: viewerControls, selectedNode: selectedNode)
+                if selectedNode != nil {
+                    SelectionTransformInspector(controls: viewerControls, selectedNode: selectedNode)
+                } else {
+                    SceneEnvironmentInspector(controls: viewerControls)
+                }
             } else {
                 Text("Loading")
                     .foregroundStyle(.secondary)
@@ -174,7 +176,7 @@ struct MainView: View {
     private var inspectorPresentationBinding: Binding<Bool> {
         Binding(
             get: {
-                isInspectorPresented && selectedNode != nil
+                isInspectorPresented && viewerControls != nil
             },
             set: { newValue in
                 isInspectorPresented = newValue
@@ -243,6 +245,195 @@ private extension RendererToneMappingMode {
         case .acesApproximation:
             return "ACES"
         }
+    }
+}
+
+private enum InspectorBackgroundMode: String, CaseIterable, Hashable {
+    case rendererDefault
+    case color
+
+    var title: String {
+        switch self {
+        case .rendererDefault:
+            return "Renderer"
+        case .color:
+            return "Color"
+        }
+    }
+}
+
+private struct SceneEnvironmentInspector: View {
+    let controls: InteriorViewerControls
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 16) {
+                InspectorPanel(title: "Scene") {
+                    LabeledContent("Target") {
+                        Text("Scene Environment")
+                    }
+                }
+
+                InspectorPanel(title: "Environment") {
+                    Picker("Background", selection: backgroundModeBinding) {
+                        ForEach(InspectorBackgroundMode.allCases, id: \.self) { mode in
+                            Text(mode.title).tag(mode)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+
+                    if case .color = scene.environment.background {
+                        Picker("Encoding", selection: backgroundEncodingBinding) {
+                            Text("sRGB").tag(ColorEncoding.sRGB)
+                            Text("Linear").tag(ColorEncoding.linear)
+                        }
+                        .pickerStyle(.segmented)
+
+                        MaterialVectorFields(
+                            title: "Background Color",
+                            x: backgroundColorBinding(axis: \.x),
+                            y: backgroundColorBinding(axis: \.y),
+                            z: backgroundColorBinding(axis: \.z)
+                        )
+                    }
+
+                    MaterialToggle("Ambient Override", isOn: ambientOverrideBinding)
+
+                    if scene.environment.ambientLight != nil {
+                        MaterialVectorFields(
+                            title: "Ambient Light",
+                            x: ambientLightBinding(axis: \.x),
+                            y: ambientLightBinding(axis: \.y),
+                            z: ambientLightBinding(axis: \.z)
+                        )
+                    }
+                }
+            }
+            .padding(16)
+            .frame(maxWidth: .infinity, alignment: .topLeading)
+        }
+        .background(Color(nsColor: .windowBackgroundColor).ignoresSafeArea())
+    }
+
+    private var scene: AtomicFoundation.Scene {
+        controls.scene
+    }
+
+    private var backgroundModeBinding: Binding<InspectorBackgroundMode> {
+        Binding(
+            get: {
+                switch scene.environment.background {
+                case .rendererDefault:
+                    return .rendererDefault
+                case .color:
+                    return .color
+                }
+            },
+            set: { mode in
+                mutateEnvironment { environment in
+                    switch mode {
+                    case .rendererDefault:
+                        environment.background = .rendererDefault
+                    case .color:
+                        environment.background = currentBackgroundColor()
+                    }
+                }
+            }
+        )
+    }
+
+    private var backgroundEncodingBinding: Binding<ColorEncoding> {
+        Binding(
+            get: {
+                switch scene.environment.background {
+                case .rendererDefault:
+                    return .linear
+                case .color(_, let colorEncoding):
+                    return colorEncoding
+                }
+            },
+            set: { colorEncoding in
+                mutateEnvironment { environment in
+                    let color = currentBackgroundVector()
+                    environment.background = .color(color, colorEncoding: colorEncoding)
+                }
+            }
+        )
+    }
+
+    private var ambientOverrideBinding: Binding<Bool> {
+        Binding(
+            get: {
+                scene.environment.ambientLight != nil
+            },
+            set: { isEnabled in
+                mutateEnvironment { environment in
+                    environment.ambientLight = isEnabled ? currentAmbientLight() : nil
+                }
+            }
+        )
+    }
+
+    private func backgroundColorBinding(axis: WritableKeyPath<Vector3, Float>) -> Binding<Float> {
+        Binding(
+            get: {
+                currentBackgroundVector()[keyPath: axis]
+            },
+            set: { value in
+                mutateEnvironment { environment in
+                    var color = currentBackgroundVector()
+                    color[keyPath: axis] = max(0, min(1, value))
+                    environment.background = .color(color, colorEncoding: currentBackgroundEncoding())
+                }
+            }
+        )
+    }
+
+    private func ambientLightBinding(axis: WritableKeyPath<Vector3, Float>) -> Binding<Float> {
+        Binding(
+            get: {
+                currentAmbientLight()[keyPath: axis]
+            },
+            set: { value in
+                mutateEnvironment { environment in
+                    var ambient = currentAmbientLight()
+                    ambient[keyPath: axis] = max(0, value)
+                    environment.ambientLight = ambient
+                }
+            }
+        )
+    }
+
+    private func mutateEnvironment(_ update: (inout SceneEnvironment) -> Void) {
+        var environment = scene.environment
+        update(&environment)
+        scene.environment = environment
+    }
+
+    private func currentBackgroundColor() -> SceneBackground {
+        .color(currentBackgroundVector(), colorEncoding: currentBackgroundEncoding())
+    }
+
+    private func currentBackgroundVector() -> Vector3 {
+        switch scene.environment.background {
+        case .rendererDefault:
+            return Vector3(0.02, 0.02, 0.025)
+        case .color(let color, _):
+            return color
+        }
+    }
+
+    private func currentBackgroundEncoding() -> ColorEncoding {
+        switch scene.environment.background {
+        case .rendererDefault:
+            return .linear
+        case .color(_, let colorEncoding):
+            return colorEncoding
+        }
+    }
+
+    private func currentAmbientLight() -> Vector3 {
+        scene.environment.ambientLight ?? Vector3(0.08, 0.09, 0.1)
     }
 }
 
