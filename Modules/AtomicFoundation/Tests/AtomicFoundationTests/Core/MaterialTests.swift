@@ -6,12 +6,16 @@ final class MaterialTests: XCTestCase {
         let diffuse = TextureReference.file(URL(fileURLWithPath: "/tmp/diffuse.png"))
         let specular = TextureReference.file(URL(fileURLWithPath: "/tmp/specular.png"))
         let normal = TextureReference.file(URL(fileURLWithPath: "/tmp/normal.png"))
+        let roughness = TextureReference.file(URL(fileURLWithPath: "/tmp/roughness.png"), colorEncoding: .linear)
+        let metallic = TextureReference.file(URL(fileURLWithPath: "/tmp/metallic.png"), colorEncoding: .linear)
 
         let material = TextureMaterial(
             color: Vector3(0.8, 0.7, 0.6),
             diffuse: diffuse,
             specular: specular,
             normal: normal,
+            roughnessTexture: roughness,
+            metallicTexture: metallic,
             lightingEnabled: false,
             specularStrength: 0.4,
             shininess: 64
@@ -23,6 +27,8 @@ final class MaterialTests: XCTestCase {
         XCTAssertEqual(material.diffuseTexture, diffuse)
         XCTAssertEqual(material.specularTexture, specular)
         XCTAssertEqual(material.normalTexture, normal)
+        XCTAssertEqual(material.roughnessTexture, roughness)
+        XCTAssertEqual(material.metallicTexture, metallic)
         XCTAssertFalse(material.lightingEnabled)
         XCTAssertEqual(material.specularStrength, 0.4)
         XCTAssertEqual(material.shininess, 64)

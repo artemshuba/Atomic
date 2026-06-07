@@ -54,11 +54,15 @@ final class EngineAssetModelTests: XCTestCase {
 
     func testTextureMaterialAssetConvertsToRuntimeMaterial() throws {
         let diffuse = TextureReference.file(URL(fileURLWithPath: "/tmp/diffuse.png"))
+        let roughness = TextureReference.file(URL(fileURLWithPath: "/tmp/roughness.png"), colorEncoding: .linear)
+        let metallic = TextureReference.file(URL(fileURLWithPath: "/tmp/metallic.png"), colorEncoding: .linear)
         let asset = MaterialAsset.textured(
             TextureMaterialDescriptor(
                 color: Vector3(0.8, 0.7, 0.6),
                 colorEncoding: .linear,
                 diffuseTexture: diffuse,
+                roughnessTexture: roughness,
+                metallicTexture: metallic,
                 lightingEnabled: false,
                 specularStrength: 0.5,
                 shininess: 64,
@@ -77,6 +81,8 @@ final class EngineAssetModelTests: XCTestCase {
         XCTAssertEqual(material.diffuseTexture, diffuse)
         XCTAssertNil(material.specularTexture)
         XCTAssertNil(material.normalTexture)
+        XCTAssertEqual(material.roughnessTexture, roughness)
+        XCTAssertEqual(material.metallicTexture, metallic)
         XCTAssertFalse(material.lightingEnabled)
         XCTAssertEqual(material.specularStrength, 0.5)
         XCTAssertEqual(material.roughness, 0.3, accuracy: 0.000001)

@@ -217,6 +217,16 @@ final class EngineSceneAssetLoaderTests: XCTestCase {
             directory.appendingPathComponent("textures/checker_normal.png").standardizedFileURL
         )
         XCTAssertEqual(descriptor.normalTexture?.colorEncoding, .linear)
+        XCTAssertEqual(
+            descriptor.roughnessTexture?.url,
+            directory.appendingPathComponent("textures/checker_roughness.png").standardizedFileURL
+        )
+        XCTAssertEqual(descriptor.roughnessTexture?.colorEncoding, .linear)
+        XCTAssertEqual(
+            descriptor.metallicTexture?.url,
+            directory.appendingPathComponent("textures/checker_metallic.png").standardizedFileURL
+        )
+        XCTAssertEqual(descriptor.metallicTexture?.colorEncoding, .linear)
     }
 
     func testLoadsProceduralSceneMeshFromRegisteredGenerator() async throws {
@@ -538,6 +548,8 @@ final class EngineSceneAssetLoaderTests: XCTestCase {
             "diffuseTexture": "textures/checker_albedo.png",
             "specularTexture": "textures/checker_specular.png",
             "normalTexture": "textures/checker_normal.png",
+            "roughnessTexture": "textures/checker_roughness.png",
+            "metallicTexture": "textures/checker_metallic.png",
             "lightingEnabled": false,
             "specularStrength": 0.45,
             "roughness": 0.65,

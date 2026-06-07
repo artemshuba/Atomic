@@ -669,6 +669,8 @@ public final class MetalRenderer: @MainActor Renderer {
         let diffuseTexture = resolveTexture(material.diffuseTexture, stats: &stats)
         let specularTexture = resolveTexture(material.specularTexture, stats: &stats)
         let normalTexture = resolveTexture(material.normalTexture, stats: &stats)
+        let roughnessTexture = resolveTexture(material.roughnessTexture, stats: &stats)
+        let metallicTexture = resolveTexture(material.metallicTexture, stats: &stats)
 
         if let diffuseTexture {
             encoder.setFragmentTexture(diffuseTexture, index: 0)
@@ -679,6 +681,12 @@ public final class MetalRenderer: @MainActor Renderer {
         if let normalTexture {
             encoder.setFragmentTexture(normalTexture, index: 2)
         }
+        if let roughnessTexture {
+            encoder.setFragmentTexture(roughnessTexture, index: 4)
+        }
+        if let metallicTexture {
+            encoder.setFragmentTexture(metallicTexture, index: 5)
+        }
 
         var uniforms = MaterialUniforms.surface(
             color: material.color,
@@ -688,6 +696,8 @@ public final class MetalRenderer: @MainActor Renderer {
             hasDiffuseTexture: diffuseTexture != nil,
             hasSpecularTexture: specularTexture != nil,
             hasNormalTexture: normalTexture != nil,
+            hasRoughnessTexture: roughnessTexture != nil,
+            hasMetallicTexture: metallicTexture != nil,
             lightingEnabled: material.lightingEnabled,
             specularStrength: material.specularStrength,
             shininess: material.shininess

@@ -39,6 +39,8 @@ public enum MaterialAsset: Sendable {
                 diffuse: descriptor.diffuseTexture,
                 specular: descriptor.specularTexture,
                 normal: descriptor.normalTexture,
+                roughnessTexture: descriptor.roughnessTexture,
+                metallicTexture: descriptor.metallicTexture,
                 lightingEnabled: descriptor.lightingEnabled,
                 cullMode: descriptor.cullMode,
                 surface: descriptor.surface
@@ -117,6 +119,8 @@ public struct TextureMaterialDescriptor: Sendable {
     public var diffuseTexture: TextureReference?
     public var specularTexture: TextureReference?
     public var normalTexture: TextureReference?
+    public var roughnessTexture: TextureReference?
+    public var metallicTexture: TextureReference?
     public var lightingEnabled: Bool
     public var cullMode: MaterialCullMode
 
@@ -156,6 +160,8 @@ public struct TextureMaterialDescriptor: Sendable {
         diffuseTexture: TextureReference? = nil,
         specularTexture: TextureReference? = nil,
         normalTexture: TextureReference? = nil,
+        roughnessTexture: TextureReference? = nil,
+        metallicTexture: TextureReference? = nil,
         lightingEnabled: Bool = true,
         specularStrength: Float = 0.5,
         shininess: Float = 32,
@@ -175,6 +181,8 @@ public struct TextureMaterialDescriptor: Sendable {
         self.diffuseTexture = diffuseTexture
         self.specularTexture = specularTexture
         self.normalTexture = normalTexture
+        self.roughnessTexture = roughnessTexture
+        self.metallicTexture = metallicTexture
         self.lightingEnabled = lightingEnabled
         self.cullMode = cullMode
     }

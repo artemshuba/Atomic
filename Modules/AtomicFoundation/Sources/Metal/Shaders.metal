@@ -63,7 +63,7 @@ vertex float4 v_shadow(VSIn in [[stage_in]],
 struct MaterialUniforms {
     float4 color;
     float4 flags; // x=hasDiffuse, y=hasSpecular, z=hasNormal, w=lightingEnabled
-    float4 extra; // x=isEmissive, y=usesVertexColor
+    float4 extra; // x=isEmissive, y=usesVertexColor, z=hasRoughness, w=hasMetallic
     float4 surface; // x=roughness, y=metallic, z=specularStrength, w=shininess
 };
 
@@ -201,6 +201,8 @@ fragment float4 f_main(VSOut in [[stage_in]],
                        texture2d<float> specularTexture [[texture(1)]],
                        texture2d<float> normalTexture [[texture(2)]],
                        depth2d<float> shadowTexture [[texture(3)]],
+                       texture2d<float> roughnessTexture [[texture(4)]],
+                       texture2d<float> metallicTexture [[texture(5)]],
                        sampler textureSampler [[sampler(0)]],
                        sampler shadowSampler [[sampler(1)]],
                        constant MaterialUniforms& material [[buffer(0)]],
@@ -214,6 +216,8 @@ fragment float4 f_main(VSOut in [[stage_in]],
     
     bool isEmissive = material.extra.x > 0.5;
     bool usesVertexColor = material.extra.y > 0.5;
+    bool hasRoughness = material.extra.z > 0.5;
+    bool hasMetallic = material.extra.w > 0.5;
     float roughness = clamp(material.surface.x, 0.04, 1.0);
     float metallic = saturate(material.surface.y);
     float specularStrength = max(material.surface.z, 0.0);
@@ -228,6 +232,14 @@ fragment float4 f_main(VSOut in [[stage_in]],
     if (hasDiffuse) {
         float4 textureColor = diffuseTexture.sample(textureSampler, in.uv);
         baseColor *= textureColor;
+    }
+
+    if (hasRoughness) {
+        roughness = clamp(roughnessTexture.sample(textureSampler, in.uv).r, 0.04, 1.0);
+    }
+
+    if (hasMetallic) {
+        metallic = saturate(metallicTexture.sample(textureSampler, in.uv).r);
     }
 
     // Normal Mapping

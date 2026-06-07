@@ -447,6 +447,8 @@ private struct EngineSceneMaterialFile: Decodable {
     var diffuseTexture: String?
     var specularTexture: String?
     var normalTexture: String?
+    var roughnessTexture: String?
+    var metallicTexture: String?
 
     func makeMaterial(baseURL: URL, path: String, ownerName: String?) throws -> MaterialAsset {
         let materialCullMode = try makeCullMode(path: "\(path).cullMode", ownerName: ownerName)
@@ -473,6 +475,8 @@ private struct EngineSceneMaterialFile: Decodable {
                     diffuseTexture: makeTextureReference(diffuseTexture, baseURL: baseURL, colorEncoding: .sRGB),
                     specularTexture: makeTextureReference(specularTexture, baseURL: baseURL, colorEncoding: .linear),
                     normalTexture: makeTextureReference(normalTexture, baseURL: baseURL, colorEncoding: .linear),
+                    roughnessTexture: makeTextureReference(roughnessTexture, baseURL: baseURL, colorEncoding: .linear),
+                    metallicTexture: makeTextureReference(metallicTexture, baseURL: baseURL, colorEncoding: .linear),
                     lightingEnabled: lightingEnabled ?? true,
                     specularStrength: specularStrength ?? 0.5,
                     shininess: shininess ?? 32,

@@ -30,6 +30,8 @@ final class ShaderAlignmentTests: XCTestCase {
             hasDiffuseTexture: true,
             hasSpecularTexture: true,
             hasNormalTexture: true,
+            hasRoughnessTexture: true,
+            hasMetallicTexture: true,
             lightingEnabled: false,
             isEmissive: true,
             usesVertexColor: true,
@@ -39,7 +41,7 @@ final class ShaderAlignmentTests: XCTestCase {
 
         XCTAssertEqual(uniforms.color, SIMD4<Float>(0.2, 0.3, 0.4, 1.0))
         XCTAssertEqual(uniforms.flags, SIMD4<Float>(1.0, 1.0, 1.0, 0.0))
-        XCTAssertEqual(uniforms.extra, SIMD4<Float>(1.0, 1.0, 0.0, 0.0))
+        XCTAssertEqual(uniforms.extra, SIMD4<Float>(1.0, 1.0, 1.0, 1.0))
         XCTAssertEqual(uniforms.surface, SIMD4<Float>(0.2, 0.3, 0.35, 48.0))
     }
 

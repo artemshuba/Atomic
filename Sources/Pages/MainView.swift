@@ -855,6 +855,16 @@ private struct MaterialInspectorSection: View {
                 .lineLimit(1)
                 .truncationMode(.middle)
         }
+        LabeledContent("Roughness") {
+            Text(textureName(material.roughnessTexture))
+                .lineLimit(1)
+                .truncationMode(.middle)
+        }
+        LabeledContent("Metallic") {
+            Text(textureName(material.metallicTexture))
+                .lineLimit(1)
+                .truncationMode(.middle)
+        }
     }
 
     private func materialTypeName(_ material: any AtomicFoundation.Material) -> String {

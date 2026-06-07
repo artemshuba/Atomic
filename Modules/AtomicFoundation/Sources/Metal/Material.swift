@@ -199,7 +199,7 @@ public struct TextureReference: Hashable, Sendable {
 struct MaterialUniforms {
     var color: SIMD4<Float>
     var flags: SIMD4<Float> // x=hasDiffuse, y=hasSpecular, z=hasNormal, w=lightingEnabled
-    var extra: SIMD4<Float> // x=isEmissive, y=usesVertexColor
+    var extra: SIMD4<Float> // x=isEmissive, y=usesVertexColor, z=hasRoughness, w=hasMetallic
     var surface: SIMD4<Float> // x=roughness, y=metallic, z=specularStrength, w=shininess
 
     static func surface(
@@ -210,6 +210,8 @@ struct MaterialUniforms {
         hasDiffuseTexture: Bool = false,
         hasSpecularTexture: Bool = false,
         hasNormalTexture: Bool = false,
+        hasRoughnessTexture: Bool = false,
+        hasMetallicTexture: Bool = false,
         lightingEnabled: Bool = true,
         isEmissive: Bool = false,
         usesVertexColor: Bool = false,
@@ -231,8 +233,8 @@ struct MaterialUniforms {
             extra: SIMD4<Float>(
                 isEmissive ? 1.0 : 0.0,
                 usesVertexColor ? 1.0 : 0.0,
-                0.0,
-                0.0
+                hasRoughnessTexture ? 1.0 : 0.0,
+                hasMetallicTexture ? 1.0 : 0.0
             ),
             surface: SIMD4<Float>(
                 safeRoughness,
@@ -249,6 +251,8 @@ public class TextureMaterial: Material {
     public var diffuseTexture: TextureReference?
     public var specularTexture: TextureReference?
     public var normalTexture: TextureReference?
+    public var roughnessTexture: TextureReference?
+    public var metallicTexture: TextureReference?
     public var lightingEnabled: Bool
     public var cullMode: MaterialCullMode
 
@@ -288,6 +292,8 @@ public class TextureMaterial: Material {
         diffuse: TextureReference? = nil,
         specular: TextureReference? = nil,
         normal: TextureReference? = nil,
+        roughnessTexture: TextureReference? = nil,
+        metallicTexture: TextureReference? = nil,
         lightingEnabled: Bool = true,
         specularStrength: Float = 0.5,
         shininess: Float = 32,
@@ -307,6 +313,8 @@ public class TextureMaterial: Material {
         self.diffuseTexture = diffuse
         self.specularTexture = specular
         self.normalTexture = normal
+        self.roughnessTexture = roughnessTexture
+        self.metallicTexture = metallicTexture
         self.lightingEnabled = lightingEnabled
         self.cullMode = cullMode
     }
