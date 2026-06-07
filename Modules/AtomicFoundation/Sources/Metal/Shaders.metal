@@ -77,6 +77,7 @@ constant uint debugViewAlbedo = 1;
 constant uint debugViewNormals = 2;
 constant uint debugViewUV = 3;
 constant uint debugViewLightingOnly = 4;
+constant uint debugViewShadows = 5;
 constant uint toneMappingReinhard = 1;
 constant uint toneMappingACESApproximation = 2;
 
@@ -224,6 +225,11 @@ fragment float4 f_main(VSOut in [[stage_in]],
 
     if (debugViewMode == debugViewUV) {
         return float4(fract(in.uv), 0.0, 1.0);
+    }
+
+    if (debugViewMode == debugViewShadows) {
+        float shadowVisibility = sample_directional_shadow(in.shadowPosition, shadowTexture, shadowSampler, frame);
+        return float4(float3(shadowVisibility), baseColor.a);
     }
     
     // If emissive or lighting disabled, return base color

@@ -142,7 +142,11 @@ struct MainView: View {
         .inspector(isPresented: inspectorPresentationBinding) {
             if let viewerControls {
                 if selectedNode != nil {
-                    SelectionTransformInspector(controls: viewerControls, selectedNode: selectedNode)
+                    SelectionTransformInspector(
+                        controls: viewerControls,
+                        renderer: runtime?.renderer,
+                        selectedNode: selectedNode
+                    )
                 } else {
                     SceneEnvironmentInspector(controls: viewerControls)
                 }
@@ -270,6 +274,8 @@ private extension RendererDebugViewMode {
             return "UV"
         case .lightingOnly:
             return "Lighting"
+        case .shadows:
+            return "Shadows"
         }
     }
 }
@@ -478,6 +484,7 @@ private struct SceneEnvironmentInspector: View {
 
 private struct SelectionTransformInspector: View {
     let controls: InteriorViewerControls
+    let renderer: (any Renderer)?
     let selectedNode: Node?
 
     @State private var baselineTransforms: [ObjectIdentifier: TransformSnapshot] = [:]
@@ -544,7 +551,7 @@ private struct SelectionTransformInspector: View {
                 NodeDetailsInspectorSection(node: selectedNode)
 
                 if let light = selectedNode.getComponent(LightComponent.self) {
-                    LightInspectorSection(light: light)
+                    LightInspectorSection(light: light, renderer: renderer)
                 }
 
                 if let camera = selectedNode.getComponent(CameraComponent.self) {
@@ -895,6 +902,7 @@ private struct NodeDetailsInspectorSection: View {
 
 private struct LightInspectorSection: View {
     let light: LightComponent
+    let renderer: (any Renderer)?
 
     var body: some View {
         InspectorPanel(title: "Light") {
@@ -924,6 +932,32 @@ private struct LightInspectorSection: View {
                     value: rangeBinding,
                     range: 0.1...50
                 )
+            }
+
+            if light.type == .directional, renderer != nil {
+                Divider()
+
+                MaterialToggle("Shadows", isOn: shadowEnabledBinding)
+
+                MaterialScalarField(
+                    title: "Strength",
+                    value: shadowStrengthBinding,
+                    range: 0...1
+                )
+
+                MaterialScalarField(
+                    title: "Bias",
+                    value: shadowBiasBinding,
+                    range: 0...0.02,
+                    fractionLength: 4
+                )
+
+                Picker("Map Size", selection: shadowMapSizeBinding) {
+                    Text("1024").tag(1024)
+                    Text("2048").tag(2048)
+                    Text("4096").tag(4096)
+                }
+                .pickerStyle(.segmented)
             }
         }
     }
@@ -959,6 +993,62 @@ private struct LightInspectorSection: View {
         Binding(
             get: { light.range },
             set: { light.range = max(0.1, $0) }
+        )
+    }
+
+    private var shadowEnabledBinding: Binding<Bool> {
+        Binding(
+            get: {
+                renderer?.shadowSettings.isEnabled ?? false
+            },
+            set: { value in
+                guard let renderer else { return }
+                var settings = renderer.shadowSettings
+                settings.isEnabled = value
+                renderer.shadowSettings = settings
+            }
+        )
+    }
+
+    private var shadowStrengthBinding: Binding<Float> {
+        Binding(
+            get: {
+                renderer?.shadowSettings.strength ?? 0
+            },
+            set: { value in
+                guard let renderer else { return }
+                var settings = renderer.shadowSettings
+                settings.strength = value
+                renderer.shadowSettings = settings
+            }
+        )
+    }
+
+    private var shadowBiasBinding: Binding<Float> {
+        Binding(
+            get: {
+                renderer?.shadowSettings.bias ?? 0
+            },
+            set: { value in
+                guard let renderer else { return }
+                var settings = renderer.shadowSettings
+                settings.bias = value
+                renderer.shadowSettings = settings
+            }
+        )
+    }
+
+    private var shadowMapSizeBinding: Binding<Int> {
+        Binding(
+            get: {
+                renderer?.shadowSettings.mapSize ?? 2048
+            },
+            set: { value in
+                guard let renderer else { return }
+                var settings = renderer.shadowSettings
+                settings.mapSize = value
+                renderer.shadowSettings = settings
+            }
         )
     }
 }
@@ -1098,6 +1188,7 @@ private struct MaterialScalarField: View {
     let title: String
     @Binding var value: Float
     let range: ClosedRange<Float>
+    var fractionLength = 2
     @State private var displayedValue: Float?
 
     var body: some View {
@@ -1110,7 +1201,7 @@ private struct MaterialScalarField: View {
                 TextField(
                     title,
                     value: fieldValueBinding,
-                    format: .number.precision(.fractionLength(2))
+                    format: .number.precision(.fractionLength(fractionLength))
                 )
                 .textFieldStyle(.roundedBorder)
                 .monospacedDigit()

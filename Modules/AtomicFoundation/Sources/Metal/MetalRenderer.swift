@@ -19,11 +19,17 @@ public final class MetalRenderer: @MainActor Renderer {
     public var debugViewMode: RendererDebugViewMode
     public var exposure: Float
     public var toneMappingMode: RendererToneMappingMode
+    public var shadowSettings: RendererShadowSettings {
+        didSet {
+            let previousMapSize = oldValue.mapSize
+            shadowSettings = shadowSettings.sanitized()
+            if shadowSettings.mapSize != previousMapSize {
+                resizeShadowDepthTexture()
+            }
+        }
+    }
     public private(set) var stats = RendererStats()
     private static let maxLights = 8
-    private static let shadowMapSize = 2048
-    private static let shadowBias: Float = 0.0025
-    private static let shadowStrength: Float = 0.7
     
     private struct GPUVertex {
         var position: SIMD3<Float>
@@ -112,6 +118,7 @@ public final class MetalRenderer: @MainActor Renderer {
         self.debugViewMode = configuration.debugViewMode
         self.exposure = configuration.exposure
         self.toneMappingMode = configuration.toneMappingMode
+        self.shadowSettings = configuration.shadowSettings.sanitized()
         self.sceneRenderCollector = SceneRenderCollector(maxLights: Self.maxLights)
     }
 
@@ -316,14 +323,14 @@ public final class MetalRenderer: @MainActor Renderer {
             ),
             shadowViewProj: toSIMD(shadowFrame.lightViewProjection),
             shadowOptions: SIMD4<Float>(
-                shadowFrame.isEnabled ? 1.0 : 0.0,
-                1.0 / Float(Self.shadowMapSize),
-                Self.shadowBias,
-                Self.shadowStrength
+                shadowFrame.isEnabled && shadowSettings.isEnabled ? 1.0 : 0.0,
+                1.0 / Float(shadowSettings.mapSize),
+                shadowSettings.bias,
+                shadowSettings.strength
             )
         )
 
-        if shadowFrame.isEnabled {
+        if shadowFrame.isEnabled && shadowSettings.isEnabled {
             renderShadowMap(
                 submission: submission,
                 frameUniforms: frameU,
@@ -410,8 +417,8 @@ public final class MetalRenderer: @MainActor Renderer {
         encoder.setViewport(MTLViewport(
             originX: 0,
             originY: 0,
-            width: Double(Self.shadowMapSize),
-            height: Double(Self.shadowMapSize),
+            width: Double(shadowSettings.mapSize),
+            height: Double(shadowSettings.mapSize),
             znear: 0,
             zfar: 1
         ))
@@ -817,8 +824,8 @@ public final class MetalRenderer: @MainActor Renderer {
     private func resizeShadowDepthTexture() {
         let desc = MTLTextureDescriptor.texture2DDescriptor(
             pixelFormat: .depth32Float,
-            width: Self.shadowMapSize,
-            height: Self.shadowMapSize,
+            width: shadowSettings.mapSize,
+            height: shadowSettings.mapSize,
             mipmapped: false
         )
         desc.storageMode = .private

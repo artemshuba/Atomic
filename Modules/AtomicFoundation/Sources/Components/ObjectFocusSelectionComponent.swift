@@ -40,8 +40,14 @@ public final class ObjectFocusSelectionComponent: Component {
     }
 
     public func update(deltaTime: Float) {
-        guard let click = Input.shared.getPrimaryClick(),
-              let cameraNode = node,
+        guard let click = Input.shared.getPrimaryClick() else {
+            if selectedNode != nil {
+                refreshSelectionBounds(focusCamera: false)
+            }
+            return
+        }
+
+        guard let cameraNode = node,
               let sceneRoot else {
             return
         }

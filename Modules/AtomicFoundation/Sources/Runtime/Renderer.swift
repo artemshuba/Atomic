@@ -14,6 +14,7 @@ public enum RendererDebugViewMode: Int, CaseIterable, Sendable, Equatable {
     case normals = 2
     case uv = 3
     case lightingOnly = 4
+    case shadows = 5
 }
 
 public enum RendererToneMappingMode: Int, CaseIterable, Sendable, Equatable {
@@ -22,12 +23,54 @@ public enum RendererToneMappingMode: Int, CaseIterable, Sendable, Equatable {
     case acesApproximation = 2
 }
 
+public struct RendererShadowSettings: Equatable, Sendable {
+    public var isEnabled: Bool
+    public var mapSize: Int
+    public var bias: Float
+    public var strength: Float
+
+    public init(
+        isEnabled: Bool = true,
+        mapSize: Int = 2048,
+        bias: Float = 0.0025,
+        strength: Float = 0.85
+    ) {
+        self.isEnabled = isEnabled
+        self.mapSize = Self.clampedMapSize(mapSize)
+        self.bias = max(0, min(0.05, bias))
+        self.strength = max(0, min(1, strength))
+    }
+
+    public func sanitized() -> RendererShadowSettings {
+        RendererShadowSettings(
+            isEnabled: isEnabled,
+            mapSize: mapSize,
+            bias: bias,
+            strength: strength
+        )
+    }
+
+    private static func clampedMapSize(_ value: Int) -> Int {
+        switch value {
+        case ..<1024:
+            return 1024
+        case 1024..<2048:
+            return 1024
+        case 2048..<4096:
+            return 2048
+        default:
+            return 4096
+        }
+    }
+}
+
 public struct RenderConfiguration {
     public var clearColor: MTLClearColor
     public var colorPixelFormat: MTLPixelFormat
     public var debugViewMode: RendererDebugViewMode
     public var exposure: Float
     public var toneMappingMode: RendererToneMappingMode
+    public var shadowSettings: RendererShadowSettings
 
     public init(
         clearColor: MTLClearColor = MTLClearColor(red: 0.07, green: 0.07, blue: 0.09, alpha: 1),
@@ -35,13 +78,15 @@ public struct RenderConfiguration {
         colorPixelFormat: MTLPixelFormat = .bgra8Unorm_srgb,
         debugViewMode: RendererDebugViewMode = .shaded,
         exposure: Float = 0,
-        toneMappingMode: RendererToneMappingMode = .none
+        toneMappingMode: RendererToneMappingMode = .none,
+        shadowSettings: RendererShadowSettings = RendererShadowSettings()
     ) {
         self.clearColor = clearColorEncoding.decodeToLinear(clearColor)
         self.colorPixelFormat = colorPixelFormat
         self.debugViewMode = debugViewMode
         self.exposure = exposure
         self.toneMappingMode = toneMappingMode
+        self.shadowSettings = shadowSettings.sanitized()
     }
 }
 
@@ -160,6 +205,7 @@ public protocol Renderer: AnyObject {
     var debugViewMode: RendererDebugViewMode { get set }
     var exposure: Float { get set }
     var toneMappingMode: RendererToneMappingMode { get set }
+    var shadowSettings: RendererShadowSettings { get set }
     var stats: RendererStats { get }
     
     func attachTo(view: MTKView) throws
@@ -181,6 +227,11 @@ public extension Renderer {
 
     var toneMappingMode: RendererToneMappingMode {
         get { .none }
+        set {}
+    }
+
+    var shadowSettings: RendererShadowSettings {
+        get { RendererShadowSettings(isEnabled: false) }
         set {}
     }
 

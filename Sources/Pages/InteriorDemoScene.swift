@@ -1,3 +1,4 @@
+import Foundation
 import AtomicFoundation
 
 @MainActor
@@ -18,6 +19,7 @@ enum InteriorDemoScene {
     @discardableResult
     static func addViewerControls(to scene: AtomicFoundation.Scene) -> InteriorViewerControls? {
         addDebugGrid(to: scene)
+        addDynamicShadowValidationCaster(to: scene)
 
         guard let camera = scene.activeCamera else { return nil }
         let cameraPosition = camera.position
@@ -57,5 +59,47 @@ enum InteriorDemoScene {
             position: Vector3(0, 0.018, 0),
             isSelectable: false
         )
+    }
+
+    private static func addDynamicShadowValidationCaster(to scene: AtomicFoundation.Scene) {
+        let caster = scene.addMesh(
+            name: "Dynamic Shadow Caster",
+            mesh: Primitives.cube(),
+            material: BasicMaterial(
+                color: Vector3(1.0, 0.74, 0.22),
+                specularStrength: 0.25,
+                roughness: 0.45
+            ),
+            position: Vector3(0.15, 1.05, 0.2),
+            scale: Vector3(0.22, 0.22, 0.22),
+            isSelectable: true
+        )
+        caster.addComponent(LoopingMotionComponent(
+            basePosition: caster.position,
+            amplitude: Vector3(0.45, 0.0, 0.0),
+            speed: 0.85
+        ))
+    }
+}
+
+@MainActor
+private final class LoopingMotionComponent: Component {
+    weak var node: Node?
+
+    private let basePosition: Vector3
+    private let amplitude: Vector3
+    private let speed: Float
+    private var elapsedTime: Float = 0
+
+    init(basePosition: Vector3, amplitude: Vector3, speed: Float) {
+        self.basePosition = basePosition
+        self.amplitude = amplitude
+        self.speed = speed
+    }
+
+    func update(deltaTime: Float) {
+        elapsedTime += deltaTime
+        let phase = sin(elapsedTime * speed * 2 * .pi)
+        node?.position = basePosition + amplitude * phase
     }
 }
