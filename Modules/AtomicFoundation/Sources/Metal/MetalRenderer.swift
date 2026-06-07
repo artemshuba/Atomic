@@ -47,6 +47,7 @@ public final class MetalRenderer: @MainActor Renderer {
         var environmentLighting: SIMD4<Float>
         var shadowViewProj: simd_float4x4
         var shadowOptions: SIMD4<Float>
+        var shadowParameters: SIMD4<Float>
     }
     
     private struct GPUDrawUniforms  {
@@ -330,7 +331,13 @@ public final class MetalRenderer: @MainActor Renderer {
                 shadowFrame.isEnabled && shadowSettings.isEnabled ? 1.0 : 0.0,
                 1.0 / Float(shadowSettings.mapSize),
                 shadowSettings.bias,
-                shadowSettings.strength
+                shadowSettings.slopeBias
+            ),
+            shadowParameters: SIMD4<Float>(
+                shadowSettings.strength,
+                0,
+                0,
+                0
             )
         )
 

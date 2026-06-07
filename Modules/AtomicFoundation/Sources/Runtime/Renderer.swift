@@ -48,7 +48,8 @@ public enum RendererQualityPreset: String, CaseIterable, Sendable, Equatable {
                 shadowSettings: RendererShadowSettings(
                     isEnabled: true,
                     mapSize: 1024,
-                    bias: 0.0035,
+                    bias: 0.003,
+                    slopeBias: 0.0025,
                     strength: 0.85
                 )
             )
@@ -61,7 +62,8 @@ public enum RendererQualityPreset: String, CaseIterable, Sendable, Equatable {
                 shadowSettings: RendererShadowSettings(
                     isEnabled: true,
                     mapSize: 4096,
-                    bias: 0.0015,
+                    bias: 0.001,
+                    slopeBias: 0.0015,
                     strength: 0.85
                 )
             )
@@ -73,17 +75,20 @@ public struct RendererShadowSettings: Equatable, Sendable {
     public var isEnabled: Bool
     public var mapSize: Int
     public var bias: Float
+    public var slopeBias: Float
     public var strength: Float
 
     public init(
         isEnabled: Bool = true,
         mapSize: Int = 2048,
-        bias: Float = 0.0025,
+        bias: Float = 0.0015,
+        slopeBias: Float = 0.002,
         strength: Float = 0.85
     ) {
         self.isEnabled = isEnabled
         self.mapSize = Self.clampedMapSize(mapSize)
         self.bias = max(0, min(0.05, bias))
+        self.slopeBias = max(0, min(0.05, slopeBias))
         self.strength = max(0, min(1, strength))
     }
 
@@ -92,6 +97,7 @@ public struct RendererShadowSettings: Equatable, Sendable {
             isEnabled: isEnabled,
             mapSize: mapSize,
             bias: bias,
+            slopeBias: slopeBias,
             strength: strength
         )
     }

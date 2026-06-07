@@ -1123,6 +1123,13 @@ private struct LightInspectorSection: View {
                     fractionLength: 4
                 )
 
+                MaterialScalarField(
+                    title: "Slope Bias",
+                    value: shadowSlopeBiasBinding,
+                    range: 0...0.02,
+                    fractionLength: 4
+                )
+
                 Picker("Map Size", selection: shadowMapSizeBinding) {
                     Text("1024").tag(1024)
                     Text("2048").tag(2048)
@@ -1207,6 +1214,21 @@ private struct LightInspectorSection: View {
                 onRendererSettingsChanged()
                 var settings = renderer.shadowSettings
                 settings.bias = value
+                renderer.shadowSettings = settings
+            }
+        )
+    }
+
+    private var shadowSlopeBiasBinding: Binding<Float> {
+        Binding(
+            get: {
+                renderer?.shadowSettings.slopeBias ?? 0
+            },
+            set: { value in
+                guard let renderer else { return }
+                onRendererSettingsChanged()
+                var settings = renderer.shadowSettings
+                settings.slopeBias = value
                 renderer.shadowSettings = settings
             }
         )
