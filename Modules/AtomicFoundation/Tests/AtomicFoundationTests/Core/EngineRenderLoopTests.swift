@@ -99,6 +99,30 @@ final class EngineRenderLoopTests: XCTestCase {
         let renderedCameraOverride = try XCTUnwrap(renderer.renderedCameraOverrides.first ?? nil)
         XCTAssertTrue(renderedCameraOverride === cameraNode)
     }
+
+    @MainActor
+    func testRenderCameraOverrideUpdatesEveryRenderTickInsteadOfFixedStepOnly() throws {
+        let renderer = try RenderLoopSpyRenderer()
+        let engine = Engine(renderer: renderer)
+
+        let scene = Scene()
+        let sceneUpdate = UpdateSpyComponent()
+        scene.root.addComponent(sceneUpdate)
+
+        let cameraNode = Node(name: "Viewport Camera")
+        let cameraUpdate = UpdateSpyComponent()
+        cameraNode.addComponent(CameraComponent())
+        cameraNode.addComponent(cameraUpdate)
+        engine.renderCameraOverride = cameraNode
+        engine.setScene(scene)
+
+        engine.tick(1.0 / 120.0)
+        engine.tick(1.0 / 120.0)
+
+        XCTAssertEqual(sceneUpdate.updateDeltas, [1.0 / 60.0])
+        XCTAssertEqual(cameraUpdate.updateDeltas, [1.0 / 120.0, 1.0 / 120.0])
+        XCTAssertEqual(renderer.renderCallCount, 2)
+    }
 }
 
 @MainActor

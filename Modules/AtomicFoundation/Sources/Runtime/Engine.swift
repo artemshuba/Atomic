@@ -61,9 +61,9 @@ public final class Engine {
         deltaAccumulator += clampedDelta
         while deltaAccumulator >= fixedDelta {
             scene.update(fixedDelta)
-            renderCameraOverride?.update(deltaTime: fixedDelta)
             deltaAccumulator -= fixedDelta
         }
+        renderCameraOverride?.update(deltaTime: clampedDelta)
 
         if renderCameraOverride == nil && scene.activeCamera == nil && !didLogMissingRenderCamera {
             Self.logger.warning("Rendering scene without viewport override or scene active camera")
