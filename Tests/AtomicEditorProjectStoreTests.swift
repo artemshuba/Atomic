@@ -60,6 +60,41 @@ struct AtomicEditorProjectStoreTests {
         #expect(loadedProject == savedProject)
     }
 
+    @Test("Save can replace main scene payload")
+    func saveCanReplaceMainScenePayload() throws {
+        let tempDirectory = try TemporaryEditorDirectory()
+        let store = AtomicEditorProjectStore()
+        let packageURL = try store.packageURL(forProjectNamed: "Scene Save Test", in: tempDirectory.url)
+        let createdProject = try store.createProject(name: "Scene Save Test", at: packageURL)
+        let sceneData = Data("""
+        {
+          "version": 1,
+          "nodes": [
+            { "name": "Saved Empty Group" }
+          ]
+        }
+        """.utf8)
+
+        try store.save(createdProject, at: packageURL, mainSceneData: sceneData)
+
+        let savedSceneData = try Data(contentsOf: packageURL.appendingPathComponent("Scenes/Main.hscene"))
+        #expect(savedSceneData == sceneData)
+    }
+
+    @Test("Save reports missing main scene when no replacement payload is provided")
+    func saveReportsMissingMainSceneWhenNoReplacementPayloadIsProvided() throws {
+        let tempDirectory = try TemporaryEditorDirectory()
+        let store = AtomicEditorProjectStore()
+        let packageURL = try store.packageURL(forProjectNamed: "Broken Save", in: tempDirectory.url)
+        let project = try store.createProject(name: "Broken Save", at: packageURL)
+        let mainSceneURL = packageURL.appendingPathComponent("Scenes/Main.hscene")
+        try FileManager.default.removeItem(at: mainSceneURL)
+
+        #expect(throws: AtomicEditorProjectStoreError.missingMainScene(mainSceneURL)) {
+            try store.save(project, at: packageURL)
+        }
+    }
+
     @Test("Rejects non atomic project package URLs")
     func rejectsNonAtomicProjectPackageURLs() throws {
         let tempDirectory = try TemporaryEditorDirectory()

@@ -117,6 +117,47 @@ public struct RendererShadowSettings: Equatable, Sendable {
     }
 }
 
+public struct RendererViewportGridSettings: Equatable, Sendable {
+    public var isEnabled: Bool
+    public var extent: Float
+    public var spacing: Float
+    public var majorLineEvery: Int
+    public var minorColor: Vector3
+    public var minorAlpha: Float
+    public var majorColor: Vector3
+    public var majorAlpha: Float
+    public var xAxisColor: Vector3
+    public var zAxisColor: Vector3
+    public var axisAlpha: Float
+
+    public init(
+        isEnabled: Bool = true,
+        extent: Float = 24,
+        spacing: Float = 1,
+        majorLineEvery: Int = 4,
+        minorColor: Vector3 = Vector3(1, 1, 1),
+        minorAlpha: Float = 0.18,
+        majorColor: Vector3 = Vector3(1, 1, 1),
+        majorAlpha: Float = 0.34,
+        xAxisColor: Vector3 = Vector3(0.95, 0.22, 0.22),
+        zAxisColor: Vector3 = Vector3(0.2, 0.42, 1.0),
+        axisAlpha: Float = 0.7
+    ) {
+        let sanitizedSpacing = max(spacing, 0.001)
+        self.isEnabled = isEnabled
+        self.extent = max(extent, sanitizedSpacing)
+        self.spacing = sanitizedSpacing
+        self.majorLineEvery = max(majorLineEvery, 1)
+        self.minorColor = minorColor
+        self.minorAlpha = max(0, min(minorAlpha, 1))
+        self.majorColor = majorColor
+        self.majorAlpha = max(0, min(majorAlpha, 1))
+        self.xAxisColor = xAxisColor
+        self.zAxisColor = zAxisColor
+        self.axisAlpha = max(0, min(axisAlpha, 1))
+    }
+}
+
 public struct RenderConfiguration {
     public var clearColor: MTLClearColor
     public var colorPixelFormat: MTLPixelFormat
@@ -268,12 +309,14 @@ public protocol Renderer: AnyObject {
     var exposure: Float { get set }
     var toneMappingMode: RendererToneMappingMode { get set }
     var shadowSettings: RendererShadowSettings { get set }
+    var viewportGrid: RendererViewportGridSettings? { get set }
     var stats: RendererStats { get }
     
     func attachTo(view: MTKView) throws
     func updateDrawableSize(to size: CGSize)
     func clearResourceCache()
     func render(scene: Scene)
+    func render(scene: Scene, cameraOverride: Node?)
 }
 
 public extension Renderer {
@@ -302,9 +345,18 @@ public extension Renderer {
         set {}
     }
 
+    var viewportGrid: RendererViewportGridSettings? {
+        get { nil }
+        set {}
+    }
+
     var stats: RendererStats { RendererStats() }
 
     func clearResourceCache() {}
+
+    func render(scene: Scene, cameraOverride: Node?) {
+        render(scene: scene)
+    }
 
     func applyQualityPreset(_ preset: RendererQualityPreset) {
         let settings = preset.settings

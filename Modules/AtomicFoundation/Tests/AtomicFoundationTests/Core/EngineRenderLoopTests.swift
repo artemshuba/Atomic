@@ -74,6 +74,31 @@ final class EngineRenderLoopTests: XCTestCase {
         XCTAssertEqual(renderer.clearResourceCacheCallCount, 1)
         XCTAssertEqual(camera.aspect, 1920.0 / 1080.0, accuracy: 0.001)
     }
+
+    @MainActor
+    func testRenderCameraOverrideRendersAndUpdatesOutsideSceneGraph() throws {
+        let renderer = try RenderLoopSpyRenderer()
+        let engine = Engine(renderer: renderer)
+        engine.updateDrawableSize(to: CGSize(width: 1600, height: 900))
+
+        let scene = Scene()
+        let cameraNode = Node(name: "Viewport Camera")
+        let cameraUpdate = UpdateSpyComponent()
+        cameraNode.addComponent(CameraComponent())
+        cameraNode.addComponent(cameraUpdate)
+        engine.renderCameraOverride = cameraNode
+        engine.setScene(scene)
+
+        engine.tick(1.0 / 60.0)
+
+        XCTAssertNil(scene.activeCamera)
+        XCTAssertNil(cameraNode.parent)
+        let camera = try XCTUnwrap(cameraNode.getComponent(CameraComponent.self))
+        XCTAssertEqual(camera.aspect, 1600.0 / 900.0, accuracy: 0.001)
+        XCTAssertEqual(cameraUpdate.updateDeltas, [1.0 / 60.0])
+        let renderedCameraOverride = try XCTUnwrap(renderer.renderedCameraOverrides.first ?? nil)
+        XCTAssertTrue(renderedCameraOverride === cameraNode)
+    }
 }
 
 @MainActor
@@ -82,6 +107,7 @@ private final class RenderLoopSpyRenderer: Renderer {
     var isWireframeModeEnabled = false
     private(set) var clearResourceCacheCallCount = 0
     private(set) var renderedScenes: [Scene] = []
+    private(set) var renderedCameraOverrides: [Node?] = []
 
     var renderCallCount: Int {
         renderedScenes.count
@@ -101,6 +127,12 @@ private final class RenderLoopSpyRenderer: Renderer {
 
     func render(scene: Scene) {
         renderedScenes.append(scene)
+        renderedCameraOverrides.append(nil)
+    }
+
+    func render(scene: Scene, cameraOverride: Node?) {
+        renderedScenes.append(scene)
+        renderedCameraOverrides.append(cameraOverride)
     }
 }
 

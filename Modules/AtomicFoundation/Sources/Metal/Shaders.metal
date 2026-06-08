@@ -63,6 +63,30 @@ vertex float4 v_shadow(VSIn in [[stage_in]],
     return F.shadowViewProj * worldPos;
 }
 
+struct ViewportGridVertex {
+    float3 position;
+    float4 color;
+};
+
+struct ViewportGridOut {
+    float4 position [[position]];
+    float4 color;
+};
+
+vertex ViewportGridOut v_viewport_grid(uint vertexID [[vertex_id]],
+                                       const device ViewportGridVertex* vertices [[buffer(0)]],
+                                       constant FrameUniforms& F [[buffer(1)]]) {
+    ViewportGridVertex gridVertex = vertices[vertexID];
+    ViewportGridOut out;
+    out.position = F.viewProj * float4(gridVertex.position, 1.0);
+    out.color = gridVertex.color;
+    return out;
+}
+
+fragment float4 f_viewport_grid(ViewportGridOut in [[stage_in]]) {
+    return in.color;
+}
+
 struct MaterialUniforms {
     float4 color;
     float4 flags; // x=hasDiffuse, y=hasSpecular, z=hasNormal, w=lightingEnabled

@@ -23,6 +23,15 @@ struct AtomicEditor: App {
             AtomicEditorWorkspaceWindow(appState: appState)
         }
         .defaultLaunchBehavior(.suppressed)
+        .commands {
+            CommandGroup(replacing: .saveItem) {
+                Button("Save") {
+                    appState.saveActiveProjectReportingError()
+                }
+                .keyboardShortcut("s")
+                .disabled(!appState.canSaveActiveProject)
+            }
+        }
     }
 }
 

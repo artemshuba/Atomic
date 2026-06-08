@@ -7,6 +7,7 @@
 
 import Foundation
 import MetalKit
+import OSLog
 import QuartzCore
 
 public enum MetalRendererError: Error {
@@ -15,11 +16,14 @@ public enum MetalRendererError: Error {
 
 @MainActor
 public final class MetalRenderer: @MainActor Renderer {
+    private static let logger = Logger(subsystem: "com.ashuba.AtomicFoundation", category: "MetalRenderer")
+
     public var isWireframeModeEnabled = false
     public var debugViewMode: RendererDebugViewMode
     public var qualityPreset: RendererQualityPreset?
     public var exposure: Float
     public var toneMappingMode: RendererToneMappingMode
+    public var viewportGrid: RendererViewportGridSettings?
     public var shadowSettings: RendererShadowSettings {
         didSet {
             let previousMapSize = oldValue.mapSize
@@ -37,10 +41,15 @@ public final class MetalRenderer: @MainActor Renderer {
     private let configuration: RenderConfiguration
     
     private var pipeline: MTLRenderPipelineState?
+    private var viewportGridPipeline: MTLRenderPipelineState?
     private var depthState: MTLDepthStencilState?
+    private var depthReadOnlyState: MTLDepthStencilState?
     private var depthTexture: MTLTexture?
     private var defaultSamplerState: MTLSamplerState?
     private var shadowSamplerState: MTLSamplerState?
+    private var viewportGridVertexBuffer: MTLBuffer?
+    private var viewportGridVertexCount = 0
+    private var viewportGridBufferSettings: RendererViewportGridSettings?
     
     private weak var view: MTKView?
     private var time: Float = 0.0
@@ -61,6 +70,7 @@ public final class MetalRenderer: @MainActor Renderer {
         self.qualityPreset = configuration.qualityPreset
         self.exposure = configuration.exposure
         self.toneMappingMode = configuration.toneMappingMode
+        self.viewportGrid = nil
         self.shadowSettings = configuration.shadowSettings.sanitized()
         self.sceneRenderCollector = SceneRenderCollector(maxLights: Self.maxLights)
         self.resourceCache = MetalResourceCache(device: device)
@@ -74,8 +84,10 @@ public final class MetalRenderer: @MainActor Renderer {
         configure(view: view)
         let lib = try device.makeDefaultLibrary(bundle: .module)
         pipeline = try MetalPipelineFactory.makeForwardPipelineState(device: device, library: lib, view: view)
+        viewportGridPipeline = try MetalPipelineFactory.makeViewportGridPipelineState(device: device, library: lib, view: view)
         try shadowPass.configure(library: lib)
         depthState = MetalPipelineFactory.makeDepthState(device: device)
+        depthReadOnlyState = MetalPipelineFactory.makeDepthReadOnlyState(device: device)
         defaultSamplerState = MetalPipelineFactory.makeDefaultSamplerState(device: device)
         shadowSamplerState = MetalPipelineFactory.makeShadowSamplerState(device: device)
         resizeDepthTexture(to: view.drawableSize)
@@ -102,6 +114,10 @@ public final class MetalRenderer: @MainActor Renderer {
     }
 
     public func render(scene: Scene) {
+        render(scene: scene, cameraOverride: nil)
+    }
+
+    public func render(scene: Scene, cameraOverride: Node?) {
         let frameStart = CACurrentMediaTime()
         let previousStats = stats
         let framesPerSecond = frameTiming.measuredFramesPerSecond(
@@ -122,8 +138,13 @@ public final class MetalRenderer: @MainActor Renderer {
             stats = frameStats
         }
 
-        guard let cameraNode = scene.activeCamera,
+        guard let cameraNode = cameraOverride ?? scene.activeCamera,
               let camera = cameraNode.getComponent(CameraComponent.self) else {
+            if previousStats.frameIndex.isMultiple(of: 120) {
+                Self.logger.warning(
+                    "Skipping frame without camera override='\(cameraOverride?.name ?? "nil", privacy: .public)' sceneActiveCamera='\(scene.activeCamera?.name ?? "nil", privacy: .public)'"
+                )
+            }
             frameStats.frameStatus = .skippedNoActiveCamera
             return
         }
@@ -246,6 +267,8 @@ public final class MetalRenderer: @MainActor Renderer {
             drawMesh(item: item, encoder: enc, stats: &frameStats)
         }
 
+        drawViewportGridIfNeeded(frameUniforms: frameU, encoder: enc)
+
         resourceCache.pruneMeshBufferCache(retaining: submission.activeMeshIDs)
 
         frameStats.didRenderFrame = true
@@ -286,6 +309,105 @@ public final class MetalRenderer: @MainActor Renderer {
             return mesh.vertices.count / 3
         }
         return mesh.indices.count / 3
+    }
+
+    private func drawViewportGridIfNeeded(
+        frameUniforms: GPUFrameUniforms,
+        encoder: MTLRenderCommandEncoder
+    ) {
+        guard let settings = viewportGrid, settings.isEnabled else { return }
+        ensureViewportGridVertexBuffer(for: settings)
+
+        guard let viewportGridPipeline,
+              let viewportGridVertexBuffer,
+              viewportGridVertexCount > 0 else {
+            return
+        }
+
+        var frameUniforms = frameUniforms
+        encoder.setRenderPipelineState(viewportGridPipeline)
+        encoder.setDepthStencilState(depthReadOnlyState)
+        encoder.setCullMode(.none)
+        encoder.setTriangleFillMode(.fill)
+        encoder.setVertexBuffer(viewportGridVertexBuffer, offset: 0, index: 0)
+        encoder.setVertexBytes(&frameUniforms, length: MemoryLayout<GPUFrameUniforms>.stride, index: 1)
+        encoder.drawPrimitives(type: .line, vertexStart: 0, vertexCount: viewportGridVertexCount)
+    }
+
+    private func ensureViewportGridVertexBuffer(for settings: RendererViewportGridSettings) {
+        guard viewportGridVertexBuffer == nil || viewportGridBufferSettings != settings else { return }
+
+        let vertices = makeViewportGridVertices(settings: settings)
+        viewportGridVertexCount = vertices.count
+        viewportGridVertexBuffer = vertices.withUnsafeBytes { bytes in
+            guard let baseAddress = bytes.baseAddress else { return nil }
+            return device.makeBuffer(bytes: baseAddress, length: bytes.count, options: [])
+        }
+        viewportGridBufferSettings = settings
+    }
+
+    private func makeViewportGridVertices(settings: RendererViewportGridSettings) -> [GPUViewportGridVertex] {
+        let lineCount = Int(floor(settings.extent / settings.spacing))
+        var vertices: [GPUViewportGridVertex] = []
+        vertices.reserveCapacity((lineCount * 2 + 1) * 4)
+
+        for index in -lineCount...lineCount {
+            let coordinate = Float(index) * settings.spacing
+            let lineColor = viewportGridLineColor(for: index, settings: settings)
+
+            let xAxisColor = index == 0
+                ? SIMD4<Float>(settings.xAxisColor.x, settings.xAxisColor.y, settings.xAxisColor.z, settings.axisAlpha)
+                : lineColor
+            appendViewportGridLine(
+                from: SIMD3<Float>(-settings.extent, 0, coordinate),
+                to: SIMD3<Float>(settings.extent, 0, coordinate),
+                color: xAxisColor,
+                vertices: &vertices
+            )
+
+            let zAxisColor = index == 0
+                ? SIMD4<Float>(settings.zAxisColor.x, settings.zAxisColor.y, settings.zAxisColor.z, settings.axisAlpha)
+                : lineColor
+            appendViewportGridLine(
+                from: SIMD3<Float>(coordinate, 0, -settings.extent),
+                to: SIMD3<Float>(coordinate, 0, settings.extent),
+                color: zAxisColor,
+                vertices: &vertices
+            )
+        }
+
+        return vertices
+    }
+
+    private func viewportGridLineColor(
+        for index: Int,
+        settings: RendererViewportGridSettings
+    ) -> SIMD4<Float> {
+        if index.isMultiple(of: settings.majorLineEvery) {
+            return SIMD4<Float>(
+                settings.majorColor.x,
+                settings.majorColor.y,
+                settings.majorColor.z,
+                settings.majorAlpha
+            )
+        }
+
+        return SIMD4<Float>(
+            settings.minorColor.x,
+            settings.minorColor.y,
+            settings.minorColor.z,
+            settings.minorAlpha
+        )
+    }
+
+    private func appendViewportGridLine(
+        from start: SIMD3<Float>,
+        to end: SIMD3<Float>,
+        color: SIMD4<Float>,
+        vertices: inout [GPUViewportGridVertex]
+    ) {
+        vertices.append(GPUViewportGridVertex(position: start, color: color))
+        vertices.append(GPUViewportGridVertex(position: end, color: color))
     }
 
     private func clearColor(for background: SceneBackground) -> MTLClearColor {

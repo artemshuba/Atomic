@@ -18,6 +18,11 @@ struct GPUDrawUniforms {
     var normalMatrix: simd_float3x3
 }
 
+struct GPUViewportGridVertex {
+    var position: SIMD3<Float>
+    var color: SIMD4<Float>
+}
+
 struct GPULight {
     var positionAndType: SIMD4<Float>
     var directionAndRange: SIMD4<Float>
