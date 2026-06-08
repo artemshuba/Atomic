@@ -23,6 +23,8 @@ private struct PlatformInputCaptureView: NSViewRepresentable {
 
 private final class InputCaptureNSView: NSView {
     private var leftMouseDownPoint: CGPoint?
+    private var lastLeftDragPoint: CGPoint?
+    private var lastRightDragPoint: CGPoint?
     private var didDragLeftMouse = false
 
     override var acceptsFirstResponder: Bool { true }
@@ -42,7 +44,9 @@ private final class InputCaptureNSView: NSView {
     override func mouseDown(with event: NSEvent) {
         let point = convert(event.locationInWindow, from: nil)
         leftMouseDownPoint = point
+        lastLeftDragPoint = point
         didDragLeftMouse = false
+        Input.shared.resetTransientState()
         updatePointerPosition(point)
         Input.shared.setLeftMouseButtonPressed(true)
         window?.makeFirstResponder(self)
@@ -57,11 +61,15 @@ private final class InputCaptureNSView: NSView {
             Input.shared.addPrimaryClick(position: pointer.position, viewportSize: pointer.viewportSize)
         }
         leftMouseDownPoint = nil
+        lastLeftDragPoint = nil
         didDragLeftMouse = false
     }
 
     override func rightMouseDown(with event: NSEvent) {
-        updatePointerPosition(convert(event.locationInWindow, from: nil))
+        let point = convert(event.locationInWindow, from: nil)
+        lastRightDragPoint = point
+        Input.shared.resetTransientState()
+        updatePointerPosition(point)
         Input.shared.setRightMouseButtonPressed(true)
         window?.makeFirstResponder(self)
     }
@@ -69,6 +77,7 @@ private final class InputCaptureNSView: NSView {
     override func rightMouseUp(with event: NSEvent) {
         updatePointerPosition(convert(event.locationInWindow, from: nil))
         Input.shared.setRightMouseButtonPressed(false)
+        lastRightDragPoint = nil
     }
 
     override func mouseMoved(with event: NSEvent) {
@@ -84,13 +93,24 @@ private final class InputCaptureNSView: NSView {
         if let leftMouseDownPoint, distanceSquared(from: leftMouseDownPoint, to: point) > 16 {
             didDragLeftMouse = true
         }
-        Input.shared.setMouseDelta(Vector2(Float(event.deltaX), Float(event.deltaY)))
+        let delta = pointerDelta(from: lastLeftDragPoint, to: point)
+        lastLeftDragPoint = point
+        AtomicInputDiagnostics.log(
+            "mouseDragged delta=(\(delta.x), \(delta.y)) eventDelta=(\(Float(event.deltaX)), \(Float(event.deltaY))) point=(\(Float(point.x)), \(Float(point.y))) eventTime=\(event.timestamp)"
+        )
+        Input.shared.setMouseDelta(delta)
     }
 
     override func rightMouseDragged(with event: NSEvent) {
         guard window?.isKeyWindow == true else { return }
-        updatePointerPosition(convert(event.locationInWindow, from: nil))
-        Input.shared.setMouseDelta(Vector2(Float(event.deltaX), Float(event.deltaY)))
+        let point = convert(event.locationInWindow, from: nil)
+        updatePointerPosition(point)
+        let delta = pointerDelta(from: lastRightDragPoint, to: point)
+        lastRightDragPoint = point
+        AtomicInputDiagnostics.log(
+            "rightMouseDragged delta=(\(delta.x), \(delta.y)) eventDelta=(\(Float(event.deltaX)), \(Float(event.deltaY))) eventTime=\(event.timestamp)"
+        )
+        Input.shared.setMouseDelta(delta)
     }
 
     override func scrollWheel(with event: NSEvent) {
@@ -122,6 +142,15 @@ private final class InputCaptureNSView: NSView {
         let dx = a.x - b.x
         let dy = a.y - b.y
         return dx * dx + dy * dy
+    }
+
+    private func pointerDelta(from previousPoint: CGPoint?, to currentPoint: CGPoint) -> Vector2 {
+        guard let previousPoint else { return .zero }
+
+        return Vector2(
+            Float(currentPoint.x - previousPoint.x),
+            Float(previousPoint.y - currentPoint.y)
+        )
     }
 }
 #else

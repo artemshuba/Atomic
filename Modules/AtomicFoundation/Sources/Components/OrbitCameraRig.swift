@@ -162,6 +162,12 @@ public final class OrbitCameraControllerComponent: Component {
         }
         rig.zoom(scrollDelta: scrollDelta)
         applyRigToNode()
+
+        if mouseDelta != .zero || scrollDelta != 0 || isOrbiting || isPanning {
+            AtomicInputDiagnostics.log(
+                "cameraUpdate dt=\(deltaTime) mouseDelta=(\(mouseDelta.x), \(mouseDelta.y)) scroll=\(scrollDelta) left=\(input.isLeftMouseButtonPressed) right=\(input.isRightMouseButtonPressed) orbit=\(isOrbiting) pan=\(isPanning) yaw=\(rig.yaw) pitch=\(rig.pitch)"
+            )
+        }
     }
 
     public func focus(on target: Vector3) {

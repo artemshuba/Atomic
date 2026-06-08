@@ -95,6 +95,22 @@ public final class Input {
     }
 }
 
+enum AtomicInputDiagnostics {
+    static let isEnabled: Bool = {
+        ProcessInfo.processInfo.environment["ATOMIC_CAMERA_DEBUG"] == "1"
+    }()
+
+    static func log(_ message: @autoclosure () -> String) {
+        guard isEnabled else { return }
+
+        let timestamp = String(format: "%.6f", Date().timeIntervalSince1970)
+        let line = "[AtomicCameraDebug \(timestamp)] \(message())\n"
+        if let data = line.data(using: .utf8) {
+            FileHandle.standardError.write(data)
+        }
+    }
+}
+
 // Key codes for convenience (macOS)
 public enum KeyCode {
     public static let w: UInt16 = 13
