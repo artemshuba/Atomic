@@ -152,7 +152,7 @@ public final class OrbitCameraControllerComponent: Component {
 
     private var orbitVelocity: Vector2 = .zero
     private var panVelocity: Vector2 = .zero
-    private var zoomVelocity: Float = 0
+    private var zoomTargetDistance: Float?
 
     public init(
         rig: OrbitCameraRig,
@@ -206,18 +206,17 @@ public final class OrbitCameraControllerComponent: Component {
             applyMomentum(deltaTime: simulationDeltaTime)
         }
 
-        rig.zoom(scrollDelta: scrollDelta)
         if scrollDelta != 0 {
-            zoomVelocity = scrollDelta / simulationDeltaTime
+            applyScroll(scrollDelta, deltaTime: simulationDeltaTime)
         } else {
-            applyZoomMomentum(deltaTime: simulationDeltaTime)
+            applyZoomAnimation(deltaTime: simulationDeltaTime)
         }
 
         applyRigToNode()
 
         if mouseDelta != .zero || scrollDelta != 0 || isOrbiting || isPanning || hasMomentum {
             AtomicInputDiagnostics.log(
-                "cameraUpdate dt=\(deltaTime) mouseDelta=(\(mouseDelta.x), \(mouseDelta.y)) scroll=\(scrollDelta) orbitVelocity=(\(orbitVelocity.x), \(orbitVelocity.y)) panVelocity=(\(panVelocity.x), \(panVelocity.y)) zoomVelocity=\(zoomVelocity) left=\(input.isLeftMouseButtonPressed) right=\(input.isRightMouseButtonPressed) orbit=\(isOrbiting) pan=\(isPanning) yaw=\(rig.yaw) pitch=\(rig.pitch) distance=\(rig.distance)"
+                "cameraUpdate dt=\(deltaTime) mouseDelta=(\(mouseDelta.x), \(mouseDelta.y)) scroll=\(scrollDelta) orbitVelocity=(\(orbitVelocity.x), \(orbitVelocity.y)) panVelocity=(\(panVelocity.x), \(panVelocity.y)) zoomTarget=\(zoomTargetDistance ?? -1) left=\(input.isLeftMouseButtonPressed) right=\(input.isRightMouseButtonPressed) orbit=\(isOrbiting) pan=\(isPanning) yaw=\(rig.yaw) pitch=\(rig.pitch) distance=\(rig.distance)"
             )
         }
     }
@@ -231,7 +230,7 @@ public final class OrbitCameraControllerComponent: Component {
     public func resetMotion() {
         orbitVelocity = .zero
         panVelocity = .zero
-        zoomVelocity = 0
+        zoomTargetDistance = nil
     }
 
     private func applyRigToNode() {
@@ -241,7 +240,7 @@ public final class OrbitCameraControllerComponent: Component {
     }
 
     private var hasMomentum: Bool {
-        orbitVelocity != .zero || panVelocity != .zero || zoomVelocity != 0
+        orbitVelocity != .zero || panVelocity != .zero || zoomTargetDistance != nil
     }
 
     private func applyMomentum(deltaTime: Float) {
@@ -265,23 +264,48 @@ public final class OrbitCameraControllerComponent: Component {
         }
     }
 
-    private func applyZoomMomentum(deltaTime: Float) {
+    private func applyScroll(_ scrollDelta: Float, deltaTime: Float) {
         guard motionSettings.isEnabled else {
-            zoomVelocity = 0
+            rig.zoom(scrollDelta: scrollDelta)
+            zoomTargetDistance = nil
             return
         }
 
-        if abs(zoomVelocity) > motionSettings.minimumZoomVelocity {
-            rig.zoom(scrollDelta: zoomVelocity * deltaTime)
-            zoomVelocity = damped(zoomVelocity, deceleration: motionSettings.zoomDeceleration, deltaTime: deltaTime)
+        let currentTarget = zoomTargetDistance ?? rig.distance
+        zoomTargetDistance = zoomedDistance(from: currentTarget, scrollDelta: scrollDelta)
+        applyZoomAnimation(deltaTime: deltaTime)
+    }
+
+    private func applyZoomAnimation(deltaTime: Float) {
+        guard motionSettings.isEnabled else {
+            zoomTargetDistance = nil
+            return
+        }
+        guard let zoomTargetDistance else { return }
+
+        let distanceDelta = zoomTargetDistance - rig.distance
+        if abs(distanceDelta) > motionSettings.minimumZoomVelocity {
+            let response = 1 - dampingFactor(
+                deceleration: motionSettings.zoomDeceleration,
+                deltaTime: deltaTime
+            )
+            rig.distance += distanceDelta * response
+            rig.sanitize()
         } else {
-            zoomVelocity = 0
+            rig.distance = zoomTargetDistance
+            rig.sanitize()
+            self.zoomTargetDistance = nil
         }
     }
 
     private func velocity(from delta: Vector2, deltaTime: Float) -> Vector2 {
         guard motionSettings.isEnabled, delta != .zero else { return .zero }
         return delta / deltaTime
+    }
+
+    private func zoomedDistance(from distance: Float, scrollDelta: Float) -> Float {
+        let factor = max(0.1, 1 - scrollDelta * rig.zoomSensitivity)
+        return clamped(distance * factor, rig.minDistance, rig.maxDistance)
     }
 }
 
@@ -294,10 +318,6 @@ private func normalizedDeltaTime(_ deltaTime: Float) -> Float {
 }
 
 private func damped(_ velocity: Vector2, deceleration: Float, deltaTime: Float) -> Vector2 {
-    velocity * dampingFactor(deceleration: deceleration, deltaTime: deltaTime)
-}
-
-private func damped(_ velocity: Float, deceleration: Float, deltaTime: Float) -> Float {
     velocity * dampingFactor(deceleration: deceleration, deltaTime: deltaTime)
 }
 
