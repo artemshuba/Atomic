@@ -54,6 +54,21 @@ struct RecentProjectStoreTests {
         store.remove(url: url)
         #expect(store.load().isEmpty)
     }
+
+    @Test("Stores optional bookmark data for sandboxed recent projects")
+    func storesOptionalBookmarkDataForSandboxedRecentProjects() throws {
+        let defaults = try makeDefaults()
+        let store = RecentProjectStore(userDefaults: defaults)
+        let bookmarkData = Data([1, 2, 3, 4])
+
+        store.record(
+            project: makeProject(name: "Bookmarked"),
+            at: URL(filePath: "/tmp/Bookmarked.atomicproject"),
+            bookmarkData: bookmarkData
+        )
+
+        #expect(store.load().first?.bookmarkData == bookmarkData)
+    }
 }
 
 private func makeDefaults() throws -> UserDefaults {
@@ -71,4 +86,3 @@ private func makeProject(name: String) -> AtomicEditorProject {
         )
     )
 }
-
