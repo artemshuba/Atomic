@@ -1,6 +1,6 @@
 //
 //  MainView.swift
-//  AtomicDemoApp
+//  AtomicEditor
 //
 //  Created by Artem Shuba on 24/08/2025.
 //

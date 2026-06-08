@@ -1,6 +1,6 @@
 //
-//  AtomicDemoApp.swift
-//  AtomicDemoApp
+//  AtomicEditor.swift
+//  AtomicEditor
 //
 //  Created by Artem Shuba on 15/08/2025.
 //
@@ -8,7 +8,7 @@
 import SwiftUI
 
 @main
-struct AtomicDemoApp: App {
+struct AtomicEditor: App {
     var body: some SwiftUI.Scene {
         WindowGroup {
             MainView()
