@@ -30,6 +30,14 @@ struct AtomicEditor: App {
                 }
                 .keyboardShortcut("s")
                 .disabled(!appState.canSaveActiveProject)
+
+                Divider()
+
+                Button("Close Project") {
+                    appState.closeActiveProjectReportingError()
+                }
+                .keyboardShortcut("w", modifiers: [.command, .shift])
+                .disabled(!appState.canCloseActiveProject)
             }
         }
     }

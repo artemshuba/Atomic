@@ -69,6 +69,29 @@ struct AtomicEditorTests {
         #expect(appState.projectSession?.project.metadata.updatedAt == savedAt)
         #expect(try Data(contentsOf: packageURL.appendingPathComponent("Scenes/Main.hscene")) == sceneData)
     }
+
+    @MainActor
+    @Test("Editor app state saves dirty project before closing it")
+    func editorAppStateSavesDirtyProjectBeforeClosingIt() throws {
+        let tempDirectory = try TemporaryEditorDirectory()
+        let savedAt = Date(timeIntervalSince1970: 1_800_000_300)
+        let appState = AtomicEditorAppState()
+        appState.projectStore.now = { savedAt }
+        let packageURL = try appState.projectStore.packageURL(forProjectNamed: "Close Dirty", in: tempDirectory.url)
+        let project = try appState.projectStore.createProject(name: "Close Dirty", at: packageURL)
+
+        appState.setActiveProject(project, packageURL: packageURL)
+        appState.markProjectDirty()
+
+        try appState.closeActiveProjectSavingIfNeeded()
+
+        #expect(appState.projectSession == nil)
+        #expect(appState.isProjectDirty == false)
+        #expect(appState.workspaceWindowTitle == "AtomicEditor")
+
+        let loadedProject = try appState.projectStore.loadProject(at: packageURL)
+        #expect(loadedProject.metadata.updatedAt == savedAt)
+    }
 }
 
 private struct TemporaryEditorDirectory {
