@@ -43,7 +43,7 @@ struct AtomicEditorTests {
     func editorAppStateTracksDirtyStateAroundActiveProjectSaves() throws {
         let tempDirectory = try TemporaryEditorDirectory()
         let savedAt = Date(timeIntervalSince1970: 1_800_000_200)
-        let appState = AtomicEditorAppState()
+        let appState = try makeIsolatedAppState()
         appState.projectStore.now = { savedAt }
         let packageURL = try appState.projectStore.packageURL(forProjectNamed: "Dirty State", in: tempDirectory.url)
         let project = try appState.projectStore.createProject(name: "Dirty State", at: packageURL)
@@ -75,7 +75,7 @@ struct AtomicEditorTests {
     func editorAppStateSavesDirtyProjectBeforeClosingIt() throws {
         let tempDirectory = try TemporaryEditorDirectory()
         let savedAt = Date(timeIntervalSince1970: 1_800_000_300)
-        let appState = AtomicEditorAppState()
+        let appState = try makeIsolatedAppState()
         appState.projectStore.now = { savedAt }
         let packageURL = try appState.projectStore.packageURL(forProjectNamed: "Close Dirty", in: tempDirectory.url)
         let project = try appState.projectStore.createProject(name: "Close Dirty", at: packageURL)
@@ -92,6 +92,37 @@ struct AtomicEditorTests {
         let loadedProject = try appState.projectStore.loadProject(at: packageURL)
         #expect(loadedProject.metadata.updatedAt == savedAt)
     }
+
+    @MainActor
+    @Test("Editor app state records project restore marker while a project is active")
+    func editorAppStateRecordsProjectRestoreMarkerWhileProjectIsActive() throws {
+        let tempDirectory = try TemporaryEditorDirectory()
+        let appState = try makeIsolatedAppState()
+        let packageURL = try appState.projectStore.packageURL(forProjectNamed: "Restore Active", in: tempDirectory.url)
+        let project = try appState.projectStore.createProject(name: "Restore Active", at: packageURL)
+        let bookmarkData = Data([9, 8, 7])
+
+        appState.setActiveProject(project, packageURL: packageURL, bookmarkData: bookmarkData)
+
+        let restoreEntry = appState.projectRestoreStore.load()
+        #expect(restoreEntry?.name == "Restore Active")
+        #expect(restoreEntry?.url == packageURL)
+        #expect(restoreEntry?.bookmarkData == bookmarkData)
+    }
+
+    @MainActor
+    @Test("Editor app state clears project restore marker on explicit close")
+    func editorAppStateClearsProjectRestoreMarkerOnExplicitClose() throws {
+        let tempDirectory = try TemporaryEditorDirectory()
+        let appState = try makeIsolatedAppState()
+        let packageURL = try appState.projectStore.packageURL(forProjectNamed: "No Restore After Close", in: tempDirectory.url)
+        let project = try appState.projectStore.createProject(name: "No Restore After Close", at: packageURL)
+
+        appState.setActiveProject(project, packageURL: packageURL, bookmarkData: Data([1]))
+        appState.closeActiveProject()
+
+        #expect(appState.projectRestoreStore.load() == nil)
+    }
 }
 
 private struct TemporaryEditorDirectory {
@@ -103,4 +134,20 @@ private struct TemporaryEditorDirectory {
             .appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
     }
+}
+
+@MainActor
+private func makeIsolatedAppState() throws -> AtomicEditorAppState {
+    let defaults = try makeIsolatedDefaults()
+    return AtomicEditorAppState(
+        recentProjectStore: RecentProjectStore(userDefaults: defaults),
+        projectRestoreStore: ProjectRestoreStore(userDefaults: defaults)
+    )
+}
+
+private func makeIsolatedDefaults() throws -> UserDefaults {
+    let suiteName = "AtomicEditorTests.\(UUID().uuidString)"
+    let defaults = try #require(UserDefaults(suiteName: suiteName))
+    defaults.removePersistentDomain(forName: suiteName)
+    return defaults
 }
