@@ -11,7 +11,7 @@ import SwiftUI
 struct AtomicEditor: App {
     var body: some SwiftUI.Scene {
         WindowGroup {
-            MainView()
+            EditorWorkspaceView()
         }
     }
 }
