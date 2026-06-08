@@ -1132,6 +1132,33 @@ private struct MaterialInspectorSection: View {
 
                 if let textureMaterial = material as? TextureMaterial {
                     textureRows(for: textureMaterial)
+                    MaterialScalarField(
+                        title: "Roughness Factor",
+                        value: textureFactorBinding(
+                            textureMaterial,
+                            get: { $0.roughness },
+                            set: { $0.roughness = $1 }
+                        ),
+                        range: 0...2
+                    )
+                    MaterialScalarField(
+                        title: "Metallic Factor",
+                        value: textureFactorBinding(
+                            textureMaterial,
+                            get: { $0.metallic },
+                            set: { $0.metallic = $1 }
+                        ),
+                        range: 0...2
+                    )
+                    MaterialScalarField(
+                        title: "AO Strength",
+                        value: textureFactorBinding(
+                            textureMaterial,
+                            get: { $0.ambientOcclusionStrength },
+                            set: { $0.ambientOcclusionStrength = $1 }
+                        ),
+                        range: 0...1
+                    )
                     MaterialVector2Fields(
                         title: "UV Scale",
                         x: textureUVScaleBinding(textureMaterial, axis: \.x),
@@ -1285,6 +1312,26 @@ private struct MaterialInspectorSection: View {
                 .lineLimit(1)
                 .truncationMode(.middle)
         }
+        LabeledContent("ORM") {
+            Text(textureName(material.occlusionRoughnessMetallicTexture))
+                .lineLimit(1)
+                .truncationMode(.middle)
+        }
+    }
+
+    private func textureFactorBinding(
+        _ material: TextureMaterial,
+        get: @escaping (MaterialTextureFactors) -> Float,
+        set: @escaping (inout MaterialTextureFactors, Float) -> Void
+    ) -> Binding<Float> {
+        Binding(
+            get: { get(material.textureFactors) },
+            set: { value in
+                var factors = material.textureFactors
+                set(&factors, value)
+                material.textureFactors = factors
+            }
+        )
     }
 
     private func textureUVScaleBinding(_ material: TextureMaterial, axis: WritableKeyPath<Vector2, Float>) -> Binding<Float> {

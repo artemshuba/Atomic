@@ -57,7 +57,9 @@ final class EngineAssetModelTests: XCTestCase {
         let roughness = TextureReference.file(URL(fileURLWithPath: "/tmp/roughness.png"), colorEncoding: .linear)
         let metallic = TextureReference.file(URL(fileURLWithPath: "/tmp/metallic.png"), colorEncoding: .linear)
         let ambientOcclusion = TextureReference.file(URL(fileURLWithPath: "/tmp/ao.png"), colorEncoding: .linear)
+        let orm = TextureReference.file(URL(fileURLWithPath: "/tmp/orm.png"), colorEncoding: .linear)
         let uvTransform = MaterialUVTransform(offset: Vector2(0.25, 0.5), scale: Vector2(2, 3))
+        let textureFactors = MaterialTextureFactors(roughness: 0.75, metallic: 0.5, ambientOcclusionStrength: 0.25)
         let asset = MaterialAsset.textured(
             TextureMaterialDescriptor(
                 color: Vector3(0.8, 0.7, 0.6),
@@ -66,7 +68,9 @@ final class EngineAssetModelTests: XCTestCase {
                 roughnessTexture: roughness,
                 metallicTexture: metallic,
                 ambientOcclusionTexture: ambientOcclusion,
+                occlusionRoughnessMetallicTexture: orm,
                 uvTransform: uvTransform,
+                textureFactors: textureFactors,
                 lightingEnabled: false,
                 specularStrength: 0.5,
                 shininess: 64,
@@ -88,7 +92,9 @@ final class EngineAssetModelTests: XCTestCase {
         XCTAssertEqual(material.roughnessTexture, roughness)
         XCTAssertEqual(material.metallicTexture, metallic)
         XCTAssertEqual(material.ambientOcclusionTexture, ambientOcclusion)
+        XCTAssertEqual(material.occlusionRoughnessMetallicTexture, orm)
         XCTAssertEqual(material.uvTransform, uvTransform)
+        XCTAssertEqual(material.textureFactors, textureFactors)
         XCTAssertFalse(material.lightingEnabled)
         XCTAssertEqual(material.specularStrength, 0.5)
         XCTAssertEqual(material.roughness, 0.3, accuracy: 0.000001)

@@ -530,7 +530,10 @@ private struct EngineSceneMaterialFile: Decodable {
     var roughnessTexture: String?
     var metallicTexture: String?
     var ambientOcclusionTexture: String?
+    var occlusionRoughnessMetallicTexture: String?
+    var ormTexture: String?
     var uvTransform: EngineSceneUVTransformFile?
+    var textureFactors: EngineSceneMaterialTextureFactorsFile?
 
     @MainActor
     func makeMaterial(
@@ -582,7 +585,13 @@ private struct EngineSceneMaterialFile: Decodable {
                     roughnessTexture: makeTextureReference(roughnessTexture, baseURL: baseURL, colorEncoding: .linear),
                     metallicTexture: makeTextureReference(metallicTexture, baseURL: baseURL, colorEncoding: .linear),
                     ambientOcclusionTexture: makeTextureReference(ambientOcclusionTexture, baseURL: baseURL, colorEncoding: .linear),
+                    occlusionRoughnessMetallicTexture: makeTextureReference(
+                        occlusionRoughnessMetallicTexture ?? ormTexture,
+                        baseURL: baseURL,
+                        colorEncoding: .linear
+                    ),
                     uvTransform: try uvTransform?.makeUVTransform(path: "\(path).uvTransform") ?? MaterialUVTransform(),
+                    textureFactors: textureFactors?.makeTextureFactors() ?? MaterialTextureFactors(),
                     lightingEnabled: lightingEnabled ?? true,
                     specularStrength: specularStrength ?? 0.5,
                     shininess: shininess ?? 32,
@@ -617,6 +626,20 @@ private struct EngineSceneMaterialFile: Decodable {
         return TextureReference(
             url: baseURL.appendingPathComponent(path).standardizedFileURL,
             colorEncoding: colorEncoding
+        )
+    }
+}
+
+private struct EngineSceneMaterialTextureFactorsFile: Decodable {
+    var roughness: Float?
+    var metallic: Float?
+    var ambientOcclusionStrength: Float?
+
+    func makeTextureFactors() -> MaterialTextureFactors {
+        MaterialTextureFactors(
+            roughness: roughness ?? 1,
+            metallic: metallic ?? 1,
+            ambientOcclusionStrength: ambientOcclusionStrength ?? 1
         )
     }
 }

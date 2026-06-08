@@ -32,6 +32,8 @@ final class MaterialXMaterialAssetLoaderTests: XCTestCase {
         XCTAssertEqual(descriptor.metallicTexture?.colorEncoding, .linear)
         XCTAssertEqual(descriptor.ambientOcclusionTexture?.url, directory.appendingPathComponent("wood_AmbientOcclusion.jpg").standardizedFileURL)
         XCTAssertEqual(descriptor.ambientOcclusionTexture?.colorEncoding, .linear)
+        XCTAssertEqual(descriptor.occlusionRoughnessMetallicTexture?.url, directory.appendingPathComponent("wood_ORM.png").standardizedFileURL)
+        XCTAssertEqual(descriptor.occlusionRoughnessMetallicTexture?.colorEncoding, .linear)
         XCTAssertEqual(descriptor.uvTransform.scale, Vector2(2, 3))
         XCTAssertEqual(descriptor.uvTransform.offset, Vector2(0.25, 0.5))
         XCTAssertEqual(descriptor.specularStrength, 1, accuracy: 0.001)
@@ -81,6 +83,10 @@ final class MaterialXMaterialAssetLoaderTests: XCTestCase {
           <input name="uvtiling" type="vector2" value="2, 3"/>
         </tiledimage>
         <output name="AmbientOcclusion_Map_out" type="color3" nodename="AmbientOcclusion_Map"/>
+        <tiledimage name="ORM_Map" type="color3">
+          <input name="file" type="filename" value="wood_ORM.png" colorspace="linear_texture"/>
+        </tiledimage>
+        <output name="ORM_Map_out" type="color3" nodename="ORM_Map"/>
         <tiledimage name="Metallic_Map" type="float">
           <input name="file" type="filename" value="wood_Metallic.jpg" colorspace="linear_texture"/>
         </tiledimage>
@@ -100,6 +106,7 @@ final class MaterialXMaterialAssetLoaderTests: XCTestCase {
       <standard_surface name="Wood" type="surfaceshader">
         <input name="base_color" type="color3" nodegraph="Wood_NG" output="BaseColor_Map_out"/>
         <input name="ambient_occlusion" type="color3" nodegraph="Wood_NG" output="AmbientOcclusion_Map_out"/>
+        <input name="orm" type="color3" nodegraph="Wood_NG" output="ORM_Map_out"/>
         <input name="metalness" type="float" value="0" nodegraph="Wood_NG" output="Metallic_Map_out"/>
         <input name="metalness" type="float" value="0"/>
         <input name="specular" type="float" value="1"/>

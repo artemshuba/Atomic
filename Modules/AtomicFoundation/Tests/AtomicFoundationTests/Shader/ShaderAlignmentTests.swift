@@ -11,8 +11,8 @@ import simd
 
 final class ShaderAlignmentTests: XCTestCase {
     func testMaterialUniformsAlignment() {
-        XCTAssertEqual(MemoryLayout<MaterialUniforms>.size, 96)
-        XCTAssertEqual(MemoryLayout<MaterialUniforms>.stride, 96)
+        XCTAssertEqual(MemoryLayout<MaterialUniforms>.size, 112)
+        XCTAssertEqual(MemoryLayout<MaterialUniforms>.stride, 112)
         XCTAssertEqual(MemoryLayout<MaterialUniforms>.alignment, 16)
 
         XCTAssertEqual(MemoryLayout<MaterialUniforms>.offset(of: \.color), 0)
@@ -21,6 +21,7 @@ final class ShaderAlignmentTests: XCTestCase {
         XCTAssertEqual(MemoryLayout<MaterialUniforms>.offset(of: \.surface), 48)
         XCTAssertEqual(MemoryLayout<MaterialUniforms>.offset(of: \.textureOptions), 64)
         XCTAssertEqual(MemoryLayout<MaterialUniforms>.offset(of: \.uvTransform), 80)
+        XCTAssertEqual(MemoryLayout<MaterialUniforms>.offset(of: \.textureFactors), 96)
     }
 
     func testMaterialUniformsSurfaceEncoding() {
@@ -35,9 +36,15 @@ final class ShaderAlignmentTests: XCTestCase {
             hasRoughnessTexture: true,
             hasMetallicTexture: true,
             hasAmbientOcclusionTexture: true,
+            hasOcclusionRoughnessMetallicTexture: true,
             uvTransform: MaterialUVTransform(
                 offset: Vector2(0.25, 0.5),
                 scale: Vector2(2, 3)
+            ),
+            textureFactors: MaterialTextureFactors(
+                roughness: 0.75,
+                metallic: 0.5,
+                ambientOcclusionStrength: 0.25
             ),
             lightingEnabled: false,
             isEmissive: true,
@@ -50,8 +57,9 @@ final class ShaderAlignmentTests: XCTestCase {
         XCTAssertEqual(uniforms.flags, SIMD4<Float>(1.0, 1.0, 1.0, 0.0))
         XCTAssertEqual(uniforms.extra, SIMD4<Float>(1.0, 1.0, 1.0, 1.0))
         XCTAssertEqual(uniforms.surface, SIMD4<Float>(0.2, 0.3, 0.35, 48.0))
-        XCTAssertEqual(uniforms.textureOptions, SIMD4<Float>(1.0, 0.0, 0.0, 0.0))
+        XCTAssertEqual(uniforms.textureOptions, SIMD4<Float>(1.0, 1.0, 0.0, 0.0))
         XCTAssertEqual(uniforms.uvTransform, SIMD4<Float>(0.25, 0.5, 2.0, 3.0))
+        XCTAssertEqual(uniforms.textureFactors, SIMD4<Float>(0.75, 0.5, 0.25, 0.0))
     }
 
     func testMaterialUniformsConvertSRGBColorsToLinear() {

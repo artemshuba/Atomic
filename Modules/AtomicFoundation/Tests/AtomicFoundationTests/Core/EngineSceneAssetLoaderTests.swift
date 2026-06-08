@@ -242,8 +242,16 @@ final class EngineSceneAssetLoaderTests: XCTestCase {
             directory.appendingPathComponent("textures/checker_ao.png").standardizedFileURL
         )
         XCTAssertEqual(descriptor.ambientOcclusionTexture?.colorEncoding, .linear)
+        XCTAssertEqual(
+            descriptor.occlusionRoughnessMetallicTexture?.url,
+            directory.appendingPathComponent("textures/checker_orm.png").standardizedFileURL
+        )
+        XCTAssertEqual(descriptor.occlusionRoughnessMetallicTexture?.colorEncoding, .linear)
         XCTAssertEqual(descriptor.uvTransform.scale, Vector2(2, 3))
         XCTAssertEqual(descriptor.uvTransform.offset, Vector2(0.25, 0.5))
+        XCTAssertEqual(descriptor.textureFactors.roughness, 0.75)
+        XCTAssertEqual(descriptor.textureFactors.metallic, 0.5)
+        XCTAssertEqual(descriptor.textureFactors.ambientOcclusionStrength, 0.25)
     }
 
     func testLoadsMaterialAssetReferenceThroughRegistry() async throws {
@@ -609,9 +617,15 @@ final class EngineSceneAssetLoaderTests: XCTestCase {
             "roughnessTexture": "textures/checker_roughness.png",
             "metallicTexture": "textures/checker_metallic.png",
             "ambientOcclusionTexture": "textures/checker_ao.png",
+            "occlusionRoughnessMetallicTexture": "textures/checker_orm.png",
             "uvTransform": {
               "scale": [2, 3],
               "offset": [0.25, 0.5]
+            },
+            "textureFactors": {
+              "roughness": 0.75,
+              "metallic": 0.5,
+              "ambientOcclusionStrength": 0.25
             },
             "lightingEnabled": false,
             "specularStrength": 0.45,

@@ -9,7 +9,9 @@ final class MaterialTests: XCTestCase {
         let roughness = TextureReference.file(URL(fileURLWithPath: "/tmp/roughness.png"), colorEncoding: .linear)
         let metallic = TextureReference.file(URL(fileURLWithPath: "/tmp/metallic.png"), colorEncoding: .linear)
         let ambientOcclusion = TextureReference.file(URL(fileURLWithPath: "/tmp/ao.png"), colorEncoding: .linear)
+        let orm = TextureReference.file(URL(fileURLWithPath: "/tmp/orm.png"), colorEncoding: .linear)
         let uvTransform = MaterialUVTransform(offset: Vector2(0.25, 0.5), scale: Vector2(2, 3))
+        let textureFactors = MaterialTextureFactors(roughness: 0.75, metallic: 0.5, ambientOcclusionStrength: 0.25)
 
         let material = TextureMaterial(
             color: Vector3(0.8, 0.7, 0.6),
@@ -19,7 +21,9 @@ final class MaterialTests: XCTestCase {
             roughnessTexture: roughness,
             metallicTexture: metallic,
             ambientOcclusionTexture: ambientOcclusion,
+            occlusionRoughnessMetallicTexture: orm,
             uvTransform: uvTransform,
+            textureFactors: textureFactors,
             lightingEnabled: false,
             specularStrength: 0.4,
             shininess: 64
@@ -34,7 +38,9 @@ final class MaterialTests: XCTestCase {
         XCTAssertEqual(material.roughnessTexture, roughness)
         XCTAssertEqual(material.metallicTexture, metallic)
         XCTAssertEqual(material.ambientOcclusionTexture, ambientOcclusion)
+        XCTAssertEqual(material.occlusionRoughnessMetallicTexture, orm)
         XCTAssertEqual(material.uvTransform, uvTransform)
+        XCTAssertEqual(material.textureFactors, textureFactors)
         XCTAssertFalse(material.lightingEnabled)
         XCTAssertEqual(material.specularStrength, 0.4)
         XCTAssertEqual(material.shininess, 64)
@@ -123,5 +129,17 @@ final class MaterialTests: XCTestCase {
         XCTAssertEqual(basic.shininess, 1)
         XCTAssertEqual(textured.specularStrength, 0)
         XCTAssertEqual(textured.shininess, 1)
+    }
+
+    func testMaterialTextureFactorsClampToUsableRanges() {
+        let factors = MaterialTextureFactors(
+            roughness: -1,
+            metallic: -2,
+            ambientOcclusionStrength: 2
+        )
+
+        XCTAssertEqual(factors.roughness, 0)
+        XCTAssertEqual(factors.metallic, 0)
+        XCTAssertEqual(factors.ambientOcclusionStrength, 1)
     }
 }

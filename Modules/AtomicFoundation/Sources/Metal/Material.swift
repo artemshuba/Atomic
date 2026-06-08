@@ -209,13 +209,36 @@ public struct MaterialUVTransform: Sendable, Equatable {
     }
 }
 
+public struct MaterialTextureFactors: Sendable, Equatable {
+    public var roughness: Float {
+        didSet { roughness = max(0, roughness) }
+    }
+    public var metallic: Float {
+        didSet { metallic = max(0, metallic) }
+    }
+    public var ambientOcclusionStrength: Float {
+        didSet { ambientOcclusionStrength = max(0, min(1, ambientOcclusionStrength)) }
+    }
+
+    public init(
+        roughness: Float = 1,
+        metallic: Float = 1,
+        ambientOcclusionStrength: Float = 1
+    ) {
+        self.roughness = max(0, roughness)
+        self.metallic = max(0, metallic)
+        self.ambientOcclusionStrength = max(0, min(1, ambientOcclusionStrength))
+    }
+}
+
 struct MaterialUniforms {
     var color: SIMD4<Float>
     var flags: SIMD4<Float> // x=hasDiffuse, y=hasSpecular, z=hasNormal, w=lightingEnabled
     var extra: SIMD4<Float> // x=isEmissive, y=usesVertexColor, z=hasRoughness, w=hasMetallic
     var surface: SIMD4<Float> // x=roughness, y=metallic, z=specularStrength, w=shininess
-    var textureOptions: SIMD4<Float> // x=hasAmbientOcclusion, yzw=reserved
+    var textureOptions: SIMD4<Float> // x=hasAmbientOcclusion, y=hasORM, zw=reserved
     var uvTransform: SIMD4<Float> // xy=offset, zw=scale
+    var textureFactors: SIMD4<Float> // x=roughness, y=metallic, z=aoStrength, w=reserved
 
     static func surface(
         color: Vector3 = Vector3(1, 1, 1),
@@ -228,7 +251,9 @@ struct MaterialUniforms {
         hasRoughnessTexture: Bool = false,
         hasMetallicTexture: Bool = false,
         hasAmbientOcclusionTexture: Bool = false,
+        hasOcclusionRoughnessMetallicTexture: Bool = false,
         uvTransform: MaterialUVTransform = MaterialUVTransform(),
+        textureFactors: MaterialTextureFactors = MaterialTextureFactors(),
         lightingEnabled: Bool = true,
         isEmissive: Bool = false,
         usesVertexColor: Bool = false,
@@ -261,7 +286,7 @@ struct MaterialUniforms {
             ),
             textureOptions: SIMD4<Float>(
                 hasAmbientOcclusionTexture ? 1.0 : 0.0,
-                0.0,
+                hasOcclusionRoughnessMetallicTexture ? 1.0 : 0.0,
                 0.0,
                 0.0
             ),
@@ -270,6 +295,12 @@ struct MaterialUniforms {
                 uvTransform.offset.y,
                 uvTransform.scale.x,
                 uvTransform.scale.y
+            ),
+            textureFactors: SIMD4<Float>(
+                textureFactors.roughness,
+                textureFactors.metallic,
+                textureFactors.ambientOcclusionStrength,
+                0.0
             )
         )
     }
@@ -283,7 +314,9 @@ public class TextureMaterial: Material {
     public var roughnessTexture: TextureReference?
     public var metallicTexture: TextureReference?
     public var ambientOcclusionTexture: TextureReference?
+    public var occlusionRoughnessMetallicTexture: TextureReference?
     public var uvTransform: MaterialUVTransform
+    public var textureFactors: MaterialTextureFactors
     public var lightingEnabled: Bool
     public var cullMode: MaterialCullMode
 
@@ -326,7 +359,9 @@ public class TextureMaterial: Material {
         roughnessTexture: TextureReference? = nil,
         metallicTexture: TextureReference? = nil,
         ambientOcclusionTexture: TextureReference? = nil,
+        occlusionRoughnessMetallicTexture: TextureReference? = nil,
         uvTransform: MaterialUVTransform = MaterialUVTransform(),
+        textureFactors: MaterialTextureFactors = MaterialTextureFactors(),
         lightingEnabled: Bool = true,
         specularStrength: Float = 0.5,
         shininess: Float = 32,
@@ -349,7 +384,9 @@ public class TextureMaterial: Material {
         self.roughnessTexture = roughnessTexture
         self.metallicTexture = metallicTexture
         self.ambientOcclusionTexture = ambientOcclusionTexture
+        self.occlusionRoughnessMetallicTexture = occlusionRoughnessMetallicTexture
         self.uvTransform = uvTransform
+        self.textureFactors = textureFactors
         self.lightingEnabled = lightingEnabled
         self.cullMode = cullMode
     }

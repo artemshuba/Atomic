@@ -68,8 +68,9 @@ struct MaterialUniforms {
     float4 flags; // x=hasDiffuse, y=hasSpecular, z=hasNormal, w=lightingEnabled
     float4 extra; // x=isEmissive, y=usesVertexColor, z=hasRoughness, w=hasMetallic
     float4 surface; // x=roughness, y=metallic, z=specularStrength, w=shininess
-    float4 textureOptions; // x=hasAmbientOcclusion, yzw=reserved
+    float4 textureOptions; // x=hasAmbientOcclusion, y=hasORM, zw=reserved
     float4 uvTransform; // xy=offset, zw=scale
+    float4 textureFactors; // x=roughness, y=metallic, z=aoStrength, w=reserved
 };
 
 struct SceneLight {
@@ -215,6 +216,7 @@ fragment float4 f_main(VSOut in [[stage_in]],
                        texture2d<float> roughnessTexture [[texture(4)]],
                        texture2d<float> metallicTexture [[texture(5)]],
                        texture2d<float> ambientOcclusionTexture [[texture(6)]],
+                       texture2d<float> occlusionRoughnessMetallicTexture [[texture(7)]],
                        sampler textureSampler [[sampler(0)]],
                        sampler shadowSampler [[sampler(1)]],
                        constant MaterialUniforms& material [[buffer(0)]],
@@ -231,11 +233,15 @@ fragment float4 f_main(VSOut in [[stage_in]],
     bool hasRoughness = material.extra.z > 0.5;
     bool hasMetallic = material.extra.w > 0.5;
     bool hasAmbientOcclusion = material.textureOptions.x > 0.5;
+    bool hasOcclusionRoughnessMetallic = material.textureOptions.y > 0.5;
     float roughness = clamp(material.surface.x, 0.04, 1.0);
     float metallic = saturate(material.surface.y);
     float specularStrength = max(material.surface.z, 0.0);
     uint debugViewMode = (uint)round(frame.rendererOptions.x);
     float2 materialUV = in.uv * material.uvTransform.zw + material.uvTransform.xy;
+    float roughnessTextureFactor = max(material.textureFactors.x, 0.0);
+    float metallicTextureFactor = max(material.textureFactors.y, 0.0);
+    float ambientOcclusionStrength = saturate(material.textureFactors.z);
     
     float4 baseColor = material.color;
     if (usesVertexColor) {
@@ -248,17 +254,26 @@ fragment float4 f_main(VSOut in [[stage_in]],
         baseColor *= textureColor;
     }
 
+    float ambientOcclusion = 1.0;
+    if (hasOcclusionRoughnessMetallic) {
+        float3 orm = saturate(occlusionRoughnessMetallicTexture.sample(textureSampler, materialUV).rgb);
+        ambientOcclusion = mix(1.0, orm.r, ambientOcclusionStrength);
+        roughness = clamp(orm.g * roughnessTextureFactor, 0.04, 1.0);
+        metallic = saturate(orm.b * metallicTextureFactor);
+    }
+
     if (hasRoughness) {
-        roughness = clamp(roughnessTexture.sample(textureSampler, materialUV).r, 0.04, 1.0);
+        roughness = clamp(roughnessTexture.sample(textureSampler, materialUV).r * roughnessTextureFactor, 0.04, 1.0);
     }
 
     if (hasMetallic) {
-        metallic = saturate(metallicTexture.sample(textureSampler, materialUV).r);
+        metallic = saturate(metallicTexture.sample(textureSampler, materialUV).r * metallicTextureFactor);
     }
 
-    float ambientOcclusion = hasAmbientOcclusion
-        ? saturate(ambientOcclusionTexture.sample(textureSampler, materialUV).r)
-        : 1.0;
+    if (hasAmbientOcclusion) {
+        float sampledAmbientOcclusion = saturate(ambientOcclusionTexture.sample(textureSampler, materialUV).r);
+        ambientOcclusion = mix(1.0, sampledAmbientOcclusion, ambientOcclusionStrength);
+    }
 
     // Normal Mapping
     float3 N = normalize(in.normal);

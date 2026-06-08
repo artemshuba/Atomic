@@ -42,7 +42,9 @@ public enum MaterialAsset: Sendable {
                 roughnessTexture: descriptor.roughnessTexture,
                 metallicTexture: descriptor.metallicTexture,
                 ambientOcclusionTexture: descriptor.ambientOcclusionTexture,
+                occlusionRoughnessMetallicTexture: descriptor.occlusionRoughnessMetallicTexture,
                 uvTransform: descriptor.uvTransform,
+                textureFactors: descriptor.textureFactors,
                 lightingEnabled: descriptor.lightingEnabled,
                 cullMode: descriptor.cullMode,
                 surface: descriptor.surface
@@ -124,7 +126,9 @@ public struct TextureMaterialDescriptor: Sendable {
     public var roughnessTexture: TextureReference?
     public var metallicTexture: TextureReference?
     public var ambientOcclusionTexture: TextureReference?
+    public var occlusionRoughnessMetallicTexture: TextureReference?
     public var uvTransform: MaterialUVTransform
+    public var textureFactors: MaterialTextureFactors
     public var lightingEnabled: Bool
     public var cullMode: MaterialCullMode
 
@@ -167,7 +171,9 @@ public struct TextureMaterialDescriptor: Sendable {
         roughnessTexture: TextureReference? = nil,
         metallicTexture: TextureReference? = nil,
         ambientOcclusionTexture: TextureReference? = nil,
+        occlusionRoughnessMetallicTexture: TextureReference? = nil,
         uvTransform: MaterialUVTransform = MaterialUVTransform(),
+        textureFactors: MaterialTextureFactors = MaterialTextureFactors(),
         lightingEnabled: Bool = true,
         specularStrength: Float = 0.5,
         shininess: Float = 32,
@@ -190,7 +196,9 @@ public struct TextureMaterialDescriptor: Sendable {
         self.roughnessTexture = roughnessTexture
         self.metallicTexture = metallicTexture
         self.ambientOcclusionTexture = ambientOcclusionTexture
+        self.occlusionRoughnessMetallicTexture = occlusionRoughnessMetallicTexture
         self.uvTransform = uvTransform
+        self.textureFactors = textureFactors
         self.lightingEnabled = lightingEnabled
         self.cullMode = cullMode
     }
