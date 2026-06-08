@@ -109,22 +109,60 @@ public struct OrbitCameraRig: Sendable {
     }
 }
 
+public struct OrbitCameraMotionSettings: Sendable, Equatable {
+    public var isEnabled: Bool
+    public var orbitDeceleration: Float
+    public var panDeceleration: Float
+    public var zoomDeceleration: Float
+    public var minimumOrbitVelocity: Float
+    public var minimumPanVelocity: Float
+    public var minimumZoomVelocity: Float
+
+    public init(
+        isEnabled: Bool = true,
+        orbitDeceleration: Float = 10,
+        panDeceleration: Float = 12,
+        zoomDeceleration: Float = 14,
+        minimumOrbitVelocity: Float = 0.02,
+        minimumPanVelocity: Float = 0.02,
+        minimumZoomVelocity: Float = 0.01
+    ) {
+        self.isEnabled = isEnabled
+        self.orbitDeceleration = orbitDeceleration
+        self.panDeceleration = panDeceleration
+        self.zoomDeceleration = zoomDeceleration
+        self.minimumOrbitVelocity = minimumOrbitVelocity
+        self.minimumPanVelocity = minimumPanVelocity
+        self.minimumZoomVelocity = minimumZoomVelocity
+    }
+
+    public static let native = OrbitCameraMotionSettings()
+    public static let reduced = OrbitCameraMotionSettings(isEnabled: false)
+}
+
 @MainActor
 public final class OrbitCameraControllerComponent: Component {
     public weak var node: Node?
     public var rig: OrbitCameraRig
+    public var motionSettings: OrbitCameraMotionSettings
 
     public var orbitRequiresLeftMouse: Bool
     public var panRequiresRightMouse: Bool
     public var panCanUseShiftLeftMouse: Bool
 
+    private var orbitVelocity: Vector2 = .zero
+    private var panVelocity: Vector2 = .zero
+    private var zoomVelocity: Float = 0
+
     public init(
         rig: OrbitCameraRig,
+        motionSettings: OrbitCameraMotionSettings = .native,
         orbitRequiresLeftMouse: Bool = true,
         panRequiresRightMouse: Bool = true,
         panCanUseShiftLeftMouse: Bool = true
     ) {
         self.rig = rig
+        self.motionSettings = motionSettings
         self.orbitRequiresLeftMouse = orbitRequiresLeftMouse
         self.panRequiresRightMouse = panRequiresRightMouse
         self.panCanUseShiftLeftMouse = panCanUseShiftLeftMouse
@@ -150,6 +188,7 @@ public final class OrbitCameraControllerComponent: Component {
         let input = Input.shared
         let mouseDelta = input.getMouseDelta()
         let scrollDelta = input.getScrollDelta()
+        let simulationDeltaTime = normalizedDeltaTime(deltaTime)
         let shiftPressed = input.isKeyPressed(KeyCode.shift)
         let canPanWithLeftMouse = panCanUseShiftLeftMouse && input.isLeftMouseButtonPressed && shiftPressed
         let isPanning = (panRequiresRightMouse && input.isRightMouseButtonPressed) || canPanWithLeftMouse
@@ -157,22 +196,42 @@ public final class OrbitCameraControllerComponent: Component {
 
         if isPanning {
             rig.pan(mouseDelta: mouseDelta)
+            panVelocity = velocity(from: mouseDelta, deltaTime: simulationDeltaTime)
+            orbitVelocity = .zero
         } else if isOrbiting {
             rig.orbit(mouseDelta: mouseDelta)
+            orbitVelocity = velocity(from: mouseDelta, deltaTime: simulationDeltaTime)
+            panVelocity = .zero
+        } else {
+            applyMomentum(deltaTime: simulationDeltaTime)
         }
+
         rig.zoom(scrollDelta: scrollDelta)
+        if scrollDelta != 0 {
+            zoomVelocity = scrollDelta / simulationDeltaTime
+        } else {
+            applyZoomMomentum(deltaTime: simulationDeltaTime)
+        }
+
         applyRigToNode()
 
-        if mouseDelta != .zero || scrollDelta != 0 || isOrbiting || isPanning {
+        if mouseDelta != .zero || scrollDelta != 0 || isOrbiting || isPanning || hasMomentum {
             AtomicInputDiagnostics.log(
-                "cameraUpdate dt=\(deltaTime) mouseDelta=(\(mouseDelta.x), \(mouseDelta.y)) scroll=\(scrollDelta) left=\(input.isLeftMouseButtonPressed) right=\(input.isRightMouseButtonPressed) orbit=\(isOrbiting) pan=\(isPanning) yaw=\(rig.yaw) pitch=\(rig.pitch)"
+                "cameraUpdate dt=\(deltaTime) mouseDelta=(\(mouseDelta.x), \(mouseDelta.y)) scroll=\(scrollDelta) orbitVelocity=(\(orbitVelocity.x), \(orbitVelocity.y)) panVelocity=(\(panVelocity.x), \(panVelocity.y)) zoomVelocity=\(zoomVelocity) left=\(input.isLeftMouseButtonPressed) right=\(input.isRightMouseButtonPressed) orbit=\(isOrbiting) pan=\(isPanning) yaw=\(rig.yaw) pitch=\(rig.pitch) distance=\(rig.distance)"
             )
         }
     }
 
     public func focus(on target: Vector3) {
+        resetMotion()
         rig.target = target
         applyRigToNode()
+    }
+
+    public func resetMotion() {
+        orbitVelocity = .zero
+        panVelocity = .zero
+        zoomVelocity = 0
     }
 
     private func applyRigToNode() {
@@ -180,8 +239,68 @@ public final class OrbitCameraControllerComponent: Component {
         node.position = rig.cameraPosition
         node.lookAt(target: rig.target)
     }
+
+    private var hasMomentum: Bool {
+        orbitVelocity != .zero || panVelocity != .zero || zoomVelocity != 0
+    }
+
+    private func applyMomentum(deltaTime: Float) {
+        guard motionSettings.isEnabled else {
+            resetMotion()
+            return
+        }
+
+        if orbitVelocity.length() > motionSettings.minimumOrbitVelocity {
+            rig.orbit(mouseDelta: orbitVelocity * deltaTime)
+            orbitVelocity = damped(orbitVelocity, deceleration: motionSettings.orbitDeceleration, deltaTime: deltaTime)
+        } else {
+            orbitVelocity = .zero
+        }
+
+        if panVelocity.length() > motionSettings.minimumPanVelocity {
+            rig.pan(mouseDelta: panVelocity * deltaTime)
+            panVelocity = damped(panVelocity, deceleration: motionSettings.panDeceleration, deltaTime: deltaTime)
+        } else {
+            panVelocity = .zero
+        }
+    }
+
+    private func applyZoomMomentum(deltaTime: Float) {
+        guard motionSettings.isEnabled else {
+            zoomVelocity = 0
+            return
+        }
+
+        if abs(zoomVelocity) > motionSettings.minimumZoomVelocity {
+            rig.zoom(scrollDelta: zoomVelocity * deltaTime)
+            zoomVelocity = damped(zoomVelocity, deceleration: motionSettings.zoomDeceleration, deltaTime: deltaTime)
+        } else {
+            zoomVelocity = 0
+        }
+    }
+
+    private func velocity(from delta: Vector2, deltaTime: Float) -> Vector2 {
+        guard motionSettings.isEnabled, delta != .zero else { return .zero }
+        return delta / deltaTime
+    }
 }
 
 private func clamped(_ value: Float, _ minimum: Float, _ maximum: Float) -> Float {
     min(max(value, minimum), maximum)
+}
+
+private func normalizedDeltaTime(_ deltaTime: Float) -> Float {
+    min(max(deltaTime, 1.0 / 240.0), 1.0 / 30.0)
+}
+
+private func damped(_ velocity: Vector2, deceleration: Float, deltaTime: Float) -> Vector2 {
+    velocity * dampingFactor(deceleration: deceleration, deltaTime: deltaTime)
+}
+
+private func damped(_ velocity: Float, deceleration: Float, deltaTime: Float) -> Float {
+    velocity * dampingFactor(deceleration: deceleration, deltaTime: deltaTime)
+}
+
+private func dampingFactor(deceleration: Float, deltaTime: Float) -> Float {
+    exp(-max(0, deceleration) * deltaTime)
 }

@@ -57,6 +57,68 @@ final class OrbitCameraRigTests: XCTestCase {
         assertEqual(rig.target, Vector3(-2, 3, 0))
     }
 
+    @MainActor
+    func testOrbitMomentumContinuesAfterMouseRelease() {
+        resetInput()
+        let controller = OrbitCameraControllerComponent(
+            rig: OrbitCameraRig(target: .zero, distance: 5, orbitSensitivity: 1)
+        )
+        let node = Node(name: "Camera")
+        node.addComponent(controller)
+
+        Input.shared.setLeftMouseButtonPressed(true)
+        Input.shared.setMouseDelta(Vector2(1, 0))
+        controller.update(deltaTime: 1.0 / 60.0)
+        let yawAfterDrag = controller.rig.yaw
+
+        Input.shared.setLeftMouseButtonPressed(false)
+        controller.update(deltaTime: 1.0 / 60.0)
+
+        XCTAssertLessThan(controller.rig.yaw, yawAfterDrag)
+        resetInput()
+    }
+
+    @MainActor
+    func testReducedMotionDisablesOrbitMomentum() {
+        resetInput()
+        let controller = OrbitCameraControllerComponent(
+            rig: OrbitCameraRig(target: .zero, distance: 5, orbitSensitivity: 1),
+            motionSettings: .reduced
+        )
+        let node = Node(name: "Camera")
+        node.addComponent(controller)
+
+        Input.shared.setLeftMouseButtonPressed(true)
+        Input.shared.setMouseDelta(Vector2(1, 0))
+        controller.update(deltaTime: 1.0 / 60.0)
+        let yawAfterDrag = controller.rig.yaw
+
+        Input.shared.setLeftMouseButtonPressed(false)
+        controller.update(deltaTime: 1.0 / 60.0)
+
+        XCTAssertEqual(controller.rig.yaw, yawAfterDrag, accuracy: 0.001)
+        resetInput()
+    }
+
+    @MainActor
+    func testZoomMomentumContinuesAfterScroll() {
+        resetInput()
+        let controller = OrbitCameraControllerComponent(
+            rig: OrbitCameraRig(target: .zero, distance: 10, zoomSensitivity: 0.1)
+        )
+        let node = Node(name: "Camera")
+        node.addComponent(controller)
+
+        Input.shared.addScrollDelta(1)
+        controller.update(deltaTime: 1.0 / 60.0)
+        let distanceAfterScroll = controller.rig.distance
+
+        controller.update(deltaTime: 1.0 / 60.0)
+
+        XCTAssertLessThan(controller.rig.distance, distanceAfterScroll)
+        resetInput()
+    }
+
     private func assertEqual(
         _ actual: Vector3,
         _ expected: Vector3,
@@ -67,5 +129,12 @@ final class OrbitCameraRigTests: XCTestCase {
         XCTAssertEqual(actual.x, expected.x, accuracy: accuracy, file: file, line: line)
         XCTAssertEqual(actual.y, expected.y, accuracy: accuracy, file: file, line: line)
         XCTAssertEqual(actual.z, expected.z, accuracy: accuracy, file: file, line: line)
+    }
+
+    @MainActor
+    private func resetInput() {
+        Input.shared.setLeftMouseButtonPressed(false)
+        Input.shared.setRightMouseButtonPressed(false)
+        Input.shared.resetTransientState()
     }
 }
