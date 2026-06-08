@@ -1,0 +1,99 @@
+import Foundation
+import Testing
+@testable import AtomicEditor
+
+@Suite("AtomicEditor Project Store")
+struct AtomicEditorProjectStoreTests {
+    @Test("Creates atomic project package with default layout")
+    func createsProjectPackageWithDefaultLayout() throws {
+        let tempDirectory = try TemporaryEditorDirectory()
+        let fixedDate = Date(timeIntervalSince1970: 1_800_000_000)
+        let store = AtomicEditorProjectStore(now: { fixedDate })
+        let packageURL = try store.packageURL(forProjectNamed: "Sample Project", in: tempDirectory.url)
+
+        let project = try store.createProject(name: "Sample Project", at: packageURL)
+
+        #expect(packageURL.lastPathComponent == "Sample Project.atomicproject")
+        #expect(project.metadata.schemaVersion == 1)
+        #expect(project.metadata.name == "Sample Project")
+        #expect(project.metadata.mainScenePath == "Scenes/Main.hscene")
+        #expect(project.metadata.createdAt == fixedDate)
+        #expect(project.metadata.updatedAt == fixedDate)
+
+        #expect(FileManager.default.fileExists(atPath: packageURL.path))
+        #expect(FileManager.default.fileExists(atPath: packageURL.appendingPathComponent("Project.json").path))
+        #expect(FileManager.default.fileExists(atPath: packageURL.appendingPathComponent("Scenes").path))
+        #expect(FileManager.default.fileExists(atPath: packageURL.appendingPathComponent("Assets").path))
+        #expect(FileManager.default.fileExists(atPath: packageURL.appendingPathComponent("Generated").path))
+        #expect(FileManager.default.fileExists(atPath: packageURL.appendingPathComponent("Cache").path))
+        #expect(FileManager.default.fileExists(atPath: packageURL.appendingPathComponent("Scenes/Main.hscene").path))
+    }
+
+    @Test("Loads saved project metadata")
+    func loadsSavedProjectMetadata() throws {
+        let tempDirectory = try TemporaryEditorDirectory()
+        let store = AtomicEditorProjectStore(now: { Date(timeIntervalSince1970: 1_800_000_000) })
+        let packageURL = try store.packageURL(forProjectNamed: "Load Test", in: tempDirectory.url)
+        let createdProject = try store.createProject(name: "Load Test", at: packageURL)
+
+        let loadedProject = try store.loadProject(at: packageURL)
+
+        #expect(loadedProject == createdProject)
+        #expect(store.mainSceneURL(for: loadedProject, at: packageURL).lastPathComponent == "Main.hscene")
+    }
+
+    @Test("Save returns project with updated metadata")
+    func saveReturnsProjectWithUpdatedMetadata() throws {
+        let tempDirectory = try TemporaryEditorDirectory()
+        let createdAt = Date(timeIntervalSince1970: 1_800_000_000)
+        let updatedAt = Date(timeIntervalSince1970: 1_800_000_100)
+        let createStore = AtomicEditorProjectStore(now: { createdAt })
+        let saveStore = AtomicEditorProjectStore(now: { updatedAt })
+        let packageURL = try createStore.packageURL(forProjectNamed: "Save Test", in: tempDirectory.url)
+        let createdProject = try createStore.createProject(name: "Save Test", at: packageURL)
+
+        let savedProject = try saveStore.save(createdProject, at: packageURL)
+        let loadedProject = try saveStore.loadProject(at: packageURL)
+
+        #expect(savedProject.metadata.createdAt == createdProject.metadata.createdAt)
+        #expect(savedProject.metadata.updatedAt == updatedAt)
+        #expect(loadedProject == savedProject)
+    }
+
+    @Test("Rejects non atomic project package URLs")
+    func rejectsNonAtomicProjectPackageURLs() throws {
+        let tempDirectory = try TemporaryEditorDirectory()
+        let store = AtomicEditorProjectStore()
+        let invalidURL = tempDirectory.url.appendingPathComponent("PlainFolder")
+
+        #expect(throws: AtomicEditorProjectStoreError.invalidProjectExtension(invalidURL)) {
+            try store.createProject(name: "Invalid", at: invalidURL)
+        }
+    }
+
+    @Test("Reports missing main scene on load")
+    func reportsMissingMainSceneOnLoad() throws {
+        let tempDirectory = try TemporaryEditorDirectory()
+        let store = AtomicEditorProjectStore()
+        let packageURL = try store.packageURL(forProjectNamed: "Broken", in: tempDirectory.url)
+        try store.createProject(name: "Broken", at: packageURL)
+
+        let mainSceneURL = packageURL.appendingPathComponent("Scenes/Main.hscene")
+        try FileManager.default.removeItem(at: mainSceneURL)
+
+        #expect(throws: AtomicEditorProjectStoreError.missingMainScene(mainSceneURL)) {
+            try store.loadProject(at: packageURL)
+        }
+    }
+}
+
+private struct TemporaryEditorDirectory {
+    let url: URL
+
+    init() throws {
+        url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("AtomicEditorProjectStoreTests")
+            .appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+    }
+}
