@@ -58,6 +58,19 @@ struct AtomicEditor: App {
                 }
                 .keyboardShortcut("3", modifiers: [.command, .option])
                 .disabled(appState.projectSession == nil)
+
+                Divider()
+
+                Menu("Create") {
+                    Button("Cube") {
+                        appState.workspaceCommandCenter.dispatch(.createPrimitive(.cube))
+                    }
+
+                    Button("Plane") {
+                        appState.workspaceCommandCenter.dispatch(.createPrimitive(.plane))
+                    }
+                }
+                .disabled(appState.projectSession == nil)
             }
         }
     }
