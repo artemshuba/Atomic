@@ -66,10 +66,28 @@ struct AtomicEditor: App {
                         appState.workspaceCommandCenter.dispatch(.createPrimitive(.cube))
                     }
 
+                    Button("Sphere") {
+                        appState.workspaceCommandCenter.dispatch(.createPrimitive(.sphere))
+                    }
+
                     Button("Plane") {
                         appState.workspaceCommandCenter.dispatch(.createPrimitive(.plane))
                     }
                 }
+                .disabled(appState.projectSession == nil)
+
+                Divider()
+
+                Button("Duplicate Selected Object") {
+                    appState.workspaceCommandCenter.dispatch(.duplicateSelection)
+                }
+                .keyboardShortcut("d")
+                .disabled(appState.projectSession == nil)
+
+                Button("Delete Selected Object") {
+                    appState.workspaceCommandCenter.dispatch(.deleteSelection)
+                }
+                .keyboardShortcut(.delete, modifiers: [])
                 .disabled(appState.projectSession == nil)
             }
         }
