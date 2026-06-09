@@ -50,7 +50,7 @@ struct AtomicEditor: App {
                 Button("Toggle Inspector") {
                     appState.workspaceCommandCenter.dispatch(.togglePanel(.inspector))
                 }
-                .keyboardShortcut("2", modifiers: [.command, .option])
+                .keyboardShortcut("i", modifiers: [.control, .command])
                 .disabled(appState.projectSession == nil)
 
                 Button("Toggle Renderer Stats") {
