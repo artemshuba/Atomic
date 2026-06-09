@@ -39,6 +39,26 @@ struct AtomicEditor: App {
                 .keyboardShortcut("w", modifiers: [.command, .shift])
                 .disabled(!appState.canCloseActiveProject)
             }
+
+            CommandMenu("Workspace") {
+                Button("Toggle Scene Hierarchy") {
+                    appState.workspaceCommandCenter.dispatch(.togglePanel(.sceneHierarchy))
+                }
+                .keyboardShortcut("1", modifiers: [.command, .option])
+                .disabled(appState.projectSession == nil)
+
+                Button("Toggle Inspector") {
+                    appState.workspaceCommandCenter.dispatch(.togglePanel(.inspector))
+                }
+                .keyboardShortcut("2", modifiers: [.command, .option])
+                .disabled(appState.projectSession == nil)
+
+                Button("Toggle Renderer Stats") {
+                    appState.workspaceCommandCenter.dispatch(.togglePanel(.rendererStats))
+                }
+                .keyboardShortcut("3", modifiers: [.command, .option])
+                .disabled(appState.projectSession == nil)
+            }
         }
     }
 }
