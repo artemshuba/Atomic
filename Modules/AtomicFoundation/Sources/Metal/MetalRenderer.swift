@@ -24,7 +24,7 @@ public final class MetalRenderer: @MainActor Renderer {
     public var exposure: Float
     public var toneMappingMode: RendererToneMappingMode
     public var viewportGrid: RendererViewportGridSettings?
-    public var viewportGizmos: RendererViewportGizmoSettings?
+    public var viewportOverlays: RendererViewportOverlaySettings?
     public var shadowSettings: RendererShadowSettings {
         didSet {
             let previousMapSize = oldValue.mapSize
@@ -53,6 +53,8 @@ public final class MetalRenderer: @MainActor Renderer {
     private var viewportGridVertexBuffer: MTLBuffer?
     private var viewportGridVertexCount = 0
     private var viewportGridBufferSettings: RendererViewportGridSettings?
+    private var viewportOverlayLineVertexBuffer: MTLBuffer?
+    private var viewportOverlayLineVertexBufferLength = 0
     private var viewportIconVertexBuffer: MTLBuffer?
     private var viewportIconVertexBufferLength = 0
     
@@ -76,7 +78,7 @@ public final class MetalRenderer: @MainActor Renderer {
         self.exposure = configuration.exposure
         self.toneMappingMode = configuration.toneMappingMode
         self.viewportGrid = nil
-        self.viewportGizmos = nil
+        self.viewportOverlays = nil
         self.shadowSettings = configuration.shadowSettings.sanitized()
         self.sceneRenderCollector = SceneRenderCollector(maxLights: Self.maxLights)
         self.resourceCache = MetalResourceCache(device: device)
@@ -275,7 +277,8 @@ public final class MetalRenderer: @MainActor Renderer {
         }
 
         drawViewportGridIfNeeded(frameUniforms: frameU, encoder: enc)
-        drawViewportGizmosIfNeeded(
+        drawViewportOverlaysIfNeeded(
+            frameUniforms: frameU,
             viewProjectionMatrix: viewProjectionMatrix,
             drawableSize: view?.drawableSize ?? .zero,
             encoder: enc
@@ -422,22 +425,125 @@ public final class MetalRenderer: @MainActor Renderer {
         vertices.append(GPUViewportGridVertex(position: end, color: color))
     }
 
-    private func drawViewportGizmosIfNeeded(
+    private func drawViewportOverlaysIfNeeded(
+        frameUniforms: GPUFrameUniforms,
         viewProjectionMatrix: Matrix4x4,
         drawableSize: CGSize,
         encoder: MTLRenderCommandEncoder
     ) {
-        guard let settings = viewportGizmos,
-              settings.isEnabled,
-              !settings.icons.isEmpty,
+        guard let settings = viewportOverlays, settings.isEnabled else {
+            return
+        }
+
+        drawViewportOverlayWorldLinesIfNeeded(
+            lines: settings.lines3D,
+            frameUniforms: frameUniforms,
+            encoder: encoder
+        )
+        drawViewportOverlayScreenPrimitivesIfNeeded(
+            settings: settings,
+            viewProjectionMatrix: viewProjectionMatrix,
+            drawableSize: drawableSize,
+            encoder: encoder
+        )
+    }
+
+    private func drawViewportOverlayWorldLinesIfNeeded(
+        lines: [RendererOverlayLine3D],
+        frameUniforms: GPUFrameUniforms,
+        encoder: MTLRenderCommandEncoder
+    ) {
+        guard !lines.isEmpty, viewportGridPipeline != nil else { return }
+
+        let depthTestedVertices = makeViewportOverlayLineVertices(
+            lines: lines.filter { $0.depthMode == .depthTested }
+        )
+        drawViewportOverlayLineVertices(
+            depthTestedVertices,
+            frameUniforms: frameUniforms,
+            depthState: depthReadOnlyState,
+            encoder: encoder
+        )
+
+        let alwaysVisibleVertices = makeViewportOverlayLineVertices(
+            lines: lines.filter { $0.depthMode == .alwaysVisible }
+        )
+        drawViewportOverlayLineVertices(
+            alwaysVisibleVertices,
+            frameUniforms: frameUniforms,
+            depthState: depthAlwaysReadOnlyState,
+            encoder: encoder
+        )
+    }
+
+    private func makeViewportOverlayLineVertices(lines: [RendererOverlayLine3D]) -> [GPUViewportGridVertex] {
+        var vertices: [GPUViewportGridVertex] = []
+        vertices.reserveCapacity(lines.count * 2)
+
+        for line in lines {
+            let color = SIMD4<Float>(line.color.x, line.color.y, line.color.z, line.alpha)
+            vertices.append(GPUViewportGridVertex(
+                position: SIMD3<Float>(line.start.x, line.start.y, line.start.z),
+                color: color
+            ))
+            vertices.append(GPUViewportGridVertex(
+                position: SIMD3<Float>(line.end.x, line.end.y, line.end.z),
+                color: color
+            ))
+        }
+
+        return vertices
+    }
+
+    private func drawViewportOverlayLineVertices(
+        _ vertices: [GPUViewportGridVertex],
+        frameUniforms: GPUFrameUniforms,
+        depthState: MTLDepthStencilState?,
+        encoder: MTLRenderCommandEncoder
+    ) {
+        guard !vertices.isEmpty, let viewportGridPipeline else { return }
+
+        let byteCount = vertices.count * MemoryLayout<GPUViewportGridVertex>.stride
+        ensureViewportOverlayLineVertexBuffer(byteCount: byteCount)
+        guard let viewportOverlayLineVertexBuffer else { return }
+
+        vertices.withUnsafeBytes { bytes in
+            guard let source = bytes.baseAddress else { return }
+            memcpy(viewportOverlayLineVertexBuffer.contents(), source, byteCount)
+        }
+
+        var frameUniforms = frameUniforms
+        encoder.setRenderPipelineState(viewportGridPipeline)
+        encoder.setDepthStencilState(depthState)
+        encoder.setCullMode(.none)
+        encoder.setTriangleFillMode(.fill)
+        encoder.setVertexBuffer(viewportOverlayLineVertexBuffer, offset: 0, index: 0)
+        encoder.setVertexBytes(&frameUniforms, length: MemoryLayout<GPUFrameUniforms>.stride, index: 1)
+        encoder.drawPrimitives(type: .line, vertexStart: 0, vertexCount: vertices.count)
+    }
+
+    private func ensureViewportOverlayLineVertexBuffer(byteCount: Int) {
+        guard viewportOverlayLineVertexBuffer == nil || viewportOverlayLineVertexBufferLength < byteCount else { return }
+
+        viewportOverlayLineVertexBufferLength = max(byteCount, viewportOverlayLineVertexBufferLength * 2, 4096)
+        viewportOverlayLineVertexBuffer = device.makeBuffer(length: viewportOverlayLineVertexBufferLength, options: [])
+    }
+
+    private func drawViewportOverlayScreenPrimitivesIfNeeded(
+        settings: RendererViewportOverlaySettings,
+        viewProjectionMatrix: Matrix4x4,
+        drawableSize: CGSize,
+        encoder: MTLRenderCommandEncoder
+    ) {
+        guard (!settings.icons.isEmpty || !settings.screenLines.isEmpty),
               drawableSize.width > 0,
               drawableSize.height > 0,
               let viewportIconPipeline else {
             return
         }
 
-        let vertices = makeViewportIconVertices(
-            icons: settings.icons,
+        let vertices = makeViewportOverlayVertices(
+            settings: settings,
             viewProjectionMatrix: viewProjectionMatrix,
             drawableSize: drawableSize
         )
@@ -467,15 +573,15 @@ public final class MetalRenderer: @MainActor Renderer {
         viewportIconVertexBuffer = device.makeBuffer(length: viewportIconVertexBufferLength, options: [])
     }
 
-    private func makeViewportIconVertices(
-        icons: [RendererViewportIcon],
+    private func makeViewportOverlayVertices(
+        settings: RendererViewportOverlaySettings,
         viewProjectionMatrix: Matrix4x4,
         drawableSize: CGSize
     ) -> [GPUViewportIconVertex] {
         var vertices: [GPUViewportIconVertex] = []
-        vertices.reserveCapacity(icons.count * 64)
+        vertices.reserveCapacity(settings.icons.count * 64 + settings.screenLines.count * 6)
 
-        for icon in icons {
+        for icon in settings.icons {
             guard let screenPosition = project(
                 worldPosition: icon.worldPosition,
                 viewProjectionMatrix: viewProjectionMatrix,
@@ -487,6 +593,17 @@ public final class MetalRenderer: @MainActor Renderer {
             appendViewportIcon(
                 icon,
                 at: screenPosition,
+                drawableSize: drawableSize,
+                vertices: &vertices
+            )
+        }
+
+        for line in settings.screenLines {
+            appendLine(
+                from: SIMD2<Float>(line.start.x, line.start.y),
+                to: SIMD2<Float>(line.end.x, line.end.y),
+                color: SIMD4<Float>(line.color.x, line.color.y, line.color.z, line.alpha),
+                thicknessInPixels: line.thicknessInPixels,
                 drawableSize: drawableSize,
                 vertices: &vertices
             )
@@ -516,7 +633,7 @@ public final class MetalRenderer: @MainActor Renderer {
     }
 
     private func appendViewportIcon(
-        _ icon: RendererViewportIcon,
+        _ icon: RendererOverlayIcon,
         at center: SIMD2<Float>,
         drawableSize: CGSize,
         vertices: inout [GPUViewportIconVertex]
@@ -526,7 +643,7 @@ public final class MetalRenderer: @MainActor Renderer {
         let size = icon.sizeInPixels
         let half = size * 0.5
 
-        if icon.isSelected {
+        if icon.isHighlighted {
             appendCircle(
                 center: center,
                 radius: half + 6,
@@ -537,43 +654,11 @@ public final class MetalRenderer: @MainActor Renderer {
             )
         }
 
-        switch icon.kind {
+        switch icon.glyph {
         case .camera:
             appendCameraIcon(center: center, size: size, color: color, drawableSize: drawableSize, vertices: &vertices)
-        case .light, .directionalLight, .pointLight:
+        case .lightbulb:
             appendLightbulbIcon(center: center, size: size, color: color, drawableSize: drawableSize, vertices: &vertices)
-            if icon.kind == .directionalLight {
-                appendLine(
-                    from: center + SIMD2<Float>(half * 0.95, -half * 0.85),
-                    to: center + SIMD2<Float>(half * 1.4, -half * 1.3),
-                    color: color,
-                    drawableSize: drawableSize,
-                    vertices: &vertices
-                )
-                appendLine(
-                    from: center + SIMD2<Float>(half * 1.4, -half * 1.3),
-                    to: center + SIMD2<Float>(half * 1.12, -half * 1.28),
-                    color: color,
-                    drawableSize: drawableSize,
-                    vertices: &vertices
-                )
-                appendLine(
-                    from: center + SIMD2<Float>(half * 1.4, -half * 1.3),
-                    to: center + SIMD2<Float>(half * 1.38, -half * 1.02),
-                    color: color,
-                    drawableSize: drawableSize,
-                    vertices: &vertices
-                )
-            } else if icon.kind == .pointLight {
-                appendCircle(
-                    center: center,
-                    radius: half + 2,
-                    segments: 22,
-                    color: SIMD4<Float>(color.x, color.y, color.z, 0.45),
-                    drawableSize: drawableSize,
-                    vertices: &vertices
-                )
-            }
         }
     }
 
@@ -690,6 +775,7 @@ public final class MetalRenderer: @MainActor Renderer {
         from start: SIMD2<Float>,
         to end: SIMD2<Float>,
         color: SIMD4<Float>,
+        thicknessInPixels: Float = 2.3,
         drawableSize: CGSize,
         vertices: inout [GPUViewportIconVertex]
     ) {
@@ -698,7 +784,7 @@ public final class MetalRenderer: @MainActor Renderer {
         guard length > 0.0001 else { return }
 
         let normal = SIMD2<Float>(-delta.y, delta.x) / length
-        let halfThickness: Float = 1.15
+        let halfThickness = max(0.5, thicknessInPixels * 0.5)
         let offset = normal * halfThickness
         appendQuad(
             start - offset,

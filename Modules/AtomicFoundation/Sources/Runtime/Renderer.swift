@@ -310,7 +310,7 @@ public protocol Renderer: AnyObject {
     var toneMappingMode: RendererToneMappingMode { get set }
     var shadowSettings: RendererShadowSettings { get set }
     var viewportGrid: RendererViewportGridSettings? { get set }
-    var viewportGizmos: RendererViewportGizmoSettings? { get set }
+    var viewportOverlays: RendererViewportOverlaySettings? { get set }
     var stats: RendererStats { get }
     
     func attachTo(view: MTKView) throws
@@ -351,7 +351,7 @@ public extension Renderer {
         set {}
     }
 
-    var viewportGizmos: RendererViewportGizmoSettings? {
+    var viewportOverlays: RendererViewportOverlaySettings? {
         get { nil }
         set {}
     }

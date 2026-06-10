@@ -40,27 +40,28 @@ struct AtomicEditorTests {
     }
 
     @MainActor
-    @Test("Editor viewport submits renderer gizmo icons for non-mesh scene nodes")
-    func editorViewportSubmitsRendererGizmoIconsForNonMeshSceneNodes() throws {
+    @Test("Editor viewport submits renderer overlay icons for non-mesh scene nodes")
+    func editorViewportSubmitsRendererOverlayIconsForNonMeshSceneNodes() throws {
         let scene = Scene()
         let lightNode = scene.addLight(name: "Ambient Light", type: .ambient, position: Vector3(0, 0, 0))
         let renderer = try #require(CapturingEditorRenderer())
         let controls = try #require(EditorViewportSceneSupport.addViewportControls(to: scene, renderer: renderer))
 
-        controls.sceneHelpers.syncHelpers()
         controls.gizmos.syncGizmos()
 
-        let icon = try #require(renderer.viewportGizmos?.icons.first)
+        let icon = try #require(renderer.viewportOverlays?.icons.first)
+        let lines = renderer.viewportOverlays?.lines3D ?? []
 
-        #expect(icon.kind == .light)
+        #expect(icon.glyph == .lightbulb)
         #expect(icon.worldPosition == lightNode.worldPosition)
-        #expect(icon.isSelected == false)
+        #expect(icon.isHighlighted == false)
+        #expect(lines.isEmpty)
         #expect(!scene.root.children.contains { $0.name == "Editor View Helpers" })
     }
 
     @MainActor
-    @Test("Editor viewport gizmo icons can pick light nodes without mesh components")
-    func editorViewportGizmoIconsCanPickLightNodesWithoutMeshComponents() throws {
+    @Test("Editor viewport overlay icons can pick light nodes without mesh components")
+    func editorViewportOverlayIconsCanPickLightNodesWithoutMeshComponents() throws {
         let scene = Scene()
         let lightNode = scene.addLight(name: "Ambient Light", type: .ambient, position: Vector3(0, 0, 0))
         let renderer = try #require(CapturingEditorRenderer())
@@ -79,6 +80,24 @@ struct AtomicEditorTests {
         )
 
         #expect(pickedNode === lightNode)
+    }
+
+    @MainActor
+    @Test("Editor viewport submits line overlays for camera and light visual aids")
+    func editorViewportSubmitsLineOverlaysForCameraAndLightVisualAids() throws {
+        let scene = Scene()
+        _ = scene.addCamera(name: "Scene Camera", position: Vector3(0, 1, 3))
+        _ = scene.addLight(name: "Directional Light", type: .directional, position: Vector3(0, 2, 0))
+        _ = scene.addLight(name: "Point Light", type: .point, range: 2, position: Vector3(1, 1, 0))
+        let renderer = try #require(CapturingEditorRenderer())
+        let controls = try #require(EditorViewportSceneSupport.addViewportControls(to: scene, renderer: renderer))
+
+        controls.gizmos.syncGizmos()
+
+        let overlays = try #require(renderer.viewportOverlays)
+        #expect(overlays.icons.count == 3)
+        #expect(overlays.lines3D.count > 0)
+        #expect(!scene.root.children.contains { $0.name == "Editor View Helpers" })
     }
 
     @MainActor
@@ -172,7 +191,7 @@ struct AtomicEditorTests {
 private final class CapturingEditorRenderer: Renderer {
     let device: MTLDevice
     var isWireframeModeEnabled = false
-    var viewportGizmos: RendererViewportGizmoSettings?
+    var viewportOverlays: RendererViewportOverlaySettings?
 
     init?() {
         guard let device = MTLCreateSystemDefaultDevice() else { return nil }
