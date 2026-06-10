@@ -5,27 +5,47 @@ import AppKit
 #endif
 
 public struct InputCaptureView: View {
-    public init() {}
+    private let onSecondaryClick: ((PointerClick) -> Void)?
+
+    public init(onSecondaryClick: ((PointerClick) -> Void)? = nil) {
+        self.onSecondaryClick = onSecondaryClick
+    }
 
     public var body: some View {
-        PlatformInputCaptureView()
+        PlatformInputCaptureView(onSecondaryClick: onSecondaryClick)
     }
 }
 
 #if os(macOS)
 private struct PlatformInputCaptureView: NSViewRepresentable {
+    let onSecondaryClick: ((PointerClick) -> Void)?
+
     func makeNSView(context: Context) -> NSView {
-        InputCaptureNSView()
+        InputCaptureNSView(onSecondaryClick: onSecondaryClick)
     }
 
-    func updateNSView(_ nsView: NSView, context: Context) {}
+    func updateNSView(_ nsView: NSView, context: Context) {
+        (nsView as? InputCaptureNSView)?.onSecondaryClick = onSecondaryClick
+    }
 }
 
 private final class InputCaptureNSView: NSView {
     private var leftMouseDownPoint: CGPoint?
+    private var rightMouseDownPoint: CGPoint?
     private var lastLeftDragPoint: CGPoint?
     private var lastRightDragPoint: CGPoint?
     private var didDragLeftMouse = false
+    private var didDragRightMouse = false
+    var onSecondaryClick: ((PointerClick) -> Void)?
+
+    init(onSecondaryClick: ((PointerClick) -> Void)?) {
+        self.onSecondaryClick = onSecondaryClick
+        super.init(frame: .zero)
+    }
+
+    required init?(coder: NSCoder) {
+        super.init(coder: coder)
+    }
 
     override var acceptsFirstResponder: Bool { true }
 
@@ -67,7 +87,9 @@ private final class InputCaptureNSView: NSView {
 
     override func rightMouseDown(with event: NSEvent) {
         let point = convert(event.locationInWindow, from: nil)
+        rightMouseDownPoint = point
         lastRightDragPoint = point
+        didDragRightMouse = false
         Input.shared.resetTransientState()
         updatePointerPosition(point)
         Input.shared.setRightMouseButtonPressed(true)
@@ -75,9 +97,16 @@ private final class InputCaptureNSView: NSView {
     }
 
     override func rightMouseUp(with event: NSEvent) {
-        updatePointerPosition(convert(event.locationInWindow, from: nil))
+        let point = convert(event.locationInWindow, from: nil)
+        updatePointerPosition(point)
         Input.shared.setRightMouseButtonPressed(false)
+        if !didDragRightMouse {
+            let pointer = pointerPosition(from: point)
+            onSecondaryClick?(PointerClick(position: pointer.position, viewportSize: pointer.viewportSize))
+        }
+        rightMouseDownPoint = nil
         lastRightDragPoint = nil
+        didDragRightMouse = false
     }
 
     override func mouseMoved(with event: NSEvent) {
@@ -105,6 +134,9 @@ private final class InputCaptureNSView: NSView {
         guard window?.isKeyWindow == true else { return }
         let point = convert(event.locationInWindow, from: nil)
         updatePointerPosition(point)
+        if let rightMouseDownPoint, distanceSquared(from: rightMouseDownPoint, to: point) > 16 {
+            didDragRightMouse = true
+        }
         let delta = pointerDelta(from: lastRightDragPoint, to: point)
         lastRightDragPoint = point
         AtomicInputDiagnostics.log(
@@ -155,6 +187,8 @@ private final class InputCaptureNSView: NSView {
 }
 #else
 private struct PlatformInputCaptureView: View {
+    let onSecondaryClick: ((PointerClick) -> Void)?
+
     var body: some View {
         Color.clear
     }
