@@ -62,16 +62,38 @@ struct AtomicEditor: App {
                 Divider()
 
                 Menu("Create") {
-                    Button("Cube") {
-                        appState.workspaceCommandCenter.dispatch(.createPrimitive(.cube))
+                    Section("Primitives") {
+                        Button("Cube") {
+                            appState.workspaceCommandCenter.dispatch(.createSceneObject(.cube))
+                        }
+
+                        Button("Sphere") {
+                            appState.workspaceCommandCenter.dispatch(.createSceneObject(.sphere))
+                        }
+
+                        Button("Plane") {
+                            appState.workspaceCommandCenter.dispatch(.createSceneObject(.plane))
+                        }
                     }
 
-                    Button("Sphere") {
-                        appState.workspaceCommandCenter.dispatch(.createPrimitive(.sphere))
+                    Section("Cameras") {
+                        Button("Camera") {
+                            appState.workspaceCommandCenter.dispatch(.createSceneObject(.camera))
+                        }
                     }
 
-                    Button("Plane") {
-                        appState.workspaceCommandCenter.dispatch(.createPrimitive(.plane))
+                    Section("Lights") {
+                        Button("Ambient Light") {
+                            appState.workspaceCommandCenter.dispatch(.createSceneObject(.ambientLight))
+                        }
+
+                        Button("Directional Light") {
+                            appState.workspaceCommandCenter.dispatch(.createSceneObject(.directionalLight))
+                        }
+
+                        Button("Point Light") {
+                            appState.workspaceCommandCenter.dispatch(.createSceneObject(.pointLight))
+                        }
                     }
                 }
                 .disabled(appState.projectSession == nil)
