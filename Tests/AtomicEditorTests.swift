@@ -39,20 +39,27 @@ struct AtomicEditorTests {
     }
 
     @MainActor
-    @Test("Editor viewport creates visible helpers for ambient light nodes")
-    func editorViewportCreatesVisibleHelpersForAmbientLightNodes() throws {
+    @Test("Editor viewport creates overlay icons for ambient light nodes")
+    func editorViewportCreatesOverlayIconsForAmbientLightNodes() throws {
         let scene = Scene()
-        _ = scene.addLight(name: "Ambient Light", type: .ambient, position: Vector3(0, 0, 0))
+        let lightNode = scene.addLight(name: "Ambient Light", type: .ambient, position: Vector3(0, 0, 0))
         let controls = try #require(EditorViewportSceneSupport.addViewportControls(to: scene))
 
         controls.sceneHelpers.syncHelpers()
 
-        let helperRoot = try #require(scene.root.children.first { $0.name == "Editor View Helpers" })
-        let helper = try #require(helperRoot.children.first { $0.name == "Editor Helper: Ambient Light" })
-        let icon = try #require(helper.children.first { $0.name == "Light Icon" })
+        let icons = EditorViewportIconProvider.lightIcons(
+            controls: controls,
+            viewportSize: CGSize(width: 800, height: 800)
+        )
+        let icon = try #require(icons.first)
 
-        #expect(icon.position.y > 0)
-        #expect(icon.getComponent(MeshComponent.self)?.isSelectable == false)
+        #expect(icon.node === lightNode)
+        #expect(icon.systemImage == "lightbulb")
+        #expect(icon.position.x >= 0)
+        #expect(icon.position.x <= 800)
+        #expect(icon.position.y >= 0)
+        #expect(icon.position.y <= 800)
+        #expect(!scene.root.children.contains { $0.name == "Editor View Helpers" })
     }
 
     @MainActor
