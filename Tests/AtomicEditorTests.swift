@@ -39,6 +39,23 @@ struct AtomicEditorTests {
     }
 
     @MainActor
+    @Test("Editor viewport creates visible helpers for ambient light nodes")
+    func editorViewportCreatesVisibleHelpersForAmbientLightNodes() throws {
+        let scene = Scene()
+        _ = scene.addLight(name: "Ambient Light", type: .ambient, position: Vector3(0, 0, 0))
+        let controls = try #require(EditorViewportSceneSupport.addViewportControls(to: scene))
+
+        controls.sceneHelpers.syncHelpers()
+
+        let helperRoot = try #require(scene.root.children.first { $0.name == "Editor View Helpers" })
+        let helper = try #require(helperRoot.children.first { $0.name == "Editor Helper: Ambient Light" })
+        let icon = try #require(helper.children.first { $0.name == "Light Icon" })
+
+        #expect(icon.position.y > 0)
+        #expect(icon.getComponent(MeshComponent.self)?.isSelectable == false)
+    }
+
+    @MainActor
     @Test("Editor app state tracks dirty state around active project saves")
     func editorAppStateTracksDirtyStateAroundActiveProjectSaves() throws {
         let tempDirectory = try TemporaryEditorDirectory()
