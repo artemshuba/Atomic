@@ -23,6 +23,11 @@ struct GPUViewportGridVertex {
     var color: SIMD4<Float>
 }
 
+struct GPUViewportIconVertex {
+    var position: SIMD2<Float>
+    var color: SIMD4<Float>
+}
+
 struct GPULight {
     var positionAndType: SIMD4<Float>
     var directionAndRange: SIMD4<Float>

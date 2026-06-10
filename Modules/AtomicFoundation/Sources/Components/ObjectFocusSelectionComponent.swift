@@ -18,6 +18,7 @@ public final class ObjectFocusSelectionComponent: Component {
     public var materialHighlightMode: MaterialHighlightMode
     public var showsBoundsHighlight: Bool
     public var boundsHighlightLineWidth: Float
+    public var viewportPickHandler: ((PointerClick, Node) -> Node?)?
 
     private var originalMaterial: (node: Node, material: (any Material)?)?
     private weak var boundsHighlightNode: Node?
@@ -49,6 +50,11 @@ public final class ObjectFocusSelectionComponent: Component {
 
         guard let cameraNode = node,
               let sceneRoot else {
+            return
+        }
+
+        if let pickedNode = viewportPickHandler?(click, cameraNode) {
+            select(node: pickedNode)
             return
         }
 

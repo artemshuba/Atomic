@@ -87,6 +87,29 @@ fragment float4 f_viewport_grid(ViewportGridOut in [[stage_in]]) {
     return in.color;
 }
 
+struct ViewportIconVertex {
+    float2 position;
+    float4 color;
+};
+
+struct ViewportIconOut {
+    float4 position [[position]];
+    float4 color;
+};
+
+vertex ViewportIconOut v_viewport_icon(uint vertexID [[vertex_id]],
+                                       const device ViewportIconVertex* vertices [[buffer(0)]]) {
+    ViewportIconVertex iconVertex = vertices[vertexID];
+    ViewportIconOut out;
+    out.position = float4(iconVertex.position, 0.0, 1.0);
+    out.color = iconVertex.color;
+    return out;
+}
+
+fragment float4 f_viewport_icon(ViewportIconOut in [[stage_in]]) {
+    return in.color;
+}
+
 struct MaterialUniforms {
     float4 color;
     float4 flags; // x=hasDiffuse, y=hasSpecular, z=hasNormal, w=lightingEnabled

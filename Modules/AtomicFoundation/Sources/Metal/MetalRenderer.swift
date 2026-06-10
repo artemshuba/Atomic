@@ -24,6 +24,7 @@ public final class MetalRenderer: @MainActor Renderer {
     public var exposure: Float
     public var toneMappingMode: RendererToneMappingMode
     public var viewportGrid: RendererViewportGridSettings?
+    public var viewportGizmos: RendererViewportGizmoSettings?
     public var shadowSettings: RendererShadowSettings {
         didSet {
             let previousMapSize = oldValue.mapSize
@@ -42,14 +43,18 @@ public final class MetalRenderer: @MainActor Renderer {
     
     private var pipeline: MTLRenderPipelineState?
     private var viewportGridPipeline: MTLRenderPipelineState?
+    private var viewportIconPipeline: MTLRenderPipelineState?
     private var depthState: MTLDepthStencilState?
     private var depthReadOnlyState: MTLDepthStencilState?
+    private var depthAlwaysReadOnlyState: MTLDepthStencilState?
     private var depthTexture: MTLTexture?
     private var defaultSamplerState: MTLSamplerState?
     private var shadowSamplerState: MTLSamplerState?
     private var viewportGridVertexBuffer: MTLBuffer?
     private var viewportGridVertexCount = 0
     private var viewportGridBufferSettings: RendererViewportGridSettings?
+    private var viewportIconVertexBuffer: MTLBuffer?
+    private var viewportIconVertexBufferLength = 0
     
     private weak var view: MTKView?
     private var time: Float = 0.0
@@ -71,6 +76,7 @@ public final class MetalRenderer: @MainActor Renderer {
         self.exposure = configuration.exposure
         self.toneMappingMode = configuration.toneMappingMode
         self.viewportGrid = nil
+        self.viewportGizmos = nil
         self.shadowSettings = configuration.shadowSettings.sanitized()
         self.sceneRenderCollector = SceneRenderCollector(maxLights: Self.maxLights)
         self.resourceCache = MetalResourceCache(device: device)
@@ -85,9 +91,11 @@ public final class MetalRenderer: @MainActor Renderer {
         let lib = try device.makeDefaultLibrary(bundle: .module)
         pipeline = try MetalPipelineFactory.makeForwardPipelineState(device: device, library: lib, view: view)
         viewportGridPipeline = try MetalPipelineFactory.makeViewportGridPipelineState(device: device, library: lib, view: view)
+        viewportIconPipeline = try MetalPipelineFactory.makeViewportIconPipelineState(device: device, library: lib, view: view)
         try shadowPass.configure(library: lib)
         depthState = MetalPipelineFactory.makeDepthState(device: device)
         depthReadOnlyState = MetalPipelineFactory.makeDepthReadOnlyState(device: device)
+        depthAlwaysReadOnlyState = MetalPipelineFactory.makeDepthAlwaysReadOnlyState(device: device)
         defaultSamplerState = MetalPipelineFactory.makeDefaultSamplerState(device: device)
         shadowSamplerState = MetalPipelineFactory.makeShadowSamplerState(device: device)
         resizeDepthTexture(to: view.drawableSize)
@@ -157,9 +165,8 @@ public final class MetalRenderer: @MainActor Renderer {
         // Update time
         time += 0.01 // Simple increment per frame
         
-        let p = camera.projectionMatrix.metalSIMD
-        let v = camera.viewMatrix.metalSIMD
-        let vp = p * v
+        let viewProjectionMatrix = camera.projectionMatrix * camera.viewMatrix
+        let vp = viewProjectionMatrix.metalSIMD
         let cameraPosition = cameraNode.worldPosition
         let submission = sceneRenderCollector.collect(scene: scene, camera: camera)
         frameStats.visitedNodeCount = submission.visitedNodeCount
@@ -268,6 +275,11 @@ public final class MetalRenderer: @MainActor Renderer {
         }
 
         drawViewportGridIfNeeded(frameUniforms: frameU, encoder: enc)
+        drawViewportGizmosIfNeeded(
+            viewProjectionMatrix: viewProjectionMatrix,
+            drawableSize: view?.drawableSize ?? .zero,
+            encoder: enc
+        )
 
         resourceCache.pruneMeshBufferCache(retaining: submission.activeMeshIDs)
 
@@ -408,6 +420,318 @@ public final class MetalRenderer: @MainActor Renderer {
     ) {
         vertices.append(GPUViewportGridVertex(position: start, color: color))
         vertices.append(GPUViewportGridVertex(position: end, color: color))
+    }
+
+    private func drawViewportGizmosIfNeeded(
+        viewProjectionMatrix: Matrix4x4,
+        drawableSize: CGSize,
+        encoder: MTLRenderCommandEncoder
+    ) {
+        guard let settings = viewportGizmos,
+              settings.isEnabled,
+              !settings.icons.isEmpty,
+              drawableSize.width > 0,
+              drawableSize.height > 0,
+              let viewportIconPipeline else {
+            return
+        }
+
+        let vertices = makeViewportIconVertices(
+            icons: settings.icons,
+            viewProjectionMatrix: viewProjectionMatrix,
+            drawableSize: drawableSize
+        )
+        guard !vertices.isEmpty else { return }
+
+        let byteCount = vertices.count * MemoryLayout<GPUViewportIconVertex>.stride
+        ensureViewportIconVertexBuffer(byteCount: byteCount)
+        guard let viewportIconVertexBuffer else { return }
+
+        vertices.withUnsafeBytes { bytes in
+            guard let source = bytes.baseAddress else { return }
+            memcpy(viewportIconVertexBuffer.contents(), source, byteCount)
+        }
+
+        encoder.setRenderPipelineState(viewportIconPipeline)
+        encoder.setDepthStencilState(depthAlwaysReadOnlyState)
+        encoder.setCullMode(.none)
+        encoder.setTriangleFillMode(.fill)
+        encoder.setVertexBuffer(viewportIconVertexBuffer, offset: 0, index: 0)
+        encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: vertices.count)
+    }
+
+    private func ensureViewportIconVertexBuffer(byteCount: Int) {
+        guard viewportIconVertexBuffer == nil || viewportIconVertexBufferLength < byteCount else { return }
+
+        viewportIconVertexBufferLength = max(byteCount, viewportIconVertexBufferLength * 2, 4096)
+        viewportIconVertexBuffer = device.makeBuffer(length: viewportIconVertexBufferLength, options: [])
+    }
+
+    private func makeViewportIconVertices(
+        icons: [RendererViewportIcon],
+        viewProjectionMatrix: Matrix4x4,
+        drawableSize: CGSize
+    ) -> [GPUViewportIconVertex] {
+        var vertices: [GPUViewportIconVertex] = []
+        vertices.reserveCapacity(icons.count * 64)
+
+        for icon in icons {
+            guard let screenPosition = project(
+                worldPosition: icon.worldPosition,
+                viewProjectionMatrix: viewProjectionMatrix,
+                drawableSize: drawableSize
+            ) else {
+                continue
+            }
+
+            appendViewportIcon(
+                icon,
+                at: screenPosition,
+                drawableSize: drawableSize,
+                vertices: &vertices
+            )
+        }
+
+        return vertices
+    }
+
+    private func project(
+        worldPosition: Vector3,
+        viewProjectionMatrix: Matrix4x4,
+        drawableSize: CGSize
+    ) -> SIMD2<Float>? {
+        let clip = viewProjectionMatrix * Vector4(worldPosition.x, worldPosition.y, worldPosition.z, 1)
+        guard clip.w > 0.000001 else { return nil }
+
+        let ndcX = clip.x / clip.w
+        let ndcY = clip.y / clip.w
+        guard ndcX >= -1.05, ndcX <= 1.05, ndcY >= -1.05, ndcY <= 1.05 else {
+            return nil
+        }
+
+        return SIMD2<Float>(
+            (ndcX + 1) * 0.5 * Float(drawableSize.width),
+            (1 - ndcY) * 0.5 * Float(drawableSize.height)
+        )
+    }
+
+    private func appendViewportIcon(
+        _ icon: RendererViewportIcon,
+        at center: SIMD2<Float>,
+        drawableSize: CGSize,
+        vertices: inout [GPUViewportIconVertex]
+    ) {
+        let color = SIMD4<Float>(icon.color.x, icon.color.y, icon.color.z, 0.95)
+        let selectedColor = SIMD4<Float>(1, 1, 1, 0.92)
+        let size = icon.sizeInPixels
+        let half = size * 0.5
+
+        if icon.isSelected {
+            appendCircle(
+                center: center,
+                radius: half + 6,
+                segments: 28,
+                color: selectedColor,
+                drawableSize: drawableSize,
+                vertices: &vertices
+            )
+        }
+
+        switch icon.kind {
+        case .camera:
+            appendCameraIcon(center: center, size: size, color: color, drawableSize: drawableSize, vertices: &vertices)
+        case .light, .directionalLight, .pointLight:
+            appendLightbulbIcon(center: center, size: size, color: color, drawableSize: drawableSize, vertices: &vertices)
+            if icon.kind == .directionalLight {
+                appendLine(
+                    from: center + SIMD2<Float>(half * 0.95, -half * 0.85),
+                    to: center + SIMD2<Float>(half * 1.4, -half * 1.3),
+                    color: color,
+                    drawableSize: drawableSize,
+                    vertices: &vertices
+                )
+                appendLine(
+                    from: center + SIMD2<Float>(half * 1.4, -half * 1.3),
+                    to: center + SIMD2<Float>(half * 1.12, -half * 1.28),
+                    color: color,
+                    drawableSize: drawableSize,
+                    vertices: &vertices
+                )
+                appendLine(
+                    from: center + SIMD2<Float>(half * 1.4, -half * 1.3),
+                    to: center + SIMD2<Float>(half * 1.38, -half * 1.02),
+                    color: color,
+                    drawableSize: drawableSize,
+                    vertices: &vertices
+                )
+            } else if icon.kind == .pointLight {
+                appendCircle(
+                    center: center,
+                    radius: half + 2,
+                    segments: 22,
+                    color: SIMD4<Float>(color.x, color.y, color.z, 0.45),
+                    drawableSize: drawableSize,
+                    vertices: &vertices
+                )
+            }
+        }
+    }
+
+    private func appendCameraIcon(
+        center: SIMD2<Float>,
+        size: Float,
+        color: SIMD4<Float>,
+        drawableSize: CGSize,
+        vertices: inout [GPUViewportIconVertex]
+    ) {
+        let half = size * 0.5
+        let left = center.x - half * 0.65
+        let right = center.x + half * 0.28
+        let top = center.y - half * 0.35
+        let bottom = center.y + half * 0.35
+        let lensTip = center + SIMD2<Float>(half * 0.78, 0)
+
+        appendPolyline(
+            [
+                SIMD2<Float>(left, top),
+                SIMD2<Float>(right, top),
+                SIMD2<Float>(right, bottom),
+                SIMD2<Float>(left, bottom),
+                SIMD2<Float>(left, top)
+            ],
+            color: color,
+            drawableSize: drawableSize,
+            vertices: &vertices
+        )
+        appendLine(from: SIMD2<Float>(right, top), to: lensTip, color: color, drawableSize: drawableSize, vertices: &vertices)
+        appendLine(from: lensTip, to: SIMD2<Float>(right, bottom), color: color, drawableSize: drawableSize, vertices: &vertices)
+        appendLine(from: center + SIMD2<Float>(-half * 0.35, -half * 0.35), to: center + SIMD2<Float>(-half * 0.15, -half * 0.65), color: color, drawableSize: drawableSize, vertices: &vertices)
+        appendLine(from: center + SIMD2<Float>(-half * 0.05, -half * 0.35), to: center + SIMD2<Float>(half * 0.15, -half * 0.65), color: color, drawableSize: drawableSize, vertices: &vertices)
+    }
+
+    private func appendLightbulbIcon(
+        center: SIMD2<Float>,
+        size: Float,
+        color: SIMD4<Float>,
+        drawableSize: CGSize,
+        vertices: inout [GPUViewportIconVertex]
+    ) {
+        let half = size * 0.5
+        appendCircle(
+            center: center + SIMD2<Float>(0, -half * 0.12),
+            radius: half * 0.42,
+            segments: 22,
+            color: color,
+            drawableSize: drawableSize,
+            vertices: &vertices
+        )
+        appendPolyline(
+            [
+                center + SIMD2<Float>(-half * 0.22, half * 0.28),
+                center + SIMD2<Float>(half * 0.22, half * 0.28),
+                center + SIMD2<Float>(half * 0.16, half * 0.56),
+                center + SIMD2<Float>(-half * 0.16, half * 0.56),
+                center + SIMD2<Float>(-half * 0.22, half * 0.28)
+            ],
+            color: color,
+            drawableSize: drawableSize,
+            vertices: &vertices
+        )
+
+        let rayInner = half * 0.62
+        let rayOuter = half * 0.86
+        for angle in stride(from: Float.pi * 0.05, through: Float.pi * 0.95, by: Float.pi / 5) {
+            let direction = SIMD2<Float>(cos(angle), -sin(angle))
+            appendLine(
+                from: center + direction * rayInner,
+                to: center + direction * rayOuter,
+                color: color,
+                drawableSize: drawableSize,
+                vertices: &vertices
+            )
+        }
+    }
+
+    private func appendCircle(
+        center: SIMD2<Float>,
+        radius: Float,
+        segments: Int,
+        color: SIMD4<Float>,
+        drawableSize: CGSize,
+        vertices: inout [GPUViewportIconVertex]
+    ) {
+        guard segments >= 3 else { return }
+        for index in 0..<segments {
+            let a0 = Float(index) / Float(segments) * Float.pi * 2
+            let a1 = Float(index + 1) / Float(segments) * Float.pi * 2
+            appendLine(
+                from: center + SIMD2<Float>(cos(a0), sin(a0)) * radius,
+                to: center + SIMD2<Float>(cos(a1), sin(a1)) * radius,
+                color: color,
+                drawableSize: drawableSize,
+                vertices: &vertices
+            )
+        }
+    }
+
+    private func appendPolyline(
+        _ points: [SIMD2<Float>],
+        color: SIMD4<Float>,
+        drawableSize: CGSize,
+        vertices: inout [GPUViewportIconVertex]
+    ) {
+        guard points.count >= 2 else { return }
+        for index in 0..<(points.count - 1) {
+            appendLine(from: points[index], to: points[index + 1], color: color, drawableSize: drawableSize, vertices: &vertices)
+        }
+    }
+
+    private func appendLine(
+        from start: SIMD2<Float>,
+        to end: SIMD2<Float>,
+        color: SIMD4<Float>,
+        drawableSize: CGSize,
+        vertices: inout [GPUViewportIconVertex]
+    ) {
+        let delta = end - start
+        let length = simd_length(delta)
+        guard length > 0.0001 else { return }
+
+        let normal = SIMD2<Float>(-delta.y, delta.x) / length
+        let halfThickness: Float = 1.15
+        let offset = normal * halfThickness
+        appendQuad(
+            start - offset,
+            start + offset,
+            end + offset,
+            end - offset,
+            color: color,
+            drawableSize: drawableSize,
+            vertices: &vertices
+        )
+    }
+
+    private func appendQuad(
+        _ p0: SIMD2<Float>,
+        _ p1: SIMD2<Float>,
+        _ p2: SIMD2<Float>,
+        _ p3: SIMD2<Float>,
+        color: SIMD4<Float>,
+        drawableSize: CGSize,
+        vertices: inout [GPUViewportIconVertex]
+    ) {
+        let v0 = GPUViewportIconVertex(position: normalizedDevicePosition(from: p0, drawableSize: drawableSize), color: color)
+        let v1 = GPUViewportIconVertex(position: normalizedDevicePosition(from: p1, drawableSize: drawableSize), color: color)
+        let v2 = GPUViewportIconVertex(position: normalizedDevicePosition(from: p2, drawableSize: drawableSize), color: color)
+        let v3 = GPUViewportIconVertex(position: normalizedDevicePosition(from: p3, drawableSize: drawableSize), color: color)
+        vertices.append(contentsOf: [v0, v1, v2, v0, v2, v3])
+    }
+
+    private func normalizedDevicePosition(from screenPosition: SIMD2<Float>, drawableSize: CGSize) -> SIMD2<Float> {
+        SIMD2<Float>(
+            screenPosition.x / max(Float(drawableSize.width), 1) * 2 - 1,
+            1 - screenPosition.y / max(Float(drawableSize.height), 1) * 2
+        )
     }
 
     private func clearColor(for background: SceneBackground) -> MTLClearColor {

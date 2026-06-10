@@ -1,4 +1,5 @@
 import Foundation
+import MetalKit
 import Testing
 import AtomicFoundation
 @testable import AtomicEditor
@@ -39,27 +40,45 @@ struct AtomicEditorTests {
     }
 
     @MainActor
-    @Test("Editor viewport creates overlay icons for ambient light nodes")
-    func editorViewportCreatesOverlayIconsForAmbientLightNodes() throws {
+    @Test("Editor viewport submits renderer gizmo icons for non-mesh scene nodes")
+    func editorViewportSubmitsRendererGizmoIconsForNonMeshSceneNodes() throws {
         let scene = Scene()
         let lightNode = scene.addLight(name: "Ambient Light", type: .ambient, position: Vector3(0, 0, 0))
-        let controls = try #require(EditorViewportSceneSupport.addViewportControls(to: scene))
+        let renderer = try #require(CapturingEditorRenderer())
+        let controls = try #require(EditorViewportSceneSupport.addViewportControls(to: scene, renderer: renderer))
 
         controls.sceneHelpers.syncHelpers()
+        controls.gizmos.syncGizmos()
 
-        let icons = EditorViewportIconProvider.lightIcons(
-            controls: controls,
-            viewportSize: CGSize(width: 800, height: 800)
-        )
-        let icon = try #require(icons.first)
+        let icon = try #require(renderer.viewportGizmos?.icons.first)
 
-        #expect(icon.node === lightNode)
-        #expect(icon.systemImage == "lightbulb")
-        #expect(icon.position.x >= 0)
-        #expect(icon.position.x <= 800)
-        #expect(icon.position.y >= 0)
-        #expect(icon.position.y <= 800)
+        #expect(icon.kind == .light)
+        #expect(icon.worldPosition == lightNode.worldPosition)
+        #expect(icon.isSelected == false)
         #expect(!scene.root.children.contains { $0.name == "Editor View Helpers" })
+    }
+
+    @MainActor
+    @Test("Editor viewport gizmo icons can pick light nodes without mesh components")
+    func editorViewportGizmoIconsCanPickLightNodesWithoutMeshComponents() throws {
+        let scene = Scene()
+        let lightNode = scene.addLight(name: "Ambient Light", type: .ambient, position: Vector3(0, 0, 0))
+        let renderer = try #require(CapturingEditorRenderer())
+        let controls = try #require(EditorViewportSceneSupport.addViewportControls(to: scene, renderer: renderer))
+        let camera = try #require(controls.cameraNode.getComponent(CameraComponent.self))
+        let viewportSize = Vector2(800, 800)
+        let projected = try #require(EditorViewportGizmoComponent.project(
+            worldPosition: lightNode.worldPosition,
+            viewProjectionMatrix: camera.projectionMatrix * camera.viewMatrix,
+            viewportSize: viewportSize
+        ))
+
+        let pickedNode = controls.gizmos.pickNode(
+            at: PointerClick(position: projected, viewportSize: viewportSize),
+            cameraNode: controls.cameraNode
+        )
+
+        #expect(pickedNode === lightNode)
     }
 
     @MainActor
@@ -147,6 +166,22 @@ struct AtomicEditorTests {
 
         #expect(appState.projectRestoreStore.load() == nil)
     }
+}
+
+@MainActor
+private final class CapturingEditorRenderer: Renderer {
+    let device: MTLDevice
+    var isWireframeModeEnabled = false
+    var viewportGizmos: RendererViewportGizmoSettings?
+
+    init?() {
+        guard let device = MTLCreateSystemDefaultDevice() else { return nil }
+        self.device = device
+    }
+
+    func attachTo(view: MTKView) throws {}
+    func updateDrawableSize(to size: CGSize) {}
+    func render(scene: Scene) {}
 }
 
 private struct TemporaryEditorDirectory {
