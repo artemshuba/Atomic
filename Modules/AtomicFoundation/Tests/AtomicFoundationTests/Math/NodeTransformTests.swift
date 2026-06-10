@@ -78,6 +78,41 @@ final class NodeTransformTests: XCTestCase {
     }
 
     @MainActor
+    func testInsertChildReordersWithinSameParent() {
+        let parent = Node(name: "Parent")
+        let first = Node(name: "First")
+        let second = Node(name: "Second")
+        let third = Node(name: "Third")
+        parent.addChild(first)
+        parent.addChild(second)
+        parent.addChild(third)
+
+        parent.insertChild(third, at: 0)
+
+        XCTAssertTrue(parent.children[0] === third)
+        XCTAssertTrue(parent.children[1] === first)
+        XCTAssertTrue(parent.children[2] === second)
+        XCTAssertTrue(third.parent === parent)
+    }
+
+    @MainActor
+    func testAddChildRejectsHierarchyCycles() {
+        let parent = Node(name: "Parent")
+        let child = Node(name: "Child")
+        let grandchild = Node(name: "Grandchild")
+        parent.addChild(child)
+        child.addChild(grandchild)
+
+        grandchild.addChild(parent)
+
+        XCTAssertNil(parent.parent)
+        XCTAssertTrue(child.parent === parent)
+        XCTAssertTrue(grandchild.parent === child)
+        XCTAssertTrue(parent.children.contains { $0 === child })
+        XCTAssertFalse(grandchild.children.contains { $0 === parent })
+    }
+
+    @MainActor
     func testWorldNormalMatrixUpdatesWhenScaleChanges() {
         let node = Node(name: "Scaled")
         node.scale = Vector3(2, 1, 1)

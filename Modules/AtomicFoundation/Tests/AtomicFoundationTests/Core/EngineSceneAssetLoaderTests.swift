@@ -179,6 +179,31 @@ final class EngineSceneAssetLoaderTests: XCTestCase {
         XCTAssertEqual(seat.worldPosition.y, 0.5, accuracy: 0.001)
     }
 
+    func testLoadsAndAssemblesCameraAndLightComponentsInsideSceneNodes() async throws {
+        let sceneAsset = try await loadSceneAsset(Self.hierarchicalCameraLightSceneJSON)
+
+        XCTAssertEqual(sceneAsset.nodes.count, 1)
+        XCTAssertEqual(sceneAsset.nodes[0].children.count, 2)
+        XCTAssertEqual(sceneAsset.nodes[0].children[0].name, "Nested Camera")
+        XCTAssertNotNil(sceneAsset.nodes[0].children[0].camera)
+        XCTAssertTrue(sceneAsset.nodes[0].children[0].camera?.isActive ?? false)
+        XCTAssertEqual(sceneAsset.nodes[0].children[1].name, "Nested Light")
+        XCTAssertEqual(sceneAsset.nodes[0].children[1].light?.type, .point)
+        XCTAssertEqual(sceneAsset.nodes[0].children[1].light?.range ?? -1, 7, accuracy: 0.001)
+
+        let scene = Scene()
+        let topLevelNodes = scene.addSceneAsset(sceneAsset)
+        let group = try XCTUnwrap(topLevelNodes.first)
+        let cameraNode = try XCTUnwrap(group.children.first { $0.name == "Nested Camera" })
+        let lightNode = try XCTUnwrap(group.children.first { $0.name == "Nested Light" })
+
+        XCTAssertNotNil(cameraNode.getComponent(CameraComponent.self))
+        XCTAssertTrue(scene.activeCamera === cameraNode)
+        XCTAssertNotNil(lightNode.getComponent(LightComponent.self))
+        XCTAssertTrue(cameraNode.parent === group)
+        XCTAssertTrue(lightNode.parent === group)
+    }
+
     func testLoadsTexturedMaterialWithRelativeTextureReferences() async throws {
         let directory = try makeTemporaryDirectory()
         let sceneURL = directory.appendingPathComponent("textured.hscene")
@@ -577,6 +602,38 @@ final class EngineSceneAssetLoaderTests: XCTestCase {
               "procedural": { "type": "cube" },
               "position": [0, 1, -0.45],
               "scale": [2, 1, 0.1]
+            }
+          ]
+        }
+      ]
+    }
+    """
+
+    private static let hierarchicalCameraLightSceneJSON = """
+    {
+      "nodes": [
+        {
+          "name": "Rig",
+          "children": [
+            {
+              "name": "Nested Camera",
+              "position": [0, 2, 5],
+              "camera": {
+                "fov": 70,
+                "near": 0.2,
+                "far": 300,
+                "active": true
+              }
+            },
+            {
+              "name": "Nested Light",
+              "position": [1, 2, 3],
+              "light": {
+                "type": "point",
+                "color": [1, 0.8, 0.6],
+                "intensity": 2,
+                "range": 7
+              }
             }
           ]
         }

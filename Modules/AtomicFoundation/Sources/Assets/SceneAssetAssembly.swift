@@ -90,6 +90,26 @@ public extension Scene {
             node.addComponent(MeshComponent(mesh: mesh.makeMesh(), material: asset.material?.makeMaterial()))
         }
 
+        if let camera = asset.camera {
+            node.addComponent(CameraComponent(
+                fov: camera.fov,
+                near: camera.near,
+                far: camera.far
+            ))
+            if camera.isActive || activeCamera == nil {
+                activeCamera = node
+            }
+        }
+
+        if let light = asset.light {
+            node.addComponent(LightComponent(
+                type: light.type,
+                color: light.color,
+                intensity: light.intensity,
+                range: light.range
+            ))
+        }
+
         for child in asset.children {
             addSceneNode(child, parent: node)
         }

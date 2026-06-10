@@ -285,6 +285,44 @@ public struct SceneLightAsset: Sendable {
     }
 }
 
+public struct SceneNodeCameraAsset: Sendable {
+    public var fov: Float
+    public var near: Float
+    public var far: Float
+    public var isActive: Bool
+
+    public init(
+        fov: Float = 65,
+        near: Float = 0.1,
+        far: Float = 1000,
+        isActive: Bool = false
+    ) {
+        self.fov = fov
+        self.near = near
+        self.far = far
+        self.isActive = isActive
+    }
+}
+
+public struct SceneNodeLightAsset: Sendable {
+    public var type: LightType
+    public var color: Vector3
+    public var intensity: Float
+    public var range: Float
+
+    public init(
+        type: LightType = .point,
+        color: Vector3 = Vector3(1, 1, 1),
+        intensity: Float = 1,
+        range: Float = 10
+    ) {
+        self.type = type
+        self.color = color
+        self.intensity = intensity
+        self.range = range
+    }
+}
+
 public struct SceneMeshAsset: Sendable {
     public var name: String
     public var mesh: MeshAsset
@@ -317,6 +355,8 @@ public struct SceneNodeAsset: Sendable {
     public var scale: Vector3
     public var mesh: MeshAsset?
     public var material: MaterialAsset?
+    public var camera: SceneNodeCameraAsset?
+    public var light: SceneNodeLightAsset?
     public var children: [SceneNodeAsset]
 
     public init(
@@ -326,6 +366,8 @@ public struct SceneNodeAsset: Sendable {
         scale: Vector3 = Vector3(1, 1, 1),
         mesh: MeshAsset? = nil,
         material: MaterialAsset? = nil,
+        camera: SceneNodeCameraAsset? = nil,
+        light: SceneNodeLightAsset? = nil,
         children: [SceneNodeAsset] = []
     ) {
         self.name = name
@@ -334,6 +376,8 @@ public struct SceneNodeAsset: Sendable {
         self.scale = scale
         self.mesh = mesh
         self.material = material
+        self.camera = camera
+        self.light = light
         self.children = children
     }
 }

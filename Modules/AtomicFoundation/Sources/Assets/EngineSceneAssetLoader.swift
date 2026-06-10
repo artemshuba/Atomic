@@ -247,26 +247,13 @@ private struct EngineSceneLightFile: Decodable {
     func makeLight(path: String) throws -> SceneLightAsset {
         try SceneLightAsset(
             name: name ?? "Light",
-            type: makeLightType(path: "\(path).type"),
+            type: makeLightType(type, path: "\(path).type", name: name),
             color: color?.makeVector(path: "\(path).color") ?? Vector3(1, 1, 1),
             intensity: intensity ?? 1,
             range: range ?? 10,
             position: position?.makeVector(path: "\(path).position") ?? .zero,
             rotation: rotation?.makeVector(path: "\(path).rotation") ?? .zero
         )
-    }
-
-    private func makeLightType(path: String) throws -> LightType {
-        switch type ?? "point" {
-        case "ambient":
-            return .ambient
-        case "directional":
-            return .directional
-        case "point":
-            return .point
-        case let value:
-            throw EngineSceneAssetLoaderError.unsupportedLightType(path: path, type: value, name: name)
-        }
     }
 }
 
@@ -385,6 +372,8 @@ private struct EngineSceneNodeFile: Decodable {
     var primitive: ProceduralMeshSource?
     var procedural: ProceduralMeshSource?
     var material: EngineSceneMaterialFile?
+    var camera: EngineSceneNodeCameraFile?
+    var light: EngineSceneNodeLightFile?
     var position: Vector3Value?
     var rotation: Vector3Value?
     var scale: Vector3Value?
@@ -436,6 +425,8 @@ private struct EngineSceneNodeFile: Decodable {
             scale: scale?.makeVector(path: "\(path).scale") ?? Vector3(1, 1, 1),
             mesh: meshAsset,
             material: materialAsset,
+            camera: camera?.makeCamera(path: "\(path).camera"),
+            light: light?.makeLight(path: "\(path).light", name: name),
             children: childNodes
         )
     }
@@ -509,6 +500,51 @@ private struct EngineSceneNodeFile: Decodable {
         case (.none, .none):
             return nil
         }
+    }
+}
+
+private struct EngineSceneNodeCameraFile: Decodable {
+    var fov: Float?
+    var near: Float?
+    var far: Float?
+    var active: Bool?
+
+    func makeCamera(path: String) -> SceneNodeCameraAsset {
+        SceneNodeCameraAsset(
+            fov: fov ?? 65,
+            near: near ?? 0.1,
+            far: far ?? 1000,
+            isActive: active ?? false
+        )
+    }
+}
+
+private struct EngineSceneNodeLightFile: Decodable {
+    var type: String?
+    var color: Vector3Value?
+    var intensity: Float?
+    var range: Float?
+
+    func makeLight(path: String, name: String?) throws -> SceneNodeLightAsset {
+        try SceneNodeLightAsset(
+            type: makeLightType(type, path: "\(path).type", name: name),
+            color: color?.makeVector(path: "\(path).color") ?? Vector3(1, 1, 1),
+            intensity: intensity ?? 1,
+            range: range ?? 10
+        )
+    }
+}
+
+private func makeLightType(_ type: String?, path: String, name: String?) throws -> LightType {
+    switch type ?? "point" {
+    case "ambient":
+        return .ambient
+    case "directional":
+        return .directional
+    case "point":
+        return .point
+    case let value:
+        throw EngineSceneAssetLoaderError.unsupportedLightType(path: path, type: value, name: name)
     }
 }
 

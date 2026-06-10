@@ -82,12 +82,41 @@ public final class Node {
     // MARK: - Hierarchy
     
     public func addChild(_ node: Node) {
+        insertChild(node, at: children.count)
+    }
+
+    public func insertChild(_ node: Node, at index: Int) {
+        guard canAddChild(node) else {
+            return
+        }
+
+        var insertionIndex = max(0, min(index, children.count))
         if node.parent != nil {
+            if node.parent === self,
+               let existingIndex = children.firstIndex(where: { $0 === node }),
+               existingIndex < insertionIndex {
+                insertionIndex -= 1
+            }
             node.removeFromParent()
         }
-        children.append(node)
+        children.insert(node, at: insertionIndex)
         node.parent = self
         node.markWorldTransformDirty()
+    }
+
+    public func canAddChild(_ node: Node) -> Bool {
+        node !== self && !isDescendant(of: node)
+    }
+
+    public func isDescendant(of possibleAncestor: Node) -> Bool {
+        var current = parent
+        while let node = current {
+            if node === possibleAncestor {
+                return true
+            }
+            current = node.parent
+        }
+        return false
     }
     
     public func removeChild(_ node: Node) {
