@@ -120,6 +120,26 @@ struct AtomicEditorTests {
     }
 
     @MainActor
+    @Test("Editor viewport submits rotation gizmo rings for selected nodes")
+    func editorViewportSubmitsRotationGizmoRingsForSelectedNodes() throws {
+        let scene = Scene()
+        let cube = scene.addMesh(name: "Cube", mesh: Primitives.cube(size: 1))
+        let renderer = try #require(CapturingEditorRenderer())
+        let controls = try #require(EditorViewportSceneSupport.addViewportControls(to: scene, renderer: renderer))
+
+        controls.gizmos.transformMode = .rotate
+        controls.selection.select(node: cube, focusCamera: false)
+        controls.gizmos.syncGizmos()
+
+        let overlays = try #require(renderer.viewportOverlays)
+        #expect(overlays.lines3D.isEmpty)
+        #expect(overlays.projectedLines.count > 120)
+        #expect(overlays.projectedLines.contains { $0.color == EditorTranslationAxis.x.color && $0.thicknessInPixels >= 3 && $0.arrowHeadLengthInPixels == 0 })
+        #expect(overlays.projectedLines.contains { $0.color == EditorTranslationAxis.y.color && $0.thicknessInPixels >= 3 && $0.arrowHeadLengthInPixels == 0 })
+        #expect(overlays.projectedLines.contains { $0.color == EditorTranslationAxis.z.color && $0.thicknessInPixels >= 3 && $0.arrowHeadLengthInPixels == 0 })
+    }
+
+    @MainActor
     @Test("Editor translation gizmo picks and drags selected node along world axis")
     func editorTranslationGizmoPicksAndDragsSelectedNodeAlongWorldAxis() throws {
         let scene = Scene()
@@ -211,6 +231,52 @@ struct AtomicEditorTests {
         let moved = change.after.position - change.before.position
         #expect(Vector3.dot(moved, localX) > 0.2)
         #expect(abs(Vector3.dot(moved, EditorTranslationAxis.x.direction)) < 0.05)
+    }
+
+    @MainActor
+    @Test("Editor rotation gizmo can drag selected node around a rotation ring")
+    func editorRotationGizmoCanDragSelectedNodeAroundRotationRing() throws {
+        let scene = Scene()
+        let cube = scene.addMesh(name: "Cube", mesh: Primitives.cube(size: 1))
+        let renderer = try #require(CapturingEditorRenderer())
+        let controls = try #require(EditorViewportSceneSupport.addViewportControls(to: scene, renderer: renderer))
+        let camera = try #require(controls.cameraNode.getComponent(CameraComponent.self))
+        let viewportSize = Vector2(800, 800)
+        controls.gizmos.transformMode = .rotate
+        controls.selection.select(node: cube, focusCamera: false)
+
+        let viewProjection = camera.projectionMatrix * camera.viewMatrix
+        let center = try #require(EditorViewportGizmoComponent.project(
+            worldPosition: cube.worldPosition,
+            viewProjectionMatrix: viewProjection,
+            viewportSize: viewportSize
+        ))
+        let start = try #require(EditorViewportGizmoComponent.project(
+            worldPosition: cube.worldPosition + Vector3(0, 0.74, 0.74),
+            viewProjectionMatrix: viewProjection,
+            viewportSize: viewportSize
+        ))
+        let startVector = start - center
+        let turn: Float = 0.3
+        let end = center + Vector2(
+            startVector.x * cos(turn) - startVector.y * sin(turn),
+            startVector.x * sin(turn) + startVector.y * cos(turn)
+        )
+
+        #expect(controls.gizmos.beginRotationDrag(
+            at: PointerClick(position: start, viewportSize: viewportSize),
+            cameraNode: controls.cameraNode
+        ))
+        #expect(controls.gizmos.updateRotationDrag(
+            with: PointerDrag(position: end, viewportSize: viewportSize, delta: end - start, phase: .changed)
+        ))
+        let change = try #require(controls.gizmos.endRotationDrag())
+
+        let rotationMagnitude = abs(cube.rotation.x) + abs(cube.rotation.y) + abs(cube.rotation.z)
+        #expect(change.node === cube)
+        #expect(change.before.rotation == .zero)
+        #expect(change.after.rotation == cube.rotation)
+        #expect(rotationMagnitude > 0.1)
     }
 
     @MainActor
