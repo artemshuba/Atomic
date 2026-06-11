@@ -55,6 +55,34 @@ public struct RendererOverlayScreenLine: Sendable, Equatable {
     }
 }
 
+public struct RendererOverlayProjectedLine: Sendable, Equatable {
+    public var start: Vector3
+    public var end: Vector3
+    public var color: Vector3
+    public var alpha: Float
+    public var thicknessInPixels: Float
+    public var arrowHeadLengthInPixels: Float
+    public var arrowHeadWidthInPixels: Float
+
+    public init(
+        start: Vector3,
+        end: Vector3,
+        color: Vector3,
+        alpha: Float = 1,
+        thicknessInPixels: Float = 2,
+        arrowHeadLengthInPixels: Float = 0,
+        arrowHeadWidthInPixels: Float = 0
+    ) {
+        self.start = start
+        self.end = end
+        self.color = color
+        self.alpha = max(0, min(alpha, 1))
+        self.thicknessInPixels = max(0.5, thicknessInPixels)
+        self.arrowHeadLengthInPixels = max(0, arrowHeadLengthInPixels)
+        self.arrowHeadWidthInPixels = max(0, arrowHeadWidthInPixels)
+    }
+}
+
 public struct RendererOverlayLine3D: Sendable, Equatable {
     public var start: Vector3
     public var end: Vector3
@@ -82,16 +110,19 @@ public struct RendererViewportOverlaySettings: Sendable, Equatable {
     public var lines3D: [RendererOverlayLine3D]
     public var icons: [RendererOverlayIcon]
     public var screenLines: [RendererOverlayScreenLine]
+    public var projectedLines: [RendererOverlayProjectedLine]
 
     public init(
         isEnabled: Bool = true,
         lines3D: [RendererOverlayLine3D] = [],
         icons: [RendererOverlayIcon] = [],
-        screenLines: [RendererOverlayScreenLine] = []
+        screenLines: [RendererOverlayScreenLine] = [],
+        projectedLines: [RendererOverlayProjectedLine] = []
     ) {
         self.isEnabled = isEnabled
         self.lines3D = lines3D
         self.icons = icons
         self.screenLines = screenLines
+        self.projectedLines = projectedLines
     }
 }

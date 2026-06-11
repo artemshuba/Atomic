@@ -535,7 +535,7 @@ public final class MetalRenderer: @MainActor Renderer {
         drawableSize: CGSize,
         encoder: MTLRenderCommandEncoder
     ) {
-        guard (!settings.icons.isEmpty || !settings.screenLines.isEmpty),
+        guard (!settings.icons.isEmpty || !settings.screenLines.isEmpty || !settings.projectedLines.isEmpty),
               drawableSize.width > 0,
               drawableSize.height > 0,
               let viewportIconPipeline else {
@@ -579,7 +579,7 @@ public final class MetalRenderer: @MainActor Renderer {
         drawableSize: CGSize
     ) -> [GPUViewportIconVertex] {
         var vertices: [GPUViewportIconVertex] = []
-        vertices.reserveCapacity(settings.icons.count * 64 + settings.screenLines.count * 6)
+        vertices.reserveCapacity(settings.icons.count * 64 + settings.screenLines.count * 6 + settings.projectedLines.count * 18)
 
         for icon in settings.icons {
             guard let screenPosition = project(
@@ -603,6 +603,41 @@ public final class MetalRenderer: @MainActor Renderer {
                 from: SIMD2<Float>(line.start.x, line.start.y),
                 to: SIMD2<Float>(line.end.x, line.end.y),
                 color: SIMD4<Float>(line.color.x, line.color.y, line.color.z, line.alpha),
+                thicknessInPixels: line.thicknessInPixels,
+                drawableSize: drawableSize,
+                vertices: &vertices
+            )
+        }
+
+        for line in settings.projectedLines {
+            guard let start = project(
+                worldPosition: line.start,
+                viewProjectionMatrix: viewProjectionMatrix,
+                drawableSize: drawableSize
+            ),
+            let end = project(
+                worldPosition: line.end,
+                viewProjectionMatrix: viewProjectionMatrix,
+                drawableSize: drawableSize
+            ) else {
+                continue
+            }
+
+            let color = SIMD4<Float>(line.color.x, line.color.y, line.color.z, line.alpha)
+            appendLine(
+                from: start,
+                to: end,
+                color: color,
+                thicknessInPixels: line.thicknessInPixels,
+                drawableSize: drawableSize,
+                vertices: &vertices
+            )
+            appendArrowHeadIfNeeded(
+                at: end,
+                from: start,
+                lengthInPixels: line.arrowHeadLengthInPixels,
+                widthInPixels: line.arrowHeadWidthInPixels,
+                color: color,
                 thicknessInPixels: line.thicknessInPixels,
                 drawableSize: drawableSize,
                 vertices: &vertices
@@ -769,6 +804,43 @@ public final class MetalRenderer: @MainActor Renderer {
         for index in 0..<(points.count - 1) {
             appendLine(from: points[index], to: points[index + 1], color: color, drawableSize: drawableSize, vertices: &vertices)
         }
+    }
+
+    private func appendArrowHeadIfNeeded(
+        at tip: SIMD2<Float>,
+        from start: SIMD2<Float>,
+        lengthInPixels: Float,
+        widthInPixels: Float,
+        color: SIMD4<Float>,
+        thicknessInPixels: Float,
+        drawableSize: CGSize,
+        vertices: inout [GPUViewportIconVertex]
+    ) {
+        guard lengthInPixels > 0, widthInPixels > 0 else { return }
+
+        let delta = tip - start
+        let length = simd_length(delta)
+        guard length > 0.0001 else { return }
+
+        let direction = delta / length
+        let perpendicular = SIMD2<Float>(-direction.y, direction.x)
+        let base = tip - direction * lengthInPixels
+        appendLine(
+            from: tip,
+            to: base + perpendicular * widthInPixels,
+            color: color,
+            thicknessInPixels: thicknessInPixels,
+            drawableSize: drawableSize,
+            vertices: &vertices
+        )
+        appendLine(
+            from: tip,
+            to: base - perpendicular * widthInPixels,
+            color: color,
+            thicknessInPixels: thicknessInPixels,
+            drawableSize: drawableSize,
+            vertices: &vertices
+        )
     }
 
     private func appendLine(

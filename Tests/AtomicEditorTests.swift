@@ -109,14 +109,14 @@ struct AtomicEditorTests {
         let controls = try #require(EditorViewportSceneSupport.addViewportControls(to: scene, renderer: renderer))
 
         controls.selection.select(node: cube, focusCamera: false)
-        controls.gizmos.syncGizmos(viewportSize: Vector2(800, 800))
+        controls.gizmos.syncGizmos()
 
         let overlays = try #require(renderer.viewportOverlays)
         #expect(overlays.lines3D.isEmpty)
-        #expect(overlays.screenLines.count == 9)
-        #expect(overlays.screenLines.contains { $0.color == EditorTranslationAxis.x.color && $0.thicknessInPixels >= 4 })
-        #expect(overlays.screenLines.contains { $0.color == EditorTranslationAxis.y.color && $0.thicknessInPixels >= 4 })
-        #expect(overlays.screenLines.contains { $0.color == EditorTranslationAxis.z.color && $0.thicknessInPixels >= 4 })
+        #expect(overlays.projectedLines.count == 3)
+        #expect(overlays.projectedLines.contains { $0.color == EditorTranslationAxis.x.color && $0.thicknessInPixels >= 4 && $0.arrowHeadLengthInPixels > 0 })
+        #expect(overlays.projectedLines.contains { $0.color == EditorTranslationAxis.y.color && $0.thicknessInPixels >= 4 && $0.arrowHeadLengthInPixels > 0 })
+        #expect(overlays.projectedLines.contains { $0.color == EditorTranslationAxis.z.color && $0.thicknessInPixels >= 4 && $0.arrowHeadLengthInPixels > 0 })
     }
 
     @MainActor
