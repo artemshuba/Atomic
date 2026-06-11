@@ -18,6 +18,31 @@ public struct PointerClick: Sendable, Equatable {
     }
 }
 
+public enum PointerDragPhase: Sendable, Equatable {
+    case began
+    case changed
+    case ended
+}
+
+public struct PointerDrag: Sendable, Equatable {
+    public var position: Vector2
+    public var viewportSize: Vector2
+    public var delta: Vector2
+    public var phase: PointerDragPhase
+
+    public init(
+        position: Vector2,
+        viewportSize: Vector2,
+        delta: Vector2,
+        phase: PointerDragPhase
+    ) {
+        self.position = position
+        self.viewportSize = viewportSize
+        self.delta = delta
+        self.phase = phase
+    }
+}
+
 @MainActor
 public final class Input {
     public static let shared = Input()

@@ -101,6 +101,65 @@ struct AtomicEditorTests {
     }
 
     @MainActor
+    @Test("Editor viewport submits translation gizmo axes for selected nodes")
+    func editorViewportSubmitsTranslationGizmoAxesForSelectedNodes() throws {
+        let scene = Scene()
+        let cube = scene.addMesh(name: "Cube", mesh: Primitives.cube(size: 1))
+        let renderer = try #require(CapturingEditorRenderer())
+        let controls = try #require(EditorViewportSceneSupport.addViewportControls(to: scene, renderer: renderer))
+
+        controls.selection.select(node: cube, focusCamera: false)
+        controls.gizmos.syncGizmos()
+
+        let overlays = try #require(renderer.viewportOverlays)
+        #expect(overlays.lines3D.count == 3)
+        #expect(overlays.lines3D.contains { $0.color == EditorTranslationAxis.x.color })
+        #expect(overlays.lines3D.contains { $0.color == EditorTranslationAxis.y.color })
+        #expect(overlays.lines3D.contains { $0.color == EditorTranslationAxis.z.color })
+    }
+
+    @MainActor
+    @Test("Editor translation gizmo picks and drags selected node along world axis")
+    func editorTranslationGizmoPicksAndDragsSelectedNodeAlongWorldAxis() throws {
+        let scene = Scene()
+        let cube = scene.addMesh(name: "Cube", mesh: Primitives.cube(size: 1))
+        let renderer = try #require(CapturingEditorRenderer())
+        let controls = try #require(EditorViewportSceneSupport.addViewportControls(to: scene, renderer: renderer))
+        let camera = try #require(controls.cameraNode.getComponent(CameraComponent.self))
+        let viewportSize = Vector2(800, 800)
+        controls.selection.select(node: cube, focusCamera: false)
+        let viewProjection = camera.projectionMatrix * camera.viewMatrix
+        let start = try #require(EditorViewportGizmoComponent.project(
+            worldPosition: cube.worldPosition + EditorTranslationAxis.x.direction * 0.6,
+            viewProjectionMatrix: viewProjection,
+            viewportSize: viewportSize
+        ))
+        let end = try #require(EditorViewportGizmoComponent.project(
+            worldPosition: cube.worldPosition + EditorTranslationAxis.x.direction * 1.0,
+            viewProjectionMatrix: viewProjection,
+            viewportSize: viewportSize
+        ))
+
+        #expect(controls.gizmos.pickTranslationAxis(
+            at: PointerClick(position: start, viewportSize: viewportSize),
+            cameraNode: controls.cameraNode
+        ) == .x)
+        #expect(controls.gizmos.beginTranslationDrag(
+            at: PointerClick(position: start, viewportSize: viewportSize),
+            cameraNode: controls.cameraNode
+        ))
+        #expect(controls.gizmos.updateTranslationDrag(
+            with: PointerDrag(position: end, viewportSize: viewportSize, delta: end - start, phase: .changed),
+            cameraNode: controls.cameraNode
+        ))
+        #expect(controls.gizmos.endTranslationDrag())
+
+        #expect(cube.position.x > 0.2)
+        #expect(abs(cube.position.y) < 0.001)
+        #expect(abs(cube.position.z) < 0.001)
+    }
+
+    @MainActor
     @Test("Editor app state tracks dirty state around active project saves")
     func editorAppStateTracksDirtyStateAroundActiveProjectSaves() throws {
         let tempDirectory = try TemporaryEditorDirectory()

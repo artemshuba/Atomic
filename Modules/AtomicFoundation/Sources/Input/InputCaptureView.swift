@@ -6,26 +6,39 @@ import AppKit
 
 public struct InputCaptureView: View {
     private let onSecondaryClick: ((PointerClick) -> Void)?
+    private let onPrimaryDrag: ((PointerDrag) -> Bool)?
 
-    public init(onSecondaryClick: ((PointerClick) -> Void)? = nil) {
+    public init(
+        onSecondaryClick: ((PointerClick) -> Void)? = nil,
+        onPrimaryDrag: ((PointerDrag) -> Bool)? = nil
+    ) {
         self.onSecondaryClick = onSecondaryClick
+        self.onPrimaryDrag = onPrimaryDrag
     }
 
     public var body: some View {
-        PlatformInputCaptureView(onSecondaryClick: onSecondaryClick)
+        PlatformInputCaptureView(
+            onSecondaryClick: onSecondaryClick,
+            onPrimaryDrag: onPrimaryDrag
+        )
     }
 }
 
 #if os(macOS)
 private struct PlatformInputCaptureView: NSViewRepresentable {
     let onSecondaryClick: ((PointerClick) -> Void)?
+    let onPrimaryDrag: ((PointerDrag) -> Bool)?
 
     func makeNSView(context: Context) -> NSView {
-        InputCaptureNSView(onSecondaryClick: onSecondaryClick)
+        InputCaptureNSView(
+            onSecondaryClick: onSecondaryClick,
+            onPrimaryDrag: onPrimaryDrag
+        )
     }
 
     func updateNSView(_ nsView: NSView, context: Context) {
         (nsView as? InputCaptureNSView)?.onSecondaryClick = onSecondaryClick
+        (nsView as? InputCaptureNSView)?.onPrimaryDrag = onPrimaryDrag
     }
 }
 
@@ -36,10 +49,16 @@ private final class InputCaptureNSView: NSView {
     private var lastRightDragPoint: CGPoint?
     private var didDragLeftMouse = false
     private var didDragRightMouse = false
+    private var primaryDragIsCaptured = false
     var onSecondaryClick: ((PointerClick) -> Void)?
+    var onPrimaryDrag: ((PointerDrag) -> Bool)?
 
-    init(onSecondaryClick: ((PointerClick) -> Void)?) {
+    init(
+        onSecondaryClick: ((PointerClick) -> Void)?,
+        onPrimaryDrag: ((PointerDrag) -> Bool)?
+    ) {
         self.onSecondaryClick = onSecondaryClick
+        self.onPrimaryDrag = onPrimaryDrag
         super.init(frame: .zero)
     }
 
@@ -69,6 +88,13 @@ private final class InputCaptureNSView: NSView {
         Input.shared.resetTransientState()
         updatePointerPosition(point)
         Input.shared.setLeftMouseButtonPressed(true)
+        let pointer = pointerPosition(from: point)
+        primaryDragIsCaptured = onPrimaryDrag?(PointerDrag(
+            position: pointer.position,
+            viewportSize: pointer.viewportSize,
+            delta: .zero,
+            phase: .began
+        )) ?? false
         window?.makeFirstResponder(self)
     }
 
@@ -76,13 +102,22 @@ private final class InputCaptureNSView: NSView {
         let point = convert(event.locationInWindow, from: nil)
         updatePointerPosition(point)
         Input.shared.setLeftMouseButtonPressed(false)
-        if !didDragLeftMouse {
+        if primaryDragIsCaptured {
+            let pointer = pointerPosition(from: point)
+            _ = onPrimaryDrag?(PointerDrag(
+                position: pointer.position,
+                viewportSize: pointer.viewportSize,
+                delta: .zero,
+                phase: .ended
+            ))
+        } else if !didDragLeftMouse {
             let pointer = pointerPosition(from: point)
             Input.shared.addPrimaryClick(position: pointer.position, viewportSize: pointer.viewportSize)
         }
         leftMouseDownPoint = nil
         lastLeftDragPoint = nil
         didDragLeftMouse = false
+        primaryDragIsCaptured = false
     }
 
     override func rightMouseDown(with event: NSEvent) {
@@ -127,7 +162,17 @@ private final class InputCaptureNSView: NSView {
         AtomicInputDiagnostics.log(
             "mouseDragged delta=(\(delta.x), \(delta.y)) eventDelta=(\(Float(event.deltaX)), \(Float(event.deltaY))) point=(\(Float(point.x)), \(Float(point.y))) eventTime=\(event.timestamp)"
         )
-        Input.shared.setMouseDelta(delta)
+        if primaryDragIsCaptured {
+            let pointer = pointerPosition(from: point)
+            _ = onPrimaryDrag?(PointerDrag(
+                position: pointer.position,
+                viewportSize: pointer.viewportSize,
+                delta: delta,
+                phase: .changed
+            ))
+        } else {
+            Input.shared.setMouseDelta(delta)
+        }
     }
 
     override func rightMouseDragged(with event: NSEvent) {
@@ -188,6 +233,7 @@ private final class InputCaptureNSView: NSView {
 #else
 private struct PlatformInputCaptureView: View {
     let onSecondaryClick: ((PointerClick) -> Void)?
+    let onPrimaryDrag: ((PointerDrag) -> Bool)?
 
     var body: some View {
         Color.clear
