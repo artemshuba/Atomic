@@ -153,11 +153,64 @@ struct AtomicEditorTests {
             with: PointerDrag(position: end, viewportSize: viewportSize, delta: end - start, phase: .changed),
             cameraNode: controls.cameraNode
         ))
-        #expect(controls.gizmos.endTranslationDrag())
+        let change = try #require(controls.gizmos.endTranslationDrag())
 
+        #expect(change.node === cube)
+        #expect(change.before.position == .zero)
+        #expect(change.after.position == cube.position)
         #expect(cube.position.x > 0.2)
         #expect(abs(cube.position.y) < 0.001)
         #expect(abs(cube.position.z) < 0.001)
+    }
+
+    @MainActor
+    @Test("Editor translation gizmo can drag along selected node local axes")
+    func editorTranslationGizmoCanDragAlongSelectedNodeLocalAxes() throws {
+        let scene = Scene()
+        let cube = scene.addMesh(name: "Cube", mesh: Primitives.cube(size: 1))
+        cube.rotation = Vector3(0, Float.pi * 0.5, 0)
+        let renderer = try #require(CapturingEditorRenderer())
+        let controls = try #require(EditorViewportSceneSupport.addViewportControls(to: scene, renderer: renderer))
+        let camera = try #require(controls.cameraNode.getComponent(CameraComponent.self))
+        let viewportSize = Vector2(800, 800)
+        controls.gizmos.coordinateSpace = .local
+        controls.selection.select(node: cube, focusCamera: false)
+
+        let localX = cube.worldDirection(local: EditorTranslationAxis.x.direction)
+        controls.gizmos.syncGizmos()
+        let overlays = try #require(renderer.viewportOverlays)
+        let xLine = try #require(overlays.projectedLines.first { $0.color == EditorTranslationAxis.x.color })
+        #expect(Vector3.dot((xLine.end - xLine.start).normalized(), localX) > 0.999)
+
+        let viewProjection = camera.projectionMatrix * camera.viewMatrix
+        let start = try #require(EditorViewportGizmoComponent.project(
+            worldPosition: cube.worldPosition + localX * 0.6,
+            viewProjectionMatrix: viewProjection,
+            viewportSize: viewportSize
+        ))
+        let end = try #require(EditorViewportGizmoComponent.project(
+            worldPosition: cube.worldPosition + localX * 1.0,
+            viewProjectionMatrix: viewProjection,
+            viewportSize: viewportSize
+        ))
+
+        #expect(controls.gizmos.pickTranslationAxis(
+            at: PointerClick(position: start, viewportSize: viewportSize),
+            cameraNode: controls.cameraNode
+        ) == .x)
+        #expect(controls.gizmos.beginTranslationDrag(
+            at: PointerClick(position: start, viewportSize: viewportSize),
+            cameraNode: controls.cameraNode
+        ))
+        #expect(controls.gizmos.updateTranslationDrag(
+            with: PointerDrag(position: end, viewportSize: viewportSize, delta: end - start, phase: .changed),
+            cameraNode: controls.cameraNode
+        ))
+        let change = try #require(controls.gizmos.endTranslationDrag())
+
+        let moved = change.after.position - change.before.position
+        #expect(Vector3.dot(moved, localX) > 0.2)
+        #expect(abs(Vector3.dot(moved, EditorTranslationAxis.x.direction)) < 0.05)
     }
 
     @MainActor
