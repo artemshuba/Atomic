@@ -65,6 +65,39 @@ enum MetalPipelineFactory {
         return try device.makeRenderPipelineState(descriptor: descriptor)
     }
 
+    static func makeSelectionOutlineMaskPipelineState(
+        device: MTLDevice,
+        library: MTLLibrary,
+        depthPixelFormat: MTLPixelFormat
+    ) throws -> MTLRenderPipelineState {
+        let descriptor = MTLRenderPipelineDescriptor()
+        descriptor.vertexDescriptor = makeVertexDescriptor()
+        descriptor.vertexFunction = library.makeFunction(name: "v_selection_outline_mask")
+        descriptor.fragmentFunction = library.makeFunction(name: "f_selection_outline_mask")
+        descriptor.colorAttachments[0].pixelFormat = .r8Unorm
+        descriptor.depthAttachmentPixelFormat = depthPixelFormat
+        return try device.makeRenderPipelineState(descriptor: descriptor)
+    }
+
+    static func makeSelectionOutlineCompositePipelineState(
+        device: MTLDevice,
+        library: MTLLibrary,
+        colorPixelFormat: MTLPixelFormat
+    ) throws -> MTLRenderPipelineState {
+        let descriptor = MTLRenderPipelineDescriptor()
+        descriptor.vertexFunction = library.makeFunction(name: "v_selection_outline_fullscreen")
+        descriptor.fragmentFunction = library.makeFunction(name: "f_selection_outline_fullscreen")
+        descriptor.colorAttachments[0].pixelFormat = colorPixelFormat
+        descriptor.colorAttachments[0].isBlendingEnabled = true
+        descriptor.colorAttachments[0].rgbBlendOperation = .add
+        descriptor.colorAttachments[0].alphaBlendOperation = .add
+        descriptor.colorAttachments[0].sourceRGBBlendFactor = .sourceAlpha
+        descriptor.colorAttachments[0].sourceAlphaBlendFactor = .sourceAlpha
+        descriptor.colorAttachments[0].destinationRGBBlendFactor = .oneMinusSourceAlpha
+        descriptor.colorAttachments[0].destinationAlphaBlendFactor = .oneMinusSourceAlpha
+        return try device.makeRenderPipelineState(descriptor: descriptor)
+    }
+
     static func makeDepthState(device: MTLDevice) -> MTLDepthStencilState? {
         let descriptor = MTLDepthStencilDescriptor()
         descriptor.depthCompareFunction = .less

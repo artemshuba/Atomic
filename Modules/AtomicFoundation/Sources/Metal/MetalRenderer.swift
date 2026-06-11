@@ -25,6 +25,7 @@ public final class MetalRenderer: @MainActor Renderer {
     public var toneMappingMode: RendererToneMappingMode
     public var viewportGrid: RendererViewportGridSettings?
     public var viewportOverlays: RendererViewportOverlaySettings?
+    public var objectOutlines: RendererObjectOutlineSettings?
     public var shadowSettings: RendererShadowSettings {
         didSet {
             let previousMapSize = oldValue.mapSize
@@ -64,6 +65,7 @@ public final class MetalRenderer: @MainActor Renderer {
     private let resourceCache: MetalResourceCache
     private let materialBinder: MetalMaterialBinder
     private let shadowPass: MetalShadowPass
+    private let selectionOutlinePass: MetalSelectionOutlinePass
     private var frameTiming = MetalFrameTiming()
     
     public init(configuration: RenderConfiguration = RenderConfiguration()) throws {
@@ -79,11 +81,13 @@ public final class MetalRenderer: @MainActor Renderer {
         self.toneMappingMode = configuration.toneMappingMode
         self.viewportGrid = nil
         self.viewportOverlays = nil
+        self.objectOutlines = nil
         self.shadowSettings = configuration.shadowSettings.sanitized()
         self.sceneRenderCollector = SceneRenderCollector(maxLights: Self.maxLights)
         self.resourceCache = MetalResourceCache(device: device)
         self.materialBinder = MetalMaterialBinder(resourceCache: resourceCache)
         self.shadowPass = MetalShadowPass(device: device)
+        self.selectionOutlinePass = MetalSelectionOutlinePass(device: device)
     }
 
     public func attachTo(view: MTKView) throws {
@@ -95,6 +99,7 @@ public final class MetalRenderer: @MainActor Renderer {
         viewportGridPipeline = try MetalPipelineFactory.makeViewportGridPipelineState(device: device, library: lib, view: view)
         viewportIconPipeline = try MetalPipelineFactory.makeViewportIconPipelineState(device: device, library: lib, view: view)
         try shadowPass.configure(library: lib)
+        try selectionOutlinePass.configure(library: lib, view: view)
         depthState = MetalPipelineFactory.makeDepthState(device: device)
         depthReadOnlyState = MetalPipelineFactory.makeDepthReadOnlyState(device: device)
         depthAlwaysReadOnlyState = MetalPipelineFactory.makeDepthAlwaysReadOnlyState(device: device)
@@ -113,6 +118,7 @@ public final class MetalRenderer: @MainActor Renderer {
 
     public func updateDrawableSize(to size: CGSize) {
         resizeDepthTexture(to: size)
+        selectionOutlinePass.updateDrawableSize(to: size)
     }
 
     public func clearResourceCache() {
@@ -143,7 +149,8 @@ public final class MetalRenderer: @MainActor Renderer {
             frameStats.meshBufferMemoryByteCount = resourceCache.meshBufferMemoryByteCount
             frameStats.textureResourceCacheCount = resourceCache.textureResourceCacheCount
             frameStats.textureResourceMemoryByteCount = resourceCache.textureResourceMemoryByteCount(
-                additionalByteCount: shadowPass.depthTexture?.allocatedSize ?? 0
+                additionalByteCount: (shadowPass.depthTexture?.allocatedSize ?? 0)
+                    + selectionOutlinePass.memoryByteCount
             )
             stats = frameStats
         }
@@ -187,6 +194,7 @@ public final class MetalRenderer: @MainActor Renderer {
         }
 
         rpd.colorAttachments[0].clearColor = clearColor(for: submission.environment.background)
+        rpd.depthAttachment.storeAction = .store
 
         let environmentUniforms = environmentLightingUniforms(from: submission.environment)
         var frameU = GPUFrameUniforms(
@@ -277,20 +285,57 @@ public final class MetalRenderer: @MainActor Renderer {
         }
 
         drawViewportGridIfNeeded(frameUniforms: frameU, encoder: enc)
-        drawViewportOverlaysIfNeeded(
+        enc.endEncoding()
+
+        selectionOutlinePass.render(
+            settings: objectOutlines,
+            submission: submission,
             frameUniforms: frameU,
-            viewProjectionMatrix: viewProjectionMatrix,
+            drawableTexture: drawable.texture,
+            depthTexture: rpd.depthAttachment.texture,
             drawableSize: view?.drawableSize ?? .zero,
-            encoder: enc
+            commandBuffer: cmd,
+            resourceCache: resourceCache,
+            stats: &frameStats
         )
+
+        if let overlayEncoder = makeDrawableLoadRenderCommandEncoder(
+            drawableTexture: drawable.texture,
+            depthTexture: rpd.depthAttachment.texture,
+            commandBuffer: cmd
+        ) {
+            drawViewportOverlaysIfNeeded(
+                frameUniforms: frameU,
+                viewProjectionMatrix: viewProjectionMatrix,
+                drawableSize: view?.drawableSize ?? .zero,
+                encoder: overlayEncoder
+            )
+            overlayEncoder.endEncoding()
+        }
 
         resourceCache.pruneMeshBufferCache(retaining: submission.activeMeshIDs)
 
         frameStats.didRenderFrame = true
         frameStats.frameStatus = .rendered
-        enc.endEncoding()
         cmd.present(drawable)
         cmd.commit()
+    }
+
+    private func makeDrawableLoadRenderCommandEncoder(
+        drawableTexture: MTLTexture,
+        depthTexture: MTLTexture?,
+        commandBuffer: MTLCommandBuffer
+    ) -> MTLRenderCommandEncoder? {
+        let descriptor = MTLRenderPassDescriptor()
+        descriptor.colorAttachments[0].texture = drawableTexture
+        descriptor.colorAttachments[0].loadAction = .load
+        descriptor.colorAttachments[0].storeAction = .store
+        if let depthTexture {
+            descriptor.depthAttachment.texture = depthTexture
+            descriptor.depthAttachment.loadAction = .load
+            descriptor.depthAttachment.storeAction = .dontCare
+        }
+        return commandBuffer.makeRenderCommandEncoder(descriptor: descriptor)
     }
 
     private func drawMesh(item: RenderItem, encoder: MTLRenderCommandEncoder, stats: inout RendererStats) {

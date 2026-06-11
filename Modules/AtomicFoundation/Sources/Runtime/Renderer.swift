@@ -311,6 +311,7 @@ public protocol Renderer: AnyObject {
     var shadowSettings: RendererShadowSettings { get set }
     var viewportGrid: RendererViewportGridSettings? { get set }
     var viewportOverlays: RendererViewportOverlaySettings? { get set }
+    var objectOutlines: RendererObjectOutlineSettings? { get set }
     var stats: RendererStats { get }
     
     func attachTo(view: MTKView) throws
@@ -352,6 +353,11 @@ public extension Renderer {
     }
 
     var viewportOverlays: RendererViewportOverlaySettings? {
+        get { nil }
+        set {}
+    }
+
+    var objectOutlines: RendererObjectOutlineSettings? {
         get { nil }
         set {}
     }

@@ -110,6 +110,69 @@ fragment float4 f_viewport_icon(ViewportIconOut in [[stage_in]]) {
     return in.color;
 }
 
+vertex float4 v_selection_outline_mask(VSIn in [[stage_in]],
+                                       constant FrameUniforms& F [[buffer(1)]],
+                                       constant DrawUniforms& D [[buffer(2)]]) {
+    float4 worldPos = D.model * float4(in.position, 1.0);
+    return F.viewProj * worldPos;
+}
+
+fragment float4 f_selection_outline_mask() {
+    return float4(1.0);
+}
+
+struct SelectionOutlineOut {
+    float4 position [[position]];
+    float2 uv;
+};
+
+struct SelectionOutlineUniforms {
+    float4 color;
+    float4 options; // x=texel width, y=texel height, z=thickness pixels
+};
+
+vertex SelectionOutlineOut v_selection_outline_fullscreen(uint vertexID [[vertex_id]]) {
+    float2 positions[3] = {
+        float2(-1.0, -1.0),
+        float2( 3.0, -1.0),
+        float2(-1.0,  3.0)
+    };
+    float2 uvs[3] = {
+        float2(0.0, 1.0),
+        float2(2.0, 1.0),
+        float2(0.0, -1.0)
+    };
+
+    SelectionOutlineOut out;
+    out.position = float4(positions[vertexID], 0.0, 1.0);
+    out.uv = uvs[vertexID];
+    return out;
+}
+
+fragment float4 f_selection_outline_fullscreen(
+    SelectionOutlineOut in [[stage_in]],
+    texture2d<float> maskTexture [[texture(0)]],
+    constant SelectionOutlineUniforms& uniforms [[buffer(0)]]
+) {
+    constexpr sampler maskSampler(coord::normalized, address::clamp_to_edge, filter::nearest);
+    float center = maskTexture.sample(maskSampler, in.uv).r;
+    int radius = clamp((int)ceil(uniforms.options.z), 1, 8);
+
+    float neighbor = 0.0;
+    for (int y = -8; y <= 8; ++y) {
+        for (int x = -8; x <= 8; ++x) {
+            if (abs(x) > radius || abs(y) > radius) {
+                continue;
+            }
+            float2 offset = float2((float)x * uniforms.options.x, (float)y * uniforms.options.y);
+            neighbor = max(neighbor, maskTexture.sample(maskSampler, in.uv + offset).r);
+        }
+    }
+
+    float edge = (center < 0.5 && neighbor > 0.5) ? 1.0 : 0.0;
+    return float4(uniforms.color.rgb, uniforms.color.a * edge);
+}
+
 struct MaterialUniforms {
     float4 color;
     float4 flags; // x=hasDiffuse, y=hasSpecular, z=hasNormal, w=lightingEnabled

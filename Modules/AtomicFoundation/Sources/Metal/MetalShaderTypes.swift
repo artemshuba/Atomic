@@ -28,6 +28,11 @@ struct GPUViewportIconVertex {
     var color: SIMD4<Float>
 }
 
+struct GPUSelectionOutlineUniforms {
+    var color: SIMD4<Float>
+    var options: SIMD4<Float> // x=texel width, y=texel height, z=thickness pixels
+}
+
 struct GPULight {
     var positionAndType: SIMD4<Float>
     var directionAndRange: SIMD4<Float>
