@@ -109,13 +109,14 @@ struct AtomicEditorTests {
         let controls = try #require(EditorViewportSceneSupport.addViewportControls(to: scene, renderer: renderer))
 
         controls.selection.select(node: cube, focusCamera: false)
-        controls.gizmos.syncGizmos()
+        controls.gizmos.syncGizmos(viewportSize: Vector2(800, 800))
 
         let overlays = try #require(renderer.viewportOverlays)
-        #expect(overlays.lines3D.count == 3)
-        #expect(overlays.lines3D.contains { $0.color == EditorTranslationAxis.x.color })
-        #expect(overlays.lines3D.contains { $0.color == EditorTranslationAxis.y.color })
-        #expect(overlays.lines3D.contains { $0.color == EditorTranslationAxis.z.color })
+        #expect(overlays.lines3D.isEmpty)
+        #expect(overlays.screenLines.count == 9)
+        #expect(overlays.screenLines.contains { $0.color == EditorTranslationAxis.x.color && $0.thicknessInPixels >= 4 })
+        #expect(overlays.screenLines.contains { $0.color == EditorTranslationAxis.y.color && $0.thicknessInPixels >= 4 })
+        #expect(overlays.screenLines.contains { $0.color == EditorTranslationAxis.z.color && $0.thicknessInPixels >= 4 })
     }
 
     @MainActor
