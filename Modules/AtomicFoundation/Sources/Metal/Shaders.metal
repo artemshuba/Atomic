@@ -173,6 +173,35 @@ fragment float4 f_selection_outline_fullscreen(
     return float4(uniforms.color.rgb, uniforms.color.a * edge);
 }
 
+struct SelectionWireVertex {
+    float3 position;
+};
+
+struct SelectionWireOut {
+    float4 position [[position]];
+};
+
+struct SelectionWireUniforms {
+    float4 color;
+};
+
+vertex SelectionWireOut v_selection_wire(uint vertexID [[vertex_id]],
+                                         const device SelectionWireVertex* vertices [[buffer(0)]],
+                                         constant FrameUniforms& F [[buffer(1)]],
+                                         constant DrawUniforms& D [[buffer(2)]]) {
+    SelectionWireVertex wireVertex = vertices[vertexID];
+    float4 worldPos = D.model * float4(wireVertex.position, 1.0);
+    SelectionWireOut out;
+    out.position = F.viewProj * worldPos;
+    out.position.z -= out.position.w * 0.00015;
+    return out;
+}
+
+fragment float4 f_selection_wire(SelectionWireOut in [[stage_in]],
+                                 constant SelectionWireUniforms& uniforms [[buffer(0)]]) {
+    return uniforms.color;
+}
+
 struct MaterialUniforms {
     float4 color;
     float4 flags; // x=hasDiffuse, y=hasSpecular, z=hasNormal, w=lightingEnabled

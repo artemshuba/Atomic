@@ -33,6 +33,14 @@ struct GPUSelectionOutlineUniforms {
     var options: SIMD4<Float> // x=texel width, y=texel height, z=thickness pixels
 }
 
+struct GPUSelectionWireUniforms {
+    var color: SIMD4<Float>
+}
+
+struct GPUSelectionWireVertex {
+    var position: SIMD3<Float>
+}
+
 struct GPULight {
     var positionAndType: SIMD4<Float>
     var directionAndRange: SIMD4<Float>

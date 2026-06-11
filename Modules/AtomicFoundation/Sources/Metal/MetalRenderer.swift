@@ -66,6 +66,7 @@ public final class MetalRenderer: @MainActor Renderer {
     private let materialBinder: MetalMaterialBinder
     private let shadowPass: MetalShadowPass
     private let selectionOutlinePass: MetalSelectionOutlinePass
+    private let selectionWirePass: MetalSelectionWirePass
     private var frameTiming = MetalFrameTiming()
     
     public init(configuration: RenderConfiguration = RenderConfiguration()) throws {
@@ -88,6 +89,7 @@ public final class MetalRenderer: @MainActor Renderer {
         self.materialBinder = MetalMaterialBinder(resourceCache: resourceCache)
         self.shadowPass = MetalShadowPass(device: device)
         self.selectionOutlinePass = MetalSelectionOutlinePass(device: device)
+        self.selectionWirePass = MetalSelectionWirePass(device: device)
     }
 
     public func attachTo(view: MTKView) throws {
@@ -100,6 +102,7 @@ public final class MetalRenderer: @MainActor Renderer {
         viewportIconPipeline = try MetalPipelineFactory.makeViewportIconPipelineState(device: device, library: lib, view: view)
         try shadowPass.configure(library: lib)
         try selectionOutlinePass.configure(library: lib, view: view)
+        try selectionWirePass.configure(library: lib, view: view)
         depthState = MetalPipelineFactory.makeDepthState(device: device)
         depthReadOnlyState = MetalPipelineFactory.makeDepthReadOnlyState(device: device)
         depthAlwaysReadOnlyState = MetalPipelineFactory.makeDepthAlwaysReadOnlyState(device: device)
@@ -123,6 +126,7 @@ public final class MetalRenderer: @MainActor Renderer {
 
     public func clearResourceCache() {
         resourceCache.clear()
+        selectionWirePass.clearCache()
         stats.meshBufferCacheCount = 0
         stats.meshBufferMemoryByteCount = 0
         stats.textureResourceCacheCount = 0
@@ -147,6 +151,7 @@ public final class MetalRenderer: @MainActor Renderer {
             frameTiming.updateCPUFrameTimeAggregate(for: &frameStats, previousStats: previousStats, at: frameEnd)
             frameStats.meshBufferCacheCount = resourceCache.meshBufferCacheCount
             frameStats.meshBufferMemoryByteCount = resourceCache.meshBufferMemoryByteCount
+                + selectionWirePass.memoryByteCount
             frameStats.textureResourceCacheCount = resourceCache.textureResourceCacheCount
             frameStats.textureResourceMemoryByteCount = resourceCache.textureResourceMemoryByteCount(
                 additionalByteCount: (shadowPass.depthTexture?.allocatedSize ?? 0)
@@ -299,6 +304,16 @@ public final class MetalRenderer: @MainActor Renderer {
             stats: &frameStats
         )
 
+        selectionWirePass.render(
+            settings: objectOutlines,
+            submission: submission,
+            frameUniforms: frameU,
+            drawableTexture: drawable.texture,
+            depthTexture: rpd.depthAttachment.texture,
+            drawableSize: view?.drawableSize ?? .zero,
+            commandBuffer: cmd
+        )
+
         if let overlayEncoder = makeDrawableLoadRenderCommandEncoder(
             drawableTexture: drawable.texture,
             depthTexture: rpd.depthAttachment.texture,
@@ -314,6 +329,7 @@ public final class MetalRenderer: @MainActor Renderer {
         }
 
         resourceCache.pruneMeshBufferCache(retaining: submission.activeMeshIDs)
+        selectionWirePass.pruneBufferCache(retaining: submission.activeMeshIDs)
 
         frameStats.didRenderFrame = true
         frameStats.frameStatus = .rendered
