@@ -8,6 +8,7 @@ final class MetalSelectionOutlinePass {
     private var maskPipeline: MTLRenderPipelineState?
     private var outlinePipeline: MTLRenderPipelineState?
     private var depthReadOnlyState: MTLDepthStencilState?
+    private var depthAlwaysReadOnlyState: MTLDepthStencilState?
     private var maskTexture: MTLTexture?
     private var maskTextureSize: CGSize = .zero
 
@@ -31,6 +32,7 @@ final class MetalSelectionOutlinePass {
             colorPixelFormat: view.colorPixelFormat
         )
         depthReadOnlyState = MetalPipelineFactory.makeDepthReadOnlyState(device: device)
+        depthAlwaysReadOnlyState = MetalPipelineFactory.makeDepthAlwaysReadOnlyState(device: device)
         updateDrawableSize(to: view.drawableSize)
     }
 
@@ -67,7 +69,8 @@ final class MetalSelectionOutlinePass {
               let depthTexture,
               let maskPipeline,
               let outlinePipeline,
-              let depthReadOnlyState else {
+              let depthReadOnlyState,
+              let depthAlwaysReadOnlyState else {
             return
         }
 
@@ -84,7 +87,11 @@ final class MetalSelectionOutlinePass {
             maskTexture: maskTexture,
             depthTexture: depthTexture,
             pipeline: maskPipeline,
-            depthState: depthReadOnlyState,
+            depthState: depthState(
+                occlusionMode: settings.occlusionMode,
+                depthReadOnlyState: depthReadOnlyState,
+                depthAlwaysReadOnlyState: depthAlwaysReadOnlyState
+            ),
             frameUniforms: frameUniforms,
             commandBuffer: commandBuffer,
             resourceCache: resourceCache,
@@ -99,6 +106,19 @@ final class MetalSelectionOutlinePass {
             drawableSize: drawableSize,
             commandBuffer: commandBuffer
         )
+    }
+
+    private func depthState(
+        occlusionMode: RendererObjectOcclusionMode,
+        depthReadOnlyState: MTLDepthStencilState,
+        depthAlwaysReadOnlyState: MTLDepthStencilState
+    ) -> MTLDepthStencilState {
+        switch occlusionMode {
+        case .depthTested:
+            return depthReadOnlyState
+        case .visibleThroughScene:
+            return depthAlwaysReadOnlyState
+        }
     }
 
     private func renderMask(

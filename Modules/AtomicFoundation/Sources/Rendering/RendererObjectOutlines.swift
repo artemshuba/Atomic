@@ -19,6 +19,7 @@ public struct RendererObjectOutlineSettings: Sendable, Equatable {
     public var color: Vector3
     public var alpha: Float
     public var thicknessInPixels: Float
+    public var occlusionMode: RendererObjectOcclusionMode
     public var edgeStyle: RendererObjectEdgeStyle?
 
     public init(
@@ -27,6 +28,7 @@ public struct RendererObjectOutlineSettings: Sendable, Equatable {
         color: Vector3 = Vector3(1.0, 0.56, 0.16),
         alpha: Float = 1,
         thicknessInPixels: Float = 2,
+        occlusionMode: RendererObjectOcclusionMode = .visibleThroughScene,
         edgeStyle: RendererObjectEdgeStyle? = .featureEdges()
     ) {
         self.isEnabled = isEnabled
@@ -34,8 +36,14 @@ public struct RendererObjectOutlineSettings: Sendable, Equatable {
         self.color = color
         self.alpha = max(0, min(alpha, 1))
         self.thicknessInPixels = max(1, min(thicknessInPixels, 8))
+        self.occlusionMode = occlusionMode
         self.edgeStyle = edgeStyle
     }
+}
+
+public enum RendererObjectOcclusionMode: Sendable, Equatable {
+    case depthTested
+    case visibleThroughScene
 }
 
 public struct RendererObjectEdgeStyle: Sendable, Equatable {

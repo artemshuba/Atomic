@@ -56,6 +56,7 @@ final class MetalSelectionWirePass {
     private let device: MTLDevice
     private var pipeline: MTLRenderPipelineState?
     private var depthReadOnlyState: MTLDepthStencilState?
+    private var depthAlwaysReadOnlyState: MTLDepthStencilState?
     private var bufferCache: [WireCacheKey: WireBuffers] = [:]
 
     init(device: MTLDevice) {
@@ -74,6 +75,7 @@ final class MetalSelectionWirePass {
             depthPixelFormat: view.depthStencilPixelFormat
         )
         depthReadOnlyState = MetalPipelineFactory.makeDepthReadOnlyState(device: device)
+        depthAlwaysReadOnlyState = MetalPipelineFactory.makeDepthAlwaysReadOnlyState(device: device)
     }
 
     func clearCache() {
@@ -100,7 +102,8 @@ final class MetalSelectionWirePass {
               edgeStyle.isEnabled,
               let depthTexture,
               let pipeline,
-              let depthReadOnlyState else {
+              let depthReadOnlyState,
+              let depthAlwaysReadOnlyState else {
             return
         }
 
@@ -119,7 +122,11 @@ final class MetalSelectionWirePass {
 
         guard let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: descriptor) else { return }
         encoder.setRenderPipelineState(pipeline)
-        encoder.setDepthStencilState(depthReadOnlyState)
+        encoder.setDepthStencilState(depthState(
+            occlusionMode: settings.occlusionMode,
+            depthReadOnlyState: depthReadOnlyState,
+            depthAlwaysReadOnlyState: depthAlwaysReadOnlyState
+        ))
         encoder.setCullMode(.none)
         encoder.setTriangleFillMode(.fill)
         encoder.setViewport(MTLViewport(
@@ -148,6 +155,19 @@ final class MetalSelectionWirePass {
         }
 
         encoder.endEncoding()
+    }
+
+    private func depthState(
+        occlusionMode: RendererObjectOcclusionMode,
+        depthReadOnlyState: MTLDepthStencilState,
+        depthAlwaysReadOnlyState: MTLDepthStencilState
+    ) -> MTLDepthStencilState {
+        switch occlusionMode {
+        case .depthTested:
+            return depthReadOnlyState
+        case .visibleThroughScene:
+            return depthAlwaysReadOnlyState
+        }
     }
 
     private func drawWireMesh(

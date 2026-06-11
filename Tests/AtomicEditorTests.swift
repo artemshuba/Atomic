@@ -118,6 +118,7 @@ struct AtomicEditorTests {
         #expect(overlays.projectedLines.contains { $0.color == EditorTranslationAxis.y.color && $0.thicknessInPixels >= 4 && $0.arrowHeadLengthInPixels > 0 })
         #expect(overlays.projectedLines.contains { $0.color == EditorTranslationAxis.z.color && $0.thicknessInPixels >= 4 && $0.arrowHeadLengthInPixels > 0 })
         #expect(renderer.objectOutlines?.targetIDs == Set([RendererObjectID(node: cube)]))
+        #expect(renderer.objectOutlines?.occlusionMode == .visibleThroughScene)
         #expect(renderer.objectOutlines?.edgeStyle?.isEnabled == true)
         #expect(!scene.root.children.contains { $0.name == "Selection Bounds" })
     }
