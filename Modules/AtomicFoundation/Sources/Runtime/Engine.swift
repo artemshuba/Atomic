@@ -52,12 +52,10 @@ public final class Engine {
     }
 
     public func tick(_ deltaTime: Float) {
-        let dt = min(deltaTime, 0.1)
-        
         guard let scene = scene else { return }
-        
+
         // --- Update (fixed step) ---
-        let clampedDelta = min(dt, maxFrameDelta)
+        let clampedDelta = min(deltaTime, maxFrameDelta)
         deltaAccumulator += clampedDelta
         while deltaAccumulator >= fixedDelta {
             scene.update(fixedDelta)

@@ -48,19 +48,21 @@ public final class MetalRenderer: @MainActor Renderer {
     private var depthState: MTLDepthStencilState?
     private var depthReadOnlyState: MTLDepthStencilState?
     private var depthAlwaysReadOnlyState: MTLDepthStencilState?
-    private var depthTexture: MTLTexture?
     private var defaultSamplerState: MTLSamplerState?
     private var shadowSamplerState: MTLSamplerState?
     private var viewportGridVertexBuffer: MTLBuffer?
     private var viewportGridVertexCount = 0
     private var viewportGridBufferSettings: RendererViewportGridSettings?
-    private var viewportOverlayLineVertexBuffer: MTLBuffer?
-    private var viewportOverlayLineVertexBufferLength = 0
-    private var viewportIconVertexBuffer: MTLBuffer?
-    private var viewportIconVertexBufferLength = 0
-    
+    // Overlay vertex buffers are rewritten by the CPU every frame, so they are sliced
+    // per frame in flight; all other GPU resources are immutable after creation.
+    private static let maxFramesInFlight = 3
+    private let framesInFlight = MetalFramesInFlight(maxFramesInFlight: MetalRenderer.maxFramesInFlight)
+    private var viewportOverlayLineVertexBuffers: [MTLBuffer?] = Array(repeating: nil, count: MetalRenderer.maxFramesInFlight)
+    private var viewportIconVertexBuffers: [MTLBuffer?] = Array(repeating: nil, count: MetalRenderer.maxFramesInFlight)
+
     private weak var view: MTKView?
     private var time: Float = 0.0
+    private var lastFrameTimestamp: CFTimeInterval?
     private let sceneRenderCollector: SceneRenderCollector
     private let resourceCache: MetalResourceCache
     private let materialBinder: MetalMaterialBinder
@@ -108,7 +110,6 @@ public final class MetalRenderer: @MainActor Renderer {
         depthAlwaysReadOnlyState = MetalPipelineFactory.makeDepthAlwaysReadOnlyState(device: device)
         defaultSamplerState = MetalPipelineFactory.makeDefaultSamplerState(device: device)
         shadowSamplerState = MetalPipelineFactory.makeShadowSamplerState(device: device)
-        resizeDepthTexture(to: view.drawableSize)
         shadowPass.updateMapSize(shadowSettings.mapSize)
     }
 
@@ -120,7 +121,6 @@ public final class MetalRenderer: @MainActor Renderer {
     }
 
     public func updateDrawableSize(to size: CGSize) {
-        resizeDepthTexture(to: size)
         selectionOutlinePass.updateDrawableSize(to: size)
     }
 
@@ -176,9 +176,12 @@ public final class MetalRenderer: @MainActor Renderer {
             return
         }
 
-        // Update time
-        time += 0.01 // Simple increment per frame
-        
+        // Advance shader time by real elapsed time so it is frame-rate independent.
+        if let lastFrameTimestamp {
+            time += Float(min(max(frameStart - lastFrameTimestamp, 0), 0.1))
+        }
+        lastFrameTimestamp = frameStart
+
         let viewProjectionMatrix = camera.projectionMatrix * camera.viewMatrix
         let vp = viewProjectionMatrix.metalSIMD
         let cameraPosition = cameraNode.worldPosition
@@ -196,6 +199,14 @@ public final class MetalRenderer: @MainActor Renderer {
         else {
             frameStats.frameStatus = .skippedDrawableUnavailable
             return
+        }
+
+        // Every path past this point must commit `cmd` so the completion handler
+        // releases the acquired frame slot.
+        let frameSlot = framesInFlight.beginFrame()
+        let framesInFlight = self.framesInFlight
+        cmd.addCompletedHandler { _ in
+            framesInFlight.signalFrameCompleted()
         }
 
         rpd.colorAttachments[0].clearColor = clearColor(for: submission.environment.background)
@@ -247,6 +258,7 @@ public final class MetalRenderer: @MainActor Renderer {
 
         guard let enc = cmd.makeRenderCommandEncoder(descriptor: rpd) else {
             frameStats.frameStatus = .skippedDrawableUnavailable
+            cmd.commit()
             return
         }
 
@@ -323,6 +335,7 @@ public final class MetalRenderer: @MainActor Renderer {
                 frameUniforms: frameU,
                 viewProjectionMatrix: viewProjectionMatrix,
                 drawableSize: view?.drawableSize ?? .zero,
+                frameSlot: frameSlot,
                 encoder: overlayEncoder
             )
             overlayEncoder.endEncoding()
@@ -490,6 +503,7 @@ public final class MetalRenderer: @MainActor Renderer {
         frameUniforms: GPUFrameUniforms,
         viewProjectionMatrix: Matrix4x4,
         drawableSize: CGSize,
+        frameSlot: Int,
         encoder: MTLRenderCommandEncoder
     ) {
         guard let settings = viewportOverlays, settings.isEnabled else {
@@ -499,12 +513,14 @@ public final class MetalRenderer: @MainActor Renderer {
         drawViewportOverlayWorldLinesIfNeeded(
             lines: settings.lines3D,
             frameUniforms: frameUniforms,
+            frameSlot: frameSlot,
             encoder: encoder
         )
         drawViewportOverlayScreenPrimitivesIfNeeded(
             settings: settings,
             viewProjectionMatrix: viewProjectionMatrix,
             drawableSize: drawableSize,
+            frameSlot: frameSlot,
             encoder: encoder
         )
     }
@@ -512,29 +528,49 @@ public final class MetalRenderer: @MainActor Renderer {
     private func drawViewportOverlayWorldLinesIfNeeded(
         lines: [RendererOverlayLine3D],
         frameUniforms: GPUFrameUniforms,
+        frameSlot: Int,
         encoder: MTLRenderCommandEncoder
     ) {
-        guard !lines.isEmpty, viewportGridPipeline != nil else { return }
+        guard !lines.isEmpty, let viewportGridPipeline else { return }
 
+        // Both depth-mode groups share one frame-slot buffer at different offsets;
+        // separate uploads at offset zero would alias because the GPU reads buffer
+        // contents at execution time, not encoding time.
         let depthTestedVertices = makeViewportOverlayLineVertices(
             lines: lines.filter { $0.depthMode == .depthTested }
         )
-        drawViewportOverlayLineVertices(
-            depthTestedVertices,
-            frameUniforms: frameUniforms,
-            depthState: depthReadOnlyState,
-            encoder: encoder
-        )
-
         let alwaysVisibleVertices = makeViewportOverlayLineVertices(
             lines: lines.filter { $0.depthMode == .alwaysVisible }
         )
-        drawViewportOverlayLineVertices(
-            alwaysVisibleVertices,
-            frameUniforms: frameUniforms,
-            depthState: depthAlwaysReadOnlyState,
-            encoder: encoder
-        )
+        let vertices = depthTestedVertices + alwaysVisibleVertices
+        guard !vertices.isEmpty else { return }
+
+        let vertexStride = MemoryLayout<GPUViewportGridVertex>.stride
+        let byteCount = vertices.count * vertexStride
+        guard let buffer = overlayVertexBuffer(in: &viewportOverlayLineVertexBuffers, slot: frameSlot, byteCount: byteCount) else {
+            return
+        }
+        vertices.withUnsafeBytes { bytes in
+            guard let source = bytes.baseAddress else { return }
+            memcpy(buffer.contents(), source, byteCount)
+        }
+
+        var frameUniforms = frameUniforms
+        encoder.setRenderPipelineState(viewportGridPipeline)
+        encoder.setCullMode(.none)
+        encoder.setTriangleFillMode(.fill)
+        encoder.setVertexBytes(&frameUniforms, length: MemoryLayout<GPUFrameUniforms>.stride, index: 1)
+
+        if !depthTestedVertices.isEmpty {
+            encoder.setDepthStencilState(depthReadOnlyState)
+            encoder.setVertexBuffer(buffer, offset: 0, index: 0)
+            encoder.drawPrimitives(type: .line, vertexStart: 0, vertexCount: depthTestedVertices.count)
+        }
+        if !alwaysVisibleVertices.isEmpty {
+            encoder.setDepthStencilState(depthAlwaysReadOnlyState)
+            encoder.setVertexBuffer(buffer, offset: depthTestedVertices.count * vertexStride, index: 0)
+            encoder.drawPrimitives(type: .line, vertexStart: 0, vertexCount: alwaysVisibleVertices.count)
+        }
     }
 
     private func makeViewportOverlayLineVertices(lines: [RendererOverlayLine3D]) -> [GPUViewportGridVertex] {
@@ -556,44 +592,11 @@ public final class MetalRenderer: @MainActor Renderer {
         return vertices
     }
 
-    private func drawViewportOverlayLineVertices(
-        _ vertices: [GPUViewportGridVertex],
-        frameUniforms: GPUFrameUniforms,
-        depthState: MTLDepthStencilState?,
-        encoder: MTLRenderCommandEncoder
-    ) {
-        guard !vertices.isEmpty, let viewportGridPipeline else { return }
-
-        let byteCount = vertices.count * MemoryLayout<GPUViewportGridVertex>.stride
-        ensureViewportOverlayLineVertexBuffer(byteCount: byteCount)
-        guard let viewportOverlayLineVertexBuffer else { return }
-
-        vertices.withUnsafeBytes { bytes in
-            guard let source = bytes.baseAddress else { return }
-            memcpy(viewportOverlayLineVertexBuffer.contents(), source, byteCount)
-        }
-
-        var frameUniforms = frameUniforms
-        encoder.setRenderPipelineState(viewportGridPipeline)
-        encoder.setDepthStencilState(depthState)
-        encoder.setCullMode(.none)
-        encoder.setTriangleFillMode(.fill)
-        encoder.setVertexBuffer(viewportOverlayLineVertexBuffer, offset: 0, index: 0)
-        encoder.setVertexBytes(&frameUniforms, length: MemoryLayout<GPUFrameUniforms>.stride, index: 1)
-        encoder.drawPrimitives(type: .line, vertexStart: 0, vertexCount: vertices.count)
-    }
-
-    private func ensureViewportOverlayLineVertexBuffer(byteCount: Int) {
-        guard viewportOverlayLineVertexBuffer == nil || viewportOverlayLineVertexBufferLength < byteCount else { return }
-
-        viewportOverlayLineVertexBufferLength = max(byteCount, viewportOverlayLineVertexBufferLength * 2, 4096)
-        viewportOverlayLineVertexBuffer = device.makeBuffer(length: viewportOverlayLineVertexBufferLength, options: [])
-    }
-
     private func drawViewportOverlayScreenPrimitivesIfNeeded(
         settings: RendererViewportOverlaySettings,
         viewProjectionMatrix: Matrix4x4,
         drawableSize: CGSize,
+        frameSlot: Int,
         encoder: MTLRenderCommandEncoder
     ) {
         guard (!settings.icons.isEmpty || !settings.screenLines.isEmpty || !settings.projectedLines.isEmpty),
@@ -611,27 +614,36 @@ public final class MetalRenderer: @MainActor Renderer {
         guard !vertices.isEmpty else { return }
 
         let byteCount = vertices.count * MemoryLayout<GPUViewportIconVertex>.stride
-        ensureViewportIconVertexBuffer(byteCount: byteCount)
-        guard let viewportIconVertexBuffer else { return }
+        guard let buffer = overlayVertexBuffer(in: &viewportIconVertexBuffers, slot: frameSlot, byteCount: byteCount) else {
+            return
+        }
 
         vertices.withUnsafeBytes { bytes in
             guard let source = bytes.baseAddress else { return }
-            memcpy(viewportIconVertexBuffer.contents(), source, byteCount)
+            memcpy(buffer.contents(), source, byteCount)
         }
 
         encoder.setRenderPipelineState(viewportIconPipeline)
         encoder.setDepthStencilState(depthAlwaysReadOnlyState)
         encoder.setCullMode(.none)
         encoder.setTriangleFillMode(.fill)
-        encoder.setVertexBuffer(viewportIconVertexBuffer, offset: 0, index: 0)
+        encoder.setVertexBuffer(buffer, offset: 0, index: 0)
         encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: vertices.count)
     }
 
-    private func ensureViewportIconVertexBuffer(byteCount: Int) {
-        guard viewportIconVertexBuffer == nil || viewportIconVertexBufferLength < byteCount else { return }
+    private func overlayVertexBuffer(
+        in buffers: inout [MTLBuffer?],
+        slot: Int,
+        byteCount: Int
+    ) -> MTLBuffer? {
+        if let buffer = buffers[slot], buffer.length >= byteCount {
+            return buffer
+        }
 
-        viewportIconVertexBufferLength = max(byteCount, viewportIconVertexBufferLength * 2, 4096)
-        viewportIconVertexBuffer = device.makeBuffer(length: viewportIconVertexBufferLength, options: [])
+        let length = max(byteCount, (buffers[slot]?.length ?? 0) * 2, 4096)
+        let buffer = device.makeBuffer(length: length, options: [])
+        buffers[slot] = buffer
+        return buffer
     }
 
     private func makeViewportOverlayVertices(
@@ -1015,18 +1027,4 @@ public final class MetalRenderer: @MainActor Renderer {
         )
     }
     
-    private func resizeDepthTexture(to size: CGSize) {
-        guard let view, size.width > 0, size.height > 0 else { return }
-        
-        let desc = MTLTextureDescriptor.texture2DDescriptor(
-            pixelFormat: view.depthStencilPixelFormat,
-            width: Int(size.width), height: Int(size.height), mipmapped: false
-        )
-        
-        desc.storageMode = .private
-        desc.usage = .renderTarget
-        
-        depthTexture = device.makeTexture(descriptor: desc)
-    }
-
 }

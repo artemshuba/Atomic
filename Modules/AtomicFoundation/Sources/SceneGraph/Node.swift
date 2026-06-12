@@ -179,11 +179,12 @@ public final class Node {
         return Vector3(transformed.x, transformed.y, transformed.z).normalized()
     }
     
-    /// Rotates this unparented node so its local `-Z` axis points at `target`.
-    public func lookAt(target: Vector3, up: Vector3 = Vector3(0, 1, 0)) {
-        let forward = (target - position).normalized()
-        guard forward.length() > 0 else { return }
+    /// Rotates this unparented node so its local `-Z` axis points at `target` with zero roll.
+    public func lookAt(target: Vector3) {
+        let toTarget = target - position
+        guard toTarget.length() > 0 else { return }
 
+        let forward = toTarget.normalized()
         let yaw = atan2(-forward.x, -forward.z)
         let pitch = asin(forward.y)
         self.rotation = Vector3(pitch, yaw, 0)

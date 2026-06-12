@@ -59,6 +59,7 @@ struct GPUMeshBuffers {
     var vertexCount: Int
     var indexCount: Int
     var memoryByteCount: Int
+    var contentVersion: UInt64
 }
 
 struct MetalShadowFrame {

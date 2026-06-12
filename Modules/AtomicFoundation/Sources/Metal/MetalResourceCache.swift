@@ -60,7 +60,7 @@ final class MetalResourceCache {
     }
 
     func buffers(for mesh: Mesh, stats: inout RendererStats) -> GPUMeshBuffers? {
-        if let cached = meshBufferCache[mesh.id] {
+        if let cached = meshBufferCache[mesh.id], cached.contentVersion == mesh.contentVersion {
             stats.meshCacheHitCount += 1
             return cached
         }
@@ -90,7 +90,8 @@ final class MetalResourceCache {
             indexBuffer: indexBuffer,
             vertexCount: mesh.vertices.count,
             indexCount: mesh.indices.count,
-            memoryByteCount: vertexBuffer.length + (indexBuffer?.length ?? 0)
+            memoryByteCount: vertexBuffer.length + (indexBuffer?.length ?? 0),
+            contentVersion: mesh.contentVersion
         )
         meshBufferCache[mesh.id] = buffers
         meshBufferCacheIndex.insert(mesh.id, memoryByteCount: buffers.memoryByteCount)

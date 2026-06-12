@@ -41,6 +41,7 @@ final class MetalSelectionWirePass {
         var vertexBuffer: MTLBuffer
         var vertexCount: Int
         var memoryByteCount: Int
+        var contentVersion: UInt64
     }
 
     private struct WireCacheKey: Hashable {
@@ -191,7 +192,7 @@ final class MetalSelectionWirePass {
         edgeStyle: RendererObjectEdgeStyle
     ) -> WireBuffers? {
         let cacheKey = WireCacheKey(meshID: mesh.id, featureAngleDegrees: edgeStyle.featureAngleDegrees)
-        if let cached = bufferCache[cacheKey] {
+        if let cached = bufferCache[cacheKey], cached.contentVersion == mesh.contentVersion {
             return cached
         }
 
@@ -206,7 +207,8 @@ final class MetalSelectionWirePass {
         let buffers = WireBuffers(
             vertexBuffer: buffer,
             vertexCount: vertices.count,
-            memoryByteCount: buffer.length
+            memoryByteCount: buffer.length,
+            contentVersion: mesh.contentVersion
         )
         bufferCache[cacheKey] = buffers
         return buffers
