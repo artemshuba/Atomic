@@ -229,6 +229,47 @@ struct AtomicEditorProjectStoreTests {
             try store.loadProject(at: packageURL)
         }
     }
+
+    @Test("Rejects asset paths that resolve outside the Assets directory")
+    func rejectsAssetPathsThatResolveOutsideAssetsDirectory() throws {
+        let tempDirectory = try TemporaryEditorDirectory()
+        let store = AtomicEditorProjectStore()
+        let packageURL = try store.packageURL(forProjectNamed: "Traversal", in: tempDirectory.url)
+        let project = try store.createProject(name: "Traversal", at: packageURL)
+
+        let escapingPaths = [
+            "../Project.json",
+            "Materials/../../Project.json",
+            "..",
+            ""
+        ]
+        for escapingPath in escapingPaths {
+            #expect(throws: AtomicEditorProjectStoreError.assetPathEscapesAssetsDirectory(escapingPath)) {
+                try store.deleteAsset(relativePath: escapingPath, in: project, at: packageURL)
+            }
+        }
+
+        // The metadata file targeted by the escaping paths must survive.
+        #expect(FileManager.default.fileExists(atPath: packageURL.appendingPathComponent("Project.json").path))
+
+        // Loading and saving through escaping paths must fail the same way.
+        #expect(throws: AtomicEditorProjectStoreError.assetPathEscapesAssetsDirectory("../Project.json")) {
+            _ = try store.loadMaterialDocument(at: "../Project.json", in: project, at: packageURL)
+        }
+        #expect(throws: AtomicEditorProjectStoreError.assetPathEscapesAssetsDirectory("../Scenes/Main.hscene")) {
+            try store.saveMaterialDocument(
+                AtomicMaterialAssetDocument(),
+                at: "../Scenes/Main.hscene",
+                in: project,
+                at: packageURL
+            )
+        }
+
+        // A normal nested path keeps working.
+        let created = try store.createMaterialAsset(named: "Wood", in: project, at: packageURL)
+        _ = try store.loadMaterialDocument(at: created.relativePath, in: project, at: packageURL)
+        #expect(created.relativePath == "Materials/Wood.amaterial")
+    }
 }
 
 private struct TemporaryEditorDirectory {

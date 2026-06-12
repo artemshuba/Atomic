@@ -304,6 +304,69 @@ struct AtomicEditorTests {
     }
 
     @MainActor
+    @Test("Editor rotation gizmo direction follows the viewing side of the ring")
+    func editorRotationGizmoDirectionFollowsViewingSide() throws {
+        let scene = Scene()
+        let cube = scene.addMesh(name: "Cube", mesh: Primitives.cube(size: 1))
+        let renderer = try #require(CapturingEditorRenderer())
+        let controls = try #require(EditorViewportSceneSupport.addViewportControls(to: scene, renderer: renderer))
+        let viewportSize = Vector2(800, 800)
+        controls.gizmos.transformMode = .rotate
+        controls.selection.select(node: cube, focusCamera: false)
+
+        func dragZRingClockwise() throws -> Vector3 {
+            cube.rotation = .zero
+            let camera = try #require(controls.cameraNode.getComponent(CameraComponent.self))
+            let viewProjection = camera.projectionMatrix * camera.viewMatrix
+            let center = try #require(EditorViewportGizmoComponent.project(
+                worldPosition: cube.worldPosition,
+                viewProjectionMatrix: viewProjection,
+                viewportSize: viewportSize
+            ))
+            // World point on the Z ring (radius 1.05) at 45 degrees.
+            let start = try #require(EditorViewportGizmoComponent.project(
+                worldPosition: cube.worldPosition + Vector3(0.74, 0.74, 0),
+                viewProjectionMatrix: viewProjection,
+                viewportSize: viewportSize
+            ))
+            let startVector = start - center
+            // Positive screen-space turn with y-down coordinates is visually clockwise.
+            let turn: Float = 0.3
+            let end = center + Vector2(
+                startVector.x * cos(turn) - startVector.y * sin(turn),
+                startVector.x * sin(turn) + startVector.y * cos(turn)
+            )
+
+            #expect(controls.gizmos.beginRotationDrag(
+                at: PointerClick(position: start, viewportSize: viewportSize),
+                cameraNode: controls.cameraNode
+            ))
+            #expect(controls.gizmos.updateRotationDrag(
+                with: PointerDrag(position: end, viewportSize: viewportSize, delta: end - start, phase: .changed)
+            ))
+            _ = controls.gizmos.endRotationDrag()
+            return cube.rotation
+        }
+
+        // Front side: camera on +Z looking down -Z, the Z ring axis points at the
+        // viewer, so a clockwise drag is a negative rotation by the right-hand rule.
+        controls.cameraNode.position = Vector3(0, 0, 5)
+        controls.cameraNode.rotation = .zero
+        let frontRotation = try dragZRingClockwise()
+        #expect(frontRotation.z < -0.1)
+        #expect(abs(frontRotation.x) < 0.01)
+        #expect(abs(frontRotation.y) < 0.01)
+
+        // Back side: the same visual clockwise drag must rotate the opposite way.
+        controls.cameraNode.position = Vector3(0, 0, -5)
+        controls.cameraNode.rotation = Vector3(0, .pi, 0)
+        let backRotation = try dragZRingClockwise()
+        #expect(backRotation.z > 0.1)
+        #expect(abs(backRotation.x) < 0.01)
+        #expect(abs(backRotation.y) < 0.01)
+    }
+
+    @MainActor
     @Test("Editor scale gizmo can drag selected node along an axis")
     func editorScaleGizmoCanDragSelectedNodeAlongAxis() throws {
         let scene = Scene()
