@@ -1,5 +1,28 @@
 import Foundation
 
+/// Thread-safe holder for the GPU time of the most recently completed frame.
+///
+/// Command buffer completion handlers run off the main thread, so the measured
+/// duration is parked here and picked up by the next frame's stats on the main
+/// thread. The value is therefore always one frame late.
+final class MetalGPUFrameTimeStore: @unchecked Sendable {
+    private let lock = NSLock()
+    private var storedSeconds: Double = 0
+
+    var lastFrameSeconds: Double {
+        lock.lock()
+        defer { lock.unlock() }
+        return storedSeconds
+    }
+
+    func record(seconds: Double) {
+        lock.lock()
+        defer { lock.unlock() }
+        // Backends that cannot measure GPU time report zero or negative spans.
+        storedSeconds = max(seconds, 0)
+    }
+}
+
 struct MetalFrameTiming {
     private struct CPUFrameTimeAggregate {
         var average: Double

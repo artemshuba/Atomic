@@ -70,6 +70,7 @@ public final class MetalRenderer: @MainActor Renderer {
     private let selectionOutlinePass: MetalSelectionOutlinePass
     private let selectionWirePass: MetalSelectionWirePass
     private var frameTiming = MetalFrameTiming()
+    private let gpuFrameTime = MetalGPUFrameTimeStore()
     
     public init(configuration: RenderConfiguration = RenderConfiguration()) throws {
         guard let device = MTLCreateSystemDefaultDevice(),
@@ -149,6 +150,7 @@ public final class MetalRenderer: @MainActor Renderer {
             let frameEnd = CACurrentMediaTime()
             frameStats.cpuFrameTimeSeconds = frameEnd - frameStart
             frameTiming.updateCPUFrameTimeAggregate(for: &frameStats, previousStats: previousStats, at: frameEnd)
+            frameStats.gpuFrameTimeSeconds = gpuFrameTime.lastFrameSeconds
             frameStats.meshBufferCacheCount = resourceCache.meshBufferCacheCount
             frameStats.meshBufferMemoryByteCount = resourceCache.meshBufferMemoryByteCount
                 + selectionWirePass.memoryByteCount
@@ -205,7 +207,9 @@ public final class MetalRenderer: @MainActor Renderer {
         // releases the acquired frame slot.
         let frameSlot = framesInFlight.beginFrame()
         let framesInFlight = self.framesInFlight
-        cmd.addCompletedHandler { _ in
+        let gpuFrameTime = self.gpuFrameTime
+        cmd.addCompletedHandler { completedBuffer in
+            gpuFrameTime.record(seconds: completedBuffer.gpuEndTime - completedBuffer.gpuStartTime)
             framesInFlight.signalFrameCompleted()
         }
 

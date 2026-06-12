@@ -134,6 +134,7 @@ final class RendererStatsTests: XCTestCase {
         XCTAssertEqual(stats.cpuAverageFrameTimeSeconds, 0)
         XCTAssertEqual(stats.cpuMinimumFrameTimeSeconds, 0)
         XCTAssertEqual(stats.cpuMaximumFrameTimeSeconds, 0)
+        XCTAssertEqual(stats.gpuFrameTimeSeconds, 0)
         XCTAssertEqual(stats.drawCallCount, 0)
         XCTAssertEqual(stats.culledMeshCount, 0)
         XCTAssertEqual(stats.drawnVertexCount, 0)
@@ -169,6 +170,7 @@ final class RendererStatsTests: XCTestCase {
             cpuAverageFrameTimeSeconds: 0.002,
             cpuMinimumFrameTimeSeconds: 0.001,
             cpuMaximumFrameTimeSeconds: 0.004,
+            gpuFrameTimeSeconds: 0.003,
             visitedNodeCount: 4,
             drawCallCount: 2,
             culledMeshCount: 3,
@@ -206,6 +208,7 @@ final class RendererStatsTests: XCTestCase {
         XCTAssertEqual(erased.stats.cpuAverageFrameTimeSeconds, 0.002)
         XCTAssertEqual(erased.stats.cpuMinimumFrameTimeSeconds, 0.001)
         XCTAssertEqual(erased.stats.cpuMaximumFrameTimeSeconds, 0.004)
+        XCTAssertEqual(erased.stats.gpuFrameTimeSeconds, 0.003)
         XCTAssertEqual(erased.stats.drawCallCount, 2)
         XCTAssertEqual(erased.stats.culledMeshCount, 3)
         XCTAssertEqual(erased.stats.drawnVertexCount, 24)

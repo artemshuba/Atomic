@@ -220,6 +220,10 @@ public struct RendererStats: Equatable, Sendable {
     public var cpuAverageFrameTimeSeconds: Double
     public var cpuMinimumFrameTimeSeconds: Double
     public var cpuMaximumFrameTimeSeconds: Double
+    /// GPU execution time of the most recently completed frame's command buffer.
+    /// Reported one frame late because completion is asynchronous; `0` until the
+    /// first frame completes or when the backend cannot measure GPU time.
+    public var gpuFrameTimeSeconds: Double
     public var visitedNodeCount: Int
     public var drawCallCount: Int
     public var culledMeshCount: Int
@@ -252,6 +256,7 @@ public struct RendererStats: Equatable, Sendable {
         cpuAverageFrameTimeSeconds: Double = 0,
         cpuMinimumFrameTimeSeconds: Double = 0,
         cpuMaximumFrameTimeSeconds: Double = 0,
+        gpuFrameTimeSeconds: Double = 0,
         visitedNodeCount: Int = 0,
         drawCallCount: Int = 0,
         culledMeshCount: Int = 0,
@@ -279,6 +284,7 @@ public struct RendererStats: Equatable, Sendable {
         self.cpuAverageFrameTimeSeconds = cpuAverageFrameTimeSeconds
         self.cpuMinimumFrameTimeSeconds = cpuMinimumFrameTimeSeconds
         self.cpuMaximumFrameTimeSeconds = cpuMaximumFrameTimeSeconds
+        self.gpuFrameTimeSeconds = gpuFrameTimeSeconds
         self.visitedNodeCount = visitedNodeCount
         self.drawCallCount = drawCallCount
         self.culledMeshCount = culledMeshCount
