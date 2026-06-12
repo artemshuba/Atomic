@@ -21,33 +21,14 @@ final class MathTests: XCTestCase {
     func testTranslationMatrix() {
         let t = Vector3(10, 20, 30)
         let m = Matrix4x4.translation(t)
-        
-        // Check translation components (Row-Major: m[12], m[13], m[14])
-        // Wait, let's verify if our Matrix4x4 is Row-Major or Column-Major storage.
-        // The implementation says:
-        // r.m[3] = t.x, r.m[7] = t.y, r.m[11] = t.z
-        // This puts translation in the last column of the first 3 rows?
-        // No, indices 3, 7, 11 are the last elements of rows 0, 1, 2.
-        // So this is a ROW-MAJOR storage where translation is in the last column.
-        // Or it is a COLUMN-MAJOR storage where translation is in the last row?
-        // Let's assume Row-Major for now based on previous findings.
-        
+
+        // Row-major storage with column vectors: translation lives in the last
+        // column, i.e. the last elements of rows 0-2 (indices 3, 7, 11).
         XCTAssertEqual(m.m[3], 10)
         XCTAssertEqual(m.m[7], 20)
         XCTAssertEqual(m.m[11], 30)
-        
-        // Verify multiplication with vector
-        // If Row-Major: v' = v * M (row vector * matrix) OR v' = M * v (matrix * column vector)
-        // Our Matrix4x4.*(Matrix, Vector4) implementation:
-        // x = m[0]*x + m[1]*y + m[2]*z + m[3]*w
-        // This corresponds to Row-Vector * Matrix if the matrix is stored Row-Major?
-        // No, this looks like standard Matrix * ColumnVector multiplication:
-        // [ m0 m1 m2 m3 ]   [ x ]
-        // [ m4 m5 m6 m7 ] * [ y ]
-        // ...               [ z ]
-        //                   [ w ]
-        // Result x = m0*x + m1*y + m2*z + m3*w
-        
+
+        // `Matrix4x4 * Vector4` multiplies a column vector on the right.
         let v = Vector4(0, 0, 0, 1)
         let result = m * v
         XCTAssertEqual(result.x, 10)
@@ -89,36 +70,12 @@ final class MathTests: XCTestCase {
         // Perspective divide
         let ndc = Vector3(projected.x / projected.w, projected.y / projected.w, projected.z / projected.w)
         
-        // X and Y should be 0 (center)
+        // A centered point stays centered.
         XCTAssertEqual(ndc.x, 0, accuracy: 0.001)
         XCTAssertEqual(ndc.y, 0, accuracy: 0.001)
-        
-        // Z should be in [0, 1] for Metal
-        // Our perspective matrix maps near (-0.1) to 0 and far (-100) to 1?
-        // Let's check the formula used.
-        // m[10] = far / (near - far)
-        // m[11] = (far * near) / (near - far)
-        // m[14] = -1
-        // z_clip = m[10] * z_eye + m[11] * w_eye
-        // w_clip = m[14] * z_eye = -z_eye
-        // z_ndc = z_clip / w_clip
-        
-        // For z_eye = -near = -0.1
-        // z_clip = (far/(near-far)) * (-near) + (far*near)/(near-far)
-        //        = (-far*near + far*near) / (near-far) = 0
-        // w_clip = -(-near) = near
-        // z_ndc = 0 / near = 0. Correct.
-        
-        // For z_eye = -far = -100
-        // z_clip = (far/(near-far)) * (-far) + (far*near)/(near-far)
-        //        = (-far*far + far*near) / (near-far)
-        //        = far * (near - far) / (near - far)
-        //        = far
-        // w_clip = -(-far) = far
-        // z_ndc = far / far = 1. Correct.
-        
-        // So for z_eye = -5
-        // Should be between 0 and 1.
+
+        // Metal depth convention: the projection maps z_eye = -near to NDC 0 and
+        // z_eye = -far to NDC 1, so a point between the planes lands inside (0, 1).
         XCTAssertGreaterThan(ndc.z, 0)
         XCTAssertLessThan(ndc.z, 1)
     }
@@ -154,30 +111,19 @@ final class MathTests: XCTestCase {
     }
     
     func testMatrixMultiplicationOrder() {
-        // T * R vs R * T
+        // With column vectors (`v' = M * v`) the rightmost matrix applies first:
+        // (T * R) * v rotates then translates; (R * T) * v translates then rotates.
         let t = Matrix4x4.translation(Vector3(10, 0, 0))
-        let r = Matrix4x4.rotationZ(.pi / 2) // 90 deg
-        
-        // T * R: Translate then Rotate? Or Rotate then Translate?
-        // If v' = M * v
-        // v' = (T * R) * v = T * (R * v) -> Rotate first, then Translate.
-        // v' = (R * T) * v = R * (T * v) -> Translate first, then Rotate.
-        
+        let r = Matrix4x4.rotationZ(.pi / 2)
         let v = Vector4(1, 0, 0, 1)
-        
-        // T * R * v:
-        // 1. Rotate (1,0,0) 90 deg Z -> (0,1,0)
-        // 2. Translate (0,1,0) by (10,0,0) -> (10,1,0)
-        let tr = t * r
-        let resTR = tr * v
+
+        // Rotate (1,0,0) by 90° around Z -> (0,1,0), then translate -> (10,1,0).
+        let resTR = (t * r) * v
         XCTAssertEqual(resTR.x, 10, accuracy: 0.001)
         XCTAssertEqual(resTR.y, 1, accuracy: 0.001)
-        
-        // R * T * v:
-        // 1. Translate (1,0,0) by (10,0,0) -> (11,0,0)
-        // 2. Rotate (11,0,0) 90 deg Z -> (0,11,0)
-        let rt = r * t
-        let resRT = rt * v
+
+        // Translate (1,0,0) -> (11,0,0), then rotate 90° around Z -> (0,11,0).
+        let resRT = (r * t) * v
         XCTAssertEqual(resRT.x, 0, accuracy: 0.001)
         XCTAssertEqual(resRT.y, 11, accuracy: 0.001)
     }
