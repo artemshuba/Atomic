@@ -77,6 +77,51 @@ struct AtomicEditorProjectStoreTests {
         #expect(index.assets.first?.byteSize == 4)
     }
 
+    @Test("Imports assets into project package without overwriting existing files")
+    func importsAssetsIntoProjectPackageWithoutOverwritingExistingFiles() throws {
+        let tempDirectory = try TemporaryEditorDirectory()
+        let store = AtomicEditorProjectStore()
+        let packageURL = try store.packageURL(forProjectNamed: "Import Test", in: tempDirectory.url)
+        let project = try store.createProject(name: "Import Test", at: packageURL)
+        let sourceDirectoryURL = tempDirectory.url.appendingPathComponent("Source Assets")
+        try FileManager.default.createDirectory(at: sourceDirectoryURL, withIntermediateDirectories: true)
+
+        let firstTextureURL = sourceDirectoryURL.appendingPathComponent("Oak.png")
+        let secondTextureURL = sourceDirectoryURL.appendingPathComponent("Nested/Oak.png")
+        let materialURL = sourceDirectoryURL.appendingPathComponent("Wall.mtlx")
+        try FileManager.default.createDirectory(
+            at: secondTextureURL.deletingLastPathComponent(),
+            withIntermediateDirectories: true
+        )
+        try Data("first".utf8).write(to: firstTextureURL)
+        try Data("second".utf8).write(to: secondTextureURL)
+        try Data("material".utf8).write(to: materialURL)
+
+        let imports = try store.importAssets(
+            from: [firstTextureURL, secondTextureURL, materialURL],
+            into: project,
+            at: packageURL
+        )
+        let index = try EditorProjectAssetScanner().scan(project: project, at: packageURL)
+
+        #expect(imports.map(\.relativePath) == [
+            "Textures/Oak.png",
+            "Textures/Oak 2.png",
+            "Materials/Wall.mtlx"
+        ])
+        #expect(imports.map(\.kind) == [.texture, .texture, .material])
+        #expect(index.assets.map(\.relativePath) == [
+            "Materials/Wall.mtlx",
+            "Textures/Oak 2.png",
+            "Textures/Oak.png"
+        ])
+
+        let importedFirstData = try Data(contentsOf: packageURL.appendingPathComponent("Assets/Textures/Oak.png"))
+        let importedSecondData = try Data(contentsOf: packageURL.appendingPathComponent("Assets/Textures/Oak 2.png"))
+        #expect(String(decoding: importedFirstData, as: UTF8.self) == "first")
+        #expect(String(decoding: importedSecondData, as: UTF8.self) == "second")
+    }
+
     @Test("Save returns project with updated metadata")
     func saveReturnsProjectWithUpdatedMetadata() throws {
         let tempDirectory = try TemporaryEditorDirectory()
