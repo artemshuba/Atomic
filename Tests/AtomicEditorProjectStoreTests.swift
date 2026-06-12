@@ -27,6 +27,10 @@ struct AtomicEditorProjectStoreTests {
         #expect(FileManager.default.fileExists(atPath: packageURL.appendingPathComponent("Generated").path))
         #expect(FileManager.default.fileExists(atPath: packageURL.appendingPathComponent("Cache").path))
         #expect(FileManager.default.fileExists(atPath: packageURL.appendingPathComponent("Scenes/Main.hscene").path))
+
+        let mainSceneData = try Data(contentsOf: packageURL.appendingPathComponent("Scenes/Main.hscene"))
+        let mainSceneText = String(decoding: mainSceneData, as: UTF8.self)
+        #expect(mainSceneText.contains("\"nodes\": []"))
     }
 
     @Test("Loads saved project metadata")
