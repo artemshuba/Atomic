@@ -46,6 +46,37 @@ struct AtomicEditorProjectStoreTests {
         #expect(store.mainSceneURL(for: loadedProject, at: packageURL).lastPathComponent == "Main.hscene")
     }
 
+    @Test("Scans project asset directory")
+    func scansProjectAssetDirectory() throws {
+        let tempDirectory = try TemporaryEditorDirectory()
+        let store = AtomicEditorProjectStore()
+        let packageURL = try store.packageURL(forProjectNamed: "Asset Test", in: tempDirectory.url)
+        let project = try store.createProject(name: "Asset Test", at: packageURL)
+        let assetsURL = project.layout.assetsURL(in: packageURL)
+
+        try FileManager.default.createDirectory(
+            at: assetsURL.appendingPathComponent("Materials"),
+            withIntermediateDirectories: true
+        )
+        try FileManager.default.createDirectory(
+            at: assetsURL.appendingPathComponent("Textures"),
+            withIntermediateDirectories: true
+        )
+        try Data("mesh".utf8).write(to: assetsURL.appendingPathComponent("Cube.hmesh"))
+        try Data("material".utf8).write(to: assetsURL.appendingPathComponent("Materials/Oak.mtlx"))
+        try Data("texture".utf8).write(to: assetsURL.appendingPathComponent("Textures/Oak_BaseColor.png"))
+
+        let index = try EditorProjectAssetScanner().scan(project: project, at: packageURL)
+
+        #expect(index.assets.map(\.relativePath) == [
+            "Cube.hmesh",
+            "Materials/Oak.mtlx",
+            "Textures/Oak_BaseColor.png"
+        ])
+        #expect(index.assets.map(\.kind) == [.mesh, .material, .texture])
+        #expect(index.assets.first?.byteSize == 4)
+    }
+
     @Test("Save returns project with updated metadata")
     func saveReturnsProjectWithUpdatedMetadata() throws {
         let tempDirectory = try TemporaryEditorDirectory()
