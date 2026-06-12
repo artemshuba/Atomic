@@ -7,7 +7,7 @@
 
 import Foundation
 
-public enum ColorEncoding: String, Sendable, Hashable {
+public enum ColorEncoding: String, Sendable, Hashable, Codable {
     case linear
     case sRGB
 
@@ -103,7 +103,7 @@ public struct SurfaceProperties: Sendable, Equatable {
     }
 }
 
-public enum MaterialCullMode: String, Sendable, Equatable {
+public enum MaterialCullMode: String, Sendable, Equatable, Codable {
     case none
     case front
     case back

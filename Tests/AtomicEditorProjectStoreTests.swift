@@ -1,5 +1,6 @@
 import Foundation
 import Testing
+import AtomicFoundation
 @testable import AtomicEditor
 
 @Suite("AtomicEditor Project Store")
@@ -120,6 +121,34 @@ struct AtomicEditorProjectStoreTests {
         let importedSecondData = try Data(contentsOf: packageURL.appendingPathComponent("Assets/Textures/Oak 2.png"))
         #expect(String(decoding: importedFirstData, as: UTF8.self) == "first")
         #expect(String(decoding: importedSecondData, as: UTF8.self) == "second")
+    }
+
+    @Test("Creates edits duplicates and deletes native material assets")
+    func createsEditsDuplicatesAndDeletesNativeMaterialAssets() throws {
+        let tempDirectory = try TemporaryEditorDirectory()
+        let store = AtomicEditorProjectStore()
+        let packageURL = try store.packageURL(forProjectNamed: "Material Asset Test", in: tempDirectory.url)
+        let project = try store.createProject(name: "Material Asset Test", at: packageURL)
+
+        let created = try store.createMaterialAsset(named: "Oak", in: project, at: packageURL)
+        #expect(created.relativePath == "Materials/Oak.amaterial")
+        #expect(created.kind == .material)
+
+        var document = try store.loadMaterialDocument(at: created.relativePath, in: project, at: packageURL)
+        document.color = [0.3, 0.5, 0.7]
+        document.roughness = 0.25
+        try store.saveMaterialDocument(document, at: created.relativePath, in: project, at: packageURL)
+
+        let saved = try store.loadMaterialDocument(at: created.relativePath, in: project, at: packageURL)
+        #expect(saved.color == [0.3, 0.5, 0.7])
+        #expect(saved.roughness == 0.25)
+
+        let duplicated = try store.duplicateAsset(relativePath: created.relativePath, in: project, at: packageURL)
+        #expect(duplicated.relativePath == "Materials/Oak 2.amaterial")
+
+        try store.deleteAsset(relativePath: created.relativePath, in: project, at: packageURL)
+        let index = try EditorProjectAssetScanner().scan(project: project, at: packageURL)
+        #expect(index.assets.map(\.relativePath) == ["Materials/Oak 2.amaterial"])
     }
 
     @Test("Save returns project with updated metadata")
