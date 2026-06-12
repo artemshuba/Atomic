@@ -31,6 +31,7 @@ public final class EngineSceneAssetLoader: AssetLoader {
         try file.validateVersion()
         let baseURL = request.url.deletingLastPathComponent()
         let environment = try file.environment.makeEnvironment(path: "environment")
+        let issues = SceneAssetIssueCollector()
 
         let cameras = try file.cameras.enumerated().map { index, camera in
             try camera.makeCamera(path: "cameras[\(index)]")
@@ -47,7 +48,8 @@ public final class EngineSceneAssetLoader: AssetLoader {
                 baseURL: baseURL,
                 context: context,
                 proceduralMeshes: proceduralMeshes,
-                proceduralCache: &proceduralCache
+                proceduralCache: &proceduralCache,
+                issues: issues
             )
             meshes.append(mesh)
         }
@@ -59,12 +61,31 @@ public final class EngineSceneAssetLoader: AssetLoader {
                 baseURL: baseURL,
                 context: context,
                 proceduralMeshes: proceduralMeshes,
-                proceduralCache: &proceduralCache
+                proceduralCache: &proceduralCache,
+                issues: issues
             )
             nodes.append(node)
         }
 
-        return .scene(SceneAsset(environment: environment, cameras: cameras, lights: lights, meshes: meshes, nodes: nodes))
+        return .scene(SceneAsset(
+            environment: environment,
+            cameras: cameras,
+            lights: lights,
+            meshes: meshes,
+            nodes: nodes,
+            issues: issues.issues
+        ))
+    }
+}
+
+/// Reference-type accumulator so nested async builders can record non-fatal
+/// load issues without threading `inout` state across `await` boundaries.
+@MainActor
+final class SceneAssetIssueCollector {
+    private(set) var issues: [SceneAssetIssue] = []
+
+    func record(_ issue: SceneAssetIssue) {
+        issues.append(issue)
     }
 }
 
@@ -273,7 +294,8 @@ private struct EngineSceneMeshFile: Decodable {
         baseURL: URL,
         context: AssetLoadingContext,
         proceduralMeshes: ProceduralMeshGeneratorRegistry,
-        proceduralCache: inout [ProceduralMeshSource: MeshAsset]
+        proceduralCache: inout [ProceduralMeshSource: MeshAsset],
+        issues: SceneAssetIssueCollector
     ) async throws -> SceneMeshAsset {
         let meshAsset = try await makeMeshAsset(
             path: path,
@@ -286,7 +308,8 @@ private struct EngineSceneMeshFile: Decodable {
             baseURL: baseURL,
             context: context,
             path: "\(path).material",
-            ownerName: name
+            ownerName: name,
+            issues: issues
         )
 
         return try SceneMeshAsset(
@@ -385,7 +408,8 @@ private struct EngineSceneNodeFile: Decodable {
         baseURL: URL,
         context: AssetLoadingContext,
         proceduralMeshes: ProceduralMeshGeneratorRegistry,
-        proceduralCache: inout [ProceduralMeshSource: MeshAsset]
+        proceduralCache: inout [ProceduralMeshSource: MeshAsset],
+        issues: SceneAssetIssueCollector
     ) async throws -> SceneNodeAsset {
         let meshAsset = try await makeOptionalMeshAsset(
             path: path,
@@ -403,7 +427,8 @@ private struct EngineSceneNodeFile: Decodable {
                 baseURL: baseURL,
                 context: context,
                 proceduralMeshes: proceduralMeshes,
-                proceduralCache: &proceduralCache
+                proceduralCache: &proceduralCache,
+                issues: issues
             ))
         }
         let materialAsset: MaterialAsset?
@@ -412,7 +437,8 @@ private struct EngineSceneNodeFile: Decodable {
                 baseURL: baseURL,
                 context: context,
                 path: "\(path).material",
-                ownerName: name
+                ownerName: name,
+                issues: issues
             )
         } else {
             materialAsset = nil
@@ -576,22 +602,41 @@ private struct EngineSceneMaterialFile: Decodable {
         baseURL: URL,
         context: AssetLoadingContext,
         path: String,
-        ownerName: String?
+        ownerName: String?,
+        issues: SceneAssetIssueCollector
     ) async throws -> MaterialAsset {
         if let asset {
             let materialURL = baseURL
                 .appendingPathComponent(asset)
                 .standardizedFileURL
-            let loaded = try await context.registry.load(
-                AssetLoadRequest(url: materialURL, requestedKind: .material),
-                context: context
-            )
+            do {
+                let loaded = try await context.registry.load(
+                    AssetLoadRequest(url: materialURL, requestedKind: .material),
+                    context: context
+                )
 
-            guard case .material(let materialAsset) = loaded else {
-                throw EngineSceneAssetLoaderError.loadedUnexpectedAssetKind(path: "\(path).asset", url: materialURL)
+                guard case .material(let materialAsset) = loaded else {
+                    throw EngineSceneAssetLoaderError.loadedUnexpectedAssetKind(path: "\(path).asset", url: materialURL)
+                }
+
+                return materialAsset
+            } catch {
+                // An unresolvable material reference must not fail the whole scene:
+                // degrade to a recognizable fallback material and report the issue.
+                issues.record(SceneAssetIssue(
+                    kind: .missingMaterialAsset,
+                    path: "\(path).asset",
+                    ownerName: ownerName,
+                    referencedPath: asset,
+                    underlyingErrorDescription: String(describing: error)
+                ))
+                // Magenta is the conventional "missing material" indicator.
+                return .basic(BasicMaterialDescriptor(
+                    color: Vector3(1, 0, 1),
+                    colorEncoding: .linear,
+                    roughness: 0.9
+                ))
             }
-
-            return materialAsset
         }
 
         let materialCullMode = try makeCullMode(path: "\(path).cullMode", ownerName: ownerName)

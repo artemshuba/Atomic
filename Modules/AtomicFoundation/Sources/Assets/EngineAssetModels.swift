@@ -204,25 +204,60 @@ public struct TextureMaterialDescriptor: Sendable {
     }
 }
 
+/// A non-fatal problem found while loading a scene asset. The loader degrades
+/// gracefully (for example with a fallback material) instead of failing the
+/// whole scene, and reports what it could not resolve here.
+public struct SceneAssetIssue: Equatable, Sendable {
+    public enum Kind: Equatable, Sendable {
+        case missingMaterialAsset
+    }
+
+    public var kind: Kind
+    /// JSON path of the unresolved reference, for example `nodes[2].material.asset`.
+    public var path: String
+    /// Name of the owning scene object when available.
+    public var ownerName: String?
+    /// The reference string exactly as written in the scene file.
+    public var referencedPath: String
+    public var underlyingErrorDescription: String
+
+    public init(
+        kind: Kind,
+        path: String,
+        ownerName: String?,
+        referencedPath: String,
+        underlyingErrorDescription: String
+    ) {
+        self.kind = kind
+        self.path = path
+        self.ownerName = ownerName
+        self.referencedPath = referencedPath
+        self.underlyingErrorDescription = underlyingErrorDescription
+    }
+}
+
 public struct SceneAsset: Sendable {
     public var environment: SceneEnvironment
     public var cameras: [SceneCameraAsset]
     public var lights: [SceneLightAsset]
     public var meshes: [SceneMeshAsset]
     public var nodes: [SceneNodeAsset]
+    public var issues: [SceneAssetIssue]
 
     public init(
         environment: SceneEnvironment = SceneEnvironment(),
         cameras: [SceneCameraAsset] = [],
         lights: [SceneLightAsset] = [],
         meshes: [SceneMeshAsset] = [],
-        nodes: [SceneNodeAsset] = []
+        nodes: [SceneNodeAsset] = [],
+        issues: [SceneAssetIssue] = []
     ) {
         self.environment = environment
         self.cameras = cameras
         self.lights = lights
         self.meshes = meshes
         self.nodes = nodes
+        self.issues = issues
     }
 }
 

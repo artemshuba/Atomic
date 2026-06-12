@@ -308,6 +308,86 @@ final class EngineSceneAssetLoaderTests: XCTestCase {
         XCTAssertEqual(descriptor.metallicTexture?.url, directory.appendingPathComponent("wood_Metallic.jpg").standardizedFileURL)
     }
 
+    func testMissingMaterialAssetReferenceDegradesToFallbackInsteadOfFailing() async throws {
+        let directory = try makeTemporaryDirectory()
+        let sceneURL = directory.appendingPathComponent("missing-material.hscene")
+        let sceneJSON = """
+        {
+          "version": 1,
+          "nodes": [
+            {
+              "name": "Orphaned Cube",
+              "primitive": { "type": "cube" },
+              "material": { "asset": "../Assets/Materials/Missing.amaterial" },
+              "children": [
+                {
+                  "name": "Orphaned Child",
+                  "primitive": { "type": "cube" },
+                  "material": { "asset": "../Assets/Materials/Missing.amaterial" }
+                }
+              ]
+            }
+          ]
+        }
+        """
+        try Data(sceneJSON.utf8).write(to: sceneURL)
+
+        let renderer = try XCTUnwrap(SceneLoaderStubRenderer())
+        let runtime = try EngineRuntime(
+            renderer: renderer,
+            resources: AssetRegistry(loaders: [
+                AtomicMaterialAssetLoader(),
+                EngineSceneAssetLoader()
+            ])
+        )
+
+        // The scene must load despite the dangling reference.
+        let sceneAsset = try await runtime.loadSceneAsset(at: sceneURL)
+        let node = try XCTUnwrap(sceneAsset.nodes.first)
+
+        // Both referencing nodes fall back to the magenta missing-asset material.
+        for material in [node.material, node.children.first?.material] {
+            guard case .basic(let descriptor) = try XCTUnwrap(material) else {
+                return XCTFail("Expected basic fallback material")
+            }
+            XCTAssertEqual(descriptor.color, Vector3(1, 0, 1))
+        }
+
+        // Each unresolved reference is reported with its path and owner. Child
+        // nodes resolve before their parent's material, so they report first.
+        XCTAssertEqual(sceneAsset.issues.count, 2)
+        XCTAssertEqual(sceneAsset.issues[0].kind, .missingMaterialAsset)
+        XCTAssertEqual(sceneAsset.issues[0].path, "nodes[0].children[0].material.asset")
+        XCTAssertEqual(sceneAsset.issues[0].ownerName, "Orphaned Child")
+        XCTAssertEqual(sceneAsset.issues[0].referencedPath, "../Assets/Materials/Missing.amaterial")
+        XCTAssertEqual(sceneAsset.issues[1].path, "nodes[0].material.asset")
+        XCTAssertEqual(sceneAsset.issues[1].ownerName, "Orphaned Cube")
+    }
+
+    func testValidSceneLoadReportsNoIssues() async throws {
+        let directory = try makeTemporaryDirectory()
+        let sceneURL = directory.appendingPathComponent("clean.hscene")
+        let sceneJSON = """
+        {
+          "version": 1,
+          "nodes": [
+            { "name": "Cube", "primitive": { "type": "cube" } }
+          ]
+        }
+        """
+        try Data(sceneJSON.utf8).write(to: sceneURL)
+
+        let renderer = try XCTUnwrap(SceneLoaderStubRenderer())
+        let runtime = try EngineRuntime(
+            renderer: renderer,
+            resources: AssetRegistry(loaders: [EngineSceneAssetLoader()])
+        )
+
+        let sceneAsset = try await runtime.loadSceneAsset(at: sceneURL)
+
+        XCTAssertTrue(sceneAsset.issues.isEmpty)
+    }
+
     func testLoadsProceduralSceneMeshFromRegisteredGenerator() async throws {
         let directory = try makeTemporaryDirectory()
         let sceneURL = directory.appendingPathComponent("custom-procedural.hscene")
