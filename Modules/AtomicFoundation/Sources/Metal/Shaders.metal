@@ -329,7 +329,11 @@ float sample_directional_shadow(float4 shadowPosition,
 
     float visibility = 0.0;
     float texelSize = max(frame.shadowOptions.y, 0.000001);
-    float NdotL = saturate(dot(normalize(surfaceNormal), normalize(lightDir)));
+    float NdotL = dot(normalize(surfaceNormal), normalize(lightDir));
+    if (NdotL <= 0.0) {
+        return 1.0;
+    }
+    NdotL = saturate(NdotL);
     float slopeFactor = min(sqrt(max(1.0 - NdotL * NdotL, 0.0)) / max(NdotL, 0.1), 4.0);
     float depthBias = frame.shadowOptions.z + frame.shadowOptions.w * slopeFactor;
     float compareDepth = projected.z - depthBias;
@@ -348,6 +352,7 @@ float sample_directional_shadow(float4 shadowPosition,
 // MARK: - Fragment Shader
 
 fragment float4 f_main(VSOut in [[stage_in]],
+                       bool frontFacing [[front_facing]],
                        texture2d<float> diffuseTexture [[texture(0)]],
                        texture2d<float> specularTexture [[texture(1)]],
                        texture2d<float> normalTexture [[texture(2)]],
@@ -416,6 +421,9 @@ fragment float4 f_main(VSOut in [[stage_in]],
 
     // Normal Mapping
     float3 N = normalize(in.normal);
+    if (!frontFacing) {
+        N = -N;
+    }
     if (hasNormal) {
         float3 mapNormal = normalTexture.sample(textureSampler, materialUV).rgb;
         mapNormal = mapNormal * 2.0 - 1.0; // Unpack [0,1] to [-1,1]
