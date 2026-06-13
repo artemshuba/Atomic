@@ -1,6 +1,6 @@
 import Foundation
 
-public enum EngineSceneAssetLoaderError: Error, Equatable, Sendable {
+public enum AtomicSceneAssetLoaderError: Error, Equatable, Sendable {
     case unsupportedSceneVersion(path: String, version: Int)
     case invalidVectorLength(path: String, expected: Int, actual: Int)
     case invalidMeshSource(path: String, name: String?)
@@ -13,7 +13,7 @@ public enum EngineSceneAssetLoaderError: Error, Equatable, Sendable {
     case loadedUnexpectedAssetKind(path: String, url: URL)
 }
 
-public final class EngineSceneAssetLoader: AssetLoader {
+public final class AtomicSceneAssetLoader: AssetLoader {
     public let supportedFileExtensions: Set<String>
     private let proceduralMeshes: ProceduralMeshGeneratorRegistry
 
@@ -25,9 +25,9 @@ public final class EngineSceneAssetLoader: AssetLoader {
         self.proceduralMeshes = proceduralMeshes
     }
 
-    public func load(_ request: AssetLoadRequest, context: AssetLoadingContext) async throws -> EngineAsset {
+    public func load(_ request: AssetLoadRequest, context: AssetLoadingContext) async throws -> LoadedAsset {
         let data = try Data(contentsOf: request.url)
-        let file = try JSONDecoder().decode(EngineSceneAssetFile.self, from: data)
+        let file = try JSONDecoder().decode(SceneAssetFile.self, from: data)
         try file.validateVersion()
         let baseURL = request.url.deletingLastPathComponent()
         let environment = try file.environment.makeEnvironment(path: "environment")
@@ -90,15 +90,15 @@ final class SceneAssetIssueCollector {
     }
 }
 
-private struct EngineSceneAssetFile: Decodable {
+private struct SceneAssetFile: Decodable {
     static let currentVersion = 1
 
     var version: Int
-    var environment: EngineSceneEnvironmentFile
-    var cameras: [EngineSceneCameraFile]
-    var lights: [EngineSceneLightFile]
-    var meshes: [EngineSceneMeshFile]
-    var nodes: [EngineSceneNodeFile]
+    var environment: SceneEnvironmentFile
+    var cameras: [SceneCameraFile]
+    var lights: [SceneLightFile]
+    var meshes: [SceneMeshFile]
+    var nodes: [SceneNodeFile]
 
     private enum CodingKeys: String, CodingKey {
         case version
@@ -112,25 +112,25 @@ private struct EngineSceneAssetFile: Decodable {
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         version = try container.decodeIfPresent(Int.self, forKey: .version) ?? Self.currentVersion
-        environment = try container.decodeIfPresent(EngineSceneEnvironmentFile.self, forKey: .environment) ?? EngineSceneEnvironmentFile()
-        cameras = try container.decodeIfPresent([EngineSceneCameraFile].self, forKey: .cameras) ?? []
-        lights = try container.decodeIfPresent([EngineSceneLightFile].self, forKey: .lights) ?? []
-        meshes = try container.decodeIfPresent([EngineSceneMeshFile].self, forKey: .meshes) ?? []
-        nodes = try container.decodeIfPresent([EngineSceneNodeFile].self, forKey: .nodes) ?? []
+        environment = try container.decodeIfPresent(SceneEnvironmentFile.self, forKey: .environment) ?? SceneEnvironmentFile()
+        cameras = try container.decodeIfPresent([SceneCameraFile].self, forKey: .cameras) ?? []
+        lights = try container.decodeIfPresent([SceneLightFile].self, forKey: .lights) ?? []
+        meshes = try container.decodeIfPresent([SceneMeshFile].self, forKey: .meshes) ?? []
+        nodes = try container.decodeIfPresent([SceneNodeFile].self, forKey: .nodes) ?? []
     }
 
     func validateVersion() throws {
         guard version == Self.currentVersion else {
-            throw EngineSceneAssetLoaderError.unsupportedSceneVersion(path: "version", version: version)
+            throw AtomicSceneAssetLoaderError.unsupportedSceneVersion(path: "version", version: version)
         }
     }
 }
 
-private struct EngineSceneEnvironmentFile: Decodable {
-    var background: EngineSceneBackgroundFile?
+private struct SceneEnvironmentFile: Decodable {
+    var background: SceneBackgroundFile?
     var ambient: Vector3Value?
-    var lighting: EngineSceneEnvironmentLightingFile?
-    var imageBasedLighting: EngineSceneImageBasedLightingFile?
+    var lighting: SceneEnvironmentLightingFile?
+    var imageBasedLighting: SceneImageBasedLightingFile?
 
     func makeEnvironment(path: String) throws -> SceneEnvironment {
         try SceneEnvironment(
@@ -142,7 +142,7 @@ private struct EngineSceneEnvironmentFile: Decodable {
     }
 }
 
-private struct EngineSceneEnvironmentLightingFile: Decodable {
+private struct SceneEnvironmentLightingFile: Decodable {
     var color: Vector3Value?
     var colorEncoding: String?
     var intensity: Float?
@@ -164,12 +164,12 @@ private struct EngineSceneEnvironmentLightingFile: Decodable {
         case "linear":
             return .linear
         case let value?:
-            throw EngineSceneAssetLoaderError.unsupportedColorEncoding(path: path, encoding: value)
+            throw AtomicSceneAssetLoaderError.unsupportedColorEncoding(path: path, encoding: value)
         }
     }
 }
 
-private struct EngineSceneImageBasedLightingFile: Decodable {
+private struct SceneImageBasedLightingFile: Decodable {
     var diffuseColor: Vector3Value?
     var specularColor: Vector3Value?
     var colorEncoding: String?
@@ -195,12 +195,12 @@ private struct EngineSceneImageBasedLightingFile: Decodable {
         case "linear":
             return .linear
         case let value?:
-            throw EngineSceneAssetLoaderError.unsupportedColorEncoding(path: path, encoding: value)
+            throw AtomicSceneAssetLoaderError.unsupportedColorEncoding(path: path, encoding: value)
         }
     }
 }
 
-private struct EngineSceneBackgroundFile: Decodable {
+private struct SceneBackgroundFile: Decodable {
     var type: String?
     var color: Vector3Value?
     var colorEncoding: String?
@@ -215,7 +215,7 @@ private struct EngineSceneBackgroundFile: Decodable {
                 colorEncoding: makeColorEncoding(path: "\(path).colorEncoding")
             )
         case let value:
-            throw EngineSceneAssetLoaderError.unsupportedBackgroundType(path: "\(path).type", type: value)
+            throw AtomicSceneAssetLoaderError.unsupportedBackgroundType(path: "\(path).type", type: value)
         }
     }
 
@@ -228,12 +228,12 @@ private struct EngineSceneBackgroundFile: Decodable {
         case "linear":
             return .linear
         case let value?:
-            throw EngineSceneAssetLoaderError.unsupportedColorEncoding(path: path, encoding: value)
+            throw AtomicSceneAssetLoaderError.unsupportedColorEncoding(path: path, encoding: value)
         }
     }
 }
 
-private struct EngineSceneCameraFile: Decodable {
+private struct SceneCameraFile: Decodable {
     var name: String?
     var position: Vector3Value
     var rotation: Vector3Value?
@@ -257,7 +257,7 @@ private struct EngineSceneCameraFile: Decodable {
     }
 }
 
-private struct EngineSceneLightFile: Decodable {
+private struct SceneLightFile: Decodable {
     var name: String?
     var type: String?
     var color: Vector3Value?
@@ -279,12 +279,12 @@ private struct EngineSceneLightFile: Decodable {
     }
 }
 
-private struct EngineSceneMeshFile: Decodable {
+private struct SceneMeshFile: Decodable {
     var name: String?
     var mesh: String?
     var primitive: ProceduralMeshSource?
     var procedural: ProceduralMeshSource?
-    var material: EngineSceneMaterialFile?
+    var material: SceneMaterialFile?
     var position: Vector3Value?
     var rotation: Vector3Value?
     var scale: Vector3Value?
@@ -353,7 +353,7 @@ private struct EngineSceneMeshFile: Decodable {
         issues: SceneAssetIssueCollector
     ) async throws -> MeshAsset? {
         guard primitive == nil || procedural == nil else {
-            throw EngineSceneAssetLoaderError.invalidMeshSource(path: path, name: name)
+            throw AtomicSceneAssetLoaderError.invalidMeshSource(path: path, name: name)
         }
 
         switch (mesh, proceduralSource) {
@@ -368,7 +368,7 @@ private struct EngineSceneMeshFile: Decodable {
                 )
 
                 guard case .mesh(let meshAsset) = asset else {
-                    throw EngineSceneAssetLoaderError.loadedUnexpectedAssetKind(path: "\(path).mesh", url: meshURL)
+                    throw AtomicSceneAssetLoaderError.loadedUnexpectedAssetKind(path: "\(path).mesh", url: meshURL)
                 }
 
                 return meshAsset
@@ -393,7 +393,7 @@ private struct EngineSceneMeshFile: Decodable {
             do {
                 meshAsset = try proceduralMeshes.makeMeshAsset(from: source)
             } catch ProceduralMeshGeneratorError.unsupportedType(let type) {
-                throw EngineSceneAssetLoaderError.unsupportedProceduralType(
+                throw AtomicSceneAssetLoaderError.unsupportedProceduralType(
                     path: "\(path).\(procedural.field).type",
                     type: type,
                     name: name
@@ -402,23 +402,23 @@ private struct EngineSceneMeshFile: Decodable {
             proceduralCache[source] = meshAsset
             return meshAsset
         case (.some, .some), (.none, .none):
-            throw EngineSceneAssetLoaderError.invalidMeshSource(path: path, name: name)
+            throw AtomicSceneAssetLoaderError.invalidMeshSource(path: path, name: name)
         }
     }
 }
 
-private struct EngineSceneNodeFile: Decodable {
+private struct SceneNodeFile: Decodable {
     var name: String?
     var mesh: String?
     var primitive: ProceduralMeshSource?
     var procedural: ProceduralMeshSource?
-    var material: EngineSceneMaterialFile?
-    var camera: EngineSceneNodeCameraFile?
-    var light: EngineSceneNodeLightFile?
+    var material: SceneMaterialFile?
+    var camera: SceneNodeCameraFile?
+    var light: SceneNodeLightFile?
     var position: Vector3Value?
     var rotation: Vector3Value?
     var scale: Vector3Value?
-    var children: [EngineSceneNodeFile]?
+    var children: [SceneNodeFile]?
 
     @MainActor
     func makeNode(
@@ -506,7 +506,7 @@ private struct EngineSceneNodeFile: Decodable {
         issues: SceneAssetIssueCollector
     ) async throws -> MeshAsset? {
         guard primitive == nil || procedural == nil else {
-            throw EngineSceneAssetLoaderError.invalidMeshSource(path: path, name: name)
+            throw AtomicSceneAssetLoaderError.invalidMeshSource(path: path, name: name)
         }
 
         switch (mesh, proceduralSource) {
@@ -521,7 +521,7 @@ private struct EngineSceneNodeFile: Decodable {
                 )
 
                 guard case .mesh(let meshAsset) = asset else {
-                    throw EngineSceneAssetLoaderError.loadedUnexpectedAssetKind(path: "\(path).mesh", url: meshURL)
+                    throw AtomicSceneAssetLoaderError.loadedUnexpectedAssetKind(path: "\(path).mesh", url: meshURL)
                 }
 
                 return meshAsset
@@ -548,7 +548,7 @@ private struct EngineSceneNodeFile: Decodable {
             do {
                 meshAsset = try proceduralMeshes.makeMeshAsset(from: source)
             } catch ProceduralMeshGeneratorError.unsupportedType(let type) {
-                throw EngineSceneAssetLoaderError.unsupportedProceduralType(
+                throw AtomicSceneAssetLoaderError.unsupportedProceduralType(
                     path: "\(path).\(procedural.field).type",
                     type: type,
                     name: name
@@ -557,14 +557,14 @@ private struct EngineSceneNodeFile: Decodable {
             proceduralCache[source] = meshAsset
             return meshAsset
         case (.some, .some):
-            throw EngineSceneAssetLoaderError.invalidMeshSource(path: path, name: name)
+            throw AtomicSceneAssetLoaderError.invalidMeshSource(path: path, name: name)
         case (.none, .none):
             return nil
         }
     }
 }
 
-private struct EngineSceneNodeCameraFile: Decodable {
+private struct SceneNodeCameraFile: Decodable {
     var fov: Float?
     var near: Float?
     var far: Float?
@@ -580,7 +580,7 @@ private struct EngineSceneNodeCameraFile: Decodable {
     }
 }
 
-private struct EngineSceneNodeLightFile: Decodable {
+private struct SceneNodeLightFile: Decodable {
     var type: String?
     var color: Vector3Value?
     var intensity: Float?
@@ -605,11 +605,11 @@ private func makeLightType(_ type: String?, path: String, name: String?) throws 
     case "point":
         return .point
     case let value:
-        throw EngineSceneAssetLoaderError.unsupportedLightType(path: path, type: value, name: name)
+        throw AtomicSceneAssetLoaderError.unsupportedLightType(path: path, type: value, name: name)
     }
 }
 
-private struct EngineSceneMaterialFile: Decodable {
+private struct SceneMaterialFile: Decodable {
     var asset: String?
     var type: String?
     var color: Vector3Value?
@@ -629,8 +629,8 @@ private struct EngineSceneMaterialFile: Decodable {
     var ambientOcclusionTexture: String?
     var occlusionRoughnessMetallicTexture: String?
     var ormTexture: String?
-    var uvTransform: EngineSceneUVTransformFile?
-    var textureFactors: EngineSceneMaterialTextureFactorsFile?
+    var uvTransform: SceneUVTransformFile?
+    var textureFactors: SceneMaterialTextureFactorsFile?
 
     @MainActor
     func makeMaterial(
@@ -651,7 +651,7 @@ private struct EngineSceneMaterialFile: Decodable {
                 )
 
                 guard case .material(let materialAsset) = loaded else {
-                    throw EngineSceneAssetLoaderError.loadedUnexpectedAssetKind(path: "\(path).asset", url: materialURL)
+                    throw AtomicSceneAssetLoaderError.loadedUnexpectedAssetKind(path: "\(path).asset", url: materialURL)
                 }
 
                 return materialAsset
@@ -717,7 +717,7 @@ private struct EngineSceneMaterialFile: Decodable {
                 )
             )
         case let value:
-            throw EngineSceneAssetLoaderError.unsupportedMaterialType(
+            throw AtomicSceneAssetLoaderError.unsupportedMaterialType(
                 path: "\(path).type",
                 type: value,
                 name: ownerName
@@ -728,7 +728,7 @@ private struct EngineSceneMaterialFile: Decodable {
     private func makeCullMode(path: String, ownerName: String?) throws -> MaterialCullMode {
         guard let cullMode else { return .back }
         guard let mode = MaterialCullMode(rawValue: cullMode) else {
-            throw EngineSceneAssetLoaderError.unsupportedMaterialCullMode(
+            throw AtomicSceneAssetLoaderError.unsupportedMaterialCullMode(
                 path: path,
                 mode: cullMode,
                 name: ownerName
@@ -746,7 +746,7 @@ private struct EngineSceneMaterialFile: Decodable {
     }
 }
 
-private struct EngineSceneMaterialTextureFactorsFile: Decodable {
+private struct SceneMaterialTextureFactorsFile: Decodable {
     var roughness: Float?
     var metallic: Float?
     var ambientOcclusionStrength: Float?
@@ -760,7 +760,7 @@ private struct EngineSceneMaterialTextureFactorsFile: Decodable {
     }
 }
 
-private struct EngineSceneUVTransformFile: Decodable {
+private struct SceneUVTransformFile: Decodable {
     var offset: Vector2Value?
     var scale: Vector2Value?
 
@@ -782,7 +782,7 @@ private struct Vector3Value: Decodable {
 
     func makeVector(path: String) throws -> Vector3 {
         guard values.count == 3 else {
-            throw EngineSceneAssetLoaderError.invalidVectorLength(
+            throw AtomicSceneAssetLoaderError.invalidVectorLength(
                 path: path,
                 expected: 3,
                 actual: values.count
@@ -803,7 +803,7 @@ private struct Vector2Value: Decodable {
 
     func makeVector(path: String) throws -> Vector2 {
         guard values.count == 2 else {
-            throw EngineSceneAssetLoaderError.invalidVectorLength(
+            throw AtomicSceneAssetLoaderError.invalidVectorLength(
                 path: path,
                 expected: 2,
                 actual: values.count

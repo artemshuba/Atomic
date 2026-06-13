@@ -3,7 +3,7 @@ import XCTest
 @testable import AtomicFoundation
 
 @MainActor
-final class EngineRuntimeAssetLoadingTests: XCTestCase {
+final class SceneRuntimeAssetLoadingTests: XCTestCase {
     func testRuntimeLoadsFixtureMeshAssetAndAddsItToScene() async throws {
         let fixtureURL = try XCTUnwrap(
             Bundle.module.url(
@@ -12,8 +12,8 @@ final class EngineRuntimeAssetLoadingTests: XCTestCase {
             )
         )
         let renderer = try XCTUnwrap(RuntimeAssetLoadingStubRenderer())
-        let resources = AssetRegistry(loaders: [EngineMeshAssetLoader()])
-        let runtime = try EngineRuntime(renderer: renderer, resources: resources)
+        let resources = AssetRegistry(loaders: [AtomicMeshAssetLoader()])
+        let runtime = try SceneRuntime(renderer: renderer, resources: resources)
 
         let meshAsset = try await runtime.loadMeshAsset(at: fixtureURL)
         let scene = Scene()
@@ -38,8 +38,8 @@ final class EngineRuntimeAssetLoadingTests: XCTestCase {
         try Data(Self.sceneJSON.utf8).write(to: sceneURL)
 
         let renderer = try XCTUnwrap(RuntimeAssetLoadingStubRenderer())
-        let resources = AssetRegistry(loaders: [EngineSceneAssetLoader()])
-        let runtime = try EngineRuntime(renderer: renderer, resources: resources)
+        let resources = AssetRegistry(loaders: [AtomicSceneAssetLoader()])
+        let runtime = try SceneRuntime(renderer: renderer, resources: resources)
         var didConfigureScene = false
 
         let scene = try await runtime.loadAndSetScene(at: sceneURL) { _, asset in
@@ -47,7 +47,7 @@ final class EngineRuntimeAssetLoadingTests: XCTestCase {
             didConfigureScene = true
         }
 
-        XCTAssertTrue(runtime.engine.scene === scene)
+        XCTAssertTrue(runtime.renderLoop.scene === scene)
         XCTAssertTrue(didConfigureScene)
         XCTAssertNotNil(scene.activeCamera)
         XCTAssertEqual(scene.root.children.filter { $0.getComponent(MeshComponent.self) != nil }.count, 1)

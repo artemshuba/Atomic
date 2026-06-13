@@ -2,7 +2,7 @@ import Foundation
 import Metal
 
 @MainActor
-public struct EngineRuntimeContext {
+public struct SceneRuntimeContext {
     public let renderer: any Renderer
     public let resources: AssetRegistry
 
@@ -15,42 +15,42 @@ public struct EngineRuntimeContext {
     }
 }
 
-public typealias EngineSceneBuilder = @MainActor (EngineRuntimeContext) throws -> Scene
+public typealias SceneRuntimeBuilder = @MainActor (SceneRuntimeContext) throws -> Scene
 
 @MainActor
-public final class EngineRuntime {
-    public let engine: Engine
+public final class SceneRuntime {
+    public let renderLoop: RenderLoop
     public let renderer: any Renderer
     public let resources: AssetRegistry
 
     public init(
         renderer: (any Renderer)? = nil,
         resources: AssetRegistry = AssetRegistry(),
-        sceneBuilder: EngineSceneBuilder? = nil
+        sceneBuilder: SceneRuntimeBuilder? = nil
     ) throws {
         let renderer = try renderer ?? MetalRenderer()
         self.renderer = renderer
         self.resources = resources
-        self.engine = Engine(renderer: renderer)
+        self.renderLoop = RenderLoop(renderer: renderer)
 
         if let sceneBuilder {
             try rebuildScene(using: sceneBuilder)
         }
     }
 
-    public convenience init(sceneBuilder: EngineSceneBuilder? = nil) throws {
+    public convenience init(sceneBuilder: SceneRuntimeBuilder? = nil) throws {
         try self.init(renderer: nil, resources: AssetRegistry(), sceneBuilder: sceneBuilder)
     }
 
-    public var context: EngineRuntimeContext {
-        EngineRuntimeContext(renderer: renderer, resources: resources)
+    public var context: SceneRuntimeContext {
+        SceneRuntimeContext(renderer: renderer, resources: resources)
     }
 
     public func setScene(_ scene: Scene) {
-        engine.setScene(scene)
+        renderLoop.setScene(scene)
     }
 
-    public func rebuildScene(using builder: EngineSceneBuilder) throws {
+    public func rebuildScene(using builder: SceneRuntimeBuilder) throws {
         let scene = try builder(context)
         setScene(scene)
     }

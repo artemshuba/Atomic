@@ -125,7 +125,7 @@ public final class AtomicMaterialAssetLoader: AssetLoader {
         self.supportedFileExtensions = supportedFileExtensions
     }
 
-    public func load(_ request: AssetLoadRequest, context: AssetLoadingContext) async throws -> EngineAsset {
+    public func load(_ request: AssetLoadRequest, context: AssetLoadingContext) async throws -> LoadedAsset {
         do {
             let data = try Data(contentsOf: request.url)
             let document = try JSONDecoder().decode(AtomicMaterialAssetDocument.self, from: data)

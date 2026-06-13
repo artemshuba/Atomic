@@ -8,19 +8,19 @@ import AppKit
 import UIKit
 #endif
 
-public struct EngineView: View {
-    private let runtime: EngineRuntime
+public struct SceneView: View {
+    private let runtime: SceneRuntime
 
-    public init(runtime: EngineRuntime) {
+    public init(runtime: SceneRuntime) {
         self.runtime = runtime
     }
 
-    public init(sceneBuilder: EngineSceneBuilder? = nil) throws {
-        self.runtime = try EngineRuntime(sceneBuilder: sceneBuilder)
+    public init(sceneBuilder: SceneRuntimeBuilder? = nil) throws {
+        self.runtime = try SceneRuntime(sceneBuilder: sceneBuilder)
     }
 
     public var body: some View {
-        EngineMetalContainerView(runtime: runtime)
+        SceneMetalContainerView(runtime: runtime)
     }
 }
 
@@ -30,14 +30,14 @@ private typealias PlatformViewRepresentable = UIViewRepresentable
 private typealias PlatformViewRepresentable = NSViewRepresentable
 #endif
 
-private struct EngineMetalContainerView: PlatformViewRepresentable {
-    let runtime: EngineRuntime
+private struct SceneMetalContainerView: PlatformViewRepresentable {
+    let runtime: SceneRuntime
 
     func makeCoordinator() -> Coordinator {
         Coordinator(runtime: runtime)
     }
 
-    private func setup(mtkView: EngineMTKView, context: Context) -> MTKView {
+    private func setup(mtkView: SceneMTKView, context: Context) -> MTKView {
         mtkView.isPaused = false
         mtkView.enableSetNeedsDisplay = false
         mtkView.preferredFramesPerSecond = 60
@@ -54,7 +54,7 @@ private struct EngineMetalContainerView: PlatformViewRepresentable {
 
     #if os(macOS)
     func makeNSView(context: Context) -> MTKView {
-        setup(mtkView: EngineMTKView(), context: context)
+        setup(mtkView: SceneMTKView(), context: context)
     }
 
     func updateNSView(_ view: MTKView, context: Context) {}
@@ -62,26 +62,26 @@ private struct EngineMetalContainerView: PlatformViewRepresentable {
 
     #if os(iOS)
     func makeUIView(context: Context) -> MTKView {
-        setup(mtkView: EngineMTKView(), context: context)
+        setup(mtkView: SceneMTKView(), context: context)
     }
 
     func updateUIView(_ view: MTKView, context: Context) {}
     #endif
 }
 
-private final class EngineMTKView: MTKView {}
+private final class SceneMTKView: MTKView {}
 
-private extension EngineMetalContainerView {
+private extension SceneMetalContainerView {
     final class Coordinator: NSObject, MTKViewDelegate {
-        private let runtime: EngineRuntime
+        private let runtime: SceneRuntime
         private var lastFrameTime: CFTimeInterval = CACurrentMediaTime()
 
-        init(runtime: EngineRuntime) {
+        init(runtime: SceneRuntime) {
             self.runtime = runtime
         }
 
         func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {
-            runtime.engine.updateDrawableSize(to: size)
+            runtime.renderLoop.updateDrawableSize(to: size)
             runtime.renderer.updateDrawableSize(to: size)
         }
 
@@ -89,7 +89,7 @@ private extension EngineMetalContainerView {
             let now = CACurrentMediaTime()
             let deltaTime = Float(now - lastFrameTime)
             lastFrameTime = now
-            runtime.engine.tick(deltaTime)
+            runtime.renderLoop.tick(deltaTime)
         }
     }
 }

@@ -2,13 +2,13 @@ import MetalKit
 import XCTest
 @testable import AtomicFoundation
 
-final class EngineRenderLoopTests: XCTestCase {
+final class RenderLoopTests: XCTestCase {
     @MainActor
     func testTickWithoutSceneDoesNotRender() throws {
         let renderer = try RenderLoopSpyRenderer()
-        let engine = Engine(renderer: renderer)
+        let renderLoop = RenderLoop(renderer: renderer)
 
-        engine.tick(1.0 / 60.0)
+        renderLoop.tick(1.0 / 60.0)
 
         XCTAssertEqual(renderer.renderCallCount, 0)
     }
@@ -16,13 +16,13 @@ final class EngineRenderLoopTests: XCTestCase {
     @MainActor
     func testTickUpdatesSceneWithFixedStepBeforeRendering() throws {
         let renderer = try RenderLoopSpyRenderer()
-        let engine = Engine(renderer: renderer)
+        let renderLoop = RenderLoop(renderer: renderer)
         let scene = Scene()
         let component = UpdateSpyComponent()
         scene.root.addComponent(component)
-        engine.setScene(scene)
+        renderLoop.setScene(scene)
 
-        engine.tick(1.0 / 60.0)
+        renderLoop.tick(1.0 / 60.0)
 
         XCTAssertEqual(component.updateDeltas, [1.0 / 60.0])
         XCTAssertEqual(renderer.renderCallCount, 1)
@@ -32,14 +32,14 @@ final class EngineRenderLoopTests: XCTestCase {
     @MainActor
     func testTickAccumulatesSubFixedDeltasButStillRendersEveryCall() throws {
         let renderer = try RenderLoopSpyRenderer()
-        let engine = Engine(renderer: renderer)
+        let renderLoop = RenderLoop(renderer: renderer)
         let scene = Scene()
         let component = UpdateSpyComponent()
         scene.root.addComponent(component)
-        engine.setScene(scene)
+        renderLoop.setScene(scene)
 
-        engine.tick(1.0 / 120.0)
-        engine.tick(1.0 / 120.0)
+        renderLoop.tick(1.0 / 120.0)
+        renderLoop.tick(1.0 / 120.0)
 
         XCTAssertEqual(component.updateDeltas, [1.0 / 60.0])
         XCTAssertEqual(renderer.renderCallCount, 2)
@@ -48,13 +48,13 @@ final class EngineRenderLoopTests: XCTestCase {
     @MainActor
     func testLargeTickDeltaIsClampedBeforeFixedUpdates() throws {
         let renderer = try RenderLoopSpyRenderer()
-        let engine = Engine(renderer: renderer)
+        let renderLoop = RenderLoop(renderer: renderer)
         let scene = Scene()
         let component = UpdateSpyComponent()
         scene.root.addComponent(component)
-        engine.setScene(scene)
+        renderLoop.setScene(scene)
 
-        engine.tick(1.0)
+        renderLoop.tick(1.0)
 
         XCTAssertEqual(component.updateDeltas.count, 6)
         XCTAssertEqual(renderer.renderCallCount, 1)
@@ -63,13 +63,13 @@ final class EngineRenderLoopTests: XCTestCase {
     @MainActor
     func testSetSceneClearsRendererCacheAndAppliesStoredDrawableSizeToCamera() throws {
         let renderer = try RenderLoopSpyRenderer()
-        let engine = Engine(renderer: renderer)
-        engine.updateDrawableSize(to: CGSize(width: 1920, height: 1080))
+        let renderLoop = RenderLoop(renderer: renderer)
+        renderLoop.updateDrawableSize(to: CGSize(width: 1920, height: 1080))
 
         let scene = Scene()
         let cameraNode = scene.addCamera(position: Vector3(0, 0, 5))
         let camera = try XCTUnwrap(cameraNode.getComponent(CameraComponent.self))
-        engine.setScene(scene)
+        renderLoop.setScene(scene)
 
         XCTAssertEqual(renderer.clearResourceCacheCallCount, 1)
         XCTAssertEqual(camera.aspect, 1920.0 / 1080.0, accuracy: 0.001)
@@ -78,18 +78,18 @@ final class EngineRenderLoopTests: XCTestCase {
     @MainActor
     func testRenderCameraOverrideRendersAndUpdatesOutsideSceneGraph() throws {
         let renderer = try RenderLoopSpyRenderer()
-        let engine = Engine(renderer: renderer)
-        engine.updateDrawableSize(to: CGSize(width: 1600, height: 900))
+        let renderLoop = RenderLoop(renderer: renderer)
+        renderLoop.updateDrawableSize(to: CGSize(width: 1600, height: 900))
 
         let scene = Scene()
         let cameraNode = Node(name: "Viewport Camera")
         let cameraUpdate = UpdateSpyComponent()
         cameraNode.addComponent(CameraComponent())
         cameraNode.addComponent(cameraUpdate)
-        engine.renderCameraOverride = cameraNode
-        engine.setScene(scene)
+        renderLoop.renderCameraOverride = cameraNode
+        renderLoop.setScene(scene)
 
-        engine.tick(1.0 / 60.0)
+        renderLoop.tick(1.0 / 60.0)
 
         XCTAssertNil(scene.activeCamera)
         XCTAssertNil(cameraNode.parent)
@@ -103,7 +103,7 @@ final class EngineRenderLoopTests: XCTestCase {
     @MainActor
     func testRenderCameraOverrideUpdatesEveryRenderTickInsteadOfFixedStepOnly() throws {
         let renderer = try RenderLoopSpyRenderer()
-        let engine = Engine(renderer: renderer)
+        let renderLoop = RenderLoop(renderer: renderer)
 
         let scene = Scene()
         let sceneUpdate = UpdateSpyComponent()
@@ -113,11 +113,11 @@ final class EngineRenderLoopTests: XCTestCase {
         let cameraUpdate = UpdateSpyComponent()
         cameraNode.addComponent(CameraComponent())
         cameraNode.addComponent(cameraUpdate)
-        engine.renderCameraOverride = cameraNode
-        engine.setScene(scene)
+        renderLoop.renderCameraOverride = cameraNode
+        renderLoop.setScene(scene)
 
-        engine.tick(1.0 / 120.0)
-        engine.tick(1.0 / 120.0)
+        renderLoop.tick(1.0 / 120.0)
+        renderLoop.tick(1.0 / 120.0)
 
         XCTAssertEqual(sceneUpdate.updateDeltas, [1.0 / 60.0])
         XCTAssertEqual(cameraUpdate.updateDeltas, [1.0 / 120.0, 1.0 / 120.0])

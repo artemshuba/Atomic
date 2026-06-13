@@ -1,7 +1,7 @@
 import XCTest
 import AtomicFoundation
 
-final class EngineAssetModelTests: XCTestCase {
+final class LoadedAssetModelTests: XCTestCase {
     func testMeshAssetConvertsToRuntimeMesh() {
         let sourceMesh = Primitives.triangle()
         let asset = MeshAsset(mesh: sourceMesh)

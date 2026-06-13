@@ -10,7 +10,7 @@ import simd
 
 /// Row-major 4x4 matrix used with column vectors (`Matrix4x4 * Vector4`).
 ///
-/// Engine transform convention:
+/// Transform convention:
 /// - vectors are multiplied as column vectors on the right side of the matrix;
 /// - translation lives in the last column: `m[3]`, `m[7]`, `m[11]`;
 /// - local model transform composition is `T * Rz * Ry * Rx * S`;

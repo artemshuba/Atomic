@@ -1,5 +1,5 @@
 //
-//  Engine.swift
+//  RenderLoop.swift
 //  AtomicFoundation
 //
 //  Created by Artem Shuba on 31/08/2025.
@@ -9,8 +9,8 @@ import Foundation
 import OSLog
 
 @MainActor
-public final class Engine {
-    private static let logger = AtomicLog.logger("Engine")
+public final class RenderLoop {
+    private static let logger = AtomicLog.logger("RenderLoop")
 
     private let renderer: Renderer
     

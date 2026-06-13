@@ -3,12 +3,12 @@ import Metal
 
 public struct AssetLoadRequest: Sendable {
     public var url: URL
-    public var requestedKind: EngineAsset.Kind?
+    public var requestedKind: LoadedAsset.Kind?
     public var cachePolicy: AssetCachePolicy
 
     public init(
         url: URL,
-        requestedKind: EngineAsset.Kind? = nil,
+        requestedKind: LoadedAsset.Kind? = nil,
         cachePolicy: AssetCachePolicy = .useCached
     ) {
         self.url = url
@@ -26,7 +26,7 @@ public enum AssetCachePolicy: Sendable, Equatable {
     case reloadIgnoringCache
 }
 
-public enum EngineAsset {
+public enum LoadedAsset {
     public enum Kind: Sendable, Hashable {
         case mesh
         case scene
@@ -66,7 +66,7 @@ public struct AssetLoadingContext {
 public protocol AssetLoader: AnyObject {
     var supportedFileExtensions: Set<String> { get }
     func canLoad(_ request: AssetLoadRequest) -> Bool
-    func load(_ request: AssetLoadRequest, context: AssetLoadingContext) async throws -> EngineAsset
+    func load(_ request: AssetLoadRequest, context: AssetLoadingContext) async throws -> LoadedAsset
 }
 
 public extension AssetLoader {
@@ -77,13 +77,13 @@ public extension AssetLoader {
 
 public enum AssetRegistryError: Error, Equatable {
     case noLoader(URL)
-    case loadedUnexpectedKind(expected: EngineAsset.Kind, actual: EngineAsset.Kind)
+    case loadedUnexpectedKind(expected: LoadedAsset.Kind, actual: LoadedAsset.Kind)
 }
 
 @MainActor
 public final class AssetRegistry {
     private var loaders: [any AssetLoader] = []
-    private var cachedAssets: [AssetCacheKey: EngineAsset] = [:]
+    private var cachedAssets: [AssetCacheKey: LoadedAsset] = [:]
 
     public init(loaders: [any AssetLoader] = []) {
         self.loaders = loaders
@@ -110,7 +110,7 @@ public final class AssetRegistry {
         loaders.first { $0.canLoad(request) }
     }
 
-    public func load(_ request: AssetLoadRequest, context: AssetLoadingContext) async throws -> EngineAsset {
+    public func load(_ request: AssetLoadRequest, context: AssetLoadingContext) async throws -> LoadedAsset {
         let cacheKey = AssetCacheKey(request: request)
         if request.cachePolicy == .useCached, let cachedAsset = cachedAssets[cacheKey] {
             return cachedAsset
@@ -131,7 +131,7 @@ public final class AssetRegistry {
 
 private struct AssetCacheKey: Hashable {
     var url: URL
-    var requestedKind: EngineAsset.Kind?
+    var requestedKind: LoadedAsset.Kind?
 
     init(request: AssetLoadRequest) {
         self.url = request.url.standardizedFileURL

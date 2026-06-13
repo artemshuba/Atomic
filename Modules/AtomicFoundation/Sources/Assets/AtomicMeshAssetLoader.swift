@@ -1,20 +1,20 @@
 import Foundation
 
-public enum EngineMeshAssetLoaderError: Error, Equatable, Sendable {
+public enum AtomicMeshAssetLoaderError: Error, Equatable, Sendable {
     case invalidVectorLength(field: String, expected: Int, actual: Int)
     case indexOutOfBounds(index: UInt16, vertexCount: Int)
 }
 
-public final class EngineMeshAssetLoader: AssetLoader {
+public final class AtomicMeshAssetLoader: AssetLoader {
     public let supportedFileExtensions: Set<String>
 
     public init(supportedFileExtensions: Set<String> = ["amesh"]) {
         self.supportedFileExtensions = supportedFileExtensions
     }
 
-    public func load(_ request: AssetLoadRequest, context: AssetLoadingContext) async throws -> EngineAsset {
+    public func load(_ request: AssetLoadRequest, context: AssetLoadingContext) async throws -> LoadedAsset {
         let data = try Data(contentsOf: request.url)
-        let file = try JSONDecoder().decode(EngineMeshAssetFile.self, from: data)
+        let file = try JSONDecoder().decode(MeshAssetFile.self, from: data)
         let vertices = try file.vertices.map { try $0.makeVertex() }
         let indices = file.indices ?? []
 
@@ -29,18 +29,18 @@ public final class EngineMeshAssetLoader: AssetLoader {
 
     private func validate(indices: [UInt16], vertexCount: Int) throws {
         for index in indices where Int(index) >= vertexCount {
-            throw EngineMeshAssetLoaderError.indexOutOfBounds(index: index, vertexCount: vertexCount)
+            throw AtomicMeshAssetLoaderError.indexOutOfBounds(index: index, vertexCount: vertexCount)
         }
     }
 }
 
-private struct EngineMeshAssetFile: Decodable {
+private struct MeshAssetFile: Decodable {
     var id: String?
-    var vertices: [EngineMeshAssetVertex]
+    var vertices: [MeshAssetVertex]
     var indices: [UInt16]?
 }
 
-private struct EngineMeshAssetVertex: Decodable {
+private struct MeshAssetVertex: Decodable {
     var position: Vector3Value
     var color: Vector3Value?
     var normal: Vector3Value?
@@ -66,7 +66,7 @@ private struct Vector3Value: Decodable {
 
     func makeVector(field: String) throws -> Vector3 {
         guard values.count == 3 else {
-            throw EngineMeshAssetLoaderError.invalidVectorLength(
+            throw AtomicMeshAssetLoaderError.invalidVectorLength(
                 field: field,
                 expected: 3,
                 actual: values.count
@@ -87,7 +87,7 @@ private struct Vector2Value: Decodable {
 
     func makeVector(field: String) throws -> Vector2 {
         guard values.count == 2 else {
-            throw EngineMeshAssetLoaderError.invalidVectorLength(
+            throw AtomicMeshAssetLoaderError.invalidVectorLength(
                 field: field,
                 expected: 2,
                 actual: values.count

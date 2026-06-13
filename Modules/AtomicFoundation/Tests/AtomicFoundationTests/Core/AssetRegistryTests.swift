@@ -46,7 +46,7 @@ final class AssetRegistryTests: XCTestCase {
 
     func testTextureAssetUsesTextureReference() {
         let reference = TextureReference.file(URL(fileURLWithPath: "/tmp/wall.png"))
-        let asset = EngineAsset.texture(reference)
+        let asset = LoadedAsset.texture(reference)
 
         XCTAssertEqual(asset.kind, .texture)
         if case .texture(let loadedReference) = asset {
@@ -142,15 +142,15 @@ final class AssetRegistryTests: XCTestCase {
 
 private final class StubAssetLoader: AssetLoader {
     let supportedFileExtensions: Set<String>
-    let asset: EngineAsset
+    let asset: LoadedAsset
     private(set) var loadCount = 0
 
-    init(extensions: Set<String>, asset: EngineAsset = .mesh(MeshAsset(mesh: Primitives.triangle()))) {
+    init(extensions: Set<String>, asset: LoadedAsset = .mesh(MeshAsset(mesh: Primitives.triangle()))) {
         self.supportedFileExtensions = extensions
         self.asset = asset
     }
 
-    func load(_ request: AssetLoadRequest, context: AssetLoadingContext) async throws -> EngineAsset {
+    func load(_ request: AssetLoadRequest, context: AssetLoadingContext) async throws -> LoadedAsset {
         loadCount += 1
         return asset
     }

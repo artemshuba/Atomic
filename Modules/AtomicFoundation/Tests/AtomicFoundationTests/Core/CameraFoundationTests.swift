@@ -43,14 +43,14 @@ final class CameraFoundationTests: XCTestCase {
     }
 
     @MainActor
-    func testEngineDrawableSizeUpdatesActiveCameraAspect() {
+    func testRenderLoopDrawableSizeUpdatesActiveCameraAspect() {
         let renderer = SpyRenderer()
-        let engine = Engine(renderer: renderer)
+        let renderLoop = RenderLoop(renderer: renderer)
         let scene = Scene()
         let cameraNode = scene.addCamera(position: .zero)
 
-        engine.setScene(scene)
-        engine.updateDrawableSize(to: CGSize(width: 1920, height: 1080))
+        renderLoop.setScene(scene)
+        renderLoop.updateDrawableSize(to: CGSize(width: 1920, height: 1080))
 
         let camera = cameraNode.getComponent(CameraComponent.self)
         XCTAssertEqual(camera?.aspect ?? 0, 16.0 / 9.0, accuracy: 0.001)

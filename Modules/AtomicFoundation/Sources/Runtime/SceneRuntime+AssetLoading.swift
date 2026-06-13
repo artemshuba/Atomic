@@ -1,18 +1,18 @@
 import Foundation
 
-public typealias EngineLoadedSceneConfigurator = @MainActor (_ scene: Scene, _ asset: SceneAsset) throws -> Void
+public typealias LoadedSceneConfigurator = @MainActor (_ scene: Scene, _ asset: SceneAsset) throws -> Void
 
-public extension EngineRuntime {
-    func loadAsset(_ request: AssetLoadRequest) async throws -> EngineAsset {
+public extension SceneRuntime {
+    func loadAsset(_ request: AssetLoadRequest) async throws -> LoadedAsset {
         let loadingContext = AssetLoadingContext(renderer: renderer, registry: resources)
         return try await resources.load(request, context: loadingContext)
     }
 
     func loadAsset(
         at url: URL,
-        requestedKind: EngineAsset.Kind? = nil,
+        requestedKind: LoadedAsset.Kind? = nil,
         cachePolicy: AssetCachePolicy = .useCached
-    ) async throws -> EngineAsset {
+    ) async throws -> LoadedAsset {
         try await loadAsset(
             AssetLoadRequest(
                 url: url,
@@ -47,7 +47,7 @@ public extension EngineRuntime {
     func loadScene(
         at url: URL,
         cachePolicy: AssetCachePolicy = .useCached,
-        configure: EngineLoadedSceneConfigurator? = nil
+        configure: LoadedSceneConfigurator? = nil
     ) async throws -> Scene {
         let sceneAsset = try await loadSceneAsset(at: url, cachePolicy: cachePolicy)
         let scene = Scene()
@@ -60,7 +60,7 @@ public extension EngineRuntime {
     func loadAndSetScene(
         at url: URL,
         cachePolicy: AssetCachePolicy = .useCached,
-        configure: EngineLoadedSceneConfigurator? = nil
+        configure: LoadedSceneConfigurator? = nil
     ) async throws -> Scene {
         let scene = try await loadScene(at: url, cachePolicy: cachePolicy, configure: configure)
         setScene(scene)

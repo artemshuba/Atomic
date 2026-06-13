@@ -12,7 +12,7 @@ public final class MaterialXMaterialAssetLoader: AssetLoader {
         self.supportedFileExtensions = supportedFileExtensions
     }
 
-    public func load(_ request: AssetLoadRequest, context: AssetLoadingContext) async throws -> EngineAsset {
+    public func load(_ request: AssetLoadRequest, context: AssetLoadingContext) async throws -> LoadedAsset {
         let parser = MaterialXDocumentParser()
         guard let document = parser.parse(url: request.url) else {
             throw MaterialXMaterialAssetLoaderError.parsingFailed(request.url)

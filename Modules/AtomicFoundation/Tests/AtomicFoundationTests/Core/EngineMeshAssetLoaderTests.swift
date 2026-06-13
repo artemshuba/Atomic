@@ -3,7 +3,7 @@ import XCTest
 @testable import AtomicFoundation
 
 @MainActor
-final class EngineMeshAssetLoaderTests: XCTestCase {
+final class AtomicMeshAssetLoaderTests: XCTestCase {
     func testLoadsHmeshFileThroughAssetRegistry() async throws {
         let url = try writeTemporaryMeshFile(
             name: "triangle.amesh",
@@ -20,7 +20,7 @@ final class EngineMeshAssetLoaderTests: XCTestCase {
         )
 
         let registry = AssetRegistry()
-        registry.register(EngineMeshAssetLoader())
+        registry.register(AtomicMeshAssetLoader())
 
         let renderer = try XCTUnwrap(MeshLoaderStubRenderer())
         let context = AssetLoadingContext(renderer: renderer, registry: registry)
@@ -58,7 +58,7 @@ final class EngineMeshAssetLoaderTests: XCTestCase {
         )
 
         let registry = AssetRegistry()
-        registry.register(EngineMeshAssetLoader())
+        registry.register(AtomicMeshAssetLoader())
         let renderer = try XCTUnwrap(MeshLoaderStubRenderer())
         let context = AssetLoadingContext(renderer: renderer, registry: registry)
 
@@ -92,7 +92,7 @@ final class EngineMeshAssetLoaderTests: XCTestCase {
         )
 
         let registry = AssetRegistry()
-        registry.register(EngineMeshAssetLoader())
+        registry.register(AtomicMeshAssetLoader())
         let renderer = try XCTUnwrap(MeshLoaderStubRenderer())
         let context = AssetLoadingContext(renderer: renderer, registry: registry)
 
@@ -125,7 +125,7 @@ final class EngineMeshAssetLoaderTests: XCTestCase {
         )
 
         let registry = AssetRegistry()
-        registry.register(EngineMeshAssetLoader())
+        registry.register(AtomicMeshAssetLoader())
 
         let renderer = try XCTUnwrap(MeshLoaderStubRenderer())
         let context = AssetLoadingContext(renderer: renderer, registry: registry)
@@ -134,7 +134,7 @@ final class EngineMeshAssetLoaderTests: XCTestCase {
         do {
             _ = try await registry.load(request, context: context)
             XCTFail("Expected invalid index error")
-        } catch let error as EngineMeshAssetLoaderError {
+        } catch let error as AtomicMeshAssetLoaderError {
             XCTAssertEqual(error, .indexOutOfBounds(index: 1, vertexCount: 1))
         }
     }

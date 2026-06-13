@@ -3,7 +3,7 @@ import XCTest
 @testable import AtomicFoundation
 
 @MainActor
-final class EngineSceneAssetLoaderTests: XCTestCase {
+final class AtomicSceneAssetLoaderTests: XCTestCase {
     func testLoadsSceneFileWithReferencedMeshCameraAndLights() async throws {
         let directory = try makeTemporaryDirectory()
         let meshURL = directory.appendingPathComponent("cube.amesh")
@@ -13,8 +13,8 @@ final class EngineSceneAssetLoaderTests: XCTestCase {
         try Data(Self.sceneJSON.utf8).write(to: sceneURL)
 
         let registry = AssetRegistry(loaders: [
-            EngineMeshAssetLoader(),
-            EngineSceneAssetLoader()
+            AtomicMeshAssetLoader(),
+            AtomicSceneAssetLoader()
         ])
         let renderer = try XCTUnwrap(SceneLoaderStubRenderer())
         let context = AssetLoadingContext(renderer: renderer, registry: registry)
@@ -76,11 +76,11 @@ final class EngineSceneAssetLoaderTests: XCTestCase {
         try Data(Self.sceneJSON.utf8).write(to: sceneURL)
 
         let renderer = try XCTUnwrap(SceneLoaderStubRenderer())
-        let runtime = try EngineRuntime(
+        let runtime = try SceneRuntime(
             renderer: renderer,
             resources: AssetRegistry(loaders: [
-                EngineMeshAssetLoader(),
-                EngineSceneAssetLoader()
+                AtomicMeshAssetLoader(),
+                AtomicSceneAssetLoader()
             ])
         )
 
@@ -108,11 +108,11 @@ final class EngineSceneAssetLoaderTests: XCTestCase {
         try Data(Self.repeatedFileSceneJSON.utf8).write(to: sceneURL)
 
         let renderer = try XCTUnwrap(SceneLoaderStubRenderer())
-        let runtime = try EngineRuntime(
+        let runtime = try SceneRuntime(
             renderer: renderer,
             resources: AssetRegistry(loaders: [
-                EngineMeshAssetLoader(),
-                EngineSceneAssetLoader()
+                AtomicMeshAssetLoader(),
+                AtomicSceneAssetLoader()
             ])
         )
 
@@ -134,10 +134,10 @@ final class EngineSceneAssetLoaderTests: XCTestCase {
         try Data(Self.primitiveSceneJSON.utf8).write(to: sceneURL)
 
         let renderer = try XCTUnwrap(SceneLoaderStubRenderer())
-        let runtime = try EngineRuntime(
+        let runtime = try SceneRuntime(
             renderer: renderer,
             resources: AssetRegistry(loaders: [
-                EngineSceneAssetLoader()
+                AtomicSceneAssetLoader()
             ])
         )
 
@@ -210,10 +210,10 @@ final class EngineSceneAssetLoaderTests: XCTestCase {
         try Data(Self.texturedMaterialSceneJSON.utf8).write(to: sceneURL)
 
         let renderer = try XCTUnwrap(SceneLoaderStubRenderer())
-        let runtime = try EngineRuntime(
+        let runtime = try SceneRuntime(
             renderer: renderer,
             resources: AssetRegistry(loaders: [
-                EngineSceneAssetLoader()
+                AtomicSceneAssetLoader()
             ])
         )
 
@@ -287,11 +287,11 @@ final class EngineSceneAssetLoaderTests: XCTestCase {
         try Data(MaterialXMaterialAssetLoaderTests.materialX.utf8).write(to: materialURL)
 
         let renderer = try XCTUnwrap(SceneLoaderStubRenderer())
-        let runtime = try EngineRuntime(
+        let runtime = try SceneRuntime(
             renderer: renderer,
             resources: AssetRegistry(loaders: [
                 MaterialXMaterialAssetLoader(),
-                EngineSceneAssetLoader()
+                AtomicSceneAssetLoader()
             ])
         )
 
@@ -333,11 +333,11 @@ final class EngineSceneAssetLoaderTests: XCTestCase {
         try Data(sceneJSON.utf8).write(to: sceneURL)
 
         let renderer = try XCTUnwrap(SceneLoaderStubRenderer())
-        let runtime = try EngineRuntime(
+        let runtime = try SceneRuntime(
             renderer: renderer,
             resources: AssetRegistry(loaders: [
                 AtomicMaterialAssetLoader(),
-                EngineSceneAssetLoader()
+                AtomicSceneAssetLoader()
             ])
         )
 
@@ -385,11 +385,11 @@ final class EngineSceneAssetLoaderTests: XCTestCase {
         try Data(sceneJSON.utf8).write(to: sceneURL)
 
         let renderer = try XCTUnwrap(SceneLoaderStubRenderer())
-        let runtime = try EngineRuntime(
+        let runtime = try SceneRuntime(
             renderer: renderer,
             resources: AssetRegistry(loaders: [
-                EngineMeshAssetLoader(),
-                EngineSceneAssetLoader()
+                AtomicMeshAssetLoader(),
+                AtomicSceneAssetLoader()
             ])
         )
 
@@ -425,9 +425,9 @@ final class EngineSceneAssetLoaderTests: XCTestCase {
         try Data(sceneJSON.utf8).write(to: sceneURL)
 
         let renderer = try XCTUnwrap(SceneLoaderStubRenderer())
-        let runtime = try EngineRuntime(
+        let runtime = try SceneRuntime(
             renderer: renderer,
-            resources: AssetRegistry(loaders: [EngineSceneAssetLoader()])
+            resources: AssetRegistry(loaders: [AtomicSceneAssetLoader()])
         )
 
         let sceneAsset = try await runtime.loadSceneAsset(at: sceneURL)
@@ -445,10 +445,10 @@ final class EngineSceneAssetLoaderTests: XCTestCase {
         proceduralMeshes.register(TestPanelMeshGenerator())
 
         let renderer = try XCTUnwrap(SceneLoaderStubRenderer())
-        let runtime = try EngineRuntime(
+        let runtime = try SceneRuntime(
             renderer: renderer,
             resources: AssetRegistry(loaders: [
-                EngineSceneAssetLoader(proceduralMeshes: proceduralMeshes)
+                AtomicSceneAssetLoader(proceduralMeshes: proceduralMeshes)
             ])
         )
 
@@ -471,7 +471,7 @@ final class EngineSceneAssetLoaderTests: XCTestCase {
         do {
             _ = try await loadSceneAsset(Self.unsupportedVersionSceneJSON)
             XCTFail("Expected unsupported scene version error")
-        } catch let error as EngineSceneAssetLoaderError {
+        } catch let error as AtomicSceneAssetLoaderError {
             XCTAssertEqual(error, .unsupportedSceneVersion(path: "version", version: 2))
         }
     }
@@ -480,7 +480,7 @@ final class EngineSceneAssetLoaderTests: XCTestCase {
         do {
             _ = try await loadSceneAsset(Self.missingMeshSourceSceneJSON)
             XCTFail("Expected invalid mesh source error")
-        } catch let error as EngineSceneAssetLoaderError {
+        } catch let error as AtomicSceneAssetLoaderError {
             XCTAssertEqual(error, .invalidMeshSource(path: "meshes[0]", name: "Missing Source"))
         }
     }
@@ -489,7 +489,7 @@ final class EngineSceneAssetLoaderTests: XCTestCase {
         do {
             _ = try await loadSceneAsset(Self.multipleMeshSourcesSceneJSON)
             XCTFail("Expected invalid mesh source error")
-        } catch let error as EngineSceneAssetLoaderError {
+        } catch let error as AtomicSceneAssetLoaderError {
             XCTAssertEqual(error, .invalidMeshSource(path: "meshes[0]", name: "Ambiguous Source"))
         }
     }
@@ -498,7 +498,7 @@ final class EngineSceneAssetLoaderTests: XCTestCase {
         do {
             _ = try await loadSceneAsset(Self.unknownProceduralSceneJSON)
             XCTFail("Expected unsupported procedural type error")
-        } catch let error as EngineSceneAssetLoaderError {
+        } catch let error as AtomicSceneAssetLoaderError {
             XCTAssertEqual(
                 error,
                 .unsupportedProceduralType(
@@ -514,7 +514,7 @@ final class EngineSceneAssetLoaderTests: XCTestCase {
         do {
             _ = try await loadSceneAsset(Self.invalidMeshVectorSceneJSON)
             XCTFail("Expected invalid vector length error")
-        } catch let error as EngineSceneAssetLoaderError {
+        } catch let error as AtomicSceneAssetLoaderError {
             XCTAssertEqual(error, .invalidVectorLength(path: "meshes[0].position", expected: 3, actual: 2))
         }
     }
@@ -523,7 +523,7 @@ final class EngineSceneAssetLoaderTests: XCTestCase {
         do {
             _ = try await loadSceneAsset(Self.unsupportedMaterialSceneJSON)
             XCTFail("Expected unsupported material type error")
-        } catch let error as EngineSceneAssetLoaderError {
+        } catch let error as AtomicSceneAssetLoaderError {
             XCTAssertEqual(
                 error,
                 .unsupportedMaterialType(path: "meshes[0].material.type", type: "toon", name: "Bad Material")
@@ -535,7 +535,7 @@ final class EngineSceneAssetLoaderTests: XCTestCase {
         do {
             _ = try await loadSceneAsset(Self.unsupportedMaterialCullModeSceneJSON)
             XCTFail("Expected unsupported material cull mode error")
-        } catch let error as EngineSceneAssetLoaderError {
+        } catch let error as AtomicSceneAssetLoaderError {
             XCTAssertEqual(
                 error,
                 .unsupportedMaterialCullMode(path: "meshes[0].material.cullMode", mode: "both", name: "Bad Cull")
@@ -547,7 +547,7 @@ final class EngineSceneAssetLoaderTests: XCTestCase {
         do {
             _ = try await loadSceneAsset(Self.unsupportedLightSceneJSON)
             XCTFail("Expected unsupported light type error")
-        } catch let error as EngineSceneAssetLoaderError {
+        } catch let error as AtomicSceneAssetLoaderError {
             XCTAssertEqual(
                 error,
                 .unsupportedLightType(path: "lights[0].type", type: "spot", name: "Bad Light")
@@ -559,7 +559,7 @@ final class EngineSceneAssetLoaderTests: XCTestCase {
         do {
             _ = try await loadSceneAsset(Self.unsupportedBackgroundColorEncodingSceneJSON)
             XCTFail("Expected unsupported color encoding error")
-        } catch let error as EngineSceneAssetLoaderError {
+        } catch let error as AtomicSceneAssetLoaderError {
             XCTAssertEqual(
                 error,
                 .unsupportedColorEncoding(path: "environment.background.colorEncoding", encoding: "display-p3")
@@ -583,9 +583,9 @@ final class EngineSceneAssetLoaderTests: XCTestCase {
         try Data(sceneJSON.utf8).write(to: sceneURL)
 
         let renderer = try XCTUnwrap(SceneLoaderStubRenderer())
-        let runtime = try EngineRuntime(
+        let runtime = try SceneRuntime(
             renderer: renderer,
-            resources: AssetRegistry(loaders: loaders ?? [EngineSceneAssetLoader()])
+            resources: AssetRegistry(loaders: loaders ?? [AtomicSceneAssetLoader()])
         )
         return try await runtime.loadSceneAsset(at: sceneURL)
     }
