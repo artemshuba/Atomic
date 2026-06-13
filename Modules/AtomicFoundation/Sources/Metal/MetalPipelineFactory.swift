@@ -7,12 +7,26 @@ enum MetalPipelineFactory {
         library: MTLLibrary,
         view: MTKView
     ) throws -> MTLRenderPipelineState {
+        try makeForwardPipelineState(
+            device: device,
+            library: library,
+            colorPixelFormat: view.colorPixelFormat,
+            depthPixelFormat: view.depthStencilPixelFormat
+        )
+    }
+
+    static func makeForwardPipelineState(
+        device: MTLDevice,
+        library: MTLLibrary,
+        colorPixelFormat: MTLPixelFormat,
+        depthPixelFormat: MTLPixelFormat
+    ) throws -> MTLRenderPipelineState {
         let descriptor = MTLRenderPipelineDescriptor()
         descriptor.vertexDescriptor = makeVertexDescriptor()
         descriptor.vertexFunction = library.makeFunction(name: "v_main")
         descriptor.fragmentFunction = library.makeFunction(name: "f_main")
-        descriptor.colorAttachments[0].pixelFormat = view.colorPixelFormat
-        descriptor.depthAttachmentPixelFormat = view.depthStencilPixelFormat
+        descriptor.colorAttachments[0].pixelFormat = colorPixelFormat
+        descriptor.depthAttachmentPixelFormat = depthPixelFormat
         return try device.makeRenderPipelineState(descriptor: descriptor)
     }
 
@@ -116,6 +130,18 @@ enum MetalPipelineFactory {
         descriptor.colorAttachments[0].destinationRGBBlendFactor = .oneMinusSourceAlpha
         descriptor.colorAttachments[0].destinationAlphaBlendFactor = .oneMinusSourceAlpha
         descriptor.depthAttachmentPixelFormat = depthPixelFormat
+        return try device.makeRenderPipelineState(descriptor: descriptor)
+    }
+
+    static func makeDownsamplePipelineState(
+        device: MTLDevice,
+        library: MTLLibrary,
+        colorPixelFormat: MTLPixelFormat
+    ) throws -> MTLRenderPipelineState {
+        let descriptor = MTLRenderPipelineDescriptor()
+        descriptor.vertexFunction = library.makeFunction(name: "v_selection_outline_fullscreen")
+        descriptor.fragmentFunction = library.makeFunction(name: "f_downsample")
+        descriptor.colorAttachments[0].pixelFormat = colorPixelFormat
         return try device.makeRenderPipelineState(descriptor: descriptor)
     }
 

@@ -37,6 +37,12 @@ struct GPUSelectionWireUniforms {
     var color: SIMD4<Float>
 }
 
+struct GPUDownsampleUniforms {
+    var sourceTexelSize: SIMD2<Float>
+    var factor: UInt32
+    var pad: UInt32 = 0
+}
+
 struct GPUSelectionWireVertex {
     var position: SIMD3<Float>
 }

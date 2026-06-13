@@ -173,6 +173,33 @@ fragment float4 f_selection_outline_fullscreen(
     return float4(uniforms.color.rgb, uniforms.color.a * edge);
 }
 
+struct DownsampleUniforms {
+    float2 sourceTexelSize; // 1 / source dimensions
+    uint factor;            // supersample factor (NxN box)
+    uint _pad;
+};
+
+// Box-downsamples a supersampled color texture into the target size. Sampling an
+// sRGB source decodes to linear, so the average is computed in linear space and
+// re-encoded on write to the sRGB target — the gamma-correct way to downsample.
+fragment float4 f_downsample(SelectionOutlineOut in [[stage_in]],
+                             texture2d<float> source [[texture(0)]],
+                             constant DownsampleUniforms& uniforms [[buffer(0)]]) {
+    constexpr sampler boxSampler(coord::normalized, address::clamp_to_edge, filter::linear);
+    int factor = max((int)uniforms.factor, 1);
+
+    // Centers of the factor×factor source texels covered by this target texel.
+    float2 base = in.uv - 0.5 * float(factor) * uniforms.sourceTexelSize + 0.5 * uniforms.sourceTexelSize;
+    float3 sum = float3(0.0);
+    for (int y = 0; y < factor; ++y) {
+        for (int x = 0; x < factor; ++x) {
+            float2 coord = base + float2((float)x, (float)y) * uniforms.sourceTexelSize;
+            sum += source.sample(boxSampler, coord).rgb;
+        }
+    }
+    return float4(sum / float(factor * factor), 1.0);
+}
+
 struct SelectionWireVertex {
     float3 position;
 };

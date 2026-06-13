@@ -306,6 +306,20 @@ public struct RendererStats: Equatable, Sendable {
     }
 }
  
+/// Backend-neutral result of an offscreen still render. Pixels are tightly
+/// packed RGBA8, row-major, top row first; hosts encode their own image format.
+public struct RenderedImage: Sendable {
+    public let width: Int
+    public let height: Int
+    public let rgba8Pixels: [UInt8]
+
+    public init(width: Int, height: Int, rgba8Pixels: [UInt8]) {
+        self.width = width
+        self.height = height
+        self.rgba8Pixels = rgba8Pixels
+    }
+}
+
 @MainActor
 public protocol Renderer: AnyObject {
     var device: MTLDevice { get }
@@ -325,6 +339,18 @@ public protocol Renderer: AnyObject {
     func clearResourceCache()
     func render(scene: Scene)
     func render(scene: Scene, cameraOverride: Node?)
+
+    /// Renders `scene` from `camera` to an offscreen RGBA8 image at `size`,
+    /// supersampled by `supersampleFactor` and box-downsampled, with no editor
+    /// chrome (grid/overlays/selection). Returns `nil` if the backend cannot
+    /// produce the image. Does not require an attached view.
+    func renderImage(scene: Scene, camera: Node, size: CGSize, supersampleFactor: Int) -> RenderedImage?
+}
+
+public extension Renderer {
+    func renderImage(scene: Scene, camera: Node, size: CGSize, supersampleFactor: Int) -> RenderedImage? {
+        nil
+    }
 }
 
 public extension Renderer {

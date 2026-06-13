@@ -30,7 +30,14 @@ public final class Engine {
     private var didLogMissingRenderCamera = false
     
     private var currentDrawableSize: CGSize = .zero
-    
+
+    /// Most recent drawable size in pixels reported by the host view, or zero
+    /// before the first layout. Hosts use this to size offscreen still renders
+    /// to match the live viewport.
+    public var drawableSize: CGSize {
+        currentDrawableSize
+    }
+
     public init(renderer: Renderer) {
         self.renderer = renderer
     }
