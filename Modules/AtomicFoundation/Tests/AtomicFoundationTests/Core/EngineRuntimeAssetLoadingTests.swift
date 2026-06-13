@@ -8,7 +8,7 @@ final class EngineRuntimeAssetLoadingTests: XCTestCase {
         let fixtureURL = try XCTUnwrap(
             Bundle.module.url(
                 forResource: "triangle",
-                withExtension: "hmesh"
+                withExtension: "amesh"
             )
         )
         let renderer = try XCTUnwrap(RuntimeAssetLoadingStubRenderer())
@@ -34,7 +34,7 @@ final class EngineRuntimeAssetLoadingTests: XCTestCase {
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent(UUID().uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        let sceneURL = directory.appendingPathComponent("viewer.hscene")
+        let sceneURL = directory.appendingPathComponent("viewer.ascene")
         try Data(Self.sceneJSON.utf8).write(to: sceneURL)
 
         let renderer = try XCTUnwrap(RuntimeAssetLoadingStubRenderer())

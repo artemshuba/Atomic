@@ -18,7 +18,7 @@ public final class EngineSceneAssetLoader: AssetLoader {
     private let proceduralMeshes: ProceduralMeshGeneratorRegistry
 
     public init(
-        supportedFileExtensions: Set<String> = ["hscene"],
+        supportedFileExtensions: Set<String> = ["ascene"],
         proceduralMeshes: ProceduralMeshGeneratorRegistry = .builtIn()
     ) {
         self.supportedFileExtensions = supportedFileExtensions

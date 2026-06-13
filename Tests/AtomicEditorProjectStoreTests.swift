@@ -17,7 +17,7 @@ struct AtomicEditorProjectStoreTests {
         #expect(packageURL.lastPathComponent == "Sample Project.atomicproject")
         #expect(project.metadata.schemaVersion == 1)
         #expect(project.metadata.name == "Sample Project")
-        #expect(project.metadata.mainScenePath == "Scenes/Main.hscene")
+        #expect(project.metadata.mainScenePath == "Scenes/Main.ascene")
         #expect(project.metadata.createdAt == fixedDate)
         #expect(project.metadata.updatedAt == fixedDate)
 
@@ -27,9 +27,9 @@ struct AtomicEditorProjectStoreTests {
         #expect(FileManager.default.fileExists(atPath: packageURL.appendingPathComponent("Assets").path))
         #expect(FileManager.default.fileExists(atPath: packageURL.appendingPathComponent("Generated").path))
         #expect(FileManager.default.fileExists(atPath: packageURL.appendingPathComponent("Cache").path))
-        #expect(FileManager.default.fileExists(atPath: packageURL.appendingPathComponent("Scenes/Main.hscene").path))
+        #expect(FileManager.default.fileExists(atPath: packageURL.appendingPathComponent("Scenes/Main.ascene").path))
 
-        let mainSceneData = try Data(contentsOf: packageURL.appendingPathComponent("Scenes/Main.hscene"))
+        let mainSceneData = try Data(contentsOf: packageURL.appendingPathComponent("Scenes/Main.ascene"))
         let mainSceneText = String(decoding: mainSceneData, as: UTF8.self)
         #expect(mainSceneText.contains("\"nodes\": []"))
     }
@@ -44,7 +44,7 @@ struct AtomicEditorProjectStoreTests {
         let loadedProject = try store.loadProject(at: packageURL)
 
         #expect(loadedProject == createdProject)
-        #expect(store.mainSceneURL(for: loadedProject, at: packageURL).lastPathComponent == "Main.hscene")
+        #expect(store.mainSceneURL(for: loadedProject, at: packageURL).lastPathComponent == "Main.ascene")
     }
 
     @Test("Scans project asset directory")
@@ -63,14 +63,14 @@ struct AtomicEditorProjectStoreTests {
             at: assetsURL.appendingPathComponent("Textures"),
             withIntermediateDirectories: true
         )
-        try Data("mesh".utf8).write(to: assetsURL.appendingPathComponent("Cube.hmesh"))
+        try Data("mesh".utf8).write(to: assetsURL.appendingPathComponent("Cube.amesh"))
         try Data("material".utf8).write(to: assetsURL.appendingPathComponent("Materials/Oak.mtlx"))
         try Data("texture".utf8).write(to: assetsURL.appendingPathComponent("Textures/Oak_BaseColor.png"))
 
         let index = try EditorProjectAssetScanner().scan(project: project, at: packageURL)
 
         #expect(index.assets.map(\.relativePath) == [
-            "Cube.hmesh",
+            "Cube.amesh",
             "Materials/Oak.mtlx",
             "Textures/Oak_BaseColor.png"
         ])
@@ -186,7 +186,7 @@ struct AtomicEditorProjectStoreTests {
 
         try store.save(createdProject, at: packageURL, mainSceneData: sceneData)
 
-        let savedSceneData = try Data(contentsOf: packageURL.appendingPathComponent("Scenes/Main.hscene"))
+        let savedSceneData = try Data(contentsOf: packageURL.appendingPathComponent("Scenes/Main.ascene"))
         #expect(savedSceneData == sceneData)
     }
 
@@ -196,7 +196,7 @@ struct AtomicEditorProjectStoreTests {
         let store = AtomicEditorProjectStore()
         let packageURL = try store.packageURL(forProjectNamed: "Broken Save", in: tempDirectory.url)
         let project = try store.createProject(name: "Broken Save", at: packageURL)
-        let mainSceneURL = packageURL.appendingPathComponent("Scenes/Main.hscene")
+        let mainSceneURL = packageURL.appendingPathComponent("Scenes/Main.ascene")
         try FileManager.default.removeItem(at: mainSceneURL)
 
         #expect(throws: AtomicEditorProjectStoreError.missingMainScene(mainSceneURL)) {
@@ -222,7 +222,7 @@ struct AtomicEditorProjectStoreTests {
         let packageURL = try store.packageURL(forProjectNamed: "Broken", in: tempDirectory.url)
         try store.createProject(name: "Broken", at: packageURL)
 
-        let mainSceneURL = packageURL.appendingPathComponent("Scenes/Main.hscene")
+        let mainSceneURL = packageURL.appendingPathComponent("Scenes/Main.ascene")
         try FileManager.default.removeItem(at: mainSceneURL)
 
         #expect(throws: AtomicEditorProjectStoreError.missingMainScene(mainSceneURL)) {
@@ -256,10 +256,10 @@ struct AtomicEditorProjectStoreTests {
         #expect(throws: AtomicEditorProjectStoreError.assetPathEscapesAssetsDirectory("../Project.json")) {
             _ = try store.loadMaterialDocument(at: "../Project.json", in: project, at: packageURL)
         }
-        #expect(throws: AtomicEditorProjectStoreError.assetPathEscapesAssetsDirectory("../Scenes/Main.hscene")) {
+        #expect(throws: AtomicEditorProjectStoreError.assetPathEscapesAssetsDirectory("../Scenes/Main.ascene")) {
             try store.saveMaterialDocument(
                 AtomicMaterialAssetDocument(),
-                at: "../Scenes/Main.hscene",
+                at: "../Scenes/Main.ascene",
                 in: project,
                 at: packageURL
             )

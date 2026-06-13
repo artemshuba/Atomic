@@ -6,7 +6,7 @@ import XCTest
 final class EngineMeshAssetLoaderTests: XCTestCase {
     func testLoadsHmeshFileThroughAssetRegistry() async throws {
         let url = try writeTemporaryMeshFile(
-            name: "triangle.hmesh",
+            name: "triangle.amesh",
             contents: """
             {
               "vertices": [
@@ -43,7 +43,7 @@ final class EngineMeshAssetLoaderTests: XCTestCase {
     func testPersistedMeshIdentitySurvivesReload() async throws {
         let persistedID = UUID()
         let url = try writeTemporaryMeshFile(
-            name: "stable-identity.hmesh",
+            name: "stable-identity.amesh",
             contents: """
             {
               "id": "\(persistedID.uuidString)",
@@ -81,7 +81,7 @@ final class EngineMeshAssetLoaderTests: XCTestCase {
 
     func testMeshFileWithoutIdentityGetsFreshIdentityPerLoad() async throws {
         let url = try writeTemporaryMeshFile(
-            name: "legacy-identity.hmesh",
+            name: "legacy-identity.amesh",
             contents: """
             {
               "vertices": [
@@ -113,7 +113,7 @@ final class EngineMeshAssetLoaderTests: XCTestCase {
 
     func testRejectsIndexOutsideVertexRange() async throws {
         let url = try writeTemporaryMeshFile(
-            name: "invalid.hmesh",
+            name: "invalid.amesh",
             contents: """
             {
               "vertices": [

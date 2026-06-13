@@ -437,7 +437,7 @@ struct AtomicEditorTests {
         #expect(appState.isProjectDirty == false)
         #expect(appState.workspaceWindowTitle == "Dirty State")
         #expect(appState.projectSession?.project.metadata.updatedAt == savedAt)
-        #expect(try Data(contentsOf: packageURL.appendingPathComponent("Scenes/Main.hscene")) == sceneData)
+        #expect(try Data(contentsOf: packageURL.appendingPathComponent("Scenes/Main.ascene")) == sceneData)
     }
 
     @MainActor

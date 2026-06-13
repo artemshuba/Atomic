@@ -8,7 +8,7 @@ public enum EngineMeshAssetLoaderError: Error, Equatable, Sendable {
 public final class EngineMeshAssetLoader: AssetLoader {
     public let supportedFileExtensions: Set<String>
 
-    public init(supportedFileExtensions: Set<String> = ["hmesh"]) {
+    public init(supportedFileExtensions: Set<String> = ["amesh"]) {
         self.supportedFileExtensions = supportedFileExtensions
     }
 

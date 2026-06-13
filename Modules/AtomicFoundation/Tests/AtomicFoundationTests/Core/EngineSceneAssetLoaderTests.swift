@@ -6,8 +6,8 @@ import XCTest
 final class EngineSceneAssetLoaderTests: XCTestCase {
     func testLoadsSceneFileWithReferencedMeshCameraAndLights() async throws {
         let directory = try makeTemporaryDirectory()
-        let meshURL = directory.appendingPathComponent("cube.hmesh")
-        let sceneURL = directory.appendingPathComponent("room.hscene")
+        let meshURL = directory.appendingPathComponent("cube.amesh")
+        let sceneURL = directory.appendingPathComponent("room.ascene")
 
         try Data(Self.meshJSON.utf8).write(to: meshURL)
         try Data(Self.sceneJSON.utf8).write(to: sceneURL)
@@ -69,8 +69,8 @@ final class EngineSceneAssetLoaderTests: XCTestCase {
 
     func testAssemblesLoadedSceneAssetIntoRuntimeScene() async throws {
         let directory = try makeTemporaryDirectory()
-        let meshURL = directory.appendingPathComponent("cube.hmesh")
-        let sceneURL = directory.appendingPathComponent("room.hscene")
+        let meshURL = directory.appendingPathComponent("cube.amesh")
+        let sceneURL = directory.appendingPathComponent("room.ascene")
 
         try Data(Self.meshJSON.utf8).write(to: meshURL)
         try Data(Self.sceneJSON.utf8).write(to: sceneURL)
@@ -101,8 +101,8 @@ final class EngineSceneAssetLoaderTests: XCTestCase {
 
     func testReusesMeshIdentityForRepeatedFileReference() async throws {
         let directory = try makeTemporaryDirectory()
-        let meshURL = directory.appendingPathComponent("cube.hmesh")
-        let sceneURL = directory.appendingPathComponent("repeated.hscene")
+        let meshURL = directory.appendingPathComponent("cube.amesh")
+        let sceneURL = directory.appendingPathComponent("repeated.ascene")
 
         try Data(Self.meshJSON.utf8).write(to: meshURL)
         try Data(Self.repeatedFileSceneJSON.utf8).write(to: sceneURL)
@@ -129,7 +129,7 @@ final class EngineSceneAssetLoaderTests: XCTestCase {
 
     func testLoadsPrimitiveSceneMeshesWithoutExternalMeshFile() async throws {
         let directory = try makeTemporaryDirectory()
-        let sceneURL = directory.appendingPathComponent("procedural.hscene")
+        let sceneURL = directory.appendingPathComponent("procedural.ascene")
 
         try Data(Self.primitiveSceneJSON.utf8).write(to: sceneURL)
 
@@ -206,7 +206,7 @@ final class EngineSceneAssetLoaderTests: XCTestCase {
 
     func testLoadsTexturedMaterialWithRelativeTextureReferences() async throws {
         let directory = try makeTemporaryDirectory()
-        let sceneURL = directory.appendingPathComponent("textured.hscene")
+        let sceneURL = directory.appendingPathComponent("textured.ascene")
         try Data(Self.texturedMaterialSceneJSON.utf8).write(to: sceneURL)
 
         let renderer = try XCTUnwrap(SceneLoaderStubRenderer())
@@ -281,7 +281,7 @@ final class EngineSceneAssetLoaderTests: XCTestCase {
 
     func testLoadsMaterialAssetReferenceThroughRegistry() async throws {
         let directory = try makeTemporaryDirectory()
-        let sceneURL = directory.appendingPathComponent("external-material.hscene")
+        let sceneURL = directory.appendingPathComponent("external-material.ascene")
         let materialURL = directory.appendingPathComponent("material.mtlx")
         try Data(Self.externalMaterialSceneJSON.utf8).write(to: sceneURL)
         try Data(MaterialXMaterialAssetLoaderTests.materialX.utf8).write(to: materialURL)
@@ -310,7 +310,7 @@ final class EngineSceneAssetLoaderTests: XCTestCase {
 
     func testMissingMaterialAssetReferenceDegradesToFallbackInsteadOfFailing() async throws {
         let directory = try makeTemporaryDirectory()
-        let sceneURL = directory.appendingPathComponent("missing-material.hscene")
+        let sceneURL = directory.appendingPathComponent("missing-material.ascene")
         let sceneJSON = """
         {
           "version": 1,
@@ -366,14 +366,14 @@ final class EngineSceneAssetLoaderTests: XCTestCase {
 
     func testMissingMeshFileReferenceDegradesToMeshlessNodeInsteadOfFailing() async throws {
         let directory = try makeTemporaryDirectory()
-        let sceneURL = directory.appendingPathComponent("missing-mesh.hscene")
+        let sceneURL = directory.appendingPathComponent("missing-mesh.ascene")
         let sceneJSON = """
         {
           "version": 1,
           "nodes": [
             {
               "name": "Ghost",
-              "mesh": "../Generated/Meshes/Gone.hmesh",
+              "mesh": "../Generated/Meshes/Gone.amesh",
               "position": [1, 2, 3],
               "children": [
                 { "name": "Survivor", "primitive": { "type": "cube" } }
@@ -408,12 +408,12 @@ final class EngineSceneAssetLoaderTests: XCTestCase {
         XCTAssertEqual(sceneAsset.issues[0].kind, .missingMeshFile)
         XCTAssertEqual(sceneAsset.issues[0].path, "nodes[0].mesh")
         XCTAssertEqual(sceneAsset.issues[0].ownerName, "Ghost")
-        XCTAssertEqual(sceneAsset.issues[0].referencedPath, "../Generated/Meshes/Gone.hmesh")
+        XCTAssertEqual(sceneAsset.issues[0].referencedPath, "../Generated/Meshes/Gone.amesh")
     }
 
     func testValidSceneLoadReportsNoIssues() async throws {
         let directory = try makeTemporaryDirectory()
-        let sceneURL = directory.appendingPathComponent("clean.hscene")
+        let sceneURL = directory.appendingPathComponent("clean.ascene")
         let sceneJSON = """
         {
           "version": 1,
@@ -437,7 +437,7 @@ final class EngineSceneAssetLoaderTests: XCTestCase {
 
     func testLoadsProceduralSceneMeshFromRegisteredGenerator() async throws {
         let directory = try makeTemporaryDirectory()
-        let sceneURL = directory.appendingPathComponent("custom-procedural.hscene")
+        let sceneURL = directory.appendingPathComponent("custom-procedural.ascene")
 
         try Data(Self.customProceduralSceneJSON.utf8).write(to: sceneURL)
 
@@ -579,7 +579,7 @@ final class EngineSceneAssetLoaderTests: XCTestCase {
         loaders: [any AssetLoader]? = nil
     ) async throws -> SceneAsset {
         let directory = try makeTemporaryDirectory()
-        let sceneURL = directory.appendingPathComponent("invalid.hscene")
+        let sceneURL = directory.appendingPathComponent("invalid.ascene")
         try Data(sceneJSON.utf8).write(to: sceneURL)
 
         let renderer = try XCTUnwrap(SceneLoaderStubRenderer())
@@ -655,7 +655,7 @@ final class EngineSceneAssetLoaderTests: XCTestCase {
       "meshes": [
         {
           "name": "Scene Cube",
-          "mesh": "cube.hmesh",
+          "mesh": "cube.amesh",
           "position": [1, 0, -1],
           "scale": [1, 2, 1],
           "material": {
@@ -676,12 +676,12 @@ final class EngineSceneAssetLoaderTests: XCTestCase {
       "meshes": [
         {
           "name": "First Cube",
-          "mesh": "cube.hmesh",
+          "mesh": "cube.amesh",
           "position": [0, 0, 0]
         },
         {
           "name": "Second Cube",
-          "mesh": "cube.hmesh",
+          "mesh": "cube.amesh",
           "position": [1, 0, 0]
         }
       ]
@@ -877,7 +877,7 @@ final class EngineSceneAssetLoaderTests: XCTestCase {
       "meshes": [
         {
           "name": "Ambiguous Source",
-          "mesh": "cube.hmesh",
+          "mesh": "cube.amesh",
           "procedural": { "type": "cube" }
         }
       ]
