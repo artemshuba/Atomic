@@ -2,7 +2,7 @@ import Testing
 import Foundation
 import CoreGraphics
 import ImageIO
-import AtomicFoundation
+import AtomicBase
 @testable import AtomicEditor
 
 @Suite("Rendered Image PNG Encoder")

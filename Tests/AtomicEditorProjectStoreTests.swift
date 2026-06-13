@@ -1,6 +1,6 @@
 import Foundation
 import Testing
-import AtomicFoundation
+import AtomicBase
 @testable import AtomicEditor
 
 @Suite("AtomicEditor Project Store")

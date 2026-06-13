@@ -1,0 +1,994 @@
+import MetalKit
+import XCTest
+@testable import AtomicBase
+
+@MainActor
+final class AtomicSceneAssetLoaderTests: XCTestCase {
+    func testLoadsSceneFileWithReferencedMeshCameraAndLights() async throws {
+        let directory = try makeTemporaryDirectory()
+        let meshURL = directory.appendingPathComponent("cube.amesh")
+        let sceneURL = directory.appendingPathComponent("room.ascene")
+
+        try Data(Self.meshJSON.utf8).write(to: meshURL)
+        try Data(Self.sceneJSON.utf8).write(to: sceneURL)
+
+        let registry = AssetRegistry(loaders: [
+            AtomicMeshAssetLoader(),
+            AtomicSceneAssetLoader()
+        ])
+        let renderer = try XCTUnwrap(SceneLoaderStubRenderer())
+        let context = AssetLoadingContext(renderer: renderer, registry: registry)
+
+        let asset = try await registry.load(
+            AssetLoadRequest(url: sceneURL, requestedKind: .scene),
+            context: context
+        )
+
+        guard case .scene(let sceneAsset) = asset else {
+            return XCTFail("Expected scene asset")
+        }
+
+        XCTAssertEqual(sceneAsset.environment.background, .color(Vector3(0.03, 0.05, 0.08), colorEncoding: .linear))
+        XCTAssertEqual(sceneAsset.environment.ambientLight, Vector3(0.05, 0.06, 0.07))
+        XCTAssertEqual(sceneAsset.environment.lighting?.color, Vector3(0.9, 0.95, 1.0))
+        XCTAssertEqual(sceneAsset.environment.lighting?.colorEncoding, .sRGB)
+        XCTAssertEqual(sceneAsset.environment.lighting?.intensity ?? -1, 0.18, accuracy: 0.001)
+        XCTAssertEqual(sceneAsset.environment.imageBasedLighting?.diffuseColor, Vector3(0.6, 0.7, 0.8))
+        XCTAssertEqual(sceneAsset.environment.imageBasedLighting?.specularColor, Vector3(1.0, 0.9, 0.75))
+        XCTAssertEqual(sceneAsset.environment.imageBasedLighting?.colorEncoding, .sRGB)
+        XCTAssertEqual(sceneAsset.environment.imageBasedLighting?.diffuseIntensity ?? -1, 0.12, accuracy: 0.001)
+        XCTAssertEqual(sceneAsset.environment.imageBasedLighting?.specularIntensity ?? -1, 0.32, accuracy: 0.001)
+
+        XCTAssertEqual(sceneAsset.cameras.count, 1)
+        XCTAssertEqual(sceneAsset.cameras[0].name, "Viewer Camera")
+        XCTAssertEqual(sceneAsset.cameras[0].position.z, 5, accuracy: 0.001)
+        XCTAssertEqual(sceneAsset.cameras[0].lookAt?.y ?? -1, 0.5, accuracy: 0.001)
+        XCTAssertTrue(sceneAsset.cameras[0].isActive)
+
+        XCTAssertEqual(sceneAsset.lights.count, 2)
+        XCTAssertEqual(sceneAsset.lights[0].type, .directional)
+        XCTAssertEqual(sceneAsset.lights[1].type, .ambient)
+
+        XCTAssertEqual(sceneAsset.meshes.count, 1)
+        XCTAssertEqual(sceneAsset.meshes[0].name, "Scene Cube")
+        XCTAssertEqual(sceneAsset.meshes[0].mesh.vertices.count, 8)
+        XCTAssertEqual(sceneAsset.meshes[0].position.x, 1, accuracy: 0.001)
+        XCTAssertEqual(sceneAsset.meshes[0].scale.y, 2, accuracy: 0.001)
+        let material = try XCTUnwrap(sceneAsset.meshes[0].material)
+        guard case .basic(let descriptor) = material else {
+            return XCTFail("Expected basic material")
+        }
+        XCTAssertEqual(descriptor.color.x, 0.25, accuracy: 0.001)
+        XCTAssertFalse(descriptor.lightingEnabled)
+        XCTAssertEqual(descriptor.cullMode, .none)
+        XCTAssertEqual(descriptor.specularStrength, 0.25, accuracy: 0.001)
+        XCTAssertEqual(descriptor.roughness, SurfaceProperties.roughness(fromShininess: 48), accuracy: 0.001)
+        XCTAssertEqual(descriptor.metallic, 0, accuracy: 0.001)
+        XCTAssertEqual(descriptor.shininess, 48, accuracy: 0.001)
+    }
+
+    func testAssemblesLoadedSceneAssetIntoRuntimeScene() async throws {
+        let directory = try makeTemporaryDirectory()
+        let meshURL = directory.appendingPathComponent("cube.amesh")
+        let sceneURL = directory.appendingPathComponent("room.ascene")
+
+        try Data(Self.meshJSON.utf8).write(to: meshURL)
+        try Data(Self.sceneJSON.utf8).write(to: sceneURL)
+
+        let renderer = try XCTUnwrap(SceneLoaderStubRenderer())
+        let runtime = try SceneRuntime(
+            renderer: renderer,
+            resources: AssetRegistry(loaders: [
+                AtomicMeshAssetLoader(),
+                AtomicSceneAssetLoader()
+            ])
+        )
+
+        let sceneAsset = try await runtime.loadSceneAsset(at: sceneURL)
+        let scene = Scene()
+        let meshNodes = scene.addSceneAsset(sceneAsset)
+
+        XCTAssertEqual(scene.environment.background, .color(Vector3(0.03, 0.05, 0.08), colorEncoding: .linear))
+        XCTAssertEqual(scene.environment.ambientLight, Vector3(0.05, 0.06, 0.07))
+        XCTAssertEqual(scene.environment.lighting, sceneAsset.environment.lighting)
+        XCTAssertEqual(scene.environment.imageBasedLighting, sceneAsset.environment.imageBasedLighting)
+        XCTAssertEqual(meshNodes.count, 1)
+        XCTAssertEqual(meshNodes[0].name, "Scene Cube")
+        XCTAssertNotNil(scene.activeCamera)
+        XCTAssertEqual(scene.root.children.filter { $0.getComponent(LightComponent.self) != nil }.count, 2)
+        XCTAssertEqual(scene.root.children.filter { $0.getComponent(CameraComponent.self) != nil }.count, 1)
+    }
+
+    func testReusesMeshIdentityForRepeatedFileReference() async throws {
+        let directory = try makeTemporaryDirectory()
+        let meshURL = directory.appendingPathComponent("cube.amesh")
+        let sceneURL = directory.appendingPathComponent("repeated.ascene")
+
+        try Data(Self.meshJSON.utf8).write(to: meshURL)
+        try Data(Self.repeatedFileSceneJSON.utf8).write(to: sceneURL)
+
+        let renderer = try XCTUnwrap(SceneLoaderStubRenderer())
+        let runtime = try SceneRuntime(
+            renderer: renderer,
+            resources: AssetRegistry(loaders: [
+                AtomicMeshAssetLoader(),
+                AtomicSceneAssetLoader()
+            ])
+        )
+
+        let sceneAsset = try await runtime.loadSceneAsset(at: sceneURL)
+        XCTAssertEqual(sceneAsset.meshes.count, 2)
+        XCTAssertEqual(sceneAsset.meshes[0].mesh.id, sceneAsset.meshes[1].mesh.id)
+
+        let scene = Scene()
+        let meshNodes = scene.addSceneAsset(sceneAsset)
+        let firstMesh = try XCTUnwrap(meshNodes[0].getComponent(MeshComponent.self)?.mesh)
+        let secondMesh = try XCTUnwrap(meshNodes[1].getComponent(MeshComponent.self)?.mesh)
+        XCTAssertEqual(firstMesh.id, secondMesh.id)
+    }
+
+    func testLoadsPrimitiveSceneMeshesWithoutExternalMeshFile() async throws {
+        let directory = try makeTemporaryDirectory()
+        let sceneURL = directory.appendingPathComponent("procedural.ascene")
+
+        try Data(Self.primitiveSceneJSON.utf8).write(to: sceneURL)
+
+        let renderer = try XCTUnwrap(SceneLoaderStubRenderer())
+        let runtime = try SceneRuntime(
+            renderer: renderer,
+            resources: AssetRegistry(loaders: [
+                AtomicSceneAssetLoader()
+            ])
+        )
+
+        let sceneAsset = try await runtime.loadSceneAsset(at: sceneURL)
+
+        XCTAssertEqual(sceneAsset.meshes.count, 2)
+        XCTAssertEqual(sceneAsset.meshes[0].mesh.vertices.count, 24)
+        XCTAssertEqual(sceneAsset.meshes[0].mesh.indices.count, 36)
+        XCTAssertEqual(sceneAsset.meshes[0].mesh.id, sceneAsset.meshes[1].mesh.id)
+    }
+
+    func testLoadsAndAssemblesHierarchicalSceneNodes() async throws {
+        let sceneAsset = try await loadSceneAsset(Self.hierarchicalSceneJSON)
+
+        XCTAssertEqual(sceneAsset.meshes.count, 0)
+        XCTAssertEqual(sceneAsset.nodes.count, 1)
+        XCTAssertEqual(sceneAsset.nodes[0].name, "Furniture Group")
+        XCTAssertEqual(sceneAsset.nodes[0].position.x, 1, accuracy: 0.001)
+        XCTAssertNil(sceneAsset.nodes[0].mesh)
+        XCTAssertEqual(sceneAsset.nodes[0].children.count, 2)
+        XCTAssertEqual(sceneAsset.nodes[0].children[0].name, "Seat")
+        XCTAssertNotNil(sceneAsset.nodes[0].children[0].mesh)
+        XCTAssertEqual(sceneAsset.nodes[0].children[0].position.y, 0.5, accuracy: 0.001)
+        let seatMaterial = try XCTUnwrap(sceneAsset.nodes[0].children[0].material)
+        guard case .basic(let descriptor) = seatMaterial else {
+            return XCTFail("Expected basic material")
+        }
+        XCTAssertEqual(descriptor.specularStrength, 0.5, accuracy: 0.001)
+
+        let scene = Scene()
+        let topLevelNodes = scene.addSceneAsset(sceneAsset)
+        let group = try XCTUnwrap(topLevelNodes.first)
+        let seat = try XCTUnwrap(group.children.first { $0.name == "Seat" })
+
+        XCTAssertEqual(topLevelNodes.count, 1)
+        XCTAssertEqual(group.children.count, 2)
+        XCTAssertNotNil(seat.getComponent(MeshComponent.self))
+        XCTAssertEqual(seat.worldPosition.x, 1, accuracy: 0.001)
+        XCTAssertEqual(seat.worldPosition.y, 0.5, accuracy: 0.001)
+    }
+
+    func testLoadsAndAssemblesCameraAndLightComponentsInsideSceneNodes() async throws {
+        let sceneAsset = try await loadSceneAsset(Self.hierarchicalCameraLightSceneJSON)
+
+        XCTAssertEqual(sceneAsset.nodes.count, 1)
+        XCTAssertEqual(sceneAsset.nodes[0].children.count, 2)
+        XCTAssertEqual(sceneAsset.nodes[0].children[0].name, "Nested Camera")
+        XCTAssertNotNil(sceneAsset.nodes[0].children[0].camera)
+        XCTAssertTrue(sceneAsset.nodes[0].children[0].camera?.isActive ?? false)
+        XCTAssertEqual(sceneAsset.nodes[0].children[1].name, "Nested Light")
+        XCTAssertEqual(sceneAsset.nodes[0].children[1].light?.type, .point)
+        XCTAssertEqual(sceneAsset.nodes[0].children[1].light?.range ?? -1, 7, accuracy: 0.001)
+
+        let scene = Scene()
+        let topLevelNodes = scene.addSceneAsset(sceneAsset)
+        let group = try XCTUnwrap(topLevelNodes.first)
+        let cameraNode = try XCTUnwrap(group.children.first { $0.name == "Nested Camera" })
+        let lightNode = try XCTUnwrap(group.children.first { $0.name == "Nested Light" })
+
+        XCTAssertNotNil(cameraNode.getComponent(CameraComponent.self))
+        XCTAssertTrue(scene.activeCamera === cameraNode)
+        XCTAssertNotNil(lightNode.getComponent(LightComponent.self))
+        XCTAssertTrue(cameraNode.parent === group)
+        XCTAssertTrue(lightNode.parent === group)
+    }
+
+    func testLoadsTexturedMaterialWithRelativeTextureReferences() async throws {
+        let directory = try makeTemporaryDirectory()
+        let sceneURL = directory.appendingPathComponent("textured.ascene")
+        try Data(Self.texturedMaterialSceneJSON.utf8).write(to: sceneURL)
+
+        let renderer = try XCTUnwrap(SceneLoaderStubRenderer())
+        let runtime = try SceneRuntime(
+            renderer: renderer,
+            resources: AssetRegistry(loaders: [
+                AtomicSceneAssetLoader()
+            ])
+        )
+
+        let sceneAsset = try await runtime.loadSceneAsset(at: sceneURL)
+        let material = try XCTUnwrap(sceneAsset.meshes.first?.material)
+
+        guard case .textured(let descriptor) = material else {
+            return XCTFail("Expected textured material")
+        }
+
+        XCTAssertEqual(descriptor.color.x, 0.8, accuracy: 0.001)
+        XCTAssertEqual(descriptor.color.y, 0.9, accuracy: 0.001)
+        XCTAssertEqual(descriptor.color.z, 1.0, accuracy: 0.001)
+        XCTAssertFalse(descriptor.lightingEnabled)
+        XCTAssertEqual(descriptor.specularStrength, 0.45, accuracy: 0.001)
+        XCTAssertEqual(descriptor.roughness, 0.65, accuracy: 0.001)
+        XCTAssertEqual(descriptor.metallic, 0.2, accuracy: 0.001)
+        XCTAssertEqual(descriptor.shininess, SurfaceProperties.shininess(fromRoughness: 0.65), accuracy: 0.001)
+        XCTAssertEqual(descriptor.cullMode, .none)
+        XCTAssertEqual(
+            descriptor.diffuseTexture?.url.lastPathComponent,
+            "checker_albedo.png"
+        )
+        XCTAssertEqual(
+            descriptor.diffuseTexture?.url,
+            directory.appendingPathComponent("textures/checker_albedo.png").standardizedFileURL
+        )
+        XCTAssertEqual(descriptor.diffuseTexture?.colorEncoding, .sRGB)
+        XCTAssertEqual(
+            descriptor.specularTexture?.url,
+            directory.appendingPathComponent("textures/checker_specular.png").standardizedFileURL
+        )
+        XCTAssertEqual(descriptor.specularTexture?.colorEncoding, .linear)
+        XCTAssertEqual(
+            descriptor.normalTexture?.url,
+            directory.appendingPathComponent("textures/checker_normal.png").standardizedFileURL
+        )
+        XCTAssertEqual(descriptor.normalTexture?.colorEncoding, .linear)
+        XCTAssertEqual(
+            descriptor.roughnessTexture?.url,
+            directory.appendingPathComponent("textures/checker_roughness.png").standardizedFileURL
+        )
+        XCTAssertEqual(descriptor.roughnessTexture?.colorEncoding, .linear)
+        XCTAssertEqual(
+            descriptor.metallicTexture?.url,
+            directory.appendingPathComponent("textures/checker_metallic.png").standardizedFileURL
+        )
+        XCTAssertEqual(descriptor.metallicTexture?.colorEncoding, .linear)
+        XCTAssertEqual(
+            descriptor.ambientOcclusionTexture?.url,
+            directory.appendingPathComponent("textures/checker_ao.png").standardizedFileURL
+        )
+        XCTAssertEqual(descriptor.ambientOcclusionTexture?.colorEncoding, .linear)
+        XCTAssertEqual(
+            descriptor.occlusionRoughnessMetallicTexture?.url,
+            directory.appendingPathComponent("textures/checker_orm.png").standardizedFileURL
+        )
+        XCTAssertEqual(descriptor.occlusionRoughnessMetallicTexture?.colorEncoding, .linear)
+        XCTAssertEqual(descriptor.uvTransform.scale, Vector2(2, 3))
+        XCTAssertEqual(descriptor.uvTransform.offset, Vector2(0.25, 0.5))
+        XCTAssertEqual(descriptor.textureFactors.roughness, 0.75)
+        XCTAssertEqual(descriptor.textureFactors.metallic, 0.5)
+        XCTAssertEqual(descriptor.textureFactors.ambientOcclusionStrength, 0.25)
+    }
+
+    func testLoadsMaterialAssetReferenceThroughRegistry() async throws {
+        let directory = try makeTemporaryDirectory()
+        let sceneURL = directory.appendingPathComponent("external-material.ascene")
+        let materialURL = directory.appendingPathComponent("material.mtlx")
+        try Data(Self.externalMaterialSceneJSON.utf8).write(to: sceneURL)
+        try Data(MaterialXMaterialAssetLoaderTests.materialX.utf8).write(to: materialURL)
+
+        let renderer = try XCTUnwrap(SceneLoaderStubRenderer())
+        let runtime = try SceneRuntime(
+            renderer: renderer,
+            resources: AssetRegistry(loaders: [
+                MaterialXMaterialAssetLoader(),
+                AtomicSceneAssetLoader()
+            ])
+        )
+
+        let sceneAsset = try await runtime.loadSceneAsset(at: sceneURL)
+        let material = try XCTUnwrap(sceneAsset.meshes.first?.material)
+
+        guard case .textured(let descriptor) = material else {
+            return XCTFail("Expected textured material from external asset")
+        }
+
+        XCTAssertEqual(descriptor.diffuseTexture?.url, directory.appendingPathComponent("wood_BaseColor.jpg").standardizedFileURL)
+        XCTAssertEqual(descriptor.normalTexture?.url, directory.appendingPathComponent("wood_Normal.png").standardizedFileURL)
+        XCTAssertEqual(descriptor.roughnessTexture?.url, directory.appendingPathComponent("wood_Roughness.jpg").standardizedFileURL)
+        XCTAssertEqual(descriptor.metallicTexture?.url, directory.appendingPathComponent("wood_Metallic.jpg").standardizedFileURL)
+    }
+
+    func testMissingMaterialAssetReferenceDegradesToFallbackInsteadOfFailing() async throws {
+        let directory = try makeTemporaryDirectory()
+        let sceneURL = directory.appendingPathComponent("missing-material.ascene")
+        let sceneJSON = """
+        {
+          "version": 1,
+          "nodes": [
+            {
+              "name": "Orphaned Cube",
+              "primitive": { "type": "cube" },
+              "material": { "asset": "../Assets/Materials/Missing.amaterial" },
+              "children": [
+                {
+                  "name": "Orphaned Child",
+                  "primitive": { "type": "cube" },
+                  "material": { "asset": "../Assets/Materials/Missing.amaterial" }
+                }
+              ]
+            }
+          ]
+        }
+        """
+        try Data(sceneJSON.utf8).write(to: sceneURL)
+
+        let renderer = try XCTUnwrap(SceneLoaderStubRenderer())
+        let runtime = try SceneRuntime(
+            renderer: renderer,
+            resources: AssetRegistry(loaders: [
+                AtomicMaterialAssetLoader(),
+                AtomicSceneAssetLoader()
+            ])
+        )
+
+        // The scene must load despite the dangling reference.
+        let sceneAsset = try await runtime.loadSceneAsset(at: sceneURL)
+        let node = try XCTUnwrap(sceneAsset.nodes.first)
+
+        // Both referencing nodes fall back to the magenta missing-asset material.
+        for material in [node.material, node.children.first?.material] {
+            guard case .basic(let descriptor) = try XCTUnwrap(material) else {
+                return XCTFail("Expected basic fallback material")
+            }
+            XCTAssertEqual(descriptor.color, Vector3(1, 0, 1))
+        }
+
+        // Each unresolved reference is reported with its path and owner. Child
+        // nodes resolve before their parent's material, so they report first.
+        XCTAssertEqual(sceneAsset.issues.count, 2)
+        XCTAssertEqual(sceneAsset.issues[0].kind, .missingMaterialAsset)
+        XCTAssertEqual(sceneAsset.issues[0].path, "nodes[0].children[0].material.asset")
+        XCTAssertEqual(sceneAsset.issues[0].ownerName, "Orphaned Child")
+        XCTAssertEqual(sceneAsset.issues[0].referencedPath, "../Assets/Materials/Missing.amaterial")
+        XCTAssertEqual(sceneAsset.issues[1].path, "nodes[0].material.asset")
+        XCTAssertEqual(sceneAsset.issues[1].ownerName, "Orphaned Cube")
+    }
+
+    func testMissingMeshFileReferenceDegradesToMeshlessNodeInsteadOfFailing() async throws {
+        let directory = try makeTemporaryDirectory()
+        let sceneURL = directory.appendingPathComponent("missing-mesh.ascene")
+        let sceneJSON = """
+        {
+          "version": 1,
+          "nodes": [
+            {
+              "name": "Ghost",
+              "mesh": "../Generated/Meshes/Gone.amesh",
+              "position": [1, 2, 3],
+              "children": [
+                { "name": "Survivor", "primitive": { "type": "cube" } }
+              ]
+            }
+          ]
+        }
+        """
+        try Data(sceneJSON.utf8).write(to: sceneURL)
+
+        let renderer = try XCTUnwrap(SceneLoaderStubRenderer())
+        let runtime = try SceneRuntime(
+            renderer: renderer,
+            resources: AssetRegistry(loaders: [
+                AtomicMeshAssetLoader(),
+                AtomicSceneAssetLoader()
+            ])
+        )
+
+        // The scene must load; the node keeps its transform and children but
+        // has no geometry.
+        let sceneAsset = try await runtime.loadSceneAsset(at: sceneURL)
+        let node = try XCTUnwrap(sceneAsset.nodes.first)
+
+        XCTAssertNil(node.mesh)
+        XCTAssertEqual(node.position, Vector3(1, 2, 3))
+        XCTAssertEqual(node.children.count, 1)
+        XCTAssertEqual(node.children.first?.name, "Survivor")
+        XCTAssertNotNil(node.children.first?.mesh)
+
+        XCTAssertEqual(sceneAsset.issues.count, 1)
+        XCTAssertEqual(sceneAsset.issues[0].kind, .missingMeshFile)
+        XCTAssertEqual(sceneAsset.issues[0].path, "nodes[0].mesh")
+        XCTAssertEqual(sceneAsset.issues[0].ownerName, "Ghost")
+        XCTAssertEqual(sceneAsset.issues[0].referencedPath, "../Generated/Meshes/Gone.amesh")
+    }
+
+    func testValidSceneLoadReportsNoIssues() async throws {
+        let directory = try makeTemporaryDirectory()
+        let sceneURL = directory.appendingPathComponent("clean.ascene")
+        let sceneJSON = """
+        {
+          "version": 1,
+          "nodes": [
+            { "name": "Cube", "primitive": { "type": "cube" } }
+          ]
+        }
+        """
+        try Data(sceneJSON.utf8).write(to: sceneURL)
+
+        let renderer = try XCTUnwrap(SceneLoaderStubRenderer())
+        let runtime = try SceneRuntime(
+            renderer: renderer,
+            resources: AssetRegistry(loaders: [AtomicSceneAssetLoader()])
+        )
+
+        let sceneAsset = try await runtime.loadSceneAsset(at: sceneURL)
+
+        XCTAssertTrue(sceneAsset.issues.isEmpty)
+    }
+
+    func testLoadsProceduralSceneMeshFromRegisteredGenerator() async throws {
+        let directory = try makeTemporaryDirectory()
+        let sceneURL = directory.appendingPathComponent("custom-procedural.ascene")
+
+        try Data(Self.customProceduralSceneJSON.utf8).write(to: sceneURL)
+
+        let proceduralMeshes = ProceduralMeshGeneratorRegistry()
+        proceduralMeshes.register(TestPanelMeshGenerator())
+
+        let renderer = try XCTUnwrap(SceneLoaderStubRenderer())
+        let runtime = try SceneRuntime(
+            renderer: renderer,
+            resources: AssetRegistry(loaders: [
+                AtomicSceneAssetLoader(proceduralMeshes: proceduralMeshes)
+            ])
+        )
+
+        let sceneAsset = try await runtime.loadSceneAsset(at: sceneURL)
+
+        XCTAssertEqual(sceneAsset.meshes.count, 1)
+        XCTAssertEqual(sceneAsset.meshes[0].name, "Generated Panel")
+        XCTAssertEqual(sceneAsset.meshes[0].mesh.vertices.count, 4)
+        XCTAssertEqual(sceneAsset.meshes[0].mesh.indices.count, 6)
+    }
+
+    func testLoadsExplicitVersionOneSceneFile() async throws {
+        let sceneAsset = try await loadSceneAsset(Self.versionedSceneJSON)
+
+        XCTAssertEqual(sceneAsset.meshes.count, 1)
+        XCTAssertEqual(sceneAsset.meshes[0].name, "Versioned Cube")
+    }
+
+    func testReportsPathForUnsupportedSceneVersion() async throws {
+        do {
+            _ = try await loadSceneAsset(Self.unsupportedVersionSceneJSON)
+            XCTFail("Expected unsupported scene version error")
+        } catch let error as AtomicSceneAssetLoaderError {
+            XCTAssertEqual(error, .unsupportedSceneVersion(path: "version", version: 2))
+        }
+    }
+
+    func testReportsPathForMeshEntryWithoutSource() async throws {
+        do {
+            _ = try await loadSceneAsset(Self.missingMeshSourceSceneJSON)
+            XCTFail("Expected invalid mesh source error")
+        } catch let error as AtomicSceneAssetLoaderError {
+            XCTAssertEqual(error, .invalidMeshSource(path: "meshes[0]", name: "Missing Source"))
+        }
+    }
+
+    func testReportsPathForMeshEntryWithMultipleSources() async throws {
+        do {
+            _ = try await loadSceneAsset(Self.multipleMeshSourcesSceneJSON)
+            XCTFail("Expected invalid mesh source error")
+        } catch let error as AtomicSceneAssetLoaderError {
+            XCTAssertEqual(error, .invalidMeshSource(path: "meshes[0]", name: "Ambiguous Source"))
+        }
+    }
+
+    func testReportsPathForUnsupportedProceduralType() async throws {
+        do {
+            _ = try await loadSceneAsset(Self.unknownProceduralSceneJSON)
+            XCTFail("Expected unsupported procedural type error")
+        } catch let error as AtomicSceneAssetLoaderError {
+            XCTAssertEqual(
+                error,
+                .unsupportedProceduralType(
+                    path: "meshes[0].procedural.type",
+                    type: "missing.generator",
+                    name: "Unknown Procedural"
+                )
+            )
+        }
+    }
+
+    func testReportsPathForInvalidMeshVectorLength() async throws {
+        do {
+            _ = try await loadSceneAsset(Self.invalidMeshVectorSceneJSON)
+            XCTFail("Expected invalid vector length error")
+        } catch let error as AtomicSceneAssetLoaderError {
+            XCTAssertEqual(error, .invalidVectorLength(path: "meshes[0].position", expected: 3, actual: 2))
+        }
+    }
+
+    func testReportsPathForUnsupportedMaterialType() async throws {
+        do {
+            _ = try await loadSceneAsset(Self.unsupportedMaterialSceneJSON)
+            XCTFail("Expected unsupported material type error")
+        } catch let error as AtomicSceneAssetLoaderError {
+            XCTAssertEqual(
+                error,
+                .unsupportedMaterialType(path: "meshes[0].material.type", type: "toon", name: "Bad Material")
+            )
+        }
+    }
+
+    func testReportsPathForUnsupportedMaterialCullMode() async throws {
+        do {
+            _ = try await loadSceneAsset(Self.unsupportedMaterialCullModeSceneJSON)
+            XCTFail("Expected unsupported material cull mode error")
+        } catch let error as AtomicSceneAssetLoaderError {
+            XCTAssertEqual(
+                error,
+                .unsupportedMaterialCullMode(path: "meshes[0].material.cullMode", mode: "both", name: "Bad Cull")
+            )
+        }
+    }
+
+    func testReportsPathForUnsupportedLightType() async throws {
+        do {
+            _ = try await loadSceneAsset(Self.unsupportedLightSceneJSON)
+            XCTFail("Expected unsupported light type error")
+        } catch let error as AtomicSceneAssetLoaderError {
+            XCTAssertEqual(
+                error,
+                .unsupportedLightType(path: "lights[0].type", type: "spot", name: "Bad Light")
+            )
+        }
+    }
+
+    func testReportsPathForUnsupportedBackgroundColorEncoding() async throws {
+        do {
+            _ = try await loadSceneAsset(Self.unsupportedBackgroundColorEncodingSceneJSON)
+            XCTFail("Expected unsupported color encoding error")
+        } catch let error as AtomicSceneAssetLoaderError {
+            XCTAssertEqual(
+                error,
+                .unsupportedColorEncoding(path: "environment.background.colorEncoding", encoding: "display-p3")
+            )
+        }
+    }
+
+    private func makeTemporaryDirectory() throws -> URL {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        return directory
+    }
+
+    private func loadSceneAsset(
+        _ sceneJSON: String,
+        loaders: [any AssetLoader]? = nil
+    ) async throws -> SceneAsset {
+        let directory = try makeTemporaryDirectory()
+        let sceneURL = directory.appendingPathComponent("invalid.ascene")
+        try Data(sceneJSON.utf8).write(to: sceneURL)
+
+        let renderer = try XCTUnwrap(SceneLoaderStubRenderer())
+        let runtime = try SceneRuntime(
+            renderer: renderer,
+            resources: AssetRegistry(loaders: loaders ?? [AtomicSceneAssetLoader()])
+        )
+        return try await runtime.loadSceneAsset(at: sceneURL)
+    }
+
+    private static let meshJSON = """
+    {
+      "vertices": [
+        { "position": [-0.5, -0.5, -0.5] },
+        { "position": [0.5, -0.5, -0.5] },
+        { "position": [0.5, 0.5, -0.5] },
+        { "position": [-0.5, 0.5, -0.5] },
+        { "position": [-0.5, -0.5, 0.5] },
+        { "position": [0.5, -0.5, 0.5] },
+        { "position": [0.5, 0.5, 0.5] },
+        { "position": [-0.5, 0.5, 0.5] }
+      ],
+      "indices": [0, 1, 2, 0, 2, 3]
+    }
+    """
+
+    private static let sceneJSON = """
+    {
+      "environment": {
+        "background": {
+          "type": "color",
+          "color": [0.03, 0.05, 0.08],
+          "colorEncoding": "linear"
+        },
+        "ambient": [0.05, 0.06, 0.07],
+        "lighting": {
+          "color": [0.9, 0.95, 1.0],
+          "colorEncoding": "sRGB",
+          "intensity": 0.18
+        },
+        "imageBasedLighting": {
+          "diffuseColor": [0.6, 0.7, 0.8],
+          "specularColor": [1.0, 0.9, 0.75],
+          "colorEncoding": "sRGB",
+          "diffuseIntensity": 0.12,
+          "specularIntensity": 0.32
+        }
+      },
+      "cameras": [
+        {
+          "name": "Viewer Camera",
+          "position": [0, 1.5, 5],
+          "lookAt": [0, 0.5, 0],
+          "fov": 55,
+          "active": true
+        }
+      ],
+      "lights": [
+        {
+          "name": "Key Light",
+          "type": "directional",
+          "color": [1, 0.95, 0.85],
+          "intensity": 1.2,
+          "rotation": [-0.7, -0.4, 0]
+        },
+        {
+          "name": "Ambient",
+          "type": "ambient",
+          "color": [0.2, 0.24, 0.28],
+          "intensity": 0.5
+        }
+      ],
+      "meshes": [
+        {
+          "name": "Scene Cube",
+          "mesh": "cube.amesh",
+          "position": [1, 0, -1],
+          "scale": [1, 2, 1],
+          "material": {
+            "type": "basic",
+            "color": [0.25, 0.5, 0.75],
+            "lightingEnabled": false,
+            "specularStrength": 0.25,
+            "shininess": 48,
+            "cullMode": "none"
+          }
+        }
+      ]
+    }
+    """
+
+    private static let repeatedFileSceneJSON = """
+    {
+      "meshes": [
+        {
+          "name": "First Cube",
+          "mesh": "cube.amesh",
+          "position": [0, 0, 0]
+        },
+        {
+          "name": "Second Cube",
+          "mesh": "cube.amesh",
+          "position": [1, 0, 0]
+        }
+      ]
+    }
+    """
+
+    private static let primitiveSceneJSON = """
+    {
+      "meshes": [
+        {
+          "name": "Generated Wall",
+          "primitive": { "type": "cube" },
+          "position": [0, 0, 0],
+          "scale": [2, 1, 0.1]
+        },
+        {
+          "name": "Generated Cabinet",
+          "primitive": { "type": "cube" },
+          "position": [1, 0, 0],
+          "scale": [0.5, 0.8, 0.5]
+        }
+      ]
+    }
+    """
+
+    private static let hierarchicalSceneJSON = """
+    {
+      "nodes": [
+        {
+          "name": "Furniture Group",
+          "position": [1, 0, 0],
+          "children": [
+            {
+              "name": "Seat",
+              "procedural": { "type": "cube" },
+              "position": [0, 0.5, 0],
+              "scale": [2, 0.5, 1],
+              "material": {
+                "type": "basic",
+                "color": [0.2, 0.4, 0.8]
+              }
+            },
+            {
+              "name": "Back",
+              "procedural": { "type": "cube" },
+              "position": [0, 1, -0.45],
+              "scale": [2, 1, 0.1]
+            }
+          ]
+        }
+      ]
+    }
+    """
+
+    private static let hierarchicalCameraLightSceneJSON = """
+    {
+      "nodes": [
+        {
+          "name": "Rig",
+          "children": [
+            {
+              "name": "Nested Camera",
+              "position": [0, 2, 5],
+              "camera": {
+                "fov": 70,
+                "near": 0.2,
+                "far": 300,
+                "active": true
+              }
+            },
+            {
+              "name": "Nested Light",
+              "position": [1, 2, 3],
+              "light": {
+                "type": "point",
+                "color": [1, 0.8, 0.6],
+                "intensity": 2,
+                "range": 7
+              }
+            }
+          ]
+        }
+      ]
+    }
+    """
+
+    private static let customProceduralSceneJSON = """
+    {
+      "meshes": [
+        {
+          "name": "Generated Panel",
+          "procedural": {
+            "type": "test.panel",
+            "data": {
+              "width": 2,
+              "height": 1
+            }
+          },
+          "position": [0, 0, 0]
+        }
+      ]
+    }
+    """
+
+    private static let texturedMaterialSceneJSON = """
+    {
+      "meshes": [
+        {
+          "name": "Textured Panel",
+          "procedural": { "type": "cube" },
+          "material": {
+            "type": "textured",
+            "color": [0.8, 0.9, 1.0],
+            "diffuseTexture": "textures/checker_albedo.png",
+            "specularTexture": "textures/checker_specular.png",
+            "normalTexture": "textures/checker_normal.png",
+            "roughnessTexture": "textures/checker_roughness.png",
+            "metallicTexture": "textures/checker_metallic.png",
+            "ambientOcclusionTexture": "textures/checker_ao.png",
+            "occlusionRoughnessMetallicTexture": "textures/checker_orm.png",
+            "uvTransform": {
+              "scale": [2, 3],
+              "offset": [0.25, 0.5]
+            },
+            "textureFactors": {
+              "roughness": 0.75,
+              "metallic": 0.5,
+              "ambientOcclusionStrength": 0.25
+            },
+            "lightingEnabled": false,
+            "specularStrength": 0.45,
+            "roughness": 0.65,
+            "metallic": 0.2,
+            "shininess": 64,
+            "cullMode": "none"
+          }
+        }
+      ]
+    }
+    """
+
+    private static let externalMaterialSceneJSON = """
+    {
+      "meshes": [
+        {
+          "name": "Material Asset Cube",
+          "procedural": { "type": "cube" },
+          "material": {
+            "asset": "material.mtlx"
+          }
+        }
+      ]
+    }
+    """
+
+    private static let versionedSceneJSON = """
+    {
+      "version": 1,
+      "meshes": [
+        {
+          "name": "Versioned Cube",
+          "procedural": { "type": "cube" }
+        }
+      ]
+    }
+    """
+
+    private static let unsupportedVersionSceneJSON = """
+    {
+      "version": 2,
+      "meshes": [
+        {
+          "name": "Future Cube",
+          "procedural": { "type": "cube" }
+        }
+      ]
+    }
+    """
+
+    private static let missingMeshSourceSceneJSON = """
+    {
+      "meshes": [
+        {
+          "name": "Missing Source",
+          "position": [0, 0, 0]
+        }
+      ]
+    }
+    """
+
+    private static let multipleMeshSourcesSceneJSON = """
+    {
+      "meshes": [
+        {
+          "name": "Ambiguous Source",
+          "mesh": "cube.amesh",
+          "procedural": { "type": "cube" }
+        }
+      ]
+    }
+    """
+
+    private static let unknownProceduralSceneJSON = """
+    {
+      "meshes": [
+        {
+          "name": "Unknown Procedural",
+          "procedural": { "type": "missing.generator" }
+        }
+      ]
+    }
+    """
+
+    private static let invalidMeshVectorSceneJSON = """
+    {
+      "meshes": [
+        {
+          "name": "Bad Position",
+          "procedural": { "type": "cube" },
+          "position": [1, 2]
+        }
+      ]
+    }
+    """
+
+    private static let unsupportedMaterialSceneJSON = """
+    {
+      "meshes": [
+        {
+          "name": "Bad Material",
+          "procedural": { "type": "cube" },
+          "material": { "type": "toon" }
+        }
+      ]
+    }
+    """
+
+    private static let unsupportedMaterialCullModeSceneJSON = """
+    {
+      "meshes": [
+        {
+          "name": "Bad Cull",
+          "procedural": { "type": "cube" },
+          "material": { "type": "basic", "cullMode": "both" }
+        }
+      ]
+    }
+    """
+
+    private static let unsupportedLightSceneJSON = """
+    {
+      "lights": [
+        {
+          "name": "Bad Light",
+          "type": "spot"
+        }
+      ]
+    }
+    """
+
+    private static let unsupportedBackgroundColorEncodingSceneJSON = """
+    {
+      "environment": {
+        "background": {
+          "type": "color",
+          "color": [0.1, 0.2, 0.3],
+          "colorEncoding": "display-p3"
+        }
+      }
+    }
+    """
+}
+
+@MainActor
+private final class SceneLoaderStubRenderer: Renderer {
+    let device: MTLDevice
+    var isWireframeModeEnabled = false
+
+    init?() {
+        guard let device = MTLCreateSystemDefaultDevice() else { return nil }
+        self.device = device
+    }
+
+    func attachTo(view: MTKView) throws {}
+    func updateDrawableSize(to size: CGSize) {}
+    func render(scene: Scene) {}
+}
+
+@MainActor
+private final class TestPanelMeshGenerator: ProceduralMeshGenerator {
+    let type = "test.panel"
+
+    func makeMeshAsset(from source: ProceduralMeshSource) throws -> MeshAsset {
+        let parameters = try source.decodeParameters(as: Parameters.self)
+        let halfWidth = parameters.width * 0.5
+        let halfHeight = parameters.height * 0.5
+        let vertices = [
+            Vertex(position: Vector3(-halfWidth, -halfHeight, 0), color: Vector3(1, 1, 1), normal: Vector3(0, 0, 1)),
+            Vertex(position: Vector3(-halfWidth, halfHeight, 0), color: Vector3(1, 1, 1), normal: Vector3(0, 0, 1)),
+            Vertex(position: Vector3(halfWidth, halfHeight, 0), color: Vector3(1, 1, 1), normal: Vector3(0, 0, 1)),
+            Vertex(position: Vector3(halfWidth, -halfHeight, 0), color: Vector3(1, 1, 1), normal: Vector3(0, 0, 1))
+        ]
+        return MeshAsset(vertices: vertices, indices: [0, 3, 2, 0, 2, 1])
+    }
+
+    private struct Parameters: Decodable {
+        var width: Float
+        var height: Float
+    }
+}

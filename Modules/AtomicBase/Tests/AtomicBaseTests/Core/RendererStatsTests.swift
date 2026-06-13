@@ -1,0 +1,246 @@
+import MetalKit
+import XCTest
+import AtomicBase
+
+final class RendererStatsTests: XCTestCase {
+    func testRenderConfigurationDefaultsToSRGBOutputWithLinearClearColor() {
+        let configuration = RenderConfiguration()
+
+        XCTAssertEqual(configuration.colorPixelFormat, .bgra8Unorm_srgb)
+        XCTAssertEqual(configuration.debugViewMode, .shaded)
+        XCTAssertNil(configuration.qualityPreset)
+        XCTAssertEqual(configuration.exposure, 0)
+        XCTAssertEqual(configuration.toneMappingMode, .none)
+        XCTAssertTrue(configuration.shadowSettings.isEnabled)
+        XCTAssertEqual(configuration.shadowSettings.mapSize, 2048)
+        XCTAssertEqual(configuration.shadowSettings.bias, 0.0015, accuracy: 0.000001)
+        XCTAssertEqual(configuration.shadowSettings.slopeBias, 0.002, accuracy: 0.000001)
+        XCTAssertEqual(configuration.shadowSettings.strength, 0.85, accuracy: 0.000001)
+        XCTAssertEqual(configuration.clearColor.red, 0.005981, accuracy: 0.000001)
+        XCTAssertEqual(configuration.clearColor.green, 0.005981, accuracy: 0.000001)
+        XCTAssertEqual(configuration.clearColor.blue, 0.008540, accuracy: 0.000001)
+        XCTAssertEqual(configuration.clearColor.alpha, 1.0)
+    }
+
+    func testRenderConfigurationCanAcceptLinearClearColor() {
+        let configuration = RenderConfiguration(
+            clearColor: MTLClearColor(red: 0.2, green: 0.3, blue: 0.4, alpha: 1),
+            clearColorEncoding: .linear,
+            colorPixelFormat: .bgra8Unorm,
+            debugViewMode: .normals,
+            qualityPreset: nil,
+            exposure: 0.75,
+            toneMappingMode: .acesApproximation,
+            shadowSettings: RendererShadowSettings(
+                isEnabled: false,
+                mapSize: 4096,
+                bias: 0.004,
+                slopeBias: 0.006,
+                strength: 0.5
+            )
+        )
+
+        XCTAssertEqual(configuration.colorPixelFormat, .bgra8Unorm)
+        XCTAssertEqual(configuration.debugViewMode, .normals)
+        XCTAssertNil(configuration.qualityPreset)
+        XCTAssertEqual(configuration.exposure, 0.75)
+        XCTAssertEqual(configuration.toneMappingMode, .acesApproximation)
+        XCTAssertFalse(configuration.shadowSettings.isEnabled)
+        XCTAssertEqual(configuration.shadowSettings.mapSize, 4096)
+        XCTAssertEqual(configuration.shadowSettings.bias, 0.004, accuracy: 0.000001)
+        XCTAssertEqual(configuration.shadowSettings.slopeBias, 0.006, accuracy: 0.000001)
+        XCTAssertEqual(configuration.shadowSettings.strength, 0.5, accuracy: 0.000001)
+        XCTAssertEqual(configuration.clearColor.red, 0.2, accuracy: 0.000001)
+        XCTAssertEqual(configuration.clearColor.green, 0.3, accuracy: 0.000001)
+        XCTAssertEqual(configuration.clearColor.blue, 0.4, accuracy: 0.000001)
+    }
+
+    func testRendererShadowSettingsSanitizeValues() {
+        let settings = RendererShadowSettings(
+            isEnabled: true,
+            mapSize: 3000,
+            bias: -1,
+            slopeBias: 1,
+            strength: 2
+        )
+
+        XCTAssertTrue(settings.isEnabled)
+        XCTAssertEqual(settings.mapSize, 2048)
+        XCTAssertEqual(settings.bias, 0)
+        XCTAssertEqual(settings.slopeBias, 0.05)
+        XCTAssertEqual(settings.strength, 1)
+    }
+
+    func testRenderConfigurationAppliesQualityPresetShadowsOnlyWhenProvided() {
+        let configuration = RenderConfiguration(
+            qualityPreset: .quality,
+            exposure: -2,
+            toneMappingMode: .acesApproximation,
+            shadowSettings: RendererShadowSettings(
+                isEnabled: false,
+                mapSize: 1024,
+                bias: 0.02,
+                slopeBias: 0.03,
+                strength: 0.1
+            )
+        )
+
+        XCTAssertEqual(configuration.qualityPreset, .quality)
+        XCTAssertEqual(configuration.exposure, -2)
+        XCTAssertEqual(configuration.toneMappingMode, .acesApproximation)
+        XCTAssertTrue(configuration.shadowSettings.isEnabled)
+        XCTAssertEqual(configuration.shadowSettings.mapSize, 4096)
+        XCTAssertEqual(configuration.shadowSettings.bias, 0.001, accuracy: 0.000001)
+        XCTAssertEqual(configuration.shadowSettings.slopeBias, 0.0015, accuracy: 0.000001)
+        XCTAssertEqual(configuration.shadowSettings.strength, 0.85, accuracy: 0.000001)
+    }
+
+    func testRendererQualityPresetsExposeStableShadowSettings() {
+        XCTAssertEqual(RendererQualityPreset.performance.settings.shadowSettings.mapSize, 1024)
+        XCTAssertEqual(RendererQualityPreset.balanced.settings.shadowSettings.mapSize, 2048)
+        XCTAssertEqual(RendererQualityPreset.quality.settings.shadowSettings.mapSize, 4096)
+        XCTAssertEqual(RendererQualityPreset.performance.settings.shadowSettings.bias, 0.003, accuracy: 0.000001)
+        XCTAssertEqual(RendererQualityPreset.balanced.settings.shadowSettings.bias, 0.0015, accuracy: 0.000001)
+        XCTAssertEqual(RendererQualityPreset.quality.settings.shadowSettings.bias, 0.001, accuracy: 0.000001)
+        XCTAssertEqual(RendererQualityPreset.performance.settings.shadowSettings.slopeBias, 0.0025, accuracy: 0.000001)
+        XCTAssertEqual(RendererQualityPreset.balanced.settings.shadowSettings.slopeBias, 0.002, accuracy: 0.000001)
+        XCTAssertEqual(RendererQualityPreset.quality.settings.shadowSettings.slopeBias, 0.0015, accuracy: 0.000001)
+        XCTAssertEqual(RendererQualityPreset.performance.settings.shadowSettings.strength, 0.85)
+        XCTAssertEqual(RendererQualityPreset.balanced.settings.shadowSettings.strength, 0.85)
+        XCTAssertEqual(RendererQualityPreset.quality.settings.shadowSettings.strength, 0.85)
+    }
+
+    func testRendererDebugViewModesKeepShaderRawValues() {
+        XCTAssertEqual(RendererDebugViewMode.shaded.rawValue, 0)
+        XCTAssertEqual(RendererDebugViewMode.albedo.rawValue, 1)
+        XCTAssertEqual(RendererDebugViewMode.normals.rawValue, 2)
+        XCTAssertEqual(RendererDebugViewMode.uv.rawValue, 3)
+        XCTAssertEqual(RendererDebugViewMode.lightingOnly.rawValue, 4)
+        XCTAssertEqual(RendererDebugViewMode.shadows.rawValue, 5)
+        XCTAssertEqual(RendererDebugViewMode.roughness.rawValue, 6)
+        XCTAssertEqual(RendererDebugViewMode.metallic.rawValue, 7)
+        XCTAssertEqual(RendererDebugViewMode.specular.rawValue, 8)
+        XCTAssertEqual(RendererDebugViewMode.ambientOcclusion.rawValue, 9)
+    }
+
+    func testRendererStatsDefaultsRepresentNoRenderedFrame() {
+        let stats = RendererStats()
+
+        XCTAssertEqual(stats.frameIndex, 0)
+        XCTAssertEqual(stats.frameStatus, .idle)
+        XCTAssertFalse(stats.didRenderFrame)
+        XCTAssertEqual(stats.framesPerSecond, 0)
+        XCTAssertEqual(stats.cpuFrameTimeSeconds, 0)
+        XCTAssertEqual(stats.cpuAverageFrameTimeSeconds, 0)
+        XCTAssertEqual(stats.cpuMinimumFrameTimeSeconds, 0)
+        XCTAssertEqual(stats.cpuMaximumFrameTimeSeconds, 0)
+        XCTAssertEqual(stats.gpuFrameTimeSeconds, 0)
+        XCTAssertEqual(stats.drawCallCount, 0)
+        XCTAssertEqual(stats.culledMeshCount, 0)
+        XCTAssertEqual(stats.drawnVertexCount, 0)
+        XCTAssertEqual(stats.drawnTriangleCount, 0)
+        XCTAssertEqual(stats.sceneVertexCount, 0)
+        XCTAssertEqual(stats.sceneTriangleCount, 0)
+        XCTAssertEqual(stats.meshUploadCount, 0)
+        XCTAssertEqual(stats.meshBufferCacheCount, 0)
+        XCTAssertEqual(stats.meshBufferMemoryByteCount, 0)
+        XCTAssertEqual(stats.textureCacheHitCount, 0)
+        XCTAssertEqual(stats.textureCacheMissCount, 0)
+        XCTAssertEqual(stats.textureUploadCount, 0)
+        XCTAssertEqual(stats.textureResourceCacheCount, 0)
+        XCTAssertEqual(stats.textureResourceMemoryByteCount, 0)
+        XCTAssertEqual(stats.totalResourceMemoryByteCount, 0)
+    }
+
+    @MainActor
+    func testRendererStatsArePartOfPublicRendererContract() throws {
+        let renderer = StatsPublishingRenderer()
+        let erased: any Renderer = renderer
+
+        erased.debugViewMode = .uv
+        erased.exposure = -0.5
+        erased.toneMappingMode = .acesApproximation
+        erased.applyQualityPreset(.performance)
+        renderer.publishedStats = RendererStats(
+            frameIndex: 7,
+            frameStatus: .rendered,
+            didRenderFrame: true,
+            framesPerSecond: 60,
+            cpuFrameTimeSeconds: 0.001,
+            cpuAverageFrameTimeSeconds: 0.002,
+            cpuMinimumFrameTimeSeconds: 0.001,
+            cpuMaximumFrameTimeSeconds: 0.004,
+            gpuFrameTimeSeconds: 0.003,
+            visitedNodeCount: 4,
+            drawCallCount: 2,
+            culledMeshCount: 3,
+            drawnVertexCount: 24,
+            drawnTriangleCount: 12,
+            sceneVertexCount: 30,
+            sceneTriangleCount: 14,
+            meshCacheHitCount: 1,
+            meshCacheMissCount: 1,
+            meshUploadCount: 1,
+            meshBufferCacheCount: 2,
+            meshBufferMemoryByteCount: 1024,
+            textureCacheHitCount: 3,
+            textureCacheMissCount: 1,
+            textureUploadCount: 1,
+            textureResourceCacheCount: 1,
+            textureResourceMemoryByteCount: 2048,
+            lightCount: 1
+        )
+
+        XCTAssertEqual(erased.debugViewMode, .uv)
+        XCTAssertEqual(erased.qualityPreset, .performance)
+        XCTAssertEqual(erased.exposure, -0.5)
+        XCTAssertEqual(erased.toneMappingMode, .acesApproximation)
+        XCTAssertEqual(erased.shadowSettings.mapSize, 1024)
+        XCTAssertEqual(erased.shadowSettings.bias, 0.003, accuracy: 0.000001)
+        XCTAssertEqual(erased.shadowSettings.slopeBias, 0.0025, accuracy: 0.000001)
+        XCTAssertEqual(erased.shadowSettings.strength, 0.85, accuracy: 0.000001)
+        XCTAssertTrue(erased.shadowSettings.isEnabled)
+        XCTAssertEqual(erased.stats.frameIndex, 7)
+        XCTAssertEqual(erased.stats.frameStatus, .rendered)
+        XCTAssertTrue(erased.stats.didRenderFrame)
+        XCTAssertEqual(erased.stats.framesPerSecond, 60)
+        XCTAssertEqual(erased.stats.cpuFrameTimeSeconds, 0.001)
+        XCTAssertEqual(erased.stats.cpuAverageFrameTimeSeconds, 0.002)
+        XCTAssertEqual(erased.stats.cpuMinimumFrameTimeSeconds, 0.001)
+        XCTAssertEqual(erased.stats.cpuMaximumFrameTimeSeconds, 0.004)
+        XCTAssertEqual(erased.stats.gpuFrameTimeSeconds, 0.003)
+        XCTAssertEqual(erased.stats.drawCallCount, 2)
+        XCTAssertEqual(erased.stats.culledMeshCount, 3)
+        XCTAssertEqual(erased.stats.drawnVertexCount, 24)
+        XCTAssertEqual(erased.stats.drawnTriangleCount, 12)
+        XCTAssertEqual(erased.stats.sceneVertexCount, 30)
+        XCTAssertEqual(erased.stats.sceneTriangleCount, 14)
+        XCTAssertEqual(erased.stats.meshBufferCacheCount, 2)
+        XCTAssertEqual(erased.stats.meshBufferMemoryByteCount, 1024)
+        XCTAssertEqual(erased.stats.textureResourceCacheCount, 1)
+        XCTAssertEqual(erased.stats.textureResourceMemoryByteCount, 2048)
+        XCTAssertEqual(erased.stats.totalResourceMemoryByteCount, 3072)
+    }
+}
+
+@MainActor
+private final class StatsPublishingRenderer: Renderer {
+    let device: MTLDevice = MTLCreateSystemDefaultDevice()!
+    var isWireframeModeEnabled = false
+    var debugViewMode: RendererDebugViewMode = .shaded
+    var qualityPreset: RendererQualityPreset?
+    var exposure: Float = 0
+    var toneMappingMode: RendererToneMappingMode = .none
+    var shadowSettings = RendererShadowSettings()
+    var publishedStats = RendererStats()
+
+    var stats: RendererStats {
+        publishedStats
+    }
+
+    func attachTo(view: MTKView) throws {}
+
+    func updateDrawableSize(to size: CGSize) {}
+
+    func render(scene: AtomicBase.Scene) {}
+}

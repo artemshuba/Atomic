@@ -1,0 +1,98 @@
+import MetalKit
+import XCTest
+@testable import AtomicBase
+
+@MainActor
+final class SceneRuntimeAssetLoadingTests: XCTestCase {
+    func testRuntimeLoadsFixtureMeshAssetAndAddsItToScene() async throws {
+        let fixtureURL = try XCTUnwrap(
+            Bundle.module.url(
+                forResource: "triangle",
+                withExtension: "amesh"
+            )
+        )
+        let renderer = try XCTUnwrap(RuntimeAssetLoadingStubRenderer())
+        let resources = AssetRegistry(loaders: [AtomicMeshAssetLoader()])
+        let runtime = try SceneRuntime(renderer: renderer, resources: resources)
+
+        let meshAsset = try await runtime.loadMeshAsset(at: fixtureURL)
+        let scene = Scene()
+        let node = scene.addMesh(name: "Fixture Triangle", meshAsset: meshAsset)
+
+        runtime.setScene(scene)
+
+        XCTAssertEqual(meshAsset.vertices.count, 3)
+        XCTAssertEqual(meshAsset.indices, [0, 1, 2])
+        XCTAssertTrue(scene.root.children.contains { $0 === node })
+
+        let meshComponent = try XCTUnwrap(node.getComponent(MeshComponent.self))
+        XCTAssertEqual(meshComponent.mesh.vertices.count, 3)
+        XCTAssertEqual(meshComponent.mesh.indices, [0, 1, 2])
+    }
+
+    func testRuntimeLoadsAndSetsSceneFileThroughPublicAPI() async throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let sceneURL = directory.appendingPathComponent("viewer.ascene")
+        try Data(Self.sceneJSON.utf8).write(to: sceneURL)
+
+        let renderer = try XCTUnwrap(RuntimeAssetLoadingStubRenderer())
+        let resources = AssetRegistry(loaders: [AtomicSceneAssetLoader()])
+        let runtime = try SceneRuntime(renderer: renderer, resources: resources)
+        var didConfigureScene = false
+
+        let scene = try await runtime.loadAndSetScene(at: sceneURL) { _, asset in
+            XCTAssertEqual(asset.meshes.count, 1)
+            didConfigureScene = true
+        }
+
+        XCTAssertTrue(runtime.renderLoop.scene === scene)
+        XCTAssertTrue(didConfigureScene)
+        XCTAssertNotNil(scene.activeCamera)
+        XCTAssertEqual(scene.root.children.filter { $0.getComponent(MeshComponent.self) != nil }.count, 1)
+        XCTAssertEqual(scene.root.children.filter { $0.getComponent(LightComponent.self) != nil }.count, 1)
+    }
+
+    private static let sceneJSON = """
+    {
+      "version": 1,
+      "cameras": [
+        {
+          "name": "Scene Camera",
+          "position": [0, 1, 4],
+          "lookAt": [0, 0, 0],
+          "active": true
+        }
+      ],
+      "lights": [
+        {
+          "name": "Ambient",
+          "type": "ambient",
+          "intensity": 0.4
+        }
+      ],
+      "meshes": [
+        {
+          "name": "Generated Cube",
+          "procedural": { "type": "cube" }
+        }
+      ]
+    }
+    """
+}
+
+@MainActor
+private final class RuntimeAssetLoadingStubRenderer: Renderer {
+    let device: MTLDevice
+    var isWireframeModeEnabled = false
+
+    init?() {
+        guard let device = MTLCreateSystemDefaultDevice() else { return nil }
+        self.device = device
+    }
+
+    func attachTo(view: MTKView) throws {}
+    func updateDrawableSize(to size: CGSize) {}
+    func render(scene: Scene) {}
+}

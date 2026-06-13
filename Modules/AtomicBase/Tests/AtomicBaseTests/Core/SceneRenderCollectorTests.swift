@@ -1,0 +1,150 @@
+import XCTest
+@testable import AtomicBase
+
+final class SceneRenderCollectorTests: XCTestCase {
+    @MainActor
+    func testCollectsVisibleRenderItemsAndSceneGeometryStats() throws {
+        let scene = Scene()
+        let cameraNode = scene.addCamera(position: Vector3(0, 0, 5), lookAt: Vector3(0, 0, 0), fov: 90, far: 20)
+        let camera = try XCTUnwrap(cameraNode.getComponent(CameraComponent.self))
+
+        let visibleMesh = Primitives.cube()
+        let culledMesh = Primitives.cube()
+        let material = BasicMaterial(color: Vector3(0.2, 0.4, 0.6))
+        let visibleNode = scene.addMesh(name: "Visible", mesh: visibleMesh, material: material, position: Vector3(0, 0, 0))
+        scene.addMesh(name: "Culled", mesh: culledMesh, position: Vector3(50, 0, 0))
+
+        let submission = SceneRenderCollector().collect(scene: scene, camera: camera)
+
+        XCTAssertEqual(submission.visitedNodeCount, 4)
+        XCTAssertEqual(submission.renderItems.count, 1)
+        XCTAssertEqual(submission.shadowItems.count, 2)
+        XCTAssertTrue(submission.renderItems[0].node === visibleNode)
+        XCTAssertEqual(submission.renderItems[0].mesh.id, visibleMesh.id)
+        XCTAssertTrue((submission.renderItems[0].material as? BasicMaterial) === material)
+        XCTAssertEqual(Set(submission.shadowItems.map(\.mesh.id)), Set([visibleMesh.id, culledMesh.id]))
+        XCTAssertEqual(submission.culledMeshCount, 1)
+        XCTAssertEqual(submission.activeMeshIDs, Set([visibleMesh.id, culledMesh.id]))
+        XCTAssertEqual(submission.sceneVertexCount, visibleMesh.vertices.count + culledMesh.vertices.count)
+        XCTAssertEqual(submission.sceneTriangleCount, visibleMesh.indices.count / 3 + culledMesh.indices.count / 3)
+    }
+
+    @MainActor
+    func testRenderItemStoresCachedWorldTransformAndBounds() throws {
+        let scene = Scene()
+        let cameraNode = scene.addCamera(position: Vector3(0, 0, 6), lookAt: Vector3(0, 0, 0), fov: 90, far: 20)
+        let camera = try XCTUnwrap(cameraNode.getComponent(CameraComponent.self))
+        let node = scene.addMesh(
+            name: "Scaled",
+            mesh: Primitives.cube(size: 2),
+            position: Vector3(1, 2, 0),
+            scale: Vector3(2, 1, 1)
+        )
+
+        let submission = SceneRenderCollector().collect(scene: scene, camera: camera)
+        let item = try XCTUnwrap(submission.renderItems.first)
+        let bounds = try XCTUnwrap(item.worldBounds)
+        let transformedOrigin = item.worldMatrix * Vector4(0, 0, 0, 1)
+
+        XCTAssertTrue(item.node === node)
+        XCTAssertEqual(Vector3(transformedOrigin.x, transformedOrigin.y, transformedOrigin.z), Vector3(1, 2, 0))
+        XCTAssertEqual(bounds.min, Vector3(-1, 1, -1))
+        XCTAssertEqual(bounds.max, Vector3(3, 3, 1))
+    }
+
+    @MainActor
+    func testCollectsAmbientAndLimitedDirectLights() throws {
+        let scene = Scene()
+        let cameraNode = scene.addCamera(position: Vector3(0, 0, 5), lookAt: Vector3(0, 0, 0))
+        let camera = try XCTUnwrap(cameraNode.getComponent(CameraComponent.self))
+
+        scene.addLight(type: .ambient, color: Vector3(1, 0.25, 0), intensity: 2)
+        scene.addLight(name: "Point A", type: .point, color: Vector3(1, 0, 0), intensity: 1, position: Vector3(1, 2, 3))
+        scene.addLight(name: "Point B", type: .point, color: Vector3(0, 1, 0), intensity: 2, position: Vector3(4, 5, 6))
+        scene.addLight(name: "Point C", type: .point, color: Vector3(0, 0, 1), intensity: 3, position: Vector3(7, 8, 9))
+
+        let submission = SceneRenderCollector(maxLights: 2).collect(scene: scene, camera: camera)
+
+        XCTAssertEqual(submission.lights.count, 2)
+        XCTAssertEqual(submission.ambientLight, Vector3(1, 0.58, 0.08))
+        XCTAssertEqual(submission.lights[0].position, Vector3(7, 8, 9))
+        XCTAssertEqual(submission.lights[0].intensity, 3)
+        XCTAssertEqual(submission.lights[1].position, Vector3(4, 5, 6))
+        XCTAssertEqual(submission.lights[1].intensity, 2)
+    }
+
+    @MainActor
+    func testCollectsSceneEnvironment() throws {
+        let scene = Scene(environment: SceneEnvironment(
+            background: .color(Vector3(0.1, 0.2, 0.3), colorEncoding: .linear),
+            ambientLight: Vector3(0.2, 0.3, 0.4),
+            lighting: SceneEnvironmentLighting(
+                color: Vector3(0.8, 0.9, 1.0),
+                colorEncoding: .sRGB,
+                intensity: 0.25
+            ),
+            imageBasedLighting: SceneImageBasedLighting(
+                diffuseColor: Vector3(0.6, 0.7, 0.8),
+                specularColor: Vector3(1.0, 0.9, 0.75),
+                colorEncoding: .sRGB,
+                diffuseIntensity: 0.12,
+                specularIntensity: 0.32
+            )
+        ))
+        let cameraNode = scene.addCamera(position: Vector3(0, 0, 5), lookAt: Vector3(0, 0, 0))
+        let camera = try XCTUnwrap(cameraNode.getComponent(CameraComponent.self))
+        scene.addLight(type: .ambient, color: Vector3(0.1, 0.1, 0.1), intensity: 0.5)
+
+        let submission = SceneRenderCollector().collect(scene: scene, camera: camera)
+
+        XCTAssertEqual(submission.environment, scene.environment)
+        XCTAssertEqual(submission.environment.lighting?.intensity ?? -1, 0.25, accuracy: 0.000_001)
+        XCTAssertEqual(submission.environment.imageBasedLighting?.specularIntensity ?? -1, 0.32, accuracy: 0.000_001)
+        XCTAssertEqual(submission.ambientLight.x, 0.25, accuracy: 0.000_001)
+        XCTAssertEqual(submission.ambientLight.y, 0.35, accuracy: 0.000_001)
+        XCTAssertEqual(submission.ambientLight.z, 0.45, accuracy: 0.000_001)
+    }
+
+    @MainActor
+    func testCanKeepSceneTraversalRenderItemOrder() throws {
+        let scene = Scene()
+        let cameraNode = scene.addCamera(position: Vector3(0, 0, 5), lookAt: Vector3(0, 0, 0), fov: 90, far: 20)
+        let camera = try XCTUnwrap(cameraNode.getComponent(CameraComponent.self))
+
+        scene.addMesh(name: "First", mesh: Primitives.cube(), position: Vector3(-1, 0, 0))
+        scene.addMesh(name: "Second", mesh: Primitives.cube(), position: Vector3(1, 0, 0))
+
+        let submission = SceneRenderCollector(renderItemSortMode: .sceneTraversal).collect(scene: scene, camera: camera)
+
+        XCTAssertEqual(submission.renderItems.map(\.node.name), ["Second", "First"])
+        XCTAssertEqual(submission.renderItems.map(\.traversalIndex), [0, 1])
+    }
+
+    @MainActor
+    func testRenderStateSortGroupsItemsBeforeTraversalTieBreak() throws {
+        let scene = Scene()
+        let cameraNode = scene.addCamera(position: Vector3(0, 0, 8), lookAt: Vector3(0, 0, 0), fov: 90, far: 20)
+        let camera = try XCTUnwrap(cameraNode.getComponent(CameraComponent.self))
+        let sharedMesh = Primitives.cube()
+        let sharedBasic = BasicMaterial(color: Vector3(0.2, 0.4, 0.6))
+        let cullNoneMaterial = BasicMaterial(color: Vector3(1, 1, 1), cullMode: .none)
+        let textureMaterial = TextureMaterial(color: Vector3(0.8, 0.8, 0.8))
+
+        scene.addMesh(name: "Cull None", mesh: sharedMesh, material: cullNoneMaterial, position: Vector3(-3, 0, 0))
+        scene.addMesh(name: "Texture", mesh: sharedMesh, material: textureMaterial, position: Vector3(-1, 0, 0))
+        scene.addMesh(name: "Default", mesh: sharedMesh, position: Vector3(0, 0, 0))
+        scene.addMesh(name: "Basic A", mesh: sharedMesh, material: sharedBasic, position: Vector3(1, 0, 0))
+        scene.addMesh(name: "Basic B", mesh: sharedMesh, material: sharedBasic, position: Vector3(3, 0, 0))
+
+        let submission = SceneRenderCollector(renderItemSortMode: .byRenderState).collect(scene: scene, camera: camera)
+
+        XCTAssertEqual(submission.renderItems.map(\.node.name), [
+            "Default",
+            "Basic B",
+            "Basic A",
+            "Texture",
+            "Cull None"
+        ])
+        XCTAssertEqual(submission.renderItems.map(\.traversalIndex), [2, 0, 1, 3, 4])
+    }
+}

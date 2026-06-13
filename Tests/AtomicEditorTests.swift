@@ -1,7 +1,7 @@
 import Foundation
 import MetalKit
 import Testing
-import AtomicFoundation
+import AtomicBase
 @testable import AtomicEditor
 
 @Suite("AtomicEditor Smoke Tests")
