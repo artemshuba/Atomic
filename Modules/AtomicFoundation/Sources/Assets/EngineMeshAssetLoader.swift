@@ -20,7 +20,11 @@ public final class EngineMeshAssetLoader: AssetLoader {
 
         try validate(indices: indices, vertexCount: vertices.count)
 
-        return .mesh(MeshAsset(vertices: vertices, indices: indices))
+        // A persisted id keeps mesh identity stable across sessions so saved
+        // scenes can reference the same generated mesh file instead of writing
+        // a new one per open/save cycle. Files without an id get a fresh one.
+        let id = file.id.flatMap(UUID.init(uuidString:)) ?? UUID()
+        return .mesh(MeshAsset(id: id, vertices: vertices, indices: indices))
     }
 
     private func validate(indices: [UInt16], vertexCount: Int) throws {
@@ -31,6 +35,7 @@ public final class EngineMeshAssetLoader: AssetLoader {
 }
 
 private struct EngineMeshAssetFile: Decodable {
+    var id: String?
     var vertices: [EngineMeshAssetVertex]
     var indices: [UInt16]?
 }

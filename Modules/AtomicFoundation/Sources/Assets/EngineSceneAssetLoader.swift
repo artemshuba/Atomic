@@ -43,15 +43,16 @@ public final class EngineSceneAssetLoader: AssetLoader {
         var proceduralCache: [ProceduralMeshSource: MeshAsset] = [:]
         meshes.reserveCapacity(file.meshes.count)
         for (index, entry) in file.meshes.enumerated() {
-            let mesh = try await entry.makeMesh(
+            if let mesh = try await entry.makeMesh(
                 path: "meshes[\(index)]",
                 baseURL: baseURL,
                 context: context,
                 proceduralMeshes: proceduralMeshes,
                 proceduralCache: &proceduralCache,
                 issues: issues
-            )
-            meshes.append(mesh)
+            ) {
+                meshes.append(mesh)
+            }
         }
         var nodes: [SceneNodeAsset] = []
         nodes.reserveCapacity(file.nodes.count)
@@ -296,14 +297,17 @@ private struct EngineSceneMeshFile: Decodable {
         proceduralMeshes: ProceduralMeshGeneratorRegistry,
         proceduralCache: inout [ProceduralMeshSource: MeshAsset],
         issues: SceneAssetIssueCollector
-    ) async throws -> SceneMeshAsset {
-        let meshAsset = try await makeMeshAsset(
+    ) async throws -> SceneMeshAsset? {
+        guard let meshAsset = try await makeMeshAsset(
             path: path,
             baseURL: baseURL,
             context: context,
             proceduralMeshes: proceduralMeshes,
-            proceduralCache: &proceduralCache
-        )
+            proceduralCache: &proceduralCache,
+            issues: issues
+        ) else {
+            return nil
+        }
         let materialAsset = try await material?.makeMaterial(
             baseURL: baseURL,
             context: context,
@@ -345,8 +349,9 @@ private struct EngineSceneMeshFile: Decodable {
         baseURL: URL,
         context: AssetLoadingContext,
         proceduralMeshes: ProceduralMeshGeneratorRegistry,
-        proceduralCache: inout [ProceduralMeshSource: MeshAsset]
-    ) async throws -> MeshAsset {
+        proceduralCache: inout [ProceduralMeshSource: MeshAsset],
+        issues: SceneAssetIssueCollector
+    ) async throws -> MeshAsset? {
         guard primitive == nil || procedural == nil else {
             throw EngineSceneAssetLoaderError.invalidMeshSource(path: path, name: name)
         }
@@ -356,16 +361,29 @@ private struct EngineSceneMeshFile: Decodable {
             let meshURL = baseURL
                 .appendingPathComponent(mesh)
                 .standardizedFileURL
-            let asset = try await context.registry.load(
-                AssetLoadRequest(url: meshURL, requestedKind: .mesh),
-                context: context
-            )
+            do {
+                let asset = try await context.registry.load(
+                    AssetLoadRequest(url: meshURL, requestedKind: .mesh),
+                    context: context
+                )
 
-            guard case .mesh(let meshAsset) = asset else {
-                throw EngineSceneAssetLoaderError.loadedUnexpectedAssetKind(path: "\(path).mesh", url: meshURL)
+                guard case .mesh(let meshAsset) = asset else {
+                    throw EngineSceneAssetLoaderError.loadedUnexpectedAssetKind(path: "\(path).mesh", url: meshURL)
+                }
+
+                return meshAsset
+            } catch {
+                // Legacy flat mesh entries degrade by skipping the entry; the
+                // issue keeps the missing reference visible to the host.
+                issues.record(SceneAssetIssue(
+                    kind: .missingMeshFile,
+                    path: "\(path).mesh",
+                    ownerName: name,
+                    referencedPath: mesh,
+                    underlyingErrorDescription: String(describing: error)
+                ))
+                return nil
             }
-
-            return meshAsset
         case (.none, .some(let procedural)):
             let source = procedural.source
             if let cached = proceduralCache[source] {
@@ -416,7 +434,8 @@ private struct EngineSceneNodeFile: Decodable {
             baseURL: baseURL,
             context: context,
             proceduralMeshes: proceduralMeshes,
-            proceduralCache: &proceduralCache
+            proceduralCache: &proceduralCache,
+            issues: issues
         )
 
         var childNodes: [SceneNodeAsset] = []
@@ -483,7 +502,8 @@ private struct EngineSceneNodeFile: Decodable {
         baseURL: URL,
         context: AssetLoadingContext,
         proceduralMeshes: ProceduralMeshGeneratorRegistry,
-        proceduralCache: inout [ProceduralMeshSource: MeshAsset]
+        proceduralCache: inout [ProceduralMeshSource: MeshAsset],
+        issues: SceneAssetIssueCollector
     ) async throws -> MeshAsset? {
         guard primitive == nil || procedural == nil else {
             throw EngineSceneAssetLoaderError.invalidMeshSource(path: path, name: name)
@@ -494,16 +514,31 @@ private struct EngineSceneNodeFile: Decodable {
             let meshURL = baseURL
                 .appendingPathComponent(mesh)
                 .standardizedFileURL
-            let asset = try await context.registry.load(
-                AssetLoadRequest(url: meshURL, requestedKind: .mesh),
-                context: context
-            )
+            do {
+                let asset = try await context.registry.load(
+                    AssetLoadRequest(url: meshURL, requestedKind: .mesh),
+                    context: context
+                )
 
-            guard case .mesh(let meshAsset) = asset else {
-                throw EngineSceneAssetLoaderError.loadedUnexpectedAssetKind(path: "\(path).mesh", url: meshURL)
+                guard case .mesh(let meshAsset) = asset else {
+                    throw EngineSceneAssetLoaderError.loadedUnexpectedAssetKind(path: "\(path).mesh", url: meshURL)
+                }
+
+                return meshAsset
+            } catch {
+                // An unresolvable mesh-file reference must not fail the whole
+                // scene: the node keeps its transform/children without a mesh
+                // and the issue is reported. Procedural/authoring errors below
+                // stay strict because they are scene-file mistakes.
+                issues.record(SceneAssetIssue(
+                    kind: .missingMeshFile,
+                    path: "\(path).mesh",
+                    ownerName: name,
+                    referencedPath: mesh,
+                    underlyingErrorDescription: String(describing: error)
+                ))
+                return nil
             }
-
-            return meshAsset
         case (.none, .some(let procedural)):
             let source = procedural.source
             if let cached = proceduralCache[source] {

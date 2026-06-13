@@ -40,6 +40,77 @@ final class EngineMeshAssetLoaderTests: XCTestCase {
         XCTAssertEqual(mesh.vertices[1].normal.y, 1)
     }
 
+    func testPersistedMeshIdentitySurvivesReload() async throws {
+        let persistedID = UUID()
+        let url = try writeTemporaryMeshFile(
+            name: "stable-identity.hmesh",
+            contents: """
+            {
+              "id": "\(persistedID.uuidString)",
+              "vertices": [
+                { "position": [0, 1, 0] },
+                { "position": [-1, -1, 0] },
+                { "position": [1, -1, 0] }
+              ],
+              "indices": [0, 1, 2]
+            }
+            """
+        )
+
+        let registry = AssetRegistry()
+        registry.register(EngineMeshAssetLoader())
+        let renderer = try XCTUnwrap(MeshLoaderStubRenderer())
+        let context = AssetLoadingContext(renderer: renderer, registry: registry)
+
+        // Two cache-bypassing loads must produce the same persisted identity.
+        let first = try await registry.load(
+            AssetLoadRequest(url: url, requestedKind: .mesh, cachePolicy: .reloadIgnoringCache),
+            context: context
+        )
+        let second = try await registry.load(
+            AssetLoadRequest(url: url, requestedKind: .mesh, cachePolicy: .reloadIgnoringCache),
+            context: context
+        )
+
+        guard case .mesh(let firstMesh) = first, case .mesh(let secondMesh) = second else {
+            return XCTFail("Expected mesh assets")
+        }
+        XCTAssertEqual(firstMesh.id, persistedID)
+        XCTAssertEqual(secondMesh.id, persistedID)
+    }
+
+    func testMeshFileWithoutIdentityGetsFreshIdentityPerLoad() async throws {
+        let url = try writeTemporaryMeshFile(
+            name: "legacy-identity.hmesh",
+            contents: """
+            {
+              "vertices": [
+                { "position": [0, 1, 0] }
+              ]
+            }
+            """
+        )
+
+        let registry = AssetRegistry()
+        registry.register(EngineMeshAssetLoader())
+        let renderer = try XCTUnwrap(MeshLoaderStubRenderer())
+        let context = AssetLoadingContext(renderer: renderer, registry: registry)
+
+        let first = try await registry.load(
+            AssetLoadRequest(url: url, requestedKind: .mesh, cachePolicy: .reloadIgnoringCache),
+            context: context
+        )
+        let second = try await registry.load(
+            AssetLoadRequest(url: url, requestedKind: .mesh, cachePolicy: .reloadIgnoringCache),
+            context: context
+        )
+
+        guard case .mesh(let firstMesh) = first, case .mesh(let secondMesh) = second else {
+            return XCTFail("Expected mesh assets")
+        }
+        XCTAssertNotEqual(firstMesh.id, secondMesh.id)
+    }
+
     func testRejectsIndexOutsideVertexRange() async throws {
         let url = try writeTemporaryMeshFile(
             name: "invalid.hmesh",

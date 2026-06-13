@@ -210,6 +210,7 @@ public struct TextureMaterialDescriptor: Sendable {
 public struct SceneAssetIssue: Equatable, Sendable {
     public enum Kind: Equatable, Sendable {
         case missingMaterialAsset
+        case missingMeshFile
     }
 
     public var kind: Kind

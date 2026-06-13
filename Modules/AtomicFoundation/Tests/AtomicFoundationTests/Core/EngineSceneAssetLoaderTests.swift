@@ -364,6 +364,53 @@ final class EngineSceneAssetLoaderTests: XCTestCase {
         XCTAssertEqual(sceneAsset.issues[1].ownerName, "Orphaned Cube")
     }
 
+    func testMissingMeshFileReferenceDegradesToMeshlessNodeInsteadOfFailing() async throws {
+        let directory = try makeTemporaryDirectory()
+        let sceneURL = directory.appendingPathComponent("missing-mesh.hscene")
+        let sceneJSON = """
+        {
+          "version": 1,
+          "nodes": [
+            {
+              "name": "Ghost",
+              "mesh": "../Generated/Meshes/Gone.hmesh",
+              "position": [1, 2, 3],
+              "children": [
+                { "name": "Survivor", "primitive": { "type": "cube" } }
+              ]
+            }
+          ]
+        }
+        """
+        try Data(sceneJSON.utf8).write(to: sceneURL)
+
+        let renderer = try XCTUnwrap(SceneLoaderStubRenderer())
+        let runtime = try EngineRuntime(
+            renderer: renderer,
+            resources: AssetRegistry(loaders: [
+                EngineMeshAssetLoader(),
+                EngineSceneAssetLoader()
+            ])
+        )
+
+        // The scene must load; the node keeps its transform and children but
+        // has no geometry.
+        let sceneAsset = try await runtime.loadSceneAsset(at: sceneURL)
+        let node = try XCTUnwrap(sceneAsset.nodes.first)
+
+        XCTAssertNil(node.mesh)
+        XCTAssertEqual(node.position, Vector3(1, 2, 3))
+        XCTAssertEqual(node.children.count, 1)
+        XCTAssertEqual(node.children.first?.name, "Survivor")
+        XCTAssertNotNil(node.children.first?.mesh)
+
+        XCTAssertEqual(sceneAsset.issues.count, 1)
+        XCTAssertEqual(sceneAsset.issues[0].kind, .missingMeshFile)
+        XCTAssertEqual(sceneAsset.issues[0].path, "nodes[0].mesh")
+        XCTAssertEqual(sceneAsset.issues[0].ownerName, "Ghost")
+        XCTAssertEqual(sceneAsset.issues[0].referencedPath, "../Generated/Meshes/Gone.hmesh")
+    }
+
     func testValidSceneLoadReportsNoIssues() async throws {
         let directory = try makeTemporaryDirectory()
         let sceneURL = directory.appendingPathComponent("clean.hscene")
