@@ -10,7 +10,7 @@ import OSLog
 
 @MainActor
 public final class Engine {
-    private static let logger = Logger(subsystem: "com.ashuba.AtomicFoundation", category: "Engine")
+    private static let logger = AtomicLog.logger("Engine")
 
     private let renderer: Renderer
     

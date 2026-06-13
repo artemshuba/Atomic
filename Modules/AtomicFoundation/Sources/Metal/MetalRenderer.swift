@@ -16,7 +16,7 @@ public enum MetalRendererError: Error {
 
 @MainActor
 public final class MetalRenderer: @MainActor Renderer {
-    private static let logger = Logger(subsystem: "com.ashuba.AtomicFoundation", category: "MetalRenderer")
+    private static let logger = AtomicLog.logger("MetalRenderer")
 
     public var isWireframeModeEnabled = false
     public var debugViewMode: RendererDebugViewMode
