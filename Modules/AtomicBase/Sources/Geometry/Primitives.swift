@@ -146,8 +146,10 @@ public enum Primitives {
                 let b = UInt16(z * nx + x + 1)
                 let c = UInt16((z + 1) * nx + x + 1)
                 let d = UInt16((z + 1) * nx + x)
-                // two triangles for each cell (CCW)
-                indices += [a, b, c,  a, c, d]
+                // Two triangles per cell wound so the +Y (normal) side is front-facing
+                // under the renderer's CCW front convention — a plane lit/shadowed from
+                // above, matching its Y-up normal, instead of on its underside.
+                indices += [a, c, b,  a, d, c]
             }
         }
 
