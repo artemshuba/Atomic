@@ -40,7 +40,7 @@ private struct SceneMetalContainerView: PlatformViewRepresentable {
     private func setup(mtkView: SceneMTKView, context: Context) -> MTKView {
         mtkView.isPaused = false
         mtkView.enableSetNeedsDisplay = false
-        mtkView.preferredFramesPerSecond = 60
+        mtkView.updatePreferredFrameRateForDisplay()
         mtkView.delegate = context.coordinator
 
         do {
@@ -69,7 +69,27 @@ private struct SceneMetalContainerView: PlatformViewRepresentable {
     #endif
 }
 
-private final class SceneMTKView: MTKView {}
+private final class SceneMTKView: MTKView {
+    #if os(macOS)
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        // The screen is only known once the view is in a window, and it can change when the
+        // window is dragged to another display, so refresh the target rate here.
+        updatePreferredFrameRateForDisplay()
+    }
+    #endif
+
+    /// Renders at the active display's refresh rate — up to 120 Hz on ProMotion, 60 Hz on a
+    /// standard display. The system caps the request to what the display can actually drive,
+    /// so the fallback (used before the view is attached to a window) is safe to set high.
+    func updatePreferredFrameRateForDisplay() {
+        #if os(macOS)
+        preferredFramesPerSecond = window?.screen?.maximumFramesPerSecond ?? 120
+        #else
+        preferredFramesPerSecond = window?.screen.maximumFramesPerSecond ?? 120
+        #endif
+    }
+}
 
 private extension SceneMetalContainerView {
     final class Coordinator: NSObject, MTKViewDelegate {
