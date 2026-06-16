@@ -11,7 +11,8 @@ enum MetalPipelineFactory {
             device: device,
             library: library,
             colorPixelFormat: view.colorPixelFormat,
-            depthPixelFormat: view.depthStencilPixelFormat
+            depthPixelFormat: view.depthStencilPixelFormat,
+            sampleCount: view.sampleCount
         )
     }
 
@@ -19,7 +20,8 @@ enum MetalPipelineFactory {
         device: MTLDevice,
         library: MTLLibrary,
         colorPixelFormat: MTLPixelFormat,
-        depthPixelFormat: MTLPixelFormat
+        depthPixelFormat: MTLPixelFormat,
+        sampleCount: Int = 1
     ) throws -> MTLRenderPipelineState {
         let descriptor = MTLRenderPipelineDescriptor()
         descriptor.vertexDescriptor = makeVertexDescriptor()
@@ -27,6 +29,7 @@ enum MetalPipelineFactory {
         descriptor.fragmentFunction = library.makeFunction(name: "f_main")
         descriptor.colorAttachments[0].pixelFormat = colorPixelFormat
         descriptor.depthAttachmentPixelFormat = depthPixelFormat
+        descriptor.rasterSampleCount = sampleCount
         return try device.makeRenderPipelineState(descriptor: descriptor)
     }
 
@@ -47,6 +50,7 @@ enum MetalPipelineFactory {
         let descriptor = MTLRenderPipelineDescriptor()
         descriptor.vertexFunction = library.makeFunction(name: "v_viewport_grid")
         descriptor.fragmentFunction = library.makeFunction(name: "f_viewport_grid")
+        descriptor.rasterSampleCount = view.sampleCount
         descriptor.colorAttachments[0].pixelFormat = view.colorPixelFormat
         descriptor.colorAttachments[0].isBlendingEnabled = true
         descriptor.colorAttachments[0].rgbBlendOperation = .add

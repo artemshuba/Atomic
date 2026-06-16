@@ -41,11 +41,20 @@ public final class MetalRenderer: @MainActor Renderer {
     public let device: MTLDevice
     private let queue:  MTLCommandQueue
     private let configuration: RenderConfiguration
-    
+    /// MSAA sample count for the live viewport (1 = disabled). The offscreen still render
+    /// stays single-sample and relies on supersampling instead.
+    private let sampleCount: Int
+
     private var pipeline: MTLRenderPipelineState?
+    /// Forward pipeline matching the live view's MSAA sample count. The plain `pipeline`
+    /// stays single-sample for the offscreen still render (which anti-aliases by supersampling).
+    private var multisampleForwardPipeline: MTLRenderPipelineState?
     private var viewportGridPipeline: MTLRenderPipelineState?
     private var viewportIconPipeline: MTLRenderPipelineState?
     private var downsamplePipeline: MTLRenderPipelineState?
+    /// Single-sample depth resolved from the MSAA forward pass, so the post-resolve passes
+    /// (selection mask/outline, wire, overlays) keep their single-sample pipelines and depth.
+    private var resolvedDepthTexture: MTLTexture?
     private var depthState: MTLDepthStencilState?
     private var depthReadOnlyState: MTLDepthStencilState?
     private var depthAlwaysReadOnlyState: MTLDepthStencilState?
@@ -81,6 +90,8 @@ public final class MetalRenderer: @MainActor Renderer {
         self.device = device
         self.queue = commandQueue
         self.configuration = configuration
+        // 4x MSAA where supported (universal on Apple silicon); fall back to no MSAA.
+        self.sampleCount = device.supportsTextureSampleCount(4) ? 4 : 1
         self.debugViewMode = configuration.debugViewMode
         self.qualityPreset = configuration.qualityPreset
         self.exposure = configuration.exposure
@@ -102,6 +113,12 @@ public final class MetalRenderer: @MainActor Renderer {
 
         configure(view: view)
         let lib = try loadCoreResourcesIfNeeded()
+        // Live-view forward pipeline matching the view's MSAA sample count (the offscreen
+        // path keeps the single-sample `pipeline`). The grid is drawn in the same MSAA pass,
+        // so its pipeline also takes the view's sample count.
+        multisampleForwardPipeline = sampleCount > 1
+            ? try MetalPipelineFactory.makeForwardPipelineState(device: device, library: lib, view: view)
+            : nil
         viewportGridPipeline = try MetalPipelineFactory.makeViewportGridPipelineState(device: device, library: lib, view: view)
         viewportIconPipeline = try MetalPipelineFactory.makeViewportIconPipelineState(device: device, library: lib, view: view)
         try selectionOutlinePass.configure(library: lib, view: view)
@@ -144,11 +161,39 @@ public final class MetalRenderer: @MainActor Renderer {
         view.device = device
         view.colorPixelFormat = configuration.colorPixelFormat
         view.depthStencilPixelFormat = .depth32Float
+        view.sampleCount = sampleCount
         view.clearColor = configuration.clearColor
     }
 
     public func updateDrawableSize(to size: CGSize) {
         selectionOutlinePass.updateDrawableSize(to: size)
+        updateResolvedDepthTexture(to: size)
+    }
+
+    /// Allocates the single-sample depth target that the MSAA forward pass resolves into,
+    /// so the post-resolve passes can depth-test against a matching single-sample texture.
+    private func updateResolvedDepthTexture(to size: CGSize) {
+        guard sampleCount > 1, size.width > 0, size.height > 0 else {
+            resolvedDepthTexture = nil
+            return
+        }
+
+        let width = Int(size.width.rounded())
+        let height = Int(size.height.rounded())
+        guard width > 0, height > 0,
+              resolvedDepthTexture?.width != width || resolvedDepthTexture?.height != height else {
+            return
+        }
+
+        let descriptor = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: .depth32Float,
+            width: width,
+            height: height,
+            mipmapped: false
+        )
+        descriptor.storageMode = .private
+        descriptor.usage = [.renderTarget, .shaderRead]
+        resolvedDepthTexture = device.makeTexture(descriptor: descriptor)
     }
 
     public func clearResourceCache() {
@@ -240,7 +285,23 @@ public final class MetalRenderer: @MainActor Renderer {
         }
 
         rpd.colorAttachments[0].clearColor = clearColor(for: submission.environment.background)
-        rpd.depthAttachment.storeAction = .store
+
+        // MTKView gives an MSAA colour + depth attachment (auto-resolving colour to the
+        // drawable). We additionally resolve the depth into a single-sample texture so the
+        // post-resolve passes (selection mask/outline, wire, overlays) — which draw onto the
+        // resolved single-sample drawable — depth-test against a matching texture.
+        let useMSAA = sampleCount > 1 && multisampleForwardPipeline != nil && resolvedDepthTexture != nil
+        if useMSAA {
+            rpd.depthAttachment.storeAction = .storeAndMultisampleResolve
+            rpd.depthAttachment.resolveTexture = resolvedDepthTexture
+            rpd.depthAttachment.depthResolveFilter = .sample0
+        } else {
+            rpd.depthAttachment.storeAction = .store
+        }
+        let postForwardDepth = useMSAA ? resolvedDepthTexture : rpd.depthAttachment.texture
+        // `pipeline` here is the unwrapped local from the earlier guard; `useMSAA` already
+        // implies `multisampleForwardPipeline != nil`, so this stays non-optional.
+        let forwardPipeline: MTLRenderPipelineState = useMSAA ? (multisampleForwardPipeline ?? pipeline) : pipeline
 
         var frameU = makeFrameUniforms(
             submission: submission,
@@ -269,7 +330,7 @@ public final class MetalRenderer: @MainActor Renderer {
         encodeForwardPass(
             submission: submission,
             frameUniforms: &frameU,
-            pipeline: pipeline,
+            pipeline: forwardPipeline,
             viewportSize: view?.drawableSize ?? .zero,
             encoder: enc,
             stats: &frameStats
@@ -282,7 +343,7 @@ public final class MetalRenderer: @MainActor Renderer {
             submission: submission,
             frameUniforms: frameU,
             drawableTexture: drawable.texture,
-            depthTexture: rpd.depthAttachment.texture,
+            depthTexture: postForwardDepth,
             drawableSize: view?.drawableSize ?? .zero,
             commandBuffer: cmd,
             resourceCache: resourceCache,
@@ -294,14 +355,14 @@ public final class MetalRenderer: @MainActor Renderer {
             submission: submission,
             frameUniforms: frameU,
             drawableTexture: drawable.texture,
-            depthTexture: rpd.depthAttachment.texture,
+            depthTexture: postForwardDepth,
             drawableSize: view?.drawableSize ?? .zero,
             commandBuffer: cmd
         )
 
         if let overlayEncoder = makeDrawableLoadRenderCommandEncoder(
             drawableTexture: drawable.texture,
-            depthTexture: rpd.depthAttachment.texture,
+            depthTexture: postForwardDepth,
             commandBuffer: cmd
         ) {
             drawViewportOverlaysIfNeeded(
