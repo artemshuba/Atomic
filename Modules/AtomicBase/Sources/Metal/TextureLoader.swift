@@ -5,16 +5,80 @@
 //  Created by Artem Shuba on 25/11/2025.
 //
 
+import CoreGraphics
 import Foundation
+import ImageIO
 import MetalKit
+
+public enum TextureLoaderError: Error {
+    case decodeFailed(URL)
+    case textureCreationFailed
+}
 
 public class TextureLoader {
     private let device: MTLDevice
     private let textureLoader: MTKTextureLoader
-    
+
     public init(device: MTLDevice) {
         self.device = device
         self.textureLoader = MTKTextureLoader(device: device)
+    }
+
+    /// Loads an equirectangular HDR (e.g. a `.hdr`/Radiance or OpenEXR file) into a linear
+    /// `rgba16Float` texture, preserving values above 1. `MTKTextureLoader` can't decode
+    /// these, so this goes through ImageIO + an extended-linear float context. Used as an
+    /// optional environment/skybox source; the procedural sky is the default.
+    public func loadEquirectangularEnvironment(from url: URL) throws -> MTLTexture {
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+              let image = CGImageSourceCreateImageAtIndex(source, 0, nil),
+              image.width > 0, image.height > 0,
+              let colorSpace = CGColorSpace(name: CGColorSpace.extendedLinearSRGB) else {
+            throw TextureLoaderError.decodeFailed(url)
+        }
+
+        let width = image.width
+        let height = image.height
+        let componentCount = width * height * 4
+        let bytesPerRow = width * 4 * MemoryLayout<Float>.size
+        // Extended-linear + 32-bit float keeps the HDR range; standard linearSRGB would
+        // clamp highlights to 1.
+        let bitmapInfo = CGImageAlphaInfo.premultipliedLast.rawValue
+            | CGBitmapInfo.floatComponents.rawValue
+            | CGImageByteOrderInfo.order32Little.rawValue
+
+        var floatPixels = [Float](repeating: 0, count: componentCount)
+        let drew = floatPixels.withUnsafeMutableBytes { raw -> Bool in
+            guard let context = CGContext(data: raw.baseAddress, width: width, height: height,
+                                          bitsPerComponent: 32, bytesPerRow: bytesPerRow,
+                                          space: colorSpace, bitmapInfo: bitmapInfo) else {
+                return false
+            }
+            context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+            return true
+        }
+        guard drew else { throw TextureLoaderError.decodeFailed(url) }
+
+        // Radiance can encode inf/NaN; clamp to a finite range and pack to half precision.
+        let maxValue: Float = 65504 // Float16.greatestFiniteMagnitude
+        var halfPixels = [Float16](repeating: 0, count: componentCount)
+        for i in 0..<componentCount {
+            let v = floatPixels[i]
+            halfPixels[i] = Float16(v.isFinite ? min(max(v, 0), maxValue) : maxValue)
+        }
+
+        let descriptor = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: .rgba16Float, width: width, height: height, mipmapped: false)
+        descriptor.usage = [.shaderRead]
+        descriptor.storageMode = .shared
+        guard let texture = device.makeTexture(descriptor: descriptor) else {
+            throw TextureLoaderError.textureCreationFailed
+        }
+        halfPixels.withUnsafeBytes { raw in
+            texture.replace(region: MTLRegionMake2D(0, 0, width, height), mipmapLevel: 0,
+                            withBytes: raw.baseAddress!,
+                            bytesPerRow: width * 4 * MemoryLayout<Float16>.size)
+        }
+        return texture
     }
     
     public func loadTexture(from url: URL, colorEncoding: ColorEncoding = .sRGB) throws -> MTLTexture {

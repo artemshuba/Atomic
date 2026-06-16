@@ -45,6 +45,7 @@ struct GPUSkyUniforms {
     var groundColor: SIMD4<Float>      // linear rgb
     var sunDirection: SIMD4<Float>     // xyz = normalized direction toward sun, w = glow exponent
     var sunColor: SIMD4<Float>         // rgb linear, w = intensity
+    var environment: SIMD4<Float>      // x = sample equirect texture (0/1), y = intensity
 }
 
 struct GPUDownsampleUniforms {

@@ -410,6 +410,7 @@ struct SkyUniforms {
     float4 groundColor;      // linear rgb
     float4 sunDirection;     // xyz = normalized direction toward sun, w = glow exponent
     float4 sunColor;         // rgb linear, w = intensity
+    float4 environment;      // x = sample equirect texture (0/1), y = intensity
 };
 
 struct SkyOut {
@@ -433,11 +434,21 @@ vertex SkyOut v_sky(uint vertexID [[vertex_id]]) {
 
 fragment float4 f_sky(SkyOut in [[stage_in]],
                       constant FrameUniforms& frame [[buffer(0)]],
-                      constant SkyUniforms& sky [[buffer(1)]]) {
+                      constant SkyUniforms& sky [[buffer(1)]],
+                      texture2d<float> environmentTexture [[texture(0)]]) {
     // Reconstruct the world-space view ray for this pixel from its NDC position.
     float4 farPoint = sky.inverseViewProj * float4(in.ndc, 1.0, 1.0);
     farPoint /= farPoint.w;
     float3 dir = normalize(farPoint.xyz - sky.cameraPosition.xyz);
+
+    // Equirectangular HDR environment, if one is bound.
+    if (sky.environment.x > 0.5) {
+        constexpr sampler envSampler(coord::normalized, address::repeat, filter::linear);
+        float u = atan2(dir.z, dir.x) * (0.5 / pi) + 0.5;
+        float v = acos(clamp(dir.y, -1.0, 1.0)) / pi;
+        float3 envColor = environmentTexture.sample(envSampler, float2(u, v)).rgb * sky.environment.y;
+        return float4(apply_view_transform(envColor, frame), 1.0);
+    }
 
     // Vertical gradient: ground below the horizon, horizon->zenith above it.
     float up = dir.y;

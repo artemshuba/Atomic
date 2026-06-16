@@ -26,6 +26,10 @@ public final class MetalRenderer: @MainActor Renderer {
     public var viewportGrid: RendererViewportGridSettings?
     public var viewportOverlays: RendererViewportOverlaySettings?
     public var objectOutlines: RendererObjectOutlineSettings?
+    /// Optional equirectangular HDR environment. When set, it replaces the procedural sky
+    /// as the background (load via `TextureLoader.loadEquirectangularEnvironment`).
+    public var environmentTexture: MTLTexture?
+    public var environmentIntensity: Float = 1.0
     public var shadowSettings: RendererShadowSettings {
         didSet {
             let previousMapSize = oldValue.mapSize
@@ -52,6 +56,7 @@ public final class MetalRenderer: @MainActor Renderer {
     private var viewportGridPipeline: MTLRenderPipelineState?
     private var viewportIconPipeline: MTLRenderPipelineState?
     private var skyboxPipeline: MTLRenderPipelineState?
+    private var dummyEnvironmentTexture: MTLTexture?
     private var downsamplePipeline: MTLRenderPipelineState?
     /// Single-sample depth resolved from the MSAA forward pass, so the post-resolve passes
     /// (selection mask/outline, wire, overlays) keep their single-sample pipelines and depth.
@@ -613,7 +618,9 @@ public final class MetalRenderer: @MainActor Renderer {
             horizonColor: SIMD4<Float>(horizon.x, horizon.y, horizon.z, 1),
             groundColor: SIMD4<Float>(ground.x, ground.y, ground.z, 1),
             sunDirection: SIMD4<Float>(sunDir.x, sunDir.y, sunDir.z, sky.sunGlowExponent),
-            sunColor: SIMD4<Float>(sun.x, sun.y, sun.z, sky.sunIntensity)
+            sunColor: SIMD4<Float>(sun.x, sun.y, sun.z, sky.sunIntensity),
+            // An equirect HDR, when set, replaces the gradient (procedural stays the default).
+            environment: SIMD4<Float>(environmentTexture != nil ? 1 : 0, environmentIntensity, 0, 0)
         )
 
         encoder.setRenderPipelineState(skyboxPipeline)
@@ -621,7 +628,24 @@ public final class MetalRenderer: @MainActor Renderer {
         encoder.setCullMode(.none)
         encoder.setFragmentBytes(&frame, length: MemoryLayout<GPUFrameUniforms>.stride, index: 0)
         encoder.setFragmentBytes(&uniforms, length: MemoryLayout<GPUSkyUniforms>.stride, index: 1)
+        // texture(0) must always be bound even on the procedural path; the shader gates use.
+        encoder.setFragmentTexture(environmentTexture ?? placeholderEnvironmentTexture(), index: 0)
         encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
+    }
+
+    /// 1×1 fallback so the sky pipeline always has a texture bound; the shader ignores it
+    /// unless an environment is active.
+    private func placeholderEnvironmentTexture() -> MTLTexture? {
+        if let dummyEnvironmentTexture { return dummyEnvironmentTexture }
+        let descriptor = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: .rgba16Float, width: 1, height: 1, mipmapped: false)
+        descriptor.usage = [.shaderRead]
+        let texture = device.makeTexture(descriptor: descriptor)
+        var pixel: [Float16] = [0, 0, 0, 1]
+        texture?.replace(region: MTLRegionMake2D(0, 0, 1, 1), mipmapLevel: 0,
+                         withBytes: &pixel, bytesPerRow: 4 * MemoryLayout<Float16>.size)
+        dummyEnvironmentTexture = texture
+        return texture
     }
 
     /// Shared scene forward pass used by both the live view path and the

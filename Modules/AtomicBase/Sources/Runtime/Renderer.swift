@@ -341,6 +341,8 @@ public protocol Renderer: AnyObject {
     var viewportGrid: RendererViewportGridSettings? { get set }
     var viewportOverlays: RendererViewportOverlaySettings? { get set }
     var objectOutlines: RendererObjectOutlineSettings? { get set }
+    var environmentTexture: MTLTexture? { get set }
+    var environmentIntensity: Float { get set }
     var stats: RendererStats { get }
     
     func attachTo(view: MTKView) throws
@@ -400,6 +402,16 @@ public extension Renderer {
 
     var objectOutlines: RendererObjectOutlineSettings? {
         get { nil }
+        set {}
+    }
+
+    var environmentTexture: MTLTexture? {
+        get { nil }
+        set {}
+    }
+
+    var environmentIntensity: Float {
+        get { 1 }
         set {}
     }
 
