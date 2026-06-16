@@ -581,7 +581,7 @@ public final class MetalRenderer: @MainActor Renderer {
                 shadowSettings.bias,
                 shadowSettings.slopeBias
             ),
-            shadowParameters: SIMD4<Float>(shadowSettings.strength, 0, 0, 0)
+            shadowParameters: SIMD4<Float>(shadowSettings.strength, shadowSettings.softness, 0, 0)
         )
     }
 

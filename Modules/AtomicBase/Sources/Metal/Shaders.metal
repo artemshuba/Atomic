@@ -334,6 +334,23 @@ float3 fresnel_schlick(float cosTheta, float3 F0) {
     return F0 + (1.0 - F0) * pow(clamped, 5.0);
 }
 
+// 16-sample Poisson disk for soft-shadow PCF: smooth penumbra at a fixed tap count.
+constant float2 shadowPoissonDisk[16] = {
+    float2(-0.942016, -0.399062), float2( 0.945586, -0.768907),
+    float2(-0.094184, -0.929389), float2( 0.344959,  0.293878),
+    float2(-0.915886,  0.457714), float2(-0.815442, -0.879125),
+    float2(-0.382775,  0.276768), float2( 0.974844,  0.756484),
+    float2( 0.443233, -0.975116), float2( 0.537430, -0.473734),
+    float2(-0.264969, -0.418930), float2( 0.791975,  0.190902),
+    float2(-0.241888,  0.997065), float2(-0.814100,  0.914376),
+    float2( 0.199841,  0.786414), float2( 0.143832, -0.141008)
+};
+
+// Per-pixel rotation angle (interleaved gradient noise) so the disk dithers instead of bands.
+float shadow_rotation_noise(float2 p) {
+    return fract(52.9829189 * fract(dot(p, float2(0.06711056, 0.00583715))));
+}
+
 float sample_directional_shadow(float4 shadowPosition,
                                 depth2d<float> shadowTexture,
                                 sampler shadowSampler,
@@ -365,14 +382,21 @@ float sample_directional_shadow(float4 shadowPosition,
     float depthBias = frame.shadowOptions.z + frame.shadowOptions.w * slopeFactor;
     float compareDepth = projected.z - depthBias;
 
-    for (int y = -1; y <= 1; ++y) {
-        for (int x = -1; x <= 1; ++x) {
-            float2 offset = float2((float)x, (float)y) * texelSize;
-            visibility += shadowTexture.sample_compare(shadowSampler, uv + offset, compareDepth);
-        }
+    // Soft PCF: a Poisson disk whose radius is `softness` texels, rotated per pixel so the
+    // penumbra dithers smoothly instead of banding. softness=0 falls back to ~half a texel.
+    float softnessTexels = max(frame.shadowParameters.y, 0.0);
+    float radius = max(softnessTexels, 0.5) * texelSize;
+    float angle = shadow_rotation_noise(uv / texelSize) * 6.2831853;
+    float cosA = cos(angle);
+    float sinA = sin(angle);
+    float2x2 rotation = float2x2(cosA, -sinA, sinA, cosA);
+
+    for (int i = 0; i < 16; ++i) {
+        float2 offset = (rotation * shadowPoissonDisk[i]) * radius;
+        visibility += shadowTexture.sample_compare(shadowSampler, uv + offset, compareDepth);
     }
 
-    visibility /= 9.0;
+    visibility /= 16.0;
     return mix(1.0 - saturate(frame.shadowParameters.x), 1.0, visibility);
 }
 

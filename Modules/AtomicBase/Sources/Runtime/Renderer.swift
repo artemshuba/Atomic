@@ -51,7 +51,8 @@ public enum RendererQualityPreset: String, CaseIterable, Sendable, Equatable {
                     mapSize: 1024,
                     bias: 0.003,
                     slopeBias: 0.0025,
-                    strength: 0.85
+                    strength: 0.85,
+                    softness: 3
                 )
             )
         case .balanced:
@@ -65,7 +66,8 @@ public enum RendererQualityPreset: String, CaseIterable, Sendable, Equatable {
                     mapSize: 4096,
                     bias: 0.001,
                     slopeBias: 0.0015,
-                    strength: 0.85
+                    strength: 0.85,
+                    softness: 8
                 )
             )
         }
@@ -78,19 +80,25 @@ public struct RendererShadowSettings: Equatable, Sendable {
     public var bias: Float
     public var slopeBias: Float
     public var strength: Float
+    /// PCF kernel radius in shadow-map texels — the softness of the penumbra. 0 is a hard
+    /// edge; larger values spread the soft falloff. Sampled as a fixed-tap Poisson disk, so
+    /// cost is constant regardless of radius.
+    public var softness: Float
 
     public init(
         isEnabled: Bool = true,
         mapSize: Int = 2048,
         bias: Float = 0.0015,
         slopeBias: Float = 0.002,
-        strength: Float = 0.85
+        strength: Float = 0.85,
+        softness: Float = 6
     ) {
         self.isEnabled = isEnabled
         self.mapSize = Self.clampedMapSize(mapSize)
         self.bias = max(0, min(0.05, bias))
         self.slopeBias = max(0, min(0.05, slopeBias))
         self.strength = max(0, min(1, strength))
+        self.softness = max(0, min(16, softness))
     }
 
     public func sanitized() -> RendererShadowSettings {
@@ -99,7 +107,8 @@ public struct RendererShadowSettings: Equatable, Sendable {
             mapSize: mapSize,
             bias: bias,
             slopeBias: slopeBias,
-            strength: strength
+            strength: strength,
+            softness: softness
         )
     }
 
