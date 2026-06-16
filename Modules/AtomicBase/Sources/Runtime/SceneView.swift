@@ -89,7 +89,30 @@ private extension SceneMetalContainerView {
             let now = CACurrentMediaTime()
             let deltaTime = Float(now - lastFrameTime)
             lastFrameTime = now
+            // Report the chrome the view extends under (when the host uses `.ignoresSafeArea`)
+            // so the camera frames content within the visible region. Cheap to set each frame:
+            // the render loop ignores it unless it changed.
+            runtime.renderLoop.viewportSafeAreaInsets = Self.viewportSafeAreaInsets(of: view)
             runtime.renderLoop.tick(deltaTime)
+        }
+
+        /// The view's safe-area insets converted from points into the drawable's pixel space,
+        /// matching `RenderLoop.drawableSize`.
+        private static func viewportSafeAreaInsets(of view: MTKView) -> ViewportSafeAreaInsets {
+            let bounds = view.bounds
+            let drawable = view.drawableSize
+            guard bounds.width > 0, bounds.height > 0,
+                  drawable.width > 0, drawable.height > 0 else {
+                return .zero
+            }
+
+            let scaleX = Float(drawable.width / bounds.width)
+            let scaleY = Float(drawable.height / bounds.height)
+            let insets = view.safeAreaInsets
+            return ViewportSafeAreaInsets(top: Float(insets.top) * scaleY,
+                                          left: Float(insets.left) * scaleX,
+                                          bottom: Float(insets.bottom) * scaleY,
+                                          right: Float(insets.right) * scaleX)
         }
     }
 }

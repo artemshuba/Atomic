@@ -22,18 +22,33 @@ public struct CameraProjection: Equatable {
         didSet { sanitize() }
     }
 
+    /// Optical-center shift of the projection, in clip/NDC units (each axis spans -1...1
+    /// across the drawable). The default `.zero` is a symmetric frustum. A non-zero offset
+    /// builds an asymmetric frustum so on-axis content lands off the drawable center —
+    /// used to keep content centered within a safe area when panels overlap the viewport.
+    /// It only shifts where the frustum points; the full drawable still renders (no clipping).
+    public var principalPointOffset: SIMD2<Float> = .zero {
+        didSet { sanitize() }
+    }
+
     public var fieldOfViewYDegrees: Float {
         get { fieldOfViewYRadians * 180.0 / .pi }
         set { fieldOfViewYRadians = newValue * .pi / 180.0 }
     }
 
     public var matrix: Matrix4x4 {
-        Matrix4x4.perspective(
+        var result = Matrix4x4.perspective(
             fovY: fieldOfViewYRadians,
             aspect: aspectRatio,
             near: nearClip,
             far: farClip
         )
+        // Asymmetric frustum: a point on the view axis projects to ndc = -offset, so this
+        // shifts the optical center without scaling or clipping. (m[2] = row 0, col 2;
+        // m[6] = row 1, col 2 — matching Matrix4x4's row-major layout.)
+        result.m[2] = principalPointOffset.x
+        result.m[6] = principalPointOffset.y
+        return result
     }
 
     public init(
@@ -87,6 +102,10 @@ public struct CameraProjection: Equatable {
 
         if !farClip.isFinite || farClip <= nearClip {
             farClip = max(nearClip + 0.001, Self.defaultFarClip)
+        }
+
+        if !principalPointOffset.x.isFinite || !principalPointOffset.y.isFinite {
+            principalPointOffset = .zero
         }
     }
 }

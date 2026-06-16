@@ -14,6 +14,39 @@ final class CameraFoundationTests: XCTestCase {
         XCTAssertEqual(projection.matrix.m[0], 1 / projection.aspectRatio, accuracy: 0.001)
     }
 
+    func testPrincipalPointOffsetDefaultsToSymmetricFrustum() {
+        let projection = CameraProjection()
+        XCTAssertEqual(projection.principalPointOffset, .zero)
+
+        // With no offset, a point on the view axis projects to the drawable center.
+        let clip = projection.matrix * Vector4(0, 0, -5, 1)
+        XCTAssertEqual(clip.x / clip.w, 0, accuracy: 0.0001)
+        XCTAssertEqual(clip.y / clip.w, 0, accuracy: 0.0001)
+    }
+
+    func testPrincipalPointOffsetShiftsOpticalCenterWithoutScaling() {
+        var projection = CameraProjection(fieldOfViewYDegrees: 60, aspectRatio: 1.5, nearClip: 0.1, farClip: 100)
+        let symmetricScaleX = projection.matrix.m[0]
+        let symmetricScaleY = projection.matrix.m[5]
+
+        projection.principalPointOffset = SIMD2<Float>(0.2, -0.3)
+
+        // The frustum scale is unchanged — the offset only moves the center, never zooms.
+        XCTAssertEqual(projection.matrix.m[0], symmetricScaleX, accuracy: 0.0001)
+        XCTAssertEqual(projection.matrix.m[5], symmetricScaleY, accuracy: 0.0001)
+
+        // A point on the view axis now projects to ndc = -offset.
+        let clip = projection.matrix * Vector4(0, 0, -5, 1)
+        XCTAssertEqual(clip.x / clip.w, -0.2, accuracy: 0.0001)
+        XCTAssertEqual(clip.y / clip.w, 0.3, accuracy: 0.0001)
+    }
+
+    func testPrincipalPointOffsetSanitizesNonFinite() {
+        var projection = CameraProjection()
+        projection.principalPointOffset = SIMD2<Float>(.infinity, .nan)
+        XCTAssertEqual(projection.principalPointOffset, .zero)
+    }
+
     @MainActor
     func testCameraComponentViewMatrixInvertsNodeWorldMatrix() {
         let node = Node(name: "Camera")

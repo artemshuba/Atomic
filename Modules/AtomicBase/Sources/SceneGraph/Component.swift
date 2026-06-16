@@ -106,6 +106,13 @@ public class CameraComponent: Component {
         set { projection.aspectRatio = newValue }
     }
 
+    /// Optical-center shift of the projection in clip/NDC units (see `CameraProjection`).
+    /// `RenderLoop` derives this from the viewport safe-area insets.
+    public var principalPointOffset: SIMD2<Float> {
+        get { projection.principalPointOffset }
+        set { projection.principalPointOffset = newValue }
+    }
+
     public var projectionMatrix: Matrix4x4 {
         projection.matrix
     }

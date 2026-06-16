@@ -8,6 +8,26 @@
 import Foundation
 import OSLog
 
+/// Parts of the drawable covered by host UI (toolbar, sidebars, inspector), in the same
+/// pixel space as the drawable size. The render loop uses these to shift the camera's
+/// optical center so content frames within the *visible* region while still rendering
+/// edge-to-edge under that UI. Default `.zero` means the whole drawable is visible.
+public struct ViewportSafeAreaInsets: Equatable, Sendable {
+    public var top: Float
+    public var left: Float
+    public var bottom: Float
+    public var right: Float
+
+    public static let zero = ViewportSafeAreaInsets()
+
+    public init(top: Float = 0, left: Float = 0, bottom: Float = 0, right: Float = 0) {
+        self.top = top
+        self.left = left
+        self.bottom = bottom
+        self.right = right
+    }
+}
+
 @MainActor
 public final class RenderLoop {
     private static let logger = AtomicLog.logger("RenderLoop")
@@ -31,6 +51,16 @@ public final class RenderLoop {
     
     private var currentDrawableSize: CGSize = .zero
 
+    /// Drawable regions covered by host chrome. Setting this re-frames the camera so
+    /// content stays centered in the visible area (the content itself still renders
+    /// edge-to-edge under the chrome). In the same pixel space as `drawableSize`.
+    public var viewportSafeAreaInsets: ViewportSafeAreaInsets = .zero {
+        didSet {
+            guard oldValue != viewportSafeAreaInsets else { return }
+            applyProjectionLayoutToCameras()
+        }
+    }
+
     /// Most recent drawable size in pixels reported by the host view, or zero
     /// before the first layout. Hosts use this to size offscreen still renders
     /// to match the live viewport.
@@ -41,13 +71,10 @@ public final class RenderLoop {
     public init(renderer: Renderer) {
         self.renderer = renderer
     }
-    
+
     public func updateDrawableSize(to size: CGSize) {
         currentDrawableSize = size
-        if let scene = scene, let cameraNode = scene.activeCamera, let camera = cameraNode.getComponent(CameraComponent.self) {
-            camera.setAspect(width: Float(size.width), height: Float(size.height))
-        }
-        applyDrawableSizeToRenderCamera()
+        applyProjectionLayoutToCameras()
     }
     
     public func setScene(_ scene: Scene) {
@@ -80,13 +107,32 @@ public final class RenderLoop {
         renderer.render(scene: scene, cameraOverride: renderCameraOverride)
     }
 
-    private func applyDrawableSizeToRenderCamera() {
-        guard currentDrawableSize.width > 0,
-              currentDrawableSize.height > 0,
-              let camera = renderCameraOverride?.getComponent(CameraComponent.self) else {
-            return
+    /// Re-applies aspect + safe-area framing to every camera the loop may render through.
+    private func applyProjectionLayoutToCameras() {
+        if let camera = scene?.activeCamera?.getComponent(CameraComponent.self) {
+            applyProjectionLayout(to: camera)
         }
+        applyDrawableSizeToRenderCamera()
+    }
 
+    private func applyDrawableSizeToRenderCamera() {
+        guard let camera = renderCameraOverride?.getComponent(CameraComponent.self) else { return }
+        applyProjectionLayout(to: camera)
+    }
+
+    private func applyProjectionLayout(to camera: CameraComponent) {
+        guard currentDrawableSize.width > 0, currentDrawableSize.height > 0 else { return }
         camera.setAspect(width: Float(currentDrawableSize.width), height: Float(currentDrawableSize.height))
+        camera.principalPointOffset = principalPointOffset(for: currentDrawableSize)
+    }
+
+    /// Clip-space optical-center shift that frames content within the safe area while the
+    /// drawable still renders edge-to-edge. A point on the view axis projects to `-offset`,
+    /// so a wider right inset (e.g. an inspector) pushes content left, into the visible part.
+    private func principalPointOffset(for size: CGSize) -> SIMD2<Float> {
+        guard size.width > 0, size.height > 0 else { return .zero }
+        let x = (viewportSafeAreaInsets.right - viewportSafeAreaInsets.left) / Float(size.width)
+        let y = (viewportSafeAreaInsets.top - viewportSafeAreaInsets.bottom) / Float(size.height)
+        return SIMD2<Float>(x, y)
     }
 }
