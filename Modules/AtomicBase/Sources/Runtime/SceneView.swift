@@ -97,7 +97,9 @@ private extension SceneMetalContainerView {
         }
 
         /// The view's safe-area insets converted from points into the drawable's pixel space,
-        /// matching `RenderLoop.drawableSize`.
+        /// matching `RenderLoop.drawableSize`. `@MainActor`: it reads main-actor view geometry and
+        /// is only ever called from the `MTKViewDelegate` callbacks, which run on the main thread.
+        @MainActor
         private static func viewportSafeAreaInsets(of view: MTKView) -> ViewportSafeAreaInsets {
             let bounds = view.bounds
             let drawable = view.drawableSize
