@@ -2,6 +2,18 @@ import MetalKit
 
 @MainActor
 enum MetalPipelineFactory {
+    /// A compute pipeline for the named kernel function (e.g. the IBL precompute kernels).
+    static func makeComputePipelineState(
+        device: MTLDevice,
+        library: MTLLibrary,
+        function name: String
+    ) throws -> MTLComputePipelineState {
+        guard let function = library.makeFunction(name: name) else {
+            throw MetalRendererError.functionNotFound(name)
+        }
+        return try device.makeComputePipelineState(function: function)
+    }
+
     /// Fullscreen procedural-sky background, drawn in the forward pass before geometry.
     /// Matches the view's colour/depth formats and MSAA sample count.
     static func makeSkyboxPipelineState(

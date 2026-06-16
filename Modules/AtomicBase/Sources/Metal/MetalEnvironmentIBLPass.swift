@@ -1,0 +1,189 @@
+import Metal
+
+/// Image-based lighting precompute (split-sum). Builds, once per loaded HDR environment, the
+/// cubemaps the forward shader samples for indirect light: an environment cubemap (converted
+/// from the equirectangular HDR), a cosine-convolved diffuse irradiance cubemap, and a
+/// roughness-prefiltered specular cubemap. The environment-independent BRDF integration LUT is
+/// built once on first use. All work is GPU compute, cached by source-texture identity, so a
+/// Plan↔Design switch or a new frame never re-runs it.
+@MainActor
+final class MetalEnvironmentIBLPass {
+    private let device: MTLDevice
+
+    private var equirectToCubePipeline: MTLComputePipelineState?
+    private var irradiancePipeline: MTLComputePipelineState?
+    private var prefilterPipeline: MTLComputePipelineState?
+    private var brdfLUTPipeline: MTLComputePipelineState?
+
+    /// Diffuse irradiance cubemap for the current environment, or nil when none is built.
+    private(set) var irradianceTexture: MTLTexture?
+    /// Roughness-prefiltered specular cubemap (mip per roughness) for the current environment.
+    private(set) var prefilteredTexture: MTLTexture?
+    /// Environment-independent split-sum BRDF LUT; built once, then reused.
+    private(set) var brdfLUTTexture: MTLTexture?
+
+    /// Identity of the equirect source the current maps were built from.
+    private var builtSource: ObjectIdentifier?
+
+    private let environmentCubeSize = 256
+    private let irradianceCubeSize = 32
+    private let prefilteredCubeSize = 128
+    private let prefilteredMipCount = 6
+    private let brdfLUTSize = 256
+
+    init(device: MTLDevice) {
+        self.device = device
+    }
+
+    func configure(library: MTLLibrary) throws {
+        equirectToCubePipeline = try MetalPipelineFactory.makeComputePipelineState(
+            device: device, library: library, function: "ibl_equirect_to_cube")
+        irradiancePipeline = try MetalPipelineFactory.makeComputePipelineState(
+            device: device, library: library, function: "ibl_irradiance")
+        prefilterPipeline = try MetalPipelineFactory.makeComputePipelineState(
+            device: device, library: library, function: "ibl_prefilter")
+        brdfLUTPipeline = try MetalPipelineFactory.makeComputePipelineState(
+            device: device, library: library, function: "ibl_brdf_lut")
+    }
+
+    /// Whether a diffuse irradiance map is ready for the forward shader to sample.
+    var hasDiffuseIBL: Bool { irradianceTexture != nil }
+
+    /// Whether the prefiltered specular cube + BRDF LUT are ready for the forward shader.
+    var hasSpecularIBL: Bool { prefilteredTexture != nil && brdfLUTTexture != nil }
+
+    /// Highest mip level of the prefiltered cube (roughness 1.0 maps here).
+    var maxSpecularMip: Float { Float(prefilteredMipCount - 1) }
+
+    /// Rebuilds the IBL maps from `equirect` when the source changed; a no-op if the
+    /// same source already produced the current maps (so this is cheap to call per frame).
+    func build(from equirect: MTLTexture?, commandQueue: MTLCommandQueue) {
+        guard let equirect else {
+            irradianceTexture = nil
+            prefilteredTexture = nil
+            builtSource = nil
+            return
+        }
+
+        let source = ObjectIdentifier(equirect)
+        if builtSource == source, hasDiffuseIBL, hasSpecularIBL { return }
+
+        guard let equirectToCubePipeline,
+              let irradiancePipeline,
+              let prefilterPipeline,
+              let environmentCube = makeCubeTexture(size: environmentCubeSize, mipCount: mipLevels(for: environmentCubeSize)),
+              let irradiance = makeCubeTexture(size: irradianceCubeSize, mipCount: 1),
+              let prefiltered = makeCubeTexture(size: prefilteredCubeSize, mipCount: prefilteredMipCount),
+              let commandBuffer = commandQueue.makeCommandBuffer() else {
+            return
+        }
+
+        // 1) equirectangular HDR -> environment cubemap (mip 0).
+        if let encoder = commandBuffer.makeComputeCommandEncoder() {
+            encoder.setComputePipelineState(equirectToCubePipeline)
+            encoder.setTexture(equirect, index: 0)
+            encoder.setTexture(environmentCube, index: 1)
+            dispatchCubeFaces(encoder, pipeline: equirectToCubePipeline, size: environmentCubeSize)
+            encoder.endEncoding()
+        }
+
+        // 2) generate environment-cube mips (lower mips speed up convolution/prefiltering and
+        //    suppress specular fireflies).
+        if let blit = commandBuffer.makeBlitCommandEncoder() {
+            blit.generateMipmaps(for: environmentCube)
+            blit.endEncoding()
+        }
+
+        // 3) environment cube -> diffuse irradiance cube.
+        if let encoder = commandBuffer.makeComputeCommandEncoder() {
+            encoder.setComputePipelineState(irradiancePipeline)
+            encoder.setTexture(environmentCube, index: 0)
+            encoder.setTexture(irradiance, index: 1)
+            dispatchCubeFaces(encoder, pipeline: irradiancePipeline, size: irradianceCubeSize)
+            encoder.endEncoding()
+        }
+
+        // 4) environment cube -> prefiltered specular cube, one mip per roughness level.
+        if let encoder = commandBuffer.makeComputeCommandEncoder() {
+            encoder.setComputePipelineState(prefilterPipeline)
+            encoder.setTexture(environmentCube, index: 0)
+            encoder.setTexture(prefiltered, index: 1)
+            for mip in 0..<prefilteredMipCount {
+                let mipSize = max(1, prefilteredCubeSize >> mip)
+                var params = GPUIBLPrefilterParams(
+                    roughness: prefilteredMipCount > 1 ? Float(mip) / Float(prefilteredMipCount - 1) : 0,
+                    mipSize: UInt32(mipSize),
+                    mipLevel: UInt32(mip),
+                    envBaseSize: UInt32(environmentCubeSize))
+                encoder.setBytes(&params, length: MemoryLayout<GPUIBLPrefilterParams>.stride, index: 0)
+                dispatchCubeFaces(encoder, pipeline: prefilterPipeline, size: mipSize)
+            }
+            encoder.endEncoding()
+        }
+
+        // 5) BRDF integration LUT — environment-independent, so build it only once.
+        if brdfLUTTexture == nil, let brdfLUTPipeline, let lut = makeBRDFLUTTexture() {
+            if let encoder = commandBuffer.makeComputeCommandEncoder() {
+                encoder.setComputePipelineState(brdfLUTPipeline)
+                encoder.setTexture(lut, index: 0)
+                dispatch2D(encoder, pipeline: brdfLUTPipeline, width: brdfLUTSize, height: brdfLUTSize)
+                encoder.endEncoding()
+            }
+            brdfLUTTexture = lut
+        }
+
+        // One-time per HDR; the simplest correct path is to wait for the maps to be ready.
+        commandBuffer.commit()
+        commandBuffer.waitUntilCompleted()
+
+        irradianceTexture = irradiance
+        prefilteredTexture = prefiltered
+        builtSource = source
+    }
+
+    private func makeCubeTexture(size: Int, mipCount: Int) -> MTLTexture? {
+        let descriptor = MTLTextureDescriptor.textureCubeDescriptor(
+            pixelFormat: .rgba16Float, size: size, mipmapped: mipCount > 1)
+        descriptor.mipmapLevelCount = mipCount
+        descriptor.storageMode = .private
+        // `.renderTarget` lets blit mipmap generation run on the environment cube; the compute
+        // kernels need `.shaderWrite`, and sampling in both compute and the forward pass needs
+        // `.shaderRead`.
+        descriptor.usage = mipCount > 1 ? [.shaderRead, .shaderWrite, .renderTarget] : [.shaderRead, .shaderWrite]
+        return device.makeTexture(descriptor: descriptor)
+    }
+
+    private func makeBRDFLUTTexture() -> MTLTexture? {
+        let descriptor = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: .rg16Float, width: brdfLUTSize, height: brdfLUTSize, mipmapped: false)
+        descriptor.storageMode = .private
+        descriptor.usage = [.shaderRead, .shaderWrite]
+        return device.makeTexture(descriptor: descriptor)
+    }
+
+    private func mipLevels(for size: Int) -> Int {
+        Int(floor(log2(Double(size)))) + 1
+    }
+
+    /// Dispatches a `size × size × 6` grid (one z-slice per cube face).
+    private func dispatchCubeFaces(_ encoder: MTLComputeCommandEncoder,
+                                   pipeline: MTLComputePipelineState,
+                                   size: Int) {
+        let width = pipeline.threadExecutionWidth
+        let height = max(1, pipeline.maxTotalThreadsPerThreadgroup / width)
+        let threadgroup = MTLSize(width: width, height: height, depth: 1)
+        let grid = MTLSize(width: size, height: size, depth: 6)
+        encoder.dispatchThreads(grid, threadsPerThreadgroup: threadgroup)
+    }
+
+    private func dispatch2D(_ encoder: MTLComputeCommandEncoder,
+                            pipeline: MTLComputePipelineState,
+                            width: Int,
+                            height: Int) {
+        let tgWidth = pipeline.threadExecutionWidth
+        let tgHeight = max(1, pipeline.maxTotalThreadsPerThreadgroup / tgWidth)
+        let threadgroup = MTLSize(width: tgWidth, height: tgHeight, depth: 1)
+        encoder.dispatchThreads(MTLSize(width: width, height: height, depth: 1),
+                                threadsPerThreadgroup: threadgroup)
+    }
+}

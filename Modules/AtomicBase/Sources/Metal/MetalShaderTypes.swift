@@ -11,11 +11,21 @@ struct GPUFrameUniforms {
     var shadowViewProj: simd_float4x4
     var shadowOptions: SIMD4<Float>
     var shadowParameters: SIMD4<Float>
+    /// x = diffuse IBL enabled, y = specular IBL enabled, z = max specular mip level, w = IBL intensity.
+    var iblParameters: SIMD4<Float>
 }
 
 struct GPUDrawUniforms {
     var model: simd_float4x4
     var normalMatrix: simd_float3x3
+}
+
+/// Per-mip parameters for the specular prefilter compute kernel (`ibl_prefilter`).
+struct GPUIBLPrefilterParams {
+    var roughness: Float
+    var mipSize: UInt32
+    var mipLevel: UInt32
+    var envBaseSize: UInt32
 }
 
 struct GPUViewportGridVertex {

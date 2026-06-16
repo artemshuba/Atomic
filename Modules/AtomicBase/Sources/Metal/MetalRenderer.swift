@@ -12,6 +12,7 @@ import QuartzCore
 
 public enum MetalRendererError: Error {
     case deviceInitFailed
+    case functionNotFound(String)
 }
 
 @MainActor
@@ -86,6 +87,8 @@ public final class MetalRenderer: @MainActor Renderer {
     private let shadowPass: MetalShadowPass
     private let selectionOutlinePass: MetalSelectionOutlinePass
     private let selectionWirePass: MetalSelectionWirePass
+    private let environmentIBLPass: MetalEnvironmentIBLPass
+    private var dummyEnvironmentCubeTexture: MTLTexture?
     private var frameTiming = MetalFrameTiming()
     private let gpuFrameTime = MetalGPUFrameTimeStore()
     
@@ -112,6 +115,7 @@ public final class MetalRenderer: @MainActor Renderer {
         self.shadowPass = MetalShadowPass(device: device)
         self.selectionOutlinePass = MetalSelectionOutlinePass(device: device)
         self.selectionWirePass = MetalSelectionWirePass(device: device)
+        self.environmentIBLPass = MetalEnvironmentIBLPass(device: device)
     }
 
     public func attachTo(view: MTKView) throws {
@@ -155,6 +159,7 @@ public final class MetalRenderer: @MainActor Renderer {
             colorPixelFormat: configuration.colorPixelFormat
         )
         try shadowPass.configure(library: lib)
+        try environmentIBLPass.configure(library: lib)
         depthState = MetalPipelineFactory.makeDepthState(device: device)
         depthReadOnlyState = MetalPipelineFactory.makeDepthReadOnlyState(device: device)
         depthAlwaysReadOnlyState = MetalPipelineFactory.makeDepthAlwaysReadOnlyState(device: device)
@@ -310,6 +315,9 @@ public final class MetalRenderer: @MainActor Renderer {
         // implies `multisampleForwardPipeline != nil`, so this stays non-optional.
         let forwardPipeline: MTLRenderPipelineState = useMSAA ? (multisampleForwardPipeline ?? pipeline) : pipeline
 
+        // Rebuild the IBL maps if the HDR environment changed (cached, so a no-op otherwise).
+        environmentIBLPass.build(from: environmentTexture, commandQueue: queue)
+
         var frameU = makeFrameUniforms(
             submission: submission,
             viewProjection: vp,
@@ -432,6 +440,8 @@ public final class MetalRenderer: @MainActor Renderer {
         var stats = RendererStats()
         let submission = sceneRenderCollector.collect(scene: scene, camera: camera)
         let shadowFrame = shadowPass.makeFrame(from: submission)
+        // Rebuild the IBL maps if the HDR environment changed (cached, so a no-op otherwise).
+        environmentIBLPass.build(from: environmentTexture, commandQueue: queue)
         var frameU = makeFrameUniforms(
             submission: submission,
             viewProjection: viewProjectionMatrix.metalSIMD,
@@ -586,7 +596,13 @@ public final class MetalRenderer: @MainActor Renderer {
                 shadowSettings.bias,
                 shadowSettings.slopeBias
             ),
-            shadowParameters: SIMD4<Float>(shadowSettings.strength, shadowSettings.softness, 0, 0)
+            shadowParameters: SIMD4<Float>(shadowSettings.strength, shadowSettings.softness, 0, 0),
+            iblParameters: SIMD4<Float>(
+                environmentIBLPass.hasDiffuseIBL ? 1.0 : 0.0,
+                environmentIBLPass.hasSpecularIBL ? 1.0 : 0.0,
+                environmentIBLPass.maxSpecularMip,
+                environmentIntensity
+            )
         )
     }
 
@@ -648,6 +664,26 @@ public final class MetalRenderer: @MainActor Renderer {
         return texture
     }
 
+    /// A 1×1 black cubemap, bound to the IBL texture slots when no HDR environment is
+    /// loaded so the forward shader always has a valid cube to (not) sample.
+    private func placeholderEnvironmentCubeTexture() -> MTLTexture? {
+        if let dummyEnvironmentCubeTexture { return dummyEnvironmentCubeTexture }
+        let descriptor = MTLTextureDescriptor.textureCubeDescriptor(
+            pixelFormat: .rgba16Float, size: 1, mipmapped: false)
+        descriptor.usage = [.shaderRead]
+        descriptor.storageMode = .shared
+        let texture = device.makeTexture(descriptor: descriptor)
+        var pixel: [Float16] = [0, 0, 0, 1]
+        for face in 0..<6 {
+            texture?.replace(region: MTLRegionMake2D(0, 0, 1, 1), mipmapLevel: 0, slice: face,
+                             withBytes: &pixel,
+                             bytesPerRow: 4 * MemoryLayout<Float16>.size,
+                             bytesPerImage: 4 * MemoryLayout<Float16>.size)
+        }
+        dummyEnvironmentCubeTexture = texture
+        return texture
+    }
+
     /// Shared scene forward pass used by both the live view path and the
     /// offscreen still render. Callers add view-only chrome (grid/overlays)
     /// after this returns; the offscreen path adds none.
@@ -673,6 +709,12 @@ public final class MetalRenderer: @MainActor Renderer {
         if let shadowDepthTexture = shadowPass.depthTexture {
             encoder.setFragmentTexture(shadowDepthTexture, index: 3)
         }
+        // IBL textures: diffuse irradiance cube (8), prefiltered specular cube (9), BRDF LUT
+        // (10). Placeholders are bound when no HDR is loaded so the shader always has valid
+        // textures; the iblParameters flags keep it from sampling them in that case.
+        encoder.setFragmentTexture(environmentIBLPass.irradianceTexture ?? placeholderEnvironmentCubeTexture(), index: 8)
+        encoder.setFragmentTexture(environmentIBLPass.prefilteredTexture ?? placeholderEnvironmentCubeTexture(), index: 9)
+        encoder.setFragmentTexture(environmentIBLPass.brdfLUTTexture ?? placeholderEnvironmentTexture(), index: 10)
 
         encoder.setViewport(MTLViewport(
             originX: 0, originY: 0,
