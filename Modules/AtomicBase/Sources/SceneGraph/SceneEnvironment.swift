@@ -1,8 +1,46 @@
 import Foundation
 
+/// A gradient sky drawn behind the scene: `zenith` overhead, `horizon` at eye level,
+/// `ground` below, plus a soft sun glow toward `sunDirection`. Colours are authored in
+/// `colorEncoding` and decoded to linear by the renderer. Cheap, asset-free, and the
+/// default background; a loaded HDR environment can replace it later.
+public struct ProceduralSky: Sendable, Equatable {
+    public var zenithColor: Vector3
+    public var horizonColor: Vector3
+    public var groundColor: Vector3
+    public var colorEncoding: ColorEncoding
+    /// Direction *toward* the sun (need not be normalized).
+    public var sunDirection: Vector3
+    public var sunColor: Vector3
+    public var sunIntensity: Float
+    /// Glow tightness — higher is a smaller, sharper sun disc.
+    public var sunGlowExponent: Float
+
+    public init(
+        zenithColor: Vector3 = Vector3(0.28, 0.48, 0.80),
+        horizonColor: Vector3 = Vector3(0.80, 0.86, 0.92),
+        groundColor: Vector3 = Vector3(0.58, 0.56, 0.52),
+        colorEncoding: ColorEncoding = .sRGB,
+        sunDirection: Vector3 = Vector3(-0.5, 1.0, -0.35),
+        sunColor: Vector3 = Vector3(1.0, 0.95, 0.85),
+        sunIntensity: Float = 0.4,
+        sunGlowExponent: Float = 600
+    ) {
+        self.zenithColor = zenithColor
+        self.horizonColor = horizonColor
+        self.groundColor = groundColor
+        self.colorEncoding = colorEncoding
+        self.sunDirection = sunDirection
+        self.sunColor = sunColor
+        self.sunIntensity = max(0, sunIntensity)
+        self.sunGlowExponent = max(1, sunGlowExponent)
+    }
+}
+
 public enum SceneBackground: Sendable, Equatable {
     case rendererDefault
     case color(Vector3, colorEncoding: ColorEncoding = .sRGB)
+    case proceduralSky(ProceduralSky)
 }
 
 public struct SceneEnvironmentLighting: Sendable, Equatable {

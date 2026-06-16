@@ -2,6 +2,22 @@ import MetalKit
 
 @MainActor
 enum MetalPipelineFactory {
+    /// Fullscreen procedural-sky background, drawn in the forward pass before geometry.
+    /// Matches the view's colour/depth formats and MSAA sample count.
+    static func makeSkyboxPipelineState(
+        device: MTLDevice,
+        library: MTLLibrary,
+        view: MTKView
+    ) throws -> MTLRenderPipelineState {
+        let descriptor = MTLRenderPipelineDescriptor()
+        descriptor.vertexFunction = library.makeFunction(name: "v_sky")
+        descriptor.fragmentFunction = library.makeFunction(name: "f_sky")
+        descriptor.colorAttachments[0].pixelFormat = view.colorPixelFormat
+        descriptor.depthAttachmentPixelFormat = view.depthStencilPixelFormat
+        descriptor.rasterSampleCount = view.sampleCount
+        return try device.makeRenderPipelineState(descriptor: descriptor)
+    }
+
     static func makeForwardPipelineState(
         device: MTLDevice,
         library: MTLLibrary,

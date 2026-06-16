@@ -37,6 +37,16 @@ struct GPUSelectionWireUniforms {
     var color: SIMD4<Float>
 }
 
+struct GPUSkyUniforms {
+    var inverseViewProj: simd_float4x4
+    var cameraPosition: SIMD4<Float>   // xyz
+    var zenithColor: SIMD4<Float>      // linear rgb
+    var horizonColor: SIMD4<Float>     // linear rgb
+    var groundColor: SIMD4<Float>      // linear rgb
+    var sunDirection: SIMD4<Float>     // xyz = normalized direction toward sun, w = glow exponent
+    var sunColor: SIMD4<Float>         // rgb linear, w = intensity
+}
+
 struct GPUDownsampleUniforms {
     var sourceTexelSize: SIMD2<Float>
     var factor: UInt32

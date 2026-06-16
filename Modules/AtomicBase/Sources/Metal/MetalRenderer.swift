@@ -51,6 +51,7 @@ public final class MetalRenderer: @MainActor Renderer {
     private var multisampleForwardPipeline: MTLRenderPipelineState?
     private var viewportGridPipeline: MTLRenderPipelineState?
     private var viewportIconPipeline: MTLRenderPipelineState?
+    private var skyboxPipeline: MTLRenderPipelineState?
     private var downsamplePipeline: MTLRenderPipelineState?
     /// Single-sample depth resolved from the MSAA forward pass, so the post-resolve passes
     /// (selection mask/outline, wire, overlays) keep their single-sample pipelines and depth.
@@ -120,6 +121,7 @@ public final class MetalRenderer: @MainActor Renderer {
             ? try MetalPipelineFactory.makeForwardPipelineState(device: device, library: lib, view: view)
             : nil
         viewportGridPipeline = try MetalPipelineFactory.makeViewportGridPipelineState(device: device, library: lib, view: view)
+        skyboxPipeline = try MetalPipelineFactory.makeSkyboxPipelineState(device: device, library: lib, view: view)
         viewportIconPipeline = try MetalPipelineFactory.makeViewportIconPipelineState(device: device, library: lib, view: view)
         try selectionOutlinePass.configure(library: lib, view: view)
         try selectionWirePass.configure(library: lib, view: view)
@@ -326,6 +328,14 @@ public final class MetalRenderer: @MainActor Renderer {
             cmd.commit()
             return
         }
+
+        // The procedural sky fills the background before geometry (depth writes off), so the
+        // scene draws over it where it exists and the sky shows through everywhere else.
+        drawSkyIfNeeded(environment: submission.environment,
+                        frameUniforms: frameU,
+                        viewProjection: viewProjectionMatrix,
+                        cameraPosition: cameraPosition,
+                        encoder: enc)
 
         encodeForwardPass(
             submission: submission,
@@ -573,6 +583,45 @@ public final class MetalRenderer: @MainActor Renderer {
             ),
             shadowParameters: SIMD4<Float>(shadowSettings.strength, 0, 0, 0)
         )
+    }
+
+    /// Draws the procedural gradient sky as a fullscreen triangle at the start of the forward
+    /// pass. Depth writes are off (read-only "always" state), so scene geometry drawn after it
+    /// overwrites the sky wherever it exists. No-op for other background modes.
+    private func drawSkyIfNeeded(environment: SceneEnvironment,
+                                 frameUniforms: GPUFrameUniforms,
+                                 viewProjection: Matrix4x4,
+                                 cameraPosition: Vector3,
+                                 encoder: MTLRenderCommandEncoder) {
+        guard case let .proceduralSky(sky) = environment.background,
+              let skyboxPipeline,
+              let depthAlwaysReadOnlyState else {
+            return
+        }
+
+        let zenith = sky.colorEncoding.decodeToLinear(sky.zenithColor)
+        let horizon = sky.colorEncoding.decodeToLinear(sky.horizonColor)
+        let ground = sky.colorEncoding.decodeToLinear(sky.groundColor)
+        let sun = sky.colorEncoding.decodeToLinear(sky.sunColor)
+        let sunDir = sky.sunDirection.normalized()
+
+        var frame = frameUniforms
+        var uniforms = GPUSkyUniforms(
+            inverseViewProj: viewProjection.inverse.metalSIMD,
+            cameraPosition: SIMD4<Float>(cameraPosition.x, cameraPosition.y, cameraPosition.z, 1),
+            zenithColor: SIMD4<Float>(zenith.x, zenith.y, zenith.z, 1),
+            horizonColor: SIMD4<Float>(horizon.x, horizon.y, horizon.z, 1),
+            groundColor: SIMD4<Float>(ground.x, ground.y, ground.z, 1),
+            sunDirection: SIMD4<Float>(sunDir.x, sunDir.y, sunDir.z, sky.sunGlowExponent),
+            sunColor: SIMD4<Float>(sun.x, sun.y, sun.z, sky.sunIntensity)
+        )
+
+        encoder.setRenderPipelineState(skyboxPipeline)
+        encoder.setDepthStencilState(depthAlwaysReadOnlyState)
+        encoder.setCullMode(.none)
+        encoder.setFragmentBytes(&frame, length: MemoryLayout<GPUFrameUniforms>.stride, index: 0)
+        encoder.setFragmentBytes(&uniforms, length: MemoryLayout<GPUSkyUniforms>.stride, index: 1)
+        encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
     }
 
     /// Shared scene forward pass used by both the live view path and the
@@ -1245,6 +1294,16 @@ public final class MetalRenderer: @MainActor Renderer {
             return configuration.clearColor
         case .color(let color, let colorEncoding):
             let linearColor = colorEncoding.decodeToLinear(color)
+            return MTLClearColor(
+                red: Double(linearColor.x),
+                green: Double(linearColor.y),
+                blue: Double(linearColor.z),
+                alpha: 1
+            )
+        case .proceduralSky(let sky):
+            // The sky fullscreen pass overwrites every pixel, so this clear is only a fallback;
+            // use the horizon tone so any uncovered pixel blends in.
+            let linearColor = sky.colorEncoding.decodeToLinear(sky.horizonColor)
             return MTLClearColor(
                 red: Double(linearColor.x),
                 green: Double(linearColor.y),
