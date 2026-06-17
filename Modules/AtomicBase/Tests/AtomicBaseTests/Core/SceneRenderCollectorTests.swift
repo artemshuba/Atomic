@@ -91,6 +91,21 @@ final class SceneRenderCollectorTests: XCTestCase {
     }
 
     @MainActor
+    func testBackgroundRenderLayerIsPreservedAndSortedBeforeMainItems() throws {
+        let scene = Scene()
+        let cameraNode = scene.addCamera(position: Vector3(0, 0, 8), lookAt: Vector3(0, 0, 0), fov: 90, far: 20)
+        let camera = try XCTUnwrap(cameraNode.getComponent(CameraComponent.self))
+
+        scene.addMesh(name: "Main", mesh: Primitives.cube(), position: Vector3(-1, 0, 0))
+        scene.addMesh(name: "Background", mesh: Primitives.plane(), renderLayer: .background)
+
+        let submission = SceneRenderCollector(renderItemSortMode: .byRenderState).collect(scene: scene, camera: camera)
+
+        XCTAssertEqual(submission.renderItems.map(\.node.name), ["Background", "Main"])
+        XCTAssertEqual(submission.renderItems.map(\.renderLayer), [.background, .main])
+    }
+
+    @MainActor
     func testCollectsSceneEnvironment() throws {
         let scene = Scene(environment: SceneEnvironment(
             background: .color(Vector3(0.1, 0.2, 0.3), colorEncoding: .linear),

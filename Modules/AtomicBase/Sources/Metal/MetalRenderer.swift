@@ -72,7 +72,6 @@ public final class MetalRenderer: @MainActor Renderer {
     private var resolvedDepthTexture: MTLTexture?
     private var depthState: MTLDepthStencilState?
     private var depthReadOnlyState: MTLDepthStencilState?
-    private var viewportGridDepthState: MTLDepthStencilState?
     private var depthAlwaysReadOnlyState: MTLDepthStencilState?
     private var defaultSamplerState: MTLSamplerState?
     private var shadowSamplerState: MTLSamplerState?
@@ -196,7 +195,6 @@ public final class MetalRenderer: @MainActor Renderer {
         try environmentIBLPass.configure(library: lib)
         depthState = MetalPipelineFactory.makeDepthState(device: device)
         depthReadOnlyState = MetalPipelineFactory.makeDepthReadOnlyState(device: device)
-        viewportGridDepthState = MetalPipelineFactory.makeDepthStrictReadOnlyState(device: device)
         depthAlwaysReadOnlyState = MetalPipelineFactory.makeDepthAlwaysReadOnlyState(device: device)
         defaultSamplerState = MetalPipelineFactory.makeDefaultSamplerState(device: device)
         shadowSamplerState = MetalPipelineFactory.makeShadowSamplerState(device: device)
@@ -404,10 +402,10 @@ public final class MetalRenderer: @MainActor Renderer {
             frameUniforms: &frameU,
             pipeline: forwardPipeline,
             viewportSize: view?.drawableSize ?? .zero,
+            drawsViewportGrid: true,
             encoder: enc,
             stats: &frameStats
         )
-        drawViewportGridIfNeeded(frameUniforms: frameU, encoder: enc)
         enc.endEncoding()
 
         selectionOutlinePass.render(
@@ -542,6 +540,7 @@ public final class MetalRenderer: @MainActor Renderer {
             frameUniforms: &frameU,
             pipeline: pipeline,
             viewportSize: CGSize(width: renderWidth, height: renderHeight),
+            drawsViewportGrid: false,
             encoder: forwardEncoder,
             stats: &stats
         )
@@ -814,11 +813,11 @@ public final class MetalRenderer: @MainActor Renderer {
         frameUniforms: inout GPUFrameUniforms,
         pipeline: MTLRenderPipelineState,
         viewportSize: CGSize,
+        drawsViewportGrid: Bool,
         encoder: MTLRenderCommandEncoder,
         stats: inout RendererStats
     ) {
         encoder.setRenderPipelineState(pipeline)
-        encoder.setDepthStencilState(depthState)
         encoder.setFrontFacing(.counterClockwise)
         encoder.setCullMode(.back)
 
@@ -866,7 +865,30 @@ public final class MetalRenderer: @MainActor Renderer {
             }
         }
 
-        for item in submission.renderItems {
+        let backgroundItems = submission.renderItems.filter { $0.renderLayer == .background }
+        let mainItems = submission.renderItems.filter { $0.renderLayer == .main }
+
+        if !backgroundItems.isEmpty {
+            // Background helpers are color underlays. They receive lighting/shadows but do not
+            // claim depth, so regular scene geometry can be coplanar without fighting them.
+            encoder.setDepthStencilState(depthAlwaysReadOnlyState)
+            drawRenderItems(backgroundItems, encoder: encoder, stats: &stats)
+        }
+
+        if drawsViewportGrid {
+            drawViewportGridIfNeeded(frameUniforms: frameUniforms, encoder: encoder)
+        }
+
+        if !mainItems.isEmpty {
+            encoder.setDepthStencilState(depthState)
+            drawRenderItems(mainItems, encoder: encoder, stats: &stats)
+        }
+    }
+
+    private func drawRenderItems(_ items: [RenderItem],
+                                 encoder: MTLRenderCommandEncoder,
+                                 stats: inout RendererStats) {
+        for item in items {
             drawMesh(item: item, encoder: encoder, stats: &stats)
         }
     }
@@ -940,7 +962,10 @@ public final class MetalRenderer: @MainActor Renderer {
         var frameUniforms = frameUniforms
         var gridUniforms = viewportGridUniforms(for: settings)
         encoder.setRenderPipelineState(viewportGridPlanePipeline)
-        encoder.setDepthStencilState(viewportGridDepthState ?? depthReadOnlyState)
+        // The viewport grid is an underlay between background surfaces and regular scene geometry.
+        // It never writes depth and does not depth-test against coplanar floors; scene geometry
+        // drawn after it owns those pixels.
+        encoder.setDepthStencilState(depthAlwaysReadOnlyState)
         encoder.setCullMode(.none)
         encoder.setTriangleFillMode(.fill)
         encoder.setVertexBuffer(viewportGridPlaneVertexBuffer, offset: 0, index: 0)

@@ -25,6 +25,13 @@ extension Component {
     public func update(deltaTime: Float) {}
 }
 
+public enum MeshRenderLayer: Int, Sendable, Equatable {
+    /// Editor/background surfaces rendered before viewport helpers and regular scene geometry.
+    case background
+    /// Regular scene geometry rendered over background surfaces and viewport helpers.
+    case main
+}
+
 public class MeshComponent: Component {
     public weak var node: Node?
     public var mesh: Mesh {
@@ -37,6 +44,7 @@ public class MeshComponent: Component {
     }
     public var material: Material? // Will be defined later
     public var isSelectable: Bool
+    public var renderLayer: MeshRenderLayer
     /// Whether this mesh casts shadows. Receivers that never cast — large ground planes, floor
     /// slabs — should set this `false`: they still *receive* shadows (the forward pass samples the
     /// shadow map for every fragment), but excluding them from the caster set keeps the directional
@@ -70,11 +78,18 @@ public class MeshComponent: Component {
         return worldBounds
     }
     
-    public init(mesh: Mesh, material: Material? = nil, isSelectable: Bool = true, castsShadows: Bool = true) {
+    public init(
+        mesh: Mesh,
+        material: Material? = nil,
+        isSelectable: Bool = true,
+        castsShadows: Bool = true,
+        renderLayer: MeshRenderLayer = .main
+    ) {
         self.mesh = mesh
         self.material = material
         self.isSelectable = isSelectable
         self.castsShadows = castsShadows
+        self.renderLayer = renderLayer
     }
 }
 

@@ -40,6 +40,25 @@ final class SceneBuilderTests: XCTestCase {
         XCTAssertTrue(node.parent === scene.root)
         XCTAssertNotNil(node.getComponent(MeshComponent.self))
         XCTAssertEqual(node.position.y, 1, accuracy: 0.001)
+        XCTAssertEqual(node.getComponent(MeshComponent.self)?.renderLayer, .main)
+    }
+
+    @MainActor
+    func testAddMeshCanPlaceMeshInBackgroundRenderLayer() throws {
+        let scene = Scene()
+
+        let node = scene.addMesh(
+            name: "Ground",
+            mesh: Primitives.plane(),
+            isSelectable: false,
+            castsShadows: false,
+            renderLayer: .background
+        )
+
+        let meshComponent = try XCTUnwrap(node.getComponent(MeshComponent.self))
+        XCTAssertEqual(meshComponent.renderLayer, .background)
+        XCTAssertFalse(meshComponent.isSelectable)
+        XCTAssertFalse(meshComponent.castsShadows)
     }
 
     @MainActor

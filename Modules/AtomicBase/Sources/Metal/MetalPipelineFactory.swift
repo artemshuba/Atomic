@@ -228,13 +228,6 @@ enum MetalPipelineFactory {
         return device.makeDepthStencilState(descriptor: descriptor)
     }
 
-    static func makeDepthStrictReadOnlyState(device: MTLDevice) -> MTLDepthStencilState? {
-        let descriptor = MTLDepthStencilDescriptor()
-        descriptor.depthCompareFunction = .less
-        descriptor.isDepthWriteEnabled = false
-        return device.makeDepthStencilState(descriptor: descriptor)
-    }
-
     static func makeDepthAlwaysReadOnlyState(device: MTLDevice) -> MTLDepthStencilState? {
         let descriptor = MTLDepthStencilDescriptor()
         descriptor.depthCompareFunction = .always

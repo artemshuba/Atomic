@@ -14,6 +14,7 @@ public struct RenderItem {
     public var normalMatrix: simd_float3x3
     public var worldBounds: AxisAlignedBoundingBox?
     public var traversalIndex: Int
+    public var renderLayer: MeshRenderLayer
 
     public init(
         node: Node,
@@ -22,7 +23,8 @@ public struct RenderItem {
         worldMatrix: Matrix4x4,
         normalMatrix: simd_float3x3,
         worldBounds: AxisAlignedBoundingBox?,
-        traversalIndex: Int = 0
+        traversalIndex: Int = 0,
+        renderLayer: MeshRenderLayer = .main
     ) {
         self.node = node
         self.mesh = mesh
@@ -31,6 +33,7 @@ public struct RenderItem {
         self.normalMatrix = normalMatrix
         self.worldBounds = worldBounds
         self.traversalIndex = traversalIndex
+        self.renderLayer = renderLayer
     }
 }
 
@@ -172,7 +175,8 @@ public final class SceneRenderCollector {
             worldMatrix: node.worldMatrix,
             normalMatrix: node.worldNormalMatrix,
             worldBounds: worldBounds,
-            traversalIndex: submission.shadowItems.count
+            traversalIndex: submission.shadowItems.count,
+            renderLayer: meshComponent.renderLayer
         )
         // Only shadow casters go in shadowItems — receivers (ground planes, floor slabs) are
         // excluded so they don't stretch the directional shadow fit / depth range. They still
@@ -228,6 +232,10 @@ public final class SceneRenderCollector {
     }
 
     private func renderStateSortPrecedes(_ lhs: RenderItem, _ rhs: RenderItem) -> Bool {
+        if lhs.renderLayer != rhs.renderLayer {
+            return lhs.renderLayer.rawValue < rhs.renderLayer.rawValue
+        }
+
         let lhsCullRank = cullRank(for: lhs.material?.cullMode ?? .back)
         let rhsCullRank = cullRank(for: rhs.material?.cullMode ?? .back)
         if lhsCullRank != rhsCullRank {
