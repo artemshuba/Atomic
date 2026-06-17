@@ -1,14 +1,9 @@
-#include <metal_stdlib>
-using namespace metal;
+#include "ShaderCommon.h"
 
-// Image-based lighting precompute (split-sum), extracted from Shaders.metal. These
-// compute kernels run once per loaded HDR to build the environment cubemap, the
-// cosine-convolved diffuse irradiance cube, the GGX-prefiltered specular mip cube, and
-// the one-time BRDF LUT. Helpers here are file-local; `pi` and the GGX distribution are
-// shared with the main shader (SwiftPM links all .metal files into one default.metallib,
-// so a forward declaration resolves at link time) until a common header lands.
-constant float pi = 3.14159265359;
-float distribution_ggx(float NdotH, float roughness); // defined in Shaders.metal
+// Image-based lighting precompute (split-sum), extracted from Shaders.metal. These compute
+// kernels run once per loaded HDR to build the environment cubemap, the cosine-convolved diffuse
+// irradiance cube, the GGX-prefiltered specular mip cube, and the one-time BRDF LUT. Helpers here
+// are file-local; `pi` and the GGX distribution come from ShaderCommon.h.
 
 // Cubemap face + face-local UV in [-1,1] -> world direction (standard Metal/D3D
 // cube convention). Used when *writing* cube faces; hardware sampling by
