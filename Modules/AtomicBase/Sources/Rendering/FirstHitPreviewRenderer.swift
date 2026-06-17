@@ -48,9 +48,11 @@ public struct FirstHitPreviewAccumulator: Sendable, Equatable {
 /// full progressive/path-traced Metal backend exists. It shares the same snapshot/BVH contract.
 public struct FirstHitPreviewRenderer: Sendable {
     public var maximumDimension: Int
+    public var directionalLightAngularRadiusRadians: Float
 
-    public init(maximumDimension: Int = 320) {
+    public init(maximumDimension: Int = 320, directionalLightAngularRadiusRadians: Float = 0.035) {
         self.maximumDimension = max(32, maximumDimension)
+        self.directionalLightAngularRadiusRadians = max(0, directionalLightAngularRadiusRadians)
     }
 
     public func render(snapshot: SceneRenderSnapshot, requestedWidth: Int, requestedHeight: Int) -> RenderedImage {
@@ -83,7 +85,13 @@ public struct FirstHitPreviewRenderer: Sendable {
                 )
                 let color: Vector3
                 if let hit = accelerationStructure.intersect(ray) {
-                    color = shade(hit: hit, snapshot: snapshot, accelerationStructure: accelerationStructure)
+                    color = shade(
+                        hit: hit,
+                        snapshot: snapshot,
+                        accelerationStructure: accelerationStructure,
+                        sampleIndex: 0,
+                        pixelIndex: y * size.width + x
+                    )
                 } else {
                     color = backgroundColor(direction: ray.direction, environment: snapshot.environment)
                 }
@@ -104,7 +112,8 @@ public struct FirstHitPreviewRenderer: Sendable {
         let size = renderSize(requestedWidth: requestedWidth, requestedHeight: requestedHeight)
         accumulator.prepare(width: size.width, height: size.height)
 
-        let jitter = pixelJitter(forSample: accumulator.sampleCount)
+        let sampleIndex = accumulator.sampleCount
+        let jitter = pixelJitter(forSample: sampleIndex)
         var pixels = [UInt8](repeating: 255, count: size.width * size.height * 4)
 
         for y in 0..<size.height {
@@ -118,13 +127,18 @@ public struct FirstHitPreviewRenderer: Sendable {
                     jitter: jitter
                 )
                 let color: Vector3
+                let accumulationIndex = y * size.width + x
                 if let hit = accelerationStructure.intersect(ray) {
-                    color = shade(hit: hit, snapshot: snapshot, accelerationStructure: accelerationStructure)
+                    color = shade(
+                        hit: hit,
+                        snapshot: snapshot,
+                        accelerationStructure: accelerationStructure,
+                        sampleIndex: sampleIndex,
+                        pixelIndex: accumulationIndex
+                    )
                 } else {
                     color = backgroundColor(direction: ray.direction, environment: snapshot.environment)
                 }
-
-                let accumulationIndex = y * size.width + x
                 let averagedColor = accumulator.accumulate(color, at: accumulationIndex)
                 write(color: averagedColor, to: &pixels, x: x, y: y, width: size.width)
             }
@@ -190,14 +204,20 @@ public struct FirstHitPreviewRenderer: Sendable {
     private func shade(
         hit: RenderRayHit,
         snapshot: SceneRenderSnapshot,
-        accelerationStructure: RenderAccelerationStructure
+        accelerationStructure: RenderAccelerationStructure,
+        sampleIndex: Int,
+        pixelIndex: Int
     ) -> Vector3 {
         let base = baseColor(for: hit.material)
         let directionalLight = snapshot.lights.first { $0.type == .directional }
         var color = componentMultiply(base, clampedNonNegative(snapshot.ambientLight))
 
         if let directionalLight, directionalLight.intensity > 0 {
-            let lightDirection = (-directionalLight.direction).normalized()
+            let lightDirection = sampledDirectionalLightDirection(
+                baseDirection: (-directionalLight.direction).normalized(),
+                sampleIndex: sampleIndex,
+                pixelIndex: pixelIndex
+            )
             let visibility = directLightVisibility(
                 from: hit,
                 toward: lightDirection,
@@ -209,6 +229,50 @@ public struct FirstHitPreviewRenderer: Sendable {
         }
 
         return color
+    }
+
+    private func sampledDirectionalLightDirection(
+        baseDirection: Vector3,
+        sampleIndex: Int,
+        pixelIndex: Int
+    ) -> Vector3 {
+        guard sampleIndex > 0, directionalLightAngularRadiusRadians > 0 else {
+            return baseDirection
+        }
+
+        let tangent = perpendicular(to: baseDirection)
+        let bitangent = Vector3.cross(baseDirection, tangent).normalized()
+        let rotation = hash2(pixelIndex)
+        let u = fract(halton(sampleIndex, base: 2) + rotation.x)
+        let v = fract(halton(sampleIndex, base: 3) + rotation.y)
+        let diskRadius = sqrt(u) * tan(directionalLightAngularRadiusRadians)
+        let angle = 2 * Float.pi * v
+        let offset = tangent * (cos(angle) * diskRadius) + bitangent * (sin(angle) * diskRadius)
+        return (baseDirection + offset).normalized()
+    }
+
+    private func perpendicular(to direction: Vector3) -> Vector3 {
+        let reference = abs(direction.y) < 0.9 ? Vector3(0, 1, 0) : Vector3(1, 0, 0)
+        return Vector3.cross(reference, direction).normalized()
+    }
+
+    private func hash2(_ value: Int) -> Vector2 {
+        let seed = UInt32(truncatingIfNeeded: value)
+        return Vector2(
+            hashUnit(seed &* 747_796_405 &+ 2_891_336_453),
+            hashUnit(seed &* 277_803_737 &+ 1_013_904_223)
+        )
+    }
+
+    private func hashUnit(_ value: UInt32) -> Float {
+        var state = value
+        state = ((state >> ((state >> 28) &+ 4)) ^ state) &* 277_803_737
+        state = (state >> 22) ^ state
+        return Float(state) / Float(UInt32.max)
+    }
+
+    private func fract(_ value: Float) -> Float {
+        value - floor(value)
     }
 
     private func directLightVisibility(

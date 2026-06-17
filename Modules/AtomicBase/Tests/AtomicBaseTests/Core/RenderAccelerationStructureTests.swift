@@ -148,6 +148,34 @@ final class RenderAccelerationStructureTests: XCTestCase {
     }
 
     @MainActor
+    func testProgressivePreviewSoftensDirectionalShadowEdge() throws {
+        let renderer = FirstHitPreviewRenderer(maximumDimension: 64, directionalLightAngularRadiusRadians: 0.25)
+        let litPixel = try centerFloorPixel(blockerEnabled: false, renderer: renderer, progressiveSamples: 32)
+        let fullShadowPixel = try centerFloorPixel(
+            blockerEnabled: true,
+            renderer: FirstHitPreviewRenderer(maximumDimension: 64, directionalLightAngularRadiusRadians: 0),
+            progressiveSamples: 32
+        )
+        let softEdgePixel = try centerFloorPixel(
+            blockerEnabled: true,
+            renderer: renderer,
+            progressiveSamples: 32,
+            blockerPosition: Vector3(0.68, 0.35, 0)
+        )
+
+        XCTAssertGreaterThan(
+            Int(softEdgePixel.red),
+            Int(fullShadowPixel.red) + 5,
+            "Expected soft shadow edge to be brighter than the fully blocked hard shadow"
+        )
+        XCTAssertLessThan(
+            Int(softEdgePixel.red),
+            Int(litPixel.red) - 5,
+            "Expected soft shadow edge to stay darker than an unblocked floor sample"
+        )
+    }
+
+    @MainActor
     func testFirstHitPreviewRendererRespondsToDirectionalLightIntensity() throws {
         let dimPixel = try centerFloorPixel(
             blockerEnabled: false,
@@ -182,7 +210,10 @@ final class RenderAccelerationStructureTests: XCTestCase {
         blockerEnabled: Bool,
         ambientLight: Vector3 = Vector3(0, 0, 0),
         directionalLightIntensity: Float = 1,
-        directionalLightColor: Vector3 = Vector3(1, 1, 1)
+        directionalLightColor: Vector3 = Vector3(1, 1, 1),
+        renderer: FirstHitPreviewRenderer = FirstHitPreviewRenderer(maximumDimension: 64),
+        progressiveSamples: Int = 1,
+        blockerPosition: Vector3 = Vector3(0.45, 0.35, 0)
     ) throws -> (red: UInt8, green: UInt8, blue: UInt8) {
         let scene = Scene(environment: SceneEnvironment(
             background: .color(Vector3(0, 0, 0), colorEncoding: .linear),
@@ -208,12 +239,34 @@ final class RenderAccelerationStructureTests: XCTestCase {
                 name: "Blocker",
                 mesh: Primitives.cube(size: 0.5),
                 material: BasicMaterial(color: Vector3(0.2, 0.2, 0.2)),
-                position: Vector3(0.45, 0.35, 0)
+                position: blockerPosition
             )
         }
 
         let snapshot = SceneRenderSnapshot.make(scene: scene, camera: camera)
-        let image = FirstHitPreviewRenderer(maximumDimension: 64).render(snapshot: snapshot, requestedWidth: 64, requestedHeight: 64)
+        let accelerationStructure = RenderAccelerationStructure(snapshot: snapshot)
+        let image: RenderedImage
+        if progressiveSamples <= 1 {
+            image = renderer.render(
+                snapshot: snapshot,
+                accelerationStructure: accelerationStructure,
+                requestedWidth: 64,
+                requestedHeight: 64
+            )
+        } else {
+            var accumulator = FirstHitPreviewAccumulator()
+            var progressiveImage: RenderedImage?
+            for _ in 0..<progressiveSamples {
+                progressiveImage = renderer.renderProgressive(
+                    snapshot: snapshot,
+                    accelerationStructure: accelerationStructure,
+                    requestedWidth: 64,
+                    requestedHeight: 64,
+                    accumulator: &accumulator
+                )
+            }
+            image = try XCTUnwrap(progressiveImage)
+        }
         let center = ((image.height / 2) * image.width + (image.width / 2)) * 4
         return (
             red: image.rgba8Pixels[center],
