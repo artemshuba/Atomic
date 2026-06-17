@@ -57,6 +57,20 @@ final class OrbitCameraRigTests: XCTestCase {
         assertEqual(rig.target, Vector3(-2, 3, 0))
     }
 
+    func testGroundPlanePanMovesTargetHorizontally() {
+        var rig = OrbitCameraRig(
+            target: Vector3(1, 2, 3),
+            distance: 10,
+            yaw: 0,
+            pitch: 0,
+            panSensitivity: 0.1
+        )
+
+        rig.pan(mouseDelta: Vector2(2, 3), mode: .groundPlane)
+
+        assertEqual(rig.target, Vector3(-1, 2, 0))
+    }
+
     @MainActor
     func testOrbitMomentumContinuesAfterMouseRelease() {
         resetInput()
@@ -116,6 +130,46 @@ final class OrbitCameraRigTests: XCTestCase {
         controller.update(deltaTime: 1.0 / 60.0)
 
         XCTAssertLessThan(controller.rig.distance, distanceAfterScroll)
+        resetInput()
+    }
+
+    @MainActor
+    func testAnimatedFocusInterpolatesTarget() {
+        resetInput()
+        let controller = OrbitCameraControllerComponent(
+            rig: OrbitCameraRig(target: .zero, distance: 10),
+            motionSettings: .native,
+            focusAnimationDuration: 0.25
+        )
+        let node = Node(name: "Camera")
+        node.addComponent(controller)
+
+        controller.focus(on: Vector3(10, 0, 0), animated: true)
+        XCTAssertEqual(controller.rig.target.x, 0, accuracy: 0.001)
+
+        controller.update(deltaTime: 1.0 / 60.0)
+        XCTAssertGreaterThan(controller.rig.target.x, 0)
+        XCTAssertLessThan(controller.rig.target.x, 10)
+
+        for _ in 0..<20 {
+            controller.update(deltaTime: 1.0 / 60.0)
+        }
+        XCTAssertEqual(controller.rig.target.x, 10, accuracy: 0.001)
+        resetInput()
+    }
+
+    @MainActor
+    func testImmediateFocusStillUpdatesTargetSynchronously() {
+        resetInput()
+        let controller = OrbitCameraControllerComponent(
+            rig: OrbitCameraRig(target: .zero, distance: 10)
+        )
+        let node = Node(name: "Camera")
+        node.addComponent(controller)
+
+        controller.focus(on: Vector3(2, 3, 4))
+
+        assertEqual(controller.rig.target, Vector3(2, 3, 4))
         resetInput()
     }
 

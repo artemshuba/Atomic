@@ -7,19 +7,31 @@ import AppKit
 public struct InputCaptureView: View {
     private let onSecondaryClick: ((PointerClick) -> Void)?
     private let onPrimaryDrag: ((PointerDrag) -> Bool)?
+    private let onTrackpadPan: ((PointerDrag) -> Bool)?
+    private let onMagnify: ((PointerMagnification) -> Bool)?
+    private let onRotate: ((PointerRotation) -> Bool)?
 
     public init(
         onSecondaryClick: ((PointerClick) -> Void)? = nil,
-        onPrimaryDrag: ((PointerDrag) -> Bool)? = nil
+        onPrimaryDrag: ((PointerDrag) -> Bool)? = nil,
+        onTrackpadPan: ((PointerDrag) -> Bool)? = nil,
+        onMagnify: ((PointerMagnification) -> Bool)? = nil,
+        onRotate: ((PointerRotation) -> Bool)? = nil
     ) {
         self.onSecondaryClick = onSecondaryClick
         self.onPrimaryDrag = onPrimaryDrag
+        self.onTrackpadPan = onTrackpadPan
+        self.onMagnify = onMagnify
+        self.onRotate = onRotate
     }
 
     public var body: some View {
         PlatformInputCaptureView(
             onSecondaryClick: onSecondaryClick,
-            onPrimaryDrag: onPrimaryDrag
+            onPrimaryDrag: onPrimaryDrag,
+            onTrackpadPan: onTrackpadPan,
+            onMagnify: onMagnify,
+            onRotate: onRotate
         )
     }
 }
@@ -28,17 +40,26 @@ public struct InputCaptureView: View {
 private struct PlatformInputCaptureView: NSViewRepresentable {
     let onSecondaryClick: ((PointerClick) -> Void)?
     let onPrimaryDrag: ((PointerDrag) -> Bool)?
+    let onTrackpadPan: ((PointerDrag) -> Bool)?
+    let onMagnify: ((PointerMagnification) -> Bool)?
+    let onRotate: ((PointerRotation) -> Bool)?
 
     func makeNSView(context: Context) -> NSView {
         InputCaptureNSView(
             onSecondaryClick: onSecondaryClick,
-            onPrimaryDrag: onPrimaryDrag
+            onPrimaryDrag: onPrimaryDrag,
+            onTrackpadPan: onTrackpadPan,
+            onMagnify: onMagnify,
+            onRotate: onRotate
         )
     }
 
     func updateNSView(_ nsView: NSView, context: Context) {
         (nsView as? InputCaptureNSView)?.onSecondaryClick = onSecondaryClick
         (nsView as? InputCaptureNSView)?.onPrimaryDrag = onPrimaryDrag
+        (nsView as? InputCaptureNSView)?.onTrackpadPan = onTrackpadPan
+        (nsView as? InputCaptureNSView)?.onMagnify = onMagnify
+        (nsView as? InputCaptureNSView)?.onRotate = onRotate
     }
 }
 
@@ -52,13 +73,22 @@ private final class InputCaptureNSView: NSView {
     private var primaryDragIsCaptured = false
     var onSecondaryClick: ((PointerClick) -> Void)?
     var onPrimaryDrag: ((PointerDrag) -> Bool)?
+    var onTrackpadPan: ((PointerDrag) -> Bool)?
+    var onMagnify: ((PointerMagnification) -> Bool)?
+    var onRotate: ((PointerRotation) -> Bool)?
 
     init(
         onSecondaryClick: ((PointerClick) -> Void)?,
-        onPrimaryDrag: ((PointerDrag) -> Bool)?
+        onPrimaryDrag: ((PointerDrag) -> Bool)?,
+        onTrackpadPan: ((PointerDrag) -> Bool)?,
+        onMagnify: ((PointerMagnification) -> Bool)?,
+        onRotate: ((PointerRotation) -> Bool)?
     ) {
         self.onSecondaryClick = onSecondaryClick
         self.onPrimaryDrag = onPrimaryDrag
+        self.onTrackpadPan = onTrackpadPan
+        self.onMagnify = onMagnify
+        self.onRotate = onRotate
         super.init(frame: .zero)
     }
 
@@ -192,8 +222,62 @@ private final class InputCaptureNSView: NSView {
 
     override func scrollWheel(with event: NSEvent) {
         guard window?.isKeyWindow == true else { return }
-        updatePointerPosition(convert(event.locationInWindow, from: nil))
+        let point = convert(event.locationInWindow, from: nil)
+        updatePointerPosition(point)
+
+        let isTrackpadPan = event.hasPreciseScrollingDeltas
+            && !event.modifierFlags.contains(.command)
+            && !event.modifierFlags.contains(.control)
+            && !event.modifierFlags.contains(.option)
+
+        if isTrackpadPan, let onTrackpadPan {
+            let pointer = pointerPosition(from: point)
+            let wasHandled = onTrackpadPan(PointerDrag(
+                position: pointer.position,
+                viewportSize: pointer.viewportSize,
+                delta: Vector2(Float(-event.scrollingDeltaX), Float(-event.scrollingDeltaY)),
+                phase: .changed
+            ))
+            if wasHandled { return }
+        }
+
         Input.shared.addScrollDelta(Float(event.scrollingDeltaY))
+    }
+
+    override func magnify(with event: NSEvent) {
+        guard window?.isKeyWindow == true else { return }
+        let point = convert(event.locationInWindow, from: nil)
+        updatePointerPosition(point)
+
+        if let onMagnify {
+            let pointer = pointerPosition(from: point)
+            let wasHandled = onMagnify(PointerMagnification(
+                position: pointer.position,
+                viewportSize: pointer.viewportSize,
+                magnification: Float(event.magnification)
+            ))
+            if wasHandled { return }
+        }
+
+        super.magnify(with: event)
+    }
+
+    override func rotate(with event: NSEvent) {
+        guard window?.isKeyWindow == true else { return }
+        let point = convert(event.locationInWindow, from: nil)
+        updatePointerPosition(point)
+
+        if let onRotate {
+            let pointer = pointerPosition(from: point)
+            let wasHandled = onRotate(PointerRotation(
+                position: pointer.position,
+                viewportSize: pointer.viewportSize,
+                rotationDegrees: Float(event.rotation)
+            ))
+            if wasHandled { return }
+        }
+
+        super.rotate(with: event)
     }
 
     override func viewDidMoveToWindow() {
@@ -234,6 +318,9 @@ private final class InputCaptureNSView: NSView {
 private struct PlatformInputCaptureView: View {
     let onSecondaryClick: ((PointerClick) -> Void)?
     let onPrimaryDrag: ((PointerDrag) -> Bool)?
+    let onTrackpadPan: ((PointerDrag) -> Bool)?
+    let onMagnify: ((PointerMagnification) -> Bool)?
+    let onRotate: ((PointerRotation) -> Bool)?
 
     var body: some View {
         Color.clear

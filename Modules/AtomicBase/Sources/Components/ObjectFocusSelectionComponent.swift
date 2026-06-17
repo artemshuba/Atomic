@@ -18,6 +18,7 @@ public final class ObjectFocusSelectionComponent: Component {
     public var materialHighlightMode: MaterialHighlightMode
     public var showsBoundsHighlight: Bool
     public var boundsHighlightLineWidth: Float
+    public var focusesCameraAnimated: Bool
     public var viewportPickHandler: ((PointerClick, Node) -> Node?)?
 
     private var originalMaterial: (node: Node, material: (any Material)?)?
@@ -30,7 +31,8 @@ public final class ObjectFocusSelectionComponent: Component {
         highlightColor: Vector3 = Vector3(1.0, 0.82, 0.24),
         materialHighlightMode: MaterialHighlightMode = .none,
         showsBoundsHighlight: Bool = true,
-        boundsHighlightLineWidth: Float = 0.04
+        boundsHighlightLineWidth: Float = 0.04,
+        focusesCameraAnimated: Bool = false
     ) {
         self.sceneRoot = sceneRoot
         self.cameraController = cameraController
@@ -38,6 +40,7 @@ public final class ObjectFocusSelectionComponent: Component {
         self.materialHighlightMode = materialHighlightMode
         self.showsBoundsHighlight = showsBoundsHighlight
         self.boundsHighlightLineWidth = boundsHighlightLineWidth
+        self.focusesCameraAnimated = focusesCameraAnimated
     }
 
     public func update(deltaTime: Float) {
@@ -92,7 +95,7 @@ public final class ObjectFocusSelectionComponent: Component {
         if showsBoundsHighlight {
             applyBoundsHighlight(to: pick.worldBounds)
         }
-        cameraController?.focus(on: pick.focusPoint)
+        cameraController?.focus(on: pick.focusPoint, animated: focusesCameraAnimated)
     }
 
     public func select(node: Node, focusCamera: Bool = true) {
@@ -112,7 +115,7 @@ public final class ObjectFocusSelectionComponent: Component {
         }
 
         if focusCamera, let selectedFocusPoint {
-            cameraController?.focus(on: selectedFocusPoint)
+            cameraController?.focus(on: selectedFocusPoint, animated: focusesCameraAnimated)
         }
     }
 
@@ -132,7 +135,7 @@ public final class ObjectFocusSelectionComponent: Component {
             removeBoundsHighlight()
         }
         if focusCamera, let selectedFocusPoint {
-            cameraController?.focus(on: selectedFocusPoint)
+            cameraController?.focus(on: selectedFocusPoint, animated: focusesCameraAnimated)
         }
 
         return true

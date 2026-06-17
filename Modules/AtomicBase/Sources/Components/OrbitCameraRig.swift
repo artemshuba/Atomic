@@ -1,5 +1,10 @@
 import Foundation
 
+public enum OrbitCameraPanMode: Sendable, Equatable {
+    case screenPlane
+    case groundPlane
+}
+
 public struct OrbitCameraRig: Sendable {
     public var target: Vector3
     public var distance: Float
@@ -86,11 +91,17 @@ public struct OrbitCameraRig: Sendable {
         sanitize()
     }
 
-    public mutating func pan(mouseDelta: Vector2) {
+    public mutating func pan(mouseDelta: Vector2, mode: OrbitCameraPanMode = .screenPlane) {
         let amount = distance * panSensitivity
         let right = Vector3(cos(yaw), 0, -sin(yaw)).normalized()
-        let up = Vector3(0, 1, 0)
-        target = target - right * (mouseDelta.x * amount) + up * (mouseDelta.y * amount)
+        switch mode {
+        case .screenPlane:
+            let up = Vector3(0, 1, 0)
+            target = target - right * (mouseDelta.x * amount) + up * (mouseDelta.y * amount)
+        case .groundPlane:
+            let forward = Vector3(sin(yaw), 0, cos(yaw)).normalized()
+            target = target - right * (mouseDelta.x * amount) - forward * (mouseDelta.y * amount)
+        }
     }
 
     public mutating func zoom(scrollDelta: Float) {
@@ -149,23 +160,30 @@ public final class OrbitCameraControllerComponent: Component {
     public var orbitRequiresLeftMouse: Bool
     public var panRequiresRightMouse: Bool
     public var panCanUseShiftLeftMouse: Bool
+    public var panMode: OrbitCameraPanMode
+    public var focusAnimationDuration: Float
 
     private var orbitVelocity: Vector2 = .zero
     private var panVelocity: Vector2 = .zero
     private var zoomTargetDistance: Float?
+    private var focusAnimation: OrbitCameraFocusAnimation?
 
     public init(
         rig: OrbitCameraRig,
         motionSettings: OrbitCameraMotionSettings = .native,
         orbitRequiresLeftMouse: Bool = true,
         panRequiresRightMouse: Bool = true,
-        panCanUseShiftLeftMouse: Bool = true
+        panCanUseShiftLeftMouse: Bool = true,
+        panMode: OrbitCameraPanMode = .screenPlane,
+        focusAnimationDuration: Float = 0.3
     ) {
         self.rig = rig
         self.motionSettings = motionSettings
         self.orbitRequiresLeftMouse = orbitRequiresLeftMouse
         self.panRequiresRightMouse = panRequiresRightMouse
         self.panCanUseShiftLeftMouse = panCanUseShiftLeftMouse
+        self.panMode = panMode
+        self.focusAnimationDuration = focusAnimationDuration
     }
 
     public convenience init(
@@ -195,18 +213,22 @@ public final class OrbitCameraControllerComponent: Component {
         let isOrbiting = orbitRequiresLeftMouse && input.isLeftMouseButtonPressed && !isPanning
 
         if isPanning {
-            rig.pan(mouseDelta: mouseDelta)
+            focusAnimation = nil
+            rig.pan(mouseDelta: mouseDelta, mode: panMode)
             panVelocity = velocity(from: mouseDelta, deltaTime: simulationDeltaTime)
             orbitVelocity = .zero
         } else if isOrbiting {
+            focusAnimation = nil
             rig.orbit(mouseDelta: mouseDelta)
             orbitVelocity = velocity(from: mouseDelta, deltaTime: simulationDeltaTime)
             panVelocity = .zero
         } else {
             applyMomentum(deltaTime: simulationDeltaTime)
+            applyFocusAnimation(deltaTime: simulationDeltaTime)
         }
 
         if scrollDelta != 0 {
+            focusAnimation = nil
             applyScroll(scrollDelta, deltaTime: simulationDeltaTime)
         } else {
             applyZoomAnimation(deltaTime: simulationDeltaTime)
@@ -221,16 +243,59 @@ public final class OrbitCameraControllerComponent: Component {
         }
     }
 
-    public func focus(on target: Vector3) {
+    public func focus(on target: Vector3, animated: Bool = false, duration: Float? = nil) {
         resetMotion()
-        rig.target = target
-        applyRigToNode()
+        let resolvedDuration = duration ?? focusAnimationDuration
+        guard animated, motionSettings.isEnabled, resolvedDuration > 0 else {
+            rig.target = target
+            applyRigToNode()
+            return
+        }
+
+        focusAnimation = OrbitCameraFocusAnimation(
+            startTarget: rig.target,
+            target: target,
+            elapsed: 0,
+            duration: resolvedDuration
+        )
     }
 
     public func resetMotion() {
         orbitVelocity = .zero
         panVelocity = .zero
         zoomTargetDistance = nil
+        focusAnimation = nil
+    }
+
+    public func orbit(byScreenDelta delta: Vector2) {
+        guard delta != .zero else { return }
+        resetMotion()
+        rig.orbit(mouseDelta: delta)
+        applyRigToNode()
+    }
+
+    public func orbit(yawRadians: Float, pitchRadians: Float = 0) {
+        guard yawRadians != 0 || pitchRadians != 0 else { return }
+        resetMotion()
+        rig.yaw += yawRadians
+        rig.pitch += pitchRadians
+        rig.sanitize()
+        applyRigToNode()
+    }
+
+    public func pan(byScreenDelta delta: Vector2, mode: OrbitCameraPanMode? = nil) {
+        guard delta != .zero else { return }
+        resetMotion()
+        rig.pan(mouseDelta: delta, mode: mode ?? panMode)
+        applyRigToNode()
+    }
+
+    public func zoom(byMagnification magnification: Float) {
+        guard magnification != 0 else { return }
+        focusAnimation = nil
+        let currentTarget = zoomTargetDistance ?? rig.distance
+        let factor = max(0.1, 1 - magnification)
+        zoomTargetDistance = clamped(currentTarget * factor, rig.minDistance, rig.maxDistance)
     }
 
     private func applyRigToNode() {
@@ -240,7 +305,7 @@ public final class OrbitCameraControllerComponent: Component {
     }
 
     private var hasMomentum: Bool {
-        orbitVelocity != .zero || panVelocity != .zero || zoomTargetDistance != nil
+        orbitVelocity != .zero || panVelocity != .zero || zoomTargetDistance != nil || focusAnimation != nil
     }
 
     private func applyMomentum(deltaTime: Float) {
@@ -257,10 +322,24 @@ public final class OrbitCameraControllerComponent: Component {
         }
 
         if panVelocity.length() > motionSettings.minimumPanVelocity {
-            rig.pan(mouseDelta: panVelocity * deltaTime)
+            rig.pan(mouseDelta: panVelocity * deltaTime, mode: panMode)
             panVelocity = damped(panVelocity, deceleration: motionSettings.panDeceleration, deltaTime: deltaTime)
         } else {
             panVelocity = .zero
+        }
+    }
+
+    private func applyFocusAnimation(deltaTime: Float) {
+        guard var animation = focusAnimation else { return }
+        animation.elapsed += deltaTime
+        let t = min(max(animation.elapsed / animation.duration, 0), 1)
+        let eased = t * t * (3 - 2 * t)
+        rig.target = animation.startTarget + (animation.target - animation.startTarget) * eased
+        if t >= 1 {
+            rig.target = animation.target
+            focusAnimation = nil
+        } else {
+            focusAnimation = animation
         }
     }
 
@@ -323,4 +402,11 @@ private func damped(_ velocity: Vector2, deceleration: Float, deltaTime: Float) 
 
 private func dampingFactor(deceleration: Float, deltaTime: Float) -> Float {
     exp(-max(0, deceleration) * deltaTime)
+}
+
+private struct OrbitCameraFocusAnimation: Sendable, Equatable {
+    var startTarget: Vector3
+    var target: Vector3
+    var elapsed: Float
+    var duration: Float
 }

@@ -43,6 +43,30 @@ public struct PointerDrag: Sendable, Equatable {
     }
 }
 
+public struct PointerMagnification: Sendable, Equatable {
+    public var position: Vector2
+    public var viewportSize: Vector2
+    public var magnification: Float
+
+    public init(position: Vector2, viewportSize: Vector2, magnification: Float) {
+        self.position = position
+        self.viewportSize = viewportSize
+        self.magnification = magnification
+    }
+}
+
+public struct PointerRotation: Sendable, Equatable {
+    public var position: Vector2
+    public var viewportSize: Vector2
+    public var rotationDegrees: Float
+
+    public init(position: Vector2, viewportSize: Vector2, rotationDegrees: Float) {
+        self.position = position
+        self.viewportSize = viewportSize
+        self.rotationDegrees = rotationDegrees
+    }
+}
+
 @MainActor
 public final class Input {
     public static let shared = Input()
