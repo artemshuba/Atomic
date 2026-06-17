@@ -880,6 +880,9 @@ public final class MetalRenderer: @MainActor Renderer {
         }
 
         if !mainItems.isEmpty {
+            encoder.setRenderPipelineState(pipeline)
+            encoder.setVertexBytes(&frameUniforms, length: MemoryLayout<GPUFrameUniforms>.stride, index: 1)
+            encoder.setFragmentBytes(&frameUniforms, length: MemoryLayout<GPUFrameUniforms>.stride, index: 1)
             encoder.setDepthStencilState(depthState)
             drawRenderItems(mainItems, encoder: encoder, stats: &stats)
         }
