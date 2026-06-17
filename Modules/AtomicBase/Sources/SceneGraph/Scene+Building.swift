@@ -69,6 +69,7 @@ public extension Scene {
         color: Vector3 = Vector3(1, 1, 1),
         intensity: Float = 1,
         range: Float = 10,
+        castsShadows: Bool = false,
         position: Vector3 = .zero,
         rotation: Vector3 = .zero,
         parent: Node? = nil
@@ -76,7 +77,7 @@ public extension Scene {
         let node = Node(name: name)
         node.position = position
         node.rotation = rotation
-        node.addComponent(LightComponent(type: type, color: color, intensity: intensity, range: range))
+        node.addComponent(LightComponent(type: type, color: color, intensity: intensity, range: range, castsShadows: castsShadows))
         (parent ?? root).addChild(node)
         return node
     }

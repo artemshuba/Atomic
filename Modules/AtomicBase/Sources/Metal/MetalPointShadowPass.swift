@@ -1,0 +1,193 @@
+import Foundation
+import Metal
+import simd
+
+/// Cube shadow maps for shadow-casting point lights. For each light, the scene's normalized
+/// distance-from-light is rasterized into the 6 faces of one slice of an r32Float cube array; the
+/// forward pass samples it along the fragment→light direction (see `sample_point_shadow`).
+@MainActor
+final class MetalPointShadowPass {
+    /// A resolved shadow-casting point light: where it is and which cube-array slice it owns.
+    struct Light {
+        var position: Vector3
+        var range: Float
+        var slice: Int
+    }
+
+    /// Maximum simultaneous point-light shadows (one cube-array slice each).
+    static let maxLights = 4
+
+    private let device: MTLDevice
+    private let cubeSize: Int
+    private var pipeline: MTLRenderPipelineState?
+    private var depthState: MTLDepthStencilState?
+    private var depthTexture: MTLTexture?
+    private(set) var cubeArray: MTLTexture?
+
+    init(device: MTLDevice, cubeSize: Int = 1024) {
+        self.device = device
+        self.cubeSize = cubeSize
+    }
+
+    func configure(library: MTLLibrary) throws {
+        pipeline = try MetalPipelineFactory.makePointShadowPipelineState(device: device, library: library)
+        depthState = MetalPipelineFactory.makeDepthState(device: device)
+    }
+
+    /// Allocates the cube array + transient depth on first use, so scenes with no shadow-casting
+    /// point light cost no shadow memory (the common case — a host app defaults lights to non-casting).
+    private func ensureTextures() {
+        guard cubeArray == nil else { return }
+
+        let cube = MTLTextureDescriptor()
+        cube.textureType = .typeCubeArray
+        cube.pixelFormat = .r32Float
+        cube.width = cubeSize
+        cube.height = cubeSize
+        cube.arrayLength = Self.maxLights
+        cube.storageMode = .private
+        cube.usage = [.renderTarget, .shaderRead]
+        cubeArray = device.makeTexture(descriptor: cube)
+
+        let depth = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: .depth32Float, width: cubeSize, height: cubeSize, mipmapped: false
+        )
+        depth.storageMode = .private
+        depth.usage = [.renderTarget]
+        depthTexture = device.makeTexture(descriptor: depth)
+    }
+
+    func render(
+        submission: SceneRenderSubmission,
+        lights: [Light],
+        commandBuffer: MTLCommandBuffer,
+        resourceCache: MetalResourceCache,
+        stats: inout RendererStats
+    ) {
+        guard let pipeline, let depthState, !lights.isEmpty else { return }
+        ensureTextures()
+        guard let cubeArray, let depthTexture else { return }
+
+        for light in lights where light.slice >= 0 && light.slice < Self.maxLights {
+            let faceViewProjections = faceViewProjections(lightPosition: light.position, range: light.range)
+            for face in 0..<6 {
+                let descriptor = MTLRenderPassDescriptor()
+                descriptor.colorAttachments[0].texture = cubeArray
+                descriptor.colorAttachments[0].slice = light.slice * 6 + face
+                descriptor.colorAttachments[0].loadAction = .clear
+                descriptor.colorAttachments[0].storeAction = .store
+                descriptor.colorAttachments[0].clearColor = MTLClearColor(red: 1, green: 0, blue: 0, alpha: 1)
+                descriptor.depthAttachment.texture = depthTexture
+                descriptor.depthAttachment.loadAction = .clear
+                descriptor.depthAttachment.storeAction = .dontCare
+                descriptor.depthAttachment.clearDepth = 1.0
+
+                guard let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: descriptor) else { continue }
+                encoder.setRenderPipelineState(pipeline)
+                encoder.setDepthStencilState(depthState)
+                encoder.setFrontFacing(.counterClockwise)
+                encoder.setCullMode(.none)
+                encoder.setViewport(MTLViewport(
+                    originX: 0, originY: 0, width: Double(cubeSize), height: Double(cubeSize), znear: 0, zfar: 1
+                ))
+
+                var faceUniforms = GPUPointShadowFaceUniforms(
+                    viewProjection: faceViewProjections[face].metalSIMD,
+                    lightPositionAndRange: SIMD4<Float>(light.position.x, light.position.y, light.position.z,
+                                                        max(light.range, 0.0001))
+                )
+                encoder.setVertexBytes(&faceUniforms, length: MemoryLayout<GPUPointShadowFaceUniforms>.stride, index: 1)
+                encoder.setFragmentBytes(&faceUniforms, length: MemoryLayout<GPUPointShadowFaceUniforms>.stride, index: 1)
+
+                for item in submission.shadowItems where castsShadow(item) {
+                    drawMesh(item: item, encoder: encoder, resourceCache: resourceCache, stats: &stats)
+                }
+                encoder.endEncoding()
+            }
+        }
+    }
+
+    /// The 6 cube-face view-projections (90° perspective from the light).
+    ///
+    /// Each face's basis (forward, right, up) is derived to satisfy: a fragment that rasterizes to
+    /// texel (s,t) of face F must lie along `ibl_cube_direction(F, s*2-1, t*2-1)` — the same cube
+    /// convention `ibl_cube_direction` uses (proven correct by the HDR IBL cube), with Metal's
+    /// render-target Y-flip (texture t = (1 − y_ndc)/2) folded in. The view matrix is built straight
+    /// from that basis rather than via `lookAt`, whose up/handedness convention does not line up.
+    private func faceViewProjections(lightPosition: Vector3, range: Float) -> [Matrix4x4] {
+        let near: Float = 0.05
+        let far = max(range, near + 0.1)
+        let projection = perspective(fovYRadians: .pi / 2, aspect: 1, near: near, far: far)
+        // (forward, right, up) per face: forward = face normal; right/up = the world directions
+        // that screen +x / +y map to so the fragment direction equals ibl_cube_direction(F, …).
+        let faces: [(forward: Vector3, right: Vector3, up: Vector3)] = [
+            (Vector3(1, 0, 0),  Vector3(0, 0, -1), Vector3(0, 1, 0)),   // +X
+            (Vector3(-1, 0, 0), Vector3(0, 0, 1),  Vector3(0, 1, 0)),   // -X
+            (Vector3(0, 1, 0),  Vector3(1, 0, 0),  Vector3(0, 0, -1)),  // +Y
+            (Vector3(0, -1, 0), Vector3(1, 0, 0),  Vector3(0, 0, 1)),   // -Y
+            (Vector3(0, 0, 1),  Vector3(1, 0, 0),  Vector3(0, 1, 0)),   // +Z
+            (Vector3(0, 0, -1), Vector3(-1, 0, 0), Vector3(0, 1, 0))    // -Z
+        ]
+        return faces.map { face in
+            projection * faceView(eye: lightPosition, right: face.right, up: face.up, forward: face.forward)
+        }
+    }
+
+    /// World→camera view matrix for a camera at `eye` whose world axes are `right` (screen +x),
+    /// `up` (screen +y), and `forward` into the scene (camera looks down its own −Z).
+    private func faceView(eye: Vector3, right: Vector3, up: Vector3, forward: Vector3) -> Matrix4x4 {
+        Matrix4x4([
+            right.x,    right.y,    right.z,    -Vector3.dot(right, eye),
+            up.x,       up.y,       up.z,       -Vector3.dot(up, eye),
+            -forward.x, -forward.y, -forward.z,  Vector3.dot(forward, eye),
+            0,          0,          0,           1
+        ])
+    }
+
+    /// Row-major perspective mapping `[near, far]` into Metal's `z ∈ [0, 1]` clip range.
+    private func perspective(fovYRadians: Float, aspect: Float, near: Float, far: Float) -> Matrix4x4 {
+        let f = 1 / tan(fovYRadians / 2)
+        let zRange = near - far
+        return Matrix4x4([
+            f / aspect, 0, 0, 0,
+            0, f, 0, 0,
+            0, 0, far / zRange, (far * near) / zRange,
+            0, 0, -1, 0
+        ])
+    }
+
+    private func castsShadow(_ item: RenderItem) -> Bool {
+        switch item.material {
+        case let material as BasicMaterial:
+            return material.lightingEnabled && !material.isEmissive
+        case let material as TextureMaterial:
+            return material.lightingEnabled
+        default:
+            return true
+        }
+    }
+
+    private func drawMesh(
+        item: RenderItem,
+        encoder: MTLRenderCommandEncoder,
+        resourceCache: MetalResourceCache,
+        stats: inout RendererStats
+    ) {
+        let mesh = item.mesh
+        guard !mesh.vertices.isEmpty else { return }
+
+        var drawUniforms = GPUDrawUniforms(model: item.worldMatrix.metalSIMD, normalMatrix: item.normalMatrix)
+        encoder.setVertexBytes(&drawUniforms, length: MemoryLayout<GPUDrawUniforms>.stride, index: 2)
+
+        guard let buffers = resourceCache.buffers(for: mesh, stats: &stats) else { return }
+        encoder.setVertexBuffer(buffers.vertexBuffer, offset: 0, index: 0)
+        if let indexBuffer = buffers.indexBuffer {
+            encoder.drawIndexedPrimitives(
+                type: .triangle, indexCount: buffers.indexCount, indexType: .uint16,
+                indexBuffer: indexBuffer, indexBufferOffset: 0
+            )
+        } else {
+            encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: buffers.vertexCount)
+        }
+    }
+}

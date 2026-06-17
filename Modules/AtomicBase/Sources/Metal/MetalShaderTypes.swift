@@ -85,12 +85,21 @@ struct GPULight {
     var positionAndType: SIMD4<Float>
     var directionAndRange: SIMD4<Float>
     var colorAndIntensity: SIMD4<Float>
+    /// x = point-light shadow cube-array slice (-1 = this light casts no point shadow).
+    var shadowData: SIMD4<Float>
 
     static let empty = GPULight(
         positionAndType: SIMD4<Float>(0, 0, 0, 0),
         directionAndRange: SIMD4<Float>(0, -1, 0, 1),
-        colorAndIntensity: SIMD4<Float>(0, 0, 0, 0)
+        colorAndIntensity: SIMD4<Float>(0, 0, 0, 0),
+        shadowData: SIMD4<Float>(-1, 0, 0, 0)
     )
+}
+
+/// Per-face uniforms for the point-light cube shadow pass (`v_point_shadow` / `f_point_shadow`).
+struct GPUPointShadowFaceUniforms {
+    var viewProjection: simd_float4x4
+    var lightPositionAndRange: SIMD4<Float> // xyz = light world position, w = range
 }
 
 struct GPUMeshBuffers {

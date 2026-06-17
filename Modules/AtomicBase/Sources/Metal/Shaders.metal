@@ -35,6 +35,7 @@ struct SceneLight {
     float4 positionAndType;     // xyz=world position, w=0 point / 1 directional
     float4 directionAndRange;   // xyz=world direction light travels, w=range
     float4 colorAndIntensity;   // rgb=color, w=intensity
+    float4 shadowData;          // x=point-light shadow cube-array slice (-1 = none)
 };
 
 constant uint debugViewAlbedo = 1;
@@ -147,6 +148,7 @@ fragment float4 f_main(VSOut in [[stage_in]],
                        texturecube<float> irradianceTexture [[texture(8)]],
                        texturecube<float> prefilteredTexture [[texture(9)]],
                        texture2d<float> brdfLUT [[texture(10)]],
+                       texturecube_array<float> pointShadowTexture [[texture(11)]],
                        sampler textureSampler [[sampler(0)]],
                        sampler shadowSampler [[sampler(1)]],
                        constant MaterialUniforms& material [[buffer(0)]],
@@ -338,9 +340,17 @@ fragment float4 f_main(VSOut in [[stage_in]],
 
         float NdotL = max(dot(N, lightDir), 0.0);
         float3 radiance = light.colorAndIntensity.rgb * light.colorAndIntensity.w * attenuation;
-        float shadowVisibility = (i == shadowedLightIndex && isDirectional)
-            ? sample_directional_shadow(in.worldPos, shadowTexture, shadowSampler, frame, N, lightDir)
-            : 1.0;
+        float shadowVisibility = 1.0;
+        if (isDirectional) {
+            if (i == shadowedLightIndex) {
+                shadowVisibility = sample_directional_shadow(in.worldPos, shadowTexture, shadowSampler, frame, N, lightDir);
+            }
+        } else if (light.shadowData.x >= 0.0) {
+            shadowVisibility = sample_point_shadow(in.worldPos, light.positionAndType.xyz,
+                                                   light.directionAndRange.w, uint(light.shadowData.x),
+                                                   frame.shadowParameters.y,
+                                                   pointShadowTexture, textureSampler);
+        }
         radiance *= shadowVisibility;
 
         if (NdotL > 0.0) {

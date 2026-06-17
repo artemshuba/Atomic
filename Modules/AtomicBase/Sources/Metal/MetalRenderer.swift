@@ -85,10 +85,15 @@ public final class MetalRenderer: @MainActor Renderer {
     private let resourceCache: MetalResourceCache
     private let materialBinder: MetalMaterialBinder
     private let shadowPass: MetalShadowPass
+    private let pointShadowPass: MetalPointShadowPass
+    /// Point-light shadow cube-array slice per submitted light (-1 = none); set each frame before
+    /// the forward pass so `gpuLight` can stamp the slice into the light's shadowData.
+    private var pointShadowSlices: [Int] = []
     private let selectionOutlinePass: MetalSelectionOutlinePass
     private let selectionWirePass: MetalSelectionWirePass
     private let environmentIBLPass: MetalEnvironmentIBLPass
     private var dummyEnvironmentCubeTexture: MTLTexture?
+    private var dummyPointShadowCubeArray: MTLTexture?
     private var frameTiming = MetalFrameTiming()
     private let gpuFrameTime = MetalGPUFrameTimeStore()
     
@@ -113,6 +118,7 @@ public final class MetalRenderer: @MainActor Renderer {
         self.resourceCache = MetalResourceCache(device: device)
         self.materialBinder = MetalMaterialBinder(resourceCache: resourceCache)
         self.shadowPass = MetalShadowPass(device: device)
+        self.pointShadowPass = MetalPointShadowPass(device: device)
         self.selectionOutlinePass = MetalSelectionOutlinePass(device: device)
         self.selectionWirePass = MetalSelectionWirePass(device: device)
         self.environmentIBLPass = MetalEnvironmentIBLPass(device: device)
@@ -159,6 +165,7 @@ public final class MetalRenderer: @MainActor Renderer {
             colorPixelFormat: configuration.colorPixelFormat
         )
         try shadowPass.configure(library: lib)
+        try pointShadowPass.configure(library: lib)
         try environmentIBLPass.configure(library: lib)
         depthState = MetalPipelineFactory.makeDepthState(device: device)
         depthReadOnlyState = MetalPipelineFactory.makeDepthReadOnlyState(device: device)
@@ -336,6 +343,11 @@ public final class MetalRenderer: @MainActor Renderer {
             )
         }
 
+        // Point-light cube shadows (also sets pointShadowSlices for the forward pass).
+        let pointShadowLights = resolvePointShadowLights(from: submission)
+        pointShadowPass.render(submission: submission, lights: pointShadowLights,
+                               commandBuffer: cmd, resourceCache: resourceCache, stats: &frameStats)
+
         guard let enc = cmd.makeRenderCommandEncoder(descriptor: rpd) else {
             frameStats.frameStatus = .skippedDrawableUnavailable
             cmd.commit()
@@ -459,6 +471,11 @@ public final class MetalRenderer: @MainActor Renderer {
                 stats: &stats
             )
         }
+
+        // Point-light cube shadows (also sets pointShadowSlices for the forward pass).
+        let pointShadowLights = resolvePointShadowLights(from: submission)
+        pointShadowPass.render(submission: submission, lights: pointShadowLights,
+                               commandBuffer: cmd, resourceCache: resourceCache, stats: &stats)
 
         // Forward pass into the supersampled target, no editor chrome.
         let forwardDescriptor = MTLRenderPassDescriptor()
@@ -698,6 +715,22 @@ public final class MetalRenderer: @MainActor Renderer {
         return texture
     }
 
+    /// 1×1 cube array bound to the point-shadow slot when no shadow-casting point light exists, so
+    /// the `texturecube_array` shader binding is always valid. Never sampled (shadowData gates it).
+    private func placeholderPointShadowCubeArray() -> MTLTexture? {
+        if let dummyPointShadowCubeArray { return dummyPointShadowCubeArray }
+        let descriptor = MTLTextureDescriptor()
+        descriptor.textureType = .typeCubeArray
+        descriptor.pixelFormat = .r32Float
+        descriptor.width = 1
+        descriptor.height = 1
+        descriptor.arrayLength = 1
+        descriptor.usage = [.shaderRead]
+        descriptor.storageMode = .private
+        dummyPointShadowCubeArray = device.makeTexture(descriptor: descriptor)
+        return dummyPointShadowCubeArray
+    }
+
     /// Shared scene forward pass used by both the live view path and the
     /// offscreen still render. Callers add view-only chrome (grid/overlays)
     /// after this returns; the offscreen path adds none.
@@ -729,6 +762,8 @@ public final class MetalRenderer: @MainActor Renderer {
         encoder.setFragmentTexture(environmentIBLPass.irradianceTexture ?? placeholderEnvironmentCubeTexture(), index: 8)
         encoder.setFragmentTexture(environmentIBLPass.prefilteredTexture ?? placeholderEnvironmentCubeTexture(), index: 9)
         encoder.setFragmentTexture(environmentIBLPass.brdfLUTTexture ?? placeholderEnvironmentTexture(), index: 10)
+        // Point-light shadow cube array; the per-light shadowData slice (-1 = none) gates sampling.
+        encoder.setFragmentTexture(pointShadowPass.cubeArray ?? placeholderPointShadowCubeArray(), index: 11)
 
         encoder.setViewport(MTLViewport(
             originX: 0, originY: 0,
@@ -741,7 +776,11 @@ public final class MetalRenderer: @MainActor Renderer {
         encoder.setVertexBytes(&frameUniforms, length: MemoryLayout<GPUFrameUniforms>.stride, index: 1)
         encoder.setFragmentBytes(&frameUniforms, length: MemoryLayout<GPUFrameUniforms>.stride, index: 1)
 
-        let gpuLights = submission.lights.isEmpty ? [GPULight.empty] : submission.lights.map(gpuLight(from:))
+        let gpuLights = submission.lights.isEmpty
+            ? [GPULight.empty]
+            : submission.lights.enumerated().map { index, light in
+                gpuLight(from: light, pointShadowSlice: pointShadowSlices.indices.contains(index) ? pointShadowSlices[index] : -1)
+            }
         gpuLights.withUnsafeBytes { bytes in
             if let baseAddress = bytes.baseAddress {
                 encoder.setFragmentBytes(baseAddress, length: bytes.count, index: 2)
@@ -1430,14 +1469,33 @@ public final class MetalRenderer: @MainActor Renderer {
         return (radiance, radiance)
     }
 
-    private func gpuLight(from light: RenderLight) -> GPULight {
+    private func gpuLight(from light: RenderLight, pointShadowSlice: Int) -> GPULight {
         let type: Float = light.type == .directional ? 1.0 : 0.0
 
         return GPULight(
             positionAndType: SIMD4<Float>(light.position.x, light.position.y, light.position.z, type),
             directionAndRange: SIMD4<Float>(light.direction.x, light.direction.y, light.direction.z, max(light.range, 0.001)),
-            colorAndIntensity: SIMD4<Float>(light.color.x, light.color.y, light.color.z, light.intensity)
+            colorAndIntensity: SIMD4<Float>(light.color.x, light.color.y, light.color.z, light.intensity),
+            shadowData: SIMD4<Float>(Float(pointShadowSlice), 0, 0, 0)
         )
     }
-    
+
+    /// Picks the shadow-casting point lights (capped at `MetalPointShadowPass.maxLights`), assigns
+    /// each a cube-array slice, and records the per-submitted-light slice map in `pointShadowSlices`
+    /// (-1 = no point shadow) so `gpuLight` can stamp it. Returns the lights for the cube pass.
+    private func resolvePointShadowLights(from submission: SceneRenderSubmission) -> [MetalPointShadowPass.Light] {
+        pointShadowSlices = [Int](repeating: -1, count: submission.lights.count)
+        guard shadowSettings.isEnabled else { return [] }
+
+        var lights: [MetalPointShadowPass.Light] = []
+        for (index, light) in submission.lights.enumerated() {
+            guard light.type == .point, light.castsShadows,
+                  lights.count < MetalPointShadowPass.maxLights else { continue }
+            let slice = lights.count
+            pointShadowSlices[index] = slice
+            lights.append(MetalPointShadowPass.Light(position: light.position, range: light.range, slice: slice))
+        }
+        return lights
+    }
+
 }

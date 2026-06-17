@@ -70,6 +70,17 @@ enum MetalPipelineFactory {
         return try device.makeRenderPipelineState(descriptor: descriptor)
     }
 
+    /// Point-light cube shadow pass: renders normalized distance-from-light into an r32Float face.
+    static func makePointShadowPipelineState(device: MTLDevice, library: MTLLibrary) throws -> MTLRenderPipelineState {
+        let descriptor = MTLRenderPipelineDescriptor()
+        descriptor.vertexDescriptor = makeVertexDescriptor()
+        descriptor.vertexFunction = library.makeFunction(name: "v_point_shadow")
+        descriptor.fragmentFunction = library.makeFunction(name: "f_point_shadow")
+        descriptor.colorAttachments[0].pixelFormat = .r32Float
+        descriptor.depthAttachmentPixelFormat = .depth32Float
+        return try device.makeRenderPipelineState(descriptor: descriptor)
+    }
+
     static func makeViewportGridPipelineState(
         device: MTLDevice,
         library: MTLLibrary,

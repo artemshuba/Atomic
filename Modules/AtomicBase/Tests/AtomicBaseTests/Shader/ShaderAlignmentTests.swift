@@ -110,9 +110,11 @@ final class ShaderAlignmentTests: XCTestCase {
     }
 
     func testSceneLightShaderLayout() {
-        XCTAssertEqual(MemoryLayout<SceneLightLayout>.size, 48)
-        XCTAssertEqual(MemoryLayout<SceneLightLayout>.stride, 48)
+        XCTAssertEqual(MemoryLayout<SceneLightLayout>.size, 64)
+        XCTAssertEqual(MemoryLayout<SceneLightLayout>.stride, 64)
         XCTAssertEqual(MemoryLayout<SceneLightLayout>.alignment, 16)
+        // The mirror must stay byte-identical to the GPULight the renderer uploads.
+        XCTAssertEqual(MemoryLayout<GPULight>.stride, MemoryLayout<SceneLightLayout>.stride)
     }
 }
 
@@ -144,4 +146,5 @@ private struct SceneLightLayout {
     var positionAndType: SIMD4<Float>
     var directionAndRange: SIMD4<Float>
     var colorAndIntensity: SIMD4<Float>
+    var shadowData: SIMD4<Float>
 }

@@ -123,3 +123,76 @@ float sample_directional_shadow(float3 worldPos,
 
     return mix(1.0 - saturate(frame.shadowParameters.x), 1.0, visibility);
 }
+
+// MARK: - Point-light cube shadows
+//
+// Each shadow-casting point light renders the scene's distance-from-light into one slice of an
+// r32Float cube array (6 faces, 90° perspective each). The forward pass then compares a fragment's
+// distance to the light against the stored nearest-occluder distance along that direction.
+
+struct PointShadowFaceUniforms {
+    float4x4 viewProjection;
+    float4 lightPositionAndRange; // xyz = light world position, w = range
+};
+
+struct PointShadowVSOut {
+    float4 position [[position]];
+    float3 worldPos;
+};
+
+vertex PointShadowVSOut v_point_shadow(VSIn in [[stage_in]],
+                                       constant PointShadowFaceUniforms& F [[buffer(1)]],
+                                       constant DrawUniforms& D [[buffer(2)]]) {
+    float4 worldPos = D.model * float4(in.position, 1.0);
+    PointShadowVSOut out;
+    out.position = F.viewProjection * worldPos;
+    out.worldPos = worldPos.xyz;
+    return out;
+}
+
+// Stores normalized distance from the light (0 at the light, 1 at its range).
+fragment float4 f_point_shadow(PointShadowVSOut in [[stage_in]],
+                               constant PointShadowFaceUniforms& F [[buffer(1)]]) {
+    float dist = length(in.worldPos - F.lightPositionAndRange.xyz) / max(F.lightPositionAndRange.w, 0.0001);
+    return float4(dist, 0.0, 0.0, 1.0);
+}
+
+// Must match MetalPointShadowPass.cubeSize: lets `softness` (texels) map to an angular PCF radius.
+constant float pointShadowFaceSize = 1024.0;
+
+// Visibility (0 = shadowed, 1 = lit) for a point light: sample its cube-array slice along the
+// fragment->light direction and compare normalized distance with a small bias. `softness` is the
+// same penumbra-in-texels control the directional shadow uses, so one slider drives both (0 = hard).
+float sample_point_shadow(float3 worldPos,
+                          float3 lightPosition,
+                          float range,
+                          uint slice,
+                          float softness,
+                          texturecube_array<float> pointShadowTexture,
+                          sampler pointShadowSampler) {
+    float3 toFragment = worldPos - lightPosition;
+    float currentDistance = length(toFragment) / max(range, 0.0001);
+    float3 direction = normalize(toFragment);
+    const float bias = 0.02;     // normalized; tuned against acne vs peter-panning
+    // Penumbra of `softness` cube-texels expressed as an angular offset (90° per face); the ~1
+    // texel floor keeps softness 0 a crisp edge, matching the directional shadow.
+    float diskRadius = max(softness, 1.0) * (pi * 0.5 / pointShadowFaceSize);
+
+    // Soft PCF: average the depth comparison over a small disk of directions perpendicular to the
+    // fragment->light direction, rotated per pixel, so the cube-resolution edge dithers into a
+    // penumbra instead of showing raw stair-steps (the single-tap version looked jagged).
+    float3 up = abs(direction.y) < 0.999 ? float3(0.0, 1.0, 0.0) : float3(1.0, 0.0, 0.0);
+    float3 tangent = normalize(cross(up, direction));
+    float3 bitangent = cross(direction, tangent);
+    float angle = shadow_rotation_noise(direction.xy * 37.0 + direction.z) * 6.2831853;
+    float2x2 rotation = float2x2(cos(angle), -sin(angle), sin(angle), cos(angle));
+
+    float visibility = 0.0;
+    for (int i = 0; i < 16; ++i) {
+        float2 offset = (rotation * shadowPoissonDisk[i]) * diskRadius;
+        float3 sampleDirection = normalize(direction + tangent * offset.x + bitangent * offset.y);
+        float storedDistance = pointShadowTexture.sample(pointShadowSampler, sampleDirection, slice).r;
+        visibility += (currentDistance - bias > storedDistance) ? 0.0 : 1.0;
+    }
+    return visibility / 16.0;
+}
