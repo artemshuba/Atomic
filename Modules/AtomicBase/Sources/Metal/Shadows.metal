@@ -1,0 +1,125 @@
+#include "ShaderCommon.h"
+
+// Directional cascaded shadow maps, extracted from Shaders.metal: the depth-only cascade
+// vertex shader and the cascade-selecting soft-PCF sampling. sample_directional_shadow is
+// declared in ShaderCommon.h so the forward pass (f_main) can call it across files.
+
+vertex float4 v_shadow(VSIn in [[stage_in]],
+                       constant float4x4& cascadeViewProjection [[buffer(1)]],
+                       constant DrawUniforms& D [[buffer(2)]]) {
+    float4 worldPos = D.model * float4(in.position, 1.0);
+    return cascadeViewProjection * worldPos;
+}
+
+// 16-sample Poisson disk for soft-shadow PCF: smooth penumbra at a fixed tap count.
+constant float2 shadowPoissonDisk[16] = {
+    float2(-0.942016, -0.399062), float2( 0.945586, -0.768907),
+    float2(-0.094184, -0.929389), float2( 0.344959,  0.293878),
+    float2(-0.915886,  0.457714), float2(-0.815442, -0.879125),
+    float2(-0.382775,  0.276768), float2( 0.974844,  0.756484),
+    float2( 0.443233, -0.975116), float2( 0.537430, -0.473734),
+    float2(-0.264969, -0.418930), float2( 0.791975,  0.190902),
+    float2(-0.241888,  0.997065), float2(-0.814100,  0.914376),
+    float2( 0.199841,  0.786414), float2( 0.143832, -0.141008)
+};
+
+// Per-pixel rotation angle (interleaved gradient noise) so the disk dithers instead of bands.
+float shadow_rotation_noise(float2 p) {
+    return fract(52.9829189 * fract(dot(p, float2(0.06711056, 0.00583715))));
+}
+
+// PCF visibility (0 = fully shadowed, 1 = lit) for one cascade. Returns 1.0 outside the cascade.
+// Uses the cascade's exact world texel size to (a) offset the lookup along the surface normal
+// (resolution-aware normal bias — kills acne without the peter-panning a big depth bias causes) and
+// (b) keep the penumbra ~constant in world space across cascades (else texel softness jumps at seams).
+float sample_shadow_cascade(int cascade,
+                            float3 worldPos,
+                            float3 surfaceNormal,
+                            depth2d_array<float> shadowTexture,
+                            sampler shadowSampler,
+                            constant FrameUniforms& frame,
+                            float slopeFactor) {
+    float worldPerTexel = max(frame.shadowCascadeTexelSizes[cascade], 1e-6);
+    float referencePerTexel = max(frame.shadowCascadeTexelSizes[0], 1e-6);
+
+    float3 biasedPos = worldPos + surfaceNormal * (frame.shadowParameters.w * worldPerTexel);
+    float4 shadowPosition = frame.shadowCascadeViewProj[cascade] * float4(biasedPos, 1.0);
+    float3 projected = shadowPosition.xyz / max(shadowPosition.w, 0.00001);
+    if (projected.x < -1.0 || projected.x > 1.0 ||
+        projected.y < -1.0 || projected.y > 1.0 ||
+        projected.z < 0.0 || projected.z > 1.0) {
+        return 1.0;
+    }
+
+    float2 uv = projected.xy * 0.5 + 0.5;
+    uv.y = 1.0 - uv.y;
+
+    float texelSize = max(frame.shadowOptions.y, 0.000001);
+    float depthBias = frame.shadowOptions.z + frame.shadowOptions.w * slopeFactor;
+    float compareDepth = projected.z - depthBias;
+
+    // Soft PCF: a Poisson disk whose radius is `softness` texels, rotated per pixel so the penumbra
+    // dithers smoothly. Scale by referencePerTexel/worldPerTexel so the soft falloff stays ~constant
+    // in world space across cascades; the ~1-texel floor keeps even a hard shadow anti-aliased.
+    float softnessTexels = max(frame.shadowParameters.y, 0.0) * (referencePerTexel / worldPerTexel);
+    float radius = max(softnessTexels, 1.0) * texelSize;
+    float angle = shadow_rotation_noise(uv / texelSize) * 6.2831853;
+    float cosA = cos(angle);
+    float sinA = sin(angle);
+    float2x2 rotation = float2x2(cosA, -sinA, sinA, cosA);
+
+    float visibility = 0.0;
+    for (int i = 0; i < 16; ++i) {
+        float2 offset = (rotation * shadowPoissonDisk[i]) * radius;
+        visibility += shadowTexture.sample_compare(shadowSampler, uv + offset, uint(cascade), compareDepth);
+    }
+    return visibility / 16.0;
+}
+
+float sample_directional_shadow(float3 worldPos,
+                                depth2d_array<float> shadowTexture,
+                                sampler shadowSampler,
+                                constant FrameUniforms& frame,
+                                float3 surfaceNormal,
+                                float3 lightDir) {
+    if (frame.shadowOptions.x <= 0.5) {
+        return 1.0;
+    }
+
+    float3 N = normalize(surfaceNormal);
+    float NdotL = dot(N, normalize(lightDir));
+    if (NdotL <= 0.0) {
+        return 1.0;
+    }
+    NdotL = saturate(NdotL);
+    float slopeFactor = min(sqrt(max(1.0 - NdotL * NdotL, 0.0)) / max(NdotL, 0.1), 4.0);
+
+    // Pick a cascade by the fragment's view-space depth (distance along the camera forward axis).
+    float viewDepth = dot(worldPos - frame.cameraPositionAndTime.xyz, frame.cameraForward.xyz);
+    int cascadeCount = max(int(frame.shadowParameters.z), 1);
+    int cascade = cascadeCount - 1;
+    for (int c = 0; c < cascadeCount; ++c) {
+        if (viewDepth <= frame.shadowCascadeSplits[c]) { cascade = c; break; }
+    }
+
+    float nearSplit = (cascade == 0) ? 0.0 : frame.shadowCascadeSplits[cascade - 1];
+    float farSplit = frame.shadowCascadeSplits[cascade];
+
+    float visibility = sample_shadow_cascade(cascade, worldPos, N, shadowTexture, shadowSampler,
+                                             frame, slopeFactor);
+
+    // Cross-fade into the next cascade over the last fraction of this cascade's depth range, so
+    // the change in resolution/penumbra is a gradient instead of a hard seam.
+    if (cascade + 1 < cascadeCount) {
+        float band = 0.2 * max(farSplit - nearSplit, 0.0001);
+        float bandStart = farSplit - band;
+        if (viewDepth > bandStart) {
+            float t = saturate((viewDepth - bandStart) / band);
+            float nextVisibility = sample_shadow_cascade(cascade + 1, worldPos, N, shadowTexture,
+                                                         shadowSampler, frame, slopeFactor);
+            visibility = mix(visibility, nextVisibility, t);
+        }
+    }
+
+    return mix(1.0 - saturate(frame.shadowParameters.x), 1.0, visibility);
+}

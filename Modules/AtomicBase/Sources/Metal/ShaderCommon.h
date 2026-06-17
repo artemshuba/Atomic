@@ -9,6 +9,56 @@ using namespace metal;
 
 constant float pi = 3.14159265359;
 
-// Defined in Shaders.metal (forward pass); declared here for cross-file callers (e.g. the IBL
-// prefilter in Environment.metal reuses the GGX normal distribution).
+// --- Vertex input + shared per-frame/per-draw layouts (must match the Swift GPU*Uniforms) ---
+
+struct VSIn {
+    float3 position [[attribute(0)]];
+    float3 color    [[attribute(1)]];
+    float3 normal   [[attribute(2)]];
+    float2 uv       [[attribute(3)]];
+};
+
+struct VSOut {
+    float4 position [[position]];
+    float3 worldPos;
+    float3 color;
+    float3 normal;
+    float2 uv;
+};
+
+struct FrameUniforms {
+    float4x4 viewProj;
+    float4 cameraPositionAndTime;
+    float4 ambientColorAndLightCount;
+    float4 rendererOptions; // x=debug view mode, y=exposure stops, z=tone mapping mode, w=shadowed light index
+    float4 environmentLighting; // rgb=linear diffuse irradiance approximation, w=intensity
+    float4 environmentSpecularLighting; // rgb=linear specular radiance approximation, w=intensity
+    float4x4 shadowCascadeViewProj[4]; // one light view-projection per cascade
+    float4 shadowCascadeSplits; // far view-depth of each cascade (x..w)
+    float4 shadowCascadeTexelSizes; // world size of one shadow texel per cascade (x..w)
+    float4 shadowOptions; // x=enabled, y=texel size, z=constant bias, w=slope bias
+    float4 shadowParameters; // x=strength, y=softness texels, z=cascade count, w=normal bias texels
+    float4 cameraForward; // xyz = camera forward (world), for view-depth cascade selection
+    float4 iblParameters; // x=diffuse IBL, y=specular IBL, z=max specular mip, w=intensity
+};
+
+struct DrawUniforms {
+    float4x4 model;
+    float3x3 normalMatrix;
+};
+
+// --- Cross-file functions (defined in one .metal, resolved at metallib link time) ---
+
+// Defined in Shaders.metal (forward pass); reused by the IBL prefilter in Environment.metal.
 float distribution_ggx(float NdotH, float roughness);
+
+// Exposure + tone mapping for final shaded output. Defined in Shaders.metal; reused by Sky.metal.
+float3 apply_view_transform(float3 linearColor, constant FrameUniforms& frame);
+
+// Cascaded directional shadow visibility. Defined in Shadows.metal; called by f_main (Shaders.metal).
+float sample_directional_shadow(float3 worldPos,
+                                depth2d_array<float> shadowTexture,
+                                sampler shadowSampler,
+                                constant FrameUniforms& frame,
+                                float3 surfaceNormal,
+                                float3 lightDir);

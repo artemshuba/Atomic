@@ -23,7 +23,10 @@ let package = Package(
             path: "Sources",
             resources: [
                 .process("Metal/Shaders.metal"),
-                .process("Metal/Environment.metal")
+                .process("Metal/Environment.metal"),
+                .process("Metal/EditorOverlays.metal"),
+                .process("Metal/Sky.metal"),
+                .process("Metal/Shadows.metal")
             ]
         ),
         .testTarget(

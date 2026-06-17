@@ -1,0 +1,172 @@
+#include "ShaderCommon.h"
+
+// Editor/host viewport overlays, extracted from Shaders.metal: the ground grid, projected
+// camera/light icons, the selection mask + fullscreen outline composite + downsample, and
+// the feature-edge selection wire. These need only FrameUniforms (from ShaderCommon.h);
+// their vertex/uniform structs are overlay-local.
+
+struct ViewportGridVertex {
+    float3 position;
+    float4 color;
+};
+
+struct ViewportGridOut {
+    float4 position [[position]];
+    float4 color;
+};
+
+vertex ViewportGridOut v_viewport_grid(uint vertexID [[vertex_id]],
+                                       const device ViewportGridVertex* vertices [[buffer(0)]],
+                                       constant FrameUniforms& F [[buffer(1)]]) {
+    ViewportGridVertex gridVertex = vertices[vertexID];
+    ViewportGridOut out;
+    out.position = F.viewProj * float4(gridVertex.position, 1.0);
+    out.color = gridVertex.color;
+    return out;
+}
+
+fragment float4 f_viewport_grid(ViewportGridOut in [[stage_in]]) {
+    return in.color;
+}
+
+struct ViewportIconVertex {
+    float2 position;
+    float4 color;
+};
+
+struct ViewportIconOut {
+    float4 position [[position]];
+    float4 color;
+};
+
+vertex ViewportIconOut v_viewport_icon(uint vertexID [[vertex_id]],
+                                       const device ViewportIconVertex* vertices [[buffer(0)]]) {
+    ViewportIconVertex iconVertex = vertices[vertexID];
+    ViewportIconOut out;
+    out.position = float4(iconVertex.position, 0.0, 1.0);
+    out.color = iconVertex.color;
+    return out;
+}
+
+fragment float4 f_viewport_icon(ViewportIconOut in [[stage_in]]) {
+    return in.color;
+}
+
+vertex float4 v_selection_outline_mask(VSIn in [[stage_in]],
+                                       constant FrameUniforms& F [[buffer(1)]],
+                                       constant DrawUniforms& D [[buffer(2)]]) {
+    float4 worldPos = D.model * float4(in.position, 1.0);
+    return F.viewProj * worldPos;
+}
+
+fragment float4 f_selection_outline_mask() {
+    return float4(1.0);
+}
+
+struct SelectionOutlineOut {
+    float4 position [[position]];
+    float2 uv;
+};
+
+struct SelectionOutlineUniforms {
+    float4 color;
+    float4 options; // x=texel width, y=texel height, z=thickness pixels
+};
+
+vertex SelectionOutlineOut v_selection_outline_fullscreen(uint vertexID [[vertex_id]]) {
+    float2 positions[3] = {
+        float2(-1.0, -1.0),
+        float2( 3.0, -1.0),
+        float2(-1.0,  3.0)
+    };
+    float2 uvs[3] = {
+        float2(0.0, 1.0),
+        float2(2.0, 1.0),
+        float2(0.0, -1.0)
+    };
+
+    SelectionOutlineOut out;
+    out.position = float4(positions[vertexID], 0.0, 1.0);
+    out.uv = uvs[vertexID];
+    return out;
+}
+
+fragment float4 f_selection_outline_fullscreen(
+    SelectionOutlineOut in [[stage_in]],
+    texture2d<float> maskTexture [[texture(0)]],
+    constant SelectionOutlineUniforms& uniforms [[buffer(0)]]
+) {
+    constexpr sampler maskSampler(coord::normalized, address::clamp_to_edge, filter::nearest);
+    float center = maskTexture.sample(maskSampler, in.uv).r;
+    int radius = clamp((int)ceil(uniforms.options.z), 1, 8);
+
+    float neighbor = 0.0;
+    for (int y = -8; y <= 8; ++y) {
+        for (int x = -8; x <= 8; ++x) {
+            if (abs(x) > radius || abs(y) > radius) {
+                continue;
+            }
+            float2 offset = float2((float)x * uniforms.options.x, (float)y * uniforms.options.y);
+            neighbor = max(neighbor, maskTexture.sample(maskSampler, in.uv + offset).r);
+        }
+    }
+
+    float edge = (center < 0.5 && neighbor > 0.5) ? 1.0 : 0.0;
+    return float4(uniforms.color.rgb, uniforms.color.a * edge);
+}
+
+struct DownsampleUniforms {
+    float2 sourceTexelSize; // 1 / source dimensions
+    uint factor;            // supersample factor (NxN box)
+    uint _pad;
+};
+
+// Box-downsamples a supersampled color texture into the target size. Sampling an
+// sRGB source decodes to linear, so the average is computed in linear space and
+// re-encoded on write to the sRGB target — the gamma-correct way to downsample.
+fragment float4 f_downsample(SelectionOutlineOut in [[stage_in]],
+                             texture2d<float> source [[texture(0)]],
+                             constant DownsampleUniforms& uniforms [[buffer(0)]]) {
+    constexpr sampler boxSampler(coord::normalized, address::clamp_to_edge, filter::linear);
+    int factor = max((int)uniforms.factor, 1);
+
+    // Centers of the factor×factor source texels covered by this target texel.
+    float2 base = in.uv - 0.5 * float(factor) * uniforms.sourceTexelSize + 0.5 * uniforms.sourceTexelSize;
+    float3 sum = float3(0.0);
+    for (int y = 0; y < factor; ++y) {
+        for (int x = 0; x < factor; ++x) {
+            float2 coord = base + float2((float)x, (float)y) * uniforms.sourceTexelSize;
+            sum += source.sample(boxSampler, coord).rgb;
+        }
+    }
+    return float4(sum / float(factor * factor), 1.0);
+}
+
+struct SelectionWireVertex {
+    float3 position;
+};
+
+struct SelectionWireOut {
+    float4 position [[position]];
+};
+
+struct SelectionWireUniforms {
+    float4 color;
+};
+
+vertex SelectionWireOut v_selection_wire(uint vertexID [[vertex_id]],
+                                         const device SelectionWireVertex* vertices [[buffer(0)]],
+                                         constant FrameUniforms& F [[buffer(1)]],
+                                         constant DrawUniforms& D [[buffer(2)]]) {
+    SelectionWireVertex wireVertex = vertices[vertexID];
+    float4 worldPos = D.model * float4(wireVertex.position, 1.0);
+    SelectionWireOut out;
+    out.position = F.viewProj * worldPos;
+    out.position.z -= out.position.w * 0.00015;
+    return out;
+}
+
+fragment float4 f_selection_wire(SelectionWireOut in [[stage_in]],
+                                 constant SelectionWireUniforms& uniforms [[buffer(0)]]) {
+    return uniforms.color;
+}
