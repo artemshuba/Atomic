@@ -66,4 +66,49 @@ final class RenderAccelerationStructureTests: XCTestCase {
         XCTAssertEqual(image.width, 100)
         XCTAssertEqual(image.height, 50)
     }
+
+    @MainActor
+    func testFirstHitPreviewRendererUsesDirectionalShadowVisibility() throws {
+        let litPixel = try centerFloorPixel(blockerEnabled: false)
+        let shadowedPixel = try centerFloorPixel(blockerEnabled: true)
+
+        XCTAssertGreaterThan(litPixel.red, shadowedPixel.red)
+        XCTAssertGreaterThan(litPixel.green, shadowedPixel.green)
+        XCTAssertGreaterThan(litPixel.blue, shadowedPixel.blue)
+    }
+
+    @MainActor
+    private func centerFloorPixel(blockerEnabled: Bool) throws -> (red: UInt8, green: UInt8, blue: UInt8) {
+        let scene = Scene(environment: SceneEnvironment(
+            background: .color(Vector3(0, 0, 0), colorEncoding: .linear),
+            ambientLight: Vector3(0, 0, 0)
+        ))
+        let cameraNode = scene.addCamera(position: Vector3(0, 3, 4), lookAt: Vector3(0, 0, 0), fov: 45, far: 20)
+        let camera = try XCTUnwrap(cameraNode.getComponent(CameraComponent.self))
+        let lightNode = scene.addLight(type: .directional, intensity: 1, castsShadows: true)
+        lightNode.lookAt(target: Vector3(-1, -1, 0))
+
+        scene.addMesh(
+            name: "Floor",
+            mesh: Primitives.plane(width: 4, depth: 4),
+            material: BasicMaterial(color: Vector3(0.8, 0.8, 0.8))
+        )
+        if blockerEnabled {
+            scene.addMesh(
+                name: "Blocker",
+                mesh: Primitives.cube(size: 0.5),
+                material: BasicMaterial(color: Vector3(0.2, 0.2, 0.2)),
+                position: Vector3(0.45, 0.35, 0)
+            )
+        }
+
+        let snapshot = SceneRenderSnapshot.make(scene: scene, camera: camera)
+        let image = FirstHitPreviewRenderer(maximumDimension: 64).render(snapshot: snapshot, requestedWidth: 64, requestedHeight: 64)
+        let center = ((image.height / 2) * image.width + (image.width / 2)) * 4
+        return (
+            red: image.rgba8Pixels[center],
+            green: image.rgba8Pixels[center + 1],
+            blue: image.rgba8Pixels[center + 2]
+        )
+    }
 }

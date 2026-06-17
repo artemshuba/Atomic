@@ -32,7 +32,7 @@ public struct FirstHitPreviewRenderer: Sendable {
                 let ray = makeCameraRay(snapshot: snapshot, x: x, y: y, width: size.width, height: size.height)
                 let color: Vector3
                 if let hit = accelerationStructure.intersect(ray) {
-                    color = shade(hit: hit, snapshot: snapshot)
+                    color = shade(hit: hit, snapshot: snapshot, accelerationStructure: accelerationStructure)
                 } else {
                     color = backgroundColor(direction: ray.direction, environment: snapshot.environment)
                 }
@@ -69,14 +69,37 @@ public struct FirstHitPreviewRenderer: Sendable {
         return Ray(origin: camera.position, direction: direction)
     }
 
-    private func shade(hit: RenderRayHit, snapshot: SceneRenderSnapshot) -> Vector3 {
+    private func shade(
+        hit: RenderRayHit,
+        snapshot: SceneRenderSnapshot,
+        accelerationStructure: RenderAccelerationStructure
+    ) -> Vector3 {
         let base = baseColor(for: hit.material)
         let directionalLight = snapshot.lights.first { $0.type == .directional }
         let lightDirection = directionalLight.map { (-$0.direction).normalized() } ?? Vector3(0.4, 0.8, 0.2).normalized()
-        let diffuse = max(Vector3.dot(hit.normal, lightDirection), 0)
+        let visibility = directLightVisibility(
+            from: hit,
+            toward: lightDirection,
+            light: directionalLight,
+            accelerationStructure: accelerationStructure
+        )
+        let diffuse = max(Vector3.dot(hit.normal, lightDirection), 0) * visibility
         let ambient = max(max(snapshot.ambientLight.x, snapshot.ambientLight.y), snapshot.ambientLight.z)
         let intensity = min(1.25, max(0.25, ambient + diffuse * 0.85))
         return base * intensity
+    }
+
+    private func directLightVisibility(
+        from hit: RenderRayHit,
+        toward lightDirection: Vector3,
+        light: RenderLight?,
+        accelerationStructure: RenderAccelerationStructure
+    ) -> Float {
+        guard light?.castsShadows == true else { return 1 }
+
+        let shadowBias: Float = 0.001
+        let ray = Ray(origin: hit.position + lightDirection * shadowBias, direction: lightDirection)
+        return accelerationStructure.intersect(ray, tMin: shadowBias) == nil ? 1 : 0
     }
 
     private func baseColor(for material: RenderMaterialSnapshot) -> Vector3 {
