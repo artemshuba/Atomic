@@ -150,6 +150,34 @@ final class ShaderAlignmentTests: XCTestCase {
         XCTAssertEqual(MemoryLayout<RasterDrawUniformsLayout>.alignment, 16)
     }
 
+
+    func testRealisticPreviewShaderLayouts() {
+        XCTAssertEqual(MemoryLayout<GPURealisticPreviewTriangle>.size, 96)
+        XCTAssertEqual(MemoryLayout<GPURealisticPreviewTriangle>.stride, 96)
+        XCTAssertEqual(MemoryLayout<GPURealisticPreviewTriangle>.alignment, 16)
+        XCTAssertEqual(MemoryLayout<GPURealisticPreviewTriangle>.offset(of: \.v0), 0)
+        XCTAssertEqual(MemoryLayout<GPURealisticPreviewTriangle>.offset(of: \.v1), 16)
+        XCTAssertEqual(MemoryLayout<GPURealisticPreviewTriangle>.offset(of: \.v2), 32)
+        XCTAssertEqual(MemoryLayout<GPURealisticPreviewTriangle>.offset(of: \.normalAndLighting), 48)
+        XCTAssertEqual(MemoryLayout<GPURealisticPreviewTriangle>.offset(of: \.baseColorAndRoughness), 64)
+        XCTAssertEqual(MemoryLayout<GPURealisticPreviewTriangle>.offset(of: \.material), 80)
+
+        XCTAssertEqual(MemoryLayout<GPURealisticPreviewUniforms>.size, 176)
+        XCTAssertEqual(MemoryLayout<GPURealisticPreviewUniforms>.stride, 176)
+        XCTAssertEqual(MemoryLayout<GPURealisticPreviewUniforms>.alignment, 16)
+        XCTAssertEqual(MemoryLayout<GPURealisticPreviewUniforms>.offset(of: \.cameraPosition), 0)
+        XCTAssertEqual(MemoryLayout<GPURealisticPreviewUniforms>.offset(of: \.cameraForward), 16)
+        XCTAssertEqual(MemoryLayout<GPURealisticPreviewUniforms>.offset(of: \.cameraRight), 32)
+        XCTAssertEqual(MemoryLayout<GPURealisticPreviewUniforms>.offset(of: \.cameraUp), 48)
+        XCTAssertEqual(MemoryLayout<GPURealisticPreviewUniforms>.offset(of: \.viewport), 64)
+        XCTAssertEqual(MemoryLayout<GPURealisticPreviewUniforms>.offset(of: \.principalPointAndCounts), 80)
+        XCTAssertEqual(MemoryLayout<GPURealisticPreviewUniforms>.offset(of: \.ambient), 96)
+        XCTAssertEqual(MemoryLayout<GPURealisticPreviewUniforms>.offset(of: \.backgroundZenith), 112)
+        XCTAssertEqual(MemoryLayout<GPURealisticPreviewUniforms>.offset(of: \.backgroundHorizon), 128)
+        XCTAssertEqual(MemoryLayout<GPURealisticPreviewUniforms>.offset(of: \.backgroundGround), 144)
+        XCTAssertEqual(MemoryLayout<GPURealisticPreviewUniforms>.offset(of: \.viewOptions), 160)
+    }
+
     func testSceneLightShaderLayout() {
         XCTAssertEqual(MemoryLayout<SceneLightLayout>.size, 64)
         XCTAssertEqual(MemoryLayout<SceneLightLayout>.stride, 64)

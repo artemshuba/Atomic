@@ -46,7 +46,8 @@ public final class MetalRenderer: @MainActor Renderer {
         }
     }
     public private(set) var stats = RendererStats()
-    private static let maxLights = 8
+    nonisolated static let maxShaderLights = 8
+    private static let maxLights = maxShaderLights
 
     public let device: MTLDevice
     private let queue:  MTLCommandQueue
@@ -109,6 +110,7 @@ public final class MetalRenderer: @MainActor Renderer {
     private let selectionOutlinePass: MetalSelectionOutlinePass
     private let selectionWirePass: MetalSelectionWirePass
     private let environmentIBLPass: MetalEnvironmentIBLPass
+    private let realisticPreviewPass: MetalRealisticPreviewPass
     private let realisticPreviewWorker = RealisticPreviewWorker(renderer: FirstHitPreviewRenderer(maximumDimension: 360))
     private var realisticPreviewTextures: [MTLTexture?] = Array(repeating: nil, count: MetalRenderer.maxFramesInFlight)
     private var realisticPreviewTextureWriteIndex = 0
@@ -147,6 +149,7 @@ public final class MetalRenderer: @MainActor Renderer {
         self.selectionOutlinePass = MetalSelectionOutlinePass(device: device)
         self.selectionWirePass = MetalSelectionWirePass(device: device)
         self.environmentIBLPass = MetalEnvironmentIBLPass(device: device)
+        self.realisticPreviewPass = MetalRealisticPreviewPass(device: device, frameSlotCount: Self.maxFramesInFlight)
     }
 
     public func attachTo(view: MTKView) throws {
@@ -200,6 +203,7 @@ public final class MetalRenderer: @MainActor Renderer {
         try pointShadowPass.configure(library: lib)
         try spotShadowPass.configure(library: lib)
         try environmentIBLPass.configure(library: lib)
+        try realisticPreviewPass.configure(library: lib)
         depthState = MetalPipelineFactory.makeDepthState(device: device)
         depthReadOnlyState = MetalPipelineFactory.makeDepthReadOnlyState(device: device)
         depthAlwaysReadOnlyState = MetalPipelineFactory.makeDepthAlwaysReadOnlyState(device: device)
@@ -250,6 +254,7 @@ public final class MetalRenderer: @MainActor Renderer {
 
     public func clearResourceCache() {
         resourceCache.clear()
+        realisticPreviewPass.reset()
         realisticPreviewWorker.reset()
         realisticPreviewTextures = Array(repeating: nil, count: MetalRenderer.maxFramesInFlight)
         realisticPreviewTextureWriteIndex = 0
@@ -287,6 +292,7 @@ public final class MetalRenderer: @MainActor Renderer {
                 additionalByteCount: (shadowPass.depthTexture?.allocatedSize ?? 0)
                     + selectionOutlinePass.memoryByteCount
                     + realisticPreviewTextureMemoryByteCount
+                    + realisticPreviewPass.memoryByteCount
             )
             stats = frameStats
         }
@@ -486,22 +492,56 @@ public final class MetalRenderer: @MainActor Renderer {
             return
         }
 
+        let frameSlot = framesInFlight.beginFrame()
+        let framesInFlight = self.framesInFlight
+        let gpuFrameTime = self.gpuFrameTime
+        cmd.addCompletedHandler { completedBuffer in
+            gpuFrameTime.record(seconds: completedBuffer.gpuEndTime - completedBuffer.gpuStartTime)
+            framesInFlight.signalFrameCompleted()
+        }
+
         let drawableSize = view.drawableSize
         let requestedWidth = max(1, Int(drawableSize.width.rounded()))
         let requestedHeight = max(1, Int(drawableSize.height.rounded()))
         let snapshot = SceneRenderSnapshot(submission: submission, camera: camera)
-        let requestKey = realisticPreviewWorker.request(
+        let gpuPreviewFrame = realisticPreviewPass.render(
             snapshot: snapshot,
             requestedWidth: requestedWidth,
-            requestedHeight: requestedHeight
+            requestedHeight: requestedHeight,
+            exposure: exposure,
+            toneMappingMode: toneMappingMode,
+            frameSlot: frameSlot,
+            commandBuffer: cmd
         )
-        let completedFrame = realisticPreviewWorker.completedFrame(for: requestKey)
-            ?? realisticPreviewWorker.latestCompletedFrame()
-        let sourceTexture = completedFrame.flatMap(updateRealisticPreviewTexture)
 
-        let gpuFrameTime = self.gpuFrameTime
-        cmd.addCompletedHandler { completedBuffer in
-            gpuFrameTime.record(seconds: completedBuffer.gpuEndTime - completedBuffer.gpuStartTime)
+        let cpuPreviewFrame: RealisticPreviewWorker.CompletedFrame?
+        if gpuPreviewFrame == nil {
+            let requestKey = realisticPreviewWorker.request(
+                snapshot: snapshot,
+                requestedWidth: requestedWidth,
+                requestedHeight: requestedHeight
+            )
+            cpuPreviewFrame = realisticPreviewWorker.completedFrame(for: requestKey)
+                ?? realisticPreviewWorker.latestCompletedFrame()
+        } else {
+            cpuPreviewFrame = nil
+        }
+
+        let sourceTexture: MTLTexture?
+        let sourceWidth: Int
+        let sourceHeight: Int
+        if let gpuPreviewFrame {
+            sourceTexture = gpuPreviewFrame.texture
+            sourceWidth = gpuPreviewFrame.width
+            sourceHeight = gpuPreviewFrame.height
+        } else if let cpuPreviewFrame, let texture = updateRealisticPreviewTexture(with: cpuPreviewFrame) {
+            sourceTexture = texture
+            sourceWidth = cpuPreviewFrame.image.width
+            sourceHeight = cpuPreviewFrame.image.height
+        } else {
+            sourceTexture = nil
+            sourceWidth = 1
+            sourceHeight = 1
         }
 
         let descriptor = MTLRenderPassDescriptor()
@@ -516,11 +556,11 @@ public final class MetalRenderer: @MainActor Renderer {
             return
         }
 
-        if let sourceTexture, let image = completedFrame?.image {
+        if let sourceTexture {
             encoder.setRenderPipelineState(downsamplePipeline)
             encoder.setFragmentTexture(sourceTexture, index: 0)
             var uniforms = GPUDownsampleUniforms(
-                sourceTexelSize: SIMD2<Float>(1 / Float(image.width), 1 / Float(image.height)),
+                sourceTexelSize: SIMD2<Float>(1 / Float(sourceWidth), 1 / Float(sourceHeight)),
                 factor: 1
             )
             encoder.setFragmentBytes(&uniforms, length: MemoryLayout<GPUDownsampleUniforms>.stride, index: 0)

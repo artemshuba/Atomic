@@ -91,8 +91,10 @@ struct DrawUniforms {
 
 // --- Cross-file functions (defined in one .metal, resolved at metallib link time) ---
 
-// Defined in Shaders.metal (forward pass); reused by the IBL prefilter in Environment.metal.
+// Defined in Shaders.metal (forward pass); reused by the IBL prefilter and realistic preview.
 float distribution_ggx(float NdotH, float roughness);
+float geometry_smith(float NdotV, float NdotL, float roughness);
+float3 fresnel_schlick(float cosTheta, float3 F0);
 
 // Exposure + tone mapping for final shaded output. Defined in Shaders.metal; reused by Sky.metal.
 float3 apply_view_transform(float3 linearColor, constant FrameUniforms& frame);

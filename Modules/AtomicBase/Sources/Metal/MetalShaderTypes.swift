@@ -101,6 +101,38 @@ struct GPUDownsampleUniforms {
     var pad: UInt32 = 0
 }
 
+
+struct GPURealisticPreviewTriangle {
+    var v0: SIMD4<Float>
+    var v1: SIMD4<Float>
+    var v2: SIMD4<Float>
+    /// xyz = geometric normal, w = lighting enabled (0/1).
+    var normalAndLighting: SIMD4<Float>
+    /// rgb = linear base color, w = roughness.
+    var baseColorAndRoughness: SIMD4<Float>
+    /// x = metallic, y = specular strength, z = emissive (0/1), w = reserved.
+    var material: SIMD4<Float>
+}
+
+struct GPURealisticPreviewUniforms {
+    var cameraPosition: SIMD4<Float>
+    var cameraForward: SIMD4<Float>
+    var cameraRight: SIMD4<Float>
+    var cameraUp: SIMD4<Float>
+    /// x = width, y = height, z = tan(fovY / 2), w = aspect ratio.
+    var viewport: SIMD4<Float>
+    /// x/y = principal point offset, z = triangle count, w = light count.
+    var principalPointAndCounts: SIMD4<Float>
+    /// rgb = linear ambient light, w = reserved.
+    var ambient: SIMD4<Float>
+    /// rgb = linear zenith/constant color, w = background mode (0 constant, 1 procedural sky).
+    var backgroundZenith: SIMD4<Float>
+    var backgroundHorizon: SIMD4<Float>
+    var backgroundGround: SIMD4<Float>
+    /// x = exposure stops, y = tone mapping mode, zw = reserved.
+    var viewOptions: SIMD4<Float>
+}
+
 struct GPUSelectionWireVertex {
     var position: SIMD3<Float>
 }

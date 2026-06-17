@@ -1,0 +1,376 @@
+import Foundation
+import Metal
+import simd
+
+@MainActor
+struct MetalRealisticPreviewFrame {
+    var texture: MTLTexture
+    var width: Int
+    var height: Int
+}
+
+@MainActor
+final class MetalRealisticPreviewPass {
+    private let device: MTLDevice
+    private let maximumDimension: Int
+    private var pipeline: MTLComputePipelineState?
+    private var outputTextures: [MTLTexture?]
+    private var triangleBuffer: MTLBuffer?
+    private var triangleBufferKey: RealisticPreviewAccelerationKey?
+    private var triangleCount = 0
+    private var lightsBuffer: MTLBuffer?
+
+    init(device: MTLDevice, maximumDimension: Int = 360, frameSlotCount: Int = 3) {
+        self.device = device
+        self.maximumDimension = max(32, maximumDimension)
+        self.outputTextures = Array(repeating: nil, count: max(1, frameSlotCount))
+    }
+
+    func configure(library: MTLLibrary) throws {
+        pipeline = try MetalPipelineFactory.makeComputePipelineState(
+            device: device,
+            library: library,
+            function: "realistic_preview_first_hit"
+        )
+    }
+
+    func reset() {
+        outputTextures = Array(repeating: nil, count: outputTextures.count)
+        triangleBuffer = nil
+        triangleBufferKey = nil
+        triangleCount = 0
+        lightsBuffer = nil
+    }
+
+    var memoryByteCount: Int {
+        outputTextures.reduce(0) { $0 + ($1?.allocatedSize ?? 0) }
+            + (triangleBuffer?.allocatedSize ?? 0)
+            + (lightsBuffer?.allocatedSize ?? 0)
+    }
+
+    func render(
+        snapshot: SceneRenderSnapshot,
+        requestedWidth: Int,
+        requestedHeight: Int,
+        exposure: Float,
+        toneMappingMode: RendererToneMappingMode,
+        frameSlot: Int,
+        commandBuffer: MTLCommandBuffer
+    ) -> MetalRealisticPreviewFrame? {
+        guard let pipeline else { return nil }
+
+        let size = renderSize(requestedWidth: requestedWidth, requestedHeight: requestedHeight)
+        guard let output = outputTexture(width: size.width, height: size.height, frameSlot: frameSlot) else {
+            return nil
+        }
+
+        updateTrianglesIfNeeded(snapshot: snapshot)
+        updateLights(snapshot.lights)
+
+        guard let triangleBuffer, let lightsBuffer else { return nil }
+        var uniforms = makeUniforms(
+            snapshot: snapshot,
+            width: size.width,
+            height: size.height,
+            exposure: exposure,
+            toneMappingMode: toneMappingMode
+        )
+
+        guard let encoder = commandBuffer.makeComputeCommandEncoder() else { return nil }
+        encoder.setComputePipelineState(pipeline)
+        encoder.setTexture(output, index: 0)
+        encoder.setBuffer(triangleBuffer, offset: 0, index: 0)
+        encoder.setBuffer(lightsBuffer, offset: 0, index: 1)
+        encoder.setBytes(&uniforms, length: MemoryLayout<GPURealisticPreviewUniforms>.stride, index: 2)
+
+        let threadsWide = pipeline.threadExecutionWidth
+        let threadsHigh = max(1, pipeline.maxTotalThreadsPerThreadgroup / max(threadsWide, 1))
+        encoder.dispatchThreads(
+            MTLSize(width: size.width, height: size.height, depth: 1),
+            threadsPerThreadgroup: MTLSize(width: threadsWide, height: threadsHigh, depth: 1)
+        )
+        encoder.endEncoding()
+
+        return MetalRealisticPreviewFrame(texture: output, width: size.width, height: size.height)
+    }
+
+    private func renderSize(requestedWidth: Int, requestedHeight: Int) -> (width: Int, height: Int) {
+        let width = max(1, requestedWidth)
+        let height = max(1, requestedHeight)
+        let maxSide = max(width, height)
+        guard maxSide > maximumDimension else {
+            return (width, height)
+        }
+
+        let scale = Float(maximumDimension) / Float(maxSide)
+        return (
+            max(1, Int((Float(width) * scale).rounded())),
+            max(1, Int((Float(height) * scale).rounded()))
+        )
+    }
+
+    private func outputTexture(width: Int, height: Int, frameSlot: Int) -> MTLTexture? {
+        let index = max(0, min(frameSlot, outputTextures.count - 1))
+        let existing = outputTextures[index]
+        let needsNewTexture = existing?.width != width
+            || existing?.height != height
+            || existing?.pixelFormat != .rgba16Float
+        if !needsNewTexture {
+            return existing
+        }
+
+        let descriptor = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: .rgba16Float,
+            width: width,
+            height: height,
+            mipmapped: false
+        )
+        descriptor.storageMode = .private
+        descriptor.usage = [.shaderWrite, .shaderRead]
+        outputTextures[index] = device.makeTexture(descriptor: descriptor)
+        return outputTextures[index]
+    }
+
+    private func updateTrianglesIfNeeded(snapshot: SceneRenderSnapshot) {
+        let key = RealisticPreviewAccelerationKey(snapshot: snapshot)
+        guard key != triangleBufferKey || triangleBuffer == nil else { return }
+
+        let triangles = Self.packTriangles(from: snapshot)
+        triangleCount = triangles.count
+        triangleBufferKey = key
+        triangleBuffer = makeBuffer(from: triangles.isEmpty ? [GPURealisticPreviewTriangle.empty] : triangles)
+    }
+
+    private func updateLights(_ lights: [RenderLight]) {
+        let gpuLights = Self.packLights(lights)
+        lightsBuffer = makeBuffer(from: gpuLights)
+    }
+
+    private func makeBuffer<T>(from values: [T]) -> MTLBuffer? {
+        values.withUnsafeBytes { bytes in
+            guard let baseAddress = bytes.baseAddress else { return nil }
+            return device.makeBuffer(bytes: baseAddress, length: bytes.count, options: .storageModeShared)
+        }
+    }
+
+    private func makeUniforms(
+        snapshot: SceneRenderSnapshot,
+        width: Int,
+        height: Int,
+        exposure: Float,
+        toneMappingMode: RendererToneMappingMode
+    ) -> GPURealisticPreviewUniforms {
+        let camera = snapshot.camera
+        let background = Self.backgroundUniforms(for: snapshot.environment.background)
+        return GPURealisticPreviewUniforms(
+            cameraPosition: SIMD4<Float>(camera.position.x, camera.position.y, camera.position.z, 0),
+            cameraForward: SIMD4<Float>(camera.forward.x, camera.forward.y, camera.forward.z, 0),
+            cameraRight: SIMD4<Float>(camera.right.x, camera.right.y, camera.right.z, 0),
+            cameraUp: SIMD4<Float>(camera.up.x, camera.up.y, camera.up.z, 0),
+            viewport: SIMD4<Float>(
+                Float(width),
+                Float(height),
+                tan(camera.fieldOfViewYRadians * 0.5),
+                camera.aspectRatio
+            ),
+            principalPointAndCounts: SIMD4<Float>(
+                camera.principalPointOffset.x,
+                camera.principalPointOffset.y,
+                Float(triangleCount),
+                Float(min(snapshot.lights.count, MetalRenderer.maxShaderLights))
+            ),
+            ambient: SIMD4<Float>(snapshot.ambientLight.x, snapshot.ambientLight.y, snapshot.ambientLight.z, 0),
+            backgroundZenith: background.zenith,
+            backgroundHorizon: background.horizon,
+            backgroundGround: background.ground,
+            viewOptions: SIMD4<Float>(exposure, Float(toneMappingMode.rawValue), 0, 0)
+        )
+    }
+
+    static func packTriangles(from snapshot: SceneRenderSnapshot) -> [GPURealisticPreviewTriangle] {
+        var triangles: [GPURealisticPreviewTriangle] = []
+        triangles.reserveCapacity(snapshot.sceneTriangleCount)
+        for item in snapshot.items {
+            appendTriangles(from: item, to: &triangles)
+        }
+        return triangles
+    }
+
+    private static func appendTriangles(from item: RenderGeometrySnapshot, to triangles: inout [GPURealisticPreviewTriangle]) {
+        let vertices = item.vertices
+        guard vertices.count >= 3 else { return }
+
+        if item.indices.isEmpty {
+            var vertexIndex = 0
+            while vertexIndex + 2 < vertices.count {
+                appendTriangle(vertexIndex, vertexIndex + 1, vertexIndex + 2, from: item, to: &triangles)
+                vertexIndex += 3
+            }
+        } else {
+            var index = 0
+            while index + 2 < item.indices.count {
+                appendTriangle(
+                    Int(item.indices[index]),
+                    Int(item.indices[index + 1]),
+                    Int(item.indices[index + 2]),
+                    from: item,
+                    to: &triangles
+                )
+                index += 3
+            }
+        }
+    }
+
+    private static func appendTriangle(
+        _ i0: Int,
+        _ i1: Int,
+        _ i2: Int,
+        from item: RenderGeometrySnapshot,
+        to triangles: inout [GPURealisticPreviewTriangle]
+    ) {
+        let vertices = item.vertices
+        guard vertices.indices.contains(i0), vertices.indices.contains(i1), vertices.indices.contains(i2) else {
+            return
+        }
+        let p0 = transform(vertices[i0].position, by: item.worldMatrix)
+        let p1 = transform(vertices[i1].position, by: item.worldMatrix)
+        let p2 = transform(vertices[i2].position, by: item.worldMatrix)
+        let normal = Vector3.cross(p1 - p0, p2 - p0).normalized()
+        guard normal.length() > 0 else { return }
+        triangles.append(GPURealisticPreviewTriangle(
+            v0: SIMD4<Float>(p0.x, p0.y, p0.z, 0),
+            v1: SIMD4<Float>(p1.x, p1.y, p1.z, 0),
+            v2: SIMD4<Float>(p2.x, p2.y, p2.z, 0),
+            normalAndLighting: SIMD4<Float>(normal.x, normal.y, normal.z, lightingEnabled(for: item.material) ? 1 : 0),
+            baseColorAndRoughness: baseColorAndRoughness(for: item.material),
+            material: materialOptions(for: item.material)
+        ))
+    }
+
+    static func packLights(_ lights: [RenderLight]) -> [GPULight] {
+        var result = Array(repeating: GPULight.empty, count: MetalRenderer.maxShaderLights)
+        for (index, light) in lights.prefix(MetalRenderer.maxShaderLights).enumerated() {
+            result[index] = GPULight(
+                positionAndType: SIMD4<Float>(
+                    light.position.x,
+                    light.position.y,
+                    light.position.z,
+                    shaderLightType(for: light.type)
+                ),
+                directionAndRange: SIMD4<Float>(
+                    light.direction.x,
+                    light.direction.y,
+                    light.direction.z,
+                    light.range
+                ),
+                colorAndIntensity: SIMD4<Float>(
+                    light.color.x,
+                    light.color.y,
+                    light.color.z,
+                    light.intensity
+                ),
+                shadowData: SIMD4<Float>(
+                    light.castsShadows ? 1 : 0,
+                    -1,
+                    cos(light.innerConeAngle),
+                    cos(light.outerConeAngle)
+                )
+            )
+        }
+        return result
+    }
+
+    private static func shaderLightType(for type: LightType) -> Float {
+        switch type {
+        case .point: return 0
+        case .directional: return 1
+        case .spot: return 2
+        case .ambient: return 3
+        }
+    }
+
+    private static func baseColorAndRoughness(for material: RenderMaterialSnapshot) -> SIMD4<Float> {
+        let surface = surfaceProperties(for: material)
+        let color = surface.colorEncoding.decodeToLinear(surface.baseColor)
+        return SIMD4<Float>(color.x, color.y, color.z, surface.roughness)
+    }
+
+    private static func materialOptions(for material: RenderMaterialSnapshot) -> SIMD4<Float> {
+        let surface = surfaceProperties(for: material)
+        return SIMD4<Float>(
+            surface.metallic,
+            surface.specularStrength,
+            isEmissive(material) ? 1 : 0,
+            0
+        )
+    }
+
+    private static func lightingEnabled(for material: RenderMaterialSnapshot) -> Bool {
+        switch material {
+        case .basic(let material): return material.lightingEnabled
+        case .grid(let material): return material.lightingEnabled
+        case .texture(let material): return material.lightingEnabled
+        case .fallback: return true
+        }
+    }
+
+    private static func isEmissive(_ material: RenderMaterialSnapshot) -> Bool {
+        switch material {
+        case .basic(let material): return material.isEmissive
+        case .grid, .texture, .fallback: return false
+        }
+    }
+
+    private static func surfaceProperties(for material: RenderMaterialSnapshot) -> SurfaceProperties {
+        switch material {
+        case .basic(let material): return material.surface
+        case .grid(let material): return material.surface
+        case .texture(let material): return material.surface
+        case .fallback:
+            return SurfaceProperties(
+                baseColor: Vector3(0.78, 0.80, 0.84),
+                colorEncoding: .linear,
+                roughness: 0.5,
+                metallic: 0,
+                specularStrength: 0.5
+            )
+        }
+    }
+
+    private static func backgroundUniforms(for background: SceneBackground) -> (zenith: SIMD4<Float>, horizon: SIMD4<Float>, ground: SIMD4<Float>) {
+        switch background {
+        case .rendererDefault:
+            let color = SIMD4<Float>(0.07, 0.07, 0.09, 0)
+            return (color, color, color)
+        case .color(let color, let encoding):
+            let linear = encoding.decodeToLinear(color)
+            let packed = SIMD4<Float>(linear.x, linear.y, linear.z, 0)
+            return (packed, packed, packed)
+        case .proceduralSky(let sky):
+            let zenith = sky.colorEncoding.decodeToLinear(sky.zenithColor)
+            let horizon = sky.colorEncoding.decodeToLinear(sky.horizonColor)
+            let ground = sky.colorEncoding.decodeToLinear(sky.groundColor)
+            return (
+                SIMD4<Float>(zenith.x, zenith.y, zenith.z, 1),
+                SIMD4<Float>(horizon.x, horizon.y, horizon.z, 0),
+                SIMD4<Float>(ground.x, ground.y, ground.z, 0)
+            )
+        }
+    }
+}
+
+private extension GPURealisticPreviewTriangle {
+    static let empty = GPURealisticPreviewTriangle(
+        v0: .zero,
+        v1: .zero,
+        v2: .zero,
+        normalAndLighting: .zero,
+        baseColorAndRoughness: .zero,
+        material: .zero
+    )
+}
+
+private func transform(_ point: Vector3, by matrix: Matrix4x4) -> Vector3 {
+    let transformed = matrix * Vector4(point.x, point.y, point.z, 1)
+    return Vector3(transformed.x, transformed.y, transformed.z)
+}
