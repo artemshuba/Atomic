@@ -124,6 +124,24 @@ public struct FirstHitPreviewRenderer: Sendable {
         requestedHeight: Int,
         accumulator: inout FirstHitPreviewAccumulator
     ) -> RenderedImage {
+        renderProgressive(
+            snapshot: snapshot,
+            accelerationStructure: accelerationStructure,
+            requestedWidth: requestedWidth,
+            requestedHeight: requestedHeight,
+            accumulator: &accumulator,
+            shouldCancel: { false }
+        )!
+    }
+
+    public func renderProgressive(
+        snapshot: SceneRenderSnapshot,
+        accelerationStructure: RenderAccelerationStructure,
+        requestedWidth: Int,
+        requestedHeight: Int,
+        accumulator: inout FirstHitPreviewAccumulator,
+        shouldCancel: () -> Bool
+    ) -> RenderedImage? {
         let size = renderSize(requestedWidth: requestedWidth, requestedHeight: requestedHeight)
         accumulator.prepare(width: size.width, height: size.height)
 
@@ -132,6 +150,10 @@ public struct FirstHitPreviewRenderer: Sendable {
         var pixels = [UInt8](repeating: 255, count: size.width * size.height * 4)
 
         for y in 0..<size.height {
+            if shouldCancel() {
+                return nil
+            }
+
             for x in 0..<size.width {
                 let ray = makeCameraRay(
                     snapshot: snapshot,

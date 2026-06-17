@@ -109,12 +109,11 @@ public final class MetalRenderer: @MainActor Renderer {
     private let selectionOutlinePass: MetalSelectionOutlinePass
     private let selectionWirePass: MetalSelectionWirePass
     private let environmentIBLPass: MetalEnvironmentIBLPass
-    private let firstHitPreviewRenderer = FirstHitPreviewRenderer(maximumDimension: 360)
-    private var realisticPreviewTexture: MTLTexture?
-    private var realisticPreviewFrameKey: RealisticPreviewFrameKey?
-    private var realisticPreviewAccumulator = FirstHitPreviewAccumulator()
-    private var realisticPreviewAccelerationKey: RealisticPreviewAccelerationKey?
-    private var realisticPreviewAccelerationStructure: RenderAccelerationStructure?
+    private let realisticPreviewWorker = RealisticPreviewWorker(renderer: FirstHitPreviewRenderer(maximumDimension: 360))
+    private var realisticPreviewTextures: [MTLTexture?] = Array(repeating: nil, count: MetalRenderer.maxFramesInFlight)
+    private var realisticPreviewTextureWriteIndex = 0
+    private var realisticPreviewDisplayedTexture: MTLTexture?
+    private var realisticPreviewUploadedFrameKey: RealisticPreviewUploadedFrameKey?
     private var dummyEnvironmentCubeTexture: MTLTexture?
     private var dummyPointShadowCubeArray: MTLTexture?
     private var dummySpotShadowArray: MTLTexture?
@@ -251,10 +250,11 @@ public final class MetalRenderer: @MainActor Renderer {
 
     public func clearResourceCache() {
         resourceCache.clear()
-        realisticPreviewFrameKey = nil
-        realisticPreviewAccumulator.reset()
-        realisticPreviewAccelerationKey = nil
-        realisticPreviewAccelerationStructure = nil
+        realisticPreviewWorker.reset()
+        realisticPreviewTextures = Array(repeating: nil, count: MetalRenderer.maxFramesInFlight)
+        realisticPreviewTextureWriteIndex = 0
+        realisticPreviewDisplayedTexture = nil
+        realisticPreviewUploadedFrameKey = nil
         selectionWirePass.clearCache()
         stats.meshBufferCacheCount = 0
         stats.meshBufferMemoryByteCount = 0
@@ -286,7 +286,7 @@ public final class MetalRenderer: @MainActor Renderer {
             frameStats.textureResourceMemoryByteCount = resourceCache.textureResourceMemoryByteCount(
                 additionalByteCount: (shadowPass.depthTexture?.allocatedSize ?? 0)
                     + selectionOutlinePass.memoryByteCount
-                    + (realisticPreviewTexture?.allocatedSize ?? 0)
+                    + realisticPreviewTextureMemoryByteCount
             )
             stats = frameStats
         }
@@ -490,20 +490,14 @@ public final class MetalRenderer: @MainActor Renderer {
         let requestedWidth = max(1, Int(drawableSize.width.rounded()))
         let requestedHeight = max(1, Int(drawableSize.height.rounded()))
         let snapshot = SceneRenderSnapshot(submission: submission, camera: camera)
-        let accelerationStructure = realisticPreviewAccelerationStructure(for: snapshot)
-        resetRealisticPreviewAccumulatorIfNeeded(for: snapshot)
-        let image = firstHitPreviewRenderer.renderProgressive(
+        let requestKey = realisticPreviewWorker.request(
             snapshot: snapshot,
-            accelerationStructure: accelerationStructure,
             requestedWidth: requestedWidth,
-            requestedHeight: requestedHeight,
-            accumulator: &realisticPreviewAccumulator
+            requestedHeight: requestedHeight
         )
-
-        guard let sourceTexture = updateRealisticPreviewTexture(with: image) else {
-            stats.frameStatus = .skippedRendererNotReady
-            return
-        }
+        let completedFrame = realisticPreviewWorker.completedFrame(for: requestKey)
+            ?? realisticPreviewWorker.latestCompletedFrame()
+        let sourceTexture = completedFrame.flatMap(updateRealisticPreviewTexture)
 
         let gpuFrameTime = self.gpuFrameTime
         cmd.addCompletedHandler { completedBuffer in
@@ -522,17 +516,21 @@ public final class MetalRenderer: @MainActor Renderer {
             return
         }
 
-        encoder.setRenderPipelineState(downsamplePipeline)
-        encoder.setFragmentTexture(sourceTexture, index: 0)
-        var uniforms = GPUDownsampleUniforms(
-            sourceTexelSize: SIMD2<Float>(1 / Float(image.width), 1 / Float(image.height)),
-            factor: 1
-        )
-        encoder.setFragmentBytes(&uniforms, length: MemoryLayout<GPUDownsampleUniforms>.stride, index: 0)
-        encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
+        if let sourceTexture, let image = completedFrame?.image {
+            encoder.setRenderPipelineState(downsamplePipeline)
+            encoder.setFragmentTexture(sourceTexture, index: 0)
+            var uniforms = GPUDownsampleUniforms(
+                sourceTexelSize: SIMD2<Float>(1 / Float(image.width), 1 / Float(image.height)),
+                factor: 1
+            )
+            encoder.setFragmentBytes(&uniforms, length: MemoryLayout<GPUDownsampleUniforms>.stride, index: 0)
+            encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
+            stats.drawCallCount = 1
+        } else {
+            stats.drawCallCount = 0
+        }
         encoder.endEncoding()
 
-        stats.drawCallCount = 1
         stats.drawnVertexCount = submission.sceneVertexCount
         stats.drawnTriangleCount = submission.sceneTriangleCount
         stats.didRenderFrame = true
@@ -541,30 +539,22 @@ public final class MetalRenderer: @MainActor Renderer {
         cmd.commit()
     }
 
-    private func resetRealisticPreviewAccumulatorIfNeeded(for snapshot: SceneRenderSnapshot) {
-        let frameKey = RealisticPreviewFrameKey(snapshot: snapshot)
-        guard frameKey != realisticPreviewFrameKey else { return }
-
-        realisticPreviewFrameKey = frameKey
-        realisticPreviewAccumulator.reset()
+    private var realisticPreviewTextureMemoryByteCount: Int {
+        realisticPreviewTextures.reduce(0) { $0 + ($1?.allocatedSize ?? 0) }
     }
 
-    private func realisticPreviewAccelerationStructure(for snapshot: SceneRenderSnapshot) -> RenderAccelerationStructure {
-        let key = RealisticPreviewAccelerationKey(snapshot: snapshot)
-        if key == realisticPreviewAccelerationKey, let realisticPreviewAccelerationStructure {
-            return realisticPreviewAccelerationStructure
+    private func updateRealisticPreviewTexture(with frame: RealisticPreviewWorker.CompletedFrame) -> MTLTexture? {
+        let uploadKey = RealisticPreviewUploadedFrameKey(frame: frame)
+        if uploadKey == realisticPreviewUploadedFrameKey, let realisticPreviewDisplayedTexture {
+            return realisticPreviewDisplayedTexture
         }
 
-        let accelerationStructure = RenderAccelerationStructure(snapshot: snapshot)
-        realisticPreviewAccelerationKey = key
-        realisticPreviewAccelerationStructure = accelerationStructure
-        return accelerationStructure
-    }
-
-    private func updateRealisticPreviewTexture(with image: RenderedImage) -> MTLTexture? {
-        let needsNewTexture = realisticPreviewTexture?.width != image.width
-            || realisticPreviewTexture?.height != image.height
-            || realisticPreviewTexture?.pixelFormat != .rgba8Unorm_srgb
+        let image = frame.image
+        let textureIndex = realisticPreviewTextureWriteIndex
+        realisticPreviewTextureWriteIndex = (realisticPreviewTextureWriteIndex + 1) % realisticPreviewTextures.count
+        let needsNewTexture = realisticPreviewTextures[textureIndex]?.width != image.width
+            || realisticPreviewTextures[textureIndex]?.height != image.height
+            || realisticPreviewTextures[textureIndex]?.pixelFormat != .rgba8Unorm_srgb
         if needsNewTexture {
             let descriptor = MTLTextureDescriptor.texture2DDescriptor(
                 pixelFormat: .rgba8Unorm_srgb,
@@ -574,10 +564,10 @@ public final class MetalRenderer: @MainActor Renderer {
             )
             descriptor.storageMode = .shared
             descriptor.usage = [.shaderRead]
-            realisticPreviewTexture = device.makeTexture(descriptor: descriptor)
+            realisticPreviewTextures[textureIndex] = device.makeTexture(descriptor: descriptor)
         }
 
-        guard let texture = realisticPreviewTexture else { return nil }
+        guard let texture = realisticPreviewTextures[textureIndex] else { return nil }
         image.rgba8Pixels.withUnsafeBytes { bytes in
             guard let baseAddress = bytes.baseAddress else { return }
             texture.replace(
@@ -587,6 +577,8 @@ public final class MetalRenderer: @MainActor Renderer {
                 bytesPerRow: image.width * 4
             )
         }
+        realisticPreviewDisplayedTexture = texture
+        realisticPreviewUploadedFrameKey = uploadKey
         return texture
     }
 
@@ -1780,62 +1772,13 @@ public final class MetalRenderer: @MainActor Renderer {
 
 }
 
-private struct RealisticPreviewAccelerationKey: Equatable {
-    struct Item: Equatable {
-        var meshID: UUID
-        var meshContentVersion: UInt64
-        var worldMatrix: [Float]
-        var material: RenderMaterialSnapshot
-    }
 
-    var items: [Item]
+private struct RealisticPreviewUploadedFrameKey: Equatable {
+    var requestKey: RealisticPreviewRequestKey
+    var sampleCount: Int
 
-    init(snapshot: SceneRenderSnapshot) {
-        self.items = snapshot.items.map { item in
-            Item(
-                meshID: item.meshID,
-                meshContentVersion: item.meshContentVersion,
-                worldMatrix: item.worldMatrix.m,
-                material: item.material
-            )
-        }
-    }
-}
-
-private struct RealisticPreviewFrameKey: Equatable {
-    struct Camera: Equatable {
-        var position: Vector3
-        var forward: Vector3
-        var right: Vector3
-        var up: Vector3
-        var fieldOfViewYRadians: Float
-        var aspectRatio: Float
-        var nearClip: Float
-        var farClip: Float
-        var principalPointOffset: SIMD2<Float>
-    }
-
-    var accelerationKey: RealisticPreviewAccelerationKey
-    var camera: Camera
-    var lights: [RenderLight]
-    var environment: SceneEnvironment
-    var ambientLight: Vector3
-
-    init(snapshot: SceneRenderSnapshot) {
-        self.accelerationKey = RealisticPreviewAccelerationKey(snapshot: snapshot)
-        self.camera = Camera(
-            position: snapshot.camera.position,
-            forward: snapshot.camera.forward,
-            right: snapshot.camera.right,
-            up: snapshot.camera.up,
-            fieldOfViewYRadians: snapshot.camera.fieldOfViewYRadians,
-            aspectRatio: snapshot.camera.aspectRatio,
-            nearClip: snapshot.camera.nearClip,
-            farClip: snapshot.camera.farClip,
-            principalPointOffset: snapshot.camera.principalPointOffset
-        )
-        self.lights = snapshot.lights
-        self.environment = snapshot.environment
-        self.ambientLight = snapshot.ambientLight
+    init(frame: RealisticPreviewWorker.CompletedFrame) {
+        self.requestKey = frame.key
+        self.sampleCount = frame.sampleCount
     }
 }
