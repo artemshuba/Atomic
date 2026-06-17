@@ -22,7 +22,8 @@ let package = Package(
             name: "AtomicBase",
             path: "Sources",
             resources: [
-                .process("Metal/Shaders.metal")
+                .process("Metal/Shaders.metal"),
+                .process("Metal/Environment.metal")
             ]
         ),
         .testTarget(
