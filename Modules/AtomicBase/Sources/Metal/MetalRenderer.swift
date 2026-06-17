@@ -869,9 +869,9 @@ public final class MetalRenderer: @MainActor Renderer {
         let mainItems = submission.renderItems.filter { $0.renderLayer == .main }
 
         if !backgroundItems.isEmpty {
-            // Background helpers are color underlays. They receive lighting/shadows but do not
-            // claim depth, so regular scene geometry can be coplanar without fighting them.
-            encoder.setDepthStencilState(depthAlwaysReadOnlyState)
+            // Background meshes are real scene surfaces drawn first: they receive lighting/shadows
+            // and write depth, so later main geometry can cover them instead of fighting them.
+            encoder.setDepthStencilState(depthState)
             drawRenderItems(backgroundItems, encoder: encoder, stats: &stats)
         }
 

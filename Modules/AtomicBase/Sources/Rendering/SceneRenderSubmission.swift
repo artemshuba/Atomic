@@ -279,8 +279,10 @@ public final class SceneRenderCollector {
             return (1, String(describing: ObjectIdentifier(material)))
         case let material as TextureMaterial:
             return (2, String(describing: ObjectIdentifier(material)))
+        case let material as GridMaterial:
+            return (3, String(describing: ObjectIdentifier(material)))
         case .some(let material):
-            return (3, String(describing: type(of: material)))
+            return (4, String(describing: type(of: material)))
         }
     }
 }

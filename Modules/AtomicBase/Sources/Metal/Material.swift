@@ -182,6 +182,124 @@ public class BasicMaterial: Material {
     }
 }
 
+public struct MaterialGridSettings: Sendable, Equatable {
+    public var isEnabled: Bool
+    public var spacing: Float
+    public var majorLineEvery: Int
+    public var minorColor: Vector3
+    public var minorAlpha: Float
+    public var majorColor: Vector3
+    public var majorAlpha: Float
+    public var xAxisColor: Vector3
+    public var zAxisColor: Vector3
+    public var axisAlpha: Float
+    public var minorLineWidthPixels: Float
+    public var majorLineWidthPixels: Float
+    public var axisLineWidthPixels: Float
+    public var fadeStartDistance: Float
+    public var fadeEndDistance: Float
+    public var colorEncoding: ColorEncoding
+
+    public init(
+        isEnabled: Bool = true,
+        spacing: Float = 1,
+        majorLineEvery: Int = 4,
+        minorColor: Vector3 = Vector3(0, 0, 0),
+        minorAlpha: Float = 0.12,
+        majorColor: Vector3 = Vector3(0, 0, 0),
+        majorAlpha: Float = 0.35,
+        xAxisColor: Vector3 = Vector3(0.95, 0.22, 0.22),
+        zAxisColor: Vector3 = Vector3(0.2, 0.42, 1.0),
+        axisAlpha: Float = 0.45,
+        minorLineWidthPixels: Float = 0.8,
+        majorLineWidthPixels: Float = 1.25,
+        axisLineWidthPixels: Float = 1.4,
+        fadeStartDistance: Float = 0,
+        fadeEndDistance: Float = 0,
+        colorEncoding: ColorEncoding = .sRGB
+    ) {
+        let sanitizedSpacing = max(spacing, 0.001)
+        self.isEnabled = isEnabled
+        self.spacing = sanitizedSpacing
+        self.majorLineEvery = max(majorLineEvery, 1)
+        self.minorColor = minorColor
+        self.minorAlpha = max(0, min(minorAlpha, 1))
+        self.majorColor = majorColor
+        self.majorAlpha = max(0, min(majorAlpha, 1))
+        self.xAxisColor = xAxisColor
+        self.zAxisColor = zAxisColor
+        self.axisAlpha = max(0, min(axisAlpha, 1))
+        self.minorLineWidthPixels = max(0, minorLineWidthPixels)
+        self.majorLineWidthPixels = max(0, majorLineWidthPixels)
+        self.axisLineWidthPixels = max(0, axisLineWidthPixels)
+        let sanitizedFadeStart = max(0, fadeStartDistance)
+        let sanitizedFadeEnd = max(0, fadeEndDistance)
+        if sanitizedFadeEnd > sanitizedFadeStart {
+            self.fadeStartDistance = sanitizedFadeStart
+            self.fadeEndDistance = sanitizedFadeEnd
+        } else {
+            self.fadeStartDistance = 0
+            self.fadeEndDistance = 0
+        }
+        self.colorEncoding = colorEncoding
+    }
+}
+
+public class GridMaterial: Material {
+    public var surface: SurfaceProperties
+    public var grid: MaterialGridSettings
+    public var lightingEnabled: Bool
+    public var cullMode: MaterialCullMode
+
+    public var color: Vector3 {
+        get { surface.baseColor }
+        set { surface.baseColor = newValue }
+    }
+
+    public var colorEncoding: ColorEncoding {
+        get { surface.colorEncoding }
+        set { surface.colorEncoding = newValue }
+    }
+
+    public var roughness: Float {
+        get { surface.roughness }
+        set { surface.roughness = newValue }
+    }
+
+    public var metallic: Float {
+        get { surface.metallic }
+        set { surface.metallic = newValue }
+    }
+
+    public var specularStrength: Float {
+        get { surface.specularStrength }
+        set { surface.specularStrength = newValue }
+    }
+
+    public init(
+        color: Vector3 = Vector3(1, 1, 1),
+        colorEncoding: ColorEncoding = .sRGB,
+        grid: MaterialGridSettings = MaterialGridSettings(),
+        lightingEnabled: Bool = true,
+        specularStrength: Float = 0.5,
+        roughness: Float = 0.8,
+        metallic: Float = 0,
+        cullMode: MaterialCullMode = .back,
+        surface: SurfaceProperties? = nil
+    ) {
+        self.surface = surface ?? SurfaceProperties(
+            baseColor: color,
+            colorEncoding: colorEncoding,
+            roughness: roughness,
+            metallic: metallic,
+            specularStrength: specularStrength
+        )
+        self.grid = grid
+        self.lightingEnabled = lightingEnabled
+        self.cullMode = cullMode
+    }
+}
+
 public struct TextureReference: Hashable, Sendable {
     public var url: URL
     public var colorEncoding: ColorEncoding
@@ -239,6 +357,13 @@ struct MaterialUniforms {
     var textureOptions: SIMD4<Float> // x=hasAmbientOcclusion, y=hasORM, zw=reserved
     var uvTransform: SIMD4<Float> // xy=offset, zw=scale
     var textureFactors: SIMD4<Float> // x=roughness, y=metallic, z=aoStrength, w=reserved
+    var procedural: SIMD4<Float> // x=grid enabled, y=spacing, z=major interval, w=reserved
+    var gridMinorColorAlpha: SIMD4<Float>
+    var gridMajorColorAlpha: SIMD4<Float>
+    var gridXAxisColorAlpha: SIMD4<Float>
+    var gridZAxisColorAlpha: SIMD4<Float>
+    var gridLineOptions: SIMD4<Float> // x=minor px, y=major px, z=axis px, w=reserved
+    var gridFade: SIMD4<Float> // x=start distance, y=end distance, zw=reserved
 
     static func surface(
         color: Vector3 = Vector3(1, 1, 1),
@@ -258,12 +383,19 @@ struct MaterialUniforms {
         isEmissive: Bool = false,
         usesVertexColor: Bool = false,
         specularStrength: Float = 0.5,
-        shininess: Float? = nil
+        shininess: Float? = nil,
+        grid: MaterialGridSettings? = nil
     ) -> MaterialUniforms {
         let linearColor = colorEncoding.decodeToLinear(color)
         let resolvedRoughness = roughness ?? shininess.map(SurfaceProperties.roughness(fromShininess:)) ?? 0.5
         let safeRoughness = max(SurfaceProperties.minimumRoughness, min(1, resolvedRoughness))
         let derivedShininess = shininess ?? SurfaceProperties.shininess(fromRoughness: safeRoughness)
+        let resolvedGrid = grid ?? MaterialGridSettings(isEnabled: false)
+        let gridEncoding = resolvedGrid.colorEncoding
+        let minorGridColor = gridEncoding.decodeToLinear(resolvedGrid.minorColor)
+        let majorGridColor = gridEncoding.decodeToLinear(resolvedGrid.majorColor)
+        let xAxisGridColor = gridEncoding.decodeToLinear(resolvedGrid.xAxisColor)
+        let zAxisGridColor = gridEncoding.decodeToLinear(resolvedGrid.zAxisColor)
         return MaterialUniforms(
             color: SIMD4<Float>(linearColor.x, linearColor.y, linearColor.z, 1.0),
             flags: SIMD4<Float>(
@@ -300,6 +432,48 @@ struct MaterialUniforms {
                 textureFactors.roughness,
                 textureFactors.metallic,
                 textureFactors.ambientOcclusionStrength,
+                0.0
+            ),
+            procedural: SIMD4<Float>(
+                resolvedGrid.isEnabled ? 1.0 : 0.0,
+                resolvedGrid.spacing,
+                Float(resolvedGrid.majorLineEvery),
+                0.0
+            ),
+            gridMinorColorAlpha: SIMD4<Float>(
+                minorGridColor.x,
+                minorGridColor.y,
+                minorGridColor.z,
+                resolvedGrid.minorAlpha
+            ),
+            gridMajorColorAlpha: SIMD4<Float>(
+                majorGridColor.x,
+                majorGridColor.y,
+                majorGridColor.z,
+                resolvedGrid.majorAlpha
+            ),
+            gridXAxisColorAlpha: SIMD4<Float>(
+                xAxisGridColor.x,
+                xAxisGridColor.y,
+                xAxisGridColor.z,
+                resolvedGrid.axisAlpha
+            ),
+            gridZAxisColorAlpha: SIMD4<Float>(
+                zAxisGridColor.x,
+                zAxisGridColor.y,
+                zAxisGridColor.z,
+                resolvedGrid.axisAlpha
+            ),
+            gridLineOptions: SIMD4<Float>(
+                resolvedGrid.minorLineWidthPixels,
+                resolvedGrid.majorLineWidthPixels,
+                resolvedGrid.axisLineWidthPixels,
+                0.0
+            ),
+            gridFade: SIMD4<Float>(
+                resolvedGrid.fadeStartDistance,
+                resolvedGrid.fadeEndDistance,
+                0.0,
                 0.0
             )
         )

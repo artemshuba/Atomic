@@ -17,6 +17,8 @@ final class MetalMaterialBinder {
         switch material {
         case let material as BasicMaterial:
             bindBasicMaterial(material, encoder: encoder)
+        case let material as GridMaterial:
+            bindGridMaterial(material, encoder: encoder)
         case let material as TextureMaterial:
             bindTextureMaterial(material, encoder: encoder, stats: &stats)
         default:
@@ -46,6 +48,19 @@ final class MetalMaterialBinder {
             usesVertexColor: material.usesVertexColor,
             specularStrength: material.specularStrength,
             shininess: material.shininess
+        )
+        encoder.setFragmentBytes(&uniforms, length: MemoryLayout<MaterialUniforms>.stride, index: 0)
+    }
+
+    private func bindGridMaterial(_ material: GridMaterial, encoder: MTLRenderCommandEncoder) {
+        var uniforms = MaterialUniforms.surface(
+            color: material.color,
+            colorEncoding: material.colorEncoding,
+            roughness: material.roughness,
+            metallic: material.metallic,
+            lightingEnabled: material.lightingEnabled,
+            specularStrength: material.specularStrength,
+            grid: material.grid
         )
         encoder.setFragmentBytes(&uniforms, length: MemoryLayout<MaterialUniforms>.stride, index: 0)
     }

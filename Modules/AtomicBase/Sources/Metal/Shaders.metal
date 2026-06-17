@@ -29,6 +29,13 @@ struct MaterialUniforms {
     float4 textureOptions; // x=hasAmbientOcclusion, y=hasORM, zw=reserved
     float4 uvTransform; // xy=offset, zw=scale
     float4 textureFactors; // x=roughness, y=metallic, z=aoStrength, w=reserved
+    float4 procedural; // x=grid enabled, y=spacing, z=major interval, w=reserved
+    float4 gridMinorColorAlpha;
+    float4 gridMajorColorAlpha;
+    float4 gridXAxisColorAlpha;
+    float4 gridZAxisColorAlpha;
+    float4 gridLineOptions; // x=minor px, y=major px, z=axis px, w=reserved
+    float4 gridFade; // x=start distance, y=end distance, zw=reserved
 };
 
 struct SceneLight {
@@ -134,6 +141,60 @@ float3 fresnel_schlick_roughness(float cosTheta, float3 F0, float roughness) {
     return F0 + (Fr - F0) * pow(saturate(1.0 - cosTheta), 5.0);
 }
 
+static float material_line_alpha(float value, float widthPixels) {
+    float derivative = max(fwidth(value), 1e-5);
+    float distanceToLine = abs(value - round(value));
+    float pixelDistance = distanceToLine / derivative;
+    float halfWidth = max(widthPixels, 0.0) * 0.5;
+    return 1.0 - smoothstep(halfWidth, halfWidth + 1.0, pixelDistance);
+}
+
+static float material_grid_line_alpha(float2 coordinate, float widthPixels) {
+    return max(material_line_alpha(coordinate.x, widthPixels),
+               material_line_alpha(coordinate.y, widthPixels));
+}
+
+static void apply_procedural_grid(thread float4& baseColor,
+                                  float3 worldPosition,
+                                  float3 cameraPosition,
+                                  constant MaterialUniforms& material) {
+    if (material.procedural.x <= 0.5) {
+        return;
+    }
+
+    float spacing = max(material.procedural.y, 1e-4);
+    float majorEvery = max(material.procedural.z, 1.0);
+    float2 world = worldPosition.xz;
+
+    float minor = material_grid_line_alpha(world / spacing, material.gridLineOptions.x) * material.gridMinorColorAlpha.a;
+    float major = material_grid_line_alpha(world / (spacing * majorEvery), material.gridLineOptions.y) * material.gridMajorColorAlpha.a;
+    float xAxis = material_line_alpha(world.y / spacing, material.gridLineOptions.z) * material.gridXAxisColorAlpha.a;
+    float zAxis = material_line_alpha(world.x / spacing, material.gridLineOptions.z) * material.gridZAxisColorAlpha.a;
+
+    float4 gridColor = material.gridMinorColorAlpha;
+    float alpha = minor;
+    if (major > alpha) {
+        gridColor = material.gridMajorColorAlpha;
+        alpha = major;
+    }
+    if (xAxis > alpha) {
+        gridColor = material.gridXAxisColorAlpha;
+        alpha = xAxis;
+    }
+    if (zAxis > alpha) {
+        gridColor = material.gridZAxisColorAlpha;
+        alpha = zAxis;
+    }
+
+    if (material.gridFade.y > material.gridFade.x) {
+        float cameraDistance = length(worldPosition - cameraPosition);
+        alpha *= 1.0 - smoothstep(material.gridFade.x, material.gridFade.y, cameraDistance);
+    }
+
+    alpha = saturate(alpha);
+    baseColor.rgb = mix(baseColor.rgb, gridColor.rgb, alpha);
+}
+
 // MARK: - Fragment Shader
 
 fragment float4 f_main(VSOut in [[stage_in]],
@@ -187,6 +248,8 @@ fragment float4 f_main(VSOut in [[stage_in]],
         float4 textureColor = diffuseTexture.sample(textureSampler, materialUV);
         baseColor *= textureColor;
     }
+
+    apply_procedural_grid(baseColor, in.worldPos, frame.cameraPositionAndTime.xyz, material);
 
     float ambientOcclusion = 1.0;
     if (hasOcclusionRoughnessMetallic) {

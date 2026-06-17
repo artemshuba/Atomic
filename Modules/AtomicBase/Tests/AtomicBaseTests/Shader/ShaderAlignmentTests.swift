@@ -11,8 +11,8 @@ import simd
 
 final class ShaderAlignmentTests: XCTestCase {
     func testMaterialUniformsAlignment() {
-        XCTAssertEqual(MemoryLayout<MaterialUniforms>.size, 112)
-        XCTAssertEqual(MemoryLayout<MaterialUniforms>.stride, 112)
+        XCTAssertEqual(MemoryLayout<MaterialUniforms>.size, 224)
+        XCTAssertEqual(MemoryLayout<MaterialUniforms>.stride, 224)
         XCTAssertEqual(MemoryLayout<MaterialUniforms>.alignment, 16)
 
         XCTAssertEqual(MemoryLayout<MaterialUniforms>.offset(of: \.color), 0)
@@ -22,6 +22,13 @@ final class ShaderAlignmentTests: XCTestCase {
         XCTAssertEqual(MemoryLayout<MaterialUniforms>.offset(of: \.textureOptions), 64)
         XCTAssertEqual(MemoryLayout<MaterialUniforms>.offset(of: \.uvTransform), 80)
         XCTAssertEqual(MemoryLayout<MaterialUniforms>.offset(of: \.textureFactors), 96)
+        XCTAssertEqual(MemoryLayout<MaterialUniforms>.offset(of: \.procedural), 112)
+        XCTAssertEqual(MemoryLayout<MaterialUniforms>.offset(of: \.gridMinorColorAlpha), 128)
+        XCTAssertEqual(MemoryLayout<MaterialUniforms>.offset(of: \.gridMajorColorAlpha), 144)
+        XCTAssertEqual(MemoryLayout<MaterialUniforms>.offset(of: \.gridXAxisColorAlpha), 160)
+        XCTAssertEqual(MemoryLayout<MaterialUniforms>.offset(of: \.gridZAxisColorAlpha), 176)
+        XCTAssertEqual(MemoryLayout<MaterialUniforms>.offset(of: \.gridLineOptions), 192)
+        XCTAssertEqual(MemoryLayout<MaterialUniforms>.offset(of: \.gridFade), 208)
     }
 
     func testMaterialUniformsSurfaceEncoding() {
@@ -60,6 +67,35 @@ final class ShaderAlignmentTests: XCTestCase {
         XCTAssertEqual(uniforms.textureOptions, SIMD4<Float>(1.0, 1.0, 0.0, 0.0))
         XCTAssertEqual(uniforms.uvTransform, SIMD4<Float>(0.25, 0.5, 2.0, 3.0))
         XCTAssertEqual(uniforms.textureFactors, SIMD4<Float>(0.75, 0.5, 0.25, 0.0))
+        XCTAssertEqual(uniforms.procedural, SIMD4<Float>(0.0, 1.0, 4.0, 0.0))
+        XCTAssertEqual(uniforms.gridMinorColorAlpha.w, 0.12, accuracy: 0.000001)
+    }
+
+    func testMaterialUniformsEncodeProceduralGrid() {
+        let grid = MaterialGridSettings(spacing: 0.5,
+                                        majorLineEvery: 2,
+                                        minorColor: Vector3(0.2, 0.3, 0.4),
+                                        minorAlpha: 0.25,
+                                        majorColor: Vector3(0.5, 0.6, 0.7),
+                                        majorAlpha: 0.5,
+                                        xAxisColor: Vector3(0.8, 0.1, 0.1),
+                                        zAxisColor: Vector3(0.1, 0.1, 0.8),
+                                        axisAlpha: 0.75,
+                                        minorLineWidthPixels: 0.5,
+                                        majorLineWidthPixels: 1.5,
+                                        axisLineWidthPixels: 2,
+                                        fadeStartDistance: 10,
+                                        fadeEndDistance: 30,
+                                        colorEncoding: .linear)
+        let uniforms = MaterialUniforms.surface(colorEncoding: .linear, grid: grid)
+
+        XCTAssertEqual(uniforms.procedural, SIMD4<Float>(1.0, 0.5, 2.0, 0.0))
+        XCTAssertEqual(uniforms.gridMinorColorAlpha, SIMD4<Float>(0.2, 0.3, 0.4, 0.25))
+        XCTAssertEqual(uniforms.gridMajorColorAlpha, SIMD4<Float>(0.5, 0.6, 0.7, 0.5))
+        XCTAssertEqual(uniforms.gridXAxisColorAlpha, SIMD4<Float>(0.8, 0.1, 0.1, 0.75))
+        XCTAssertEqual(uniforms.gridZAxisColorAlpha, SIMD4<Float>(0.1, 0.1, 0.8, 0.75))
+        XCTAssertEqual(uniforms.gridLineOptions, SIMD4<Float>(0.5, 1.5, 2.0, 0.0))
+        XCTAssertEqual(uniforms.gridFade, SIMD4<Float>(10, 30, 0, 0))
     }
 
     func testMaterialUniformsConvertSRGBColorsToLinear() {

@@ -103,6 +103,30 @@ final class RendererStatsTests: XCTestCase {
         XCTAssertEqual(invalidFade.fadeEndDistance, 0)
     }
 
+    func testMaterialGridSettingsClampInvalidValues() {
+        let settings = MaterialGridSettings(spacing: -2,
+                                            majorLineEvery: 0,
+                                            minorAlpha: -1,
+                                            majorAlpha: 2,
+                                            axisAlpha: 3,
+                                            minorLineWidthPixels: -1,
+                                            majorLineWidthPixels: -2,
+                                            axisLineWidthPixels: -3,
+                                            fadeStartDistance: 10,
+                                            fadeEndDistance: 5)
+
+        XCTAssertEqual(settings.spacing, 0.001, accuracy: 0.000001)
+        XCTAssertEqual(settings.majorLineEvery, 1)
+        XCTAssertEqual(settings.minorAlpha, 0)
+        XCTAssertEqual(settings.majorAlpha, 1)
+        XCTAssertEqual(settings.axisAlpha, 1)
+        XCTAssertEqual(settings.minorLineWidthPixels, 0)
+        XCTAssertEqual(settings.majorLineWidthPixels, 0)
+        XCTAssertEqual(settings.axisLineWidthPixels, 0)
+        XCTAssertEqual(settings.fadeStartDistance, 0)
+        XCTAssertEqual(settings.fadeEndDistance, 0)
+    }
+
     func testRenderConfigurationAppliesQualityPresetShadowsOnlyWhenProvided() {
         let configuration = RenderConfiguration(
             qualityPreset: .quality,

@@ -222,6 +222,8 @@ final class MetalShadowPass {
             return material.lightingEnabled && !material.isEmissive
         case let material as TextureMaterial:
             return material.lightingEnabled
+        case let material as GridMaterial:
+            return material.lightingEnabled
         case nil:
             return true
         default:
