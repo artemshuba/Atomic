@@ -1,5 +1,49 @@
 import Foundation
 
+public struct FirstHitPreviewAccumulator: Sendable, Equatable {
+    public private(set) var width: Int
+    public private(set) var height: Int
+    public private(set) var sampleCount: Int
+    private var linearRGB: [Vector3]
+
+    public init() {
+        self.width = 0
+        self.height = 0
+        self.sampleCount = 0
+        self.linearRGB = []
+    }
+
+    public mutating func reset() {
+        width = 0
+        height = 0
+        sampleCount = 0
+        linearRGB.removeAll(keepingCapacity: true)
+    }
+
+    fileprivate mutating func prepare(width: Int, height: Int) {
+        guard self.width != width || self.height != height || linearRGB.count != width * height else {
+            return
+        }
+
+        self.width = width
+        self.height = height
+        self.sampleCount = 0
+        self.linearRGB = Array(repeating: .zero, count: width * height)
+    }
+
+    fileprivate mutating func accumulate(_ color: Vector3, at index: Int) -> Vector3 {
+        let nextSampleCount = sampleCount + 1
+        let previousWeight = Float(sampleCount)
+        let next = (linearRGB[index] * previousWeight + color) / Float(nextSampleCount)
+        linearRGB[index] = next
+        return next
+    }
+
+    fileprivate mutating func finishSample() {
+        sampleCount += 1
+    }
+}
+
 /// Minimal CPU first-hit preview used to make `realisticPreview` visibly distinct before the
 /// full progressive/path-traced Metal backend exists. It shares the same snapshot/BVH contract.
 public struct FirstHitPreviewRenderer: Sendable {
@@ -29,7 +73,14 @@ public struct FirstHitPreviewRenderer: Sendable {
 
         for y in 0..<size.height {
             for x in 0..<size.width {
-                let ray = makeCameraRay(snapshot: snapshot, x: x, y: y, width: size.width, height: size.height)
+                let ray = makeCameraRay(
+                    snapshot: snapshot,
+                    x: x,
+                    y: y,
+                    width: size.width,
+                    height: size.height,
+                    jitter: .zero
+                )
                 let color: Vector3
                 if let hit = accelerationStructure.intersect(ray) {
                     color = shade(hit: hit, snapshot: snapshot, accelerationStructure: accelerationStructure)
@@ -40,6 +91,46 @@ public struct FirstHitPreviewRenderer: Sendable {
             }
         }
 
+        return RenderedImage(width: size.width, height: size.height, rgba8Pixels: pixels)
+    }
+
+    public func renderProgressive(
+        snapshot: SceneRenderSnapshot,
+        accelerationStructure: RenderAccelerationStructure,
+        requestedWidth: Int,
+        requestedHeight: Int,
+        accumulator: inout FirstHitPreviewAccumulator
+    ) -> RenderedImage {
+        let size = renderSize(requestedWidth: requestedWidth, requestedHeight: requestedHeight)
+        accumulator.prepare(width: size.width, height: size.height)
+
+        let jitter = pixelJitter(forSample: accumulator.sampleCount)
+        var pixels = [UInt8](repeating: 255, count: size.width * size.height * 4)
+
+        for y in 0..<size.height {
+            for x in 0..<size.width {
+                let ray = makeCameraRay(
+                    snapshot: snapshot,
+                    x: x,
+                    y: y,
+                    width: size.width,
+                    height: size.height,
+                    jitter: jitter
+                )
+                let color: Vector3
+                if let hit = accelerationStructure.intersect(ray) {
+                    color = shade(hit: hit, snapshot: snapshot, accelerationStructure: accelerationStructure)
+                } else {
+                    color = backgroundColor(direction: ray.direction, environment: snapshot.environment)
+                }
+
+                let accumulationIndex = y * size.width + x
+                let averagedColor = accumulator.accumulate(color, at: accumulationIndex)
+                write(color: averagedColor, to: &pixels, x: x, y: y, width: size.width)
+            }
+        }
+
+        accumulator.finishSample()
         return RenderedImage(width: size.width, height: size.height, rgba8Pixels: pixels)
     }
 
@@ -58,15 +149,42 @@ public struct FirstHitPreviewRenderer: Sendable {
         )
     }
 
-    private func makeCameraRay(snapshot: SceneRenderSnapshot, x: Int, y: Int, width: Int, height: Int) -> Ray {
+    private func makeCameraRay(
+        snapshot: SceneRenderSnapshot,
+        x: Int,
+        y: Int,
+        width: Int,
+        height: Int,
+        jitter: Vector2
+    ) -> Ray {
         let camera = snapshot.camera
-        let ndcX = ((Float(x) + 0.5) / Float(width)) * 2 - 1
-        let ndcY = 1 - ((Float(y) + 0.5) / Float(height)) * 2
+        let ndcX = ((Float(x) + 0.5 + jitter.x) / Float(width)) * 2 - 1
+        let ndcY = 1 - ((Float(y) + 0.5 + jitter.y) / Float(height)) * 2
         let tanHalfFOV = tan(camera.fieldOfViewYRadians * 0.5)
         let viewX = (ndcX + camera.principalPointOffset.x) * tanHalfFOV * camera.aspectRatio
         let viewY = (ndcY + camera.principalPointOffset.y) * tanHalfFOV
         let direction = (camera.forward + camera.right * viewX + camera.up * viewY).normalized()
         return Ray(origin: camera.position, direction: direction)
+    }
+
+    private func pixelJitter(forSample sampleIndex: Int) -> Vector2 {
+        guard sampleIndex > 0 else { return .zero }
+        return Vector2(
+            halton(sampleIndex, base: 2) - 0.5,
+            halton(sampleIndex, base: 3) - 0.5
+        )
+    }
+
+    private func halton(_ index: Int, base: Int) -> Float {
+        var result: Float = 0
+        var fraction = 1 / Float(base)
+        var value = index
+        while value > 0 {
+            result += Float(value % base) * fraction
+            value /= base
+            fraction /= Float(base)
+        }
+        return result
     }
 
     private func shade(

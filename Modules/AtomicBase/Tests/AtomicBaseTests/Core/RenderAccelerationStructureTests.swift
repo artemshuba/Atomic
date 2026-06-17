@@ -68,6 +68,76 @@ final class RenderAccelerationStructureTests: XCTestCase {
     }
 
     @MainActor
+    func testFirstProgressivePreviewSampleMatchesSingleFirstHitRender() throws {
+        let scene = Scene(environment: SceneEnvironment(background: .color(Vector3(0, 0, 0), colorEncoding: .linear)))
+        let cameraNode = scene.addCamera(position: Vector3(0, 0, 5), lookAt: Vector3(0, 0, 0), fov: 60, far: 20)
+        let camera = try XCTUnwrap(cameraNode.getComponent(CameraComponent.self))
+        scene.addLight(type: .directional, color: Vector3(1, 1, 1), intensity: 1, rotation: Vector3(-0.4, 0, 0))
+        scene.addMesh(name: "Cube", mesh: Primitives.cube(size: 2), material: BasicMaterial(color: Vector3(1, 0, 0)))
+
+        let snapshot = SceneRenderSnapshot.make(scene: scene, camera: camera)
+        let accelerationStructure = RenderAccelerationStructure(snapshot: snapshot)
+        let renderer = FirstHitPreviewRenderer(maximumDimension: 64)
+        let single = renderer.render(
+            snapshot: snapshot,
+            accelerationStructure: accelerationStructure,
+            requestedWidth: 64,
+            requestedHeight: 64
+        )
+        var accumulator = FirstHitPreviewAccumulator()
+        let progressive = renderer.renderProgressive(
+            snapshot: snapshot,
+            accelerationStructure: accelerationStructure,
+            requestedWidth: 64,
+            requestedHeight: 64,
+            accumulator: &accumulator
+        )
+
+        XCTAssertEqual(progressive.rgba8Pixels, single.rgba8Pixels)
+        XCTAssertEqual(accumulator.width, 64)
+        XCTAssertEqual(accumulator.height, 64)
+        XCTAssertEqual(accumulator.sampleCount, 1)
+    }
+
+    @MainActor
+    func testProgressivePreviewAccumulatesSamplesAndResetsOnSizeChange() throws {
+        let scene = Scene()
+        let cameraNode = scene.addCamera(position: Vector3(0, 0, 5), lookAt: Vector3(0, 0, 0), fov: 60, far: 20)
+        let camera = try XCTUnwrap(cameraNode.getComponent(CameraComponent.self))
+        let snapshot = SceneRenderSnapshot.make(scene: scene, camera: camera)
+        let accelerationStructure = RenderAccelerationStructure(snapshot: snapshot)
+        let renderer = FirstHitPreviewRenderer(maximumDimension: 128)
+        var accumulator = FirstHitPreviewAccumulator()
+
+        _ = renderer.renderProgressive(
+            snapshot: snapshot,
+            accelerationStructure: accelerationStructure,
+            requestedWidth: 80,
+            requestedHeight: 40,
+            accumulator: &accumulator
+        )
+        _ = renderer.renderProgressive(
+            snapshot: snapshot,
+            accelerationStructure: accelerationStructure,
+            requestedWidth: 80,
+            requestedHeight: 40,
+            accumulator: &accumulator
+        )
+        XCTAssertEqual(accumulator.sampleCount, 2)
+
+        _ = renderer.renderProgressive(
+            snapshot: snapshot,
+            accelerationStructure: accelerationStructure,
+            requestedWidth: 64,
+            requestedHeight: 64,
+            accumulator: &accumulator
+        )
+        XCTAssertEqual(accumulator.width, 64)
+        XCTAssertEqual(accumulator.height, 64)
+        XCTAssertEqual(accumulator.sampleCount, 1)
+    }
+
+    @MainActor
     func testFirstHitPreviewRendererUsesDirectionalShadowVisibility() throws {
         let litPixel = try centerFloorPixel(blockerEnabled: false)
         let shadowedPixel = try centerFloorPixel(blockerEnabled: true)

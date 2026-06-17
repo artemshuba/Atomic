@@ -111,6 +111,8 @@ public final class MetalRenderer: @MainActor Renderer {
     private let environmentIBLPass: MetalEnvironmentIBLPass
     private let firstHitPreviewRenderer = FirstHitPreviewRenderer(maximumDimension: 360)
     private var realisticPreviewTexture: MTLTexture?
+    private var realisticPreviewFrameKey: RealisticPreviewFrameKey?
+    private var realisticPreviewAccumulator = FirstHitPreviewAccumulator()
     private var realisticPreviewAccelerationKey: RealisticPreviewAccelerationKey?
     private var realisticPreviewAccelerationStructure: RenderAccelerationStructure?
     private var dummyEnvironmentCubeTexture: MTLTexture?
@@ -249,6 +251,8 @@ public final class MetalRenderer: @MainActor Renderer {
 
     public func clearResourceCache() {
         resourceCache.clear()
+        realisticPreviewFrameKey = nil
+        realisticPreviewAccumulator.reset()
         realisticPreviewAccelerationKey = nil
         realisticPreviewAccelerationStructure = nil
         selectionWirePass.clearCache()
@@ -487,11 +491,13 @@ public final class MetalRenderer: @MainActor Renderer {
         let requestedHeight = max(1, Int(drawableSize.height.rounded()))
         let snapshot = SceneRenderSnapshot(submission: submission, camera: camera)
         let accelerationStructure = realisticPreviewAccelerationStructure(for: snapshot)
-        let image = firstHitPreviewRenderer.render(
+        resetRealisticPreviewAccumulatorIfNeeded(for: snapshot)
+        let image = firstHitPreviewRenderer.renderProgressive(
             snapshot: snapshot,
             accelerationStructure: accelerationStructure,
             requestedWidth: requestedWidth,
-            requestedHeight: requestedHeight
+            requestedHeight: requestedHeight,
+            accumulator: &realisticPreviewAccumulator
         )
 
         guard let sourceTexture = updateRealisticPreviewTexture(with: image) else {
@@ -533,6 +539,14 @@ public final class MetalRenderer: @MainActor Renderer {
         stats.frameStatus = .rendered
         cmd.present(drawable)
         cmd.commit()
+    }
+
+    private func resetRealisticPreviewAccumulatorIfNeeded(for snapshot: SceneRenderSnapshot) {
+        let frameKey = RealisticPreviewFrameKey(snapshot: snapshot)
+        guard frameKey != realisticPreviewFrameKey else { return }
+
+        realisticPreviewFrameKey = frameKey
+        realisticPreviewAccumulator.reset()
     }
 
     private func realisticPreviewAccelerationStructure(for snapshot: SceneRenderSnapshot) -> RenderAccelerationStructure {
@@ -1785,5 +1799,43 @@ private struct RealisticPreviewAccelerationKey: Equatable {
                 material: item.material
             )
         }
+    }
+}
+
+private struct RealisticPreviewFrameKey: Equatable {
+    struct Camera: Equatable {
+        var position: Vector3
+        var forward: Vector3
+        var right: Vector3
+        var up: Vector3
+        var fieldOfViewYRadians: Float
+        var aspectRatio: Float
+        var nearClip: Float
+        var farClip: Float
+        var principalPointOffset: SIMD2<Float>
+    }
+
+    var accelerationKey: RealisticPreviewAccelerationKey
+    var camera: Camera
+    var lights: [RenderLight]
+    var environment: SceneEnvironment
+    var ambientLight: Vector3
+
+    init(snapshot: SceneRenderSnapshot) {
+        self.accelerationKey = RealisticPreviewAccelerationKey(snapshot: snapshot)
+        self.camera = Camera(
+            position: snapshot.camera.position,
+            forward: snapshot.camera.forward,
+            right: snapshot.camera.right,
+            up: snapshot.camera.up,
+            fieldOfViewYRadians: snapshot.camera.fieldOfViewYRadians,
+            aspectRatio: snapshot.camera.aspectRatio,
+            nearClip: snapshot.camera.nearClip,
+            farClip: snapshot.camera.farClip,
+            principalPointOffset: snapshot.camera.principalPointOffset
+        )
+        self.lights = snapshot.lights
+        self.environment = snapshot.environment
+        self.ambientLight = snapshot.ambientLight
     }
 }
