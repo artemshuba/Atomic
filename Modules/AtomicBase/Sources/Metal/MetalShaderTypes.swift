@@ -8,9 +8,19 @@ struct GPUFrameUniforms {
     var rendererOptions: SIMD4<Float>
     var environmentLighting: SIMD4<Float>
     var environmentSpecularLighting: SIMD4<Float>
-    var shadowViewProj: simd_float4x4
+    // Cascaded shadow maps: one light view-projection per cascade (4 slots, `shadowParameters.z`
+    // gives the active count). The shader picks a cascade with `shadowCascadeSplits`.
+    var shadowCascade0: simd_float4x4
+    var shadowCascade1: simd_float4x4
+    var shadowCascade2: simd_float4x4
+    var shadowCascade3: simd_float4x4
+    /// Far view-space depth of each cascade (x...w), for cascade selection by fragment view depth.
+    var shadowCascadeSplits: SIMD4<Float>
     var shadowOptions: SIMD4<Float>
+    /// x = strength, y = softness texels, z = active cascade count.
     var shadowParameters: SIMD4<Float>
+    /// xyz = camera forward (world space), for computing a fragment's view depth.
+    var cameraForward: SIMD4<Float>
     /// x = diffuse IBL enabled, y = specular IBL enabled, z = max specular mip level, w = IBL intensity.
     var iblParameters: SIMD4<Float>
 }
@@ -90,9 +100,23 @@ struct GPUMeshBuffers {
 }
 
 struct MetalShadowFrame {
-    var lightViewProjection: Matrix4x4
+    /// One light view-projection per active cascade (count ≤ `RendererShadowSettings.maxCascades`).
+    var cascadeViewProjections: [Matrix4x4]
+    /// Far view-space depth (distance along the camera forward axis) of each cascade — the shader
+    /// picks a cascade by comparing a fragment's view depth against these.
+    var cascadeSplitDepths: [Float]
+    /// Camera forward (world space), used to compute a fragment's view depth for cascade selection.
+    var cameraForward: Vector3
     var isEnabled: Bool
     var lightIndex: Int
+
+    static let disabled = MetalShadowFrame(
+        cascadeViewProjections: [.identity()],
+        cascadeSplitDepths: [0],
+        cameraForward: Vector3(0, 0, -1),
+        isEnabled: false,
+        lightIndex: 0
+    )
 }
 
 extension Matrix4x4 {

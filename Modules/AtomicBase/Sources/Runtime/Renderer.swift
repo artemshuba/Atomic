@@ -84,6 +84,13 @@ public struct RendererShadowSettings: Equatable, Sendable {
     /// edge; larger values spread the soft falloff. Sampled as a fixed-tap Poisson disk, so
     /// cost is constant regardless of radius.
     public var softness: Float
+    /// Number of cascaded shadow maps for the directional light (1...`maxCascades`). More
+    /// cascades pack texel density near the camera, keeping shadows crisp when zoomed in; each
+    /// adds one depth-only pass and one slice of the shadow map array.
+    public var cascadeCount: Int
+
+    /// Hard cap on cascades — must match the array size in the shader's `FrameUniforms`.
+    public static let maxCascades = 4
 
     public init(
         isEnabled: Bool = true,
@@ -91,7 +98,8 @@ public struct RendererShadowSettings: Equatable, Sendable {
         bias: Float = 0.0015,
         slopeBias: Float = 0.002,
         strength: Float = 0.85,
-        softness: Float = 6
+        softness: Float = 6,
+        cascadeCount: Int = 3
     ) {
         self.isEnabled = isEnabled
         self.mapSize = Self.clampedMapSize(mapSize)
@@ -99,6 +107,7 @@ public struct RendererShadowSettings: Equatable, Sendable {
         self.slopeBias = max(0, min(0.05, slopeBias))
         self.strength = max(0, min(1, strength))
         self.softness = max(0, min(16, softness))
+        self.cascadeCount = max(1, min(Self.maxCascades, cascadeCount))
     }
 
     public func sanitized() -> RendererShadowSettings {
@@ -108,7 +117,8 @@ public struct RendererShadowSettings: Equatable, Sendable {
             bias: bias,
             slopeBias: slopeBias,
             strength: strength,
-            softness: softness
+            softness: softness,
+            cascadeCount: cascadeCount
         )
     }
 

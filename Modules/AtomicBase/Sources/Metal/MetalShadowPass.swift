@@ -1,11 +1,20 @@
 import Metal
+import simd
 
 @MainActor
 final class MetalShadowPass {
     private let device: MTLDevice
     private var pipeline: MTLRenderPipelineState?
     private var depthState: MTLDepthStencilState?
+    /// A 2D array depth texture — one slice per cascade.
     private(set) var depthTexture: MTLTexture?
+    private var mapSize = 0
+    private var cascadeCount = 1
+
+    /// Logarithmic/uniform split blend for cascade distances (1 = fully logarithmic). A moderate
+    /// blend packs some resolution near the camera while keeping the cascades close enough in size
+    /// that the density step at a seam stays small (the shader also cross-fades across seams).
+    private static let splitLambda: Float = 0.5
 
     init(device: MTLDevice) {
         self.device = device
@@ -16,38 +25,85 @@ final class MetalShadowPass {
         depthState = MetalPipelineFactory.makeDepthState(device: device)
     }
 
-    func updateMapSize(_ mapSize: Int) {
-        let descriptor = MTLTextureDescriptor.texture2DDescriptor(
-            pixelFormat: .depth32Float,
-            width: mapSize,
-            height: mapSize,
-            mipmapped: false
-        )
+    func updateMapSize(_ mapSize: Int, cascadeCount: Int) {
+        self.mapSize = mapSize
+        self.cascadeCount = max(1, min(RendererShadowSettings.maxCascades, cascadeCount))
+
+        let descriptor = MTLTextureDescriptor()
+        descriptor.textureType = .type2DArray
+        descriptor.pixelFormat = .depth32Float
+        descriptor.width = mapSize
+        descriptor.height = mapSize
+        descriptor.arrayLength = self.cascadeCount
+        descriptor.mipmapLevelCount = 1
         descriptor.storageMode = .private
         descriptor.usage = [.renderTarget, .shaderRead]
         depthTexture = device.makeTexture(descriptor: descriptor)
     }
 
-    func makeFrame(from submission: SceneRenderSubmission) -> MetalShadowFrame {
-        // The first directional light casts; its frustum is fit to the bounds of the shadow
-        // casters. Cascaded maps (Milestone 14) will instead fit a chain of frusta to slices of
-        // the camera frustum, reusing `DirectionalShadowFitting.fit` per cascade.
+    /// Builds the cascaded shadow frame: splits the camera frustum (clamped to the scene) into
+    /// cascades and fits a stabilized light frustum to each, reusing `DirectionalShadowFitting`.
+    func makeFrame(from submission: SceneRenderSubmission, camera: CameraComponent) -> MetalShadowFrame {
         guard let lightIndex = submission.lights.firstIndex(where: { $0.type == .directional }),
-              let sceneBounds = shadowSceneBounds(from: submission.shadowItems),
-              let lightViewProjection = DirectionalShadowFitting.fit(
-                  worldPoints: sceneBounds.corners,
-                  lightDirection: submission.lights[lightIndex].direction
-              )
+              let sceneBounds = shadowSceneBounds(from: submission.shadowItems)
         else {
-            return MetalShadowFrame(lightViewProjection: .identity(), isEnabled: false, lightIndex: 0)
+            return .disabled
+        }
+        let lightDirection = submission.lights[lightIndex].direction
+
+        let view = camera.viewMatrix
+        let inverseView = view.inverse
+        let inverseViewProjection = (camera.projectionMatrix * view).inverse
+        let cameraPosition = transformPoint(Vector3(0, 0, 0), by: inverseView)
+        let cameraForward = transformDirection(Vector3(0, 0, -1), by: inverseView).normalized()
+
+        let cameraNear = max(camera.near, 0.001)
+        let cameraFar = max(camera.far, cameraNear + 1)
+
+        // Clamp the shadow far distance to the scene so cascades stay tight to real geometry
+        // (the camera far plane can sit far beyond anything that casts).
+        var sceneFar = cameraNear
+        for corner in sceneBounds.corners {
+            sceneFar = max(sceneFar, Vector3.dot(corner - cameraPosition, cameraForward))
+        }
+        let shadowFar = min(cameraFar, max(sceneFar + 0.5, cameraNear + 1))
+
+        let count = max(1, min(RendererShadowSettings.maxCascades, cascadeCount))
+        let splits = DirectionalShadowFitting.cascadeSplitDistances(
+            near: cameraNear, far: shadowFar, count: count, lambda: Self.splitLambda
+        )
+        let frustumCorners = DirectionalShadowFitting.frustumCornersWorld(inverseViewProjection: inverseViewProjection)
+
+        var cascadeViewProjections: [Matrix4x4] = []
+        var cascadeSplitDepths: [Float] = []
+        var sliceNear = cameraNear
+        for index in 0..<count {
+            let sliceFar = splits[index]
+            let sliceCorners = DirectionalShadowFitting.frustumSliceCorners(
+                frustumCorners: frustumCorners, near: cameraNear, far: cameraFar,
+                sliceNear: sliceNear, sliceFar: sliceFar
+            )
+            let viewProjection = DirectionalShadowFitting.fitStableCascade(
+                sliceCorners: sliceCorners, casterBounds: sceneBounds,
+                lightDirection: lightDirection, mapSize: mapSize
+            ) ?? .identity()
+            cascadeViewProjections.append(viewProjection)
+            cascadeSplitDepths.append(sliceFar)
+            sliceNear = sliceFar
         }
 
-        return MetalShadowFrame(lightViewProjection: lightViewProjection, isEnabled: true, lightIndex: lightIndex)
+        return MetalShadowFrame(
+            cascadeViewProjections: cascadeViewProjections,
+            cascadeSplitDepths: cascadeSplitDepths,
+            cameraForward: cameraForward,
+            isEnabled: true,
+            lightIndex: lightIndex
+        )
     }
 
     func render(
         submission: SceneRenderSubmission,
-        frameUniforms: GPUFrameUniforms,
+        shadowFrame: MetalShadowFrame,
         settings: RendererShadowSettings,
         commandBuffer: MTLCommandBuffer,
         resourceCache: MetalResourceCache,
@@ -58,34 +114,50 @@ final class MetalShadowPass {
               let depthTexture
         else { return }
 
-        let descriptor = MTLRenderPassDescriptor()
-        descriptor.depthAttachment.texture = depthTexture
-        descriptor.depthAttachment.loadAction = .clear
-        descriptor.depthAttachment.storeAction = .store
-        descriptor.depthAttachment.clearDepth = 1.0
+        // One depth-only pass per cascade, each rendering the casters into its array slice.
+        for (cascade, cascadeViewProjection) in shadowFrame.cascadeViewProjections.enumerated() {
+            guard cascade < depthTexture.arrayLength else { break }
 
-        guard let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: descriptor) else { return }
-        encoder.setRenderPipelineState(pipeline)
-        encoder.setDepthStencilState(depthState)
-        encoder.setFrontFacing(.counterClockwise)
-        encoder.setCullMode(.none)
-        encoder.setViewport(MTLViewport(
-            originX: 0,
-            originY: 0,
-            width: Double(settings.mapSize),
-            height: Double(settings.mapSize),
-            znear: 0,
-            zfar: 1
-        ))
+            let descriptor = MTLRenderPassDescriptor()
+            descriptor.depthAttachment.texture = depthTexture
+            descriptor.depthAttachment.slice = cascade
+            descriptor.depthAttachment.loadAction = .clear
+            descriptor.depthAttachment.storeAction = .store
+            descriptor.depthAttachment.clearDepth = 1.0
 
-        var shadowFrameUniforms = frameUniforms
-        encoder.setVertexBytes(&shadowFrameUniforms, length: MemoryLayout<GPUFrameUniforms>.stride, index: 1)
+            guard let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: descriptor) else { continue }
+            encoder.setRenderPipelineState(pipeline)
+            encoder.setDepthStencilState(depthState)
+            encoder.setFrontFacing(.counterClockwise)
+            encoder.setCullMode(.none)
+            encoder.setViewport(MTLViewport(
+                originX: 0,
+                originY: 0,
+                width: Double(settings.mapSize),
+                height: Double(settings.mapSize),
+                znear: 0,
+                zfar: 1
+            ))
 
-        for item in submission.shadowItems where castsShadow(item) {
-            drawShadowMesh(item: item, encoder: encoder, resourceCache: resourceCache, stats: &stats)
+            var cascadeVP = cascadeViewProjection.metalSIMD
+            encoder.setVertexBytes(&cascadeVP, length: MemoryLayout<simd_float4x4>.stride, index: 1)
+
+            for item in submission.shadowItems where castsShadow(item) {
+                drawShadowMesh(item: item, encoder: encoder, resourceCache: resourceCache, stats: &stats)
+            }
+
+            encoder.endEncoding()
         }
+    }
 
-        encoder.endEncoding()
+    private func transformPoint(_ point: Vector3, by matrix: Matrix4x4) -> Vector3 {
+        let p = matrix * Vector4(point.x, point.y, point.z, 1)
+        return Vector3(p.x, p.y, p.z)
+    }
+
+    private func transformDirection(_ direction: Vector3, by matrix: Matrix4x4) -> Vector3 {
+        let d = matrix * Vector4(direction.x, direction.y, direction.z, 0)
+        return Vector3(d.x, d.y, d.z)
     }
 
     private func drawShadowMesh(

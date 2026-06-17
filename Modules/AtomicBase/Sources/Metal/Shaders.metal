@@ -17,7 +17,6 @@ struct VSIn {
 
 struct VSOut {
     float4 position [[position]];
-    float4 shadowPosition;
     float3 worldPos;
     float3 color;
     float3 normal;
@@ -31,9 +30,11 @@ struct FrameUniforms {
     float4 rendererOptions; // x=debug view mode, y=exposure stops, z=tone mapping mode, w=shadowed light index
     float4 environmentLighting; // rgb=linear diffuse irradiance approximation, w=intensity
     float4 environmentSpecularLighting; // rgb=linear specular radiance approximation, w=intensity
-    float4x4 shadowViewProj;
+    float4x4 shadowCascadeViewProj[4]; // one light view-projection per cascade
+    float4 shadowCascadeSplits; // far view-depth of each cascade (x..w)
     float4 shadowOptions; // x=enabled, y=texel size, z=constant bias, w=slope bias
-    float4 shadowParameters; // x=strength
+    float4 shadowParameters; // x=strength, y=softness texels, z=cascade count
+    float4 cameraForward; // xyz = camera forward (world), for view-depth cascade selection
     float4 iblParameters; // x=diffuse IBL, y=specular IBL, z=max specular mip, w=intensity
 };
 
@@ -49,7 +50,6 @@ vertex VSOut v_main(VSIn in                  [[stage_in]],
     VSOut out;
     float4 worldPos = D.model * float4(in.position, 1.0);
     out.position = F.viewProj * worldPos;
-    out.shadowPosition = F.shadowViewProj * worldPos;
     out.worldPos = worldPos.xyz;
     out.color = in.color;
     out.normal = normalize(D.normalMatrix * in.normal);
@@ -58,10 +58,10 @@ vertex VSOut v_main(VSIn in                  [[stage_in]],
 }
 
 vertex float4 v_shadow(VSIn in [[stage_in]],
-                       constant FrameUniforms& F [[buffer(1)]],
+                       constant float4x4& cascadeViewProjection [[buffer(1)]],
                        constant DrawUniforms& D [[buffer(2)]]) {
     float4 worldPos = D.model * float4(in.position, 1.0);
-    return F.shadowViewProj * worldPos;
+    return cascadeViewProjection * worldPos;
 }
 
 struct ViewportGridVertex {
@@ -358,16 +358,17 @@ float shadow_rotation_noise(float2 p) {
     return fract(52.9829189 * fract(dot(p, float2(0.06711056, 0.00583715))));
 }
 
-float sample_directional_shadow(float4 shadowPosition,
-                                depth2d<float> shadowTexture,
-                                sampler shadowSampler,
-                                constant FrameUniforms& frame,
-                                float3 surfaceNormal,
-                                float3 lightDir) {
-    if (frame.shadowOptions.x <= 0.5) {
-        return 1.0;
-    }
-
+// PCF visibility (0 = fully shadowed, 1 = lit) for one cascade. Returns 1.0 outside the cascade.
+// `softnessScale` lets the caller shrink the penumbra for coarser cascades so it stays roughly
+// constant in world space across the chain (otherwise the texel-based softness jumps at seams).
+float sample_shadow_cascade(int cascade,
+                            float3 worldPos,
+                            depth2d_array<float> shadowTexture,
+                            sampler shadowSampler,
+                            constant FrameUniforms& frame,
+                            float slopeFactor,
+                            float softnessScale) {
+    float4 shadowPosition = frame.shadowCascadeViewProj[cascade] * float4(worldPos, 1.0);
     float3 projected = shadowPosition.xyz / max(shadowPosition.w, 0.00001);
     if (projected.x < -1.0 || projected.x > 1.0 ||
         projected.y < -1.0 || projected.y > 1.0 ||
@@ -378,32 +379,77 @@ float sample_directional_shadow(float4 shadowPosition,
     float2 uv = projected.xy * 0.5 + 0.5;
     uv.y = 1.0 - uv.y;
 
-    float visibility = 0.0;
     float texelSize = max(frame.shadowOptions.y, 0.000001);
+    float depthBias = frame.shadowOptions.z + frame.shadowOptions.w * slopeFactor;
+    float compareDepth = projected.z - depthBias;
+
+    // Soft PCF: a Poisson disk whose radius is `softness` texels, rotated per pixel so the
+    // penumbra dithers smoothly instead of banding. The floor of ~1 texel keeps even a hard
+    // (softness 0) shadow anti-aliased rather than showing raw texel stair-steps when zoomed in.
+    float softnessTexels = max(frame.shadowParameters.y, 0.0) * softnessScale;
+    float radius = max(softnessTexels, 1.0) * texelSize;
+    float angle = shadow_rotation_noise(uv / texelSize) * 6.2831853;
+    float cosA = cos(angle);
+    float sinA = sin(angle);
+    float2x2 rotation = float2x2(cosA, -sinA, sinA, cosA);
+
+    float visibility = 0.0;
+    for (int i = 0; i < 16; ++i) {
+        float2 offset = (rotation * shadowPoissonDisk[i]) * radius;
+        visibility += shadowTexture.sample_compare(shadowSampler, uv + offset, uint(cascade), compareDepth);
+    }
+    return visibility / 16.0;
+}
+
+float sample_directional_shadow(float3 worldPos,
+                                depth2d_array<float> shadowTexture,
+                                sampler shadowSampler,
+                                constant FrameUniforms& frame,
+                                float3 surfaceNormal,
+                                float3 lightDir) {
+    if (frame.shadowOptions.x <= 0.5) {
+        return 1.0;
+    }
+
     float NdotL = dot(normalize(surfaceNormal), normalize(lightDir));
     if (NdotL <= 0.0) {
         return 1.0;
     }
     NdotL = saturate(NdotL);
     float slopeFactor = min(sqrt(max(1.0 - NdotL * NdotL, 0.0)) / max(NdotL, 0.1), 4.0);
-    float depthBias = frame.shadowOptions.z + frame.shadowOptions.w * slopeFactor;
-    float compareDepth = projected.z - depthBias;
 
-    // Soft PCF: a Poisson disk whose radius is `softness` texels, rotated per pixel so the
-    // penumbra dithers smoothly instead of banding. softness=0 falls back to ~half a texel.
-    float softnessTexels = max(frame.shadowParameters.y, 0.0);
-    float radius = max(softnessTexels, 0.5) * texelSize;
-    float angle = shadow_rotation_noise(uv / texelSize) * 6.2831853;
-    float cosA = cos(angle);
-    float sinA = sin(angle);
-    float2x2 rotation = float2x2(cosA, -sinA, sinA, cosA);
-
-    for (int i = 0; i < 16; ++i) {
-        float2 offset = (rotation * shadowPoissonDisk[i]) * radius;
-        visibility += shadowTexture.sample_compare(shadowSampler, uv + offset, compareDepth);
+    // Pick a cascade by the fragment's view-space depth (distance along the camera forward axis).
+    float viewDepth = dot(worldPos - frame.cameraPositionAndTime.xyz, frame.cameraForward.xyz);
+    int cascadeCount = max(int(frame.shadowParameters.z), 1);
+    int cascade = cascadeCount - 1;
+    for (int c = 0; c < cascadeCount; ++c) {
+        if (viewDepth <= frame.shadowCascadeSplits[c]) { cascade = c; break; }
     }
 
-    visibility /= 16.0;
+    float nearSplit = (cascade == 0) ? 0.0 : frame.shadowCascadeSplits[cascade - 1];
+    float farSplit = frame.shadowCascadeSplits[cascade];
+    // Shrink the penumbra for the farther (coarser) cascades so the soft falloff stays roughly
+    // the same width in world space across the chain — keyed off cascade 0 as the reference.
+    float softnessScale = max(frame.shadowCascadeSplits[0], 0.0001) / max(farSplit, 0.0001);
+
+    float visibility = sample_shadow_cascade(cascade, worldPos, shadowTexture, shadowSampler,
+                                             frame, slopeFactor, softnessScale);
+
+    // Cross-fade into the next cascade over the last fraction of this cascade's depth range, so
+    // the change in resolution/penumbra is a gradient instead of a hard seam.
+    if (cascade + 1 < cascadeCount) {
+        float band = 0.2 * max(farSplit - nearSplit, 0.0001);
+        float bandStart = farSplit - band;
+        if (viewDepth > bandStart) {
+            float t = saturate((viewDepth - bandStart) / band);
+            float nextScale = max(frame.shadowCascadeSplits[0], 0.0001)
+                / max(frame.shadowCascadeSplits[cascade + 1], 0.0001);
+            float nextVisibility = sample_shadow_cascade(cascade + 1, worldPos, shadowTexture,
+                                                         shadowSampler, frame, slopeFactor, nextScale);
+            visibility = mix(visibility, nextVisibility, t);
+        }
+    }
+
     return mix(1.0 - saturate(frame.shadowParameters.x), 1.0, visibility);
 }
 
@@ -481,7 +527,7 @@ fragment float4 f_main(VSOut in [[stage_in]],
                        texture2d<float> diffuseTexture [[texture(0)]],
                        texture2d<float> specularTexture [[texture(1)]],
                        texture2d<float> normalTexture [[texture(2)]],
-                       depth2d<float> shadowTexture [[texture(3)]],
+                       depth2d_array<float> shadowTexture [[texture(3)]],
                        texture2d<float> roughnessTexture [[texture(4)]],
                        texture2d<float> metallicTexture [[texture(5)]],
                        texture2d<float> ambientOcclusionTexture [[texture(6)]],
@@ -586,7 +632,7 @@ fragment float4 f_main(VSOut in [[stage_in]],
             shadowLightDir = normalize(-lights[shadowedLightIndex].directionAndRange.xyz);
         }
         float shadowVisibility = sample_directional_shadow(
-            in.shadowPosition,
+            in.worldPos,
             shadowTexture,
             shadowSampler,
             frame,
@@ -681,7 +727,7 @@ fragment float4 f_main(VSOut in [[stage_in]],
         float NdotL = max(dot(N, lightDir), 0.0);
         float3 radiance = light.colorAndIntensity.rgb * light.colorAndIntensity.w * attenuation;
         float shadowVisibility = (i == shadowedLightIndex && isDirectional)
-            ? sample_directional_shadow(in.shadowPosition, shadowTexture, shadowSampler, frame, N, lightDir)
+            ? sample_directional_shadow(in.worldPos, shadowTexture, shadowSampler, frame, N, lightDir)
             : 1.0;
         radiance *= shadowVisibility;
 

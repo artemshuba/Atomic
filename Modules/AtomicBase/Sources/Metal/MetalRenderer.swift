@@ -36,7 +36,7 @@ public final class MetalRenderer: @MainActor Renderer {
             let previousMapSize = oldValue.mapSize
             shadowSettings = shadowSettings.sanitized()
             if shadowSettings.mapSize != previousMapSize {
-                shadowPass.updateMapSize(shadowSettings.mapSize)
+                shadowPass.updateMapSize(shadowSettings.mapSize, cascadeCount: shadowSettings.cascadeCount)
             }
         }
     }
@@ -165,7 +165,7 @@ public final class MetalRenderer: @MainActor Renderer {
         depthAlwaysReadOnlyState = MetalPipelineFactory.makeDepthAlwaysReadOnlyState(device: device)
         defaultSamplerState = MetalPipelineFactory.makeDefaultSamplerState(device: device)
         shadowSamplerState = MetalPipelineFactory.makeShadowSamplerState(device: device)
-        shadowPass.updateMapSize(shadowSettings.mapSize)
+        shadowPass.updateMapSize(shadowSettings.mapSize, cascadeCount: shadowSettings.cascadeCount)
         return lib
     }
 
@@ -276,7 +276,7 @@ public final class MetalRenderer: @MainActor Renderer {
         frameStats.sceneVertexCount = submission.sceneVertexCount
         frameStats.sceneTriangleCount = submission.sceneTriangleCount
         frameStats.lightCount = submission.lights.count
-        let shadowFrame = shadowPass.makeFrame(from: submission)
+        let shadowFrame = shadowPass.makeFrame(from: submission, camera: camera)
 
         guard let drawable = view?.currentDrawable,
               let rpd = view?.currentRenderPassDescriptor,
@@ -328,7 +328,7 @@ public final class MetalRenderer: @MainActor Renderer {
         if shadowFrame.isEnabled && shadowSettings.isEnabled {
             shadowPass.render(
                 submission: submission,
-                frameUniforms: frameU,
+                shadowFrame: shadowFrame,
                 settings: shadowSettings,
                 commandBuffer: cmd,
                 resourceCache: resourceCache,
@@ -439,7 +439,7 @@ public final class MetalRenderer: @MainActor Renderer {
         let cameraPosition = cameraNode.worldPosition
         var stats = RendererStats()
         let submission = sceneRenderCollector.collect(scene: scene, camera: camera)
-        let shadowFrame = shadowPass.makeFrame(from: submission)
+        let shadowFrame = shadowPass.makeFrame(from: submission, camera: camera)
         // Rebuild the IBL maps if the HDR environment changed (cached, so a no-op otherwise).
         environmentIBLPass.build(from: environmentTexture, commandQueue: queue)
         var frameU = makeFrameUniforms(
@@ -452,7 +452,7 @@ public final class MetalRenderer: @MainActor Renderer {
         if shadowFrame.isEnabled && shadowSettings.isEnabled {
             shadowPass.render(
                 submission: submission,
-                frameUniforms: frameU,
+                shadowFrame: shadowFrame,
                 settings: shadowSettings,
                 commandBuffer: cmd,
                 resourceCache: resourceCache,
@@ -572,6 +572,12 @@ public final class MetalRenderer: @MainActor Renderer {
         shadowFrame: MetalShadowFrame
     ) -> GPUFrameUniforms {
         let environmentUniforms = environmentLightingUniforms(from: submission.environment)
+        let cascades = shadowFrame.cascadeViewProjections
+        let identityMatrix = Matrix4x4.identity().metalSIMD
+        let cascadeMatrix: (Int) -> simd_float4x4 = { $0 < cascades.count ? cascades[$0].metalSIMD : identityMatrix }
+        let splits = shadowFrame.cascadeSplitDepths
+        let cascadeSplit: (Int) -> Float = { $0 < splits.count ? splits[$0] : .greatestFiniteMagnitude }
+        let forward = shadowFrame.cameraForward
         return GPUFrameUniforms(
             viewProj: viewProjection,
             cameraPositionAndTime: SIMD4<Float>(cameraPosition.x, cameraPosition.y, cameraPosition.z, time),
@@ -589,14 +595,19 @@ public final class MetalRenderer: @MainActor Renderer {
             ),
             environmentLighting: environmentUniforms.diffuse,
             environmentSpecularLighting: environmentUniforms.specular,
-            shadowViewProj: shadowFrame.lightViewProjection.metalSIMD,
+            shadowCascade0: cascadeMatrix(0),
+            shadowCascade1: cascadeMatrix(1),
+            shadowCascade2: cascadeMatrix(2),
+            shadowCascade3: cascadeMatrix(3),
+            shadowCascadeSplits: SIMD4<Float>(cascadeSplit(0), cascadeSplit(1), cascadeSplit(2), cascadeSplit(3)),
             shadowOptions: SIMD4<Float>(
                 shadowFrame.isEnabled && shadowSettings.isEnabled ? 1.0 : 0.0,
                 1.0 / Float(shadowSettings.mapSize),
                 shadowSettings.bias,
                 shadowSettings.slopeBias
             ),
-            shadowParameters: SIMD4<Float>(shadowSettings.strength, shadowSettings.softness, 0, 0),
+            shadowParameters: SIMD4<Float>(shadowSettings.strength, shadowSettings.softness, Float(cascades.count), 0),
+            cameraForward: SIMD4<Float>(forward.x, forward.y, forward.z, 0),
             iblParameters: SIMD4<Float>(
                 environmentIBLPass.hasDiffuseIBL ? 1.0 : 0.0,
                 environmentIBLPass.hasSpecularIBL ? 1.0 : 0.0,

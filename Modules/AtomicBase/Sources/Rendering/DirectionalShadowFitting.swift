@@ -11,36 +11,102 @@ import Foundation
 /// of the camera frustum instead of to the whole scene.
 enum DirectionalShadowFitting {
 
-    /// Returns the light-space view-projection that tightly encloses `worldPoints` when viewed
-    /// along `lightDirection`, or `nil` if there are no points. The projection is orthographic
-    /// (a directional light casts parallel rays) and maps depth into Metal's `[0, 1]` clip range.
-    static func fit(worldPoints: [Vector3], lightDirection: Vector3) -> Matrix4x4? {
-        guard let bounds = AxisAlignedBoundingBox.enclosing(points: worldPoints) else { return nil }
+    // MARK: - Cascaded shadow maps
 
-        let center = bounds.center
-        let radius = max((bounds.max - bounds.min).length() * 0.5, 1.0)
+    /// The 8 world-space corners of a camera frustum given the inverse of its view-projection.
+    /// Order: 4 near-plane corners (NDC z = 0) then 4 far-plane corners (NDC z = 1), each going
+    /// (-,-), (+,-), (+,+), (-,+) in NDC xy — so corner `i` and corner `i+4` share a frustum edge.
+    static func frustumCornersWorld(inverseViewProjection: Matrix4x4) -> [Vector3] {
+        let ndc: [(Float, Float, Float)] = [
+            (-1, -1, 0), (1, -1, 0), (1, 1, 0), (-1, 1, 0),
+            (-1, -1, 1), (1, -1, 1), (1, 1, 1), (-1, 1, 1)
+        ]
+        return ndc.map { corner in
+            let p = inverseViewProjection * Vector4(corner.0, corner.1, corner.2, 1)
+            let w = abs(p.w) > 1e-6 ? p.w : 1
+            return Vector3(p.x / w, p.y / w, p.z / w)
+        }
+    }
+
+    /// Far view-space distances of each cascade across `[near, far]`, blending logarithmic and
+    /// uniform splits by `lambda` (0 = uniform spacing, 1 = logarithmic). Returns `count`
+    /// increasing distances; the last equals `far`. Logarithmic spacing packs resolution near the
+    /// camera, which is what keeps zoomed-in shadows crisp.
+    static func cascadeSplitDistances(near: Float, far: Float, count: Int, lambda: Float) -> [Float] {
+        guard count > 0, far > near else { return [max(far, near)] }
+        let n = max(near, 0.0001)
+        let blend = max(0, min(1, lambda))
+        return (1...count).map { i in
+            let p = Float(i) / Float(count)
+            let logSplit = n * powf(far / n, p)
+            let uniformSplit = n + (far - n) * p
+            return blend * logSplit + (1 - blend) * uniformSplit
+        }
+    }
+
+    /// Corners of the frustum sub-slice between view-space distances `[sliceNear, sliceFar]`,
+    /// found by interpolating along the frustum's near→far edges (a point at view depth `d` sits a
+    /// linear fraction `(d - near)/(far - near)` along each edge). Returns 8 corners like
+    /// `frustumCornersWorld` — 4 at the slice near, 4 at the slice far.
+    static func frustumSliceCorners(frustumCorners: [Vector3], near: Float, far: Float,
+                                    sliceNear: Float, sliceFar: Float) -> [Vector3] {
+        guard frustumCorners.count == 8, far > near else { return frustumCorners }
+        let tNear = (sliceNear - near) / (far - near)
+        let tFar = (sliceFar - near) / (far - near)
+        var corners: [Vector3] = []
+        corners.reserveCapacity(8)
+        for t in [tNear, tFar] {
+            for i in 0..<4 {
+                let nearCorner = frustumCorners[i]
+                let farCorner = frustumCorners[i + 4]
+                corners.append(nearCorner + (farCorner - nearCorner) * t)
+            }
+        }
+        return corners
+    }
+
+    /// Fits a stabilized directional shadow ortho around a camera frustum slice. Uses the slice's
+    /// bounding sphere (rotation-invariant, so the map doesn't resize as the camera yaws) and snaps
+    /// the centre to shadow-map texels (translation-invariant, so it doesn't crawl as the camera
+    /// pans) — together these kill shadow-edge shimmer. The near plane is pulled back toward the
+    /// light to `casterBounds` so casters outside the slice still render into the map.
+    static func fitStableCascade(sliceCorners: [Vector3],
+                                 casterBounds: AxisAlignedBoundingBox,
+                                 lightDirection: Vector3,
+                                 mapSize: Int) -> Matrix4x4? {
+        guard !sliceCorners.isEmpty, mapSize > 0 else { return nil }
         let direction = sanitizedDirection(lightDirection)
 
-        // Look along the light from far enough back that the whole region is in front of the eye;
-        // the exact distance cancels out once the ortho near/far are fit to the light-space bounds.
-        let eye = center - direction * max(radius * 2.5, 6.0)
+        var center = Vector3(0, 0, 0)
+        for corner in sliceCorners { center = center + corner }
+        center = center * (1 / Float(sliceCorners.count))
+        var radius: Float = 0.01
+        for corner in sliceCorners { radius = max(radius, (corner - center).length()) }
+        // Quantize the radius so tiny per-frame changes don't resize the map (also reduces shimmer).
+        radius = ceilf(radius * 16) / 16
+
         let up = abs(Vector3.dot(direction, Vector3(0, 1, 0))) > 0.92
             ? Vector3(0, 0, 1)
             : Vector3(0, 1, 0)
+        let eye = center - direction * (radius * 2 + 1)
         let view = Matrix4x4.lookAt(eye: eye, target: center, up: up)
 
-        let lightSpace = bounds.transformed(by: view)
-        let padding = max(radius * 0.08, 0.25)
-        let near = max(0.01, -lightSpace.max.z - padding)
-        let far = max(near + 1.0, -lightSpace.min.z + padding)
-        let projection = orthographic(
-            left: lightSpace.min.x - padding,
-            right: lightSpace.max.x + padding,
-            bottom: lightSpace.min.y - padding,
-            top: lightSpace.max.y + padding,
-            near: near,
-            far: far
-        )
+        // Snap the light-space centre to the texel grid for a stable footprint.
+        let centerLS4 = view * Vector4(center.x, center.y, center.z, 1)
+        let centerLS = Vector3(centerLS4.x, centerLS4.y, centerLS4.z)
+        let unitsPerTexel = (2 * radius) / Float(mapSize)
+        let snappedX = (centerLS.x / unitsPerTexel).rounded(.down) * unitsPerTexel
+        let snappedY = (centerLS.y / unitsPerTexel).rounded(.down) * unitsPerTexel
+
+        // Far tight to the slice; near pulled back to the casters toward the light.
+        let casterLS = casterBounds.transformed(by: view)
+        let pad = max(radius * 0.05, 0.1)
+        let near = max(0.01, -casterLS.max.z - pad)
+        let far = max(near + 0.5, -centerLS.z + radius + pad)
+
+        let projection = orthographic(left: snappedX - radius, right: snappedX + radius,
+                                      bottom: snappedY - radius, top: snappedY + radius,
+                                      near: near, far: far)
         return projection * view
     }
 
