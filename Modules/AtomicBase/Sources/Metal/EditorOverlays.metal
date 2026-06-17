@@ -29,6 +29,85 @@ fragment float4 f_viewport_grid(ViewportGridOut in [[stage_in]]) {
     return in.color;
 }
 
+struct ViewportGridPlaneVertex {
+    float3 position;
+};
+
+struct ViewportGridPlaneUniforms {
+    float4 minorColorAlpha;
+    float4 majorColorAlpha;
+    float4 xAxisColorAlpha;
+    float4 zAxisColorAlpha;
+    float4 spacingAndLineWidths; // x=spacing, y=majorEvery, z=minor px, w=major px
+    float4 axisAndFade; // x=axis px, y=fade start, z=fade end, w=reserved
+};
+
+struct ViewportGridPlaneOut {
+    float4 position [[position]];
+    float3 worldPosition;
+};
+
+vertex ViewportGridPlaneOut v_viewport_grid_plane(uint vertexID [[vertex_id]],
+                                                  const device ViewportGridPlaneVertex* vertices [[buffer(0)]],
+                                                  constant FrameUniforms& F [[buffer(1)]]) {
+    ViewportGridPlaneVertex gridVertex = vertices[vertexID];
+    ViewportGridPlaneOut out;
+    out.position = F.viewProj * float4(gridVertex.position, 1.0);
+    out.worldPosition = gridVertex.position;
+    return out;
+}
+
+static float line_alpha(float value, float widthPixels) {
+    float derivative = max(fwidth(value), 1e-5);
+    float distanceToLine = abs(value - round(value));
+    float pixelDistance = distanceToLine / derivative;
+    float halfWidth = max(widthPixels, 0.0) * 0.5;
+    return 1.0 - smoothstep(halfWidth, halfWidth + 1.0, pixelDistance);
+}
+
+static float grid_line_alpha(float2 coordinate, float widthPixels) {
+    return max(line_alpha(coordinate.x, widthPixels),
+               line_alpha(coordinate.y, widthPixels));
+}
+
+fragment float4 f_viewport_grid_plane(ViewportGridPlaneOut in [[stage_in]],
+                                      constant FrameUniforms& F [[buffer(0)]],
+                                      constant ViewportGridPlaneUniforms& G [[buffer(1)]]) {
+    float spacing = max(G.spacingAndLineWidths.x, 1e-4);
+    float majorEvery = max(G.spacingAndLineWidths.y, 1.0);
+    float2 world = in.worldPosition.xz;
+
+    float minor = grid_line_alpha(world / spacing, G.spacingAndLineWidths.z) * G.minorColorAlpha.a;
+    float major = grid_line_alpha(world / (spacing * majorEvery), G.spacingAndLineWidths.w) * G.majorColorAlpha.a;
+    float xAxis = line_alpha(world.y / spacing, G.axisAndFade.x) * G.xAxisColorAlpha.a;
+    float zAxis = line_alpha(world.x / spacing, G.axisAndFade.x) * G.zAxisColorAlpha.a;
+
+    float4 color = G.minorColorAlpha;
+    float alpha = minor;
+    if (major > alpha) {
+        color = G.majorColorAlpha;
+        alpha = major;
+    }
+    if (xAxis > alpha) {
+        color = G.xAxisColorAlpha;
+        alpha = xAxis;
+    }
+    if (zAxis > alpha) {
+        color = G.zAxisColorAlpha;
+        alpha = zAxis;
+    }
+
+    if (G.axisAndFade.z > G.axisAndFade.y) {
+        float cameraDistance = length(in.worldPosition - F.cameraPositionAndTime.xyz);
+        alpha *= 1.0 - smoothstep(G.axisAndFade.y, G.axisAndFade.z, cameraDistance);
+    }
+
+    if (alpha <= 0.001) {
+        discard_fragment();
+    }
+    return float4(color.rgb, alpha);
+}
+
 struct ViewportIconVertex {
     float2 position;
     float4 color;

@@ -58,8 +58,8 @@ public final class MetalRenderer: @MainActor Renderer {
     /// Forward pipeline matching the live view's MSAA sample count. The plain `pipeline`
     /// stays single-sample for the offscreen still render (which anti-aliases by supersampling).
     private var multisampleForwardPipeline: MTLRenderPipelineState?
-    private var viewportGridPipeline: MTLRenderPipelineState?
-    /// Same shaders as `viewportGridPipeline` but single-sample: the overlay world lines
+    private var viewportGridPlanePipeline: MTLRenderPipelineState?
+    /// Same shaders as the old line-grid path but single-sample: the overlay world lines
     /// (e.g. light gizmos) draw into the resolved drawable after the MSAA pass, so their
     /// pipeline must match that target's sample count of 1.
     private var viewportOverlayLinePipeline: MTLRenderPipelineState?
@@ -72,12 +72,13 @@ public final class MetalRenderer: @MainActor Renderer {
     private var resolvedDepthTexture: MTLTexture?
     private var depthState: MTLDepthStencilState?
     private var depthReadOnlyState: MTLDepthStencilState?
+    private var viewportGridDepthState: MTLDepthStencilState?
     private var depthAlwaysReadOnlyState: MTLDepthStencilState?
     private var defaultSamplerState: MTLSamplerState?
     private var shadowSamplerState: MTLSamplerState?
-    private var viewportGridVertexBuffer: MTLBuffer?
-    private var viewportGridVertexCount = 0
-    private var viewportGridBufferSettings: RendererViewportGridSettings?
+    private var viewportGridPlaneVertexBuffer: MTLBuffer?
+    private var viewportGridPlaneVertexCount = 0
+    private var viewportGridPlaneBufferSettings: RendererViewportGridSettings?
     // Overlay vertex buffers are rewritten by the CPU every frame, so they are sliced
     // per frame in flight; all other GPU resources are immutable after creation.
     private static let maxFramesInFlight = 3
@@ -153,7 +154,7 @@ public final class MetalRenderer: @MainActor Renderer {
         multisampleForwardPipeline = sampleCount > 1
             ? try MetalPipelineFactory.makeForwardPipelineState(device: device, library: lib, view: view)
             : nil
-        viewportGridPipeline = try MetalPipelineFactory.makeViewportGridPipelineState(device: device, library: lib, view: view)
+        viewportGridPlanePipeline = try MetalPipelineFactory.makeViewportGridPlanePipelineState(device: device, library: lib, view: view)
         // Overlay lines render into the resolved single-sample drawable, not the MSAA pass.
         viewportOverlayLinePipeline = try MetalPipelineFactory.makeViewportGridPipelineState(
             device: device,
@@ -195,6 +196,7 @@ public final class MetalRenderer: @MainActor Renderer {
         try environmentIBLPass.configure(library: lib)
         depthState = MetalPipelineFactory.makeDepthState(device: device)
         depthReadOnlyState = MetalPipelineFactory.makeDepthReadOnlyState(device: device)
+        viewportGridDepthState = MetalPipelineFactory.makeDepthStrictReadOnlyState(device: device)
         depthAlwaysReadOnlyState = MetalPipelineFactory.makeDepthAlwaysReadOnlyState(device: device)
         defaultSamplerState = MetalPipelineFactory.makeDefaultSamplerState(device: device)
         shadowSamplerState = MetalPipelineFactory.makeShadowSamplerState(device: device)
@@ -924,98 +926,70 @@ public final class MetalRenderer: @MainActor Renderer {
         encoder: MTLRenderCommandEncoder
     ) {
         guard let settings = viewportGrid, settings.isEnabled else { return }
-        ensureViewportGridVertexBuffer(for: settings)
+        if settings.visibility == .topSideOnly, frameUniforms.cameraPositionAndTime.y < settings.elevation {
+            return
+        }
+        ensureViewportGridPlaneVertexBuffer(for: settings)
 
-        guard let viewportGridPipeline,
-              let viewportGridVertexBuffer,
-              viewportGridVertexCount > 0 else {
+        guard let viewportGridPlanePipeline,
+              let viewportGridPlaneVertexBuffer,
+              viewportGridPlaneVertexCount > 0 else {
             return
         }
 
         var frameUniforms = frameUniforms
-        encoder.setRenderPipelineState(viewportGridPipeline)
-        encoder.setDepthStencilState(depthReadOnlyState)
+        var gridUniforms = viewportGridUniforms(for: settings)
+        encoder.setRenderPipelineState(viewportGridPlanePipeline)
+        encoder.setDepthStencilState(viewportGridDepthState ?? depthReadOnlyState)
         encoder.setCullMode(.none)
         encoder.setTriangleFillMode(.fill)
-        encoder.setVertexBuffer(viewportGridVertexBuffer, offset: 0, index: 0)
+        encoder.setVertexBuffer(viewportGridPlaneVertexBuffer, offset: 0, index: 0)
         encoder.setVertexBytes(&frameUniforms, length: MemoryLayout<GPUFrameUniforms>.stride, index: 1)
-        encoder.drawPrimitives(type: .line, vertexStart: 0, vertexCount: viewportGridVertexCount)
+        encoder.setFragmentBytes(&frameUniforms, length: MemoryLayout<GPUFrameUniforms>.stride, index: 0)
+        encoder.setFragmentBytes(&gridUniforms, length: MemoryLayout<GPUViewportGridUniforms>.stride, index: 1)
+        encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: viewportGridPlaneVertexCount)
     }
 
-    private func ensureViewportGridVertexBuffer(for settings: RendererViewportGridSettings) {
-        guard viewportGridVertexBuffer == nil || viewportGridBufferSettings != settings else { return }
+    private func ensureViewportGridPlaneVertexBuffer(for settings: RendererViewportGridSettings) {
+        guard viewportGridPlaneVertexBuffer == nil || viewportGridPlaneBufferSettings != settings else { return }
 
-        let vertices = makeViewportGridVertices(settings: settings)
-        viewportGridVertexCount = vertices.count
-        viewportGridVertexBuffer = vertices.withUnsafeBytes { bytes in
+        let vertices = makeViewportGridPlaneVertices(settings: settings)
+        viewportGridPlaneVertexCount = vertices.count
+        viewportGridPlaneVertexBuffer = vertices.withUnsafeBytes { bytes in
             guard let baseAddress = bytes.baseAddress else { return nil }
             return device.makeBuffer(bytes: baseAddress, length: bytes.count, options: [])
         }
-        viewportGridBufferSettings = settings
+        viewportGridPlaneBufferSettings = settings
     }
 
-    private func makeViewportGridVertices(settings: RendererViewportGridSettings) -> [GPUViewportGridVertex] {
-        let lineCount = Int(floor(settings.extent / settings.spacing))
-        var vertices: [GPUViewportGridVertex] = []
-        vertices.reserveCapacity((lineCount * 2 + 1) * 4)
-
-        for index in -lineCount...lineCount {
-            let coordinate = Float(index) * settings.spacing
-            let lineColor = viewportGridLineColor(for: index, settings: settings)
-
-            let xAxisColor = index == 0
-                ? SIMD4<Float>(settings.xAxisColor.x, settings.xAxisColor.y, settings.xAxisColor.z, settings.axisAlpha)
-                : lineColor
-            appendViewportGridLine(
-                from: SIMD3<Float>(-settings.extent, 0, coordinate),
-                to: SIMD3<Float>(settings.extent, 0, coordinate),
-                color: xAxisColor,
-                vertices: &vertices
-            )
-
-            let zAxisColor = index == 0
-                ? SIMD4<Float>(settings.zAxisColor.x, settings.zAxisColor.y, settings.zAxisColor.z, settings.axisAlpha)
-                : lineColor
-            appendViewportGridLine(
-                from: SIMD3<Float>(coordinate, 0, -settings.extent),
-                to: SIMD3<Float>(coordinate, 0, settings.extent),
-                color: zAxisColor,
-                vertices: &vertices
-            )
-        }
-
-        return vertices
+    private func makeViewportGridPlaneVertices(settings: RendererViewportGridSettings) -> [GPUViewportGridPlaneVertex] {
+        let extent = settings.extent
+        let y = settings.elevation
+        return [
+            GPUViewportGridPlaneVertex(position: SIMD3<Float>(-extent, y, -extent)),
+            GPUViewportGridPlaneVertex(position: SIMD3<Float>( extent, y, -extent)),
+            GPUViewportGridPlaneVertex(position: SIMD3<Float>(-extent, y,  extent)),
+            GPUViewportGridPlaneVertex(position: SIMD3<Float>( extent, y, -extent)),
+            GPUViewportGridPlaneVertex(position: SIMD3<Float>( extent, y,  extent)),
+            GPUViewportGridPlaneVertex(position: SIMD3<Float>(-extent, y,  extent))
+        ]
     }
 
-    private func viewportGridLineColor(
-        for index: Int,
-        settings: RendererViewportGridSettings
-    ) -> SIMD4<Float> {
-        if index.isMultiple(of: settings.majorLineEvery) {
-            return SIMD4<Float>(
-                settings.majorColor.x,
-                settings.majorColor.y,
-                settings.majorColor.z,
-                settings.majorAlpha
-            )
-        }
-
-        return SIMD4<Float>(
-            settings.minorColor.x,
-            settings.minorColor.y,
-            settings.minorColor.z,
-            settings.minorAlpha
+    private func viewportGridUniforms(for settings: RendererViewportGridSettings) -> GPUViewportGridUniforms {
+        GPUViewportGridUniforms(
+            minorColorAlpha: SIMD4<Float>(settings.minorColor.x, settings.minorColor.y, settings.minorColor.z, settings.minorAlpha),
+            majorColorAlpha: SIMD4<Float>(settings.majorColor.x, settings.majorColor.y, settings.majorColor.z, settings.majorAlpha),
+            xAxisColorAlpha: SIMD4<Float>(settings.xAxisColor.x, settings.xAxisColor.y, settings.xAxisColor.z, settings.axisAlpha),
+            zAxisColorAlpha: SIMD4<Float>(settings.zAxisColor.x, settings.zAxisColor.y, settings.zAxisColor.z, settings.axisAlpha),
+            spacingAndLineWidths: SIMD4<Float>(settings.spacing,
+                                               Float(settings.majorLineEvery),
+                                               settings.minorLineWidthPixels,
+                                               settings.majorLineWidthPixels),
+            axisAndFade: SIMD4<Float>(settings.axisLineWidthPixels,
+                                      settings.fadeStartDistance,
+                                      settings.fadeEndDistance,
+                                      0)
         )
-    }
-
-    private func appendViewportGridLine(
-        from start: SIMD3<Float>,
-        to end: SIMD3<Float>,
-        color: SIMD4<Float>,
-        vertices: inout [GPUViewportGridVertex]
-    ) {
-        vertices.append(GPUViewportGridVertex(position: start, color: color))
-        vertices.append(GPUViewportGridVertex(position: end, color: color))
     }
 
     private func drawViewportOverlaysIfNeeded(

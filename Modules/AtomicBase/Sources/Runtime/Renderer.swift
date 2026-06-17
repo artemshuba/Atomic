@@ -218,8 +218,15 @@ public struct ShadowDiagnostics: Equatable, Sendable {
     }
 }
 
+public enum RendererViewportGridVisibility: Sendable, Equatable {
+    case twoSided
+    case topSideOnly
+}
+
 public struct RendererViewportGridSettings: Equatable, Sendable {
     public var isEnabled: Bool
+    public var visibility: RendererViewportGridVisibility
+    public var elevation: Float
     public var extent: Float
     public var spacing: Float
     public var majorLineEvery: Int
@@ -230,9 +237,16 @@ public struct RendererViewportGridSettings: Equatable, Sendable {
     public var xAxisColor: Vector3
     public var zAxisColor: Vector3
     public var axisAlpha: Float
+    public var minorLineWidthPixels: Float
+    public var majorLineWidthPixels: Float
+    public var axisLineWidthPixels: Float
+    public var fadeStartDistance: Float
+    public var fadeEndDistance: Float
 
     public init(
         isEnabled: Bool = true,
+        visibility: RendererViewportGridVisibility = .twoSided,
+        elevation: Float = 0,
         extent: Float = 24,
         spacing: Float = 1,
         majorLineEvery: Int = 4,
@@ -242,10 +256,17 @@ public struct RendererViewportGridSettings: Equatable, Sendable {
         majorAlpha: Float = 0.34,
         xAxisColor: Vector3 = Vector3(0.95, 0.22, 0.22),
         zAxisColor: Vector3 = Vector3(0.2, 0.42, 1.0),
-        axisAlpha: Float = 0.7
+        axisAlpha: Float = 0.7,
+        minorLineWidthPixels: Float = 0.8,
+        majorLineWidthPixels: Float = 1.25,
+        axisLineWidthPixels: Float = 1.4,
+        fadeStartDistance: Float = 0,
+        fadeEndDistance: Float = 0
     ) {
         let sanitizedSpacing = max(spacing, 0.001)
         self.isEnabled = isEnabled
+        self.visibility = visibility
+        self.elevation = elevation
         self.extent = max(extent, sanitizedSpacing)
         self.spacing = sanitizedSpacing
         self.majorLineEvery = max(majorLineEvery, 1)
@@ -256,6 +277,18 @@ public struct RendererViewportGridSettings: Equatable, Sendable {
         self.xAxisColor = xAxisColor
         self.zAxisColor = zAxisColor
         self.axisAlpha = max(0, min(axisAlpha, 1))
+        self.minorLineWidthPixels = max(0, minorLineWidthPixels)
+        self.majorLineWidthPixels = max(0, majorLineWidthPixels)
+        self.axisLineWidthPixels = max(0, axisLineWidthPixels)
+        let sanitizedFadeStart = max(0, fadeStartDistance)
+        let sanitizedFadeEnd = max(0, fadeEndDistance)
+        if sanitizedFadeEnd > sanitizedFadeStart {
+            self.fadeStartDistance = sanitizedFadeStart
+            self.fadeEndDistance = sanitizedFadeEnd
+        } else {
+            self.fadeStartDistance = 0
+            self.fadeEndDistance = 0
+        }
     }
 }
 

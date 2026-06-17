@@ -55,6 +55,21 @@ struct GPUViewportGridVertex {
     var color: SIMD4<Float>
 }
 
+struct GPUViewportGridPlaneVertex {
+    var position: SIMD3<Float>
+}
+
+struct GPUViewportGridUniforms {
+    var minorColorAlpha: SIMD4<Float>
+    var majorColorAlpha: SIMD4<Float>
+    var xAxisColorAlpha: SIMD4<Float>
+    var zAxisColorAlpha: SIMD4<Float>
+    /// x = spacing, y = major line interval, z = minor line width in pixels, w = major line width.
+    var spacingAndLineWidths: SIMD4<Float>
+    /// x = axis line width in pixels, y = fade start distance, z = fade end distance, w = reserved.
+    var axisAndFade: SIMD4<Float>
+}
+
 struct GPUViewportIconVertex {
     var position: SIMD2<Float>
     var color: SIMD4<Float>

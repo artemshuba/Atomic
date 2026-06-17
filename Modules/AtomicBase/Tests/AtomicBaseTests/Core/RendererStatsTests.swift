@@ -71,6 +71,38 @@ final class RendererStatsTests: XCTestCase {
         XCTAssertEqual(settings.strength, 1)
     }
 
+    func testViewportGridSettingsExposeVisibilityMode() {
+        let defaultSettings = RendererViewportGridSettings()
+        XCTAssertEqual(defaultSettings.visibility, .twoSided)
+        XCTAssertEqual(defaultSettings.elevation, 0)
+        XCTAssertEqual(defaultSettings.minorLineWidthPixels, 0.8, accuracy: 0.000001)
+        XCTAssertEqual(defaultSettings.majorLineWidthPixels, 1.25, accuracy: 0.000001)
+        XCTAssertEqual(defaultSettings.axisLineWidthPixels, 1.4, accuracy: 0.000001)
+        XCTAssertEqual(defaultSettings.fadeStartDistance, 0)
+        XCTAssertEqual(defaultSettings.fadeEndDistance, 0)
+
+        let topOnlySettings = RendererViewportGridSettings(isEnabled: true,
+                                                           visibility: .topSideOnly,
+                                                           elevation: -0.01,
+                                                           minorLineWidthPixels: 0.5,
+                                                           majorLineWidthPixels: 1.5,
+                                                           axisLineWidthPixels: 2,
+                                                           fadeStartDistance: 10,
+                                                           fadeEndDistance: 30)
+        XCTAssertEqual(topOnlySettings.visibility, .topSideOnly)
+        XCTAssertEqual(topOnlySettings.elevation, -0.01, accuracy: 0.000001)
+        XCTAssertEqual(topOnlySettings.minorLineWidthPixels, 0.5, accuracy: 0.000001)
+        XCTAssertEqual(topOnlySettings.majorLineWidthPixels, 1.5, accuracy: 0.000001)
+        XCTAssertEqual(topOnlySettings.axisLineWidthPixels, 2, accuracy: 0.000001)
+        XCTAssertEqual(topOnlySettings.fadeStartDistance, 10)
+        XCTAssertEqual(topOnlySettings.fadeEndDistance, 30)
+
+        let invalidFade = RendererViewportGridSettings(fadeStartDistance: 10,
+                                                       fadeEndDistance: 5)
+        XCTAssertEqual(invalidFade.fadeStartDistance, 0)
+        XCTAssertEqual(invalidFade.fadeEndDistance, 0)
+    }
+
     func testRenderConfigurationAppliesQualityPresetShadowsOnlyWhenProvided() {
         let configuration = RenderConfiguration(
             qualityPreset: .quality,
