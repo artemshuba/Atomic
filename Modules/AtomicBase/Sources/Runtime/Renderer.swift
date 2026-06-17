@@ -27,6 +27,14 @@ public enum RendererToneMappingMode: Int, CaseIterable, Sendable, Equatable {
     case acesApproximation = 2
 }
 
+/// High-level renderer path requested by a host. `realisticPreview` is the public contract
+/// for a future progressive path-traced mode; renderers that do not support it must fall
+/// back to the realtime path without changing scene semantics.
+public enum RendererMode: String, Codable, CaseIterable, Sendable, Equatable {
+    case realtime
+    case realisticPreview
+}
+
 public struct RendererQualitySettings: Equatable, Sendable {
     public var shadowSettings: RendererShadowSettings
 
@@ -295,6 +303,7 @@ public struct RendererViewportGridSettings: Equatable, Sendable {
 public struct RenderConfiguration {
     public var clearColor: MTLClearColor
     public var colorPixelFormat: MTLPixelFormat
+    public var renderMode: RendererMode
     public var debugViewMode: RendererDebugViewMode
     public var qualityPreset: RendererQualityPreset?
     public var exposure: Float
@@ -305,6 +314,7 @@ public struct RenderConfiguration {
         clearColor: MTLClearColor = MTLClearColor(red: 0.07, green: 0.07, blue: 0.09, alpha: 1),
         clearColorEncoding: ColorEncoding = .sRGB,
         colorPixelFormat: MTLPixelFormat = .bgra8Unorm_srgb,
+        renderMode: RendererMode = .realtime,
         debugViewMode: RendererDebugViewMode = .shaded,
         qualityPreset: RendererQualityPreset? = nil,
         exposure: Float = 0,
@@ -313,6 +323,7 @@ public struct RenderConfiguration {
     ) {
         self.clearColor = clearColorEncoding.decodeToLinear(clearColor)
         self.colorPixelFormat = colorPixelFormat
+        self.renderMode = renderMode
         self.debugViewMode = debugViewMode
         self.qualityPreset = qualityPreset
         self.exposure = exposure
@@ -458,6 +469,7 @@ public struct RenderedImage: Sendable {
 public protocol Renderer: AnyObject {
     var device: MTLDevice { get }
     var isWireframeModeEnabled: Bool { get set }
+    var renderMode: RendererMode { get set }
     var debugViewMode: RendererDebugViewMode { get set }
     var qualityPreset: RendererQualityPreset? { get set }
     var exposure: Float { get set }
@@ -490,6 +502,11 @@ public extension Renderer {
 }
 
 public extension Renderer {
+    var renderMode: RendererMode {
+        get { .realtime }
+        set {}
+    }
+
     var debugViewMode: RendererDebugViewMode {
         get { .shaded }
         set {}

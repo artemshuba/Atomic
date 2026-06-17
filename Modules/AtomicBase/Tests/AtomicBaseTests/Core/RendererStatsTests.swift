@@ -7,6 +7,7 @@ final class RendererStatsTests: XCTestCase {
         let configuration = RenderConfiguration()
 
         XCTAssertEqual(configuration.colorPixelFormat, .bgra8Unorm_srgb)
+        XCTAssertEqual(configuration.renderMode, .realtime)
         XCTAssertEqual(configuration.debugViewMode, .shaded)
         XCTAssertNil(configuration.qualityPreset)
         XCTAssertEqual(configuration.exposure, 0)
@@ -27,6 +28,7 @@ final class RendererStatsTests: XCTestCase {
             clearColor: MTLClearColor(red: 0.2, green: 0.3, blue: 0.4, alpha: 1),
             clearColorEncoding: .linear,
             colorPixelFormat: .bgra8Unorm,
+            renderMode: .realisticPreview,
             debugViewMode: .normals,
             qualityPreset: nil,
             exposure: 0.75,
@@ -41,6 +43,7 @@ final class RendererStatsTests: XCTestCase {
         )
 
         XCTAssertEqual(configuration.colorPixelFormat, .bgra8Unorm)
+        XCTAssertEqual(configuration.renderMode, .realisticPreview)
         XCTAssertEqual(configuration.debugViewMode, .normals)
         XCTAssertNil(configuration.qualityPreset)
         XCTAssertEqual(configuration.exposure, 0.75)
@@ -166,6 +169,11 @@ final class RendererStatsTests: XCTestCase {
         XCTAssertEqual(RendererQualityPreset.quality.settings.shadowSettings.strength, 0.85)
     }
 
+    func testRendererModeKeepsStableRawValues() {
+        XCTAssertEqual(RendererMode.realtime.rawValue, "realtime")
+        XCTAssertEqual(RendererMode.realisticPreview.rawValue, "realisticPreview")
+    }
+
     func testRendererDebugViewModesKeepShaderRawValues() {
         XCTAssertEqual(RendererDebugViewMode.shaded.rawValue, 0)
         XCTAssertEqual(RendererDebugViewMode.albedo.rawValue, 1)
@@ -213,6 +221,7 @@ final class RendererStatsTests: XCTestCase {
         let renderer = StatsPublishingRenderer()
         let erased: any Renderer = renderer
 
+        erased.renderMode = .realisticPreview
         erased.debugViewMode = .uv
         erased.exposure = -0.5
         erased.toneMappingMode = .acesApproximation
@@ -247,6 +256,7 @@ final class RendererStatsTests: XCTestCase {
             lightCount: 1
         )
 
+        XCTAssertEqual(erased.renderMode, .realisticPreview)
         XCTAssertEqual(erased.debugViewMode, .uv)
         XCTAssertEqual(erased.qualityPreset, .performance)
         XCTAssertEqual(erased.exposure, -0.5)
@@ -283,6 +293,7 @@ final class RendererStatsTests: XCTestCase {
 private final class StatsPublishingRenderer: Renderer {
     let device: MTLDevice = MTLCreateSystemDefaultDevice()!
     var isWireframeModeEnabled = false
+    var renderMode: RendererMode = .realtime
     var debugViewMode: RendererDebugViewMode = .shaded
     var qualityPreset: RendererQualityPreset?
     var exposure: Float = 0

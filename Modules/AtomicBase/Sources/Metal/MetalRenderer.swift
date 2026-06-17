@@ -20,6 +20,7 @@ public final class MetalRenderer: @MainActor Renderer {
     private static let logger = AtomicLog.logger("MetalRenderer")
 
     public var isWireframeModeEnabled = false
+    public var renderMode: RendererMode
     public var debugViewMode: RendererDebugViewMode
     public var qualityPreset: RendererQualityPreset?
     public var exposure: Float
@@ -123,6 +124,7 @@ public final class MetalRenderer: @MainActor Renderer {
         self.configuration = configuration
         // 4x MSAA where supported (universal on Apple silicon); fall back to no MSAA.
         self.sampleCount = device.supportsTextureSampleCount(4) ? 4 : 1
+        self.renderMode = configuration.renderMode
         self.debugViewMode = configuration.debugViewMode
         self.qualityPreset = configuration.qualityPreset
         self.exposure = configuration.exposure
