@@ -194,17 +194,21 @@ public struct FirstHitPreviewRenderer: Sendable {
     ) -> Vector3 {
         let base = baseColor(for: hit.material)
         let directionalLight = snapshot.lights.first { $0.type == .directional }
-        let lightDirection = directionalLight.map { (-$0.direction).normalized() } ?? Vector3(0.4, 0.8, 0.2).normalized()
-        let visibility = directLightVisibility(
-            from: hit,
-            toward: lightDirection,
-            light: directionalLight,
-            accelerationStructure: accelerationStructure
-        )
-        let diffuse = max(Vector3.dot(hit.normal, lightDirection), 0) * visibility
-        let ambient = max(max(snapshot.ambientLight.x, snapshot.ambientLight.y), snapshot.ambientLight.z)
-        let intensity = min(1.25, max(0.25, ambient + diffuse * 0.85))
-        return base * intensity
+        var color = componentMultiply(base, clampedNonNegative(snapshot.ambientLight))
+
+        if let directionalLight, directionalLight.intensity > 0 {
+            let lightDirection = (-directionalLight.direction).normalized()
+            let visibility = directLightVisibility(
+                from: hit,
+                toward: lightDirection,
+                light: directionalLight,
+                accelerationStructure: accelerationStructure
+            )
+            let diffuse = max(Vector3.dot(hit.normal, lightDirection), 0) * visibility * directionalLight.intensity
+            color = color + componentMultiply(base, clampedNonNegative(directionalLight.color)) * diffuse
+        }
+
+        return color
     }
 
     private func directLightVisibility(
@@ -274,5 +278,13 @@ public struct FirstHitPreviewRenderer: Sendable {
 
     private func mix(_ a: Vector3, _ b: Vector3, _ t: Float) -> Vector3 {
         a * (1 - t) + b * t
+    }
+
+    private func componentMultiply(_ lhs: Vector3, _ rhs: Vector3) -> Vector3 {
+        Vector3(lhs.x * rhs.x, lhs.y * rhs.y, lhs.z * rhs.z)
+    }
+
+    private func clampedNonNegative(_ value: Vector3) -> Vector3 {
+        Vector3(max(value.x, 0), max(value.y, 0), max(value.z, 0))
     }
 }

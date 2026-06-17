@@ -148,14 +148,54 @@ final class RenderAccelerationStructureTests: XCTestCase {
     }
 
     @MainActor
-    private func centerFloorPixel(blockerEnabled: Bool) throws -> (red: UInt8, green: UInt8, blue: UInt8) {
+    func testFirstHitPreviewRendererRespondsToDirectionalLightIntensity() throws {
+        let dimPixel = try centerFloorPixel(
+            blockerEnabled: false,
+            ambientLight: .zero,
+            directionalLightIntensity: 0.2
+        )
+        let brightPixel = try centerFloorPixel(
+            blockerEnabled: false,
+            ambientLight: .zero,
+            directionalLightIntensity: 1.4
+        )
+
+        XCTAssertGreaterThan(brightPixel.red, dimPixel.red)
+        XCTAssertGreaterThan(brightPixel.green, dimPixel.green)
+        XCTAssertGreaterThan(brightPixel.blue, dimPixel.blue)
+    }
+
+    @MainActor
+    func testFirstHitPreviewRendererUsesAmbientLightColor() throws {
+        let pixel = try centerFloorPixel(
+            blockerEnabled: false,
+            ambientLight: Vector3(0.8, 0.1, 0.1),
+            directionalLightIntensity: 0
+        )
+
+        XCTAssertGreaterThan(pixel.red, pixel.green)
+        XCTAssertGreaterThan(pixel.red, pixel.blue)
+    }
+
+    @MainActor
+    private func centerFloorPixel(
+        blockerEnabled: Bool,
+        ambientLight: Vector3 = Vector3(0, 0, 0),
+        directionalLightIntensity: Float = 1,
+        directionalLightColor: Vector3 = Vector3(1, 1, 1)
+    ) throws -> (red: UInt8, green: UInt8, blue: UInt8) {
         let scene = Scene(environment: SceneEnvironment(
             background: .color(Vector3(0, 0, 0), colorEncoding: .linear),
-            ambientLight: Vector3(0, 0, 0)
+            ambientLight: ambientLight
         ))
         let cameraNode = scene.addCamera(position: Vector3(0, 3, 4), lookAt: Vector3(0, 0, 0), fov: 45, far: 20)
         let camera = try XCTUnwrap(cameraNode.getComponent(CameraComponent.self))
-        let lightNode = scene.addLight(type: .directional, intensity: 1, castsShadows: true)
+        let lightNode = scene.addLight(
+            type: .directional,
+            color: directionalLightColor,
+            intensity: directionalLightIntensity,
+            castsShadows: true
+        )
         lightNode.lookAt(target: Vector3(-1, -1, 0))
 
         scene.addMesh(
