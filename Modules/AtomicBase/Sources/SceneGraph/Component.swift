@@ -37,6 +37,12 @@ public class MeshComponent: Component {
     }
     public var material: Material? // Will be defined later
     public var isSelectable: Bool
+    /// Whether this mesh casts shadows. Receivers that never cast — large ground planes, floor
+    /// slabs — should set this `false`: they still *receive* shadows (the forward pass samples the
+    /// shadow map for every fragment), but excluding them from the caster set keeps the directional
+    /// shadow fit tight to the real occluders, so a given bias stays small in world space instead
+    /// of being stretched into peter-panning by a huge ground plane.
+    public var castsShadows: Bool
 
     private var cachedWorldBounds: AxisAlignedBoundingBox?
     private weak var cachedWorldBoundsNode: Node?
@@ -64,10 +70,11 @@ public class MeshComponent: Component {
         return worldBounds
     }
     
-    public init(mesh: Mesh, material: Material? = nil, isSelectable: Bool = true) {
+    public init(mesh: Mesh, material: Material? = nil, isSelectable: Bool = true, castsShadows: Bool = true) {
         self.mesh = mesh
         self.material = material
         self.isSelectable = isSelectable
+        self.castsShadows = castsShadows
     }
 }
 

@@ -174,7 +174,12 @@ public final class SceneRenderCollector {
             worldBounds: worldBounds,
             traversalIndex: submission.shadowItems.count
         )
-        submission.shadowItems.append(renderItem)
+        // Only shadow casters go in shadowItems — receivers (ground planes, floor slabs) are
+        // excluded so they don't stretch the directional shadow fit / depth range. They still
+        // receive shadows via the forward pass.
+        if meshComponent.castsShadows {
+            submission.shadowItems.append(renderItem)
+        }
 
         if let worldBounds, !frustum.intersects(worldBounds) {
             submission.culledMeshCount += 1

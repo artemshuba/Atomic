@@ -74,6 +74,23 @@ final class SceneRenderCollectorTests: XCTestCase {
     }
 
     @MainActor
+    func testNonCastingMeshesReceiveButAreExcludedFromShadowCasters() throws {
+        let scene = Scene()
+        let cameraNode = scene.addCamera(position: Vector3(0, 0, 5), lookAt: Vector3(0, 0, 0), fov: 90, far: 20)
+        let camera = try XCTUnwrap(cameraNode.getComponent(CameraComponent.self))
+
+        scene.addMesh(name: "Caster", mesh: Primitives.cube(), position: Vector3(0, 0, 0))
+        scene.addMesh(name: "Receiver", mesh: Primitives.cube(), position: Vector3(1, 0, 0), castsShadows: false)
+
+        let submission = SceneRenderCollector().collect(scene: scene, camera: camera)
+
+        // Both meshes render (and so receive shadows); only the caster is in the shadow-caster set.
+        XCTAssertEqual(submission.renderItems.count, 2)
+        XCTAssertEqual(submission.shadowItems.count, 1)
+        XCTAssertEqual(submission.shadowItems.first?.node.name, "Caster")
+    }
+
+    @MainActor
     func testCollectsSceneEnvironment() throws {
         let scene = Scene(environment: SceneEnvironment(
             background: .color(Vector3(0.1, 0.2, 0.3), colorEncoding: .linear),

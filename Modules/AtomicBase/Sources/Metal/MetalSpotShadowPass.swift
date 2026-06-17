@@ -104,7 +104,7 @@ final class MetalSpotShadowPass {
             encoder.setRenderPipelineState(pipeline)
             encoder.setDepthStencilState(depthState)
             encoder.setFrontFacing(.counterClockwise)
-            encoder.setCullMode(.none)
+            encoder.setCullMode(.none) // Two-sided: thin walls would peter-pan under front-face culling.
             encoder.setViewport(MTLViewport(
                 originX: 0, originY: 0, width: Double(mapSize), height: Double(mapSize), znear: 0, zfar: 1
             ))

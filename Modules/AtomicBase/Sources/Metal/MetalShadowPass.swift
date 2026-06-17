@@ -141,6 +141,10 @@ final class MetalShadowPass {
             encoder.setRenderPipelineState(pipeline)
             encoder.setDepthStencilState(depthState)
             encoder.setFrontFacing(.counterClockwise)
+            // Two-sided casting (no culling): a host app's walls are thin (~0.2 m), so casting only from
+            // back faces (front-face culling) detaches every shadow by the wall thickness (peter-
+            // panning). Two-sided is the right choice for thin geometry; acne is controlled by the
+            // depth/normal bias instead, kept small so it doesn't leak light at concave wall joints.
             encoder.setCullMode(.none)
             encoder.setViewport(MTLViewport(
                 originX: 0,
@@ -181,7 +185,7 @@ final class MetalShadowPass {
         let mesh = item.mesh
         guard !mesh.vertices.isEmpty else { return }
 
-        encoder.setCullMode(.none)
+        encoder.setCullMode(.none) // Two-sided: thin walls would peter-pan under front-face culling.
         var drawUniforms = GPUDrawUniforms(
             model: item.worldMatrix.metalSIMD,
             normalMatrix: item.normalMatrix

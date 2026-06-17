@@ -88,6 +88,8 @@ final class MetalPointShadowPass {
                 encoder.setRenderPipelineState(pipeline)
                 encoder.setDepthStencilState(depthState)
                 encoder.setFrontFacing(.counterClockwise)
+                // Two-sided (no culling): front-face culling peter-pans thin walls; for an interior
+                // point light it would also detach shadows by the wall thickness. Bias controls acne.
                 encoder.setCullMode(.none)
                 encoder.setViewport(MTLViewport(
                     originX: 0, originY: 0, width: Double(cubeSize), height: Double(cubeSize), znear: 0, zfar: 1

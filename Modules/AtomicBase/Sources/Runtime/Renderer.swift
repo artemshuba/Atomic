@@ -91,9 +91,10 @@ public struct RendererShadowSettings: Equatable, Sendable {
     /// cascades pack texel density near the camera, keeping shadows crisp when zoomed in; each
     /// adds one depth-only pass and one slice of the shadow map array.
     public var cascadeCount: Int
-    /// Offsets the shadow lookup along the surface normal by this many shadow-map texels, which
-    /// removes acne without the peter-panning a large depth bias causes (resolution-aware: scaled
-    /// by each cascade's world texel size).
+    /// Offsets the shadow lookup along the surface normal by this many shadow-map texels (resolution-
+    /// aware: scaled by each cascade's world texel size) to remove acne. Kept modest: because the
+    /// offset moves the sample sideways along the surface, too large a value leaks light at concave
+    /// corners (the thin-wall-joint artifact), so it is tuned just high enough to clear acne.
     public var normalBias: Float
     /// Resolution of each shadow-casting spot light's perspective shadow map. Separate from the
     /// directional `mapSize` so a quality preset can budget local-light shadows independently.
