@@ -37,7 +37,7 @@ public struct RenderItem {
     }
 }
 
-public struct RenderLight {
+public struct RenderLight: Sendable, Equatable {
     public var type: LightType
     public var position: Vector3
     public var direction: Vector3
@@ -73,6 +73,10 @@ public struct RenderLight {
 }
 
 public struct SceneRenderSubmission {
+    /// All renderable mesh items before camera-frustum culling. Realtime raster paths normally use
+    /// `renderItems`; ray/path tracing snapshots need this full set because secondary rays can hit
+    /// geometry outside the current camera frustum.
+    public var sceneItems: [RenderItem]
     public var renderItems: [RenderItem]
     public var shadowItems: [RenderItem]
     public var lights: [RenderLight]
@@ -85,6 +89,7 @@ public struct SceneRenderSubmission {
     public var sceneTriangleCount: Int
 
     public init(
+        sceneItems: [RenderItem] = [],
         renderItems: [RenderItem] = [],
         shadowItems: [RenderItem] = [],
         lights: [RenderLight] = [],
@@ -96,6 +101,7 @@ public struct SceneRenderSubmission {
         sceneVertexCount: Int = 0,
         sceneTriangleCount: Int = 0
     ) {
+        self.sceneItems = sceneItems
         self.renderItems = renderItems
         self.shadowItems = shadowItems
         self.lights = lights
@@ -175,9 +181,10 @@ public final class SceneRenderCollector {
             worldMatrix: node.worldMatrix,
             normalMatrix: node.worldNormalMatrix,
             worldBounds: worldBounds,
-            traversalIndex: submission.shadowItems.count,
+            traversalIndex: submission.sceneItems.count,
             renderLayer: meshComponent.renderLayer
         )
+        submission.sceneItems.append(renderItem)
         // Only shadow casters go in shadowItems — receivers (ground planes, floor slabs) are
         // excluded so they don't stretch the directional shadow fit / depth range. They still
         // receive shadows via the forward pass.

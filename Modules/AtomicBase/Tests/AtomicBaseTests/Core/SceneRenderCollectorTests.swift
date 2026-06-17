@@ -17,8 +17,10 @@ final class SceneRenderCollectorTests: XCTestCase {
         let submission = SceneRenderCollector().collect(scene: scene, camera: camera)
 
         XCTAssertEqual(submission.visitedNodeCount, 4)
+        XCTAssertEqual(submission.sceneItems.count, 2)
         XCTAssertEqual(submission.renderItems.count, 1)
         XCTAssertEqual(submission.shadowItems.count, 2)
+        XCTAssertEqual(Set(submission.sceneItems.map(\.mesh.id)), Set([visibleMesh.id, culledMesh.id]))
         XCTAssertTrue(submission.renderItems[0].node === visibleNode)
         XCTAssertEqual(submission.renderItems[0].mesh.id, visibleMesh.id)
         XCTAssertTrue((submission.renderItems[0].material as? BasicMaterial) === material)

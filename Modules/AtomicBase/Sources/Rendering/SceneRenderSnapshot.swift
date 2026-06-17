@@ -1,0 +1,207 @@
+import Foundation
+import simd
+
+/// Immutable, backend-neutral capture of the scene data needed by non-raster render paths.
+/// Unlike `SceneRenderSubmission`, it stores value snapshots instead of live `Node`/`Material`
+/// references, so progressive renderers can accumulate against a stable frame input.
+public struct SceneRenderSnapshot: Sendable {
+    public let camera: RenderCameraSnapshot
+    public let items: [RenderGeometrySnapshot]
+    public let visibleItems: [RenderGeometrySnapshot]
+    public let shadowItems: [RenderGeometrySnapshot]
+    public let lights: [RenderLight]
+    public let environment: SceneEnvironment
+    public let ambientLight: Vector3
+    public let visitedNodeCount: Int
+    public let culledMeshCount: Int
+    public let sceneVertexCount: Int
+    public let sceneTriangleCount: Int
+
+    @MainActor
+    public init(submission: SceneRenderSubmission, camera: CameraComponent) {
+        self.camera = RenderCameraSnapshot(camera: camera)
+        self.items = submission.sceneItems.map(RenderGeometrySnapshot.init(item:))
+        self.visibleItems = submission.renderItems.map(RenderGeometrySnapshot.init(item:))
+        self.shadowItems = submission.shadowItems.map(RenderGeometrySnapshot.init(item:))
+        self.lights = submission.lights
+        self.environment = submission.environment
+        self.ambientLight = submission.ambientLight
+        self.visitedNodeCount = submission.visitedNodeCount
+        self.culledMeshCount = submission.culledMeshCount
+        self.sceneVertexCount = submission.sceneVertexCount
+        self.sceneTriangleCount = submission.sceneTriangleCount
+    }
+
+    @MainActor
+    public static func make(
+        scene: Scene,
+        camera: CameraComponent,
+        collector: SceneRenderCollector = SceneRenderCollector()
+    ) -> SceneRenderSnapshot {
+        SceneRenderSnapshot(submission: collector.collect(scene: scene, camera: camera), camera: camera)
+    }
+}
+
+public struct RenderCameraSnapshot: Sendable {
+    public let position: Vector3
+    public let forward: Vector3
+    public let right: Vector3
+    public let up: Vector3
+    public let viewMatrix: Matrix4x4
+    public let projectionMatrix: Matrix4x4
+    public let viewProjectionMatrix: Matrix4x4
+    public let fieldOfViewYRadians: Float
+    public let aspectRatio: Float
+    public let nearClip: Float
+    public let farClip: Float
+    public let principalPointOffset: SIMD2<Float>
+
+    @MainActor
+    public init(camera: CameraComponent) {
+        let node = camera.node
+        self.position = node?.worldPosition ?? .zero
+        self.forward = node?.forward ?? Vector3(0, 0, -1)
+        self.right = node?.right ?? Vector3(1, 0, 0)
+        self.up = node?.up ?? Vector3(0, 1, 0)
+        self.viewMatrix = camera.viewMatrix
+        self.projectionMatrix = camera.projectionMatrix
+        self.viewProjectionMatrix = camera.projectionMatrix * camera.viewMatrix
+        self.fieldOfViewYRadians = camera.projection.fieldOfViewYRadians
+        self.aspectRatio = camera.projection.aspectRatio
+        self.nearClip = camera.projection.nearClip
+        self.farClip = camera.projection.farClip
+        self.principalPointOffset = camera.projection.principalPointOffset
+    }
+}
+
+public struct RenderGeometrySnapshot: Sendable {
+    public let objectID: RendererObjectID
+    public let nodeName: String
+    public let meshID: UUID
+    public let meshContentVersion: UInt64
+    public let vertices: [Vertex]
+    public let indices: [UInt16]
+    public let localBounds: AxisAlignedBoundingBox?
+    public let worldBounds: AxisAlignedBoundingBox?
+    public let worldMatrix: Matrix4x4
+    public let normalMatrix: simd_float3x3
+    public let traversalIndex: Int
+    public let renderLayer: MeshRenderLayer
+    public let material: RenderMaterialSnapshot
+
+    @MainActor
+    public init(item: RenderItem) {
+        self.objectID = RendererObjectID(node: item.node)
+        self.nodeName = item.node.name
+        self.meshID = item.mesh.id
+        self.meshContentVersion = item.mesh.contentVersion
+        self.vertices = item.mesh.vertices
+        self.indices = item.mesh.indices
+        self.localBounds = item.mesh.bounds
+        self.worldBounds = item.worldBounds
+        self.worldMatrix = item.worldMatrix
+        self.normalMatrix = item.normalMatrix
+        self.traversalIndex = item.traversalIndex
+        self.renderLayer = item.renderLayer
+        self.material = RenderMaterialSnapshot(material: item.material)
+    }
+
+    public var triangleCount: Int {
+        indices.isEmpty ? vertices.count / 3 : indices.count / 3
+    }
+}
+
+public enum RenderMaterialSnapshot: Sendable, Equatable {
+    case basic(RenderBasicMaterialSnapshot)
+    case grid(RenderGridMaterialSnapshot)
+    case texture(RenderTextureMaterialSnapshot)
+    case fallback(cullMode: MaterialCullMode)
+
+    public var cullMode: MaterialCullMode {
+        switch self {
+        case .basic(let material):
+            return material.cullMode
+        case .grid(let material):
+            return material.cullMode
+        case .texture(let material):
+            return material.cullMode
+        case .fallback(let cullMode):
+            return cullMode
+        }
+    }
+
+    public init(material: (any Material)?) {
+        switch material {
+        case let material as BasicMaterial:
+            self = .basic(RenderBasicMaterialSnapshot(material: material))
+        case let material as GridMaterial:
+            self = .grid(RenderGridMaterialSnapshot(material: material))
+        case let material as TextureMaterial:
+            self = .texture(RenderTextureMaterialSnapshot(material: material))
+        case .some(let material):
+            self = .fallback(cullMode: material.cullMode)
+        case nil:
+            self = .fallback(cullMode: .back)
+        }
+    }
+}
+
+public struct RenderBasicMaterialSnapshot: Sendable, Equatable {
+    public let surface: SurfaceProperties
+    public let isEmissive: Bool
+    public let lightingEnabled: Bool
+    public let usesVertexColor: Bool
+    public let cullMode: MaterialCullMode
+
+    public init(material: BasicMaterial) {
+        self.surface = material.surface
+        self.isEmissive = material.isEmissive
+        self.lightingEnabled = material.lightingEnabled
+        self.usesVertexColor = material.usesVertexColor
+        self.cullMode = material.cullMode
+    }
+}
+
+public struct RenderGridMaterialSnapshot: Sendable, Equatable {
+    public let surface: SurfaceProperties
+    public let grid: MaterialGridSettings
+    public let lightingEnabled: Bool
+    public let cullMode: MaterialCullMode
+
+    public init(material: GridMaterial) {
+        self.surface = material.surface
+        self.grid = material.grid
+        self.lightingEnabled = material.lightingEnabled
+        self.cullMode = material.cullMode
+    }
+}
+
+public struct RenderTextureMaterialSnapshot: Sendable, Equatable {
+    public let surface: SurfaceProperties
+    public let diffuseTexture: TextureReference?
+    public let specularTexture: TextureReference?
+    public let normalTexture: TextureReference?
+    public let roughnessTexture: TextureReference?
+    public let metallicTexture: TextureReference?
+    public let ambientOcclusionTexture: TextureReference?
+    public let occlusionRoughnessMetallicTexture: TextureReference?
+    public let uvTransform: MaterialUVTransform
+    public let textureFactors: MaterialTextureFactors
+    public let lightingEnabled: Bool
+    public let cullMode: MaterialCullMode
+
+    public init(material: TextureMaterial) {
+        self.surface = material.surface
+        self.diffuseTexture = material.diffuseTexture
+        self.specularTexture = material.specularTexture
+        self.normalTexture = material.normalTexture
+        self.roughnessTexture = material.roughnessTexture
+        self.metallicTexture = material.metallicTexture
+        self.ambientOcclusionTexture = material.ambientOcclusionTexture
+        self.occlusionRoughnessMetallicTexture = material.occlusionRoughnessMetallicTexture
+        self.uvTransform = material.uvTransform
+        self.textureFactors = material.textureFactors
+        self.lightingEnabled = material.lightingEnabled
+        self.cullMode = material.cullMode
+    }
+}
