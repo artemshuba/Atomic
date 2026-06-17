@@ -141,19 +141,6 @@ float3 fresnel_schlick_roughness(float cosTheta, float3 F0, float roughness) {
     return F0 + (Fr - F0) * pow(saturate(1.0 - cosTheta), 5.0);
 }
 
-static float material_line_alpha(float value, float widthPixels) {
-    float derivative = max(fwidth(value), 1e-5);
-    float distanceToLine = abs(value - round(value));
-    float pixelDistance = distanceToLine / derivative;
-    float halfWidth = max(widthPixels, 0.0) * 0.5;
-    return 1.0 - smoothstep(halfWidth, halfWidth + 1.0, pixelDistance);
-}
-
-static float material_grid_line_alpha(float2 coordinate, float widthPixels) {
-    return max(material_line_alpha(coordinate.x, widthPixels),
-               material_line_alpha(coordinate.y, widthPixels));
-}
-
 static void apply_procedural_grid(thread float4& baseColor,
                                   float3 worldPosition,
                                   float3 cameraPosition,
@@ -166,33 +153,27 @@ static void apply_procedural_grid(thread float4& baseColor,
     float majorEvery = max(material.procedural.z, 1.0);
     float2 world = worldPosition.xz;
 
-    float minor = material_grid_line_alpha(world / spacing, material.gridLineOptions.x) * material.gridMinorColorAlpha.a;
-    float major = material_grid_line_alpha(world / (spacing * majorEvery), material.gridLineOptions.y) * material.gridMajorColorAlpha.a;
-    float xAxis = material_line_alpha(world.y / spacing, material.gridLineOptions.z) * material.gridXAxisColorAlpha.a;
-    float zAxis = material_line_alpha(world.x / spacing, material.gridLineOptions.z) * material.gridZAxisColorAlpha.a;
+    float minor = grid_line_alpha(world / spacing, material.gridLineOptions.x) * material.gridMinorColorAlpha.a;
+    float major = grid_line_alpha(world / (spacing * majorEvery), material.gridLineOptions.y) * material.gridMajorColorAlpha.a;
+    float xAxis = grid_line_alpha(world.y / spacing, material.gridLineOptions.z) * material.gridXAxisColorAlpha.a;
+    float zAxis = grid_line_alpha(world.x / spacing, material.gridLineOptions.z) * material.gridZAxisColorAlpha.a;
 
-    float4 gridColor = material.gridMinorColorAlpha;
-    float alpha = minor;
-    if (major > alpha) {
-        gridColor = material.gridMajorColorAlpha;
-        alpha = major;
-    }
-    if (xAxis > alpha) {
-        gridColor = material.gridXAxisColorAlpha;
-        alpha = xAxis;
-    }
-    if (zAxis > alpha) {
-        gridColor = material.gridZAxisColorAlpha;
-        alpha = zAxis;
-    }
+    float4 gridSample = grid_layered_color_alpha(minor,
+                                                 major,
+                                                 xAxis,
+                                                 zAxis,
+                                                 material.gridMinorColorAlpha,
+                                                 material.gridMajorColorAlpha,
+                                                 material.gridXAxisColorAlpha,
+                                                 material.gridZAxisColorAlpha);
 
     if (material.gridFade.y > material.gridFade.x) {
         float cameraDistance = length(worldPosition - cameraPosition);
-        alpha *= 1.0 - smoothstep(material.gridFade.x, material.gridFade.y, cameraDistance);
+        gridSample.a *= 1.0 - smoothstep(material.gridFade.x, material.gridFade.y, cameraDistance);
     }
 
-    alpha = saturate(alpha);
-    baseColor.rgb = mix(baseColor.rgb, gridColor.rgb, alpha);
+    float alpha = saturate(gridSample.a);
+    baseColor.rgb = mix(baseColor.rgb, gridSample.rgb, alpha);
 }
 
 // MARK: - Fragment Shader

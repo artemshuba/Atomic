@@ -9,6 +9,46 @@ using namespace metal;
 
 constant float pi = 3.14159265359;
 
+// Shared anti-aliased procedural-grid sampling. Used by both the editor viewport helper grid
+// and material-backed grid surfaces so line widths/layer precedence stay identical.
+static inline float grid_line_alpha(float value, float widthPixels) {
+    float derivative = max(fwidth(value), 1e-5);
+    float distanceToLine = abs(value - round(value));
+    float pixelDistance = distanceToLine / derivative;
+    float halfWidth = max(widthPixels, 0.0) * 0.5;
+    return 1.0 - smoothstep(halfWidth, halfWidth + 1.0, pixelDistance);
+}
+
+static inline float grid_line_alpha(float2 coordinate, float widthPixels) {
+    return max(grid_line_alpha(coordinate.x, widthPixels),
+               grid_line_alpha(coordinate.y, widthPixels));
+}
+
+static inline float4 grid_layered_color_alpha(float minor,
+                                              float major,
+                                              float xAxis,
+                                              float zAxis,
+                                              float4 minorColorAlpha,
+                                              float4 majorColorAlpha,
+                                              float4 xAxisColorAlpha,
+                                              float4 zAxisColorAlpha) {
+    float4 color = minorColorAlpha;
+    float alpha = minor;
+    if (major > alpha) {
+        color = majorColorAlpha;
+        alpha = major;
+    }
+    if (xAxis > alpha) {
+        color = xAxisColorAlpha;
+        alpha = xAxis;
+    }
+    if (zAxis > alpha) {
+        color = zAxisColorAlpha;
+        alpha = zAxis;
+    }
+    return float4(color.rgb, alpha);
+}
+
 // --- Vertex input + shared per-frame/per-draw layouts (must match the Swift GPU*Uniforms) ---
 
 struct VSIn {
