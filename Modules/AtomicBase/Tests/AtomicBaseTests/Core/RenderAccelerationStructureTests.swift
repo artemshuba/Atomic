@@ -261,6 +261,64 @@ final class RenderAccelerationStructureTests: XCTestCase {
     }
 
     @MainActor
+    func testFirstHitPreviewRendererUsesSpecularRoughness() throws {
+        let glossy = try specularFloorPixel(roughness: 0.25, specularStrength: 1)
+        let rough = try specularFloorPixel(roughness: 1, specularStrength: 1)
+
+        XCTAssertGreaterThan(
+            Int(glossy.red),
+            Int(rough.red) + 40,
+            "Expected a low-roughness surface to show a stronger direct specular highlight"
+        )
+        XCTAssertEqual(glossy.red, glossy.green, accuracy: 1)
+        XCTAssertEqual(glossy.red, glossy.blue, accuracy: 1)
+    }
+
+    @MainActor
+    func testFirstHitPreviewRendererTintsMetallicSpecularWithBaseColor() throws {
+        let dielectric = try specularFloorPixel(
+            roughness: 0.25,
+            specularStrength: 1,
+            color: Vector3(1, 0, 0),
+            metallic: 0,
+            sample: .center
+        )
+        let metal = try specularFloorPixel(
+            roughness: 0.25,
+            specularStrength: 1,
+            color: Vector3(1, 0, 0),
+            metallic: 1,
+            sample: .center
+        )
+
+        XCTAssertGreaterThan(
+            Int(dielectric.green),
+            Int(metal.green) + 20,
+            "Expected dielectric red material to keep a white specular component"
+        )
+        XCTAssertGreaterThan(
+            Int(metal.red),
+            Int(metal.green) + 40,
+            "Expected metallic red material to tint specular reflection by base color"
+        )
+    }
+
+    @MainActor
+    func testFirstHitPreviewRendererUsesSpecularStrength() throws {
+        let disabled = try specularFloorPixel(roughness: 0.06, specularStrength: 0)
+        let enabled = try specularFloorPixel(roughness: 0.06, specularStrength: 1)
+
+        XCTAssertGreaterThan(
+            Int(enabled.red),
+            Int(disabled.red) + 40,
+            "Expected specularStrength to scale the direct specular highlight"
+        )
+        XCTAssertLessThanOrEqual(disabled.red, 1)
+        XCTAssertLessThanOrEqual(disabled.green, 1)
+        XCTAssertLessThanOrEqual(disabled.blue, 1)
+    }
+
+    @MainActor
     func testProgressivePreviewAddsDiffuseIndirectColorBleed() throws {
         let directOnly = try indirectBounceFloorPixel(indirectIntensity: 0)
         let indirect = try indirectBounceFloorPixel(indirectIntensity: 1.5)
@@ -339,6 +397,98 @@ final class RenderAccelerationStructureTests: XCTestCase {
             green: image.rgba8Pixels[center + 1],
             blue: image.rgba8Pixels[center + 2]
         )
+    }
+
+    private enum SpecularSampleMode {
+        case brightest
+        case center
+    }
+
+    @MainActor
+    private func specularFloorPixel(
+        roughness: Float,
+        specularStrength: Float,
+        color: Vector3 = Vector3(0, 0, 0),
+        metallic: Float = 0,
+        sample: SpecularSampleMode = .brightest
+    ) throws -> (red: UInt8, green: UInt8, blue: UInt8) {
+        let scene = Scene(environment: SceneEnvironment(
+            background: .color(Vector3(0, 0, 0), colorEncoding: .linear),
+            ambientLight: .zero
+        ))
+        let cameraNode = scene.addCamera(position: Vector3(0, 3, 4), lookAt: .zero, fov: 45, far: 20)
+        let camera = try XCTUnwrap(cameraNode.getComponent(CameraComponent.self))
+        scene.addLight(
+            type: .point,
+            color: Vector3(1, 1, 1),
+            intensity: 20,
+            range: 10,
+            position: Vector3(0, 3, -4)
+        )
+        scene.addMesh(
+            name: "Specular Floor",
+            mesh: Primitives.plane(width: 4, depth: 4),
+            material: BasicMaterial(
+                color: color,
+                colorEncoding: .linear,
+                specularStrength: specularStrength,
+                roughness: roughness,
+                metallic: metallic
+            )
+        )
+
+        let snapshot = SceneRenderSnapshot.make(scene: scene, camera: camera)
+        let accelerationStructure = RenderAccelerationStructure(snapshot: snapshot)
+        let renderer = FirstHitPreviewRenderer(
+            maximumDimension: 64,
+            directionalLightAngularRadiusRadians: 0,
+            indirectDiffuseBounceIntensity: 0
+        )
+        let image = renderer.render(
+            snapshot: snapshot,
+            accelerationStructure: accelerationStructure,
+            requestedWidth: 64,
+            requestedHeight: 64
+        )
+        switch sample {
+        case .brightest:
+            return brightestPixel(in: image, radiusAroundCenter: 8)
+        case .center:
+            return centerPixel(in: image)
+        }
+    }
+
+    private func centerPixel(in image: RenderedImage) -> (red: UInt8, green: UInt8, blue: UInt8) {
+        let index = ((image.height / 2) * image.width + (image.width / 2)) * 4
+        return (
+            red: image.rgba8Pixels[index],
+            green: image.rgba8Pixels[index + 1],
+            blue: image.rgba8Pixels[index + 2]
+        )
+    }
+
+    private func brightestPixel(
+        in image: RenderedImage,
+        radiusAroundCenter radius: Int
+    ) -> (red: UInt8, green: UInt8, blue: UInt8) {
+        let centerX = image.width / 2
+        let centerY = image.height / 2
+        var best = (red: UInt8(0), green: UInt8(0), blue: UInt8(0))
+        var bestLuminance = -1
+        for y in max(0, centerY - radius)..<min(image.height, centerY + radius + 1) {
+            for x in max(0, centerX - radius)..<min(image.width, centerX + radius + 1) {
+                let index = (y * image.width + x) * 4
+                let red = image.rgba8Pixels[index]
+                let green = image.rgba8Pixels[index + 1]
+                let blue = image.rgba8Pixels[index + 2]
+                let luminance = Int(red) + Int(green) + Int(blue)
+                if luminance > bestLuminance {
+                    best = (red: red, green: green, blue: blue)
+                    bestLuminance = luminance
+                }
+            }
+        }
+        return best
     }
 
     @MainActor

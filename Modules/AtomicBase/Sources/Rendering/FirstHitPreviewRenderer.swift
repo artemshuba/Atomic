@@ -47,6 +47,15 @@ public struct FirstHitPreviewAccumulator: Sendable, Equatable {
 /// Minimal CPU first-hit preview used to make `realisticPreview` visibly distinct before the
 /// full progressive/path-traced Metal backend exists. It shares the same snapshot/BVH contract.
 public struct FirstHitPreviewRenderer: Sendable {
+    private struct PreviewMaterialProperties {
+        var baseColor: Vector3
+        var roughness: Float
+        var metallic: Float
+        var specularStrength: Float
+        var lightingEnabled: Bool
+        var isEmissive: Bool
+    }
+
     public var maximumDimension: Int
     public var directionalLightAngularRadiusRadians: Float
     public var indirectDiffuseBounceIntensity: Float
@@ -214,11 +223,18 @@ public struct FirstHitPreviewRenderer: Sendable {
         sampleIndex: Int,
         pixelIndex: Int
     ) -> Vector3 {
-        let base = baseColor(for: hit.material)
-        var color = componentMultiply(base, clampedNonNegative(snapshot.ambientLight))
+        let material = materialProperties(for: hit.material)
+        if material.isEmissive || !material.lightingEnabled {
+            return material.baseColor
+        }
+
+        let viewDirection = (snapshot.camera.position - hit.position).normalized()
+        var color = componentMultiply(material.baseColor, clampedNonNegative(snapshot.ambientLight))
         color = color + directLighting(
             hit: hit,
-            baseColor: base,
+            material: material,
+            viewDirection: viewDirection,
+            includeSpecular: true,
             snapshot: snapshot,
             accelerationStructure: accelerationStructure,
             sampleIndex: sampleIndex,
@@ -226,7 +242,7 @@ public struct FirstHitPreviewRenderer: Sendable {
         )
         color = color + indirectDiffuseLighting(
             from: hit,
-            baseColor: base,
+            material: material,
             snapshot: snapshot,
             accelerationStructure: accelerationStructure,
             sampleIndex: sampleIndex,
@@ -237,12 +253,19 @@ public struct FirstHitPreviewRenderer: Sendable {
 
     private func directLighting(
         hit: RenderRayHit,
-        baseColor: Vector3,
+        material: PreviewMaterialProperties,
+        viewDirection: Vector3,
+        includeSpecular: Bool,
         snapshot: SceneRenderSnapshot,
         accelerationStructure: RenderAccelerationStructure,
         sampleIndex: Int,
         pixelIndex: Int
     ) -> Vector3 {
+        guard material.lightingEnabled, !material.isEmissive else { return .zero }
+
+        let normal = hit.normal.normalized()
+        let resolvedViewDirection = viewDirection.length() > 0 ? viewDirection.normalized() : normal
+        let nDotV = max(Vector3.dot(normal, resolvedViewDirection), 0.0001)
         var color = Vector3.zero
 
         for light in snapshot.lights where light.intensity > 0 {
@@ -262,11 +285,24 @@ public struct FirstHitPreviewRenderer: Sendable {
                 maxDistance: sample.maxDistance,
                 accelerationStructure: accelerationStructure
             )
-            let diffuse = max(Vector3.dot(hit.normal, sample.direction), 0)
-                * sample.attenuation
-                * visibility
-                * light.intensity
-            color = color + componentMultiply(baseColor, clampedNonNegative(light.color)) * diffuse
+            let nDotL = max(Vector3.dot(normal, sample.direction), 0)
+            let lightScale = sample.attenuation * visibility * light.intensity
+            let radiance = clampedNonNegative(light.color) * lightScale
+            let diffuseBaseColor = material.baseColor * (1 - material.metallic)
+            color = color + componentMultiply(diffuseBaseColor, radiance) * nDotL
+
+            if includeSpecular, nDotL > 0, material.specularStrength > 0 || material.metallic > 0 {
+                let specular = directSpecular(
+                    material: material,
+                    normal: normal,
+                    lightDirection: sample.direction,
+                    viewDirection: resolvedViewDirection,
+                    nDotL: nDotL,
+                    nDotV: nDotV,
+                    radiance: radiance
+                )
+                color = color + specular
+            }
         }
 
         return color
@@ -274,13 +310,13 @@ public struct FirstHitPreviewRenderer: Sendable {
 
     private func indirectDiffuseLighting(
         from hit: RenderRayHit,
-        baseColor: Vector3,
+        material: PreviewMaterialProperties,
         snapshot: SceneRenderSnapshot,
         accelerationStructure: RenderAccelerationStructure,
         sampleIndex: Int,
         pixelIndex: Int
     ) -> Vector3 {
-        guard indirectDiffuseBounceIntensity > 0 else { return .zero }
+        guard indirectDiffuseBounceIntensity > 0, material.lightingEnabled, !material.isEmissive else { return .zero }
 
         let bounceDirection = cosineWeightedHemisphereDirection(
             normal: hit.normal,
@@ -293,16 +329,69 @@ public struct FirstHitPreviewRenderer: Sendable {
             return .zero
         }
 
-        let bounceBase = self.baseColor(for: bounceHit.material)
+        let bounceMaterial = materialProperties(for: bounceHit.material)
         let bounceDirect = directLighting(
             hit: bounceHit,
-            baseColor: bounceBase,
+            material: bounceMaterial,
+            viewDirection: -bounceDirection,
+            includeSpecular: false,
             snapshot: snapshot,
             accelerationStructure: accelerationStructure,
             sampleIndex: sampleIndex,
             pixelIndex: pixelIndex &* 31 &+ 17
         )
-        return componentMultiply(baseColor, bounceDirect) * indirectDiffuseBounceIntensity
+        let diffuseBaseColor = material.baseColor * (1 - material.metallic)
+        return componentMultiply(diffuseBaseColor, bounceDirect) * indirectDiffuseBounceIntensity
+    }
+
+    private func directSpecular(
+        material: PreviewMaterialProperties,
+        normal: Vector3,
+        lightDirection: Vector3,
+        viewDirection: Vector3,
+        nDotL: Float,
+        nDotV: Float,
+        radiance: Vector3
+    ) -> Vector3 {
+        let halfVector = (lightDirection + viewDirection).normalized()
+        guard halfVector.length() > 0 else { return .zero }
+
+        let roughness = max(SurfaceProperties.minimumRoughness, min(1, material.roughness))
+        let nDotH = max(Vector3.dot(normal, halfVector), 0)
+        let hDotV = max(Vector3.dot(halfVector, viewDirection), 0)
+        let distribution = distributionGGX(nDotH: nDotH, roughness: roughness)
+        let geometry = geometrySmith(nDotV: nDotV, nDotL: nDotL, roughness: roughness)
+        let fresnel = fresnelSchlick(cosTheta: hDotV, f0: f0(for: material))
+        let denominator = max(4 * nDotV * nDotL, 0.0001)
+        return componentMultiply(fresnel * (distribution * geometry / denominator), radiance) * nDotL
+    }
+
+    private func distributionGGX(nDotH: Float, roughness: Float) -> Float {
+        let alpha = roughness * roughness
+        let alphaSquared = alpha * alpha
+        let denominator = nDotH * nDotH * (alphaSquared - 1) + 1
+        return alphaSquared / max(Float.pi * denominator * denominator, 0.0001)
+    }
+
+    private func geometrySmith(nDotV: Float, nDotL: Float, roughness: Float) -> Float {
+        geometrySchlickGGX(nDotV: nDotV, roughness: roughness)
+            * geometrySchlickGGX(nDotV: nDotL, roughness: roughness)
+    }
+
+    private func geometrySchlickGGX(nDotV: Float, roughness: Float) -> Float {
+        let r = roughness + 1
+        let k = (r * r) / 8
+        return nDotV / max(nDotV * (1 - k) + k, 0.0001)
+    }
+
+    private func fresnelSchlick(cosTheta: Float, f0: Vector3) -> Vector3 {
+        let factor = pow(max(1 - cosTheta, 0), 5)
+        return f0 + (Vector3(1, 1, 1) - f0) * factor
+    }
+
+    private func f0(for material: PreviewMaterialProperties) -> Vector3 {
+        let dielectric = Vector3(0.08, 0.08, 0.08) * material.specularStrength
+        return mix(dielectric, material.baseColor, material.metallic)
     }
 
     private func lightSample(
@@ -432,16 +521,44 @@ public struct FirstHitPreviewRenderer: Sendable {
         return accelerationStructure.intersect(ray, tMin: shadowBias, tMax: tMax) == nil ? 1 : 0
     }
 
-    private func baseColor(for material: RenderMaterialSnapshot) -> Vector3 {
+    private func materialProperties(for material: RenderMaterialSnapshot) -> PreviewMaterialProperties {
         switch material {
         case .basic(let material):
-            return material.surface.colorEncoding.decodeToLinear(material.surface.baseColor)
+            return PreviewMaterialProperties(
+                baseColor: material.surface.colorEncoding.decodeToLinear(material.surface.baseColor),
+                roughness: material.surface.roughness,
+                metallic: material.surface.metallic,
+                specularStrength: material.surface.specularStrength,
+                lightingEnabled: material.lightingEnabled,
+                isEmissive: material.isEmissive
+            )
         case .grid(let material):
-            return material.surface.colorEncoding.decodeToLinear(material.surface.baseColor)
+            return PreviewMaterialProperties(
+                baseColor: material.surface.colorEncoding.decodeToLinear(material.surface.baseColor),
+                roughness: material.surface.roughness,
+                metallic: material.surface.metallic,
+                specularStrength: material.surface.specularStrength,
+                lightingEnabled: material.lightingEnabled,
+                isEmissive: false
+            )
         case .texture(let material):
-            return material.surface.colorEncoding.decodeToLinear(material.surface.baseColor)
+            return PreviewMaterialProperties(
+                baseColor: material.surface.colorEncoding.decodeToLinear(material.surface.baseColor),
+                roughness: material.surface.roughness,
+                metallic: material.surface.metallic,
+                specularStrength: material.surface.specularStrength,
+                lightingEnabled: material.lightingEnabled,
+                isEmissive: false
+            )
         case .fallback:
-            return Vector3(0.78, 0.80, 0.84)
+            return PreviewMaterialProperties(
+                baseColor: Vector3(0.78, 0.80, 0.84),
+                roughness: 0.5,
+                metallic: 0,
+                specularStrength: 0.5,
+                lightingEnabled: true,
+                isEmissive: false
+            )
         }
     }
 
