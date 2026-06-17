@@ -623,6 +623,48 @@ final class AtomicSceneAssetLoaderTests: XCTestCase {
         XCTAssertEqual(sceneAsset.environment.background, .proceduralSky(ProceduralSky()))
     }
 
+    func testLoadsLegacyHsceneReferencingHmesh() async throws {
+        // Projects authored before the .ascene/.amesh rename must still open: same JSON,
+        // old extensions. Regression for the missing migration that left them unloadable.
+        let directory = try makeTemporaryDirectory()
+        let meshURL = directory.appendingPathComponent("cube.hmesh")
+        let sceneURL = directory.appendingPathComponent("room.hscene")
+
+        try Data(Self.meshJSON.utf8).write(to: meshURL)
+        try Data(Self.legacySceneJSON.utf8).write(to: sceneURL)
+
+        let registry = AssetRegistry(loaders: [
+            AtomicMeshAssetLoader(),
+            AtomicSceneAssetLoader()
+        ])
+        let renderer = try XCTUnwrap(SceneLoaderStubRenderer())
+        let context = AssetLoadingContext(renderer: renderer, registry: registry)
+
+        let asset = try await registry.load(
+            AssetLoadRequest(url: sceneURL, requestedKind: .scene),
+            context: context
+        )
+
+        guard case .scene(let sceneAsset) = asset else {
+            return XCTFail("Expected scene asset")
+        }
+        XCTAssertEqual(sceneAsset.meshes.count, 1)
+        XCTAssertEqual(sceneAsset.meshes[0].name, "Legacy Cube")
+        XCTAssertEqual(sceneAsset.meshes[0].mesh.vertices.count, 8)
+    }
+
+    private static let legacySceneJSON = """
+    {
+      "meshes": [
+        {
+          "name": "Legacy Cube",
+          "mesh": "cube.hmesh",
+          "position": [0, 0, 0]
+        }
+      ]
+    }
+    """
+
     private func makeTemporaryDirectory() throws -> URL {
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent(UUID().uuidString, isDirectory: true)

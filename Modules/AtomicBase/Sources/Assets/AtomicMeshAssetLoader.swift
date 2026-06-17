@@ -8,7 +8,9 @@ public enum AtomicMeshAssetLoaderError: Error, Equatable, Sendable {
 public final class AtomicMeshAssetLoader: AssetLoader {
     public let supportedFileExtensions: Set<String>
 
-    public init(supportedFileExtensions: Set<String> = ["amesh"]) {
+    // `hmesh` is the pre-rename extension; the format is identical, so load it too for
+    // backward compatibility with projects authored before the .amesh rename.
+    public init(supportedFileExtensions: Set<String> = ["amesh", "hmesh"]) {
         self.supportedFileExtensions = supportedFileExtensions
     }
 

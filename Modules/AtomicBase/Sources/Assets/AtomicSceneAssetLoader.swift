@@ -17,8 +17,10 @@ public final class AtomicSceneAssetLoader: AssetLoader {
     public let supportedFileExtensions: Set<String>
     private let proceduralMeshes: ProceduralMeshGeneratorRegistry
 
+    // `hscene` is the pre-rename extension; the format is identical, so load it too for
+    // backward compatibility with projects authored before the .ascene rename.
     public init(
-        supportedFileExtensions: Set<String> = ["ascene"],
+        supportedFileExtensions: Set<String> = ["ascene", "hscene"],
         proceduralMeshes: ProceduralMeshGeneratorRegistry = .builtIn()
     ) {
         self.supportedFileExtensions = supportedFileExtensions
