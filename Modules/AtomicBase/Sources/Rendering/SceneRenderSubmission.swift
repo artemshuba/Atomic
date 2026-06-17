@@ -41,6 +41,7 @@ public struct RenderLight {
     public var color: Vector3
     public var intensity: Float
     public var range: Float
+    public var castsShadows: Bool
 
     public init(
         type: LightType,
@@ -48,7 +49,8 @@ public struct RenderLight {
         direction: Vector3,
         color: Vector3,
         intensity: Float,
-        range: Float
+        range: Float,
+        castsShadows: Bool = false
     ) {
         self.type = type
         self.position = position
@@ -56,6 +58,7 @@ public struct RenderLight {
         self.color = color
         self.intensity = intensity
         self.range = range
+        self.castsShadows = castsShadows
     }
 }
 
@@ -188,7 +191,8 @@ public final class SceneRenderCollector {
                 direction: node.forward,
                 color: lightComponent.color,
                 intensity: lightComponent.intensity,
-                range: lightComponent.range
+                range: lightComponent.range,
+                castsShadows: lightComponent.castsShadows
             ))
         }
     }

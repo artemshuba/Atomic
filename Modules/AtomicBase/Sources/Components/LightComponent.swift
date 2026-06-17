@@ -19,11 +19,15 @@ public class LightComponent: Component {
     public var color: Vector3
     public var intensity: Float
     public var range: Float
-    
-    public init(type: LightType = .point, color: Vector3 = Vector3(1, 1, 1), intensity: Float = 1.0, range: Float = 10.0) {
+    /// Whether this light casts shadows. The renderer's shadow budget is limited, so only lights
+    /// that opt in are given a shadow map (directional → cascaded map, point → cube map).
+    public var castsShadows: Bool
+
+    public init(type: LightType = .point, color: Vector3 = Vector3(1, 1, 1), intensity: Float = 1.0, range: Float = 10.0, castsShadows: Bool = false) {
         self.type = type
         self.color = color
         self.intensity = intensity
         self.range = range
+        self.castsShadows = castsShadows
     }
 }
