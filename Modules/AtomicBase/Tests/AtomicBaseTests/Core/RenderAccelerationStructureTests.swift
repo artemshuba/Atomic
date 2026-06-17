@@ -194,6 +194,61 @@ final class RenderAccelerationStructureTests: XCTestCase {
     }
 
     @MainActor
+    func testFirstHitPreviewRendererUsesPointLightContribution() throws {
+        let darkPixel = try localLightFloorPixel(type: .point, intensity: 0)
+        let litPixel = try localLightFloorPixel(type: .point, intensity: 4)
+
+        XCTAssertGreaterThan(Int(litPixel.red), Int(darkPixel.red) + 20)
+        XCTAssertGreaterThan(Int(litPixel.green), Int(darkPixel.green) + 20)
+        XCTAssertGreaterThan(Int(litPixel.blue), Int(darkPixel.blue) + 20)
+    }
+
+    @MainActor
+    func testFirstHitPreviewRendererUsesPointLightShadowVisibility() throws {
+        let litPixel = try localLightFloorPixel(
+            type: .point,
+            position: Vector3(1.5, 2, 0),
+            intensity: 5,
+            castsShadows: true
+        )
+        let shadowedPixel = try localLightFloorPixel(
+            type: .point,
+            position: Vector3(1.5, 2, 0),
+            intensity: 5,
+            castsShadows: true,
+            blockerPosition: Vector3(0.75, 1, 0)
+        )
+
+        XCTAssertGreaterThan(Int(litPixel.red), Int(shadowedPixel.red) + 20)
+        XCTAssertGreaterThan(Int(litPixel.green), Int(shadowedPixel.green) + 20)
+        XCTAssertGreaterThan(Int(litPixel.blue), Int(shadowedPixel.blue) + 20)
+    }
+
+    @MainActor
+    func testFirstHitPreviewRendererUsesSpotLightConeFalloff() throws {
+        let insideConePixel = try localLightFloorPixel(
+            type: .spot,
+            position: Vector3(0, 2, 0),
+            target: .zero,
+            intensity: 5,
+            innerConeAngle: 20 * .pi / 180,
+            outerConeAngle: 30 * .pi / 180
+        )
+        let outsideConePixel = try localLightFloorPixel(
+            type: .spot,
+            position: Vector3(0, 2, 0),
+            target: Vector3(2, 2, 0),
+            intensity: 5,
+            innerConeAngle: 20 * .pi / 180,
+            outerConeAngle: 30 * .pi / 180
+        )
+
+        XCTAssertGreaterThan(Int(insideConePixel.red), Int(outsideConePixel.red) + 20)
+        XCTAssertGreaterThan(Int(insideConePixel.green), Int(outsideConePixel.green) + 20)
+        XCTAssertGreaterThan(Int(insideConePixel.blue), Int(outsideConePixel.blue) + 20)
+    }
+
+    @MainActor
     func testFirstHitPreviewRendererUsesAmbientLightColor() throws {
         let pixel = try centerFloorPixel(
             blockerEnabled: false,
@@ -203,6 +258,59 @@ final class RenderAccelerationStructureTests: XCTestCase {
 
         XCTAssertGreaterThan(pixel.red, pixel.green)
         XCTAssertGreaterThan(pixel.red, pixel.blue)
+    }
+
+    @MainActor
+    private func localLightFloorPixel(
+        type: LightType,
+        position: Vector3 = Vector3(0, 2, 0),
+        target: Vector3 = .zero,
+        intensity: Float,
+        range: Float = 5,
+        castsShadows: Bool = false,
+        blockerPosition: Vector3? = nil,
+        innerConeAngle: Float = LightComponent.defaultInnerConeAngle,
+        outerConeAngle: Float = LightComponent.defaultOuterConeAngle
+    ) throws -> (red: UInt8, green: UInt8, blue: UInt8) {
+        let scene = Scene(environment: SceneEnvironment(
+            background: .color(Vector3(0, 0, 0), colorEncoding: .linear),
+            ambientLight: .zero
+        ))
+        let cameraNode = scene.addCamera(position: Vector3(0, 3, 4), lookAt: .zero, fov: 45, far: 20)
+        let camera = try XCTUnwrap(cameraNode.getComponent(CameraComponent.self))
+        let lightNode = scene.addLight(
+            type: type,
+            intensity: intensity,
+            range: range,
+            castsShadows: castsShadows,
+            innerConeAngle: innerConeAngle,
+            outerConeAngle: outerConeAngle,
+            position: position
+        )
+        lightNode.lookAt(target: target)
+
+        scene.addMesh(
+            name: "Floor",
+            mesh: Primitives.plane(width: 4, depth: 4),
+            material: BasicMaterial(color: Vector3(0.8, 0.8, 0.8))
+        )
+        if let blockerPosition {
+            scene.addMesh(
+                name: "Blocker",
+                mesh: Primitives.cube(size: 0.35),
+                material: BasicMaterial(color: Vector3(0.2, 0.2, 0.2)),
+                position: blockerPosition
+            )
+        }
+
+        let snapshot = SceneRenderSnapshot.make(scene: scene, camera: camera)
+        let image = FirstHitPreviewRenderer(maximumDimension: 64).render(snapshot: snapshot, requestedWidth: 64, requestedHeight: 64)
+        let center = ((image.height / 2) * image.width + (image.width / 2)) * 4
+        return (
+            red: image.rgba8Pixels[center],
+            green: image.rgba8Pixels[center + 1],
+            blue: image.rgba8Pixels[center + 2]
+        )
     }
 
     @MainActor

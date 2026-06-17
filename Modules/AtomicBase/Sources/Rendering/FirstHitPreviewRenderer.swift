@@ -209,26 +209,78 @@ public struct FirstHitPreviewRenderer: Sendable {
         pixelIndex: Int
     ) -> Vector3 {
         let base = baseColor(for: hit.material)
-        let directionalLight = snapshot.lights.first { $0.type == .directional }
         var color = componentMultiply(base, clampedNonNegative(snapshot.ambientLight))
 
-        if let directionalLight, directionalLight.intensity > 0 {
-            let lightDirection = sampledDirectionalLightDirection(
-                baseDirection: (-directionalLight.direction).normalized(),
+        for light in snapshot.lights where light.intensity > 0 {
+            guard let sample = lightSample(
+                for: light,
+                from: hit,
                 sampleIndex: sampleIndex,
                 pixelIndex: pixelIndex
-            )
+            ) else {
+                continue
+            }
+
             let visibility = directLightVisibility(
                 from: hit,
-                toward: lightDirection,
-                light: directionalLight,
+                toward: sample.direction,
+                light: light,
+                maxDistance: sample.maxDistance,
                 accelerationStructure: accelerationStructure
             )
-            let diffuse = max(Vector3.dot(hit.normal, lightDirection), 0) * visibility * directionalLight.intensity
-            color = color + componentMultiply(base, clampedNonNegative(directionalLight.color)) * diffuse
+            let diffuse = max(Vector3.dot(hit.normal, sample.direction), 0)
+                * sample.attenuation
+                * visibility
+                * light.intensity
+            color = color + componentMultiply(base, clampedNonNegative(light.color)) * diffuse
         }
 
         return color
+    }
+
+    private func lightSample(
+        for light: RenderLight,
+        from hit: RenderRayHit,
+        sampleIndex: Int,
+        pixelIndex: Int
+    ) -> (direction: Vector3, attenuation: Float, maxDistance: Float?)? {
+        switch light.type {
+        case .directional:
+            let lightDirection = sampledDirectionalLightDirection(
+                baseDirection: (-light.direction).normalized(),
+                sampleIndex: sampleIndex,
+                pixelIndex: pixelIndex
+            )
+            return (direction: lightDirection, attenuation: 1, maxDistance: nil)
+
+        case .point, .spot:
+            let toLight = light.position - hit.position
+            let distance = toLight.length()
+            guard distance > 0.0001 else { return nil }
+
+            let lightDirection = toLight / distance
+            let range = max(light.range, 0.0001)
+            let normalizedDistance = min(max(distance / range, 0), 1)
+            var attenuation = (1 - normalizedDistance) * (1 - normalizedDistance)
+
+            if light.type == .spot {
+                let spotAxis = light.direction.normalized()
+                let outerConeAngle = max(light.outerConeAngle, 0)
+                let innerConeAngle = min(max(light.innerConeAngle, 0), outerConeAngle)
+                let cosAngle = Vector3.dot(spotAxis, -lightDirection)
+                attenuation *= smoothstep(
+                    edge0: cos(outerConeAngle),
+                    edge1: cos(innerConeAngle),
+                    value: cosAngle
+                )
+            }
+
+            guard attenuation > 0 else { return nil }
+            return (direction: lightDirection, attenuation: attenuation, maxDistance: max(distance - 0.001, 0.0001))
+
+        case .ambient:
+            return nil
+        }
     }
 
     private func sampledDirectionalLightDirection(
@@ -278,14 +330,16 @@ public struct FirstHitPreviewRenderer: Sendable {
     private func directLightVisibility(
         from hit: RenderRayHit,
         toward lightDirection: Vector3,
-        light: RenderLight?,
+        light: RenderLight,
+        maxDistance: Float?,
         accelerationStructure: RenderAccelerationStructure
     ) -> Float {
-        guard light?.castsShadows == true else { return 1 }
+        guard light.castsShadows else { return 1 }
 
         let shadowBias: Float = 0.001
         let ray = Ray(origin: hit.position + lightDirection * shadowBias, direction: lightDirection)
-        return accelerationStructure.intersect(ray, tMin: shadowBias) == nil ? 1 : 0
+        let tMax = maxDistance ?? .greatestFiniteMagnitude
+        return accelerationStructure.intersect(ray, tMin: shadowBias, tMax: tMax) == nil ? 1 : 0
     }
 
     private func baseColor(for material: RenderMaterialSnapshot) -> Vector3 {
@@ -319,6 +373,14 @@ public struct FirstHitPreviewRenderer: Sendable {
                 return mix(horizon, ground, t)
             }
         }
+    }
+
+    private func smoothstep(edge0: Float, edge1: Float, value: Float) -> Float {
+        guard edge0 != edge1 else {
+            return value < edge0 ? 0 : 1
+        }
+        let t = min(max((value - edge0) / (edge1 - edge0), 0), 1)
+        return t * t * (3 - 2 * t)
     }
 
     private func write(color: Vector3, to pixels: inout [UInt8], x: Int, y: Int, width: Int) {
