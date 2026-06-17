@@ -1,0 +1,206 @@
+import CoreGraphics
+import Foundation
+
+/// Renders a material to a static thumbnail image off-screen and caches the result.
+///
+/// Reusable across hosts (AtomicEditor, a host app) so material previews don't each run a live
+/// render loop. Rendering is one-shot via `Renderer.renderImage` (no attached view, no
+/// continuous loop), so a cached thumbnail costs nothing on the main thread until the
+/// material's content actually changes.
+@MainActor
+public final class MaterialThumbnailRenderer {
+    private let runtime: SceneRuntime
+    private let cacheLimit: Int
+    private var cache: [Key: CGImage] = [:]
+    private var lruOrder: [Key] = []
+
+    public init(cacheLimit: Int = 64) throws {
+        self.runtime = try SceneRuntime()
+        self.cacheLimit = max(1, cacheLimit)
+        runtime.renderer.toneMappingMode = .acesApproximation
+        runtime.renderer.exposure = -0.1
+        runtime.renderer.applyQualityPreset(.performance)
+    }
+
+    /// Returns a cached thumbnail for `material`, rendering one on a cache miss. `size` is in
+    /// points and `scale` maps it to backing pixels. Returns nil if the backend cannot render.
+    public func thumbnail(for material: any Material, size: CGSize, scale: CGFloat = 2) -> CGImage? {
+        let pixelWidth = max(1, Int((size.width * scale).rounded()))
+        let pixelHeight = max(1, Int((size.height * scale).rounded()))
+        let key = Key(signature: Self.signature(for: material), width: pixelWidth, height: pixelHeight)
+
+        if let cached = cache[key] {
+            touch(key)
+            return cached
+        }
+
+        guard let image = render(material: material, pixelWidth: pixelWidth, pixelHeight: pixelHeight) else {
+            return nil
+        }
+        store(key, image)
+        return image
+    }
+
+    public func clearCache() {
+        cache.removeAll()
+        lruOrder.removeAll()
+    }
+
+    private func render(material: any Material, pixelWidth: Int, pixelHeight: Int) -> CGImage? {
+        let scene = Self.makeScene(material: material)
+        guard let cameraNode = scene.activeCamera,
+              let rendered = runtime.renderer.renderImage(
+                scene: scene,
+                camera: cameraNode,
+                size: CGSize(width: pixelWidth, height: pixelHeight),
+                supersampleFactor: 2
+              ) else {
+            return nil
+        }
+        return Self.cgImage(from: rendered)
+    }
+
+    /// The studio scene used for every material thumbnail: a sphere lit by a key + fill light
+    /// in a soft IBL environment. Public so other hosts can match the look or reuse it.
+    public static func makeScene(material: any Material) -> Scene {
+        let scene = Scene(environment: SceneEnvironment(
+            background: .color(Vector3(0.015, 0.015, 0.018), colorEncoding: .linear),
+            ambientLight: Vector3(0.015, 0.016, 0.018),
+            lighting: SceneEnvironmentLighting(
+                color: Vector3(0.05, 0.06, 0.07),
+                colorEncoding: .linear,
+                intensity: 0.4
+            ),
+            imageBasedLighting: SceneImageBasedLighting(
+                diffuseColor: Vector3(0.55, 0.62, 0.72),
+                specularColor: Vector3(1.0, 0.94, 0.84),
+                colorEncoding: .sRGB,
+                diffuseIntensity: 0.18,
+                specularIntensity: 0.9
+            )
+        ))
+        scene.addCamera(
+            name: "Thumbnail Camera",
+            position: Vector3(0, 0.05, 3.1),
+            lookAt: Vector3(0, 0, 0),
+            fov: 32,
+            near: 0.05,
+            far: 20
+        )
+        scene.addLight(
+            name: "Key Light",
+            type: .directional,
+            color: Vector3(1, 0.95, 0.85),
+            intensity: 2.6,
+            rotation: Vector3(-0.75, -0.65, 0)
+        )
+        scene.addLight(
+            name: "Fill Light",
+            type: .point,
+            color: Vector3(0.42, 0.55, 1),
+            intensity: 0.55,
+            range: 5,
+            position: Vector3(-1.8, 1.5, 2.2)
+        )
+        scene.addMesh(
+            name: "Sphere",
+            mesh: Primitives.sphere(radius: 1, latitudeSegments: 48, longitudeSegments: 96),
+            material: material,
+            isSelectable: false
+        )
+        return scene
+    }
+
+    /// A stable content signature: two materials with the same signature render identically,
+    /// so the cache key changes exactly when the rendered result would.
+    static func signature(for material: any Material) -> String {
+        switch material {
+        case let basic as BasicMaterial:
+            let s = basic.surface
+            return [
+                "basic", color(s.baseColor), "\(s.colorEncoding)",
+                "\(s.roughness)", "\(s.metallic)", "\(s.specularStrength)",
+                "\(basic.isEmissive)", "\(basic.lightingEnabled)", "\(basic.usesVertexColor)",
+                "\(basic.cullMode)"
+            ].joined(separator: "|")
+        case let textured as TextureMaterial:
+            let s = textured.surface
+            return [
+                "textured", color(s.baseColor), "\(s.colorEncoding)",
+                "\(s.roughness)", "\(s.metallic)", "\(s.specularStrength)",
+                "\(textured.lightingEnabled)", "\(textured.cullMode)",
+                "d:" + tex(textured.diffuseTexture),
+                "s:" + tex(textured.specularTexture),
+                "n:" + tex(textured.normalTexture),
+                "r:" + tex(textured.roughnessTexture),
+                "m:" + tex(textured.metallicTexture),
+                "ao:" + tex(textured.ambientOcclusionTexture),
+                "orm:" + tex(textured.occlusionRoughnessMetallicTexture),
+                "uv:\(textured.uvTransform.offset.x),\(textured.uvTransform.offset.y),"
+                    + "\(textured.uvTransform.scale.x),\(textured.uvTransform.scale.y)",
+                "f:\(textured.textureFactors.roughness),\(textured.textureFactors.metallic),"
+                    + "\(textured.textureFactors.ambientOcclusionStrength)"
+            ].joined(separator: "|")
+        default:
+            return "other|\(ObjectIdentifier(material as AnyObject))"
+        }
+    }
+
+    private static func color(_ value: Vector3) -> String {
+        "\(value.x),\(value.y),\(value.z)"
+    }
+
+    private static func tex(_ reference: TextureReference?) -> String {
+        guard let reference else { return "-" }
+        return "\(reference.url.path):\(reference.colorEncoding)"
+    }
+
+    private static func cgImage(from image: RenderedImage) -> CGImage? {
+        guard image.width > 0,
+              image.height > 0,
+              image.rgba8Pixels.count == image.width * image.height * 4,
+              let provider = CGDataProvider(data: Data(image.rgba8Pixels) as CFData) else {
+            return nil
+        }
+        let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+        let bitmapInfo = CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue)
+        return CGImage(
+            width: image.width,
+            height: image.height,
+            bitsPerComponent: 8,
+            bitsPerPixel: 32,
+            bytesPerRow: image.width * 4,
+            space: colorSpace,
+            bitmapInfo: bitmapInfo,
+            provider: provider,
+            decode: nil,
+            shouldInterpolate: true,
+            intent: .defaultIntent
+        )
+    }
+
+    private struct Key: Hashable {
+        let signature: String
+        let width: Int
+        let height: Int
+    }
+
+    private func touch(_ key: Key) {
+        guard let index = lruOrder.firstIndex(of: key) else { return }
+        lruOrder.remove(at: index)
+        lruOrder.append(key)
+    }
+
+    private func store(_ key: Key, _ image: CGImage) {
+        if cache[key] == nil {
+            lruOrder.append(key)
+        } else {
+            touch(key)
+        }
+        cache[key] = image
+        while lruOrder.count > cacheLimit {
+            let evicted = lruOrder.removeFirst()
+            cache.removeValue(forKey: evicted)
+        }
+    }
+}
