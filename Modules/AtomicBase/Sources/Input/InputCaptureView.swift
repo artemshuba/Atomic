@@ -107,10 +107,11 @@ private final class InputCaptureNSView: NSView {
     }
 
     override func flagsChanged(with event: NSEvent) {
-        Input.shared.setKeyPressed(KeyCode.shift, pressed: event.modifierFlags.contains(.shift))
+        updateModifierKeys(with: event)
     }
 
     override func mouseDown(with event: NSEvent) {
+        updateModifierKeys(with: event)
         let point = convert(event.locationInWindow, from: nil)
         leftMouseDownPoint = point
         lastLeftDragPoint = point
@@ -129,6 +130,7 @@ private final class InputCaptureNSView: NSView {
     }
 
     override func mouseUp(with event: NSEvent) {
+        updateModifierKeys(with: event)
         let point = convert(event.locationInWindow, from: nil)
         updatePointerPosition(point)
         Input.shared.setLeftMouseButtonPressed(false)
@@ -151,6 +153,7 @@ private final class InputCaptureNSView: NSView {
     }
 
     override func rightMouseDown(with event: NSEvent) {
+        updateModifierKeys(with: event)
         let point = convert(event.locationInWindow, from: nil)
         rightMouseDownPoint = point
         lastRightDragPoint = point
@@ -162,6 +165,7 @@ private final class InputCaptureNSView: NSView {
     }
 
     override func rightMouseUp(with event: NSEvent) {
+        updateModifierKeys(with: event)
         let point = convert(event.locationInWindow, from: nil)
         updatePointerPosition(point)
         Input.shared.setRightMouseButtonPressed(false)
@@ -176,12 +180,14 @@ private final class InputCaptureNSView: NSView {
 
     override func mouseMoved(with event: NSEvent) {
         guard window?.isKeyWindow == true else { return }
+        updateModifierKeys(with: event)
         updatePointerPosition(convert(event.locationInWindow, from: nil))
         Input.shared.setMouseDelta(Vector2(Float(event.deltaX), Float(event.deltaY)))
     }
 
     override func mouseDragged(with event: NSEvent) {
         guard window?.isKeyWindow == true else { return }
+        updateModifierKeys(with: event)
         let point = convert(event.locationInWindow, from: nil)
         updatePointerPosition(point)
         if let leftMouseDownPoint, distanceSquared(from: leftMouseDownPoint, to: point) > 16 {
@@ -207,6 +213,7 @@ private final class InputCaptureNSView: NSView {
 
     override func rightMouseDragged(with event: NSEvent) {
         guard window?.isKeyWindow == true else { return }
+        updateModifierKeys(with: event)
         let point = convert(event.locationInWindow, from: nil)
         updatePointerPosition(point)
         if let rightMouseDownPoint, distanceSquared(from: rightMouseDownPoint, to: point) > 16 {
@@ -222,6 +229,7 @@ private final class InputCaptureNSView: NSView {
 
     override func scrollWheel(with event: NSEvent) {
         guard window?.isKeyWindow == true else { return }
+        updateModifierKeys(with: event)
         let point = convert(event.locationInWindow, from: nil)
         updatePointerPosition(point)
 
@@ -246,6 +254,7 @@ private final class InputCaptureNSView: NSView {
 
     override func magnify(with event: NSEvent) {
         guard window?.isKeyWindow == true else { return }
+        updateModifierKeys(with: event)
         let point = convert(event.locationInWindow, from: nil)
         updatePointerPosition(point)
 
@@ -264,6 +273,7 @@ private final class InputCaptureNSView: NSView {
 
     override func rotate(with event: NSEvent) {
         guard window?.isKeyWindow == true else { return }
+        updateModifierKeys(with: event)
         let point = convert(event.locationInWindow, from: nil)
         updatePointerPosition(point)
 
@@ -289,6 +299,12 @@ private final class InputCaptureNSView: NSView {
     private func updatePointerPosition(_ point: CGPoint) {
         let pointer = pointerPosition(from: point)
         Input.shared.setMousePosition(pointer.position, viewportSize: pointer.viewportSize)
+    }
+
+    private func updateModifierKeys(with event: NSEvent) {
+        let flags = event.modifierFlags
+        Input.shared.setKeyPressed(KeyCode.shift, pressed: flags.contains(.shift))
+        Input.shared.setKeyPressed(KeyCode.command, pressed: flags.contains(.command))
     }
 
     private func pointerPosition(from point: CGPoint) -> (position: Vector2, viewportSize: Vector2) {

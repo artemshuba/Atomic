@@ -168,4 +168,5 @@ public enum KeyCode {
     public static let d: UInt16 = 2
     public static let space: UInt16 = 49
     public static let shift: UInt16 = 56 // Left shift
+    public static let command: UInt16 = 55
 }
