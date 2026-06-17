@@ -49,10 +49,16 @@ public struct FirstHitPreviewAccumulator: Sendable, Equatable {
 public struct FirstHitPreviewRenderer: Sendable {
     public var maximumDimension: Int
     public var directionalLightAngularRadiusRadians: Float
+    public var indirectDiffuseBounceIntensity: Float
 
-    public init(maximumDimension: Int = 320, directionalLightAngularRadiusRadians: Float = 0.035) {
+    public init(
+        maximumDimension: Int = 320,
+        directionalLightAngularRadiusRadians: Float = 0.035,
+        indirectDiffuseBounceIntensity: Float = 0.35
+    ) {
         self.maximumDimension = max(32, maximumDimension)
         self.directionalLightAngularRadiusRadians = max(0, directionalLightAngularRadiusRadians)
+        self.indirectDiffuseBounceIntensity = max(0, indirectDiffuseBounceIntensity)
     }
 
     public func render(snapshot: SceneRenderSnapshot, requestedWidth: Int, requestedHeight: Int) -> RenderedImage {
@@ -210,6 +216,34 @@ public struct FirstHitPreviewRenderer: Sendable {
     ) -> Vector3 {
         let base = baseColor(for: hit.material)
         var color = componentMultiply(base, clampedNonNegative(snapshot.ambientLight))
+        color = color + directLighting(
+            hit: hit,
+            baseColor: base,
+            snapshot: snapshot,
+            accelerationStructure: accelerationStructure,
+            sampleIndex: sampleIndex,
+            pixelIndex: pixelIndex
+        )
+        color = color + indirectDiffuseLighting(
+            from: hit,
+            baseColor: base,
+            snapshot: snapshot,
+            accelerationStructure: accelerationStructure,
+            sampleIndex: sampleIndex,
+            pixelIndex: pixelIndex
+        )
+        return color
+    }
+
+    private func directLighting(
+        hit: RenderRayHit,
+        baseColor: Vector3,
+        snapshot: SceneRenderSnapshot,
+        accelerationStructure: RenderAccelerationStructure,
+        sampleIndex: Int,
+        pixelIndex: Int
+    ) -> Vector3 {
+        var color = Vector3.zero
 
         for light in snapshot.lights where light.intensity > 0 {
             guard let sample = lightSample(
@@ -232,10 +266,43 @@ public struct FirstHitPreviewRenderer: Sendable {
                 * sample.attenuation
                 * visibility
                 * light.intensity
-            color = color + componentMultiply(base, clampedNonNegative(light.color)) * diffuse
+            color = color + componentMultiply(baseColor, clampedNonNegative(light.color)) * diffuse
         }
 
         return color
+    }
+
+    private func indirectDiffuseLighting(
+        from hit: RenderRayHit,
+        baseColor: Vector3,
+        snapshot: SceneRenderSnapshot,
+        accelerationStructure: RenderAccelerationStructure,
+        sampleIndex: Int,
+        pixelIndex: Int
+    ) -> Vector3 {
+        guard indirectDiffuseBounceIntensity > 0 else { return .zero }
+
+        let bounceDirection = cosineWeightedHemisphereDirection(
+            normal: hit.normal,
+            sampleIndex: sampleIndex,
+            pixelIndex: pixelIndex
+        )
+        let rayBias: Float = 0.001
+        let bounceRay = Ray(origin: hit.position + hit.normal * rayBias, direction: bounceDirection)
+        guard let bounceHit = accelerationStructure.intersect(bounceRay, tMin: rayBias) else {
+            return .zero
+        }
+
+        let bounceBase = self.baseColor(for: bounceHit.material)
+        let bounceDirect = directLighting(
+            hit: bounceHit,
+            baseColor: bounceBase,
+            snapshot: snapshot,
+            accelerationStructure: accelerationStructure,
+            sampleIndex: sampleIndex,
+            pixelIndex: pixelIndex &* 31 &+ 17
+        )
+        return componentMultiply(baseColor, bounceDirect) * indirectDiffuseBounceIntensity
     }
 
     private func lightSample(
@@ -281,6 +348,29 @@ public struct FirstHitPreviewRenderer: Sendable {
         case .ambient:
             return nil
         }
+    }
+
+    private func cosineWeightedHemisphereDirection(
+        normal: Vector3,
+        sampleIndex: Int,
+        pixelIndex: Int
+    ) -> Vector3 {
+        let normalizedNormal = normal.normalized()
+        guard normalizedNormal.length() > 0 else {
+            return Vector3(0, 1, 0)
+        }
+
+        let tangent = perpendicular(to: normalizedNormal)
+        let bitangent = Vector3.cross(normalizedNormal, tangent).normalized()
+        let rotation = hash2(pixelIndex &* 1_664_525 &+ sampleIndex &* 1_013_904_223)
+        let u = fract(halton(sampleIndex + 1, base: 5) + rotation.x)
+        let v = fract(halton(sampleIndex + 1, base: 7) + rotation.y)
+        let radius = sqrt(u)
+        let angle = 2 * Float.pi * v
+        let localX = cos(angle) * radius
+        let localZ = sin(angle) * radius
+        let localY = sqrt(max(0, 1 - u))
+        return (tangent * localX + normalizedNormal * localY + bitangent * localZ).normalized()
     }
 
     private func sampledDirectionalLightDirection(

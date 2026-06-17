@@ -261,6 +261,34 @@ final class RenderAccelerationStructureTests: XCTestCase {
     }
 
     @MainActor
+    func testProgressivePreviewAddsDiffuseIndirectColorBleed() throws {
+        let directOnly = try indirectBounceFloorPixel(indirectIntensity: 0)
+        let indirect = try indirectBounceFloorPixel(indirectIntensity: 1.5)
+
+        XCTAssertLessThanOrEqual(abs(Int(directOnly.red) - Int(directOnly.green)), 1)
+        XCTAssertGreaterThan(
+            Int(indirect.red),
+            Int(directOnly.red) + 5,
+            "Expected a red secondary bounce from the nearby wall to brighten the floor"
+        )
+        XCTAssertGreaterThan(
+            Int(indirect.red) - Int(indirect.green),
+            Int(directOnly.red) - Int(directOnly.green) + 5,
+            "Expected indirect bounce to add red-biased color bleed, not only brightness"
+        )
+    }
+
+    @MainActor
+    func testFirstHitPreviewRendererClampsNegativeIndirectDiffuseBounceIntensity() throws {
+        let disabled = try indirectBounceFloorPixel(indirectIntensity: 0)
+        let negative = try indirectBounceFloorPixel(indirectIntensity: -1)
+
+        XCTAssertEqual(negative.red, disabled.red)
+        XCTAssertEqual(negative.green, disabled.green)
+        XCTAssertEqual(negative.blue, disabled.blue)
+    }
+
+    @MainActor
     private func localLightFloorPixel(
         type: LightType,
         position: Vector3 = Vector3(0, 2, 0),
@@ -310,6 +338,65 @@ final class RenderAccelerationStructureTests: XCTestCase {
             red: image.rgba8Pixels[center],
             green: image.rgba8Pixels[center + 1],
             blue: image.rgba8Pixels[center + 2]
+        )
+    }
+
+    @MainActor
+    private func indirectBounceFloorPixel(
+        indirectIntensity: Float,
+        progressiveSamples: Int = 48
+    ) throws -> (red: UInt8, green: UInt8, blue: UInt8) {
+        let scene = Scene(environment: SceneEnvironment(
+            background: .color(Vector3(0, 0, 0), colorEncoding: .linear),
+            ambientLight: .zero
+        ))
+        let cameraNode = scene.addCamera(position: Vector3(0, 3, 4), lookAt: .zero, fov: 45, far: 20)
+        let camera = try XCTUnwrap(cameraNode.getComponent(CameraComponent.self))
+        scene.addLight(
+            type: .point,
+            color: Vector3(1, 1, 1),
+            intensity: 2.5,
+            range: 5,
+            position: Vector3(-1.5, 2, 0.3)
+        )
+        scene.addMesh(
+            name: "Floor",
+            mesh: Primitives.plane(width: 4, depth: 4),
+            material: BasicMaterial(color: Vector3(0.55, 0.55, 0.55))
+        )
+        scene.addMesh(
+            name: "Red Bounce Wall",
+            mesh: Primitives.cube(size: 1),
+            material: BasicMaterial(color: Vector3(1, 0, 0)),
+            position: Vector3(0.9, 1, 0),
+            scale: Vector3(0.05, 2, 4)
+        )
+
+        let snapshot = SceneRenderSnapshot.make(scene: scene, camera: camera)
+        let accelerationStructure = RenderAccelerationStructure(snapshot: snapshot)
+        let renderer = FirstHitPreviewRenderer(
+            maximumDimension: 64,
+            directionalLightAngularRadiusRadians: 0,
+            indirectDiffuseBounceIntensity: indirectIntensity
+        )
+        var accumulator = FirstHitPreviewAccumulator()
+        var image: RenderedImage?
+        for _ in 0..<progressiveSamples {
+            image = renderer.renderProgressive(
+                snapshot: snapshot,
+                accelerationStructure: accelerationStructure,
+                requestedWidth: 64,
+                requestedHeight: 64,
+                accumulator: &accumulator
+            )
+        }
+
+        let resolved = try XCTUnwrap(image)
+        let center = ((resolved.height / 2) * resolved.width + (resolved.width / 2)) * 4
+        return (
+            red: resolved.rgba8Pixels[center],
+            green: resolved.rgba8Pixels[center + 1],
+            blue: resolved.rgba8Pixels[center + 2]
         )
     }
 
