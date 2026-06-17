@@ -52,7 +52,9 @@ public enum RendererQualityPreset: String, CaseIterable, Sendable, Equatable {
                     bias: 0.003,
                     slopeBias: 0.0025,
                     strength: 0.85,
-                    softness: 3
+                    softness: 3,
+                    cascadeCount: 2,
+                    spotShadowMapSize: 512
                 )
             )
         case .balanced:
@@ -67,7 +69,8 @@ public enum RendererQualityPreset: String, CaseIterable, Sendable, Equatable {
                     bias: 0.001,
                     slopeBias: 0.0015,
                     strength: 0.85,
-                    softness: 8
+                    softness: 8,
+                    spotShadowMapSize: 2048
                 )
             )
         }
@@ -92,6 +95,9 @@ public struct RendererShadowSettings: Equatable, Sendable {
     /// removes acne without the peter-panning a large depth bias causes (resolution-aware: scaled
     /// by each cascade's world texel size).
     public var normalBias: Float
+    /// Resolution of each shadow-casting spot light's perspective shadow map. Separate from the
+    /// directional `mapSize` so a quality preset can budget local-light shadows independently.
+    public var spotShadowMapSize: Int
 
     /// Hard cap on cascades — must match the array size in the shader's `FrameUniforms`.
     public static let maxCascades = 4
@@ -104,7 +110,8 @@ public struct RendererShadowSettings: Equatable, Sendable {
         strength: Float = 0.85,
         softness: Float = 6,
         cascadeCount: Int = 3,
-        normalBias: Float = 2.0
+        normalBias: Float = 2.0,
+        spotShadowMapSize: Int = 1024
     ) {
         self.isEnabled = isEnabled
         self.mapSize = Self.clampedMapSize(mapSize)
@@ -114,6 +121,7 @@ public struct RendererShadowSettings: Equatable, Sendable {
         self.softness = max(0, min(16, softness))
         self.cascadeCount = max(1, min(Self.maxCascades, cascadeCount))
         self.normalBias = max(0, min(8, normalBias))
+        self.spotShadowMapSize = Self.clampedSpotMapSize(spotShadowMapSize)
     }
 
     public func sanitized() -> RendererShadowSettings {
@@ -125,7 +133,8 @@ public struct RendererShadowSettings: Equatable, Sendable {
             strength: strength,
             softness: softness,
             cascadeCount: cascadeCount,
-            normalBias: normalBias
+            normalBias: normalBias,
+            spotShadowMapSize: spotShadowMapSize
         )
     }
 
@@ -140,6 +149,71 @@ public struct RendererShadowSettings: Equatable, Sendable {
         default:
             return 4096
         }
+    }
+
+    private static func clampedSpotMapSize(_ value: Int) -> Int {
+        switch value {
+        case ..<512:
+            return 512
+        case 512..<1024:
+            return 512
+        case 1024..<2048:
+            return 1024
+        default:
+            return 2048
+        }
+    }
+}
+
+/// A read-only snapshot of the active shadow configuration, refreshed each rendered frame. Lets a
+/// host surface what is actually casting shadows (type, resolution, caster count) and flag when more
+/// shadow-casting local lights were requested than the renderer's budget allows.
+public struct ShadowDiagnostics: Equatable, Sendable {
+    public var isEnabled: Bool
+    /// The directional sun has a shadow caster this frame (a directional light, shadows enabled).
+    public var directionalShadowActive: Bool
+    public var directionalCascadeCount: Int
+    public var directionalMapSize: Int
+    /// Point lights actually given a cube-map slice this frame (≤ the renderer's point budget).
+    public var pointShadowActiveCount: Int
+    /// Point lights that asked to cast (`castsShadows`), before clamping to the budget.
+    public var pointShadowRequestedCount: Int
+    public var pointShadowCubeSize: Int
+    /// Spot lights actually given a map slice this frame (≤ the renderer's spot budget).
+    public var spotShadowActiveCount: Int
+    /// Spot lights that asked to cast (`castsShadows`), before clamping to the budget.
+    public var spotShadowRequestedCount: Int
+    public var spotShadowMapSize: Int
+    /// Mesh items eligible to cast shadows (lit, non-emissive) submitted this frame.
+    public var shadowCasterMeshCount: Int
+
+    public init(isEnabled: Bool = false,
+                directionalShadowActive: Bool = false,
+                directionalCascadeCount: Int = 0,
+                directionalMapSize: Int = 0,
+                pointShadowActiveCount: Int = 0,
+                pointShadowRequestedCount: Int = 0,
+                pointShadowCubeSize: Int = 0,
+                spotShadowActiveCount: Int = 0,
+                spotShadowRequestedCount: Int = 0,
+                spotShadowMapSize: Int = 0,
+                shadowCasterMeshCount: Int = 0) {
+        self.isEnabled = isEnabled
+        self.directionalShadowActive = directionalShadowActive
+        self.directionalCascadeCount = directionalCascadeCount
+        self.directionalMapSize = directionalMapSize
+        self.pointShadowActiveCount = pointShadowActiveCount
+        self.pointShadowRequestedCount = pointShadowRequestedCount
+        self.pointShadowCubeSize = pointShadowCubeSize
+        self.spotShadowActiveCount = spotShadowActiveCount
+        self.spotShadowRequestedCount = spotShadowRequestedCount
+        self.spotShadowMapSize = spotShadowMapSize
+        self.shadowCasterMeshCount = shadowCasterMeshCount
+    }
+
+    /// More shadow-casting point or spot lights were requested than the renderer could service.
+    public var isOverLocalShadowBudget: Bool {
+        pointShadowRequestedCount > pointShadowActiveCount || spotShadowRequestedCount > spotShadowActiveCount
     }
 }
 

@@ -32,10 +32,11 @@ struct MaterialUniforms {
 };
 
 struct SceneLight {
-    float4 positionAndType;     // xyz=world position, w=0 point / 1 directional
+    float4 positionAndType;     // xyz=world position, w=0 point / 1 directional / 2 spot
     float4 directionAndRange;   // xyz=world direction light travels, w=range
     float4 colorAndIntensity;   // rgb=color, w=intensity
-    float4 shadowData;          // x=point-light shadow cube-array slice (-1 = none)
+    float4 shadowData;          // x=point cube slice (-1=none), y=spot map slice (-1=none),
+                                // z=cos(inner cone), w=cos(outer cone)
 };
 
 constant uint debugViewAlbedo = 1;
@@ -149,6 +150,7 @@ fragment float4 f_main(VSOut in [[stage_in]],
                        texturecube<float> prefilteredTexture [[texture(9)]],
                        texture2d<float> brdfLUT [[texture(10)]],
                        texturecube_array<float> pointShadowTexture [[texture(11)]],
+                       depth2d_array<float> spotShadowTexture [[texture(12)]],
                        sampler textureSampler [[sampler(0)]],
                        sampler shadowSampler [[sampler(1)]],
                        constant MaterialUniforms& material [[buffer(0)]],
@@ -323,7 +325,9 @@ fragment float4 f_main(VSOut in [[stage_in]],
 
     for (uint i = 0; i < lightCount; ++i) {
         SceneLight light = lights[i];
-        bool isDirectional = light.positionAndType.w > 0.5;
+        float lightType = light.positionAndType.w; // 0 point, 1 directional, 2 spot
+        bool isDirectional = lightType > 0.5 && lightType < 1.5;
+        bool isSpot = lightType > 1.5;
 
         float3 lightDir;
         float attenuation = 1.0;
@@ -336,6 +340,13 @@ fragment float4 f_main(VSOut in [[stage_in]],
             float range = max(light.directionAndRange.w, 0.0001);
             float normalizedDistance = saturate(distanceToLight / range);
             attenuation = (1.0 - normalizedDistance) * (1.0 - normalizedDistance);
+            if (isSpot) {
+                // Cone falloff: full intensity inside the inner half-angle, smoothly to zero at the
+                // outer. `spotAxis` is the direction the light travels; -lightDir points light→fragment.
+                float3 spotAxis = normalize(light.directionAndRange.xyz);
+                float cosAngle = dot(spotAxis, -lightDir);
+                attenuation *= smoothstep(light.shadowData.w, light.shadowData.z, cosAngle);
+            }
         }
 
         float NdotL = max(dot(N, lightDir), 0.0);
@@ -344,6 +355,11 @@ fragment float4 f_main(VSOut in [[stage_in]],
         if (isDirectional) {
             if (i == shadowedLightIndex) {
                 shadowVisibility = sample_directional_shadow(in.worldPos, shadowTexture, shadowSampler, frame, N, lightDir);
+            }
+        } else if (isSpot) {
+            if (light.shadowData.y >= 0.0) {
+                shadowVisibility = sample_spot_shadow(in.worldPos, N, lightDir, spotShadowTexture,
+                                                      shadowSampler, frame, uint(light.shadowData.y));
             }
         } else if (light.shadowData.x >= 0.0) {
             shadowVisibility = sample_point_shadow(in.worldPos, light.positionAndType.xyz,

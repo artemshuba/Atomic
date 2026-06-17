@@ -42,6 +42,9 @@ public struct RenderLight {
     public var intensity: Float
     public var range: Float
     public var castsShadows: Bool
+    /// Spot cone half-angles in radians (only meaningful for `.spot`).
+    public var innerConeAngle: Float
+    public var outerConeAngle: Float
 
     public init(
         type: LightType,
@@ -50,7 +53,9 @@ public struct RenderLight {
         color: Vector3,
         intensity: Float,
         range: Float,
-        castsShadows: Bool = false
+        castsShadows: Bool = false,
+        innerConeAngle: Float = LightComponent.defaultInnerConeAngle,
+        outerConeAngle: Float = LightComponent.defaultOuterConeAngle
     ) {
         self.type = type
         self.position = position
@@ -59,6 +64,8 @@ public struct RenderLight {
         self.intensity = intensity
         self.range = range
         self.castsShadows = castsShadows
+        self.innerConeAngle = innerConeAngle
+        self.outerConeAngle = outerConeAngle
     }
 }
 
@@ -183,7 +190,7 @@ public final class SceneRenderCollector {
         switch lightComponent.type {
         case .ambient:
             submission.ambientLight = submission.ambientLight + lightComponent.color * lightComponent.intensity
-        case .point, .directional:
+        case .point, .directional, .spot:
             guard submission.lights.count < maxLights else { return }
             submission.lights.append(RenderLight(
                 type: lightComponent.type,
@@ -192,7 +199,9 @@ public final class SceneRenderCollector {
                 color: lightComponent.color,
                 intensity: lightComponent.intensity,
                 range: lightComponent.range,
-                castsShadows: lightComponent.castsShadows
+                castsShadows: lightComponent.castsShadows,
+                innerConeAngle: lightComponent.innerConeAngle,
+                outerConeAngle: lightComponent.outerConeAngle
             ))
         }
     }

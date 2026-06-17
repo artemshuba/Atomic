@@ -81,15 +81,20 @@ enum MetalPipelineFactory {
         return try device.makeRenderPipelineState(descriptor: descriptor)
     }
 
+    /// Pass `sampleCount` explicitly when the line pipeline is used outside the MSAA forward
+    /// pass: the grid draws in the multisampled forward pass (`view.sampleCount`), while the
+    /// editor overlay lines draw into the resolved single-sample drawable (`1`). A pipeline
+    /// whose `rasterSampleCount` does not match its render target trips a Metal assertion.
     static func makeViewportGridPipelineState(
         device: MTLDevice,
         library: MTLLibrary,
-        view: MTKView
+        view: MTKView,
+        sampleCount: Int? = nil
     ) throws -> MTLRenderPipelineState {
         let descriptor = MTLRenderPipelineDescriptor()
         descriptor.vertexFunction = library.makeFunction(name: "v_viewport_grid")
         descriptor.fragmentFunction = library.makeFunction(name: "f_viewport_grid")
-        descriptor.rasterSampleCount = view.sampleCount
+        descriptor.rasterSampleCount = sampleCount ?? view.sampleCount
         descriptor.colorAttachments[0].pixelFormat = view.colorPixelFormat
         descriptor.colorAttachments[0].isBlendingEnabled = true
         descriptor.colorAttachments[0].rgbBlendOperation = .add

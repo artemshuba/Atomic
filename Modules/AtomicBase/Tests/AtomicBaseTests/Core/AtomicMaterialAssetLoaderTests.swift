@@ -45,6 +45,45 @@ final class AtomicMaterialAssetLoaderTests: XCTestCase {
         XCTAssertTrue(descriptor.usesVertexColor)
         XCTAssertEqual(descriptor.cullMode, .none)
     }
+
+    @MainActor
+    func testLoadsTexturedMaterialResolvingTexturePathsRelativeToFile() async throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("AtomicMaterialAssetLoaderTests")
+            .appendingPathComponent(UUID().uuidString)
+        let materialsDirectory = directory.appendingPathComponent("Materials")
+        try FileManager.default.createDirectory(at: materialsDirectory, withIntermediateDirectories: true)
+        let materialURL = materialsDirectory.appendingPathComponent("Oak.amaterial")
+        let document = AtomicMaterialAssetDocument(
+            type: "textured",
+            color: [0.6, 0.6, 0.6],
+            diffuseTexture: "../Textures/Oak_BaseColor.png",
+            roughnessTexture: "../Textures/Oak_Roughness.png"
+        )
+        try JSONEncoder().encode(document).write(to: materialURL)
+
+        let renderer = try XCTUnwrap(AtomicMaterialStubRenderer())
+        let registry = AssetRegistry(loaders: [AtomicMaterialAssetLoader()])
+        let context = AssetLoadingContext(renderer: renderer, registry: registry)
+        let asset = try await registry.load(
+            AssetLoadRequest(url: materialURL, requestedKind: .material),
+            context: context
+        )
+
+        guard case .material(.textured(let descriptor)) = asset else {
+            return XCTFail("Expected textured material asset")
+        }
+
+        let expectedDiffuse = directory
+            .appendingPathComponent("Textures/Oak_BaseColor.png")
+            .standardizedFileURL
+        XCTAssertEqual(descriptor.diffuseTexture?.url, expectedDiffuse)
+        XCTAssertEqual(descriptor.diffuseTexture?.colorEncoding, .sRGB)
+        XCTAssertEqual(descriptor.roughnessTexture?.url.lastPathComponent, "Oak_Roughness.png")
+        XCTAssertEqual(descriptor.roughnessTexture?.colorEncoding, .linear)
+        XCTAssertNil(descriptor.normalTexture)
+        XCTAssertEqual(descriptor.color, Vector3(0.6, 0.6, 0.6))
+    }
 }
 
 private final class AtomicMaterialStubRenderer: Renderer {

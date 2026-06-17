@@ -204,6 +204,13 @@ private struct SceneBackgroundFile: Decodable {
     var type: String?
     var color: Vector3Value?
     var colorEncoding: String?
+    var zenithColor: Vector3Value?
+    var horizonColor: Vector3Value?
+    var groundColor: Vector3Value?
+    var sunDirection: Vector3Value?
+    var sunColor: Vector3Value?
+    var sunIntensity: Float?
+    var sunGlowExponent: Float?
 
     func makeBackground(path: String) throws -> SceneBackground {
         switch type ?? "color" {
@@ -213,6 +220,22 @@ private struct SceneBackgroundFile: Decodable {
             return try .color(
                 color?.makeVector(path: "\(path).color") ?? Vector3(0, 0, 0),
                 colorEncoding: makeColorEncoding(path: "\(path).colorEncoding")
+            )
+        case "proceduralSky":
+            // Missing fields fall back to ProceduralSky's authored defaults so a sparse
+            // background block still produces a sensible sky.
+            let defaults = ProceduralSky()
+            return try .proceduralSky(
+                ProceduralSky(
+                    zenithColor: zenithColor?.makeVector(path: "\(path).zenithColor") ?? defaults.zenithColor,
+                    horizonColor: horizonColor?.makeVector(path: "\(path).horizonColor") ?? defaults.horizonColor,
+                    groundColor: groundColor?.makeVector(path: "\(path).groundColor") ?? defaults.groundColor,
+                    colorEncoding: makeColorEncoding(path: "\(path).colorEncoding"),
+                    sunDirection: sunDirection?.makeVector(path: "\(path).sunDirection") ?? defaults.sunDirection,
+                    sunColor: sunColor?.makeVector(path: "\(path).sunColor") ?? defaults.sunColor,
+                    sunIntensity: sunIntensity ?? defaults.sunIntensity,
+                    sunGlowExponent: sunGlowExponent ?? defaults.sunGlowExponent
+                )
             )
         case let value:
             throw AtomicSceneAssetLoaderError.unsupportedBackgroundType(path: "\(path).type", type: value)
@@ -263,6 +286,10 @@ private struct SceneLightFile: Decodable {
     var color: Vector3Value?
     var intensity: Float?
     var range: Float?
+    var castsShadows: Bool?
+    /// Spot cone half-angles in degrees (ignored by other light types).
+    var innerConeAngle: Float?
+    var outerConeAngle: Float?
     var position: Vector3Value?
     var rotation: Vector3Value?
 
@@ -273,10 +300,19 @@ private struct SceneLightFile: Decodable {
             color: color?.makeVector(path: "\(path).color") ?? Vector3(1, 1, 1),
             intensity: intensity ?? 1,
             range: range ?? 10,
+            castsShadows: castsShadows ?? false,
+            innerConeAngle: makeConeRadians(innerConeAngle, fallback: LightComponent.defaultInnerConeAngle),
+            outerConeAngle: makeConeRadians(outerConeAngle, fallback: LightComponent.defaultOuterConeAngle),
             position: position?.makeVector(path: "\(path).position") ?? .zero,
             rotation: rotation?.makeVector(path: "\(path).rotation") ?? .zero
         )
     }
+}
+
+/// `.ascene` stores spot cone half-angles in degrees (human-friendly); the engine works in radians.
+private func makeConeRadians(_ degrees: Float?, fallback: Float) -> Float {
+    guard let degrees else { return fallback }
+    return degrees * .pi / 180
 }
 
 private struct SceneMeshFile: Decodable {
@@ -585,13 +621,20 @@ private struct SceneNodeLightFile: Decodable {
     var color: Vector3Value?
     var intensity: Float?
     var range: Float?
+    var castsShadows: Bool?
+    /// Spot cone half-angles in degrees (ignored by other light types).
+    var innerConeAngle: Float?
+    var outerConeAngle: Float?
 
     func makeLight(path: String, name: String?) throws -> SceneNodeLightAsset {
         try SceneNodeLightAsset(
             type: makeLightType(type, path: "\(path).type", name: name),
             color: color?.makeVector(path: "\(path).color") ?? Vector3(1, 1, 1),
             intensity: intensity ?? 1,
-            range: range ?? 10
+            range: range ?? 10,
+            castsShadows: castsShadows ?? false,
+            innerConeAngle: makeConeRadians(innerConeAngle, fallback: LightComponent.defaultInnerConeAngle),
+            outerConeAngle: makeConeRadians(outerConeAngle, fallback: LightComponent.defaultOuterConeAngle)
         )
     }
 }
@@ -604,6 +647,8 @@ private func makeLightType(_ type: String?, path: String, name: String?) throws 
         return .directional
     case "point":
         return .point
+    case "spot":
+        return .spot
     case let value:
         throw AtomicSceneAssetLoaderError.unsupportedLightType(path: path, type: value, name: name)
     }

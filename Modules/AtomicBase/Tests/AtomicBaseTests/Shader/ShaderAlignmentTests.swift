@@ -78,8 +78,8 @@ final class ShaderAlignmentTests: XCTestCase {
     }
 
     func testRasterFrameUniformsAlignment() {
-        XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.size, 496)
-        XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.stride, 496)
+        XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.size, 768)
+        XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.stride, 768)
         XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.alignment, 16)
 
         XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.offset(of: \.viewProj), 0)
@@ -98,6 +98,11 @@ final class ShaderAlignmentTests: XCTestCase {
         XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.offset(of: \.shadowParameters), 448)
         XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.offset(of: \.cameraForward), 464)
         XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.offset(of: \.iblParameters), 480)
+        XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.offset(of: \.spotShadowViewProj0), 496)
+        XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.offset(of: \.spotShadowViewProj1), 560)
+        XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.offset(of: \.spotShadowViewProj2), 624)
+        XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.offset(of: \.spotShadowViewProj3), 688)
+        XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.offset(of: \.spotShadowParams), 752)
 
         // The mirror must stay byte-identical to the real GPU struct for this test to mean anything.
         XCTAssertEqual(MemoryLayout<GPUFrameUniforms>.stride, MemoryLayout<RasterFrameUniformsLayout>.stride)
@@ -135,6 +140,11 @@ private struct RasterFrameUniformsLayout {
     var shadowParameters: SIMD4<Float>
     var cameraForward: SIMD4<Float>
     var iblParameters: SIMD4<Float>
+    var spotShadowViewProj0: simd_float4x4
+    var spotShadowViewProj1: simd_float4x4
+    var spotShadowViewProj2: simd_float4x4
+    var spotShadowViewProj3: simd_float4x4
+    var spotShadowParams: SIMD4<Float>
 }
 
 private struct RasterDrawUniformsLayout {

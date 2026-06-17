@@ -43,8 +43,17 @@ final class MetalShadowPass {
 
     /// Builds the cascaded shadow frame: splits the camera frustum (clamped to the scene) into
     /// cascades and fits a stabilized light frustum to each, reusing `DirectionalShadowFitting`.
+    /// Index of the directional light that casts the cascaded shadow: the first directional that
+    /// opts in via `castsShadows`, else the first directional at all. The fallback keeps existing
+    /// single-sun scenes (which never set the flag) working, while letting a scene with several
+    /// directional lights choose which one casts — consistent with how point/spot honor `castsShadows`.
+    static func directionalShadowCasterIndex(in lights: [RenderLight]) -> Int? {
+        lights.firstIndex(where: { $0.type == .directional && $0.castsShadows })
+            ?? lights.firstIndex(where: { $0.type == .directional })
+    }
+
     func makeFrame(from submission: SceneRenderSubmission, camera: CameraComponent) -> MetalShadowFrame {
-        guard let lightIndex = submission.lights.firstIndex(where: { $0.type == .directional }),
+        guard let lightIndex = Self.directionalShadowCasterIndex(in: submission.lights),
               let sceneBounds = shadowSceneBounds(from: submission.shadowItems)
         else {
             return .disabled

@@ -70,6 +70,8 @@ public extension Scene {
         intensity: Float = 1,
         range: Float = 10,
         castsShadows: Bool = false,
+        innerConeAngle: Float = LightComponent.defaultInnerConeAngle,
+        outerConeAngle: Float = LightComponent.defaultOuterConeAngle,
         position: Vector3 = .zero,
         rotation: Vector3 = .zero,
         parent: Node? = nil
@@ -77,7 +79,9 @@ public extension Scene {
         let node = Node(name: name)
         node.position = position
         node.rotation = rotation
-        node.addComponent(LightComponent(type: type, color: color, intensity: intensity, range: range, castsShadows: castsShadows))
+        node.addComponent(LightComponent(type: type, color: color, intensity: intensity, range: range,
+                                         castsShadows: castsShadows,
+                                         innerConeAngle: innerConeAngle, outerConeAngle: outerConeAngle))
         (parent ?? root).addChild(node)
         return node
     }

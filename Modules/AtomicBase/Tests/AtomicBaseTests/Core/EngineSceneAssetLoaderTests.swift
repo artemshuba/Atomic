@@ -204,6 +204,36 @@ final class AtomicSceneAssetLoaderTests: XCTestCase {
         XCTAssertTrue(lightNode.parent === group)
     }
 
+    func testLoadsSpotLightWithShadowAndConeAngles() async throws {
+        let sceneAsset = try await loadSceneAsset(Self.spotLightSceneJSON)
+
+        XCTAssertEqual(sceneAsset.lights.count, 1)
+        let spot = sceneAsset.lights[0]
+        XCTAssertEqual(spot.type, .spot)
+        XCTAssertTrue(spot.castsShadows)
+        // Stored in degrees in the file, surfaced in radians on the asset.
+        XCTAssertEqual(spot.innerConeAngle, 20 * .pi / 180, accuracy: 0.0001)
+        XCTAssertEqual(spot.outerConeAngle, 30 * .pi / 180, accuracy: 0.0001)
+
+        let scene = Scene()
+        scene.addSceneAsset(sceneAsset)
+        let lightNode = try XCTUnwrap(scene.root.children.first { $0.getComponent(LightComponent.self) != nil })
+        let light = try XCTUnwrap(lightNode.getComponent(LightComponent.self))
+        XCTAssertEqual(light.type, .spot)
+        XCTAssertTrue(light.castsShadows)
+        XCTAssertEqual(light.outerConeAngle, 30 * .pi / 180, accuracy: 0.0001)
+    }
+
+    func testLightCastsShadowsDefaultsFalseWhenAbsent() async throws {
+        let sceneAsset = try await loadSceneAsset(Self.spotLightSceneJSON)
+        // The second light omits castsShadows and cone angles → safe defaults.
+        XCTAssertEqual(sceneAsset.lights.count, 1)
+        let directional = try await loadSceneAsset(Self.directionalNoShadowFlagSceneJSON).lights[0]
+        XCTAssertEqual(directional.type, .directional)
+        XCTAssertFalse(directional.castsShadows)
+        XCTAssertEqual(directional.innerConeAngle, LightComponent.defaultInnerConeAngle, accuracy: 0.0001)
+    }
+
     func testLoadsTexturedMaterialWithRelativeTextureReferences() async throws {
         let directory = try makeTemporaryDirectory()
         let sceneURL = directory.appendingPathComponent("textured.ascene")
@@ -550,7 +580,7 @@ final class AtomicSceneAssetLoaderTests: XCTestCase {
         } catch let error as AtomicSceneAssetLoaderError {
             XCTAssertEqual(
                 error,
-                .unsupportedLightType(path: "lights[0].type", type: "spot", name: "Bad Light")
+                .unsupportedLightType(path: "lights[0].type", type: "area", name: "Bad Light")
             )
         }
     }
@@ -565,6 +595,32 @@ final class AtomicSceneAssetLoaderTests: XCTestCase {
                 .unsupportedColorEncoding(path: "environment.background.colorEncoding", encoding: "display-p3")
             )
         }
+    }
+
+    func testLoadsProceduralSkyBackground() async throws {
+        let sceneAsset = try await loadSceneAsset(Self.proceduralSkySceneJSON)
+
+        XCTAssertEqual(
+            sceneAsset.environment.background,
+            .proceduralSky(
+                ProceduralSky(
+                    zenithColor: Vector3(0.1, 0.2, 0.3),
+                    horizonColor: Vector3(0.4, 0.5, 0.6),
+                    groundColor: Vector3(0.7, 0.8, 0.9),
+                    colorEncoding: .linear,
+                    sunDirection: Vector3(0, 1, 0),
+                    sunColor: Vector3(1.0, 0.5, 0.25),
+                    sunIntensity: 0.75,
+                    sunGlowExponent: 256
+                )
+            )
+        )
+    }
+
+    func testProceduralSkyBackgroundFallsBackToDefaultsForMissingFields() async throws {
+        let sceneAsset = try await loadSceneAsset(Self.sparseProceduralSkySceneJSON)
+
+        XCTAssertEqual(sceneAsset.environment.background, .proceduralSky(ProceduralSky()))
     }
 
     private func makeTemporaryDirectory() throws -> URL {
@@ -702,6 +758,39 @@ final class AtomicSceneAssetLoaderTests: XCTestCase {
           "primitive": { "type": "cube" },
           "position": [1, 0, 0],
           "scale": [0.5, 0.8, 0.5]
+        }
+      ]
+    }
+    """
+
+    private static let spotLightSceneJSON = """
+    {
+      "lights": [
+        {
+          "name": "Spot",
+          "type": "spot",
+          "color": [1, 0.9, 0.8],
+          "intensity": 2.5,
+          "range": 12,
+          "castsShadows": true,
+          "innerConeAngle": 20,
+          "outerConeAngle": 30,
+          "position": [0, 4, 0],
+          "rotation": [-1.5708, 0, 0]
+        }
+      ]
+    }
+    """
+
+    private static let directionalNoShadowFlagSceneJSON = """
+    {
+      "lights": [
+        {
+          "name": "Sun",
+          "type": "directional",
+          "color": [1, 1, 1],
+          "intensity": 1.2,
+          "rotation": [-0.7, 0.2, 0]
         }
       ]
     }
@@ -936,7 +1025,7 @@ final class AtomicSceneAssetLoaderTests: XCTestCase {
       "lights": [
         {
           "name": "Bad Light",
-          "type": "spot"
+          "type": "area"
         }
       ]
     }
@@ -949,6 +1038,34 @@ final class AtomicSceneAssetLoaderTests: XCTestCase {
           "type": "color",
           "color": [0.1, 0.2, 0.3],
           "colorEncoding": "display-p3"
+        }
+      }
+    }
+    """
+
+    private static let proceduralSkySceneJSON = """
+    {
+      "environment": {
+        "background": {
+          "type": "proceduralSky",
+          "zenithColor": [0.1, 0.2, 0.3],
+          "horizonColor": [0.4, 0.5, 0.6],
+          "groundColor": [0.7, 0.8, 0.9],
+          "colorEncoding": "linear",
+          "sunDirection": [0.0, 1.0, 0.0],
+          "sunColor": [1.0, 0.5, 0.25],
+          "sunIntensity": 0.75,
+          "sunGlowExponent": 256
+        }
+      }
+    }
+    """
+
+    private static let sparseProceduralSkySceneJSON = """
+    {
+      "environment": {
+        "background": {
+          "type": "proceduralSky"
         }
       }
     }

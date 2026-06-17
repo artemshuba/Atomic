@@ -26,6 +26,15 @@ struct GPUFrameUniforms {
     var cameraForward: SIMD4<Float>
     /// x = diffuse IBL enabled, y = specular IBL enabled, z = max specular mip level, w = IBL intensity.
     var iblParameters: SIMD4<Float>
+    // Spot-light shadow maps: one perspective light view-projection per shadow-casting spot (4 slots,
+    // `spotShadowParams.y` gives the active count). A light's `shadowData.y` indexes into these.
+    var spotShadowViewProj0: simd_float4x4
+    var spotShadowViewProj1: simd_float4x4
+    var spotShadowViewProj2: simd_float4x4
+    var spotShadowViewProj3: simd_float4x4
+    /// x = 1 / spot shadow map size (texel size), y = active spot shadow count, z = world-space
+    /// normal offset for the spot shadow lookup (acne control), w = reserved.
+    var spotShadowParams: SIMD4<Float>
 }
 
 struct GPUDrawUniforms {
@@ -82,17 +91,20 @@ struct GPUSelectionWireVertex {
 }
 
 struct GPULight {
+    /// xyz = world position, w = type (0 point / 1 directional / 2 spot).
     var positionAndType: SIMD4<Float>
     var directionAndRange: SIMD4<Float>
     var colorAndIntensity: SIMD4<Float>
-    /// x = point-light shadow cube-array slice (-1 = this light casts no point shadow).
+    /// x = point-light shadow cube-array slice (-1 = none), y = spot-light shadow map slice
+    /// (-1 = none), z = cos(inner cone half-angle), w = cos(outer cone half-angle). z/w are only
+    /// meaningful for spot lights.
     var shadowData: SIMD4<Float>
 
     static let empty = GPULight(
         positionAndType: SIMD4<Float>(0, 0, 0, 0),
         directionAndRange: SIMD4<Float>(0, -1, 0, 1),
         colorAndIntensity: SIMD4<Float>(0, 0, 0, 0),
-        shadowData: SIMD4<Float>(-1, 0, 0, 0)
+        shadowData: SIMD4<Float>(-1, -1, 1, 1)
     )
 }
 

@@ -20,6 +20,39 @@ public struct AtomicMaterialAssetDocument: Codable, Equatable, Sendable {
     public var lightingEnabled: Bool
     public var usesVertexColor: Bool
     public var cullMode: MaterialCullMode
+    /// Texture references, stored as paths relative to this `.amaterial` file's directory
+    /// (the same convention scenes use). Present only for `type == "textured"`.
+    public var diffuseTexture: String?
+    public var specularTexture: String?
+    public var normalTexture: String?
+    public var roughnessTexture: String?
+    public var metallicTexture: String?
+    public var ambientOcclusionTexture: String?
+    public var occlusionRoughnessMetallicTexture: String?
+    public var uvTransform: TextureUVTransform?
+    public var textureFactors: TextureFactors?
+
+    public struct TextureUVTransform: Codable, Equatable, Sendable {
+        public var offset: [Float]?
+        public var scale: [Float]?
+
+        public init(offset: [Float]? = nil, scale: [Float]? = nil) {
+            self.offset = offset
+            self.scale = scale
+        }
+    }
+
+    public struct TextureFactors: Codable, Equatable, Sendable {
+        public var roughness: Float?
+        public var metallic: Float?
+        public var ambientOcclusionStrength: Float?
+
+        public init(roughness: Float? = nil, metallic: Float? = nil, ambientOcclusionStrength: Float? = nil) {
+            self.roughness = roughness
+            self.metallic = metallic
+            self.ambientOcclusionStrength = ambientOcclusionStrength
+        }
+    }
 
     public init(
         version: Int = currentVersion,
@@ -32,7 +65,16 @@ public struct AtomicMaterialAssetDocument: Codable, Equatable, Sendable {
         isEmissive: Bool = false,
         lightingEnabled: Bool = true,
         usesVertexColor: Bool = false,
-        cullMode: MaterialCullMode = .back
+        cullMode: MaterialCullMode = .back,
+        diffuseTexture: String? = nil,
+        specularTexture: String? = nil,
+        normalTexture: String? = nil,
+        roughnessTexture: String? = nil,
+        metallicTexture: String? = nil,
+        ambientOcclusionTexture: String? = nil,
+        occlusionRoughnessMetallicTexture: String? = nil,
+        uvTransform: TextureUVTransform? = nil,
+        textureFactors: TextureFactors? = nil
     ) {
         self.version = version
         self.type = type
@@ -45,6 +87,15 @@ public struct AtomicMaterialAssetDocument: Codable, Equatable, Sendable {
         self.lightingEnabled = lightingEnabled
         self.usesVertexColor = usesVertexColor
         self.cullMode = cullMode
+        self.diffuseTexture = diffuseTexture
+        self.specularTexture = specularTexture
+        self.normalTexture = normalTexture
+        self.roughnessTexture = roughnessTexture
+        self.metallicTexture = metallicTexture
+        self.ambientOcclusionTexture = ambientOcclusionTexture
+        self.occlusionRoughnessMetallicTexture = occlusionRoughnessMetallicTexture
+        self.uvTransform = uvTransform
+        self.textureFactors = textureFactors
     }
 
     public init(material: any Material) {
@@ -84,32 +135,84 @@ public struct AtomicMaterialAssetDocument: Codable, Equatable, Sendable {
         }
     }
 
-    public func makeMaterialAsset() throws -> MaterialAsset {
+    /// - Parameter baseURL: directory the texture paths resolve against (the `.amaterial`
+    ///   file's own directory). Required for `type == "textured"`; ignored for basic.
+    public func makeMaterialAsset(baseURL: URL? = nil) throws -> MaterialAsset {
         guard version == Self.currentVersion else {
             throw AtomicMaterialAssetDocumentError.unsupportedVersion(version)
-        }
-        guard type == "basic" else {
-            throw AtomicMaterialAssetDocumentError.unsupportedType(type)
         }
         guard color.count == 3 else {
             throw AtomicMaterialAssetDocumentError.invalidColorComponentCount(color.count)
         }
 
-        return .basic(BasicMaterialDescriptor(
-            color: Vector3(color[0], color[1], color[2]),
-            colorEncoding: colorEncoding,
-            isEmissive: isEmissive,
-            lightingEnabled: lightingEnabled,
-            usesVertexColor: usesVertexColor,
-            specularStrength: specularStrength,
-            roughness: roughness,
-            metallic: metallic,
-            cullMode: cullMode
-        ))
+        switch type {
+        case "basic":
+            return .basic(BasicMaterialDescriptor(
+                color: Vector3(color[0], color[1], color[2]),
+                colorEncoding: colorEncoding,
+                isEmissive: isEmissive,
+                lightingEnabled: lightingEnabled,
+                usesVertexColor: usesVertexColor,
+                specularStrength: specularStrength,
+                roughness: roughness,
+                metallic: metallic,
+                cullMode: cullMode
+            ))
+        case "textured":
+            return .textured(TextureMaterialDescriptor(
+                color: Vector3(color[0], color[1], color[2]),
+                colorEncoding: colorEncoding,
+                diffuseTexture: textureReference(diffuseTexture, baseURL: baseURL, colorEncoding: .sRGB),
+                specularTexture: textureReference(specularTexture, baseURL: baseURL, colorEncoding: .linear),
+                normalTexture: textureReference(normalTexture, baseURL: baseURL, colorEncoding: .linear),
+                roughnessTexture: textureReference(roughnessTexture, baseURL: baseURL, colorEncoding: .linear),
+                metallicTexture: textureReference(metallicTexture, baseURL: baseURL, colorEncoding: .linear),
+                ambientOcclusionTexture: textureReference(ambientOcclusionTexture, baseURL: baseURL, colorEncoding: .linear),
+                occlusionRoughnessMetallicTexture: textureReference(
+                    occlusionRoughnessMetallicTexture, baseURL: baseURL, colorEncoding: .linear
+                ),
+                uvTransform: makeUVTransform(),
+                textureFactors: makeTextureFactors(),
+                lightingEnabled: lightingEnabled,
+                specularStrength: specularStrength,
+                roughness: roughness,
+                metallic: metallic,
+                cullMode: cullMode
+            ))
+        default:
+            throw AtomicMaterialAssetDocumentError.unsupportedType(type)
+        }
     }
 
-    public func makeMaterial() throws -> any Material {
-        try makeMaterialAsset().makeMaterial()
+    public func makeMaterial(baseURL: URL? = nil) throws -> any Material {
+        try makeMaterialAsset(baseURL: baseURL).makeMaterial()
+    }
+
+    private func textureReference(_ path: String?, baseURL: URL?, colorEncoding: ColorEncoding) -> TextureReference? {
+        guard let path, !path.isEmpty, let baseURL else { return nil }
+        return TextureReference(
+            url: baseURL.appendingPathComponent(path).standardizedFileURL,
+            colorEncoding: colorEncoding
+        )
+    }
+
+    private func makeUVTransform() -> MaterialUVTransform {
+        var transform = MaterialUVTransform()
+        if let offset = uvTransform?.offset, offset.count == 2 {
+            transform.offset = Vector2(offset[0], offset[1])
+        }
+        if let scale = uvTransform?.scale, scale.count == 2 {
+            transform.scale = Vector2(scale[0], scale[1])
+        }
+        return transform
+    }
+
+    private func makeTextureFactors() -> MaterialTextureFactors {
+        MaterialTextureFactors(
+            roughness: textureFactors?.roughness ?? 1,
+            metallic: textureFactors?.metallic ?? 1,
+            ambientOcclusionStrength: textureFactors?.ambientOcclusionStrength ?? 1
+        )
     }
 }
 
@@ -129,7 +232,7 @@ public final class AtomicMaterialAssetLoader: AssetLoader {
         do {
             let data = try Data(contentsOf: request.url)
             let document = try JSONDecoder().decode(AtomicMaterialAssetDocument.self, from: data)
-            return try .material(document.makeMaterialAsset())
+            return try .material(document.makeMaterialAsset(baseURL: request.url.deletingLastPathComponent()))
         } catch let error as AtomicMaterialAssetDocumentError {
             throw AtomicMaterialAssetLoaderError.invalidDocument(request.url, error)
         } catch {

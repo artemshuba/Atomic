@@ -124,6 +124,67 @@ float sample_directional_shadow(float3 worldPos,
     return mix(1.0 - saturate(frame.shadowParameters.x), 1.0, visibility);
 }
 
+// MARK: - Spot-light perspective shadows
+//
+// A shadow-casting spot light renders the casters' depth from its own perspective frustum (FOV =
+// 2×outer cone) into one slice of a depth2d_array. The forward pass projects the fragment with the
+// same view-projection and PCF-compares depth — the same technique as one directional cascade.
+
+// Visibility (0 = shadowed, 1 = lit) for a spot light. `slice` selects both the depth slice and the
+// `frame.spotShadowViewProj` matrix. Reuses the directional shadow's strength/softness/bias controls.
+float sample_spot_shadow(float3 worldPos,
+                         float3 surfaceNormal,
+                         float3 lightDir,
+                         depth2d_array<float> spotShadowTexture,
+                         sampler shadowSampler,
+                         constant FrameUniforms& frame,
+                         uint slice) {
+    float3 N = normalize(surfaceNormal);
+    float NdotL = dot(N, normalize(lightDir));
+    if (NdotL <= 0.0) {
+        return 1.0;
+    }
+    NdotL = saturate(NdotL);
+    float slopeFactor = min(sqrt(max(1.0 - NdotL * NdotL, 0.0)) / max(NdotL, 0.1), 4.0);
+
+    // Normal-offset bias (world units) to suppress acne, then project into the spot's clip space.
+    float3 biasedPos = worldPos + N * frame.spotShadowParams.z;
+    float4 shadowPosition = frame.spotShadowViewProj[slice] * float4(biasedPos, 1.0);
+    if (shadowPosition.w <= 0.0) {
+        return 1.0;
+    }
+    float3 projected = shadowPosition.xyz / shadowPosition.w;
+    if (projected.x < -1.0 || projected.x > 1.0 ||
+        projected.y < -1.0 || projected.y > 1.0 ||
+        projected.z < 0.0 || projected.z > 1.0) {
+        return 1.0;
+    }
+
+    float2 uv = projected.xy * 0.5 + 0.5;
+    uv.y = 1.0 - uv.y;
+
+    float texelSize = max(frame.spotShadowParams.x, 0.000001);
+    float depthBias = frame.shadowOptions.z + frame.shadowOptions.w * slopeFactor;
+    float compareDepth = projected.z - depthBias;
+
+    // Same rotated Poisson-disk PCF as the directional cascade, sharing the softness texel control.
+    float softnessTexels = max(frame.shadowParameters.y, 0.0);
+    float radius = max(softnessTexels, 1.0) * texelSize;
+    float angle = shadow_rotation_noise(uv / texelSize) * 6.2831853;
+    float cosA = cos(angle);
+    float sinA = sin(angle);
+    float2x2 rotation = float2x2(cosA, -sinA, sinA, cosA);
+
+    float visibility = 0.0;
+    for (int i = 0; i < 16; ++i) {
+        float2 offset = (rotation * shadowPoissonDisk[i]) * radius;
+        visibility += spotShadowTexture.sample_compare(shadowSampler, uv + offset, slice, compareDepth);
+    }
+    visibility /= 16.0;
+
+    return mix(1.0 - saturate(frame.shadowParameters.x), 1.0, visibility);
+}
+
 // MARK: - Point-light cube shadows
 //
 // Each shadow-casting point light renders the scene's distance-from-light into one slice of an

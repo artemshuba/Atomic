@@ -40,6 +40,8 @@ struct FrameUniforms {
     float4 shadowParameters; // x=strength, y=softness texels, z=cascade count, w=normal bias texels
     float4 cameraForward; // xyz = camera forward (world), for view-depth cascade selection
     float4 iblParameters; // x=diffuse IBL, y=specular IBL, z=max specular mip, w=intensity
+    float4x4 spotShadowViewProj[4]; // one perspective light view-projection per shadow-casting spot
+    float4 spotShadowParams; // x=texel size (1/mapSize), y=spot shadow count, z=world normal offset, w=reserved
 };
 
 struct DrawUniforms {
@@ -71,3 +73,12 @@ float sample_point_shadow(float3 worldPos,
                           float softness,
                           texturecube_array<float> pointShadowTexture,
                           sampler pointShadowSampler);
+
+// Spot-light perspective shadow visibility. Defined in Shadows.metal; called by f_main.
+float sample_spot_shadow(float3 worldPos,
+                         float3 surfaceNormal,
+                         float3 lightDir,
+                         depth2d_array<float> spotShadowTexture,
+                         sampler shadowSampler,
+                         constant FrameUniforms& frame,
+                         uint slice);

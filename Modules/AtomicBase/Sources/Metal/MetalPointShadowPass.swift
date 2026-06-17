@@ -19,6 +19,8 @@ final class MetalPointShadowPass {
 
     private let device: MTLDevice
     private let cubeSize: Int
+    /// Cube face resolution, for host shadow diagnostics.
+    var cubeResolution: Int { cubeSize }
     private var pipeline: MTLRenderPipelineState?
     private var depthState: MTLDepthStencilState?
     private var depthTexture: MTLTexture?
