@@ -88,6 +88,10 @@ public struct RendererShadowSettings: Equatable, Sendable {
     /// cascades pack texel density near the camera, keeping shadows crisp when zoomed in; each
     /// adds one depth-only pass and one slice of the shadow map array.
     public var cascadeCount: Int
+    /// Offsets the shadow lookup along the surface normal by this many shadow-map texels, which
+    /// removes acne without the peter-panning a large depth bias causes (resolution-aware: scaled
+    /// by each cascade's world texel size).
+    public var normalBias: Float
 
     /// Hard cap on cascades — must match the array size in the shader's `FrameUniforms`.
     public static let maxCascades = 4
@@ -99,7 +103,8 @@ public struct RendererShadowSettings: Equatable, Sendable {
         slopeBias: Float = 0.002,
         strength: Float = 0.85,
         softness: Float = 6,
-        cascadeCount: Int = 3
+        cascadeCount: Int = 3,
+        normalBias: Float = 2.0
     ) {
         self.isEnabled = isEnabled
         self.mapSize = Self.clampedMapSize(mapSize)
@@ -108,6 +113,7 @@ public struct RendererShadowSettings: Equatable, Sendable {
         self.strength = max(0, min(1, strength))
         self.softness = max(0, min(16, softness))
         self.cascadeCount = max(1, min(Self.maxCascades, cascadeCount))
+        self.normalBias = max(0, min(8, normalBias))
     }
 
     public func sanitized() -> RendererShadowSettings {
@@ -118,7 +124,8 @@ public struct RendererShadowSettings: Equatable, Sendable {
             slopeBias: slopeBias,
             strength: strength,
             softness: softness,
-            cascadeCount: cascadeCount
+            cascadeCount: cascadeCount,
+            normalBias: normalBias
         )
     }
 

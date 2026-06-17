@@ -78,8 +78,8 @@ final class ShaderAlignmentTests: XCTestCase {
     }
 
     func testRasterFrameUniformsAlignment() {
-        XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.size, 480)
-        XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.stride, 480)
+        XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.size, 496)
+        XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.stride, 496)
         XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.alignment, 16)
 
         XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.offset(of: \.viewProj), 0)
@@ -93,10 +93,11 @@ final class ShaderAlignmentTests: XCTestCase {
         XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.offset(of: \.shadowCascade2), 272)
         XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.offset(of: \.shadowCascade3), 336)
         XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.offset(of: \.shadowCascadeSplits), 400)
-        XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.offset(of: \.shadowOptions), 416)
-        XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.offset(of: \.shadowParameters), 432)
-        XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.offset(of: \.cameraForward), 448)
-        XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.offset(of: \.iblParameters), 464)
+        XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.offset(of: \.shadowCascadeTexelSizes), 416)
+        XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.offset(of: \.shadowOptions), 432)
+        XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.offset(of: \.shadowParameters), 448)
+        XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.offset(of: \.cameraForward), 464)
+        XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.offset(of: \.iblParameters), 480)
 
         // The mirror must stay byte-identical to the real GPU struct for this test to mean anything.
         XCTAssertEqual(MemoryLayout<GPUFrameUniforms>.stride, MemoryLayout<RasterFrameUniformsLayout>.stride)
@@ -127,6 +128,7 @@ private struct RasterFrameUniformsLayout {
     var shadowCascade2: simd_float4x4
     var shadowCascade3: simd_float4x4
     var shadowCascadeSplits: SIMD4<Float>
+    var shadowCascadeTexelSizes: SIMD4<Float>
     var shadowOptions: SIMD4<Float>
     var shadowParameters: SIMD4<Float>
     var cameraForward: SIMD4<Float>

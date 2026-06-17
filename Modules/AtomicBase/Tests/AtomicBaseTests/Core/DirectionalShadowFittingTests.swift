@@ -64,9 +64,11 @@ final class DirectionalShadowFittingTests: XCTestCase {
     func testStableCascadeEnclosesItsSlice() {
         let box = AxisAlignedBoundingBox(min: Vector3(-2, -1, -3), max: Vector3(2, 1, 3))
         for direction in [Vector3(0, -1, 0), Vector3(-0.4, -1, 0.6)] {
-            guard let vp = DirectionalShadowFitting.fitStableCascade(
+            guard let fit = DirectionalShadowFitting.fitStableCascade(
                 sliceCorners: box.corners, casterBounds: box, lightDirection: direction, mapSize: 1024
             ) else { XCTFail("expected a fit"); continue }
+            XCTAssertGreaterThan(fit.worldUnitsPerTexel, 0)
+            let vp = fit.viewProjection
             for corner in box.corners {
                 let p = ndc(corner, through: vp)
                 XCTAssertLessThanOrEqual(abs(p.x), 1.001, "slice corner x out of clip for \(direction)")

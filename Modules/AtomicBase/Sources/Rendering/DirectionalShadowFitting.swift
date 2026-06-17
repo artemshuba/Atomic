@@ -70,10 +70,17 @@ enum DirectionalShadowFitting {
     /// the centre to shadow-map texels (translation-invariant, so it doesn't crawl as the camera
     /// pans) — together these kill shadow-edge shimmer. The near plane is pulled back toward the
     /// light to `casterBounds` so casters outside the slice still render into the map.
+    /// A fitted cascade: its light view-projection plus the world size one shadow-map texel covers,
+    /// which the shader uses to keep the penumbra constant across cascades and to size normal bias.
+    struct CascadeFit {
+        var viewProjection: Matrix4x4
+        var worldUnitsPerTexel: Float
+    }
+
     static func fitStableCascade(sliceCorners: [Vector3],
                                  casterBounds: AxisAlignedBoundingBox,
                                  lightDirection: Vector3,
-                                 mapSize: Int) -> Matrix4x4? {
+                                 mapSize: Int) -> CascadeFit? {
         guard !sliceCorners.isEmpty, mapSize > 0 else { return nil }
         let direction = sanitizedDirection(lightDirection)
 
@@ -107,7 +114,7 @@ enum DirectionalShadowFitting {
         let projection = orthographic(left: snappedX - radius, right: snappedX + radius,
                                       bottom: snappedY - radius, top: snappedY + radius,
                                       near: near, far: far)
-        return projection * view
+        return CascadeFit(viewProjection: projection * view, worldUnitsPerTexel: unitsPerTexel)
     }
 
     /// Normalizes a light direction, falling back to straight down for a degenerate vector.

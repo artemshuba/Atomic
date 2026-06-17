@@ -577,6 +577,8 @@ public final class MetalRenderer: @MainActor Renderer {
         let cascadeMatrix: (Int) -> simd_float4x4 = { $0 < cascades.count ? cascades[$0].metalSIMD : identityMatrix }
         let splits = shadowFrame.cascadeSplitDepths
         let cascadeSplit: (Int) -> Float = { $0 < splits.count ? splits[$0] : .greatestFiniteMagnitude }
+        let texelSizes = shadowFrame.cascadeTexelWorldSizes
+        let cascadeTexel: (Int) -> Float = { $0 < texelSizes.count ? texelSizes[$0] : 1 }
         let forward = shadowFrame.cameraForward
         return GPUFrameUniforms(
             viewProj: viewProjection,
@@ -600,13 +602,14 @@ public final class MetalRenderer: @MainActor Renderer {
             shadowCascade2: cascadeMatrix(2),
             shadowCascade3: cascadeMatrix(3),
             shadowCascadeSplits: SIMD4<Float>(cascadeSplit(0), cascadeSplit(1), cascadeSplit(2), cascadeSplit(3)),
+            shadowCascadeTexelSizes: SIMD4<Float>(cascadeTexel(0), cascadeTexel(1), cascadeTexel(2), cascadeTexel(3)),
             shadowOptions: SIMD4<Float>(
                 shadowFrame.isEnabled && shadowSettings.isEnabled ? 1.0 : 0.0,
                 1.0 / Float(shadowSettings.mapSize),
                 shadowSettings.bias,
                 shadowSettings.slopeBias
             ),
-            shadowParameters: SIMD4<Float>(shadowSettings.strength, shadowSettings.softness, Float(cascades.count), 0),
+            shadowParameters: SIMD4<Float>(shadowSettings.strength, shadowSettings.softness, Float(cascades.count), shadowSettings.normalBias),
             cameraForward: SIMD4<Float>(forward.x, forward.y, forward.z, 0),
             iblParameters: SIMD4<Float>(
                 environmentIBLPass.hasDiffuseIBL ? 1.0 : 0.0,

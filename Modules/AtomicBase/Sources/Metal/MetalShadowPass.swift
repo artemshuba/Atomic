@@ -76,6 +76,7 @@ final class MetalShadowPass {
 
         var cascadeViewProjections: [Matrix4x4] = []
         var cascadeSplitDepths: [Float] = []
+        var cascadeTexelWorldSizes: [Float] = []
         var sliceNear = cameraNear
         for index in 0..<count {
             let sliceFar = splits[index]
@@ -83,11 +84,12 @@ final class MetalShadowPass {
                 frustumCorners: frustumCorners, near: cameraNear, far: cameraFar,
                 sliceNear: sliceNear, sliceFar: sliceFar
             )
-            let viewProjection = DirectionalShadowFitting.fitStableCascade(
+            let fit = DirectionalShadowFitting.fitStableCascade(
                 sliceCorners: sliceCorners, casterBounds: sceneBounds,
                 lightDirection: lightDirection, mapSize: mapSize
-            ) ?? .identity()
-            cascadeViewProjections.append(viewProjection)
+            )
+            cascadeViewProjections.append(fit?.viewProjection ?? .identity())
+            cascadeTexelWorldSizes.append(fit?.worldUnitsPerTexel ?? 1)
             cascadeSplitDepths.append(sliceFar)
             sliceNear = sliceFar
         }
@@ -95,6 +97,7 @@ final class MetalShadowPass {
         return MetalShadowFrame(
             cascadeViewProjections: cascadeViewProjections,
             cascadeSplitDepths: cascadeSplitDepths,
+            cascadeTexelWorldSizes: cascadeTexelWorldSizes,
             cameraForward: cameraForward,
             isEnabled: true,
             lightIndex: lightIndex

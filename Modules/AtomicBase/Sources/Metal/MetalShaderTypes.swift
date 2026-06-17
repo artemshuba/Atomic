@@ -16,8 +16,11 @@ struct GPUFrameUniforms {
     var shadowCascade3: simd_float4x4
     /// Far view-space depth of each cascade (x...w), for cascade selection by fragment view depth.
     var shadowCascadeSplits: SIMD4<Float>
+    /// World size of one shadow-map texel in each cascade (x...w) — for constant-width penumbra and
+    /// resolution-aware normal bias.
+    var shadowCascadeTexelSizes: SIMD4<Float>
     var shadowOptions: SIMD4<Float>
-    /// x = strength, y = softness texels, z = active cascade count.
+    /// x = strength, y = softness texels, z = active cascade count, w = normal bias (texels).
     var shadowParameters: SIMD4<Float>
     /// xyz = camera forward (world space), for computing a fragment's view depth.
     var cameraForward: SIMD4<Float>
@@ -105,6 +108,9 @@ struct MetalShadowFrame {
     /// Far view-space depth (distance along the camera forward axis) of each cascade — the shader
     /// picks a cascade by comparing a fragment's view depth against these.
     var cascadeSplitDepths: [Float]
+    /// World size one shadow-map texel covers in each cascade — for constant-width penumbra across
+    /// cascades and resolution-aware normal bias.
+    var cascadeTexelWorldSizes: [Float]
     /// Camera forward (world space), used to compute a fragment's view depth for cascade selection.
     var cameraForward: Vector3
     var isEnabled: Bool
@@ -113,6 +119,7 @@ struct MetalShadowFrame {
     static let disabled = MetalShadowFrame(
         cascadeViewProjections: [.identity()],
         cascadeSplitDepths: [0],
+        cascadeTexelWorldSizes: [1],
         cameraForward: Vector3(0, 0, -1),
         isEnabled: false,
         lightIndex: 0
