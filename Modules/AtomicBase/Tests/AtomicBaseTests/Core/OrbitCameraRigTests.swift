@@ -93,12 +93,12 @@ final class OrbitCameraRigTests: XCTestCase {
     }
 
     @MainActor
-    func testOrbitCanRequireCommandModifier() {
+    func testOrbitCanRequireModifier() {
         resetInput()
         let controller = OrbitCameraControllerComponent(
             rig: OrbitCameraRig(target: .zero, distance: 5, orbitSensitivity: 1),
             motionSettings: .reduced,
-            orbitRequiresCommandModifier: true
+            orbitRequiredModifier: .option
         )
         let node = Node(name: "Camera")
         node.addComponent(controller)
@@ -110,6 +110,12 @@ final class OrbitCameraRigTests: XCTestCase {
         XCTAssertEqual(controller.rig.yaw, 0, accuracy: 0.001)
 
         Input.shared.setKeyPressed(KeyCode.command, pressed: true)
+        Input.shared.setMouseDelta(Vector2(1, 0))
+        controller.update(deltaTime: 1.0 / 60.0)
+
+        XCTAssertEqual(controller.rig.yaw, 0, accuracy: 0.001)
+
+        Input.shared.setKeyPressed(KeyCode.option, pressed: true)
         Input.shared.setMouseDelta(Vector2(1, 0))
         controller.update(deltaTime: 1.0 / 60.0)
 
@@ -216,6 +222,8 @@ final class OrbitCameraRigTests: XCTestCase {
         Input.shared.setRightMouseButtonPressed(false)
         Input.shared.setKeyPressed(KeyCode.shift, pressed: false)
         Input.shared.setKeyPressed(KeyCode.command, pressed: false)
+        Input.shared.setKeyPressed(KeyCode.option, pressed: false)
+        Input.shared.setKeyPressed(KeyCode.control, pressed: false)
         Input.shared.resetTransientState()
     }
 }

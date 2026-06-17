@@ -20,6 +20,7 @@ public final class ObjectFocusSelectionComponent: Component {
     public var boundsHighlightLineWidth: Float
     public var focusesCameraAnimated: Bool
     public var viewportPickHandler: ((PointerClick, Node) -> Node?)?
+    public var onSelectedNodeChange: ((Node?) -> Void)?
 
     private var originalMaterial: (node: Node, material: (any Material)?)?
     private weak var boundsHighlightNode: Node?
@@ -75,18 +76,23 @@ public final class ObjectFocusSelectionComponent: Component {
     }
 
     public func clearSelection() {
+        let didChange = selectedNode != nil
         restoreOriginalMaterial()
         removeBoundsHighlight()
         selectedNode = nil
         selectedWorldBounds = nil
         selectedFocusPoint = nil
+        if didChange {
+            onSelectedNodeChange?(nil)
+        }
     }
 
     public func select(_ pick: ScenePickResult) {
         selectedWorldBounds = pick.worldBounds
         selectedFocusPoint = pick.focusPoint
 
-        if selectedNode !== pick.node {
+        let didChange = selectedNode !== pick.node
+        if didChange {
             restoreOriginalMaterial()
             selectedNode = pick.node
             applyHighlight(to: pick.node)
@@ -95,11 +101,15 @@ public final class ObjectFocusSelectionComponent: Component {
         if showsBoundsHighlight {
             applyBoundsHighlight(to: pick.worldBounds)
         }
+        if didChange {
+            onSelectedNodeChange?(pick.node)
+        }
         cameraController?.focus(on: pick.focusPoint, animated: focusesCameraAnimated)
     }
 
     public func select(node: Node, focusCamera: Bool = true) {
-        if selectedNode !== node {
+        let didChange = selectedNode !== node
+        if didChange {
             restoreOriginalMaterial()
             selectedNode = node
             applyHighlight(to: node)
@@ -112,6 +122,10 @@ public final class ObjectFocusSelectionComponent: Component {
             applyBoundsHighlight(to: selectedWorldBounds)
         } else {
             removeBoundsHighlight()
+        }
+
+        if didChange {
+            onSelectedNodeChange?(node)
         }
 
         if focusCamera, let selectedFocusPoint {

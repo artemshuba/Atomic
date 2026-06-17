@@ -112,6 +112,33 @@ final class ScenePickingTests: XCTestCase {
     }
 
     @MainActor
+    func testObjectFocusSelectionCallsSelectionChangeOnlyWhenNodeChanges() throws {
+        let scene = Scene()
+        let cameraNode = scene.addCamera(position: Vector3(0, 1, 5), lookAt: .zero)
+        let cameraController = OrbitCameraControllerComponent(
+            cameraPosition: cameraNode.position,
+            target: .zero
+        )
+        let cube = scene.addMesh(
+            name: "Selectable Cube",
+            mesh: Primitives.cube(),
+            position: Vector3(2, 0, 0)
+        )
+        let selector = ObjectFocusSelectionComponent(sceneRoot: scene.root, cameraController: cameraController)
+        let worldBounds = try XCTUnwrap(cube.getComponent(MeshComponent.self)?.mesh.bounds?.transformed(by: cube.worldMatrix))
+        var changes: [Node?] = []
+        selector.onSelectedNodeChange = { changes.append($0) }
+
+        selector.select(ScenePickResult(node: cube, distance: 1, worldBounds: worldBounds))
+        selector.select(ScenePickResult(node: cube, distance: 1, worldBounds: worldBounds))
+        selector.clearSelection()
+
+        XCTAssertEqual(changes.count, 2)
+        XCTAssertTrue(changes[0] === cube)
+        XCTAssertNil(changes[1])
+    }
+
+    @MainActor
     func testObjectFocusSelectionMaterialHighlightModeRestoresOriginalMaterial() throws {
         let scene = Scene()
         let cameraNode = scene.addCamera(position: Vector3(0, 1, 5), lookAt: .zero)

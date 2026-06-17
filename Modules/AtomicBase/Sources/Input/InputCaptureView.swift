@@ -305,6 +305,8 @@ private final class InputCaptureNSView: NSView {
         let flags = event.modifierFlags
         Input.shared.setKeyPressed(KeyCode.shift, pressed: flags.contains(.shift))
         Input.shared.setKeyPressed(KeyCode.command, pressed: flags.contains(.command))
+        Input.shared.setKeyPressed(KeyCode.option, pressed: flags.contains(.option))
+        Input.shared.setKeyPressed(KeyCode.control, pressed: flags.contains(.control))
     }
 
     private func pointerPosition(from point: CGPoint) -> (position: Vector2, viewportSize: Vector2) {

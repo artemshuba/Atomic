@@ -158,7 +158,7 @@ public final class OrbitCameraControllerComponent: Component {
     public var motionSettings: OrbitCameraMotionSettings
 
     public var orbitRequiresLeftMouse: Bool
-    public var orbitRequiresCommandModifier: Bool
+    public var orbitRequiredModifier: InputModifier?
     public var panRequiresRightMouse: Bool
     public var panCanUseShiftLeftMouse: Bool
     public var panMode: OrbitCameraPanMode
@@ -173,7 +173,7 @@ public final class OrbitCameraControllerComponent: Component {
         rig: OrbitCameraRig,
         motionSettings: OrbitCameraMotionSettings = .native,
         orbitRequiresLeftMouse: Bool = true,
-        orbitRequiresCommandModifier: Bool = false,
+        orbitRequiredModifier: InputModifier? = nil,
         panRequiresRightMouse: Bool = true,
         panCanUseShiftLeftMouse: Bool = true,
         panMode: OrbitCameraPanMode = .screenPlane,
@@ -182,7 +182,7 @@ public final class OrbitCameraControllerComponent: Component {
         self.rig = rig
         self.motionSettings = motionSettings
         self.orbitRequiresLeftMouse = orbitRequiresLeftMouse
-        self.orbitRequiresCommandModifier = orbitRequiresCommandModifier
+        self.orbitRequiredModifier = orbitRequiredModifier
         self.panRequiresRightMouse = panRequiresRightMouse
         self.panCanUseShiftLeftMouse = panCanUseShiftLeftMouse
         self.panMode = panMode
@@ -211,10 +211,9 @@ public final class OrbitCameraControllerComponent: Component {
         let scrollDelta = input.getScrollDelta()
         let simulationDeltaTime = normalizedDeltaTime(deltaTime)
         let shiftPressed = input.isKeyPressed(KeyCode.shift)
-        let commandPressed = input.isKeyPressed(KeyCode.command)
         let canPanWithLeftMouse = panCanUseShiftLeftMouse && input.isLeftMouseButtonPressed && shiftPressed
         let isPanning = (panRequiresRightMouse && input.isRightMouseButtonPressed) || canPanWithLeftMouse
-        let canOrbit = !orbitRequiresCommandModifier || commandPressed
+        let canOrbit = orbitRequiredModifier.map(input.isModifierPressed) ?? true
         let isOrbiting = orbitRequiresLeftMouse && input.isLeftMouseButtonPressed && !isPanning && canOrbit
 
         if isPanning {

@@ -67,6 +67,13 @@ public struct PointerRotation: Sendable, Equatable {
     }
 }
 
+public enum InputModifier: Sendable, Equatable {
+    case shift
+    case command
+    case option
+    case control
+}
+
 @MainActor
 public final class Input {
     public static let shared = Input()
@@ -84,6 +91,19 @@ public final class Input {
     
     public func isKeyPressed(_ keyCode: UInt16) -> Bool {
         return keysPressed.contains(keyCode)
+    }
+
+    public func isModifierPressed(_ modifier: InputModifier) -> Bool {
+        switch modifier {
+        case .shift:
+            return isKeyPressed(KeyCode.shift)
+        case .command:
+            return isKeyPressed(KeyCode.command)
+        case .option:
+            return isKeyPressed(KeyCode.option)
+        case .control:
+            return isKeyPressed(KeyCode.control)
+        }
     }
     
     func setKeyPressed(_ keyCode: UInt16, pressed: Bool) {
@@ -169,4 +189,6 @@ public enum KeyCode {
     public static let space: UInt16 = 49
     public static let shift: UInt16 = 56 // Left shift
     public static let command: UInt16 = 55
+    public static let option: UInt16 = 58
+    public static let control: UInt16 = 59
 }
