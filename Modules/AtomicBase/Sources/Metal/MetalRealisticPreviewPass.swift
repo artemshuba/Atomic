@@ -47,7 +47,7 @@ final class MetalRealisticPreviewPass {
     private var rootNodeIndex = UInt32.max
     private var lightsBuffer: MTLBuffer?
 
-    init(device: MTLDevice, maximumDimension: Int = 360, frameSlotCount: Int = 3) {
+    init(device: MTLDevice, maximumDimension: Int = 720, frameSlotCount: Int = 3) {
         self.device = device
         self.maximumDimension = max(32, maximumDimension)
         self.outputTextures = Array(repeating: nil, count: max(1, frameSlotCount))
