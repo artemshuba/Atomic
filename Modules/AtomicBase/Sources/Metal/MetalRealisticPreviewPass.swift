@@ -35,6 +35,7 @@ final class MetalRealisticPreviewPass {
     private let device: MTLDevice
     private let maximumDimension: Int
     private var pipeline: MTLComputePipelineState?
+    private var resolvePipeline: MTLComputePipelineState?
     private var outputTextures: [MTLTexture?]
     private var triangleBuffer: MTLBuffer?
     private var nodeBuffer: MTLBuffer?
@@ -58,6 +59,11 @@ final class MetalRealisticPreviewPass {
             device: device,
             library: library,
             function: "realistic_preview_first_hit"
+        )
+        resolvePipeline = try MetalPipelineFactory.makeComputePipelineState(
+            device: device,
+            library: library,
+            function: "realistic_preview_resolve"
         )
     }
 
@@ -92,7 +98,7 @@ final class MetalRealisticPreviewPass {
         frameSlot: Int,
         commandBuffer: MTLCommandBuffer
     ) -> MetalRealisticPreviewFrame? {
-        guard let pipeline else { return nil }
+        guard let pipeline, let resolvePipeline else { return nil }
 
         let size = renderSize(requestedWidth: requestedWidth, requestedHeight: requestedHeight)
         guard let output = outputTexture(width: size.width, height: size.height, frameSlot: frameSlot) else {
@@ -146,6 +152,20 @@ final class MetalRealisticPreviewPass {
             threadsPerThreadgroup: MTLSize(width: threadsWide, height: threadsHigh, depth: 1)
         )
         encoder.endEncoding()
+
+        guard let resolveEncoder = commandBuffer.makeComputeCommandEncoder() else { return nil }
+        resolveEncoder.setComputePipelineState(resolvePipeline)
+        resolveEncoder.setTexture(output, index: 0)
+        resolveEncoder.setTexture(nextAccumulation, index: 1)
+        resolveEncoder.setBytes(&uniforms, length: MemoryLayout<GPURealisticPreviewUniforms>.stride, index: 0)
+        let resolveThreadsWide = resolvePipeline.threadExecutionWidth
+        let resolveThreadsHigh = max(1, resolvePipeline.maxTotalThreadsPerThreadgroup / max(resolveThreadsWide, 1))
+        resolveEncoder.dispatchThreads(
+            MTLSize(width: size.width, height: size.height, depth: 1),
+            threadsPerThreadgroup: MTLSize(width: resolveThreadsWide, height: resolveThreadsHigh, depth: 1)
+        )
+        resolveEncoder.endEncoding()
+
         if accumulationSampleCount < UInt32.max {
             accumulationSampleCount += 1
         }

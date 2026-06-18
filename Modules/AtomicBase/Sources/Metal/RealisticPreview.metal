@@ -541,6 +541,58 @@ static float3 preview_shade(PreviewHit hit,
     return color;
 }
 
+static float preview_luminance(float3 color) {
+    return dot(color, float3(0.2126, 0.7152, 0.0722));
+}
+
+static uint2 preview_clamped_coord(uint2 coord, int2 offset, uint width, uint height) {
+    int2 maximum = int2(int(width) - 1, int(height) - 1);
+    int2 resolved = clamp(int2(coord) + offset, int2(0), maximum);
+    return uint2(resolved);
+}
+
+kernel void realistic_preview_resolve(texture2d<float, access::write> output [[texture(0)]],
+                                      texture2d<float, access::read> accumulation [[texture(1)]],
+                                      constant RealisticPreviewUniforms& uniforms [[buffer(0)]],
+                                      uint2 tid [[thread_position_in_grid]]) {
+    uint width = output.get_width();
+    uint height = output.get_height();
+    if (tid.x >= width || tid.y >= height) {
+        return;
+    }
+
+    float3 centerColor = max(accumulation.read(tid).rgb, float3(0.0));
+    float3 resolvedColor = centerColor;
+    uint sampleIndex = uniforms.accumulation.x;
+    if (sampleIndex > 0u && sampleIndex < 96u) {
+        float centerLuminance = preview_luminance(centerColor);
+        float sigma = mix(0.22, 0.08, saturate(float(sampleIndex) / 64.0));
+        float3 weightedColor = centerColor;
+        float weightSum = 1.0;
+
+        for (int y = -1; y <= 1; ++y) {
+            for (int x = -1; x <= 1; ++x) {
+                if (x == 0 && y == 0) {
+                    continue;
+                }
+
+                int2 offset = int2(x, y);
+                float3 sampleColor = max(accumulation.read(preview_clamped_coord(tid, offset, width, height)).rgb, float3(0.0));
+                float luminanceDelta = abs(preview_luminance(sampleColor) - centerLuminance);
+                float spatialWeight = (x == 0 || y == 0) ? 0.70 : 0.45;
+                float colorWeight = 1.0 / (1.0 + luminanceDelta / max(sigma, 0.001));
+                float weight = spatialWeight * colorWeight;
+                weightedColor += sampleColor * weight;
+                weightSum += weight;
+            }
+        }
+
+        resolvedColor = weightedColor / max(weightSum, 0.0001);
+    }
+
+    output.write(float4(preview_apply_view_transform(resolvedColor, uniforms), 1.0), tid);
+}
+
 kernel void realistic_preview_first_hit(texture2d<float, access::write> output [[texture(0)]],
                                         texture2d<float, access::read> previousAccumulation [[texture(1)]],
                                         texture2d<float, access::write> nextAccumulation [[texture(2)]],
