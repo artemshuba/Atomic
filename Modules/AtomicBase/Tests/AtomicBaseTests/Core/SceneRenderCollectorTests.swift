@@ -181,4 +181,44 @@ final class SceneRenderCollectorTests: XCTestCase {
         ])
         XCTAssertEqual(submission.renderItems.map(\.traversalIndex), [2, 0, 1, 3, 4])
     }
+
+    @MainActor
+    func testCollectsActiveTextureReferencesForTextureMaterials() throws {
+        let scene = Scene()
+        let cameraNode = scene.addCamera(position: Vector3(0, 0, 5), lookAt: Vector3(0, 0, 0), fov: 90, far: 20)
+        let camera = try XCTUnwrap(cameraNode.getComponent(CameraComponent.self))
+        let diffuse = TextureReference.file(URL(fileURLWithPath: "/tmp/collector-diffuse.png"), colorEncoding: .sRGB)
+        let normal = TextureReference.file(URL(fileURLWithPath: "/tmp/collector-normal.png"), colorEncoding: .linear)
+        let specular = TextureReference.file(URL(fileURLWithPath: "/tmp/collector-specular.png"), colorEncoding: .linear)
+        let roughness = TextureReference.file(URL(fileURLWithPath: "/tmp/collector-roughness.png"), colorEncoding: .linear)
+        let metallic = TextureReference.file(URL(fileURLWithPath: "/tmp/collector-metallic.png"), colorEncoding: .linear)
+        let ambientOcclusion = TextureReference.file(URL(fileURLWithPath: "/tmp/collector-ao.png"), colorEncoding: .linear)
+        let orm = TextureReference.file(URL(fileURLWithPath: "/tmp/collector-orm.png"), colorEncoding: .linear)
+        let displacement = TextureReference.file(URL(fileURLWithPath: "/tmp/collector-height.png"), colorEncoding: .linear)
+        let material = TextureMaterial(
+            diffuse: diffuse,
+            specular: specular,
+            normal: normal,
+            roughnessTexture: roughness,
+            metallicTexture: metallic,
+            ambientOcclusionTexture: ambientOcclusion,
+            occlusionRoughnessMetallicTexture: orm,
+            displacementTexture: displacement
+        )
+        scene.addMesh(name: "Textured", mesh: Primitives.cube(), material: material)
+
+        let submission = SceneRenderCollector().collect(scene: scene, camera: camera)
+
+        XCTAssertEqual(submission.activeTextureReferences, Set([
+            diffuse,
+            normal,
+            specular,
+            roughness,
+            metallic,
+            ambientOcclusion,
+            orm,
+            displacement
+        ]))
+    }
+
 }
