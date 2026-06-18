@@ -45,6 +45,10 @@ public struct RenderRayHit: Sendable, Equatable {
     public let distance: Float
     public let position: Vector3
     public let normal: Vector3
+    /// World-space tangent aligned with increasing U at the hit point.
+    public let tangent: Vector3
+    /// World-space bitangent aligned with increasing V at the hit point.
+    public let bitangent: Vector3
     public let uv: Vector2
     public let material: RenderMaterialSnapshot
     public let geometryIndex: Int
@@ -54,6 +58,8 @@ public struct RenderRayHit: Sendable, Equatable {
         distance: Float,
         position: Vector3,
         normal: Vector3,
+        tangent: Vector3 = .zero,
+        bitangent: Vector3 = .zero,
         uv: Vector2 = .zero,
         material: RenderMaterialSnapshot,
         geometryIndex: Int,
@@ -62,6 +68,8 @@ public struct RenderRayHit: Sendable, Equatable {
         self.distance = distance
         self.position = position
         self.normal = normal
+        self.tangent = tangent
+        self.bitangent = bitangent
         self.uv = uv
         self.material = material
         self.geometryIndex = geometryIndex
@@ -293,13 +301,21 @@ private extension RenderTriangle {
         guard distance >= tMin, distance <= tMax else { return nil }
 
         let position = ray.origin + ray.direction * distance
-        let shadingNormal = Vector3.dot(normal, ray.direction) > 0 ? -normal : normal
+        let basis = tangentBasis(edge1: edge1, edge2: edge2, uv0: uv0, uv1: uv1, uv2: uv2, normal: normal)
+        var shadingNormal = normal
+        var shadingBitangent = basis.bitangent
+        if Vector3.dot(normal, ray.direction) > 0 {
+            shadingNormal = -normal
+            shadingBitangent = -shadingBitangent
+        }
         let w = 1 - u - v
         let uv = uv0 * w + uv1 * u + uv2 * v
         return RenderRayHit(
             distance: distance,
             position: position,
             normal: shadingNormal,
+            tangent: basis.tangent,
+            bitangent: shadingBitangent,
             uv: uv,
             material: material,
             geometryIndex: geometryIndex,
@@ -340,6 +356,44 @@ private func transformedUV(_ uv: Vector2, material: RenderMaterialSnapshot) -> V
         uv.x * material.uvTransform.scale.x + material.uvTransform.offset.x,
         uv.y * material.uvTransform.scale.y + material.uvTransform.offset.y
     )
+}
+
+private func tangentBasis(
+    edge1: Vector3,
+    edge2: Vector3,
+    uv0: Vector2,
+    uv1: Vector2,
+    uv2: Vector2,
+    normal: Vector3
+) -> (tangent: Vector3, bitangent: Vector3) {
+    let deltaUV1 = uv1 - uv0
+    let deltaUV2 = uv2 - uv0
+    let determinant = deltaUV1.x * deltaUV2.y - deltaUV1.y * deltaUV2.x
+    guard abs(determinant) > 0.000001 else {
+        return fallbackTangentBasis(normal: normal)
+    }
+
+    let surfaceNormal = normal.normalized()
+    let inverseDeterminant = 1 / determinant
+    let tangentCandidate = (edge1 * deltaUV2.y - edge2 * deltaUV1.y) * inverseDeterminant
+    let bitangentCandidate = (edge2 * deltaUV1.x - edge1 * deltaUV2.x) * inverseDeterminant
+    let tangent = tangentCandidate - surfaceNormal * Vector3.dot(surfaceNormal, tangentCandidate)
+    let handedness: Float = Vector3.dot(Vector3.cross(surfaceNormal, tangent), bitangentCandidate) < 0 ? -1 : 1
+    guard tangent.length() > 0.000001, bitangentCandidate.length() > 0.000001 else {
+        return fallbackTangentBasis(normal: surfaceNormal)
+    }
+
+    let normalizedTangent = tangent.normalized()
+    let bitangent = Vector3.cross(surfaceNormal, normalizedTangent).normalized() * handedness
+    return (normalizedTangent, bitangent)
+}
+
+private func fallbackTangentBasis(normal: Vector3) -> (tangent: Vector3, bitangent: Vector3) {
+    let surfaceNormal = normal.normalized()
+    let reference = abs(surfaceNormal.y) < 0.9 ? Vector3(0, 1, 0) : Vector3(1, 0, 0)
+    let tangent = Vector3.cross(reference, surfaceNormal).normalized()
+    let bitangent = Vector3.cross(surfaceNormal, tangent).normalized()
+    return (tangent, bitangent)
 }
 
 private func component(_ vector: Vector3, axis: Int) -> Float {

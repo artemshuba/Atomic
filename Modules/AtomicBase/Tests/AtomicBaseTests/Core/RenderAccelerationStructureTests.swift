@@ -100,6 +100,24 @@ final class RenderAccelerationStructureTests: XCTestCase {
     }
 
     @MainActor
+    func testFirstHitPreviewRendererSamplesNormalTexture() throws {
+        let sideFacingNormalURL = try makeSolidTexture(red: 255, green: 128, blue: 128)
+        let flat = try sideLitFloorPixel(material: TextureMaterial(
+            color: Vector3(1, 1, 1),
+            colorEncoding: .linear
+        ))
+        let normalMapped = try sideLitFloorPixel(material: TextureMaterial(
+            color: Vector3(1, 1, 1),
+            colorEncoding: .linear,
+            normal: .file(sideFacingNormalURL, colorEncoding: .linear)
+        ))
+
+        XCTAssertGreaterThan(Int(normalMapped.red), Int(flat.red) + 80)
+        XCTAssertGreaterThan(Int(normalMapped.green), Int(flat.green) + 80)
+        XCTAssertGreaterThan(Int(normalMapped.blue), Int(flat.blue) + 80)
+    }
+
+    @MainActor
     func testFirstHitPreviewRendererDownscalesLargeRequests() throws {
         let scene = Scene()
         let cameraNode = scene.addCamera(position: Vector3(0, 0, 5), lookAt: Vector3(0, 0, 0), fov: 60, far: 20)
@@ -467,6 +485,32 @@ final class RenderAccelerationStructureTests: XCTestCase {
             green: image.rgba8Pixels[center + 1],
             blue: image.rgba8Pixels[center + 2]
         )
+    }
+
+    @MainActor
+    private func sideLitFloorPixel(material: Material) throws -> (red: UInt8, green: UInt8, blue: UInt8) {
+        let scene = Scene(environment: SceneEnvironment(
+            background: .color(Vector3(0, 0, 0), colorEncoding: .linear),
+            ambientLight: .zero
+        ))
+        let cameraNode = scene.addCamera(position: Vector3(0, 3, 4), lookAt: .zero, fov: 45, far: 20)
+        let camera = try XCTUnwrap(cameraNode.getComponent(CameraComponent.self))
+        scene.addLight(
+            type: .point,
+            color: Vector3(1, 1, 1),
+            intensity: 3,
+            range: 5,
+            position: Vector3(2, 0.05, 0)
+        )
+        scene.addMesh(name: "Side-lit Floor", mesh: Primitives.plane(width: 4, depth: 4), material: material)
+
+        let snapshot = SceneRenderSnapshot.make(scene: scene, camera: camera)
+        let image = FirstHitPreviewRenderer(
+            maximumDimension: 64,
+            directionalLightAngularRadiusRadians: 0,
+            indirectDiffuseBounceIntensity: 0
+        ).render(snapshot: snapshot, requestedWidth: 64, requestedHeight: 64)
+        return centerPixel(in: image)
     }
 
     @MainActor

@@ -398,6 +398,7 @@ struct PreviewMaterialSample {
     float metallic;
     float specularStrength;
     float ambientOcclusion;
+    float3 normal;
 };
 
 static bool preview_valid_texture_slot(float slot) {
@@ -422,6 +423,58 @@ static float3 preview_sample_texture(array<texture2d<float>, previewMaxMaterialT
     return texture.sample(materialSampler, fract(uv)).rgb;
 }
 
+static float3 preview_normal_mapped_normal(PreviewHit hit,
+                                           array<texture2d<float>, previewMaxMaterialTextures> materialTextures,
+                                           sampler materialSampler) {
+    float3 surfaceNormal = normalize(hit.normal);
+    if (!preview_valid_texture_slot(hit.triangle.textureSlots2.z)) {
+        return surfaceNormal;
+    }
+
+    float3 tangentNormal = preview_sample_texture(
+        materialTextures,
+        materialSampler,
+        hit.triangle.textureSlots2.z,
+        hit.uv,
+        float3(0.5, 0.5, 1.0)
+    ) * 2.0 - 1.0;
+    if (length(tangentNormal) <= 0.000001) {
+        return surfaceNormal;
+    }
+    tangentNormal = normalize(tangentNormal);
+
+    float3 edge1 = hit.triangle.v1.xyz - hit.triangle.v0.xyz;
+    float3 edge2 = hit.triangle.v2.xyz - hit.triangle.v0.xyz;
+    float2 uv0 = hit.triangle.uv0uv1.xy;
+    float2 uv1 = hit.triangle.uv0uv1.zw;
+    float2 uv2 = hit.triangle.uv2AndTexture.xy;
+    float2 deltaUV1 = uv1 - uv0;
+    float2 deltaUV2 = uv2 - uv0;
+    float determinant = deltaUV1.x * deltaUV2.y - deltaUV1.y * deltaUV2.x;
+    if (fabs(determinant) <= 0.000001) {
+        return surfaceNormal;
+    }
+
+    float inverseDeterminant = 1.0 / determinant;
+    float3 tangentCandidate = (edge1 * deltaUV2.y - edge2 * deltaUV1.y) * inverseDeterminant;
+    float3 bitangentCandidate = (edge2 * deltaUV1.x - edge1 * deltaUV2.x) * inverseDeterminant;
+    float3 tangent = tangentCandidate - surfaceNormal * dot(surfaceNormal, tangentCandidate);
+    if (length(tangent) <= 0.000001 || length(bitangentCandidate) <= 0.000001) {
+        return surfaceNormal;
+    }
+
+    tangent = normalize(tangent);
+    float handedness = dot(cross(surfaceNormal, tangent), bitangentCandidate) < 0.0 ? -1.0 : 1.0;
+    float3 bitangent = normalize(cross(surfaceNormal, tangent)) * handedness;
+    float3 geometricNormal = normalize(hit.triangle.normalAndLighting.xyz);
+    if (dot(geometricNormal, surfaceNormal) < 0.0) {
+        bitangent = -bitangent;
+    }
+
+    float3 mappedNormal = tangent * tangentNormal.x + bitangent * tangentNormal.y + surfaceNormal * tangentNormal.z;
+    return length(mappedNormal) > 0.000001 ? normalize(mappedNormal) : surfaceNormal;
+}
+
 static PreviewMaterialSample preview_material_sample(PreviewHit hit,
                                                      array<texture2d<float>, previewMaxMaterialTextures> materialTextures,
                                                      sampler materialSampler) {
@@ -438,6 +491,7 @@ static PreviewMaterialSample preview_material_sample(PreviewHit hit,
     material.metallic = saturate(hit.triangle.material.x);
     material.specularStrength = max(hit.triangle.material.y, 0.0);
     material.ambientOcclusion = 1.0;
+    material.normal = preview_normal_mapped_normal(hit, materialTextures, materialSampler);
 
     float roughnessFactor = max(hit.triangle.textureFactors.x, 0.0);
     float metallicFactor = max(hit.triangle.textureFactors.y, 0.0);
@@ -516,6 +570,7 @@ static float3 preview_direct_lighting(PreviewHit hit,
                                       float roughness,
                                       float metallic,
                                       float specularStrength,
+                                      float3 surfaceNormal,
                                       float3 viewDirection,
                                       bool includeSpecular,
                                       constant RealisticPreviewTriangle* triangles,
@@ -526,7 +581,7 @@ static float3 preview_direct_lighting(PreviewHit hit,
                                       sampler materialSampler,
                                       uint sampleIndex,
                                       uint pixelSeed) {
-    float3 normal = normalize(hit.normal);
+    float3 normal = normalize(surfaceNormal);
     float3 V = normalize(viewDirection);
     float NdotV = max(dot(normal, V), 0.0001);
     float3 F0 = mix(float3(0.08 * specularStrength), baseColor, metallic);
@@ -621,6 +676,7 @@ static float3 preview_indirect_diffuse(PreviewHit hit,
                                        float3 baseColor,
                                        float metallic,
                                        float ambientOcclusion,
+                                       float3 surfaceNormal,
                                        constant RealisticPreviewTriangle* triangles,
                                        constant RealisticPreviewBVHNode* nodes,
                                        constant RealisticPreviewLight* lights,
@@ -630,7 +686,7 @@ static float3 preview_indirect_diffuse(PreviewHit hit,
                                        uint sampleIndex,
                                        uint pixelSeed) {
     constexpr float indirectDiffuseBounceIntensity = 0.35;
-    float3 normal = normalize(hit.normal);
+    float3 normal = normalize(surfaceNormal);
     float3 bounceDirection = preview_cosine_weighted_hemisphere_direction(normal, sampleIndex, pixelSeed);
     float3 bounceOrigin = hit.position + normal * 0.001;
     uint triangleCount = (uint)round(uniforms.principalPointAndCounts.z);
@@ -661,6 +717,7 @@ static float3 preview_indirect_diffuse(PreviewHit hit,
             bounceMaterial.roughness,
             bounceMaterial.metallic,
             bounceMaterial.specularStrength,
+            bounceMaterial.normal,
             -bounceDirection,
             false,
             triangles,
@@ -677,6 +734,7 @@ static float3 preview_indirect_diffuse(PreviewHit hit,
 }
 
 static float3 preview_shade(PreviewHit hit,
+                            PreviewMaterialSample material,
                             float3 viewDirection,
                             constant RealisticPreviewTriangle* triangles,
                             constant RealisticPreviewBVHNode* nodes,
@@ -686,7 +744,6 @@ static float3 preview_shade(PreviewHit hit,
                             sampler materialSampler,
                             uint sampleIndex,
                             uint pixelSeed) {
-    PreviewMaterialSample material = preview_material_sample(hit, materialTextures, materialSampler);
     float3 baseColor = material.baseColor;
     float roughness = material.roughness;
     float metallic = material.metallic;
@@ -704,6 +761,7 @@ static float3 preview_shade(PreviewHit hit,
         roughness,
         metallic,
         specularStrength,
+        material.normal,
         viewDirection,
         true,
         triangles,
@@ -720,6 +778,7 @@ static float3 preview_shade(PreviewHit hit,
         baseColor,
         metallic,
         material.ambientOcclusion,
+        material.normal,
         triangles,
         nodes,
         lights,
@@ -850,8 +909,10 @@ kernel void realistic_preview_first_hit(texture2d<float, access::read> previousA
             INFINITY
         );
         if (hit.didHit) {
+            PreviewMaterialSample material = preview_material_sample(hit, materialTextures, materialSampler);
             color = preview_shade(
                 hit,
+                material,
                 -direction,
                 triangles,
                 nodes,
@@ -862,7 +923,7 @@ kernel void realistic_preview_first_hit(texture2d<float, access::read> previousA
                 sampleIndex,
                 tid.x + tid.y * width
             );
-            hitNormal = normalize(hit.normal);
+            hitNormal = normalize(material.normal);
             hitDistance = hit.distance;
         } else {
             color = preview_background(direction, uniforms);

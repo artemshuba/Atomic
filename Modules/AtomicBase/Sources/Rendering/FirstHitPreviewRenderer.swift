@@ -53,6 +53,7 @@ public struct FirstHitPreviewRenderer: Sendable {
         var metallic: Float
         var specularStrength: Float
         var ambientOcclusion: Float
+        var normal: Vector3
         var lightingEnabled: Bool
         var isEmissive: Bool
     }
@@ -415,7 +416,7 @@ public struct FirstHitPreviewRenderer: Sendable {
     ) -> Vector3 {
         guard material.lightingEnabled, !material.isEmissive else { return .zero }
 
-        let normal = hit.normal.normalized()
+        let normal = material.normal.normalized()
         let resolvedViewDirection = viewDirection.length() > 0 ? viewDirection.normalized() : normal
         let nDotV = max(Vector3.dot(normal, resolvedViewDirection), 0.0001)
         var color = Vector3.zero
@@ -472,12 +473,13 @@ public struct FirstHitPreviewRenderer: Sendable {
         guard indirectDiffuseBounceIntensity > 0, material.lightingEnabled, !material.isEmissive else { return .zero }
 
         let bounceDirection = cosineWeightedHemisphereDirection(
-            normal: hit.normal,
+            normal: material.normal,
             sampleIndex: sampleIndex,
             pixelIndex: pixelIndex
         )
         let rayBias: Float = 0.001
-        let bounceRay = Ray(origin: hit.position + hit.normal * rayBias, direction: bounceDirection)
+        let bounceNormal = material.normal.normalized()
+        let bounceRay = Ray(origin: hit.position + bounceNormal * rayBias, direction: bounceDirection)
         guard let bounceHit = accelerationStructure.intersect(bounceRay, tMin: rayBias) else {
             return .zero
         }
@@ -709,12 +711,14 @@ public struct FirstHitPreviewRenderer: Sendable {
     }
 
     private func materialProperties(for hit: RenderRayHit, textureSampler: CPUTextureSampler) -> PreviewMaterialProperties {
-        materialProperties(for: hit.material, uv: hit.uv, textureSampler: textureSampler)
+        let normal = materialNormal(for: hit, textureSampler: textureSampler)
+        return materialProperties(for: hit.material, uv: hit.uv, normal: normal, textureSampler: textureSampler)
     }
 
     private func materialProperties(
         for material: RenderMaterialSnapshot,
         uv: Vector2,
+        normal: Vector3,
         textureSampler: CPUTextureSampler
     ) -> PreviewMaterialProperties {
         switch material {
@@ -725,6 +729,7 @@ public struct FirstHitPreviewRenderer: Sendable {
                 metallic: material.surface.metallic,
                 specularStrength: material.surface.specularStrength,
                 ambientOcclusion: 1,
+                normal: normal,
                 lightingEnabled: material.lightingEnabled,
                 isEmissive: material.isEmissive
             )
@@ -735,6 +740,7 @@ public struct FirstHitPreviewRenderer: Sendable {
                 metallic: material.surface.metallic,
                 specularStrength: material.surface.specularStrength,
                 ambientOcclusion: 1,
+                normal: normal,
                 lightingEnabled: material.lightingEnabled,
                 isEmissive: false
             )
@@ -747,6 +753,7 @@ public struct FirstHitPreviewRenderer: Sendable {
                 metallic: materialMaps.metallic,
                 specularStrength: material.surface.specularStrength,
                 ambientOcclusion: materialMaps.ambientOcclusion,
+                normal: normal,
                 lightingEnabled: material.lightingEnabled,
                 isEmissive: false
             )
@@ -757,10 +764,31 @@ public struct FirstHitPreviewRenderer: Sendable {
                 metallic: 0,
                 specularStrength: 0.5,
                 ambientOcclusion: 1,
+                normal: normal,
                 lightingEnabled: true,
                 isEmissive: false
             )
         }
+    }
+
+    private func materialNormal(for hit: RenderRayHit, textureSampler: CPUTextureSampler) -> Vector3 {
+        let surfaceNormal = hit.normal.normalized()
+        guard case .texture(let material) = hit.material,
+              let normalTexture = material.normalTexture,
+              let sample = textureSampler.sample(reference: normalTexture, uv: hit.uv) else {
+            return surfaceNormal
+        }
+
+        let tangentNormal = Vector3(sample.x * 2 - 1, sample.y * 2 - 1, sample.z * 2 - 1).normalized()
+        guard tangentNormal.length() > 0 else { return surfaceNormal }
+
+        let tangent = hit.tangent.normalized()
+        let bitangent = hit.bitangent.normalized()
+        guard tangent.length() > 0, bitangent.length() > 0 else { return surfaceNormal }
+
+        let mapped = tangent * tangentNormal.x + bitangent * tangentNormal.y + surfaceNormal * tangentNormal.z
+        let mappedLength = mapped.length()
+        return mappedLength > 0.000001 ? mapped / mappedLength : surfaceNormal
     }
 
     private func textureBaseColor(
