@@ -548,7 +548,19 @@ public struct FirstHitPreviewRenderer: Sendable {
             return (direction: lightDirection, attenuation: 1, maxDistance: nil)
 
         case .point, .spot:
-            let toLight = light.position - hit.position
+            let centerToLight = light.position - hit.position
+            let centerDistance = centerToLight.length()
+            guard centerDistance > 0.0001 else { return nil }
+
+            let centerDirection = centerToLight / centerDistance
+            let sampledPosition = sampledLocalLightPosition(
+                lightPosition: light.position,
+                directionToLight: centerDirection,
+                sourceRadius: light.sourceRadius,
+                sampleIndex: sampleIndex,
+                pixelIndex: pixelIndex
+            )
+            let toLight = sampledPosition - hit.position
             let distance = toLight.length()
             guard distance > 0.0001 else { return nil }
 
@@ -598,6 +610,27 @@ public struct FirstHitPreviewRenderer: Sendable {
         let localZ = sin(angle) * radius
         let localY = sqrt(max(0, 1 - u))
         return (tangent * localX + normalizedNormal * localY + bitangent * localZ).normalized()
+    }
+
+    private func sampledLocalLightPosition(
+        lightPosition: Vector3,
+        directionToLight: Vector3,
+        sourceRadius: Float,
+        sampleIndex: Int,
+        pixelIndex: Int
+    ) -> Vector3 {
+        guard sampleIndex > 0, sourceRadius > 0 else { return lightPosition }
+
+        let diskNormal = directionToLight.normalized()
+        let tangent = perpendicular(to: diskNormal)
+        let bitangent = Vector3.cross(diskNormal, tangent).normalized()
+        let rotation = hash2(pixelIndex &* 2_246_822_519 &+ sampleIndex &* 3_266_489_917)
+        let u = fract(halton(sampleIndex, base: 5) + rotation.x)
+        let v = fract(halton(sampleIndex, base: 7) + rotation.y)
+        let diskRadius = sqrt(u) * sourceRadius
+        let angle = 2 * Float.pi * v
+        let offset = tangent * (cos(angle) * diskRadius) + bitangent * (sin(angle) * diskRadius)
+        return lightPosition + offset
     }
 
     private func sampledDirectionalLightDirection(

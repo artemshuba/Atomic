@@ -288,6 +288,7 @@ private struct SceneLightFile: Decodable {
     var color: Vector3Value?
     var intensity: Float?
     var range: Float?
+    var sourceRadius: Float?
     var castsShadows: Bool?
     /// Spot cone half-angles in degrees (ignored by other light types).
     var innerConeAngle: Float?
@@ -302,6 +303,7 @@ private struct SceneLightFile: Decodable {
             color: color?.makeVector(path: "\(path).color") ?? Vector3(1, 1, 1),
             intensity: intensity ?? 1,
             range: range ?? 10,
+            sourceRadius: max(0, sourceRadius ?? LightComponent.defaultSourceRadius),
             castsShadows: castsShadows ?? false,
             innerConeAngle: makeConeRadians(innerConeAngle, fallback: LightComponent.defaultInnerConeAngle),
             outerConeAngle: makeConeRadians(outerConeAngle, fallback: LightComponent.defaultOuterConeAngle),
@@ -623,6 +625,7 @@ private struct SceneNodeLightFile: Decodable {
     var color: Vector3Value?
     var intensity: Float?
     var range: Float?
+    var sourceRadius: Float?
     var castsShadows: Bool?
     /// Spot cone half-angles in degrees (ignored by other light types).
     var innerConeAngle: Float?
@@ -634,6 +637,7 @@ private struct SceneNodeLightFile: Decodable {
             color: color?.makeVector(path: "\(path).color") ?? Vector3(1, 1, 1),
             intensity: intensity ?? 1,
             range: range ?? 10,
+            sourceRadius: max(0, sourceRadius ?? LightComponent.defaultSourceRadius),
             castsShadows: castsShadows ?? false,
             innerConeAngle: makeConeRadians(innerConeAngle, fallback: LightComponent.defaultInnerConeAngle),
             outerConeAngle: makeConeRadians(outerConeAngle, fallback: LightComponent.defaultOuterConeAngle)

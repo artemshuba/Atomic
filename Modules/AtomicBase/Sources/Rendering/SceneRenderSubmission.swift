@@ -44,6 +44,7 @@ public struct RenderLight: Sendable, Equatable {
     public var color: Vector3
     public var intensity: Float
     public var range: Float
+    public var sourceRadius: Float
     public var castsShadows: Bool
     /// Spot cone half-angles in radians (only meaningful for `.spot`).
     public var innerConeAngle: Float
@@ -56,6 +57,7 @@ public struct RenderLight: Sendable, Equatable {
         color: Vector3,
         intensity: Float,
         range: Float,
+        sourceRadius: Float = LightComponent.defaultSourceRadius,
         castsShadows: Bool = false,
         innerConeAngle: Float = LightComponent.defaultInnerConeAngle,
         outerConeAngle: Float = LightComponent.defaultOuterConeAngle
@@ -66,6 +68,7 @@ public struct RenderLight: Sendable, Equatable {
         self.color = color
         self.intensity = intensity
         self.range = range
+        self.sourceRadius = max(0, sourceRadius)
         self.castsShadows = castsShadows
         self.innerConeAngle = innerConeAngle
         self.outerConeAngle = outerConeAngle
@@ -215,6 +218,7 @@ public final class SceneRenderCollector {
                 color: lightComponent.color,
                 intensity: lightComponent.intensity,
                 range: lightComponent.range,
+                sourceRadius: lightComponent.sourceRadius,
                 castsShadows: lightComponent.castsShadows,
                 innerConeAngle: lightComponent.innerConeAngle,
                 outerConeAngle: lightComponent.outerConeAngle

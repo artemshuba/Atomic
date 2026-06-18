@@ -299,6 +299,7 @@ public struct SceneLightAsset: Sendable {
     public var color: Vector3
     public var intensity: Float
     public var range: Float
+    public var sourceRadius: Float
     public var castsShadows: Bool
     /// Spot cone half-angles in radians (only meaningful for `.spot`).
     public var innerConeAngle: Float
@@ -312,6 +313,7 @@ public struct SceneLightAsset: Sendable {
         color: Vector3 = Vector3(1, 1, 1),
         intensity: Float = 1,
         range: Float = 10,
+        sourceRadius: Float = LightComponent.defaultSourceRadius,
         castsShadows: Bool = false,
         innerConeAngle: Float = LightComponent.defaultInnerConeAngle,
         outerConeAngle: Float = LightComponent.defaultOuterConeAngle,
@@ -323,6 +325,7 @@ public struct SceneLightAsset: Sendable {
         self.color = color
         self.intensity = intensity
         self.range = range
+        self.sourceRadius = max(0, sourceRadius)
         self.castsShadows = castsShadows
         self.innerConeAngle = innerConeAngle
         self.outerConeAngle = outerConeAngle
@@ -355,6 +358,7 @@ public struct SceneNodeLightAsset: Sendable {
     public var color: Vector3
     public var intensity: Float
     public var range: Float
+    public var sourceRadius: Float
     public var castsShadows: Bool
     /// Spot cone half-angles in radians (only meaningful for `.spot`).
     public var innerConeAngle: Float
@@ -365,6 +369,7 @@ public struct SceneNodeLightAsset: Sendable {
         color: Vector3 = Vector3(1, 1, 1),
         intensity: Float = 1,
         range: Float = 10,
+        sourceRadius: Float = LightComponent.defaultSourceRadius,
         castsShadows: Bool = false,
         innerConeAngle: Float = LightComponent.defaultInnerConeAngle,
         outerConeAngle: Float = LightComponent.defaultOuterConeAngle
@@ -373,6 +378,7 @@ public struct SceneNodeLightAsset: Sendable {
         self.color = color
         self.intensity = intensity
         self.range = range
+        self.sourceRadius = max(0, sourceRadius)
         self.castsShadows = castsShadows
         self.innerConeAngle = innerConeAngle
         self.outerConeAngle = outerConeAngle

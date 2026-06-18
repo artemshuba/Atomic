@@ -166,6 +166,26 @@ static float3 preview_sampled_directional_light_direction(float3 baseDirection,
     return normalize(direction + offset);
 }
 
+static float3 preview_sampled_local_light_position(float3 lightPosition,
+                                                   float3 directionToLight,
+                                                   float sourceRadius,
+                                                   uint sampleIndex,
+                                                   uint pixelSeed) {
+    if (sampleIndex == 0u || sourceRadius <= 0.0) {
+        return lightPosition;
+    }
+
+    float3 diskNormal = normalize(directionToLight);
+    float3 tangent = preview_perpendicular(diskNormal);
+    float3 bitangent = normalize(cross(diskNormal, tangent));
+    float2 rotation = preview_hash2(pixelSeed);
+    float u = preview_fract(preview_halton(sampleIndex, 5u) + rotation.x);
+    float v = preview_fract(preview_halton(sampleIndex, 7u) + rotation.y);
+    float diskRadius = sqrt(u) * sourceRadius;
+    float angle = 2.0 * pi * v;
+    return lightPosition + tangent * (cos(angle) * diskRadius) + bitangent * (sin(angle) * diskRadius);
+}
+
 static bool preview_intersect_triangle(float3 origin,
                                        float3 direction,
                                        RealisticPreviewTriangle triangle,
@@ -406,9 +426,19 @@ static float3 preview_direct_lighting(PreviewHit hit,
         if (isDirectional) {
             L = preview_sampled_directional_light_direction(-light.directionAndRange.xyz, sampleIndex, pixelSeed + i * 131u);
         } else {
-            float3 toLight = light.positionAndType.xyz - hit.position;
+            float3 centerToLight = light.positionAndType.xyz - hit.position;
+            float centerDistance = length(centerToLight);
+            float3 centerDirection = centerDistance > 0.0001 ? centerToLight / centerDistance : float3(0.0, 1.0, 0.0);
+            float3 sampledPosition = preview_sampled_local_light_position(
+                light.positionAndType.xyz,
+                centerDirection,
+                max(light.shadowData.y, 0.0),
+                sampleIndex,
+                pixelSeed + i * 193u
+            );
+            float3 toLight = sampledPosition - hit.position;
             float distanceToLight = length(toLight);
-            L = distanceToLight > 0.0001 ? toLight / distanceToLight : float3(0.0, 1.0, 0.0);
+            L = distanceToLight > 0.0001 ? toLight / distanceToLight : centerDirection;
             shadowMaxDistance = max(distanceToLight - 0.002, 0.001);
             float range = max(light.directionAndRange.w, 0.0001);
             float normalizedDistance = saturate(distanceToLight / range);

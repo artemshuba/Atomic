@@ -75,6 +75,7 @@ public extension Scene {
         color: Vector3 = Vector3(1, 1, 1),
         intensity: Float = 1,
         range: Float = 10,
+        sourceRadius: Float = LightComponent.defaultSourceRadius,
         castsShadows: Bool = false,
         innerConeAngle: Float = LightComponent.defaultInnerConeAngle,
         outerConeAngle: Float = LightComponent.defaultOuterConeAngle,
@@ -86,6 +87,7 @@ public extension Scene {
         node.position = position
         node.rotation = rotation
         node.addComponent(LightComponent(type: type, color: color, intensity: intensity, range: range,
+                                         sourceRadius: sourceRadius,
                                          castsShadows: castsShadows,
                                          innerConeAngle: innerConeAngle, outerConeAngle: outerConeAngle))
         (parent ?? root).addChild(node)

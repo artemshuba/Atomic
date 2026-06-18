@@ -211,6 +211,7 @@ final class AtomicSceneAssetLoaderTests: XCTestCase {
         let spot = sceneAsset.lights[0]
         XCTAssertEqual(spot.type, .spot)
         XCTAssertTrue(spot.castsShadows)
+        XCTAssertEqual(spot.sourceRadius, 0.35, accuracy: 0.0001)
         // Stored in degrees in the file, surfaced in radians on the asset.
         XCTAssertEqual(spot.innerConeAngle, 20 * .pi / 180, accuracy: 0.0001)
         XCTAssertEqual(spot.outerConeAngle, 30 * .pi / 180, accuracy: 0.0001)
@@ -221,6 +222,7 @@ final class AtomicSceneAssetLoaderTests: XCTestCase {
         let light = try XCTUnwrap(lightNode.getComponent(LightComponent.self))
         XCTAssertEqual(light.type, .spot)
         XCTAssertTrue(light.castsShadows)
+        XCTAssertEqual(light.sourceRadius, 0.35, accuracy: 0.0001)
         XCTAssertEqual(light.outerConeAngle, 30 * .pi / 180, accuracy: 0.0001)
     }
 
@@ -814,6 +816,7 @@ final class AtomicSceneAssetLoaderTests: XCTestCase {
           "color": [1, 0.9, 0.8],
           "intensity": 2.5,
           "range": 12,
+          "sourceRadius": 0.35,
           "castsShadows": true,
           "innerConeAngle": 20,
           "outerConeAngle": 30,

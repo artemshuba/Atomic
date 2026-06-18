@@ -68,8 +68,8 @@ final class MetalRealisticPreviewPassTests: XCTestCase {
     func testPackLightsClampsToShaderBudgetAndEncodesTypes() {
         let lights = [
             RenderLight(type: .directional, position: .zero, direction: Vector3(0, -1, 0), color: Vector3(1, 0.9, 0.8), intensity: 3, range: 10, castsShadows: true),
-            RenderLight(type: .point, position: Vector3(1, 2, 3), direction: Vector3(0, -1, 0), color: Vector3(0.2, 0.3, 0.4), intensity: 5, range: 6),
-            RenderLight(type: .spot, position: Vector3(4, 5, 6), direction: Vector3(0, 0, -1), color: Vector3(0.7, 0.8, 0.9), intensity: 2, range: 8, castsShadows: true),
+            RenderLight(type: .point, position: Vector3(1, 2, 3), direction: Vector3(0, -1, 0), color: Vector3(0.2, 0.3, 0.4), intensity: 5, range: 6, sourceRadius: 0.25),
+            RenderLight(type: .spot, position: Vector3(4, 5, 6), direction: Vector3(0, 0, -1), color: Vector3(0.7, 0.8, 0.9), intensity: 2, range: 8, sourceRadius: 0.5, castsShadows: true),
             RenderLight(type: .ambient, position: .zero, direction: Vector3(0, -1, 0), color: .zero, intensity: 0, range: 1),
             RenderLight(type: .point, position: .zero, direction: Vector3(0, -1, 0), color: .zero, intensity: 0, range: 1),
             RenderLight(type: .point, position: .zero, direction: Vector3(0, -1, 0), color: .zero, intensity: 0, range: 1),
@@ -86,9 +86,11 @@ final class MetalRealisticPreviewPassTests: XCTestCase {
         XCTAssertEqual(packed[1].positionAndType, SIMD4<Float>(1, 2, 3, 0))
         XCTAssertEqual(packed[1].directionAndRange.w, 6)
         XCTAssertEqual(packed[1].shadowData.x, 0)
+        XCTAssertEqual(packed[1].shadowData.y, 0.25, accuracy: 0.0001)
         XCTAssertEqual(packed[2].positionAndType, SIMD4<Float>(4, 5, 6, 2))
         XCTAssertEqual(packed[2].colorAndIntensity, SIMD4<Float>(0.7, 0.8, 0.9, 2))
         XCTAssertEqual(packed[2].shadowData.x, 1)
+        XCTAssertEqual(packed[2].shadowData.y, 0.5, accuracy: 0.0001)
         XCTAssertEqual(packed[3].positionAndType.w, 3)
         XCTAssertNotEqual(packed[7].positionAndType, SIMD4<Float>(9, 9, 9, 2))
     }

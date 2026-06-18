@@ -459,7 +459,7 @@ final class MetalRealisticPreviewPass {
                 ),
                 shadowData: SIMD4<Float>(
                     light.castsShadows ? 1 : 0,
-                    -1,
+                    light.sourceRadius,
                     cos(light.innerConeAngle),
                     cos(light.outerConeAngle)
                 )

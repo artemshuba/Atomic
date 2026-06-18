@@ -20,6 +20,9 @@ public class LightComponent: Component {
     public var color: Vector3
     public var intensity: Float
     public var range: Float
+    /// Physical radius in meters for progressive realistic-preview area-light sampling. Zero keeps
+    /// legacy point/spot behavior.
+    public var sourceRadius: Float
     /// Whether this light casts shadows. The renderer's shadow budget is limited, so only lights
     /// that opt in are given a shadow map (directional → cascaded map, point → cube map,
     /// spot → single perspective map).
@@ -34,11 +37,13 @@ public class LightComponent: Component {
     /// be referenced as default argument values from nonisolated initializers (`RenderLight`, etc.).
     public nonisolated static let defaultInnerConeAngle: Float = 25.0 * .pi / 180.0
     public nonisolated static let defaultOuterConeAngle: Float = 35.0 * .pi / 180.0
+    public nonisolated static let defaultSourceRadius: Float = 0.0
 
     public init(type: LightType = .point,
                 color: Vector3 = Vector3(1, 1, 1),
                 intensity: Float = 1.0,
                 range: Float = 10.0,
+                sourceRadius: Float = LightComponent.defaultSourceRadius,
                 castsShadows: Bool = false,
                 innerConeAngle: Float = LightComponent.defaultInnerConeAngle,
                 outerConeAngle: Float = LightComponent.defaultOuterConeAngle) {
@@ -46,6 +51,7 @@ public class LightComponent: Component {
         self.color = color
         self.intensity = intensity
         self.range = range
+        self.sourceRadius = max(0, sourceRadius)
         self.castsShadows = castsShadows
         self.innerConeAngle = innerConeAngle
         self.outerConeAngle = outerConeAngle

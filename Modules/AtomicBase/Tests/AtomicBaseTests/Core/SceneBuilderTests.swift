@@ -65,10 +65,11 @@ final class SceneBuilderTests: XCTestCase {
     func testAddLightAttachesLightComponent() {
         let scene = Scene()
 
-        let node = scene.addLight(type: .directional, intensity: 2.0)
+        let node = scene.addLight(type: .directional, intensity: 2.0, sourceRadius: 0.4)
 
         let light = node.getComponent(LightComponent.self)
         XCTAssertEqual(light?.type, .directional)
         XCTAssertEqual(light?.intensity ?? 0, 2.0, accuracy: 0.001)
+        XCTAssertEqual(light?.sourceRadius ?? -1, 0.4, accuracy: 0.001)
     }
 }

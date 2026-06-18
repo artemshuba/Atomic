@@ -51,6 +51,7 @@ public extension Scene {
                 color: light.color,
                 intensity: light.intensity,
                 range: light.range,
+                sourceRadius: light.sourceRadius,
                 castsShadows: light.castsShadows,
                 innerConeAngle: light.innerConeAngle,
                 outerConeAngle: light.outerConeAngle,
@@ -110,6 +111,7 @@ public extension Scene {
                 color: light.color,
                 intensity: light.intensity,
                 range: light.range,
+                sourceRadius: light.sourceRadius,
                 castsShadows: light.castsShadows,
                 innerConeAngle: light.innerConeAngle,
                 outerConeAngle: light.outerConeAngle
