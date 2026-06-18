@@ -8,6 +8,11 @@
 import Metal
 import MetalKit
 
+/// Diagnostic output channels exposed by renderers for editor and host debugging.
+///
+/// These values are part of the renderer UI contract: keep them stable unless a host-facing
+/// migration is provided. Shaded output is the normal lit path; every other case should avoid
+/// tone-mapping surprises and visualize one material/lighting term directly.
 public enum RendererDebugViewMode: Int, CaseIterable, Sendable, Equatable {
     case shaded = 0
     case albedo = 1

@@ -57,6 +57,9 @@ vertex ViewportGridPlaneOut v_viewport_grid_plane(uint vertexID [[vertex_id]],
     return out;
 }
 
+// Transparent helper grid for editor-style viewports. It does not write a physical ground depth
+// contract; hosts that need the grid to disappear under floors/objects should use GridMaterial on
+// an actual mesh instead.
 fragment float4 f_viewport_grid_plane(ViewportGridPlaneOut in [[stage_in]],
                                       constant FrameUniforms& F [[buffer(0)]],
                                       constant ViewportGridPlaneUniforms& G [[buffer(1)]]) {

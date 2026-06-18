@@ -182,6 +182,11 @@ public class BasicMaterial: Material {
     }
 }
 
+/// Procedural grid parameters for a material-owned ground/floor surface.
+///
+/// Unlike the renderer viewport grid overlay, this grid is evaluated in the forward material
+/// shader and writes the same depth as the base surface. Use it when the grid must be physically
+/// occluded by scene geometry and must not z-fight with a separate coplanar line mesh.
 public struct MaterialGridSettings: Sendable, Equatable {
     public var isEnabled: Bool
     public var spacing: Float
@@ -245,6 +250,10 @@ public struct MaterialGridSettings: Sendable, Equatable {
     }
 }
 
+/// Lit material that blends a derivative-antialiased XZ grid over a PBR base color.
+///
+/// This is intended for editor/planner ground planes and other real scene surfaces that should
+/// own depth. Pure helper grids that should hover independently belong in renderer overlays.
 public class GridMaterial: Material {
     public var surface: SurfaceProperties
     public var grid: MaterialGridSettings
@@ -300,6 +309,11 @@ public class GridMaterial: Material {
     }
 }
 
+/// File-backed texture input with explicit color-space intent.
+///
+/// Base-color/diffuse maps should normally use `.sRGB`; data maps such as normal, roughness,
+/// metallic, ambient occlusion, and packed ORM must use `.linear` so the renderer does not apply
+/// hardware sRGB decoding to non-color data.
 public struct TextureReference: Hashable, Sendable {
     public var url: URL
     public var colorEncoding: ColorEncoding

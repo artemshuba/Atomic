@@ -1,9 +1,17 @@
 #include "ShaderCommon.h"
 
+// Portable GPU realistic-preview path. It traces a CPU-built linear BVH in Metal compute,
+// accumulates jittered samples in an HDR ping-pong buffer, and resolves through a small
+// normal/depth-aware denoise filter. The goal is progressive still-preview quality on every
+// Apple GPU, not hardware-RT-specific performance.
+
 constant uint previewToneMappingReinhard = 1;
 constant uint previewToneMappingACESApproximation = 2;
 constant uint previewMaxDiffuseTextures = 16;
 
+// Packed triangle record uploaded from `SceneRenderSnapshot`. Fields are float4-aligned to keep
+// Swift/Metal layout predictable and to make future Metal RT / compute backends share one source
+// snapshot format.
 struct RealisticPreviewTriangle {
     float4 v0;
     float4 v1;
@@ -381,6 +389,9 @@ static PreviewHit preview_intersect_scene(float3 origin,
     return hit;
 }
 
+// Samples diffuse/base-color texture data when a triangle references one of the preview texture
+// slots. Other PBR maps remain explicit follow-up work so CPU/GPU parity can be added one material
+// term at a time without hiding quality differences behind a large shader change.
 static float3 preview_base_color(PreviewHit hit,
                                  array<texture2d<float>, previewMaxDiffuseTextures> diffuseTextures,
                                  sampler diffuseSampler) {
@@ -653,6 +664,8 @@ static uint2 preview_clamped_coord(uint2 coord, int2 offset, uint width, uint he
     return uint2(resolved);
 }
 
+// Resolve one accumulated HDR sample buffer into display output. The filter keeps edges stable by
+// rejecting neighbours whose packed normal/depth attributes do not match the center pixel closely.
 kernel void realistic_preview_resolve(texture2d<float, access::write> output [[texture(0)]],
                                       texture2d<float, access::read> accumulation [[texture(1)]],
                                       texture2d<float, access::read> attributes [[texture(2)]],
@@ -711,6 +724,9 @@ kernel void realistic_preview_resolve(texture2d<float, access::write> output [[t
     output.write(float4(preview_apply_view_transform(resolvedColor, uniforms), 1.0), tid);
 }
 
+// One progressive sample pass. Each dispatch computes primary visibility, direct lighting, hard or
+// jittered shadow rays, one diffuse bounce, and writes the next accumulation texture; the render
+// thread later resolves the fully-written texture to avoid presenting partial sample data.
 kernel void realistic_preview_first_hit(texture2d<float, access::read> previousAccumulation [[texture(0)]],
                                         texture2d<float, access::write> nextAccumulation [[texture(1)]],
                                         texture2d<float, access::write> attributes [[texture(2)]],

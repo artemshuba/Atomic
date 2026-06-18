@@ -7,6 +7,10 @@
 
 #include "ShaderCommon.h"
 
+// Forward raster pass for regular scene meshes. This file owns material evaluation, PBR direct
+// lighting, IBL, debug views, and material-backed procedural grids. Keep host/editor-only helpers
+// out of this file; they belong in EditorOverlays.metal or higher-level Swift code.
+
 vertex VSOut v_main(VSIn in                  [[stage_in]],
                     constant FrameUniforms& F [[buffer(1)]],
                     constant DrawUniforms&  D [[buffer(2)]])
@@ -21,6 +25,9 @@ vertex VSOut v_main(VSIn in                  [[stage_in]],
     return out;
 }
 
+// GPU mirror of Swift `MaterialUniforms`. Channel packing is deliberate: adding fields here
+// changes every draw-call payload, so prefer material variants before growing this for features
+// that only one specialized material uses.
 struct MaterialUniforms {
     float4 color;
     float4 flags; // x=hasDiffuse, y=hasSpecular, z=hasNormal, w=lightingEnabled
@@ -141,6 +148,10 @@ float3 fresnel_schlick_roughness(float cosTheta, float3 F0, float roughness) {
     return F0 + (Fr - F0) * pow(saturate(1.0 - cosTheta), 5.0);
 }
 
+// Blends a procedural XZ grid into the material base color before lighting. Because the grid is
+// part of the same fragment as the surface, it shares the surface depth value and cannot z-fight
+// with the filled ground plane. The tradeoff is intentional: grid lines are lit and shadowed like
+// the surface, unlike the unlit transparent viewport overlay grid.
 static void apply_procedural_grid(thread float4& baseColor,
                                   float3 worldPosition,
                                   float3 cameraPosition,
@@ -178,6 +189,8 @@ static void apply_procedural_grid(thread float4& baseColor,
 
 // MARK: - Fragment Shader
 
+// Main shaded material fragment. Texture channel precedence matches the asset/material contract:
+// separate AO/roughness/metallic maps override the matching packed ORM channel when present.
 fragment float4 f_main(VSOut in [[stage_in]],
                        bool frontFacing [[front_facing]],
                        texture2d<float> diffuseTexture [[texture(0)]],
