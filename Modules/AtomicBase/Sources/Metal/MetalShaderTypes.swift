@@ -143,6 +143,8 @@ struct GPURealisticPreviewUniforms {
     var viewOptions: SIMD4<Float>
     /// x = BVH node count, y = root node index, zw = reserved.
     var acceleration: SIMD4<UInt32>
+    /// x = progressive sample index, yzw = reserved.
+    var accumulation: SIMD4<UInt32>
 }
 
 struct GPUSelectionWireVertex {

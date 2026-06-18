@@ -38,6 +38,7 @@ struct RealisticPreviewUniforms {
     float4 backgroundGround;
     float4 viewOptions;
     uint4 acceleration;
+    uint4 accumulation;
 };
 
 struct PreviewHit {
@@ -80,6 +81,29 @@ static float3 preview_background(float3 direction, constant RealisticPreviewUnif
     }
     float t = saturate(-direction.y * 2.0);
     return mix(uniforms.backgroundHorizon.rgb, uniforms.backgroundGround.rgb, t);
+}
+
+static float preview_halton(uint index, uint base) {
+    float result = 0.0;
+    float invBase = 1.0 / float(base);
+    float fraction = invBase;
+    uint value = index;
+    while (value > 0u) {
+        result += float(value % base) * fraction;
+        value /= base;
+        fraction *= invBase;
+    }
+    return result;
+}
+
+static float2 preview_pixel_jitter(uint sampleIndex) {
+    if (sampleIndex == 0u) {
+        return float2(0.0);
+    }
+    return float2(
+        preview_halton(sampleIndex, 2u) - 0.5,
+        preview_halton(sampleIndex, 3u) - 0.5
+    );
 }
 
 static bool preview_intersect_triangle(float3 origin,
@@ -374,6 +398,8 @@ static float3 preview_shade(PreviewHit hit,
 }
 
 kernel void realistic_preview_first_hit(texture2d<float, access::write> output [[texture(0)]],
+                                        texture2d<float, access::read> previousAccumulation [[texture(1)]],
+                                        texture2d<float, access::write> nextAccumulation [[texture(2)]],
                                         constant RealisticPreviewTriangle* triangles [[buffer(0)]],
                                         constant RealisticPreviewLight* lights [[buffer(1)]],
                                         constant RealisticPreviewUniforms& uniforms [[buffer(2)]],
@@ -385,7 +411,8 @@ kernel void realistic_preview_first_hit(texture2d<float, access::write> output [
         return;
     }
 
-    float2 pixel = float2(tid) + 0.5;
+    uint sampleIndex = uniforms.accumulation.x;
+    float2 pixel = float2(tid) + 0.5 + preview_pixel_jitter(sampleIndex);
     float2 ndc = float2(pixel.x / uniforms.viewport.x, pixel.y / uniforms.viewport.y) * 2.0 - 1.0;
     ndc.y = -ndc.y;
     float viewX = (ndc.x + uniforms.principalPointAndCounts.x) * uniforms.viewport.z * uniforms.viewport.w;
@@ -417,5 +444,13 @@ kernel void realistic_preview_first_hit(texture2d<float, access::write> output [
         }
     }
 
-    output.write(float4(preview_apply_view_transform(color, uniforms), 1.0), tid);
+    float3 accumulatedColor = color;
+    if (sampleIndex > 0u) {
+        float previousWeight = float(sampleIndex);
+        float3 previousColor = max(previousAccumulation.read(tid).rgb, float3(0.0));
+        accumulatedColor = (previousColor * previousWeight + color) / (previousWeight + 1.0);
+    }
+
+    nextAccumulation.write(float4(accumulatedColor, 1.0), tid);
+    output.write(float4(preview_apply_view_transform(accumulatedColor, uniforms), 1.0), tid);
 }

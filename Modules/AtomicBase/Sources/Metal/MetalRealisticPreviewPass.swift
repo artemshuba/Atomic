@@ -18,6 +18,18 @@ struct GPURealisticPreviewAcceleration {
     var nodeCount: Int { nodes.count }
 }
 
+private struct MetalRealisticPreviewAccumulationKey: Equatable {
+    var frameKey: RealisticPreviewFrameKey
+    var width: Int
+    var height: Int
+
+    init(snapshot: SceneRenderSnapshot, width: Int, height: Int) {
+        self.frameKey = RealisticPreviewFrameKey(snapshot: snapshot)
+        self.width = width
+        self.height = height
+    }
+}
+
 @MainActor
 final class MetalRealisticPreviewPass {
     private let device: MTLDevice
@@ -26,6 +38,9 @@ final class MetalRealisticPreviewPass {
     private var outputTextures: [MTLTexture?]
     private var triangleBuffer: MTLBuffer?
     private var nodeBuffer: MTLBuffer?
+    private var accumulationTextures: [MTLTexture?] = Array(repeating: nil, count: 2)
+    private var accumulationKey: MetalRealisticPreviewAccumulationKey?
+    private var accumulationSampleCount: UInt32 = 0
     private var triangleBufferKey: RealisticPreviewAccelerationKey?
     private var triangleCount = 0
     private var nodeCount = 0
@@ -50,6 +65,9 @@ final class MetalRealisticPreviewPass {
         outputTextures = Array(repeating: nil, count: outputTextures.count)
         triangleBuffer = nil
         nodeBuffer = nil
+        accumulationTextures = Array(repeating: nil, count: 2)
+        accumulationKey = nil
+        accumulationSampleCount = 0
         triangleBufferKey = nil
         triangleCount = 0
         nodeCount = 0
@@ -61,6 +79,7 @@ final class MetalRealisticPreviewPass {
         outputTextures.reduce(0) { $0 + ($1?.allocatedSize ?? 0) }
             + (triangleBuffer?.allocatedSize ?? 0)
             + (nodeBuffer?.allocatedSize ?? 0)
+            + accumulationTextures.reduce(0) { $0 + ($1?.allocatedSize ?? 0) }
             + (lightsBuffer?.allocatedSize ?? 0)
     }
 
@@ -80,21 +99,41 @@ final class MetalRealisticPreviewPass {
             return nil
         }
 
+        let nextAccumulationKey = MetalRealisticPreviewAccumulationKey(
+            snapshot: snapshot,
+            width: size.width,
+            height: size.height
+        )
+        resetAccumulationIfNeeded(nextAccumulationKey)
+        guard let accumulation = accumulationTexturePair(width: size.width, height: size.height) else {
+            return nil
+        }
+
         updateTrianglesIfNeeded(snapshot: snapshot)
         updateLights(snapshot.lights)
 
-        guard let triangleBuffer, let nodeBuffer, let lightsBuffer else { return nil }
+        let sampleIndex = accumulationSampleCount
+        let readIndex = sampleIndex == 0 ? 1 : Int((sampleIndex - 1) % 2)
+        let writeIndex = Int(sampleIndex % 2)
+        guard let previousAccumulation = accumulation[readIndex],
+              let nextAccumulation = accumulation[writeIndex],
+              let triangleBuffer,
+              let nodeBuffer,
+              let lightsBuffer else { return nil }
         var uniforms = makeUniforms(
             snapshot: snapshot,
             width: size.width,
             height: size.height,
             exposure: exposure,
-            toneMappingMode: toneMappingMode
+            toneMappingMode: toneMappingMode,
+            sampleIndex: sampleIndex
         )
 
         guard let encoder = commandBuffer.makeComputeCommandEncoder() else { return nil }
         encoder.setComputePipelineState(pipeline)
         encoder.setTexture(output, index: 0)
+        encoder.setTexture(previousAccumulation, index: 1)
+        encoder.setTexture(nextAccumulation, index: 2)
         encoder.setBuffer(triangleBuffer, offset: 0, index: 0)
         encoder.setBuffer(lightsBuffer, offset: 0, index: 1)
         encoder.setBytes(&uniforms, length: MemoryLayout<GPURealisticPreviewUniforms>.stride, index: 2)
@@ -107,6 +146,9 @@ final class MetalRealisticPreviewPass {
             threadsPerThreadgroup: MTLSize(width: threadsWide, height: threadsHigh, depth: 1)
         )
         encoder.endEncoding()
+        if accumulationSampleCount < UInt32.max {
+            accumulationSampleCount += 1
+        }
 
         return MetalRealisticPreviewFrame(texture: output, width: size.width, height: size.height)
     }
@@ -124,6 +166,38 @@ final class MetalRealisticPreviewPass {
             max(1, Int((Float(width) * scale).rounded())),
             max(1, Int((Float(height) * scale).rounded()))
         )
+    }
+
+    private func resetAccumulationIfNeeded(_ nextKey: MetalRealisticPreviewAccumulationKey) {
+        guard accumulationKey != nextKey else { return }
+        accumulationKey = nextKey
+        accumulationSampleCount = 0
+    }
+
+    private func accumulationTexturePair(width: Int, height: Int) -> [MTLTexture?]? {
+        let needsNewTextures = accumulationTextures.contains { texture in
+            texture?.width != width || texture?.height != height || texture?.pixelFormat != .rgba32Float
+        }
+        guard needsNewTextures else { return accumulationTextures }
+
+        let descriptor = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: .rgba32Float,
+            width: width,
+            height: height,
+            mipmapped: false
+        )
+        descriptor.storageMode = .private
+        descriptor.usage = [.shaderRead, .shaderWrite]
+        let first = device.makeTexture(descriptor: descriptor)
+        let second = device.makeTexture(descriptor: descriptor)
+        guard first != nil, second != nil else {
+            accumulationTextures = Array(repeating: nil, count: 2)
+            return nil
+        }
+
+        accumulationTextures = [first, second]
+        accumulationSampleCount = 0
+        return accumulationTextures
     }
 
     private func outputTexture(width: Int, height: Int, frameSlot: Int) -> MTLTexture? {
@@ -178,7 +252,8 @@ final class MetalRealisticPreviewPass {
         width: Int,
         height: Int,
         exposure: Float,
-        toneMappingMode: RendererToneMappingMode
+        toneMappingMode: RendererToneMappingMode,
+        sampleIndex: UInt32
     ) -> GPURealisticPreviewUniforms {
         let camera = snapshot.camera
         let background = Self.backgroundUniforms(for: snapshot.environment.background)
@@ -204,7 +279,8 @@ final class MetalRealisticPreviewPass {
             backgroundHorizon: background.horizon,
             backgroundGround: background.ground,
             viewOptions: SIMD4<Float>(exposure, Float(toneMappingMode.rawValue), 0, 0),
-            acceleration: SIMD4<UInt32>(UInt32(nodeCount), rootNodeIndex, 0, 0)
+            acceleration: SIMD4<UInt32>(UInt32(nodeCount), rootNodeIndex, 0, 0),
+            accumulation: SIMD4<UInt32>(sampleIndex, 0, 0, 0)
         )
     }
 
