@@ -118,6 +118,25 @@ final class RenderAccelerationStructureTests: XCTestCase {
     }
 
     @MainActor
+    func testFirstHitPreviewRendererUsesDisplacementTextureAsBumpFallback() throws {
+        let sideFacingHeightURL = try makeLeftHighRightLowHeightTexture()
+        let flat = try sideLitFloorPixel(material: TextureMaterial(
+            color: Vector3(1, 1, 1),
+            colorEncoding: .linear
+        ))
+        let bumped = try sideLitFloorPixel(material: TextureMaterial(
+            color: Vector3(1, 1, 1),
+            colorEncoding: .linear,
+            displacementTexture: .file(sideFacingHeightURL, colorEncoding: .linear),
+            textureFactors: MaterialTextureFactors(displacementScale: 0.1)
+        ))
+
+        XCTAssertGreaterThan(Int(bumped.red), Int(flat.red) + 80)
+        XCTAssertGreaterThan(Int(bumped.green), Int(flat.green) + 80)
+        XCTAssertGreaterThan(Int(bumped.blue), Int(flat.blue) + 80)
+    }
+
+    @MainActor
     func testFirstHitPreviewRendererDownscalesLargeRequests() throws {
         let scene = Scene()
         let cameraNode = scene.addCamera(position: Vector3(0, 0, 5), lookAt: Vector3(0, 0, 0), fov: 60, far: 20)
@@ -638,6 +657,37 @@ final class RenderAccelerationStructureTests: XCTestCase {
             bitsPerComponent: 8,
             bitsPerPixel: 32,
             bytesPerRow: 4,
+            space: CGColorSpace(name: CGColorSpace.sRGB)!,
+            bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue | CGImageByteOrderInfo.order32Big.rawValue),
+            provider: provider,
+            decode: nil,
+            shouldInterpolate: false,
+            intent: .defaultIntent
+        ))
+        let destination = try XCTUnwrap(CGImageDestinationCreateWithURL(url as CFURL, "public.png" as CFString, 1, nil))
+        CGImageDestinationAddImage(destination, image, nil)
+        XCTAssertTrue(CGImageDestinationFinalize(destination))
+        return url
+    }
+
+    private func makeLeftHighRightLowHeightTexture() throws -> URL {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let url = directory.appendingPathComponent("height.png")
+        var pixels: [UInt8] = []
+        for _ in 0..<4 {
+            for x in 0..<4 {
+                let value: UInt8 = x < 2 ? 255 : 0
+                pixels.append(contentsOf: [value, value, value, 255])
+            }
+        }
+        let provider = try XCTUnwrap(CGDataProvider(data: Data(pixels) as CFData))
+        let image = try XCTUnwrap(CGImage(
+            width: 4,
+            height: 4,
+            bitsPerComponent: 8,
+            bitsPerPixel: 32,
+            bytesPerRow: 16,
             space: CGColorSpace(name: CGColorSpace.sRGB)!,
             bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue | CGImageByteOrderInfo.order32Big.rawValue),
             provider: provider,

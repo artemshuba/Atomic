@@ -773,13 +773,29 @@ public struct FirstHitPreviewRenderer: Sendable {
 
     private func materialNormal(for hit: RenderRayHit, textureSampler: CPUTextureSampler) -> Vector3 {
         let surfaceNormal = hit.normal.normalized()
-        guard case .texture(let material) = hit.material,
-              let normalTexture = material.normalTexture,
-              let sample = textureSampler.sample(reference: normalTexture, uv: hit.uv) else {
-            return surfaceNormal
+        guard case .texture(let material) = hit.material else { return surfaceNormal }
+
+        if let normalTexture = material.normalTexture,
+           let sample = textureSampler.sample(reference: normalTexture, uv: hit.uv) {
+            let tangentNormal = Vector3(sample.x * 2 - 1, sample.y * 2 - 1, sample.z * 2 - 1).normalized()
+            return mappedNormal(tangentNormal: tangentNormal, hit: hit, surfaceNormal: surfaceNormal)
         }
 
-        let tangentNormal = Vector3(sample.x * 2 - 1, sample.y * 2 - 1, sample.z * 2 - 1).normalized()
+        if let displacementTexture = material.displacementTexture,
+           material.textureFactors.displacementScale > 0,
+           let tangentNormal = heightBumpTangentNormal(
+            texture: displacementTexture,
+            scale: material.textureFactors.displacementScale,
+            uv: hit.uv,
+            textureSampler: textureSampler
+           ) {
+            return mappedNormal(tangentNormal: tangentNormal, hit: hit, surfaceNormal: surfaceNormal)
+        }
+
+        return surfaceNormal
+    }
+
+    private func mappedNormal(tangentNormal: Vector3, hit: RenderRayHit, surfaceNormal: Vector3) -> Vector3 {
         guard tangentNormal.length() > 0 else { return surfaceNormal }
 
         let tangent = hit.tangent.normalized()
@@ -789,6 +805,26 @@ public struct FirstHitPreviewRenderer: Sendable {
         let mapped = tangent * tangentNormal.x + bitangent * tangentNormal.y + surfaceNormal * tangentNormal.z
         let mappedLength = mapped.length()
         return mappedLength > 0.000001 ? mapped / mappedLength : surfaceNormal
+    }
+
+    private func heightBumpTangentNormal(
+        texture: TextureReference,
+        scale: Float,
+        uv: Vector2,
+        textureSampler: CPUTextureSampler
+    ) -> Vector3? {
+        guard let dimensions = textureSampler.dimensions(reference: texture),
+              dimensions.width > 0, dimensions.height > 0 else { return nil }
+
+        let texel = Vector2(1 / Float(dimensions.width), 1 / Float(dimensions.height))
+        let hL = textureSampler.sampleScalar(reference: texture, uv: uv - Vector2(texel.x, 0)) ?? 0
+        let hR = textureSampler.sampleScalar(reference: texture, uv: uv + Vector2(texel.x, 0)) ?? 0
+        let hD = textureSampler.sampleScalar(reference: texture, uv: uv - Vector2(0, texel.y)) ?? 0
+        let hU = textureSampler.sampleScalar(reference: texture, uv: uv + Vector2(0, texel.y)) ?? 0
+        let bumpStrength = min(max(scale, 0) * 25, 2.5)
+        let tangentNormal = Vector3((hL - hR) * bumpStrength, (hD - hU) * bumpStrength, 1)
+        let length = tangentNormal.length()
+        return length > 0.000001 ? tangentNormal / length : nil
     }
 
     private func textureBaseColor(

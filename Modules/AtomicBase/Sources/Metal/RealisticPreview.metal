@@ -423,25 +423,17 @@ static float3 preview_sample_texture(array<texture2d<float>, previewMaxMaterialT
     return texture.sample(materialSampler, fract(uv)).rgb;
 }
 
-static float3 preview_normal_mapped_normal(PreviewHit hit,
-                                           array<texture2d<float>, previewMaxMaterialTextures> materialTextures,
-                                           sampler materialSampler) {
-    float3 surfaceNormal = normalize(hit.normal);
-    if (!preview_valid_texture_slot(hit.triangle.textureSlots2.z)) {
-        return surfaceNormal;
-    }
+struct PreviewTangentFrame {
+    float3 tangent;
+    float3 bitangent;
+    bool valid;
+};
 
-    float3 tangentNormal = preview_sample_texture(
-        materialTextures,
-        materialSampler,
-        hit.triangle.textureSlots2.z,
-        hit.uv,
-        float3(0.5, 0.5, 1.0)
-    ) * 2.0 - 1.0;
-    if (length(tangentNormal) <= 0.000001) {
-        return surfaceNormal;
-    }
-    tangentNormal = normalize(tangentNormal);
+static PreviewTangentFrame preview_tangent_frame(PreviewHit hit, float3 surfaceNormal) {
+    PreviewTangentFrame frame;
+    frame.tangent = float3(1.0, 0.0, 0.0);
+    frame.bitangent = float3(0.0, 1.0, 0.0);
+    frame.valid = false;
 
     float3 edge1 = hit.triangle.v1.xyz - hit.triangle.v0.xyz;
     float3 edge2 = hit.triangle.v2.xyz - hit.triangle.v0.xyz;
@@ -452,7 +444,7 @@ static float3 preview_normal_mapped_normal(PreviewHit hit,
     float2 deltaUV2 = uv2 - uv0;
     float determinant = deltaUV1.x * deltaUV2.y - deltaUV1.y * deltaUV2.x;
     if (fabs(determinant) <= 0.000001) {
-        return surfaceNormal;
+        return frame;
     }
 
     float inverseDeterminant = 1.0 / determinant;
@@ -460,7 +452,7 @@ static float3 preview_normal_mapped_normal(PreviewHit hit,
     float3 bitangentCandidate = (edge2 * deltaUV1.x - edge1 * deltaUV2.x) * inverseDeterminant;
     float3 tangent = tangentCandidate - surfaceNormal * dot(surfaceNormal, tangentCandidate);
     if (length(tangent) <= 0.000001 || length(bitangentCandidate) <= 0.000001) {
-        return surfaceNormal;
+        return frame;
     }
 
     tangent = normalize(tangent);
@@ -471,8 +463,71 @@ static float3 preview_normal_mapped_normal(PreviewHit hit,
         bitangent = -bitangent;
     }
 
-    float3 mappedNormal = tangent * tangentNormal.x + bitangent * tangentNormal.y + surfaceNormal * tangentNormal.z;
+    frame.tangent = tangent;
+    frame.bitangent = bitangent;
+    frame.valid = true;
+    return frame;
+}
+
+static float3 preview_mapped_tangent_normal(float3 tangentNormal,
+                                            float3 surfaceNormal,
+                                            PreviewTangentFrame frame) {
+    if (!frame.valid || length(tangentNormal) <= 0.000001) {
+        return surfaceNormal;
+    }
+
+    tangentNormal = normalize(tangentNormal);
+    float3 mappedNormal = frame.tangent * tangentNormal.x
+        + frame.bitangent * tangentNormal.y
+        + surfaceNormal * tangentNormal.z;
     return length(mappedNormal) > 0.000001 ? normalize(mappedNormal) : surfaceNormal;
+}
+
+static float preview_sample_height(array<texture2d<float>, previewMaxMaterialTextures> materialTextures,
+                                   sampler materialSampler,
+                                   float slot,
+                                   float2 uv) {
+    return saturate(preview_sample_texture(materialTextures, materialSampler, slot, uv, float3(0.5)).r);
+}
+
+static float3 preview_shading_normal(PreviewHit hit,
+                                     array<texture2d<float>, previewMaxMaterialTextures> materialTextures,
+                                     sampler materialSampler) {
+    float3 surfaceNormal = normalize(hit.normal);
+    PreviewTangentFrame frame = preview_tangent_frame(hit, surfaceNormal);
+
+    if (preview_valid_texture_slot(hit.triangle.textureSlots2.z)) {
+        float3 tangentNormal = preview_sample_texture(
+            materialTextures,
+            materialSampler,
+            hit.triangle.textureSlots2.z,
+            hit.uv,
+            float3(0.5, 0.5, 1.0)
+        ) * 2.0 - 1.0;
+        return preview_mapped_tangent_normal(tangentNormal, surfaceNormal, frame);
+    }
+
+    float displacementScale = clamp(hit.triangle.textureFactors.w, 0.0, 0.25);
+    if (!preview_valid_texture_slot(hit.triangle.textureSlots2.w) || displacementScale <= 0.0) {
+        return surfaceNormal;
+    }
+
+    int textureIndex = int(round(hit.triangle.textureSlots2.w));
+    texture2d<float> displacementTexture = materialTextures[textureIndex];
+    if (displacementTexture.get_width() == 0 || displacementTexture.get_height() == 0) {
+        return surfaceNormal;
+    }
+
+    float2 texel = 1.0 / float2(float(displacementTexture.get_width()), float(displacementTexture.get_height()));
+    float hL = preview_sample_height(materialTextures, materialSampler, hit.triangle.textureSlots2.w, hit.uv - float2(texel.x, 0.0));
+    float hR = preview_sample_height(materialTextures, materialSampler, hit.triangle.textureSlots2.w, hit.uv + float2(texel.x, 0.0));
+    float hD = preview_sample_height(materialTextures, materialSampler, hit.triangle.textureSlots2.w, hit.uv - float2(0.0, texel.y));
+    float hU = preview_sample_height(materialTextures, materialSampler, hit.triangle.textureSlots2.w, hit.uv + float2(0.0, texel.y));
+    float bumpStrength = min(displacementScale * 25.0, 2.5);
+    float3 tangentNormal = float3((hL - hR) * bumpStrength,
+                                  (hD - hU) * bumpStrength,
+                                  1.0);
+    return preview_mapped_tangent_normal(tangentNormal, surfaceNormal, frame);
 }
 
 static PreviewMaterialSample preview_material_sample(PreviewHit hit,
@@ -491,7 +546,7 @@ static PreviewMaterialSample preview_material_sample(PreviewHit hit,
     material.metallic = saturate(hit.triangle.material.x);
     material.specularStrength = max(hit.triangle.material.y, 0.0);
     material.ambientOcclusion = 1.0;
-    material.normal = preview_normal_mapped_normal(hit, materialTextures, materialSampler);
+    material.normal = preview_shading_normal(hit, materialTextures, materialSampler);
 
     float roughnessFactor = max(hit.triangle.textureFactors.x, 0.0);
     float metallicFactor = max(hit.triangle.textureFactors.y, 0.0);

@@ -57,6 +57,11 @@ struct CPUTextureSampler: Sendable {
         }
     }
 
+    func dimensions(reference: TextureReference) -> (width: Int, height: Int)? {
+        guard let image = images[reference] else { return nil }
+        return (image.width, image.height)
+    }
+
     private static func textureReferences(from material: RenderTextureMaterialSnapshot) -> [TextureReference] {
         [
             material.diffuseTexture,
