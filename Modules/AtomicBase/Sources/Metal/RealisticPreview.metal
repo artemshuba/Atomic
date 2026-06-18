@@ -539,6 +539,16 @@ static PreviewMaterialSample preview_material_sample(PreviewHit hit,
         ).r);
         material.ambientOcclusion = mix(1.0, ao, aoStrength);
     }
+    if (preview_valid_texture_slot(hit.triangle.textureSlots2.y)) {
+        float specular = max(preview_sample_texture(
+            materialTextures,
+            materialSampler,
+            hit.triangle.textureSlots2.y,
+            hit.uv,
+            float3(1.0)
+        ).r, 0.0);
+        material.specularStrength *= specular;
+    }
     return material;
 }
 

@@ -751,7 +751,7 @@ public struct FirstHitPreviewRenderer: Sendable {
                 baseColor: baseColor,
                 roughness: materialMaps.roughness,
                 metallic: materialMaps.metallic,
-                specularStrength: material.surface.specularStrength,
+                specularStrength: materialMaps.specularStrength,
                 ambientOcclusion: materialMaps.ambientOcclusion,
                 normal: normal,
                 lightingEnabled: material.lightingEnabled,
@@ -808,11 +808,12 @@ public struct FirstHitPreviewRenderer: Sendable {
         material: RenderTextureMaterialSnapshot,
         uv: Vector2,
         textureSampler: CPUTextureSampler
-    ) -> (roughness: Float, metallic: Float, ambientOcclusion: Float) {
+    ) -> (roughness: Float, metallic: Float, ambientOcclusion: Float, specularStrength: Float) {
         let factors = material.textureFactors
         var roughness = material.surface.roughness
         var metallic = material.surface.metallic
         var ambientOcclusion: Float = 1
+        var specularStrength = material.surface.specularStrength
 
         if let reference = material.occlusionRoughnessMetallicTexture,
            let orm = textureSampler.sample(reference: reference, uv: uv) {
@@ -832,8 +833,12 @@ public struct FirstHitPreviewRenderer: Sendable {
            let sampled = textureSampler.sampleScalar(reference: reference, uv: uv) {
             ambientOcclusion = (1 + (max(0, min(1, sampled)) - 1) * factors.ambientOcclusionStrength)
         }
+        if let reference = material.specularTexture,
+           let sampled = textureSampler.sampleScalar(reference: reference, uv: uv) {
+            specularStrength *= max(0, sampled)
+        }
 
-        return (roughness, metallic, ambientOcclusion)
+        return (roughness, metallic, ambientOcclusion, specularStrength)
     }
 
     private func backgroundColor(direction: Vector3, environment: SceneEnvironment) -> Vector3 {

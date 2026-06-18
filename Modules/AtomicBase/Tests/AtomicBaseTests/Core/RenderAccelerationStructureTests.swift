@@ -407,6 +407,31 @@ final class RenderAccelerationStructureTests: XCTestCase {
     }
 
     @MainActor
+    func testFirstHitPreviewRendererSamplesSpecularTexture() throws {
+        let blackSpecularURL = try makeSolidTexture(red: 0, green: 0, blue: 0)
+        let whiteSpecularURL = try makeSolidTexture(red: 255, green: 255, blue: 255)
+        let disabled = try specularFloorPixel(
+            roughness: 0.06,
+            specularStrength: 1,
+            specularTexture: .file(blackSpecularURL, colorEncoding: .linear)
+        )
+        let enabled = try specularFloorPixel(
+            roughness: 0.06,
+            specularStrength: 1,
+            specularTexture: .file(whiteSpecularURL, colorEncoding: .linear)
+        )
+
+        XCTAssertGreaterThan(
+            Int(enabled.red),
+            Int(disabled.red) + 40,
+            "Expected the specular texture to scale direct specular highlights"
+        )
+        XCTAssertLessThanOrEqual(disabled.red, 1)
+        XCTAssertLessThanOrEqual(disabled.green, 1)
+        XCTAssertLessThanOrEqual(disabled.blue, 1)
+    }
+
+    @MainActor
     func testProgressivePreviewAddsDiffuseIndirectColorBleed() throws {
         let directOnly = try indirectBounceFloorPixel(indirectIntensity: 0)
         let indirect = try indirectBounceFloorPixel(indirectIntensity: 1.5)
@@ -542,6 +567,7 @@ final class RenderAccelerationStructureTests: XCTestCase {
         specularStrength: Float,
         color: Vector3 = Vector3(0, 0, 0),
         metallic: Float = 0,
+        specularTexture: TextureReference? = nil,
         sample: SpecularSampleMode = .brightest
     ) throws -> (red: UInt8, green: UInt8, blue: UInt8) {
         let scene = Scene(environment: SceneEnvironment(
@@ -560,9 +586,10 @@ final class RenderAccelerationStructureTests: XCTestCase {
         scene.addMesh(
             name: "Specular Floor",
             mesh: Primitives.plane(width: 4, depth: 4),
-            material: BasicMaterial(
+            material: TextureMaterial(
                 color: color,
                 colorEncoding: .linear,
+                specular: specularTexture,
                 specularStrength: specularStrength,
                 roughness: roughness,
                 metallic: metallic
