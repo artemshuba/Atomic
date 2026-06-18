@@ -57,6 +57,7 @@ final class AtomicMaterialAssetLoaderTests: XCTestCase {
         let document = AtomicMaterialAssetDocument(
             type: "textured",
             color: [0.6, 0.6, 0.6],
+            usesVertexColor: true,
             diffuseTexture: "../Textures/Oak_BaseColor.png",
             roughnessTexture: "../Textures/Oak_Roughness.png",
             displacementTexture: "../Textures/Oak_Displacement.png"
@@ -86,6 +87,7 @@ final class AtomicMaterialAssetLoaderTests: XCTestCase {
         XCTAssertEqual(descriptor.displacementTexture?.colorEncoding, .linear)
         XCTAssertNil(descriptor.normalTexture)
         XCTAssertEqual(descriptor.color, Vector3(0.6, 0.6, 0.6))
+        XCTAssertTrue(descriptor.usesVertexColor)
     }
 }
 

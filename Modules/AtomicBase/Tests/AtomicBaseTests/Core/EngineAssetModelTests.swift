@@ -79,6 +79,7 @@ final class LoadedAssetModelTests: XCTestCase {
                 uvTransform: uvTransform,
                 textureFactors: textureFactors,
                 lightingEnabled: false,
+                usesVertexColor: true,
                 specularStrength: 0.5,
                 shininess: 64,
                 roughness: 0.3,
@@ -104,6 +105,7 @@ final class LoadedAssetModelTests: XCTestCase {
         XCTAssertEqual(material.uvTransform, uvTransform)
         XCTAssertEqual(material.textureFactors, textureFactors)
         XCTAssertFalse(material.lightingEnabled)
+        XCTAssertTrue(material.usesVertexColor)
         XCTAssertEqual(material.specularStrength, 0.5)
         XCTAssertEqual(material.roughness, 0.3, accuracy: 0.000001)
         XCTAssertEqual(material.metallic, 0.7)

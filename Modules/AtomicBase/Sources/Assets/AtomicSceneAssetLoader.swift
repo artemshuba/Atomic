@@ -762,6 +762,7 @@ private struct SceneMaterialFile: Decodable {
                     uvTransform: try uvTransform?.makeUVTransform(path: "\(path).uvTransform") ?? MaterialUVTransform(),
                     textureFactors: textureFactors?.makeTextureFactors() ?? MaterialTextureFactors(),
                     lightingEnabled: lightingEnabled ?? true,
+                    usesVertexColor: usesVertexColor ?? false,
                     specularStrength: specularStrength ?? 0.5,
                     shininess: shininess ?? 32,
                     roughness: roughness,

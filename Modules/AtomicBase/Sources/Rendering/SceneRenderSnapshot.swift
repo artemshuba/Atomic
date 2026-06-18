@@ -189,6 +189,7 @@ public struct RenderTextureMaterialSnapshot: Sendable, Equatable {
     public let uvTransform: MaterialUVTransform
     public let textureFactors: MaterialTextureFactors
     public let lightingEnabled: Bool
+    public let usesVertexColor: Bool
     public let cullMode: MaterialCullMode
 
     public init(material: TextureMaterial) {
@@ -204,6 +205,7 @@ public struct RenderTextureMaterialSnapshot: Sendable, Equatable {
         self.uvTransform = material.uvTransform
         self.textureFactors = material.textureFactors
         self.lightingEnabled = material.lightingEnabled
+        self.usesVertexColor = material.usesVertexColor
         self.cullMode = material.cullMode
     }
 }

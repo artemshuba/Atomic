@@ -32,6 +32,7 @@ final class MaterialTests: XCTestCase {
             uvTransform: uvTransform,
             textureFactors: textureFactors,
             lightingEnabled: false,
+            usesVertexColor: true,
             specularStrength: 0.4,
             shininess: 64
         )
@@ -50,6 +51,7 @@ final class MaterialTests: XCTestCase {
         XCTAssertEqual(material.uvTransform, uvTransform)
         XCTAssertEqual(material.textureFactors, textureFactors)
         XCTAssertFalse(material.lightingEnabled)
+        XCTAssertTrue(material.usesVertexColor)
         XCTAssertEqual(material.specularStrength, 0.4)
         XCTAssertEqual(material.shininess, 64)
     }

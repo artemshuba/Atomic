@@ -185,6 +185,7 @@ public struct AtomicMaterialAssetDocument: Codable, Equatable, Sendable {
                 uvTransform: makeUVTransform(),
                 textureFactors: makeTextureFactors(),
                 lightingEnabled: lightingEnabled,
+                usesVertexColor: usesVertexColor,
                 specularStrength: specularStrength,
                 roughness: roughness,
                 metallic: metallic,

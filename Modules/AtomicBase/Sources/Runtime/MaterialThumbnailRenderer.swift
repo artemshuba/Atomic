@@ -128,7 +128,7 @@ public final class MaterialThumbnailRenderer {
             return [
                 "textured", color(s.baseColor), "\(s.colorEncoding)",
                 "\(s.roughness)", "\(s.metallic)", "\(s.specularStrength)",
-                "\(textured.lightingEnabled)", "\(textured.cullMode)",
+                "\(textured.lightingEnabled)", "\(textured.usesVertexColor)", "\(textured.cullMode)",
                 "d:" + tex(textured.diffuseTexture),
                 "s:" + tex(textured.specularTexture),
                 "n:" + tex(textured.normalTexture),

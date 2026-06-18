@@ -123,6 +123,7 @@ final class MetalMaterialBinder {
             uvTransform: material.uvTransform,
             textureFactors: material.textureFactors,
             lightingEnabled: material.lightingEnabled,
+            usesVertexColor: material.usesVertexColor,
             specularStrength: material.specularStrength,
             shininess: material.shininess
         )

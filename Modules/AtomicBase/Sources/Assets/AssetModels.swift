@@ -47,6 +47,7 @@ public enum MaterialAsset: Sendable {
                 uvTransform: descriptor.uvTransform,
                 textureFactors: descriptor.textureFactors,
                 lightingEnabled: descriptor.lightingEnabled,
+                usesVertexColor: descriptor.usesVertexColor,
                 cullMode: descriptor.cullMode,
                 surface: descriptor.surface
             )
@@ -132,6 +133,7 @@ public struct TextureMaterialDescriptor: Sendable {
     public var uvTransform: MaterialUVTransform
     public var textureFactors: MaterialTextureFactors
     public var lightingEnabled: Bool
+    public var usesVertexColor: Bool
     public var cullMode: MaterialCullMode
 
     public var color: Vector3 {
@@ -178,6 +180,7 @@ public struct TextureMaterialDescriptor: Sendable {
         uvTransform: MaterialUVTransform = MaterialUVTransform(),
         textureFactors: MaterialTextureFactors = MaterialTextureFactors(),
         lightingEnabled: Bool = true,
+        usesVertexColor: Bool = false,
         specularStrength: Float = 0.5,
         shininess: Float = 32,
         roughness: Float? = nil,
@@ -204,6 +207,7 @@ public struct TextureMaterialDescriptor: Sendable {
         self.uvTransform = uvTransform
         self.textureFactors = textureFactors
         self.lightingEnabled = lightingEnabled
+        self.usesVertexColor = usesVertexColor
         self.cullMode = cullMode
     }
 }

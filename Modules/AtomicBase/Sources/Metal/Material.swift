@@ -517,6 +517,7 @@ public class TextureMaterial: Material {
     public var uvTransform: MaterialUVTransform
     public var textureFactors: MaterialTextureFactors
     public var lightingEnabled: Bool
+    public var usesVertexColor: Bool
     public var cullMode: MaterialCullMode
 
     public var color: Vector3 {
@@ -563,6 +564,7 @@ public class TextureMaterial: Material {
         uvTransform: MaterialUVTransform = MaterialUVTransform(),
         textureFactors: MaterialTextureFactors = MaterialTextureFactors(),
         lightingEnabled: Bool = true,
+        usesVertexColor: Bool = false,
         specularStrength: Float = 0.5,
         shininess: Float = 32,
         roughness: Float? = nil,
@@ -589,6 +591,7 @@ public class TextureMaterial: Material {
         self.uvTransform = uvTransform
         self.textureFactors = textureFactors
         self.lightingEnabled = lightingEnabled
+        self.usesVertexColor = usesVertexColor
         self.cullMode = cullMode
     }
 }
