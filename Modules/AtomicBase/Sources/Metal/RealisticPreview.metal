@@ -553,6 +553,7 @@ static uint2 preview_clamped_coord(uint2 coord, int2 offset, uint width, uint he
 
 kernel void realistic_preview_resolve(texture2d<float, access::write> output [[texture(0)]],
                                       texture2d<float, access::read> accumulation [[texture(1)]],
+                                      texture2d<float, access::read> attributes [[texture(2)]],
                                       constant RealisticPreviewUniforms& uniforms [[buffer(0)]],
                                       uint2 tid [[thread_position_in_grid]]) {
     uint width = output.get_width();
@@ -562,11 +563,15 @@ kernel void realistic_preview_resolve(texture2d<float, access::write> output [[t
     }
 
     float3 centerColor = max(accumulation.read(tid).rgb, float3(0.0));
+    float4 centerAttributes = attributes.read(tid);
+    float3 centerNormal = centerAttributes.xyz;
+    float centerDepth = centerAttributes.w;
     float3 resolvedColor = centerColor;
     uint sampleIndex = uniforms.accumulation.x;
-    if (sampleIndex > 0u && sampleIndex < 96u) {
+    if (sampleIndex > 0u && sampleIndex < 96u && centerDepth >= 0.0) {
         float centerLuminance = preview_luminance(centerColor);
-        float sigma = mix(0.22, 0.08, saturate(float(sampleIndex) / 64.0));
+        float colorSigma = mix(0.22, 0.08, saturate(float(sampleIndex) / 64.0));
+        float depthSigma = max(centerDepth * 0.015, 0.02);
         float3 weightedColor = centerColor;
         float weightSum = 1.0;
 
@@ -577,11 +582,22 @@ kernel void realistic_preview_resolve(texture2d<float, access::write> output [[t
                 }
 
                 int2 offset = int2(x, y);
-                float3 sampleColor = max(accumulation.read(preview_clamped_coord(tid, offset, width, height)).rgb, float3(0.0));
+                uint2 sampleCoord = preview_clamped_coord(tid, offset, width, height);
+                float3 sampleColor = max(accumulation.read(sampleCoord).rgb, float3(0.0));
+                float4 sampleAttributes = attributes.read(sampleCoord);
+                float sampleDepth = sampleAttributes.w;
+                if (sampleDepth < 0.0) {
+                    continue;
+                }
+
                 float luminanceDelta = abs(preview_luminance(sampleColor) - centerLuminance);
+                float normalAgreement = saturate(dot(centerNormal, sampleAttributes.xyz));
+                float depthDelta = abs(sampleDepth - centerDepth);
                 float spatialWeight = (x == 0 || y == 0) ? 0.70 : 0.45;
-                float colorWeight = 1.0 / (1.0 + luminanceDelta / max(sigma, 0.001));
-                float weight = spatialWeight * colorWeight;
+                float colorWeight = 1.0 / (1.0 + luminanceDelta / max(colorSigma, 0.001));
+                float normalWeight = normalAgreement * normalAgreement;
+                float depthWeight = 1.0 / (1.0 + depthDelta / depthSigma);
+                float weight = spatialWeight * colorWeight * normalWeight * depthWeight;
                 weightedColor += sampleColor * weight;
                 weightSum += weight;
             }
@@ -593,16 +609,16 @@ kernel void realistic_preview_resolve(texture2d<float, access::write> output [[t
     output.write(float4(preview_apply_view_transform(resolvedColor, uniforms), 1.0), tid);
 }
 
-kernel void realistic_preview_first_hit(texture2d<float, access::write> output [[texture(0)]],
-                                        texture2d<float, access::read> previousAccumulation [[texture(1)]],
-                                        texture2d<float, access::write> nextAccumulation [[texture(2)]],
+kernel void realistic_preview_first_hit(texture2d<float, access::read> previousAccumulation [[texture(0)]],
+                                        texture2d<float, access::write> nextAccumulation [[texture(1)]],
+                                        texture2d<float, access::write> attributes [[texture(2)]],
                                         constant RealisticPreviewTriangle* triangles [[buffer(0)]],
                                         constant RealisticPreviewLight* lights [[buffer(1)]],
                                         constant RealisticPreviewUniforms& uniforms [[buffer(2)]],
                                         constant RealisticPreviewBVHNode* nodes [[buffer(3)]],
                                         uint2 tid [[thread_position_in_grid]]) {
-    uint width = output.get_width();
-    uint height = output.get_height();
+    uint width = nextAccumulation.get_width();
+    uint height = nextAccumulation.get_height();
     if (tid.x >= width || tid.y >= height) {
         return;
     }
@@ -620,6 +636,8 @@ kernel void realistic_preview_first_hit(texture2d<float, access::write> output [
     uint rootNodeIndex = uniforms.acceleration.y;
 
     float3 color;
+    float3 hitNormal = float3(0.0);
+    float hitDistance = -1.0;
     if (triangleCount == 0) {
         color = preview_background(direction, uniforms);
     } else {
@@ -635,6 +653,8 @@ kernel void realistic_preview_first_hit(texture2d<float, access::write> output [
         );
         if (hit.didHit) {
             color = preview_shade(hit, -direction, triangles, nodes, lights, uniforms, sampleIndex, tid.x + tid.y * width);
+            hitNormal = normalize(hit.normal);
+            hitDistance = hit.distance;
         } else {
             color = preview_background(direction, uniforms);
         }
@@ -648,5 +668,5 @@ kernel void realistic_preview_first_hit(texture2d<float, access::write> output [
     }
 
     nextAccumulation.write(float4(accumulatedColor, 1.0), tid);
-    output.write(float4(preview_apply_view_transform(accumulatedColor, uniforms), 1.0), tid);
+    attributes.write(float4(hitNormal, hitDistance), tid);
 }

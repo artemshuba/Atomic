@@ -37,6 +37,7 @@ final class MetalRealisticPreviewPass {
     private var pipeline: MTLComputePipelineState?
     private var resolvePipeline: MTLComputePipelineState?
     private var outputTextures: [MTLTexture?]
+    private var attributeTexture: MTLTexture?
     private var triangleBuffer: MTLBuffer?
     private var nodeBuffer: MTLBuffer?
     private var accumulationTextures: [MTLTexture?] = Array(repeating: nil, count: 2)
@@ -69,6 +70,7 @@ final class MetalRealisticPreviewPass {
 
     func reset() {
         outputTextures = Array(repeating: nil, count: outputTextures.count)
+        attributeTexture = nil
         triangleBuffer = nil
         nodeBuffer = nil
         accumulationTextures = Array(repeating: nil, count: 2)
@@ -83,6 +85,7 @@ final class MetalRealisticPreviewPass {
 
     var memoryByteCount: Int {
         outputTextures.reduce(0) { $0 + ($1?.allocatedSize ?? 0) }
+            + (attributeTexture?.allocatedSize ?? 0)
             + (triangleBuffer?.allocatedSize ?? 0)
             + (nodeBuffer?.allocatedSize ?? 0)
             + accumulationTextures.reduce(0) { $0 + ($1?.allocatedSize ?? 0) }
@@ -101,7 +104,8 @@ final class MetalRealisticPreviewPass {
         guard let pipeline, let resolvePipeline else { return nil }
 
         let size = renderSize(requestedWidth: requestedWidth, requestedHeight: requestedHeight)
-        guard let output = outputTexture(width: size.width, height: size.height, frameSlot: frameSlot) else {
+        guard let output = outputTexture(width: size.width, height: size.height, frameSlot: frameSlot),
+              let attributes = attributeTexture(width: size.width, height: size.height) else {
             return nil
         }
 
@@ -137,9 +141,9 @@ final class MetalRealisticPreviewPass {
 
         guard let encoder = commandBuffer.makeComputeCommandEncoder() else { return nil }
         encoder.setComputePipelineState(pipeline)
-        encoder.setTexture(output, index: 0)
-        encoder.setTexture(previousAccumulation, index: 1)
-        encoder.setTexture(nextAccumulation, index: 2)
+        encoder.setTexture(previousAccumulation, index: 0)
+        encoder.setTexture(nextAccumulation, index: 1)
+        encoder.setTexture(attributes, index: 2)
         encoder.setBuffer(triangleBuffer, offset: 0, index: 0)
         encoder.setBuffer(lightsBuffer, offset: 0, index: 1)
         encoder.setBytes(&uniforms, length: MemoryLayout<GPURealisticPreviewUniforms>.stride, index: 2)
@@ -157,6 +161,7 @@ final class MetalRealisticPreviewPass {
         resolveEncoder.setComputePipelineState(resolvePipeline)
         resolveEncoder.setTexture(output, index: 0)
         resolveEncoder.setTexture(nextAccumulation, index: 1)
+        resolveEncoder.setTexture(attributes, index: 2)
         resolveEncoder.setBytes(&uniforms, length: MemoryLayout<GPURealisticPreviewUniforms>.stride, index: 0)
         let resolveThreadsWide = resolvePipeline.threadExecutionWidth
         let resolveThreadsHigh = max(1, resolvePipeline.maxTotalThreadsPerThreadgroup / max(resolveThreadsWide, 1))
@@ -240,6 +245,24 @@ final class MetalRealisticPreviewPass {
         descriptor.usage = [.shaderWrite, .shaderRead]
         outputTextures[index] = device.makeTexture(descriptor: descriptor)
         return outputTextures[index]
+    }
+
+    private func attributeTexture(width: Int, height: Int) -> MTLTexture? {
+        let needsNewTexture = attributeTexture?.width != width
+            || attributeTexture?.height != height
+            || attributeTexture?.pixelFormat != .rgba32Float
+        guard needsNewTexture else { return attributeTexture }
+
+        let descriptor = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: .rgba32Float,
+            width: width,
+            height: height,
+            mipmapped: false
+        )
+        descriptor.storageMode = .private
+        descriptor.usage = [.shaderWrite, .shaderRead]
+        attributeTexture = device.makeTexture(descriptor: descriptor)
+        return attributeTexture
     }
 
     private func updateTrianglesIfNeeded(snapshot: SceneRenderSnapshot) {
