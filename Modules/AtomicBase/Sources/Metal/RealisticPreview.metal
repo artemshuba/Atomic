@@ -106,6 +106,46 @@ static float2 preview_pixel_jitter(uint sampleIndex) {
     );
 }
 
+static float preview_fract(float value) {
+    return value - floor(value);
+}
+
+static float preview_hash_unit(uint value) {
+    uint state = value;
+    state = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
+    state = (state >> 22u) ^ state;
+    return float(state) / float(0xffffffffu);
+}
+
+static float2 preview_hash2(uint value) {
+    return float2(
+        preview_hash_unit(value * 747796405u + 2891336453u),
+        preview_hash_unit(value * 277803737u + 1013904223u)
+    );
+}
+
+static float3 preview_perpendicular(float3 direction) {
+    float3 reference = abs(direction.y) < 0.9 ? float3(0.0, 1.0, 0.0) : float3(1.0, 0.0, 0.0);
+    return normalize(cross(reference, direction));
+}
+
+static float3 preview_cosine_weighted_hemisphere_direction(float3 normal,
+                                                           uint sampleIndex,
+                                                           uint pixelSeed) {
+    float3 N = normalize(normal);
+    float3 tangent = preview_perpendicular(N);
+    float3 bitangent = normalize(cross(N, tangent));
+    float2 rotation = preview_hash2(pixelSeed * 1664525u + sampleIndex * 1013904223u);
+    float u = preview_fract(preview_halton(sampleIndex + 1u, 5u) + rotation.x);
+    float v = preview_fract(preview_halton(sampleIndex + 1u, 7u) + rotation.y);
+    float radius = sqrt(u);
+    float angle = 2.0 * pi * v;
+    float localX = cos(angle) * radius;
+    float localZ = sin(angle) * radius;
+    float localY = sqrt(max(0.0, 1.0 - u));
+    return normalize(tangent * localX + N * localY + bitangent * localZ);
+}
+
 static bool preview_intersect_triangle(float3 origin,
                                        float3 direction,
                                        RealisticPreviewTriangle triangle,
@@ -308,27 +348,22 @@ static float preview_shadow_visibility(float3 position,
     return blocker.didHit ? 0.0 : 1.0;
 }
 
-static float3 preview_shade(PreviewHit hit,
-                            float3 viewDirection,
-                            constant RealisticPreviewTriangle* triangles,
-                            constant RealisticPreviewBVHNode* nodes,
-                            constant RealisticPreviewLight* lights,
-                            constant RealisticPreviewUniforms& uniforms) {
-    float3 baseColor = max(hit.triangle.baseColorAndRoughness.rgb, float3(0.0));
-    float roughness = clamp(hit.triangle.baseColorAndRoughness.w, 0.04, 1.0);
-    float metallic = saturate(hit.triangle.material.x);
-    float specularStrength = max(hit.triangle.material.y, 0.0);
-    bool isEmissive = hit.triangle.material.z > 0.5;
-    bool lightingEnabled = hit.triangle.normalAndLighting.w > 0.5;
-    if (isEmissive || !lightingEnabled) {
-        return baseColor;
-    }
-
+static float3 preview_direct_lighting(PreviewHit hit,
+                                      float3 baseColor,
+                                      float roughness,
+                                      float metallic,
+                                      float specularStrength,
+                                      float3 viewDirection,
+                                      bool includeSpecular,
+                                      constant RealisticPreviewTriangle* triangles,
+                                      constant RealisticPreviewBVHNode* nodes,
+                                      constant RealisticPreviewLight* lights,
+                                      constant RealisticPreviewUniforms& uniforms) {
     float3 normal = normalize(hit.normal);
     float3 V = normalize(viewDirection);
     float NdotV = max(dot(normal, V), 0.0001);
     float3 F0 = mix(float3(0.08 * specularStrength), baseColor, metallic);
-    float3 color = baseColor * max(uniforms.ambient.rgb, float3(0.0));
+    float3 color = float3(0.0);
     uint lightCount = min((uint)round(uniforms.principalPointAndCounts.w), 8u);
     uint triangleCount = (uint)round(uniforms.principalPointAndCounts.z);
     uint nodeCount = uniforms.acceleration.x;
@@ -383,17 +418,126 @@ static float3 preview_shade(PreviewHit hit,
             : 1.0;
         float3 radiance = light.colorAndIntensity.rgb * light.colorAndIntensity.w * attenuation * visibility;
         float3 H = normalize(L + V);
-        float NdotH = max(dot(normal, H), 0.0);
         float HdotV = max(dot(H, V), 0.0);
-        float D = distribution_ggx(NdotH, roughness);
-        float G = geometry_smith(NdotV, NdotL, roughness);
-        float3 F = fresnel_schlick(HdotV, F0);
-        float3 specularBRDF = (D * G * F) / max(4.0 * NdotV * NdotL, 0.0001);
-        float3 kD = (1.0 - F) * (1.0 - metallic);
+        float3 F = includeSpecular
+            ? fresnel_schlick(HdotV, F0)
+            : float3(0.0);
+        float3 kD = includeSpecular
+            ? (1.0 - F) * (1.0 - metallic)
+            : float3(1.0 - metallic);
         float3 diffuseBRDF = kD * baseColor / pi;
-        color += (diffuseBRDF + specularBRDF) * radiance * NdotL;
+        color += diffuseBRDF * radiance * NdotL;
+
+        if (includeSpecular && (specularStrength > 0.0 || metallic > 0.0)) {
+            float NdotH = max(dot(normal, H), 0.0);
+            float D = distribution_ggx(NdotH, roughness);
+            float G = geometry_smith(NdotV, NdotL, roughness);
+            float3 specularBRDF = (D * G * F) / max(4.0 * NdotV * NdotL, 0.0001);
+            color += specularBRDF * radiance * NdotL;
+        }
     }
 
+    return color;
+}
+
+static float3 preview_indirect_diffuse(PreviewHit hit,
+                                       float3 baseColor,
+                                       float metallic,
+                                       constant RealisticPreviewTriangle* triangles,
+                                       constant RealisticPreviewBVHNode* nodes,
+                                       constant RealisticPreviewLight* lights,
+                                       constant RealisticPreviewUniforms& uniforms,
+                                       uint sampleIndex,
+                                       uint pixelSeed) {
+    constexpr float indirectDiffuseBounceIntensity = 0.35;
+    float3 normal = normalize(hit.normal);
+    float3 bounceDirection = preview_cosine_weighted_hemisphere_direction(normal, sampleIndex, pixelSeed);
+    float3 bounceOrigin = hit.position + normal * 0.001;
+    uint triangleCount = (uint)round(uniforms.principalPointAndCounts.z);
+    uint nodeCount = uniforms.acceleration.x;
+    uint rootNodeIndex = uniforms.acceleration.y;
+    PreviewHit bounceHit = preview_intersect_scene(
+        bounceOrigin,
+        bounceDirection,
+        triangles,
+        triangleCount,
+        nodes,
+        nodeCount,
+        rootNodeIndex,
+        INFINITY
+    );
+    if (!bounceHit.didHit) {
+        return float3(0.0);
+    }
+
+    float3 bounceBaseColor = max(bounceHit.triangle.baseColorAndRoughness.rgb, float3(0.0));
+    float bounceRoughness = clamp(bounceHit.triangle.baseColorAndRoughness.w, 0.04, 1.0);
+    float bounceMetallic = saturate(bounceHit.triangle.material.x);
+    float bounceSpecularStrength = max(bounceHit.triangle.material.y, 0.0);
+    bool bounceIsEmissive = bounceHit.triangle.material.z > 0.5;
+    bool bounceLightingEnabled = bounceHit.triangle.normalAndLighting.w > 0.5;
+    float3 bounceDirect = bounceIsEmissive || !bounceLightingEnabled
+        ? bounceBaseColor
+        : preview_direct_lighting(
+            bounceHit,
+            bounceBaseColor,
+            bounceRoughness,
+            bounceMetallic,
+            bounceSpecularStrength,
+            -bounceDirection,
+            false,
+            triangles,
+            nodes,
+            lights,
+            uniforms
+        );
+    float3 diffuseBaseColor = baseColor * (1.0 - metallic);
+    return diffuseBaseColor * bounceDirect * indirectDiffuseBounceIntensity;
+}
+
+static float3 preview_shade(PreviewHit hit,
+                            float3 viewDirection,
+                            constant RealisticPreviewTriangle* triangles,
+                            constant RealisticPreviewBVHNode* nodes,
+                            constant RealisticPreviewLight* lights,
+                            constant RealisticPreviewUniforms& uniforms,
+                            uint sampleIndex,
+                            uint pixelSeed) {
+    float3 baseColor = max(hit.triangle.baseColorAndRoughness.rgb, float3(0.0));
+    float roughness = clamp(hit.triangle.baseColorAndRoughness.w, 0.04, 1.0);
+    float metallic = saturate(hit.triangle.material.x);
+    float specularStrength = max(hit.triangle.material.y, 0.0);
+    bool isEmissive = hit.triangle.material.z > 0.5;
+    bool lightingEnabled = hit.triangle.normalAndLighting.w > 0.5;
+    if (isEmissive || !lightingEnabled) {
+        return baseColor;
+    }
+
+    float3 color = baseColor * max(uniforms.ambient.rgb, float3(0.0));
+    color += preview_direct_lighting(
+        hit,
+        baseColor,
+        roughness,
+        metallic,
+        specularStrength,
+        viewDirection,
+        true,
+        triangles,
+        nodes,
+        lights,
+        uniforms
+    );
+    color += preview_indirect_diffuse(
+        hit,
+        baseColor,
+        metallic,
+        triangles,
+        nodes,
+        lights,
+        uniforms,
+        sampleIndex,
+        pixelSeed
+    );
     return color;
 }
 
@@ -438,7 +582,7 @@ kernel void realistic_preview_first_hit(texture2d<float, access::write> output [
             INFINITY
         );
         if (hit.didHit) {
-            color = preview_shade(hit, -direction, triangles, nodes, lights, uniforms);
+            color = preview_shade(hit, -direction, triangles, nodes, lights, uniforms, sampleIndex, tid.x + tid.y * width);
         } else {
             color = preview_background(direction, uniforms);
         }
