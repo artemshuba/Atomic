@@ -22,6 +22,16 @@ public final class MetalRenderer: @MainActor Renderer {
     public var isWireframeModeEnabled = false
     public var renderMode: RendererMode
     public var realisticPreviewBackend: RealisticPreviewBackendKind
+    private var realisticPreviewMaximumDimensionStorage: Int
+    public var realisticPreviewMaximumDimension: Int {
+        get { realisticPreviewMaximumDimensionStorage }
+        set {
+            let sanitizedDimension = max(32, newValue)
+            guard sanitizedDimension != realisticPreviewMaximumDimensionStorage else { return }
+            realisticPreviewMaximumDimensionStorage = sanitizedDimension
+            realisticPreviewPass.setMaximumDimension(sanitizedDimension)
+        }
+    }
     public var debugViewMode: RendererDebugViewMode
     public var qualityPreset: RendererQualityPreset?
     public var exposure: Float
@@ -132,8 +142,10 @@ public final class MetalRenderer: @MainActor Renderer {
         self.configuration = configuration
         // 4x MSAA where supported (universal on Apple silicon); fall back to no MSAA.
         self.sampleCount = device.supportsTextureSampleCount(4) ? 4 : 1
+        let realisticPreviewMaximumDimension = max(32, configuration.realisticPreviewMaximumDimension)
         self.renderMode = configuration.renderMode
         self.realisticPreviewBackend = configuration.realisticPreviewBackend
+        self.realisticPreviewMaximumDimensionStorage = realisticPreviewMaximumDimension
         self.debugViewMode = configuration.debugViewMode
         self.qualityPreset = configuration.qualityPreset
         self.exposure = configuration.exposure
@@ -151,7 +163,11 @@ public final class MetalRenderer: @MainActor Renderer {
         self.selectionOutlinePass = MetalSelectionOutlinePass(device: device)
         self.selectionWirePass = MetalSelectionWirePass(device: device)
         self.environmentIBLPass = MetalEnvironmentIBLPass(device: device)
-        self.realisticPreviewPass = MetalRealisticPreviewPass(device: device, frameSlotCount: Self.maxFramesInFlight)
+        self.realisticPreviewPass = MetalRealisticPreviewPass(
+            device: device,
+            maximumDimension: realisticPreviewMaximumDimension,
+            frameSlotCount: Self.maxFramesInFlight
+        )
     }
 
     public func attachTo(view: MTKView) throws {

@@ -1,3 +1,4 @@
+import Metal
 import XCTest
 @testable import AtomicBase
 
@@ -93,6 +94,21 @@ final class MetalRealisticPreviewPassTests: XCTestCase {
         XCTAssertEqual(packed[2].shadowData.y, 0.5, accuracy: 0.0001)
         XCTAssertEqual(packed[3].positionAndType.w, 3)
         XCTAssertNotEqual(packed[7].positionAndType, SIMD4<Float>(9, 9, 9, 2))
+    }
+
+    @MainActor
+    func testMaximumDimensionCanBeUpdatedAndClamped() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            throw XCTSkip("Metal device unavailable")
+        }
+
+        let pass = MetalRealisticPreviewPass(device: device, maximumDimension: 720, frameSlotCount: 2)
+
+        XCTAssertEqual(pass.configuredMaximumDimension, 720)
+        pass.setMaximumDimension(1440)
+        XCTAssertEqual(pass.configuredMaximumDimension, 1440)
+        pass.setMaximumDimension(1)
+        XCTAssertEqual(pass.configuredMaximumDimension, 32)
     }
 
     @MainActor

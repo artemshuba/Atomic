@@ -33,7 +33,7 @@ private struct MetalRealisticPreviewAccumulationKey: Equatable {
 @MainActor
 final class MetalRealisticPreviewPass {
     private let device: MTLDevice
-    private let maximumDimension: Int
+    private var maximumDimension: Int
     private var pipeline: MTLComputePipelineState?
     private var resolvePipeline: MTLComputePipelineState?
     private var outputTextures: [MTLTexture?]
@@ -55,6 +55,8 @@ final class MetalRealisticPreviewPass {
         self.outputTextures = Array(repeating: nil, count: max(1, frameSlotCount))
     }
 
+    var configuredMaximumDimension: Int { maximumDimension }
+
     func configure(library: MTLLibrary) throws {
         pipeline = try MetalPipelineFactory.makeComputePipelineState(
             device: device,
@@ -66,6 +68,14 @@ final class MetalRealisticPreviewPass {
             library: library,
             function: "realistic_preview_resolve"
         )
+    }
+
+    func setMaximumDimension(_ dimension: Int) {
+        let sanitizedDimension = max(32, dimension)
+        guard sanitizedDimension != maximumDimension else { return }
+
+        maximumDimension = sanitizedDimension
+        resetSizeDependentTextures()
     }
 
     func reset() {
@@ -81,6 +91,14 @@ final class MetalRealisticPreviewPass {
         nodeCount = 0
         rootNodeIndex = UInt32.max
         lightsBuffer = nil
+    }
+
+    private func resetSizeDependentTextures() {
+        outputTextures = Array(repeating: nil, count: outputTextures.count)
+        attributeTexture = nil
+        accumulationTextures = Array(repeating: nil, count: 2)
+        accumulationKey = nil
+        accumulationSampleCount = 0
     }
 
     var memoryByteCount: Int {

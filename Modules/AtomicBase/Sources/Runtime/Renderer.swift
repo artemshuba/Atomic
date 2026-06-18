@@ -319,6 +319,9 @@ public struct RenderConfiguration {
     public var colorPixelFormat: MTLPixelFormat
     public var renderMode: RendererMode
     public var realisticPreviewBackend: RealisticPreviewBackendKind
+    /// Longest-side cap for the interactive realistic preview. Hosts can raise it
+    /// for sharper inspection without changing the final render contract.
+    public var realisticPreviewMaximumDimension: Int
     public var debugViewMode: RendererDebugViewMode
     public var qualityPreset: RendererQualityPreset?
     public var exposure: Float
@@ -331,6 +334,7 @@ public struct RenderConfiguration {
         colorPixelFormat: MTLPixelFormat = .bgra8Unorm_srgb,
         renderMode: RendererMode = .realtime,
         realisticPreviewBackend: RealisticPreviewBackendKind = .automatic,
+        realisticPreviewMaximumDimension: Int = 720,
         debugViewMode: RendererDebugViewMode = .shaded,
         qualityPreset: RendererQualityPreset? = nil,
         exposure: Float = 0,
@@ -341,6 +345,7 @@ public struct RenderConfiguration {
         self.colorPixelFormat = colorPixelFormat
         self.renderMode = renderMode
         self.realisticPreviewBackend = realisticPreviewBackend
+        self.realisticPreviewMaximumDimension = max(32, realisticPreviewMaximumDimension)
         self.debugViewMode = debugViewMode
         self.qualityPreset = qualityPreset
         self.exposure = exposure
@@ -488,6 +493,7 @@ public protocol Renderer: AnyObject {
     var isWireframeModeEnabled: Bool { get set }
     var renderMode: RendererMode { get set }
     var realisticPreviewBackend: RealisticPreviewBackendKind { get set }
+    var realisticPreviewMaximumDimension: Int { get set }
     var debugViewMode: RendererDebugViewMode { get set }
     var qualityPreset: RendererQualityPreset? { get set }
     var exposure: Float { get set }
@@ -527,6 +533,11 @@ public extension Renderer {
 
     var realisticPreviewBackend: RealisticPreviewBackendKind {
         get { .automatic }
+        set {}
+    }
+
+    var realisticPreviewMaximumDimension: Int {
+        get { 720 }
         set {}
     }
 
