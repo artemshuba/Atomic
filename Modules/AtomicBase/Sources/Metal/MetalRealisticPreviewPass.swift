@@ -53,6 +53,7 @@ final class MetalRealisticPreviewPass {
     private var nodeCount = 0
     private var rootNodeIndex = UInt32.max
     private var lightsBuffer: MTLBuffer?
+    private var lightsBufferKey: [RenderLight]?
     private var textureReferences: [TextureReference] = []
     private var materialTextures: [MTLTexture?] = []
     private var materialTextureReferencesKey: [TextureReference]?
@@ -103,6 +104,7 @@ final class MetalRealisticPreviewPass {
         nodeCount = 0
         rootNodeIndex = UInt32.max
         lightsBuffer = nil
+        lightsBufferKey = nil
         textureReferences = []
         materialTextures = []
         materialTextureReferencesKey = nil
@@ -339,7 +341,9 @@ final class MetalRealisticPreviewPass {
     }
 
     private func updateLights(_ lights: [RenderLight]) {
+        guard lights != lightsBufferKey || lightsBuffer == nil else { return }
         let gpuLights = Self.packLights(lights)
+        lightsBufferKey = lights
         lightsBuffer = makeBuffer(from: gpuLights)
     }
 
