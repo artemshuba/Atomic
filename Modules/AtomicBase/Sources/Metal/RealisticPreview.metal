@@ -146,6 +146,26 @@ static float3 preview_cosine_weighted_hemisphere_direction(float3 normal,
     return normalize(tangent * localX + N * localY + bitangent * localZ);
 }
 
+static float3 preview_sampled_directional_light_direction(float3 baseDirection,
+                                                          uint sampleIndex,
+                                                          uint pixelSeed) {
+    constexpr float directionalLightAngularRadiusRadians = 0.035;
+    if (sampleIndex == 0u || directionalLightAngularRadiusRadians <= 0.0) {
+        return normalize(baseDirection);
+    }
+
+    float3 direction = normalize(baseDirection);
+    float3 tangent = preview_perpendicular(direction);
+    float3 bitangent = normalize(cross(direction, tangent));
+    float2 rotation = preview_hash2(pixelSeed);
+    float u = preview_fract(preview_halton(sampleIndex, 2u) + rotation.x);
+    float v = preview_fract(preview_halton(sampleIndex, 3u) + rotation.y);
+    float diskRadius = sqrt(u) * tan(directionalLightAngularRadiusRadians);
+    float angle = 2.0 * pi * v;
+    float3 offset = tangent * (cos(angle) * diskRadius) + bitangent * (sin(angle) * diskRadius);
+    return normalize(direction + offset);
+}
+
 static bool preview_intersect_triangle(float3 origin,
                                        float3 direction,
                                        RealisticPreviewTriangle triangle,
@@ -334,7 +354,7 @@ static float preview_shadow_visibility(float3 position,
                                        constant RealisticPreviewBVHNode* nodes,
                                        uint nodeCount,
                                        uint rootNodeIndex) {
-    float3 origin = position + normal * 0.001;
+    float3 origin = position + lightDirection * 0.001;
     PreviewHit blocker = preview_intersect_scene(
         origin,
         lightDirection,
@@ -358,7 +378,9 @@ static float3 preview_direct_lighting(PreviewHit hit,
                                       constant RealisticPreviewTriangle* triangles,
                                       constant RealisticPreviewBVHNode* nodes,
                                       constant RealisticPreviewLight* lights,
-                                      constant RealisticPreviewUniforms& uniforms) {
+                                      constant RealisticPreviewUniforms& uniforms,
+                                      uint sampleIndex,
+                                      uint pixelSeed) {
     float3 normal = normalize(hit.normal);
     float3 V = normalize(viewDirection);
     float NdotV = max(dot(normal, V), 0.0001);
@@ -382,7 +404,7 @@ static float3 preview_direct_lighting(PreviewHit hit,
         float attenuation = 1.0;
         float shadowMaxDistance = 1.0e6;
         if (isDirectional) {
-            L = normalize(-light.directionAndRange.xyz);
+            L = preview_sampled_directional_light_direction(-light.directionAndRange.xyz, sampleIndex, pixelSeed + i * 131u);
         } else {
             float3 toLight = light.positionAndType.xyz - hit.position;
             float distanceToLight = length(toLight);
@@ -489,7 +511,9 @@ static float3 preview_indirect_diffuse(PreviewHit hit,
             triangles,
             nodes,
             lights,
-            uniforms
+            uniforms,
+            sampleIndex,
+            pixelSeed * 31u + 17u
         );
     float3 diffuseBaseColor = baseColor * (1.0 - metallic);
     return diffuseBaseColor * bounceDirect * indirectDiffuseBounceIntensity;
@@ -525,7 +549,9 @@ static float3 preview_shade(PreviewHit hit,
         triangles,
         nodes,
         lights,
-        uniforms
+        uniforms,
+        sampleIndex,
+        pixelSeed
     );
     color += preview_indirect_diffuse(
         hit,
