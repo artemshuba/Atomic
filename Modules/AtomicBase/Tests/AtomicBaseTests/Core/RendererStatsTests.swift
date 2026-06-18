@@ -8,6 +8,7 @@ final class RendererStatsTests: XCTestCase {
 
         XCTAssertEqual(configuration.colorPixelFormat, .bgra8Unorm_srgb)
         XCTAssertEqual(configuration.renderMode, .realtime)
+        XCTAssertEqual(configuration.realisticPreviewBackend, .automatic)
         XCTAssertEqual(configuration.debugViewMode, .shaded)
         XCTAssertNil(configuration.qualityPreset)
         XCTAssertEqual(configuration.exposure, 0)
@@ -29,6 +30,7 @@ final class RendererStatsTests: XCTestCase {
             clearColorEncoding: .linear,
             colorPixelFormat: .bgra8Unorm,
             renderMode: .realisticPreview,
+            realisticPreviewBackend: .cpuBVH,
             debugViewMode: .normals,
             qualityPreset: nil,
             exposure: 0.75,
@@ -44,6 +46,7 @@ final class RendererStatsTests: XCTestCase {
 
         XCTAssertEqual(configuration.colorPixelFormat, .bgra8Unorm)
         XCTAssertEqual(configuration.renderMode, .realisticPreview)
+        XCTAssertEqual(configuration.realisticPreviewBackend, .cpuBVH)
         XCTAssertEqual(configuration.debugViewMode, .normals)
         XCTAssertNil(configuration.qualityPreset)
         XCTAssertEqual(configuration.exposure, 0.75)
@@ -172,6 +175,13 @@ final class RendererStatsTests: XCTestCase {
     func testRendererModeKeepsStableRawValues() {
         XCTAssertEqual(RendererMode.realtime.rawValue, "realtime")
         XCTAssertEqual(RendererMode.realisticPreview.rawValue, "realisticPreview")
+    }
+
+    func testRealisticPreviewBackendKindKeepsStableRawValues() {
+        XCTAssertEqual(RealisticPreviewBackendKind.automatic.rawValue, "auto")
+        XCTAssertEqual(RealisticPreviewBackendKind.cpuBVH.rawValue, "cpuBVH")
+        XCTAssertEqual(RealisticPreviewBackendKind.gpuCompute.rawValue, "gpuCompute")
+        XCTAssertEqual(RealisticPreviewBackendKind.metalRT.rawValue, "metalRT")
     }
 
     func testRendererDebugViewModesKeepShaderRawValues() {

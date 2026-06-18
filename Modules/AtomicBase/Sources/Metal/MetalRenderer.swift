@@ -21,6 +21,7 @@ public final class MetalRenderer: @MainActor Renderer {
 
     public var isWireframeModeEnabled = false
     public var renderMode: RendererMode
+    public var realisticPreviewBackend: RealisticPreviewBackendKind
     public var debugViewMode: RendererDebugViewMode
     public var qualityPreset: RendererQualityPreset?
     public var exposure: Float
@@ -132,6 +133,7 @@ public final class MetalRenderer: @MainActor Renderer {
         // 4x MSAA where supported (universal on Apple silicon); fall back to no MSAA.
         self.sampleCount = device.supportsTextureSampleCount(4) ? 4 : 1
         self.renderMode = configuration.renderMode
+        self.realisticPreviewBackend = configuration.realisticPreviewBackend
         self.debugViewMode = configuration.debugViewMode
         self.qualityPreset = configuration.qualityPreset
         self.exposure = configuration.exposure
@@ -504,18 +506,24 @@ public final class MetalRenderer: @MainActor Renderer {
         let requestedWidth = max(1, Int(drawableSize.width.rounded()))
         let requestedHeight = max(1, Int(drawableSize.height.rounded()))
         let snapshot = SceneRenderSnapshot(submission: submission, camera: camera)
-        let gpuPreviewFrame = realisticPreviewPass.render(
-            snapshot: snapshot,
-            requestedWidth: requestedWidth,
-            requestedHeight: requestedHeight,
-            exposure: exposure,
-            toneMappingMode: toneMappingMode,
-            frameSlot: frameSlot,
-            commandBuffer: cmd
-        )
+        let backend = realisticPreviewBackend
+        let gpuPreviewFrame: MetalRealisticPreviewFrame?
+        if shouldUseGPURealisticPreview(for: backend) {
+            gpuPreviewFrame = realisticPreviewPass.render(
+                snapshot: snapshot,
+                requestedWidth: requestedWidth,
+                requestedHeight: requestedHeight,
+                exposure: exposure,
+                toneMappingMode: toneMappingMode,
+                frameSlot: frameSlot,
+                commandBuffer: cmd
+            )
+        } else {
+            gpuPreviewFrame = nil
+        }
 
         let cpuPreviewFrame: RealisticPreviewWorker.CompletedFrame?
-        if gpuPreviewFrame == nil {
+        if shouldUseCPURealisticPreview(for: backend, gpuFrame: gpuPreviewFrame) {
             let requestKey = realisticPreviewWorker.request(
                 snapshot: snapshot,
                 requestedWidth: requestedWidth,
@@ -581,6 +589,27 @@ public final class MetalRenderer: @MainActor Renderer {
 
     private var realisticPreviewTextureMemoryByteCount: Int {
         realisticPreviewTextures.reduce(0) { $0 + ($1?.allocatedSize ?? 0) }
+    }
+
+    private func shouldUseGPURealisticPreview(for backend: RealisticPreviewBackendKind) -> Bool {
+        switch backend {
+        case .automatic, .gpuCompute:
+            return true
+        case .cpuBVH, .metalRT:
+            return false
+        }
+    }
+
+    private func shouldUseCPURealisticPreview(
+        for backend: RealisticPreviewBackendKind,
+        gpuFrame: MetalRealisticPreviewFrame?
+    ) -> Bool {
+        switch backend {
+        case .cpuBVH, .metalRT:
+            return true
+        case .automatic, .gpuCompute:
+            return gpuFrame == nil
+        }
     }
 
     private func updateRealisticPreviewTexture(with frame: RealisticPreviewWorker.CompletedFrame) -> MTLTexture? {

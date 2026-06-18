@@ -35,6 +35,20 @@ public enum RendererMode: String, Codable, CaseIterable, Sendable, Equatable {
     case realisticPreview
 }
 
+/// Implementation preference for `RendererMode.realisticPreview`. This is intentionally
+/// separate from the public render mode so experimental backends can be added/removed without
+/// changing the product-level mode contract.
+public enum RealisticPreviewBackendKind: String, Codable, CaseIterable, Sendable, Equatable {
+    /// Prefer the fastest available backend on the current device.
+    case automatic = "auto"
+    /// CPU reference path backed by `RenderAccelerationStructure`.
+    case cpuBVH
+    /// Portable Metal compute path backed by renderer-owned GPU buffers.
+    case gpuCompute
+    /// Reserved for a future backend built on Metal acceleration structures.
+    case metalRT
+}
+
 public struct RendererQualitySettings: Equatable, Sendable {
     public var shadowSettings: RendererShadowSettings
 
@@ -304,6 +318,7 @@ public struct RenderConfiguration {
     public var clearColor: MTLClearColor
     public var colorPixelFormat: MTLPixelFormat
     public var renderMode: RendererMode
+    public var realisticPreviewBackend: RealisticPreviewBackendKind
     public var debugViewMode: RendererDebugViewMode
     public var qualityPreset: RendererQualityPreset?
     public var exposure: Float
@@ -315,6 +330,7 @@ public struct RenderConfiguration {
         clearColorEncoding: ColorEncoding = .sRGB,
         colorPixelFormat: MTLPixelFormat = .bgra8Unorm_srgb,
         renderMode: RendererMode = .realtime,
+        realisticPreviewBackend: RealisticPreviewBackendKind = .automatic,
         debugViewMode: RendererDebugViewMode = .shaded,
         qualityPreset: RendererQualityPreset? = nil,
         exposure: Float = 0,
@@ -324,6 +340,7 @@ public struct RenderConfiguration {
         self.clearColor = clearColorEncoding.decodeToLinear(clearColor)
         self.colorPixelFormat = colorPixelFormat
         self.renderMode = renderMode
+        self.realisticPreviewBackend = realisticPreviewBackend
         self.debugViewMode = debugViewMode
         self.qualityPreset = qualityPreset
         self.exposure = exposure
@@ -470,6 +487,7 @@ public protocol Renderer: AnyObject {
     var device: MTLDevice { get }
     var isWireframeModeEnabled: Bool { get set }
     var renderMode: RendererMode { get set }
+    var realisticPreviewBackend: RealisticPreviewBackendKind { get set }
     var debugViewMode: RendererDebugViewMode { get set }
     var qualityPreset: RendererQualityPreset? { get set }
     var exposure: Float { get set }
@@ -504,6 +522,11 @@ public extension Renderer {
 public extension Renderer {
     var renderMode: RendererMode {
         get { .realtime }
+        set {}
+    }
+
+    var realisticPreviewBackend: RealisticPreviewBackendKind {
+        get { .automatic }
         set {}
     }
 

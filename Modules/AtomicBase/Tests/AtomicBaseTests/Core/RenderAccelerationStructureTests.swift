@@ -138,6 +138,31 @@ final class RenderAccelerationStructureTests: XCTestCase {
     }
 
     @MainActor
+    func testProgressivePreviewCancellationDoesNotAdvanceAccumulator() throws {
+        let scene = Scene()
+        let cameraNode = scene.addCamera(position: Vector3(0, 0, 5), lookAt: Vector3(0, 0, 0), fov: 60, far: 20)
+        let camera = try XCTUnwrap(cameraNode.getComponent(CameraComponent.self))
+        scene.addMesh(name: "Cube", mesh: Primitives.cube(size: 2), material: BasicMaterial(color: Vector3(1, 0, 0)))
+
+        let snapshot = SceneRenderSnapshot.make(scene: scene, camera: camera)
+        let accelerationStructure = RenderAccelerationStructure(snapshot: snapshot)
+        let renderer = FirstHitPreviewRenderer(maximumDimension: 64)
+        var accumulator = FirstHitPreviewAccumulator()
+
+        let image = renderer.renderProgressive(
+            snapshot: snapshot,
+            accelerationStructure: accelerationStructure,
+            requestedWidth: 64,
+            requestedHeight: 64,
+            accumulator: &accumulator,
+            shouldCancel: { true }
+        )
+
+        XCTAssertNil(image)
+        XCTAssertEqual(accumulator.sampleCount, 0)
+    }
+
+    @MainActor
     func testFirstHitPreviewRendererUsesDirectionalShadowVisibility() throws {
         let litPixel = try centerFloorPixel(blockerEnabled: false)
         let shadowedPixel = try centerFloorPixel(blockerEnabled: true)

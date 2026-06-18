@@ -56,6 +56,18 @@ public struct FirstHitPreviewRenderer: Sendable {
         var isEmissive: Bool
     }
 
+    fileprivate struct Tile: Sendable {
+        var minX: Int
+        var maxX: Int
+        var minY: Int
+        var maxY: Int
+    }
+
+    fileprivate struct TileRenderResult: Sendable {
+        var tile: Tile
+        var colors: [Vector3]
+    }
+
     public var maximumDimension: Int
     public var directionalLightAngularRadiusRadians: Float
     public var indirectDiffuseBounceIntensity: Float
@@ -140,49 +152,153 @@ public struct FirstHitPreviewRenderer: Sendable {
         requestedWidth: Int,
         requestedHeight: Int,
         accumulator: inout FirstHitPreviewAccumulator,
-        shouldCancel: () -> Bool
+        shouldCancel: @escaping @Sendable () -> Bool
     ) -> RenderedImage? {
         let size = renderSize(requestedWidth: requestedWidth, requestedHeight: requestedHeight)
         accumulator.prepare(width: size.width, height: size.height)
 
         let sampleIndex = accumulator.sampleCount
         let jitter = pixelJitter(forSample: sampleIndex)
+        let tileResults = renderSampleTiles(
+            snapshot: snapshot,
+            accelerationStructure: accelerationStructure,
+            width: size.width,
+            height: size.height,
+            sampleIndex: sampleIndex,
+            jitter: jitter,
+            shouldCancel: shouldCancel
+        )
+        guard let tileResults, !shouldCancel() else { return nil }
+
         var pixels = [UInt8](repeating: 255, count: size.width * size.height * 4)
-
-        for y in 0..<size.height {
-            if shouldCancel() {
-                return nil
-            }
-
-            for x in 0..<size.width {
-                let ray = makeCameraRay(
-                    snapshot: snapshot,
-                    x: x,
-                    y: y,
-                    width: size.width,
-                    height: size.height,
-                    jitter: jitter
-                )
-                let color: Vector3
-                let accumulationIndex = y * size.width + x
-                if let hit = accelerationStructure.intersect(ray) {
-                    color = shade(
-                        hit: hit,
-                        snapshot: snapshot,
-                        accelerationStructure: accelerationStructure,
-                        sampleIndex: sampleIndex,
-                        pixelIndex: accumulationIndex
-                    )
-                } else {
-                    color = backgroundColor(direction: ray.direction, environment: snapshot.environment)
+        for result in tileResults {
+            var localIndex = 0
+            for y in result.tile.minY..<result.tile.maxY {
+                for x in result.tile.minX..<result.tile.maxX {
+                    let accumulationIndex = y * size.width + x
+                    let averagedColor = accumulator.accumulate(result.colors[localIndex], at: accumulationIndex)
+                    write(color: averagedColor, to: &pixels, x: x, y: y, width: size.width)
+                    localIndex += 1
                 }
-                let averagedColor = accumulator.accumulate(color, at: accumulationIndex)
-                write(color: averagedColor, to: &pixels, x: x, y: y, width: size.width)
             }
         }
 
         accumulator.finishSample()
         return RenderedImage(width: size.width, height: size.height, rgba8Pixels: pixels)
+    }
+
+    private func renderSampleTiles(
+        snapshot: SceneRenderSnapshot,
+        accelerationStructure: RenderAccelerationStructure,
+        width: Int,
+        height: Int,
+        sampleIndex: Int,
+        jitter: Vector2,
+        shouldCancel: @escaping @Sendable () -> Bool
+    ) -> [TileRenderResult]? {
+        let tiles = makeTiles(width: width, height: height)
+        guard !tiles.isEmpty else { return [] }
+        if tiles.count == 1 {
+            guard !shouldCancel() else { return nil }
+            guard let result = renderTile(
+                tiles[0],
+                snapshot: snapshot,
+                accelerationStructure: accelerationStructure,
+                width: width,
+                height: height,
+                sampleIndex: sampleIndex,
+                jitter: jitter,
+                shouldCancel: shouldCancel
+            ) else { return nil }
+            return [result]
+        }
+
+        let resultStore = TileRenderResultStore(count: tiles.count)
+        let cancellationFlag = PreviewCancellationFlag()
+        DispatchQueue.concurrentPerform(iterations: tiles.count) { tileIndex in
+            guard !cancellationFlag.isCancelled, !shouldCancel() else {
+                cancellationFlag.cancel()
+                return
+            }
+            guard let result = renderTile(
+                tiles[tileIndex],
+                snapshot: snapshot,
+                accelerationStructure: accelerationStructure,
+                width: width,
+                height: height,
+                sampleIndex: sampleIndex,
+                jitter: jitter,
+                shouldCancel: shouldCancel
+            ) else {
+                cancellationFlag.cancel()
+                return
+            }
+            resultStore.set(result, at: tileIndex)
+        }
+
+        guard !cancellationFlag.isCancelled, !shouldCancel() else { return nil }
+        return resultStore.results()
+    }
+
+    private func renderTile(
+        _ tile: Tile,
+        snapshot: SceneRenderSnapshot,
+        accelerationStructure: RenderAccelerationStructure,
+        width: Int,
+        height: Int,
+        sampleIndex: Int,
+        jitter: Vector2,
+        shouldCancel: @escaping @Sendable () -> Bool
+    ) -> TileRenderResult? {
+        var colors: [Vector3] = []
+        colors.reserveCapacity((tile.maxX - tile.minX) * (tile.maxY - tile.minY))
+
+        for y in tile.minY..<tile.maxY {
+            guard !shouldCancel() else { return nil }
+            for x in tile.minX..<tile.maxX {
+                let ray = makeCameraRay(
+                    snapshot: snapshot,
+                    x: x,
+                    y: y,
+                    width: width,
+                    height: height,
+                    jitter: jitter
+                )
+                let pixelIndex = y * width + x
+                if let hit = accelerationStructure.intersect(ray) {
+                    colors.append(shade(
+                        hit: hit,
+                        snapshot: snapshot,
+                        accelerationStructure: accelerationStructure,
+                        sampleIndex: sampleIndex,
+                        pixelIndex: pixelIndex
+                    ))
+                } else {
+                    colors.append(backgroundColor(direction: ray.direction, environment: snapshot.environment))
+                }
+            }
+        }
+
+        return TileRenderResult(tile: tile, colors: colors)
+    }
+
+    private func makeTiles(width: Int, height: Int) -> [Tile] {
+        let tileWidth = 32
+        let tileHeight = 16
+        var tiles: [Tile] = []
+        tiles.reserveCapacity(((width + tileWidth - 1) / tileWidth) * ((height + tileHeight - 1) / tileHeight))
+        var minY = 0
+        while minY < height {
+            let maxY = min(minY + tileHeight, height)
+            var minX = 0
+            while minX < width {
+                let maxX = min(minX + tileWidth, width)
+                tiles.append(Tile(minX: minX, maxX: maxX, minY: minY, maxY: maxY))
+                minX += tileWidth
+            }
+            minY += tileHeight
+        }
+        return tiles
     }
 
     public func renderSize(requestedWidth: Int, requestedHeight: Int) -> (width: Int, height: Int) {
@@ -641,5 +757,47 @@ public struct FirstHitPreviewRenderer: Sendable {
 
     private func clampedNonNegative(_ value: Vector3) -> Vector3 {
         Vector3(max(value.x, 0), max(value.y, 0), max(value.z, 0))
+    }
+}
+
+
+private final class TileRenderResultStore: @unchecked Sendable {
+    private let lock = NSLock()
+    private var storage: [FirstHitPreviewRenderer.TileRenderResult?]
+
+    init(count: Int) {
+        self.storage = Array(repeating: nil, count: count)
+    }
+
+    func set(_ result: FirstHitPreviewRenderer.TileRenderResult, at index: Int) {
+        lock.lock()
+        storage[index] = result
+        lock.unlock()
+    }
+
+    func results() -> [FirstHitPreviewRenderer.TileRenderResult]? {
+        lock.lock()
+        let snapshot = storage
+        lock.unlock()
+        guard snapshot.allSatisfy({ $0 != nil }) else { return nil }
+        return snapshot.compactMap { $0 }
+    }
+}
+
+private final class PreviewCancellationFlag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value = false
+
+    var isCancelled: Bool {
+        lock.lock()
+        let result = value
+        lock.unlock()
+        return result
+    }
+
+    func cancel() {
+        lock.lock()
+        value = true
+        lock.unlock()
     }
 }
