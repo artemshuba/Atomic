@@ -114,6 +114,16 @@ struct GPURealisticPreviewTriangle {
     var material: SIMD4<Float>
 }
 
+struct GPURealisticPreviewBVHNode {
+    /// xyz = bounds minimum, w = reserved.
+    var boundsMin: SIMD4<Float>
+    /// xyz = bounds maximum, w = reserved.
+    var boundsMax: SIMD4<Float>
+    /// x = left child, y = right child, z = triangle start, w = triangle count. Child indices
+    /// are UInt32.max for leaves.
+    var data: SIMD4<UInt32>
+}
+
 struct GPURealisticPreviewUniforms {
     var cameraPosition: SIMD4<Float>
     var cameraForward: SIMD4<Float>
@@ -131,6 +141,8 @@ struct GPURealisticPreviewUniforms {
     var backgroundGround: SIMD4<Float>
     /// x = exposure stops, y = tone mapping mode, zw = reserved.
     var viewOptions: SIMD4<Float>
+    /// x = BVH node count, y = root node index, zw = reserved.
+    var acceleration: SIMD4<UInt32>
 }
 
 struct GPUSelectionWireVertex {

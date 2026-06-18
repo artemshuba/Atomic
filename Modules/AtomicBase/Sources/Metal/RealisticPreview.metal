@@ -12,6 +12,12 @@ struct RealisticPreviewTriangle {
     float4 material;
 };
 
+struct RealisticPreviewBVHNode {
+    float4 boundsMin;
+    float4 boundsMax;
+    uint4 data;
+};
+
 struct RealisticPreviewLight {
     float4 positionAndType;
     float4 directionAndRange;
@@ -31,6 +37,7 @@ struct RealisticPreviewUniforms {
     float4 backgroundHorizon;
     float4 backgroundGround;
     float4 viewOptions;
+    uint4 acceleration;
 };
 
 struct PreviewHit {
@@ -112,12 +119,71 @@ static bool preview_intersect_triangle(float3 origin,
     return true;
 }
 
-static PreviewHit preview_intersect_scene(float3 origin,
-                                          float3 direction,
-                                          constant RealisticPreviewTriangle* triangles,
-                                          uint triangleCount) {
+static bool preview_intersect_aabb_axis(float origin,
+                                        float direction,
+                                        float minimum,
+                                        float maximum,
+                                        thread float& tMin,
+                                        thread float& tMax) {
+    if (fabs(direction) < 0.000001) {
+        return origin >= minimum && origin <= maximum;
+    }
+
+    float inverseDirection = 1.0 / direction;
+    float nearDistance = (minimum - origin) * inverseDirection;
+    float farDistance = (maximum - origin) * inverseDirection;
+    if (nearDistance > farDistance) {
+        float swapValue = nearDistance;
+        nearDistance = farDistance;
+        farDistance = swapValue;
+    }
+
+    tMin = max(tMin, nearDistance);
+    tMax = min(tMax, farDistance);
+    return tMin <= tMax;
+}
+
+static bool preview_intersect_aabb(float3 origin,
+                                   float3 direction,
+                                   RealisticPreviewBVHNode node,
+                                   float closestDistance) {
+    float tMin = 0.0;
+    float tMax = closestDistance;
+    if (!preview_intersect_aabb_axis(origin.x, direction.x, node.boundsMin.x, node.boundsMax.x, tMin, tMax)) {
+        return false;
+    }
+    if (!preview_intersect_aabb_axis(origin.y, direction.y, node.boundsMin.y, node.boundsMax.y, tMin, tMax)) {
+        return false;
+    }
+    if (!preview_intersect_aabb_axis(origin.z, direction.z, node.boundsMin.z, node.boundsMax.z, tMin, tMax)) {
+        return false;
+    }
+    return tMax >= max(tMin, 0.0);
+}
+
+static void preview_accept_triangle_hit(thread PreviewHit& hit,
+                                        float3 origin,
+                                        float3 direction,
+                                        float distance,
+                                        RealisticPreviewTriangle triangle) {
+    float3 normal = normalize(triangle.normalAndLighting.xyz);
+    if (dot(normal, direction) > 0.0) {
+        normal = -normal;
+    }
+    hit.distance = distance;
+    hit.position = origin + direction * distance;
+    hit.normal = normal;
+    hit.triangle = triangle;
+    hit.didHit = true;
+}
+
+static PreviewHit preview_intersect_scene_bruteforce(float3 origin,
+                                                     float3 direction,
+                                                     constant RealisticPreviewTriangle* triangles,
+                                                     uint triangleCount,
+                                                     float maxDistance) {
     PreviewHit hit;
-    hit.distance = INFINITY;
+    hit.distance = maxDistance;
     hit.position = float3(0.0);
     hit.normal = float3(0.0, 1.0, 0.0);
     hit.triangle = triangles[0];
@@ -126,18 +192,70 @@ static PreviewHit preview_intersect_scene(float3 origin,
     for (uint i = 0; i < triangleCount; ++i) {
         float candidateDistance = hit.distance;
         RealisticPreviewTriangle triangle = triangles[i];
-        if (!preview_intersect_triangle(origin, direction, triangle, candidateDistance)) {
+        if (preview_intersect_triangle(origin, direction, triangle, candidateDistance)) {
+            preview_accept_triangle_hit(hit, origin, direction, candidateDistance, triangle);
+        }
+    }
+
+    return hit;
+}
+
+static PreviewHit preview_intersect_scene(float3 origin,
+                                          float3 direction,
+                                          constant RealisticPreviewTriangle* triangles,
+                                          uint triangleCount,
+                                          constant RealisticPreviewBVHNode* nodes,
+                                          uint nodeCount,
+                                          uint rootNodeIndex,
+                                          float maxDistance) {
+    if (nodeCount == 0 || rootNodeIndex >= nodeCount) {
+        return preview_intersect_scene_bruteforce(origin, direction, triangles, triangleCount, maxDistance);
+    }
+
+    PreviewHit hit;
+    hit.distance = maxDistance;
+    hit.position = float3(0.0);
+    hit.normal = float3(0.0, 1.0, 0.0);
+    hit.triangle = triangles[0];
+    hit.didHit = false;
+
+    uint stack[64];
+    uint stackCount = 0;
+    stack[stackCount++] = rootNodeIndex;
+
+    while (stackCount > 0) {
+        uint nodeIndex = stack[--stackCount];
+        if (nodeIndex >= nodeCount) {
             continue;
         }
-        float3 normal = normalize(triangle.normalAndLighting.xyz);
-        if (dot(normal, direction) > 0.0) {
-            normal = -normal;
+
+        RealisticPreviewBVHNode node = nodes[nodeIndex];
+        if (!preview_intersect_aabb(origin, direction, node, hit.distance)) {
+            continue;
         }
-        hit.distance = candidateDistance;
-        hit.position = origin + direction * candidateDistance;
-        hit.normal = normal;
-        hit.triangle = triangle;
-        hit.didHit = true;
+
+        uint triangleStart = node.data.z;
+        uint triangleCountInNode = node.data.w;
+        if (triangleCountInNode > 0) {
+            uint triangleEnd = min(triangleStart + triangleCountInNode, triangleCount);
+            for (uint triangleIndex = triangleStart; triangleIndex < triangleEnd; ++triangleIndex) {
+                float candidateDistance = hit.distance;
+                RealisticPreviewTriangle triangle = triangles[triangleIndex];
+                if (preview_intersect_triangle(origin, direction, triangle, candidateDistance)) {
+                    preview_accept_triangle_hit(hit, origin, direction, candidateDistance, triangle);
+                }
+            }
+            continue;
+        }
+
+        uint leftChild = node.data.x;
+        uint rightChild = node.data.y;
+        if (rightChild < nodeCount && stackCount < 64) {
+            stack[stackCount++] = rightChild;
+        }
+        if (leftChild < nodeCount && stackCount < 64) {
+            stack[stackCount++] = leftChild;
+        }
     }
 
     return hit;
@@ -148,21 +266,28 @@ static float preview_shadow_visibility(float3 position,
                                        float3 lightDirection,
                                        float maxDistance,
                                        constant RealisticPreviewTriangle* triangles,
-                                       uint triangleCount) {
+                                       uint triangleCount,
+                                       constant RealisticPreviewBVHNode* nodes,
+                                       uint nodeCount,
+                                       uint rootNodeIndex) {
     float3 origin = position + normal * 0.001;
-    float closest = max(maxDistance, 0.001);
-    for (uint i = 0; i < triangleCount; ++i) {
-        float distance = closest;
-        if (preview_intersect_triangle(origin, lightDirection, triangles[i], distance)) {
-            return 0.0;
-        }
-    }
-    return 1.0;
+    PreviewHit blocker = preview_intersect_scene(
+        origin,
+        lightDirection,
+        triangles,
+        triangleCount,
+        nodes,
+        nodeCount,
+        rootNodeIndex,
+        max(maxDistance, 0.001)
+    );
+    return blocker.didHit ? 0.0 : 1.0;
 }
 
 static float3 preview_shade(PreviewHit hit,
                             float3 viewDirection,
                             constant RealisticPreviewTriangle* triangles,
+                            constant RealisticPreviewBVHNode* nodes,
                             constant RealisticPreviewLight* lights,
                             constant RealisticPreviewUniforms& uniforms) {
     float3 baseColor = max(hit.triangle.baseColorAndRoughness.rgb, float3(0.0));
@@ -182,6 +307,8 @@ static float3 preview_shade(PreviewHit hit,
     float3 color = baseColor * max(uniforms.ambient.rgb, float3(0.0));
     uint lightCount = min((uint)round(uniforms.principalPointAndCounts.w), 8u);
     uint triangleCount = (uint)round(uniforms.principalPointAndCounts.z);
+    uint nodeCount = uniforms.acceleration.x;
+    uint rootNodeIndex = uniforms.acceleration.y;
 
     for (uint i = 0; i < lightCount; ++i) {
         RealisticPreviewLight light = lights[i];
@@ -218,7 +345,17 @@ static float3 preview_shade(PreviewHit hit,
         }
 
         float visibility = light.shadowData.x > 0.5
-            ? preview_shadow_visibility(hit.position, normal, L, shadowMaxDistance, triangles, triangleCount)
+            ? preview_shadow_visibility(
+                hit.position,
+                normal,
+                L,
+                shadowMaxDistance,
+                triangles,
+                triangleCount,
+                nodes,
+                nodeCount,
+                rootNodeIndex
+            )
             : 1.0;
         float3 radiance = light.colorAndIntensity.rgb * light.colorAndIntensity.w * attenuation * visibility;
         float3 H = normalize(L + V);
@@ -240,6 +377,7 @@ kernel void realistic_preview_first_hit(texture2d<float, access::write> output [
                                         constant RealisticPreviewTriangle* triangles [[buffer(0)]],
                                         constant RealisticPreviewLight* lights [[buffer(1)]],
                                         constant RealisticPreviewUniforms& uniforms [[buffer(2)]],
+                                        constant RealisticPreviewBVHNode* nodes [[buffer(3)]],
                                         uint2 tid [[thread_position_in_grid]]) {
     uint width = output.get_width();
     uint height = output.get_height();
@@ -255,14 +393,25 @@ kernel void realistic_preview_first_hit(texture2d<float, access::write> output [
     float3 origin = uniforms.cameraPosition.xyz;
     float3 direction = normalize(uniforms.cameraForward.xyz + uniforms.cameraRight.xyz * viewX + uniforms.cameraUp.xyz * viewY);
     uint triangleCount = (uint)round(uniforms.principalPointAndCounts.z);
+    uint nodeCount = uniforms.acceleration.x;
+    uint rootNodeIndex = uniforms.acceleration.y;
 
     float3 color;
     if (triangleCount == 0) {
         color = preview_background(direction, uniforms);
     } else {
-        PreviewHit hit = preview_intersect_scene(origin, direction, triangles, triangleCount);
+        PreviewHit hit = preview_intersect_scene(
+            origin,
+            direction,
+            triangles,
+            triangleCount,
+            nodes,
+            nodeCount,
+            rootNodeIndex,
+            INFINITY
+        );
         if (hit.didHit) {
-            color = preview_shade(hit, -direction, triangles, lights, uniforms);
+            color = preview_shade(hit, -direction, triangles, nodes, lights, uniforms);
         } else {
             color = preview_background(direction, uniforms);
         }

@@ -9,6 +9,15 @@ struct MetalRealisticPreviewFrame {
     var height: Int
 }
 
+struct GPURealisticPreviewAcceleration {
+    var triangles: [GPURealisticPreviewTriangle]
+    var nodes: [GPURealisticPreviewBVHNode]
+    var rootNodeIndex: UInt32?
+
+    var triangleCount: Int { triangles.count }
+    var nodeCount: Int { nodes.count }
+}
+
 @MainActor
 final class MetalRealisticPreviewPass {
     private let device: MTLDevice
@@ -16,8 +25,11 @@ final class MetalRealisticPreviewPass {
     private var pipeline: MTLComputePipelineState?
     private var outputTextures: [MTLTexture?]
     private var triangleBuffer: MTLBuffer?
+    private var nodeBuffer: MTLBuffer?
     private var triangleBufferKey: RealisticPreviewAccelerationKey?
     private var triangleCount = 0
+    private var nodeCount = 0
+    private var rootNodeIndex = UInt32.max
     private var lightsBuffer: MTLBuffer?
 
     init(device: MTLDevice, maximumDimension: Int = 360, frameSlotCount: Int = 3) {
@@ -37,14 +49,18 @@ final class MetalRealisticPreviewPass {
     func reset() {
         outputTextures = Array(repeating: nil, count: outputTextures.count)
         triangleBuffer = nil
+        nodeBuffer = nil
         triangleBufferKey = nil
         triangleCount = 0
+        nodeCount = 0
+        rootNodeIndex = UInt32.max
         lightsBuffer = nil
     }
 
     var memoryByteCount: Int {
         outputTextures.reduce(0) { $0 + ($1?.allocatedSize ?? 0) }
             + (triangleBuffer?.allocatedSize ?? 0)
+            + (nodeBuffer?.allocatedSize ?? 0)
             + (lightsBuffer?.allocatedSize ?? 0)
     }
 
@@ -67,7 +83,7 @@ final class MetalRealisticPreviewPass {
         updateTrianglesIfNeeded(snapshot: snapshot)
         updateLights(snapshot.lights)
 
-        guard let triangleBuffer, let lightsBuffer else { return nil }
+        guard let triangleBuffer, let nodeBuffer, let lightsBuffer else { return nil }
         var uniforms = makeUniforms(
             snapshot: snapshot,
             width: size.width,
@@ -82,6 +98,7 @@ final class MetalRealisticPreviewPass {
         encoder.setBuffer(triangleBuffer, offset: 0, index: 0)
         encoder.setBuffer(lightsBuffer, offset: 0, index: 1)
         encoder.setBytes(&uniforms, length: MemoryLayout<GPURealisticPreviewUniforms>.stride, index: 2)
+        encoder.setBuffer(nodeBuffer, offset: 0, index: 3)
 
         let threadsWide = pipeline.threadExecutionWidth
         let threadsHigh = max(1, pipeline.maxTotalThreadsPerThreadgroup / max(threadsWide, 1))
@@ -133,12 +150,15 @@ final class MetalRealisticPreviewPass {
 
     private func updateTrianglesIfNeeded(snapshot: SceneRenderSnapshot) {
         let key = RealisticPreviewAccelerationKey(snapshot: snapshot)
-        guard key != triangleBufferKey || triangleBuffer == nil else { return }
+        guard key != triangleBufferKey || triangleBuffer == nil || nodeBuffer == nil else { return }
 
-        let triangles = Self.packTriangles(from: snapshot)
-        triangleCount = triangles.count
+        let acceleration = Self.packAccelerationStructure(from: snapshot)
+        triangleCount = acceleration.triangleCount
+        nodeCount = acceleration.nodeCount
+        rootNodeIndex = acceleration.rootNodeIndex ?? UInt32.max
         triangleBufferKey = key
-        triangleBuffer = makeBuffer(from: triangles.isEmpty ? [GPURealisticPreviewTriangle.empty] : triangles)
+        triangleBuffer = makeBuffer(from: acceleration.triangles.isEmpty ? [GPURealisticPreviewTriangle.empty] : acceleration.triangles)
+        nodeBuffer = makeBuffer(from: acceleration.nodes.isEmpty ? [GPURealisticPreviewBVHNode.empty] : acceleration.nodes)
     }
 
     private func updateLights(_ lights: [RenderLight]) {
@@ -183,7 +203,23 @@ final class MetalRealisticPreviewPass {
             backgroundZenith: background.zenith,
             backgroundHorizon: background.horizon,
             backgroundGround: background.ground,
-            viewOptions: SIMD4<Float>(exposure, Float(toneMappingMode.rawValue), 0, 0)
+            viewOptions: SIMD4<Float>(exposure, Float(toneMappingMode.rawValue), 0, 0),
+            acceleration: SIMD4<UInt32>(UInt32(nodeCount), rootNodeIndex, 0, 0)
+        )
+    }
+
+    static func packAccelerationStructure(
+        from snapshot: SceneRenderSnapshot,
+        leafTriangleLimit: Int = 4
+    ) -> GPURealisticPreviewAcceleration {
+        let accelerationStructure = RenderAccelerationStructure(
+            snapshot: snapshot,
+            leafTriangleLimit: leafTriangleLimit
+        )
+        return GPURealisticPreviewAcceleration(
+            triangles: accelerationStructure.triangles.map(packTriangle),
+            nodes: accelerationStructure.nodes.map(packNode),
+            rootNodeIndex: accelerationStructure.rootNodeIndex.map { UInt32(clamping: $0) }
         )
     }
 
@@ -245,6 +281,39 @@ final class MetalRealisticPreviewPass {
             baseColorAndRoughness: baseColorAndRoughness(for: item.material),
             material: materialOptions(for: item.material)
         ))
+    }
+
+    private static func packTriangle(_ triangle: RenderTriangle) -> GPURealisticPreviewTriangle {
+        GPURealisticPreviewTriangle(
+            v0: SIMD4<Float>(triangle.v0.x, triangle.v0.y, triangle.v0.z, 0),
+            v1: SIMD4<Float>(triangle.v1.x, triangle.v1.y, triangle.v1.z, 0),
+            v2: SIMD4<Float>(triangle.v2.x, triangle.v2.y, triangle.v2.z, 0),
+            normalAndLighting: SIMD4<Float>(
+                triangle.normal.x,
+                triangle.normal.y,
+                triangle.normal.z,
+                lightingEnabled(for: triangle.material) ? 1 : 0
+            ),
+            baseColorAndRoughness: baseColorAndRoughness(for: triangle.material),
+            material: materialOptions(for: triangle.material)
+        )
+    }
+
+    private static func packNode(_ node: RenderAccelerationNode) -> GPURealisticPreviewBVHNode {
+        GPURealisticPreviewBVHNode(
+            boundsMin: SIMD4<Float>(node.bounds.min.x, node.bounds.min.y, node.bounds.min.z, 0),
+            boundsMax: SIMD4<Float>(node.bounds.max.x, node.bounds.max.y, node.bounds.max.z, 0),
+            data: SIMD4<UInt32>(
+                packedNodeIndex(node.leftChildIndex),
+                packedNodeIndex(node.rightChildIndex),
+                UInt32(clamping: node.triangleStart),
+                UInt32(clamping: node.triangleCount)
+            )
+        )
+    }
+
+    private static func packedNodeIndex(_ index: Int?) -> UInt32 {
+        index.map { UInt32(clamping: $0) } ?? UInt32.max
     }
 
     static func packLights(_ lights: [RenderLight]) -> [GPULight] {
@@ -357,6 +426,14 @@ final class MetalRealisticPreviewPass {
             )
         }
     }
+}
+
+private extension GPURealisticPreviewBVHNode {
+    static let empty = GPURealisticPreviewBVHNode(
+        boundsMin: .zero,
+        boundsMax: .zero,
+        data: SIMD4<UInt32>(UInt32.max, UInt32.max, 0, 0)
+    )
 }
 
 private extension GPURealisticPreviewTriangle {

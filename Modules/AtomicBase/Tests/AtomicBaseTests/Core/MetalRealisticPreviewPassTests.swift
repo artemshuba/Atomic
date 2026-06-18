@@ -22,6 +22,49 @@ final class MetalRealisticPreviewPassTests: XCTestCase {
     }
 
     @MainActor
+    func testPackAccelerationStructureBuildsBVHNodesAndOrderedTriangles() throws {
+        let snapshot = try makeMultiTriangleSnapshot()
+
+        let acceleration = MetalRealisticPreviewPass.packAccelerationStructure(
+            from: snapshot,
+            leafTriangleLimit: 1
+        )
+
+        XCTAssertEqual(acceleration.triangles.count, 5)
+        XCTAssertGreaterThan(acceleration.nodes.count, 1)
+        let rootIndex = try XCTUnwrap(acceleration.rootNodeIndex)
+        XCTAssertLessThan(Int(rootIndex), acceleration.nodes.count)
+
+        let root = acceleration.nodes[Int(rootIndex)]
+        XCTAssertEqual(root.data.w, 0)
+        XCTAssertLessThan(root.data.x, UInt32(acceleration.nodes.count))
+        XCTAssertLessThan(root.data.y, UInt32(acceleration.nodes.count))
+
+        let leaves = acceleration.nodes.filter { $0.data.w > 0 }
+        XCTAssertEqual(leaves.reduce(UInt32(0)) { $0 + $1.data.w }, UInt32(acceleration.triangles.count))
+        for leaf in leaves {
+            XCTAssertLessThanOrEqual(Int(leaf.data.z + leaf.data.w), acceleration.triangles.count)
+            XCTAssertEqual(leaf.data.x, UInt32.max)
+            XCTAssertEqual(leaf.data.y, UInt32.max)
+        }
+    }
+
+    @MainActor
+    func testPackAccelerationStructureHandlesEmptyScenes() throws {
+        let scene = Scene(environment: SceneEnvironment(background: .color(Vector3(0, 0, 0), colorEncoding: .linear)))
+        let cameraNode = scene.addCamera(position: Vector3(0, 0, 8), lookAt: Vector3(0, 0, 0), fov: 45, far: 20)
+        let camera = try XCTUnwrap(cameraNode.getComponent(CameraComponent.self))
+
+        let acceleration = MetalRealisticPreviewPass.packAccelerationStructure(
+            from: SceneRenderSnapshot.make(scene: scene, camera: camera)
+        )
+
+        XCTAssertTrue(acceleration.triangles.isEmpty)
+        XCTAssertTrue(acceleration.nodes.isEmpty)
+        XCTAssertNil(acceleration.rootNodeIndex)
+    }
+
+    @MainActor
     func testPackLightsClampsToShaderBudgetAndEncodesTypes() {
         let lights = [
             RenderLight(type: .directional, position: .zero, direction: Vector3(0, -1, 0), color: Vector3(1, 0.9, 0.8), intensity: 3, range: 10, castsShadows: true),
@@ -48,6 +91,26 @@ final class MetalRealisticPreviewPassTests: XCTestCase {
         XCTAssertEqual(packed[2].shadowData.x, 1)
         XCTAssertEqual(packed[3].positionAndType.w, 3)
         XCTAssertNotEqual(packed[7].positionAndType, SIMD4<Float>(9, 9, 9, 2))
+    }
+
+    @MainActor
+    private func makeMultiTriangleSnapshot() throws -> SceneRenderSnapshot {
+        let scene = Scene(environment: SceneEnvironment(background: .color(Vector3(0, 0, 0), colorEncoding: .linear)))
+        let cameraNode = scene.addCamera(position: Vector3(0, 0, 12), lookAt: Vector3(0, 0, 0), fov: 45, far: 30)
+        let camera = try XCTUnwrap(cameraNode.getComponent(CameraComponent.self))
+        var vertices: [Vertex] = []
+        for index in 0..<5 {
+            let x = Float(index) * 2
+            vertices.append(Vertex(position: Vector3(x, 0, 0), color: Vector3(1, 1, 1)))
+            vertices.append(Vertex(position: Vector3(x + 1, 0, 0), color: Vector3(1, 1, 1)))
+            vertices.append(Vertex(position: Vector3(x, 1, 0), color: Vector3(1, 1, 1)))
+        }
+        scene.addMesh(
+            name: "Triangles",
+            mesh: Mesh(vertices: vertices),
+            material: BasicMaterial(color: Vector3(0.8, 0.8, 0.8), colorEncoding: .linear)
+        )
+        return SceneRenderSnapshot.make(scene: scene, camera: camera)
     }
 
     @MainActor
