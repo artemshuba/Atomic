@@ -29,7 +29,7 @@ public final class MetalRenderer: @MainActor Renderer {
             let sanitizedDimension = max(32, newValue)
             guard sanitizedDimension != realisticPreviewMaximumDimensionStorage else { return }
             realisticPreviewMaximumDimensionStorage = sanitizedDimension
-            realisticPreviewPass.setMaximumDimension(sanitizedDimension)
+            realisticPreviewCoordinator.setMaximumDimension(sanitizedDimension)
         }
     }
     public var debugViewMode: RendererDebugViewMode
@@ -123,12 +123,7 @@ public final class MetalRenderer: @MainActor Renderer {
     private let environmentIBLPass: MetalEnvironmentIBLPass
     private var environmentSourceURL: URL?
     private var environmentSourceTextureIdentifier: ObjectIdentifier?
-    private let realisticPreviewPass: MetalRealisticPreviewPass
-    private let realisticPreviewWorker = RealisticPreviewWorker(renderer: FirstHitPreviewRenderer(maximumDimension: 360))
-    private var realisticPreviewTextures: [MTLTexture?] = Array(repeating: nil, count: MetalRenderer.maxFramesInFlight)
-    private var realisticPreviewTextureWriteIndex = 0
-    private var realisticPreviewDisplayedTexture: MTLTexture?
-    private var realisticPreviewUploadedFrameKey: RealisticPreviewUploadedFrameKey?
+    private let realisticPreviewCoordinator: MetalRealisticPreviewCoordinator
     private var frameTiming = MetalFrameTiming()
     private let gpuFrameTime = MetalGPUFrameTimeStore()
     
@@ -168,7 +163,7 @@ public final class MetalRenderer: @MainActor Renderer {
         self.selectionWirePass = MetalSelectionWirePass(device: device)
         self.viewportOverlayPass = MetalViewportOverlayPass(device: device, frameSlotCount: Self.maxFramesInFlight)
         self.environmentIBLPass = MetalEnvironmentIBLPass(device: device)
-        self.realisticPreviewPass = MetalRealisticPreviewPass(
+        self.realisticPreviewCoordinator = MetalRealisticPreviewCoordinator(
             device: device,
             maximumDimension: realisticPreviewMaximumDimension,
             frameSlotCount: Self.maxFramesInFlight
@@ -224,7 +219,7 @@ public final class MetalRenderer: @MainActor Renderer {
         try pointShadowPass.configure(library: lib)
         try spotShadowPass.configure(library: lib)
         try environmentIBLPass.configure(library: lib)
-        try realisticPreviewPass.configure(library: lib)
+        try realisticPreviewCoordinator.configure(library: lib)
         shadowPass.updateMapSize(shadowSettings.mapSize, cascadeCount: shadowSettings.cascadeCount)
         return lib
     }
@@ -270,12 +265,7 @@ public final class MetalRenderer: @MainActor Renderer {
 
     public func clearResourceCache() {
         resourceCache.clear()
-        realisticPreviewPass.reset()
-        realisticPreviewWorker.reset()
-        realisticPreviewTextures = Array(repeating: nil, count: MetalRenderer.maxFramesInFlight)
-        realisticPreviewTextureWriteIndex = 0
-        realisticPreviewDisplayedTexture = nil
-        realisticPreviewUploadedFrameKey = nil
+        realisticPreviewCoordinator.reset()
         selectionWirePass.clearCache()
         stats.meshBufferCacheCount = 0
         stats.meshBufferMemoryByteCount = 0
@@ -366,11 +356,11 @@ public final class MetalRenderer: @MainActor Renderer {
                 + selectionWirePass.memoryByteCount
             frameStats.textureResourceCacheCount = resourceCache.textureResourceCacheCount
             frameStats.textureResourceMemoryByteCount = resourceCache.textureResourceMemoryByteCount()
-            let realisticPreviewMemory = realisticPreviewPass.transientMemory
+            let realisticPreviewMemory = realisticPreviewCoordinator.transientMemory
             let transientMemory = RendererTransientMemoryStats(
                 shadowByteCount: shadowPass.depthTexture?.allocatedSize ?? 0,
                 selectionByteCount: selectionOutlinePass.memoryByteCount,
-                cpuRealisticPreviewTextureByteCount: realisticPreviewTextureMemoryByteCount,
+                cpuRealisticPreviewTextureByteCount: realisticPreviewCoordinator.cpuTextureMemoryByteCount,
                 realisticPreviewOutputTextureByteCount: realisticPreviewMemory.realisticPreviewOutputTextureByteCount,
                 realisticPreviewAttributeTextureByteCount: realisticPreviewMemory.realisticPreviewAttributeTextureByteCount,
                 realisticPreviewAccumulationTextureByteCount: realisticPreviewMemory.realisticPreviewAccumulationTextureByteCount,
@@ -627,8 +617,8 @@ public final class MetalRenderer: @MainActor Renderer {
         let snapshot = SceneRenderSnapshot(submission: submission, camera: camera)
         let backend = realisticPreviewBackend
         let gpuPreviewFrame: MetalRealisticPreviewFrame?
-        if shouldUseGPURealisticPreview(for: backend) {
-            gpuPreviewFrame = realisticPreviewPass.render(
+        if realisticPreviewCoordinator.shouldUseGPU(for: backend) {
+            gpuPreviewFrame = realisticPreviewCoordinator.renderGPUFrame(
                 snapshot: snapshot,
                 requestedWidth: requestedWidth,
                 requestedHeight: requestedHeight,
@@ -644,14 +634,12 @@ public final class MetalRenderer: @MainActor Renderer {
         }
 
         let cpuPreviewFrame: RealisticPreviewWorker.CompletedFrame?
-        if shouldUseCPURealisticPreview(for: backend, gpuFrame: gpuPreviewFrame) {
-            let requestKey = realisticPreviewWorker.request(
+        if realisticPreviewCoordinator.shouldUseCPU(for: backend, gpuFrame: gpuPreviewFrame) {
+            cpuPreviewFrame = realisticPreviewCoordinator.requestCPUFrame(
                 snapshot: snapshot,
                 requestedWidth: requestedWidth,
                 requestedHeight: requestedHeight
             )
-            cpuPreviewFrame = realisticPreviewWorker.completedFrame(for: requestKey)
-                ?? realisticPreviewWorker.latestCompletedFrame()
         } else {
             cpuPreviewFrame = nil
         }
@@ -663,7 +651,7 @@ public final class MetalRenderer: @MainActor Renderer {
             sourceTexture = gpuPreviewFrame.texture
             sourceWidth = gpuPreviewFrame.width
             sourceHeight = gpuPreviewFrame.height
-        } else if let cpuPreviewFrame, let texture = updateRealisticPreviewTexture(with: cpuPreviewFrame) {
+        } else if let cpuPreviewFrame, let texture = realisticPreviewCoordinator.displayTexture(for: cpuPreviewFrame) {
             sourceTexture = texture
             sourceWidth = cpuPreviewFrame.image.width
             sourceHeight = cpuPreviewFrame.image.height
@@ -707,70 +695,6 @@ public final class MetalRenderer: @MainActor Renderer {
         stats.frameStatus = .rendered
         cmd.present(drawable)
         cmd.commit()
-    }
-
-    private var realisticPreviewTextureMemoryByteCount: Int {
-        realisticPreviewTextures.reduce(0) { $0 + ($1?.allocatedSize ?? 0) }
-    }
-
-    private func shouldUseGPURealisticPreview(for backend: RealisticPreviewBackendKind) -> Bool {
-        switch backend {
-        case .automatic, .gpuCompute:
-            return true
-        case .cpuBVH, .metalRT:
-            return false
-        }
-    }
-
-    private func shouldUseCPURealisticPreview(
-        for backend: RealisticPreviewBackendKind,
-        gpuFrame: MetalRealisticPreviewFrame?
-    ) -> Bool {
-        switch backend {
-        case .cpuBVH, .metalRT:
-            return true
-        case .automatic, .gpuCompute:
-            return gpuFrame == nil
-        }
-    }
-
-    private func updateRealisticPreviewTexture(with frame: RealisticPreviewWorker.CompletedFrame) -> MTLTexture? {
-        let uploadKey = RealisticPreviewUploadedFrameKey(frame: frame)
-        if uploadKey == realisticPreviewUploadedFrameKey, let realisticPreviewDisplayedTexture {
-            return realisticPreviewDisplayedTexture
-        }
-
-        let image = frame.image
-        let textureIndex = realisticPreviewTextureWriteIndex
-        realisticPreviewTextureWriteIndex = (realisticPreviewTextureWriteIndex + 1) % realisticPreviewTextures.count
-        let needsNewTexture = realisticPreviewTextures[textureIndex]?.width != image.width
-            || realisticPreviewTextures[textureIndex]?.height != image.height
-            || realisticPreviewTextures[textureIndex]?.pixelFormat != .rgba8Unorm_srgb
-        if needsNewTexture {
-            let descriptor = MTLTextureDescriptor.texture2DDescriptor(
-                pixelFormat: .rgba8Unorm_srgb,
-                width: image.width,
-                height: image.height,
-                mipmapped: false
-            )
-            descriptor.storageMode = .shared
-            descriptor.usage = [.shaderRead]
-            realisticPreviewTextures[textureIndex] = device.makeTexture(descriptor: descriptor)
-        }
-
-        guard let texture = realisticPreviewTextures[textureIndex] else { return nil }
-        image.rgba8Pixels.withUnsafeBytes { bytes in
-            guard let baseAddress = bytes.baseAddress else { return }
-            texture.replace(
-                region: MTLRegionMake2D(0, 0, image.width, image.height),
-                mipmapLevel: 0,
-                withBytes: baseAddress,
-                bytesPerRow: image.width * 4
-            )
-        }
-        realisticPreviewDisplayedTexture = texture
-        realisticPreviewUploadedFrameKey = uploadKey
-        return texture
     }
 
     public func renderImage(scene: Scene, camera cameraNode: Node, size: CGSize, supersampleFactor: Int) -> RenderedImage? {
@@ -1069,15 +993,4 @@ public final class MetalRenderer: @MainActor Renderer {
         )
     }
 
-}
-
-
-private struct RealisticPreviewUploadedFrameKey: Equatable {
-    var requestKey: RealisticPreviewRequestKey
-    var sampleCount: Int
-
-    init(frame: RealisticPreviewWorker.CompletedFrame) {
-        self.requestKey = frame.key
-        self.sampleCount = frame.sampleCount
-    }
 }
