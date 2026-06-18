@@ -4,34 +4,33 @@
 import PackageDescription
 
 let package = Package(
-    name: "AtomicBase",
+    name: "Atomic",
     platforms: [
         .macOS(.v27)
     ],
     products: [
-        // Products define the executables and libraries a package produces, making them visible to other packages.
         .library(
             name: "AtomicBase",
             targets: ["AtomicBase"]
-        ),
+        )
     ],
     targets: [
-        // Targets are the basic building blocks of a package, defining a module or a test suite.
-        // Targets can depend on other targets in this package and products from dependencies.
         .target(
             name: "AtomicBase",
-            path: "Sources",
+            path: "Modules/AtomicBase/Sources",
             resources: [
                 .process("Metal/Shaders.metal"),
                 .process("Metal/Environment.metal"),
                 .process("Metal/EditorOverlays.metal"),
                 .process("Metal/Sky.metal"),
-                .process("Metal/Shadows.metal")
+                .process("Metal/Shadows.metal"),
+                .process("Metal/RealisticPreview.metal")
             ]
         ),
         .testTarget(
             name: "AtomicBaseTests",
             dependencies: ["AtomicBase"],
+            path: "Modules/AtomicBase/Tests/AtomicBaseTests",
             resources: [
                 .process("Resources")
             ]
