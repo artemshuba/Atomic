@@ -81,6 +81,25 @@ final class RenderAccelerationStructureTests: XCTestCase {
     }
 
     @MainActor
+    func testFirstHitPreviewRendererSamplesAmbientOcclusionTexture() throws {
+        let occludedTextureURL = try makeSolidTexture(red: 0, green: 0, blue: 0)
+        let unoccluded = try ambientOnlyFloorPixel(material: TextureMaterial(
+            color: Vector3(1, 1, 1),
+            colorEncoding: .linear
+        ))
+        let occluded = try ambientOnlyFloorPixel(material: TextureMaterial(
+            color: Vector3(1, 1, 1),
+            colorEncoding: .linear,
+            ambientOcclusionTexture: .file(occludedTextureURL, colorEncoding: .linear),
+            textureFactors: MaterialTextureFactors(ambientOcclusionStrength: 1)
+        ))
+
+        XCTAssertGreaterThan(Int(unoccluded.red), Int(occluded.red) + 80)
+        XCTAssertGreaterThan(Int(unoccluded.green), Int(occluded.green) + 80)
+        XCTAssertGreaterThan(Int(unoccluded.blue), Int(occluded.blue) + 80)
+    }
+
+    @MainActor
     func testFirstHitPreviewRendererDownscalesLargeRequests() throws {
         let scene = Scene()
         let cameraNode = scene.addCamera(position: Vector3(0, 0, 5), lookAt: Vector3(0, 0, 0), fov: 60, far: 20)
@@ -448,6 +467,24 @@ final class RenderAccelerationStructureTests: XCTestCase {
             green: image.rgba8Pixels[center + 1],
             blue: image.rgba8Pixels[center + 2]
         )
+    }
+
+    @MainActor
+    private func ambientOnlyFloorPixel(material: Material) throws -> (red: UInt8, green: UInt8, blue: UInt8) {
+        let scene = Scene(environment: SceneEnvironment(
+            background: .color(Vector3(0, 0, 0), colorEncoding: .linear),
+            ambientLight: Vector3(1, 1, 1)
+        ))
+        let cameraNode = scene.addCamera(position: Vector3(0, 3, 4), lookAt: .zero, fov: 45, far: 20)
+        let camera = try XCTUnwrap(cameraNode.getComponent(CameraComponent.self))
+        scene.addMesh(name: "Ambient Floor", mesh: Primitives.plane(width: 4, depth: 4), material: material)
+        let snapshot = SceneRenderSnapshot.make(scene: scene, camera: camera)
+        let image = FirstHitPreviewRenderer(
+            maximumDimension: 64,
+            directionalLightAngularRadiusRadians: 0,
+            indirectDiffuseBounceIntensity: 0
+        ).render(snapshot: snapshot, requestedWidth: 64, requestedHeight: 64)
+        return centerPixel(in: image)
     }
 
     private enum SpecularSampleMode {

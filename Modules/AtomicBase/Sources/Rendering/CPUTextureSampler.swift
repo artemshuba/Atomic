@@ -31,19 +31,43 @@ struct CPUTextureSampler: Sendable {
     init(snapshot: SceneRenderSnapshot) {
         var images: [TextureReference: Image] = [:]
         for item in snapshot.items {
-            guard case .texture(let material) = item.material,
-                  let reference = material.diffuseTexture,
-                  images[reference] == nil,
-                  let image = Self.loadImage(reference: reference) else {
-                continue
+            guard case .texture(let material) = item.material else { continue }
+            for reference in Self.textureReferences(from: material) where images[reference] == nil {
+                guard let image = Self.loadImage(reference: reference) else { continue }
+                images[reference] = image
             }
-            images[reference] = image
         }
         self.images = images
     }
 
-    func sampleDiffuse(reference: TextureReference, uv: Vector2) -> Vector3? {
+    func sample(reference: TextureReference, uv: Vector2) -> Vector3? {
         images[reference]?.sample(uv: uv)
+    }
+
+    func sampleDiffuse(reference: TextureReference, uv: Vector2) -> Vector3? {
+        sample(reference: reference, uv: uv)
+    }
+
+    func sampleScalar(reference: TextureReference, uv: Vector2, channel: Int = 0) -> Float? {
+        guard let color = sample(reference: reference, uv: uv) else { return nil }
+        switch channel {
+        case 1: return color.y
+        case 2: return color.z
+        default: return color.x
+        }
+    }
+
+    private static func textureReferences(from material: RenderTextureMaterialSnapshot) -> [TextureReference] {
+        [
+            material.diffuseTexture,
+            material.specularTexture,
+            material.normalTexture,
+            material.roughnessTexture,
+            material.metallicTexture,
+            material.ambientOcclusionTexture,
+            material.occlusionRoughnessMetallicTexture,
+            material.displacementTexture
+        ].compactMap { $0 }
     }
 
     private static func loadImage(reference: TextureReference) -> Image? {

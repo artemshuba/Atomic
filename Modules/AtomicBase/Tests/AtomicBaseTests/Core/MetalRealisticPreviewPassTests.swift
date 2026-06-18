@@ -20,6 +20,9 @@ final class MetalRealisticPreviewPassTests: XCTestCase {
         XCTAssertEqual(triangle.normalAndLighting.w, 0)
         XCTAssertEqual(triangle.baseColorAndRoughness, SIMD4<Float>(0.2, 0.3, 0.4, 0.25))
         XCTAssertEqual(triangle.material, SIMD4<Float>(0.5, 0.7, 0, -1))
+        XCTAssertEqual(triangle.textureSlots, SIMD4<Float>(repeating: -1))
+        XCTAssertEqual(triangle.textureSlots2, SIMD4<Float>(repeating: -1))
+        XCTAssertEqual(triangle.textureFactors, SIMD4<Float>(1, 1, 1, 0))
     }
 
     @MainActor
@@ -75,16 +78,65 @@ final class MetalRealisticPreviewPassTests: XCTestCase {
             from: SceneRenderSnapshot.make(scene: scene, camera: camera)
         )
 
-        XCTAssertEqual(acceleration.diffuseTextureReferences, [textureReference])
+        XCTAssertEqual(acceleration.textureReferences, [textureReference])
         let triangle = try XCTUnwrap(acceleration.triangles.first)
         XCTAssertEqual(triangle.material.w, 0)
         XCTAssertEqual(triangle.uv2AndTexture.z, 0)
+        XCTAssertEqual(triangle.textureSlots, SIMD4<Float>(0, -1, -1, -1))
+        XCTAssertEqual(triangle.textureSlots2, SIMD4<Float>(repeating: -1))
         XCTAssertEqual(triangle.uv0uv1.x, 0.1, accuracy: 0.0001)
         XCTAssertEqual(triangle.uv0uv1.y, 0.2, accuracy: 0.0001)
         XCTAssertEqual(triangle.uv0uv1.z, 2.1, accuracy: 0.0001)
         XCTAssertEqual(triangle.uv0uv1.w, 0.2, accuracy: 0.0001)
         XCTAssertEqual(triangle.uv2AndTexture.x, 0.1, accuracy: 0.0001)
         XCTAssertEqual(triangle.uv2AndTexture.y, 3.2, accuracy: 0.0001)
+    }
+
+    @MainActor
+    func testPackAccelerationStructureAssignsDataTextureSlotsAndFactors() throws {
+        let diffuse = TextureReference.file(URL(fileURLWithPath: "/tmp/rt-diffuse.png"), colorEncoding: .sRGB)
+        let roughness = TextureReference.file(URL(fileURLWithPath: "/tmp/rt-roughness.png"), colorEncoding: .linear)
+        let metallic = TextureReference.file(URL(fileURLWithPath: "/tmp/rt-metallic.png"), colorEncoding: .linear)
+        let ambientOcclusion = TextureReference.file(URL(fileURLWithPath: "/tmp/rt-ao.png"), colorEncoding: .linear)
+        let orm = TextureReference.file(URL(fileURLWithPath: "/tmp/rt-orm.png"), colorEncoding: .linear)
+        let scene = Scene(environment: SceneEnvironment(background: .color(Vector3(0, 0, 0), colorEncoding: .linear)))
+        let cameraNode = scene.addCamera(position: Vector3(0, 0, 5), lookAt: Vector3(0, 0, 0), fov: 45, far: 20)
+        let camera = try XCTUnwrap(cameraNode.getComponent(CameraComponent.self))
+        let mesh = Mesh(vertices: [
+            Vertex(position: Vector3(0, 0, 0), color: Vector3(1, 1, 1), uv: Vector2(0, 0)),
+            Vertex(position: Vector3(1, 0, 0), color: Vector3(1, 1, 1), uv: Vector2(1, 0)),
+            Vertex(position: Vector3(0, 1, 0), color: Vector3(1, 1, 1), uv: Vector2(0, 1))
+        ])
+        scene.addMesh(
+            name: "Textured",
+            mesh: mesh,
+            material: TextureMaterial(
+                diffuse: diffuse,
+                roughnessTexture: roughness,
+                metallicTexture: metallic,
+                ambientOcclusionTexture: ambientOcclusion,
+                occlusionRoughnessMetallicTexture: orm,
+                textureFactors: MaterialTextureFactors(
+                    roughness: 0.7,
+                    metallic: 0.6,
+                    ambientOcclusionStrength: 0.5,
+                    displacementScale: 0.04
+                )
+            )
+        )
+
+        let acceleration = MetalRealisticPreviewPass.packAccelerationStructure(
+            from: SceneRenderSnapshot.make(scene: scene, camera: camera)
+        )
+
+        XCTAssertEqual(acceleration.textureReferences, [diffuse, roughness, metallic, ambientOcclusion, orm])
+        let triangle = try XCTUnwrap(acceleration.triangles.first)
+        XCTAssertEqual(triangle.textureSlots, SIMD4<Float>(0, 1, 2, 3))
+        XCTAssertEqual(triangle.textureSlots2.x, 4)
+        XCTAssertEqual(triangle.textureSlots2.y, -1)
+        XCTAssertEqual(triangle.textureSlots2.z, -1)
+        XCTAssertEqual(triangle.textureSlots2.w, -1)
+        XCTAssertEqual(triangle.textureFactors, SIMD4<Float>(0.7, 0.6, 0.5, 0.04))
     }
 
     @MainActor

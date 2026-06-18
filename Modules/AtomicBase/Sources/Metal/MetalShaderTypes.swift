@@ -114,8 +114,14 @@ struct GPURealisticPreviewTriangle {
     var material: SIMD4<Float>
     /// xy = vertex 0 uv, zw = vertex 1 uv.
     var uv0uv1: SIMD4<Float>
-    /// xy = vertex 2 uv, z = diffuse texture slot (-1 if none), w = reserved.
+    /// xy = vertex 2 uv, z = legacy diffuse texture slot for compatibility, w = reserved.
     var uv2AndTexture: SIMD4<Float>
+    /// x=diffuse, y=roughness, z=metallic, w=ambient-occlusion texture slot (-1 if absent).
+    var textureSlots: SIMD4<Float>
+    /// x=packed ORM, y=specular, z=normal, w=displacement texture slot (-1 if absent).
+    var textureSlots2: SIMD4<Float>
+    /// x=roughness factor, y=metallic factor, z=AO strength, w=displacement scale.
+    var textureFactors: SIMD4<Float>
 }
 
 struct GPURealisticPreviewBVHNode {

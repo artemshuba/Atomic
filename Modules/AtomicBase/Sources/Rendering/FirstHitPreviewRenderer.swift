@@ -52,6 +52,7 @@ public struct FirstHitPreviewRenderer: Sendable {
         var roughness: Float
         var metallic: Float
         var specularStrength: Float
+        var ambientOcclusion: Float
         var lightingEnabled: Bool
         var isEmissive: Bool
     }
@@ -377,7 +378,7 @@ public struct FirstHitPreviewRenderer: Sendable {
         }
 
         let viewDirection = (snapshot.camera.position - hit.position).normalized()
-        var color = componentMultiply(material.baseColor, clampedNonNegative(snapshot.ambientLight))
+        var color = componentMultiply(material.baseColor, clampedNonNegative(snapshot.ambientLight)) * material.ambientOcclusion
         color = color + directLighting(
             hit: hit,
             material: material,
@@ -494,7 +495,7 @@ public struct FirstHitPreviewRenderer: Sendable {
             pixelIndex: pixelIndex &* 31 &+ 17
         )
         let diffuseBaseColor = material.baseColor * (1 - material.metallic)
-        return componentMultiply(diffuseBaseColor, bounceDirect) * indirectDiffuseBounceIntensity
+        return componentMultiply(diffuseBaseColor, bounceDirect) * indirectDiffuseBounceIntensity * material.ambientOcclusion
     }
 
     private func directSpecular(
@@ -723,6 +724,7 @@ public struct FirstHitPreviewRenderer: Sendable {
                 roughness: material.surface.roughness,
                 metallic: material.surface.metallic,
                 specularStrength: material.surface.specularStrength,
+                ambientOcclusion: 1,
                 lightingEnabled: material.lightingEnabled,
                 isEmissive: material.isEmissive
             )
@@ -732,18 +734,19 @@ public struct FirstHitPreviewRenderer: Sendable {
                 roughness: material.surface.roughness,
                 metallic: material.surface.metallic,
                 specularStrength: material.surface.specularStrength,
+                ambientOcclusion: 1,
                 lightingEnabled: material.lightingEnabled,
                 isEmissive: false
             )
         case .texture(let material):
-            let baseColor = material.diffuseTexture.flatMap {
-                textureSampler.sampleDiffuse(reference: $0, uv: uv)
-            } ?? material.surface.colorEncoding.decodeToLinear(material.surface.baseColor)
+            let baseColor = textureBaseColor(material: material, uv: uv, textureSampler: textureSampler)
+            let materialMaps = sampledMaterialMaps(material: material, uv: uv, textureSampler: textureSampler)
             return PreviewMaterialProperties(
                 baseColor: baseColor,
-                roughness: material.surface.roughness,
-                metallic: material.surface.metallic,
+                roughness: materialMaps.roughness,
+                metallic: materialMaps.metallic,
                 specularStrength: material.surface.specularStrength,
+                ambientOcclusion: materialMaps.ambientOcclusion,
                 lightingEnabled: material.lightingEnabled,
                 isEmissive: false
             )
@@ -753,10 +756,56 @@ public struct FirstHitPreviewRenderer: Sendable {
                 roughness: 0.5,
                 metallic: 0,
                 specularStrength: 0.5,
+                ambientOcclusion: 1,
                 lightingEnabled: true,
                 isEmissive: false
             )
         }
+    }
+
+    private func textureBaseColor(
+        material: RenderTextureMaterialSnapshot,
+        uv: Vector2,
+        textureSampler: CPUTextureSampler
+    ) -> Vector3 {
+        let tint = material.surface.colorEncoding.decodeToLinear(material.surface.baseColor)
+        guard let diffuseTexture = material.diffuseTexture,
+              let sample = textureSampler.sampleDiffuse(reference: diffuseTexture, uv: uv) else {
+            return tint
+        }
+        return componentMultiply(tint, sample)
+    }
+
+    private func sampledMaterialMaps(
+        material: RenderTextureMaterialSnapshot,
+        uv: Vector2,
+        textureSampler: CPUTextureSampler
+    ) -> (roughness: Float, metallic: Float, ambientOcclusion: Float) {
+        let factors = material.textureFactors
+        var roughness = material.surface.roughness
+        var metallic = material.surface.metallic
+        var ambientOcclusion: Float = 1
+
+        if let reference = material.occlusionRoughnessMetallicTexture,
+           let orm = textureSampler.sample(reference: reference, uv: uv) {
+            ambientOcclusion = (1 + (max(0, min(1, orm.x)) - 1) * factors.ambientOcclusionStrength)
+            roughness = max(SurfaceProperties.minimumRoughness, min(1, orm.y * max(0, factors.roughness)))
+            metallic = max(0, min(1, orm.z * max(0, factors.metallic)))
+        }
+        if let reference = material.roughnessTexture,
+           let sampled = textureSampler.sampleScalar(reference: reference, uv: uv) {
+            roughness = max(SurfaceProperties.minimumRoughness, min(1, sampled * max(0, factors.roughness)))
+        }
+        if let reference = material.metallicTexture,
+           let sampled = textureSampler.sampleScalar(reference: reference, uv: uv) {
+            metallic = max(0, min(1, sampled * max(0, factors.metallic)))
+        }
+        if let reference = material.ambientOcclusionTexture,
+           let sampled = textureSampler.sampleScalar(reference: reference, uv: uv) {
+            ambientOcclusion = (1 + (max(0, min(1, sampled)) - 1) * factors.ambientOcclusionStrength)
+        }
+
+        return (roughness, metallic, ambientOcclusion)
     }
 
     private func backgroundColor(direction: Vector3, environment: SceneEnvironment) -> Vector3 {
