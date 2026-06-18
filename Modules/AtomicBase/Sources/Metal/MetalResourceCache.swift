@@ -59,6 +59,20 @@ final class MetalResourceCache {
         return texture
     }
 
+    func pruneTextureResourceCache(retaining activeTextureReferences: Set<TextureReference>, stats: inout RendererStats) {
+        let staleReferences = textureResourceCache.keys.filter { !activeTextureReferences.contains($0) }
+        guard !staleReferences.isEmpty else {
+            failedTextureReferences = failedTextureReferences.filter { activeTextureReferences.contains($0) }
+            return
+        }
+
+        for reference in staleReferences {
+            textureResourceCache.removeValue(forKey: reference)
+        }
+        failedTextureReferences = failedTextureReferences.filter { activeTextureReferences.contains($0) }
+        stats.texturePruneCount += staleReferences.count
+    }
+
     func buffers(for mesh: Mesh, stats: inout RendererStats) -> GPUMeshBuffers? {
         if let cached = meshBufferCache[mesh.id], cached.contentVersion == mesh.contentVersion {
             stats.meshCacheHitCount += 1

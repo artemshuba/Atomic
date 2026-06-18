@@ -283,6 +283,11 @@ public final class MetalRenderer: @MainActor Renderer {
         stats.meshBufferMemoryByteCount = 0
         stats.textureResourceCacheCount = 0
         stats.textureResourceMemoryByteCount = 0
+        stats.texturePruneCount = 0
+        stats.transientRenderMemoryByteCount = 0
+        stats.realisticPreviewWidth = 0
+        stats.realisticPreviewHeight = 0
+        stats.realisticPreviewSampleCount = 0
     }
 
     public func render(scene: Scene) {
@@ -306,12 +311,11 @@ public final class MetalRenderer: @MainActor Renderer {
             frameStats.meshBufferMemoryByteCount = resourceCache.meshBufferMemoryByteCount
                 + selectionWirePass.memoryByteCount
             frameStats.textureResourceCacheCount = resourceCache.textureResourceCacheCount
-            frameStats.textureResourceMemoryByteCount = resourceCache.textureResourceMemoryByteCount(
-                additionalByteCount: (shadowPass.depthTexture?.allocatedSize ?? 0)
-                    + selectionOutlinePass.memoryByteCount
-                    + realisticPreviewTextureMemoryByteCount
-                    + realisticPreviewPass.memoryByteCount
-            )
+            frameStats.textureResourceMemoryByteCount = resourceCache.textureResourceMemoryByteCount()
+            frameStats.transientRenderMemoryByteCount = (shadowPass.depthTexture?.allocatedSize ?? 0)
+                + selectionOutlinePass.memoryByteCount
+                + realisticPreviewTextureMemoryByteCount
+                + realisticPreviewPass.memoryByteCount
             stats = frameStats
         }
 
@@ -489,6 +493,7 @@ public final class MetalRenderer: @MainActor Renderer {
         }
 
         resourceCache.pruneMeshBufferCache(retaining: submission.activeMeshIDs)
+        resourceCache.pruneTextureResourceCache(retaining: submission.activeTextureReferences, stats: &frameStats)
         selectionWirePass.pruneBufferCache(retaining: submission.activeMeshIDs)
 
         frameStats.didRenderFrame = true
@@ -599,6 +604,7 @@ public final class MetalRenderer: @MainActor Renderer {
 
         stats.drawnVertexCount = submission.sceneVertexCount
         stats.drawnTriangleCount = submission.sceneTriangleCount
+        resourceCache.pruneTextureResourceCache(retaining: submission.activeTextureReferences, stats: &stats)
         stats.didRenderFrame = true
         stats.frameStatus = .rendered
         cmd.present(drawable)

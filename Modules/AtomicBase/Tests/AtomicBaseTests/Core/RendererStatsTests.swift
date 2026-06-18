@@ -221,8 +221,13 @@ final class RendererStatsTests: XCTestCase {
         XCTAssertEqual(stats.textureCacheHitCount, 0)
         XCTAssertEqual(stats.textureCacheMissCount, 0)
         XCTAssertEqual(stats.textureUploadCount, 0)
+        XCTAssertEqual(stats.texturePruneCount, 0)
         XCTAssertEqual(stats.textureResourceCacheCount, 0)
         XCTAssertEqual(stats.textureResourceMemoryByteCount, 0)
+        XCTAssertEqual(stats.transientRenderMemoryByteCount, 0)
+        XCTAssertEqual(stats.realisticPreviewWidth, 0)
+        XCTAssertEqual(stats.realisticPreviewHeight, 0)
+        XCTAssertEqual(stats.realisticPreviewSampleCount, 0)
         XCTAssertEqual(stats.totalResourceMemoryByteCount, 0)
     }
 
@@ -261,8 +266,13 @@ final class RendererStatsTests: XCTestCase {
             textureCacheHitCount: 3,
             textureCacheMissCount: 1,
             textureUploadCount: 1,
+            texturePruneCount: 2,
             textureResourceCacheCount: 1,
             textureResourceMemoryByteCount: 2048,
+            transientRenderMemoryByteCount: 512,
+            realisticPreviewWidth: 320,
+            realisticPreviewHeight: 180,
+            realisticPreviewSampleCount: 4,
             lightCount: 1
         )
 
@@ -293,9 +303,14 @@ final class RendererStatsTests: XCTestCase {
         XCTAssertEqual(erased.stats.sceneTriangleCount, 14)
         XCTAssertEqual(erased.stats.meshBufferCacheCount, 2)
         XCTAssertEqual(erased.stats.meshBufferMemoryByteCount, 1024)
+        XCTAssertEqual(erased.stats.texturePruneCount, 2)
         XCTAssertEqual(erased.stats.textureResourceCacheCount, 1)
         XCTAssertEqual(erased.stats.textureResourceMemoryByteCount, 2048)
-        XCTAssertEqual(erased.stats.totalResourceMemoryByteCount, 3072)
+        XCTAssertEqual(erased.stats.transientRenderMemoryByteCount, 512)
+        XCTAssertEqual(erased.stats.realisticPreviewWidth, 320)
+        XCTAssertEqual(erased.stats.realisticPreviewHeight, 180)
+        XCTAssertEqual(erased.stats.realisticPreviewSampleCount, 4)
+        XCTAssertEqual(erased.stats.totalResourceMemoryByteCount, 3584)
     }
 }
 

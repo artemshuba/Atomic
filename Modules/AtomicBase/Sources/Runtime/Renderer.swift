@@ -411,12 +411,17 @@ public struct RendererStats: Equatable, Sendable {
     public var textureCacheHitCount: Int
     public var textureCacheMissCount: Int
     public var textureUploadCount: Int
+    public var texturePruneCount: Int
     public var textureResourceCacheCount: Int
     public var textureResourceMemoryByteCount: Int
+    public var transientRenderMemoryByteCount: Int
+    public var realisticPreviewWidth: Int
+    public var realisticPreviewHeight: Int
+    public var realisticPreviewSampleCount: Int
     public var lightCount: Int
 
     public var totalResourceMemoryByteCount: Int {
-        meshBufferMemoryByteCount + textureResourceMemoryByteCount
+        meshBufferMemoryByteCount + textureResourceMemoryByteCount + transientRenderMemoryByteCount
     }
 
     public init(
@@ -444,8 +449,13 @@ public struct RendererStats: Equatable, Sendable {
         textureCacheHitCount: Int = 0,
         textureCacheMissCount: Int = 0,
         textureUploadCount: Int = 0,
+        texturePruneCount: Int = 0,
         textureResourceCacheCount: Int = 0,
         textureResourceMemoryByteCount: Int = 0,
+        transientRenderMemoryByteCount: Int = 0,
+        realisticPreviewWidth: Int = 0,
+        realisticPreviewHeight: Int = 0,
+        realisticPreviewSampleCount: Int = 0,
         lightCount: Int = 0
     ) {
         self.frameIndex = frameIndex
@@ -472,8 +482,13 @@ public struct RendererStats: Equatable, Sendable {
         self.textureCacheHitCount = textureCacheHitCount
         self.textureCacheMissCount = textureCacheMissCount
         self.textureUploadCount = textureUploadCount
+        self.texturePruneCount = texturePruneCount
         self.textureResourceCacheCount = textureResourceCacheCount
         self.textureResourceMemoryByteCount = textureResourceMemoryByteCount
+        self.transientRenderMemoryByteCount = transientRenderMemoryByteCount
+        self.realisticPreviewWidth = realisticPreviewWidth
+        self.realisticPreviewHeight = realisticPreviewHeight
+        self.realisticPreviewSampleCount = realisticPreviewSampleCount
         self.lightCount = lightCount
     }
 }

@@ -55,6 +55,7 @@ final class MetalRealisticPreviewPass {
     private var lightsBuffer: MTLBuffer?
     private var textureReferences: [TextureReference] = []
     private var materialTextures: [MTLTexture?] = []
+    private var materialTextureReferencesKey: [TextureReference]?
     private var fallbackMaterialTexture: MTLTexture?
     private var materialSamplerState: MTLSamplerState?
 
@@ -104,6 +105,7 @@ final class MetalRealisticPreviewPass {
         lightsBuffer = nil
         textureReferences = []
         materialTextures = []
+        materialTextureReferencesKey = nil
         fallbackMaterialTexture = nil
     }
 
@@ -159,6 +161,9 @@ final class MetalRealisticPreviewPass {
         updateLights(snapshot.lights)
 
         let sampleIndex = accumulationSampleCount
+        stats.realisticPreviewWidth = size.width
+        stats.realisticPreviewHeight = size.height
+        stats.realisticPreviewSampleCount = Int(sampleIndex) + 1
         let readIndex = sampleIndex == 0 ? 1 : Int((sampleIndex - 1) % 2)
         let writeIndex = Int(sampleIndex % 2)
         guard let previousAccumulation = accumulation[readIndex],
@@ -328,6 +333,7 @@ final class MetalRealisticPreviewPass {
         triangleCount = gpuAcceleration.triangleCount
         textureReferences = gpuAcceleration.textureReferences
         materialTextures = Array(repeating: nil, count: Self.maxMaterialTextures)
+        materialTextureReferencesKey = nil
         triangleBufferKey = triangleKey
         triangleBuffer = makeBuffer(from: gpuAcceleration.triangles.isEmpty ? [GPURealisticPreviewTriangle.empty] : gpuAcceleration.triangles)
     }
@@ -338,16 +344,25 @@ final class MetalRealisticPreviewPass {
     }
 
     private func updateMaterialTextures(resourceCache: MetalResourceCache, stats: inout RendererStats) {
-        let fallback = fallbackMaterialTexture ?? makeFallbackMaterialTexture()
+        let previousFallback = fallbackMaterialTexture
+        let fallback = previousFallback ?? makeFallbackMaterialTexture()
         fallbackMaterialTexture = fallback
+        if materialSamplerState == nil {
+            materialSamplerState = makeMaterialSamplerState()
+        }
+        let didCreateFallback = previousFallback == nil && fallback != nil
+        guard didCreateFallback
+                || materialTextureReferencesKey != textureReferences
+                || materialTextures.count != Self.maxMaterialTextures else {
+            return
+        }
+
         var textures = Array(repeating: fallback, count: Self.maxMaterialTextures)
         for (index, reference) in textureReferences.prefix(Self.maxMaterialTextures).enumerated() {
             textures[index] = resourceCache.resolveTexture(reference, stats: &stats) ?? fallback
         }
         materialTextures = textures
-        if materialSamplerState == nil {
-            materialSamplerState = makeMaterialSamplerState()
-        }
+        materialTextureReferencesKey = textureReferences
     }
 
     private func makeFallbackMaterialTexture() -> MTLTexture? {
@@ -443,12 +458,13 @@ final class MetalRealisticPreviewPass {
             from: accelerationStructure.triangles,
             snapshot: snapshot
         )
+        let textureSlotsByReference = Self.textureSlotsByReference(textureReferences)
         return GPURealisticPreviewAcceleration(
             triangles: accelerationStructure.triangles.map {
                 packTriangle(
                     $0,
                     material: material(for: $0, in: snapshot),
-                    textureReferences: textureReferences
+                    textureSlotsByReference: textureSlotsByReference
                 )
             },
             nodes: accelerationStructure.nodes.map(packNode),
@@ -528,10 +544,10 @@ final class MetalRealisticPreviewPass {
     private static func packTriangle(
         _ triangle: RenderTriangle,
         material: RenderMaterialSnapshot,
-        textureReferences: [TextureReference] = []
+        textureSlotsByReference: [TextureReference: Float] = [:]
     ) -> GPURealisticPreviewTriangle {
-        let slots = textureSlots(for: material, in: textureReferences)
-        let secondarySlots = secondaryTextureSlots(for: material, in: textureReferences)
+        let slots = textureSlots(for: material, in: textureSlotsByReference)
+        let secondarySlots = secondaryTextureSlots(for: material, in: textureSlotsByReference)
         return GPURealisticPreviewTriangle(
             v0: SIMD4<Float>(triangle.v0.x, triangle.v0.y, triangle.v0.z, 0),
             v1: SIMD4<Float>(triangle.v1.x, triangle.v1.y, triangle.v1.z, 0),
@@ -634,11 +650,13 @@ final class MetalRealisticPreviewPass {
         snapshot: SceneRenderSnapshot
     ) -> [TextureReference] {
         var references: [TextureReference] = []
+        var referenceSet = Set<TextureReference>()
         for triangle in triangles {
             guard case .texture(let material) = material(for: triangle, in: snapshot) else { continue }
             for reference in textureReferences(for: material)
-                where !references.contains(reference) && references.count < Self.maxMaterialTextures {
+                where !referenceSet.contains(reference) && references.count < Self.maxMaterialTextures {
                 references.append(reference)
+                referenceSet.insert(reference)
             }
         }
         return references
@@ -667,37 +685,43 @@ final class MetalRealisticPreviewPass {
 
     private static func textureSlots(
         for material: RenderMaterialSnapshot,
-        in references: [TextureReference]
+        in slotsByReference: [TextureReference: Float]
     ) -> SIMD4<Float> {
         guard case .texture(let material) = material else { return missingTextureSlots }
         return SIMD4<Float>(
-            textureSlot(for: material.diffuseTexture, in: references),
-            textureSlot(for: material.roughnessTexture, in: references),
-            textureSlot(for: material.metallicTexture, in: references),
-            textureSlot(for: material.ambientOcclusionTexture, in: references)
+            textureSlot(for: material.diffuseTexture, in: slotsByReference),
+            textureSlot(for: material.roughnessTexture, in: slotsByReference),
+            textureSlot(for: material.metallicTexture, in: slotsByReference),
+            textureSlot(for: material.ambientOcclusionTexture, in: slotsByReference)
         )
     }
 
     private static func secondaryTextureSlots(
         for material: RenderMaterialSnapshot,
-        in references: [TextureReference]
+        in slotsByReference: [TextureReference: Float]
     ) -> SIMD4<Float> {
         guard case .texture(let material) = material else { return missingTextureSlots }
         return SIMD4<Float>(
-            textureSlot(for: material.occlusionRoughnessMetallicTexture, in: references),
-            textureSlot(for: material.specularTexture, in: references),
-            textureSlot(for: material.normalTexture, in: references),
-            textureSlot(for: material.displacementTexture, in: references)
+            textureSlot(for: material.occlusionRoughnessMetallicTexture, in: slotsByReference),
+            textureSlot(for: material.specularTexture, in: slotsByReference),
+            textureSlot(for: material.normalTexture, in: slotsByReference),
+            textureSlot(for: material.displacementTexture, in: slotsByReference)
         )
     }
 
-    private static func textureSlot(for reference: TextureReference?, in references: [TextureReference]) -> Float {
+    private static func textureSlotsByReference(_ references: [TextureReference]) -> [TextureReference: Float] {
+        Dictionary(uniqueKeysWithValues: references.enumerated().map { index, reference in
+            (reference, Float(index))
+        })
+    }
+
+    private static func textureSlot(for reference: TextureReference?, in slotsByReference: [TextureReference: Float]) -> Float {
         guard let reference,
-              let index = references.firstIndex(of: reference),
-              index < Self.maxMaterialTextures else {
+              let slot = slotsByReference[reference],
+              slot < Float(Self.maxMaterialTextures) else {
             return -1
         }
-        return Float(index)
+        return slot
     }
 
     private static func textureFactors(for material: RenderMaterialSnapshot) -> SIMD4<Float> {

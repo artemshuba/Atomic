@@ -86,6 +86,7 @@ public struct SceneRenderSubmission {
     public var environment: SceneEnvironment
     public var ambientLight: Vector3
     public var activeMeshIDs: Set<UUID>
+    public var activeTextureReferences: Set<TextureReference>
     public var visitedNodeCount: Int
     public var culledMeshCount: Int
     public var sceneVertexCount: Int
@@ -99,6 +100,7 @@ public struct SceneRenderSubmission {
         environment: SceneEnvironment = SceneEnvironment(),
         ambientLight: Vector3 = Vector3(0.08, 0.08, 0.08),
         activeMeshIDs: Set<UUID> = [],
+        activeTextureReferences: Set<TextureReference> = [],
         visitedNodeCount: Int = 0,
         culledMeshCount: Int = 0,
         sceneVertexCount: Int = 0,
@@ -111,6 +113,7 @@ public struct SceneRenderSubmission {
         self.environment = environment
         self.ambientLight = ambientLight
         self.activeMeshIDs = activeMeshIDs
+        self.activeTextureReferences = activeTextureReferences
         self.visitedNodeCount = visitedNodeCount
         self.culledMeshCount = culledMeshCount
         self.sceneVertexCount = sceneVertexCount
@@ -173,6 +176,9 @@ public final class SceneRenderCollector {
     ) {
         let mesh = meshComponent.mesh
         submission.activeMeshIDs.insert(mesh.id)
+        for reference in textureReferences(for: meshComponent.material) {
+            submission.activeTextureReferences.insert(reference)
+        }
         submission.sceneVertexCount += mesh.vertices.count
         submission.sceneTriangleCount += triangleCount(for: mesh)
 
@@ -203,6 +209,20 @@ public final class SceneRenderCollector {
         var visibleRenderItem = renderItem
         visibleRenderItem.traversalIndex = submission.renderItems.count
         submission.renderItems.append(visibleRenderItem)
+    }
+
+    private func textureReferences(for material: (any Material)?) -> [TextureReference] {
+        guard let material = material as? TextureMaterial else { return [] }
+        return [
+            material.diffuseTexture,
+            material.specularTexture,
+            material.normalTexture,
+            material.roughnessTexture,
+            material.metallicTexture,
+            material.ambientOcclusionTexture,
+            material.occlusionRoughnessMetallicTexture,
+            material.displacementTexture
+        ].compactMap { $0 }
     }
 
     private func collectLight(from lightComponent: LightComponent, node: Node, submission: inout SceneRenderSubmission) {
