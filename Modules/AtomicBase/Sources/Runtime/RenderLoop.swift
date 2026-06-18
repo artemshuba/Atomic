@@ -31,6 +31,7 @@ public struct ViewportSafeAreaInsets: Equatable, Sendable {
 @MainActor
 public final class RenderLoop {
     private static let logger = AtomicLog.logger("RenderLoop")
+    public static let defaultContinuousRenderDuration: TimeInterval = 0.5
 
     private let renderer: Renderer
     
@@ -45,11 +46,14 @@ public final class RenderLoop {
                 "Render camera override set name='\(self.renderCameraOverride?.name ?? "nil", privacy: .public)' hasCamera=\(self.renderCameraOverride?.getComponent(CameraComponent.self) != nil, privacy: .public)"
             )
             applyDrawableSizeToRenderCamera()
+            requestRender()
         }
     }
     private var didLogMissingRenderCamera = false
     
     private var currentDrawableSize: CGSize = .zero
+    var renderRequestHandler: (@MainActor () -> Void)?
+    var continuousRenderingRequestHandler: (@MainActor (TimeInterval) -> Void)?
 
     /// Drawable regions covered by host chrome. Setting this re-frames the camera so
     /// content stays centered in the visible area (the content itself still renders
@@ -58,6 +62,7 @@ public final class RenderLoop {
         didSet {
             guard oldValue != viewportSafeAreaInsets else { return }
             applyProjectionLayoutToCameras()
+            requestRender()
         }
     }
 
@@ -75,6 +80,7 @@ public final class RenderLoop {
     public func updateDrawableSize(to size: CGSize) {
         currentDrawableSize = size
         applyProjectionLayoutToCameras()
+        requestRender()
     }
     
     public func setScene(_ scene: Scene) {
@@ -83,6 +89,19 @@ public final class RenderLoop {
         if currentDrawableSize.width > 0 && currentDrawableSize.height > 0 {
             updateDrawableSize(to: currentDrawableSize)
         }
+        requestRender()
+    }
+
+    /// Requests one host-view redraw when the attached `SceneView` is in on-demand mode.
+    /// Continuous `SceneView` instances ignore this because the display link is already active.
+    public func requestRender() {
+        renderRequestHandler?()
+    }
+
+    /// Requests temporary continuous drawing, useful for input drags, scroll inertia, and
+    /// short camera easing while an otherwise static view is configured for on-demand rendering.
+    public func requestContinuousRendering(for duration: TimeInterval = RenderLoop.defaultContinuousRenderDuration) {
+        continuousRenderingRequestHandler?(max(0, duration))
     }
 
     public func tick(_ deltaTime: Float) {

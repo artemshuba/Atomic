@@ -5,6 +5,7 @@ import AppKit
 #endif
 
 public struct InputCaptureView: View {
+    private let onInputEvent: (() -> Void)?
     private let onSecondaryClick: ((PointerClick) -> Void)?
     private let onPrimaryDrag: ((PointerDrag) -> Bool)?
     private let onTrackpadPan: ((PointerDrag) -> Bool)?
@@ -12,12 +13,14 @@ public struct InputCaptureView: View {
     private let onRotate: ((PointerRotation) -> Bool)?
 
     public init(
+        onInputEvent: (() -> Void)? = nil,
         onSecondaryClick: ((PointerClick) -> Void)? = nil,
         onPrimaryDrag: ((PointerDrag) -> Bool)? = nil,
         onTrackpadPan: ((PointerDrag) -> Bool)? = nil,
         onMagnify: ((PointerMagnification) -> Bool)? = nil,
         onRotate: ((PointerRotation) -> Bool)? = nil
     ) {
+        self.onInputEvent = onInputEvent
         self.onSecondaryClick = onSecondaryClick
         self.onPrimaryDrag = onPrimaryDrag
         self.onTrackpadPan = onTrackpadPan
@@ -27,6 +30,7 @@ public struct InputCaptureView: View {
 
     public var body: some View {
         PlatformInputCaptureView(
+            onInputEvent: onInputEvent,
             onSecondaryClick: onSecondaryClick,
             onPrimaryDrag: onPrimaryDrag,
             onTrackpadPan: onTrackpadPan,
@@ -38,6 +42,7 @@ public struct InputCaptureView: View {
 
 #if os(macOS)
 private struct PlatformInputCaptureView: NSViewRepresentable {
+    let onInputEvent: (() -> Void)?
     let onSecondaryClick: ((PointerClick) -> Void)?
     let onPrimaryDrag: ((PointerDrag) -> Bool)?
     let onTrackpadPan: ((PointerDrag) -> Bool)?
@@ -46,6 +51,7 @@ private struct PlatformInputCaptureView: NSViewRepresentable {
 
     func makeNSView(context: Context) -> NSView {
         InputCaptureNSView(
+            onInputEvent: onInputEvent,
             onSecondaryClick: onSecondaryClick,
             onPrimaryDrag: onPrimaryDrag,
             onTrackpadPan: onTrackpadPan,
@@ -55,6 +61,7 @@ private struct PlatformInputCaptureView: NSViewRepresentable {
     }
 
     func updateNSView(_ nsView: NSView, context: Context) {
+        (nsView as? InputCaptureNSView)?.onInputEvent = onInputEvent
         (nsView as? InputCaptureNSView)?.onSecondaryClick = onSecondaryClick
         (nsView as? InputCaptureNSView)?.onPrimaryDrag = onPrimaryDrag
         (nsView as? InputCaptureNSView)?.onTrackpadPan = onTrackpadPan
@@ -71,6 +78,7 @@ private final class InputCaptureNSView: NSView {
     private var didDragLeftMouse = false
     private var didDragRightMouse = false
     private var primaryDragIsCaptured = false
+    var onInputEvent: (() -> Void)?
     var onSecondaryClick: ((PointerClick) -> Void)?
     var onPrimaryDrag: ((PointerDrag) -> Bool)?
     var onTrackpadPan: ((PointerDrag) -> Bool)?
@@ -78,12 +86,14 @@ private final class InputCaptureNSView: NSView {
     var onRotate: ((PointerRotation) -> Bool)?
 
     init(
+        onInputEvent: (() -> Void)?,
         onSecondaryClick: ((PointerClick) -> Void)?,
         onPrimaryDrag: ((PointerDrag) -> Bool)?,
         onTrackpadPan: ((PointerDrag) -> Bool)?,
         onMagnify: ((PointerMagnification) -> Bool)?,
         onRotate: ((PointerRotation) -> Bool)?
     ) {
+        self.onInputEvent = onInputEvent
         self.onSecondaryClick = onSecondaryClick
         self.onPrimaryDrag = onPrimaryDrag
         self.onTrackpadPan = onTrackpadPan
@@ -99,18 +109,22 @@ private final class InputCaptureNSView: NSView {
     override var acceptsFirstResponder: Bool { true }
 
     override func keyDown(with event: NSEvent) {
+        notifyInputEvent()
         Input.shared.setKeyPressed(event.keyCode, pressed: true)
     }
 
     override func keyUp(with event: NSEvent) {
+        notifyInputEvent()
         Input.shared.setKeyPressed(event.keyCode, pressed: false)
     }
 
     override func flagsChanged(with event: NSEvent) {
+        notifyInputEvent()
         updateModifierKeys(with: event)
     }
 
     override func mouseDown(with event: NSEvent) {
+        notifyInputEvent()
         updateModifierKeys(with: event)
         let point = convert(event.locationInWindow, from: nil)
         leftMouseDownPoint = point
@@ -130,6 +144,7 @@ private final class InputCaptureNSView: NSView {
     }
 
     override func mouseUp(with event: NSEvent) {
+        notifyInputEvent()
         updateModifierKeys(with: event)
         let point = convert(event.locationInWindow, from: nil)
         updatePointerPosition(point)
@@ -153,6 +168,7 @@ private final class InputCaptureNSView: NSView {
     }
 
     override func rightMouseDown(with event: NSEvent) {
+        notifyInputEvent()
         updateModifierKeys(with: event)
         let point = convert(event.locationInWindow, from: nil)
         rightMouseDownPoint = point
@@ -165,6 +181,7 @@ private final class InputCaptureNSView: NSView {
     }
 
     override func rightMouseUp(with event: NSEvent) {
+        notifyInputEvent()
         updateModifierKeys(with: event)
         let point = convert(event.locationInWindow, from: nil)
         updatePointerPosition(point)
@@ -180,6 +197,7 @@ private final class InputCaptureNSView: NSView {
 
     override func mouseMoved(with event: NSEvent) {
         guard window?.isKeyWindow == true else { return }
+        notifyInputEvent()
         updateModifierKeys(with: event)
         updatePointerPosition(convert(event.locationInWindow, from: nil))
         Input.shared.setMouseDelta(Vector2(Float(event.deltaX), Float(event.deltaY)))
@@ -187,6 +205,7 @@ private final class InputCaptureNSView: NSView {
 
     override func mouseDragged(with event: NSEvent) {
         guard window?.isKeyWindow == true else { return }
+        notifyInputEvent()
         updateModifierKeys(with: event)
         let point = convert(event.locationInWindow, from: nil)
         updatePointerPosition(point)
@@ -213,6 +232,7 @@ private final class InputCaptureNSView: NSView {
 
     override func rightMouseDragged(with event: NSEvent) {
         guard window?.isKeyWindow == true else { return }
+        notifyInputEvent()
         updateModifierKeys(with: event)
         let point = convert(event.locationInWindow, from: nil)
         updatePointerPosition(point)
@@ -229,6 +249,7 @@ private final class InputCaptureNSView: NSView {
 
     override func scrollWheel(with event: NSEvent) {
         guard window?.isKeyWindow == true else { return }
+        notifyInputEvent()
         updateModifierKeys(with: event)
         let point = convert(event.locationInWindow, from: nil)
         updatePointerPosition(point)
@@ -254,6 +275,7 @@ private final class InputCaptureNSView: NSView {
 
     override func magnify(with event: NSEvent) {
         guard window?.isKeyWindow == true else { return }
+        notifyInputEvent()
         updateModifierKeys(with: event)
         let point = convert(event.locationInWindow, from: nil)
         updatePointerPosition(point)
@@ -273,6 +295,7 @@ private final class InputCaptureNSView: NSView {
 
     override func rotate(with event: NSEvent) {
         guard window?.isKeyWindow == true else { return }
+        notifyInputEvent()
         updateModifierKeys(with: event)
         let point = convert(event.locationInWindow, from: nil)
         updatePointerPosition(point)
@@ -299,6 +322,10 @@ private final class InputCaptureNSView: NSView {
     private func updatePointerPosition(_ point: CGPoint) {
         let pointer = pointerPosition(from: point)
         Input.shared.setMousePosition(pointer.position, viewportSize: pointer.viewportSize)
+    }
+
+    private func notifyInputEvent() {
+        onInputEvent?()
     }
 
     private func updateModifierKeys(with event: NSEvent) {
@@ -334,6 +361,7 @@ private final class InputCaptureNSView: NSView {
 }
 #else
 private struct PlatformInputCaptureView: View {
+    let onInputEvent: (() -> Void)?
     let onSecondaryClick: ((PointerClick) -> Void)?
     let onPrimaryDrag: ((PointerDrag) -> Bool)?
     let onTrackpadPan: ((PointerDrag) -> Bool)?

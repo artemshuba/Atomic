@@ -20,6 +20,7 @@ final class ExternalHostIntegrationTests: XCTestCase {
         }
 
         _ = SceneView(runtime: runtime)
+        _ = SceneView(runtime: runtime, renderingMode: .onDemand)
 
         runtime.renderLoop.tick(1.0 / 60.0)
 

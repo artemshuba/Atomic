@@ -76,6 +76,43 @@ final class RenderLoopTests: XCTestCase {
     }
 
     @MainActor
+    func testViewStateChangesRequestRenderForOnDemandViews() throws {
+        let renderer = try RenderLoopSpyRenderer()
+        let renderLoop = RenderLoop(renderer: renderer)
+        var renderRequestCount = 0
+        renderLoop.renderRequestHandler = {
+            renderRequestCount += 1
+        }
+
+        renderLoop.updateDrawableSize(to: CGSize(width: 320, height: 180))
+        XCTAssertEqual(renderRequestCount, 1)
+
+        renderLoop.setScene(Scene())
+        XCTAssertEqual(renderRequestCount, 3)
+
+        renderLoop.renderCameraOverride = Node(name: "Viewport Camera")
+        XCTAssertEqual(renderRequestCount, 4)
+
+        renderLoop.viewportSafeAreaInsets = ViewportSafeAreaInsets(top: 10)
+        XCTAssertEqual(renderRequestCount, 5)
+    }
+
+    @MainActor
+    func testContinuousRenderingRequestForwardsDuration() throws {
+        let renderer = try RenderLoopSpyRenderer()
+        let renderLoop = RenderLoop(renderer: renderer)
+        var requestedDurations: [TimeInterval] = []
+        renderLoop.continuousRenderingRequestHandler = { duration in
+            requestedDurations.append(duration)
+        }
+
+        renderLoop.requestContinuousRendering(for: 1.25)
+        renderLoop.requestContinuousRendering(for: -1)
+
+        XCTAssertEqual(requestedDurations, [1.25, 0])
+    }
+
+    @MainActor
     func testRenderCameraOverrideRendersAndUpdatesOutsideSceneGraph() throws {
         let renderer = try RenderLoopSpyRenderer()
         let renderLoop = RenderLoop(renderer: renderer)

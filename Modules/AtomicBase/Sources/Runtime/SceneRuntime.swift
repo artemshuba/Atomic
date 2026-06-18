@@ -50,6 +50,14 @@ public final class SceneRuntime {
         renderLoop.setScene(scene)
     }
 
+    public func requestRender() {
+        renderLoop.requestRender()
+    }
+
+    public func requestContinuousRendering(for duration: TimeInterval = RenderLoop.defaultContinuousRenderDuration) {
+        renderLoop.requestContinuousRendering(for: duration)
+    }
+
     public func rebuildScene(using builder: SceneRuntimeBuilder) throws {
         let scene = try builder(context)
         setScene(scene)
