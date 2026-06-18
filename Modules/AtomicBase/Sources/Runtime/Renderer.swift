@@ -383,6 +383,70 @@ public enum RendererFrameStatus: Equatable, Sendable {
     case skippedRendererNotReady
 }
 
+/// Per-frame transient GPU/CPU-backed renderer memory that is not part of the stable mesh or texture caches.
+///
+/// Hosts use this breakdown to distinguish normal temporary render-target residency from leaks in durable resource caches.
+public struct RendererTransientMemoryStats: Equatable, Sendable {
+    /// Shadow-map render targets retained for reuse across frames.
+    public var shadowByteCount: Int
+    /// Selection mask/outline intermediate targets retained for reuse across frames.
+    public var selectionByteCount: Int
+    /// Texture ring used to upload CPU realistic-preview frames to the drawable pass.
+    public var cpuRealisticPreviewTextureByteCount: Int
+    /// GPU realistic-preview output textures.
+    public var realisticPreviewOutputTextureByteCount: Int
+    /// GPU realistic-preview depth/normal/albedo attribute texture.
+    public var realisticPreviewAttributeTextureByteCount: Int
+    /// GPU realistic-preview HDR accumulation ping-pong textures.
+    public var realisticPreviewAccumulationTextureByteCount: Int
+    /// GPU realistic-preview linear BVH triangle/node buffers.
+    public var realisticPreviewAccelerationBufferByteCount: Int
+    /// GPU realistic-preview light-list buffer.
+    public var realisticPreviewLightBufferByteCount: Int
+    /// Fallback material texture used when a sampled material map is unavailable.
+    public var realisticPreviewFallbackTextureByteCount: Int
+
+    /// Total memory owned by the GPU realistic-preview pass.
+    public var realisticPreviewByteCount: Int {
+        realisticPreviewOutputTextureByteCount
+            + realisticPreviewAttributeTextureByteCount
+            + realisticPreviewAccumulationTextureByteCount
+            + realisticPreviewAccelerationBufferByteCount
+            + realisticPreviewLightBufferByteCount
+            + realisticPreviewFallbackTextureByteCount
+    }
+
+    /// Total transient renderer memory represented by this breakdown.
+    public var totalByteCount: Int {
+        shadowByteCount
+            + selectionByteCount
+            + cpuRealisticPreviewTextureByteCount
+            + realisticPreviewByteCount
+    }
+
+    public init(
+        shadowByteCount: Int = 0,
+        selectionByteCount: Int = 0,
+        cpuRealisticPreviewTextureByteCount: Int = 0,
+        realisticPreviewOutputTextureByteCount: Int = 0,
+        realisticPreviewAttributeTextureByteCount: Int = 0,
+        realisticPreviewAccumulationTextureByteCount: Int = 0,
+        realisticPreviewAccelerationBufferByteCount: Int = 0,
+        realisticPreviewLightBufferByteCount: Int = 0,
+        realisticPreviewFallbackTextureByteCount: Int = 0
+    ) {
+        self.shadowByteCount = shadowByteCount
+        self.selectionByteCount = selectionByteCount
+        self.cpuRealisticPreviewTextureByteCount = cpuRealisticPreviewTextureByteCount
+        self.realisticPreviewOutputTextureByteCount = realisticPreviewOutputTextureByteCount
+        self.realisticPreviewAttributeTextureByteCount = realisticPreviewAttributeTextureByteCount
+        self.realisticPreviewAccumulationTextureByteCount = realisticPreviewAccumulationTextureByteCount
+        self.realisticPreviewAccelerationBufferByteCount = realisticPreviewAccelerationBufferByteCount
+        self.realisticPreviewLightBufferByteCount = realisticPreviewLightBufferByteCount
+        self.realisticPreviewFallbackTextureByteCount = realisticPreviewFallbackTextureByteCount
+    }
+}
+
 public struct RendererStats: Equatable, Sendable {
     public var frameIndex: UInt64
     public var frameStatus: RendererFrameStatus
@@ -392,6 +456,12 @@ public struct RendererStats: Equatable, Sendable {
     public var cpuAverageFrameTimeSeconds: Double
     public var cpuMinimumFrameTimeSeconds: Double
     public var cpuMaximumFrameTimeSeconds: Double
+    /// CPU time spent waiting for the drawable and command-buffer setup in the current frame.
+    public var cpuDrawableWaitTimeSeconds: Double
+    /// CPU time spent waiting for the renderer frame-in-flight semaphore in the current frame.
+    public var cpuFrameThrottleTimeSeconds: Double
+    /// CPU frame time excluding drawable wait and frame-throttle time.
+    public var cpuEncodeTimeSeconds: Double
     /// GPU execution time of the most recently completed frame's command buffer.
     /// Reported one frame late because completion is asynchronous; `0` until the
     /// first frame completes or when the backend cannot measure GPU time.
@@ -414,6 +484,9 @@ public struct RendererStats: Equatable, Sendable {
     public var texturePruneCount: Int
     public var textureResourceCacheCount: Int
     public var textureResourceMemoryByteCount: Int
+    /// Detailed transient render memory for the current frame.
+    public var transientRenderMemory: RendererTransientMemoryStats
+    /// Total transient render memory for compatibility with older diagnostics UIs.
     public var transientRenderMemoryByteCount: Int
     public var realisticPreviewWidth: Int
     public var realisticPreviewHeight: Int
@@ -433,6 +506,9 @@ public struct RendererStats: Equatable, Sendable {
         cpuAverageFrameTimeSeconds: Double = 0,
         cpuMinimumFrameTimeSeconds: Double = 0,
         cpuMaximumFrameTimeSeconds: Double = 0,
+        cpuDrawableWaitTimeSeconds: Double = 0,
+        cpuFrameThrottleTimeSeconds: Double = 0,
+        cpuEncodeTimeSeconds: Double = 0,
         gpuFrameTimeSeconds: Double = 0,
         visitedNodeCount: Int = 0,
         drawCallCount: Int = 0,
@@ -452,6 +528,7 @@ public struct RendererStats: Equatable, Sendable {
         texturePruneCount: Int = 0,
         textureResourceCacheCount: Int = 0,
         textureResourceMemoryByteCount: Int = 0,
+        transientRenderMemory: RendererTransientMemoryStats = RendererTransientMemoryStats(),
         transientRenderMemoryByteCount: Int = 0,
         realisticPreviewWidth: Int = 0,
         realisticPreviewHeight: Int = 0,
@@ -466,6 +543,9 @@ public struct RendererStats: Equatable, Sendable {
         self.cpuAverageFrameTimeSeconds = cpuAverageFrameTimeSeconds
         self.cpuMinimumFrameTimeSeconds = cpuMinimumFrameTimeSeconds
         self.cpuMaximumFrameTimeSeconds = cpuMaximumFrameTimeSeconds
+        self.cpuDrawableWaitTimeSeconds = cpuDrawableWaitTimeSeconds
+        self.cpuFrameThrottleTimeSeconds = cpuFrameThrottleTimeSeconds
+        self.cpuEncodeTimeSeconds = cpuEncodeTimeSeconds
         self.gpuFrameTimeSeconds = gpuFrameTimeSeconds
         self.visitedNodeCount = visitedNodeCount
         self.drawCallCount = drawCallCount
@@ -485,6 +565,7 @@ public struct RendererStats: Equatable, Sendable {
         self.texturePruneCount = texturePruneCount
         self.textureResourceCacheCount = textureResourceCacheCount
         self.textureResourceMemoryByteCount = textureResourceMemoryByteCount
+        self.transientRenderMemory = transientRenderMemory
         self.transientRenderMemoryByteCount = transientRenderMemoryByteCount
         self.realisticPreviewWidth = realisticPreviewWidth
         self.realisticPreviewHeight = realisticPreviewHeight

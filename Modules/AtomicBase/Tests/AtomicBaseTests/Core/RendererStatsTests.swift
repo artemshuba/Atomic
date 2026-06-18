@@ -208,6 +208,9 @@ final class RendererStatsTests: XCTestCase {
         XCTAssertEqual(stats.cpuAverageFrameTimeSeconds, 0)
         XCTAssertEqual(stats.cpuMinimumFrameTimeSeconds, 0)
         XCTAssertEqual(stats.cpuMaximumFrameTimeSeconds, 0)
+        XCTAssertEqual(stats.cpuDrawableWaitTimeSeconds, 0)
+        XCTAssertEqual(stats.cpuFrameThrottleTimeSeconds, 0)
+        XCTAssertEqual(stats.cpuEncodeTimeSeconds, 0)
         XCTAssertEqual(stats.gpuFrameTimeSeconds, 0)
         XCTAssertEqual(stats.drawCallCount, 0)
         XCTAssertEqual(stats.culledMeshCount, 0)
@@ -224,6 +227,7 @@ final class RendererStatsTests: XCTestCase {
         XCTAssertEqual(stats.texturePruneCount, 0)
         XCTAssertEqual(stats.textureResourceCacheCount, 0)
         XCTAssertEqual(stats.textureResourceMemoryByteCount, 0)
+        XCTAssertEqual(stats.transientRenderMemory, RendererTransientMemoryStats())
         XCTAssertEqual(stats.transientRenderMemoryByteCount, 0)
         XCTAssertEqual(stats.realisticPreviewWidth, 0)
         XCTAssertEqual(stats.realisticPreviewHeight, 0)
@@ -241,6 +245,17 @@ final class RendererStatsTests: XCTestCase {
         erased.exposure = -0.5
         erased.toneMappingMode = .acesApproximation
         erased.applyQualityPreset(.performance)
+        let transientMemory = RendererTransientMemoryStats(
+            shadowByteCount: 128,
+            selectionByteCount: 64,
+            cpuRealisticPreviewTextureByteCount: 32,
+            realisticPreviewOutputTextureByteCount: 64,
+            realisticPreviewAttributeTextureByteCount: 64,
+            realisticPreviewAccumulationTextureByteCount: 96,
+            realisticPreviewAccelerationBufferByteCount: 32,
+            realisticPreviewLightBufferByteCount: 16,
+            realisticPreviewFallbackTextureByteCount: 16
+        )
         renderer.publishedStats = RendererStats(
             frameIndex: 7,
             frameStatus: .rendered,
@@ -250,6 +265,9 @@ final class RendererStatsTests: XCTestCase {
             cpuAverageFrameTimeSeconds: 0.002,
             cpuMinimumFrameTimeSeconds: 0.001,
             cpuMaximumFrameTimeSeconds: 0.004,
+            cpuDrawableWaitTimeSeconds: 0.0002,
+            cpuFrameThrottleTimeSeconds: 0.0003,
+            cpuEncodeTimeSeconds: 0.0005,
             gpuFrameTimeSeconds: 0.003,
             visitedNodeCount: 4,
             drawCallCount: 2,
@@ -269,7 +287,8 @@ final class RendererStatsTests: XCTestCase {
             texturePruneCount: 2,
             textureResourceCacheCount: 1,
             textureResourceMemoryByteCount: 2048,
-            transientRenderMemoryByteCount: 512,
+            transientRenderMemory: transientMemory,
+            transientRenderMemoryByteCount: transientMemory.totalByteCount,
             realisticPreviewWidth: 320,
             realisticPreviewHeight: 180,
             realisticPreviewSampleCount: 4,
@@ -294,6 +313,9 @@ final class RendererStatsTests: XCTestCase {
         XCTAssertEqual(erased.stats.cpuAverageFrameTimeSeconds, 0.002)
         XCTAssertEqual(erased.stats.cpuMinimumFrameTimeSeconds, 0.001)
         XCTAssertEqual(erased.stats.cpuMaximumFrameTimeSeconds, 0.004)
+        XCTAssertEqual(erased.stats.cpuDrawableWaitTimeSeconds, 0.0002)
+        XCTAssertEqual(erased.stats.cpuFrameThrottleTimeSeconds, 0.0003)
+        XCTAssertEqual(erased.stats.cpuEncodeTimeSeconds, 0.0005)
         XCTAssertEqual(erased.stats.gpuFrameTimeSeconds, 0.003)
         XCTAssertEqual(erased.stats.drawCallCount, 2)
         XCTAssertEqual(erased.stats.culledMeshCount, 3)
@@ -306,6 +328,7 @@ final class RendererStatsTests: XCTestCase {
         XCTAssertEqual(erased.stats.texturePruneCount, 2)
         XCTAssertEqual(erased.stats.textureResourceCacheCount, 1)
         XCTAssertEqual(erased.stats.textureResourceMemoryByteCount, 2048)
+        XCTAssertEqual(erased.stats.transientRenderMemory, transientMemory)
         XCTAssertEqual(erased.stats.transientRenderMemoryByteCount, 512)
         XCTAssertEqual(erased.stats.realisticPreviewWidth, 320)
         XCTAssertEqual(erased.stats.realisticPreviewHeight, 180)

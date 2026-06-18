@@ -284,6 +284,7 @@ public final class MetalRenderer: @MainActor Renderer {
         stats.textureResourceCacheCount = 0
         stats.textureResourceMemoryByteCount = 0
         stats.texturePruneCount = 0
+        stats.transientRenderMemory = RendererTransientMemoryStats()
         stats.transientRenderMemoryByteCount = 0
         stats.realisticPreviewWidth = 0
         stats.realisticPreviewHeight = 0
@@ -312,10 +313,26 @@ public final class MetalRenderer: @MainActor Renderer {
                 + selectionWirePass.memoryByteCount
             frameStats.textureResourceCacheCount = resourceCache.textureResourceCacheCount
             frameStats.textureResourceMemoryByteCount = resourceCache.textureResourceMemoryByteCount()
-            frameStats.transientRenderMemoryByteCount = (shadowPass.depthTexture?.allocatedSize ?? 0)
-                + selectionOutlinePass.memoryByteCount
-                + realisticPreviewTextureMemoryByteCount
-                + realisticPreviewPass.memoryByteCount
+            let realisticPreviewMemory = realisticPreviewPass.transientMemory
+            let transientMemory = RendererTransientMemoryStats(
+                shadowByteCount: shadowPass.depthTexture?.allocatedSize ?? 0,
+                selectionByteCount: selectionOutlinePass.memoryByteCount,
+                cpuRealisticPreviewTextureByteCount: realisticPreviewTextureMemoryByteCount,
+                realisticPreviewOutputTextureByteCount: realisticPreviewMemory.realisticPreviewOutputTextureByteCount,
+                realisticPreviewAttributeTextureByteCount: realisticPreviewMemory.realisticPreviewAttributeTextureByteCount,
+                realisticPreviewAccumulationTextureByteCount: realisticPreviewMemory.realisticPreviewAccumulationTextureByteCount,
+                realisticPreviewAccelerationBufferByteCount: realisticPreviewMemory.realisticPreviewAccelerationBufferByteCount,
+                realisticPreviewLightBufferByteCount: realisticPreviewMemory.realisticPreviewLightBufferByteCount,
+                realisticPreviewFallbackTextureByteCount: realisticPreviewMemory.realisticPreviewFallbackTextureByteCount
+            )
+            frameStats.transientRenderMemory = transientMemory
+            frameStats.transientRenderMemoryByteCount = transientMemory.totalByteCount
+            frameStats.cpuEncodeTimeSeconds = max(
+                0,
+                frameStats.cpuFrameTimeSeconds
+                    - frameStats.cpuDrawableWaitTimeSeconds
+                    - frameStats.cpuFrameThrottleTimeSeconds
+            )
             stats = frameStats
         }
 
@@ -358,6 +375,7 @@ public final class MetalRenderer: @MainActor Renderer {
 
         let shadowFrame = shadowPass.makeFrame(from: submission, camera: camera)
 
+        let drawableWaitStart = CACurrentMediaTime()
         guard let drawable = view?.currentDrawable,
               let rpd = view?.currentRenderPassDescriptor,
               let cmd = queue.makeCommandBuffer()
@@ -365,10 +383,13 @@ public final class MetalRenderer: @MainActor Renderer {
             frameStats.frameStatus = .skippedDrawableUnavailable
             return
         }
+        frameStats.cpuDrawableWaitTimeSeconds += CACurrentMediaTime() - drawableWaitStart
 
         // Every path past this point must commit `cmd` so the completion handler
         // releases the acquired frame slot.
+        let frameThrottleStart = CACurrentMediaTime()
         let frameSlot = framesInFlight.beginFrame()
+        frameStats.cpuFrameThrottleTimeSeconds += CACurrentMediaTime() - frameThrottleStart
         let framesInFlight = self.framesInFlight
         let gpuFrameTime = self.gpuFrameTime
         cmd.addCompletedHandler { completedBuffer in
@@ -507,15 +528,22 @@ public final class MetalRenderer: @MainActor Renderer {
         camera: CameraComponent,
         stats: inout RendererStats
     ) {
-        guard let view,
-              let drawable = view.currentDrawable,
-              let downsamplePipeline,
-              let cmd = queue.makeCommandBuffer() else {
+        guard let view, let downsamplePipeline else {
             stats.frameStatus = .skippedDrawableUnavailable
             return
         }
 
+        let drawableWaitStart = CACurrentMediaTime()
+        guard let drawable = view.currentDrawable,
+              let cmd = queue.makeCommandBuffer() else {
+            stats.frameStatus = .skippedDrawableUnavailable
+            return
+        }
+        stats.cpuDrawableWaitTimeSeconds += CACurrentMediaTime() - drawableWaitStart
+
+        let frameThrottleStart = CACurrentMediaTime()
         let frameSlot = framesInFlight.beginFrame()
+        stats.cpuFrameThrottleTimeSeconds += CACurrentMediaTime() - frameThrottleStart
         let framesInFlight = self.framesInFlight
         let gpuFrameTime = self.gpuFrameTime
         cmd.addCompletedHandler { completedBuffer in

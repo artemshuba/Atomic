@@ -119,15 +119,18 @@ final class MetalRealisticPreviewPass {
         accumulationSampleCount = 0
     }
 
-    var memoryByteCount: Int {
-        outputTextures.reduce(0) { $0 + ($1?.allocatedSize ?? 0) }
-            + (attributeTexture?.allocatedSize ?? 0)
-            + (triangleBuffer?.allocatedSize ?? 0)
-            + (nodeBuffer?.allocatedSize ?? 0)
-            + accumulationTextures.reduce(0) { $0 + ($1?.allocatedSize ?? 0) }
-            + (lightsBuffer?.allocatedSize ?? 0)
-            + (fallbackMaterialTexture?.allocatedSize ?? 0)
+    var transientMemory: RendererTransientMemoryStats {
+        RendererTransientMemoryStats(
+            realisticPreviewOutputTextureByteCount: outputTextures.reduce(0) { $0 + ($1?.allocatedSize ?? 0) },
+            realisticPreviewAttributeTextureByteCount: attributeTexture?.allocatedSize ?? 0,
+            realisticPreviewAccumulationTextureByteCount: accumulationTextures.reduce(0) { $0 + ($1?.allocatedSize ?? 0) },
+            realisticPreviewAccelerationBufferByteCount: (triangleBuffer?.allocatedSize ?? 0) + (nodeBuffer?.allocatedSize ?? 0),
+            realisticPreviewLightBufferByteCount: lightsBuffer?.allocatedSize ?? 0,
+            realisticPreviewFallbackTextureByteCount: fallbackMaterialTexture?.allocatedSize ?? 0
+        )
     }
+
+    var memoryByteCount: Int { transientMemory.realisticPreviewByteCount }
 
     func render(
         snapshot: SceneRenderSnapshot,
