@@ -243,6 +243,35 @@ final class MetalRealisticPreviewPassTests: XCTestCase {
     }
 
     @MainActor
+    func testGeometryKeyIgnoresMaterialTextureChanges() throws {
+        let firstTexture = TextureReference.file(URL(fileURLWithPath: "/tmp/rt-frame-0.png"), colorEncoding: .sRGB)
+        let secondTexture = TextureReference.file(URL(fileURLWithPath: "/tmp/rt-frame-1.png"), colorEncoding: .sRGB)
+        let scene = Scene(environment: SceneEnvironment(background: .color(Vector3(0, 0, 0), colorEncoding: .linear)))
+        let cameraNode = scene.addCamera(position: Vector3(0, 0, 5), lookAt: Vector3(0, 0, 0), fov: 45, far: 20)
+        let camera = try XCTUnwrap(cameraNode.getComponent(CameraComponent.self))
+        let material = TextureMaterial(diffuse: firstTexture)
+        let mesh = Mesh(vertices: [
+            Vertex(position: Vector3(0, 0, 0), color: Vector3(1, 1, 1), uv: Vector2(0, 0)),
+            Vertex(position: Vector3(1, 0, 0), color: Vector3(1, 1, 1), uv: Vector2(1, 0)),
+            Vertex(position: Vector3(0, 1, 0), color: Vector3(1, 1, 1), uv: Vector2(0, 1))
+        ])
+        scene.addMesh(name: "Animated texture", mesh: mesh, material: material)
+
+        let firstSnapshot = SceneRenderSnapshot.make(scene: scene, camera: camera)
+        material.diffuseTexture = secondTexture
+        let secondSnapshot = SceneRenderSnapshot.make(scene: scene, camera: camera)
+
+        XCTAssertEqual(
+            RealisticPreviewGeometryKey(snapshot: firstSnapshot),
+            RealisticPreviewGeometryKey(snapshot: secondSnapshot)
+        )
+        XCTAssertNotEqual(
+            RealisticPreviewAccelerationKey(snapshot: firstSnapshot),
+            RealisticPreviewAccelerationKey(snapshot: secondSnapshot)
+        )
+    }
+
+    @MainActor
     private func makeMultiTriangleSnapshot() throws -> SceneRenderSnapshot {
         let scene = Scene(environment: SceneEnvironment(background: .color(Vector3(0, 0, 0), colorEncoding: .linear)))
         let cameraNode = scene.addCamera(position: Vector3(0, 0, 12), lookAt: Vector3(0, 0, 0), fov: 45, far: 30)

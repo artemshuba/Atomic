@@ -46,7 +46,9 @@ final class MetalRealisticPreviewPass {
     private var accumulationTextures: [MTLTexture?] = Array(repeating: nil, count: 2)
     private var accumulationKey: MetalRealisticPreviewAccumulationKey?
     private var accumulationSampleCount: UInt32 = 0
+    private var geometryBufferKey: RealisticPreviewGeometryKey?
     private var triangleBufferKey: RealisticPreviewAccelerationKey?
+    private var cachedAccelerationStructure: RenderAccelerationStructure?
     private var triangleCount = 0
     private var nodeCount = 0
     private var rootNodeIndex = UInt32.max
@@ -93,7 +95,9 @@ final class MetalRealisticPreviewPass {
         accumulationTextures = Array(repeating: nil, count: 2)
         accumulationKey = nil
         accumulationSampleCount = 0
+        geometryBufferKey = nil
         triangleBufferKey = nil
+        cachedAccelerationStructure = nil
         triangleCount = 0
         nodeCount = 0
         rootNodeIndex = UInt32.max
@@ -302,18 +306,30 @@ final class MetalRealisticPreviewPass {
     }
 
     private func updateTrianglesIfNeeded(snapshot: SceneRenderSnapshot) {
-        let key = RealisticPreviewAccelerationKey(snapshot: snapshot)
-        guard key != triangleBufferKey || triangleBuffer == nil || nodeBuffer == nil else { return }
+        let geometryKey = RealisticPreviewGeometryKey(snapshot: snapshot)
+        let triangleKey = RealisticPreviewAccelerationKey(snapshot: snapshot)
+        let acceleration: RenderAccelerationStructure
+        if geometryKey != geometryBufferKey || cachedAccelerationStructure == nil || nodeBuffer == nil {
+            acceleration = RenderAccelerationStructure(snapshot: snapshot)
+            cachedAccelerationStructure = acceleration
+            geometryBufferKey = geometryKey
+            nodeBuffer = makeBuffer(from: acceleration.nodes.isEmpty ? [GPURealisticPreviewBVHNode.empty] : acceleration.nodes.map(Self.packNode))
+            nodeCount = acceleration.nodes.count
+            rootNodeIndex = acceleration.rootNodeIndex.map { UInt32(clamping: $0) } ?? UInt32.max
+        } else if let cachedAccelerationStructure {
+            acceleration = cachedAccelerationStructure
+        } else {
+            return
+        }
 
-        let acceleration = Self.packAccelerationStructure(from: snapshot)
-        triangleCount = acceleration.triangleCount
-        nodeCount = acceleration.nodeCount
-        rootNodeIndex = acceleration.rootNodeIndex ?? UInt32.max
-        textureReferences = acceleration.textureReferences
+        guard triangleKey != triangleBufferKey || triangleBuffer == nil else { return }
+
+        let gpuAcceleration = Self.packAccelerationStructure(from: snapshot, accelerationStructure: acceleration)
+        triangleCount = gpuAcceleration.triangleCount
+        textureReferences = gpuAcceleration.textureReferences
         materialTextures = Array(repeating: nil, count: Self.maxMaterialTextures)
-        triangleBufferKey = key
-        triangleBuffer = makeBuffer(from: acceleration.triangles.isEmpty ? [GPURealisticPreviewTriangle.empty] : acceleration.triangles)
-        nodeBuffer = makeBuffer(from: acceleration.nodes.isEmpty ? [GPURealisticPreviewBVHNode.empty] : acceleration.nodes)
+        triangleBufferKey = triangleKey
+        triangleBuffer = makeBuffer(from: gpuAcceleration.triangles.isEmpty ? [GPURealisticPreviewTriangle.empty] : gpuAcceleration.triangles)
     }
 
     private func updateLights(_ lights: [RenderLight]) {
@@ -416,10 +432,24 @@ final class MetalRealisticPreviewPass {
             snapshot: snapshot,
             leafTriangleLimit: leafTriangleLimit
         )
-        let textureReferences = Self.materialTextureReferences(from: accelerationStructure.triangles)
+        return packAccelerationStructure(from: snapshot, accelerationStructure: accelerationStructure)
+    }
+
+    static func packAccelerationStructure(
+        from snapshot: SceneRenderSnapshot,
+        accelerationStructure: RenderAccelerationStructure
+    ) -> GPURealisticPreviewAcceleration {
+        let textureReferences = Self.materialTextureReferences(
+            from: accelerationStructure.triangles,
+            snapshot: snapshot
+        )
         return GPURealisticPreviewAcceleration(
             triangles: accelerationStructure.triangles.map {
-                packTriangle($0, textureReferences: textureReferences)
+                packTriangle(
+                    $0,
+                    material: material(for: $0, in: snapshot),
+                    textureReferences: textureReferences
+                )
             },
             nodes: accelerationStructure.nodes.map(packNode),
             rootNodeIndex: accelerationStructure.rootNodeIndex.map { UInt32(clamping: $0) },
@@ -495,9 +525,13 @@ final class MetalRealisticPreviewPass {
         ))
     }
 
-    private static func packTriangle(_ triangle: RenderTriangle, textureReferences: [TextureReference] = []) -> GPURealisticPreviewTriangle {
-        let slots = textureSlots(for: triangle.material, in: textureReferences)
-        let secondarySlots = secondaryTextureSlots(for: triangle.material, in: textureReferences)
+    private static func packTriangle(
+        _ triangle: RenderTriangle,
+        material: RenderMaterialSnapshot,
+        textureReferences: [TextureReference] = []
+    ) -> GPURealisticPreviewTriangle {
+        let slots = textureSlots(for: material, in: textureReferences)
+        let secondarySlots = secondaryTextureSlots(for: material, in: textureReferences)
         return GPURealisticPreviewTriangle(
             v0: SIMD4<Float>(triangle.v0.x, triangle.v0.y, triangle.v0.z, 0),
             v1: SIMD4<Float>(triangle.v1.x, triangle.v1.y, triangle.v1.z, 0),
@@ -506,15 +540,15 @@ final class MetalRealisticPreviewPass {
                 triangle.normal.x,
                 triangle.normal.y,
                 triangle.normal.z,
-                lightingEnabled(for: triangle.material) ? 1 : 0
+                lightingEnabled(for: material) ? 1 : 0
             ),
-            baseColorAndRoughness: baseColorAndRoughness(for: triangle.material),
-            material: materialOptions(for: triangle.material, diffuseTextureSlot: slots.x),
+            baseColorAndRoughness: baseColorAndRoughness(for: material),
+            material: materialOptions(for: material, diffuseTextureSlot: slots.x),
             uv0uv1: SIMD4<Float>(triangle.uv0.x, triangle.uv0.y, triangle.uv1.x, triangle.uv1.y),
             uv2AndTexture: SIMD4<Float>(triangle.uv2.x, triangle.uv2.y, slots.x, 0),
             textureSlots: slots,
             textureSlots2: secondarySlots,
-            textureFactors: textureFactors(for: triangle.material)
+            textureFactors: textureFactors(for: material)
         )
     }
 
@@ -595,16 +629,27 @@ final class MetalRealisticPreviewPass {
 
     private static var missingTextureSlots: SIMD4<Float> { SIMD4<Float>(repeating: -1) }
 
-    private static func materialTextureReferences(from triangles: [RenderTriangle]) -> [TextureReference] {
+    private static func materialTextureReferences(
+        from triangles: [RenderTriangle],
+        snapshot: SceneRenderSnapshot
+    ) -> [TextureReference] {
         var references: [TextureReference] = []
         for triangle in triangles {
-            guard case .texture(let material) = triangle.material else { continue }
+            guard case .texture(let material) = material(for: triangle, in: snapshot) else { continue }
             for reference in textureReferences(for: material)
                 where !references.contains(reference) && references.count < Self.maxMaterialTextures {
                 references.append(reference)
             }
         }
         return references
+    }
+
+    private static func material(for triangle: RenderTriangle, in snapshot: SceneRenderSnapshot) -> RenderMaterialSnapshot {
+        guard snapshot.items.indices.contains(triangle.geometryIndex) else {
+            return triangle.material
+        }
+
+        return snapshot.items[triangle.geometryIndex].material
     }
 
     private static func textureReferences(for material: RenderTextureMaterialSnapshot) -> [TextureReference] {

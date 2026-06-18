@@ -22,6 +22,26 @@ struct RealisticPreviewAccelerationKey: Equatable, Sendable {
     }
 }
 
+struct RealisticPreviewGeometryKey: Equatable, Sendable {
+    struct Item: Equatable, Sendable {
+        var meshID: UUID
+        var meshContentVersion: UInt64
+        var worldMatrix: [Float]
+    }
+
+    var items: [Item]
+
+    init(snapshot: SceneRenderSnapshot) {
+        self.items = snapshot.items.map { item in
+            Item(
+                meshID: item.meshID,
+                meshContentVersion: item.meshContentVersion,
+                worldMatrix: item.worldMatrix.m
+            )
+        }
+    }
+}
+
 struct RealisticPreviewFrameKey: Equatable, Sendable {
     struct Camera: Equatable, Sendable {
         var position: Vector3

@@ -429,6 +429,20 @@ struct PreviewTangentFrame {
     bool valid;
 };
 
+static float3 preview_base_color(PreviewHit hit,
+                                 array<texture2d<float>, previewMaxMaterialTextures> materialTextures,
+                                 sampler materialSampler) {
+    float3 baseColor = max(hit.triangle.baseColorAndRoughness.rgb, float3(0.0));
+    baseColor *= max(preview_sample_texture(
+        materialTextures,
+        materialSampler,
+        hit.triangle.textureSlots.x,
+        hit.uv,
+        float3(1.0)
+    ), float3(0.0));
+    return baseColor;
+}
+
 static PreviewTangentFrame preview_tangent_frame(PreviewHit hit, float3 surfaceNormal) {
     PreviewTangentFrame frame;
     frame.tangent = float3(1.0, 0.0, 0.0);
@@ -534,14 +548,7 @@ static PreviewMaterialSample preview_material_sample(PreviewHit hit,
                                                      array<texture2d<float>, previewMaxMaterialTextures> materialTextures,
                                                      sampler materialSampler) {
     PreviewMaterialSample material;
-    material.baseColor = max(hit.triangle.baseColorAndRoughness.rgb, float3(0.0));
-    material.baseColor *= max(preview_sample_texture(
-        materialTextures,
-        materialSampler,
-        hit.triangle.textureSlots.x,
-        hit.uv,
-        float3(1.0)
-    ), float3(0.0));
+    material.baseColor = preview_base_color(hit, materialTextures, materialSampler);
     material.roughness = clamp(hit.triangle.baseColorAndRoughness.w, 0.04, 1.0);
     material.metallic = saturate(hit.triangle.material.x);
     material.specularStrength = max(hit.triangle.material.y, 0.0);
@@ -747,13 +754,13 @@ static float3 preview_secondary_surface_radiance(PreviewHit hit,
                                                  sampler materialSampler,
                                                  uint sampleIndex,
                                                  uint pixelSeed) {
-    PreviewMaterialSample material = preview_material_sample(hit, materialTextures, materialSampler);
     bool isEmissive = hit.triangle.material.z > 0.5;
     bool lightingEnabled = hit.triangle.normalAndLighting.w > 0.5;
     if (isEmissive || !lightingEnabled) {
-        return material.baseColor;
+        return preview_base_color(hit, materialTextures, materialSampler);
     }
 
+    PreviewMaterialSample material = preview_material_sample(hit, materialTextures, materialSampler);
     float3 color = material.baseColor * max(uniforms.ambient.rgb, float3(0.0)) * material.ambientOcclusion;
     color += preview_direct_lighting(
         hit,
@@ -1134,21 +1141,28 @@ kernel void realistic_preview_first_hit(texture2d<float, access::read> previousA
             INFINITY
         );
         if (hit.didHit) {
-            PreviewMaterialSample material = preview_material_sample(hit, materialTextures, materialSampler);
-            color = preview_shade(
-                hit,
-                material,
-                -direction,
-                triangles,
-                nodes,
-                lights,
-                uniforms,
-                materialTextures,
-                materialSampler,
-                sampleIndex,
-                tid.x + tid.y * width
-            );
-            hitNormal = normalize(material.normal);
+            bool isEmissive = hit.triangle.material.z > 0.5;
+            bool lightingEnabled = hit.triangle.normalAndLighting.w > 0.5;
+            if (isEmissive || !lightingEnabled) {
+                color = preview_base_color(hit, materialTextures, materialSampler);
+                hitNormal = normalize(hit.normal);
+            } else {
+                PreviewMaterialSample material = preview_material_sample(hit, materialTextures, materialSampler);
+                color = preview_shade(
+                    hit,
+                    material,
+                    -direction,
+                    triangles,
+                    nodes,
+                    lights,
+                    uniforms,
+                    materialTextures,
+                    materialSampler,
+                    sampleIndex,
+                    tid.x + tid.y * width
+                );
+                hitNormal = normalize(material.normal);
+            }
             hitDistance = hit.distance;
         } else {
             color = preview_background(direction, uniforms);
