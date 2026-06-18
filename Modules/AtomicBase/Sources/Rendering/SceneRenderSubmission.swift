@@ -176,9 +176,7 @@ public final class SceneRenderCollector {
     ) {
         let mesh = meshComponent.mesh
         submission.activeMeshIDs.insert(mesh.id)
-        for reference in textureReferences(for: meshComponent.material) {
-            submission.activeTextureReferences.insert(reference)
-        }
+        collectTextureReferences(from: meshComponent.material, into: &submission.activeTextureReferences)
         submission.sceneVertexCount += mesh.vertices.count
         submission.sceneTriangleCount += triangleCount(for: mesh)
 
@@ -211,18 +209,32 @@ public final class SceneRenderCollector {
         submission.renderItems.append(visibleRenderItem)
     }
 
-    private func textureReferences(for material: (any Material)?) -> [TextureReference] {
-        guard let material = material as? TextureMaterial else { return [] }
-        return [
-            material.diffuseTexture,
-            material.specularTexture,
-            material.normalTexture,
-            material.roughnessTexture,
-            material.metallicTexture,
-            material.ambientOcclusionTexture,
-            material.occlusionRoughnessMetallicTexture,
-            material.displacementTexture
-        ].compactMap { $0 }
+    private func collectTextureReferences(from material: (any Material)?, into references: inout Set<TextureReference>) {
+        guard let material = material as? TextureMaterial else { return }
+        if let diffuseTexture = material.diffuseTexture {
+            references.insert(diffuseTexture)
+        }
+        if let specularTexture = material.specularTexture {
+            references.insert(specularTexture)
+        }
+        if let normalTexture = material.normalTexture {
+            references.insert(normalTexture)
+        }
+        if let roughnessTexture = material.roughnessTexture {
+            references.insert(roughnessTexture)
+        }
+        if let metallicTexture = material.metallicTexture {
+            references.insert(metallicTexture)
+        }
+        if let ambientOcclusionTexture = material.ambientOcclusionTexture {
+            references.insert(ambientOcclusionTexture)
+        }
+        if let occlusionRoughnessMetallicTexture = material.occlusionRoughnessMetallicTexture {
+            references.insert(occlusionRoughnessMetallicTexture)
+        }
+        if let displacementTexture = material.displacementTexture {
+            references.insert(displacementTexture)
+        }
     }
 
     private func collectLight(from lightComponent: LightComponent, node: Node, submission: inout SceneRenderSubmission) {
