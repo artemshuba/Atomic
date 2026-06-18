@@ -1,0 +1,584 @@
+import MetalKit
+import simd
+
+@MainActor
+final class MetalForwardRenderPass {
+    struct EnvironmentBindings {
+        var equirectTexture: MTLTexture?
+        var intensity: Float
+        var irradianceTexture: MTLTexture?
+        var prefilteredTexture: MTLTexture?
+        var brdfLUTTexture: MTLTexture?
+        var hasDiffuseIBL: Bool
+        var hasSpecularIBL: Bool
+        var maxSpecularMip: Float
+    }
+
+    struct ShadowBindings {
+        var directionalDepthTexture: MTLTexture?
+        var pointShadowCubeArray: MTLTexture?
+        var pointShadowSlices: [Int]
+        var spotShadowDepthArray: MTLTexture?
+        var spotShadowSlices: [Int]
+        var spotShadowViewProjections: [Matrix4x4]
+        var spotShadowTexelSize: Float
+        var spotShadowNormalOffset: Float
+    }
+
+    struct RenderOptions {
+        var debugViewMode: RendererDebugViewMode
+        var exposure: Float
+        var toneMappingMode: RendererToneMappingMode
+        var shadowSettings: RendererShadowSettings
+        var viewportGrid: RendererViewportGridSettings?
+        var isWireframeModeEnabled: Bool
+    }
+
+    private let device: MTLDevice
+    private let materialBinder: MetalMaterialBinder
+    private let resourceCache: MetalResourceCache
+
+    private var pipeline: MTLRenderPipelineState?
+    private var multisamplePipeline: MTLRenderPipelineState?
+    private var viewportGridPlanePipeline: MTLRenderPipelineState?
+    private var skyboxPipeline: MTLRenderPipelineState?
+    private var depthState: MTLDepthStencilState?
+    private(set) var depthReadOnlyState: MTLDepthStencilState?
+    private(set) var depthAlwaysReadOnlyState: MTLDepthStencilState?
+    private var defaultSamplerState: MTLSamplerState?
+    private var shadowSamplerState: MTLSamplerState?
+
+    private var viewportGridPlaneVertexBuffer: MTLBuffer?
+    private var viewportGridPlaneVertexCount = 0
+    private var viewportGridPlaneBufferSettings: RendererViewportGridSettings?
+    private var dummyEnvironmentTexture: MTLTexture?
+    private var dummyEnvironmentCubeTexture: MTLTexture?
+    private var dummyPointShadowCubeArray: MTLTexture?
+    private var dummySpotShadowArray: MTLTexture?
+
+    init(device: MTLDevice, materialBinder: MetalMaterialBinder, resourceCache: MetalResourceCache) {
+        self.device = device
+        self.materialBinder = materialBinder
+        self.resourceCache = resourceCache
+    }
+
+    var isReady: Bool { pipeline != nil }
+    var hasMultisamplePipeline: Bool { multisamplePipeline != nil }
+    var singleSamplePipeline: MTLRenderPipelineState? { pipeline }
+
+    func pipelineForRenderPass(useMSAA: Bool) -> MTLRenderPipelineState? {
+        useMSAA ? (multisamplePipeline ?? pipeline) : pipeline
+    }
+
+    func configureCore(library: MTLLibrary, configuration: RenderConfiguration) throws {
+        pipeline = try MetalPipelineFactory.makeForwardPipelineState(
+            device: device,
+            library: library,
+            colorPixelFormat: configuration.colorPixelFormat,
+            depthPixelFormat: .depth32Float
+        )
+        depthState = MetalPipelineFactory.makeDepthState(device: device)
+        depthReadOnlyState = MetalPipelineFactory.makeDepthReadOnlyState(device: device)
+        depthAlwaysReadOnlyState = MetalPipelineFactory.makeDepthAlwaysReadOnlyState(device: device)
+        defaultSamplerState = MetalPipelineFactory.makeDefaultSamplerState(device: device)
+        shadowSamplerState = MetalPipelineFactory.makeShadowSamplerState(device: device)
+    }
+
+    func configureView(library: MTLLibrary, view: MTKView, sampleCount: Int) throws {
+        multisamplePipeline = sampleCount > 1
+            ? try MetalPipelineFactory.makeForwardPipelineState(device: device, library: library, view: view)
+            : nil
+        viewportGridPlanePipeline = try MetalPipelineFactory.makeViewportGridPlanePipelineState(
+            device: device,
+            library: library,
+            view: view
+        )
+        skyboxPipeline = try MetalPipelineFactory.makeSkyboxPipelineState(device: device, library: library, view: view)
+    }
+
+    func makeFrameUniforms(
+        submission: SceneRenderSubmission,
+        viewProjection: matrix_float4x4,
+        cameraPosition: Vector3,
+        time: Float,
+        shadowFrame: MetalShadowFrame,
+        environment: EnvironmentBindings,
+        shadows: ShadowBindings,
+        options: RenderOptions
+    ) -> GPUFrameUniforms {
+        let environmentUniforms = environmentLightingUniforms(from: submission.environment)
+        let cascades = shadowFrame.cascadeViewProjections
+        let identityMatrix = Matrix4x4.identity().metalSIMD
+        let cascadeMatrix: (Int) -> simd_float4x4 = { $0 < cascades.count ? cascades[$0].metalSIMD : identityMatrix }
+        let splits = shadowFrame.cascadeSplitDepths
+        let cascadeSplit: (Int) -> Float = { $0 < splits.count ? splits[$0] : .greatestFiniteMagnitude }
+        let texelSizes = shadowFrame.cascadeTexelWorldSizes
+        let cascadeTexel: (Int) -> Float = { $0 < texelSizes.count ? texelSizes[$0] : 1 }
+        let forward = shadowFrame.cameraForward
+        let spotMatrix: (Int) -> simd_float4x4 = {
+            $0 < shadows.spotShadowViewProjections.count ? shadows.spotShadowViewProjections[$0].metalSIMD : identityMatrix
+        }
+        let spotShadowCount = shadows.spotShadowSlices.reduce(0) { $0 + ($1 >= 0 ? 1 : 0) }
+        let shadowSettings = options.shadowSettings
+
+        return GPUFrameUniforms(
+            viewProj: viewProjection,
+            cameraPositionAndTime: SIMD4<Float>(cameraPosition.x, cameraPosition.y, cameraPosition.z, time),
+            ambientColorAndLightCount: SIMD4<Float>(
+                submission.ambientLight.x,
+                submission.ambientLight.y,
+                submission.ambientLight.z,
+                Float(submission.lights.count)
+            ),
+            rendererOptions: SIMD4<Float>(
+                Float(options.debugViewMode.rawValue),
+                options.exposure,
+                Float(options.toneMappingMode.rawValue),
+                Float(shadowFrame.lightIndex)
+            ),
+            environmentLighting: environmentUniforms.diffuse,
+            environmentSpecularLighting: environmentUniforms.specular,
+            shadowCascade0: cascadeMatrix(0),
+            shadowCascade1: cascadeMatrix(1),
+            shadowCascade2: cascadeMatrix(2),
+            shadowCascade3: cascadeMatrix(3),
+            shadowCascadeSplits: SIMD4<Float>(cascadeSplit(0), cascadeSplit(1), cascadeSplit(2), cascadeSplit(3)),
+            shadowCascadeTexelSizes: SIMD4<Float>(cascadeTexel(0), cascadeTexel(1), cascadeTexel(2), cascadeTexel(3)),
+            shadowOptions: SIMD4<Float>(
+                shadowFrame.isEnabled && shadowSettings.isEnabled ? 1.0 : 0.0,
+                1.0 / Float(shadowSettings.mapSize),
+                shadowSettings.bias,
+                shadowSettings.slopeBias
+            ),
+            shadowParameters: SIMD4<Float>(
+                shadowSettings.strength,
+                shadowSettings.softness,
+                Float(cascades.count),
+                shadowSettings.normalBias
+            ),
+            cameraForward: SIMD4<Float>(forward.x, forward.y, forward.z, 0),
+            iblParameters: SIMD4<Float>(
+                environment.hasDiffuseIBL ? 1.0 : 0.0,
+                environment.hasSpecularIBL ? 1.0 : 0.0,
+                environment.maxSpecularMip,
+                environment.intensity
+            ),
+            spotShadowViewProj0: spotMatrix(0),
+            spotShadowViewProj1: spotMatrix(1),
+            spotShadowViewProj2: spotMatrix(2),
+            spotShadowViewProj3: spotMatrix(3),
+            spotShadowParams: SIMD4<Float>(
+                shadows.spotShadowTexelSize,
+                Float(spotShadowCount),
+                shadows.spotShadowNormalOffset,
+                0
+            )
+        )
+    }
+
+    /// Draws the procedural gradient sky as a fullscreen triangle at the start of the forward
+    /// pass. Depth writes are off, so scene geometry drawn after it overwrites sky pixels.
+    func drawSkyIfNeeded(
+        sceneEnvironment: SceneEnvironment,
+        environment: EnvironmentBindings,
+        frameUniforms: GPUFrameUniforms,
+        viewProjection: Matrix4x4,
+        cameraPosition: Vector3,
+        encoder: MTLRenderCommandEncoder
+    ) {
+        guard case let .proceduralSky(sky) = sceneEnvironment.background,
+              let skyboxPipeline,
+              let depthAlwaysReadOnlyState else {
+            return
+        }
+
+        let zenith = sky.colorEncoding.decodeToLinear(sky.zenithColor)
+        let horizon = sky.colorEncoding.decodeToLinear(sky.horizonColor)
+        let ground = sky.colorEncoding.decodeToLinear(sky.groundColor)
+        let sun = sky.colorEncoding.decodeToLinear(sky.sunColor)
+        let sunDir = sky.sunDirection.normalized()
+
+        var frame = frameUniforms
+        var uniforms = GPUSkyUniforms(
+            inverseViewProj: viewProjection.inverse.metalSIMD,
+            cameraPosition: SIMD4<Float>(cameraPosition.x, cameraPosition.y, cameraPosition.z, 1),
+            zenithColor: SIMD4<Float>(zenith.x, zenith.y, zenith.z, 1),
+            horizonColor: SIMD4<Float>(horizon.x, horizon.y, horizon.z, 1),
+            groundColor: SIMD4<Float>(ground.x, ground.y, ground.z, 1),
+            sunDirection: SIMD4<Float>(sunDir.x, sunDir.y, sunDir.z, sky.sunGlowExponent),
+            sunColor: SIMD4<Float>(sun.x, sun.y, sun.z, sky.sunIntensity),
+            environment: SIMD4<Float>(environment.equirectTexture != nil ? 1 : 0, environment.intensity, 0, 0)
+        )
+
+        encoder.setRenderPipelineState(skyboxPipeline)
+        encoder.setDepthStencilState(depthAlwaysReadOnlyState)
+        encoder.setCullMode(.none)
+        encoder.setFragmentBytes(&frame, length: MemoryLayout<GPUFrameUniforms>.stride, index: 0)
+        encoder.setFragmentBytes(&uniforms, length: MemoryLayout<GPUSkyUniforms>.stride, index: 1)
+        encoder.setFragmentTexture(environment.equirectTexture ?? placeholderEnvironmentTexture(), index: 0)
+        encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
+    }
+
+    /// Shared scene forward pass used by both the live view path and the offscreen still render.
+    func encodeForwardPass(
+        submission: SceneRenderSubmission,
+        frameUniforms: inout GPUFrameUniforms,
+        pipeline: MTLRenderPipelineState,
+        viewportSize: CGSize,
+        drawsViewportGrid: Bool,
+        environment: EnvironmentBindings,
+        shadows: ShadowBindings,
+        options: RenderOptions,
+        encoder: MTLRenderCommandEncoder,
+        stats: inout RendererStats
+    ) {
+        encoder.setRenderPipelineState(pipeline)
+        encoder.setFrontFacing(.counterClockwise)
+        encoder.setCullMode(.back)
+
+        if let sampler = defaultSamplerState {
+            encoder.setFragmentSamplerState(sampler, index: 0)
+        }
+        if let shadowSamplerState {
+            encoder.setFragmentSamplerState(shadowSamplerState, index: 1)
+        }
+        if let shadowDepthTexture = shadows.directionalDepthTexture {
+            encoder.setFragmentTexture(shadowDepthTexture, index: 3)
+        }
+
+        encoder.setFragmentTexture(environment.irradianceTexture ?? placeholderEnvironmentCubeTexture(), index: 8)
+        encoder.setFragmentTexture(environment.prefilteredTexture ?? placeholderEnvironmentCubeTexture(), index: 9)
+        encoder.setFragmentTexture(environment.brdfLUTTexture ?? placeholderEnvironmentTexture(), index: 10)
+        encoder.setFragmentTexture(shadows.pointShadowCubeArray ?? placeholderPointShadowCubeArray(), index: 11)
+        encoder.setFragmentTexture(shadows.spotShadowDepthArray ?? placeholderSpotShadowArray(), index: 12)
+
+        encoder.setViewport(MTLViewport(
+            originX: 0,
+            originY: 0,
+            width: Double(viewportSize.width),
+            height: Double(viewportSize.height),
+            znear: 0,
+            zfar: 1
+        ))
+        encoder.setTriangleFillMode(options.isWireframeModeEnabled ? .lines : .fill)
+
+        encoder.setVertexBytes(&frameUniforms, length: MemoryLayout<GPUFrameUniforms>.stride, index: 1)
+        encoder.setFragmentBytes(&frameUniforms, length: MemoryLayout<GPUFrameUniforms>.stride, index: 1)
+
+        let gpuLights = submission.lights.isEmpty
+            ? [GPULight.empty]
+            : submission.lights.enumerated().map { index, light in
+                gpuLight(
+                    from: light,
+                    pointShadowSlice: shadows.pointShadowSlices.indices.contains(index) ? shadows.pointShadowSlices[index] : -1,
+                    spotShadowSlice: shadows.spotShadowSlices.indices.contains(index) ? shadows.spotShadowSlices[index] : -1
+                )
+            }
+        gpuLights.withUnsafeBytes { bytes in
+            if let baseAddress = bytes.baseAddress {
+                encoder.setFragmentBytes(baseAddress, length: bytes.count, index: 2)
+            }
+        }
+
+        let backgroundItems = submission.renderItems.filter { $0.renderLayer == .background }
+        let mainItems = submission.renderItems.filter { $0.renderLayer == .main }
+
+        if !backgroundItems.isEmpty {
+            encoder.setDepthStencilState(depthState)
+            drawRenderItems(backgroundItems, encoder: encoder, stats: &stats)
+        }
+
+        if drawsViewportGrid {
+            drawViewportGridIfNeeded(
+                settings: options.viewportGrid,
+                frameUniforms: frameUniforms,
+                encoder: encoder
+            )
+        }
+
+        if !mainItems.isEmpty {
+            encoder.setRenderPipelineState(pipeline)
+            encoder.setVertexBytes(&frameUniforms, length: MemoryLayout<GPUFrameUniforms>.stride, index: 1)
+            encoder.setFragmentBytes(&frameUniforms, length: MemoryLayout<GPUFrameUniforms>.stride, index: 1)
+            encoder.setDepthStencilState(depthState)
+            drawRenderItems(mainItems, encoder: encoder, stats: &stats)
+        }
+    }
+
+    private func drawRenderItems(_ items: [RenderItem],
+                                 encoder: MTLRenderCommandEncoder,
+                                 stats: inout RendererStats) {
+        for item in items {
+            drawMesh(item: item, encoder: encoder, stats: &stats)
+        }
+    }
+
+    private func drawMesh(item: RenderItem, encoder: MTLRenderCommandEncoder, stats: inout RendererStats) {
+        let mesh = item.mesh
+        guard !mesh.vertices.isEmpty else { return }
+
+        encoder.setCullMode(MetalMaterialBinder.metalCullMode(for: item.material?.cullMode ?? .back))
+        materialBinder.bind(item.material, encoder: encoder, stats: &stats)
+
+        var drawUniforms = GPUDrawUniforms(
+            model: item.worldMatrix.metalSIMD,
+            normalMatrix: item.normalMatrix
+        )
+        encoder.setVertexBytes(&drawUniforms, length: MemoryLayout<GPUDrawUniforms>.stride, index: 2)
+
+        guard let buffers = resourceCache.buffers(for: mesh, stats: &stats) else { return }
+        encoder.setVertexBuffer(buffers.vertexBuffer, offset: 0, index: 0)
+
+        if let indexBuffer = buffers.indexBuffer {
+            encoder.drawIndexedPrimitives(
+                type: .triangle,
+                indexCount: buffers.indexCount,
+                indexType: .uint16,
+                indexBuffer: indexBuffer,
+                indexBufferOffset: 0
+            )
+        } else {
+            encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: buffers.vertexCount)
+        }
+        stats.drawCallCount += 1
+        stats.drawnVertexCount += mesh.vertices.count
+        stats.drawnTriangleCount += triangleCount(for: mesh)
+    }
+
+    private func triangleCount(for mesh: Mesh) -> Int {
+        if mesh.indices.isEmpty {
+            return mesh.vertices.count / 3
+        }
+        return mesh.indices.count / 3
+    }
+
+    private func drawViewportGridIfNeeded(
+        settings: RendererViewportGridSettings?,
+        frameUniforms: GPUFrameUniforms,
+        encoder: MTLRenderCommandEncoder
+    ) {
+        guard let settings, settings.isEnabled else { return }
+        if settings.visibility == .topSideOnly, frameUniforms.cameraPositionAndTime.y < settings.elevation {
+            return
+        }
+        ensureViewportGridPlaneVertexBuffer(for: settings)
+
+        guard let viewportGridPlanePipeline,
+              let viewportGridPlaneVertexBuffer,
+              viewportGridPlaneVertexCount > 0 else {
+            return
+        }
+
+        var frameUniforms = frameUniforms
+        var gridUniforms = viewportGridUniforms(for: settings)
+        encoder.setRenderPipelineState(viewportGridPlanePipeline)
+        encoder.setDepthStencilState(depthAlwaysReadOnlyState)
+        encoder.setCullMode(.none)
+        encoder.setTriangleFillMode(.fill)
+        encoder.setVertexBuffer(viewportGridPlaneVertexBuffer, offset: 0, index: 0)
+        encoder.setVertexBytes(&frameUniforms, length: MemoryLayout<GPUFrameUniforms>.stride, index: 1)
+        encoder.setFragmentBytes(&frameUniforms, length: MemoryLayout<GPUFrameUniforms>.stride, index: 0)
+        encoder.setFragmentBytes(&gridUniforms, length: MemoryLayout<GPUViewportGridUniforms>.stride, index: 1)
+        encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: viewportGridPlaneVertexCount)
+    }
+
+    private func ensureViewportGridPlaneVertexBuffer(for settings: RendererViewportGridSettings) {
+        guard viewportGridPlaneVertexBuffer == nil || viewportGridPlaneBufferSettings != settings else { return }
+
+        let vertices = makeViewportGridPlaneVertices(settings: settings)
+        viewportGridPlaneVertexCount = vertices.count
+        viewportGridPlaneVertexBuffer = vertices.withUnsafeBytes { bytes in
+            guard let baseAddress = bytes.baseAddress else { return nil }
+            return device.makeBuffer(bytes: baseAddress, length: bytes.count, options: [])
+        }
+        viewportGridPlaneBufferSettings = settings
+    }
+
+    private func makeViewportGridPlaneVertices(settings: RendererViewportGridSettings) -> [GPUViewportGridPlaneVertex] {
+        let extent = settings.extent
+        let y = settings.elevation
+        return [
+            GPUViewportGridPlaneVertex(position: SIMD3<Float>(-extent, y, -extent)),
+            GPUViewportGridPlaneVertex(position: SIMD3<Float>( extent, y, -extent)),
+            GPUViewportGridPlaneVertex(position: SIMD3<Float>(-extent, y,  extent)),
+            GPUViewportGridPlaneVertex(position: SIMD3<Float>( extent, y, -extent)),
+            GPUViewportGridPlaneVertex(position: SIMD3<Float>( extent, y,  extent)),
+            GPUViewportGridPlaneVertex(position: SIMD3<Float>(-extent, y,  extent))
+        ]
+    }
+
+    private func viewportGridUniforms(for settings: RendererViewportGridSettings) -> GPUViewportGridUniforms {
+        GPUViewportGridUniforms(
+            minorColorAlpha: SIMD4<Float>(
+                settings.minorColor.x,
+                settings.minorColor.y,
+                settings.minorColor.z,
+                settings.minorAlpha
+            ),
+            majorColorAlpha: SIMD4<Float>(
+                settings.majorColor.x,
+                settings.majorColor.y,
+                settings.majorColor.z,
+                settings.majorAlpha
+            ),
+            xAxisColorAlpha: SIMD4<Float>(
+                settings.xAxisColor.x,
+                settings.xAxisColor.y,
+                settings.xAxisColor.z,
+                settings.axisAlpha
+            ),
+            zAxisColorAlpha: SIMD4<Float>(
+                settings.zAxisColor.x,
+                settings.zAxisColor.y,
+                settings.zAxisColor.z,
+                settings.axisAlpha
+            ),
+            spacingAndLineWidths: SIMD4<Float>(
+                settings.spacing,
+                Float(settings.majorLineEvery),
+                settings.minorLineWidthPixels,
+                settings.majorLineWidthPixels
+            ),
+            axisAndFade: SIMD4<Float>(
+                settings.axisLineWidthPixels,
+                settings.fadeStartDistance,
+                settings.fadeEndDistance,
+                0
+            )
+        )
+    }
+
+    private func environmentLightingUniforms(from environment: SceneEnvironment) -> (diffuse: SIMD4<Float>, specular: SIMD4<Float>) {
+        if let imageBasedLighting = environment.imageBasedLighting {
+            let diffuse = imageBasedLighting.colorEncoding.decodeToLinear(imageBasedLighting.diffuseColor)
+            let specular = imageBasedLighting.colorEncoding.decodeToLinear(imageBasedLighting.specularColor)
+            let diffuseIntensity = max(0, imageBasedLighting.diffuseIntensity)
+            let specularIntensity = max(0, imageBasedLighting.specularIntensity)
+            return (
+                SIMD4<Float>(
+                    diffuse.x * diffuseIntensity,
+                    diffuse.y * diffuseIntensity,
+                    diffuse.z * diffuseIntensity,
+                    diffuseIntensity
+                ),
+                SIMD4<Float>(
+                    specular.x * specularIntensity,
+                    specular.y * specularIntensity,
+                    specular.z * specularIntensity,
+                    specularIntensity
+                )
+            )
+        }
+
+        guard let lighting = environment.lighting, lighting.intensity > 0 else {
+            return (SIMD4<Float>(0, 0, 0, 0), SIMD4<Float>(0, 0, 0, 0))
+        }
+
+        let linearColor = lighting.colorEncoding.decodeToLinear(lighting.color)
+        let intensity = max(0, lighting.intensity)
+        let radiance = SIMD4<Float>(
+            linearColor.x * intensity,
+            linearColor.y * intensity,
+            linearColor.z * intensity,
+            intensity
+        )
+        return (radiance, radiance)
+    }
+
+    private func gpuLight(from light: RenderLight, pointShadowSlice: Int, spotShadowSlice: Int) -> GPULight {
+        let type: Float
+        switch light.type {
+        case .directional:
+            type = 1.0
+        case .spot:
+            type = 2.0
+        default:
+            type = 0.0
+        }
+
+        let outer = max(light.outerConeAngle, 0.0001)
+        let cosOuter = cos(outer)
+        let cosInner = cos(max(min(light.innerConeAngle, outer), 0))
+
+        return GPULight(
+            positionAndType: SIMD4<Float>(light.position.x, light.position.y, light.position.z, type),
+            directionAndRange: SIMD4<Float>(light.direction.x, light.direction.y, light.direction.z, max(light.range, 0.001)),
+            colorAndIntensity: SIMD4<Float>(light.color.x, light.color.y, light.color.z, light.intensity),
+            shadowData: SIMD4<Float>(Float(pointShadowSlice), Float(spotShadowSlice), cosInner, cosOuter)
+        )
+    }
+
+    private func placeholderEnvironmentTexture() -> MTLTexture? {
+        if let dummyEnvironmentTexture { return dummyEnvironmentTexture }
+        let descriptor = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: .rgba16Float,
+            width: 1,
+            height: 1,
+            mipmapped: false
+        )
+        descriptor.usage = [.shaderRead]
+        let texture = device.makeTexture(descriptor: descriptor)
+        var pixel: [Float16] = [0, 0, 0, 1]
+        texture?.replace(
+            region: MTLRegionMake2D(0, 0, 1, 1),
+            mipmapLevel: 0,
+            withBytes: &pixel,
+            bytesPerRow: 4 * MemoryLayout<Float16>.size
+        )
+        dummyEnvironmentTexture = texture
+        return texture
+    }
+
+    private func placeholderEnvironmentCubeTexture() -> MTLTexture? {
+        if let dummyEnvironmentCubeTexture { return dummyEnvironmentCubeTexture }
+        let descriptor = MTLTextureDescriptor.textureCubeDescriptor(
+            pixelFormat: .rgba16Float,
+            size: 1,
+            mipmapped: false
+        )
+        descriptor.usage = [.shaderRead]
+        descriptor.storageMode = .shared
+        let texture = device.makeTexture(descriptor: descriptor)
+        var pixel: [Float16] = [0, 0, 0, 1]
+        for face in 0..<6 {
+            texture?.replace(
+                region: MTLRegionMake2D(0, 0, 1, 1),
+                mipmapLevel: 0,
+                slice: face,
+                withBytes: &pixel,
+                bytesPerRow: 4 * MemoryLayout<Float16>.size,
+                bytesPerImage: 4 * MemoryLayout<Float16>.size
+            )
+        }
+        dummyEnvironmentCubeTexture = texture
+        return texture
+    }
+
+    private func placeholderPointShadowCubeArray() -> MTLTexture? {
+        if let dummyPointShadowCubeArray { return dummyPointShadowCubeArray }
+        let descriptor = MTLTextureDescriptor()
+        descriptor.textureType = .typeCubeArray
+        descriptor.pixelFormat = .r32Float
+        descriptor.width = 1
+        descriptor.height = 1
+        descriptor.arrayLength = 1
+        descriptor.usage = [.shaderRead]
+        descriptor.storageMode = .private
+        dummyPointShadowCubeArray = device.makeTexture(descriptor: descriptor)
+        return dummyPointShadowCubeArray
+    }
+
+    private func placeholderSpotShadowArray() -> MTLTexture? {
+        if let dummySpotShadowArray { return dummySpotShadowArray }
+        let descriptor = MTLTextureDescriptor()
+        descriptor.textureType = .type2DArray
+        descriptor.pixelFormat = .depth32Float
+        descriptor.width = 1
+        descriptor.height = 1
+        descriptor.arrayLength = 1
+        descriptor.usage = [.shaderRead]
+        descriptor.storageMode = .private
+        dummySpotShadowArray = device.makeTexture(descriptor: descriptor)
+        return dummySpotShadowArray
+    }
+}

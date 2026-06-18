@@ -89,25 +89,10 @@ public final class MetalRenderer: @MainActor Renderer {
     /// stays single-sample and relies on supersampling instead.
     private let sampleCount: Int
 
-    private var pipeline: MTLRenderPipelineState?
-    /// Forward pipeline matching the live view's MSAA sample count. The plain `pipeline`
-    /// stays single-sample for the offscreen still render (which anti-aliases by supersampling).
-    private var multisampleForwardPipeline: MTLRenderPipelineState?
-    private var viewportGridPlanePipeline: MTLRenderPipelineState?
-    private var skyboxPipeline: MTLRenderPipelineState?
-    private var dummyEnvironmentTexture: MTLTexture?
     private var downsamplePipeline: MTLRenderPipelineState?
     /// Single-sample depth resolved from the MSAA forward pass, so the post-resolve passes
     /// (selection mask/outline, wire, overlays) keep their single-sample pipelines and depth.
     private var resolvedDepthTexture: MTLTexture?
-    private var depthState: MTLDepthStencilState?
-    private var depthReadOnlyState: MTLDepthStencilState?
-    private var depthAlwaysReadOnlyState: MTLDepthStencilState?
-    private var defaultSamplerState: MTLSamplerState?
-    private var shadowSamplerState: MTLSamplerState?
-    private var viewportGridPlaneVertexBuffer: MTLBuffer?
-    private var viewportGridPlaneVertexCount = 0
-    private var viewportGridPlaneBufferSettings: RendererViewportGridSettings?
     private static let maxFramesInFlight = 3
     private let framesInFlight = MetalFramesInFlight(maxFramesInFlight: MetalRenderer.maxFramesInFlight)
 
@@ -118,6 +103,7 @@ public final class MetalRenderer: @MainActor Renderer {
     private let sceneRenderCollector: SceneRenderCollector
     private let resourceCache: MetalResourceCache
     private let materialBinder: MetalMaterialBinder
+    private let forwardPass: MetalForwardRenderPass
     private let shadowPass: MetalShadowPass
     private let pointShadowPass: MetalPointShadowPass
     private let spotShadowPass: MetalSpotShadowPass
@@ -143,9 +129,6 @@ public final class MetalRenderer: @MainActor Renderer {
     private var realisticPreviewTextureWriteIndex = 0
     private var realisticPreviewDisplayedTexture: MTLTexture?
     private var realisticPreviewUploadedFrameKey: RealisticPreviewUploadedFrameKey?
-    private var dummyEnvironmentCubeTexture: MTLTexture?
-    private var dummyPointShadowCubeArray: MTLTexture?
-    private var dummySpotShadowArray: MTLTexture?
     private var frameTiming = MetalFrameTiming()
     private let gpuFrameTime = MetalGPUFrameTimeStore()
     
@@ -173,6 +156,11 @@ public final class MetalRenderer: @MainActor Renderer {
         self.sceneRenderCollector = SceneRenderCollector(maxLights: Self.maxLights)
         self.resourceCache = MetalResourceCache(device: device)
         self.materialBinder = MetalMaterialBinder(resourceCache: resourceCache)
+        self.forwardPass = MetalForwardRenderPass(
+            device: device,
+            materialBinder: materialBinder,
+            resourceCache: resourceCache
+        )
         self.shadowPass = MetalShadowPass(device: device)
         self.pointShadowPass = MetalPointShadowPass(device: device)
         self.spotShadowPass = MetalSpotShadowPass(device: device, mapSize: self.shadowSettings.spotShadowMapSize)
@@ -209,14 +197,7 @@ public final class MetalRenderer: @MainActor Renderer {
 
         configure(view: view)
         let lib = try loadCoreResourcesIfNeeded()
-        // Live-view forward pipeline matching the view's MSAA sample count (the offscreen
-        // path keeps the single-sample `pipeline`). The grid is drawn in the same MSAA pass,
-        // so its pipeline also takes the view's sample count.
-        multisampleForwardPipeline = sampleCount > 1
-            ? try MetalPipelineFactory.makeForwardPipelineState(device: device, library: lib, view: view)
-            : nil
-        viewportGridPlanePipeline = try MetalPipelineFactory.makeViewportGridPlanePipelineState(device: device, library: lib, view: view)
-        skyboxPipeline = try MetalPipelineFactory.makeSkyboxPipelineState(device: device, library: lib, view: view)
+        try forwardPass.configureView(library: lib, view: view, sampleCount: sampleCount)
         try selectionOutlinePass.configure(library: lib, view: view)
         try selectionWirePass.configure(library: lib, view: view)
         try viewportOverlayPass.configure(library: lib, view: view)
@@ -233,12 +214,7 @@ public final class MetalRenderer: @MainActor Renderer {
 
         let lib = try device.makeDefaultLibrary(bundle: .module)
         library = lib
-        pipeline = try MetalPipelineFactory.makeForwardPipelineState(
-            device: device,
-            library: lib,
-            colorPixelFormat: configuration.colorPixelFormat,
-            depthPixelFormat: .depth32Float
-        )
+        try forwardPass.configureCore(library: lib, configuration: configuration)
         downsamplePipeline = try MetalPipelineFactory.makeDownsamplePipelineState(
             device: device,
             library: lib,
@@ -249,11 +225,6 @@ public final class MetalRenderer: @MainActor Renderer {
         try spotShadowPass.configure(library: lib)
         try environmentIBLPass.configure(library: lib)
         try realisticPreviewPass.configure(library: lib)
-        depthState = MetalPipelineFactory.makeDepthState(device: device)
-        depthReadOnlyState = MetalPipelineFactory.makeDepthReadOnlyState(device: device)
-        depthAlwaysReadOnlyState = MetalPipelineFactory.makeDepthAlwaysReadOnlyState(device: device)
-        defaultSamplerState = MetalPipelineFactory.makeDefaultSamplerState(device: device)
-        shadowSamplerState = MetalPipelineFactory.makeShadowSamplerState(device: device)
         shadowPass.updateMapSize(shadowSettings.mapSize, cascadeCount: shadowSettings.cascadeCount)
         return lib
     }
@@ -336,6 +307,43 @@ public final class MetalRenderer: @MainActor Renderer {
         )
     }
 
+    private func forwardEnvironmentBindings() -> MetalForwardRenderPass.EnvironmentBindings {
+        MetalForwardRenderPass.EnvironmentBindings(
+            equirectTexture: environmentTexture,
+            intensity: environmentIntensity,
+            irradianceTexture: environmentIBLPass.irradianceTexture,
+            prefilteredTexture: environmentIBLPass.prefilteredTexture,
+            brdfLUTTexture: environmentIBLPass.brdfLUTTexture,
+            hasDiffuseIBL: environmentIBLPass.hasDiffuseIBL,
+            hasSpecularIBL: environmentIBLPass.hasSpecularIBL,
+            maxSpecularMip: environmentIBLPass.maxSpecularMip
+        )
+    }
+
+    private func forwardShadowBindings() -> MetalForwardRenderPass.ShadowBindings {
+        MetalForwardRenderPass.ShadowBindings(
+            directionalDepthTexture: shadowPass.depthTexture,
+            pointShadowCubeArray: pointShadowPass.cubeArray,
+            pointShadowSlices: pointShadowSlices,
+            spotShadowDepthArray: spotShadowPass.depthArray,
+            spotShadowSlices: spotShadowSlices,
+            spotShadowViewProjections: spotShadowPass.sliceViewProjections,
+            spotShadowTexelSize: spotShadowPass.texelSize,
+            spotShadowNormalOffset: spotShadowNormalOffset
+        )
+    }
+
+    private func forwardRenderOptions() -> MetalForwardRenderPass.RenderOptions {
+        MetalForwardRenderPass.RenderOptions(
+            debugViewMode: debugViewMode,
+            exposure: exposure,
+            toneMappingMode: toneMappingMode,
+            shadowSettings: shadowSettings,
+            viewportGrid: viewportGrid,
+            isWireframeModeEnabled: isWireframeModeEnabled
+        )
+    }
+
     public func render(scene: Scene) {
         render(scene: scene, cameraOverride: nil)
     }
@@ -392,7 +400,7 @@ public final class MetalRenderer: @MainActor Renderer {
             return
         }
 
-        guard let pipeline else {
+        guard forwardPass.isReady else {
             frameStats.frameStatus = .skippedRendererNotReady
             return
         }
@@ -448,7 +456,7 @@ public final class MetalRenderer: @MainActor Renderer {
         // drawable). We additionally resolve the depth into a single-sample texture so the
         // post-resolve passes (selection mask/outline, wire, overlays) — which draw onto the
         // resolved single-sample drawable — depth-test against a matching texture.
-        let useMSAA = sampleCount > 1 && multisampleForwardPipeline != nil && resolvedDepthTexture != nil
+        let useMSAA = sampleCount > 1 && forwardPass.hasMultisamplePipeline && resolvedDepthTexture != nil
         if useMSAA {
             rpd.depthAttachment.storeAction = .storeAndMultisampleResolve
             rpd.depthAttachment.resolveTexture = resolvedDepthTexture
@@ -457,9 +465,11 @@ public final class MetalRenderer: @MainActor Renderer {
             rpd.depthAttachment.storeAction = .store
         }
         let postForwardDepth = useMSAA ? resolvedDepthTexture : rpd.depthAttachment.texture
-        // `pipeline` here is the unwrapped local from the earlier guard; `useMSAA` already
-        // implies `multisampleForwardPipeline != nil`, so this stays non-optional.
-        let forwardPipeline: MTLRenderPipelineState = useMSAA ? (multisampleForwardPipeline ?? pipeline) : pipeline
+        guard let forwardPipeline = forwardPass.pipelineForRenderPass(useMSAA: useMSAA) else {
+            frameStats.frameStatus = .skippedRendererNotReady
+            cmd.commit()
+            return
+        }
 
         // Rebuild or restore the IBL maps if the HDR environment changed (cheap no-op otherwise).
         prepareEnvironmentIBLIfNeeded()
@@ -469,13 +479,6 @@ public final class MetalRenderer: @MainActor Renderer {
         let spotShadowLights = resolveSpotShadowLights(from: submission)
         spotShadowPass.render(submission: submission, lights: spotShadowLights,
                               commandBuffer: cmd, resourceCache: resourceCache, stats: &frameStats)
-
-        var frameU = makeFrameUniforms(
-            submission: submission,
-            viewProjection: vp,
-            cameraPosition: cameraPosition,
-            shadowFrame: shadowFrame
-        )
 
         if shadowFrame.isEnabled && shadowSettings.isEnabled {
             shadowPass.render(
@@ -495,6 +498,19 @@ public final class MetalRenderer: @MainActor Renderer {
 
         updateShadowDiagnostics(submission: submission, shadowFrame: shadowFrame,
                                 pointLights: pointShadowLights, spotLights: spotShadowLights)
+        let forwardEnvironment = forwardEnvironmentBindings()
+        let forwardShadows = forwardShadowBindings()
+        let forwardOptions = forwardRenderOptions()
+        var frameU = forwardPass.makeFrameUniforms(
+            submission: submission,
+            viewProjection: vp,
+            cameraPosition: cameraPosition,
+            time: time,
+            shadowFrame: shadowFrame,
+            environment: forwardEnvironment,
+            shadows: forwardShadows,
+            options: forwardOptions
+        )
 
         guard let enc = cmd.makeRenderCommandEncoder(descriptor: rpd) else {
             frameStats.frameStatus = .skippedDrawableUnavailable
@@ -504,18 +520,24 @@ public final class MetalRenderer: @MainActor Renderer {
 
         // The procedural sky fills the background before geometry (depth writes off), so the
         // scene draws over it where it exists and the sky shows through everywhere else.
-        drawSkyIfNeeded(environment: submission.environment,
-                        frameUniforms: frameU,
-                        viewProjection: viewProjectionMatrix,
-                        cameraPosition: cameraPosition,
-                        encoder: enc)
+        forwardPass.drawSkyIfNeeded(
+            sceneEnvironment: submission.environment,
+            environment: forwardEnvironment,
+            frameUniforms: frameU,
+            viewProjection: viewProjectionMatrix,
+            cameraPosition: cameraPosition,
+            encoder: enc
+        )
 
-        encodeForwardPass(
+        forwardPass.encodeForwardPass(
             submission: submission,
             frameUniforms: &frameU,
             pipeline: forwardPipeline,
             viewportSize: view?.drawableSize ?? .zero,
             drawsViewportGrid: true,
+            environment: forwardEnvironment,
+            shadows: forwardShadows,
+            options: forwardOptions,
             encoder: enc,
             stats: &frameStats
         )
@@ -554,8 +576,8 @@ public final class MetalRenderer: @MainActor Renderer {
                 viewProjectionMatrix: viewProjectionMatrix,
                 drawableSize: view?.drawableSize ?? .zero,
                 frameSlot: frameSlot,
-                depthReadOnlyState: depthReadOnlyState,
-                depthAlwaysReadOnlyState: depthAlwaysReadOnlyState,
+                depthReadOnlyState: forwardPass.depthReadOnlyState,
+                depthAlwaysReadOnlyState: forwardPass.depthAlwaysReadOnlyState,
                 encoder: overlayEncoder
             )
             overlayEncoder.endEncoding()
@@ -753,7 +775,7 @@ public final class MetalRenderer: @MainActor Renderer {
 
     public func renderImage(scene: Scene, camera cameraNode: Node, size: CGSize, supersampleFactor: Int) -> RenderedImage? {
         guard (try? loadCoreResourcesIfNeeded()) != nil,
-              let pipeline,
+              let pipeline = forwardPass.singleSamplePipeline,
               let downsamplePipeline,
               let camera = cameraNode.getComponent(CameraComponent.self) else {
             return nil
@@ -792,13 +814,6 @@ public final class MetalRenderer: @MainActor Renderer {
         spotShadowPass.render(submission: submission, lights: spotShadowLights,
                               commandBuffer: cmd, resourceCache: resourceCache, stats: &stats)
 
-        var frameU = makeFrameUniforms(
-            submission: submission,
-            viewProjection: viewProjectionMatrix.metalSIMD,
-            cameraPosition: cameraPosition,
-            shadowFrame: shadowFrame
-        )
-
         if shadowFrame.isEnabled && shadowSettings.isEnabled {
             shadowPass.render(
                 submission: submission,
@@ -817,6 +832,19 @@ public final class MetalRenderer: @MainActor Renderer {
 
         updateShadowDiagnostics(submission: submission, shadowFrame: shadowFrame,
                                 pointLights: pointShadowLights, spotLights: spotShadowLights)
+        let forwardEnvironment = forwardEnvironmentBindings()
+        let forwardShadows = forwardShadowBindings()
+        let forwardOptions = forwardRenderOptions()
+        var frameU = forwardPass.makeFrameUniforms(
+            submission: submission,
+            viewProjection: viewProjectionMatrix.metalSIMD,
+            cameraPosition: cameraPosition,
+            time: time,
+            shadowFrame: shadowFrame,
+            environment: forwardEnvironment,
+            shadows: forwardShadows,
+            options: forwardOptions
+        )
 
         // Forward pass into the supersampled target, no editor chrome.
         let forwardDescriptor = MTLRenderPassDescriptor()
@@ -832,12 +860,15 @@ public final class MetalRenderer: @MainActor Renderer {
         guard let forwardEncoder = cmd.makeRenderCommandEncoder(descriptor: forwardDescriptor) else {
             return nil
         }
-        encodeForwardPass(
+        forwardPass.encodeForwardPass(
             submission: submission,
             frameUniforms: &frameU,
             pipeline: pipeline,
             viewportSize: CGSize(width: renderWidth, height: renderHeight),
             drawsViewportGrid: false,
+            environment: forwardEnvironment,
+            shadows: forwardShadows,
+            options: forwardOptions,
             encoder: forwardEncoder,
             stats: &stats
         )
@@ -924,275 +955,6 @@ public final class MetalRenderer: @MainActor Renderer {
         return RenderedImage(width: width, height: height, rgba8Pixels: pixels)
     }
 
-    private func makeFrameUniforms(
-        submission: SceneRenderSubmission,
-        viewProjection: matrix_float4x4,
-        cameraPosition: Vector3,
-        shadowFrame: MetalShadowFrame
-    ) -> GPUFrameUniforms {
-        let environmentUniforms = environmentLightingUniforms(from: submission.environment)
-        let cascades = shadowFrame.cascadeViewProjections
-        let identityMatrix = Matrix4x4.identity().metalSIMD
-        let cascadeMatrix: (Int) -> simd_float4x4 = { $0 < cascades.count ? cascades[$0].metalSIMD : identityMatrix }
-        let splits = shadowFrame.cascadeSplitDepths
-        let cascadeSplit: (Int) -> Float = { $0 < splits.count ? splits[$0] : .greatestFiniteMagnitude }
-        let texelSizes = shadowFrame.cascadeTexelWorldSizes
-        let cascadeTexel: (Int) -> Float = { $0 < texelSizes.count ? texelSizes[$0] : 1 }
-        let forward = shadowFrame.cameraForward
-        let spotViewProjections = spotShadowPass.sliceViewProjections
-        let spotMatrix: (Int) -> simd_float4x4 = { $0 < spotViewProjections.count ? spotViewProjections[$0].metalSIMD : identityMatrix }
-        let spotShadowCount = spotShadowSlices.reduce(0) { $0 + ($1 >= 0 ? 1 : 0) }
-        return GPUFrameUniforms(
-            viewProj: viewProjection,
-            cameraPositionAndTime: SIMD4<Float>(cameraPosition.x, cameraPosition.y, cameraPosition.z, time),
-            ambientColorAndLightCount: SIMD4<Float>(
-                submission.ambientLight.x,
-                submission.ambientLight.y,
-                submission.ambientLight.z,
-                Float(submission.lights.count)
-            ),
-            rendererOptions: SIMD4<Float>(
-                Float(debugViewMode.rawValue),
-                exposure,
-                Float(toneMappingMode.rawValue),
-                Float(shadowFrame.lightIndex)
-            ),
-            environmentLighting: environmentUniforms.diffuse,
-            environmentSpecularLighting: environmentUniforms.specular,
-            shadowCascade0: cascadeMatrix(0),
-            shadowCascade1: cascadeMatrix(1),
-            shadowCascade2: cascadeMatrix(2),
-            shadowCascade3: cascadeMatrix(3),
-            shadowCascadeSplits: SIMD4<Float>(cascadeSplit(0), cascadeSplit(1), cascadeSplit(2), cascadeSplit(3)),
-            shadowCascadeTexelSizes: SIMD4<Float>(cascadeTexel(0), cascadeTexel(1), cascadeTexel(2), cascadeTexel(3)),
-            shadowOptions: SIMD4<Float>(
-                shadowFrame.isEnabled && shadowSettings.isEnabled ? 1.0 : 0.0,
-                1.0 / Float(shadowSettings.mapSize),
-                shadowSettings.bias,
-                shadowSettings.slopeBias
-            ),
-            shadowParameters: SIMD4<Float>(shadowSettings.strength, shadowSettings.softness, Float(cascades.count), shadowSettings.normalBias),
-            cameraForward: SIMD4<Float>(forward.x, forward.y, forward.z, 0),
-            iblParameters: SIMD4<Float>(
-                environmentIBLPass.hasDiffuseIBL ? 1.0 : 0.0,
-                environmentIBLPass.hasSpecularIBL ? 1.0 : 0.0,
-                environmentIBLPass.maxSpecularMip,
-                environmentIntensity
-            ),
-            spotShadowViewProj0: spotMatrix(0),
-            spotShadowViewProj1: spotMatrix(1),
-            spotShadowViewProj2: spotMatrix(2),
-            spotShadowViewProj3: spotMatrix(3),
-            spotShadowParams: SIMD4<Float>(
-                spotShadowPass.texelSize,
-                Float(spotShadowCount),
-                spotShadowNormalOffset,
-                0
-            )
-        )
-    }
-
-    /// Draws the procedural gradient sky as a fullscreen triangle at the start of the forward
-    /// pass. Depth writes are off (read-only "always" state), so scene geometry drawn after it
-    /// overwrites the sky wherever it exists. No-op for other background modes.
-    private func drawSkyIfNeeded(environment: SceneEnvironment,
-                                 frameUniforms: GPUFrameUniforms,
-                                 viewProjection: Matrix4x4,
-                                 cameraPosition: Vector3,
-                                 encoder: MTLRenderCommandEncoder) {
-        guard case let .proceduralSky(sky) = environment.background,
-              let skyboxPipeline,
-              let depthAlwaysReadOnlyState else {
-            return
-        }
-
-        let zenith = sky.colorEncoding.decodeToLinear(sky.zenithColor)
-        let horizon = sky.colorEncoding.decodeToLinear(sky.horizonColor)
-        let ground = sky.colorEncoding.decodeToLinear(sky.groundColor)
-        let sun = sky.colorEncoding.decodeToLinear(sky.sunColor)
-        let sunDir = sky.sunDirection.normalized()
-
-        var frame = frameUniforms
-        var uniforms = GPUSkyUniforms(
-            inverseViewProj: viewProjection.inverse.metalSIMD,
-            cameraPosition: SIMD4<Float>(cameraPosition.x, cameraPosition.y, cameraPosition.z, 1),
-            zenithColor: SIMD4<Float>(zenith.x, zenith.y, zenith.z, 1),
-            horizonColor: SIMD4<Float>(horizon.x, horizon.y, horizon.z, 1),
-            groundColor: SIMD4<Float>(ground.x, ground.y, ground.z, 1),
-            sunDirection: SIMD4<Float>(sunDir.x, sunDir.y, sunDir.z, sky.sunGlowExponent),
-            sunColor: SIMD4<Float>(sun.x, sun.y, sun.z, sky.sunIntensity),
-            // An equirect HDR, when set, replaces the gradient (procedural stays the default).
-            environment: SIMD4<Float>(environmentTexture != nil ? 1 : 0, environmentIntensity, 0, 0)
-        )
-
-        encoder.setRenderPipelineState(skyboxPipeline)
-        encoder.setDepthStencilState(depthAlwaysReadOnlyState)
-        encoder.setCullMode(.none)
-        encoder.setFragmentBytes(&frame, length: MemoryLayout<GPUFrameUniforms>.stride, index: 0)
-        encoder.setFragmentBytes(&uniforms, length: MemoryLayout<GPUSkyUniforms>.stride, index: 1)
-        // texture(0) must always be bound even on the procedural path; the shader gates use.
-        encoder.setFragmentTexture(environmentTexture ?? placeholderEnvironmentTexture(), index: 0)
-        encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
-    }
-
-    /// 1×1 fallback so the sky pipeline always has a texture bound; the shader ignores it
-    /// unless an environment is active.
-    private func placeholderEnvironmentTexture() -> MTLTexture? {
-        if let dummyEnvironmentTexture { return dummyEnvironmentTexture }
-        let descriptor = MTLTextureDescriptor.texture2DDescriptor(
-            pixelFormat: .rgba16Float, width: 1, height: 1, mipmapped: false)
-        descriptor.usage = [.shaderRead]
-        let texture = device.makeTexture(descriptor: descriptor)
-        var pixel: [Float16] = [0, 0, 0, 1]
-        texture?.replace(region: MTLRegionMake2D(0, 0, 1, 1), mipmapLevel: 0,
-                         withBytes: &pixel, bytesPerRow: 4 * MemoryLayout<Float16>.size)
-        dummyEnvironmentTexture = texture
-        return texture
-    }
-
-    /// A 1×1 black cubemap, bound to the IBL texture slots when no HDR environment is
-    /// loaded so the forward shader always has a valid cube to (not) sample.
-    private func placeholderEnvironmentCubeTexture() -> MTLTexture? {
-        if let dummyEnvironmentCubeTexture { return dummyEnvironmentCubeTexture }
-        let descriptor = MTLTextureDescriptor.textureCubeDescriptor(
-            pixelFormat: .rgba16Float, size: 1, mipmapped: false)
-        descriptor.usage = [.shaderRead]
-        descriptor.storageMode = .shared
-        let texture = device.makeTexture(descriptor: descriptor)
-        var pixel: [Float16] = [0, 0, 0, 1]
-        for face in 0..<6 {
-            texture?.replace(region: MTLRegionMake2D(0, 0, 1, 1), mipmapLevel: 0, slice: face,
-                             withBytes: &pixel,
-                             bytesPerRow: 4 * MemoryLayout<Float16>.size,
-                             bytesPerImage: 4 * MemoryLayout<Float16>.size)
-        }
-        dummyEnvironmentCubeTexture = texture
-        return texture
-    }
-
-    /// 1×1 cube array bound to the point-shadow slot when no shadow-casting point light exists, so
-    /// the `texturecube_array` shader binding is always valid. Never sampled (shadowData gates it).
-    private func placeholderPointShadowCubeArray() -> MTLTexture? {
-        if let dummyPointShadowCubeArray { return dummyPointShadowCubeArray }
-        let descriptor = MTLTextureDescriptor()
-        descriptor.textureType = .typeCubeArray
-        descriptor.pixelFormat = .r32Float
-        descriptor.width = 1
-        descriptor.height = 1
-        descriptor.arrayLength = 1
-        descriptor.usage = [.shaderRead]
-        descriptor.storageMode = .private
-        dummyPointShadowCubeArray = device.makeTexture(descriptor: descriptor)
-        return dummyPointShadowCubeArray
-    }
-
-    /// 1×1 depth array bound to the spot-shadow slot when no shadow-casting spot light exists, so the
-    /// `depth2d_array` shader binding is always valid. Never sampled (shadowData.y gates it).
-    private func placeholderSpotShadowArray() -> MTLTexture? {
-        if let dummySpotShadowArray { return dummySpotShadowArray }
-        let descriptor = MTLTextureDescriptor()
-        descriptor.textureType = .type2DArray
-        descriptor.pixelFormat = .depth32Float
-        descriptor.width = 1
-        descriptor.height = 1
-        descriptor.arrayLength = 1
-        descriptor.usage = [.shaderRead]
-        descriptor.storageMode = .private
-        dummySpotShadowArray = device.makeTexture(descriptor: descriptor)
-        return dummySpotShadowArray
-    }
-
-    /// Shared scene forward pass used by both the live view path and the
-    /// offscreen still render. Callers add view-only chrome (grid/overlays)
-    /// after this returns; the offscreen path adds none.
-    private func encodeForwardPass(
-        submission: SceneRenderSubmission,
-        frameUniforms: inout GPUFrameUniforms,
-        pipeline: MTLRenderPipelineState,
-        viewportSize: CGSize,
-        drawsViewportGrid: Bool,
-        encoder: MTLRenderCommandEncoder,
-        stats: inout RendererStats
-    ) {
-        encoder.setRenderPipelineState(pipeline)
-        encoder.setFrontFacing(.counterClockwise)
-        encoder.setCullMode(.back)
-
-        if let sampler = defaultSamplerState {
-            encoder.setFragmentSamplerState(sampler, index: 0)
-        }
-        if let shadowSamplerState {
-            encoder.setFragmentSamplerState(shadowSamplerState, index: 1)
-        }
-        if let shadowDepthTexture = shadowPass.depthTexture {
-            encoder.setFragmentTexture(shadowDepthTexture, index: 3)
-        }
-        // IBL textures: diffuse irradiance cube (8), prefiltered specular cube (9), BRDF LUT
-        // (10). Placeholders are bound when no HDR is loaded so the shader always has valid
-        // textures; the iblParameters flags keep it from sampling them in that case.
-        encoder.setFragmentTexture(environmentIBLPass.irradianceTexture ?? placeholderEnvironmentCubeTexture(), index: 8)
-        encoder.setFragmentTexture(environmentIBLPass.prefilteredTexture ?? placeholderEnvironmentCubeTexture(), index: 9)
-        encoder.setFragmentTexture(environmentIBLPass.brdfLUTTexture ?? placeholderEnvironmentTexture(), index: 10)
-        // Point-light shadow cube array; the per-light shadowData slice (-1 = none) gates sampling.
-        encoder.setFragmentTexture(pointShadowPass.cubeArray ?? placeholderPointShadowCubeArray(), index: 11)
-        // Spot-light shadow map array; the per-light shadowData.y slice (-1 = none) gates sampling.
-        encoder.setFragmentTexture(spotShadowPass.depthArray ?? placeholderSpotShadowArray(), index: 12)
-
-        encoder.setViewport(MTLViewport(
-            originX: 0, originY: 0,
-            width: Double(viewportSize.width),
-            height: Double(viewportSize.height),
-            znear: 0, zfar: 1
-        ))
-        encoder.setTriangleFillMode(isWireframeModeEnabled ? .lines : .fill)
-
-        encoder.setVertexBytes(&frameUniforms, length: MemoryLayout<GPUFrameUniforms>.stride, index: 1)
-        encoder.setFragmentBytes(&frameUniforms, length: MemoryLayout<GPUFrameUniforms>.stride, index: 1)
-
-        let gpuLights = submission.lights.isEmpty
-            ? [GPULight.empty]
-            : submission.lights.enumerated().map { index, light in
-                gpuLight(from: light,
-                         pointShadowSlice: pointShadowSlices.indices.contains(index) ? pointShadowSlices[index] : -1,
-                         spotShadowSlice: spotShadowSlices.indices.contains(index) ? spotShadowSlices[index] : -1)
-            }
-        gpuLights.withUnsafeBytes { bytes in
-            if let baseAddress = bytes.baseAddress {
-                encoder.setFragmentBytes(baseAddress, length: bytes.count, index: 2)
-            }
-        }
-
-        let backgroundItems = submission.renderItems.filter { $0.renderLayer == .background }
-        let mainItems = submission.renderItems.filter { $0.renderLayer == .main }
-
-        if !backgroundItems.isEmpty {
-            // Background meshes are real scene surfaces drawn first: they receive lighting/shadows
-            // and write depth, so later main geometry can cover them instead of fighting them.
-            encoder.setDepthStencilState(depthState)
-            drawRenderItems(backgroundItems, encoder: encoder, stats: &stats)
-        }
-
-        if drawsViewportGrid {
-            drawViewportGridIfNeeded(frameUniforms: frameUniforms, encoder: encoder)
-        }
-
-        if !mainItems.isEmpty {
-            encoder.setRenderPipelineState(pipeline)
-            encoder.setVertexBytes(&frameUniforms, length: MemoryLayout<GPUFrameUniforms>.stride, index: 1)
-            encoder.setFragmentBytes(&frameUniforms, length: MemoryLayout<GPUFrameUniforms>.stride, index: 1)
-            encoder.setDepthStencilState(depthState)
-            drawRenderItems(mainItems, encoder: encoder, stats: &stats)
-        }
-    }
-
-    private func drawRenderItems(_ items: [RenderItem],
-                                 encoder: MTLRenderCommandEncoder,
-                                 stats: inout RendererStats) {
-        for item in items {
-            drawMesh(item: item, encoder: encoder, stats: &stats)
-        }
-    }
-
     private func makeDrawableLoadRenderCommandEncoder(
         drawableTexture: MTLTexture,
         depthTexture: MTLTexture?,
@@ -1208,113 +970,6 @@ public final class MetalRenderer: @MainActor Renderer {
             descriptor.depthAttachment.storeAction = .dontCare
         }
         return commandBuffer.makeRenderCommandEncoder(descriptor: descriptor)
-    }
-
-    private func drawMesh(item: RenderItem, encoder: MTLRenderCommandEncoder, stats: inout RendererStats) {
-        let mesh = item.mesh
-        guard !mesh.vertices.isEmpty else { return }
-        
-        encoder.setCullMode(MetalMaterialBinder.metalCullMode(for: item.material?.cullMode ?? .back))
-        materialBinder.bind(item.material, encoder: encoder, stats: &stats)
-        
-        var drawUniforms = GPUDrawUniforms(
-            model: item.worldMatrix.metalSIMD,
-            normalMatrix: item.normalMatrix
-        )
-        encoder.setVertexBytes(&drawUniforms, length: MemoryLayout<GPUDrawUniforms>.stride, index: 2)
-        
-        guard let buffers = resourceCache.buffers(for: mesh, stats: &stats) else { return }
-        encoder.setVertexBuffer(buffers.vertexBuffer, offset: 0, index: 0)
-        
-        if let indexBuffer = buffers.indexBuffer {
-            encoder.drawIndexedPrimitives(type: .triangle, indexCount: buffers.indexCount, indexType: .uint16, indexBuffer: indexBuffer, indexBufferOffset: 0)
-        } else {
-            encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: buffers.vertexCount)
-        }
-        stats.drawCallCount += 1
-        stats.drawnVertexCount += mesh.vertices.count
-        stats.drawnTriangleCount += triangleCount(for: mesh)
-    }
-
-    private func triangleCount(for mesh: Mesh) -> Int {
-        if mesh.indices.isEmpty {
-            return mesh.vertices.count / 3
-        }
-        return mesh.indices.count / 3
-    }
-
-    private func drawViewportGridIfNeeded(
-        frameUniforms: GPUFrameUniforms,
-        encoder: MTLRenderCommandEncoder
-    ) {
-        guard let settings = viewportGrid, settings.isEnabled else { return }
-        if settings.visibility == .topSideOnly, frameUniforms.cameraPositionAndTime.y < settings.elevation {
-            return
-        }
-        ensureViewportGridPlaneVertexBuffer(for: settings)
-
-        guard let viewportGridPlanePipeline,
-              let viewportGridPlaneVertexBuffer,
-              viewportGridPlaneVertexCount > 0 else {
-            return
-        }
-
-        var frameUniforms = frameUniforms
-        var gridUniforms = viewportGridUniforms(for: settings)
-        encoder.setRenderPipelineState(viewportGridPlanePipeline)
-        // The viewport grid is an underlay between background surfaces and regular scene geometry.
-        // It never writes depth and does not depth-test against coplanar floors; scene geometry
-        // drawn after it owns those pixels.
-        encoder.setDepthStencilState(depthAlwaysReadOnlyState)
-        encoder.setCullMode(.none)
-        encoder.setTriangleFillMode(.fill)
-        encoder.setVertexBuffer(viewportGridPlaneVertexBuffer, offset: 0, index: 0)
-        encoder.setVertexBytes(&frameUniforms, length: MemoryLayout<GPUFrameUniforms>.stride, index: 1)
-        encoder.setFragmentBytes(&frameUniforms, length: MemoryLayout<GPUFrameUniforms>.stride, index: 0)
-        encoder.setFragmentBytes(&gridUniforms, length: MemoryLayout<GPUViewportGridUniforms>.stride, index: 1)
-        encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: viewportGridPlaneVertexCount)
-    }
-
-    private func ensureViewportGridPlaneVertexBuffer(for settings: RendererViewportGridSettings) {
-        guard viewportGridPlaneVertexBuffer == nil || viewportGridPlaneBufferSettings != settings else { return }
-
-        let vertices = makeViewportGridPlaneVertices(settings: settings)
-        viewportGridPlaneVertexCount = vertices.count
-        viewportGridPlaneVertexBuffer = vertices.withUnsafeBytes { bytes in
-            guard let baseAddress = bytes.baseAddress else { return nil }
-            return device.makeBuffer(bytes: baseAddress, length: bytes.count, options: [])
-        }
-        viewportGridPlaneBufferSettings = settings
-    }
-
-    private func makeViewportGridPlaneVertices(settings: RendererViewportGridSettings) -> [GPUViewportGridPlaneVertex] {
-        let extent = settings.extent
-        let y = settings.elevation
-        return [
-            GPUViewportGridPlaneVertex(position: SIMD3<Float>(-extent, y, -extent)),
-            GPUViewportGridPlaneVertex(position: SIMD3<Float>( extent, y, -extent)),
-            GPUViewportGridPlaneVertex(position: SIMD3<Float>(-extent, y,  extent)),
-            GPUViewportGridPlaneVertex(position: SIMD3<Float>( extent, y, -extent)),
-            GPUViewportGridPlaneVertex(position: SIMD3<Float>( extent, y,  extent)),
-            GPUViewportGridPlaneVertex(position: SIMD3<Float>(-extent, y,  extent))
-        ]
-    }
-
-    private func viewportGridUniforms(for settings: RendererViewportGridSettings) -> GPUViewportGridUniforms {
-        GPUViewportGridUniforms(
-            minorColorAlpha: SIMD4<Float>(settings.minorColor.x, settings.minorColor.y, settings.minorColor.z, settings.minorAlpha),
-            majorColorAlpha: SIMD4<Float>(settings.majorColor.x, settings.majorColor.y, settings.majorColor.z, settings.majorAlpha),
-            xAxisColorAlpha: SIMD4<Float>(settings.xAxisColor.x, settings.xAxisColor.y, settings.xAxisColor.z, settings.axisAlpha),
-            zAxisColorAlpha: SIMD4<Float>(settings.zAxisColor.x, settings.zAxisColor.y, settings.zAxisColor.z, settings.axisAlpha),
-            spacingAndLineWidths: SIMD4<Float>(settings.spacing,
-                                               Float(settings.majorLineEvery),
-                                               settings.minorLineWidthPixels,
-                                               settings.majorLineWidthPixels),
-            axisAndFade: SIMD4<Float>(settings.axisLineWidthPixels,
-                                      settings.fadeStartDistance,
-                                      settings.fadeEndDistance,
-                                      0)
-        )
     }
 
     private func clearColor(for background: SceneBackground) -> MTLClearColor {
@@ -1340,65 +995,6 @@ public final class MetalRenderer: @MainActor Renderer {
                 alpha: 1
             )
         }
-    }
-
-    private func environmentLightingUniforms(from environment: SceneEnvironment) -> (diffuse: SIMD4<Float>, specular: SIMD4<Float>) {
-        if let imageBasedLighting = environment.imageBasedLighting {
-            let diffuse = imageBasedLighting.colorEncoding.decodeToLinear(imageBasedLighting.diffuseColor)
-            let specular = imageBasedLighting.colorEncoding.decodeToLinear(imageBasedLighting.specularColor)
-            let diffuseIntensity = max(0, imageBasedLighting.diffuseIntensity)
-            let specularIntensity = max(0, imageBasedLighting.specularIntensity)
-            return (
-                SIMD4<Float>(
-                    diffuse.x * diffuseIntensity,
-                    diffuse.y * diffuseIntensity,
-                    diffuse.z * diffuseIntensity,
-                    diffuseIntensity
-                ),
-                SIMD4<Float>(
-                    specular.x * specularIntensity,
-                    specular.y * specularIntensity,
-                    specular.z * specularIntensity,
-                    specularIntensity
-                )
-            )
-        }
-
-        guard let lighting = environment.lighting, lighting.intensity > 0 else {
-            return (SIMD4<Float>(0, 0, 0, 0), SIMD4<Float>(0, 0, 0, 0))
-        }
-
-        let linearColor = lighting.colorEncoding.decodeToLinear(lighting.color)
-        let intensity = max(0, lighting.intensity)
-        let radiance = SIMD4<Float>(
-            linearColor.x * intensity,
-            linearColor.y * intensity,
-            linearColor.z * intensity,
-            intensity
-        )
-        return (radiance, radiance)
-    }
-
-    private func gpuLight(from light: RenderLight, pointShadowSlice: Int, spotShadowSlice: Int) -> GPULight {
-        let type: Float
-        switch light.type {
-        case .directional: type = 1.0
-        case .spot: type = 2.0
-        default: type = 0.0 // .point (.ambient is folded into ambient light, never reaches here)
-        }
-
-        // cos(inner) ≥ cos(outer) so the shader's smoothstep(cosOuter, cosInner, cosAngle) increases
-        // toward the cone axis; clamp the inner half-angle to the outer to keep that ordering.
-        let outer = max(light.outerConeAngle, 0.0001)
-        let cosOuter = cos(outer)
-        let cosInner = cos(max(min(light.innerConeAngle, outer), 0))
-
-        return GPULight(
-            positionAndType: SIMD4<Float>(light.position.x, light.position.y, light.position.z, type),
-            directionAndRange: SIMD4<Float>(light.direction.x, light.direction.y, light.direction.z, max(light.range, 0.001)),
-            colorAndIntensity: SIMD4<Float>(light.color.x, light.color.y, light.color.z, light.intensity),
-            shadowData: SIMD4<Float>(Float(pointShadowSlice), Float(spotShadowSlice), cosInner, cosOuter)
-        )
     }
 
     /// Picks the shadow-casting point lights (capped at `MetalPointShadowPass.maxLights`), assigns
