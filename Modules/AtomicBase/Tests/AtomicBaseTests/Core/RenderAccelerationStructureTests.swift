@@ -1,3 +1,5 @@
+import CoreGraphics
+import ImageIO
 import XCTest
 @testable import AtomicBase
 
@@ -52,6 +54,30 @@ final class RenderAccelerationStructureTests: XCTestCase {
         XCTAssertEqual(image.height, 64)
         XCTAssertGreaterThan(image.rgba8Pixels[center], image.rgba8Pixels[center + 1])
         XCTAssertGreaterThan(image.rgba8Pixels[center], image.rgba8Pixels[center + 2])
+    }
+
+    @MainActor
+    func testFirstHitPreviewRendererSamplesDiffuseTexture() throws {
+        let textureURL = try makeSolidTexture(red: 32, green: 220, blue: 48)
+        let scene = Scene(environment: SceneEnvironment(background: .color(Vector3(0, 0, 0), colorEncoding: .linear)))
+        let cameraNode = scene.addCamera(position: Vector3(0, 3, 4), lookAt: .zero, fov: 45, far: 20)
+        let camera = try XCTUnwrap(cameraNode.getComponent(CameraComponent.self))
+        scene.addMesh(
+            name: "Textured Floor",
+            mesh: Primitives.plane(width: 4, depth: 4),
+            material: TextureMaterial(
+                color: Vector3(0.5, 0.2, 0.1),
+                diffuse: .file(textureURL, colorEncoding: .sRGB),
+                lightingEnabled: false
+            )
+        )
+
+        let snapshot = SceneRenderSnapshot.make(scene: scene, camera: camera)
+        let image = FirstHitPreviewRenderer(maximumDimension: 64).render(snapshot: snapshot, requestedWidth: 64, requestedHeight: 64)
+        let pixel = centerPixel(in: image)
+
+        XCTAssertGreaterThan(pixel.green, pixel.red)
+        XCTAssertGreaterThan(pixel.green, pixel.blue)
     }
 
     @MainActor
@@ -490,6 +516,31 @@ final class RenderAccelerationStructureTests: XCTestCase {
             green: image.rgba8Pixels[index + 1],
             blue: image.rgba8Pixels[index + 2]
         )
+    }
+
+    private func makeSolidTexture(red: UInt8, green: UInt8, blue: UInt8) throws -> URL {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let url = directory.appendingPathComponent("solid.png")
+        let pixels: [UInt8] = [red, green, blue, 255]
+        let provider = try XCTUnwrap(CGDataProvider(data: Data(pixels) as CFData))
+        let image = try XCTUnwrap(CGImage(
+            width: 1,
+            height: 1,
+            bitsPerComponent: 8,
+            bitsPerPixel: 32,
+            bytesPerRow: 4,
+            space: CGColorSpace(name: CGColorSpace.sRGB)!,
+            bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue | CGImageByteOrderInfo.order32Big.rawValue),
+            provider: provider,
+            decode: nil,
+            shouldInterpolate: false,
+            intent: .defaultIntent
+        ))
+        let destination = try XCTUnwrap(CGImageDestinationCreateWithURL(url as CFURL, "public.png" as CFString, 1, nil))
+        CGImageDestinationAddImage(destination, image, nil)
+        XCTAssertTrue(CGImageDestinationFinalize(destination))
+        return url
     }
 
     private func brightestPixel(

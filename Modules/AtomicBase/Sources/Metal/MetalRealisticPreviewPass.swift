@@ -13,6 +13,7 @@ struct GPURealisticPreviewAcceleration {
     var triangles: [GPURealisticPreviewTriangle]
     var nodes: [GPURealisticPreviewBVHNode]
     var rootNodeIndex: UInt32?
+    var diffuseTextureReferences: [TextureReference]
 
     var triangleCount: Int { triangles.count }
     var nodeCount: Int { nodes.count }
@@ -32,6 +33,8 @@ private struct MetalRealisticPreviewAccumulationKey: Equatable {
 
 @MainActor
 final class MetalRealisticPreviewPass {
+    static let maxDiffuseTextures = 16
+
     private let device: MTLDevice
     private var maximumDimension: Int
     private var pipeline: MTLComputePipelineState?
@@ -48,6 +51,10 @@ final class MetalRealisticPreviewPass {
     private var nodeCount = 0
     private var rootNodeIndex = UInt32.max
     private var lightsBuffer: MTLBuffer?
+    private var diffuseTextureReferences: [TextureReference] = []
+    private var diffuseTextures: [MTLTexture?] = []
+    private var fallbackDiffuseTexture: MTLTexture?
+    private var diffuseSamplerState: MTLSamplerState?
 
     init(device: MTLDevice, maximumDimension: Int = 720, frameSlotCount: Int = 3) {
         self.device = device
@@ -91,6 +98,9 @@ final class MetalRealisticPreviewPass {
         nodeCount = 0
         rootNodeIndex = UInt32.max
         lightsBuffer = nil
+        diffuseTextureReferences = []
+        diffuseTextures = []
+        fallbackDiffuseTexture = nil
     }
 
     private func resetSizeDependentTextures() {
@@ -108,6 +118,7 @@ final class MetalRealisticPreviewPass {
             + (nodeBuffer?.allocatedSize ?? 0)
             + accumulationTextures.reduce(0) { $0 + ($1?.allocatedSize ?? 0) }
             + (lightsBuffer?.allocatedSize ?? 0)
+            + (fallbackDiffuseTexture?.allocatedSize ?? 0)
     }
 
     func render(
@@ -117,7 +128,9 @@ final class MetalRealisticPreviewPass {
         exposure: Float,
         toneMappingMode: RendererToneMappingMode,
         frameSlot: Int,
-        commandBuffer: MTLCommandBuffer
+        commandBuffer: MTLCommandBuffer,
+        resourceCache: MetalResourceCache,
+        stats: inout RendererStats
     ) -> MetalRealisticPreviewFrame? {
         guard let pipeline, let resolvePipeline else { return nil }
 
@@ -138,6 +151,7 @@ final class MetalRealisticPreviewPass {
         }
 
         updateTrianglesIfNeeded(snapshot: snapshot)
+        updateDiffuseTextures(resourceCache: resourceCache, stats: &stats)
         updateLights(snapshot.lights)
 
         let sampleIndex = accumulationSampleCount
@@ -166,6 +180,10 @@ final class MetalRealisticPreviewPass {
         encoder.setBuffer(lightsBuffer, offset: 0, index: 1)
         encoder.setBytes(&uniforms, length: MemoryLayout<GPURealisticPreviewUniforms>.stride, index: 2)
         encoder.setBuffer(nodeBuffer, offset: 0, index: 3)
+        encoder.setTextures(diffuseTextures, range: 3..<(3 + Self.maxDiffuseTextures))
+        if let diffuseSamplerState {
+            encoder.setSamplerState(diffuseSamplerState, index: 0)
+        }
 
         let threadsWide = pipeline.threadExecutionWidth
         let threadsHigh = max(1, pipeline.maxTotalThreadsPerThreadgroup / max(threadsWide, 1))
@@ -291,6 +309,8 @@ final class MetalRealisticPreviewPass {
         triangleCount = acceleration.triangleCount
         nodeCount = acceleration.nodeCount
         rootNodeIndex = acceleration.rootNodeIndex ?? UInt32.max
+        diffuseTextureReferences = acceleration.diffuseTextureReferences
+        diffuseTextures = Array(repeating: nil, count: Self.maxDiffuseTextures)
         triangleBufferKey = key
         triangleBuffer = makeBuffer(from: acceleration.triangles.isEmpty ? [GPURealisticPreviewTriangle.empty] : acceleration.triangles)
         nodeBuffer = makeBuffer(from: acceleration.nodes.isEmpty ? [GPURealisticPreviewBVHNode.empty] : acceleration.nodes)
@@ -299,6 +319,49 @@ final class MetalRealisticPreviewPass {
     private func updateLights(_ lights: [RenderLight]) {
         let gpuLights = Self.packLights(lights)
         lightsBuffer = makeBuffer(from: gpuLights)
+    }
+
+    private func updateDiffuseTextures(resourceCache: MetalResourceCache, stats: inout RendererStats) {
+        let fallback = fallbackDiffuseTexture ?? makeFallbackDiffuseTexture()
+        fallbackDiffuseTexture = fallback
+        var textures = Array(repeating: fallback, count: Self.maxDiffuseTextures)
+        for (index, reference) in diffuseTextureReferences.prefix(Self.maxDiffuseTextures).enumerated() {
+            textures[index] = resourceCache.resolveTexture(reference, stats: &stats) ?? fallback
+        }
+        diffuseTextures = textures
+        if diffuseSamplerState == nil {
+            diffuseSamplerState = makeDiffuseSamplerState()
+        }
+    }
+
+    private func makeFallbackDiffuseTexture() -> MTLTexture? {
+        let descriptor = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: .rgba8Unorm,
+            width: 1,
+            height: 1,
+            mipmapped: false
+        )
+        descriptor.usage = [.shaderRead]
+        descriptor.storageMode = .shared
+        guard let texture = device.makeTexture(descriptor: descriptor) else { return nil }
+        var pixel: [UInt8] = [255, 255, 255, 255]
+        texture.replace(
+            region: MTLRegionMake2D(0, 0, 1, 1),
+            mipmapLevel: 0,
+            withBytes: &pixel,
+            bytesPerRow: 4
+        )
+        return texture
+    }
+
+    private func makeDiffuseSamplerState() -> MTLSamplerState? {
+        let descriptor = MTLSamplerDescriptor()
+        descriptor.minFilter = .linear
+        descriptor.magFilter = .linear
+        descriptor.mipFilter = .linear
+        descriptor.sAddressMode = .repeat
+        descriptor.tAddressMode = .repeat
+        return device.makeSamplerState(descriptor: descriptor)
     }
 
     private func makeBuffer<T>(from values: [T]) -> MTLBuffer? {
@@ -353,10 +416,14 @@ final class MetalRealisticPreviewPass {
             snapshot: snapshot,
             leafTriangleLimit: leafTriangleLimit
         )
+        let diffuseTextureReferences = Self.diffuseTextureReferences(from: accelerationStructure.triangles)
         return GPURealisticPreviewAcceleration(
-            triangles: accelerationStructure.triangles.map(packTriangle),
+            triangles: accelerationStructure.triangles.map {
+                packTriangle($0, diffuseTextureReferences: diffuseTextureReferences)
+            },
             nodes: accelerationStructure.nodes.map(packNode),
-            rootNodeIndex: accelerationStructure.rootNodeIndex.map { UInt32(clamping: $0) }
+            rootNodeIndex: accelerationStructure.rootNodeIndex.map { UInt32(clamping: $0) },
+            diffuseTextureReferences: diffuseTextureReferences
         )
     }
 
@@ -408,6 +475,9 @@ final class MetalRealisticPreviewPass {
         let p0 = transform(vertices[i0].position, by: item.worldMatrix)
         let p1 = transform(vertices[i1].position, by: item.worldMatrix)
         let p2 = transform(vertices[i2].position, by: item.worldMatrix)
+        let uv0 = transformedUV(vertices[i0].uv, material: item.material)
+        let uv1 = transformedUV(vertices[i1].uv, material: item.material)
+        let uv2 = transformedUV(vertices[i2].uv, material: item.material)
         let normal = Vector3.cross(p1 - p0, p2 - p0).normalized()
         guard normal.length() > 0 else { return }
         triangles.append(GPURealisticPreviewTriangle(
@@ -416,12 +486,15 @@ final class MetalRealisticPreviewPass {
             v2: SIMD4<Float>(p2.x, p2.y, p2.z, 0),
             normalAndLighting: SIMD4<Float>(normal.x, normal.y, normal.z, lightingEnabled(for: item.material) ? 1 : 0),
             baseColorAndRoughness: baseColorAndRoughness(for: item.material),
-            material: materialOptions(for: item.material)
+            material: materialOptions(for: item.material, diffuseTextureSlot: -1),
+            uv0uv1: SIMD4<Float>(uv0.x, uv0.y, uv1.x, uv1.y),
+            uv2AndTexture: SIMD4<Float>(uv2.x, uv2.y, -1, 0)
         ))
     }
 
-    private static func packTriangle(_ triangle: RenderTriangle) -> GPURealisticPreviewTriangle {
-        GPURealisticPreviewTriangle(
+    private static func packTriangle(_ triangle: RenderTriangle, diffuseTextureReferences: [TextureReference] = []) -> GPURealisticPreviewTriangle {
+        let textureSlot = diffuseTextureSlot(for: triangle.material, in: diffuseTextureReferences)
+        return GPURealisticPreviewTriangle(
             v0: SIMD4<Float>(triangle.v0.x, triangle.v0.y, triangle.v0.z, 0),
             v1: SIMD4<Float>(triangle.v1.x, triangle.v1.y, triangle.v1.z, 0),
             v2: SIMD4<Float>(triangle.v2.x, triangle.v2.y, triangle.v2.z, 0),
@@ -432,7 +505,9 @@ final class MetalRealisticPreviewPass {
                 lightingEnabled(for: triangle.material) ? 1 : 0
             ),
             baseColorAndRoughness: baseColorAndRoughness(for: triangle.material),
-            material: materialOptions(for: triangle.material)
+            material: materialOptions(for: triangle.material, diffuseTextureSlot: textureSlot),
+            uv0uv1: SIMD4<Float>(triangle.uv0.x, triangle.uv0.y, triangle.uv1.x, triangle.uv1.y),
+            uv2AndTexture: SIMD4<Float>(triangle.uv2.x, triangle.uv2.y, textureSlot, 0)
         )
     }
 
@@ -501,14 +576,39 @@ final class MetalRealisticPreviewPass {
         return SIMD4<Float>(color.x, color.y, color.z, surface.roughness)
     }
 
-    private static func materialOptions(for material: RenderMaterialSnapshot) -> SIMD4<Float> {
+    private static func materialOptions(for material: RenderMaterialSnapshot, diffuseTextureSlot: Float) -> SIMD4<Float> {
         let surface = surfaceProperties(for: material)
         return SIMD4<Float>(
             surface.metallic,
             surface.specularStrength,
             isEmissive(material) ? 1 : 0,
-            0
+            diffuseTextureSlot
         )
+    }
+
+    private static func diffuseTextureReferences(from triangles: [RenderTriangle]) -> [TextureReference] {
+        var references: [TextureReference] = []
+        for triangle in triangles {
+            guard case .texture(let material) = triangle.material,
+                  let reference = material.diffuseTexture,
+                  !references.contains(reference),
+                  references.count < Self.maxDiffuseTextures else {
+                continue
+            }
+            references.append(reference)
+        }
+        return references
+    }
+
+    private static func diffuseTextureSlot(for material: RenderMaterialSnapshot, in references: [TextureReference]) -> Float {
+        guard case .texture(let material) = material,
+              let reference = material.diffuseTexture else {
+            return -1
+        }
+        guard let index = references.firstIndex(of: reference), index < Self.maxDiffuseTextures else {
+            return -1
+        }
+        return Float(index)
     }
 
     private static func lightingEnabled(for material: RenderMaterialSnapshot) -> Bool {
@@ -580,11 +680,21 @@ private extension GPURealisticPreviewTriangle {
         v2: .zero,
         normalAndLighting: .zero,
         baseColorAndRoughness: .zero,
-        material: .zero
+        material: SIMD4<Float>(0, 0, 0, -1),
+        uv0uv1: .zero,
+        uv2AndTexture: SIMD4<Float>(0, 0, -1, 0)
     )
 }
 
 private func transform(_ point: Vector3, by matrix: Matrix4x4) -> Vector3 {
     let transformed = matrix * Vector4(point.x, point.y, point.z, 1)
     return Vector3(transformed.x, transformed.y, transformed.z)
+}
+
+private func transformedUV(_ uv: Vector2, material: RenderMaterialSnapshot) -> Vector2 {
+    guard case .texture(let material) = material else { return uv }
+    return Vector2(
+        uv.x * material.uvTransform.scale.x + material.uvTransform.offset.x,
+        uv.y * material.uvTransform.scale.y + material.uvTransform.offset.y
+    )
 }

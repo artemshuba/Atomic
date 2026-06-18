@@ -2,6 +2,7 @@
 
 constant uint previewToneMappingReinhard = 1;
 constant uint previewToneMappingACESApproximation = 2;
+constant uint previewMaxDiffuseTextures = 16;
 
 struct RealisticPreviewTriangle {
     float4 v0;
@@ -10,6 +11,8 @@ struct RealisticPreviewTriangle {
     float4 normalAndLighting;
     float4 baseColorAndRoughness;
     float4 material;
+    float4 uv0uv1;
+    float4 uv2AndTexture;
 };
 
 struct RealisticPreviewBVHNode {
@@ -45,6 +48,7 @@ struct PreviewHit {
     float distance;
     float3 position;
     float3 normal;
+    float2 uv;
     RealisticPreviewTriangle triangle;
     bool didHit;
 };
@@ -189,7 +193,8 @@ static float3 preview_sampled_local_light_position(float3 lightPosition,
 static bool preview_intersect_triangle(float3 origin,
                                        float3 direction,
                                        RealisticPreviewTriangle triangle,
-                                       thread float& distance) {
+                                       thread float& distance,
+                                       thread float2& barycentricUV) {
     float3 v0 = triangle.v0.xyz;
     float3 v1 = triangle.v1.xyz;
     float3 v2 = triangle.v2.xyz;
@@ -220,6 +225,7 @@ static bool preview_intersect_triangle(float3 origin,
     }
 
     distance = resolvedDistance;
+    barycentricUV = float2(u, v);
     return true;
 }
 
@@ -269,6 +275,7 @@ static void preview_accept_triangle_hit(thread PreviewHit& hit,
                                         float3 origin,
                                         float3 direction,
                                         float distance,
+                                        float2 barycentricUV,
                                         RealisticPreviewTriangle triangle) {
     float3 normal = normalize(triangle.normalAndLighting.xyz);
     if (dot(normal, direction) > 0.0) {
@@ -277,6 +284,11 @@ static void preview_accept_triangle_hit(thread PreviewHit& hit,
     hit.distance = distance;
     hit.position = origin + direction * distance;
     hit.normal = normal;
+    float w = 1.0 - barycentricUV.x - barycentricUV.y;
+    float2 uv0 = triangle.uv0uv1.xy;
+    float2 uv1 = triangle.uv0uv1.zw;
+    float2 uv2 = triangle.uv2AndTexture.xy;
+    hit.uv = uv0 * w + uv1 * barycentricUV.x + uv2 * barycentricUV.y;
     hit.triangle = triangle;
     hit.didHit = true;
 }
@@ -290,14 +302,16 @@ static PreviewHit preview_intersect_scene_bruteforce(float3 origin,
     hit.distance = maxDistance;
     hit.position = float3(0.0);
     hit.normal = float3(0.0, 1.0, 0.0);
+    hit.uv = float2(0.0);
     hit.triangle = triangles[0];
     hit.didHit = false;
 
     for (uint i = 0; i < triangleCount; ++i) {
         float candidateDistance = hit.distance;
+        float2 barycentricUV = float2(0.0);
         RealisticPreviewTriangle triangle = triangles[i];
-        if (preview_intersect_triangle(origin, direction, triangle, candidateDistance)) {
-            preview_accept_triangle_hit(hit, origin, direction, candidateDistance, triangle);
+        if (preview_intersect_triangle(origin, direction, triangle, candidateDistance, barycentricUV)) {
+            preview_accept_triangle_hit(hit, origin, direction, candidateDistance, barycentricUV, triangle);
         }
     }
 
@@ -320,6 +334,7 @@ static PreviewHit preview_intersect_scene(float3 origin,
     hit.distance = maxDistance;
     hit.position = float3(0.0);
     hit.normal = float3(0.0, 1.0, 0.0);
+    hit.uv = float2(0.0);
     hit.triangle = triangles[0];
     hit.didHit = false;
 
@@ -344,9 +359,10 @@ static PreviewHit preview_intersect_scene(float3 origin,
             uint triangleEnd = min(triangleStart + triangleCountInNode, triangleCount);
             for (uint triangleIndex = triangleStart; triangleIndex < triangleEnd; ++triangleIndex) {
                 float candidateDistance = hit.distance;
+                float2 barycentricUV = float2(0.0);
                 RealisticPreviewTriangle triangle = triangles[triangleIndex];
-                if (preview_intersect_triangle(origin, direction, triangle, candidateDistance)) {
-                    preview_accept_triangle_hit(hit, origin, direction, candidateDistance, triangle);
+                if (preview_intersect_triangle(origin, direction, triangle, candidateDistance, barycentricUV)) {
+                    preview_accept_triangle_hit(hit, origin, direction, candidateDistance, barycentricUV, triangle);
                 }
             }
             continue;
@@ -363,6 +379,24 @@ static PreviewHit preview_intersect_scene(float3 origin,
     }
 
     return hit;
+}
+
+static float3 preview_base_color(PreviewHit hit,
+                                 array<texture2d<float>, previewMaxDiffuseTextures> diffuseTextures,
+                                 sampler diffuseSampler) {
+    float3 baseColor = max(hit.triangle.baseColorAndRoughness.rgb, float3(0.0));
+    int textureIndex = int(round(hit.triangle.material.w));
+    if (textureIndex < 0 || textureIndex >= int(previewMaxDiffuseTextures)) {
+        return baseColor;
+    }
+
+    texture2d<float> diffuseTexture = diffuseTextures[textureIndex];
+    if (diffuseTexture.get_width() == 0 || diffuseTexture.get_height() == 0) {
+        return baseColor;
+    }
+
+    float2 uv = fract(hit.uv);
+    return max(diffuseTexture.sample(diffuseSampler, uv).rgb, float3(0.0));
 }
 
 static float preview_shadow_visibility(float3 position,
@@ -399,6 +433,8 @@ static float3 preview_direct_lighting(PreviewHit hit,
                                       constant RealisticPreviewBVHNode* nodes,
                                       constant RealisticPreviewLight* lights,
                                       constant RealisticPreviewUniforms& uniforms,
+                                      array<texture2d<float>, previewMaxDiffuseTextures> diffuseTextures,
+                                      sampler diffuseSampler,
                                       uint sampleIndex,
                                       uint pixelSeed) {
     float3 normal = normalize(hit.normal);
@@ -499,6 +535,8 @@ static float3 preview_indirect_diffuse(PreviewHit hit,
                                        constant RealisticPreviewBVHNode* nodes,
                                        constant RealisticPreviewLight* lights,
                                        constant RealisticPreviewUniforms& uniforms,
+                                       array<texture2d<float>, previewMaxDiffuseTextures> diffuseTextures,
+                                       sampler diffuseSampler,
                                        uint sampleIndex,
                                        uint pixelSeed) {
     constexpr float indirectDiffuseBounceIntensity = 0.35;
@@ -522,7 +560,7 @@ static float3 preview_indirect_diffuse(PreviewHit hit,
         return float3(0.0);
     }
 
-    float3 bounceBaseColor = max(bounceHit.triangle.baseColorAndRoughness.rgb, float3(0.0));
+    float3 bounceBaseColor = preview_base_color(bounceHit, diffuseTextures, diffuseSampler);
     float bounceRoughness = clamp(bounceHit.triangle.baseColorAndRoughness.w, 0.04, 1.0);
     float bounceMetallic = saturate(bounceHit.triangle.material.x);
     float bounceSpecularStrength = max(bounceHit.triangle.material.y, 0.0);
@@ -542,6 +580,8 @@ static float3 preview_indirect_diffuse(PreviewHit hit,
             nodes,
             lights,
             uniforms,
+            diffuseTextures,
+            diffuseSampler,
             sampleIndex,
             pixelSeed * 31u + 17u
         );
@@ -555,9 +595,11 @@ static float3 preview_shade(PreviewHit hit,
                             constant RealisticPreviewBVHNode* nodes,
                             constant RealisticPreviewLight* lights,
                             constant RealisticPreviewUniforms& uniforms,
+                            array<texture2d<float>, previewMaxDiffuseTextures> diffuseTextures,
+                            sampler diffuseSampler,
                             uint sampleIndex,
                             uint pixelSeed) {
-    float3 baseColor = max(hit.triangle.baseColorAndRoughness.rgb, float3(0.0));
+    float3 baseColor = preview_base_color(hit, diffuseTextures, diffuseSampler);
     float roughness = clamp(hit.triangle.baseColorAndRoughness.w, 0.04, 1.0);
     float metallic = saturate(hit.triangle.material.x);
     float specularStrength = max(hit.triangle.material.y, 0.0);
@@ -580,6 +622,8 @@ static float3 preview_shade(PreviewHit hit,
         nodes,
         lights,
         uniforms,
+        diffuseTextures,
+        diffuseSampler,
         sampleIndex,
         pixelSeed
     );
@@ -591,6 +635,8 @@ static float3 preview_shade(PreviewHit hit,
         nodes,
         lights,
         uniforms,
+        diffuseTextures,
+        diffuseSampler,
         sampleIndex,
         pixelSeed
     );
@@ -672,6 +718,8 @@ kernel void realistic_preview_first_hit(texture2d<float, access::read> previousA
                                         constant RealisticPreviewLight* lights [[buffer(1)]],
                                         constant RealisticPreviewUniforms& uniforms [[buffer(2)]],
                                         constant RealisticPreviewBVHNode* nodes [[buffer(3)]],
+                                        array<texture2d<float>, previewMaxDiffuseTextures> diffuseTextures [[texture(3)]],
+                                        sampler diffuseSampler [[sampler(0)]],
                                         uint2 tid [[thread_position_in_grid]]) {
     uint width = nextAccumulation.get_width();
     uint height = nextAccumulation.get_height();
@@ -708,7 +756,18 @@ kernel void realistic_preview_first_hit(texture2d<float, access::read> previousA
             INFINITY
         );
         if (hit.didHit) {
-            color = preview_shade(hit, -direction, triangles, nodes, lights, uniforms, sampleIndex, tid.x + tid.y * width);
+            color = preview_shade(
+                hit,
+                -direction,
+                triangles,
+                nodes,
+                lights,
+                uniforms,
+                diffuseTextures,
+                diffuseSampler,
+                sampleIndex,
+                tid.x + tid.y * width
+            );
             hitNormal = normalize(hit.normal);
             hitDistance = hit.distance;
         } else {

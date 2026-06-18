@@ -98,6 +98,7 @@ public struct FirstHitPreviewRenderer: Sendable {
         requestedHeight: Int
     ) -> RenderedImage {
         let size = renderSize(requestedWidth: requestedWidth, requestedHeight: requestedHeight)
+        let textureSampler = CPUTextureSampler(snapshot: snapshot)
         var pixels = [UInt8](repeating: 255, count: size.width * size.height * 4)
 
         for y in 0..<size.height {
@@ -116,6 +117,7 @@ public struct FirstHitPreviewRenderer: Sendable {
                         hit: hit,
                         snapshot: snapshot,
                         accelerationStructure: accelerationStructure,
+                        textureSampler: textureSampler,
                         sampleIndex: 0,
                         pixelIndex: y * size.width + x
                     )
@@ -155,6 +157,7 @@ public struct FirstHitPreviewRenderer: Sendable {
         shouldCancel: @escaping @Sendable () -> Bool
     ) -> RenderedImage? {
         let size = renderSize(requestedWidth: requestedWidth, requestedHeight: requestedHeight)
+        let textureSampler = CPUTextureSampler(snapshot: snapshot)
         accumulator.prepare(width: size.width, height: size.height)
 
         let sampleIndex = accumulator.sampleCount
@@ -162,6 +165,7 @@ public struct FirstHitPreviewRenderer: Sendable {
         let tileResults = renderSampleTiles(
             snapshot: snapshot,
             accelerationStructure: accelerationStructure,
+            textureSampler: textureSampler,
             width: size.width,
             height: size.height,
             sampleIndex: sampleIndex,
@@ -190,6 +194,7 @@ public struct FirstHitPreviewRenderer: Sendable {
     private func renderSampleTiles(
         snapshot: SceneRenderSnapshot,
         accelerationStructure: RenderAccelerationStructure,
+        textureSampler: CPUTextureSampler,
         width: Int,
         height: Int,
         sampleIndex: Int,
@@ -204,6 +209,7 @@ public struct FirstHitPreviewRenderer: Sendable {
                 tiles[0],
                 snapshot: snapshot,
                 accelerationStructure: accelerationStructure,
+                textureSampler: textureSampler,
                 width: width,
                 height: height,
                 sampleIndex: sampleIndex,
@@ -224,6 +230,7 @@ public struct FirstHitPreviewRenderer: Sendable {
                 tiles[tileIndex],
                 snapshot: snapshot,
                 accelerationStructure: accelerationStructure,
+                textureSampler: textureSampler,
                 width: width,
                 height: height,
                 sampleIndex: sampleIndex,
@@ -244,6 +251,7 @@ public struct FirstHitPreviewRenderer: Sendable {
         _ tile: Tile,
         snapshot: SceneRenderSnapshot,
         accelerationStructure: RenderAccelerationStructure,
+        textureSampler: CPUTextureSampler,
         width: Int,
         height: Int,
         sampleIndex: Int,
@@ -270,6 +278,7 @@ public struct FirstHitPreviewRenderer: Sendable {
                         hit: hit,
                         snapshot: snapshot,
                         accelerationStructure: accelerationStructure,
+                        textureSampler: textureSampler,
                         sampleIndex: sampleIndex,
                         pixelIndex: pixelIndex
                     ))
@@ -358,10 +367,11 @@ public struct FirstHitPreviewRenderer: Sendable {
         hit: RenderRayHit,
         snapshot: SceneRenderSnapshot,
         accelerationStructure: RenderAccelerationStructure,
+        textureSampler: CPUTextureSampler,
         sampleIndex: Int,
         pixelIndex: Int
     ) -> Vector3 {
-        let material = materialProperties(for: hit.material)
+        let material = materialProperties(for: hit, textureSampler: textureSampler)
         if material.isEmissive || !material.lightingEnabled {
             return material.baseColor
         }
@@ -375,6 +385,7 @@ public struct FirstHitPreviewRenderer: Sendable {
             includeSpecular: true,
             snapshot: snapshot,
             accelerationStructure: accelerationStructure,
+            textureSampler: textureSampler,
             sampleIndex: sampleIndex,
             pixelIndex: pixelIndex
         )
@@ -383,6 +394,7 @@ public struct FirstHitPreviewRenderer: Sendable {
             material: material,
             snapshot: snapshot,
             accelerationStructure: accelerationStructure,
+            textureSampler: textureSampler,
             sampleIndex: sampleIndex,
             pixelIndex: pixelIndex
         )
@@ -396,6 +408,7 @@ public struct FirstHitPreviewRenderer: Sendable {
         includeSpecular: Bool,
         snapshot: SceneRenderSnapshot,
         accelerationStructure: RenderAccelerationStructure,
+        textureSampler: CPUTextureSampler,
         sampleIndex: Int,
         pixelIndex: Int
     ) -> Vector3 {
@@ -451,6 +464,7 @@ public struct FirstHitPreviewRenderer: Sendable {
         material: PreviewMaterialProperties,
         snapshot: SceneRenderSnapshot,
         accelerationStructure: RenderAccelerationStructure,
+        textureSampler: CPUTextureSampler,
         sampleIndex: Int,
         pixelIndex: Int
     ) -> Vector3 {
@@ -467,7 +481,7 @@ public struct FirstHitPreviewRenderer: Sendable {
             return .zero
         }
 
-        let bounceMaterial = materialProperties(for: bounceHit.material)
+        let bounceMaterial = materialProperties(for: bounceHit, textureSampler: textureSampler)
         let bounceDirect = directLighting(
             hit: bounceHit,
             material: bounceMaterial,
@@ -475,6 +489,7 @@ public struct FirstHitPreviewRenderer: Sendable {
             includeSpecular: false,
             snapshot: snapshot,
             accelerationStructure: accelerationStructure,
+            textureSampler: textureSampler,
             sampleIndex: sampleIndex,
             pixelIndex: pixelIndex &* 31 &+ 17
         )
@@ -692,7 +707,15 @@ public struct FirstHitPreviewRenderer: Sendable {
         return accelerationStructure.intersect(ray, tMin: shadowBias, tMax: tMax) == nil ? 1 : 0
     }
 
-    private func materialProperties(for material: RenderMaterialSnapshot) -> PreviewMaterialProperties {
+    private func materialProperties(for hit: RenderRayHit, textureSampler: CPUTextureSampler) -> PreviewMaterialProperties {
+        materialProperties(for: hit.material, uv: hit.uv, textureSampler: textureSampler)
+    }
+
+    private func materialProperties(
+        for material: RenderMaterialSnapshot,
+        uv: Vector2,
+        textureSampler: CPUTextureSampler
+    ) -> PreviewMaterialProperties {
         switch material {
         case .basic(let material):
             return PreviewMaterialProperties(
@@ -713,8 +736,11 @@ public struct FirstHitPreviewRenderer: Sendable {
                 isEmissive: false
             )
         case .texture(let material):
+            let baseColor = material.diffuseTexture.flatMap {
+                textureSampler.sampleDiffuse(reference: $0, uv: uv)
+            } ?? material.surface.colorEncoding.decodeToLinear(material.surface.baseColor)
             return PreviewMaterialProperties(
-                baseColor: material.surface.colorEncoding.decodeToLinear(material.surface.baseColor),
+                baseColor: baseColor,
                 roughness: material.surface.roughness,
                 metallic: material.surface.metallic,
                 specularStrength: material.surface.specularStrength,

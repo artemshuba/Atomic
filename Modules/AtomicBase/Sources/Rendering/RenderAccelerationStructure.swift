@@ -6,6 +6,9 @@ public struct RenderTriangle: Sendable, Equatable {
     public let v0: Vector3
     public let v1: Vector3
     public let v2: Vector3
+    public let uv0: Vector2
+    public let uv1: Vector2
+    public let uv2: Vector2
     public let normal: Vector3
     public let material: RenderMaterialSnapshot
     public let bounds: AxisAlignedBoundingBox
@@ -17,6 +20,9 @@ public struct RenderTriangle: Sendable, Equatable {
         v0: Vector3,
         v1: Vector3,
         v2: Vector3,
+        uv0: Vector2 = .zero,
+        uv1: Vector2 = .zero,
+        uv2: Vector2 = .zero,
         normal: Vector3,
         material: RenderMaterialSnapshot
     ) {
@@ -25,6 +31,9 @@ public struct RenderTriangle: Sendable, Equatable {
         self.v0 = v0
         self.v1 = v1
         self.v2 = v2
+        self.uv0 = uv0
+        self.uv1 = uv1
+        self.uv2 = uv2
         self.normal = normal.normalized()
         self.material = material
         self.bounds = AxisAlignedBoundingBox.enclosing(points: [v0, v1, v2]) ?? AxisAlignedBoundingBox(min: v0, max: v0)
@@ -36,6 +45,7 @@ public struct RenderRayHit: Sendable, Equatable {
     public let distance: Float
     public let position: Vector3
     public let normal: Vector3
+    public let uv: Vector2
     public let material: RenderMaterialSnapshot
     public let geometryIndex: Int
     public let triangleIndex: Int
@@ -44,6 +54,7 @@ public struct RenderRayHit: Sendable, Equatable {
         distance: Float,
         position: Vector3,
         normal: Vector3,
+        uv: Vector2 = .zero,
         material: RenderMaterialSnapshot,
         geometryIndex: Int,
         triangleIndex: Int
@@ -51,6 +62,7 @@ public struct RenderRayHit: Sendable, Equatable {
         self.distance = distance
         self.position = position
         self.normal = normal
+        self.uv = uv
         self.material = material
         self.geometryIndex = geometryIndex
         self.triangleIndex = triangleIndex
@@ -174,6 +186,9 @@ private struct RenderAccelerationStructureBuilder {
             let p0 = transform(vertices[i0].position, by: item.worldMatrix)
             let p1 = transform(vertices[i1].position, by: item.worldMatrix)
             let p2 = transform(vertices[i2].position, by: item.worldMatrix)
+            let uv0 = transformedUV(vertices[i0].uv, material: item.material)
+            let uv1 = transformedUV(vertices[i1].uv, material: item.material)
+            let uv2 = transformedUV(vertices[i2].uv, material: item.material)
             let normal = Vector3.cross(p1 - p0, p2 - p0).normalized()
             guard normal.length() > 0 else { return nil }
             return RenderTriangle(
@@ -182,6 +197,9 @@ private struct RenderAccelerationStructureBuilder {
                 v0: p0,
                 v1: p1,
                 v2: p2,
+                uv0: uv0,
+                uv1: uv1,
+                uv2: uv2,
                 normal: normal,
                 material: item.material
             )
@@ -276,10 +294,13 @@ private extension RenderTriangle {
 
         let position = ray.origin + ray.direction * distance
         let shadingNormal = Vector3.dot(normal, ray.direction) > 0 ? -normal : normal
+        let w = 1 - u - v
+        let uv = uv0 * w + uv1 * u + uv2 * v
         return RenderRayHit(
             distance: distance,
             position: position,
             normal: shadingNormal,
+            uv: uv,
             material: material,
             geometryIndex: geometryIndex,
             triangleIndex: triangleIndex
@@ -311,6 +332,14 @@ private extension AxisAlignedBoundingBox {
 private func transform(_ point: Vector3, by matrix: Matrix4x4) -> Vector3 {
     let transformed = matrix * Vector4(point.x, point.y, point.z, 1)
     return Vector3(transformed.x, transformed.y, transformed.z)
+}
+
+private func transformedUV(_ uv: Vector2, material: RenderMaterialSnapshot) -> Vector2 {
+    guard case .texture(let material) = material else { return uv }
+    return Vector2(
+        uv.x * material.uvTransform.scale.x + material.uvTransform.offset.x,
+        uv.y * material.uvTransform.scale.y + material.uvTransform.offset.y
+    )
 }
 
 private func component(_ vector: Vector3, axis: Int) -> Float {

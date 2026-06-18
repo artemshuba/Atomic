@@ -19,7 +19,7 @@ final class MetalRealisticPreviewPassTests: XCTestCase {
         XCTAssertEqual(triangle.normalAndLighting.z, 1, accuracy: 0.0001)
         XCTAssertEqual(triangle.normalAndLighting.w, 0)
         XCTAssertEqual(triangle.baseColorAndRoughness, SIMD4<Float>(0.2, 0.3, 0.4, 0.25))
-        XCTAssertEqual(triangle.material, SIMD4<Float>(0.5, 0.7, 0, 0))
+        XCTAssertEqual(triangle.material, SIMD4<Float>(0.5, 0.7, 0, -1))
     }
 
     @MainActor
@@ -48,6 +48,43 @@ final class MetalRealisticPreviewPassTests: XCTestCase {
             XCTAssertEqual(leaf.data.x, UInt32.max)
             XCTAssertEqual(leaf.data.y, UInt32.max)
         }
+    }
+
+    @MainActor
+    func testPackAccelerationStructureAssignsDiffuseTextureSlotsAndUVs() throws {
+        let textureURL = URL(fileURLWithPath: "/tmp/atomic-preview-texture.png")
+        let textureReference = TextureReference.file(textureURL, colorEncoding: .sRGB)
+        let scene = Scene(environment: SceneEnvironment(background: .color(Vector3(0, 0, 0), colorEncoding: .linear)))
+        let cameraNode = scene.addCamera(position: Vector3(0, 0, 5), lookAt: Vector3(0, 0, 0), fov: 45, far: 20)
+        let camera = try XCTUnwrap(cameraNode.getComponent(CameraComponent.self))
+        let mesh = Mesh(vertices: [
+            Vertex(position: Vector3(0, 0, 0), color: Vector3(1, 1, 1), uv: Vector2(0, 0)),
+            Vertex(position: Vector3(1, 0, 0), color: Vector3(1, 1, 1), uv: Vector2(1, 0)),
+            Vertex(position: Vector3(0, 1, 0), color: Vector3(1, 1, 1), uv: Vector2(0, 1))
+        ])
+        scene.addMesh(
+            name: "Textured",
+            mesh: mesh,
+            material: TextureMaterial(
+                diffuse: textureReference,
+                uvTransform: MaterialUVTransform(offset: Vector2(0.1, 0.2), scale: Vector2(2, 3))
+            )
+        )
+
+        let acceleration = MetalRealisticPreviewPass.packAccelerationStructure(
+            from: SceneRenderSnapshot.make(scene: scene, camera: camera)
+        )
+
+        XCTAssertEqual(acceleration.diffuseTextureReferences, [textureReference])
+        let triangle = try XCTUnwrap(acceleration.triangles.first)
+        XCTAssertEqual(triangle.material.w, 0)
+        XCTAssertEqual(triangle.uv2AndTexture.z, 0)
+        XCTAssertEqual(triangle.uv0uv1.x, 0.1, accuracy: 0.0001)
+        XCTAssertEqual(triangle.uv0uv1.y, 0.2, accuracy: 0.0001)
+        XCTAssertEqual(triangle.uv0uv1.z, 2.1, accuracy: 0.0001)
+        XCTAssertEqual(triangle.uv0uv1.w, 0.2, accuracy: 0.0001)
+        XCTAssertEqual(triangle.uv2AndTexture.x, 0.1, accuracy: 0.0001)
+        XCTAssertEqual(triangle.uv2AndTexture.y, 3.2, accuracy: 0.0001)
     }
 
     @MainActor

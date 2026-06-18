@@ -532,7 +532,9 @@ public final class MetalRenderer: @MainActor Renderer {
                 exposure: exposure,
                 toneMappingMode: toneMappingMode,
                 frameSlot: frameSlot,
-                commandBuffer: cmd
+                commandBuffer: cmd,
+                resourceCache: resourceCache,
+                stats: &stats
             )
         } else {
             gpuPreviewFrame = nil
