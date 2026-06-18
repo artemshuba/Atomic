@@ -304,11 +304,17 @@ final class AtomicSceneAssetLoaderTests: XCTestCase {
             directory.appendingPathComponent("textures/checker_orm.png").standardizedFileURL
         )
         XCTAssertEqual(descriptor.occlusionRoughnessMetallicTexture?.colorEncoding, .linear)
+        XCTAssertEqual(
+            descriptor.displacementTexture?.url,
+            directory.appendingPathComponent("textures/checker_displacement.png").standardizedFileURL
+        )
+        XCTAssertEqual(descriptor.displacementTexture?.colorEncoding, .linear)
         XCTAssertEqual(descriptor.uvTransform.scale, Vector2(2, 3))
         XCTAssertEqual(descriptor.uvTransform.offset, Vector2(0.25, 0.5))
         XCTAssertEqual(descriptor.textureFactors.roughness, 0.75)
         XCTAssertEqual(descriptor.textureFactors.metallic, 0.5)
         XCTAssertEqual(descriptor.textureFactors.ambientOcclusionStrength, 0.25)
+        XCTAssertEqual(descriptor.textureFactors.displacementScale, 0.08)
     }
 
     func testLoadsMaterialAssetReferenceThroughRegistry() async throws {
@@ -936,6 +942,7 @@ final class AtomicSceneAssetLoaderTests: XCTestCase {
             "metallicTexture": "textures/checker_metallic.png",
             "ambientOcclusionTexture": "textures/checker_ao.png",
             "occlusionRoughnessMetallicTexture": "textures/checker_orm.png",
+            "displacementTexture": "textures/checker_displacement.png",
             "uvTransform": {
               "scale": [2, 3],
               "offset": [0.25, 0.5]
@@ -943,7 +950,8 @@ final class AtomicSceneAssetLoaderTests: XCTestCase {
             "textureFactors": {
               "roughness": 0.75,
               "metallic": 0.5,
-              "ambientOcclusionStrength": 0.25
+              "ambientOcclusionStrength": 0.25,
+              "displacementScale": 0.08
             },
             "lightingEnabled": false,
             "specularStrength": 0.45,

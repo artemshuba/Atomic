@@ -312,8 +312,8 @@ public class GridMaterial: Material {
 /// File-backed texture input with explicit color-space intent.
 ///
 /// Base-color/diffuse maps should normally use `.sRGB`; data maps such as normal, roughness,
-/// metallic, ambient occlusion, and packed ORM must use `.linear` so the renderer does not apply
-/// hardware sRGB decoding to non-color data.
+/// metallic, ambient occlusion, packed ORM, and displacement/height must use `.linear` so the
+/// renderer does not apply hardware sRGB decoding to non-color data.
 public struct TextureReference: Hashable, Sendable {
     public var url: URL
     public var colorEncoding: ColorEncoding
@@ -351,15 +351,24 @@ public struct MaterialTextureFactors: Sendable, Equatable {
     public var ambientOcclusionStrength: Float {
         didSet { ambientOcclusionStrength = max(0, min(1, ambientOcclusionStrength)) }
     }
+    /// World-ish parallax height scale used by shader-only displacement.
+    ///
+    /// This does not alter mesh silhouettes, shadow casters, picking, or ray-tracing geometry; it
+    /// only offsets texture lookup and derives a fallback bump normal in the realtime raster path.
+    public var displacementScale: Float {
+        didSet { displacementScale = max(0, displacementScale) }
+    }
 
     public init(
         roughness: Float = 1,
         metallic: Float = 1,
-        ambientOcclusionStrength: Float = 1
+        ambientOcclusionStrength: Float = 1,
+        displacementScale: Float = 0.03
     ) {
         self.roughness = max(0, roughness)
         self.metallic = max(0, metallic)
         self.ambientOcclusionStrength = max(0, min(1, ambientOcclusionStrength))
+        self.displacementScale = max(0, displacementScale)
     }
 }
 
@@ -368,9 +377,9 @@ struct MaterialUniforms {
     var flags: SIMD4<Float> // x=hasDiffuse, y=hasSpecular, z=hasNormal, w=lightingEnabled
     var extra: SIMD4<Float> // x=isEmissive, y=usesVertexColor, z=hasRoughness, w=hasMetallic
     var surface: SIMD4<Float> // x=roughness, y=metallic, z=specularStrength, w=shininess
-    var textureOptions: SIMD4<Float> // x=hasAmbientOcclusion, y=hasORM, zw=reserved
+    var textureOptions: SIMD4<Float> // x=hasAmbientOcclusion, y=hasORM, z=hasDisplacement, w=reserved
     var uvTransform: SIMD4<Float> // xy=offset, zw=scale
-    var textureFactors: SIMD4<Float> // x=roughness, y=metallic, z=aoStrength, w=reserved
+    var textureFactors: SIMD4<Float> // x=roughness, y=metallic, z=aoStrength, w=displacementScale
     var procedural: SIMD4<Float> // x=grid enabled, y=spacing, z=major interval, w=reserved
     var gridMinorColorAlpha: SIMD4<Float>
     var gridMajorColorAlpha: SIMD4<Float>
@@ -391,6 +400,7 @@ struct MaterialUniforms {
         hasMetallicTexture: Bool = false,
         hasAmbientOcclusionTexture: Bool = false,
         hasOcclusionRoughnessMetallicTexture: Bool = false,
+        hasDisplacementTexture: Bool = false,
         uvTransform: MaterialUVTransform = MaterialUVTransform(),
         textureFactors: MaterialTextureFactors = MaterialTextureFactors(),
         lightingEnabled: Bool = true,
@@ -433,7 +443,7 @@ struct MaterialUniforms {
             textureOptions: SIMD4<Float>(
                 hasAmbientOcclusionTexture ? 1.0 : 0.0,
                 hasOcclusionRoughnessMetallicTexture ? 1.0 : 0.0,
-                0.0,
+                hasDisplacementTexture ? 1.0 : 0.0,
                 0.0
             ),
             uvTransform: SIMD4<Float>(
@@ -446,7 +456,7 @@ struct MaterialUniforms {
                 textureFactors.roughness,
                 textureFactors.metallic,
                 textureFactors.ambientOcclusionStrength,
-                0.0
+                textureFactors.displacementScale
             ),
             procedural: SIMD4<Float>(
                 resolvedGrid.isEnabled ? 1.0 : 0.0,
@@ -503,6 +513,7 @@ public class TextureMaterial: Material {
     public var metallicTexture: TextureReference?
     public var ambientOcclusionTexture: TextureReference?
     public var occlusionRoughnessMetallicTexture: TextureReference?
+    public var displacementTexture: TextureReference?
     public var uvTransform: MaterialUVTransform
     public var textureFactors: MaterialTextureFactors
     public var lightingEnabled: Bool
@@ -548,6 +559,7 @@ public class TextureMaterial: Material {
         metallicTexture: TextureReference? = nil,
         ambientOcclusionTexture: TextureReference? = nil,
         occlusionRoughnessMetallicTexture: TextureReference? = nil,
+        displacementTexture: TextureReference? = nil,
         uvTransform: MaterialUVTransform = MaterialUVTransform(),
         textureFactors: MaterialTextureFactors = MaterialTextureFactors(),
         lightingEnabled: Bool = true,
@@ -573,6 +585,7 @@ public class TextureMaterial: Material {
         self.metallicTexture = metallicTexture
         self.ambientOcclusionTexture = ambientOcclusionTexture
         self.occlusionRoughnessMetallicTexture = occlusionRoughnessMetallicTexture
+        self.displacementTexture = displacementTexture
         self.uvTransform = uvTransform
         self.textureFactors = textureFactors
         self.lightingEnabled = lightingEnabled

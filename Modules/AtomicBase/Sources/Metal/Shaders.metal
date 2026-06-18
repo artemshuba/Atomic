@@ -33,9 +33,9 @@ struct MaterialUniforms {
     float4 flags; // x=hasDiffuse, y=hasSpecular, z=hasNormal, w=lightingEnabled
     float4 extra; // x=isEmissive, y=usesVertexColor, z=hasRoughness, w=hasMetallic
     float4 surface; // x=roughness, y=metallic, z=specularStrength, w=shininess
-    float4 textureOptions; // x=hasAmbientOcclusion, y=hasORM, zw=reserved
+    float4 textureOptions; // x=hasAmbientOcclusion, y=hasORM, z=hasDisplacement, w=reserved
     float4 uvTransform; // xy=offset, zw=scale
-    float4 textureFactors; // x=roughness, y=metallic, z=aoStrength, w=reserved
+    float4 textureFactors; // x=roughness, y=metallic, z=aoStrength, w=displacementScale
     float4 procedural; // x=grid enabled, y=spacing, z=major interval, w=reserved
     float4 gridMinorColorAlpha;
     float4 gridMajorColorAlpha;
@@ -187,6 +187,53 @@ static void apply_procedural_grid(thread float4& baseColor,
     baseColor.rgb = mix(baseColor.rgb, gridSample.rgb, alpha);
 }
 
+static float sample_height_map(texture2d<float> displacementTexture,
+                               sampler textureSampler,
+                               float2 uv) {
+    return saturate(displacementTexture.sample(textureSampler, uv).r);
+}
+
+// Shader-only height relief. This intentionally does not move geometry: silhouettes, shadow
+// casters, picking, and ray-tracing acceleration structures still use the source mesh.
+static float2 apply_parallax_height(float2 uv,
+                                    float3 surfaceNormal,
+                                    float3 worldPosition,
+                                    float3 cameraPosition,
+                                    texture2d<float> displacementTexture,
+                                    sampler textureSampler,
+                                    float displacementScale) {
+    float3x3 TBN = cotangent_frame(surfaceNormal, -worldPosition, uv);
+    float3 viewDirection = normalize(cameraPosition - worldPosition);
+    float3 tangentView = normalize(transpose(TBN) * viewDirection);
+    float viewDepth = max(abs(tangentView.z), 0.2);
+    float signedHeight = sample_height_map(displacementTexture, textureSampler, uv) - 0.5;
+    return uv - (tangentView.xy / viewDepth) * signedHeight * displacementScale;
+}
+
+// Cheap bump fallback for height-only materials. If a normal map exists, it remains authoritative
+// because combining authored normal and derived height normals correctly needs a stronger material
+// pipeline than this realtime preview path currently owns.
+static float3 height_bump_normal(float3 surfaceNormal,
+                                 float3 worldPosition,
+                                 float2 uv,
+                                 texture2d<float> displacementTexture,
+                                 sampler textureSampler,
+                                 float displacementScale) {
+    float width = max(float(displacementTexture.get_width()), 1.0);
+    float height = max(float(displacementTexture.get_height()), 1.0);
+    float2 texel = 1.0 / float2(width, height);
+    float hL = sample_height_map(displacementTexture, textureSampler, uv - float2(texel.x, 0.0));
+    float hR = sample_height_map(displacementTexture, textureSampler, uv + float2(texel.x, 0.0));
+    float hD = sample_height_map(displacementTexture, textureSampler, uv - float2(0.0, texel.y));
+    float hU = sample_height_map(displacementTexture, textureSampler, uv + float2(0.0, texel.y));
+    float bumpStrength = min(displacementScale * 25.0, 2.5);
+    float3 tangentNormal = normalize(float3((hL - hR) * bumpStrength,
+                                            (hD - hU) * bumpStrength,
+                                            1.0));
+    float3x3 TBN = cotangent_frame(surfaceNormal, -worldPosition, uv);
+    return normalize(TBN * tangentNormal);
+}
+
 // MARK: - Fragment Shader
 
 // Main shaded material fragment. Texture channel precedence matches the asset/material contract:
@@ -206,6 +253,7 @@ fragment float4 f_main(VSOut in [[stage_in]],
                        texture2d<float> brdfLUT [[texture(10)]],
                        texturecube_array<float> pointShadowTexture [[texture(11)]],
                        depth2d_array<float> spotShadowTexture [[texture(12)]],
+                       texture2d<float> displacementTexture [[texture(13)]],
                        sampler textureSampler [[sampler(0)]],
                        sampler shadowSampler [[sampler(1)]],
                        constant MaterialUniforms& material [[buffer(0)]],
@@ -223,14 +271,30 @@ fragment float4 f_main(VSOut in [[stage_in]],
     bool hasMetallic = material.extra.w > 0.5;
     bool hasAmbientOcclusion = material.textureOptions.x > 0.5;
     bool hasOcclusionRoughnessMetallic = material.textureOptions.y > 0.5;
+    bool hasDisplacement = material.textureOptions.z > 0.5;
     float roughness = clamp(material.surface.x, 0.04, 1.0);
     float metallic = saturate(material.surface.y);
     float specularStrength = max(material.surface.z, 0.0);
     uint debugViewMode = (uint)round(frame.rendererOptions.x);
     float2 materialUV = in.uv * material.uvTransform.zw + material.uvTransform.xy;
+    float3 N = normalize(in.normal);
+    if (!frontFacing) {
+        N = -N;
+    }
     float roughnessTextureFactor = max(material.textureFactors.x, 0.0);
     float metallicTextureFactor = max(material.textureFactors.y, 0.0);
     float ambientOcclusionStrength = saturate(material.textureFactors.z);
+    float displacementScale = clamp(material.textureFactors.w, 0.0, 0.25);
+
+    if (hasDisplacement && displacementScale > 0.0) {
+        materialUV = apply_parallax_height(materialUV,
+                                           N,
+                                           in.worldPos,
+                                           frame.cameraPositionAndTime.xyz,
+                                           displacementTexture,
+                                           textureSampler,
+                                           displacementScale);
+    }
     
     float4 baseColor = material.color;
     if (usesVertexColor) {
@@ -267,10 +331,6 @@ fragment float4 f_main(VSOut in [[stage_in]],
     }
 
     // Normal Mapping
-    float3 N = normalize(in.normal);
-    if (!frontFacing) {
-        N = -N;
-    }
     if (hasNormal) {
         float3 mapNormal = normalTexture.sample(textureSampler, materialUV).rgb;
         mapNormal = mapNormal * 2.0 - 1.0; // Unpack [0,1] to [-1,1]
@@ -278,6 +338,8 @@ fragment float4 f_main(VSOut in [[stage_in]],
         // Calculate TBN matrix on the fly
         float3x3 TBN = cotangent_frame(N, -in.worldPos, materialUV);
         N = normalize(TBN * mapNormal);
+    } else if (hasDisplacement && displacementScale > 0.0) {
+        N = height_bump_normal(N, in.worldPos, materialUV, displacementTexture, textureSampler, displacementScale);
     }
 
     if (debugViewMode == debugViewAlbedo) {

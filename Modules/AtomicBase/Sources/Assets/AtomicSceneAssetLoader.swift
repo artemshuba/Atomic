@@ -679,6 +679,7 @@ private struct SceneMaterialFile: Decodable {
     var metallicTexture: String?
     var ambientOcclusionTexture: String?
     var occlusionRoughnessMetallicTexture: String?
+    var displacementTexture: String?
     var ormTexture: String?
     var uvTransform: SceneUVTransformFile?
     var textureFactors: SceneMaterialTextureFactorsFile?
@@ -757,6 +758,7 @@ private struct SceneMaterialFile: Decodable {
                         baseURL: baseURL,
                         colorEncoding: .linear
                     ),
+                    displacementTexture: makeTextureReference(displacementTexture, baseURL: baseURL, colorEncoding: .linear),
                     uvTransform: try uvTransform?.makeUVTransform(path: "\(path).uvTransform") ?? MaterialUVTransform(),
                     textureFactors: textureFactors?.makeTextureFactors() ?? MaterialTextureFactors(),
                     lightingEnabled: lightingEnabled ?? true,
@@ -801,12 +803,14 @@ private struct SceneMaterialTextureFactorsFile: Decodable {
     var roughness: Float?
     var metallic: Float?
     var ambientOcclusionStrength: Float?
+    var displacementScale: Float?
 
     func makeTextureFactors() -> MaterialTextureFactors {
         MaterialTextureFactors(
             roughness: roughness ?? 1,
             metallic: metallic ?? 1,
-            ambientOcclusionStrength: ambientOcclusionStrength ?? 1
+            ambientOcclusionStrength: ambientOcclusionStrength ?? 1,
+            displacementScale: displacementScale ?? MaterialTextureFactors().displacementScale
         )
     }
 }

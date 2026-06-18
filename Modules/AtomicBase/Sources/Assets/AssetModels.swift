@@ -43,6 +43,7 @@ public enum MaterialAsset: Sendable {
                 metallicTexture: descriptor.metallicTexture,
                 ambientOcclusionTexture: descriptor.ambientOcclusionTexture,
                 occlusionRoughnessMetallicTexture: descriptor.occlusionRoughnessMetallicTexture,
+                displacementTexture: descriptor.displacementTexture,
                 uvTransform: descriptor.uvTransform,
                 textureFactors: descriptor.textureFactors,
                 lightingEnabled: descriptor.lightingEnabled,
@@ -127,6 +128,7 @@ public struct TextureMaterialDescriptor: Sendable {
     public var metallicTexture: TextureReference?
     public var ambientOcclusionTexture: TextureReference?
     public var occlusionRoughnessMetallicTexture: TextureReference?
+    public var displacementTexture: TextureReference?
     public var uvTransform: MaterialUVTransform
     public var textureFactors: MaterialTextureFactors
     public var lightingEnabled: Bool
@@ -172,6 +174,7 @@ public struct TextureMaterialDescriptor: Sendable {
         metallicTexture: TextureReference? = nil,
         ambientOcclusionTexture: TextureReference? = nil,
         occlusionRoughnessMetallicTexture: TextureReference? = nil,
+        displacementTexture: TextureReference? = nil,
         uvTransform: MaterialUVTransform = MaterialUVTransform(),
         textureFactors: MaterialTextureFactors = MaterialTextureFactors(),
         lightingEnabled: Bool = true,
@@ -197,6 +200,7 @@ public struct TextureMaterialDescriptor: Sendable {
         self.metallicTexture = metallicTexture
         self.ambientOcclusionTexture = ambientOcclusionTexture
         self.occlusionRoughnessMetallicTexture = occlusionRoughnessMetallicTexture
+        self.displacementTexture = displacementTexture
         self.uvTransform = uvTransform
         self.textureFactors = textureFactors
         self.lightingEnabled = lightingEnabled

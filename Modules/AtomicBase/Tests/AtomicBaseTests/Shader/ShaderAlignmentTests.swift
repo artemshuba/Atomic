@@ -44,6 +44,7 @@ final class ShaderAlignmentTests: XCTestCase {
             hasMetallicTexture: true,
             hasAmbientOcclusionTexture: true,
             hasOcclusionRoughnessMetallicTexture: true,
+            hasDisplacementTexture: true,
             uvTransform: MaterialUVTransform(
                 offset: Vector2(0.25, 0.5),
                 scale: Vector2(2, 3)
@@ -51,7 +52,8 @@ final class ShaderAlignmentTests: XCTestCase {
             textureFactors: MaterialTextureFactors(
                 roughness: 0.75,
                 metallic: 0.5,
-                ambientOcclusionStrength: 0.25
+                ambientOcclusionStrength: 0.25,
+                displacementScale: 0.08
             ),
             lightingEnabled: false,
             isEmissive: true,
@@ -64,9 +66,9 @@ final class ShaderAlignmentTests: XCTestCase {
         XCTAssertEqual(uniforms.flags, SIMD4<Float>(1.0, 1.0, 1.0, 0.0))
         XCTAssertEqual(uniforms.extra, SIMD4<Float>(1.0, 1.0, 1.0, 1.0))
         XCTAssertEqual(uniforms.surface, SIMD4<Float>(0.2, 0.3, 0.35, 48.0))
-        XCTAssertEqual(uniforms.textureOptions, SIMD4<Float>(1.0, 1.0, 0.0, 0.0))
+        XCTAssertEqual(uniforms.textureOptions, SIMD4<Float>(1.0, 1.0, 1.0, 0.0))
         XCTAssertEqual(uniforms.uvTransform, SIMD4<Float>(0.25, 0.5, 2.0, 3.0))
-        XCTAssertEqual(uniforms.textureFactors, SIMD4<Float>(0.75, 0.5, 0.25, 0.0))
+        XCTAssertEqual(uniforms.textureFactors, SIMD4<Float>(0.75, 0.5, 0.25, 0.08))
         XCTAssertEqual(uniforms.procedural, SIMD4<Float>(0.0, 1.0, 4.0, 0.0))
         XCTAssertEqual(uniforms.gridMinorColorAlpha.w, 0.12, accuracy: 0.000001)
     }

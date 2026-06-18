@@ -69,12 +69,18 @@ private struct MaterialXDocument {
             baseURL: baseURL,
             colorEncoding: .linear
         )
+        let displacement = textureReference(
+            surfaceInputNames: ["displacement", "height"],
+            fallbackTokens: ["displacement", "height", "heightmap"],
+            baseURL: baseURL,
+            colorEncoding: .linear
+        )
         let uvTransform = materialUVTransform(
             surfaceInputNames: ["base_color"],
             fallbackTokens: ["basecolor", "base_color", "albedo", "diffuse"]
         )
 
-        guard baseColor != nil || normal != nil || roughness != nil || metallic != nil || ambientOcclusion != nil || occlusionRoughnessMetallic != nil else {
+        guard baseColor != nil || normal != nil || roughness != nil || metallic != nil || ambientOcclusion != nil || occlusionRoughnessMetallic != nil || displacement != nil else {
             return nil
         }
 
@@ -87,6 +93,7 @@ private struct MaterialXDocument {
             metallicTexture: metallic,
             ambientOcclusionTexture: ambientOcclusion,
             occlusionRoughnessMetallicTexture: occlusionRoughnessMetallic,
+            displacementTexture: displacement,
             uvTransform: uvTransform,
             lightingEnabled: true,
             specularStrength: scalarSurfaceInput(["specular"]) ?? 0.5,

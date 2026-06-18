@@ -34,6 +34,8 @@ final class MaterialXMaterialAssetLoaderTests: XCTestCase {
         XCTAssertEqual(descriptor.ambientOcclusionTexture?.colorEncoding, .linear)
         XCTAssertEqual(descriptor.occlusionRoughnessMetallicTexture?.url, directory.appendingPathComponent("wood_ORM.png").standardizedFileURL)
         XCTAssertEqual(descriptor.occlusionRoughnessMetallicTexture?.colorEncoding, .linear)
+        XCTAssertEqual(descriptor.displacementTexture?.url, directory.appendingPathComponent("wood_Displacement.png").standardizedFileURL)
+        XCTAssertEqual(descriptor.displacementTexture?.colorEncoding, .linear)
         XCTAssertEqual(descriptor.uvTransform.scale, Vector2(2, 3))
         XCTAssertEqual(descriptor.uvTransform.offset, Vector2(0.25, 0.5))
         XCTAssertEqual(descriptor.specularStrength, 1, accuracy: 0.001)
@@ -102,6 +104,10 @@ final class MaterialXMaterialAssetLoaderTests: XCTestCase {
           <input name="file" type="filename" value="wood_Roughness.jpg" colorspace="linear_texture"/>
         </tiledimage>
         <output name="Roughness_Map_out" type="float" nodename="Roughness_Map"/>
+        <tiledimage name="Displacement_Map" type="float">
+          <input name="file" type="filename" value="wood_Displacement.png" colorspace="linear_texture"/>
+        </tiledimage>
+        <output name="Displacement_Map_out" type="float" nodename="Displacement_Map"/>
       </nodegraph>
       <standard_surface name="Wood" type="surfaceshader">
         <input name="base_color" type="color3" nodegraph="Wood_NG" output="BaseColor_Map_out"/>
@@ -113,6 +119,7 @@ final class MaterialXMaterialAssetLoaderTests: XCTestCase {
         <input name="specular_roughness" type="float" value="0.35" nodegraph="Wood_NG" output="Roughness_Map_out"/>
         <input name="specular_roughness" type="float" value="0.35"/>
         <input name="normal" type="vector3" nodegraph="Wood_NG" output="Normalmap_out"/>
+        <input name="displacement" type="float" nodegraph="Wood_NG" output="Displacement_Map_out"/>
       </standard_surface>
     </materialx>
     """
