@@ -7,6 +7,7 @@
 
 import Metal
 import MetalKit
+import Foundation
 
 /// Diagnostic output channels exposed by renderers for editor and host debugging.
 ///
@@ -588,6 +589,18 @@ public struct RenderedImage: Sendable {
     }
 }
 
+/// Renderer-owned state for prepared HDR image-based lighting data.
+public enum RendererEnvironmentIBLPreparationState: Sendable, Equatable {
+    /// No HDR environment is selected.
+    case none
+    /// An HDR environment is selected, but diffuse/specular IBL maps are not ready yet.
+    case preparing
+    /// Prepared diffuse/specular IBL maps are ready, either restored from disk or built by Metal.
+    case ready
+    /// Preparation failed. The associated string is intended for diagnostics/logging.
+    case failed(String)
+}
+
 @MainActor
 public protocol Renderer: AnyObject {
     var device: MTLDevice { get }
@@ -604,12 +617,16 @@ public protocol Renderer: AnyObject {
     var viewportOverlays: RendererViewportOverlaySettings? { get set }
     var objectOutlines: RendererObjectOutlineSettings? { get set }
     var environmentTexture: MTLTexture? { get set }
+    var environmentCacheDirectory: URL? { get set }
+    var environmentIBLPreparationState: RendererEnvironmentIBLPreparationState { get }
     var environmentIntensity: Float { get set }
     var stats: RendererStats { get }
     
     func attachTo(view: MTKView) throws
     func updateDrawableSize(to size: CGSize)
     func clearResourceCache()
+    func setEnvironmentTexture(_ texture: MTLTexture?, sourceURL: URL?)
+    func setEnvironmentTexture(from url: URL, cacheDirectory: URL?) throws
     func render(scene: Scene)
     func render(scene: Scene, cameraOverride: Node?)
 
@@ -687,6 +704,15 @@ public extension Renderer {
         set {}
     }
 
+    var environmentCacheDirectory: URL? {
+        get { nil }
+        set {}
+    }
+
+    var environmentIBLPreparationState: RendererEnvironmentIBLPreparationState {
+        environmentTexture == nil ? .none : .ready
+    }
+
     var environmentIntensity: Float {
         get { 1 }
         set {}
@@ -695,6 +721,18 @@ public extension Renderer {
     var stats: RendererStats { RendererStats() }
 
     func clearResourceCache() {}
+
+    func setEnvironmentTexture(_ texture: MTLTexture?, sourceURL: URL?) {
+        environmentTexture = texture
+    }
+
+    func setEnvironmentTexture(from url: URL, cacheDirectory: URL? = nil) throws {
+        if let cacheDirectory {
+            environmentCacheDirectory = cacheDirectory
+        }
+        let texture = try TextureLoader(device: device).loadEquirectangularEnvironment(from: url)
+        setEnvironmentTexture(texture, sourceURL: url)
+    }
 
     func render(scene: Scene, cameraOverride: Node?) {
         render(scene: scene)

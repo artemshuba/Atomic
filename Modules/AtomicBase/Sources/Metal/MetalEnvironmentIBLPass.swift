@@ -1,3 +1,4 @@
+import Foundation
 import Metal
 
 /// Image-based lighting precompute (split-sum). Builds, once per loaded HDR environment, the
@@ -8,6 +9,11 @@ import Metal
 /// Plan↔Design switch or a new frame never re-runs it.
 @MainActor
 final class MetalEnvironmentIBLPass {
+    private nonisolated static let cacheWriteQueue = DispatchQueue(
+        label: "Atomic.MetalEnvironmentIBLDiskCache",
+        qos: .utility
+    )
+
     private let device: MTLDevice
 
     private var equirectToCubePipeline: MTLComputePipelineState?
@@ -57,25 +63,86 @@ final class MetalEnvironmentIBLPass {
 
     /// Rebuilds the IBL maps from `equirect` when the source changed; a no-op if the
     /// same source already produced the current maps (so this is cheap to call per frame).
-    func build(from equirect: MTLTexture?, commandQueue: MTLCommandQueue) {
+    @discardableResult
+    func build(from equirect: MTLTexture?,
+               sourceURL: URL? = nil,
+               cacheDirectory: URL? = nil,
+               commandQueue: MTLCommandQueue) -> RendererEnvironmentIBLPreparationState {
         guard let equirect else {
             irradianceTexture = nil
             prefilteredTexture = nil
             builtSource = nil
-            return
+            return .none
         }
 
         let source = ObjectIdentifier(equirect)
-        if builtSource == source, hasDiffuseIBL, hasSpecularIBL { return }
+        if builtSource == source, hasDiffuseIBL, hasSpecularIBL { return .ready }
 
+        irradianceTexture = nil
+        prefilteredTexture = nil
+        builtSource = nil
+
+        let cacheDescriptor = makeCacheDescriptor(sourceURL: sourceURL, sourceTexture: equirect)
+        if let cacheDirectory, let cacheDescriptor {
+            let diskCache = MetalEnvironmentIBLDiskCache(rootDirectory: cacheDirectory)
+            if let loaded = try? diskCache.load(device: device, descriptor: cacheDescriptor),
+               ensureBRDFLUT(commandQueue: commandQueue) {
+                irradianceTexture = loaded.irradiance
+                prefilteredTexture = loaded.prefiltered
+                builtSource = source
+                return .ready
+            }
+        }
+
+        let result = buildPreparedTextures(from: equirect, source: source, commandQueue: commandQueue)
+        if result == .ready,
+           let cacheDirectory,
+           let cacheDescriptor,
+           let irradianceTexture,
+           let prefilteredTexture {
+            scheduleCacheStore(
+                cacheDirectory: cacheDirectory,
+                descriptor: cacheDescriptor,
+                irradiance: irradianceTexture,
+                prefiltered: prefilteredTexture
+            )
+        }
+        return result
+    }
+
+    func invalidatePreparedEnvironment() {
+        irradianceTexture = nil
+        prefilteredTexture = nil
+        builtSource = nil
+    }
+
+    private func buildPreparedTextures(from equirect: MTLTexture,
+                                       source: ObjectIdentifier,
+                                       commandQueue: MTLCommandQueue) -> RendererEnvironmentIBLPreparationState {
         guard let equirectToCubePipeline,
               let irradiancePipeline,
-              let prefilterPipeline,
-              let environmentCube = makeCubeTexture(size: environmentCubeSize, mipCount: mipLevels(for: environmentCubeSize)),
-              let irradiance = makeCubeTexture(size: irradianceCubeSize, mipCount: 1),
-              let prefiltered = makeCubeTexture(size: prefilteredCubeSize, mipCount: prefilteredMipCount),
+              let prefilterPipeline else {
+            return .failed("IBL compute pipelines are not configured")
+        }
+
+        guard let environmentCube = makeCubeTexture(
+                size: environmentCubeSize,
+                mipCount: mipLevels(for: environmentCubeSize),
+                storageMode: .private,
+                includeRenderTargetUsage: true
+              ),
+              let irradiance = makeCubeTexture(
+                size: irradianceCubeSize,
+                mipCount: 1,
+                storageMode: .shared
+              ),
+              let prefiltered = makeCubeTexture(
+                size: prefilteredCubeSize,
+                mipCount: prefilteredMipCount,
+                storageMode: .shared
+              ),
               let commandBuffer = commandQueue.makeCommandBuffer() else {
-            return
+            return .failed("Unable to allocate IBL textures or command buffer")
         }
 
         // 1) equirectangular HDR -> environment cubemap (mip 0).
@@ -122,6 +189,7 @@ final class MetalEnvironmentIBLPass {
         }
 
         // 5) BRDF integration LUT — environment-independent, so build it only once.
+        var generatedBRDFLUT: MTLTexture?
         if brdfLUTTexture == nil, let brdfLUTPipeline, let lut = makeBRDFLUTTexture() {
             if let encoder = commandBuffer.makeComputeCommandEncoder() {
                 encoder.setComputePipelineState(brdfLUTPipeline)
@@ -129,27 +197,93 @@ final class MetalEnvironmentIBLPass {
                 dispatch2D(encoder, pipeline: brdfLUTPipeline, width: brdfLUTSize, height: brdfLUTSize)
                 encoder.endEncoding()
             }
-            brdfLUTTexture = lut
+            generatedBRDFLUT = lut
         }
 
         // One-time per HDR; the simplest correct path is to wait for the maps to be ready.
         commandBuffer.commit()
         commandBuffer.waitUntilCompleted()
 
+        if commandBuffer.status == .error {
+            return .failed(commandBuffer.error?.localizedDescription ?? "IBL GPU preparation failed")
+        }
+
+        if let generatedBRDFLUT {
+            brdfLUTTexture = generatedBRDFLUT
+        }
         irradianceTexture = irradiance
         prefilteredTexture = prefiltered
         builtSource = source
+        return .ready
     }
 
-    private func makeCubeTexture(size: Int, mipCount: Int) -> MTLTexture? {
+    private func makeCacheDescriptor(sourceURL: URL?,
+                                     sourceTexture: MTLTexture) -> MetalEnvironmentIBLDiskCache.Descriptor? {
+        guard let sourceURL else { return nil }
+        return MetalEnvironmentIBLDiskCache.makeDescriptor(
+            sourceURL: sourceURL,
+            sourceTextureWidth: sourceTexture.width,
+            sourceTextureHeight: sourceTexture.height,
+            settings: MetalEnvironmentIBLDiskCache.Settings(
+                environmentCubeSize: environmentCubeSize,
+                irradianceCubeSize: irradianceCubeSize,
+                prefilteredCubeSize: prefilteredCubeSize,
+                prefilteredMipCount: prefilteredMipCount
+            )
+        )
+    }
+
+    private func ensureBRDFLUT(commandQueue: MTLCommandQueue) -> Bool {
+        if brdfLUTTexture != nil { return true }
+        guard let brdfLUTPipeline,
+              let lut = makeBRDFLUTTexture(),
+              let commandBuffer = commandQueue.makeCommandBuffer(),
+              let encoder = commandBuffer.makeComputeCommandEncoder() else {
+            return false
+        }
+
+        encoder.setComputePipelineState(brdfLUTPipeline)
+        encoder.setTexture(lut, index: 0)
+        dispatch2D(encoder, pipeline: brdfLUTPipeline, width: brdfLUTSize, height: brdfLUTSize)
+        encoder.endEncoding()
+        commandBuffer.commit()
+        commandBuffer.waitUntilCompleted()
+
+        guard commandBuffer.status != .error else { return false }
+        brdfLUTTexture = lut
+        return true
+    }
+
+    private func scheduleCacheStore(cacheDirectory: URL,
+                                    descriptor: MetalEnvironmentIBLDiskCache.Descriptor,
+                                    irradiance: MTLTexture,
+                                    prefiltered: MTLTexture) {
+        let diskCache = MetalEnvironmentIBLDiskCache(rootDirectory: cacheDirectory)
+        guard let payload = try? diskCache.makePayload(
+            irradiance: irradiance,
+            prefiltered: prefiltered,
+            descriptor: descriptor
+        ) else {
+            return
+        }
+
+        Self.cacheWriteQueue.async {
+            try? diskCache.store(payload: payload)
+        }
+    }
+
+    private func makeCubeTexture(size: Int,
+                                 mipCount: Int,
+                                 storageMode: MTLStorageMode,
+                                 includeRenderTargetUsage: Bool = false) -> MTLTexture? {
         let descriptor = MTLTextureDescriptor.textureCubeDescriptor(
             pixelFormat: .rgba16Float, size: size, mipmapped: mipCount > 1)
         descriptor.mipmapLevelCount = mipCount
-        descriptor.storageMode = .private
+        descriptor.storageMode = storageMode
         // `.renderTarget` lets blit mipmap generation run on the environment cube; the compute
         // kernels need `.shaderWrite`, and sampling in both compute and the forward pass needs
         // `.shaderRead`.
-        descriptor.usage = mipCount > 1 ? [.shaderRead, .shaderWrite, .renderTarget] : [.shaderRead, .shaderWrite]
+        descriptor.usage = includeRenderTargetUsage ? [.shaderRead, .shaderWrite, .renderTarget] : [.shaderRead, .shaderWrite]
         return device.makeTexture(descriptor: descriptor)
     }
 

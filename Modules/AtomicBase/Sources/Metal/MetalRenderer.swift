@@ -41,7 +41,29 @@ public final class MetalRenderer: @MainActor Renderer {
     public var objectOutlines: RendererObjectOutlineSettings?
     /// Optional equirectangular HDR environment. When set, it replaces the procedural sky
     /// as the background (load via `TextureLoader.loadEquirectangularEnvironment`).
-    public var environmentTexture: MTLTexture?
+    public var environmentTexture: MTLTexture? {
+        didSet {
+            let oldIdentifier = oldValue.map(ObjectIdentifier.init)
+            let newIdentifier = environmentTexture.map(ObjectIdentifier.init)
+            guard oldIdentifier != newIdentifier else { return }
+            if environmentTexture == nil {
+                environmentSourceURL = nil
+                environmentSourceTextureIdentifier = nil
+                environmentIBLPreparationState = .none
+            } else {
+                environmentIBLPreparationState = .preparing
+            }
+            environmentIBLPass.invalidatePreparedEnvironment()
+        }
+    }
+    public var environmentCacheDirectory: URL? {
+        didSet {
+            guard oldValue != environmentCacheDirectory, environmentTexture != nil else { return }
+            environmentIBLPreparationState = .preparing
+            environmentIBLPass.invalidatePreparedEnvironment()
+        }
+    }
+    public private(set) var environmentIBLPreparationState: RendererEnvironmentIBLPreparationState = .none
     public var environmentIntensity: Float = 1.0
     public var shadowSettings: RendererShadowSettings {
         didSet {
@@ -72,11 +94,6 @@ public final class MetalRenderer: @MainActor Renderer {
     /// stays single-sample for the offscreen still render (which anti-aliases by supersampling).
     private var multisampleForwardPipeline: MTLRenderPipelineState?
     private var viewportGridPlanePipeline: MTLRenderPipelineState?
-    /// Same shaders as the old line-grid path but single-sample: the overlay world lines
-    /// (e.g. light gizmos) draw into the resolved drawable after the MSAA pass, so their
-    /// pipeline must match that target's sample count of 1.
-    private var viewportOverlayLinePipeline: MTLRenderPipelineState?
-    private var viewportIconPipeline: MTLRenderPipelineState?
     private var skyboxPipeline: MTLRenderPipelineState?
     private var dummyEnvironmentTexture: MTLTexture?
     private var downsamplePipeline: MTLRenderPipelineState?
@@ -91,12 +108,8 @@ public final class MetalRenderer: @MainActor Renderer {
     private var viewportGridPlaneVertexBuffer: MTLBuffer?
     private var viewportGridPlaneVertexCount = 0
     private var viewportGridPlaneBufferSettings: RendererViewportGridSettings?
-    // Overlay vertex buffers are rewritten by the CPU every frame, so they are sliced
-    // per frame in flight; all other GPU resources are immutable after creation.
     private static let maxFramesInFlight = 3
     private let framesInFlight = MetalFramesInFlight(maxFramesInFlight: MetalRenderer.maxFramesInFlight)
-    private var viewportOverlayLineVertexBuffers: [MTLBuffer?] = Array(repeating: nil, count: MetalRenderer.maxFramesInFlight)
-    private var viewportIconVertexBuffers: [MTLBuffer?] = Array(repeating: nil, count: MetalRenderer.maxFramesInFlight)
 
     private weak var view: MTKView?
     private var library: MTLLibrary?
@@ -120,7 +133,10 @@ public final class MetalRenderer: @MainActor Renderer {
     public private(set) var shadowDiagnostics = ShadowDiagnostics()
     private let selectionOutlinePass: MetalSelectionOutlinePass
     private let selectionWirePass: MetalSelectionWirePass
+    private let viewportOverlayPass: MetalViewportOverlayPass
     private let environmentIBLPass: MetalEnvironmentIBLPass
+    private var environmentSourceURL: URL?
+    private var environmentSourceTextureIdentifier: ObjectIdentifier?
     private let realisticPreviewPass: MetalRealisticPreviewPass
     private let realisticPreviewWorker = RealisticPreviewWorker(renderer: FirstHitPreviewRenderer(maximumDimension: 360))
     private var realisticPreviewTextures: [MTLTexture?] = Array(repeating: nil, count: MetalRenderer.maxFramesInFlight)
@@ -162,12 +178,30 @@ public final class MetalRenderer: @MainActor Renderer {
         self.spotShadowPass = MetalSpotShadowPass(device: device, mapSize: self.shadowSettings.spotShadowMapSize)
         self.selectionOutlinePass = MetalSelectionOutlinePass(device: device)
         self.selectionWirePass = MetalSelectionWirePass(device: device)
+        self.viewportOverlayPass = MetalViewportOverlayPass(device: device, frameSlotCount: Self.maxFramesInFlight)
         self.environmentIBLPass = MetalEnvironmentIBLPass(device: device)
         self.realisticPreviewPass = MetalRealisticPreviewPass(
             device: device,
             maximumDimension: realisticPreviewMaximumDimension,
             frameSlotCount: Self.maxFramesInFlight
         )
+    }
+
+    public func setEnvironmentTexture(_ texture: MTLTexture?, sourceURL: URL?) {
+        let previousSourceURL = environmentSourceURL
+        let previousSourceTextureIdentifier = environmentSourceTextureIdentifier
+        let newSourceTextureIdentifier = texture.map(ObjectIdentifier.init)
+        environmentTexture = texture
+        environmentSourceURL = sourceURL
+        environmentSourceTextureIdentifier = newSourceTextureIdentifier
+        if texture == nil {
+            environmentIBLPreparationState = .none
+        } else if previousSourceTextureIdentifier != newSourceTextureIdentifier || previousSourceURL != sourceURL {
+            environmentIBLPreparationState = .preparing
+            if previousSourceTextureIdentifier == newSourceTextureIdentifier {
+                environmentIBLPass.invalidatePreparedEnvironment()
+            }
+        }
     }
 
     public func attachTo(view: MTKView) throws {
@@ -182,17 +216,10 @@ public final class MetalRenderer: @MainActor Renderer {
             ? try MetalPipelineFactory.makeForwardPipelineState(device: device, library: lib, view: view)
             : nil
         viewportGridPlanePipeline = try MetalPipelineFactory.makeViewportGridPlanePipelineState(device: device, library: lib, view: view)
-        // Overlay lines render into the resolved single-sample drawable, not the MSAA pass.
-        viewportOverlayLinePipeline = try MetalPipelineFactory.makeViewportGridPipelineState(
-            device: device,
-            library: lib,
-            view: view,
-            sampleCount: 1
-        )
         skyboxPipeline = try MetalPipelineFactory.makeSkyboxPipelineState(device: device, library: lib, view: view)
-        viewportIconPipeline = try MetalPipelineFactory.makeViewportIconPipelineState(device: device, library: lib, view: view)
         try selectionOutlinePass.configure(library: lib, view: view)
         try selectionWirePass.configure(library: lib, view: view)
+        try viewportOverlayPass.configure(library: lib, view: view)
     }
 
     /// Builds the view-independent GPU resources needed by both the live view
@@ -289,6 +316,24 @@ public final class MetalRenderer: @MainActor Renderer {
         stats.realisticPreviewWidth = 0
         stats.realisticPreviewHeight = 0
         stats.realisticPreviewSampleCount = 0
+    }
+
+    private func prepareEnvironmentIBLIfNeeded() {
+        let sourceURL: URL?
+        if let environmentTexture,
+           let environmentSourceTextureIdentifier,
+           ObjectIdentifier(environmentTexture) == environmentSourceTextureIdentifier {
+            sourceURL = environmentSourceURL
+        } else {
+            sourceURL = nil
+        }
+
+        environmentIBLPreparationState = environmentIBLPass.build(
+            from: environmentTexture,
+            sourceURL: sourceURL,
+            cacheDirectory: environmentCacheDirectory,
+            commandQueue: queue
+        )
     }
 
     public func render(scene: Scene) {
@@ -416,8 +461,8 @@ public final class MetalRenderer: @MainActor Renderer {
         // implies `multisampleForwardPipeline != nil`, so this stays non-optional.
         let forwardPipeline: MTLRenderPipelineState = useMSAA ? (multisampleForwardPipeline ?? pipeline) : pipeline
 
-        // Rebuild the IBL maps if the HDR environment changed (cached, so a no-op otherwise).
-        environmentIBLPass.build(from: environmentTexture, commandQueue: queue)
+        // Rebuild or restore the IBL maps if the HDR environment changed (cheap no-op otherwise).
+        prepareEnvironmentIBLIfNeeded()
 
         // Spot-light perspective shadows must be resolved and rendered *before* the frame uniforms
         // are built: each spot's view-projection is uploaded in FrameUniforms.spotShadowViewProj.
@@ -503,11 +548,14 @@ public final class MetalRenderer: @MainActor Renderer {
             depthTexture: postForwardDepth,
             commandBuffer: cmd
         ) {
-            drawViewportOverlaysIfNeeded(
+            viewportOverlayPass.render(
+                settings: viewportOverlays,
                 frameUniforms: frameU,
                 viewProjectionMatrix: viewProjectionMatrix,
                 drawableSize: view?.drawableSize ?? .zero,
                 frameSlot: frameSlot,
+                depthReadOnlyState: depthReadOnlyState,
+                depthAlwaysReadOnlyState: depthAlwaysReadOnlyState,
                 encoder: overlayEncoder
             )
             overlayEncoder.endEncoding()
@@ -736,8 +784,8 @@ public final class MetalRenderer: @MainActor Renderer {
         var stats = RendererStats()
         let submission = sceneRenderCollector.collect(scene: scene, camera: camera)
         let shadowFrame = shadowPass.makeFrame(from: submission, camera: camera)
-        // Rebuild the IBL maps if the HDR environment changed (cached, so a no-op otherwise).
-        environmentIBLPass.build(from: environmentTexture, commandQueue: queue)
+        // Rebuild or restore the IBL maps if the HDR environment changed (cheap no-op otherwise).
+        prepareEnvironmentIBLIfNeeded()
 
         // Spot-light shadows before the frame uniforms (their view-projections feed FrameUniforms).
         let spotShadowLights = resolveSpotShadowLights(from: submission)
@@ -1266,472 +1314,6 @@ public final class MetalRenderer: @MainActor Renderer {
                                       settings.fadeStartDistance,
                                       settings.fadeEndDistance,
                                       0)
-        )
-    }
-
-    private func drawViewportOverlaysIfNeeded(
-        frameUniforms: GPUFrameUniforms,
-        viewProjectionMatrix: Matrix4x4,
-        drawableSize: CGSize,
-        frameSlot: Int,
-        encoder: MTLRenderCommandEncoder
-    ) {
-        guard let settings = viewportOverlays, settings.isEnabled else {
-            return
-        }
-
-        drawViewportOverlayWorldLinesIfNeeded(
-            lines: settings.lines3D,
-            frameUniforms: frameUniforms,
-            frameSlot: frameSlot,
-            encoder: encoder
-        )
-        drawViewportOverlayScreenPrimitivesIfNeeded(
-            settings: settings,
-            viewProjectionMatrix: viewProjectionMatrix,
-            drawableSize: drawableSize,
-            frameSlot: frameSlot,
-            encoder: encoder
-        )
-    }
-
-    private func drawViewportOverlayWorldLinesIfNeeded(
-        lines: [RendererOverlayLine3D],
-        frameUniforms: GPUFrameUniforms,
-        frameSlot: Int,
-        encoder: MTLRenderCommandEncoder
-    ) {
-        guard !lines.isEmpty, let viewportOverlayLinePipeline else { return }
-
-        // Both depth-mode groups share one frame-slot buffer at different offsets;
-        // separate uploads at offset zero would alias because the GPU reads buffer
-        // contents at execution time, not encoding time.
-        let depthTestedVertices = makeViewportOverlayLineVertices(
-            lines: lines.filter { $0.depthMode == .depthTested }
-        )
-        let alwaysVisibleVertices = makeViewportOverlayLineVertices(
-            lines: lines.filter { $0.depthMode == .alwaysVisible }
-        )
-        let vertices = depthTestedVertices + alwaysVisibleVertices
-        guard !vertices.isEmpty else { return }
-
-        let vertexStride = MemoryLayout<GPUViewportGridVertex>.stride
-        let byteCount = vertices.count * vertexStride
-        guard let buffer = overlayVertexBuffer(in: &viewportOverlayLineVertexBuffers, slot: frameSlot, byteCount: byteCount) else {
-            return
-        }
-        vertices.withUnsafeBytes { bytes in
-            guard let source = bytes.baseAddress else { return }
-            memcpy(buffer.contents(), source, byteCount)
-        }
-
-        var frameUniforms = frameUniforms
-        encoder.setRenderPipelineState(viewportOverlayLinePipeline)
-        encoder.setCullMode(.none)
-        encoder.setTriangleFillMode(.fill)
-        encoder.setVertexBytes(&frameUniforms, length: MemoryLayout<GPUFrameUniforms>.stride, index: 1)
-
-        if !depthTestedVertices.isEmpty {
-            encoder.setDepthStencilState(depthReadOnlyState)
-            encoder.setVertexBuffer(buffer, offset: 0, index: 0)
-            encoder.drawPrimitives(type: .line, vertexStart: 0, vertexCount: depthTestedVertices.count)
-        }
-        if !alwaysVisibleVertices.isEmpty {
-            encoder.setDepthStencilState(depthAlwaysReadOnlyState)
-            encoder.setVertexBuffer(buffer, offset: depthTestedVertices.count * vertexStride, index: 0)
-            encoder.drawPrimitives(type: .line, vertexStart: 0, vertexCount: alwaysVisibleVertices.count)
-        }
-    }
-
-    private func makeViewportOverlayLineVertices(lines: [RendererOverlayLine3D]) -> [GPUViewportGridVertex] {
-        var vertices: [GPUViewportGridVertex] = []
-        vertices.reserveCapacity(lines.count * 2)
-
-        for line in lines {
-            let color = SIMD4<Float>(line.color.x, line.color.y, line.color.z, line.alpha)
-            vertices.append(GPUViewportGridVertex(
-                position: SIMD3<Float>(line.start.x, line.start.y, line.start.z),
-                color: color
-            ))
-            vertices.append(GPUViewportGridVertex(
-                position: SIMD3<Float>(line.end.x, line.end.y, line.end.z),
-                color: color
-            ))
-        }
-
-        return vertices
-    }
-
-    private func drawViewportOverlayScreenPrimitivesIfNeeded(
-        settings: RendererViewportOverlaySettings,
-        viewProjectionMatrix: Matrix4x4,
-        drawableSize: CGSize,
-        frameSlot: Int,
-        encoder: MTLRenderCommandEncoder
-    ) {
-        guard (!settings.icons.isEmpty || !settings.screenLines.isEmpty || !settings.projectedLines.isEmpty),
-              drawableSize.width > 0,
-              drawableSize.height > 0,
-              let viewportIconPipeline else {
-            return
-        }
-
-        let vertices = makeViewportOverlayVertices(
-            settings: settings,
-            viewProjectionMatrix: viewProjectionMatrix,
-            drawableSize: drawableSize
-        )
-        guard !vertices.isEmpty else { return }
-
-        let byteCount = vertices.count * MemoryLayout<GPUViewportIconVertex>.stride
-        guard let buffer = overlayVertexBuffer(in: &viewportIconVertexBuffers, slot: frameSlot, byteCount: byteCount) else {
-            return
-        }
-
-        vertices.withUnsafeBytes { bytes in
-            guard let source = bytes.baseAddress else { return }
-            memcpy(buffer.contents(), source, byteCount)
-        }
-
-        encoder.setRenderPipelineState(viewportIconPipeline)
-        encoder.setDepthStencilState(depthAlwaysReadOnlyState)
-        encoder.setCullMode(.none)
-        encoder.setTriangleFillMode(.fill)
-        encoder.setVertexBuffer(buffer, offset: 0, index: 0)
-        encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: vertices.count)
-    }
-
-    private func overlayVertexBuffer(
-        in buffers: inout [MTLBuffer?],
-        slot: Int,
-        byteCount: Int
-    ) -> MTLBuffer? {
-        if let buffer = buffers[slot], buffer.length >= byteCount {
-            return buffer
-        }
-
-        let length = max(byteCount, (buffers[slot]?.length ?? 0) * 2, 4096)
-        let buffer = device.makeBuffer(length: length, options: [])
-        buffers[slot] = buffer
-        return buffer
-    }
-
-    private func makeViewportOverlayVertices(
-        settings: RendererViewportOverlaySettings,
-        viewProjectionMatrix: Matrix4x4,
-        drawableSize: CGSize
-    ) -> [GPUViewportIconVertex] {
-        var vertices: [GPUViewportIconVertex] = []
-        vertices.reserveCapacity(settings.icons.count * 64 + settings.screenLines.count * 6 + settings.projectedLines.count * 18)
-
-        for icon in settings.icons {
-            guard let screenPosition = project(
-                worldPosition: icon.worldPosition,
-                viewProjectionMatrix: viewProjectionMatrix,
-                drawableSize: drawableSize
-            ) else {
-                continue
-            }
-
-            appendViewportIcon(
-                icon,
-                at: screenPosition,
-                drawableSize: drawableSize,
-                vertices: &vertices
-            )
-        }
-
-        for line in settings.screenLines {
-            appendLine(
-                from: SIMD2<Float>(line.start.x, line.start.y),
-                to: SIMD2<Float>(line.end.x, line.end.y),
-                color: SIMD4<Float>(line.color.x, line.color.y, line.color.z, line.alpha),
-                thicknessInPixels: line.thicknessInPixels,
-                drawableSize: drawableSize,
-                vertices: &vertices
-            )
-        }
-
-        for line in settings.projectedLines {
-            guard let start = project(
-                worldPosition: line.start,
-                viewProjectionMatrix: viewProjectionMatrix,
-                drawableSize: drawableSize
-            ),
-            let end = project(
-                worldPosition: line.end,
-                viewProjectionMatrix: viewProjectionMatrix,
-                drawableSize: drawableSize
-            ) else {
-                continue
-            }
-
-            let color = SIMD4<Float>(line.color.x, line.color.y, line.color.z, line.alpha)
-            appendLine(
-                from: start,
-                to: end,
-                color: color,
-                thicknessInPixels: line.thicknessInPixels,
-                drawableSize: drawableSize,
-                vertices: &vertices
-            )
-            appendArrowHeadIfNeeded(
-                at: end,
-                from: start,
-                lengthInPixels: line.arrowHeadLengthInPixels,
-                widthInPixels: line.arrowHeadWidthInPixels,
-                color: color,
-                thicknessInPixels: line.thicknessInPixels,
-                drawableSize: drawableSize,
-                vertices: &vertices
-            )
-        }
-
-        return vertices
-    }
-
-    private func project(
-        worldPosition: Vector3,
-        viewProjectionMatrix: Matrix4x4,
-        drawableSize: CGSize
-    ) -> SIMD2<Float>? {
-        let clip = viewProjectionMatrix * Vector4(worldPosition.x, worldPosition.y, worldPosition.z, 1)
-        guard clip.w > 0.000001 else { return nil }
-
-        let ndcX = clip.x / clip.w
-        let ndcY = clip.y / clip.w
-        guard ndcX >= -1.05, ndcX <= 1.05, ndcY >= -1.05, ndcY <= 1.05 else {
-            return nil
-        }
-
-        return SIMD2<Float>(
-            (ndcX + 1) * 0.5 * Float(drawableSize.width),
-            (1 - ndcY) * 0.5 * Float(drawableSize.height)
-        )
-    }
-
-    private func appendViewportIcon(
-        _ icon: RendererOverlayIcon,
-        at center: SIMD2<Float>,
-        drawableSize: CGSize,
-        vertices: inout [GPUViewportIconVertex]
-    ) {
-        let color = SIMD4<Float>(icon.color.x, icon.color.y, icon.color.z, 0.95)
-        let selectedColor = SIMD4<Float>(1, 1, 1, 0.92)
-        let size = icon.sizeInPixels
-        let half = size * 0.5
-
-        if icon.isHighlighted {
-            appendCircle(
-                center: center,
-                radius: half + 6,
-                segments: 28,
-                color: selectedColor,
-                drawableSize: drawableSize,
-                vertices: &vertices
-            )
-        }
-
-        switch icon.glyph {
-        case .camera:
-            appendCameraIcon(center: center, size: size, color: color, drawableSize: drawableSize, vertices: &vertices)
-        case .lightbulb:
-            appendLightbulbIcon(center: center, size: size, color: color, drawableSize: drawableSize, vertices: &vertices)
-        }
-    }
-
-    private func appendCameraIcon(
-        center: SIMD2<Float>,
-        size: Float,
-        color: SIMD4<Float>,
-        drawableSize: CGSize,
-        vertices: inout [GPUViewportIconVertex]
-    ) {
-        let half = size * 0.5
-        let left = center.x - half * 0.65
-        let right = center.x + half * 0.28
-        let top = center.y - half * 0.35
-        let bottom = center.y + half * 0.35
-        let lensTip = center + SIMD2<Float>(half * 0.78, 0)
-
-        appendPolyline(
-            [
-                SIMD2<Float>(left, top),
-                SIMD2<Float>(right, top),
-                SIMD2<Float>(right, bottom),
-                SIMD2<Float>(left, bottom),
-                SIMD2<Float>(left, top)
-            ],
-            color: color,
-            drawableSize: drawableSize,
-            vertices: &vertices
-        )
-        appendLine(from: SIMD2<Float>(right, top), to: lensTip, color: color, drawableSize: drawableSize, vertices: &vertices)
-        appendLine(from: lensTip, to: SIMD2<Float>(right, bottom), color: color, drawableSize: drawableSize, vertices: &vertices)
-        appendLine(from: center + SIMD2<Float>(-half * 0.35, -half * 0.35), to: center + SIMD2<Float>(-half * 0.15, -half * 0.65), color: color, drawableSize: drawableSize, vertices: &vertices)
-        appendLine(from: center + SIMD2<Float>(-half * 0.05, -half * 0.35), to: center + SIMD2<Float>(half * 0.15, -half * 0.65), color: color, drawableSize: drawableSize, vertices: &vertices)
-    }
-
-    private func appendLightbulbIcon(
-        center: SIMD2<Float>,
-        size: Float,
-        color: SIMD4<Float>,
-        drawableSize: CGSize,
-        vertices: inout [GPUViewportIconVertex]
-    ) {
-        let half = size * 0.5
-        appendCircle(
-            center: center + SIMD2<Float>(0, -half * 0.12),
-            radius: half * 0.42,
-            segments: 22,
-            color: color,
-            drawableSize: drawableSize,
-            vertices: &vertices
-        )
-        appendPolyline(
-            [
-                center + SIMD2<Float>(-half * 0.22, half * 0.28),
-                center + SIMD2<Float>(half * 0.22, half * 0.28),
-                center + SIMD2<Float>(half * 0.16, half * 0.56),
-                center + SIMD2<Float>(-half * 0.16, half * 0.56),
-                center + SIMD2<Float>(-half * 0.22, half * 0.28)
-            ],
-            color: color,
-            drawableSize: drawableSize,
-            vertices: &vertices
-        )
-
-        let rayInner = half * 0.62
-        let rayOuter = half * 0.86
-        for angle in stride(from: Float.pi * 0.05, through: Float.pi * 0.95, by: Float.pi / 5) {
-            let direction = SIMD2<Float>(cos(angle), -sin(angle))
-            appendLine(
-                from: center + direction * rayInner,
-                to: center + direction * rayOuter,
-                color: color,
-                drawableSize: drawableSize,
-                vertices: &vertices
-            )
-        }
-    }
-
-    private func appendCircle(
-        center: SIMD2<Float>,
-        radius: Float,
-        segments: Int,
-        color: SIMD4<Float>,
-        drawableSize: CGSize,
-        vertices: inout [GPUViewportIconVertex]
-    ) {
-        guard segments >= 3 else { return }
-        for index in 0..<segments {
-            let a0 = Float(index) / Float(segments) * Float.pi * 2
-            let a1 = Float(index + 1) / Float(segments) * Float.pi * 2
-            appendLine(
-                from: center + SIMD2<Float>(cos(a0), sin(a0)) * radius,
-                to: center + SIMD2<Float>(cos(a1), sin(a1)) * radius,
-                color: color,
-                drawableSize: drawableSize,
-                vertices: &vertices
-            )
-        }
-    }
-
-    private func appendPolyline(
-        _ points: [SIMD2<Float>],
-        color: SIMD4<Float>,
-        drawableSize: CGSize,
-        vertices: inout [GPUViewportIconVertex]
-    ) {
-        guard points.count >= 2 else { return }
-        for index in 0..<(points.count - 1) {
-            appendLine(from: points[index], to: points[index + 1], color: color, drawableSize: drawableSize, vertices: &vertices)
-        }
-    }
-
-    private func appendArrowHeadIfNeeded(
-        at tip: SIMD2<Float>,
-        from start: SIMD2<Float>,
-        lengthInPixels: Float,
-        widthInPixels: Float,
-        color: SIMD4<Float>,
-        thicknessInPixels: Float,
-        drawableSize: CGSize,
-        vertices: inout [GPUViewportIconVertex]
-    ) {
-        guard lengthInPixels > 0, widthInPixels > 0 else { return }
-
-        let delta = tip - start
-        let length = simd_length(delta)
-        guard length > 0.0001 else { return }
-
-        let direction = delta / length
-        let perpendicular = SIMD2<Float>(-direction.y, direction.x)
-        let base = tip - direction * lengthInPixels
-        appendLine(
-            from: tip,
-            to: base + perpendicular * widthInPixels,
-            color: color,
-            thicknessInPixels: thicknessInPixels,
-            drawableSize: drawableSize,
-            vertices: &vertices
-        )
-        appendLine(
-            from: tip,
-            to: base - perpendicular * widthInPixels,
-            color: color,
-            thicknessInPixels: thicknessInPixels,
-            drawableSize: drawableSize,
-            vertices: &vertices
-        )
-    }
-
-    private func appendLine(
-        from start: SIMD2<Float>,
-        to end: SIMD2<Float>,
-        color: SIMD4<Float>,
-        thicknessInPixels: Float = 2.3,
-        drawableSize: CGSize,
-        vertices: inout [GPUViewportIconVertex]
-    ) {
-        let delta = end - start
-        let length = simd_length(delta)
-        guard length > 0.0001 else { return }
-
-        let normal = SIMD2<Float>(-delta.y, delta.x) / length
-        let halfThickness = max(0.5, thicknessInPixels * 0.5)
-        let offset = normal * halfThickness
-        appendQuad(
-            start - offset,
-            start + offset,
-            end + offset,
-            end - offset,
-            color: color,
-            drawableSize: drawableSize,
-            vertices: &vertices
-        )
-    }
-
-    private func appendQuad(
-        _ p0: SIMD2<Float>,
-        _ p1: SIMD2<Float>,
-        _ p2: SIMD2<Float>,
-        _ p3: SIMD2<Float>,
-        color: SIMD4<Float>,
-        drawableSize: CGSize,
-        vertices: inout [GPUViewportIconVertex]
-    ) {
-        let v0 = GPUViewportIconVertex(position: normalizedDevicePosition(from: p0, drawableSize: drawableSize), color: color)
-        let v1 = GPUViewportIconVertex(position: normalizedDevicePosition(from: p1, drawableSize: drawableSize), color: color)
-        let v2 = GPUViewportIconVertex(position: normalizedDevicePosition(from: p2, drawableSize: drawableSize), color: color)
-        let v3 = GPUViewportIconVertex(position: normalizedDevicePosition(from: p3, drawableSize: drawableSize), color: color)
-        vertices.append(contentsOf: [v0, v1, v2, v0, v2, v3])
-    }
-
-    private func normalizedDevicePosition(from screenPosition: SIMD2<Float>, drawableSize: CGSize) -> SIMD2<Float> {
-        SIMD2<Float>(
-            screenPosition.x / max(Float(drawableSize.width), 1) * 2 - 1,
-            1 - screenPosition.y / max(Float(drawableSize.height), 1) * 2
         )
     }
 
