@@ -737,6 +737,116 @@ static float3 preview_direct_lighting(PreviewHit hit,
     return color;
 }
 
+static float3 preview_secondary_surface_radiance(PreviewHit hit,
+                                                 float3 viewDirection,
+                                                 constant RealisticPreviewTriangle* triangles,
+                                                 constant RealisticPreviewBVHNode* nodes,
+                                                 constant RealisticPreviewLight* lights,
+                                                 constant RealisticPreviewUniforms& uniforms,
+                                                 array<texture2d<float>, previewMaxMaterialTextures> materialTextures,
+                                                 sampler materialSampler,
+                                                 uint sampleIndex,
+                                                 uint pixelSeed) {
+    PreviewMaterialSample material = preview_material_sample(hit, materialTextures, materialSampler);
+    bool isEmissive = hit.triangle.material.z > 0.5;
+    bool lightingEnabled = hit.triangle.normalAndLighting.w > 0.5;
+    if (isEmissive || !lightingEnabled) {
+        return material.baseColor;
+    }
+
+    float3 color = material.baseColor * max(uniforms.ambient.rgb, float3(0.0)) * material.ambientOcclusion;
+    color += preview_direct_lighting(
+        hit,
+        material.baseColor,
+        material.roughness,
+        material.metallic,
+        material.specularStrength,
+        material.normal,
+        viewDirection,
+        false,
+        triangles,
+        nodes,
+        lights,
+        uniforms,
+        materialTextures,
+        materialSampler,
+        sampleIndex,
+        pixelSeed
+    );
+    return color;
+}
+
+static float3 preview_reflected_specular(PreviewHit hit,
+                                         float3 baseColor,
+                                         float roughness,
+                                         float metallic,
+                                         float specularStrength,
+                                         float ambientOcclusion,
+                                         float3 surfaceNormal,
+                                         float3 viewDirection,
+                                         constant RealisticPreviewTriangle* triangles,
+                                         constant RealisticPreviewBVHNode* nodes,
+                                         constant RealisticPreviewLight* lights,
+                                         constant RealisticPreviewUniforms& uniforms,
+                                         array<texture2d<float>, previewMaxMaterialTextures> materialTextures,
+                                         sampler materialSampler,
+                                         uint sampleIndex,
+                                         uint pixelSeed) {
+    if (roughness >= 0.98 || (specularStrength <= 0.0 && metallic <= 0.0)) {
+        return float3(0.0);
+    }
+
+    float3 normal = normalize(surfaceNormal);
+    float3 V = normalize(viewDirection);
+    float NdotV = max(dot(normal, V), 0.0);
+    if (NdotV <= 0.0) {
+        return float3(0.0);
+    }
+
+    float3 reflectionDirection = normalize(reflect(-V, normal));
+    if (dot(reflectionDirection, normal) <= 0.0001) {
+        return float3(0.0);
+    }
+
+    float resolvedRoughness = clamp(roughness, 0.04, 1.0);
+    float smoothness = max(1.0 - resolvedRoughness, 0.0);
+    float3 F0 = mix(float3(0.08 * specularStrength), baseColor, metallic);
+    float3 fresnel = fresnel_schlick(NdotV, F0);
+    float reflectionWeight = smoothness * smoothness * ambientOcclusion;
+    if (max(max(fresnel.x, fresnel.y), fresnel.z) * reflectionWeight <= 0.0001) {
+        return float3(0.0);
+    }
+
+    uint triangleCount = (uint)round(uniforms.principalPointAndCounts.z);
+    uint nodeCount = uniforms.acceleration.x;
+    uint rootNodeIndex = uniforms.acceleration.y;
+    PreviewHit reflectionHit = preview_intersect_scene(
+        hit.position + reflectionDirection * 0.001,
+        reflectionDirection,
+        triangles,
+        triangleCount,
+        nodes,
+        nodeCount,
+        rootNodeIndex,
+        INFINITY
+    );
+    float3 reflectedRadiance = reflectionHit.didHit
+        ? preview_secondary_surface_radiance(
+            reflectionHit,
+            -reflectionDirection,
+            triangles,
+            nodes,
+            lights,
+            uniforms,
+            materialTextures,
+            materialSampler,
+            sampleIndex,
+            pixelSeed * 73u + 29u
+        )
+        : preview_background(reflectionDirection, uniforms);
+    return reflectedRadiance * fresnel * reflectionWeight;
+}
+
 static float3 preview_indirect_diffuse(PreviewHit hit,
                                        float3 baseColor,
                                        float metallic,
@@ -844,6 +954,24 @@ static float3 preview_shade(PreviewHit hit,
         metallic,
         material.ambientOcclusion,
         material.normal,
+        triangles,
+        nodes,
+        lights,
+        uniforms,
+        materialTextures,
+        materialSampler,
+        sampleIndex,
+        pixelSeed
+    );
+    color += preview_reflected_specular(
+        hit,
+        baseColor,
+        roughness,
+        metallic,
+        specularStrength,
+        material.ambientOcclusion,
+        material.normal,
+        viewDirection,
         triangles,
         nodes,
         lights,

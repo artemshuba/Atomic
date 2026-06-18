@@ -451,6 +451,23 @@ final class RenderAccelerationStructureTests: XCTestCase {
     }
 
     @MainActor
+    func testFirstHitPreviewRendererAddsReflectedSpecularBounce() throws {
+        let rough = try reflectedSpecularFloorPixel(roughness: 1, specularStrength: 1)
+        let glossy = try reflectedSpecularFloorPixel(roughness: 0.04, specularStrength: 1)
+
+        XCTAssertGreaterThan(
+            Int(glossy.red),
+            Int(rough.red) + 40,
+            "Expected the mirror-like floor to reflect the red unlit panel"
+        )
+        XCTAssertGreaterThan(
+            Int(glossy.red),
+            Int(glossy.green) + 25,
+            "Expected reflected specular to preserve the reflected panel color, not only add brightness"
+        )
+    }
+
+    @MainActor
     func testProgressivePreviewAddsDiffuseIndirectColorBleed() throws {
         let directOnly = try indirectBounceFloorPixel(indirectIntensity: 0)
         let indirect = try indirectBounceFloorPixel(indirectIntensity: 1.5)
@@ -723,6 +740,55 @@ final class RenderAccelerationStructureTests: XCTestCase {
             }
         }
         return best
+    }
+
+    @MainActor
+    private func reflectedSpecularFloorPixel(
+        roughness: Float,
+        specularStrength: Float
+    ) throws -> (red: UInt8, green: UInt8, blue: UInt8) {
+        let scene = Scene(environment: SceneEnvironment(
+            background: .color(Vector3(0, 0, 0), colorEncoding: .linear),
+            ambientLight: .zero
+        ))
+        let cameraNode = scene.addCamera(position: Vector3(0, 3, 4), lookAt: .zero, fov: 45, far: 20)
+        let camera = try XCTUnwrap(cameraNode.getComponent(CameraComponent.self))
+        scene.addMesh(
+            name: "Reflective Floor",
+            mesh: Primitives.plane(width: 4, depth: 4),
+            material: BasicMaterial(
+                color: Vector3(0, 0, 0),
+                colorEncoding: .linear,
+                specularStrength: specularStrength,
+                roughness: roughness
+            )
+        )
+        scene.addMesh(
+            name: "Reflected Red Panel",
+            mesh: Primitives.quad(size: 2),
+            material: BasicMaterial(
+                color: Vector3(1, 0, 0),
+                colorEncoding: .linear,
+                isEmissive: true,
+                lightingEnabled: false
+            ),
+            position: Vector3(0, 2.25, -3)
+        )
+
+        let snapshot = SceneRenderSnapshot.make(scene: scene, camera: camera)
+        let accelerationStructure = RenderAccelerationStructure(snapshot: snapshot)
+        let renderer = FirstHitPreviewRenderer(
+            maximumDimension: 64,
+            directionalLightAngularRadiusRadians: 0,
+            indirectDiffuseBounceIntensity: 0
+        )
+        let image = renderer.render(
+            snapshot: snapshot,
+            accelerationStructure: accelerationStructure,
+            requestedWidth: 64,
+            requestedHeight: 64
+        )
+        return centerPixel(in: image)
     }
 
     @MainActor

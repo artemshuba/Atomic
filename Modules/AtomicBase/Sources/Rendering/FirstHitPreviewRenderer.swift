@@ -73,15 +73,18 @@ public struct FirstHitPreviewRenderer: Sendable {
     public var maximumDimension: Int
     public var directionalLightAngularRadiusRadians: Float
     public var indirectDiffuseBounceIntensity: Float
+    public var reflectedSpecularIntensity: Float
 
     public init(
         maximumDimension: Int = 320,
         directionalLightAngularRadiusRadians: Float = 0.035,
-        indirectDiffuseBounceIntensity: Float = 0.35
+        indirectDiffuseBounceIntensity: Float = 0.35,
+        reflectedSpecularIntensity: Float = 1.0
     ) {
         self.maximumDimension = max(32, maximumDimension)
         self.directionalLightAngularRadiusRadians = max(0, directionalLightAngularRadiusRadians)
         self.indirectDiffuseBounceIntensity = max(0, indirectDiffuseBounceIntensity)
+        self.reflectedSpecularIntensity = max(0, reflectedSpecularIntensity)
     }
 
     public func render(snapshot: SceneRenderSnapshot, requestedWidth: Int, requestedHeight: Int) -> RenderedImage {
@@ -400,6 +403,16 @@ public struct FirstHitPreviewRenderer: Sendable {
             sampleIndex: sampleIndex,
             pixelIndex: pixelIndex
         )
+        color = color + reflectedSpecularLighting(
+            from: hit,
+            material: material,
+            viewDirection: viewDirection,
+            snapshot: snapshot,
+            accelerationStructure: accelerationStructure,
+            textureSampler: textureSampler,
+            sampleIndex: sampleIndex,
+            pixelIndex: pixelIndex
+        )
         return color
     }
 
@@ -500,6 +513,90 @@ public struct FirstHitPreviewRenderer: Sendable {
         return componentMultiply(diffuseBaseColor, bounceDirect) * indirectDiffuseBounceIntensity * material.ambientOcclusion
     }
 
+    private func reflectedSpecularLighting(
+        from hit: RenderRayHit,
+        material: PreviewMaterialProperties,
+        viewDirection: Vector3,
+        snapshot: SceneRenderSnapshot,
+        accelerationStructure: RenderAccelerationStructure,
+        textureSampler: CPUTextureSampler,
+        sampleIndex: Int,
+        pixelIndex: Int
+    ) -> Vector3 {
+        guard reflectedSpecularIntensity > 0,
+              material.lightingEnabled,
+              !material.isEmissive,
+              material.roughness < 0.98,
+              material.specularStrength > 0 || material.metallic > 0 else {
+            return .zero
+        }
+
+        let normal = material.normal.normalized()
+        let resolvedViewDirection = viewDirection.length() > 0 ? viewDirection.normalized() : normal
+        let nDotV = max(Vector3.dot(normal, resolvedViewDirection), 0)
+        guard nDotV > 0 else { return .zero }
+
+        let reflectionDirection = reflect(-resolvedViewDirection, around: normal).normalized()
+        guard reflectionDirection.length() > 0,
+              Vector3.dot(reflectionDirection, normal) > 0.0001 else {
+            return .zero
+        }
+
+        let roughness = max(SurfaceProperties.minimumRoughness, min(1, material.roughness))
+        let smoothness = max(1 - roughness, 0)
+        let fresnel = fresnelSchlick(cosTheta: nDotV, f0: f0(for: material))
+        let reflectionWeight = smoothness * smoothness * reflectedSpecularIntensity * material.ambientOcclusion
+        guard maxComponent(fresnel) * reflectionWeight > 0.0001 else { return .zero }
+
+        let rayBias: Float = 0.001
+        let reflectionRay = Ray(origin: hit.position + reflectionDirection * rayBias, direction: reflectionDirection)
+        let reflectedRadiance: Vector3
+        if let reflectionHit = accelerationStructure.intersect(reflectionRay, tMin: rayBias) {
+            reflectedRadiance = secondarySurfaceRadiance(
+                hit: reflectionHit,
+                viewDirection: -reflectionDirection,
+                snapshot: snapshot,
+                accelerationStructure: accelerationStructure,
+                textureSampler: textureSampler,
+                sampleIndex: sampleIndex,
+                pixelIndex: pixelIndex &* 73 &+ 29
+            )
+        } else {
+            reflectedRadiance = backgroundColor(direction: reflectionDirection, environment: snapshot.environment)
+        }
+
+        return componentMultiply(reflectedRadiance, fresnel) * reflectionWeight
+    }
+
+    private func secondarySurfaceRadiance(
+        hit: RenderRayHit,
+        viewDirection: Vector3,
+        snapshot: SceneRenderSnapshot,
+        accelerationStructure: RenderAccelerationStructure,
+        textureSampler: CPUTextureSampler,
+        sampleIndex: Int,
+        pixelIndex: Int
+    ) -> Vector3 {
+        let material = materialProperties(for: hit, textureSampler: textureSampler)
+        if material.isEmissive || !material.lightingEnabled {
+            return material.baseColor
+        }
+
+        var color = componentMultiply(material.baseColor, clampedNonNegative(snapshot.ambientLight)) * material.ambientOcclusion
+        color = color + directLighting(
+            hit: hit,
+            material: material,
+            viewDirection: viewDirection,
+            includeSpecular: false,
+            snapshot: snapshot,
+            accelerationStructure: accelerationStructure,
+            textureSampler: textureSampler,
+            sampleIndex: sampleIndex,
+            pixelIndex: pixelIndex
+        )
+        return color
+    }
+
     private func directSpecular(
         material: PreviewMaterialProperties,
         normal: Vector3,
@@ -543,6 +640,14 @@ public struct FirstHitPreviewRenderer: Sendable {
     private func fresnelSchlick(cosTheta: Float, f0: Vector3) -> Vector3 {
         let factor = pow(max(1 - cosTheta, 0), 5)
         return f0 + (Vector3(1, 1, 1) - f0) * factor
+    }
+
+    private func reflect(_ direction: Vector3, around normal: Vector3) -> Vector3 {
+        direction - normal * (2 * Vector3.dot(direction, normal))
+    }
+
+    private func maxComponent(_ vector: Vector3) -> Float {
+        max(vector.x, max(vector.y, vector.z))
     }
 
     private func f0(for material: PreviewMaterialProperties) -> Vector3 {
