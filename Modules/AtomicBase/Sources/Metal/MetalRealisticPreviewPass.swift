@@ -33,7 +33,7 @@ private struct MetalRealisticPreviewAccumulationKey: Equatable {
 
 @MainActor
 final class MetalRealisticPreviewPass {
-    static let maxMaterialTextures = 64
+    static let maxMaterialTextures = 96
 
     private let device: MTLDevice
     private var maximumDimension: Int

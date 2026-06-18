@@ -7,7 +7,7 @@
 
 constant uint previewToneMappingReinhard = 1;
 constant uint previewToneMappingACESApproximation = 2;
-constant uint previewMaxMaterialTextures = 64;
+constant uint previewMaxMaterialTextures = 96;
 
 // Packed triangle record uploaded from `SceneRenderSnapshot`. Fields are float4-aligned to keep
 // Swift/Metal layout predictable and to make future Metal RT / compute backends share one source

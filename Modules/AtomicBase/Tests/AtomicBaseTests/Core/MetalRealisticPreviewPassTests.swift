@@ -93,6 +93,42 @@ final class MetalRealisticPreviewPassTests: XCTestCase {
     }
 
     @MainActor
+    func testPackAccelerationStructureSupportsQuakeScaleDiffuseTextureCounts() throws {
+        let textureCount = 81
+        let scene = Scene(environment: SceneEnvironment(background: .color(Vector3(0, 0, 0), colorEncoding: .linear)))
+        let cameraNode = scene.addCamera(position: Vector3(0, 0, 5), lookAt: Vector3(0, 0, 0), fov: 45, far: 20)
+        let camera = try XCTUnwrap(cameraNode.getComponent(CameraComponent.self))
+        let mesh = Mesh(vertices: [
+            Vertex(position: Vector3(0, 0, 0), color: Vector3(1, 1, 1), uv: Vector2(0, 0)),
+            Vertex(position: Vector3(1, 0, 0), color: Vector3(1, 1, 1), uv: Vector2(1, 0)),
+            Vertex(position: Vector3(0, 1, 0), color: Vector3(1, 1, 1), uv: Vector2(0, 1))
+        ])
+
+        for index in 0..<textureCount {
+            let textureReference = TextureReference.file(
+                URL(fileURLWithPath: "/tmp/atomic-preview-texture-\(index).png"),
+                colorEncoding: .sRGB
+            )
+            scene.addMesh(
+                name: "Textured \(index)",
+                mesh: mesh,
+                material: TextureMaterial(diffuse: textureReference)
+            )
+        }
+
+        let acceleration = MetalRealisticPreviewPass.packAccelerationStructure(
+            from: SceneRenderSnapshot.make(scene: scene, camera: camera)
+        )
+
+        XCTAssertEqual(acceleration.textureReferences.count, textureCount)
+        let diffuseSlots = acceleration.triangles.map { Int($0.textureSlots.x) }
+        XCTAssertEqual(Set(diffuseSlots).count, textureCount)
+        XCTAssertEqual(diffuseSlots.min(), 0)
+        XCTAssertEqual(diffuseSlots.max(), textureCount - 1)
+        XCTAssertFalse(diffuseSlots.contains(-1))
+    }
+
+    @MainActor
     func testPackAccelerationStructureAssignsDataTextureSlotsAndFactors() throws {
         let diffuse = TextureReference.file(URL(fileURLWithPath: "/tmp/rt-diffuse.png"), colorEncoding: .sRGB)
         let roughness = TextureReference.file(URL(fileURLWithPath: "/tmp/rt-roughness.png"), colorEncoding: .linear)
