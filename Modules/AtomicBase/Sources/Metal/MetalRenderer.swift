@@ -121,6 +121,7 @@ public final class MetalRenderer: @MainActor Renderer {
     private let selectionWirePass: MetalSelectionWirePass
     private let viewportOverlayPass: MetalViewportOverlayPass
     private let environmentIBLPass: MetalEnvironmentIBLPass
+    private let offscreenImageRenderer: MetalOffscreenImageRenderer
     private var environmentSourceURL: URL?
     private var environmentSourceTextureIdentifier: ObjectIdentifier?
     private let realisticPreviewCoordinator: MetalRealisticPreviewCoordinator
@@ -163,6 +164,7 @@ public final class MetalRenderer: @MainActor Renderer {
         self.selectionWirePass = MetalSelectionWirePass(device: device)
         self.viewportOverlayPass = MetalViewportOverlayPass(device: device, frameSlotCount: Self.maxFramesInFlight)
         self.environmentIBLPass = MetalEnvironmentIBLPass(device: device)
+        self.offscreenImageRenderer = MetalOffscreenImageRenderer(device: device, queue: commandQueue)
         self.realisticPreviewCoordinator = MetalRealisticPreviewCoordinator(
             device: device,
             maximumDimension: realisticPreviewMaximumDimension,
@@ -705,178 +707,94 @@ public final class MetalRenderer: @MainActor Renderer {
             return nil
         }
 
-        let factor = max(1, min(supersampleFactor, 4))
-        let targetWidth = max(1, Int(size.width.rounded()))
-        let targetHeight = max(1, Int(size.height.rounded()))
-        let renderWidth = targetWidth * factor
-        let renderHeight = targetHeight * factor
         let colorFormat = configuration.colorPixelFormat
 
-        // Match the projection aspect to the output image, then restore so the
-        // live viewport camera is unaffected.
-        let savedAspect = camera.aspect
-        camera.setAspect(width: Float(targetWidth), height: Float(targetHeight))
-        defer { camera.aspect = savedAspect }
+        return offscreenImageRenderer.renderImage(
+            size: size,
+            supersampleFactor: supersampleFactor,
+            colorPixelFormat: colorFormat,
+            downsamplePipeline: downsamplePipeline
+        ) { [self] commandBuffer, target in
+            // Match the projection aspect to the output image, then restore so the
+            // live viewport camera is unaffected.
+            let savedAspect = camera.aspect
+            camera.setAspect(width: Float(target.targetWidth), height: Float(target.targetHeight))
+            defer { camera.aspect = savedAspect }
 
-        guard let supersampledColor = makeOffscreenColorTexture(width: renderWidth, height: renderHeight, format: colorFormat, storageMode: .private, sampleableAndRenderable: true),
-              let depthTexture = makeOffscreenDepthTexture(width: renderWidth, height: renderHeight),
-              let targetTexture = makeOffscreenColorTexture(width: targetWidth, height: targetHeight, format: colorFormat, storageMode: .shared, sampleableAndRenderable: true),
-              let cmd = queue.makeCommandBuffer() else {
-            return nil
-        }
+            let viewProjectionMatrix = camera.projectionMatrix * camera.viewMatrix
+            let cameraPosition = cameraNode.worldPosition
+            var stats = RendererStats()
+            let submission = sceneRenderCollector.collect(scene: scene, camera: camera)
+            let shadowFrame = shadowPass.makeFrame(from: submission, camera: camera)
+            // Rebuild or restore the IBL maps if the HDR environment changed (cheap no-op otherwise).
+            prepareEnvironmentIBLIfNeeded()
 
-        let viewProjectionMatrix = camera.projectionMatrix * camera.viewMatrix
-        let cameraPosition = cameraNode.worldPosition
-        var stats = RendererStats()
-        let submission = sceneRenderCollector.collect(scene: scene, camera: camera)
-        let shadowFrame = shadowPass.makeFrame(from: submission, camera: camera)
-        // Rebuild or restore the IBL maps if the HDR environment changed (cheap no-op otherwise).
-        prepareEnvironmentIBLIfNeeded()
+            // Spot-light shadows before the frame uniforms (their view-projections feed FrameUniforms).
+            let spotShadowLights = resolveSpotShadowLights(from: submission)
+            spotShadowPass.render(submission: submission, lights: spotShadowLights,
+                                  commandBuffer: commandBuffer, resourceCache: resourceCache, stats: &stats)
 
-        // Spot-light shadows before the frame uniforms (their view-projections feed FrameUniforms).
-        let spotShadowLights = resolveSpotShadowLights(from: submission)
-        spotShadowPass.render(submission: submission, lights: spotShadowLights,
-                              commandBuffer: cmd, resourceCache: resourceCache, stats: &stats)
+            if shadowFrame.isEnabled && shadowSettings.isEnabled {
+                shadowPass.render(
+                    submission: submission,
+                    shadowFrame: shadowFrame,
+                    settings: shadowSettings,
+                    commandBuffer: commandBuffer,
+                    resourceCache: resourceCache,
+                    stats: &stats
+                )
+            }
 
-        if shadowFrame.isEnabled && shadowSettings.isEnabled {
-            shadowPass.render(
+            // Point-light cube shadows (also sets pointShadowSlices for the forward pass).
+            let pointShadowLights = resolvePointShadowLights(from: submission)
+            pointShadowPass.render(submission: submission, lights: pointShadowLights,
+                                   commandBuffer: commandBuffer, resourceCache: resourceCache, stats: &stats)
+
+            updateShadowDiagnostics(submission: submission, shadowFrame: shadowFrame,
+                                    pointLights: pointShadowLights, spotLights: spotShadowLights)
+            let forwardEnvironment = forwardEnvironmentBindings()
+            let forwardShadows = forwardShadowBindings()
+            let forwardOptions = forwardRenderOptions()
+            var frameU = forwardPass.makeFrameUniforms(
                 submission: submission,
+                viewProjection: viewProjectionMatrix.metalSIMD,
+                cameraPosition: cameraPosition,
+                time: time,
                 shadowFrame: shadowFrame,
-                settings: shadowSettings,
-                commandBuffer: cmd,
-                resourceCache: resourceCache,
+                environment: forwardEnvironment,
+                shadows: forwardShadows,
+                options: forwardOptions
+            )
+
+            // Forward pass into the supersampled target, no editor chrome.
+            let forwardDescriptor = MTLRenderPassDescriptor()
+            forwardDescriptor.colorAttachments[0].texture = target.colorTexture
+            forwardDescriptor.colorAttachments[0].loadAction = .clear
+            forwardDescriptor.colorAttachments[0].storeAction = .store
+            forwardDescriptor.colorAttachments[0].clearColor = clearColor(for: submission.environment.background)
+            forwardDescriptor.depthAttachment.texture = target.depthTexture
+            forwardDescriptor.depthAttachment.loadAction = .clear
+            forwardDescriptor.depthAttachment.clearDepth = 1.0
+            forwardDescriptor.depthAttachment.storeAction = .dontCare
+
+            guard let forwardEncoder = commandBuffer.makeRenderCommandEncoder(descriptor: forwardDescriptor) else {
+                return false
+            }
+            forwardPass.encodeForwardPass(
+                submission: submission,
+                frameUniforms: &frameU,
+                pipeline: pipeline,
+                viewportSize: CGSize(width: target.renderWidth, height: target.renderHeight),
+                drawsViewportGrid: false,
+                environment: forwardEnvironment,
+                shadows: forwardShadows,
+                options: forwardOptions,
+                encoder: forwardEncoder,
                 stats: &stats
             )
+            forwardEncoder.endEncoding()
+            return true
         }
-
-        // Point-light cube shadows (also sets pointShadowSlices for the forward pass).
-        let pointShadowLights = resolvePointShadowLights(from: submission)
-        pointShadowPass.render(submission: submission, lights: pointShadowLights,
-                               commandBuffer: cmd, resourceCache: resourceCache, stats: &stats)
-
-        updateShadowDiagnostics(submission: submission, shadowFrame: shadowFrame,
-                                pointLights: pointShadowLights, spotLights: spotShadowLights)
-        let forwardEnvironment = forwardEnvironmentBindings()
-        let forwardShadows = forwardShadowBindings()
-        let forwardOptions = forwardRenderOptions()
-        var frameU = forwardPass.makeFrameUniforms(
-            submission: submission,
-            viewProjection: viewProjectionMatrix.metalSIMD,
-            cameraPosition: cameraPosition,
-            time: time,
-            shadowFrame: shadowFrame,
-            environment: forwardEnvironment,
-            shadows: forwardShadows,
-            options: forwardOptions
-        )
-
-        // Forward pass into the supersampled target, no editor chrome.
-        let forwardDescriptor = MTLRenderPassDescriptor()
-        forwardDescriptor.colorAttachments[0].texture = supersampledColor
-        forwardDescriptor.colorAttachments[0].loadAction = .clear
-        forwardDescriptor.colorAttachments[0].storeAction = .store
-        forwardDescriptor.colorAttachments[0].clearColor = clearColor(for: submission.environment.background)
-        forwardDescriptor.depthAttachment.texture = depthTexture
-        forwardDescriptor.depthAttachment.loadAction = .clear
-        forwardDescriptor.depthAttachment.clearDepth = 1.0
-        forwardDescriptor.depthAttachment.storeAction = .dontCare
-
-        guard let forwardEncoder = cmd.makeRenderCommandEncoder(descriptor: forwardDescriptor) else {
-            return nil
-        }
-        forwardPass.encodeForwardPass(
-            submission: submission,
-            frameUniforms: &frameU,
-            pipeline: pipeline,
-            viewportSize: CGSize(width: renderWidth, height: renderHeight),
-            drawsViewportGrid: false,
-            environment: forwardEnvironment,
-            shadows: forwardShadows,
-            options: forwardOptions,
-            encoder: forwardEncoder,
-            stats: &stats
-        )
-        forwardEncoder.endEncoding()
-
-        // Box-downsample the supersampled image into the target texture.
-        let downsampleDescriptor = MTLRenderPassDescriptor()
-        downsampleDescriptor.colorAttachments[0].texture = targetTexture
-        downsampleDescriptor.colorAttachments[0].loadAction = .clear
-        downsampleDescriptor.colorAttachments[0].storeAction = .store
-        downsampleDescriptor.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1)
-
-        guard let downsampleEncoder = cmd.makeRenderCommandEncoder(descriptor: downsampleDescriptor) else {
-            return nil
-        }
-        downsampleEncoder.setRenderPipelineState(downsamplePipeline)
-        downsampleEncoder.setFragmentTexture(supersampledColor, index: 0)
-        var downsampleUniforms = GPUDownsampleUniforms(
-            sourceTexelSize: SIMD2<Float>(1 / Float(renderWidth), 1 / Float(renderHeight)),
-            factor: UInt32(factor)
-        )
-        downsampleEncoder.setFragmentBytes(&downsampleUniforms, length: MemoryLayout<GPUDownsampleUniforms>.stride, index: 0)
-        downsampleEncoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
-        downsampleEncoder.endEncoding()
-
-        cmd.commit()
-        cmd.waitUntilCompleted()
-
-        return readImage(from: targetTexture, width: targetWidth, height: targetHeight, format: colorFormat)
-    }
-
-    private func makeOffscreenColorTexture(
-        width: Int,
-        height: Int,
-        format: MTLPixelFormat,
-        storageMode: MTLStorageMode,
-        sampleableAndRenderable: Bool
-    ) -> MTLTexture? {
-        let descriptor = MTLTextureDescriptor.texture2DDescriptor(
-            pixelFormat: format,
-            width: width,
-            height: height,
-            mipmapped: false
-        )
-        descriptor.storageMode = storageMode
-        descriptor.usage = sampleableAndRenderable ? [.renderTarget, .shaderRead] : [.renderTarget]
-        return device.makeTexture(descriptor: descriptor)
-    }
-
-    private func makeOffscreenDepthTexture(width: Int, height: Int) -> MTLTexture? {
-        let descriptor = MTLTextureDescriptor.texture2DDescriptor(
-            pixelFormat: .depth32Float,
-            width: width,
-            height: height,
-            mipmapped: false
-        )
-        descriptor.storageMode = .private
-        descriptor.usage = [.renderTarget]
-        return device.makeTexture(descriptor: descriptor)
-    }
-
-    private func readImage(from texture: MTLTexture, width: Int, height: Int, format: MTLPixelFormat) -> RenderedImage {
-        let bytesPerRow = width * 4
-        var pixels = [UInt8](repeating: 0, count: bytesPerRow * height)
-        pixels.withUnsafeMutableBytes { buffer in
-            guard let baseAddress = buffer.baseAddress else { return }
-            texture.getBytes(
-                baseAddress,
-                bytesPerRow: bytesPerRow,
-                from: MTLRegionMake2D(0, 0, width, height),
-                mipmapLevel: 0
-            )
-        }
-
-        // The render target is BGRA; swizzle to RGBA so hosts get a canonical layout.
-        if format == .bgra8Unorm || format == .bgra8Unorm_srgb {
-            var index = 0
-            while index + 2 < pixels.count {
-                pixels.swapAt(index, index + 2)
-                index += 4
-            }
-        }
-
-        return RenderedImage(width: width, height: height, rgba8Pixels: pixels)
     }
 
     private func makeDrawableLoadRenderCommandEncoder(

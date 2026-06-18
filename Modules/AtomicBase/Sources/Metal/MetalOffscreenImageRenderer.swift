@@ -1,0 +1,169 @@
+import CoreGraphics
+import Metal
+
+@MainActor
+final class MetalOffscreenImageRenderer {
+    struct RenderTarget {
+        var targetWidth: Int
+        var targetHeight: Int
+        var renderWidth: Int
+        var renderHeight: Int
+        var colorTexture: MTLTexture
+        var depthTexture: MTLTexture
+    }
+
+    private let device: MTLDevice
+    private let queue: MTLCommandQueue
+
+    init(device: MTLDevice, queue: MTLCommandQueue) {
+        self.device = device
+        self.queue = queue
+    }
+
+    func renderImage(
+        size: CGSize,
+        supersampleFactor: Int,
+        colorPixelFormat: MTLPixelFormat,
+        downsamplePipeline: MTLRenderPipelineState,
+        encodeContent: (_ commandBuffer: MTLCommandBuffer, _ target: RenderTarget) -> Bool
+    ) -> RenderedImage? {
+        let targetWidth = max(1, Int(size.width.rounded()))
+        let targetHeight = max(1, Int(size.height.rounded()))
+        let factor = max(1, min(supersampleFactor, 4))
+        let renderWidth = targetWidth * factor
+        let renderHeight = targetHeight * factor
+
+        guard let supersampledColor = makeColorTexture(
+            width: renderWidth,
+            height: renderHeight,
+            format: colorPixelFormat,
+            storageMode: .private
+        ),
+              let depthTexture = makeDepthTexture(width: renderWidth, height: renderHeight),
+              let targetTexture = makeColorTexture(
+                width: targetWidth,
+                height: targetHeight,
+                format: colorPixelFormat,
+                storageMode: .shared
+              ),
+              let commandBuffer = queue.makeCommandBuffer() else {
+            return nil
+        }
+
+        let target = RenderTarget(
+            targetWidth: targetWidth,
+            targetHeight: targetHeight,
+            renderWidth: renderWidth,
+            renderHeight: renderHeight,
+            colorTexture: supersampledColor,
+            depthTexture: depthTexture
+        )
+
+        guard encodeContent(commandBuffer, target),
+              encodeDownsample(
+                sourceTexture: supersampledColor,
+                targetTexture: targetTexture,
+                renderWidth: renderWidth,
+                renderHeight: renderHeight,
+                supersampleFactor: factor,
+                pipeline: downsamplePipeline,
+                commandBuffer: commandBuffer
+              ) else {
+            return nil
+        }
+
+        commandBuffer.commit()
+        commandBuffer.waitUntilCompleted()
+
+        return readImage(
+            from: targetTexture,
+            width: targetWidth,
+            height: targetHeight,
+            format: colorPixelFormat
+        )
+    }
+
+    private func makeColorTexture(
+        width: Int,
+        height: Int,
+        format: MTLPixelFormat,
+        storageMode: MTLStorageMode
+    ) -> MTLTexture? {
+        let descriptor = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: format,
+            width: width,
+            height: height,
+            mipmapped: false
+        )
+        descriptor.storageMode = storageMode
+        descriptor.usage = [.renderTarget, .shaderRead]
+        return device.makeTexture(descriptor: descriptor)
+    }
+
+    private func makeDepthTexture(width: Int, height: Int) -> MTLTexture? {
+        let descriptor = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: .depth32Float,
+            width: width,
+            height: height,
+            mipmapped: false
+        )
+        descriptor.storageMode = .private
+        descriptor.usage = [.renderTarget]
+        return device.makeTexture(descriptor: descriptor)
+    }
+
+    private func encodeDownsample(
+        sourceTexture: MTLTexture,
+        targetTexture: MTLTexture,
+        renderWidth: Int,
+        renderHeight: Int,
+        supersampleFactor: Int,
+        pipeline: MTLRenderPipelineState,
+        commandBuffer: MTLCommandBuffer
+    ) -> Bool {
+        let descriptor = MTLRenderPassDescriptor()
+        descriptor.colorAttachments[0].texture = targetTexture
+        descriptor.colorAttachments[0].loadAction = .clear
+        descriptor.colorAttachments[0].storeAction = .store
+        descriptor.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1)
+
+        guard let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: descriptor) else {
+            return false
+        }
+        encoder.setRenderPipelineState(pipeline)
+        encoder.setFragmentTexture(sourceTexture, index: 0)
+        var uniforms = GPUDownsampleUniforms(
+            sourceTexelSize: SIMD2<Float>(1 / Float(renderWidth), 1 / Float(renderHeight)),
+            factor: UInt32(supersampleFactor)
+        )
+        encoder.setFragmentBytes(&uniforms, length: MemoryLayout<GPUDownsampleUniforms>.stride, index: 0)
+        encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
+        encoder.endEncoding()
+        return true
+    }
+
+    private func readImage(from texture: MTLTexture, width: Int, height: Int, format: MTLPixelFormat) -> RenderedImage {
+        let bytesPerRow = width * 4
+        var pixels = [UInt8](repeating: 0, count: bytesPerRow * height)
+        pixels.withUnsafeMutableBytes { buffer in
+            guard let baseAddress = buffer.baseAddress else { return }
+            texture.getBytes(
+                baseAddress,
+                bytesPerRow: bytesPerRow,
+                from: MTLRegionMake2D(0, 0, width, height),
+                mipmapLevel: 0
+            )
+        }
+
+        // The render target is BGRA; swizzle to RGBA so hosts get a canonical layout.
+        if format == .bgra8Unorm || format == .bgra8Unorm_srgb {
+            var index = 0
+            while index + 2 < pixels.count {
+                pixels.swapAt(index, index + 2)
+                index += 4
+            }
+        }
+
+        return RenderedImage(width: width, height: height, rgba8Pixels: pixels)
+    }
+}
