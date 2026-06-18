@@ -776,6 +776,31 @@ static float3 preview_secondary_surface_radiance(PreviewHit hit,
     return color;
 }
 
+// Preview-only glossy reflection approximation. Sample zero remains sharp for immediate feedback;
+// later samples jitter one bounded ray around the mirror direction. This is intentionally cheaper
+// than full GGX VNDF/PDF path sampling, which is tracked separately in the roadmap.
+static float3 preview_sampled_reflection_direction(float3 mirrorDirection,
+                                                float3 normal,
+                                                float roughness,
+                                                uint sampleIndex,
+                                                uint pixelSeed) {
+    float3 mirror = normalize(mirrorDirection);
+    float resolvedRoughness = clamp(roughness, 0.04, 1.0);
+    if (sampleIndex == 0u || resolvedRoughness <= 0.0401) {
+        return mirror;
+    }
+
+    float3 tangent = preview_perpendicular(mirror);
+    float3 bitangent = normalize(cross(mirror, tangent));
+    float2 rotation = preview_hash2(pixelSeed * 3742761u + sampleIndex * 668265263u);
+    float u = preview_fract(preview_halton(sampleIndex + 1u, 11u) + rotation.x);
+    float v = preview_fract(preview_halton(sampleIndex + 1u, 13u) + rotation.y);
+    float radius = sqrt(u) * resolvedRoughness * resolvedRoughness;
+    float angle = 2.0 * pi * v;
+    float3 candidate = normalize(mirror + tangent * (cos(angle) * radius) + bitangent * (sin(angle) * radius));
+    return dot(candidate, normalize(normal)) > 0.0001 ? candidate : mirror;
+}
+
 static float3 preview_reflected_specular(PreviewHit hit,
                                          float3 baseColor,
                                          float roughness,
@@ -803,12 +828,19 @@ static float3 preview_reflected_specular(PreviewHit hit,
         return float3(0.0);
     }
 
-    float3 reflectionDirection = normalize(reflect(-V, normal));
+    float resolvedRoughness = clamp(roughness, 0.04, 1.0);
+    float3 mirrorDirection = normalize(reflect(-V, normal));
+    float3 reflectionDirection = preview_sampled_reflection_direction(
+        mirrorDirection,
+        normal,
+        resolvedRoughness,
+        sampleIndex,
+        pixelSeed
+    );
     if (dot(reflectionDirection, normal) <= 0.0001) {
         return float3(0.0);
     }
 
-    float resolvedRoughness = clamp(roughness, 0.04, 1.0);
     float smoothness = max(1.0 - resolvedRoughness, 0.0);
     float3 F0 = mix(float3(0.08 * specularStrength), baseColor, metallic);
     float3 fresnel = fresnel_schlick(NdotV, F0);

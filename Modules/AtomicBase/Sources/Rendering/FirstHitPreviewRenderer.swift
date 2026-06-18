@@ -73,6 +73,10 @@ public struct FirstHitPreviewRenderer: Sendable {
     public var maximumDimension: Int
     public var directionalLightAngularRadiusRadians: Float
     public var indirectDiffuseBounceIntensity: Float
+    /// Scales the preview-only single reflected-specular secondary ray.
+    ///
+    /// This is not a full specular path tracer: rough surfaces jitter one bounded ray per
+    /// progressive sample, and future material-PDF work should replace the approximation.
     public var reflectedSpecularIntensity: Float
 
     public init(
@@ -357,15 +361,7 @@ public struct FirstHitPreviewRenderer: Sendable {
     }
 
     private func halton(_ index: Int, base: Int) -> Float {
-        var result: Float = 0
-        var fraction = 1 / Float(base)
-        var value = index
-        while value > 0 {
-            result += Float(value % base) * fraction
-            value /= base
-            fraction /= Float(base)
-        }
-        return result
+        Self.haltonValue(index, base: base)
     }
 
     private func shade(
@@ -536,13 +532,20 @@ public struct FirstHitPreviewRenderer: Sendable {
         let nDotV = max(Vector3.dot(normal, resolvedViewDirection), 0)
         guard nDotV > 0 else { return .zero }
 
-        let reflectionDirection = reflect(-resolvedViewDirection, around: normal).normalized()
+        let roughness = max(SurfaceProperties.minimumRoughness, min(1, material.roughness))
+        let mirrorDirection = reflect(-resolvedViewDirection, around: normal).normalized()
+        let reflectionDirection = Self.sampledReflectionDirection(
+            mirrorDirection: mirrorDirection,
+            normal: normal,
+            roughness: roughness,
+            sampleIndex: sampleIndex,
+            pixelIndex: pixelIndex
+        )
         guard reflectionDirection.length() > 0,
               Vector3.dot(reflectionDirection, normal) > 0.0001 else {
             return .zero
         }
 
-        let roughness = max(SurfaceProperties.minimumRoughness, min(1, material.roughness))
         let smoothness = max(1 - roughness, 0)
         let fresnel = fresnelSchlick(cosTheta: nDotV, f0: f0(for: material))
         let reflectionWeight = smoothness * smoothness * reflectedSpecularIntensity * material.ambientOcclusion
@@ -595,6 +598,44 @@ public struct FirstHitPreviewRenderer: Sendable {
             pixelIndex: pixelIndex
         )
         return color
+    }
+
+    /// Returns the preview reflected-ray direction for the current progressive sample.
+    ///
+    /// Sample zero stays perfectly sharp for deterministic first-hit previews; later samples jitter
+    /// rough surfaces inside a small cone around the mirror direction while staying above the surface.
+    static func sampledReflectionDirection(
+        mirrorDirection: Vector3,
+        normal: Vector3,
+        roughness: Float,
+        sampleIndex: Int,
+        pixelIndex: Int
+    ) -> Vector3 {
+        let mirror = mirrorDirection.normalized()
+        guard mirror.length() > 0 else { return .zero }
+
+        let resolvedRoughness = max(SurfaceProperties.minimumRoughness, min(1, roughness))
+        guard sampleIndex > 0, resolvedRoughness > SurfaceProperties.minimumRoughness + 0.0001 else {
+            return mirror
+        }
+
+        let tangent = perpendicularDirection(to: mirror)
+        let bitangent = Vector3.cross(mirror, tangent).normalized()
+        guard tangent.length() > 0, bitangent.length() > 0 else { return mirror }
+
+        let rotation = hash2Value(pixelIndex &* 3_742_761 &+ sampleIndex &* 668_265_263)
+        let u = fractValue(haltonValue(sampleIndex + 1, base: 11) + rotation.x)
+        let v = fractValue(haltonValue(sampleIndex + 1, base: 13) + rotation.y)
+        let radius = sqrt(u) * resolvedRoughness * resolvedRoughness
+        let angle = 2 * Float.pi * v
+        let candidate = (mirror + tangent * (cos(angle) * radius) + bitangent * (sin(angle) * radius)).normalized()
+        guard candidate.length() > 0 else { return mirror }
+
+        let resolvedNormal = normal.normalized()
+        if resolvedNormal.length() > 0, Vector3.dot(candidate, resolvedNormal) <= 0.0001 {
+            return mirror
+        }
+        return candidate
     }
 
     private func directSpecular(
@@ -777,19 +818,27 @@ public struct FirstHitPreviewRenderer: Sendable {
     }
 
     private func perpendicular(to direction: Vector3) -> Vector3 {
+        Self.perpendicularDirection(to: direction)
+    }
+
+    private static func perpendicularDirection(to direction: Vector3) -> Vector3 {
         let reference = abs(direction.y) < 0.9 ? Vector3(0, 1, 0) : Vector3(1, 0, 0)
         return Vector3.cross(reference, direction).normalized()
     }
 
     private func hash2(_ value: Int) -> Vector2 {
+        Self.hash2Value(value)
+    }
+
+    private static func hash2Value(_ value: Int) -> Vector2 {
         let seed = UInt32(truncatingIfNeeded: value)
         return Vector2(
-            hashUnit(seed &* 747_796_405 &+ 2_891_336_453),
-            hashUnit(seed &* 277_803_737 &+ 1_013_904_223)
+            hashUnitValue(seed &* 747_796_405 &+ 2_891_336_453),
+            hashUnitValue(seed &* 277_803_737 &+ 1_013_904_223)
         )
     }
 
-    private func hashUnit(_ value: UInt32) -> Float {
+    private static func hashUnitValue(_ value: UInt32) -> Float {
         var state = value
         state = ((state >> ((state >> 28) &+ 4)) ^ state) &* 277_803_737
         state = (state >> 22) ^ state
@@ -797,7 +846,23 @@ public struct FirstHitPreviewRenderer: Sendable {
     }
 
     private func fract(_ value: Float) -> Float {
+        Self.fractValue(value)
+    }
+
+    private static func fractValue(_ value: Float) -> Float {
         value - floor(value)
+    }
+
+    private static func haltonValue(_ index: Int, base: Int) -> Float {
+        var result: Float = 0
+        var fraction = 1 / Float(base)
+        var value = index
+        while value > 0 {
+            result += Float(value % base) * fraction
+            value /= base
+            fraction /= Float(base)
+        }
+        return result
     }
 
     private func directLightVisibility(

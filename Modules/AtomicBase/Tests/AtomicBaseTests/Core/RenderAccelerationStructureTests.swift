@@ -450,6 +450,42 @@ final class RenderAccelerationStructureTests: XCTestCase {
         XCTAssertLessThanOrEqual(disabled.blue, 1)
     }
 
+    func testReflectedSpecularSamplingJittersRoughReflectionsInsideVisibleHemisphere() throws {
+        let normal = Vector3(0, 1, 0)
+        let mirror = Vector3(0, 1, -1).normalized()
+        let firstSample = FirstHitPreviewRenderer.sampledReflectionDirection(
+            mirrorDirection: mirror,
+            normal: normal,
+            roughness: 0.8,
+            sampleIndex: 0,
+            pixelIndex: 123
+        )
+        let glossySample = FirstHitPreviewRenderer.sampledReflectionDirection(
+            mirrorDirection: mirror,
+            normal: normal,
+            roughness: 0.8,
+            sampleIndex: 7,
+            pixelIndex: 123
+        )
+        let smoothSample = FirstHitPreviewRenderer.sampledReflectionDirection(
+            mirrorDirection: mirror,
+            normal: normal,
+            roughness: SurfaceProperties.minimumRoughness,
+            sampleIndex: 7,
+            pixelIndex: 123
+        )
+
+        XCTAssertEqual(firstSample.x, mirror.x, accuracy: 0.0001)
+        XCTAssertEqual(firstSample.y, mirror.y, accuracy: 0.0001)
+        XCTAssertEqual(firstSample.z, mirror.z, accuracy: 0.0001)
+        XCTAssertEqual(smoothSample.x, mirror.x, accuracy: 0.0001)
+        XCTAssertEqual(smoothSample.y, mirror.y, accuracy: 0.0001)
+        XCTAssertEqual(smoothSample.z, mirror.z, accuracy: 0.0001)
+        XCTAssertEqual(glossySample.length(), 1, accuracy: 0.0001)
+        XCTAssertGreaterThan(Vector3.dot(glossySample, normal), 0.0001)
+        XCTAssertGreaterThan((glossySample - mirror).length(), 0.01)
+    }
+
     @MainActor
     func testFirstHitPreviewRendererAddsReflectedSpecularBounce() throws {
         let rough = try reflectedSpecularFloorPixel(roughness: 1, specularStrength: 1)
