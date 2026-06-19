@@ -41,7 +41,15 @@ final class MaterialTests: XCTestCase {
             sheenTint: Vector3(0.9, 0.7, 0.6),
             sheenRoughness: 0.42,
             anisotropy: 0.65,
-            anisotropyRotation: 1.2
+            anisotropyRotation: 1.2,
+            transmission: 0.4,
+            ior: 1.33,
+            thickness: 0.2,
+            attenuationColor: Vector3(0.7, 0.9, 1.0),
+            attenuationDistance: 4,
+            subsurface: 0.25,
+            subsurfaceColor: Vector3(0.8, 0.45, 0.35),
+            subsurfaceRadius: 0.12
         )
 
         XCTAssertEqual(material.color.x, 0.8)
@@ -67,6 +75,14 @@ final class MaterialTests: XCTestCase {
         XCTAssertEqual(material.sheenRoughness, 0.42)
         XCTAssertEqual(material.anisotropy, 0.65)
         XCTAssertEqual(material.anisotropyRotation, 1.2)
+        XCTAssertEqual(material.transmission, 0.4)
+        XCTAssertEqual(material.ior, 1.33)
+        XCTAssertEqual(material.thickness, 0.2)
+        XCTAssertEqual(material.attenuationColor, Vector3(0.7, 0.9, 1.0))
+        XCTAssertEqual(material.attenuationDistance, 4)
+        XCTAssertEqual(material.subsurface, 0.25)
+        XCTAssertEqual(material.subsurfaceColor, Vector3(0.8, 0.45, 0.35))
+        XCTAssertEqual(material.subsurfaceRadius, 0.12)
         XCTAssertEqual(material.shininess, 64)
     }
 
@@ -154,11 +170,27 @@ final class MaterialTests: XCTestCase {
         material.sheenRoughness = 0.33
         material.anisotropy = 0.8
         material.anisotropyRotation = 1.5
+        material.transmission = 0.6
+        material.ior = 1.45
+        material.thickness = 0.25
+        material.attenuationColor = Vector3(0.7, 0.8, 0.9)
+        material.attenuationDistance = 5
+        material.subsurface = 0.3
+        material.subsurfaceColor = Vector3(0.9, 0.5, 0.4)
+        material.subsurfaceRadius = 0.2
         XCTAssertEqual(material.surface.sheen, 0.45)
         XCTAssertEqual(material.surface.sheenTint, Vector3(0.9, 0.8, 0.7))
         XCTAssertEqual(material.surface.sheenRoughness, 0.33)
         XCTAssertEqual(material.surface.anisotropy, 0.8)
         XCTAssertEqual(material.surface.anisotropyRotation, 1.5)
+        XCTAssertEqual(material.surface.transmission, 0.6)
+        XCTAssertEqual(material.surface.ior, 1.45)
+        XCTAssertEqual(material.surface.thickness, 0.25)
+        XCTAssertEqual(material.surface.attenuationColor, Vector3(0.7, 0.8, 0.9))
+        XCTAssertEqual(material.surface.attenuationDistance, 5)
+        XCTAssertEqual(material.surface.subsurface, 0.3)
+        XCTAssertEqual(material.surface.subsurfaceColor, Vector3(0.9, 0.5, 0.4))
+        XCTAssertEqual(material.surface.subsurfaceRadius, 0.2)
         material.shininess = 48
         XCTAssertEqual(material.roughness, 0.2, accuracy: 0.000001)
     }

@@ -62,6 +62,9 @@ final class ModelIOSceneAssetLoaderTests: XCTestCase {
         XCTAssertEqual(material.sheenTint.z, 0.9, accuracy: 0.001)
         XCTAssertEqual(material.anisotropy, 0.7, accuracy: 0.001)
         XCTAssertEqual(material.anisotropyRotation, Float.pi * 0.5, accuracy: 0.001)
+        XCTAssertEqual(material.transmission, 0.75, accuracy: 0.001)
+        XCTAssertEqual(material.ior, 1.33, accuracy: 0.001)
+        XCTAssertEqual(material.subsurface, 0.25, accuracy: 0.001)
 
         let scene = Scene()
         let nodes = scene.addSceneAsset(sceneAsset)
@@ -127,6 +130,9 @@ final class ModelIOSceneAssetLoaderTests: XCTestCase {
         material.setProperty(MDLMaterialProperty(name: "sheenTint", semantic: .sheenTint, float: 0.5))
         material.setProperty(MDLMaterialProperty(name: "anisotropic", semantic: .anisotropic, float: 0.7))
         material.setProperty(MDLMaterialProperty(name: "anisotropicRotation", semantic: .anisotropicRotation, float: 0.25))
+        material.setProperty(MDLMaterialProperty(name: "opacity", semantic: .opacity, float: 0.25))
+        material.setProperty(MDLMaterialProperty(name: "ior", semantic: .materialIndexOfRefraction, float: 1.33))
+        material.setProperty(MDLMaterialProperty(name: "subsurface", semantic: .subsurface, float: 0.25))
         for case let submesh as MDLSubmesh in mesh.submeshes ?? [] {
             submesh.material = material
         }

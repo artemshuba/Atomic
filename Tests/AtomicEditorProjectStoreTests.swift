@@ -187,6 +187,14 @@ struct AtomicEditorProjectStoreTests {
         document.sheenRoughness = 0.42
         document.anisotropy = 0.65
         document.anisotropyRotation = 1.2
+        document.transmission = 0.4
+        document.ior = 1.33
+        document.thickness = 0.2
+        document.attenuationColor = [0.7, 0.9, 1.0]
+        document.attenuationDistance = 4
+        document.subsurface = 0.25
+        document.subsurfaceColor = [0.8, 0.45, 0.35]
+        document.subsurfaceRadius = 0.12
         try store.saveMaterialDocument(document, at: created.relativePath, in: project, at: packageURL)
 
         let saved = try store.loadMaterialDocument(at: created.relativePath, in: project, at: packageURL)
@@ -199,6 +207,14 @@ struct AtomicEditorProjectStoreTests {
         #expect(saved.sheenRoughness == 0.42)
         #expect(saved.anisotropy == 0.65)
         #expect(saved.anisotropyRotation == 1.2)
+        #expect(saved.transmission == 0.4)
+        #expect(saved.ior == 1.33)
+        #expect(saved.thickness == 0.2)
+        #expect(saved.attenuationColor == [0.7, 0.9, 1.0])
+        #expect(saved.attenuationDistance == 4)
+        #expect(saved.subsurface == 0.25)
+        #expect(saved.subsurfaceColor == [0.8, 0.45, 0.35])
+        #expect(saved.subsurfaceRadius == 0.12)
 
         let duplicated = try store.duplicateAsset(relativePath: created.relativePath, in: project, at: packageURL)
         #expect(duplicated.relativePath == "Materials/Oak 2.amaterial")

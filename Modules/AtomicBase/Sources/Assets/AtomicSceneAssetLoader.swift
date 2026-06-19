@@ -681,6 +681,14 @@ private struct SceneMaterialFile: Decodable {
     var sheenRoughness: Float?
     var anisotropy: Float?
     var anisotropyRotation: Float?
+    var transmission: Float?
+    var ior: Float?
+    var thickness: Float?
+    var attenuationColor: Vector3Value?
+    var attenuationDistance: Float?
+    var subsurface: Float?
+    var subsurfaceColor: Vector3Value?
+    var subsurfaceRadius: Float?
     var shininess: Float?
     var roughness: Float?
     var metallic: Float?
@@ -762,6 +770,14 @@ private struct SceneMaterialFile: Decodable {
                     sheenRoughness: sheenRoughness ?? 0.5,
                     anisotropy: anisotropy ?? 0,
                     anisotropyRotation: anisotropyRotation ?? 0,
+                    transmission: transmission ?? 0,
+                    ior: ior ?? 1.5,
+                    thickness: thickness ?? 0,
+                    attenuationColor: try attenuationColor?.makeVector(path: "\(path).attenuationColor") ?? Vector3(1, 1, 1),
+                    attenuationDistance: attenuationDistance ?? .infinity,
+                    subsurface: subsurface ?? 0,
+                    subsurfaceColor: try subsurfaceColor?.makeVector(path: "\(path).subsurfaceColor"),
+                    subsurfaceRadius: subsurfaceRadius ?? 0,
                     cullMode: materialCullMode
                 )
             )
@@ -798,6 +814,14 @@ private struct SceneMaterialFile: Decodable {
                     sheenRoughness: sheenRoughness ?? 0.5,
                     anisotropy: anisotropy ?? 0,
                     anisotropyRotation: anisotropyRotation ?? 0,
+                    transmission: transmission ?? 0,
+                    ior: ior ?? 1.5,
+                    thickness: thickness ?? 0,
+                    attenuationColor: try attenuationColor?.makeVector(path: "\(path).attenuationColor") ?? Vector3(1, 1, 1),
+                    attenuationDistance: attenuationDistance ?? .infinity,
+                    subsurface: subsurface ?? 0,
+                    subsurfaceColor: try subsurfaceColor?.makeVector(path: "\(path).subsurfaceColor"),
+                    subsurfaceRadius: subsurfaceRadius ?? 0,
                     cullMode: materialCullMode
                 )
             )

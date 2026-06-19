@@ -322,6 +322,10 @@ public final class ModelIOSceneAssetLoader: AssetLoader {
             ?? Vector3(1, 1, 1)
         let anisotropy = materialScalar(material, semantics: [.anisotropic]) ?? 0
         let anisotropyRotation = (materialScalar(material, semantics: [.anisotropicRotation]) ?? 0) * 2 * Float.pi
+        let opacity = materialScalar(material, semantics: [.opacity])
+        let transmission = opacity.map { 1 - max(0, min(1, $0)) } ?? 0
+        let ior = materialScalar(material, semantics: [.materialIndexOfRefraction]) ?? 1.5
+        let subsurface = materialScalar(material, semantics: [.subsurface]) ?? 0
         let importedEmissionColor = materialColor(material, semantic: .emission)
         let emissionColor = importedEmissionColor ?? Vector3(0, 0, 0)
         let emissionStrength: Float = importedEmissionColor == nil ? 0 : 1
@@ -362,7 +366,10 @@ public final class ModelIOSceneAssetLoader: AssetLoader {
                 sheenTint: sheenTint,
                 sheenRoughness: roughness,
                 anisotropy: anisotropy,
-                anisotropyRotation: anisotropyRotation
+                anisotropyRotation: anisotropyRotation,
+                transmission: transmission,
+                ior: ior,
+                subsurface: subsurface
             ))
         }
 
@@ -381,7 +388,10 @@ public final class ModelIOSceneAssetLoader: AssetLoader {
             sheenTint: sheenTint,
             sheenRoughness: roughness,
             anisotropy: anisotropy,
-            anisotropyRotation: anisotropyRotation
+            anisotropyRotation: anisotropyRotation,
+            transmission: transmission,
+            ior: ior,
+            subsurface: subsurface
         ))
     }
 

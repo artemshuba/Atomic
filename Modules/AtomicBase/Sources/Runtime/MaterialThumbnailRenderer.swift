@@ -128,6 +128,8 @@ public final class MaterialThumbnailRenderer {
                 "cc:\(s.clearcoat),\(s.clearcoatRoughness)",
                 "sh:\(s.sheen),\(color(s.sheenTint)),\(s.sheenRoughness)",
                 "an:\(s.anisotropy),\(s.anisotropyRotation)",
+                "tr:\(s.transmission),\(s.ior),\(s.thickness),\(color(s.attenuationColor)),\(s.attenuationDistance)",
+                "ss:\(s.subsurface),\(color(s.subsurfaceColor)),\(s.subsurfaceRadius)",
                 "\(basic.isEmissive)", "\(basic.lightingEnabled)", "\(basic.usesVertexColor)",
                 "\(basic.cullMode)"
             ].joined(separator: "|")
@@ -140,6 +142,8 @@ public final class MaterialThumbnailRenderer {
                 "cc:\(s.clearcoat),\(s.clearcoatRoughness)",
                 "sh:\(s.sheen),\(color(s.sheenTint)),\(s.sheenRoughness)",
                 "an:\(s.anisotropy),\(s.anisotropyRotation)",
+                "tr:\(s.transmission),\(s.ior),\(s.thickness),\(color(s.attenuationColor)),\(s.attenuationDistance)",
+                "ss:\(s.subsurface),\(color(s.subsurfaceColor)),\(s.subsurfaceRadius)",
                 "\(textured.lightingEnabled)", "\(textured.usesVertexColor)", "\(textured.cullMode)",
                 "d:" + tex(textured.diffuseTexture),
                 "s:" + tex(textured.specularTexture),

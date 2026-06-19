@@ -330,6 +330,46 @@ public class BasicMaterial: Material {
         set { surface.anisotropyRotation = newValue }
     }
 
+    public var transmission: Float {
+        get { surface.transmission }
+        set { surface.transmission = newValue }
+    }
+
+    public var ior: Float {
+        get { surface.ior }
+        set { surface.ior = newValue }
+    }
+
+    public var thickness: Float {
+        get { surface.thickness }
+        set { surface.thickness = newValue }
+    }
+
+    public var attenuationColor: Vector3 {
+        get { surface.attenuationColor }
+        set { surface.attenuationColor = newValue }
+    }
+
+    public var attenuationDistance: Float {
+        get { surface.attenuationDistance }
+        set { surface.attenuationDistance = newValue }
+    }
+
+    public var subsurface: Float {
+        get { surface.subsurface }
+        set { surface.subsurface = newValue }
+    }
+
+    public var subsurfaceColor: Vector3 {
+        get { surface.subsurfaceColor }
+        set { surface.subsurfaceColor = newValue }
+    }
+
+    public var subsurfaceRadius: Float {
+        get { surface.subsurfaceRadius }
+        set { surface.subsurfaceRadius = newValue }
+    }
+
     public var shininess: Float {
         get { surface.shininess }
         set { surface.roughness = SurfaceProperties.roughness(fromShininess: newValue) }
@@ -354,6 +394,14 @@ public class BasicMaterial: Material {
         sheenRoughness: Float = 0.5,
         anisotropy: Float = 0,
         anisotropyRotation: Float = 0,
+        transmission: Float = 0,
+        ior: Float = 1.5,
+        thickness: Float = 0,
+        attenuationColor: Vector3 = Vector3(1, 1, 1),
+        attenuationDistance: Float = .infinity,
+        subsurface: Float = 0,
+        subsurfaceColor: Vector3? = nil,
+        subsurfaceRadius: Float = 0,
         cullMode: MaterialCullMode = .back,
         surface: SurfaceProperties? = nil
     ) {
@@ -372,7 +420,15 @@ public class BasicMaterial: Material {
             sheenTint: sheenTint,
             sheenRoughness: sheenRoughness,
             anisotropy: anisotropy,
-            anisotropyRotation: anisotropyRotation
+            anisotropyRotation: anisotropyRotation,
+            transmission: transmission,
+            ior: ior,
+            thickness: thickness,
+            attenuationColor: attenuationColor,
+            attenuationDistance: attenuationDistance,
+            subsurface: subsurface,
+            subsurfaceColor: subsurfaceColor,
+            subsurfaceRadius: subsurfaceRadius
         )
         self.isEmissive = isEmissive
         self.lightingEnabled = lightingEnabled
@@ -1014,6 +1070,46 @@ public class TextureMaterial: Material {
         set { surface.anisotropyRotation = newValue }
     }
 
+    public var transmission: Float {
+        get { surface.transmission }
+        set { surface.transmission = newValue }
+    }
+
+    public var ior: Float {
+        get { surface.ior }
+        set { surface.ior = newValue }
+    }
+
+    public var thickness: Float {
+        get { surface.thickness }
+        set { surface.thickness = newValue }
+    }
+
+    public var attenuationColor: Vector3 {
+        get { surface.attenuationColor }
+        set { surface.attenuationColor = newValue }
+    }
+
+    public var attenuationDistance: Float {
+        get { surface.attenuationDistance }
+        set { surface.attenuationDistance = newValue }
+    }
+
+    public var subsurface: Float {
+        get { surface.subsurface }
+        set { surface.subsurface = newValue }
+    }
+
+    public var subsurfaceColor: Vector3 {
+        get { surface.subsurfaceColor }
+        set { surface.subsurfaceColor = newValue }
+    }
+
+    public var subsurfaceRadius: Float {
+        get { surface.subsurfaceRadius }
+        set { surface.subsurfaceRadius = newValue }
+    }
+
     public var shininess: Float {
         get { surface.shininess }
         set { surface.roughness = SurfaceProperties.roughness(fromShininess: newValue) }
@@ -1047,6 +1143,14 @@ public class TextureMaterial: Material {
         sheenRoughness: Float = 0.5,
         anisotropy: Float = 0,
         anisotropyRotation: Float = 0,
+        transmission: Float = 0,
+        ior: Float = 1.5,
+        thickness: Float = 0,
+        attenuationColor: Vector3 = Vector3(1, 1, 1),
+        attenuationDistance: Float = .infinity,
+        subsurface: Float = 0,
+        subsurfaceColor: Vector3? = nil,
+        subsurfaceRadius: Float = 0,
         cullMode: MaterialCullMode = .back,
         surface: SurfaceProperties? = nil
     ) {
@@ -1065,7 +1169,15 @@ public class TextureMaterial: Material {
             sheenTint: sheenTint,
             sheenRoughness: sheenRoughness,
             anisotropy: anisotropy,
-            anisotropyRotation: anisotropyRotation
+            anisotropyRotation: anisotropyRotation,
+            transmission: transmission,
+            ior: ior,
+            thickness: thickness,
+            attenuationColor: attenuationColor,
+            attenuationDistance: attenuationDistance,
+            subsurface: subsurface,
+            subsurfaceColor: subsurfaceColor,
+            subsurfaceRadius: subsurfaceRadius
         )
         self.diffuseTexture = diffuse
         self.specularTexture = specular

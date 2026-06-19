@@ -25,6 +25,14 @@ final class AtomicMaterialAssetLoaderTests: XCTestCase {
             sheenRoughness: 0.42,
             anisotropy: 0.65,
             anisotropyRotation: 1.2,
+            transmission: 0.4,
+            ior: 1.33,
+            thickness: 0.2,
+            attenuationColor: [0.7, 0.9, 1.0],
+            attenuationDistance: 4,
+            subsurface: 0.25,
+            subsurfaceColor: [0.8, 0.45, 0.35],
+            subsurfaceRadius: 0.12,
             isEmissive: true,
             lightingEnabled: false,
             usesVertexColor: true,
@@ -58,6 +66,14 @@ final class AtomicMaterialAssetLoaderTests: XCTestCase {
         XCTAssertEqual(descriptor.sheenRoughness, 0.42)
         XCTAssertEqual(descriptor.anisotropy, 0.65)
         XCTAssertEqual(descriptor.anisotropyRotation, 1.2)
+        XCTAssertEqual(descriptor.transmission, 0.4)
+        XCTAssertEqual(descriptor.ior, 1.33)
+        XCTAssertEqual(descriptor.thickness, 0.2)
+        XCTAssertEqual(descriptor.attenuationColor, Vector3(0.7, 0.9, 1.0))
+        XCTAssertEqual(descriptor.attenuationDistance, 4)
+        XCTAssertEqual(descriptor.subsurface, 0.25)
+        XCTAssertEqual(descriptor.subsurfaceColor, Vector3(0.8, 0.45, 0.35))
+        XCTAssertEqual(descriptor.subsurfaceRadius, 0.12)
         XCTAssertTrue(descriptor.isEmissive)
         XCTAssertFalse(descriptor.lightingEnabled)
         XCTAssertTrue(descriptor.usesVertexColor)
@@ -140,6 +156,14 @@ final class AtomicMaterialAssetLoaderTests: XCTestCase {
         XCTAssertEqual(descriptor.sheenRoughness, 0.5)
         XCTAssertEqual(descriptor.anisotropy, 0)
         XCTAssertEqual(descriptor.anisotropyRotation, 0)
+        XCTAssertEqual(descriptor.transmission, 0)
+        XCTAssertEqual(descriptor.ior, 1.5)
+        XCTAssertEqual(descriptor.thickness, 0)
+        XCTAssertEqual(descriptor.attenuationColor, Vector3(1, 1, 1))
+        XCTAssertEqual(descriptor.attenuationDistance, .infinity)
+        XCTAssertEqual(descriptor.subsurface, 0)
+        XCTAssertEqual(descriptor.subsurfaceColor, descriptor.color)
+        XCTAssertEqual(descriptor.subsurfaceRadius, 0)
     }
 }
 

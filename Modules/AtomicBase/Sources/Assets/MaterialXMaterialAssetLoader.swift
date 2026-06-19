@@ -10,7 +10,7 @@ public enum MaterialXMaterialAssetLoaderError: Error, Equatable, Sendable {
 
 /// Loads a MaterialX (`.mtlx`) document into a textured ``MaterialAsset``. Parses `standard_surface`
 /// inputs and tiled-image nodes (base color, normal, roughness, metallic, clearcoat, sheen,
-/// anisotropy, AO, ORM,
+/// anisotropy, transmission, subsurface, AO, ORM,
 /// displacement), resolving texture paths relative to the document; it reads the common subset,
 /// not the full spec.
 public final class MaterialXMaterialAssetLoader: AssetLoader {
@@ -92,6 +92,14 @@ private struct MaterialXDocument {
         let sheenRoughness = scalarSurfaceInput(["sheen_roughness"]) ?? 0.5
         let anisotropy = scalarSurfaceInput(["anisotropy"]) ?? 0
         let anisotropyRotation = scalarSurfaceInput(["anisotropy_rotation"]) ?? 0
+        let transmission = scalarSurfaceInput(["transmission"]) ?? 0
+        let ior = scalarSurfaceInput(["ior"]) ?? 1.5
+        let thickness = scalarSurfaceInput(["thickness"]) ?? 0
+        let attenuationColor = vectorSurfaceInput(["attenuation_color", "transmission_color"]) ?? Vector3(1, 1, 1)
+        let attenuationDistance = scalarSurfaceInput(["attenuation_distance", "transmission_depth"]) ?? .infinity
+        let subsurface = scalarSurfaceInput(["subsurface"]) ?? 0
+        let subsurfaceColor = vectorSurfaceInput(["subsurface_color"])
+        let subsurfaceRadius = scalarSurfaceInput(["subsurface_radius", "subsurface_scale"]) ?? 0
         let uvTransform = materialUVTransform(
             surfaceInputNames: ["base_color"],
             fallbackTokens: ["basecolor", "base_color", "albedo", "diffuse"]
@@ -107,7 +115,9 @@ private struct MaterialXDocument {
             emissionStrength > 0 ||
             clearcoat > 0 ||
             sheen > 0 ||
-            anisotropy > 0 else {
+            anisotropy > 0 ||
+            transmission > 0 ||
+            subsurface > 0 else {
             return nil
         }
 
@@ -134,7 +144,15 @@ private struct MaterialXDocument {
             sheenTint: sheenTint,
             sheenRoughness: sheenRoughness,
             anisotropy: anisotropy,
-            anisotropyRotation: anisotropyRotation
+            anisotropyRotation: anisotropyRotation,
+            transmission: transmission,
+            ior: ior,
+            thickness: thickness,
+            attenuationColor: attenuationColor,
+            attenuationDistance: attenuationDistance,
+            subsurface: subsurface,
+            subsurfaceColor: subsurfaceColor,
+            subsurfaceRadius: subsurfaceRadius
         ))
     }
 

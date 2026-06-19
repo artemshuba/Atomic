@@ -25,6 +25,14 @@ public struct AtomicMaterialAssetDocument: Codable, Equatable, Sendable {
     public var sheenRoughness: Float?
     public var anisotropy: Float?
     public var anisotropyRotation: Float?
+    public var transmission: Float?
+    public var ior: Float?
+    public var thickness: Float?
+    public var attenuationColor: [Float]?
+    public var attenuationDistance: Float?
+    public var subsurface: Float?
+    public var subsurfaceColor: [Float]?
+    public var subsurfaceRadius: Float?
     public var isEmissive: Bool
     public var lightingEnabled: Bool
     public var usesVertexColor: Bool
@@ -88,6 +96,14 @@ public struct AtomicMaterialAssetDocument: Codable, Equatable, Sendable {
         sheenRoughness: Float? = nil,
         anisotropy: Float? = nil,
         anisotropyRotation: Float? = nil,
+        transmission: Float? = nil,
+        ior: Float? = nil,
+        thickness: Float? = nil,
+        attenuationColor: [Float]? = nil,
+        attenuationDistance: Float? = nil,
+        subsurface: Float? = nil,
+        subsurfaceColor: [Float]? = nil,
+        subsurfaceRadius: Float? = nil,
         isEmissive: Bool = false,
         lightingEnabled: Bool = true,
         usesVertexColor: Bool = false,
@@ -119,6 +135,14 @@ public struct AtomicMaterialAssetDocument: Codable, Equatable, Sendable {
         self.sheenRoughness = sheenRoughness
         self.anisotropy = anisotropy
         self.anisotropyRotation = anisotropyRotation
+        self.transmission = transmission
+        self.ior = ior
+        self.thickness = thickness
+        self.attenuationColor = attenuationColor
+        self.attenuationDistance = attenuationDistance
+        self.subsurface = subsurface
+        self.subsurfaceColor = subsurfaceColor
+        self.subsurfaceRadius = subsurfaceRadius
         self.isEmissive = isEmissive
         self.lightingEnabled = lightingEnabled
         self.usesVertexColor = usesVertexColor
@@ -165,6 +189,22 @@ public struct AtomicMaterialAssetDocument: Codable, Equatable, Sendable {
                 sheenRoughness: basic.surface.sheenRoughness,
                 anisotropy: basic.surface.anisotropy,
                 anisotropyRotation: basic.surface.anisotropyRotation,
+                transmission: basic.surface.transmission,
+                ior: basic.surface.ior,
+                thickness: basic.surface.thickness,
+                attenuationColor: [
+                    basic.surface.attenuationColor.x,
+                    basic.surface.attenuationColor.y,
+                    basic.surface.attenuationColor.z
+                ],
+                attenuationDistance: basic.surface.attenuationDistance.isFinite ? basic.surface.attenuationDistance : nil,
+                subsurface: basic.surface.subsurface,
+                subsurfaceColor: [
+                    basic.surface.subsurfaceColor.x,
+                    basic.surface.subsurfaceColor.y,
+                    basic.surface.subsurfaceColor.z
+                ],
+                subsurfaceRadius: basic.surface.subsurfaceRadius,
                 isEmissive: basic.isEmissive,
                 lightingEnabled: basic.lightingEnabled,
                 usesVertexColor: basic.usesVertexColor,
@@ -198,6 +238,22 @@ public struct AtomicMaterialAssetDocument: Codable, Equatable, Sendable {
                 sheenRoughness: textured.surface.sheenRoughness,
                 anisotropy: textured.surface.anisotropy,
                 anisotropyRotation: textured.surface.anisotropyRotation,
+                transmission: textured.surface.transmission,
+                ior: textured.surface.ior,
+                thickness: textured.surface.thickness,
+                attenuationColor: [
+                    textured.surface.attenuationColor.x,
+                    textured.surface.attenuationColor.y,
+                    textured.surface.attenuationColor.z
+                ],
+                attenuationDistance: textured.surface.attenuationDistance.isFinite ? textured.surface.attenuationDistance : nil,
+                subsurface: textured.surface.subsurface,
+                subsurfaceColor: [
+                    textured.surface.subsurfaceColor.x,
+                    textured.surface.subsurfaceColor.y,
+                    textured.surface.subsurfaceColor.z
+                ],
+                subsurfaceRadius: textured.surface.subsurfaceRadius,
                 lightingEnabled: textured.lightingEnabled,
                 cullMode: textured.cullMode
             )
@@ -296,8 +352,21 @@ public struct AtomicMaterialAssetDocument: Codable, Equatable, Sendable {
             sheenTint: vector(sheenTint, default: Vector3(1, 1, 1)),
             sheenRoughness: sheenRoughness ?? 0.5,
             anisotropy: anisotropy ?? 0,
-            anisotropyRotation: anisotropyRotation ?? 0
+            anisotropyRotation: anisotropyRotation ?? 0,
+            transmission: transmission ?? 0,
+            ior: ior ?? 1.5,
+            thickness: thickness ?? 0,
+            attenuationColor: vector(attenuationColor, default: Vector3(1, 1, 1)),
+            attenuationDistance: attenuationDistance ?? .infinity,
+            subsurface: subsurface ?? 0,
+            subsurfaceColor: optionalVector(subsurfaceColor),
+            subsurfaceRadius: subsurfaceRadius ?? 0
         )
+    }
+
+    private func optionalVector(_ values: [Float]?) -> Vector3? {
+        guard let values, values.count == 3 else { return nil }
+        return Vector3(values[0], values[1], values[2])
     }
 
     private func vector(_ values: [Float]?, default fallback: Vector3) -> Vector3 {

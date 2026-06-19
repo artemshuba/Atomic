@@ -48,6 +48,14 @@ final class MaterialXMaterialAssetLoaderTests: XCTestCase {
         XCTAssertEqual(descriptor.sheenRoughness, 0.42, accuracy: 0.001)
         XCTAssertEqual(descriptor.anisotropy, 0.65, accuracy: 0.001)
         XCTAssertEqual(descriptor.anisotropyRotation, 1.2, accuracy: 0.001)
+        XCTAssertEqual(descriptor.transmission, 0.4, accuracy: 0.001)
+        XCTAssertEqual(descriptor.ior, 1.33, accuracy: 0.001)
+        XCTAssertEqual(descriptor.thickness, 0.2, accuracy: 0.001)
+        XCTAssertEqual(descriptor.attenuationColor, Vector3(0.7, 0.9, 1.0))
+        XCTAssertEqual(descriptor.attenuationDistance, 4, accuracy: 0.001)
+        XCTAssertEqual(descriptor.subsurface, 0.25, accuracy: 0.001)
+        XCTAssertEqual(descriptor.subsurfaceColor, Vector3(0.8, 0.45, 0.35))
+        XCTAssertEqual(descriptor.subsurfaceRadius, 0.12, accuracy: 0.001)
     }
 
     func testThrowsWhenMaterialXHasNoSupportedTextureInputs() async throws {
@@ -132,6 +140,14 @@ final class MaterialXMaterialAssetLoaderTests: XCTestCase {
         <input name="sheen_roughness" type="float" value="0.42"/>
         <input name="anisotropy" type="float" value="0.65"/>
         <input name="anisotropy_rotation" type="float" value="1.2"/>
+        <input name="transmission" type="float" value="0.4"/>
+        <input name="ior" type="float" value="1.33"/>
+        <input name="thickness" type="float" value="0.2"/>
+        <input name="attenuation_color" type="color3" value="0.7, 0.9, 1.0"/>
+        <input name="attenuation_distance" type="float" value="4"/>
+        <input name="subsurface" type="float" value="0.25"/>
+        <input name="subsurface_color" type="color3" value="0.8, 0.45, 0.35"/>
+        <input name="subsurface_radius" type="float" value="0.12"/>
         <input name="normal" type="vector3" nodegraph="Wood_NG" output="Normalmap_out"/>
         <input name="displacement" type="float" nodegraph="Wood_NG" output="Displacement_Map_out"/>
       </standard_surface>
