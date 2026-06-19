@@ -1,15 +1,18 @@
 import Foundation
 
+/// A ray with an origin and a normalized direction, used for picking and ray/bounds tests.
 public struct Ray: Sendable {
     public var origin: Vector3
     public var direction: Vector3
 
+    /// Creates a ray; `direction` is normalized on init.
     public init(origin: Vector3, direction: Vector3) {
         self.origin = origin
         self.direction = direction.normalized()
     }
 }
 
+/// An axis-aligned bounding box (AABB) defined by its `min` and `max` corners.
 public struct AxisAlignedBoundingBox: Sendable, Equatable {
     public var min: Vector3
     public var max: Vector3
@@ -19,10 +22,12 @@ public struct AxisAlignedBoundingBox: Sendable, Equatable {
         self.max = max
     }
 
+    /// The box center.
     public var center: Vector3 {
         (min + max) * 0.5
     }
 
+    /// The eight corner points of the box.
     public var corners: [Vector3] {
         [
             Vector3(min.x, min.y, min.z),
@@ -36,10 +41,12 @@ public struct AxisAlignedBoundingBox: Sendable, Equatable {
         ]
     }
 
+    /// The smallest box enclosing the vertices' positions, or `nil` if empty.
     public static func enclosing(vertices: [Vertex]) -> AxisAlignedBoundingBox? {
         enclosing(points: vertices.map(\.position))
     }
 
+    /// The smallest box enclosing the given points, or `nil` if empty.
     public static func enclosing(points: [Vector3]) -> AxisAlignedBoundingBox? {
         guard let first = points.first else { return nil }
         var minimum = first
@@ -61,6 +68,8 @@ public struct AxisAlignedBoundingBox: Sendable, Equatable {
         return AxisAlignedBoundingBox(min: minimum, max: maximum)
     }
 
+    /// The AABB enclosing this box's corners after applying `matrix` (a re-fitted, still
+    /// axis-aligned box, generally larger than a true oriented transform).
     public func transformed(by matrix: Matrix4x4) -> AxisAlignedBoundingBox {
         let transformedCorners = corners.map { corner -> Vector3 in
             let point = matrix * Vector4(corner.x, corner.y, corner.z, 1)
@@ -70,6 +79,8 @@ public struct AxisAlignedBoundingBox: Sendable, Equatable {
         return AxisAlignedBoundingBox.enclosing(points: transformedCorners) ?? self
     }
 
+    /// The distance along `ray` to its first intersection with the box, or `nil` if it misses.
+    /// Returns `0` when the ray origin is inside.
     public func intersectionDistance(with ray: Ray) -> Float? {
         var tMin: Float = 0
         var tMax: Float = .greatestFiniteMagnitude

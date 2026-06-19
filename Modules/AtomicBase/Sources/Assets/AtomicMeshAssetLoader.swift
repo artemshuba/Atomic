@@ -1,10 +1,12 @@
 import Foundation
 
+/// Errors thrown while parsing an `.amesh` document.
 public enum AtomicMeshAssetLoaderError: Error, Equatable, Sendable {
     case invalidVectorLength(field: String, expected: Int, actual: Int)
     case indexOutOfBounds(index: UInt16, vertexCount: Int)
 }
 
+/// Loads `.amesh` (and legacy `.hmesh`) geometry documents into a ``MeshAsset``.
 public final class AtomicMeshAssetLoader: AssetLoader {
     public let supportedFileExtensions: Set<String>
 

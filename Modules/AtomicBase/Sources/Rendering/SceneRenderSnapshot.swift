@@ -42,6 +42,8 @@ public struct SceneRenderSnapshot: Sendable {
     }
 }
 
+/// A `Sendable` capture of the camera basis and matrices at snapshot time, so non-raster paths can
+/// generate rays without touching the live ``CameraComponent``/``Node``.
 public struct RenderCameraSnapshot: Sendable {
     public let position: Vector3
     public let forward: Vector3
@@ -74,6 +76,8 @@ public struct RenderCameraSnapshot: Sendable {
     }
 }
 
+/// A `Sendable` per-object capture (geometry, transforms, bounds, material) used to build
+/// acceleration structures and shade hits off the main actor.
 public struct RenderGeometrySnapshot: Sendable {
     public let objectID: RendererObjectID
     public let nodeName: String
@@ -106,11 +110,14 @@ public struct RenderGeometrySnapshot: Sendable {
         self.material = RenderMaterialSnapshot(material: item.material)
     }
 
+    /// Triangle count (indexed or sequential).
     public var triangleCount: Int {
         indices.isEmpty ? vertices.count / 3 : indices.count / 3
     }
 }
 
+/// A `Sendable`, value-type snapshot of a material for non-raster paths — one case per concrete
+/// material kind, plus a ``fallback`` carrying just the cull mode for unknown materials.
 public enum RenderMaterialSnapshot: Sendable, Equatable {
     case basic(RenderBasicMaterialSnapshot)
     case grid(RenderGridMaterialSnapshot)
@@ -146,6 +153,7 @@ public enum RenderMaterialSnapshot: Sendable, Equatable {
     }
 }
 
+/// `Sendable` snapshot of a ``BasicMaterial`` (see that type for field meanings).
 public struct RenderBasicMaterialSnapshot: Sendable, Equatable {
     public let surface: SurfaceProperties
     public let isEmissive: Bool
@@ -162,6 +170,7 @@ public struct RenderBasicMaterialSnapshot: Sendable, Equatable {
     }
 }
 
+/// `Sendable` snapshot of a ``GridMaterial`` (see that type for field meanings).
 public struct RenderGridMaterialSnapshot: Sendable, Equatable {
     public let surface: SurfaceProperties
     public let grid: MaterialGridSettings
@@ -176,6 +185,7 @@ public struct RenderGridMaterialSnapshot: Sendable, Equatable {
     }
 }
 
+/// `Sendable` snapshot of a ``TextureMaterial`` (see that type for field meanings).
 public struct RenderTextureMaterialSnapshot: Sendable, Equatable {
     public let surface: SurfaceProperties
     public let diffuseTexture: TextureReference?

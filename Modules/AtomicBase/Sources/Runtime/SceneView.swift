@@ -8,20 +8,28 @@ import AppKit
 import UIKit
 #endif
 
+/// How a ``SceneView`` drives redraws.
 public enum SceneViewRenderingMode: Sendable, Equatable {
+    /// Redraw every display refresh — for animated/interactive scenes.
     case continuous
+    /// Redraw only when the runtime requests it (`requestRender`/`requestContinuousRendering`) —
+    /// for mostly-static scenes, to save power.
     case onDemand
 }
 
+/// A SwiftUI view that hosts a ``SceneRuntime`` in a Metal-backed view and drives its render loop.
 public struct SceneView: View {
     private let runtime: SceneRuntime
     private let renderingMode: SceneViewRenderingMode
 
+    /// Hosts an existing runtime.
     public init(runtime: SceneRuntime, renderingMode: SceneViewRenderingMode = .continuous) {
         self.runtime = runtime
         self.renderingMode = renderingMode
     }
 
+    /// Creates a runtime from `sceneBuilder` and hosts it.
+    /// - Throws: Rethrows failures from creating the runtime or building the scene.
     public init(
         sceneBuilder: SceneRuntimeBuilder? = nil,
         renderingMode: SceneViewRenderingMode = .continuous

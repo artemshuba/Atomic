@@ -14,6 +14,9 @@ public final class MaterialThumbnailRenderer {
     private var cache: [Key: CGImage] = [:]
     private var lruOrder: [Key] = []
 
+    /// Creates a thumbnail renderer with its own offscreen runtime.
+    /// - Parameter cacheLimit: Maximum number of cached thumbnails (LRU-evicted beyond this).
+    /// - Throws: If the offscreen renderer cannot be created.
     public init(cacheLimit: Int = 64) throws {
         self.runtime = try SceneRuntime()
         self.cacheLimit = max(1, cacheLimit)
@@ -41,6 +44,7 @@ public final class MaterialThumbnailRenderer {
         return image
     }
 
+    /// Empties the thumbnail cache.
     public func clearCache() {
         cache.removeAll()
         lruOrder.removeAll()

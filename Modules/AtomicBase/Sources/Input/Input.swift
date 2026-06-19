@@ -8,7 +8,9 @@
 import Foundation
 import CoreGraphics
 
+/// A pointer click at a viewport position, with the viewport's pixel size for picking.
 public struct PointerClick: Sendable, Equatable {
+    /// Click position in viewport pixels (origin top-left).
     public var position: Vector2
     public var viewportSize: Vector2
 
@@ -18,15 +20,18 @@ public struct PointerClick: Sendable, Equatable {
     }
 }
 
+/// The lifecycle phase of a pointer drag gesture.
 public enum PointerDragPhase: Sendable, Equatable {
     case began
     case changed
     case ended
 }
 
+/// A pointer drag sample: current position, per-event movement ``delta``, and gesture ``phase``.
 public struct PointerDrag: Sendable, Equatable {
     public var position: Vector2
     public var viewportSize: Vector2
+    /// Movement since the previous sample, in viewport pixels.
     public var delta: Vector2
     public var phase: PointerDragPhase
 
@@ -43,6 +48,7 @@ public struct PointerDrag: Sendable, Equatable {
     }
 }
 
+/// A pinch-to-zoom sample (e.g. trackpad), with the incremental ``magnification``.
 public struct PointerMagnification: Sendable, Equatable {
     public var position: Vector2
     public var viewportSize: Vector2
@@ -55,6 +61,7 @@ public struct PointerMagnification: Sendable, Equatable {
     }
 }
 
+/// A two-finger rotation sample (e.g. trackpad), with the incremental ``rotationDegrees``.
 public struct PointerRotation: Sendable, Equatable {
     public var position: Vector2
     public var viewportSize: Vector2
@@ -67,6 +74,7 @@ public struct PointerRotation: Sendable, Equatable {
     }
 }
 
+/// A keyboard modifier key, abstracted from raw key codes.
 public enum InputModifier: Sendable, Equatable {
     case shift
     case command
@@ -74,8 +82,12 @@ public enum InputModifier: Sendable, Equatable {
     case control
 }
 
+/// The process-wide, main-actor input state: current keys/mouse buttons/position plus transient
+/// per-frame deltas (mouse move, scroll, click). Hosts feed events in; per-frame consumers read the
+/// transient values via the `get…` accessors, which clear them after reading.
 @MainActor
 public final class Input {
+    /// The shared input instance.
     public static let shared = Input()
     
     private var keysPressed: Set<UInt16> = []
@@ -89,10 +101,12 @@ public final class Input {
     
     private init() {}
     
+    /// Whether the key with the given ``KeyCode`` is currently held.
     public func isKeyPressed(_ keyCode: UInt16) -> Bool {
         return keysPressed.contains(keyCode)
     }
 
+    /// Whether the given modifier key is currently held.
     public func isModifierPressed(_ modifier: InputModifier) -> Bool {
         switch modifier {
         case .shift:
@@ -139,24 +153,28 @@ public final class Input {
         primaryClick = PointerClick(position: position, viewportSize: viewportSize)
     }
     
+    /// Returns the accumulated mouse movement since the last call and clears it. Call once per frame.
     public func getMouseDelta() -> Vector2 {
         let delta = mouseDelta
         mouseDelta = Vector2(0, 0) // Reset after reading
         return delta
     }
 
+    /// Returns the accumulated scroll amount since the last call and clears it. Call once per frame.
     public func getScrollDelta() -> Float {
         let delta = scrollDelta
         scrollDelta = 0
         return delta
     }
 
+    /// Returns the pending primary click, if any, and clears it.
     public func getPrimaryClick() -> PointerClick? {
         let click = primaryClick
         primaryClick = nil
         return click
     }
 
+    /// Clears all transient per-frame state (mouse delta, scroll, pending click).
     public func resetTransientState() {
         mouseDelta = .zero
         scrollDelta = 0
@@ -180,7 +198,7 @@ enum AtomicInputDiagnostics {
     }
 }
 
-// Key codes for convenience (macOS)
+/// Convenience constants for common macOS hardware key codes (as reported by AppKit `keyCode`).
 public enum KeyCode {
     public static let w: UInt16 = 13
     public static let a: UInt16 = 0

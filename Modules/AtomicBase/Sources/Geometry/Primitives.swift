@@ -7,7 +7,9 @@
 
 import Foundation
 
+/// Factory functions for built-in primitive ``Mesh`` shapes (CCW winding, per-face normals, UVs).
 public enum Primitives {
+    /// A unit triangle in the XY plane facing `+Z`.
     public static func triangle() -> Mesh {
         let v: [Vertex] = [
             .init(position: .init( 0,  1, 0), color: .init(1, 0, 0), normal: .init(0, 0, 1), uv: .init(0.5, 1)),   // top
@@ -19,6 +21,7 @@ public enum Primitives {
         return Mesh(vertices: v, indices: i)
     }
     
+    /// A square in the XY plane (side `size`) facing `+Z`.
     public static func quad(size: Float = 1) -> Mesh {
         let h = size * 0.5
         // CCW: (−x,−y) → (−x,+y) → (+x,+y) → (+x,−y)
@@ -34,6 +37,7 @@ public enum Primitives {
         ]
         return Mesh(vertices: v, indices: i)
     }
+    /// A cube centered at the origin with edge length `size`.
     public static func cube(size: Float = 1) -> Mesh {
         let h = size * 0.5
 
@@ -112,6 +116,7 @@ public enum Primitives {
         return Mesh(vertices: verts, indices: idx)
     }
     
+    /// A horizontal plane in the XZ ground plane (facing `+Y`), optionally subdivided.
     public static func plane(width: Float = 1, depth: Float = 1,
                              segmentsX: Int = 1, segmentsZ: Int = 1) -> Mesh {
         precondition(segmentsX >= 1 && segmentsZ >= 1)
@@ -156,6 +161,7 @@ public enum Primitives {
         return Mesh(vertices: vertices, indices: indices)
     }
 
+    /// A UV sphere built from latitude/longitude segments.
     public static func sphere(
         radius: Float = 1,
         latitudeSegments: Int = 32,
@@ -210,6 +216,7 @@ public enum Primitives {
         return Mesh(vertices: vertices, indices: indices)
     }
 
+    /// A line-list mesh of grid lines on the XZ plane (for an editor floor grid).
     public static func grid(
         size: Float = 10,
         divisions: Int = 10,
@@ -256,6 +263,7 @@ public enum Primitives {
         return Mesh(vertices: vertices, indices: indices)
     }
 
+    /// A line-list wireframe mesh of an axis-aligned box (for bounds/selection overlays).
     public static func bounds(
         _ bounds: AxisAlignedBoundingBox,
         lineWidth: Float = 0.03,

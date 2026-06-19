@@ -27,9 +27,13 @@ public enum RendererDebugViewMode: Int, CaseIterable, Sendable, Equatable {
     case ambientOcclusion = 9
 }
 
+/// Tone-mapping operator applied when converting the linear HDR result to display output.
 public enum RendererToneMappingMode: Int, CaseIterable, Sendable, Equatable {
+    /// No tone mapping (clamp).
     case none = 0
+    /// Reinhard operator.
     case reinhard = 1
+    /// Approximate ACES filmic curve.
     case acesApproximation = 2
 }
 
@@ -65,6 +69,7 @@ public enum RendererUpscalerMode: String, Codable, CaseIterable, Sendable, Equat
     case spatial
 }
 
+/// Quality knobs for the realistic (path-traced) preview path. Values are clamped on init.
 public struct RendererRealisticPreviewSettings: Equatable, Sendable {
     public static let maximumMaterialTextureBindings = 96
 
@@ -97,6 +102,7 @@ public struct RendererRealisticPreviewSettings: Equatable, Sendable {
     }
 }
 
+/// A bundle of the quality-related settings selected by a ``RendererQualityPreset``.
 public struct RendererQualitySettings: Equatable, Sendable {
     public var shadowSettings: RendererShadowSettings
     public var realisticPreviewSettings: RendererRealisticPreviewSettings
@@ -110,11 +116,13 @@ public struct RendererQualitySettings: Equatable, Sendable {
     }
 }
 
+/// Named quality tiers that map to concrete ``RendererQualitySettings`` (shadows + preview).
 public enum RendererQualityPreset: String, CaseIterable, Sendable, Equatable {
     case performance
     case balanced
     case quality
 
+    /// The concrete settings for this preset.
     public var settings: RendererQualitySettings {
         switch self {
         case .performance:
@@ -162,8 +170,11 @@ public enum RendererQualityPreset: String, CaseIterable, Sendable, Equatable {
     }
 }
 
+/// Shadow-mapping configuration shared by the directional (cascaded), spot, and point shadow
+/// passes. All values are clamped to safe ranges on init.
 public struct RendererShadowSettings: Equatable, Sendable {
     public var isEnabled: Bool
+    /// Directional cascade shadow-map resolution (per cascade slice).
     public var mapSize: Int
     public var bias: Float
     public var slopeBias: Float
@@ -303,14 +314,20 @@ public struct ShadowDiagnostics: Equatable, Sendable {
     }
 }
 
+/// Whether the editor ground grid is visible from both sides or only from above.
 public enum RendererViewportGridVisibility: Sendable, Equatable {
+    /// Visible from above and below.
     case twoSided
+    /// Hidden when the camera is below the grid plane.
     case topSideOnly
 }
 
+/// Appearance of the renderer's editor ground/reference grid (lines, axes, fade, line widths).
+/// Values are sanitized on init. This is the renderer overlay grid, distinct from ``GridMaterial``.
 public struct RendererViewportGridSettings: Equatable, Sendable {
     public var isEnabled: Bool
     public var visibility: RendererViewportGridVisibility
+    /// World-space Y height of the grid plane.
     public var elevation: Float
     public var extent: Float
     public var spacing: Float
@@ -377,7 +394,10 @@ public struct RendererViewportGridSettings: Equatable, Sendable {
     }
 }
 
+/// Immutable-at-construction renderer setup: clear color, output pixel format, initial render mode,
+/// preview/quality/shadow defaults, exposure, and tone mapping. Pass one to `MetalRenderer(configuration:)`.
 public struct RenderConfiguration {
+    /// Background clear color, stored linear (decoded from `clearColorEncoding` on init).
     public var clearColor: MTLClearColor
     public var colorPixelFormat: MTLPixelFormat
     public var renderMode: RendererMode
@@ -437,6 +457,7 @@ public extension ColorEncoding {
     }
 }
 
+/// The outcome of the most recent render tick: rendered, idle, or skipped (with the reason).
 public enum RendererFrameStatus: Equatable, Sendable {
     case idle
     case rendered
@@ -514,6 +535,8 @@ public struct RendererTransientMemoryStats: Equatable, Sendable {
     }
 }
 
+/// Per-frame renderer diagnostics: timing (CPU/GPU), scene/draw counts, cache hit/miss/memory, and
+/// realistic-preview state. Some memory fields are only populated when `collectsDetailedStats` is on.
 public struct RendererStats: Equatable, Sendable {
     public var frameIndex: UInt64
     public var frameStatus: RendererFrameStatus
@@ -704,8 +727,15 @@ public enum RendererEnvironmentIBLPreparationState: Sendable, Equatable {
     case failed(String)
 }
 
+/// The host-facing rendering interface the engine drives each frame, plus the editor-facing
+/// settings a host can toggle. Most settings have default (no-op) implementations in the extension
+/// below, so a backend (or a test stub) only needs to provide the core: ``device``, ``stats``,
+/// ``attachTo(view:)``, ``updateDrawableSize(to:)``, ``clearResourceCache()``, the
+/// `setEnvironmentTexture` pair, and the two `render` entry points. ``MetalRenderer`` is the
+/// production implementation.
 @MainActor
 public protocol Renderer: AnyObject {
+    /// The Metal device backing this renderer.
     var device: MTLDevice { get }
     var isWireframeModeEnabled: Bool { get set }
     var renderMode: RendererMode { get set }
@@ -731,20 +761,32 @@ public protocol Renderer: AnyObject {
     /// Keep this disabled unless a host is actively showing a diagnostics UI or
     /// recording a profiling sample; cheap counters in `stats` stay available.
     var collectsDetailedStats: Bool { get set }
+    /// The latest per-frame diagnostics (see ``RendererStats``).
     var stats: RendererStats { get }
-    
+
+    /// Binds the renderer to a Metal view and creates view-dependent resources.
     func attachTo(view: MTKView) throws
+    /// Updates render targets for a new drawable size (in pixels).
     func updateDrawableSize(to size: CGSize)
+    /// Drops cached GPU resources (mesh buffers, textures); call when switching scenes.
     func clearResourceCache()
+    /// Sets the HDR environment texture directly, recording its source URL for IBL caching.
     func setEnvironmentTexture(_ texture: MTLTexture?, sourceURL: URL?)
+    /// Loads and sets the HDR environment texture from `url`, caching prepared IBL maps under `cacheDirectory`.
     func setEnvironmentTexture(from url: URL, cacheDirectory: URL?) throws
+    /// Renders `scene` through its active camera into the attached view.
     func render(scene: Scene)
+    /// Renders `scene`, overriding the camera with `cameraOverride` (e.g. the editor viewport camera).
     func render(scene: Scene, cameraOverride: Node?)
 
     /// Renders `scene` from `camera` to an offscreen RGBA8 image at `size`,
     /// supersampled by `supersampleFactor` and box-downsampled, with no editor
     /// chrome (grid/overlays/selection). Returns `nil` if the backend cannot
     /// produce the image. Does not require an attached view.
+    ///
+    /// - Performance: This is a synchronous, supersampled still render — potentially expensive for
+    ///   large sizes or factors. Call it off the live render path (e.g. for export/thumbnails), not
+    ///   every frame.
     func renderImage(scene: Scene, camera: Node, size: CGSize, supersampleFactor: Int) -> RenderedImage?
 }
 

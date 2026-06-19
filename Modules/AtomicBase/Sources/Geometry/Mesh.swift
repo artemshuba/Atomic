@@ -7,19 +7,25 @@
 
 import Foundation
 
+/// Geometry data: a vertex buffer with optional `UInt16` indices. Identified by a stable ``id``
+/// and a ``contentVersion`` so the renderer can cache GPU buffers and detect in-place edits.
 public struct Mesh {
+    /// Stable identity used as the GPU buffer cache key.
     public let id: UUID
+    /// Vertex data. Mutating recomputes ``bounds`` and bumps ``contentVersion``.
     public var vertices: [Vertex] {
         didSet {
             bounds = AxisAlignedBoundingBox.enclosing(vertices: vertices)
             contentVersion &+= 1
         }
     }
+    /// Triangle indices into ``vertices``; empty means non-indexed (sequential triples).
     public var indices: [UInt16] {
         didSet {
             contentVersion &+= 1
         }
     }
+    /// Object-space bounds enclosing the current vertices, or `nil` when empty.
     public private(set) var bounds: AxisAlignedBoundingBox?
     /// Cache key component for GPU resources: `id` is stable mesh identity, while
     /// `contentVersion` changes whenever vertices or indices are mutated in place.

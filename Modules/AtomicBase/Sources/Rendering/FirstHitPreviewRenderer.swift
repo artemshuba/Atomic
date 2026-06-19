@@ -1,11 +1,15 @@
 import Foundation
 
+/// Accumulates progressive preview samples into a running average (linear RGB), so repeated
+/// `renderProgressive` calls converge toward a noise-free image. Carry one across frames per preview.
 public struct FirstHitPreviewAccumulator: Sendable, Equatable {
     public private(set) var width: Int
     public private(set) var height: Int
+    /// Number of samples accumulated so far.
     public private(set) var sampleCount: Int
     private var linearRGB: [Vector3]
 
+    /// Creates an empty accumulator (resized on first use).
     public init() {
         self.width = 0
         self.height = 0
@@ -13,6 +17,7 @@ public struct FirstHitPreviewAccumulator: Sendable, Equatable {
         self.linearRGB = []
     }
 
+    /// Discards accumulated samples (e.g. when the scene or camera changes), keeping capacity.
     public mutating func reset() {
         width = 0
         height = 0
@@ -70,8 +75,11 @@ public struct FirstHitPreviewRenderer: Sendable {
         var colors: [Vector3]
     }
 
+    /// Longest output side in pixels; larger requests are scaled down to this (preview is cheap-ish).
     public var maximumDimension: Int
+    /// Angular radius (radians) of the directional light disc, giving soft shadow penumbrae.
     public var directionalLightAngularRadiusRadians: Float
+    /// Scales the one-bounce indirect diffuse (cheap GI approximation).
     public var indirectDiffuseBounceIntensity: Float
     /// Scales the preview-only single reflected-specular secondary ray.
     ///
@@ -91,6 +99,11 @@ public struct FirstHitPreviewRenderer: Sendable {
         self.reflectedSpecularIntensity = max(0, reflectedSpecularIntensity)
     }
 
+    /// Renders a single-sample preview image, building the acceleration structure from `snapshot`.
+    ///
+    /// - Performance: This builds a fresh ``RenderAccelerationStructure`` on every call. For
+    ///   repeated renders of unchanged geometry, build it once and use the overload that takes a
+    ///   prebuilt `accelerationStructure`.
     public func render(snapshot: SceneRenderSnapshot, requestedWidth: Int, requestedHeight: Int) -> RenderedImage {
         render(
             snapshot: snapshot,
@@ -100,6 +113,8 @@ public struct FirstHitPreviewRenderer: Sendable {
         )
     }
 
+    /// Renders a single-sample preview image against a prebuilt `accelerationStructure` (reuse it
+    /// across calls when the geometry is unchanged).
     public func render(
         snapshot: SceneRenderSnapshot,
         accelerationStructure: RenderAccelerationStructure,
@@ -142,6 +157,8 @@ public struct FirstHitPreviewRenderer: Sendable {
         return RenderedImage(width: size.width, height: size.height, rgba8Pixels: pixels)
     }
 
+    /// Adds one jittered sample to `accumulator` and returns the current converged image. Call
+    /// repeatedly (carrying the same accumulator) to refine; reset the accumulator on scene changes.
     public func renderProgressive(
         snapshot: SceneRenderSnapshot,
         accelerationStructure: RenderAccelerationStructure,
@@ -159,6 +176,8 @@ public struct FirstHitPreviewRenderer: Sendable {
         )!
     }
 
+    /// Cancellable progressive render: renders tiles in parallel, periodically checking
+    /// `shouldCancel`. Returns `nil` if cancelled before completing the sample.
     public func renderProgressive(
         snapshot: SceneRenderSnapshot,
         accelerationStructure: RenderAccelerationStructure,
@@ -323,6 +342,7 @@ public struct FirstHitPreviewRenderer: Sendable {
         return tiles
     }
 
+    /// The actual output size for a requested size, scaled so the longest side fits ``maximumDimension``.
     public func renderSize(requestedWidth: Int, requestedHeight: Int) -> (width: Int, height: Int) {
         let width = max(1, requestedWidth)
         let height = max(1, requestedHeight)

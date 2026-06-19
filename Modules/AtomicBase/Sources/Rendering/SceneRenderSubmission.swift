@@ -1,8 +1,11 @@
 import Foundation
 import simd
 
+/// How ``SceneRenderCollector`` orders the visible render items it produces.
 public enum RenderItemSortMode: Sendable, Equatable {
+    /// Keep scene-traversal order (back-to-front authoring order).
     case sceneTraversal
+    /// Group by render state (layer, cull mode, material, mesh) to minimize GPU state changes.
     case byRenderState
 }
 
@@ -95,15 +98,27 @@ struct RenderItemSortKey: Equatable, Comparable {
     }
 }
 
+/// One renderable mesh captured for a frame: the source node plus its resolved transforms,
+/// bounds, and material. Snapshotting these into a flat array decouples the renderer from
+/// scene-graph traversal.
 public struct RenderItem {
+    /// The source node (kept for identity, e.g. selection); transforms below are snapshotted.
     public var node: Node
+    /// Geometry to draw.
     public var mesh: Mesh
+    /// Surface material, or `nil` for the renderer default.
     public var material: (any Material)?
+    /// Cached world transform at capture time.
     public var worldMatrix: Matrix4x4
+    /// Cached world normal matrix at capture time.
     public var normalMatrix: simd_float3x3
+    /// World-space bounds, or `nil` if the mesh has none (used for frustum culling).
     public var worldBounds: AxisAlignedBoundingBox?
+    /// Position in the collected order; the final tiebreaker for render-state sorting.
     public var traversalIndex: Int
+    /// Draw-order bucket.
     public var renderLayer: MeshRenderLayer
+    /// Precomputed render-state sort key, compared during sorting to avoid per-comparison work.
     var renderSortKey: RenderItemSortKey
 
     public init(
@@ -128,6 +143,8 @@ public struct RenderItem {
     }
 }
 
+/// A light captured for a frame, with its world-space position and direction resolved from the
+/// owning node. A renderer-agnostic value snapshot of a ``LightComponent``.
 public struct RenderLight: Sendable, Equatable {
     public var type: LightType
     public var position: Vector3
@@ -166,13 +183,22 @@ public struct RenderLight: Sendable, Equatable {
     }
 }
 
+/// The per-frame result of ``SceneRenderCollector/collect(scene:camera:)``: a flat, renderer-ready
+/// snapshot of everything to draw plus scene statistics.
+///
+/// - Important: The collector reuses its backing storage across frames, so the returned value
+///   shares buffers (copy-on-write). Consume it within the frame; retaining it past the next
+///   `collect` forces a copy and defeats the pooling.
 public struct SceneRenderSubmission {
     /// All renderable mesh items before camera-frustum culling. Realtime raster paths normally use
     /// `renderItems`; ray/path tracing snapshots need this full set because secondary rays can hit
     /// geometry outside the current camera frustum.
     public var sceneItems: [RenderItem]
+    /// Visible mesh items after frustum culling, ordered per ``RenderItemSortMode``.
     public var renderItems: [RenderItem]
+    /// Shadow-casting subset of ``sceneItems`` (excludes meshes with `castsShadows == false`).
     public var shadowItems: [RenderItem]
+    /// Direct lights (point/directional/spot), capped at the collector's `maxLights`.
     public var lights: [RenderLight]
     public var environment: SceneEnvironment
     public var ambientLight: Vector3
@@ -227,10 +253,16 @@ public struct SceneRenderSubmission {
     }
 }
 
+/// Walks a ``Scene`` once per frame and flattens it into a ``SceneRenderSubmission`` (visible
+/// items, shadow casters, lights, environment, and stats), applying frustum culling and
+/// render-state sorting. Reuses its buffers across frames — see ``SceneRenderSubmission``.
 @MainActor
 public final class SceneRenderCollector {
+    /// Maximum number of direct lights captured per frame; extras are dropped.
     public var maxLights: Int
+    /// Ambient term used when the scene's environment doesn't specify one.
     public var defaultAmbientLight: Vector3
+    /// How ``renderItems`` are ordered (see ``RenderItemSortMode``).
     public var renderItemSortMode: RenderItemSortMode
     private var reusableSubmission: SceneRenderSubmission
     private var traversalStack: [Node]
@@ -247,6 +279,8 @@ public final class SceneRenderCollector {
         self.traversalStack = []
     }
 
+    /// Collects `scene` as seen through `camera` into a reusable submission. See
+    /// ``SceneRenderSubmission`` for the buffer-reuse/copy-on-write contract.
     public func collect(scene: Scene, camera: CameraComponent) -> SceneRenderSubmission {
         let frustum = Frustum(viewProjectionMatrix: camera.projectionMatrix * camera.viewMatrix)
         reusableSubmission.reset(

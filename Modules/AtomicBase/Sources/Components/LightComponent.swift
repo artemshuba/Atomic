@@ -7,18 +7,29 @@
 
 import Foundation
 
+/// The kind of light a ``LightComponent`` represents.
 public enum LightType: Equatable, Sendable {
+    /// Omni-directional point light, attenuated over ``LightComponent/range``.
     case point
+    /// Infinitely distant light with parallel rays along the node's forward axis (e.g. the sun).
     case directional
+    /// Cone-shaped light along the node's forward axis (see the cone-angle properties).
     case spot
+    /// Uniform fill light with no position or direction; contributes to the scene's ambient term.
     case ambient
 }
 
+/// Makes a node emit light. Position and direction come from the owning node's transform; the
+/// remaining properties shape intensity, falloff, shadows, and (for spots) the cone.
 public class LightComponent: Component {
     public weak var node: Node?
+    /// The light's kind (see ``LightType``).
     public var type: LightType
+    /// Linear RGB color/tint of the emitted light.
     public var color: Vector3
+    /// Brightness multiplier applied to ``color``.
     public var intensity: Float
+    /// Falloff distance in meters for point/spot lights (ignored by directional/ambient).
     public var range: Float
     /// Physical radius in meters for progressive realistic-preview area-light sampling. Zero keeps
     /// legacy point/spot behavior.
@@ -39,6 +50,7 @@ public class LightComponent: Component {
     public nonisolated static let defaultOuterConeAngle: Float = 35.0 * .pi / 180.0
     public nonisolated static let defaultSourceRadius: Float = 0.0
 
+    /// Creates a light. Defaults make a white point light that does not cast shadows.
     public init(type: LightType = .point,
                 color: Vector3 = Vector3(1, 1, 1),
                 intensity: Float = 1.0,

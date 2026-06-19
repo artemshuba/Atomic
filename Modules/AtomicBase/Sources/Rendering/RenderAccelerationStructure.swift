@@ -1,5 +1,7 @@
 import Foundation
 
+/// A world-space triangle prepared for ray tracing: positions, UVs, geometric normal, owning
+/// geometry/material, and precomputed bounds + centroid (used by BVH construction).
 public struct RenderTriangle: Sendable, Equatable {
     public let geometryIndex: Int
     public let triangleIndex: Int
@@ -41,6 +43,8 @@ public struct RenderTriangle: Sendable, Equatable {
     }
 }
 
+/// The result of a ray/scene intersection: distance, world-space hit position and shading basis
+/// (normal/tangent/bitangent), interpolated UV, and the hit triangle's material and identity.
 public struct RenderRayHit: Sendable, Equatable {
     public let distance: Float
     public let position: Vector3
@@ -77,13 +81,16 @@ public struct RenderRayHit: Sendable, Equatable {
     }
 }
 
+/// A node in the flattened BVH: its bounds, child indices (interior) or a triangle range (leaf).
 public struct RenderAccelerationNode: Sendable, Equatable {
     public let bounds: AxisAlignedBoundingBox
     public let leftChildIndex: Int?
     public let rightChildIndex: Int?
+    /// First triangle index for a leaf (into the structure's reordered triangle array).
     public let triangleStart: Int
     public let triangleCount: Int
 
+    /// Whether this is a leaf node (holds triangles rather than children).
     public var isLeaf: Bool {
         triangleCount > 0
     }
@@ -129,6 +136,12 @@ public struct RenderAccelerationStructure: Sendable, Equatable {
     public let nodes: [RenderAccelerationNode]
     public let rootNodeIndex: Int?
 
+    /// Builds the BVH from a scene snapshot.
+    ///
+    /// - Performance: This walks every triangle in the snapshot and builds the tree (roughly
+    ///   O(n log n)). Build it once and reuse the structure across many rays/frames — pass it to
+    ///   ``intersect(_:tMin:tMax:scratch:)`` and the `FirstHitPreviewRenderer` overloads that take a
+    ///   prebuilt structure. Rebuild only when the geometry changes.
     public init(snapshot: SceneRenderSnapshot, leafTriangleLimit: Int = 4) {
         var builder = RenderAccelerationStructureBuilder(leafTriangleLimit: leafTriangleLimit)
         self = builder.build(snapshot: snapshot)
@@ -140,6 +153,12 @@ public struct RenderAccelerationStructure: Sendable, Equatable {
         self.rootNodeIndex = rootNodeIndex
     }
 
+    /// Returns the closest triangle hit along `ray` within `tMin...tMax`, or `nil` for a miss.
+    /// Traverses the BVH front-to-back with early-out against the running closest distance.
+    ///
+    /// - Performance: This convenience allocates a fresh traversal stack on every call. In a
+    ///   ray-tracing loop (many rays per frame) use ``intersect(_:tMin:tMax:scratch:)`` with a
+    ///   reused ``RenderAccelerationTraversalScratch`` instead.
     public func intersect(_ ray: Ray, tMin: Float = 0.0001, tMax: Float = .greatestFiniteMagnitude) -> RenderRayHit? {
         guard let rootNodeIndex else { return nil }
         var scratch = RenderAccelerationTraversalScratch()

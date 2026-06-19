@@ -1,14 +1,24 @@
 import Foundation
 
+/// How dragging maps to panning the orbit target.
 public enum OrbitCameraPanMode: Sendable, Equatable {
+    /// Pan within the camera's view plane (up/right relative to the screen).
     case screenPlane
+    /// Pan across the world ground (XZ) plane.
     case groundPlane
 }
 
+/// A turntable (orbit) camera model: spherical coordinates (``yaw``/``pitch``/``distance``) around a
+/// ``target``, with clamped ranges and input sensitivities. A pure value type — apply
+/// ``cameraPosition`` to a camera node; it does no per-frame work itself.
 public struct OrbitCameraRig: Sendable {
+    /// The point the camera orbits and looks at.
     public var target: Vector3
+    /// Distance from ``target`` to the camera (clamped to `minDistance...maxDistance`).
     public var distance: Float
+    /// Horizontal orbit angle in radians.
     public var yaw: Float
+    /// Vertical orbit angle in radians (clamped to `minPitch...maxPitch`).
     public var pitch: Float
     public var minDistance: Float
     public var maxDistance: Float
@@ -75,6 +85,7 @@ public struct OrbitCameraRig: Sendable {
         )
     }
 
+    /// The world-space camera position implied by the current orbit angles and distance.
     public var cameraPosition: Vector3 {
         let clampedPitch = clamped(pitch, minPitch, maxPitch)
         let horizontal = cos(clampedPitch) * distance
@@ -85,12 +96,14 @@ public struct OrbitCameraRig: Sendable {
         )
     }
 
+    /// Rotates the orbit by a mouse drag delta (pixels), scaled by ``orbitSensitivity``.
     public mutating func orbit(mouseDelta: Vector2) {
         yaw -= mouseDelta.x * orbitSensitivity
         pitch += mouseDelta.y * orbitSensitivity
         sanitize()
     }
 
+    /// Moves ``target`` by a mouse drag delta (pixels), scaled by distance and ``panSensitivity``.
     public mutating func pan(mouseDelta: Vector2, mode: OrbitCameraPanMode = .screenPlane) {
         let amount = distance * panSensitivity
         let right = Vector3(cos(yaw), 0, -sin(yaw)).normalized()
@@ -104,6 +117,7 @@ public struct OrbitCameraRig: Sendable {
         }
     }
 
+    /// Zooms by a scroll delta, scaling ``distance`` by ``zoomSensitivity`` (clamped).
     public mutating func zoom(scrollDelta: Float) {
         guard scrollDelta != 0 else { return }
         let factor = 1 - scrollDelta * zoomSensitivity
@@ -111,6 +125,7 @@ public struct OrbitCameraRig: Sendable {
         sanitize()
     }
 
+    /// Re-clamps distance/pitch (and orders the distance bounds) into valid ranges.
     public mutating func sanitize() {
         if maxDistance < minDistance {
             maxDistance = minDistance
@@ -120,7 +135,10 @@ public struct OrbitCameraRig: Sendable {
     }
 }
 
+/// Inertial-motion tuning for an orbit-camera controller: how quickly orbit/pan/zoom velocity decays
+/// after the drag ends, and the velocity thresholds below which motion snaps to a stop.
 public struct OrbitCameraMotionSettings: Sendable, Equatable {
+    /// When `false`, motion stops immediately on release (no glide).
     public var isEnabled: Bool
     public var orbitDeceleration: Float
     public var panDeceleration: Float
@@ -151,17 +169,27 @@ public struct OrbitCameraMotionSettings: Sendable, Equatable {
     public static let reduced = OrbitCameraMotionSettings(isEnabled: false)
 }
 
+/// A ``Component`` that drives its node as an orbit camera: each ``update(deltaTime:)`` reads
+/// ``Input`` (mouse/scroll/modifiers), applies orbit/pan/zoom to the ``rig`` with inertia per
+/// ``motionSettings``, animates focus changes, and writes the result to the node's transform.
 @MainActor
 public final class OrbitCameraControllerComponent: Component {
     public weak var node: Node?
+    /// The underlying orbit model this controller drives.
     public var rig: OrbitCameraRig
+    /// Inertia/glide tuning applied after a drag ends.
     public var motionSettings: OrbitCameraMotionSettings
 
+    /// Require a left-mouse drag to orbit.
     public var orbitRequiresLeftMouse: Bool
+    /// Optional modifier key that must be held to orbit.
     public var orbitRequiredModifier: InputModifier?
+    /// Require a right-mouse drag to pan.
     public var panRequiresRightMouse: Bool
+    /// Allow Shift + left-drag as an alternate pan gesture.
     public var panCanUseShiftLeftMouse: Bool
     public var panMode: OrbitCameraPanMode
+    /// Default duration (seconds) for animated ``focus(on:animated:duration:)``.
     public var focusAnimationDuration: Float
 
     private var orbitVelocity: Vector2 = .zero
@@ -205,6 +233,8 @@ public final class OrbitCameraControllerComponent: Component {
         )
     }
 
+    /// Per-frame update: reads input, applies orbit/pan/zoom + inertia + focus animation, and
+    /// writes the resulting transform to the node. Called by the scene's update loop.
     public func update(deltaTime: Float) {
         let input = Input.shared
         let mouseDelta = input.getMouseDelta()
@@ -247,6 +277,8 @@ public final class OrbitCameraControllerComponent: Component {
         }
     }
 
+    /// Recenters the orbit on `target`, optionally easing over `duration` (defaults to
+    /// ``focusAnimationDuration``). Cancels any in-flight momentum first.
     public func focus(on target: Vector3, animated: Bool = false, duration: Float? = nil) {
         resetMotion()
         let resolvedDuration = duration ?? focusAnimationDuration
@@ -264,6 +296,7 @@ public final class OrbitCameraControllerComponent: Component {
         )
     }
 
+    /// Cancels all in-flight motion (orbit/pan momentum, zoom easing, focus animation).
     public func resetMotion() {
         orbitVelocity = .zero
         panVelocity = .zero
@@ -271,6 +304,7 @@ public final class OrbitCameraControllerComponent: Component {
         focusAnimation = nil
     }
 
+    /// Orbits immediately by a screen-space delta (no inertia), e.g. from a keyboard/button nudge.
     public func orbit(byScreenDelta delta: Vector2) {
         guard delta != .zero else { return }
         resetMotion()
@@ -278,6 +312,7 @@ public final class OrbitCameraControllerComponent: Component {
         applyRigToNode()
     }
 
+    /// Orbits immediately by explicit yaw/pitch angles in radians (no inertia).
     public func orbit(yawRadians: Float, pitchRadians: Float = 0) {
         guard yawRadians != 0 || pitchRadians != 0 else { return }
         resetMotion()
@@ -287,6 +322,7 @@ public final class OrbitCameraControllerComponent: Component {
         applyRigToNode()
     }
 
+    /// Pans immediately by a screen-space delta (no inertia).
     public func pan(byScreenDelta delta: Vector2, mode: OrbitCameraPanMode? = nil) {
         guard delta != .zero else { return }
         resetMotion()
@@ -294,6 +330,8 @@ public final class OrbitCameraControllerComponent: Component {
         applyRigToNode()
     }
 
+    /// Zooms toward a target distance by a magnification amount (e.g. a trackpad pinch), eased over
+    /// subsequent frames.
     public func zoom(byMagnification magnification: Float) {
         guard magnification != 0 else { return }
         focusAnimation = nil

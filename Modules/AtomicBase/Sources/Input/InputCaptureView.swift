@@ -4,6 +4,9 @@ import SwiftUI
 import AppKit
 #endif
 
+/// A transparent SwiftUI view that captures mouse/trackpad input over the viewport and forwards it
+/// as engine pointer events. Gesture callbacks return `Bool` — `true` means the gesture was handled
+/// (consumed), so the host can fall back to other behavior when it returns `false`.
 public struct InputCaptureView: View {
     private let onInputEvent: (() -> Void)?
     private let onSecondaryClick: ((PointerClick) -> Void)?
@@ -12,6 +15,7 @@ public struct InputCaptureView: View {
     private let onMagnify: ((PointerMagnification) -> Bool)?
     private let onRotate: ((PointerRotation) -> Bool)?
 
+    /// Creates an input-capture view. Each closure is optional; omit the gestures you don't need.
     public init(
         onInputEvent: (() -> Void)? = nil,
         onSecondaryClick: ((PointerClick) -> Void)? = nil,

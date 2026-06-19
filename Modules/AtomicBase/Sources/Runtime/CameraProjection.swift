@@ -1,5 +1,7 @@
 import Foundation
 
+/// Perspective projection parameters (vertical FOV, aspect, near/far clip, optical-center offset)
+/// and the ``matrix`` they produce. All inputs are sanitized to stay finite and valid.
 public struct CameraProjection: Equatable {
     public static let defaultFieldOfViewYDegrees: Float = 65.0
     public static let defaultNearClip: Float = 0.1
@@ -77,6 +79,7 @@ public struct CameraProjection: Equatable {
         sanitize()
     }
 
+    /// Sets ``aspectRatio`` from viewport pixel dimensions. Ignores non-positive or non-finite sizes.
     public mutating func setAspect(width: Float, height: Float) {
         guard width.isFinite, height.isFinite, width > 0, height > 0 else { return }
         aspectRatio = width / height

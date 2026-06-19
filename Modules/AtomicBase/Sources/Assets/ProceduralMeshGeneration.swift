@@ -1,17 +1,25 @@
 import Foundation
 
+/// Errors from procedural mesh generation.
 public enum ProceduralMeshGeneratorError: Error, Equatable, Sendable {
+    /// No generator is registered for the requested ``ProceduralMeshSource/type``.
     case unsupportedType(String)
 }
 
+/// Generates a ``MeshAsset`` for a named procedural type (e.g. `"cube"`) from its parameters.
+/// Register implementations with a ``ProceduralMeshGeneratorRegistry``.
 @MainActor
 public protocol ProceduralMeshGenerator: AnyObject {
+    /// The `type` string this generator handles.
     var type: String { get }
     func makeMeshAsset(from source: ProceduralMeshSource) throws -> MeshAsset
 }
 
+/// A request for a procedural mesh: a `type` tag plus free-form ``parameters`` (decoded on demand).
+/// Decodes from either `{ "type": …, "data": {…} }` or a flat object with sibling keys.
 public struct ProceduralMeshSource: Decodable, Hashable, Sendable {
     public var type: String
+    /// Generator-specific parameters; decode into a concrete type via ``decodeParameters(as:using:)``.
     public var parameters: JSONValue
 
     private enum CodingKeys: String, CodingKey {
@@ -43,6 +51,7 @@ public struct ProceduralMeshSource: Decodable, Hashable, Sendable {
         parameters = .object(parametersObject)
     }
 
+    /// Decodes ``parameters`` into a concrete `Decodable` type the generator understands.
     public func decodeParameters<T: Decodable>(
         as type: T.Type,
         using decoder: JSONDecoder = JSONDecoder()
@@ -52,6 +61,8 @@ public struct ProceduralMeshSource: Decodable, Hashable, Sendable {
     }
 }
 
+/// A minimal `Codable` JSON value tree, used to carry generator-specific parameters without a fixed
+/// schema.
 public enum JSONValue: Codable, Hashable, Sendable {
     case object([String: JSONValue])
     case array([JSONValue])
@@ -98,6 +109,8 @@ public enum JSONValue: Codable, Hashable, Sendable {
     }
 }
 
+/// A registry of ``ProceduralMeshGenerator``s keyed by type, used by the scene loader to build
+/// procedural meshes referenced in scene files.
 @MainActor
 public final class ProceduralMeshGeneratorRegistry {
     private var generators: [String: any ProceduralMeshGenerator] = [:]
@@ -108,6 +121,7 @@ public final class ProceduralMeshGeneratorRegistry {
         }
     }
 
+    /// A registry preloaded with the built-in primitive generators (`cube`, `quad`, `plane`).
     public static func builtIn() -> ProceduralMeshGeneratorRegistry {
         ProceduralMeshGeneratorRegistry(generators: [
             BuiltInPrimitiveMeshGenerator(type: "cube"),
@@ -128,6 +142,8 @@ public final class ProceduralMeshGeneratorRegistry {
         generators[type]
     }
 
+    /// Builds a mesh for `source` using the registered generator for its type.
+    /// - Throws: ``ProceduralMeshGeneratorError/unsupportedType(_:)`` if none is registered.
     public func makeMeshAsset(from source: ProceduralMeshSource) throws -> MeshAsset {
         guard let generator = generator(for: source.type) else {
             throw ProceduralMeshGeneratorError.unsupportedType(source.type)

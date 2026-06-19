@@ -1,6 +1,9 @@
 import Foundation
 
+/// Helpers that materialize loaded ``SceneAsset`` data (value-type DTOs) into live ``Node``s.
 public extension Scene {
+    /// Adds a mesh node from a ``MeshAsset`` (+ optional ``MaterialAsset``), converting them to
+    /// runtime types.
     @discardableResult
     func addMesh(
         name: String,
@@ -22,6 +25,9 @@ public extension Scene {
         )
     }
 
+    /// Populates the scene from a loaded ``SceneAsset``: sets the environment, adds the cameras
+    /// (selecting the active one), lights, top-level meshes, and the node hierarchy under `parent`
+    /// (or ``Scene/root``). Returns the created top-level nodes.
     @discardableResult
     func addSceneAsset(_ asset: SceneAsset, parent: Node? = nil) -> [Node] {
         environment = asset.environment

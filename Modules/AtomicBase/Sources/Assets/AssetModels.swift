@@ -1,5 +1,7 @@
 import Foundation
 
+/// A `Sendable` value snapshot of mesh geometry, convertible to/from a runtime ``Mesh``. Used by
+/// loaders so geometry can cross actor boundaries before becoming a `@MainActor` `Mesh`.
 public struct MeshAsset: Sendable {
     public var id: UUID
     public var vertices: [Vertex]
@@ -20,6 +22,8 @@ public struct MeshAsset: Sendable {
     }
 }
 
+/// A `Sendable` material description (basic or textured), convertible to a runtime ``Material`` via
+/// `makeMaterial()`.
 public enum MaterialAsset: Sendable {
     case basic(BasicMaterialDescriptor)
     case textured(TextureMaterialDescriptor)
@@ -55,6 +59,7 @@ public enum MaterialAsset: Sendable {
     }
 }
 
+/// `Sendable` parameters for a ``BasicMaterial`` (see that type for field meanings).
 public struct BasicMaterialDescriptor: Sendable {
     public var surface: SurfaceProperties
     public var isEmissive: Bool
@@ -120,6 +125,7 @@ public struct BasicMaterialDescriptor: Sendable {
     }
 }
 
+/// `Sendable` parameters for a ``TextureMaterial`` (see that type for field meanings).
 public struct TextureMaterialDescriptor: Sendable {
     public var surface: SurfaceProperties
     public var diffuseTexture: TextureReference?
@@ -245,12 +251,15 @@ public struct SceneAssetIssue: Equatable, Sendable {
     }
 }
 
+/// The parsed contents of a scene file: environment, top-level cameras/lights/meshes, the node
+/// hierarchy, and any non-fatal ``SceneAssetIssue``s encountered. Apply it with `Scene.addSceneAsset`.
 public struct SceneAsset: Sendable {
     public var environment: SceneEnvironment
     public var cameras: [SceneCameraAsset]
     public var lights: [SceneLightAsset]
     public var meshes: [SceneMeshAsset]
     public var nodes: [SceneNodeAsset]
+    /// Non-fatal problems (e.g. unresolved references) recorded during loading.
     public var issues: [SceneAssetIssue]
 
     public init(
@@ -270,10 +279,12 @@ public struct SceneAsset: Sendable {
     }
 }
 
+/// A top-level camera parsed from a scene file.
 public struct SceneCameraAsset: Sendable {
     public var name: String
     public var position: Vector3
     public var rotation: Vector3
+    /// Optional look-at target; when set, overrides ``rotation`` to face this point.
     public var lookAt: Vector3?
     public var fov: Float
     public var near: Float
@@ -301,6 +312,7 @@ public struct SceneCameraAsset: Sendable {
     }
 }
 
+/// A top-level light parsed from a scene file (see ``LightComponent`` for field meanings).
 public struct SceneLightAsset: Sendable {
     public var name: String
     public var type: LightType
@@ -342,6 +354,7 @@ public struct SceneLightAsset: Sendable {
     }
 }
 
+/// Camera data attached to a node in the scene hierarchy (transform comes from the owning node).
 public struct SceneNodeCameraAsset: Sendable {
     public var fov: Float
     public var near: Float
@@ -361,6 +374,7 @@ public struct SceneNodeCameraAsset: Sendable {
     }
 }
 
+/// Light data attached to a node in the scene hierarchy (transform comes from the owning node).
 public struct SceneNodeLightAsset: Sendable {
     public var type: LightType
     public var color: Vector3
@@ -393,6 +407,7 @@ public struct SceneNodeLightAsset: Sendable {
     }
 }
 
+/// A top-level mesh entry (geometry + optional material + transform) parsed from a scene file.
 public struct SceneMeshAsset: Sendable {
     public var name: String
     public var mesh: MeshAsset
@@ -418,6 +433,8 @@ public struct SceneMeshAsset: Sendable {
     }
 }
 
+/// A node in the parsed scene hierarchy: a transform plus optional mesh/material/camera/light and
+/// nested ``children``. The recursive shape mirrors the on-disk scene node tree.
 public struct SceneNodeAsset: Sendable {
     public var name: String
     public var position: Vector3

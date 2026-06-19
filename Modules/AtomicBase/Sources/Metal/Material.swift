@@ -7,10 +7,15 @@
 
 import Foundation
 
+/// How an authored color value is encoded, so the renderer can convert it to the linear space it
+/// shades in.
 public enum ColorEncoding: String, Sendable, Hashable, Codable {
+    /// Already linear; used as-is (clamped to non-negative).
     case linear
+    /// sRGB-gamma encoded (the usual UI/asset authoring space); decoded to linear before shading.
     case sRGB
 
+    /// Decodes a single channel from this encoding to linear.
     public func decodeToLinear(_ value: Float) -> Float {
         switch self {
         case .linear:
@@ -24,6 +29,7 @@ public enum ColorEncoding: String, Sendable, Hashable, Codable {
         }
     }
 
+    /// Decodes an RGB color from this encoding to linear, channel by channel.
     public func decodeToLinear(_ color: Vector3) -> Vector3 {
         Vector3(
             decodeToLinear(color.x),
@@ -33,7 +39,11 @@ public enum ColorEncoding: String, Sendable, Hashable, Codable {
     }
 }
 
+/// Shared PBR-ish surface parameters used by the material types. Values are sanitized on assignment
+/// (roughness clamped to `minimumRoughness...1`, metallic/specular to valid ranges). Exposes a
+/// legacy `shininess` view mapped to/from `roughness`.
 public struct SurfaceProperties: Sendable, Equatable {
+    /// Lower bound for roughness; avoids an infinitely sharp (and aliasing) specular highlight.
     public static let minimumRoughness: Float = 0.04
     public static let maximumShininess: Float = 512
 
@@ -103,13 +113,20 @@ public struct SurfaceProperties: Sendable, Equatable {
     }
 }
 
+/// Which triangle faces the rasterizer discards.
 public enum MaterialCullMode: String, Sendable, Equatable, Codable {
+    /// Draw both faces (two-sided).
     case none
+    /// Cull front faces.
     case front
+    /// Cull back faces (the default).
     case back
 }
 
+/// A surface appearance assignable to a ``MeshComponent``. Concrete kinds (``BasicMaterial``,
+/// ``TextureMaterial``, ``GridMaterial``) are matched by the renderer's material binder.
 public protocol Material {
+    /// Face culling mode; defaults to ``MaterialCullMode/back``.
     var cullMode: MaterialCullMode { get }
 }
 
@@ -117,10 +134,15 @@ public extension Material {
     var cullMode: MaterialCullMode { .back }
 }
 
+/// An untextured material: a solid base color shaded with the ``surface`` PBR parameters. The
+/// color/roughness/metallic/etc. accessors are conveniences that forward to ``surface``.
 public class BasicMaterial: Material {
     public var surface: SurfaceProperties
+    /// When `true`, the surface emits its own color and ignores scene lighting.
     public var isEmissive: Bool
+    /// When `false`, the surface is drawn unlit (base color only).
     public var lightingEnabled: Bool
+    /// When `true`, multiplies in the mesh's per-vertex colors.
     public var usesVertexColor: Bool
     public var cullMode: MaterialCullMode
 
@@ -328,6 +350,7 @@ public struct TextureReference: Hashable, Sendable {
     }
 }
 
+/// A per-material UV remap applied to texture lookups: `uv * scale + offset` (tiling and offset).
 public struct MaterialUVTransform: Sendable, Equatable {
     public var offset: Vector2
     public var scale: Vector2
@@ -341,6 +364,8 @@ public struct MaterialUVTransform: Sendable, Equatable {
     }
 }
 
+/// Scalar multipliers applied on top of a ``TextureMaterial``'s sampled data maps (roughness,
+/// metallic, AO), plus the shader-only displacement height scale.
 public struct MaterialTextureFactors: Sendable, Equatable {
     public var roughness: Float {
         didSet { roughness = max(0, roughness) }
@@ -504,6 +529,10 @@ struct MaterialUniforms {
     }
 }
 
+/// A textured PBR material: a ``surface`` base plus optional data maps (diffuse, specular, normal,
+/// roughness, metallic, AO, packed ORM, displacement). Unset maps fall back to the corresponding
+/// ``surface``/``textureFactors`` scalar. Each map's ``TextureReference`` carries its color-space
+/// intent (sRGB for diffuse, linear for data maps).
 public class TextureMaterial: Material {
     public var surface: SurfaceProperties
     public var diffuseTexture: TextureReference?
@@ -512,9 +541,12 @@ public class TextureMaterial: Material {
     public var roughnessTexture: TextureReference?
     public var metallicTexture: TextureReference?
     public var ambientOcclusionTexture: TextureReference?
+    /// Packed occlusion/roughness/metallic map (R=AO, G=roughness, B=metallic).
     public var occlusionRoughnessMetallicTexture: TextureReference?
     public var displacementTexture: TextureReference?
+    /// Tiling/offset applied to all texture lookups.
     public var uvTransform: MaterialUVTransform
+    /// Scalar multipliers over the sampled data maps (and displacement height).
     public var textureFactors: MaterialTextureFactors
     public var lightingEnabled: Bool
     public var usesVertexColor: Bool

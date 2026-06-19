@@ -1,5 +1,6 @@
 import Foundation
 
+/// Errors thrown while parsing an `.ascene` document (path-aware, for diagnostics).
 public enum AtomicSceneAssetLoaderError: Error, Equatable, Sendable {
     case unsupportedSceneVersion(path: String, version: Int)
     case invalidVectorLength(path: String, expected: Int, actual: Int)
@@ -13,6 +14,9 @@ public enum AtomicSceneAssetLoaderError: Error, Equatable, Sendable {
     case loadedUnexpectedAssetKind(path: String, url: URL)
 }
 
+/// Loads `.ascene` (and legacy `.hscene`) JSON scene documents into a ``SceneAsset``, resolving
+/// referenced meshes/materials/textures through the registry and degrading gracefully on bad
+/// references (recording ``SceneAssetIssue``s rather than failing the whole load).
 public final class AtomicSceneAssetLoader: AssetLoader {
     public let supportedFileExtensions: Set<String>
     private let proceduralMeshes: ProceduralMeshGeneratorRegistry

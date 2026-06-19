@@ -1,14 +1,19 @@
+/// Whether a 3D overlay primitive respects scene depth or always draws on top.
 public enum RendererOverlayDepthMode: Int, Sendable, Equatable {
     case depthTested
     case alwaysVisible
 }
 
+/// The built-in glyph an overlay icon can display (e.g. a camera or light marker).
 public enum RendererOverlayIconGlyph: Int, CaseIterable, Sendable, Equatable {
     case camera
     case lightbulb
 }
 
+/// A billboarded icon drawn at a world position at a fixed pixel size — used for off-mesh objects
+/// like cameras and lights in the editor viewport.
 public struct RendererOverlayIcon: Sendable, Equatable {
+    /// Caller-assigned identity (e.g. for hit-testing/highlighting).
     public var id: UInt64
     public var glyph: RendererOverlayIconGlyph
     public var worldPosition: Vector3
@@ -33,6 +38,7 @@ public struct RendererOverlayIcon: Sendable, Equatable {
     }
 }
 
+/// A 2D line in screen space (pixel coordinates) drawn over the viewport.
 public struct RendererOverlayScreenLine: Sendable, Equatable {
     public var start: Vector2
     public var end: Vector2
@@ -55,12 +61,15 @@ public struct RendererOverlayScreenLine: Sendable, Equatable {
     }
 }
 
+/// A line defined by two world-space endpoints but drawn at a constant pixel thickness (projected
+/// to the screen), optionally with an arrowhead — used for gizmo axes and direction indicators.
 public struct RendererOverlayProjectedLine: Sendable, Equatable {
     public var start: Vector3
     public var end: Vector3
     public var color: Vector3
     public var alpha: Float
     public var thicknessInPixels: Float
+    /// Arrowhead length in pixels; `0` draws a plain line.
     public var arrowHeadLengthInPixels: Float
     public var arrowHeadWidthInPixels: Float
 
@@ -83,6 +92,8 @@ public struct RendererOverlayProjectedLine: Sendable, Equatable {
     }
 }
 
+/// A line between two world-space points, drawn in 3D (depth-tested or always-on-top per
+/// ``depthMode``) — used for world-space gizmos like light direction rays.
 public struct RendererOverlayLine3D: Sendable, Equatable {
     public var start: Vector3
     public var end: Vector3
@@ -105,6 +116,8 @@ public struct RendererOverlayLine3D: Sendable, Equatable {
     }
 }
 
+/// The set of editor-helper overlays the renderer draws over the scene each frame: world lines,
+/// billboarded icons, screen-space lines, and projected (gizmo) lines. Hosts rebuild this per frame.
 public struct RendererViewportOverlaySettings: Sendable, Equatable {
     public var isEnabled: Bool
     public var lines3D: [RendererOverlayLine3D]

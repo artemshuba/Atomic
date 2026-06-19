@@ -1,10 +1,16 @@
 import Foundation
 
+/// Errors thrown while parsing a MaterialX (`.mtlx`) document.
 public enum MaterialXMaterialAssetLoaderError: Error, Equatable, Sendable {
+    /// The XML could not be parsed.
     case parsingFailed(URL)
+    /// No `standard_surface`/image network this loader understands was found.
     case noSupportedMaterial(URL)
 }
 
+/// Loads a MaterialX (`.mtlx`) document into a textured ``MaterialAsset``. Parses `standard_surface`
+/// inputs and tiled-image nodes (base color, normal, roughness, metallic, AO, ORM, displacement),
+/// resolving texture paths relative to the document; it reads the common subset, not the full spec.
 public final class MaterialXMaterialAssetLoader: AssetLoader {
     public let supportedFileExtensions: Set<String>
 

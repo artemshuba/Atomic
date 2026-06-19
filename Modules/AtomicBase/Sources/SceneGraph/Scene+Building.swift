@@ -1,6 +1,9 @@
 import Foundation
 
+/// Imperative scene-construction helpers. Each `add…` method creates a ``Node``, configures it, and
+/// attaches it under `parent` (or ``Scene/root``), returning the new node for further setup.
 public extension Scene {
+    /// Adds an empty transform node.
     @discardableResult
     func addNode(
         name: String,
@@ -17,6 +20,8 @@ public extension Scene {
         return node
     }
 
+    /// Adds a camera node and makes it the scene's ``Scene/activeCamera``. Pass `lookAt` to orient
+    /// it toward a point, or set `rotation` directly.
     @discardableResult
     func addCamera(
         name: String = "Camera",
@@ -42,6 +47,8 @@ public extension Scene {
         return node
     }
 
+    /// Adds a renderable node with a ``MeshComponent``. See ``MeshComponent/castsShadows`` for the
+    /// shadow-caster opt-out and ``MeshRenderLayer`` for draw ordering.
     @discardableResult
     func addMesh(
         name: String,
@@ -68,6 +75,8 @@ public extension Scene {
         return node
     }
 
+    /// Adds a light node with a ``LightComponent``. Shadows are off by default — set `castsShadows`
+    /// to give the light a shadow map (subject to the renderer's shadow budget).
     @discardableResult
     func addLight(
         name: String = "Light",

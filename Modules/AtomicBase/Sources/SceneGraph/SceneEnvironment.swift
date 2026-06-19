@@ -43,9 +43,11 @@ public enum SceneBackground: Sendable, Equatable {
     case proceduralSky(ProceduralSky)
 }
 
+/// A simple constant-color indirect lighting term used when no image-based lighting is present.
 public struct SceneEnvironmentLighting: Sendable, Equatable {
     public var color: Vector3
     public var colorEncoding: ColorEncoding
+    /// Non-negative scale of the indirect contribution.
     public var intensity: Float
 
     public init(
@@ -59,6 +61,8 @@ public struct SceneEnvironmentLighting: Sendable, Equatable {
     }
 }
 
+/// Image-based lighting parameters: separate diffuse (irradiance) and specular (reflection) tints
+/// and intensities. When present, the renderer uses this in place of ``SceneEnvironmentLighting``.
 public struct SceneImageBasedLighting: Sendable, Equatable {
     public var diffuseColor: Vector3
     public var specularColor: Vector3
@@ -81,10 +85,15 @@ public struct SceneImageBasedLighting: Sendable, Equatable {
     }
 }
 
+/// The scene's surrounding environment: what's drawn behind geometry (``background``) and the
+/// indirect/ambient lighting applied to it.
 public struct SceneEnvironment: Sendable, Equatable {
     public var background: SceneBackground
+    /// Optional override for the collector's default ambient term.
     public var ambientLight: Vector3?
+    /// Constant-color indirect lighting; ignored when ``imageBasedLighting`` is set.
     public var lighting: SceneEnvironmentLighting?
+    /// Image-based lighting; takes precedence over ``lighting`` when present.
     public var imageBasedLighting: SceneImageBasedLighting?
 
     public init(

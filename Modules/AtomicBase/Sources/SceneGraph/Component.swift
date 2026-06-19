@@ -7,17 +7,26 @@
 
 import Foundation
 
+/// A unit of behavior or data attached to a ``Node``. The node owns the component; `node` is set
+/// by ``Node/addComponent(_:)`` and cleared on removal. Override ``update(deltaTime:)`` for
+/// per-frame behavior.
 @MainActor
 public protocol Component: AnyObject {
+    /// The owning node, or `nil` while detached. Managed by ``Node``.
     var node: Node? { get set }
+    /// Called once per fixed update step while attached. Default implementation does nothing.
     func update(deltaTime: Float)
 }
 
+/// A ``Component`` that wants a callback when it is attached to a node.
 public protocol ComponentAttachable: Component {
+    /// Called by ``Node/addComponent(_:)`` after the component is attached.
     func onAttach()
 }
 
+/// A ``Component`` that wants a callback when it is removed from a node.
 public protocol ComponentDetachable: Component {
+    /// Called by ``Node/removeComponent(_:)`` before the component is detached.
     func onDetach()
 }
 
@@ -25,6 +34,8 @@ extension Component {
     public func update(deltaTime: Float) {}
 }
 
+/// Draw ordering bucket for meshes. Layers are drawn in declaration order so background surfaces
+/// sit behind viewport helpers and regular geometry.
 public enum MeshRenderLayer: Int, Sendable, Equatable {
     /// Editor/background surfaces rendered before viewport helpers and regular scene geometry.
     case background
@@ -32,8 +43,10 @@ public enum MeshRenderLayer: Int, Sendable, Equatable {
     case main
 }
 
+/// Makes a node renderable: it pairs a ``Mesh`` with an optional ``Material`` and drawing options.
 public class MeshComponent: Component {
     public weak var node: Node?
+    /// Geometry to render. Assigning a new mesh invalidates the cached world bounds.
     public var mesh: Mesh {
         didSet {
             cachedWorldBounds = nil
@@ -42,8 +55,11 @@ public class MeshComponent: Component {
             cachedWorldBoundsTransformVersion = nil
         }
     }
-    public var material: Material? // Will be defined later
+    /// Surface material; `nil` falls back to the renderer's default material.
+    public var material: Material?
+    /// Whether viewport picking can select this mesh.
     public var isSelectable: Bool
+    /// Draw-order bucket (see ``MeshRenderLayer``).
     public var renderLayer: MeshRenderLayer
     /// Whether this mesh casts shadows. Receivers that never cast — large ground planes, floor
     /// slabs — should set this `false`: they still *receive* shadows (the forward pass samples the
@@ -57,6 +73,8 @@ public class MeshComponent: Component {
     private var cachedWorldBoundsMeshID: UUID?
     private var cachedWorldBoundsTransformVersion: UInt64?
 
+    /// The mesh's axis-aligned bounds in world space, or `nil` if the mesh has none. Cached and
+    /// recomputed only when the node's transform or the mesh changes.
     public var worldBounds: AxisAlignedBoundingBox? {
         guard let node,
               let localBounds = mesh.bounds else {
@@ -78,6 +96,8 @@ public class MeshComponent: Component {
         return worldBounds
     }
     
+    /// Creates a mesh component. See ``castsShadows`` for when to opt large receivers out of the
+    /// shadow caster set.
     public init(
         mesh: Mesh,
         material: Material? = nil,
@@ -93,9 +113,12 @@ public class MeshComponent: Component {
     }
 }
 
+/// Makes a node a camera. The owning node's transform provides the view; ``projection`` provides
+/// the lens (FOV, clip planes, aspect, optical-center offset).
 public class CameraComponent: Component {
     public weak var node: Node?
 
+    /// The projection (lens) parameters and resulting projection matrix.
     public var projection = CameraProjection()
 
     public var fieldOfViewYDegrees: Float {
@@ -135,10 +158,12 @@ public class CameraComponent: Component {
         set { projection.principalPointOffset = newValue }
     }
 
+    /// The projection matrix derived from ``projection``.
     public var projectionMatrix: Matrix4x4 {
         projection.matrix
     }
-    
+
+    /// The world-to-view matrix (inverse of the owning node's world matrix); identity if detached.
     public var viewMatrix: Matrix4x4 {
         guard let node = node else { return .identity() }
         return node.worldMatrix.inverse
@@ -167,6 +192,7 @@ public class CameraComponent: Component {
         self.init(fieldOfViewYDegrees: fov, near: near, far: far, aspect: aspect)
     }
 
+    /// Sets the projection aspect ratio from a viewport's pixel dimensions.
     public func setAspect(width: Float, height: Float) {
         projection.setAspect(width: width, height: height)
     }

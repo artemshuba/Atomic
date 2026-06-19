@@ -1,5 +1,7 @@
 import Foundation
 
+/// The hit produced by ``ScenePicker``: the picked node, the ray distance to its bounds, and those
+/// bounds (handy for framing the selection).
 public struct ScenePickResult {
     public var node: Node
     public var distance: Float
@@ -11,13 +13,17 @@ public struct ScenePickResult {
         self.worldBounds = worldBounds
     }
 
+    /// A reasonable focus target for the hit (the bounds center).
     public var focusPoint: Vector3 {
         worldBounds.center
     }
 }
 
+/// Ray-casts screen points against selectable mesh bounds for viewport picking. Tests AABBs (not
+/// triangles), so it's a coarse-but-fast pick suited to selection.
 @MainActor
 public enum ScenePicker {
+    /// Picks the nearest selectable mesh under `screenPoint`, using the scene's active camera.
     public static func pick(
         in scene: Scene,
         screenPoint: Vector2,
@@ -32,6 +38,7 @@ public enum ScenePicker {
         )
     }
 
+    /// Picks the nearest selectable mesh under `screenPoint` within `root`, using the given camera.
     public static func pick(
         inRoot root: Node,
         cameraNode: Node,
@@ -52,6 +59,7 @@ public enum ScenePicker {
         return pick(inRoot: root, ray: ray)
     }
 
+    /// Returns the nearest selectable mesh in `root` whose world bounds `ray` intersects.
     public static func pick(inRoot root: Node, ray: Ray) -> ScenePickResult? {
         var closest: ScenePickResult?
         var stack: [Node] = [root]
@@ -74,6 +82,8 @@ public enum ScenePicker {
         return closest
     }
 
+    /// Builds a world-space ray from the camera through `screenPoint` (origin at the camera, in
+    /// pixel coordinates with the origin at the top-left). Returns `nil` for a degenerate viewport.
     public static func makeRay(
         cameraNode: Node,
         camera: CameraComponent,

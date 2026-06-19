@@ -8,17 +8,29 @@
 import Foundation
 import simd
 
+/// A transform node in the scene hierarchy. Holds a local transform (position/rotation/scale),
+/// parent/child links, and attached ``Component``s. World transforms are computed lazily from the
+/// parent chain and cached until the local transform or an ancestor changes.
 @MainActor
 public final class Node {
+    /// Human-readable name, used for lookup, serialization, and the editor hierarchy.
     public var name: String
-    
+
+    /// Local-space position relative to the parent.
     public var position: Vector3 = Vector3(0, 0, 0) { didSet { markLocalTransformDirty() } }
-    public var rotation: Vector3 = Vector3(0, 0, 0) { didSet { markLocalTransformDirty() } } // Euler angles in radians
+    /// Local-space Euler rotation in **radians** (applied Z·Y·X).
+    public var rotation: Vector3 = Vector3(0, 0, 0) { didSet { markLocalTransformDirty() } }
+    /// Local-space scale relative to the parent.
     public var scale: Vector3 = Vector3(1, 1, 1) { didSet { markLocalTransformDirty() } }
-    
+
+    /// The parent node, or `nil` for a root. Weak to avoid retain cycles.
     public private(set) weak var parent: Node?
+    /// Child nodes, in render/traversal order.
     public private(set) var children: [Node] = []
+    /// Components attached to this node (mesh, camera, light, behaviors).
     public private(set) var components: [Component] = []
+    /// Monotonic counter bumped whenever the world transform changes. Consumers cache derived
+    /// data (e.g. world bounds) keyed on this to detect staleness cheaply.
     public private(set) var worldTransformVersion: UInt64 = 0
     
     private var isLocalTransformDirty = true
@@ -27,6 +39,8 @@ public final class Node {
     private var cachedWorldMatrix: Matrix4x4 = .identity()
     private var cachedWorldNormalMatrix = matrix_identity_float3x3
     
+    /// The local transform matrix (`T · Rz · Ry · Rx · S`), recomputed only when the local
+    /// transform is dirty.
     public var modelMatrix: Matrix4x4 {
         if isLocalTransformDirty {
             let t = Matrix4x4.translation(position)
@@ -40,6 +54,8 @@ public final class Node {
         return cachedModelMatrix
     }
     
+    /// The world (model-to-world) matrix, composed up the parent chain and cached until this node
+    /// or an ancestor is marked dirty.
     public var worldMatrix: Matrix4x4 {
         if isWorldTransformDirty {
             if let parent {
@@ -53,38 +69,48 @@ public final class Node {
         return cachedWorldMatrix
     }
 
+    /// The 3×3 matrix for transforming normals into world space (inverse-transpose of the upper
+    /// 3×3 of ``worldMatrix``).
     public var worldNormalMatrix: simd_float3x3 {
         _ = worldMatrix
         return cachedWorldNormalMatrix
     }
-    
+
+    /// The node's position in world space (translation column of ``worldMatrix``).
     public var worldPosition: Vector3 {
         let matrix = worldMatrix
         return Vector3(matrix[3], matrix[7], matrix[11])
     }
 
+    /// World-space forward direction (local `-Z`), normalized.
     public var forward: Vector3 {
         worldDirection(local: Vector3(0, 0, -1))
     }
 
+    /// World-space right direction (local `+X`), normalized.
     public var right: Vector3 {
         worldDirection(local: Vector3(1, 0, 0))
     }
 
+    /// World-space up direction (local `+Y`), normalized.
     public var up: Vector3 {
         worldDirection(local: Vector3(0, 1, 0))
     }
-    
+
+    /// Creates an unparented node with no components.
     public init(name: String = "Node") {
         self.name = name
     }
-    
+
     // MARK: - Hierarchy
-    
+
+    /// Appends `node` as the last child, reparenting it from any previous parent.
     public func addChild(_ node: Node) {
         insertChild(node, at: children.count)
     }
 
+    /// Inserts `node` at `index` (clamped), reparenting it if needed. Ignored if it would create a
+    /// cycle (see ``canAddChild(_:)``).
     public func insertChild(_ node: Node, at index: Int) {
         guard canAddChild(node) else {
             return
@@ -104,10 +130,12 @@ public final class Node {
         node.markWorldTransformDirty()
     }
 
+    /// Whether `node` can become a child without creating a cycle (not self, not an ancestor).
     public func canAddChild(_ node: Node) -> Bool {
         node !== self && !isDescendant(of: node)
     }
 
+    /// Whether this node is anywhere below `possibleAncestor` in the hierarchy.
     public func isDescendant(of possibleAncestor: Node) -> Bool {
         var current = parent
         while let node = current {
@@ -119,6 +147,7 @@ public final class Node {
         return false
     }
     
+    /// Removes `node` from this node's children if present.
     public func removeChild(_ node: Node) {
         if let index = children.firstIndex(where: { $0 === node }) {
             children.remove(at: index)
@@ -126,13 +155,16 @@ public final class Node {
             node.markWorldTransformDirty()
         }
     }
-    
+
+    /// Detaches this node from its parent, if any.
     public func removeFromParent() {
         parent?.removeChild(self)
     }
-    
+
     // MARK: - Components
-    
+
+    /// Attaches `component`, moving it off any previous node and calling its
+    /// ``ComponentAttachable/onAttach()`` if it conforms. No-op if already attached here.
     public func addComponent(_ component: Component) {
         if components.contains(where: { $0 === component }) {
             return
@@ -147,10 +179,12 @@ public final class Node {
         }
     }
     
+    /// Returns the first attached component of type `T`, or `nil` if none is attached.
     public func getComponent<T: Component>(_ type: T.Type) -> T? {
         return components.first(where: { $0 is T }) as? T
     }
-    
+
+    /// Removes `component` if attached, calling its ``ComponentDetachable/onDetach()`` if it conforms.
     public func removeComponent(_ component: Component) {
         if let index = components.firstIndex(where: { $0 === component }) {
             components.remove(at: index)
@@ -174,6 +208,7 @@ public final class Node {
     }
     // MARK: - Transform Helpers
 
+    /// Transforms a local-space direction into world space and normalizes it.
     public func worldDirection(local direction: Vector3) -> Vector3 {
         let transformed = worldMatrix * Vector4(direction.x, direction.y, direction.z, 0)
         return Vector3(transformed.x, transformed.y, transformed.z).normalized()

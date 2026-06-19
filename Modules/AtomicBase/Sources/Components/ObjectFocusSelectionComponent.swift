@@ -1,16 +1,26 @@
 import Foundation
 
+/// A click-to-select behavior for a camera node: on a primary click it ray-picks the scene (or
+/// defers to ``viewportPickHandler``), highlights the hit (bounds outline and/or material tint),
+/// and can focus the orbit camera on it. Attach it to the camera node alongside an
+/// ``OrbitCameraControllerComponent``.
 @MainActor
 public final class ObjectFocusSelectionComponent: Component {
+    /// How the selected object's material is highlighted.
     public enum MaterialHighlightMode: Sendable, Equatable {
+        /// Leave the material unchanged.
         case none
+        /// Temporarily replace the material with a flat highlight color.
         case replaceWithColor(Vector3)
     }
 
     public weak var node: Node?
+    /// Root searched when ray-picking.
     public weak var sceneRoot: Node?
+    /// Camera controller used to focus on the selection.
     public weak var cameraController: OrbitCameraControllerComponent?
 
+    /// The currently selected node, or `nil`.
     public private(set) weak var selectedNode: Node?
     public private(set) var selectedWorldBounds: AxisAlignedBoundingBox?
     public private(set) var selectedFocusPoint: Vector3?
@@ -18,8 +28,11 @@ public final class ObjectFocusSelectionComponent: Component {
     public var materialHighlightMode: MaterialHighlightMode
     public var showsBoundsHighlight: Bool
     public var boundsHighlightLineWidth: Float
+    /// Whether selecting eases the camera to the object instead of snapping.
     public var focusesCameraAnimated: Bool
+    /// Optional custom pick: given the click and camera node, return the node to select (or `nil`).
     public var viewportPickHandler: ((PointerClick, Node) -> Node?)?
+    /// Called whenever the selection changes (including to `nil`).
     public var onSelectedNodeChange: ((Node?) -> Void)?
 
     private var originalMaterial: (node: Node, material: (any Material)?)?
@@ -44,6 +57,8 @@ public final class ObjectFocusSelectionComponent: Component {
         self.focusesCameraAnimated = focusesCameraAnimated
     }
 
+    /// Per-frame: consumes a pending primary click to (re)select or clear; otherwise keeps the
+    /// current selection's bounds highlight in sync.
     public func update(deltaTime: Float) {
         guard let click = Input.shared.getPrimaryClick() else {
             if selectedNode != nil {
@@ -75,6 +90,7 @@ public final class ObjectFocusSelectionComponent: Component {
         select(pick)
     }
 
+    /// Clears the current selection, restoring the object's material and removing the highlight.
     public func clearSelection() {
         let didChange = selectedNode != nil
         restoreOriginalMaterial()
@@ -87,6 +103,7 @@ public final class ObjectFocusSelectionComponent: Component {
         }
     }
 
+    /// Selects the result of a ray pick, highlighting it and focusing the camera.
     public func select(_ pick: ScenePickResult) {
         selectedWorldBounds = pick.worldBounds
         selectedFocusPoint = pick.focusPoint
@@ -107,6 +124,8 @@ public final class ObjectFocusSelectionComponent: Component {
         cameraController?.focus(on: pick.focusPoint, animated: focusesCameraAnimated)
     }
 
+    /// Selects `node` directly (e.g. from a hierarchy panel), highlighting its whole subtree's
+    /// bounds and optionally focusing the camera.
     public func select(node: Node, focusCamera: Bool = true) {
         let didChange = selectedNode !== node
         if didChange {
@@ -133,6 +152,8 @@ public final class ObjectFocusSelectionComponent: Component {
         }
     }
 
+    /// Recomputes the selection's bounds/focus highlight (after the object moved or changed),
+    /// clearing the selection if it no longer exists. Returns whether a selection remains.
     @discardableResult
     public func refreshSelectionBounds(focusCamera: Bool = false) -> Bool {
         guard let selectedNode else {

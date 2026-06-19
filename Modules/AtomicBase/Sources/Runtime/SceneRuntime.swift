@@ -1,28 +1,47 @@
 import Foundation
 import Metal
 
+/// The services a ``SceneRuntimeBuilder`` can use while constructing a scene: the active
+/// ``Renderer`` and the ``AssetRegistry`` to load meshes, materials, and textures from.
 @MainActor
 public struct SceneRuntimeContext {
+    /// The renderer that will draw scenes built in this context.
     public let renderer: any Renderer
+    /// The registry used to resolve and load assets referenced by the scene.
     public let resources: AssetRegistry
 
+    /// The Metal device backing the renderer, for callers that need to create GPU resources.
     public var device: MTLDevice {
         renderer.device
     }
 
+    /// A texture loader bound to the renderer's device.
     public var textureLoader: TextureLoader {
         TextureLoader(device: device)
     }
 }
 
+/// Builds the initial ``Scene`` for a ``SceneRuntime``, given access to the renderer and assets.
 public typealias SceneRuntimeBuilder = @MainActor (SceneRuntimeContext) throws -> Scene
 
+/// Owns the pieces needed to drive a scene: the ``RenderLoop``, the ``Renderer``, and the
+/// ``AssetRegistry``. This is the engine's main entry point — create one, set a scene, and host it
+/// with a ``SceneView``.
 @MainActor
 public final class SceneRuntime {
+    /// Drives per-frame updates and rendering of the current scene.
     public let renderLoop: RenderLoop
+    /// The renderer the loop submits frames to.
     public let renderer: any Renderer
+    /// The registry used to load assets into scenes.
     public let resources: AssetRegistry
 
+    /// Creates a runtime.
+    /// - Parameters:
+    ///   - renderer: The renderer to use; a default ``MetalRenderer`` is created when `nil`.
+    ///   - resources: The asset registry for loading meshes/materials/textures.
+    ///   - sceneBuilder: Optional builder invoked immediately to produce the initial scene.
+    /// - Throws: Rethrows failures from creating the default renderer or running the builder.
     public init(
         renderer: (any Renderer)? = nil,
         resources: AssetRegistry = AssetRegistry(),
@@ -38,26 +57,35 @@ public final class SceneRuntime {
         }
     }
 
+    /// Creates a runtime with a default renderer and an empty asset registry.
     public convenience init(sceneBuilder: SceneRuntimeBuilder? = nil) throws {
         try self.init(renderer: nil, resources: AssetRegistry(), sceneBuilder: sceneBuilder)
     }
 
+    /// The context passed to scene builders, bundling the renderer and asset registry.
     public var context: SceneRuntimeContext {
         SceneRuntimeContext(renderer: renderer, resources: resources)
     }
 
+    /// Makes `scene` the scene the loop updates and renders.
+    ///
+    /// - Performance: This clears the renderer's GPU resource cache, so meshes and textures are
+    ///   re-uploaded on the next frame. Swap scenes when needed, not every frame.
     public func setScene(_ scene: Scene) {
         renderLoop.setScene(scene)
     }
 
+    /// Requests a single redraw. No-op for views already rendering continuously.
     public func requestRender() {
         renderLoop.requestRender()
     }
 
+    /// Requests temporary continuous rendering, e.g. during input drags or camera easing.
     public func requestContinuousRendering(for duration: TimeInterval = RenderLoop.defaultContinuousRenderDuration) {
         renderLoop.requestContinuousRendering(for: duration)
     }
 
+    /// Rebuilds the scene with `builder` and the current ``context``, then installs it.
     public func rebuildScene(using builder: SceneRuntimeBuilder) throws {
         let scene = try builder(context)
         setScene(scene)

@@ -7,6 +7,8 @@
 
 import Foundation
 
+/// A 4-component single-precision vector, used as a homogeneous coordinate (`w = 1` for points,
+/// `w = 0` for directions) when multiplying with a ``Matrix4x4``.
 public struct Vector4: Sendable, Equatable {
     public var x, y, z, w: Float
     

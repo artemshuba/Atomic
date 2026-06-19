@@ -7,9 +7,15 @@
 
 import Foundation
 
+/// A value-type local transform (position, Euler rotation in radians, scale). ``Node`` holds its
+/// transform as individual properties; this is a standalone bundle for callers that pass transforms
+/// around.
 public struct Transform {
+    /// Local-space position.
     public var position: Vector3
+    /// Local-space Euler rotation in **radians** (applied Z·Y·X).
     public var rotation: Vector3
+    /// Local-space scale.
     public var scale: Vector3
     
     var localMatrix: Matrix4x4 {
