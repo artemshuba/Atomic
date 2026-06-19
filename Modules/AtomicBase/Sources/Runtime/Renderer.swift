@@ -757,6 +757,9 @@ public protocol Renderer: AnyObject {
     var environmentCacheDirectory: URL? { get set }
     var environmentIBLPreparationState: RendererEnvironmentIBLPreparationState { get }
     var environmentIntensity: Float { get set }
+    /// `true` while the renderer is preparing background resources whose completion should be
+    /// picked up by another frame, even in on-demand hosts.
+    var hasPendingRenderResources: Bool { get }
     /// Enables expensive per-frame diagnostics such as renderer memory totals.
     ///
     /// Keep this disabled unless a host is actively showing a diagnostics UI or
@@ -876,6 +879,8 @@ public extension Renderer {
         get { 1 }
         set {}
     }
+
+    var hasPendingRenderResources: Bool { false }
 
     var collectsDetailedStats: Bool {
         get { false }

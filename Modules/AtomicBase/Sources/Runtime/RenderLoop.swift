@@ -124,6 +124,9 @@ public final class RenderLoop {
         }
         
         renderer.render(scene: scene, cameraOverride: renderCameraOverride)
+        if renderer.hasPendingRenderResources {
+            requestContinuousRendering(for: RenderLoop.defaultContinuousRenderDuration)
+        }
     }
 
     /// Re-applies aspect + safe-area framing to every camera the loop may render through.

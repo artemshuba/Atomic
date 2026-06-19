@@ -38,7 +38,8 @@ final class MetalRealisticStillImageRenderer {
             device: device,
             maximumDimension: max(renderWidth, renderHeight),
             frameSlotCount: 1,
-            qualitySettings: qualitySettings
+            qualitySettings: qualitySettings,
+            buildsMaterialTextureAtlasSynchronously: true
         )
         do {
             try pass.configure(library: library)

@@ -64,6 +64,8 @@ final class MetalRealisticPreviewPass {
     private var lightsBufferKey: [RenderLight]?
     private var textureReferences: [TextureReference] = []
     private let materialTextureAtlas: MetalRealisticPreviewTextureAtlas
+    private var materialTextureAtlasContentRevision: UInt64 = 0
+    private let buildsMaterialTextureAtlasSynchronously: Bool
     private var materialSamplerState: MTLSamplerState?
     private var qualitySettings: RendererRealisticPreviewSettings
 
@@ -71,17 +73,21 @@ final class MetalRealisticPreviewPass {
         device: MTLDevice,
         maximumDimension: Int = 720,
         frameSlotCount: Int = 3,
-        qualitySettings: RendererRealisticPreviewSettings = RendererRealisticPreviewSettings()
+        qualitySettings: RendererRealisticPreviewSettings = RendererRealisticPreviewSettings(),
+        buildsMaterialTextureAtlasSynchronously: Bool = false
     ) {
         self.device = device
         self.maximumDimension = max(32, maximumDimension)
         self.outputTextures = Array(repeating: nil, count: max(1, frameSlotCount))
         self.qualitySettings = qualitySettings.sanitized()
         self.materialTextureAtlas = MetalRealisticPreviewTextureAtlas(device: device)
+        self.buildsMaterialTextureAtlasSynchronously = buildsMaterialTextureAtlasSynchronously
     }
 
     var configuredMaximumDimension: Int { maximumDimension }
     var materialTextureAtlasRebuildCount: Int { materialTextureAtlas.rebuildCount }
+    var hasPendingRenderResources: Bool { materialTextureAtlas.hasPendingBuild }
+    var isMaterialTextureAtlasReady: Bool { materialTextureAtlas.isReady(for: textureReferences) }
 
     func configure(library: MTLLibrary) throws {
         pipeline = try MetalPipelineFactory.makeComputePipelineState(
@@ -119,6 +125,7 @@ final class MetalRealisticPreviewPass {
         if didChangeTextureBindingLimit {
             triangleBufferKey = nil
             materialTextureAtlas.reset()
+            materialTextureAtlasContentRevision = 0
             accumulationKey = nil
             accumulationSampleCount = 0
         }
@@ -144,6 +151,7 @@ final class MetalRealisticPreviewPass {
         lightsBufferKey = nil
         textureReferences = []
         materialTextureAtlas.reset()
+        materialTextureAtlasContentRevision = 0
     }
 
     private func resetSizeDependentTextures() {
@@ -262,7 +270,16 @@ final class MetalRealisticPreviewPass {
         if materialSamplerState == nil {
             materialSamplerState = makeMaterialSamplerState()
         }
-        guard let textureAtlasFrame = materialTextureAtlas.frame(for: textureReferences) else { return nil }
+        guard let textureAtlasFrame = materialTextureAtlas.frame(
+            for: textureReferences,
+            allowsSynchronousBuild: buildsMaterialTextureAtlasSynchronously
+        ) else { return nil }
+        if materialTextureAtlasContentRevision != textureAtlasFrame.contentRevision {
+            materialTextureAtlasContentRevision = textureAtlasFrame.contentRevision
+            accumulationKey = nil
+            accumulationSampleCount = 0
+            resetAccumulationIfNeeded(nextAccumulationKey)
+        }
         updateLights(snapshot.lights)
         let primitiveMapBuffer: MTLBuffer?
         if let metalRTAccelerationFrame {

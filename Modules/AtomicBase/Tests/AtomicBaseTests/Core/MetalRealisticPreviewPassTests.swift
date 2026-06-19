@@ -349,6 +349,51 @@ final class MetalRealisticPreviewPassTests: XCTestCase {
     }
 
     @MainActor
+    func testGPURealisticStillImageRendererUsesMaterialTextureAtlas() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            throw XCTSkip("Metal device unavailable")
+        }
+        let queue = try XCTUnwrap(device.makeCommandQueue())
+        let library = try makeAtomicBaseLibrary(device: device)
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("AtomicTextureAtlasStillTests", isDirectory: true)
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let textureURL = directory.appendingPathComponent("red.png")
+        try writeRGBA8PNG(
+            to: textureURL,
+            width: 2,
+            height: 2,
+            pixels: [
+                255, 0, 0, 255, 255, 0, 0, 255,
+                255, 0, 0, 255, 255, 0, 0, 255
+            ]
+        )
+
+        let snapshot = try makeUnlitTexturedSnapshot(
+            textureReference: TextureReference.file(textureURL, colorEncoding: .linear)
+        )
+        let renderer = MetalRealisticStillImageRenderer(device: device, queue: queue)
+        let image = try XCTUnwrap(renderer.renderImage(
+            snapshot: snapshot,
+            backend: .gpuCompute,
+            targetWidth: 16,
+            targetHeight: 16,
+            supersampleFactor: 1,
+            exposure: 0,
+            toneMappingMode: .none,
+            qualitySettings: RendererRealisticPreviewSettings(),
+            library: library,
+            resourceCache: MetalResourceCache(device: device)
+        ))
+
+        let center = normalizedPixel(in: image, x: 8, y: 8)
+        XCTAssertGreaterThan(center.x, 0.75)
+        XCTAssertLessThan(center.y, 0.08)
+        XCTAssertLessThan(center.z, 0.08)
+    }
+
+    @MainActor
     func testGPURealisticPreviewSamplesMaterialTextureAtlas() throws {
         guard let device = MTLCreateSystemDefaultDevice() else {
             throw XCTSkip("Metal device unavailable")
@@ -377,7 +422,8 @@ final class MetalRealisticPreviewPassTests: XCTestCase {
             width: 16,
             height: 16,
             device: device,
-            library: library
+            library: library,
+            waitForMaterialTextureAtlas: true
         )
 
         let center = pixels[8 + 8 * 16]
@@ -430,6 +476,13 @@ final class MetalRealisticPreviewPassTests: XCTestCase {
             queue: queue,
             resourceCache: resourceCache
         )
+        XCTAssertTrue(pass.hasPendingRenderResources)
+        try waitForMaterialTextureAtlas(
+            pass: pass,
+            snapshot: firstSnapshot,
+            queue: queue,
+            resourceCache: resourceCache
+        )
         XCTAssertEqual(pass.materialTextureAtlasRebuildCount, 1)
 
         material.roughness = 0.85
@@ -450,6 +503,57 @@ final class MetalRealisticPreviewPassTests: XCTestCase {
             resourceCache: resourceCache
         )
         XCTAssertEqual(pass.materialTextureAtlasRebuildCount, 1)
+    }
+
+    @MainActor
+    func testTextureAtlasClearsStaleAsyncBuildBeforeReschedulingSameReferences() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            throw XCTSkip("Metal device unavailable")
+        }
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("AtomicTextureAtlasStaleBuildTests", isDirectory: true)
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let firstURL = directory.appendingPathComponent("first.png")
+        let secondURL = directory.appendingPathComponent("second.png")
+        try writeRGBA8PNG(
+            to: firstURL,
+            width: 2,
+            height: 2,
+            pixels: [
+                255, 0, 0, 255, 255, 0, 0, 255,
+                255, 0, 0, 255, 255, 0, 0, 255
+            ]
+        )
+        try writeRGBA8PNG(
+            to: secondURL,
+            width: 2,
+            height: 2,
+            pixels: [
+                0, 255, 0, 255, 0, 255, 0, 255,
+                0, 255, 0, 255, 0, 255, 0, 255
+            ]
+        )
+
+        let firstReference = TextureReference.file(firstURL, colorEncoding: .linear)
+        let secondReference = TextureReference.file(secondURL, colorEncoding: .linear)
+        let atlas = MetalRealisticPreviewTextureAtlas(device: device)
+        XCTAssertNotNil(atlas.frame(for: [secondReference], allowsSynchronousBuild: true))
+        XCTAssertTrue(atlas.isReady(for: [secondReference]))
+
+        XCTAssertNotNil(atlas.frame(for: [firstReference]))
+        XCTAssertTrue(atlas.hasScheduledBuild)
+        XCTAssertTrue(atlas.hasPendingBuild)
+        XCTAssertNotNil(atlas.frame(for: [secondReference]))
+        XCTAssertTrue(atlas.isReady(for: [secondReference]))
+        XCTAssertFalse(atlas.hasPendingBuild)
+        try waitForTextureAtlasScheduledBuildToDrain(atlas)
+        XCTAssertFalse(atlas.isReady(for: [firstReference]))
+
+        XCTAssertNotNil(atlas.frame(for: [firstReference]))
+        XCTAssertTrue(atlas.hasPendingBuild)
+        try waitForTextureAtlasReady(atlas, references: [firstReference])
+        XCTAssertTrue(atlas.isReady(for: [firstReference]))
     }
 
     func testRealisticPreviewShaderUsesTextureAtlasInsteadOfStaticTextureArray() throws {
@@ -631,62 +735,79 @@ final class MetalRealisticPreviewPassTests: XCTestCase {
         width: Int,
         height: Int,
         device: MTLDevice,
-        library: MTLLibrary
+        library: MTLLibrary,
+        waitForMaterialTextureAtlas: Bool = false
     ) throws -> [SIMD4<Float>] {
         let queue = try XCTUnwrap(device.makeCommandQueue())
-        let commandBuffer = try XCTUnwrap(queue.makeCommandBuffer())
         let pass = MetalRealisticPreviewPass(device: device, maximumDimension: max(width, height), frameSlotCount: 1)
         try pass.configure(library: library)
         let resourceCache = MetalResourceCache(device: device)
-        var stats = RendererStats()
-        let frame: MetalRealisticPreviewFrame?
-        switch backend {
-        case .gpuCompute:
-            frame = pass.render(
-                snapshot: snapshot,
-                requestedWidth: width,
-                requestedHeight: height,
-                exposure: 0,
-                toneMappingMode: .none,
-                frameSlot: 0,
-                commandBuffer: commandBuffer,
-                resourceCache: resourceCache,
-                stats: &stats
+        let builder = MetalRTAccelerationStructureBuilder(device: device)
+        let maximumAttempts = waitForMaterialTextureAtlas ? 20 : 1
+        var latestPixels: [SIMD4<Float>] = []
+
+        for _ in 0..<maximumAttempts {
+            let wasAtlasReadyBeforeRender = pass.isMaterialTextureAtlasReady
+            let commandBuffer = try XCTUnwrap(queue.makeCommandBuffer())
+            var stats = RendererStats()
+            let frame: MetalRealisticPreviewFrame?
+            switch backend {
+            case .gpuCompute:
+                frame = pass.render(
+                    snapshot: snapshot,
+                    requestedWidth: width,
+                    requestedHeight: height,
+                    exposure: 0,
+                    toneMappingMode: .none,
+                    frameSlot: 0,
+                    commandBuffer: commandBuffer,
+                    resourceCache: resourceCache,
+                    stats: &stats
+                )
+            case .metalRT:
+                let accelerationFrame = try XCTUnwrap(
+                    builder.makeFrame(snapshot: snapshot, commandBuffer: commandBuffer),
+                    "Metal RT acceleration frame should build for the parity scene"
+                )
+                frame = pass.renderMetalRT(
+                    snapshot: snapshot,
+                    requestedWidth: width,
+                    requestedHeight: height,
+                    exposure: 0,
+                    toneMappingMode: .none,
+                    frameSlot: 0,
+                    commandBuffer: commandBuffer,
+                    resourceCache: resourceCache,
+                    accelerationFrame: accelerationFrame,
+                    stats: &stats
+                )
+            }
+
+            let resolvedFrame = try XCTUnwrap(frame)
+            XCTAssertEqual(resolvedFrame.width, width)
+            XCTAssertEqual(resolvedFrame.height, height)
+            let readbackBuffer = try makeReadbackBuffer(for: resolvedFrame.texture, device: device)
+            encodeReadback(from: resolvedFrame.texture, into: readbackBuffer, commandBuffer: commandBuffer)
+            commandBuffer.commit()
+            commandBuffer.waitUntilCompleted()
+            XCTAssertEqual(commandBuffer.status, .completed)
+            XCTAssertNil(commandBuffer.error)
+            latestPixels = unpackRGBA16FloatPixels(
+                from: readbackBuffer,
+                width: resolvedFrame.width,
+                height: resolvedFrame.height
             )
-        case .metalRT:
-            let builder = MetalRTAccelerationStructureBuilder(device: device)
-            let accelerationFrame = try XCTUnwrap(
-                builder.makeFrame(snapshot: snapshot, commandBuffer: commandBuffer),
-                "Metal RT acceleration frame should build for the parity scene"
-            )
-            frame = pass.renderMetalRT(
-                snapshot: snapshot,
-                requestedWidth: width,
-                requestedHeight: height,
-                exposure: 0,
-                toneMappingMode: .none,
-                frameSlot: 0,
-                commandBuffer: commandBuffer,
-                resourceCache: resourceCache,
-                accelerationFrame: accelerationFrame,
-                stats: &stats
-            )
+
+            if !waitForMaterialTextureAtlas || wasAtlasReadyBeforeRender {
+                return latestPixels
+            }
+            RunLoop.current.run(until: Date().addingTimeInterval(0.02))
         }
 
-        let resolvedFrame = try XCTUnwrap(frame)
-        XCTAssertEqual(resolvedFrame.width, width)
-        XCTAssertEqual(resolvedFrame.height, height)
-        let readbackBuffer = try makeReadbackBuffer(for: resolvedFrame.texture, device: device)
-        encodeReadback(from: resolvedFrame.texture, into: readbackBuffer, commandBuffer: commandBuffer)
-        commandBuffer.commit()
-        commandBuffer.waitUntilCompleted()
-        XCTAssertEqual(commandBuffer.status, .completed)
-        XCTAssertNil(commandBuffer.error)
-        return unpackRGBA16FloatPixels(
-            from: readbackBuffer,
-            width: resolvedFrame.width,
-            height: resolvedFrame.height
-        )
+        if waitForMaterialTextureAtlas {
+            XCTAssertTrue(pass.isMaterialTextureAtlasReady, "Material texture atlas did not become ready")
+        }
+        return latestPixels
     }
 
     @MainActor
@@ -716,6 +837,62 @@ final class MetalRealisticPreviewPassTests: XCTestCase {
         commandBuffer.waitUntilCompleted()
         XCTAssertEqual(commandBuffer.status, .completed)
         XCTAssertNil(commandBuffer.error)
+    }
+
+    @MainActor
+    private func waitForMaterialTextureAtlas(
+        pass: MetalRealisticPreviewPass,
+        snapshot: SceneRenderSnapshot,
+        queue: MTLCommandQueue,
+        resourceCache: MetalResourceCache,
+        file: StaticString = #filePath,
+        line: UInt = #line
+    ) throws {
+        for _ in 0..<20 {
+            if pass.isMaterialTextureAtlasReady {
+                return
+            }
+            RunLoop.current.run(until: Date().addingTimeInterval(0.02))
+            try renderPreviewFrame(
+                pass: pass,
+                snapshot: snapshot,
+                queue: queue,
+                resourceCache: resourceCache
+            )
+        }
+        XCTFail("Material texture atlas did not become ready", file: file, line: line)
+    }
+
+    @MainActor
+    private func waitForTextureAtlasScheduledBuildToDrain(
+        _ atlas: MetalRealisticPreviewTextureAtlas,
+        file: StaticString = #filePath,
+        line: UInt = #line
+    ) throws {
+        for _ in 0..<20 {
+            if !atlas.hasScheduledBuild {
+                return
+            }
+            RunLoop.current.run(until: Date().addingTimeInterval(0.02))
+        }
+        XCTFail("Texture atlas stale scheduled build did not drain", file: file, line: line)
+    }
+
+    @MainActor
+    private func waitForTextureAtlasReady(
+        _ atlas: MetalRealisticPreviewTextureAtlas,
+        references: [TextureReference],
+        file: StaticString = #filePath,
+        line: UInt = #line
+    ) throws {
+        for _ in 0..<20 {
+            if atlas.isReady(for: references) {
+                return
+            }
+            RunLoop.current.run(until: Date().addingTimeInterval(0.02))
+            _ = atlas.frame(for: references)
+        }
+        XCTFail("Texture atlas did not become ready", file: file, line: line)
     }
 
     private func makeAtomicBaseLibrary(device: MTLDevice) throws -> MTLLibrary {

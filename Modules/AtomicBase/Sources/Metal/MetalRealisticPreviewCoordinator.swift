@@ -46,6 +46,10 @@ final class MetalRealisticPreviewCoordinator {
         metalRTBuilder.memoryByteCount
     }
 
+    var hasPendingRenderResources: Bool {
+        pass.hasPendingRenderResources
+    }
+
     func configure(library: MTLLibrary) throws {
         try pass.configure(library: library)
     }

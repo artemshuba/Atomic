@@ -8,18 +8,19 @@ struct MetalRealisticPreviewTextureAtlasFrame {
     var texture: MTLTexture
     var regionsBuffer: MTLBuffer
     var regionCount: Int
+    var contentRevision: UInt64
 }
 
 @MainActor
 final class MetalRealisticPreviewTextureAtlas {
-    private struct SourceImage {
+    private struct SourceImage: Sendable {
         var sourceIndex: Int
         var width: Int
         var height: Int
         var pixels: [Float16]
     }
 
-    private struct Placement {
+    private struct Placement: Sendable {
         var sourceIndex: Int
         var x: Int
         var y: Int
@@ -27,14 +28,29 @@ final class MetalRealisticPreviewTextureAtlas {
         var height: Int
     }
 
-    private static let borderPixels = 1
-    private static let maxAtlasDimension = 16_384
+    private struct PackedAtlas: Sendable {
+        var width: Int
+        var height: Int
+        var pixels: [Float16]
+        var regions: [GPURealisticPreviewTextureRegion]
+    }
+
+    private nonisolated static let borderPixels = 1
+    private nonisolated static let maxAtlasDimension = 16_384
 
     private let device: MTLDevice
+    private let buildQueue = DispatchQueue(label: "Atomic.MetalRealisticPreviewTextureAtlas", qos: .userInitiated)
+    private var requestedReferencesKey: [TextureReference] = []
+    private var pendingReferencesKey: [TextureReference]?
+    private var buildGeneration: UInt64 = 0
     private var referencesKey: [TextureReference]?
     private var texture: MTLTexture?
     private var regionsBuffer: MTLBuffer?
     private var regionCount = 0
+    private var contentRevision: UInt64 = 0
+    private var fallbackTexture: MTLTexture?
+    private var fallbackRegionsBuffer: MTLBuffer?
+    private var fallbackRegionCount = -1
     private(set) var rebuildCount = 0
 
     init(device: MTLDevice) {
@@ -45,46 +61,171 @@ final class MetalRealisticPreviewTextureAtlas {
         (texture?.allocatedSize ?? 0) + (regionsBuffer?.length ?? 0)
     }
 
+    var hasPendingBuild: Bool {
+        pendingReferencesKey == requestedReferencesKey
+    }
+
+    var hasScheduledBuild: Bool {
+        pendingReferencesKey != nil
+    }
+
+    func isReady(for references: [TextureReference]) -> Bool {
+        referencesKey == references && texture != nil && regionsBuffer != nil
+    }
+
     func reset() {
+        buildGeneration &+= 1
+        requestedReferencesKey = []
+        pendingReferencesKey = nil
         referencesKey = nil
         texture = nil
         regionsBuffer = nil
         regionCount = 0
+        contentRevision = 0
+        fallbackTexture = nil
+        fallbackRegionsBuffer = nil
+        fallbackRegionCount = -1
         rebuildCount = 0
     }
 
-    func frame(for references: [TextureReference]) -> MetalRealisticPreviewTextureAtlasFrame? {
-        if referencesKey != references || texture == nil || regionsBuffer == nil {
-            rebuild(for: references)
+    func frame(
+        for references: [TextureReference],
+        allowsSynchronousBuild: Bool = false
+    ) -> MetalRealisticPreviewTextureAtlasFrame? {
+        requestedReferencesKey = references
+        if referencesKey == references,
+           let texture,
+           let regionsBuffer {
+            return MetalRealisticPreviewTextureAtlasFrame(
+                texture: texture,
+                regionsBuffer: regionsBuffer,
+                regionCount: regionCount,
+                contentRevision: contentRevision
+            )
         }
 
-        guard let texture, let regionsBuffer else { return nil }
-        return MetalRealisticPreviewTextureAtlasFrame(
-            texture: texture,
-            regionsBuffer: regionsBuffer,
-            regionCount: regionCount
-        )
+        if references.isEmpty {
+            if pendingReferencesKey != nil {
+                buildGeneration &+= 1
+                pendingReferencesKey = nil
+            }
+            return fallbackFrame(referenceCount: 0)
+        }
+
+        if allowsSynchronousBuild {
+            buildSynchronously(for: references)
+            if referencesKey == references,
+               let texture,
+               let regionsBuffer {
+                return MetalRealisticPreviewTextureAtlasFrame(
+                    texture: texture,
+                    regionsBuffer: regionsBuffer,
+                    regionCount: regionCount,
+                    contentRevision: contentRevision
+                )
+            }
+            return fallbackFrame(referenceCount: references.count)
+        }
+
+        scheduleBuildIfNeeded(for: references)
+        return fallbackFrame(referenceCount: references.count)
     }
 
-    private func rebuild(for references: [TextureReference]) {
+    private func buildSynchronously(for references: [TextureReference]) {
+        buildGeneration &+= 1
+        pendingReferencesKey = nil
         rebuildCount += 1
+        let atlas = Self.makePackedAtlas(references: references)
+        guard let atlas,
+              let texture = makeAtlasTexture(atlas),
+              let regionsBuffer = makeRegionsBuffer(regions: atlas.regions) else {
+            installFallbackAtlas(for: references)
+            return
+        }
         referencesKey = references
         regionCount = references.count
+        contentRevision &+= 1
+        self.texture = texture
+        self.regionsBuffer = regionsBuffer
+    }
 
-        let images = references.enumerated().compactMap { index, reference in
-            Self.loadImage(reference: reference, sourceIndex: index)
+    private func scheduleBuildIfNeeded(for references: [TextureReference]) {
+        guard pendingReferencesKey != references else { return }
+        buildGeneration &+= 1
+        let generation = buildGeneration
+        pendingReferencesKey = references
+        rebuildCount += 1
+        let buildQueue = buildQueue
+        buildQueue.async { [references, generation, weak self] in
+            let atlas = MetalRealisticPreviewTextureAtlas.makePackedAtlas(references: references)
+            DispatchQueue.main.async {
+                self?.completeBuild(atlas, references: references, generation: generation)
+            }
         }
-        guard !images.isEmpty,
-              let packedAtlas = makeAtlasTexture(images: images, referenceCount: references.count) else {
-            makeFallbackAtlas(referenceCount: references.count)
+    }
+
+    private func completeBuild(
+        _ atlas: PackedAtlas?,
+        references: [TextureReference],
+        generation: UInt64
+    ) {
+        guard generation == buildGeneration,
+              pendingReferencesKey == references else {
+            return
+        }
+        pendingReferencesKey = nil
+        guard requestedReferencesKey == references else {
             return
         }
 
-        texture = packedAtlas.texture
-        regionsBuffer = makeRegionsBuffer(regions: packedAtlas.regions)
+        guard let atlas,
+              let texture = makeAtlasTexture(atlas),
+              let regionsBuffer = makeRegionsBuffer(regions: atlas.regions) else {
+            installFallbackAtlas(for: references)
+            return
+        }
+
+        referencesKey = references
+        regionCount = references.count
+        contentRevision &+= 1
+        self.texture = texture
+        self.regionsBuffer = regionsBuffer
     }
 
-    private func makeFallbackAtlas(referenceCount: Int) {
+    private func fallbackFrame(referenceCount: Int) -> MetalRealisticPreviewTextureAtlasFrame? {
+        if fallbackTexture == nil {
+            fallbackTexture = makeFallbackTexture()
+        }
+        let resolvedRegionCount = max(referenceCount, 1)
+        if fallbackRegionsBuffer == nil || fallbackRegionCount != resolvedRegionCount {
+            fallbackRegionsBuffer = makeRegionsBuffer(
+                regions: Array(repeating: Self.invalidRegion, count: resolvedRegionCount)
+            )
+            fallbackRegionCount = resolvedRegionCount
+        }
+        guard let fallbackTexture, let fallbackRegionsBuffer else { return nil }
+        return MetalRealisticPreviewTextureAtlasFrame(
+            texture: fallbackTexture,
+            regionsBuffer: fallbackRegionsBuffer,
+            regionCount: referenceCount,
+            contentRevision: 0
+        )
+    }
+
+    private func installFallbackAtlas(for references: [TextureReference]) {
+        referencesKey = references
+        regionCount = references.count
+        contentRevision &+= 1
+        guard let fallback = fallbackFrame(referenceCount: references.count) else {
+            texture = nil
+            regionsBuffer = nil
+            return
+        }
+        texture = fallback.texture
+        regionsBuffer = fallback.regionsBuffer
+    }
+
+    private func makeFallbackTexture() -> MTLTexture? {
         let descriptor = MTLTextureDescriptor.texture2DDescriptor(
             pixelFormat: .rgba16Float,
             width: 1,
@@ -94,9 +235,7 @@ final class MetalRealisticPreviewTextureAtlas {
         descriptor.usage = [MTLTextureUsage.shaderRead]
         descriptor.storageMode = MTLStorageMode.shared
         guard let fallback = device.makeTexture(descriptor: descriptor) else {
-            texture = nil
-            regionsBuffer = nil
-            return
+            return nil
         }
 
         let pixel: [Float16] = [1, 1, 1, 1]
@@ -108,16 +247,21 @@ final class MetalRealisticPreviewTextureAtlas {
                 bytesPerRow: 4 * MemoryLayout<Float16>.stride
             )
         }
-        texture = fallback
-        regionsBuffer = makeRegionsBuffer(
-            regions: Array(repeating: Self.invalidRegion, count: max(referenceCount, 1))
-        )
+        return fallback
     }
 
-    private func makeAtlasTexture(
+    private nonisolated static func makePackedAtlas(references: [TextureReference]) -> PackedAtlas? {
+        let images = references.enumerated().compactMap { index, reference in
+            Self.loadImage(reference: reference, sourceIndex: index)
+        }
+        guard !images.isEmpty else { return nil }
+        return makePackedAtlas(images: images, referenceCount: references.count)
+    }
+
+    private nonisolated static func makePackedAtlas(
         images: [SourceImage],
         referenceCount: Int
-    ) -> (texture: MTLTexture, regions: [GPURealisticPreviewTextureRegion])? {
+    ) -> PackedAtlas? {
         guard let layout = Self.pack(images: images, maxDimension: Self.maxAtlasDimension) else {
             return nil
         }
@@ -149,24 +293,28 @@ final class MetalRealisticPreviewTextureAtlas {
             )
         }
 
+        return PackedAtlas(width: width, height: height, pixels: atlasPixels, regions: regions)
+    }
+
+    private func makeAtlasTexture(_ atlas: PackedAtlas) -> MTLTexture? {
         let descriptor = MTLTextureDescriptor.texture2DDescriptor(
             pixelFormat: .rgba16Float,
-            width: width,
-            height: height,
+            width: atlas.width,
+            height: atlas.height,
             mipmapped: false
         )
         descriptor.usage = [MTLTextureUsage.shaderRead]
         descriptor.storageMode = MTLStorageMode.shared
         guard let texture = device.makeTexture(descriptor: descriptor) else { return nil }
-        atlasPixels.withUnsafeBytes { raw in
+        atlas.pixels.withUnsafeBytes { raw in
             texture.replace(
-                region: MTLRegionMake2D(0, 0, width, height),
+                region: MTLRegionMake2D(0, 0, atlas.width, atlas.height),
                 mipmapLevel: 0,
                 withBytes: raw.baseAddress!,
-                bytesPerRow: width * 4 * MemoryLayout<Float16>.stride
+                bytesPerRow: atlas.width * 4 * MemoryLayout<Float16>.stride
             )
         }
-        return (texture, regions)
+        return texture
     }
 
     private func makeRegionsBuffer(regions: [GPURealisticPreviewTextureRegion]) -> MTLBuffer? {
@@ -176,14 +324,14 @@ final class MetalRealisticPreviewTextureAtlas {
         }
     }
 
-    private static var invalidRegion: GPURealisticPreviewTextureRegion {
+    private nonisolated static var invalidRegion: GPURealisticPreviewTextureRegion {
         GPURealisticPreviewTextureRegion(
             originAndScale: SIMD4<Float>(0, 0, 0, 0),
             texelSizeAndFlags: SIMD4<Float>(0, 0, 0, 0)
         )
     }
 
-    private static func loadImage(reference: TextureReference, sourceIndex: Int) -> SourceImage? {
+    private nonisolated static func loadImage(reference: TextureReference, sourceIndex: Int) -> SourceImage? {
         guard let source = CGImageSourceCreateWithURL(reference.url as CFURL, nil),
               let cgImage = CGImageSourceCreateImageAtIndex(source, 0, nil),
               cgImage.width > 0,
@@ -235,7 +383,7 @@ final class MetalRealisticPreviewTextureAtlas {
         return SourceImage(sourceIndex: sourceIndex, width: width, height: height, pixels: pixels)
     }
 
-    private static func pack(
+    private nonisolated static func pack(
         images: [SourceImage],
         maxDimension: Int
     ) -> (width: Int, height: Int, placements: [Placement])? {
@@ -263,7 +411,7 @@ final class MetalRealisticPreviewTextureAtlas {
         return nil
     }
 
-    private static func pack(
+    private nonisolated static func pack(
         sortedImages: [SourceImage],
         atlasWidth: Int,
         maxDimension: Int
@@ -301,7 +449,7 @@ final class MetalRealisticPreviewTextureAtlas {
         return (atlasWidth, atlasHeight, placements)
     }
 
-    private static func copy(
+    private nonisolated static func copy(
         image: SourceImage,
         into atlasPixels: inout [Float16],
         atlasWidth: Int,
@@ -323,7 +471,7 @@ final class MetalRealisticPreviewTextureAtlas {
         }
     }
 
-    private static func nextPowerOfTwo(_ value: Int) -> Int {
+    private nonisolated static func nextPowerOfTwo(_ value: Int) -> Int {
         var result = 1
         while result < value {
             result <<= 1
@@ -331,7 +479,7 @@ final class MetalRealisticPreviewTextureAtlas {
         return result
     }
 
-    private static func clampedFinite(_ value: Float) -> Float {
+    private nonisolated static func clampedFinite(_ value: Float) -> Float {
         guard value.isFinite else { return 1 }
         return min(max(value, 0), 65504)
     }

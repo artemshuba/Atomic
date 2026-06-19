@@ -113,6 +113,22 @@ final class RenderLoopTests: XCTestCase {
     }
 
     @MainActor
+    func testPendingRendererResourcesRequestContinuousRenderingAfterTick() throws {
+        let renderer = try RenderLoopSpyRenderer()
+        renderer.hasPendingRenderResources = true
+        let renderLoop = RenderLoop(renderer: renderer)
+        renderLoop.setScene(Scene())
+        var requestedDurations: [TimeInterval] = []
+        renderLoop.continuousRenderingRequestHandler = { duration in
+            requestedDurations.append(duration)
+        }
+
+        renderLoop.tick(1.0 / 60.0)
+
+        XCTAssertEqual(requestedDurations, [RenderLoop.defaultContinuousRenderDuration])
+    }
+
+    @MainActor
     func testRenderCameraOverrideRendersAndUpdatesOutsideSceneGraph() throws {
         let renderer = try RenderLoopSpyRenderer()
         let renderLoop = RenderLoop(renderer: renderer)
@@ -166,6 +182,7 @@ final class RenderLoopTests: XCTestCase {
 private final class RenderLoopSpyRenderer: Renderer {
     let device: MTLDevice
     var isWireframeModeEnabled = false
+    var hasPendingRenderResources = false
     private(set) var clearResourceCacheCallCount = 0
     private(set) var renderedScenes: [Scene] = []
     private(set) var renderedCameraOverrides: [Node?] = []

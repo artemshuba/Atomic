@@ -93,6 +93,9 @@ public final class MetalRenderer: @MainActor Renderer {
     }
     public var collectsDetailedStats = false
     public private(set) var stats = RendererStats()
+    public var hasPendingRenderResources: Bool {
+        renderMode == .realisticPreview && realisticPreviewCoordinator.hasPendingRenderResources
+    }
     nonisolated static let maxShaderLights = 8
     private static let maxLights = maxShaderLights
 
