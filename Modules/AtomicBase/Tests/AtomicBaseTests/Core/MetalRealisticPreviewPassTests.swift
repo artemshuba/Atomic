@@ -677,35 +677,80 @@ final class MetalRealisticPreviewPassTests: XCTestCase {
     }
 
     @MainActor
-    func testCPUPreviewCenterTracksGPUComputeBaseline() throws {
-        guard let device = MTLCreateSystemDefaultDevice() else {
-            throw XCTSkip("Metal device unavailable")
-        }
-
-        let snapshot = try makePreviewParitySnapshot()
-        let size = 32
-        let gpuPixels = try renderPreviewPixels(
-            backend: .gpuCompute,
-            snapshot: snapshot,
-            width: size,
-            height: size,
-            device: device,
-            library: try makeAtomicBaseLibrary(device: device)
-        )
-        let cpuImage = FirstHitPreviewRenderer(maximumDimension: size).render(
-            snapshot: snapshot,
-            requestedWidth: size,
-            requestedHeight: size
+    func testCPUPreviewTracksGPUComputeForBasicBaseline() throws {
+        let result = try assertCPUPreviewTracksGPUCompute(
+            snapshot: try makePreviewParitySnapshot(),
+            size: 32,
+            meanTolerance: 0.08,
+            maximumTolerance: 0.45
         )
 
-        let centerIndex = (size / 2) + (size / 2) * size
-        let gpuCenter = gpuPixels[centerIndex]
-        let cpuCenter = linearPixel(in: cpuImage, x: size / 2, y: size / 2)
-        let difference = abs(gpuCenter.x - cpuCenter.x)
-            + abs(gpuCenter.y - cpuCenter.y)
-            + abs(gpuCenter.z - cpuCenter.z)
+        XCTAssertGreaterThan(maximumLuminance(result.gpuPixels), 0.05)
+        XCTAssertGreaterThan(maximumLuminance(result.cpuPixels), 0.05)
+    }
 
-        XCTAssertLessThan(difference, 0.35)
+    @MainActor
+    func testCPUPreviewTracksGPUComputeForMultiObjectBaseline() throws {
+        let result = try assertCPUPreviewTracksGPUCompute(
+            snapshot: try makeMultiObjectMetalRTBaselineSnapshot(),
+            size: 40,
+            meanTolerance: 0.12,
+            maximumTolerance: 0.80
+        )
+
+        XCTAssertGreaterThan(maximumLuminance(result.gpuPixels), 0.08)
+        XCTAssertGreaterThan(maximumLuminance(result.cpuPixels), 0.08)
+        XCTAssertGreaterThan(backgroundCoverage(in: result.gpuPixels), 0.10)
+    }
+
+    @MainActor
+    func testCPUPreviewTracksGPUComputeForSpotLightBaseline() throws {
+        let result = try assertCPUPreviewTracksGPUCompute(
+            snapshot: try makeSpotLightMetalRTBaselineSnapshot(),
+            size: 36,
+            meanTolerance: 0.12,
+            maximumTolerance: 0.90
+        )
+
+        XCTAssertGreaterThan(maximumLuminance(result.gpuPixels), 0.06)
+        XCTAssertGreaterThan(maximumLuminance(result.cpuPixels), 0.06)
+        XCTAssertGreaterThan(backgroundCoverage(in: result.gpuPixels), 0.20)
+    }
+
+    @MainActor
+    func testCPUPreviewTracksGPUComputeForTextureAtlasBaseline() throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("AtomicCPUTextureParityTests", isDirectory: true)
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let textureURL = directory.appendingPathComponent("material.png")
+        try writeRGBA8PNG(
+            to: textureURL,
+            width: 2,
+            height: 2,
+            pixels: [
+                210, 70, 25, 255, 210, 70, 25, 255,
+                210, 70, 25, 255, 210, 70, 25, 255
+            ]
+        )
+
+        let result = try assertCPUPreviewTracksGPUCompute(
+            snapshot: try makeUnlitTexturedSnapshot(
+                textureReference: TextureReference.file(textureURL, colorEncoding: .linear)
+            ),
+            size: 32,
+            meanTolerance: 0.04,
+            maximumTolerance: 0.35,
+            waitForMaterialTextureAtlas: true
+        )
+
+        let centerIndex = (32 / 2) + (32 / 2) * 32
+        let gpuCenter = result.gpuPixels[centerIndex]
+        let cpuCenter = result.cpuPixels[centerIndex]
+        XCTAssertGreaterThan(gpuCenter.x, 0.45)
+        XCTAssertGreaterThan(cpuCenter.x, 0.45)
+        XCTAssertLessThan(gpuCenter.y, gpuCenter.x)
+        XCTAssertLessThan(cpuCenter.y, cpuCenter.x)
     }
 
     @MainActor
@@ -840,6 +885,55 @@ final class MetalRealisticPreviewPassTests: XCTestCase {
         XCTAssertLessThan(maximumDifference, maximumTolerance, file: file, line: line)
 
         return (gpuPixels, metalRTPixels)
+    }
+
+    @MainActor
+    private func assertCPUPreviewTracksGPUCompute(
+        snapshot: SceneRenderSnapshot,
+        size: Int,
+        meanTolerance: Float,
+        maximumTolerance: Float,
+        waitForMaterialTextureAtlas: Bool = false,
+        file: StaticString = #filePath,
+        line: UInt = #line
+    ) throws -> (gpuPixels: [SIMD4<Float>], cpuPixels: [SIMD4<Float>]) {
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            throw XCTSkip("Metal device unavailable")
+        }
+
+        let gpuPixels = try renderPreviewPixels(
+            backend: .gpuCompute,
+            snapshot: snapshot,
+            width: size,
+            height: size,
+            device: device,
+            library: try makeAtomicBaseLibrary(device: device),
+            waitForMaterialTextureAtlas: waitForMaterialTextureAtlas
+        )
+        let cpuImage = FirstHitPreviewRenderer(maximumDimension: size).render(
+            snapshot: snapshot,
+            requestedWidth: size,
+            requestedHeight: size
+        )
+        XCTAssertEqual(cpuImage.width, size, file: file, line: line)
+        XCTAssertEqual(cpuImage.height, size, file: file, line: line)
+        let cpuPixels = linearPixels(in: cpuImage)
+
+        XCTAssertEqual(gpuPixels.count, cpuPixels.count, file: file, line: line)
+        var totalDifference: Float = 0
+        var maximumDifference: Float = 0
+        for (gpuPixel, cpuPixel) in zip(gpuPixels, cpuPixels) {
+            let difference = abs(gpuPixel.x - cpuPixel.x)
+                + abs(gpuPixel.y - cpuPixel.y)
+                + abs(gpuPixel.z - cpuPixel.z)
+            totalDifference += difference
+            maximumDifference = max(maximumDifference, difference)
+        }
+        let meanDifference = totalDifference / Float(max(gpuPixels.count, 1))
+        XCTAssertLessThan(meanDifference, meanTolerance, file: file, line: line)
+        XCTAssertLessThan(maximumDifference, maximumTolerance, file: file, line: line)
+
+        return (gpuPixels, cpuPixels)
     }
 
     @MainActor
@@ -1083,6 +1177,17 @@ final class MetalRealisticPreviewPassTests: XCTestCase {
             decodeSRGB(encoded.z),
             encoded.w
         )
+    }
+
+    private func linearPixels(in image: RenderedImage) -> [SIMD4<Float>] {
+        var pixels: [SIMD4<Float>] = []
+        pixels.reserveCapacity(image.width * image.height)
+        for y in 0..<image.height {
+            for x in 0..<image.width {
+                pixels.append(linearPixel(in: image, x: x, y: y))
+            }
+        }
+        return pixels
     }
 
     private func decodeSRGB(_ value: Float) -> Float {
