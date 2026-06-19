@@ -280,8 +280,10 @@ final class MetalForwardRenderPass {
             }
         }
 
-        let backgroundItems = submission.renderItems.filter { $0.renderLayer == .background }
-        let mainItems = submission.renderItems.filter { $0.renderLayer == .main }
+        let firstMainIndex = submission.renderItems.firstIndex { $0.renderLayer == .main }
+            ?? submission.renderItems.endIndex
+        let backgroundItems = submission.renderItems[..<firstMainIndex]
+        let mainItems = submission.renderItems[firstMainIndex...]
 
         if !backgroundItems.isEmpty {
             encoder.setDepthStencilState(depthState)
@@ -305,7 +307,7 @@ final class MetalForwardRenderPass {
         }
     }
 
-    private func drawRenderItems(_ items: [RenderItem],
+    private func drawRenderItems(_ items: ArraySlice<RenderItem>,
                                  encoder: MTLRenderCommandEncoder,
                                  stats: inout RendererStats) {
         for item in items {

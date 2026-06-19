@@ -227,6 +227,38 @@ final class SceneRenderCollectorTests: XCTestCase {
         XCTAssertEqual(first.renderItems.map(\.renderSortKey), second.renderItems.map(\.renderSortKey))
     }
 
+    @MainActor
+    func testRepeatedCollectClearsReusableBuffersWithoutStaleData() throws {
+        let scene = Scene()
+        let cameraNode = scene.addCamera(position: Vector3(0, 0, 6), lookAt: Vector3(0, 0, 0), fov: 90, far: 20)
+        let camera = try XCTUnwrap(cameraNode.getComponent(CameraComponent.self))
+        let firstMesh = Primitives.cube()
+        let secondMesh = Primitives.cube()
+        let diffuse = TextureReference.file(URL(fileURLWithPath: "/tmp/reused-collector-diffuse.png"), colorEncoding: .sRGB)
+        let firstNode = scene.addMesh(
+            name: "First",
+            mesh: firstMesh,
+            material: TextureMaterial(diffuse: diffuse),
+            position: Vector3(-1, 0, 0)
+        )
+        let collector = SceneRenderCollector()
+
+        let first = collector.collect(scene: scene, camera: camera)
+        firstNode.removeFromParent()
+        scene.addMesh(name: "Second", mesh: secondMesh, position: Vector3(1, 0, 0), castsShadows: false)
+        let second = collector.collect(scene: scene, camera: camera)
+
+        XCTAssertEqual(first.renderItems.map(\.node.name), ["First"])
+        XCTAssertEqual(first.activeMeshIDs, Set([firstMesh.id]))
+        XCTAssertEqual(first.activeTextureReferences, Set([diffuse]))
+        XCTAssertEqual(second.renderItems.map(\.node.name), ["Second"])
+        XCTAssertEqual(second.sceneItems.map(\.mesh.id), [secondMesh.id])
+        XCTAssertEqual(second.shadowItems.map(\.mesh.id), [])
+        XCTAssertEqual(second.activeMeshIDs, Set([secondMesh.id]))
+        XCTAssertEqual(second.activeTextureReferences, [])
+        XCTAssertEqual(second.culledMeshCount, 0)
+    }
+
     func testSceneRenderSubmissionDoesNotUseStringSortKeysOnHotPath() throws {
         let sourceURL = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent()
@@ -240,6 +272,19 @@ final class SceneRenderCollectorTests: XCTestCase {
                 "Per-frame string allocation reintroduced in render-state sorting: \(forbiddenPattern)"
             )
         }
+    }
+
+    func testMetalForwardRenderPassDoesNotAllocateLayerFilterArrays() throws {
+        let sourceURL = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .appendingPathComponent("../../../Sources/Metal/MetalForwardRenderPass.swift")
+            .standardizedFileURL
+        let source = try String(contentsOf: sourceURL, encoding: .utf8)
+
+        XCTAssertFalse(
+            source.contains("renderItems.filter"),
+            "Per-frame layer array filters reintroduced in MetalForwardRenderPass"
+        )
     }
 
     @MainActor

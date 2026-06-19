@@ -210,6 +210,21 @@ public struct SceneRenderSubmission {
         self.sceneVertexCount = sceneVertexCount
         self.sceneTriangleCount = sceneTriangleCount
     }
+
+    mutating func reset(environment: SceneEnvironment, ambientLight: Vector3) {
+        sceneItems.removeAll(keepingCapacity: true)
+        renderItems.removeAll(keepingCapacity: true)
+        shadowItems.removeAll(keepingCapacity: true)
+        lights.removeAll(keepingCapacity: true)
+        activeMeshIDs.removeAll(keepingCapacity: true)
+        activeTextureReferences.removeAll(keepingCapacity: true)
+        self.environment = environment
+        self.ambientLight = ambientLight
+        visitedNodeCount = 0
+        culledMeshCount = 0
+        sceneVertexCount = 0
+        sceneTriangleCount = 0
+    }
 }
 
 @MainActor
@@ -217,6 +232,8 @@ public final class SceneRenderCollector {
     public var maxLights: Int
     public var defaultAmbientLight: Vector3
     public var renderItemSortMode: RenderItemSortMode
+    private var reusableSubmission: SceneRenderSubmission
+    private var traversalStack: [Node]
 
     public init(
         maxLights: Int = 8,
@@ -226,37 +243,40 @@ public final class SceneRenderCollector {
         self.maxLights = max(0, maxLights)
         self.defaultAmbientLight = defaultAmbientLight
         self.renderItemSortMode = renderItemSortMode
+        self.reusableSubmission = SceneRenderSubmission()
+        self.traversalStack = []
     }
 
     public func collect(scene: Scene, camera: CameraComponent) -> SceneRenderSubmission {
         let frustum = Frustum(viewProjectionMatrix: camera.projectionMatrix * camera.viewMatrix)
-        var submission = SceneRenderSubmission(
+        reusableSubmission.reset(
             environment: scene.environment,
             ambientLight: scene.environment.ambientLight ?? defaultAmbientLight
         )
-        var stack: [Node] = [scene.root]
+        traversalStack.removeAll(keepingCapacity: true)
+        traversalStack.append(scene.root)
 
-        while let node = stack.popLast() {
-            submission.visitedNodeCount += 1
+        while let node = traversalStack.popLast() {
+            reusableSubmission.visitedNodeCount += 1
 
             if let meshComponent = node.getComponent(MeshComponent.self) {
-                collectMesh(from: meshComponent, node: node, frustum: frustum, submission: &submission)
+                collectMesh(from: meshComponent, node: node, frustum: frustum, submission: &reusableSubmission)
             }
 
             if let lightComponent = node.getComponent(LightComponent.self) {
-                collectLight(from: lightComponent, node: node, submission: &submission)
+                collectLight(from: lightComponent, node: node, submission: &reusableSubmission)
             }
 
-            stack.append(contentsOf: node.children)
+            traversalStack.append(contentsOf: node.children)
         }
 
-        sortRenderItems(&submission.renderItems)
-        submission.ambientLight = Vector3(
-            min(submission.ambientLight.x, 1.0),
-            min(submission.ambientLight.y, 1.0),
-            min(submission.ambientLight.z, 1.0)
+        sortRenderItems(&reusableSubmission.renderItems)
+        reusableSubmission.ambientLight = Vector3(
+            min(reusableSubmission.ambientLight.x, 1.0),
+            min(reusableSubmission.ambientLight.y, 1.0),
+            min(reusableSubmission.ambientLight.z, 1.0)
         )
-        return submission
+        return reusableSubmission
     }
 
     private func collectMesh(
