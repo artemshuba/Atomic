@@ -134,6 +134,13 @@ struct GPURealisticPreviewBVHNode {
     var data: SIMD4<UInt32>
 }
 
+struct GPURealisticPreviewTextureRegion {
+    /// xy = atlas origin, zw = atlas scale for local wrapped UVs.
+    var originAndScale: SIMD4<Float>
+    /// xy = local texel size for finite-difference normal fallback, zw = reserved.
+    var texelSizeAndFlags: SIMD4<Float>
+}
+
 struct GPURealisticPreviewUniforms {
     var cameraPosition: SIMD4<Float>
     var cameraForward: SIMD4<Float>

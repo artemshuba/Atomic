@@ -72,11 +72,11 @@ public enum RendererUpscalerMode: String, Codable, CaseIterable, Sendable, Equat
 
 /// Quality knobs for the realistic (path-traced) preview path. Values are clamped on init.
 public struct RendererRealisticPreviewSettings: Equatable, Sendable {
-    public static let maximumMaterialTextureBindings = 96
+    public static let maximumMaterialTextureBindings = 4096
 
     /// Blend amount for the normal/depth-aware resolve filter. `0` disables it, `1` keeps full filtering.
     public var denoiseStrength: Float
-    /// Upper bound for material textures bound to the realistic-preview shader table.
+    /// Upper bound for material textures packed into the realistic-preview atlas.
     public var materialTextureBindingLimit: Int
     /// Presentation upscaler for the realistic-preview result.
     public var upscalerMode: RendererUpscalerMode

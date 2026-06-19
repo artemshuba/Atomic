@@ -171,7 +171,7 @@ final class RendererStatsTests: XCTestCase {
         )
         let high = RendererRealisticPreviewSettings(
             denoiseStrength: 2,
-            materialTextureBindingLimit: 1_000
+            materialTextureBindingLimit: 10_000
         )
 
         XCTAssertEqual(low.denoiseStrength, 0)

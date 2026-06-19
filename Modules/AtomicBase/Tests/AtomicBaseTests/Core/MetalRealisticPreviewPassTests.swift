@@ -1,3 +1,6 @@
+import CoreGraphics
+import Foundation
+import ImageIO
 import Metal
 import XCTest
 @testable import AtomicBase
@@ -118,6 +121,43 @@ final class MetalRealisticPreviewPassTests: XCTestCase {
 
         let acceleration = MetalRealisticPreviewPass.packAccelerationStructure(
             from: SceneRenderSnapshot.make(scene: scene, camera: camera)
+        )
+
+        XCTAssertEqual(acceleration.textureReferences.count, textureCount)
+        let diffuseSlots = acceleration.triangles.map { Int($0.textureSlots.x) }
+        XCTAssertEqual(Set(diffuseSlots).count, textureCount)
+        XCTAssertEqual(diffuseSlots.min(), 0)
+        XCTAssertEqual(diffuseSlots.max(), textureCount - 1)
+        XCTAssertFalse(diffuseSlots.contains(-1))
+    }
+
+    @MainActor
+    func testPackAccelerationStructureSupportsMoreThanLegacyStaticTextureTable() throws {
+        let textureCount = 128
+        let scene = Scene(environment: SceneEnvironment(background: .color(Vector3(0, 0, 0), colorEncoding: .linear)))
+        let cameraNode = scene.addCamera(position: Vector3(0, 0, 5), lookAt: Vector3(0, 0, 0), fov: 45, far: 20)
+        let camera = try XCTUnwrap(cameraNode.getComponent(CameraComponent.self))
+        let mesh = Mesh(vertices: [
+            Vertex(position: Vector3(0, 0, 0), color: Vector3(1, 1, 1), uv: Vector2(0, 0)),
+            Vertex(position: Vector3(1, 0, 0), color: Vector3(1, 1, 1), uv: Vector2(1, 0)),
+            Vertex(position: Vector3(0, 1, 0), color: Vector3(1, 1, 1), uv: Vector2(0, 1))
+        ])
+
+        for index in 0..<textureCount {
+            let textureReference = TextureReference.file(
+                URL(fileURLWithPath: "/tmp/atomic-preview-atlas-texture-\(index).png"),
+                colorEncoding: .sRGB
+            )
+            scene.addMesh(
+                name: "Atlas Textured \(index)",
+                mesh: mesh,
+                material: TextureMaterial(diffuse: textureReference)
+            )
+        }
+
+        let acceleration = MetalRealisticPreviewPass.packAccelerationStructure(
+            from: SceneRenderSnapshot.make(scene: scene, camera: camera),
+            materialTextureBindingLimit: textureCount
         )
 
         XCTAssertEqual(acceleration.textureReferences.count, textureCount)
@@ -306,6 +346,58 @@ final class MetalRealisticPreviewPassTests: XCTestCase {
         let center = normalizedPixel(in: image, x: 6, y: 4)
         XCTAssertGreaterThan(center.x + center.y + center.z, 0.05)
         XCTAssertEqual(center.w, 1, accuracy: 0.001)
+    }
+
+    @MainActor
+    func testGPURealisticPreviewSamplesMaterialTextureAtlas() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            throw XCTSkip("Metal device unavailable")
+        }
+        let library = try makeAtomicBaseLibrary(device: device)
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("AtomicTextureAtlasTests", isDirectory: true)
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let textureURL = directory.appendingPathComponent("red.png")
+        try writeRGBA8PNG(
+            to: textureURL,
+            width: 2,
+            height: 2,
+            pixels: [
+                255, 0, 0, 255, 255, 0, 0, 255,
+                255, 0, 0, 255, 255, 0, 0, 255
+            ]
+        )
+
+        let textureReference = TextureReference.file(textureURL, colorEncoding: .linear)
+        let snapshot = try makeUnlitTexturedSnapshot(textureReference: textureReference)
+        let pixels = try renderPreviewPixels(
+            backend: .gpuCompute,
+            snapshot: snapshot,
+            width: 16,
+            height: 16,
+            device: device,
+            library: library
+        )
+
+        let center = pixels[8 + 8 * 16]
+        XCTAssertGreaterThan(center.x, 0.75)
+        XCTAssertLessThan(center.y, 0.08)
+        XCTAssertLessThan(center.z, 0.08)
+    }
+
+    func testRealisticPreviewShaderUsesTextureAtlasInsteadOfStaticTextureArray() throws {
+        let sourceURL = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent("Sources/Metal/RealisticPreview.metal")
+        let source = try String(contentsOf: sourceURL, encoding: .utf8)
+
+        XCTAssertTrue(source.contains("RealisticPreviewTextureRegion"))
+        XCTAssertFalse(source.contains("array<texture2d<float>"))
+        XCTAssertFalse(source.contains("previewMaxMaterialTextures"))
     }
 
     func testMetalRendererRealisticStillImageAttemptsGPUBeforeCPUFallback() throws {
@@ -611,6 +703,35 @@ final class MetalRealisticPreviewPassTests: XCTestCase {
     }
 
     @MainActor
+    private func makeUnlitTexturedSnapshot(textureReference: TextureReference) throws -> SceneRenderSnapshot {
+        let scene = Scene(environment: SceneEnvironment(
+            background: .color(Vector3(0, 0, 0), colorEncoding: .linear),
+            ambientLight: .zero
+        ))
+        let cameraNode = scene.addCamera(position: Vector3(0, 0, 5), lookAt: Vector3(0, 0, 0), fov: 42, far: 20)
+        let camera = try XCTUnwrap(cameraNode.getComponent(CameraComponent.self))
+        let mesh = Mesh(vertices: [
+            Vertex(position: Vector3(-1.1, -0.9, 0), color: Vector3(1, 1, 1), uv: Vector2(0, 0)),
+            Vertex(position: Vector3(1.1, -0.9, 0), color: Vector3(1, 1, 1), uv: Vector2(1, 0)),
+            Vertex(position: Vector3(-1.1, 0.9, 0), color: Vector3(1, 1, 1), uv: Vector2(0, 1)),
+            Vertex(position: Vector3(1.1, -0.9, 0), color: Vector3(1, 1, 1), uv: Vector2(1, 0)),
+            Vertex(position: Vector3(1.1, 0.9, 0), color: Vector3(1, 1, 1), uv: Vector2(1, 1)),
+            Vertex(position: Vector3(-1.1, 0.9, 0), color: Vector3(1, 1, 1), uv: Vector2(0, 1))
+        ])
+        scene.addMesh(
+            name: "Atlas Textured Surface",
+            mesh: mesh,
+            material: TextureMaterial(
+                color: Vector3(1, 1, 1),
+                colorEncoding: .linear,
+                diffuse: textureReference,
+                lightingEnabled: false
+            )
+        )
+        return SceneRenderSnapshot.make(scene: scene, camera: camera)
+    }
+
+    @MainActor
     private func makePreviewParitySnapshot() throws -> SceneRenderSnapshot {
         let scene = Scene(environment: SceneEnvironment(
             background: .color(Vector3(0.02, 0.025, 0.03), colorEncoding: .linear),
@@ -648,6 +769,36 @@ final class MetalRealisticPreviewPassTests: XCTestCase {
             position: Vector3(0.15, 0.2, 3.0)
         )
         return SceneRenderSnapshot.make(scene: scene, camera: camera)
+    }
+
+    private func writeRGBA8PNG(to url: URL, width: Int, height: Int, pixels: [UInt8]) throws {
+        XCTAssertEqual(pixels.count, width * height * 4)
+        let colorSpace = try XCTUnwrap(CGColorSpace(name: CGColorSpace.sRGB))
+        let data = Data(pixels)
+        let provider = try XCTUnwrap(CGDataProvider(data: data as CFData))
+        let bitmapInfo = CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue)
+            .union(CGBitmapInfo(rawValue: CGImageByteOrderInfo.order32Big.rawValue))
+        let image = try XCTUnwrap(CGImage(
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bitsPerPixel: 32,
+            bytesPerRow: width * 4,
+            space: colorSpace,
+            bitmapInfo: bitmapInfo,
+            provider: provider,
+            decode: nil,
+            shouldInterpolate: false,
+            intent: .defaultIntent
+        ))
+        let destination = try XCTUnwrap(CGImageDestinationCreateWithURL(
+            url as CFURL,
+            "public.png" as CFString,
+            1,
+            nil
+        ))
+        CGImageDestinationAddImage(destination, image, nil)
+        XCTAssertTrue(CGImageDestinationFinalize(destination))
     }
 
     @MainActor

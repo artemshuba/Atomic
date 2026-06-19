@@ -40,8 +40,6 @@ private struct MetalRTPrimitiveMapKey: Equatable {
 
 @MainActor
 final class MetalRealisticPreviewPass {
-    static let maxMaterialTextures = 96
-
     private let device: MTLDevice
     private var maximumDimension: Int
     private var pipeline: MTLComputePipelineState?
@@ -65,9 +63,7 @@ final class MetalRealisticPreviewPass {
     private var lightsBuffer: MTLBuffer?
     private var lightsBufferKey: [RenderLight]?
     private var textureReferences: [TextureReference] = []
-    private var materialTextures: [MTLTexture?] = []
-    private var materialTextureReferencesKey: [TextureReference]?
-    private var fallbackMaterialTexture: MTLTexture?
+    private let materialTextureAtlas: MetalRealisticPreviewTextureAtlas
     private var materialSamplerState: MTLSamplerState?
     private var qualitySettings: RendererRealisticPreviewSettings
 
@@ -81,6 +77,7 @@ final class MetalRealisticPreviewPass {
         self.maximumDimension = max(32, maximumDimension)
         self.outputTextures = Array(repeating: nil, count: max(1, frameSlotCount))
         self.qualitySettings = qualitySettings.sanitized()
+        self.materialTextureAtlas = MetalRealisticPreviewTextureAtlas(device: device)
     }
 
     var configuredMaximumDimension: Int { maximumDimension }
@@ -120,8 +117,7 @@ final class MetalRealisticPreviewPass {
         qualitySettings = sanitizedSettings
         if didChangeTextureBindingLimit {
             triangleBufferKey = nil
-            materialTextures = Array(repeating: nil, count: Self.maxMaterialTextures)
-            materialTextureReferencesKey = nil
+            materialTextureAtlas.reset()
             accumulationKey = nil
             accumulationSampleCount = 0
         }
@@ -146,9 +142,7 @@ final class MetalRealisticPreviewPass {
         lightsBuffer = nil
         lightsBufferKey = nil
         textureReferences = []
-        materialTextures = []
-        materialTextureReferencesKey = nil
-        fallbackMaterialTexture = nil
+        materialTextureAtlas.reset()
     }
 
     private func resetSizeDependentTextures() {
@@ -166,7 +160,7 @@ final class MetalRealisticPreviewPass {
             realisticPreviewAccumulationTextureByteCount: accumulationTextures.reduce(0) { $0 + ($1?.allocatedSize ?? 0) },
             realisticPreviewAccelerationBufferByteCount: (triangleBuffer?.allocatedSize ?? 0) + (nodeBuffer?.allocatedSize ?? 0),
             realisticPreviewLightBufferByteCount: lightsBuffer?.allocatedSize ?? 0,
-            realisticPreviewFallbackTextureByteCount: fallbackMaterialTexture?.allocatedSize ?? 0
+            realisticPreviewFallbackTextureByteCount: materialTextureAtlas.memoryByteCount
         )
     }
 
@@ -263,7 +257,11 @@ final class MetalRealisticPreviewPass {
         }
 
         updateTrianglesIfNeeded(snapshot: snapshot)
-        updateMaterialTextures(resourceCache: resourceCache, stats: &stats)
+        _ = resourceCache
+        if materialSamplerState == nil {
+            materialSamplerState = makeMaterialSamplerState()
+        }
+        guard let textureAtlasFrame = materialTextureAtlas.frame(for: textureReferences) else { return nil }
         updateLights(snapshot.lights)
         let primitiveMapBuffer: MTLBuffer?
         if let metalRTAccelerationFrame {
@@ -296,7 +294,8 @@ final class MetalRealisticPreviewPass {
             height: size.height,
             exposure: exposure,
             toneMappingMode: toneMappingMode,
-            sampleIndex: sampleIndex
+            sampleIndex: sampleIndex,
+            materialTextureRegionCount: textureAtlasFrame.regionCount
         )
 
         guard let encoder = commandBuffer.makeComputeCommandEncoder() else { return nil }
@@ -313,7 +312,8 @@ final class MetalRealisticPreviewPass {
             encoder.setBuffer(primitiveMapBuffer, offset: 0, index: 5)
             encoder.setAccelerationStructure(metalRTAccelerationFrame.topLevelAccelerationStructure, bufferIndex: 6)
         }
-        encoder.setTextures(materialTextures, range: 3..<(3 + Self.maxMaterialTextures))
+        encoder.setTexture(textureAtlasFrame.texture, index: 3)
+        encoder.setBuffer(textureAtlasFrame.regionsBuffer, offset: 0, index: 7)
         if let materialSamplerState {
             encoder.setSamplerState(materialSamplerState, index: 0)
         }
@@ -460,8 +460,7 @@ final class MetalRealisticPreviewPass {
         )
         triangleCount = gpuAcceleration.triangleCount
         textureReferences = gpuAcceleration.textureReferences
-        materialTextures = Array(repeating: nil, count: Self.maxMaterialTextures)
-        materialTextureReferencesKey = nil
+        materialTextureAtlas.reset()
         triangleBufferKey = triangleKey
         triangleBuffer = makeBuffer(from: gpuAcceleration.triangles.isEmpty ? [GPURealisticPreviewTriangle.empty] : gpuAcceleration.triangles)
     }
@@ -508,55 +507,13 @@ final class MetalRealisticPreviewPass {
         lightsBuffer = makeBuffer(from: gpuLights)
     }
 
-    private func updateMaterialTextures(resourceCache: MetalResourceCache, stats: inout RendererStats) {
-        let previousFallback = fallbackMaterialTexture
-        let fallback = previousFallback ?? makeFallbackMaterialTexture()
-        fallbackMaterialTexture = fallback
-        if materialSamplerState == nil {
-            materialSamplerState = makeMaterialSamplerState()
-        }
-        let didCreateFallback = previousFallback == nil && fallback != nil
-        guard didCreateFallback
-                || materialTextureReferencesKey != textureReferences
-                || materialTextures.count != Self.maxMaterialTextures else {
-            return
-        }
-
-        var textures = Array(repeating: fallback, count: Self.maxMaterialTextures)
-        for (index, reference) in textureReferences.prefix(Self.maxMaterialTextures).enumerated() {
-            textures[index] = resourceCache.resolveTexture(reference, stats: &stats) ?? fallback
-        }
-        materialTextures = textures
-        materialTextureReferencesKey = textureReferences
-    }
-
-    private func makeFallbackMaterialTexture() -> MTLTexture? {
-        let descriptor = MTLTextureDescriptor.texture2DDescriptor(
-            pixelFormat: .rgba8Unorm,
-            width: 1,
-            height: 1,
-            mipmapped: false
-        )
-        descriptor.usage = [.shaderRead]
-        descriptor.storageMode = .shared
-        guard let texture = device.makeTexture(descriptor: descriptor) else { return nil }
-        var pixel: [UInt8] = [255, 255, 255, 255]
-        texture.replace(
-            region: MTLRegionMake2D(0, 0, 1, 1),
-            mipmapLevel: 0,
-            withBytes: &pixel,
-            bytesPerRow: 4
-        )
-        return texture
-    }
-
     private func makeMaterialSamplerState() -> MTLSamplerState? {
         let descriptor = MTLSamplerDescriptor()
         descriptor.minFilter = .linear
         descriptor.magFilter = .linear
         descriptor.mipFilter = .linear
-        descriptor.sAddressMode = .repeat
-        descriptor.tAddressMode = .repeat
+        descriptor.sAddressMode = .clampToEdge
+        descriptor.tAddressMode = .clampToEdge
         return device.makeSamplerState(descriptor: descriptor)
     }
 
@@ -573,7 +530,8 @@ final class MetalRealisticPreviewPass {
         height: Int,
         exposure: Float,
         toneMappingMode: RendererToneMappingMode,
-        sampleIndex: UInt32
+        sampleIndex: UInt32,
+        materialTextureRegionCount: Int
     ) -> GPURealisticPreviewUniforms {
         let camera = snapshot.camera
         let background = Self.backgroundUniforms(for: snapshot.environment.background)
@@ -605,7 +563,12 @@ final class MetalRealisticPreviewPass {
                 0
             ),
             acceleration: SIMD4<UInt32>(UInt32(nodeCount), rootNodeIndex, 0, 0),
-            accumulation: SIMD4<UInt32>(sampleIndex, 0, 0, 0)
+            accumulation: SIMD4<UInt32>(
+                sampleIndex,
+                UInt32(clamping: materialTextureRegionCount),
+                0,
+                0
+            )
         )
     }
 
@@ -903,8 +866,7 @@ final class MetalRealisticPreviewPass {
 
     private static func textureSlot(for reference: TextureReference?, in slotsByReference: [TextureReference: Float]) -> Float {
         guard let reference,
-              let slot = slotsByReference[reference],
-              slot < Float(Self.maxMaterialTextures) else {
+              let slot = slotsByReference[reference] else {
             return -1
         }
         return slot

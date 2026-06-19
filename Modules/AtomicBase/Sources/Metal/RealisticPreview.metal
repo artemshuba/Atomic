@@ -8,7 +8,6 @@ using namespace raytracing;
 
 constant uint previewToneMappingReinhard = 1;
 constant uint previewToneMappingACESApproximation = 2;
-constant uint previewMaxMaterialTextures = 96;
 
 // Packed triangle record uploaded from `SceneRenderSnapshot`. Fields are float4-aligned to keep
 // Swift/Metal layout predictable and to make future Metal RT / compute backends share one source
@@ -38,6 +37,11 @@ struct RealisticPreviewLight {
     float4 directionAndRange;
     float4 colorAndIntensity;
     float4 shadowData;
+};
+
+struct RealisticPreviewTextureRegion {
+    float4 originAndScale;
+    float4 texelSizeAndFlags;
 };
 
 struct RealisticPreviewUniforms {
@@ -448,26 +452,30 @@ struct PreviewMaterialSample {
     float3 normal;
 };
 
-static bool preview_valid_texture_slot(float slot) {
+static bool preview_valid_texture_slot(float slot, uint textureRegionCount) {
     int index = int(round(slot));
-    return index >= 0 && index < int(previewMaxMaterialTextures);
+    return index >= 0 && index < int(textureRegionCount);
 }
 
-static float3 preview_sample_texture(array<texture2d<float>, previewMaxMaterialTextures> materialTextures,
+static float3 preview_sample_texture(texture2d<float> materialTextureAtlas,
+                                     constant RealisticPreviewTextureRegion* materialTextureRegions,
+                                     uint materialTextureRegionCount,
                                      sampler materialSampler,
                                      float slot,
                                      float2 uv,
                                      float3 fallback) {
     int textureIndex = int(round(slot));
-    if (textureIndex < 0 || textureIndex >= int(previewMaxMaterialTextures)) {
+    if (textureIndex < 0 || textureIndex >= int(materialTextureRegionCount)) {
         return fallback;
     }
 
-    texture2d<float> texture = materialTextures[textureIndex];
-    if (texture.get_width() == 0 || texture.get_height() == 0) {
+    RealisticPreviewTextureRegion region = materialTextureRegions[textureIndex];
+    if (region.originAndScale.z <= 0.0 || region.originAndScale.w <= 0.0) {
         return fallback;
     }
-    return texture.sample(materialSampler, fract(uv)).rgb;
+
+    float2 atlasUV = region.originAndScale.xy + fract(uv) * region.originAndScale.zw;
+    return materialTextureAtlas.sample(materialSampler, atlasUV).rgb;
 }
 
 struct PreviewTangentFrame {
@@ -477,11 +485,15 @@ struct PreviewTangentFrame {
 };
 
 static float3 preview_base_color(PreviewHit hit,
-                                 array<texture2d<float>, previewMaxMaterialTextures> materialTextures,
+                                 texture2d<float> materialTextureAtlas,
+                                 constant RealisticPreviewTextureRegion* materialTextureRegions,
+                                 uint materialTextureRegionCount,
                                  sampler materialSampler) {
     float3 baseColor = max(hit.triangle.baseColorAndRoughness.rgb, float3(0.0));
     baseColor *= max(preview_sample_texture(
-        materialTextures,
+        materialTextureAtlas,
+        materialTextureRegions,
+        materialTextureRegionCount,
         materialSampler,
         hit.triangle.textureSlots.x,
         hit.uv,
@@ -544,22 +556,36 @@ static float3 preview_mapped_tangent_normal(float3 tangentNormal,
     return length(mappedNormal) > 0.000001 ? normalize(mappedNormal) : surfaceNormal;
 }
 
-static float preview_sample_height(array<texture2d<float>, previewMaxMaterialTextures> materialTextures,
+static float preview_sample_height(texture2d<float> materialTextureAtlas,
+                                   constant RealisticPreviewTextureRegion* materialTextureRegions,
+                                   uint materialTextureRegionCount,
                                    sampler materialSampler,
                                    float slot,
                                    float2 uv) {
-    return saturate(preview_sample_texture(materialTextures, materialSampler, slot, uv, float3(0.5)).r);
+    return saturate(preview_sample_texture(
+        materialTextureAtlas,
+        materialTextureRegions,
+        materialTextureRegionCount,
+        materialSampler,
+        slot,
+        uv,
+        float3(0.5)
+    ).r);
 }
 
 static float3 preview_shading_normal(PreviewHit hit,
-                                     array<texture2d<float>, previewMaxMaterialTextures> materialTextures,
+                                     texture2d<float> materialTextureAtlas,
+                                     constant RealisticPreviewTextureRegion* materialTextureRegions,
+                                     uint materialTextureRegionCount,
                                      sampler materialSampler) {
     float3 surfaceNormal = normalize(hit.normal);
     PreviewTangentFrame frame = preview_tangent_frame(hit, surfaceNormal);
 
-    if (preview_valid_texture_slot(hit.triangle.textureSlots2.z)) {
+    if (preview_valid_texture_slot(hit.triangle.textureSlots2.z, materialTextureRegionCount)) {
         float3 tangentNormal = preview_sample_texture(
-            materialTextures,
+            materialTextureAtlas,
+            materialTextureRegions,
+            materialTextureRegionCount,
             materialSampler,
             hit.triangle.textureSlots2.z,
             hit.uv,
@@ -569,21 +595,21 @@ static float3 preview_shading_normal(PreviewHit hit,
     }
 
     float displacementScale = clamp(hit.triangle.textureFactors.w, 0.0, 0.25);
-    if (!preview_valid_texture_slot(hit.triangle.textureSlots2.w) || displacementScale <= 0.0) {
+    if (!preview_valid_texture_slot(hit.triangle.textureSlots2.w, materialTextureRegionCount) || displacementScale <= 0.0) {
         return surfaceNormal;
     }
 
     int textureIndex = int(round(hit.triangle.textureSlots2.w));
-    texture2d<float> displacementTexture = materialTextures[textureIndex];
-    if (displacementTexture.get_width() == 0 || displacementTexture.get_height() == 0) {
+    RealisticPreviewTextureRegion displacementRegion = materialTextureRegions[textureIndex];
+    float2 texel = displacementRegion.texelSizeAndFlags.xy;
+    if (texel.x <= 0.0 || texel.y <= 0.0) {
         return surfaceNormal;
     }
 
-    float2 texel = 1.0 / float2(float(displacementTexture.get_width()), float(displacementTexture.get_height()));
-    float hL = preview_sample_height(materialTextures, materialSampler, hit.triangle.textureSlots2.w, hit.uv - float2(texel.x, 0.0));
-    float hR = preview_sample_height(materialTextures, materialSampler, hit.triangle.textureSlots2.w, hit.uv + float2(texel.x, 0.0));
-    float hD = preview_sample_height(materialTextures, materialSampler, hit.triangle.textureSlots2.w, hit.uv - float2(0.0, texel.y));
-    float hU = preview_sample_height(materialTextures, materialSampler, hit.triangle.textureSlots2.w, hit.uv + float2(0.0, texel.y));
+    float hL = preview_sample_height(materialTextureAtlas, materialTextureRegions, materialTextureRegionCount, materialSampler, hit.triangle.textureSlots2.w, hit.uv - float2(texel.x, 0.0));
+    float hR = preview_sample_height(materialTextureAtlas, materialTextureRegions, materialTextureRegionCount, materialSampler, hit.triangle.textureSlots2.w, hit.uv + float2(texel.x, 0.0));
+    float hD = preview_sample_height(materialTextureAtlas, materialTextureRegions, materialTextureRegionCount, materialSampler, hit.triangle.textureSlots2.w, hit.uv - float2(0.0, texel.y));
+    float hU = preview_sample_height(materialTextureAtlas, materialTextureRegions, materialTextureRegionCount, materialSampler, hit.triangle.textureSlots2.w, hit.uv + float2(0.0, texel.y));
     float bumpStrength = min(displacementScale * 25.0, 2.5);
     float3 tangentNormal = float3((hL - hR) * bumpStrength,
                                   (hD - hU) * bumpStrength,
@@ -592,23 +618,39 @@ static float3 preview_shading_normal(PreviewHit hit,
 }
 
 static PreviewMaterialSample preview_material_sample(PreviewHit hit,
-                                                     array<texture2d<float>, previewMaxMaterialTextures> materialTextures,
+                                                     texture2d<float> materialTextureAtlas,
+                                                     constant RealisticPreviewTextureRegion* materialTextureRegions,
+                                                     uint materialTextureRegionCount,
                                                      sampler materialSampler) {
     PreviewMaterialSample material;
-    material.baseColor = preview_base_color(hit, materialTextures, materialSampler);
+    material.baseColor = preview_base_color(
+        hit,
+        materialTextureAtlas,
+        materialTextureRegions,
+        materialTextureRegionCount,
+        materialSampler
+    );
     material.roughness = clamp(hit.triangle.baseColorAndRoughness.w, 0.04, 1.0);
     material.metallic = saturate(hit.triangle.material.x);
     material.specularStrength = max(hit.triangle.material.y, 0.0);
     material.ambientOcclusion = 1.0;
-    material.normal = preview_shading_normal(hit, materialTextures, materialSampler);
+    material.normal = preview_shading_normal(
+        hit,
+        materialTextureAtlas,
+        materialTextureRegions,
+        materialTextureRegionCount,
+        materialSampler
+    );
 
     float roughnessFactor = max(hit.triangle.textureFactors.x, 0.0);
     float metallicFactor = max(hit.triangle.textureFactors.y, 0.0);
     float aoStrength = saturate(hit.triangle.textureFactors.z);
 
-    if (preview_valid_texture_slot(hit.triangle.textureSlots2.x)) {
+    if (preview_valid_texture_slot(hit.triangle.textureSlots2.x, materialTextureRegionCount)) {
         float3 orm = saturate(preview_sample_texture(
-            materialTextures,
+            materialTextureAtlas,
+            materialTextureRegions,
+            materialTextureRegionCount,
             materialSampler,
             hit.triangle.textureSlots2.x,
             hit.uv,
@@ -618,9 +660,11 @@ static PreviewMaterialSample preview_material_sample(PreviewHit hit,
         material.roughness = clamp(orm.g * roughnessFactor, 0.04, 1.0);
         material.metallic = saturate(orm.b * metallicFactor);
     }
-    if (preview_valid_texture_slot(hit.triangle.textureSlots.y)) {
+    if (preview_valid_texture_slot(hit.triangle.textureSlots.y, materialTextureRegionCount)) {
         float roughness = preview_sample_texture(
-            materialTextures,
+            materialTextureAtlas,
+            materialTextureRegions,
+            materialTextureRegionCount,
             materialSampler,
             hit.triangle.textureSlots.y,
             hit.uv,
@@ -628,9 +672,11 @@ static PreviewMaterialSample preview_material_sample(PreviewHit hit,
         ).r;
         material.roughness = clamp(roughness * roughnessFactor, 0.04, 1.0);
     }
-    if (preview_valid_texture_slot(hit.triangle.textureSlots.z)) {
+    if (preview_valid_texture_slot(hit.triangle.textureSlots.z, materialTextureRegionCount)) {
         float metallic = preview_sample_texture(
-            materialTextures,
+            materialTextureAtlas,
+            materialTextureRegions,
+            materialTextureRegionCount,
             materialSampler,
             hit.triangle.textureSlots.z,
             hit.uv,
@@ -638,9 +684,11 @@ static PreviewMaterialSample preview_material_sample(PreviewHit hit,
         ).r;
         material.metallic = saturate(metallic * metallicFactor);
     }
-    if (preview_valid_texture_slot(hit.triangle.textureSlots.w)) {
+    if (preview_valid_texture_slot(hit.triangle.textureSlots.w, materialTextureRegionCount)) {
         float ao = saturate(preview_sample_texture(
-            materialTextures,
+            materialTextureAtlas,
+            materialTextureRegions,
+            materialTextureRegionCount,
             materialSampler,
             hit.triangle.textureSlots.w,
             hit.uv,
@@ -648,9 +696,11 @@ static PreviewMaterialSample preview_material_sample(PreviewHit hit,
         ).r);
         material.ambientOcclusion = mix(1.0, ao, aoStrength);
     }
-    if (preview_valid_texture_slot(hit.triangle.textureSlots2.y)) {
+    if (preview_valid_texture_slot(hit.triangle.textureSlots2.y, materialTextureRegionCount)) {
         float specular = max(preview_sample_texture(
-            materialTextures,
+            materialTextureAtlas,
+            materialTextureRegions,
+            materialTextureRegionCount,
             materialSampler,
             hit.triangle.textureSlots2.y,
             hit.uv,
@@ -719,7 +769,9 @@ static float3 preview_direct_lighting(PreviewHit hit,
                                       constant RealisticPreviewBVHNode* nodes,
                                       constant RealisticPreviewLight* lights,
                                       constant RealisticPreviewUniforms& uniforms,
-                                      array<texture2d<float>, previewMaxMaterialTextures> materialTextures,
+                                      texture2d<float> materialTextureAtlas,
+                                      constant RealisticPreviewTextureRegion* materialTextureRegions,
+                                      uint materialTextureRegionCount,
                                       sampler materialSampler,
                                       uint sampleIndex,
                                       uint pixelSeed) {
@@ -828,7 +880,9 @@ static float3 preview_direct_lighting_metal_rt(PreviewHit hit,
                                                instance_acceleration_structure accelerationStructure,
                                                constant RealisticPreviewLight* lights,
                                                constant RealisticPreviewUniforms& uniforms,
-                                               array<texture2d<float>, previewMaxMaterialTextures> materialTextures,
+                                               texture2d<float> materialTextureAtlas,
+                                               constant RealisticPreviewTextureRegion* materialTextureRegions,
+                                               uint materialTextureRegionCount,
                                                sampler materialSampler,
                                                uint sampleIndex,
                                                uint pixelSeed) {
@@ -927,17 +981,19 @@ static float3 preview_secondary_surface_radiance(PreviewHit hit,
                                                  constant RealisticPreviewBVHNode* nodes,
                                                  constant RealisticPreviewLight* lights,
                                                  constant RealisticPreviewUniforms& uniforms,
-                                                 array<texture2d<float>, previewMaxMaterialTextures> materialTextures,
+                                                 texture2d<float> materialTextureAtlas,
+                                                 constant RealisticPreviewTextureRegion* materialTextureRegions,
+                                                 uint materialTextureRegionCount,
                                                  sampler materialSampler,
                                                  uint sampleIndex,
                                                  uint pixelSeed) {
     bool isEmissive = hit.triangle.material.z > 0.5;
     bool lightingEnabled = hit.triangle.normalAndLighting.w > 0.5;
     if (isEmissive || !lightingEnabled) {
-        return preview_base_color(hit, materialTextures, materialSampler);
+        return preview_base_color(hit, materialTextureAtlas, materialTextureRegions, materialTextureRegionCount, materialSampler);
     }
 
-    PreviewMaterialSample material = preview_material_sample(hit, materialTextures, materialSampler);
+    PreviewMaterialSample material = preview_material_sample(hit, materialTextureAtlas, materialTextureRegions, materialTextureRegionCount, materialSampler);
     float3 color = material.baseColor * max(uniforms.ambient.rgb, float3(0.0)) * material.ambientOcclusion;
     color += preview_direct_lighting(
         hit,
@@ -952,7 +1008,9 @@ static float3 preview_secondary_surface_radiance(PreviewHit hit,
         nodes,
         lights,
         uniforms,
-        materialTextures,
+        materialTextureAtlas,
+        materialTextureRegions,
+        materialTextureRegionCount,
         materialSampler,
         sampleIndex,
         pixelSeed
@@ -968,17 +1026,19 @@ static float3 preview_secondary_surface_radiance_metal_rt(PreviewHit hit,
                                                           instance_acceleration_structure accelerationStructure,
                                                           constant RealisticPreviewLight* lights,
                                                           constant RealisticPreviewUniforms& uniforms,
-                                                          array<texture2d<float>, previewMaxMaterialTextures> materialTextures,
+                                                          texture2d<float> materialTextureAtlas,
+                                                          constant RealisticPreviewTextureRegion* materialTextureRegions,
+                                                          uint materialTextureRegionCount,
                                                           sampler materialSampler,
                                                           uint sampleIndex,
                                                           uint pixelSeed) {
     bool isEmissive = hit.triangle.material.z > 0.5;
     bool lightingEnabled = hit.triangle.normalAndLighting.w > 0.5;
     if (isEmissive || !lightingEnabled) {
-        return preview_base_color(hit, materialTextures, materialSampler);
+        return preview_base_color(hit, materialTextureAtlas, materialTextureRegions, materialTextureRegionCount, materialSampler);
     }
 
-    PreviewMaterialSample material = preview_material_sample(hit, materialTextures, materialSampler);
+    PreviewMaterialSample material = preview_material_sample(hit, materialTextureAtlas, materialTextureRegions, materialTextureRegionCount, materialSampler);
     float3 color = material.baseColor * max(uniforms.ambient.rgb, float3(0.0)) * material.ambientOcclusion;
     color += preview_direct_lighting_metal_rt(
         hit,
@@ -995,7 +1055,9 @@ static float3 preview_secondary_surface_radiance_metal_rt(PreviewHit hit,
         accelerationStructure,
         lights,
         uniforms,
-        materialTextures,
+        materialTextureAtlas,
+        materialTextureRegions,
+        materialTextureRegionCount,
         materialSampler,
         sampleIndex,
         pixelSeed
@@ -1040,7 +1102,9 @@ static float3 preview_reflected_specular(PreviewHit hit,
                                          constant RealisticPreviewBVHNode* nodes,
                                          constant RealisticPreviewLight* lights,
                                          constant RealisticPreviewUniforms& uniforms,
-                                         array<texture2d<float>, previewMaxMaterialTextures> materialTextures,
+                                         texture2d<float> materialTextureAtlas,
+                                         constant RealisticPreviewTextureRegion* materialTextureRegions,
+                                         uint materialTextureRegionCount,
                                          sampler materialSampler,
                                          uint sampleIndex,
                                          uint pixelSeed) {
@@ -1097,7 +1161,9 @@ static float3 preview_reflected_specular(PreviewHit hit,
             nodes,
             lights,
             uniforms,
-            materialTextures,
+            materialTextureAtlas,
+            materialTextureRegions,
+            materialTextureRegionCount,
             materialSampler,
             sampleIndex,
             pixelSeed * 73u + 29u
@@ -1120,7 +1186,9 @@ static float3 preview_reflected_specular_metal_rt(PreviewHit hit,
                                                   instance_acceleration_structure accelerationStructure,
                                                   constant RealisticPreviewLight* lights,
                                                   constant RealisticPreviewUniforms& uniforms,
-                                                  array<texture2d<float>, previewMaxMaterialTextures> materialTextures,
+                                                  texture2d<float> materialTextureAtlas,
+                                                  constant RealisticPreviewTextureRegion* materialTextureRegions,
+                                                  uint materialTextureRegionCount,
                                                   sampler materialSampler,
                                                   uint sampleIndex,
                                                   uint pixelSeed) {
@@ -1177,7 +1245,9 @@ static float3 preview_reflected_specular_metal_rt(PreviewHit hit,
             accelerationStructure,
             lights,
             uniforms,
-            materialTextures,
+            materialTextureAtlas,
+            materialTextureRegions,
+            materialTextureRegionCount,
             materialSampler,
             sampleIndex,
             pixelSeed * 73u + 29u
@@ -1195,7 +1265,9 @@ static float3 preview_indirect_diffuse(PreviewHit hit,
                                        constant RealisticPreviewBVHNode* nodes,
                                        constant RealisticPreviewLight* lights,
                                        constant RealisticPreviewUniforms& uniforms,
-                                       array<texture2d<float>, previewMaxMaterialTextures> materialTextures,
+                                       texture2d<float> materialTextureAtlas,
+                                       constant RealisticPreviewTextureRegion* materialTextureRegions,
+                                       uint materialTextureRegionCount,
                                        sampler materialSampler,
                                        uint sampleIndex,
                                        uint pixelSeed) {
@@ -1220,7 +1292,7 @@ static float3 preview_indirect_diffuse(PreviewHit hit,
         return float3(0.0);
     }
 
-    PreviewMaterialSample bounceMaterial = preview_material_sample(bounceHit, materialTextures, materialSampler);
+    PreviewMaterialSample bounceMaterial = preview_material_sample(bounceHit, materialTextureAtlas, materialTextureRegions, materialTextureRegionCount, materialSampler);
     bool bounceIsEmissive = bounceHit.triangle.material.z > 0.5;
     bool bounceLightingEnabled = bounceHit.triangle.normalAndLighting.w > 0.5;
     float3 bounceDirect = bounceIsEmissive || !bounceLightingEnabled
@@ -1238,7 +1310,9 @@ static float3 preview_indirect_diffuse(PreviewHit hit,
             nodes,
             lights,
             uniforms,
-            materialTextures,
+            materialTextureAtlas,
+            materialTextureRegions,
+            materialTextureRegionCount,
             materialSampler,
             sampleIndex,
             pixelSeed * 31u + 17u
@@ -1258,7 +1332,9 @@ static float3 preview_indirect_diffuse_metal_rt(PreviewHit hit,
                                                 instance_acceleration_structure accelerationStructure,
                                                 constant RealisticPreviewLight* lights,
                                                 constant RealisticPreviewUniforms& uniforms,
-                                                array<texture2d<float>, previewMaxMaterialTextures> materialTextures,
+                                                texture2d<float> materialTextureAtlas,
+                                                constant RealisticPreviewTextureRegion* materialTextureRegions,
+                                                uint materialTextureRegionCount,
                                                 sampler materialSampler,
                                                 uint sampleIndex,
                                                 uint pixelSeed) {
@@ -1281,7 +1357,7 @@ static float3 preview_indirect_diffuse_metal_rt(PreviewHit hit,
         return float3(0.0);
     }
 
-    PreviewMaterialSample bounceMaterial = preview_material_sample(bounceHit, materialTextures, materialSampler);
+    PreviewMaterialSample bounceMaterial = preview_material_sample(bounceHit, materialTextureAtlas, materialTextureRegions, materialTextureRegionCount, materialSampler);
     bool bounceIsEmissive = bounceHit.triangle.material.z > 0.5;
     bool bounceLightingEnabled = bounceHit.triangle.normalAndLighting.w > 0.5;
     float3 bounceDirect = bounceIsEmissive || !bounceLightingEnabled
@@ -1301,7 +1377,9 @@ static float3 preview_indirect_diffuse_metal_rt(PreviewHit hit,
             accelerationStructure,
             lights,
             uniforms,
-            materialTextures,
+            materialTextureAtlas,
+            materialTextureRegions,
+            materialTextureRegionCount,
             materialSampler,
             sampleIndex,
             pixelSeed * 31u + 17u
@@ -1317,7 +1395,9 @@ static float3 preview_shade(PreviewHit hit,
                             constant RealisticPreviewBVHNode* nodes,
                             constant RealisticPreviewLight* lights,
                             constant RealisticPreviewUniforms& uniforms,
-                            array<texture2d<float>, previewMaxMaterialTextures> materialTextures,
+                            texture2d<float> materialTextureAtlas,
+                            constant RealisticPreviewTextureRegion* materialTextureRegions,
+                            uint materialTextureRegionCount,
                             sampler materialSampler,
                             uint sampleIndex,
                             uint pixelSeed) {
@@ -1345,7 +1425,9 @@ static float3 preview_shade(PreviewHit hit,
         nodes,
         lights,
         uniforms,
-        materialTextures,
+        materialTextureAtlas,
+        materialTextureRegions,
+        materialTextureRegionCount,
         materialSampler,
         sampleIndex,
         pixelSeed
@@ -1360,7 +1442,9 @@ static float3 preview_shade(PreviewHit hit,
         nodes,
         lights,
         uniforms,
-        materialTextures,
+        materialTextureAtlas,
+        materialTextureRegions,
+        materialTextureRegionCount,
         materialSampler,
         sampleIndex,
         pixelSeed
@@ -1378,7 +1462,9 @@ static float3 preview_shade(PreviewHit hit,
         nodes,
         lights,
         uniforms,
-        materialTextures,
+        materialTextureAtlas,
+        materialTextureRegions,
+        materialTextureRegionCount,
         materialSampler,
         sampleIndex,
         pixelSeed
@@ -1396,7 +1482,9 @@ static float3 preview_shade_metal_rt(PreviewHit hit,
                                      instance_acceleration_structure accelerationStructure,
                                      constant RealisticPreviewLight* lights,
                                      constant RealisticPreviewUniforms& uniforms,
-                                     array<texture2d<float>, previewMaxMaterialTextures> materialTextures,
+                                     texture2d<float> materialTextureAtlas,
+                                     constant RealisticPreviewTextureRegion* materialTextureRegions,
+                                     uint materialTextureRegionCount,
                                      sampler materialSampler,
                                      uint sampleIndex,
                                      uint pixelSeed) {
@@ -1426,7 +1514,9 @@ static float3 preview_shade_metal_rt(PreviewHit hit,
         accelerationStructure,
         lights,
         uniforms,
-        materialTextures,
+        materialTextureAtlas,
+        materialTextureRegions,
+        materialTextureRegionCount,
         materialSampler,
         sampleIndex,
         pixelSeed
@@ -1443,7 +1533,9 @@ static float3 preview_shade_metal_rt(PreviewHit hit,
         accelerationStructure,
         lights,
         uniforms,
-        materialTextures,
+        materialTextureAtlas,
+        materialTextureRegions,
+        materialTextureRegionCount,
         materialSampler,
         sampleIndex,
         pixelSeed
@@ -1463,7 +1555,9 @@ static float3 preview_shade_metal_rt(PreviewHit hit,
         accelerationStructure,
         lights,
         uniforms,
-        materialTextures,
+        materialTextureAtlas,
+        materialTextureRegions,
+        materialTextureRegionCount,
         materialSampler,
         sampleIndex,
         pixelSeed
@@ -1553,7 +1647,8 @@ kernel void realistic_preview_first_hit(texture2d<float, access::read> previousA
                                         constant RealisticPreviewLight* lights [[buffer(1)]],
                                         constant RealisticPreviewUniforms& uniforms [[buffer(2)]],
                                         constant RealisticPreviewBVHNode* nodes [[buffer(3)]],
-                                        array<texture2d<float>, previewMaxMaterialTextures> materialTextures [[texture(3)]],
+                                        texture2d<float> materialTextureAtlas [[texture(3)]],
+                                        constant RealisticPreviewTextureRegion* materialTextureRegions [[buffer(7)]],
                                         sampler materialSampler [[sampler(0)]],
                                         uint2 tid [[thread_position_in_grid]]) {
     uint width = nextAccumulation.get_width();
@@ -1573,6 +1668,7 @@ kernel void realistic_preview_first_hit(texture2d<float, access::read> previousA
     uint triangleCount = (uint)round(uniforms.principalPointAndCounts.z);
     uint nodeCount = uniforms.acceleration.x;
     uint rootNodeIndex = uniforms.acceleration.y;
+    uint materialTextureRegionCount = uniforms.accumulation.y;
 
     float3 color;
     float3 hitNormal = float3(0.0);
@@ -1594,10 +1690,10 @@ kernel void realistic_preview_first_hit(texture2d<float, access::read> previousA
             bool isEmissive = hit.triangle.material.z > 0.5;
             bool lightingEnabled = hit.triangle.normalAndLighting.w > 0.5;
             if (isEmissive || !lightingEnabled) {
-                color = preview_base_color(hit, materialTextures, materialSampler);
+                color = preview_base_color(hit, materialTextureAtlas, materialTextureRegions, materialTextureRegionCount, materialSampler);
                 hitNormal = normalize(hit.normal);
             } else {
-                PreviewMaterialSample material = preview_material_sample(hit, materialTextures, materialSampler);
+                PreviewMaterialSample material = preview_material_sample(hit, materialTextureAtlas, materialTextureRegions, materialTextureRegionCount, materialSampler);
                 color = preview_shade(
                     hit,
                     material,
@@ -1606,7 +1702,9 @@ kernel void realistic_preview_first_hit(texture2d<float, access::read> previousA
                     nodes,
                     lights,
                     uniforms,
-                    materialTextures,
+                    materialTextureAtlas,
+                    materialTextureRegions,
+                    materialTextureRegionCount,
                     materialSampler,
                     sampleIndex,
                     tid.x + tid.y * width
@@ -1642,7 +1740,8 @@ kernel void realistic_preview_metal_rt_first_hit(texture2d<float, access::read> 
                                                  constant uint* instancePrimitiveOffsets [[buffer(4)]],
                                                  constant uint* primitiveTriangleIndices [[buffer(5)]],
                                                  instance_acceleration_structure accelerationStructure [[buffer(6)]],
-                                                 array<texture2d<float>, previewMaxMaterialTextures> materialTextures [[texture(3)]],
+                                                 texture2d<float> materialTextureAtlas [[texture(3)]],
+                                                 constant RealisticPreviewTextureRegion* materialTextureRegions [[buffer(7)]],
                                                  sampler materialSampler [[sampler(0)]],
                                                  uint2 tid [[thread_position_in_grid]]) {
     uint width = nextAccumulation.get_width();
@@ -1660,6 +1759,7 @@ kernel void realistic_preview_metal_rt_first_hit(texture2d<float, access::read> 
     float3 origin = uniforms.cameraPosition.xyz;
     float3 direction = normalize(uniforms.cameraForward.xyz + uniforms.cameraRight.xyz * viewX + uniforms.cameraUp.xyz * viewY);
     uint triangleCount = (uint)round(uniforms.principalPointAndCounts.z);
+    uint materialTextureRegionCount = uniforms.accumulation.y;
 
     float3 color;
     float3 hitNormal = float3(0.0);
@@ -1681,10 +1781,10 @@ kernel void realistic_preview_metal_rt_first_hit(texture2d<float, access::read> 
             bool isEmissive = hit.triangle.material.z > 0.5;
             bool lightingEnabled = hit.triangle.normalAndLighting.w > 0.5;
             if (isEmissive || !lightingEnabled) {
-                color = preview_base_color(hit, materialTextures, materialSampler);
+                color = preview_base_color(hit, materialTextureAtlas, materialTextureRegions, materialTextureRegionCount, materialSampler);
                 hitNormal = normalize(hit.normal);
             } else {
-                PreviewMaterialSample material = preview_material_sample(hit, materialTextures, materialSampler);
+                PreviewMaterialSample material = preview_material_sample(hit, materialTextureAtlas, materialTextureRegions, materialTextureRegionCount, materialSampler);
                 color = preview_shade_metal_rt(
                     hit,
                     material,
@@ -1696,7 +1796,9 @@ kernel void realistic_preview_metal_rt_first_hit(texture2d<float, access::read> 
                     accelerationStructure,
                     lights,
                     uniforms,
-                    materialTextures,
+                    materialTextureAtlas,
+                    materialTextureRegions,
+                    materialTextureRegionCount,
                     materialSampler,
                     sampleIndex,
                     tid.x + tid.y * width
