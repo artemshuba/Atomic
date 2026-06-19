@@ -143,12 +143,14 @@ struct AtomicEditorTests {
 
         cube.position = Vector3(1, 0, 0)
         controls.selection.refreshSelectionBounds(focusCamera: false)
+        controls.gizmos.invalidateGizmos()
         controls.gizmos.syncGizmos()
 
         #expect(renderer.viewportOverlaySetCount == firstOverlaySetCount + 1)
         #expect(renderer.objectOutlineSetCount == firstOutlineSetCount + 1)
 
         let light = scene.addLight(name: "Point Light", type: .point, range: 2, position: Vector3(0, 2, 0))
+        controls.gizmos.invalidateGizmos(sceneStructureChanged: true)
         controls.gizmos.syncGizmos()
         let afterLightAddCount = renderer.viewportOverlaySetCount
 
@@ -157,6 +159,7 @@ struct AtomicEditorTests {
         #expect(renderer.viewportOverlaySetCount == afterLightAddCount)
 
         light.getComponent(LightComponent.self)?.range = 4
+        controls.gizmos.invalidateGizmos()
         controls.gizmos.syncGizmos()
 
         #expect(renderer.viewportOverlaySetCount == afterLightAddCount + 1)
