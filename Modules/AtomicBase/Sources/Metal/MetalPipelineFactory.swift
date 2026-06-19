@@ -110,12 +110,13 @@ enum MetalPipelineFactory {
     static func makeViewportGridPlanePipelineState(
         device: MTLDevice,
         library: MTLLibrary,
-        view: MTKView
+        view: MTKView,
+        sampleCount: Int? = nil
     ) throws -> MTLRenderPipelineState {
         let descriptor = MTLRenderPipelineDescriptor()
         descriptor.vertexFunction = library.makeFunction(name: "v_viewport_grid_plane")
         descriptor.fragmentFunction = library.makeFunction(name: "f_viewport_grid_plane")
-        descriptor.rasterSampleCount = view.sampleCount
+        descriptor.rasterSampleCount = sampleCount ?? view.sampleCount
         descriptor.colorAttachments[0].pixelFormat = view.colorPixelFormat
         descriptor.colorAttachments[0].isBlendingEnabled = true
         descriptor.colorAttachments[0].rgbBlendOperation = .add
@@ -125,6 +126,18 @@ enum MetalPipelineFactory {
         descriptor.colorAttachments[0].destinationRGBBlendFactor = .oneMinusSourceAlpha
         descriptor.colorAttachments[0].destinationAlphaBlendFactor = .oneMinusSourceAlpha
         descriptor.depthAttachmentPixelFormat = view.depthStencilPixelFormat
+        return try device.makeRenderPipelineState(descriptor: descriptor)
+    }
+
+    static func makeRealisticPreviewDepthPipelineState(
+        device: MTLDevice,
+        library: MTLLibrary,
+        depthPixelFormat: MTLPixelFormat
+    ) throws -> MTLRenderPipelineState {
+        let descriptor = MTLRenderPipelineDescriptor()
+        descriptor.vertexFunction = library.makeFunction(name: "v_realistic_preview_depth_fullscreen")
+        descriptor.fragmentFunction = library.makeFunction(name: "f_realistic_preview_depth")
+        descriptor.depthAttachmentPixelFormat = depthPixelFormat
         return try device.makeRenderPipelineState(descriptor: descriptor)
     }
 
@@ -232,6 +245,13 @@ enum MetalPipelineFactory {
         let descriptor = MTLDepthStencilDescriptor()
         descriptor.depthCompareFunction = .always
         descriptor.isDepthWriteEnabled = false
+        return device.makeDepthStencilState(descriptor: descriptor)
+    }
+
+    static func makeDepthAlwaysWriteState(device: MTLDevice) -> MTLDepthStencilState? {
+        let descriptor = MTLDepthStencilDescriptor()
+        descriptor.depthCompareFunction = .always
+        descriptor.isDepthWriteEnabled = true
         return device.makeDepthStencilState(descriptor: descriptor)
     }
 

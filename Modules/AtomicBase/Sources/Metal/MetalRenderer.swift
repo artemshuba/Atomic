@@ -107,6 +107,9 @@ public final class MetalRenderer: @MainActor Renderer {
     private let sampleCount: Int
 
     private var downsamplePipeline: MTLRenderPipelineState?
+    private var realisticPreviewDepthPipeline: MTLRenderPipelineState?
+    private var realisticPreviewDepthWriteState: MTLDepthStencilState?
+    private var realisticPreviewDepthTexture: MTLTexture?
     /// Single-sample depth resolved from the MSAA forward pass, so the post-resolve passes
     /// (selection mask/outline, wire, overlays) keep their single-sample pipelines and depth.
     private var resolvedDepthTexture: MTLTexture?
@@ -238,6 +241,12 @@ public final class MetalRenderer: @MainActor Renderer {
             library: lib,
             colorPixelFormat: configuration.colorPixelFormat
         )
+        realisticPreviewDepthPipeline = try MetalPipelineFactory.makeRealisticPreviewDepthPipelineState(
+            device: device,
+            library: lib,
+            depthPixelFormat: .depth32Float
+        )
+        realisticPreviewDepthWriteState = MetalPipelineFactory.makeDepthAlwaysWriteState(device: device)
         try shadowPass.configure(library: lib)
         try pointShadowPass.configure(library: lib)
         try spotShadowPass.configure(library: lib)
@@ -258,6 +267,35 @@ public final class MetalRenderer: @MainActor Renderer {
     public func updateDrawableSize(to size: CGSize) {
         selectionOutlinePass.updateDrawableSize(to: size)
         updateResolvedDepthTexture(to: size)
+    }
+
+    @discardableResult
+    private func updateRealisticPreviewDepthTexture(to size: CGSize) -> MTLTexture? {
+        guard size.width > 0, size.height > 0 else {
+            realisticPreviewDepthTexture = nil
+            return nil
+        }
+
+        let width = Int(size.width.rounded())
+        let height = Int(size.height.rounded())
+        guard width > 0, height > 0 else {
+            realisticPreviewDepthTexture = nil
+            return nil
+        }
+        guard realisticPreviewDepthTexture?.width != width || realisticPreviewDepthTexture?.height != height else {
+            return realisticPreviewDepthTexture
+        }
+
+        let descriptor = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: .depth32Float,
+            width: width,
+            height: height,
+            mipmapped: false
+        )
+        descriptor.storageMode = .private
+        descriptor.usage = [.renderTarget]
+        realisticPreviewDepthTexture = device.makeTexture(descriptor: descriptor)
+        return realisticPreviewDepthTexture
     }
 
     /// Allocates the single-sample depth target that the MSAA forward pass resolves into,
@@ -761,13 +799,116 @@ public final class MetalRenderer: @MainActor Renderer {
         }
         encoder.endEncoding()
 
+        let previewDepthTexture = updateRealisticPreviewDepthTexture(to: drawableSize)
+        if let previewDepthTexture {
+            encodeRealisticPreviewDepth(
+                frame: gpuPreviewFrame,
+                depthTexture: previewDepthTexture,
+                commandBuffer: cmd
+            )
+        }
+
+        let chromeEnvironment = forwardEnvironmentBindings()
+        let chromeFrameUniforms = forwardPass.makeFrameUniforms(
+            submission: submission,
+            viewProjection: snapshot.camera.viewProjectionMatrix.metalSIMD,
+            cameraPosition: snapshot.camera.position,
+            time: time,
+            shadowFrame: .disabled,
+            environment: chromeEnvironment,
+            shadows: forwardShadowBindings(),
+            options: forwardRenderOptions()
+        )
+
+        if let previewDepthTexture,
+           let gridEncoder = makeDrawableLoadRenderCommandEncoder(
+            drawableTexture: drawable.texture,
+            depthTexture: previewDepthTexture,
+            commandBuffer: cmd
+        ) {
+            forwardPass.drawViewportGridOverlayIfNeeded(
+                settings: viewportGrid,
+                frameUniforms: chromeFrameUniforms,
+                encoder: gridEncoder
+            )
+            gridEncoder.endEncoding()
+        }
+
+        selectionOutlinePass.render(
+            settings: objectOutlines,
+            submission: submission,
+            frameUniforms: chromeFrameUniforms,
+            drawableTexture: drawable.texture,
+            depthTexture: previewDepthTexture,
+            drawableSize: drawableSize,
+            commandBuffer: cmd,
+            resourceCache: resourceCache,
+            stats: &stats
+        )
+
+        selectionWirePass.render(
+            settings: objectOutlines,
+            submission: submission,
+            frameUniforms: chromeFrameUniforms,
+            drawableTexture: drawable.texture,
+            depthTexture: previewDepthTexture,
+            drawableSize: drawableSize,
+            commandBuffer: cmd
+        )
+
+        if let previewDepthTexture,
+           let overlayEncoder = makeDrawableLoadRenderCommandEncoder(
+            drawableTexture: drawable.texture,
+            depthTexture: previewDepthTexture,
+            commandBuffer: cmd
+        ) {
+            viewportOverlayPass.render(
+                settings: viewportOverlays,
+                frameUniforms: chromeFrameUniforms,
+                viewProjectionMatrix: snapshot.camera.viewProjectionMatrix,
+                drawableSize: drawableSize,
+                frameSlot: frameSlot,
+                depthReadOnlyState: forwardPass.depthReadOnlyState,
+                depthAlwaysReadOnlyState: forwardPass.depthAlwaysReadOnlyState,
+                encoder: overlayEncoder
+            )
+            overlayEncoder.endEncoding()
+        }
+
         stats.drawnVertexCount = submission.sceneVertexCount
         stats.drawnTriangleCount = submission.sceneTriangleCount
+        resourceCache.pruneMeshBufferCache(retaining: submission.activeMeshIDs)
         resourceCache.pruneTextureResourceCache(retaining: submission.activeTextureReferences, stats: &stats)
+        selectionWirePass.pruneBufferCache(retaining: submission.activeMeshIDs)
         stats.didRenderFrame = true
         stats.frameStatus = .rendered
         cmd.present(drawable)
         cmd.commit()
+    }
+
+    private func encodeRealisticPreviewDepth(
+        frame: MetalRealisticPreviewFrame?,
+        depthTexture: MTLTexture,
+        commandBuffer: MTLCommandBuffer
+    ) {
+        let descriptor = MTLRenderPassDescriptor()
+        descriptor.depthAttachment.texture = depthTexture
+        descriptor.depthAttachment.loadAction = .clear
+        descriptor.depthAttachment.storeAction = .store
+        descriptor.depthAttachment.clearDepth = 1.0
+
+        guard let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: descriptor) else { return }
+        if let frame,
+           let realisticPreviewDepthPipeline,
+           let realisticPreviewDepthWriteState {
+            encoder.setRenderPipelineState(realisticPreviewDepthPipeline)
+            encoder.setDepthStencilState(realisticPreviewDepthWriteState)
+            encoder.setFragmentTexture(frame.attributesTexture, index: 0)
+            var uniforms = frame.uniforms
+            encoder.setFragmentBytes(&uniforms, length: MemoryLayout<GPURealisticPreviewUniforms>.stride, index: 0)
+            encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
+        }
+        encoder.endEncoding()
     }
 
     public func renderImage(scene: Scene, camera cameraNode: Node, size: CGSize, supersampleFactor: Int) -> RenderedImage? {
@@ -970,7 +1111,7 @@ public final class MetalRenderer: @MainActor Renderer {
         if let depthTexture {
             descriptor.depthAttachment.texture = depthTexture
             descriptor.depthAttachment.loadAction = .load
-            descriptor.depthAttachment.storeAction = .dontCare
+            descriptor.depthAttachment.storeAction = .store
         }
         return commandBuffer.makeRenderCommandEncoder(descriptor: descriptor)
     }

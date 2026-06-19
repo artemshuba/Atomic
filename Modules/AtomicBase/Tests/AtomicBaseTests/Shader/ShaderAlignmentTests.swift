@@ -176,8 +176,8 @@ final class ShaderAlignmentTests: XCTestCase {
         XCTAssertEqual(MemoryLayout<GPURealisticPreviewBVHNode>.offset(of: \.boundsMax), 16)
         XCTAssertEqual(MemoryLayout<GPURealisticPreviewBVHNode>.offset(of: \.data), 32)
 
-        XCTAssertEqual(MemoryLayout<GPURealisticPreviewUniforms>.size, 208)
-        XCTAssertEqual(MemoryLayout<GPURealisticPreviewUniforms>.stride, 208)
+        XCTAssertEqual(MemoryLayout<GPURealisticPreviewUniforms>.size, 272)
+        XCTAssertEqual(MemoryLayout<GPURealisticPreviewUniforms>.stride, 272)
         XCTAssertEqual(MemoryLayout<GPURealisticPreviewUniforms>.alignment, 16)
         XCTAssertEqual(MemoryLayout<GPURealisticPreviewUniforms>.offset(of: \.cameraPosition), 0)
         XCTAssertEqual(MemoryLayout<GPURealisticPreviewUniforms>.offset(of: \.cameraForward), 16)
@@ -192,6 +192,7 @@ final class ShaderAlignmentTests: XCTestCase {
         XCTAssertEqual(MemoryLayout<GPURealisticPreviewUniforms>.offset(of: \.viewOptions), 160)
         XCTAssertEqual(MemoryLayout<GPURealisticPreviewUniforms>.offset(of: \.acceleration), 176)
         XCTAssertEqual(MemoryLayout<GPURealisticPreviewUniforms>.offset(of: \.accumulation), 192)
+        XCTAssertEqual(MemoryLayout<GPURealisticPreviewUniforms>.offset(of: \.viewProjection), 208)
     }
 
     func testSceneLightShaderLayout() {

@@ -5,6 +5,8 @@ import simd
 @MainActor
 struct MetalRealisticPreviewFrame {
     var texture: MTLTexture
+    var attributesTexture: MTLTexture
+    var uniforms: GPURealisticPreviewUniforms
     var width: Int
     var height: Int
 }
@@ -362,7 +364,13 @@ final class MetalRealisticPreviewPass {
             accumulationSampleCount += 1
         }
 
-        return MetalRealisticPreviewFrame(texture: output, width: size.width, height: size.height)
+        return MetalRealisticPreviewFrame(
+            texture: output,
+            attributesTexture: attributes,
+            uniforms: uniforms,
+            width: size.width,
+            height: size.height
+        )
     }
 
     private func renderSize(requestedWidth: Int, requestedHeight: Int) -> (width: Int, height: Int) {
@@ -585,7 +593,8 @@ final class MetalRealisticPreviewPass {
                 UInt32(clamping: materialTextureRegionCount),
                 0,
                 0
-            )
+            ),
+            viewProjection: camera.viewProjectionMatrix.metalSIMD
         )
     }
 

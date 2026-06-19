@@ -162,6 +162,8 @@ struct GPURealisticPreviewUniforms {
     var acceleration: SIMD4<UInt32>
     /// x = progressive sample index, yzw = reserved.
     var accumulation: SIMD4<UInt32>
+    /// View-projection matrix for exporting RT hit distances into a raster depth target.
+    var viewProjection: simd_float4x4
 }
 
 struct GPUSelectionWireVertex {

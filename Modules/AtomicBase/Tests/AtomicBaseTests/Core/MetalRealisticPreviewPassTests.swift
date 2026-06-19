@@ -2,6 +2,7 @@ import CoreGraphics
 import Foundation
 import ImageIO
 import Metal
+import simd
 import XCTest
 @testable import AtomicBase
 
@@ -568,6 +569,87 @@ final class MetalRealisticPreviewPassTests: XCTestCase {
         XCTAssertTrue(source.contains("RealisticPreviewTextureRegion"))
         XCTAssertFalse(source.contains("array<texture2d<float>"))
         XCTAssertFalse(source.contains("previewMaxMaterialTextures"))
+    }
+
+    @MainActor
+    func testRealisticPreviewDepthPipelineCanEncodeDepthTexture() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            throw XCTSkip("Metal device unavailable")
+        }
+        let queue = try XCTUnwrap(device.makeCommandQueue())
+        let library = try makeAtomicBaseLibrary(device: device)
+        let pipeline = try MetalPipelineFactory.makeRealisticPreviewDepthPipelineState(
+            device: device,
+            library: library,
+            depthPixelFormat: .depth32Float
+        )
+        let depthState = try XCTUnwrap(MetalPipelineFactory.makeDepthAlwaysWriteState(device: device))
+
+        let attributesDescriptor = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: .rgba32Float,
+            width: 4,
+            height: 4,
+            mipmapped: false
+        )
+        attributesDescriptor.storageMode = .shared
+        attributesDescriptor.usage = [.shaderRead]
+        let attributes = try XCTUnwrap(device.makeTexture(descriptor: attributesDescriptor))
+        let attributePixels = [Float](repeating: -1, count: 4 * 4 * 4)
+        attributePixels.withUnsafeBytes { raw in
+            attributes.replace(
+                region: MTLRegionMake2D(0, 0, 4, 4),
+                mipmapLevel: 0,
+                withBytes: raw.baseAddress!,
+                bytesPerRow: 4 * 4 * MemoryLayout<Float>.stride
+            )
+        }
+
+        let depthDescriptor = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: .depth32Float,
+            width: 8,
+            height: 8,
+            mipmapped: false
+        )
+        depthDescriptor.storageMode = .private
+        depthDescriptor.usage = [.renderTarget]
+        let depth = try XCTUnwrap(device.makeTexture(descriptor: depthDescriptor))
+
+        var uniforms = GPURealisticPreviewUniforms(
+            cameraPosition: SIMD4<Float>(0, 0, 0, 0),
+            cameraForward: SIMD4<Float>(0, 0, -1, 0),
+            cameraRight: SIMD4<Float>(1, 0, 0, 0),
+            cameraUp: SIMD4<Float>(0, 1, 0, 0),
+            viewport: SIMD4<Float>(4, 4, 1, 1),
+            principalPointAndCounts: SIMD4<Float>(0, 0, 0, 0),
+            ambient: .zero,
+            backgroundZenith: .zero,
+            backgroundHorizon: .zero,
+            backgroundGround: .zero,
+            viewOptions: .zero,
+            acceleration: .zero,
+            accumulation: .zero,
+            viewProjection: matrix_identity_float4x4
+        )
+
+        let descriptor = MTLRenderPassDescriptor()
+        descriptor.depthAttachment.texture = depth
+        descriptor.depthAttachment.loadAction = .clear
+        descriptor.depthAttachment.storeAction = .store
+        descriptor.depthAttachment.clearDepth = 1
+
+        let commandBuffer = try XCTUnwrap(queue.makeCommandBuffer())
+        let encoder = try XCTUnwrap(commandBuffer.makeRenderCommandEncoder(descriptor: descriptor))
+        encoder.setRenderPipelineState(pipeline)
+        encoder.setDepthStencilState(depthState)
+        encoder.setFragmentTexture(attributes, index: 0)
+        encoder.setFragmentBytes(&uniforms, length: MemoryLayout<GPURealisticPreviewUniforms>.stride, index: 0)
+        encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
+        encoder.endEncoding()
+        commandBuffer.commit()
+        commandBuffer.waitUntilCompleted()
+
+        XCTAssertEqual(commandBuffer.status, .completed)
+        XCTAssertNil(commandBuffer.error)
     }
 
     func testMetalRendererRealisticStillImageAttemptsGPUBeforeCPUFallback() throws {

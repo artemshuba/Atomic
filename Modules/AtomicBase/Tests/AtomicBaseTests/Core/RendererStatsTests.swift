@@ -347,6 +347,47 @@ final class RendererStatsTests: XCTestCase {
         XCTAssertTrue(setterSource.contains("shadowSettings = settings.shadowSettings"))
     }
 
+    func testRealisticPreviewCompositesEditorChromeAfterSceneImage() throws {
+        let sourceURL = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent("Sources/Metal/MetalRenderer.swift")
+        let source = try String(contentsOf: sourceURL, encoding: .utf8)
+
+        guard let methodStart = source.range(of: "private func renderFirstHitPreview("),
+              let methodEnd = source.range(
+                of: "public func renderImage",
+                range: methodStart.upperBound..<source.endIndex
+              ) else {
+            XCTFail("MetalRenderer realistic-preview live path must stay visible to the source guard")
+            return
+        }
+
+        let methodSource = source[methodStart.lowerBound..<methodEnd.lowerBound]
+        XCTAssertTrue(methodSource.contains("encodeRealisticPreviewDepth("))
+        XCTAssertTrue(methodSource.contains("drawViewportGridOverlayIfNeeded"))
+        XCTAssertTrue(methodSource.contains("selectionOutlinePass.render"))
+        XCTAssertTrue(methodSource.contains("selectionWirePass.render"))
+        XCTAssertTrue(methodSource.contains("viewportOverlayPass.render"))
+    }
+
+    func testRealisticPreviewGridOverlayUsesSingleSampleDepthTestedPipeline() throws {
+        let sourceURL = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent("Sources/Metal/MetalForwardRenderPass.swift")
+        let source = try String(contentsOf: sourceURL, encoding: .utf8)
+
+        XCTAssertTrue(source.contains("singleSampleViewportGridPlanePipeline"))
+        XCTAssertTrue(source.contains("sampleCount: 1"))
+        XCTAssertTrue(source.contains("func drawViewportGridOverlayIfNeeded"))
+        XCTAssertTrue(source.contains("depthState: depthReadOnlyState"))
+    }
+
     @MainActor
     func testMetalRendererQualityPresetSetterAppliesFullPresetSettings() throws {
         guard MTLCreateSystemDefaultDevice() != nil else {

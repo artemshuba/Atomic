@@ -58,6 +58,7 @@ struct RealisticPreviewUniforms {
     float4 viewOptions;
     uint4 acceleration;
     uint4 accumulation;
+    float4x4 viewProjection;
 };
 
 struct PreviewHit {
@@ -1635,6 +1636,70 @@ kernel void realistic_preview_resolve(texture2d<float, access::write> output [[t
     }
 
     output.write(float4(preview_apply_view_transform(resolvedColor, uniforms), 1.0), tid);
+}
+
+struct RealisticPreviewDepthOut {
+    float4 position [[position]];
+    float2 uv;
+};
+
+struct RealisticPreviewDepthFragmentOut {
+    float depth [[depth(any)]];
+};
+
+vertex RealisticPreviewDepthOut v_realistic_preview_depth_fullscreen(uint vertexID [[vertex_id]]) {
+    float2 positions[3] = {
+        float2(-1.0, -1.0),
+        float2( 3.0, -1.0),
+        float2(-1.0,  3.0)
+    };
+    float2 uvs[3] = {
+        float2(0.0, 1.0),
+        float2(2.0, 1.0),
+        float2(0.0, -1.0)
+    };
+
+    RealisticPreviewDepthOut out;
+    out.position = float4(positions[vertexID], 0.0, 1.0);
+    out.uv = uvs[vertexID];
+    return out;
+}
+
+fragment RealisticPreviewDepthFragmentOut f_realistic_preview_depth(
+    RealisticPreviewDepthOut in [[stage_in]],
+    texture2d<float, access::read> attributes [[texture(0)]],
+    constant RealisticPreviewUniforms& uniforms [[buffer(0)]]
+) {
+    RealisticPreviewDepthFragmentOut out;
+    float2 sourceSize = max(uniforms.viewport.xy, float2(1.0));
+    float2 uv = clamp(in.uv, float2(0.0), float2(1.0));
+    float2 sourcePixel = min(floor(uv * sourceSize), sourceSize - 1.0);
+    uint2 sourceCoord = uint2(sourcePixel);
+    float hitDistance = attributes.read(sourceCoord).w;
+    if (hitDistance < 0.0) {
+        out.depth = 1.0;
+        return out;
+    }
+
+    uint sampleIndex = uniforms.accumulation.x;
+    float2 pixel = sourcePixel + 0.5 + preview_pixel_jitter(sampleIndex);
+    float2 ndc = float2(pixel.x / uniforms.viewport.x, pixel.y / uniforms.viewport.y) * 2.0 - 1.0;
+    ndc.y = -ndc.y;
+    float viewX = (ndc.x + uniforms.principalPointAndCounts.x) * uniforms.viewport.z * uniforms.viewport.w;
+    float viewY = (ndc.y + uniforms.principalPointAndCounts.y) * uniforms.viewport.z;
+    float3 direction = normalize(
+        uniforms.cameraForward.xyz
+            + uniforms.cameraRight.xyz * viewX
+            + uniforms.cameraUp.xyz * viewY
+    );
+    float3 worldPosition = uniforms.cameraPosition.xyz + direction * hitDistance;
+    float4 clipPosition = uniforms.viewProjection * float4(worldPosition, 1.0);
+    if (clipPosition.w <= 0.0) {
+        out.depth = 1.0;
+        return out;
+    }
+    out.depth = saturate(clipPosition.z / clipPosition.w);
+    return out;
 }
 
 // One progressive sample pass. Each dispatch computes primary visibility, direct lighting, hard or

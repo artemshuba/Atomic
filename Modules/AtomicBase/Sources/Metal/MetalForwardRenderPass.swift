@@ -41,6 +41,7 @@ final class MetalForwardRenderPass {
     private var pipeline: MTLRenderPipelineState?
     private var multisamplePipeline: MTLRenderPipelineState?
     private var viewportGridPlanePipeline: MTLRenderPipelineState?
+    private var singleSampleViewportGridPlanePipeline: MTLRenderPipelineState?
     private var skyboxPipeline: MTLRenderPipelineState?
     private var depthState: MTLDepthStencilState?
     private(set) var depthReadOnlyState: MTLDepthStencilState?
@@ -92,6 +93,12 @@ final class MetalForwardRenderPass {
             device: device,
             library: library,
             view: view
+        )
+        singleSampleViewportGridPlanePipeline = try MetalPipelineFactory.makeViewportGridPlanePipelineState(
+            device: device,
+            library: library,
+            view: view,
+            sampleCount: 1
         )
         skyboxPipeline = try MetalPipelineFactory.makeSkyboxPipelineState(device: device, library: library, view: view)
     }
@@ -294,6 +301,8 @@ final class MetalForwardRenderPass {
             drawViewportGridIfNeeded(
                 settings: options.viewportGrid,
                 frameUniforms: frameUniforms,
+                pipeline: viewportGridPlanePipeline,
+                depthState: depthAlwaysReadOnlyState,
                 encoder: encoder
             )
         }
@@ -354,9 +363,25 @@ final class MetalForwardRenderPass {
         return mesh.indices.count / 3
     }
 
+    func drawViewportGridOverlayIfNeeded(
+        settings: RendererViewportGridSettings?,
+        frameUniforms: GPUFrameUniforms,
+        encoder: MTLRenderCommandEncoder
+    ) {
+        drawViewportGridIfNeeded(
+            settings: settings,
+            frameUniforms: frameUniforms,
+            pipeline: singleSampleViewportGridPlanePipeline,
+            depthState: depthReadOnlyState,
+            encoder: encoder
+        )
+    }
+
     private func drawViewportGridIfNeeded(
         settings: RendererViewportGridSettings?,
         frameUniforms: GPUFrameUniforms,
+        pipeline: MTLRenderPipelineState?,
+        depthState: MTLDepthStencilState?,
         encoder: MTLRenderCommandEncoder
     ) {
         guard let settings, settings.isEnabled else { return }
@@ -365,7 +390,7 @@ final class MetalForwardRenderPass {
         }
         ensureViewportGridPlaneVertexBuffer(for: settings)
 
-        guard let viewportGridPlanePipeline,
+        guard let pipeline,
               let viewportGridPlaneVertexBuffer,
               viewportGridPlaneVertexCount > 0 else {
             return
@@ -373,8 +398,8 @@ final class MetalForwardRenderPass {
 
         var frameUniforms = frameUniforms
         var gridUniforms = viewportGridUniforms(for: settings)
-        encoder.setRenderPipelineState(viewportGridPlanePipeline)
-        encoder.setDepthStencilState(depthAlwaysReadOnlyState)
+        encoder.setRenderPipelineState(pipeline)
+        encoder.setDepthStencilState(depthState)
         encoder.setCullMode(.none)
         encoder.setTriangleFillMode(.fill)
         encoder.setVertexBuffer(viewportGridPlaneVertexBuffer, offset: 0, index: 0)
