@@ -20,6 +20,29 @@ public struct PointerClick: Sendable, Equatable {
     }
 }
 
+/// Pointer hover/move sample over a viewport, without starting a drag gesture.
+public struct PointerHover: Sendable, Equatable {
+    /// Pointer position in viewport pixels (origin top-left).
+    public var position: Vector2
+    public var viewportSize: Vector2
+    /// Movement since the previous hover/move sample, in viewport pixels.
+    public var delta: Vector2
+    /// Keyboard modifiers held for this pointer event.
+    public var modifiers: Set<InputModifier>
+
+    public init(
+        position: Vector2,
+        viewportSize: Vector2,
+        delta: Vector2 = .zero,
+        modifiers: Set<InputModifier> = []
+    ) {
+        self.position = position
+        self.viewportSize = viewportSize
+        self.delta = delta
+        self.modifiers = modifiers
+    }
+}
+
 /// The lifecycle phase of a pointer drag gesture.
 public enum PointerDragPhase: Sendable, Equatable {
     case began
@@ -75,7 +98,7 @@ public struct PointerRotation: Sendable, Equatable {
 }
 
 /// A keyboard modifier key, abstracted from raw key codes.
-public enum InputModifier: Sendable, Equatable {
+public enum InputModifier: Sendable, Equatable, Hashable {
     case shift
     case command
     case option
@@ -209,4 +232,5 @@ public enum KeyCode {
     public static let command: UInt16 = 55
     public static let option: UInt16 = 58
     public static let control: UInt16 = 59
+    public static let escape: UInt16 = 53
 }

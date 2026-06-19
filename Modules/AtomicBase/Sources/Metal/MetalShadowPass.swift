@@ -141,10 +141,9 @@ final class MetalShadowPass {
             encoder.setRenderPipelineState(pipeline)
             encoder.setDepthStencilState(depthState)
             encoder.setFrontFacing(.counterClockwise)
-            // Two-sided casting (no culling): a host app's walls are thin (~0.2 m), so casting only from
-            // back faces (front-face culling) detaches every shadow by the wall thickness (peter-
-            // panning). Two-sided is the right choice for thin geometry; acne is controlled by the
-            // depth/normal bias instead, kept small so it doesn't leak light at concave wall joints.
+            // Two-sided casting (no culling): thin geometry can detach shadows when only one face
+            // casts. Acne is controlled by the depth/normal bias instead, kept small so it doesn't
+            // leak light at concave joints.
             encoder.setCullMode(.none)
             encoder.setViewport(MTLViewport(
                 originX: 0,

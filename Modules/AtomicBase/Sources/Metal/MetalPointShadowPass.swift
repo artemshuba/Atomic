@@ -37,7 +37,7 @@ final class MetalPointShadowPass {
     }
 
     /// Allocates the cube array + transient depth on first use, so scenes with no shadow-casting
-    /// point light cost no shadow memory (the common case — a host app defaults lights to non-casting).
+    /// point light cost no shadow memory.
     private func ensureTextures() {
         guard cubeArray == nil else { return }
 

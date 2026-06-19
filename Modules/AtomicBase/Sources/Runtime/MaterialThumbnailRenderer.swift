@@ -3,7 +3,7 @@ import Foundation
 
 /// Renders a material to a static thumbnail image off-screen and caches the result.
 ///
-/// Reusable across hosts (AtomicEditor, a host app) so material previews don't each run a live
+/// Reusable across hosts so material previews don't each run a live
 /// render loop. Rendering is one-shot via `Renderer.renderImage` (no attached view, no
 /// continuous loop), so a cached thumbnail costs nothing on the main thread until the
 /// material's content actually changes.
