@@ -4,6 +4,7 @@ import Metal
 final class MetalRealisticPreviewCoordinator {
     private let device: MTLDevice
     private let pass: MetalRealisticPreviewPass
+    private let metalRTBuilder: MetalRTAccelerationStructureBuilder
     private let worker: RealisticPreviewWorker
     private var cpuTextures: [MTLTexture?]
     private var cpuTextureWriteIndex = 0
@@ -18,6 +19,7 @@ final class MetalRealisticPreviewCoordinator {
             maximumDimension: maximumDimension,
             frameSlotCount: sanitizedFrameSlotCount
         )
+        self.metalRTBuilder = MetalRTAccelerationStructureBuilder(device: device)
         self.worker = RealisticPreviewWorker(renderer: FirstHitPreviewRenderer(maximumDimension: 360))
         self.cpuTextures = Array(repeating: nil, count: sanitizedFrameSlotCount)
     }
@@ -34,6 +36,10 @@ final class MetalRealisticPreviewCoordinator {
         cpuTextures.reduce(0) { $0 + ($1?.allocatedSize ?? 0) }
     }
 
+    var metalRTAccelerationMemoryByteCount: Int {
+        metalRTBuilder.memoryByteCount
+    }
+
     func configure(library: MTLLibrary) throws {
         try pass.configure(library: library)
     }
@@ -44,6 +50,7 @@ final class MetalRealisticPreviewCoordinator {
 
     func reset() {
         pass.reset()
+        metalRTBuilder.reset()
         worker.reset()
         cpuTextures = Array(repeating: nil, count: cpuTextures.count)
         cpuTextureWriteIndex = 0
@@ -84,6 +91,16 @@ final class MetalRealisticPreviewCoordinator {
             resourceCache: resourceCache,
             stats: &stats
         )
+    }
+
+    @discardableResult
+    func prepareMetalRTAccelerationIfNeeded(
+        for backend: RealisticPreviewBackendKind,
+        snapshot: SceneRenderSnapshot,
+        commandBuffer: MTLCommandBuffer
+    ) -> MetalRTAccelerationStructureFrame? {
+        guard backend == .metalRT else { return nil }
+        return metalRTBuilder.makeFrame(snapshot: snapshot, commandBuffer: commandBuffer)
     }
 
     func requestCPUFrame(

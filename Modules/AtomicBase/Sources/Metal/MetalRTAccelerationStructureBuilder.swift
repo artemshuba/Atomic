@@ -1,0 +1,244 @@
+import Metal
+import simd
+
+@MainActor
+struct MetalRTAccelerationStructureFrame {
+    var topLevelAccelerationStructure: any MTLAccelerationStructure
+    var bottomLevelAccelerationStructures: [any MTLAccelerationStructure]
+    var primitiveCount: Int
+    var instanceCount: Int
+    var memoryByteCount: Int
+}
+
+@MainActor
+final class MetalRTAccelerationStructureBuilder {
+    private struct GeometryBuffers {
+        var vertexBuffer: MTLBuffer
+        var indexBuffer: MTLBuffer?
+        var triangleCount: Int
+        var memoryByteCount: Int
+    }
+
+    private struct RetainedFrameResources {
+        var geometryBuffers: [GeometryBuffers]
+        var instanceBuffer: MTLBuffer
+        var scratchBuffers: [MTLBuffer]
+    }
+
+    private let device: MTLDevice
+    private var cachedGeometryKey: RealisticPreviewGeometryKey?
+    private var cachedFrame: MetalRTAccelerationStructureFrame?
+    private var retainedResources: RetainedFrameResources?
+
+    init(device: MTLDevice) {
+        self.device = device
+    }
+
+    var isSupported: Bool {
+        device.supportsRaytracing
+    }
+
+    var memoryByteCount: Int {
+        cachedFrame?.memoryByteCount ?? 0
+    }
+
+    func reset() {
+        cachedGeometryKey = nil
+        cachedFrame = nil
+        retainedResources = nil
+    }
+
+    func makeFrame(
+        snapshot: SceneRenderSnapshot,
+        commandBuffer: MTLCommandBuffer
+    ) -> MetalRTAccelerationStructureFrame? {
+        guard isSupported else {
+            reset()
+            return nil
+        }
+
+        let geometryKey = RealisticPreviewGeometryKey(snapshot: snapshot)
+        if cachedGeometryKey == geometryKey, let cachedFrame {
+            return cachedFrame
+        }
+
+        let geometryBuffers = makeGeometryBuffers(from: snapshot)
+        guard !geometryBuffers.isEmpty,
+              let encoder = commandBuffer.makeAccelerationStructureCommandEncoder() else {
+            reset()
+            return nil
+        }
+
+        var scratchBuffers: [MTLBuffer] = []
+        var bottomLevelAccelerationStructures: [any MTLAccelerationStructure] = []
+        var primitiveCount = 0
+        var memoryByteCount = 0
+        for buffers in geometryBuffers {
+            guard let bottomLevel = encodeBottomLevelAccelerationStructure(
+                geometryBuffers: buffers,
+                encoder: encoder,
+                scratchBuffers: &scratchBuffers
+            ) else {
+                encoder.endEncoding()
+                reset()
+                return nil
+            }
+            bottomLevelAccelerationStructures.append(bottomLevel)
+            primitiveCount += buffers.triangleCount
+            memoryByteCount += bottomLevel.allocatedSize + buffers.memoryByteCount
+        }
+
+        guard let instanceBuffer = makeInstanceBuffer(instanceCount: bottomLevelAccelerationStructures.count),
+              let topLevel = encodeTopLevelAccelerationStructure(
+                bottomLevelAccelerationStructures: bottomLevelAccelerationStructures,
+                instanceBuffer: instanceBuffer,
+                encoder: encoder,
+                scratchBuffers: &scratchBuffers
+              ) else {
+            encoder.endEncoding()
+            reset()
+            return nil
+        }
+
+        encoder.endEncoding()
+
+        memoryByteCount += topLevel.allocatedSize
+        memoryByteCount += instanceBuffer.length
+        memoryByteCount += scratchBuffers.reduce(0) { $0 + $1.length }
+        let frame = MetalRTAccelerationStructureFrame(
+            topLevelAccelerationStructure: topLevel,
+            bottomLevelAccelerationStructures: bottomLevelAccelerationStructures,
+            primitiveCount: primitiveCount,
+            instanceCount: bottomLevelAccelerationStructures.count,
+            memoryByteCount: memoryByteCount
+        )
+        cachedGeometryKey = geometryKey
+        cachedFrame = frame
+        retainedResources = RetainedFrameResources(
+            geometryBuffers: geometryBuffers,
+            instanceBuffer: instanceBuffer,
+            scratchBuffers: scratchBuffers
+        )
+        return frame
+    }
+
+    private func makeGeometryBuffers(from snapshot: SceneRenderSnapshot) -> [GeometryBuffers] {
+        snapshot.items.compactMap(makeGeometryBuffers)
+    }
+
+    private func makeGeometryBuffers(from item: RenderGeometrySnapshot) -> GeometryBuffers? {
+        let triangleCount = item.triangleCount
+        guard triangleCount > 0 else { return nil }
+
+        let positions = item.vertices.map { vertex -> SIMD3<Float> in
+            let worldPosition = transform(vertex.position, by: item.worldMatrix)
+            return SIMD3<Float>(worldPosition.x, worldPosition.y, worldPosition.z)
+        }
+        guard let vertexBuffer = makeBuffer(from: positions) else { return nil }
+
+        let indexBuffer: MTLBuffer?
+        if item.indices.isEmpty {
+            indexBuffer = nil
+        } else {
+            indexBuffer = makeBuffer(from: item.indices)
+        }
+        if !item.indices.isEmpty, indexBuffer == nil {
+            return nil
+        }
+
+        return GeometryBuffers(
+            vertexBuffer: vertexBuffer,
+            indexBuffer: indexBuffer,
+            triangleCount: triangleCount,
+            memoryByteCount: vertexBuffer.length + (indexBuffer?.length ?? 0)
+        )
+    }
+
+    private func encodeBottomLevelAccelerationStructure(
+        geometryBuffers: GeometryBuffers,
+        encoder: MTLAccelerationStructureCommandEncoder,
+        scratchBuffers: inout [MTLBuffer]
+    ) -> (any MTLAccelerationStructure)? {
+        let geometryDescriptor = MTLAccelerationStructureTriangleGeometryDescriptor()
+        geometryDescriptor.vertexBuffer = geometryBuffers.vertexBuffer
+        geometryDescriptor.vertexFormat = .float3
+        geometryDescriptor.vertexStride = MemoryLayout<SIMD3<Float>>.stride
+        geometryDescriptor.triangleCount = geometryBuffers.triangleCount
+        if let indexBuffer = geometryBuffers.indexBuffer {
+            geometryDescriptor.indexBuffer = indexBuffer
+            geometryDescriptor.indexType = .uint16
+        }
+
+        let descriptor = MTLPrimitiveAccelerationStructureDescriptor()
+        descriptor.usage = [.preferFastBuild]
+        descriptor.geometryDescriptors = [geometryDescriptor]
+        return encodeAccelerationStructure(descriptor: descriptor, encoder: encoder, scratchBuffers: &scratchBuffers)
+    }
+
+    private func encodeTopLevelAccelerationStructure(
+        bottomLevelAccelerationStructures: [any MTLAccelerationStructure],
+        instanceBuffer: MTLBuffer,
+        encoder: MTLAccelerationStructureCommandEncoder,
+        scratchBuffers: inout [MTLBuffer]
+    ) -> (any MTLAccelerationStructure)? {
+        let descriptor = MTLInstanceAccelerationStructureDescriptor()
+        descriptor.usage = [.preferFastBuild]
+        descriptor.instancedAccelerationStructures = bottomLevelAccelerationStructures
+        descriptor.instanceDescriptorBuffer = instanceBuffer
+        descriptor.instanceCount = bottomLevelAccelerationStructures.count
+        return encodeAccelerationStructure(descriptor: descriptor, encoder: encoder, scratchBuffers: &scratchBuffers)
+    }
+
+    private func encodeAccelerationStructure(
+        descriptor: MTLAccelerationStructureDescriptor,
+        encoder: MTLAccelerationStructureCommandEncoder,
+        scratchBuffers: inout [MTLBuffer]
+    ) -> (any MTLAccelerationStructure)? {
+        let sizes = device.accelerationStructureSizes(descriptor: descriptor)
+        guard sizes.accelerationStructureSize > 0,
+              sizes.buildScratchBufferSize > 0,
+              let accelerationStructure = device.makeAccelerationStructure(size: sizes.accelerationStructureSize),
+              let scratchBuffer = device.makeBuffer(length: sizes.buildScratchBufferSize, options: .storageModePrivate) else {
+            return nil
+        }
+
+        encoder.build(
+            accelerationStructure: accelerationStructure,
+            descriptor: descriptor,
+            scratchBuffer: scratchBuffer,
+            scratchBufferOffset: 0
+        )
+        scratchBuffers.append(scratchBuffer)
+        return accelerationStructure
+    }
+
+    private func makeInstanceBuffer(instanceCount: Int) -> MTLBuffer? {
+        var instances: [MTLAccelerationStructureInstanceDescriptor] = []
+        instances.reserveCapacity(instanceCount)
+        for index in 0..<instanceCount {
+            var descriptor = MTLAccelerationStructureInstanceDescriptor()
+            descriptor.transformationMatrix.columns.0.x = 1
+            descriptor.transformationMatrix.columns.1.y = 1
+            descriptor.transformationMatrix.columns.2.z = 1
+            descriptor.options = [.opaque]
+            descriptor.mask = 0xFF
+            descriptor.intersectionFunctionTableOffset = 0
+            descriptor.accelerationStructureIndex = UInt32(clamping: index)
+            instances.append(descriptor)
+        }
+        return makeBuffer(from: instances)
+    }
+
+    private func makeBuffer<T>(from values: [T]) -> MTLBuffer? {
+        guard !values.isEmpty else { return nil }
+        return values.withUnsafeBytes { bytes in
+            guard let baseAddress = bytes.baseAddress else { return nil }
+            return device.makeBuffer(bytes: baseAddress, length: bytes.count, options: .storageModeShared)
+        }
+    }
+}
+
+private func transform(_ point: Vector3, by matrix: Matrix4x4) -> Vector3 {
+    let transformed = matrix * Vector4(point.x, point.y, point.z, 1)
+    return Vector3(transformed.x, transformed.y, transformed.z)
+}
