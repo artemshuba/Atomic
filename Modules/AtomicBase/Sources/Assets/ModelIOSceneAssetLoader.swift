@@ -1,0 +1,623 @@
+import CoreGraphics
+import CryptoKit
+import Foundation
+import ModelIO
+import simd
+
+/// Errors thrown while importing ModelIO-backed scene files such as `.usdz`.
+public enum ModelIOSceneAssetLoaderError: Error, Equatable, LocalizedError, Sendable {
+    case emptyAsset(URL)
+    case noSupportedSceneContent(URL)
+    case loadFailed(URL, reason: String)
+    case unsupportedFileExtension(URL, extension: String)
+    case missingPositionAttribute(path: String, meshName: String)
+    case invalidVertexBuffer(path: String, meshName: String, attribute: String)
+    case unsupportedVertexAttributeFormat(path: String, meshName: String, attribute: String, format: Int)
+    case unsupportedGeometryType(path: String, meshName: String, geometryType: Int)
+    case unsupportedIndexBitDepth(path: String, meshName: String, bitDepth: UInt)
+    case indexOutOfRange(path: String, meshName: String, index: UInt32)
+
+    public var errorDescription: String? {
+        switch self {
+        case .emptyAsset(let url):
+            return "ModelIO asset contains no top-level objects: \(url.path)"
+        case .noSupportedSceneContent(let url):
+            return "ModelIO asset contains no supported mesh scene content: \(url.path)"
+        case .loadFailed(let url, let reason):
+            return "ModelIO failed to load asset at \(url.path): \(reason)"
+        case .unsupportedFileExtension(let url, let fileExtension):
+            return "ModelIO cannot import '.\(fileExtension)' assets: \(url.path)"
+        case .missingPositionAttribute(let path, let meshName):
+            return "Mesh '\(meshName)' at \(path) has no position vertex attribute."
+        case .invalidVertexBuffer(let path, let meshName, let attribute):
+            return "Mesh '\(meshName)' at \(path) has an invalid vertex buffer for '\(attribute)'."
+        case .unsupportedVertexAttributeFormat(let path, let meshName, let attribute, let format):
+            return "Mesh '\(meshName)' at \(path) uses unsupported '\(attribute)' vertex format \(format)."
+        case .unsupportedGeometryType(let path, let meshName, let geometryType):
+            return "Mesh '\(meshName)' at \(path) uses unsupported geometry type \(geometryType); only triangle submeshes are supported."
+        case .unsupportedIndexBitDepth(let path, let meshName, let bitDepth):
+            return "Mesh '\(meshName)' at \(path) uses unsupported index bit depth \(bitDepth)."
+        case .indexOutOfRange(let path, let meshName, let index):
+            return "Mesh '\(meshName)' at \(path) uses index \(index), but Atomic MeshAsset currently supports UInt16 indices."
+        }
+    }
+}
+
+/// Loads ModelIO-backed scene assets, starting with `.usdz`, into engine-native ``SceneAsset`` data.
+///
+/// The loader preserves the authored node hierarchy for regular TRS transforms, splits multi-
+/// material meshes into child nodes, and maps common PBR material fields into ``MaterialAsset``.
+/// Coordinates are imported in the units returned by ModelIO; no implicit unit conversion is
+/// applied.
+public final class ModelIOSceneAssetLoader: AssetLoader {
+    public let supportedFileExtensions: Set<String>
+
+    public init(supportedFileExtensions: Set<String> = ["usdz", "usd", "usda", "usdc"]) {
+        self.supportedFileExtensions = supportedFileExtensions
+    }
+
+    public func load(_ request: AssetLoadRequest, context: AssetLoadingContext) async throws -> LoadedAsset {
+        try .scene(loadSceneAsset(at: request.url))
+    }
+
+    func loadSceneAsset(at url: URL) throws -> SceneAsset {
+        let asset = try makeModelIOAsset(for: url)
+        guard asset.count > 0 else {
+            throw ModelIOSceneAssetLoaderError.emptyAsset(url)
+        }
+
+        return try makeSceneAsset(from: asset, sourceURL: url)
+    }
+
+    func makeSceneAsset(from asset: MDLAsset, sourceURL: URL) throws -> SceneAsset {
+        let rootContext = ModelIOSceneImportContext(sourceURL: sourceURL.standardizedFileURL)
+        var nodes: [SceneNodeAsset] = []
+        nodes.reserveCapacity(asset.count)
+
+        for index in 0..<asset.count {
+            let object = asset.object(at: index)
+            if let node = try makeSceneNode(
+                from: object,
+                path: "objects[\(index)]",
+                fallbackName: "Object \(index)",
+                context: rootContext
+            ) {
+                nodes.append(node)
+            }
+        }
+
+        guard nodes.contains(where: { $0.containsSceneContent }) else {
+            throw ModelIOSceneAssetLoaderError.noSupportedSceneContent(sourceURL)
+        }
+
+        return SceneAsset(nodes: nodes)
+    }
+
+    private func makeModelIOAsset(for url: URL) throws -> MDLAsset {
+        let fileExtension = url.pathExtension.lowercased()
+        guard MDLAsset.canImportFileExtension(fileExtension) else {
+            throw ModelIOSceneAssetLoaderError.unsupportedFileExtension(url, extension: fileExtension)
+        }
+
+        var error: NSError?
+        let asset = MDLAsset(
+            url: url,
+            vertexDescriptor: nil,
+            bufferAllocator: nil,
+            preserveTopology: false,
+            error: &error
+        )
+        if let error {
+            throw ModelIOSceneAssetLoaderError.loadFailed(url, reason: Self.modelIOErrorReason(error))
+        }
+
+        return asset
+    }
+
+    private static func modelIOErrorReason(_ error: NSError) -> String {
+        if let mdlReason = error.userInfo["MDLErrorKey"] {
+            return String(describing: mdlReason)
+        }
+        let description = error.localizedDescription
+        return description == "(null)" ? "unknown ModelIO error" : description
+    }
+
+    private func makeSceneNode(
+        from object: MDLObject,
+        path: String,
+        fallbackName: String,
+        context: ModelIOSceneImportContext
+    ) throws -> SceneNodeAsset? {
+        let name = object.name.isEmpty ? fallbackName : object.name
+        let transform = ModelIOSceneTransform(object: object)
+        var children = try object.children.objects.enumerated().compactMap { index, child in
+            try makeSceneNode(
+                from: child,
+                path: "\(path).children[\(index)]",
+                fallbackName: "\(name) Child \(index)",
+                context: context
+            )
+        }
+
+        if let mesh = object as? MDLMesh {
+            let meshEntries = try makeMeshEntries(from: mesh, path: path, name: name, context: context)
+            switch meshEntries.count {
+            case 0:
+                break
+            case 1:
+                let entry = meshEntries[0]
+                return SceneNodeAsset(
+                    name: name,
+                    position: transform.position,
+                    rotation: transform.rotation,
+                    scale: transform.scale,
+                    mesh: entry.mesh,
+                    material: entry.material,
+                    children: children
+                )
+            default:
+                children.insert(
+                    contentsOf: meshEntries.enumerated().map { index, entry in
+                        SceneNodeAsset(
+                            name: entry.name.isEmpty ? "\(name) Submesh \(index)" : entry.name,
+                            mesh: entry.mesh,
+                            material: entry.material
+                        )
+                    },
+                    at: 0
+                )
+            }
+        }
+
+        if children.isEmpty && object.children.count == 0 && !(object is MDLMesh) {
+            return nil
+        }
+
+        return SceneNodeAsset(
+            name: name,
+            position: transform.position,
+            rotation: transform.rotation,
+            scale: transform.scale,
+            children: children
+        )
+    }
+
+    private func makeMeshEntries(
+        from mesh: MDLMesh,
+        path: String,
+        name: String,
+        context: ModelIOSceneImportContext
+    ) throws -> [ModelIOMeshEntry] {
+        let vertices = try makeVertices(from: mesh, path: path, meshName: name)
+        guard !vertices.isEmpty, let submeshes = mesh.submeshes, submeshes.count > 0 else {
+            return []
+        }
+
+        var entries: [ModelIOMeshEntry] = []
+        entries.reserveCapacity(submeshes.count)
+
+        for index in 0..<submeshes.count {
+            guard let submesh = submeshes[index] as? MDLSubmesh else {
+                continue
+            }
+
+            let submeshPath = "\(path).submeshes[\(index)]"
+            guard submesh.geometryType == .triangles else {
+                throw ModelIOSceneAssetLoaderError.unsupportedGeometryType(
+                    path: submeshPath,
+                    meshName: name,
+                    geometryType: Int(submesh.geometryType.rawValue)
+                )
+            }
+
+            let indices = try makeIndices(from: submesh, path: submeshPath, meshName: name)
+            let meshID = context.meshID(path: submeshPath)
+            let submeshName = submesh.name.isEmpty ? "\(name) Submesh \(index)" : submesh.name
+            entries.append(ModelIOMeshEntry(
+                name: submeshName,
+                mesh: MeshAsset(id: meshID, vertices: vertices, indices: indices),
+                material: makeMaterialAsset(from: submesh.material, baseURL: context.sourceURL.deletingLastPathComponent())
+            ))
+        }
+
+        return entries
+    }
+
+    private func makeVertices(from mesh: MDLMesh, path: String, meshName: String) throws -> [Vertex] {
+        guard let positionReader = try ModelIOVertexAttributeReader(
+            mesh: mesh,
+            meshName: meshName,
+            path: path,
+            attributeName: MDLVertexAttributePosition,
+            required: true
+        ) else {
+            throw ModelIOSceneAssetLoaderError.missingPositionAttribute(path: path, meshName: meshName)
+        }
+
+        let normalReader = try ModelIOVertexAttributeReader(
+            mesh: mesh,
+            meshName: meshName,
+            path: path,
+            attributeName: MDLVertexAttributeNormal,
+            required: false
+        )
+        let uvReader = try ModelIOVertexAttributeReader(
+            mesh: mesh,
+            meshName: meshName,
+            path: path,
+            attributeName: MDLVertexAttributeTextureCoordinate,
+            required: false
+        )
+
+        var vertices: [Vertex] = []
+        vertices.reserveCapacity(mesh.vertexCount)
+
+        for vertexIndex in 0..<mesh.vertexCount {
+            let position = try positionReader.vector3(at: vertexIndex)
+            let normal = try normalReader?.vector3(at: vertexIndex).normalized() ?? Vector3(0, 1, 0)
+            let uv = try uvReader?.vector2(at: vertexIndex) ?? .zero
+            vertices.append(Vertex(position: position, color: Vector3(1, 1, 1), normal: normal, uv: uv))
+        }
+
+        return vertices
+    }
+
+    private func makeIndices(from submesh: MDLSubmesh, path: String, meshName: String) throws -> [UInt16] {
+        guard submesh.indexCount > 0 else {
+            return []
+        }
+
+        let map = submesh.indexBuffer.map()
+        let baseAddress = map.bytes
+        var indices: [UInt16] = []
+        indices.reserveCapacity(submesh.indexCount)
+
+        switch submesh.indexType {
+        case .uInt8:
+            let pointer = baseAddress.assumingMemoryBound(to: UInt8.self)
+            for index in 0..<submesh.indexCount {
+                indices.append(UInt16(pointer[index]))
+            }
+        case .uInt16:
+            let pointer = baseAddress.assumingMemoryBound(to: UInt16.self)
+            for index in 0..<submesh.indexCount {
+                indices.append(pointer[index])
+            }
+        case .uInt32:
+            let pointer = baseAddress.assumingMemoryBound(to: UInt32.self)
+            for index in 0..<submesh.indexCount {
+                let value = pointer[index]
+                guard value <= UInt32(UInt16.max) else {
+                    throw ModelIOSceneAssetLoaderError.indexOutOfRange(path: path, meshName: meshName, index: value)
+                }
+                indices.append(UInt16(value))
+            }
+        case .invalid:
+            throw ModelIOSceneAssetLoaderError.unsupportedIndexBitDepth(
+                path: path,
+                meshName: meshName,
+                bitDepth: UInt(submesh.indexType.rawValue)
+            )
+        @unknown default:
+            throw ModelIOSceneAssetLoaderError.unsupportedIndexBitDepth(
+                path: path,
+                meshName: meshName,
+                bitDepth: UInt(submesh.indexType.rawValue)
+            )
+        }
+
+        return indices
+    }
+
+    private func makeMaterialAsset(from material: MDLMaterial?, baseURL: URL) -> MaterialAsset? {
+        guard let material else {
+            return nil
+        }
+
+        let baseColor = materialColor(material, semantic: .baseColor) ?? Vector3(1, 1, 1)
+        let roughness = materialScalar(material, semantics: [.roughness]) ?? 0.5
+        let metallic = materialScalar(material, semantics: [.metallic]) ?? 0
+        let specular = materialScalar(material, semantics: [.specular]) ?? 0.5
+        let baseColorTexture = materialTexture(material, semantic: .baseColor, baseURL: baseURL, colorEncoding: .sRGB)
+        let specularTexture = materialTexture(material, semantic: .specular, baseURL: baseURL, colorEncoding: .linear)
+        let normalTexture = materialTexture(material, semantic: .tangentSpaceNormal, baseURL: baseURL, colorEncoding: .linear)
+        let roughnessTexture = materialTexture(material, semantic: .roughness, baseURL: baseURL, colorEncoding: .linear)
+        let metallicTexture = materialTexture(material, semantic: .metallic, baseURL: baseURL, colorEncoding: .linear)
+        let ambientOcclusionTexture = materialTexture(material, semantic: .ambientOcclusion, baseURL: baseURL, colorEncoding: .linear)
+        let displacementTexture = materialTexture(material, semantic: .displacement, baseURL: baseURL, colorEncoding: .linear)
+
+        if baseColorTexture != nil ||
+            specularTexture != nil ||
+            normalTexture != nil ||
+            roughnessTexture != nil ||
+            metallicTexture != nil ||
+            ambientOcclusionTexture != nil ||
+            displacementTexture != nil {
+            return .textured(TextureMaterialDescriptor(
+                color: baseColor,
+                colorEncoding: .sRGB,
+                diffuseTexture: baseColorTexture,
+                specularTexture: specularTexture,
+                normalTexture: normalTexture,
+                roughnessTexture: roughnessTexture,
+                metallicTexture: metallicTexture,
+                ambientOcclusionTexture: ambientOcclusionTexture,
+                displacementTexture: displacementTexture,
+                lightingEnabled: true,
+                specularStrength: specular,
+                roughness: roughness,
+                metallic: metallic
+            ))
+        }
+
+        return .basic(BasicMaterialDescriptor(
+            color: baseColor,
+            colorEncoding: .sRGB,
+            lightingEnabled: true,
+            specularStrength: specular,
+            roughness: roughness,
+            metallic: metallic
+        ))
+    }
+
+    private func materialScalar(_ material: MDLMaterial, semantics: [MDLMaterialSemantic]) -> Float? {
+        for semantic in semantics {
+            guard let property = material.property(with: semantic) else {
+                continue
+            }
+            switch property.type {
+            case .float:
+                return property.floatValue
+            case .color:
+                return materialColor(property).map { ($0.x + $0.y + $0.z) / 3 }
+            default:
+                continue
+            }
+        }
+
+        return nil
+    }
+
+    private func materialColor(_ material: MDLMaterial, semantic: MDLMaterialSemantic) -> Vector3? {
+        guard let property = material.property(with: semantic), property.type == .color else {
+            return nil
+        }
+
+        return materialColor(property)
+    }
+
+    private func materialColor(_ property: MDLMaterialProperty) -> Vector3? {
+        guard let color = property.color else {
+            return nil
+        }
+
+        let colorSpace = CGColorSpace(name: CGColorSpace.sRGB)
+        let resolvedColor = colorSpace.flatMap { color.converted(to: $0, intent: .defaultIntent, options: nil) } ?? color
+        guard let components = resolvedColor.components else {
+            return nil
+        }
+
+        switch components.count {
+        case 0:
+            return nil
+        case 1:
+            return Vector3(Float(components[0]), Float(components[0]), Float(components[0]))
+        default:
+            return Vector3(Float(components[0]), Float(components[1]), Float(components[2]))
+        }
+    }
+
+    private func materialTexture(
+        _ material: MDLMaterial,
+        semantic: MDLMaterialSemantic,
+        baseURL: URL,
+        colorEncoding: ColorEncoding
+    ) -> TextureReference? {
+        guard let property = material.property(with: semantic) else {
+            return nil
+        }
+
+        let url: URL?
+        switch property.type {
+        case .URL:
+            url = property.urlValue
+        case .string:
+            url = property.stringValue.map { baseURL.appendingPathComponent($0) }
+        case .texture:
+            url = nil
+        default:
+            url = nil
+        }
+
+        guard let url else {
+            return nil
+        }
+
+        return TextureReference.file(url.standardizedFileURL, colorEncoding: colorEncoding)
+    }
+}
+
+private struct ModelIOSceneImportContext {
+    var sourceURL: URL
+
+    func meshID(path: String) -> UUID {
+        let key = "\(sourceURL.path)|\(path)"
+        let digest = SHA256.hash(data: Data(key.utf8))
+        var bytes = Array(digest.prefix(16))
+        bytes[6] = (bytes[6] & 0x0F) | 0x50
+        bytes[8] = (bytes[8] & 0x3F) | 0x80
+        return UUID(uuid: (
+            bytes[0], bytes[1], bytes[2], bytes[3],
+            bytes[4], bytes[5], bytes[6], bytes[7],
+            bytes[8], bytes[9], bytes[10], bytes[11],
+            bytes[12], bytes[13], bytes[14], bytes[15]
+        ))
+    }
+}
+
+private struct ModelIOMeshEntry {
+    var name: String
+    var mesh: MeshAsset
+    var material: MaterialAsset?
+}
+
+private struct ModelIOSceneTransform {
+    var position: Vector3
+    var rotation: Vector3
+    var scale: Vector3
+
+    init(object: MDLObject) {
+        if let transform = object.transform as? MDLTransform {
+            position = Vector3(transform.translation.x, transform.translation.y, transform.translation.z)
+            rotation = Vector3(transform.rotation.x, transform.rotation.y, transform.rotation.z)
+            scale = Vector3(transform.scale.x, transform.scale.y, transform.scale.z)
+        } else if let transform = object.transform, let localTransform = transform.localTransform?(atTime: 0) {
+            self = Self(matrix: localTransform)
+        } else {
+            position = .zero
+            rotation = .zero
+            scale = Vector3(1, 1, 1)
+        }
+    }
+
+    private init(matrix: simd_float4x4) {
+        let xAxis = SIMD3<Float>(matrix.columns.0.x, matrix.columns.0.y, matrix.columns.0.z)
+        let yAxis = SIMD3<Float>(matrix.columns.1.x, matrix.columns.1.y, matrix.columns.1.z)
+        let zAxis = SIMD3<Float>(matrix.columns.2.x, matrix.columns.2.y, matrix.columns.2.z)
+        let xScale = simd_length(xAxis)
+        let yScale = simd_length(yAxis)
+        let zScale = simd_length(zAxis)
+        let safeX = xScale > 0 ? xAxis / xScale : SIMD3<Float>(1, 0, 0)
+        let safeY = yScale > 0 ? yAxis / yScale : SIMD3<Float>(0, 1, 0)
+        let safeZ = zScale > 0 ? zAxis / zScale : SIMD3<Float>(0, 0, 1)
+
+        let pitch = asin(max(-1, min(1, -safeZ.y)))
+        let yaw = atan2(safeZ.x, safeZ.z)
+        let roll = atan2(safeX.y, safeY.y)
+
+        position = Vector3(matrix.columns.3.x, matrix.columns.3.y, matrix.columns.3.z)
+        rotation = Vector3(pitch, yaw, roll)
+        scale = Vector3(xScale, yScale, zScale)
+    }
+}
+
+private struct ModelIOVertexAttributeReader {
+    private let map: MDLMeshBufferMap
+    private let baseAddress: UnsafeRawPointer
+    private let stride: Int
+    private let offset: Int
+    private let format: MDLVertexFormat
+    private let attributeName: String
+    private let meshName: String
+    private let path: String
+
+    init?(
+        mesh: MDLMesh,
+        meshName: String,
+        path: String,
+        attributeName: String,
+        required: Bool
+    ) throws {
+        let descriptor = mesh.vertexDescriptor
+        guard let attribute = descriptor.attributes
+            .compactMap({ $0 as? MDLVertexAttribute })
+            .first(where: { $0.name == attributeName && $0.format != .invalid }) else {
+            if required {
+                throw ModelIOSceneAssetLoaderError.missingPositionAttribute(path: path, meshName: meshName)
+            }
+            return nil
+        }
+
+        guard attribute.bufferIndex < mesh.vertexBuffers.count,
+              let layout = descriptor.layouts[attribute.bufferIndex] as? MDLVertexBufferLayout else {
+            throw ModelIOSceneAssetLoaderError.invalidVertexBuffer(
+                path: path,
+                meshName: meshName,
+                attribute: attributeName
+            )
+        }
+
+        guard Self.supportedFormats.contains(attribute.format) else {
+            throw ModelIOSceneAssetLoaderError.unsupportedVertexAttributeFormat(
+                path: path,
+                meshName: meshName,
+                attribute: attributeName,
+                format: Int(attribute.format.rawValue)
+            )
+        }
+
+        let buffer = mesh.vertexBuffers[attribute.bufferIndex]
+        let stride = layout.stride > 0 ? layout.stride : Self.byteCount(for: attribute.format)
+        let endByte = attribute.offset + max(0, mesh.vertexCount - 1) * stride + Self.byteCount(for: attribute.format)
+        guard stride > 0, endByte <= buffer.length else {
+            throw ModelIOSceneAssetLoaderError.invalidVertexBuffer(
+                path: path,
+                meshName: meshName,
+                attribute: attributeName
+            )
+        }
+
+        let map = buffer.map()
+        self.map = map
+        self.baseAddress = UnsafeRawPointer(map.bytes)
+        self.stride = stride
+        self.offset = attribute.offset
+        self.format = attribute.format
+        self.attributeName = attributeName
+        self.meshName = meshName
+        self.path = path
+    }
+
+    func vector2(at index: Int) throws -> Vector2 {
+        let components = try readFloatComponents(at: index, minimumCount: 2)
+        return Vector2(components[0], components[1])
+    }
+
+    func vector3(at index: Int) throws -> Vector3 {
+        let components = try readFloatComponents(at: index, minimumCount: 3)
+        return Vector3(components[0], components[1], components[2])
+    }
+
+    private func readFloatComponents(at index: Int, minimumCount: Int) throws -> [Float] {
+        guard Self.componentCount(for: format) >= minimumCount else {
+            throw ModelIOSceneAssetLoaderError.unsupportedVertexAttributeFormat(
+                path: path,
+                meshName: meshName,
+                attribute: attributeName,
+                format: Int(format.rawValue)
+            )
+        }
+
+        let pointer = baseAddress
+            .advanced(by: index * stride + offset)
+            .assumingMemoryBound(to: Float.self)
+        return (0..<minimumCount).map { pointer[$0] }
+    }
+
+    private static let supportedFormats: Set<MDLVertexFormat> = [
+        .float,
+        .float2,
+        .float3,
+        .float4
+    ]
+
+    private static func componentCount(for format: MDLVertexFormat) -> Int {
+        switch format {
+        case .float: return 1
+        case .float2: return 2
+        case .float3: return 3
+        case .float4: return 4
+        default: return 0
+        }
+    }
+
+    private static func byteCount(for format: MDLVertexFormat) -> Int {
+        componentCount(for: format) * MemoryLayout<Float>.stride
+    }
+}
+
+private extension SceneNodeAsset {
+    var containsSceneContent: Bool {
+        mesh != nil || camera != nil || light != nil || children.contains(where: \.containsSceneContent)
+    }
+}

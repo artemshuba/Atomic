@@ -1,0 +1,124 @@
+import ModelIO
+import XCTest
+@testable import AtomicBase
+
+@MainActor
+final class ModelIOSceneAssetLoaderTests: XCTestCase {
+    func testDefaultLoaderAdvertisesUSDSceneExtensions() {
+        let loader = ModelIOSceneAssetLoader()
+
+        XCTAssertTrue(loader.supportedFileExtensions.contains("usdz"))
+        XCTAssertTrue(loader.supportedFileExtensions.contains("usd"))
+        XCTAssertTrue(loader.supportedFileExtensions.contains("usda"))
+        XCTAssertTrue(loader.supportedFileExtensions.contains("usdc"))
+        XCTAssertTrue(loader.canLoad(AssetLoadRequest(url: URL(fileURLWithPath: "/tmp/model.usdz"))))
+    }
+
+    func testAssetRegistryRoutesUSDScenesToLoader() {
+        let loader = ModelIOSceneAssetLoader()
+        let registry = AssetRegistry(loaders: [loader])
+        let request = AssetLoadRequest(url: URL(fileURLWithPath: "/tmp/model.usdz"), requestedKind: .scene)
+
+        XCTAssertTrue(registry.loader(for: request) === loader)
+    }
+
+    func testLoadsUSDSceneAssetAndCanAddToScene() throws {
+        let loader = ModelIOSceneAssetLoader()
+        let asset = makeInMemoryModelIOAsset()
+        let sourceURL = URL(fileURLWithPath: "/tmp/modelio_fixture.usdz")
+
+        let sceneAsset = try loader.makeSceneAsset(from: asset, sourceURL: sourceURL)
+
+        XCTAssertEqual(sceneAsset.nodes.count, 1)
+        let nodeAsset = try XCTUnwrap(sceneAsset.nodes.first)
+        XCTAssertEqual(nodeAsset.name, "Fixture Box")
+        XCTAssertEqual(nodeAsset.position.x, 1, accuracy: 0.001)
+        XCTAssertEqual(nodeAsset.position.y, 2, accuracy: 0.001)
+        XCTAssertEqual(nodeAsset.position.z, 3, accuracy: 0.001)
+
+        let mesh = try XCTUnwrap(nodeAsset.mesh)
+        XCTAssertEqual(mesh.vertices.count, 24)
+        XCTAssertEqual(mesh.indices.count, 36)
+
+        guard case .basic(let material) = try XCTUnwrap(nodeAsset.material) else {
+            return XCTFail("Expected ModelIO color material to import as a basic material")
+        }
+        XCTAssertEqual(material.color.x, 0.2, accuracy: 0.01)
+        XCTAssertEqual(material.color.y, 0.3, accuracy: 0.01)
+        XCTAssertEqual(material.color.z, 0.8, accuracy: 0.01)
+        XCTAssertEqual(material.roughness, 0.65, accuracy: 0.001)
+
+        let scene = Scene()
+        let nodes = scene.addSceneAsset(sceneAsset)
+        XCTAssertEqual(nodes.count, 1)
+        let component = try XCTUnwrap(nodes[0].getComponent(MeshComponent.self))
+        XCTAssertEqual(component.mesh.vertices.count, 24)
+        XCTAssertEqual(component.mesh.indices.count, 36)
+    }
+
+    func testStableMeshIdentityAcrossRepeatedLoads() throws {
+        let loader = ModelIOSceneAssetLoader()
+        let asset = makeInMemoryModelIOAsset()
+        let sourceURL = URL(fileURLWithPath: "/tmp/modelio_fixture.usdz")
+
+        let first = try loader.makeSceneAsset(from: asset, sourceURL: sourceURL)
+        let second = try loader.makeSceneAsset(from: asset, sourceURL: sourceURL)
+
+        XCTAssertEqual(first.nodes.first?.mesh?.id, second.nodes.first?.mesh?.id)
+    }
+
+    func testInvalidUSDZReportsActionableError() throws {
+        let directory = try makeTemporaryDirectory()
+        let invalidURL = directory.appendingPathComponent("broken.usdz")
+        try Data("not a usdz package".utf8).write(to: invalidURL)
+        let loader = ModelIOSceneAssetLoader()
+
+        do {
+            _ = try loader.loadSceneAsset(at: invalidURL)
+            XCTFail("Expected invalid USDZ to fail")
+        } catch {
+            let description = (error as? LocalizedError)?.errorDescription ?? String(describing: error)
+            XCTAssertTrue(description.contains("broken.usdz"), description)
+            XCTAssertFalse(description.isEmpty)
+        }
+    }
+
+    private func makeInMemoryModelIOAsset() -> MDLAsset {
+        let allocator = MDLMeshBufferDataAllocator()
+        let mesh = MDLMesh(
+            boxWithExtent: SIMD3<Float>(1, 1, 1),
+            segments: SIMD3<UInt32>(1, 1, 1),
+            inwardNormals: false,
+            geometryType: .triangles,
+            allocator: allocator
+        )
+        mesh.name = "Fixture Box"
+        let transform = MDLTransform()
+        transform.translation = SIMD3<Float>(1, 2, 3)
+        mesh.transform = transform
+
+        let material = MDLMaterial(name: "Fixture Blue", scatteringFunction: MDLScatteringFunction())
+        let colorSpace = CGColorSpace(name: CGColorSpace.sRGB)!
+        let baseColor = CGColor(colorSpace: colorSpace, components: [0.2, 0.3, 0.8, 1])!
+        material.setProperty(MDLMaterialProperty(
+            name: "baseColor",
+            semantic: .baseColor,
+            color: baseColor
+        ))
+        material.setProperty(MDLMaterialProperty(name: "roughness", semantic: .roughness, float: 0.65))
+        for case let submesh as MDLSubmesh in mesh.submeshes ?? [] {
+            submesh.material = material
+        }
+
+        let asset = MDLAsset(bufferAllocator: allocator)
+        asset.add(mesh)
+        return asset
+    }
+
+    private func makeTemporaryDirectory() throws -> URL {
+        let directory = URL(fileURLWithPath: "/private/tmp", isDirectory: true)
+            .appendingPathComponent("ModelIOSceneAssetLoaderTests-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        return directory
+    }
+}
