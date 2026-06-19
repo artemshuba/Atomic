@@ -145,6 +145,8 @@ public enum RenderMaterialSnapshot: Sendable, Equatable {
             self = .grid(RenderGridMaterialSnapshot(material: material))
         case let material as TextureMaterial:
             self = .texture(RenderTextureMaterialSnapshot(material: material))
+        case let material as PortalBackdropMaterial:
+            self = .basic(RenderBasicMaterialSnapshot(portalBackdrop: material))
         case .some(let material):
             self = .fallback(cullMode: material.cullMode)
         case nil:
@@ -162,11 +164,43 @@ public struct RenderBasicMaterialSnapshot: Sendable, Equatable {
     public let cullMode: MaterialCullMode
 
     public init(material: BasicMaterial) {
-        self.surface = material.surface
-        self.isEmissive = material.isEmissive
-        self.lightingEnabled = material.lightingEnabled
-        self.usesVertexColor = material.usesVertexColor
-        self.cullMode = material.cullMode
+        self.init(
+            surface: material.surface,
+            isEmissive: material.isEmissive,
+            lightingEnabled: material.lightingEnabled,
+            usesVertexColor: material.usesVertexColor,
+            cullMode: material.cullMode
+        )
+    }
+
+    init(portalBackdrop material: PortalBackdropMaterial) {
+        self.init(
+            surface: SurfaceProperties(
+                baseColor: material.fallbackColor,
+                colorEncoding: material.colorEncoding,
+                roughness: 1,
+                metallic: 0,
+                specularStrength: 0
+            ),
+            isEmissive: true,
+            lightingEnabled: false,
+            usesVertexColor: false,
+            cullMode: material.cullMode
+        )
+    }
+
+    public init(
+        surface: SurfaceProperties,
+        isEmissive: Bool = false,
+        lightingEnabled: Bool = true,
+        usesVertexColor: Bool = false,
+        cullMode: MaterialCullMode = .back
+    ) {
+        self.surface = surface
+        self.isEmissive = isEmissive
+        self.lightingEnabled = lightingEnabled
+        self.usesVertexColor = usesVertexColor
+        self.cullMode = cullMode
     }
 }
 

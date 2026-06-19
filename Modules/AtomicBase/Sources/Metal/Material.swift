@@ -124,7 +124,8 @@ public enum MaterialCullMode: String, Sendable, Equatable, Codable {
 }
 
 /// A surface appearance assignable to a ``MeshComponent``. Concrete kinds (``BasicMaterial``,
-/// ``TextureMaterial``, ``GridMaterial``) are matched by the renderer's material binder.
+/// ``TextureMaterial``, ``GridMaterial``, ``PortalBackdropMaterial``) are matched by the renderer's
+/// material binder.
 public protocol Material {
     /// Face culling mode; defaults to ``MaterialCullMode/back``.
     var cullMode: MaterialCullMode { get }
@@ -331,6 +332,111 @@ public class GridMaterial: Material {
     }
 }
 
+/// How a ``PortalBackdropMaterial`` maps view rays to its backdrop texture layers.
+public enum PortalBackdropProjection: String, Sendable, Equatable, Codable {
+    /// Project from the camera/view direction instead of ordinary mesh-local UVs.
+    case cameraDirection
+
+    var shaderValue: Float {
+        switch self {
+        case .cameraDirection: return 0
+        }
+    }
+}
+
+/// Depth behavior for portal backdrop surfaces.
+public enum PortalBackdropDepthBehavior: String, Sendable, Equatable, Codable {
+    /// The surface acts as a portal mask: it is depth-tested as submitted geometry, but shaded as
+    /// distant backdrop instead of as a nearby physical wall.
+    case portal
+
+    var shaderValue: Float {
+        switch self {
+        case .portal: return 0
+        }
+    }
+}
+
+/// One animated texture layer in a ``PortalBackdropMaterial``.
+///
+/// The renderer applies `uvTransform` to camera-direction backdrop coordinates, then adds
+/// `scrollVelocity * time` in the shader. Hosts should mutate these parameters when authored values
+/// change, not replace the material every frame to animate the backdrop.
+public struct PortalBackdropLayer: Sendable, Equatable {
+    /// Optional texture sampled by this layer. A missing or unloadable texture leaves the fallback
+    /// backdrop color visible for this layer.
+    public var texture: TextureReference?
+    /// Per-second UV scroll in backdrop-projection space.
+    public var scrollVelocity: Vector2
+    /// Layer opacity, clamped to `0...1`.
+    public var opacity: Float {
+        didSet { opacity = Self.saturate(opacity) }
+    }
+    /// Layer tiling and offset applied before animation.
+    public var uvTransform: MaterialUVTransform
+
+    public init(
+        texture: TextureReference? = nil,
+        scrollVelocity: Vector2 = .zero,
+        opacity: Float = 1,
+        uvTransform: MaterialUVTransform = MaterialUVTransform()
+    ) {
+        self.texture = texture
+        self.scrollVelocity = scrollVelocity
+        self.opacity = Self.saturate(opacity)
+        self.uvTransform = uvTransform
+    }
+
+    private static func saturate(_ value: Float) -> Float {
+        max(0, min(1, value))
+    }
+}
+
+/// Unlit portal-style backdrop material for surfaces that should reveal animated distant imagery rather
+/// than render as ordinary near-world textured polygons.
+///
+/// The realtime raster renderer supports up to two animated layers evaluated on the GPU from
+/// camera-direction backdrop coordinates. Non-raster preview backends currently use ``fallbackColor`` as
+/// a stable unlit fallback so unsupported portal backdrop sampling never produces holes or black output.
+public class PortalBackdropMaterial: Material {
+    /// Maximum layer count evaluated by the realtime shader.
+    public static let maximumLayerCount = 2
+
+    /// Animated backdrop layers. Assigning more than ``maximumLayerCount`` layers keeps the first two.
+    public var layers: [PortalBackdropLayer] {
+        didSet { layers = Self.sanitizeLayers(layers) }
+    }
+    public var projection: PortalBackdropProjection
+    public var depthBehavior: PortalBackdropDepthBehavior
+    /// Solid color used when a layer is missing and by preview backends without portal backdrop
+    /// sampling. Authored in ``colorEncoding``.
+    public var fallbackColor: Vector3
+    public var colorEncoding: ColorEncoding
+    /// Portal backdrops are two-sided by default because hosts often submit portal boundary faces whose
+    /// winding is inherited from source geometry.
+    public var cullMode: MaterialCullMode
+
+    public init(
+        layers: [PortalBackdropLayer] = [],
+        projection: PortalBackdropProjection = .cameraDirection,
+        depthBehavior: PortalBackdropDepthBehavior = .portal,
+        fallbackColor: Vector3 = Vector3(0.07, 0.08, 0.11),
+        colorEncoding: ColorEncoding = .sRGB,
+        cullMode: MaterialCullMode = .none
+    ) {
+        self.layers = Self.sanitizeLayers(layers)
+        self.projection = projection
+        self.depthBehavior = depthBehavior
+        self.fallbackColor = fallbackColor
+        self.colorEncoding = colorEncoding
+        self.cullMode = cullMode
+    }
+
+    private static func sanitizeLayers(_ layers: [PortalBackdropLayer]) -> [PortalBackdropLayer] {
+        Array(layers.prefix(maximumLayerCount))
+    }
+}
+
 /// File-backed texture input with explicit color-space intent.
 ///
 /// Base-color/diffuse maps should normally use `.sRGB`; data maps such as normal, roughness,
@@ -412,6 +518,11 @@ struct MaterialUniforms {
     var gridZAxisColorAlpha: SIMD4<Float>
     var gridLineOptions: SIMD4<Float> // x=minor px, y=major px, z=axis px, w=reserved
     var gridFade: SIMD4<Float> // x=start distance, y=end distance, zw=reserved
+    var backdropOptions: SIMD4<Float> // x=enabled, y=projection, z=depth behavior, w=layer count
+    var backdropLayer0Transform: SIMD4<Float> // xy=offset, zw=scale
+    var backdropLayer0ScrollOpacity: SIMD4<Float> // xy=scroll velocity, z=opacity, w=has texture
+    var backdropLayer1Transform: SIMD4<Float> // xy=offset, zw=scale
+    var backdropLayer1ScrollOpacity: SIMD4<Float> // xy=scroll velocity, z=opacity, w=has texture
 
     static func surface(
         color: Vector3 = Vector3(1, 1, 1),
@@ -524,7 +635,69 @@ struct MaterialUniforms {
                 resolvedGrid.fadeEndDistance,
                 0.0,
                 0.0
-            )
+            ),
+            backdropOptions: .zero,
+            backdropLayer0Transform: SIMD4<Float>(0, 0, 1, 1),
+            backdropLayer0ScrollOpacity: .zero,
+            backdropLayer1Transform: SIMD4<Float>(0, 0, 1, 1),
+            backdropLayer1ScrollOpacity: .zero
+        )
+    }
+
+    static func portalBackdrop(
+        material: PortalBackdropMaterial,
+        hasLayer0Texture: Bool,
+        hasLayer1Texture: Bool
+    ) -> MaterialUniforms {
+        let linearColor = material.colorEncoding.decodeToLinear(material.fallbackColor)
+        let layer0 = material.layers.indices.contains(0) ? material.layers[0] : nil
+        let layer1 = material.layers.indices.contains(1) ? material.layers[1] : nil
+
+        return MaterialUniforms(
+            color: SIMD4<Float>(linearColor.x, linearColor.y, linearColor.z, 1.0),
+            flags: SIMD4<Float>(0, 0, 0, 0),
+            extra: SIMD4<Float>(1, 0, 0, 0),
+            surface: SIMD4<Float>(1, 0, 0, 1),
+            textureOptions: .zero,
+            uvTransform: SIMD4<Float>(0, 0, 1, 1),
+            textureFactors: SIMD4<Float>(1, 1, 1, 0),
+            procedural: .zero,
+            gridMinorColorAlpha: .zero,
+            gridMajorColorAlpha: .zero,
+            gridXAxisColorAlpha: .zero,
+            gridZAxisColorAlpha: .zero,
+            gridLineOptions: .zero,
+            gridFade: .zero,
+            backdropOptions: SIMD4<Float>(
+                1,
+                material.projection.shaderValue,
+                material.depthBehavior.shaderValue,
+                Float(material.layers.count)
+            ),
+            backdropLayer0Transform: backdropTransform(layer0),
+            backdropLayer0ScrollOpacity: backdropScrollOpacity(layer0, hasTexture: hasLayer0Texture),
+            backdropLayer1Transform: backdropTransform(layer1),
+            backdropLayer1ScrollOpacity: backdropScrollOpacity(layer1, hasTexture: hasLayer1Texture)
+        )
+    }
+
+    private static func backdropTransform(_ layer: PortalBackdropLayer?) -> SIMD4<Float> {
+        guard let layer else { return SIMD4<Float>(0, 0, 1, 1) }
+        return SIMD4<Float>(
+            layer.uvTransform.offset.x,
+            layer.uvTransform.offset.y,
+            layer.uvTransform.scale.x,
+            layer.uvTransform.scale.y
+        )
+    }
+
+    private static func backdropScrollOpacity(_ layer: PortalBackdropLayer?, hasTexture: Bool) -> SIMD4<Float> {
+        guard let layer else { return .zero }
+        return SIMD4<Float>(
+            layer.scrollVelocity.x,
+            layer.scrollVelocity.y,
+            layer.opacity,
+            hasTexture ? 1 : 0
         )
     }
 }

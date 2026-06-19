@@ -224,6 +224,8 @@ final class MetalShadowPass {
             return material.lightingEnabled
         case let material as GridMaterial:
             return material.lightingEnabled
+        case _ as PortalBackdropMaterial:
+            return false
         case nil:
             return true
         default:

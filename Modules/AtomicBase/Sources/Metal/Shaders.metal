@@ -43,6 +43,11 @@ struct MaterialUniforms {
     float4 gridZAxisColorAlpha;
     float4 gridLineOptions; // x=minor px, y=major px, z=axis px, w=reserved
     float4 gridFade; // x=start distance, y=end distance, zw=reserved
+    float4 backdropOptions; // x=enabled, y=projection, z=depth behavior, w=layer count
+    float4 backdropLayer0Transform; // xy=offset, zw=scale
+    float4 backdropLayer0ScrollOpacity; // xy=scroll velocity, z=opacity, w=has texture
+    float4 backdropLayer1Transform; // xy=offset, zw=scale
+    float4 backdropLayer1ScrollOpacity; // xy=scroll velocity, z=opacity, w=has texture
 };
 
 struct SceneLight {
@@ -187,6 +192,63 @@ static void apply_procedural_grid(thread float4& baseColor,
     baseColor.rgb = mix(baseColor.rgb, gridSample.rgb, alpha);
 }
 
+static float2 portal_backdrop_uv(float3 direction) {
+    float3 safeDirection = normalize(direction);
+    float u = atan2(safeDirection.z, safeDirection.x) / (2.0 * pi) + 0.5;
+    float v = asin(clamp(safeDirection.y, -1.0, 1.0)) / pi + 0.5;
+    return float2(u, v);
+}
+
+static float4 sample_portal_backdrop_layer(texture2d<float> layerTexture,
+                                           sampler textureSampler,
+                                           float2 baseUV,
+                                           float time,
+                                           float4 transform,
+                                           float4 scrollOpacity) {
+    if (scrollOpacity.w <= 0.5 || scrollOpacity.z <= 0.0) {
+        return float4(0.0);
+    }
+
+    float2 uv = fract(baseUV * transform.zw + transform.xy + scrollOpacity.xy * time);
+    float4 sample = layerTexture.sample(textureSampler, uv);
+    sample.a *= saturate(scrollOpacity.z);
+    return sample;
+}
+
+static float4 evaluate_portal_backdrop(float3 worldPosition,
+                                       constant FrameUniforms& frame,
+                                       constant MaterialUniforms& material,
+                                       texture2d<float> layer0Texture,
+                                       texture2d<float> layer1Texture,
+                                       sampler textureSampler) {
+    float3 direction = worldPosition - frame.cameraPositionAndTime.xyz;
+    if (dot(direction, direction) < 1e-8) {
+        direction = frame.cameraForward.xyz;
+    }
+
+    float2 uv = portal_backdrop_uv(direction);
+    float time = frame.cameraPositionAndTime.w;
+    float4 color = material.color;
+
+    float4 layer0 = sample_portal_backdrop_layer(layer0Texture,
+                                                 textureSampler,
+                                                 uv,
+                                                 time,
+                                                 material.backdropLayer0Transform,
+                                                 material.backdropLayer0ScrollOpacity);
+    color.rgb = mix(color.rgb, layer0.rgb, layer0.a);
+
+    float4 layer1 = sample_portal_backdrop_layer(layer1Texture,
+                                                 textureSampler,
+                                                 uv,
+                                                 time,
+                                                 material.backdropLayer1Transform,
+                                                 material.backdropLayer1ScrollOpacity);
+    color.rgb = mix(color.rgb, layer1.rgb, layer1.a);
+    color.a = 1.0;
+    return color;
+}
+
 static float sample_height_map(texture2d<float> displacementTexture,
                                sampler textureSampler,
                                float2 uv) {
@@ -254,6 +316,8 @@ fragment float4 f_main(VSOut in [[stage_in]],
                        texturecube_array<float> pointShadowTexture [[texture(11)]],
                        depth2d_array<float> spotShadowTexture [[texture(12)]],
                        texture2d<float> displacementTexture [[texture(13)]],
+                       texture2d<float> backdropLayer0Texture [[texture(14)]],
+                       texture2d<float> backdropLayer1Texture [[texture(15)]],
                        sampler textureSampler [[sampler(0)]],
                        sampler shadowSampler [[sampler(1)]],
                        constant MaterialUniforms& material [[buffer(0)]],
@@ -272,6 +336,7 @@ fragment float4 f_main(VSOut in [[stage_in]],
     bool hasAmbientOcclusion = material.textureOptions.x > 0.5;
     bool hasOcclusionRoughnessMetallic = material.textureOptions.y > 0.5;
     bool hasDisplacement = material.textureOptions.z > 0.5;
+    bool isPortalBackdrop = material.backdropOptions.x > 0.5;
     float roughness = clamp(material.surface.x, 0.04, 1.0);
     float metallic = saturate(material.surface.y);
     float specularStrength = max(material.surface.z, 0.0);
@@ -299,6 +364,26 @@ fragment float4 f_main(VSOut in [[stage_in]],
     float4 baseColor = material.color;
     if (usesVertexColor) {
         baseColor *= float4(srgb_to_linear(in.color), 1.0);
+    }
+
+    if (isPortalBackdrop) {
+        float4 backdropColor = evaluate_portal_backdrop(in.worldPos,
+                                                        frame,
+                                                        material,
+                                                        backdropLayer0Texture,
+                                                        backdropLayer1Texture,
+                                                        textureSampler);
+        if (debugViewMode == debugViewLightingOnly) {
+            return float4(0.0, 0.0, 0.0, backdropColor.a);
+        }
+        if (debugViewMode == debugViewUV) {
+            float3 direction = in.worldPos - frame.cameraPositionAndTime.xyz;
+            if (dot(direction, direction) < 1e-8) {
+                direction = frame.cameraForward.xyz;
+            }
+            return float4(fract(portal_backdrop_uv(direction)), 0.0, backdropColor.a);
+        }
+        return float4(apply_view_transform(backdropColor.rgb, frame), backdropColor.a);
     }
     
     // Diffuse Map

@@ -115,6 +115,36 @@ final class OffscreenRenderTests: XCTestCase {
         XCTAssertLessThan(center.b, 60)
     }
 
+    func testPortalBackdropMaterialRendersStableFallbackInRasterPath() throws {
+        let renderer = try makeRenderer()
+
+        let scene = Scene(environment: SceneEnvironment(
+            background: .color(Vector3(0, 0, 0), colorEncoding: .linear)
+        ))
+        let cameraNode = scene.addCamera(position: Vector3(0, 0, 4), lookAt: Vector3(0, 0, 0), fov: 60)
+        scene.addMesh(
+            name: "Backdrop",
+            mesh: Primitives.quad(size: 2),
+            material: PortalBackdropMaterial(
+                layers: [],
+                fallbackColor: Vector3(0.05, 0.2, 1.0),
+                colorEncoding: .linear
+            )
+        )
+
+        let image = try XCTUnwrap(renderer.renderImage(
+            scene: scene,
+            camera: cameraNode,
+            size: CGSize(width: 64, height: 64),
+            supersampleFactor: 1
+        ))
+
+        let center = pixel(in: image, x: 32, y: 32)
+        XCTAssertGreaterThan(center.b, center.r)
+        XCTAssertGreaterThan(center.b, center.g)
+        XCTAssertGreaterThan(center.b, 120)
+    }
+
     private func quadrantBrightness(_ image: RenderedImage, xRange: Range<Int>, yRange: Range<Int>) -> Int {
         var total = 0
         for y in yRange {

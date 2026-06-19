@@ -11,8 +11,8 @@ import simd
 
 final class ShaderAlignmentTests: XCTestCase {
     func testMaterialUniformsAlignment() {
-        XCTAssertEqual(MemoryLayout<MaterialUniforms>.size, 224)
-        XCTAssertEqual(MemoryLayout<MaterialUniforms>.stride, 224)
+        XCTAssertEqual(MemoryLayout<MaterialUniforms>.size, 304)
+        XCTAssertEqual(MemoryLayout<MaterialUniforms>.stride, 304)
         XCTAssertEqual(MemoryLayout<MaterialUniforms>.alignment, 16)
 
         XCTAssertEqual(MemoryLayout<MaterialUniforms>.offset(of: \.color), 0)
@@ -29,6 +29,11 @@ final class ShaderAlignmentTests: XCTestCase {
         XCTAssertEqual(MemoryLayout<MaterialUniforms>.offset(of: \.gridZAxisColorAlpha), 176)
         XCTAssertEqual(MemoryLayout<MaterialUniforms>.offset(of: \.gridLineOptions), 192)
         XCTAssertEqual(MemoryLayout<MaterialUniforms>.offset(of: \.gridFade), 208)
+        XCTAssertEqual(MemoryLayout<MaterialUniforms>.offset(of: \.backdropOptions), 224)
+        XCTAssertEqual(MemoryLayout<MaterialUniforms>.offset(of: \.backdropLayer0Transform), 240)
+        XCTAssertEqual(MemoryLayout<MaterialUniforms>.offset(of: \.backdropLayer0ScrollOpacity), 256)
+        XCTAssertEqual(MemoryLayout<MaterialUniforms>.offset(of: \.backdropLayer1Transform), 272)
+        XCTAssertEqual(MemoryLayout<MaterialUniforms>.offset(of: \.backdropLayer1ScrollOpacity), 288)
     }
 
     func testMaterialUniformsSurfaceEncoding() {
@@ -71,6 +76,7 @@ final class ShaderAlignmentTests: XCTestCase {
         XCTAssertEqual(uniforms.textureFactors, SIMD4<Float>(0.75, 0.5, 0.25, 0.08))
         XCTAssertEqual(uniforms.procedural, SIMD4<Float>(0.0, 1.0, 4.0, 0.0))
         XCTAssertEqual(uniforms.gridMinorColorAlpha.w, 0.12, accuracy: 0.000001)
+        XCTAssertEqual(uniforms.backdropOptions, .zero)
     }
 
     func testMaterialUniformsEncodeProceduralGrid() {
@@ -113,6 +119,42 @@ final class ShaderAlignmentTests: XCTestCase {
         let uniforms = MaterialUniforms.surface()
 
         XCTAssertEqual(uniforms.surface.z, 0.5)
+    }
+
+    func testMaterialUniformsEncodePortalBackdropLayers() {
+        let material = PortalBackdropMaterial(
+            layers: [
+                PortalBackdropLayer(
+                    texture: TextureReference.file(URL(fileURLWithPath: "/tmp/backdrop-base.png")),
+                    scrollVelocity: Vector2(0.1, 0.2),
+                    opacity: 0.75,
+                    uvTransform: MaterialUVTransform(offset: Vector2(0.25, 0.5), scale: Vector2(2, 3))
+                ),
+                PortalBackdropLayer(
+                    texture: TextureReference.file(URL(fileURLWithPath: "/tmp/backdrop-overlay.png")),
+                    scrollVelocity: Vector2(-0.05, 0.15),
+                    opacity: 0.4,
+                    uvTransform: MaterialUVTransform(offset: Vector2(0.75, 0.125), scale: Vector2(4, 5))
+                )
+            ],
+            fallbackColor: Vector3(0.1, 0.2, 0.3),
+            colorEncoding: .linear
+        )
+
+        let uniforms = MaterialUniforms.portalBackdrop(
+            material: material,
+            hasLayer0Texture: true,
+            hasLayer1Texture: false
+        )
+
+        XCTAssertEqual(uniforms.color, SIMD4<Float>(0.1, 0.2, 0.3, 1))
+        XCTAssertEqual(uniforms.flags, .zero)
+        XCTAssertEqual(uniforms.extra, SIMD4<Float>(1, 0, 0, 0))
+        XCTAssertEqual(uniforms.backdropOptions, SIMD4<Float>(1, 0, 0, 2))
+        XCTAssertEqual(uniforms.backdropLayer0Transform, SIMD4<Float>(0.25, 0.5, 2, 3))
+        XCTAssertEqual(uniforms.backdropLayer0ScrollOpacity, SIMD4<Float>(0.1, 0.2, 0.75, 1))
+        XCTAssertEqual(uniforms.backdropLayer1Transform, SIMD4<Float>(0.75, 0.125, 4, 5))
+        XCTAssertEqual(uniforms.backdropLayer1ScrollOpacity, SIMD4<Float>(-0.05, 0.15, 0.4, 0))
     }
 
     func testRasterFrameUniformsAlignment() {

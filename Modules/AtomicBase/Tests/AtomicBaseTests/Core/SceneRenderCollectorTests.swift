@@ -326,6 +326,33 @@ final class SceneRenderCollectorTests: XCTestCase {
         ]))
     }
 
+    @MainActor
+    func testCollectsPortalBackdropTextureReferencesAndExcludesShadowCaster() throws {
+        let scene = Scene()
+        let cameraNode = scene.addCamera(position: Vector3(0, 0, 5), lookAt: Vector3(0, 0, 0), fov: 90, far: 20)
+        let camera = try XCTUnwrap(cameraNode.getComponent(CameraComponent.self))
+        let base = TextureReference.file(URL(fileURLWithPath: "/tmp/backdrop-base.png"), colorEncoding: .sRGB)
+        let overlay = TextureReference.file(URL(fileURLWithPath: "/tmp/backdrop-overlay.png"), colorEncoding: .sRGB)
+        let material = PortalBackdropMaterial(layers: [
+            PortalBackdropLayer(texture: base),
+            PortalBackdropLayer(texture: overlay, scrollVelocity: Vector2(0.1, 0))
+        ])
+        scene.addMesh(
+            name: "Backdrop",
+            mesh: Primitives.quad(size: 4),
+            material: material,
+            position: Vector3(0, 0, 0),
+            castsShadows: true
+        )
+
+        let submission = SceneRenderCollector().collect(scene: scene, camera: camera)
+
+        XCTAssertEqual(submission.activeTextureReferences, Set([base, overlay]))
+        XCTAssertEqual(submission.sceneItems.count, 1)
+        XCTAssertEqual(submission.renderItems.count, 1)
+        XCTAssertTrue(submission.shadowItems.isEmpty)
+    }
+
     private func fixedCubeMesh(id: String) -> Mesh {
         let cube = Primitives.cube()
         return Mesh(id: UUID(uuidString: id)!, vertices: cube.vertices, indices: cube.indices)

@@ -173,6 +173,8 @@ final class MetalSpotShadowPass {
             return material.lightingEnabled
         case let material as GridMaterial:
             return material.lightingEnabled
+        case _ as PortalBackdropMaterial:
+            return false
         default:
             return true
         }

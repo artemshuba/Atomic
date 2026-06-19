@@ -52,6 +52,33 @@ final class SceneRenderSnapshotTests: XCTestCase {
     }
 
     @MainActor
+    func testSnapshotUsesStableUnlitFallbackForPortalBackdropMaterials() throws {
+        let scene = Scene()
+        let cameraNode = scene.addCamera(position: Vector3(0, 0, 5), lookAt: Vector3(0, 0, 0), fov: 90, far: 20)
+        let camera = try XCTUnwrap(cameraNode.getComponent(CameraComponent.self))
+        let material = PortalBackdropMaterial(
+            layers: [PortalBackdropLayer(texture: TextureReference.file(URL(fileURLWithPath: "/tmp/backdrop.png")))],
+            fallbackColor: Vector3(0.1, 0.2, 0.3),
+            colorEncoding: .linear
+        )
+        scene.addMesh(name: "Backdrop", mesh: Primitives.quad(size: 4), material: material)
+
+        let snapshot = SceneRenderSnapshot.make(scene: scene, camera: camera)
+        let item = try XCTUnwrap(snapshot.items.first { $0.nodeName == "Backdrop" })
+
+        guard case .basic(let materialSnapshot) = item.material else {
+            return XCTFail("Expected portal backdrop to snapshot as a basic fallback")
+        }
+        XCTAssertEqual(materialSnapshot.surface.baseColor, Vector3(0.1, 0.2, 0.3))
+        XCTAssertEqual(materialSnapshot.surface.colorEncoding, .linear)
+        XCTAssertEqual(materialSnapshot.surface.roughness, 1)
+        XCTAssertEqual(materialSnapshot.surface.specularStrength, 0)
+        XCTAssertTrue(materialSnapshot.isEmissive)
+        XCTAssertFalse(materialSnapshot.lightingEnabled)
+        XCTAssertEqual(materialSnapshot.cullMode, .none)
+    }
+
+    @MainActor
     func testSnapshotCapturesCameraAndLightingContext() throws {
         let scene = Scene(environment: SceneEnvironment(
             background: .color(Vector3(0.1, 0.2, 0.3), colorEncoding: .linear),

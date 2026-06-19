@@ -117,6 +117,7 @@ final class MaterialTests: XCTestCase {
     func testMaterialsDefaultToBackfaceCulling() {
         XCTAssertEqual(BasicMaterial().cullMode, .back)
         XCTAssertEqual(TextureMaterial().cullMode, .back)
+        XCTAssertEqual(PortalBackdropMaterial().cullMode, .none)
     }
 
     func testBasicMaterialStoresCullMode() {
@@ -153,5 +154,42 @@ final class MaterialTests: XCTestCase {
         XCTAssertEqual(factors.metallic, 0)
         XCTAssertEqual(factors.ambientOcclusionStrength, 1)
         XCTAssertEqual(factors.displacementScale, 0)
+    }
+
+    func testPortalBackdropMaterialSanitizesReusableLayerContract() {
+        let first = TextureReference.file(URL(fileURLWithPath: "/tmp/backdrop-base.png"))
+        let second = TextureReference.file(URL(fileURLWithPath: "/tmp/backdrop-clouds.png"))
+        let third = TextureReference.file(URL(fileURLWithPath: "/tmp/backdrop-extra.png"))
+
+        let material = PortalBackdropMaterial(
+            layers: [
+                PortalBackdropLayer(texture: first, scrollVelocity: Vector2(0.1, 0.2), opacity: 2),
+                PortalBackdropLayer(texture: second, scrollVelocity: Vector2(-0.05, 0), opacity: 0.5),
+                PortalBackdropLayer(texture: third)
+            ],
+            fallbackColor: Vector3(0.1, 0.2, 0.3),
+            colorEncoding: .linear
+        )
+
+        XCTAssertEqual(material.layers.count, PortalBackdropMaterial.maximumLayerCount)
+        XCTAssertEqual(material.layers[0].texture, first)
+        XCTAssertEqual(material.layers[0].opacity, 1)
+        XCTAssertEqual(material.layers[1].texture, second)
+        XCTAssertEqual(material.layers[1].opacity, 0.5)
+        XCTAssertEqual(material.projection, .cameraDirection)
+        XCTAssertEqual(material.depthBehavior, .portal)
+        XCTAssertEqual(material.fallbackColor, Vector3(0.1, 0.2, 0.3))
+        XCTAssertEqual(material.colorEncoding, .linear)
+
+        material.layers = [
+            PortalBackdropLayer(texture: third, opacity: -1),
+            PortalBackdropLayer(texture: first),
+            PortalBackdropLayer(texture: second)
+        ]
+
+        XCTAssertEqual(material.layers.count, PortalBackdropMaterial.maximumLayerCount)
+        XCTAssertEqual(material.layers[0].texture, third)
+        XCTAssertEqual(material.layers[0].opacity, 0)
+        XCTAssertEqual(material.layers[1].texture, first)
     }
 }

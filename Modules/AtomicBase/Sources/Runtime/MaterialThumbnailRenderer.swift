@@ -147,6 +147,21 @@ public final class MaterialThumbnailRenderer {
                     + "\(textured.textureFactors.ambientOcclusionStrength),"
                     + "\(textured.textureFactors.displacementScale)"
             ].joined(separator: "|")
+        case let backdrop as PortalBackdropMaterial:
+            let layerSignature = backdrop.layers.map { layer in
+                [
+                    tex(layer.texture),
+                    "\(layer.scrollVelocity.x),\(layer.scrollVelocity.y)",
+                    "\(layer.opacity)",
+                    "\(layer.uvTransform.offset.x),\(layer.uvTransform.offset.y),"
+                        + "\(layer.uvTransform.scale.x),\(layer.uvTransform.scale.y)"
+                ].joined(separator: ",")
+            }.joined(separator: ";")
+            return [
+                "portal-backdrop", layerSignature, "\(backdrop.projection)",
+                "\(backdrop.depthBehavior)", color(backdrop.fallbackColor),
+                "\(backdrop.colorEncoding)", "\(backdrop.cullMode)"
+            ].joined(separator: "|")
         default:
             return "other|\(ObjectIdentifier(material as AnyObject))"
         }

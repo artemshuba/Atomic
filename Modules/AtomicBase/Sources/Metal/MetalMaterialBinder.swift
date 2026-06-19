@@ -21,6 +21,8 @@ final class MetalMaterialBinder {
             bindGridMaterial(material, encoder: encoder)
         case let material as TextureMaterial:
             bindTextureMaterial(material, encoder: encoder, stats: &stats)
+        case let material as PortalBackdropMaterial:
+            bindPortalBackdropMaterial(material, encoder: encoder, stats: &stats)
         default:
             bindDefaultMaterial(encoder: encoder)
         }
@@ -126,6 +128,31 @@ final class MetalMaterialBinder {
             usesVertexColor: material.usesVertexColor,
             specularStrength: material.specularStrength,
             shininess: material.shininess
+        )
+        encoder.setFragmentBytes(&uniforms, length: MemoryLayout<MaterialUniforms>.stride, index: 0)
+    }
+
+    private func bindPortalBackdropMaterial(
+        _ material: PortalBackdropMaterial,
+        encoder: MTLRenderCommandEncoder,
+        stats: inout RendererStats
+    ) {
+        let layer0Reference = material.layers.indices.contains(0) ? material.layers[0].texture : nil
+        let layer1Reference = material.layers.indices.contains(1) ? material.layers[1].texture : nil
+        let layer0Texture = resourceCache.resolveTexture(layer0Reference, stats: &stats)
+        let layer1Texture = resourceCache.resolveTexture(layer1Reference, stats: &stats)
+
+        if let layer0Texture {
+            encoder.setFragmentTexture(layer0Texture, index: 14)
+        }
+        if let layer1Texture {
+            encoder.setFragmentTexture(layer1Texture, index: 15)
+        }
+
+        var uniforms = MaterialUniforms.portalBackdrop(
+            material: material,
+            hasLayer0Texture: layer0Texture != nil,
+            hasLayer1Texture: layer1Texture != nil
         )
         encoder.setFragmentBytes(&uniforms, length: MemoryLayout<MaterialUniforms>.stride, index: 0)
     }

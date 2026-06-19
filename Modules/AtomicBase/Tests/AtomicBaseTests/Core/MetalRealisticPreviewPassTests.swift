@@ -97,7 +97,7 @@ final class MetalRealisticPreviewPassTests: XCTestCase {
     }
 
     @MainActor
-    func testPackAccelerationStructureSupportsQuakeScaleDiffuseTextureCounts() throws {
+    func testPackAccelerationStructureSupportsLargeDiffuseTextureCounts() throws {
         let textureCount = 81
         let scene = Scene(environment: SceneEnvironment(background: .color(Vector3(0, 0, 0), colorEncoding: .linear)))
         let cameraNode = scene.addCamera(position: Vector3(0, 0, 5), lookAt: Vector3(0, 0, 0), fov: 45, far: 20)

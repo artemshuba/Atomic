@@ -258,6 +258,8 @@ final class MetalForwardRenderPass {
         encoder.setFragmentTexture(environment.brdfLUTTexture ?? placeholderEnvironmentTexture(), index: 10)
         encoder.setFragmentTexture(shadows.pointShadowCubeArray ?? placeholderPointShadowCubeArray(), index: 11)
         encoder.setFragmentTexture(shadows.spotShadowDepthArray ?? placeholderSpotShadowArray(), index: 12)
+        encoder.setFragmentTexture(placeholderEnvironmentTexture(), index: 14)
+        encoder.setFragmentTexture(placeholderEnvironmentTexture(), index: 15)
 
         encoder.setViewport(MTLViewport(
             originX: 0,

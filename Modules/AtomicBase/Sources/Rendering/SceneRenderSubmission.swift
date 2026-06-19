@@ -343,10 +343,10 @@ public final class SceneRenderCollector {
             traversalIndex: renderItem.traversalIndex
         )
         submission.sceneItems.append(renderItem)
-        // Only shadow casters go in shadowItems — receivers (ground planes, floor slabs) are
-        // excluded so they don't stretch the directional shadow fit / depth range. They still
-        // receive shadows via the forward pass.
-        if meshComponent.castsShadows {
+        // Only shadow casters go in shadowItems — receivers (ground planes, floor slabs) and
+        // portal backdrop masks are excluded so they don't stretch the directional shadow fit /
+        // depth range. They still draw via the forward pass.
+        if meshComponent.castsShadows && materialCanCastShadows(meshComponent.material) {
             submission.shadowItems.append(renderItem)
         }
 
@@ -367,7 +367,21 @@ public final class SceneRenderCollector {
     }
 
     private func collectTextureReferences(from material: (any Material)?, into references: inout Set<TextureReference>) {
-        guard let material = material as? TextureMaterial else { return }
+        switch material {
+        case let material as TextureMaterial:
+            collectTextureMaterialReferences(from: material, into: &references)
+        case let material as PortalBackdropMaterial:
+            for layer in material.layers {
+                if let texture = layer.texture {
+                    references.insert(texture)
+                }
+            }
+        default:
+            return
+        }
+    }
+
+    private func collectTextureMaterialReferences(from material: TextureMaterial, into references: inout Set<TextureReference>) {
         if let diffuseTexture = material.diffuseTexture {
             references.insert(diffuseTexture)
         }
@@ -392,6 +406,11 @@ public final class SceneRenderCollector {
         if let displacementTexture = material.displacementTexture {
             references.insert(displacementTexture)
         }
+    }
+
+    private func materialCanCastShadows(_ material: (any Material)?) -> Bool {
+        guard !(material is PortalBackdropMaterial) else { return false }
+        return true
     }
 
     private func collectLight(from lightComponent: LightComponent, node: Node, submission: inout SceneRenderSubmission) {
@@ -471,8 +490,10 @@ public final class SceneRenderCollector {
             return (2, ObjectIdentifier(material))
         case let material as GridMaterial:
             return (3, ObjectIdentifier(material))
+        case let material as PortalBackdropMaterial:
+            return (4, ObjectIdentifier(material))
         case .some:
-            return (4, nil)
+            return (5, nil)
         }
     }
 }
