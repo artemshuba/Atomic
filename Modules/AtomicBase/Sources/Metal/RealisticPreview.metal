@@ -684,6 +684,29 @@ static float preview_shadow_visibility(float3 position,
     return blocker.didHit ? 0.0 : 1.0;
 }
 
+static float preview_shadow_visibility_metal_rt(float3 position,
+                                                float3 normal,
+                                                float3 lightDirection,
+                                                float maxDistance,
+                                                constant RealisticPreviewTriangle* triangles,
+                                                uint triangleCount,
+                                                constant uint* instancePrimitiveOffsets,
+                                                constant uint* primitiveTriangleIndices,
+                                                instance_acceleration_structure accelerationStructure) {
+    float3 origin = position + lightDirection * 0.001;
+    PreviewHit blocker = preview_intersect_scene_metal_rt(
+        origin,
+        lightDirection,
+        triangles,
+        triangleCount,
+        instancePrimitiveOffsets,
+        primitiveTriangleIndices,
+        accelerationStructure,
+        max(maxDistance, 0.001)
+    );
+    return blocker.didHit ? 0.0 : 1.0;
+}
+
 static float3 preview_direct_lighting(PreviewHit hit,
                                       float3 baseColor,
                                       float roughness,
@@ -765,6 +788,113 @@ static float3 preview_direct_lighting(PreviewHit hit,
                 nodes,
                 nodeCount,
                 rootNodeIndex
+            )
+            : 1.0;
+        float3 radiance = light.colorAndIntensity.rgb * light.colorAndIntensity.w * attenuation * visibility;
+        float3 H = normalize(L + V);
+        float HdotV = max(dot(H, V), 0.0);
+        float3 F = includeSpecular
+            ? fresnel_schlick(HdotV, F0)
+            : float3(0.0);
+        float3 kD = includeSpecular
+            ? (1.0 - F) * (1.0 - metallic)
+            : float3(1.0 - metallic);
+        float3 diffuseBRDF = kD * baseColor / pi;
+        color += diffuseBRDF * radiance * NdotL;
+
+        if (includeSpecular && (specularStrength > 0.0 || metallic > 0.0)) {
+            float NdotH = max(dot(normal, H), 0.0);
+            float D = distribution_ggx(NdotH, roughness);
+            float G = geometry_smith(NdotV, NdotL, roughness);
+            float3 specularBRDF = (D * G * F) / max(4.0 * NdotV * NdotL, 0.0001);
+            color += specularBRDF * radiance * NdotL;
+        }
+    }
+
+    return color;
+}
+
+static float3 preview_direct_lighting_metal_rt(PreviewHit hit,
+                                               float3 baseColor,
+                                               float roughness,
+                                               float metallic,
+                                               float specularStrength,
+                                               float3 surfaceNormal,
+                                               float3 viewDirection,
+                                               bool includeSpecular,
+                                               constant RealisticPreviewTriangle* triangles,
+                                               constant uint* instancePrimitiveOffsets,
+                                               constant uint* primitiveTriangleIndices,
+                                               instance_acceleration_structure accelerationStructure,
+                                               constant RealisticPreviewLight* lights,
+                                               constant RealisticPreviewUniforms& uniforms,
+                                               array<texture2d<float>, previewMaxMaterialTextures> materialTextures,
+                                               sampler materialSampler,
+                                               uint sampleIndex,
+                                               uint pixelSeed) {
+    float3 normal = normalize(surfaceNormal);
+    float3 V = normalize(viewDirection);
+    float NdotV = max(dot(normal, V), 0.0001);
+    float3 F0 = mix(float3(0.08 * specularStrength), baseColor, metallic);
+    float3 color = float3(0.0);
+    uint lightCount = min((uint)round(uniforms.principalPointAndCounts.w), 8u);
+    uint triangleCount = (uint)round(uniforms.principalPointAndCounts.z);
+
+    for (uint i = 0; i < lightCount; ++i) {
+        RealisticPreviewLight light = lights[i];
+        float lightType = light.positionAndType.w;
+        bool isDirectional = lightType > 0.5 && lightType < 1.5;
+        bool isSpot = lightType > 1.5 && lightType < 2.5;
+        if (lightType > 2.5) {
+            continue;
+        }
+
+        float3 L;
+        float attenuation = 1.0;
+        float shadowMaxDistance = 1.0e6;
+        if (isDirectional) {
+            L = preview_sampled_directional_light_direction(-light.directionAndRange.xyz, sampleIndex, pixelSeed + i * 131u);
+        } else {
+            float3 centerToLight = light.positionAndType.xyz - hit.position;
+            float centerDistance = length(centerToLight);
+            float3 centerDirection = centerDistance > 0.0001 ? centerToLight / centerDistance : float3(0.0, 1.0, 0.0);
+            float3 sampledPosition = preview_sampled_local_light_position(
+                light.positionAndType.xyz,
+                centerDirection,
+                max(light.shadowData.y, 0.0),
+                sampleIndex,
+                pixelSeed + i * 193u
+            );
+            float3 toLight = sampledPosition - hit.position;
+            float distanceToLight = length(toLight);
+            L = distanceToLight > 0.0001 ? toLight / distanceToLight : centerDirection;
+            shadowMaxDistance = max(distanceToLight - 0.002, 0.001);
+            float range = max(light.directionAndRange.w, 0.0001);
+            float normalizedDistance = saturate(distanceToLight / range);
+            attenuation = (1.0 - normalizedDistance) * (1.0 - normalizedDistance);
+            if (isSpot) {
+                float3 spotAxis = normalize(light.directionAndRange.xyz);
+                float cosAngle = dot(spotAxis, -L);
+                attenuation *= smoothstep(light.shadowData.w, light.shadowData.z, cosAngle);
+            }
+        }
+
+        float NdotL = max(dot(normal, L), 0.0);
+        if (NdotL <= 0.0 || attenuation <= 0.0) {
+            continue;
+        }
+
+        float visibility = light.shadowData.x > 0.5
+            ? preview_shadow_visibility_metal_rt(
+                hit.position,
+                normal,
+                L,
+                shadowMaxDistance,
+                triangles,
+                triangleCount,
+                instancePrimitiveOffsets,
+                primitiveTriangleIndices,
+                accelerationStructure
             )
             : 1.0;
         float3 radiance = light.colorAndIntensity.rgb * light.colorAndIntensity.w * attenuation * visibility;
@@ -1070,6 +1200,87 @@ static float3 preview_shade(PreviewHit hit,
     return color;
 }
 
+static float3 preview_shade_metal_rt(PreviewHit hit,
+                                     PreviewMaterialSample material,
+                                     float3 viewDirection,
+                                     constant RealisticPreviewTriangle* triangles,
+                                     constant RealisticPreviewBVHNode* nodes,
+                                     constant uint* instancePrimitiveOffsets,
+                                     constant uint* primitiveTriangleIndices,
+                                     instance_acceleration_structure accelerationStructure,
+                                     constant RealisticPreviewLight* lights,
+                                     constant RealisticPreviewUniforms& uniforms,
+                                     array<texture2d<float>, previewMaxMaterialTextures> materialTextures,
+                                     sampler materialSampler,
+                                     uint sampleIndex,
+                                     uint pixelSeed) {
+    float3 baseColor = material.baseColor;
+    float roughness = material.roughness;
+    float metallic = material.metallic;
+    float specularStrength = material.specularStrength;
+    bool isEmissive = hit.triangle.material.z > 0.5;
+    bool lightingEnabled = hit.triangle.normalAndLighting.w > 0.5;
+    if (isEmissive || !lightingEnabled) {
+        return baseColor;
+    }
+
+    float3 color = baseColor * max(uniforms.ambient.rgb, float3(0.0)) * material.ambientOcclusion;
+    color += preview_direct_lighting_metal_rt(
+        hit,
+        baseColor,
+        roughness,
+        metallic,
+        specularStrength,
+        material.normal,
+        viewDirection,
+        true,
+        triangles,
+        instancePrimitiveOffsets,
+        primitiveTriangleIndices,
+        accelerationStructure,
+        lights,
+        uniforms,
+        materialTextures,
+        materialSampler,
+        sampleIndex,
+        pixelSeed
+    );
+    color += preview_indirect_diffuse(
+        hit,
+        baseColor,
+        metallic,
+        material.ambientOcclusion,
+        material.normal,
+        triangles,
+        nodes,
+        lights,
+        uniforms,
+        materialTextures,
+        materialSampler,
+        sampleIndex,
+        pixelSeed
+    );
+    color += preview_reflected_specular(
+        hit,
+        baseColor,
+        roughness,
+        metallic,
+        specularStrength,
+        material.ambientOcclusion,
+        material.normal,
+        viewDirection,
+        triangles,
+        nodes,
+        lights,
+        uniforms,
+        materialTextures,
+        materialSampler,
+        sampleIndex,
+        pixelSeed
+    );
+    return color;
+}
+
 static float preview_luminance(float3 color) {
     return dot(color, float3(0.2126, 0.7152, 0.0722));
 }
@@ -1227,8 +1438,8 @@ kernel void realistic_preview_first_hit(texture2d<float, access::read> previousA
     attributes.write(float4(hitNormal, hitDistance), tid);
 }
 
-// Metal RT primary traversal path. It resolves the first camera hit through the TLAS, then uses
-// the existing packed triangle/material data and GPU BVH visibility path for the rest of shading.
+// Metal RT primary traversal path. It resolves camera hits and primary direct-light visibility
+// through the TLAS, while secondary reflection/bounce visibility still uses the GPU BVH path.
 kernel void realistic_preview_metal_rt_first_hit(texture2d<float, access::read> previousAccumulation [[texture(0)]],
                                                  texture2d<float, access::write> nextAccumulation [[texture(1)]],
                                                  texture2d<float, access::write> attributes [[texture(2)]],
@@ -1282,12 +1493,15 @@ kernel void realistic_preview_metal_rt_first_hit(texture2d<float, access::read> 
                 hitNormal = normalize(hit.normal);
             } else {
                 PreviewMaterialSample material = preview_material_sample(hit, materialTextures, materialSampler);
-                color = preview_shade(
+                color = preview_shade_metal_rt(
                     hit,
                     material,
                     -direction,
                     triangles,
                     nodes,
+                    instancePrimitiveOffsets,
+                    primitiveTriangleIndices,
+                    accelerationStructure,
                     lights,
                     uniforms,
                     materialTextures,
