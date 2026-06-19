@@ -1,5 +1,6 @@
 import Foundation
 
+/// A view frustum derived from a view-projection matrix, used for culling axis-aligned bounds.
 public struct Frustum: Sendable {
     public var viewProjectionMatrix: Matrix4x4
 
@@ -7,8 +8,12 @@ public struct Frustum: Sendable {
         self.viewProjectionMatrix = viewProjectionMatrix
     }
 
+    /// Whether `bounds` lies at least partially inside the frustum (conservative: may return `true`
+    /// for some boxes just outside). Used by the render collector for per-mesh culling.
     public func intersects(_ bounds: AxisAlignedBoundingBox) -> Bool {
-        let matrix = viewProjectionMatrix.m
+        // Index directly into the matrix; reading `.m` here would allocate a `[Float]` per call,
+        // and this runs once per mesh per frame on the culling hot path.
+        let matrix = viewProjectionMatrix
         let m0 = matrix[0]
         let m1 = matrix[1]
         let m2 = matrix[2]

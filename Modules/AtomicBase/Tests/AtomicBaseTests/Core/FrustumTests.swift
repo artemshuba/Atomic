@@ -62,6 +62,25 @@ final class FrustumTests: XCTestCase {
         XCTAssertTrue(frustum.intersects(bounds))
     }
 
+    func testFrustumIntersectsDoesNotReadWholeMatrixArrayOnHotPath() throws {
+        let sourceURL = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent("Sources/Geometry/Frustum.swift")
+        let source = try String(contentsOf: sourceURL, encoding: .utf8)
+
+        XCTAssertFalse(
+            source.contains("viewProjectionMatrix.m"),
+            "Frustum.intersects must not read Matrix4x4.m because the compatibility array getter allocates."
+        )
+        XCTAssertFalse(
+            source.contains("let matrix = viewProjectionMatrix.m"),
+            "Use Matrix4x4 subscript access directly on the culling hot path."
+        )
+    }
+
     private func makeDefaultFrustum() -> Frustum {
         let projection = Matrix4x4.perspective(
             fovY: .pi / 2,
