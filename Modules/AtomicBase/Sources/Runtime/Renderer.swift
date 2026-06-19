@@ -692,6 +692,11 @@ public protocol Renderer: AnyObject {
     var environmentCacheDirectory: URL? { get set }
     var environmentIBLPreparationState: RendererEnvironmentIBLPreparationState { get }
     var environmentIntensity: Float { get set }
+    /// Enables expensive per-frame diagnostics such as renderer memory totals.
+    ///
+    /// Keep this disabled unless a host is actively showing a diagnostics UI or
+    /// recording a profiling sample; cheap counters in `stats` stay available.
+    var collectsDetailedStats: Bool { get set }
     var stats: RendererStats { get }
     
     func attachTo(view: MTKView) throws
@@ -787,6 +792,11 @@ public extension Renderer {
 
     var environmentIntensity: Float {
         get { 1 }
+        set {}
+    }
+
+    var collectsDetailedStats: Bool {
+        get { false }
         set {}
     }
 

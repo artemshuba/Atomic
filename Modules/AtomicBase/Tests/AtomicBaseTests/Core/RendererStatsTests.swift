@@ -271,6 +271,43 @@ final class RendererStatsTests: XCTestCase {
     }
 
     @MainActor
+    func testDetailedRendererStatsCollectionDefaultsOff() throws {
+        let renderer = StatsPublishingRenderer()
+        let erased: any Renderer = renderer
+
+        XCTAssertFalse(erased.collectsDetailedStats)
+
+        erased.collectsDetailedStats = true
+        XCTAssertFalse(erased.collectsDetailedStats)
+    }
+
+    func testMetalRendererDetailedMemoryStatsStayBehindOptInFlag() throws {
+        let sourceURL = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent("Sources/Metal/MetalRenderer.swift")
+        let source = try String(contentsOf: sourceURL, encoding: .utf8)
+
+        guard let guardRange = source.range(of: "if collectsDetailedStats {"),
+              let encodeRange = source.range(
+                of: "frameStats.cpuEncodeTimeSeconds",
+                range: guardRange.upperBound..<source.endIndex
+              )
+        else {
+            XCTFail("MetalRenderer must gate detailed memory stats behind collectsDetailedStats")
+            return
+        }
+
+        let guardedSource = source[guardRange.lowerBound..<encodeRange.lowerBound]
+        XCTAssertTrue(guardedSource.contains("resourceCache.textureResourceMemoryByteCount()"))
+        XCTAssertTrue(guardedSource.contains("realisticPreviewCoordinator.transientMemory"))
+        XCTAssertTrue(guardedSource.contains("selectionWirePass.memoryByteCount"))
+        XCTAssertTrue(guardedSource.contains("realisticPreviewCoordinator.metalRTAccelerationMemoryByteCount"))
+    }
+
+    @MainActor
     func testRendererStatsArePartOfPublicRendererContract() throws {
         let renderer = StatsPublishingRenderer()
         let erased: any Renderer = renderer
@@ -346,6 +383,7 @@ final class RendererStatsTests: XCTestCase {
         XCTAssertEqual(erased.shadowSettings.slopeBias, 0.0025, accuracy: 0.000001)
         XCTAssertEqual(erased.shadowSettings.strength, 0.85, accuracy: 0.000001)
         XCTAssertTrue(erased.shadowSettings.isEnabled)
+        XCTAssertFalse(erased.collectsDetailedStats)
         XCTAssertEqual(erased.stats.frameIndex, 7)
         XCTAssertEqual(erased.stats.frameStatus, .rendered)
         XCTAssertTrue(erased.stats.didRenderFrame)

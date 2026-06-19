@@ -89,6 +89,7 @@ public final class MetalRenderer: @MainActor Renderer {
             }
         }
     }
+    public var collectsDetailedStats = false
     public private(set) var stats = RendererStats()
     nonisolated static let maxShaderLights = 8
     private static let maxLights = maxShaderLights
@@ -367,25 +368,27 @@ public final class MetalRenderer: @MainActor Renderer {
             frameTiming.updateCPUFrameTimeAggregate(for: &frameStats, previousStats: previousStats, at: frameEnd)
             frameStats.gpuFrameTimeSeconds = gpuFrameTime.lastFrameSeconds
             frameStats.meshBufferCacheCount = resourceCache.meshBufferCacheCount
-            frameStats.meshBufferMemoryByteCount = resourceCache.meshBufferMemoryByteCount
-                + selectionWirePass.memoryByteCount
             frameStats.textureResourceCacheCount = resourceCache.textureResourceCacheCount
-            frameStats.textureResourceMemoryByteCount = resourceCache.textureResourceMemoryByteCount()
-            let realisticPreviewMemory = realisticPreviewCoordinator.transientMemory
-            let transientMemory = RendererTransientMemoryStats(
-                shadowByteCount: shadowPass.depthTexture?.allocatedSize ?? 0,
-                selectionByteCount: selectionOutlinePass.memoryByteCount,
-                cpuRealisticPreviewTextureByteCount: realisticPreviewCoordinator.cpuTextureMemoryByteCount,
-                realisticPreviewOutputTextureByteCount: realisticPreviewMemory.realisticPreviewOutputTextureByteCount,
-                realisticPreviewAttributeTextureByteCount: realisticPreviewMemory.realisticPreviewAttributeTextureByteCount,
-                realisticPreviewAccumulationTextureByteCount: realisticPreviewMemory.realisticPreviewAccumulationTextureByteCount,
-                realisticPreviewAccelerationBufferByteCount: realisticPreviewMemory.realisticPreviewAccelerationBufferByteCount,
-                realisticPreviewMetalRTAccelerationStructureByteCount: realisticPreviewCoordinator.metalRTAccelerationMemoryByteCount,
-                realisticPreviewLightBufferByteCount: realisticPreviewMemory.realisticPreviewLightBufferByteCount,
-                realisticPreviewFallbackTextureByteCount: realisticPreviewMemory.realisticPreviewFallbackTextureByteCount
-            )
-            frameStats.transientRenderMemory = transientMemory
-            frameStats.transientRenderMemoryByteCount = transientMemory.totalByteCount
+            if collectsDetailedStats {
+                frameStats.meshBufferMemoryByteCount = resourceCache.meshBufferMemoryByteCount
+                    + selectionWirePass.memoryByteCount
+                frameStats.textureResourceMemoryByteCount = resourceCache.textureResourceMemoryByteCount()
+                let realisticPreviewMemory = realisticPreviewCoordinator.transientMemory
+                let transientMemory = RendererTransientMemoryStats(
+                    shadowByteCount: shadowPass.depthTexture?.allocatedSize ?? 0,
+                    selectionByteCount: selectionOutlinePass.memoryByteCount,
+                    cpuRealisticPreviewTextureByteCount: realisticPreviewCoordinator.cpuTextureMemoryByteCount,
+                    realisticPreviewOutputTextureByteCount: realisticPreviewMemory.realisticPreviewOutputTextureByteCount,
+                    realisticPreviewAttributeTextureByteCount: realisticPreviewMemory.realisticPreviewAttributeTextureByteCount,
+                    realisticPreviewAccumulationTextureByteCount: realisticPreviewMemory.realisticPreviewAccumulationTextureByteCount,
+                    realisticPreviewAccelerationBufferByteCount: realisticPreviewMemory.realisticPreviewAccelerationBufferByteCount,
+                    realisticPreviewMetalRTAccelerationStructureByteCount: realisticPreviewCoordinator.metalRTAccelerationMemoryByteCount,
+                    realisticPreviewLightBufferByteCount: realisticPreviewMemory.realisticPreviewLightBufferByteCount,
+                    realisticPreviewFallbackTextureByteCount: realisticPreviewMemory.realisticPreviewFallbackTextureByteCount
+                )
+                frameStats.transientRenderMemory = transientMemory
+                frameStats.transientRenderMemoryByteCount = transientMemory.totalByteCount
+            }
             frameStats.cpuEncodeTimeSeconds = max(
                 0,
                 frameStats.cpuFrameTimeSeconds
