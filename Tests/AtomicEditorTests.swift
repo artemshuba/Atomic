@@ -124,6 +124,45 @@ struct AtomicEditorTests {
     }
 
     @MainActor
+    @Test("Editor viewport gizmo skips unchanged overlay rebuilds")
+    func editorViewportGizmoSkipsUnchangedOverlayRebuilds() throws {
+        let scene = Scene()
+        let cube = scene.addMesh(name: "Cube", mesh: Primitives.cube(size: 1))
+        let renderer = try #require(CapturingEditorRenderer())
+        let controls = try #require(EditorViewportSceneSupport.addViewportControls(to: scene, renderer: renderer))
+
+        controls.selection.select(node: cube, focusCamera: false)
+        controls.gizmos.syncGizmos()
+        let firstOverlaySetCount = renderer.viewportOverlaySetCount
+        let firstOutlineSetCount = renderer.objectOutlineSetCount
+
+        controls.gizmos.syncGizmos()
+
+        #expect(renderer.viewportOverlaySetCount == firstOverlaySetCount)
+        #expect(renderer.objectOutlineSetCount == firstOutlineSetCount)
+
+        cube.position = Vector3(1, 0, 0)
+        controls.selection.refreshSelectionBounds(focusCamera: false)
+        controls.gizmos.syncGizmos()
+
+        #expect(renderer.viewportOverlaySetCount == firstOverlaySetCount + 1)
+        #expect(renderer.objectOutlineSetCount == firstOutlineSetCount + 1)
+
+        let light = scene.addLight(name: "Point Light", type: .point, range: 2, position: Vector3(0, 2, 0))
+        controls.gizmos.syncGizmos()
+        let afterLightAddCount = renderer.viewportOverlaySetCount
+
+        controls.gizmos.syncGizmos()
+
+        #expect(renderer.viewportOverlaySetCount == afterLightAddCount)
+
+        light.getComponent(LightComponent.self)?.range = 4
+        controls.gizmos.syncGizmos()
+
+        #expect(renderer.viewportOverlaySetCount == afterLightAddCount + 1)
+    }
+
+    @MainActor
     @Test("Editor viewport submits rotation gizmo rings for selected nodes")
     func editorViewportSubmitsRotationGizmoRingsForSelectedNodes() throws {
         let scene = Scene()
@@ -525,8 +564,14 @@ struct AtomicEditorTests {
 private final class CapturingEditorRenderer: Renderer {
     let device: MTLDevice
     var isWireframeModeEnabled = false
-    var viewportOverlays: RendererViewportOverlaySettings?
-    var objectOutlines: RendererObjectOutlineSettings?
+    var viewportOverlaySetCount = 0
+    var objectOutlineSetCount = 0
+    var viewportOverlays: RendererViewportOverlaySettings? {
+        didSet { viewportOverlaySetCount += 1 }
+    }
+    var objectOutlines: RendererObjectOutlineSettings? {
+        didSet { objectOutlineSetCount += 1 }
+    }
 
     init?() {
         guard let device = MTLCreateSystemDefaultDevice() else { return nil }
