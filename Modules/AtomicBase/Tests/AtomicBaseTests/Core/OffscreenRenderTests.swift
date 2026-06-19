@@ -84,6 +84,37 @@ final class OffscreenRenderTests: XCTestCase {
         XCTAssertGreaterThan(topRight, bottomLeft)
     }
 
+    func testRealisticPreviewModeRendersStillImageThroughPreviewPath() throws {
+        let renderer = try makeRenderer()
+        renderer.renderMode = .realisticPreview
+        renderer.realisticPreviewBackend = .cpuBVH
+
+        let scene = Scene(environment: SceneEnvironment(
+            background: .color(Vector3(0, 0, 0), colorEncoding: .linear)
+        ))
+        let cameraNode = scene.addCamera(position: Vector3(0, 0, 4), lookAt: Vector3(0, 0, 0), fov: 60)
+        scene.addMesh(
+            name: "Realistic Still Cube",
+            mesh: Primitives.cube(size: 1.4),
+            material: BasicMaterial(color: Vector3(1, 0, 0), isEmissive: true, lightingEnabled: false)
+        )
+
+        let image = try XCTUnwrap(renderer.renderImage(
+            scene: scene,
+            camera: cameraNode,
+            size: CGSize(width: 64, height: 64),
+            supersampleFactor: 2
+        ))
+
+        XCTAssertEqual(image.width, 64)
+        XCTAssertEqual(image.height, 64)
+
+        let center = pixel(in: image, x: 32, y: 32)
+        XCTAssertGreaterThan(center.r, 180)
+        XCTAssertLessThan(center.g, 60)
+        XCTAssertLessThan(center.b, 60)
+    }
+
     private func quadrantBrightness(_ image: RenderedImage, xRange: Range<Int>, yRange: Range<Int>) -> Int {
         var total = 0
         for y in yRange {

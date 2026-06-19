@@ -740,6 +740,15 @@ public final class MetalRenderer: @MainActor Renderer {
     }
 
     public func renderImage(scene: Scene, camera cameraNode: Node, size: CGSize, supersampleFactor: Int) -> RenderedImage? {
+        if renderMode == .realisticPreview {
+            return renderRealisticPreviewImage(
+                scene: scene,
+                camera: cameraNode,
+                size: size,
+                supersampleFactor: supersampleFactor
+            )
+        }
+
         guard (try? loadCoreResourcesIfNeeded()) != nil,
               let pipeline = forwardPass.singleSamplePipeline,
               let downsamplePipeline,
@@ -835,6 +844,71 @@ public final class MetalRenderer: @MainActor Renderer {
             forwardEncoder.endEncoding()
             return true
         }
+    }
+
+    private func renderRealisticPreviewImage(
+        scene: Scene,
+        camera cameraNode: Node,
+        size: CGSize,
+        supersampleFactor: Int
+    ) -> RenderedImage? {
+        guard let camera = cameraNode.getComponent(CameraComponent.self) else {
+            return nil
+        }
+
+        let targetWidth = max(1, Int(size.width.rounded()))
+        let targetHeight = max(1, Int(size.height.rounded()))
+        let factor = max(1, min(supersampleFactor, 4))
+        let renderWidth = targetWidth * factor
+        let renderHeight = targetHeight * factor
+
+        let savedAspect = camera.aspect
+        camera.setAspect(width: Float(renderWidth), height: Float(renderHeight))
+        defer { camera.aspect = savedAspect }
+
+        let snapshot = SceneRenderSnapshot.make(scene: scene, camera: camera)
+        let previewRenderer = FirstHitPreviewRenderer(maximumDimension: max(renderWidth, renderHeight))
+        let supersampled = previewRenderer.render(
+            snapshot: snapshot,
+            requestedWidth: renderWidth,
+            requestedHeight: renderHeight
+        )
+        guard factor > 1 else { return supersampled }
+        return Self.downsampleRGBA8(supersampled, width: targetWidth, height: targetHeight, factor: factor)
+    }
+
+    private static func downsampleRGBA8(_ image: RenderedImage, width: Int, height: Int, factor: Int) -> RenderedImage {
+        guard factor > 1 else { return image }
+
+        var pixels = [UInt8](repeating: 255, count: width * height * 4)
+        for y in 0..<height {
+            for x in 0..<width {
+                var red = 0
+                var green = 0
+                var blue = 0
+                var alpha = 0
+                for sampleY in 0..<factor {
+                    for sampleX in 0..<factor {
+                        let sourceX = x * factor + sampleX
+                        let sourceY = y * factor + sampleY
+                        let sourceIndex = (sourceY * image.width + sourceX) * 4
+                        red += Int(image.rgba8Pixels[sourceIndex])
+                        green += Int(image.rgba8Pixels[sourceIndex + 1])
+                        blue += Int(image.rgba8Pixels[sourceIndex + 2])
+                        alpha += Int(image.rgba8Pixels[sourceIndex + 3])
+                    }
+                }
+
+                let sampleCount = factor * factor
+                let targetIndex = (y * width + x) * 4
+                pixels[targetIndex] = UInt8(red / sampleCount)
+                pixels[targetIndex + 1] = UInt8(green / sampleCount)
+                pixels[targetIndex + 2] = UInt8(blue / sampleCount)
+                pixels[targetIndex + 3] = UInt8(alpha / sampleCount)
+            }
+        }
+
+        return RenderedImage(width: width, height: height, rgba8Pixels: pixels)
     }
 
     private func makeDrawableLoadRenderCommandEncoder(
