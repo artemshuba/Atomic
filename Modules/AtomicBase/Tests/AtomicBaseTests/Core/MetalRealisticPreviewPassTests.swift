@@ -334,49 +334,17 @@ final class MetalRealisticPreviewPassTests: XCTestCase {
 
     @MainActor
     func testMetalRTPreviewMatchesGPUComputeSmoke() throws {
-        guard let device = MTLCreateSystemDefaultDevice() else {
-            throw XCTSkip("Metal device unavailable")
-        }
-        try XCTSkipIf(!device.supportsRaytracing, "Metal ray tracing is unavailable on this device")
-
-        let library = try makeAtomicBaseLibrary(device: device)
         let snapshot = try makePreviewParitySnapshot()
         let size = 32
-        let gpuPixels = try renderPreviewPixels(
-            backend: .gpuCompute,
+        let gpuPixels = try assertMetalRTMatchesGPUCompute(
             snapshot: snapshot,
-            width: size,
-            height: size,
-            device: device,
-            library: library
-        )
-        let metalRTPixels = try renderPreviewPixels(
-            backend: .metalRT,
-            snapshot: snapshot,
-            width: size,
-            height: size,
-            device: device,
-            library: library
-        )
+            size: size
+        ).gpuPixels
         let cpuImage = FirstHitPreviewRenderer(maximumDimension: size).render(
             snapshot: snapshot,
             requestedWidth: size,
             requestedHeight: size
         )
-
-        XCTAssertEqual(gpuPixels.count, metalRTPixels.count)
-        var totalDifference: Float = 0
-        var maximumDifference: Float = 0
-        for (gpuPixel, metalRTPixel) in zip(gpuPixels, metalRTPixels) {
-            let difference = abs(gpuPixel.x - metalRTPixel.x)
-                + abs(gpuPixel.y - metalRTPixel.y)
-                + abs(gpuPixel.z - metalRTPixel.z)
-            totalDifference += difference
-            maximumDifference = max(maximumDifference, difference)
-        }
-        let meanDifference = totalDifference / Float(max(gpuPixels.count, 1))
-        XCTAssertLessThan(meanDifference, 0.025)
-        XCTAssertLessThan(maximumDifference, 0.20)
 
         let centerIndex = (size / 2) + (size / 2) * size
         let gpuCenter = gpuPixels[centerIndex]
@@ -387,6 +355,32 @@ final class MetalRealisticPreviewPassTests: XCTestCase {
         XCTAssertGreaterThan(gpuCenter.y, gpuCenter.z)
         XCTAssertGreaterThan(cpuCenter.x, cpuCenter.y)
         XCTAssertGreaterThan(cpuCenter.y, cpuCenter.z)
+    }
+
+    @MainActor
+    func testMetalRTPreviewMatchesGPUComputeForMultiObjectBaseline() throws {
+        let result = try assertMetalRTMatchesGPUCompute(
+            snapshot: try makeMultiObjectMetalRTBaselineSnapshot(),
+            size: 40,
+            meanTolerance: 0.035,
+            maximumTolerance: 0.24
+        )
+
+        XCTAssertGreaterThan(maximumLuminance(result.gpuPixels), 0.08)
+        XCTAssertGreaterThan(backgroundCoverage(in: result.gpuPixels), 0.10)
+    }
+
+    @MainActor
+    func testMetalRTPreviewMatchesGPUComputeForSpotLightBaseline() throws {
+        let result = try assertMetalRTMatchesGPUCompute(
+            snapshot: try makeSpotLightMetalRTBaselineSnapshot(),
+            size: 36,
+            meanTolerance: 0.04,
+            maximumTolerance: 0.28
+        )
+
+        XCTAssertGreaterThan(maximumLuminance(result.gpuPixels), 0.06)
+        XCTAssertGreaterThan(backgroundCoverage(in: result.gpuPixels), 0.20)
     }
 
     @MainActor
@@ -421,6 +415,55 @@ final class MetalRealisticPreviewPassTests: XCTestCase {
     private enum PreviewParityBackend {
         case gpuCompute
         case metalRT
+    }
+
+    @MainActor
+    private func assertMetalRTMatchesGPUCompute(
+        snapshot: SceneRenderSnapshot,
+        size: Int,
+        meanTolerance: Float = 0.025,
+        maximumTolerance: Float = 0.20,
+        file: StaticString = #filePath,
+        line: UInt = #line
+    ) throws -> (gpuPixels: [SIMD4<Float>], metalRTPixels: [SIMD4<Float>]) {
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            throw XCTSkip("Metal device unavailable")
+        }
+        try XCTSkipIf(!device.supportsRaytracing, "Metal ray tracing is unavailable on this device")
+
+        let library = try makeAtomicBaseLibrary(device: device)
+        let gpuPixels = try renderPreviewPixels(
+            backend: .gpuCompute,
+            snapshot: snapshot,
+            width: size,
+            height: size,
+            device: device,
+            library: library
+        )
+        let metalRTPixels = try renderPreviewPixels(
+            backend: .metalRT,
+            snapshot: snapshot,
+            width: size,
+            height: size,
+            device: device,
+            library: library
+        )
+
+        XCTAssertEqual(gpuPixels.count, metalRTPixels.count, file: file, line: line)
+        var totalDifference: Float = 0
+        var maximumDifference: Float = 0
+        for (gpuPixel, metalRTPixel) in zip(gpuPixels, metalRTPixels) {
+            let difference = abs(gpuPixel.x - metalRTPixel.x)
+                + abs(gpuPixel.y - metalRTPixel.y)
+                + abs(gpuPixel.z - metalRTPixel.z)
+            totalDifference += difference
+            maximumDifference = max(maximumDifference, difference)
+        }
+        let meanDifference = totalDifference / Float(max(gpuPixels.count, 1))
+        XCTAssertLessThan(meanDifference, meanTolerance, file: file, line: line)
+        XCTAssertLessThan(maximumDifference, maximumTolerance, file: file, line: line)
+
+        return (gpuPixels, metalRTPixels)
     }
 
     @MainActor
@@ -554,6 +597,19 @@ final class MetalRealisticPreviewPassTests: XCTestCase {
         )
     }
 
+    private func maximumLuminance(_ pixels: [SIMD4<Float>]) -> Float {
+        pixels.reduce(0) { maximum, pixel in
+            max(maximum, pixel.x + pixel.y + pixel.z)
+        }
+    }
+
+    private func backgroundCoverage(in pixels: [SIMD4<Float>]) -> Float {
+        let darkPixelCount = pixels.filter { pixel in
+            pixel.x + pixel.y + pixel.z < 0.06
+        }.count
+        return Float(darkPixelCount) / Float(max(pixels.count, 1))
+    }
+
     @MainActor
     private func makePreviewParitySnapshot() throws -> SceneRenderSnapshot {
         let scene = Scene(environment: SceneEnvironment(
@@ -591,6 +647,129 @@ final class MetalRealisticPreviewPassTests: XCTestCase {
             castsShadows: true,
             position: Vector3(0.15, 0.2, 3.0)
         )
+        return SceneRenderSnapshot.make(scene: scene, camera: camera)
+    }
+
+    @MainActor
+    private func makeMultiObjectMetalRTBaselineSnapshot() throws -> SceneRenderSnapshot {
+        let scene = Scene(environment: SceneEnvironment(
+            background: .color(Vector3(0.015, 0.018, 0.022), colorEncoding: .linear),
+            ambientLight: Vector3(0.035, 0.035, 0.04)
+        ))
+        let cameraNode = scene.addCamera(
+            position: Vector3(0.25, 1.6, 5.5),
+            lookAt: Vector3(0.05, 0.25, 0),
+            fov: 44,
+            far: 30
+        )
+        let camera = try XCTUnwrap(cameraNode.getComponent(CameraComponent.self))
+
+        scene.addMesh(
+            name: "Baseline Floor",
+            mesh: Primitives.plane(width: 4.5, depth: 4.5, segmentsX: 2, segmentsZ: 2),
+            material: BasicMaterial(
+                color: Vector3(0.42, 0.46, 0.43),
+                colorEncoding: .linear,
+                specularStrength: 0.12,
+                roughness: 0.72
+            ),
+            position: Vector3(0, -0.75, 0)
+        )
+        scene.addMesh(
+            name: "Warm Cube",
+            mesh: Primitives.cube(size: 0.9),
+            material: BasicMaterial(
+                color: Vector3(0.74, 0.28, 0.16),
+                colorEncoding: .linear,
+                specularStrength: 0.2,
+                roughness: 0.48
+            ),
+            position: Vector3(-0.75, -0.25, 0.15),
+            rotation: Vector3(0, 0.35, 0)
+        )
+        scene.addMesh(
+            name: "Cool Cube",
+            mesh: Primitives.cube(size: 0.65),
+            material: BasicMaterial(
+                color: Vector3(0.22, 0.34, 0.68),
+                colorEncoding: .linear,
+                specularStrength: 0.35,
+                roughness: 0.32,
+                metallic: 0.1
+            ),
+            position: Vector3(0.8, -0.42, -0.35),
+            rotation: Vector3(0.1, -0.45, 0.05)
+        )
+        scene.addLight(
+            type: .directional,
+            color: Vector3(1.0, 0.94, 0.86),
+            intensity: 1.8,
+            sourceRadius: 0.04,
+            castsShadows: true,
+            rotation: Vector3(-0.7, -0.35, 0)
+        )
+        scene.addLight(
+            name: "Baseline Fill",
+            type: .point,
+            color: Vector3(0.52, 0.62, 1.0),
+            intensity: 1.4,
+            range: 5,
+            sourceRadius: 0.08,
+            position: Vector3(1.4, 1.0, 2.0)
+        )
+
+        return SceneRenderSnapshot.make(scene: scene, camera: camera)
+    }
+
+    @MainActor
+    private func makeSpotLightMetalRTBaselineSnapshot() throws -> SceneRenderSnapshot {
+        let scene = Scene(environment: SceneEnvironment(
+            background: .color(Vector3(0.01, 0.012, 0.018), colorEncoding: .linear),
+            ambientLight: Vector3(0.015, 0.018, 0.025)
+        ))
+        let cameraNode = scene.addCamera(
+            position: Vector3(0, 0.4, 5.0),
+            lookAt: Vector3(0.1, 0.1, 0),
+            fov: 38,
+            far: 25
+        )
+        let camera = try XCTUnwrap(cameraNode.getComponent(CameraComponent.self))
+
+        scene.addMesh(
+            name: "Spot Target",
+            mesh: Primitives.quad(size: 1.8),
+            material: BasicMaterial(
+                color: Vector3(0.18, 0.62, 0.36),
+                colorEncoding: .linear,
+                specularStrength: 0.28,
+                roughness: 0.38
+            ),
+            position: Vector3(0, 0, 0)
+        )
+        scene.addMesh(
+            name: "Occluder",
+            mesh: Primitives.cube(size: 0.42),
+            material: BasicMaterial(
+                color: Vector3(0.68, 0.18, 0.16),
+                colorEncoding: .linear,
+                specularStrength: 0.18,
+                roughness: 0.55
+            ),
+            position: Vector3(-0.25, -0.15, 1.1),
+            rotation: Vector3(0.1, 0.5, -0.05)
+        )
+        scene.addLight(
+            name: "Spot Key",
+            type: .spot,
+            color: Vector3(1.0, 0.86, 0.7),
+            intensity: 5.0,
+            range: 7,
+            sourceRadius: 0.04,
+            castsShadows: true,
+            position: Vector3(0.0, 0.9, 3.0),
+            rotation: Vector3(-0.25, 0, 0)
+        )
+
         return SceneRenderSnapshot.make(scene: scene, camera: camera)
     }
 
