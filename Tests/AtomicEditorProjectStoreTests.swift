@@ -78,6 +78,20 @@ struct AtomicEditorProjectStoreTests {
         #expect(index.assets.first?.byteSize == 4)
     }
 
+    @Test("Classifies ModelIO-backed scene formats as mesh assets")
+    func classifiesModelIOBackedSceneFormatsAsMeshAssets() {
+        for fileExtension in ["obj", "usdz", "usd", "usda", "usdc", "abc", "ply", "stl"] {
+            let url = URL(fileURLWithPath: "/tmp/model.\(fileExtension)")
+            #expect(EditorProjectAsset.Kind.infer(from: url) == .mesh)
+            #expect(EditorProjectAsset(
+                relativePath: "Meshes/model.\(fileExtension)",
+                kind: .mesh,
+                byteSize: 0,
+                modifiedAt: nil
+            ).sceneInsertionKind == .sceneAsset)
+        }
+    }
+
     @Test("Imports assets into project package without overwriting existing files")
     func importsAssetsIntoProjectPackageWithoutOverwritingExistingFiles() throws {
         let tempDirectory = try TemporaryEditorDirectory()
@@ -121,6 +135,35 @@ struct AtomicEditorProjectStoreTests {
         let importedSecondData = try Data(contentsOf: packageURL.appendingPathComponent("Assets/Textures/Oak 2.png"))
         #expect(String(decoding: importedFirstData, as: UTF8.self) == "first")
         #expect(String(decoding: importedSecondData, as: UTF8.self) == "second")
+    }
+
+    @Test("Imports OBJ companion material and texture files")
+    func importsOBJCompanionFiles() throws {
+        let tempDirectory = try TemporaryEditorDirectory()
+        let store = AtomicEditorProjectStore()
+        let packageURL = try store.packageURL(forProjectNamed: "OBJ Import Test", in: tempDirectory.url)
+        let project = try store.createProject(name: "OBJ Import Test", at: packageURL)
+        let sourceDirectoryURL = tempDirectory.url.appendingPathComponent("Source Assets")
+        try FileManager.default.createDirectory(at: sourceDirectoryURL, withIntermediateDirectories: true)
+
+        let objURL = sourceDirectoryURL.appendingPathComponent("Chair.obj")
+        let materialURL = sourceDirectoryURL.appendingPathComponent("Materials/Chair.mtl")
+        let textureURL = sourceDirectoryURL.appendingPathComponent("Materials/Textures/Chair_BaseColor.png")
+        try FileManager.default.createDirectory(
+            at: textureURL.deletingLastPathComponent(),
+            withIntermediateDirectories: true
+        )
+        try Data("mtllib Materials/Chair.mtl\nusemtl Chair\n".utf8).write(to: objURL)
+        try Data("newmtl Chair\nmap_Kd Textures/Chair_BaseColor.png\n".utf8).write(to: materialURL)
+        try Data("texture".utf8).write(to: textureURL)
+
+        let imports = try store.importAssets(from: [objURL], into: project, at: packageURL)
+        let meshesURL = packageURL.appendingPathComponent("Assets/Meshes")
+
+        #expect(imports.map(\.relativePath) == ["Meshes/Chair.obj"])
+        #expect(FileManager.default.fileExists(atPath: meshesURL.appendingPathComponent("Chair.obj").path))
+        #expect(FileManager.default.fileExists(atPath: meshesURL.appendingPathComponent("Materials/Chair.mtl").path))
+        #expect(FileManager.default.fileExists(atPath: meshesURL.appendingPathComponent("Materials/Textures/Chair_BaseColor.png").path))
     }
 
     @Test("Creates edits duplicates and deletes native material assets")
