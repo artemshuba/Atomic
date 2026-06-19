@@ -46,8 +46,8 @@ public struct CameraProjection: Equatable {
         // Asymmetric frustum: a point on the view axis projects to ndc = -offset, so this
         // shifts the optical center without scaling or clipping. (m[2] = row 0, col 2;
         // m[6] = row 1, col 2 — matching Matrix4x4's row-major layout.)
-        result.m[2] = principalPointOffset.x
-        result.m[6] = principalPointOffset.y
+        result[2] = principalPointOffset.x
+        result[6] = principalPointOffset.y
         return result
     }
 

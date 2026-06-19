@@ -17,11 +17,64 @@ import simd
 /// - camera/world forward is local `-Z`, right is local `+X`, up is local `+Y`;
 /// - upload to Metal uses `simd_float4x4(rows:)` to preserve this layout.
 public struct Matrix4x4: Sendable {
-    public var m: [Float] = Array(repeating: 0, count: 16)
+    private var storage: simd_float4x4
+
+    /// Compatibility row-major view. Prefer indexed access (`matrix[index]` or
+    /// `matrix[row, column]`) on hot paths; this array view exists for source compatibility.
+    public var m: [Float] {
+        get {
+            [
+                self[0], self[1], self[2], self[3],
+                self[4], self[5], self[6], self[7],
+                self[8], self[9], self[10], self[11],
+                self[12], self[13], self[14], self[15]
+            ]
+        }
+        set {
+            self = Matrix4x4(newValue)
+        }
+    }
+
+    var simdMatrix: simd_float4x4 {
+        storage
+    }
     
     public init(_ m: [Float]) {
         precondition(m.count == 16)
-        self.m = m
+        self.storage = simd_float4x4(rows: [
+            SIMD4<Float>(m[0], m[1], m[2], m[3]),
+            SIMD4<Float>(m[4], m[5], m[6], m[7]),
+            SIMD4<Float>(m[8], m[9], m[10], m[11]),
+            SIMD4<Float>(m[12], m[13], m[14], m[15])
+        ])
+    }
+
+    private init(storage: simd_float4x4) {
+        self.storage = storage
+    }
+
+    public subscript(index: Int) -> Float {
+        get {
+            precondition((0..<16).contains(index))
+            return self[index / 4, index % 4]
+        }
+        set {
+            precondition((0..<16).contains(index))
+            self[index / 4, index % 4] = newValue
+        }
+    }
+
+    public subscript(row: Int, column: Int) -> Float {
+        get {
+            precondition((0..<4).contains(row))
+            precondition((0..<4).contains(column))
+            return storage[column][row]
+        }
+        set {
+            precondition((0..<4).contains(row))
+            precondition((0..<4).contains(column))
+            storage[column][row] = newValue
+        }
     }
     
     public static func identity() -> Matrix4x4 {
@@ -35,9 +88,9 @@ public struct Matrix4x4: Sendable {
     
     public static func translation(_ t: Vector3) -> Matrix4x4 {
         var r = identity()
-        r.m[3]  = t.x
-        r.m[7]  = t.y
-        r.m[11] = t.z
+        r[3] = t.x
+        r[7] = t.y
+        r[11] = t.z
         return r
     }
     
@@ -106,49 +159,23 @@ public struct Matrix4x4: Sendable {
     }
     
     public static func *(lhs: Matrix4x4, rhs: Matrix4x4) -> Matrix4x4 {
-        var result = Array(repeating: Float(0), count: 16)
-        for row in 0..<4 {
-            for col in 0..<4 {
-                var sum: Float = 0
-                for k in 0..<4 {
-                    sum += lhs.m[row*4 + k] * rhs.m[k*4 + col]
-                }
-                result[row*4 + col] = sum
-            }
-        }
-        return Matrix4x4(result)
+        Matrix4x4(storage: lhs.storage * rhs.storage)
     }
 
     public static func *(lhs: Matrix4x4, rhs: Vector4) -> Vector4 {
-        let x = lhs.m[0]*rhs.x  + lhs.m[1]*rhs.y  + lhs.m[2]*rhs.z  + lhs.m[3]*rhs.w
-        let y = lhs.m[4]*rhs.x  + lhs.m[5]*rhs.y  + lhs.m[6]*rhs.z  + lhs.m[7]*rhs.w
-        let z = lhs.m[8]*rhs.x  + lhs.m[9]*rhs.y  + lhs.m[10]*rhs.z + lhs.m[11]*rhs.w
-        let w = lhs.m[12]*rhs.x + lhs.m[13]*rhs.y + lhs.m[14]*rhs.z + lhs.m[15]*rhs.w
-        return Vector4(x, y, z, w)
+        let result = lhs.storage * SIMD4<Float>(rhs.x, rhs.y, rhs.z, rhs.w)
+        return Vector4(result.x, result.y, result.z, result.w)
     }
-    public var inverse: Matrix4x4 {
-        let matrix = simd_float4x4(rows: [
-            SIMD4<Float>(m[0],  m[1],  m[2],  m[3]),
-            SIMD4<Float>(m[4],  m[5],  m[6],  m[7]),
-            SIMD4<Float>(m[8],  m[9],  m[10], m[11]),
-            SIMD4<Float>(m[12], m[13], m[14], m[15])
-        ])
-        let inverted = matrix.inverse
-        let rows = inverted.transpose.columns
 
-        return Matrix4x4([
-            rows.0.x, rows.0.y, rows.0.z, rows.0.w,
-            rows.1.x, rows.1.y, rows.1.z, rows.1.w,
-            rows.2.x, rows.2.y, rows.2.z, rows.2.w,
-            rows.3.x, rows.3.y, rows.3.z, rows.3.w
-        ])
+    public var inverse: Matrix4x4 {
+        Matrix4x4(storage: storage.inverse)
     }
 
     var normalMatrix: simd_float3x3 {
         let linearTransform = simd_float3x3(rows: [
-            SIMD3<Float>(m[0], m[1], m[2]),
-            SIMD3<Float>(m[4], m[5], m[6]),
-            SIMD3<Float>(m[8], m[9], m[10])
+            SIMD3<Float>(self[0, 0], self[0, 1], self[0, 2]),
+            SIMD3<Float>(self[1, 0], self[1, 1], self[1, 2]),
+            SIMD3<Float>(self[2, 0], self[2, 1], self[2, 2])
         ])
 
         let determinant = simd_determinant(linearTransform)

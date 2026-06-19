@@ -59,8 +59,8 @@ public final class Node {
     }
     
     public var worldPosition: Vector3 {
-        let m = worldMatrix
-        return Vector3(m.m[3], m.m[7], m.m[11])
+        let matrix = worldMatrix
+        return Vector3(matrix[3], matrix[7], matrix[11])
     }
 
     public var forward: Vector3 {
