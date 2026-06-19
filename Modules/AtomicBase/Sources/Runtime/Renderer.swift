@@ -55,13 +55,43 @@ public enum RealisticPreviewBackendKind: String, Codable, CaseIterable, Sendable
     case metalRT
 }
 
-public struct RendererQualitySettings: Equatable, Sendable {
-    public var shadowSettings: RendererShadowSettings
+public struct RendererRealisticPreviewSettings: Equatable, Sendable {
+    public static let maximumMaterialTextureBindings = 96
+
+    /// Blend amount for the normal/depth-aware resolve filter. `0` disables it, `1` keeps full filtering.
+    public var denoiseStrength: Float
+    /// Upper bound for material textures bound to the realistic-preview shader table.
+    public var materialTextureBindingLimit: Int
 
     public init(
-        shadowSettings: RendererShadowSettings
+        denoiseStrength: Float = 1,
+        materialTextureBindingLimit: Int = RendererRealisticPreviewSettings.maximumMaterialTextureBindings
+    ) {
+        self.denoiseStrength = min(max(denoiseStrength, 0), 1)
+        self.materialTextureBindingLimit = min(
+            max(materialTextureBindingLimit, 1),
+            RendererRealisticPreviewSettings.maximumMaterialTextureBindings
+        )
+    }
+
+    public func sanitized() -> RendererRealisticPreviewSettings {
+        RendererRealisticPreviewSettings(
+            denoiseStrength: denoiseStrength,
+            materialTextureBindingLimit: materialTextureBindingLimit
+        )
+    }
+}
+
+public struct RendererQualitySettings: Equatable, Sendable {
+    public var shadowSettings: RendererShadowSettings
+    public var realisticPreviewSettings: RendererRealisticPreviewSettings
+
+    public init(
+        shadowSettings: RendererShadowSettings,
+        realisticPreviewSettings: RendererRealisticPreviewSettings = RendererRealisticPreviewSettings()
     ) {
         self.shadowSettings = shadowSettings.sanitized()
+        self.realisticPreviewSettings = realisticPreviewSettings.sanitized()
     }
 }
 
@@ -83,11 +113,19 @@ public enum RendererQualityPreset: String, CaseIterable, Sendable, Equatable {
                     softness: 3,
                     cascadeCount: 2,
                     spotShadowMapSize: 512
+                ),
+                realisticPreviewSettings: RendererRealisticPreviewSettings(
+                    denoiseStrength: 1,
+                    materialTextureBindingLimit: 32
                 )
             )
         case .balanced:
             return RendererQualitySettings(
-                shadowSettings: RendererShadowSettings()
+                shadowSettings: RendererShadowSettings(),
+                realisticPreviewSettings: RendererRealisticPreviewSettings(
+                    denoiseStrength: 0.85,
+                    materialTextureBindingLimit: 64
+                )
             )
         case .quality:
             return RendererQualitySettings(
@@ -99,6 +137,10 @@ public enum RendererQualityPreset: String, CaseIterable, Sendable, Equatable {
                     strength: 0.85,
                     softness: 8,
                     spotShadowMapSize: 2048
+                ),
+                realisticPreviewSettings: RendererRealisticPreviewSettings(
+                    denoiseStrength: 0.55,
+                    materialTextureBindingLimit: RendererRealisticPreviewSettings.maximumMaterialTextureBindings
                 )
             )
         }
@@ -328,6 +370,7 @@ public struct RenderConfiguration {
     /// Longest-side cap for the interactive realistic preview. Hosts can raise it
     /// for sharper inspection without changing the final render contract.
     public var realisticPreviewMaximumDimension: Int
+    public var realisticPreviewSettings: RendererRealisticPreviewSettings
     public var debugViewMode: RendererDebugViewMode
     public var qualityPreset: RendererQualityPreset?
     public var exposure: Float
@@ -341,6 +384,7 @@ public struct RenderConfiguration {
         renderMode: RendererMode = .realtime,
         realisticPreviewBackend: RealisticPreviewBackendKind = .automatic,
         realisticPreviewMaximumDimension: Int = 720,
+        realisticPreviewSettings: RendererRealisticPreviewSettings = RendererRealisticPreviewSettings(),
         debugViewMode: RendererDebugViewMode = .shaded,
         qualityPreset: RendererQualityPreset? = nil,
         exposure: Float = 0,
@@ -352,6 +396,8 @@ public struct RenderConfiguration {
         self.renderMode = renderMode
         self.realisticPreviewBackend = realisticPreviewBackend
         self.realisticPreviewMaximumDimension = max(32, realisticPreviewMaximumDimension)
+        self.realisticPreviewSettings = qualityPreset?.settings.realisticPreviewSettings
+            ?? realisticPreviewSettings.sanitized()
         self.debugViewMode = debugViewMode
         self.qualityPreset = qualityPreset
         self.exposure = exposure

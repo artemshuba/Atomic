@@ -149,7 +149,7 @@ struct GPURealisticPreviewUniforms {
     var backgroundZenith: SIMD4<Float>
     var backgroundHorizon: SIMD4<Float>
     var backgroundGround: SIMD4<Float>
-    /// x = exposure stops, y = tone mapping mode, zw = reserved.
+    /// x = exposure stops, y = tone mapping mode, z = denoise strength, w = reserved.
     var viewOptions: SIMD4<Float>
     /// x = BVH node count, y = root node index, zw = reserved.
     var acceleration: SIMD4<UInt32>

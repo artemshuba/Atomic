@@ -33,7 +33,18 @@ public final class MetalRenderer: @MainActor Renderer {
         }
     }
     public var debugViewMode: RendererDebugViewMode
-    public var qualityPreset: RendererQualityPreset?
+    public var qualityPreset: RendererQualityPreset? {
+        didSet {
+            guard let qualityPreset else { return }
+            realisticPreviewSettings = qualityPreset.settings.realisticPreviewSettings
+        }
+    }
+    public var realisticPreviewSettings: RendererRealisticPreviewSettings {
+        didSet {
+            realisticPreviewSettings = realisticPreviewSettings.sanitized()
+            realisticPreviewCoordinator.setQualitySettings(realisticPreviewSettings)
+        }
+    }
     public var exposure: Float
     public var toneMappingMode: RendererToneMappingMode
     public var viewportGrid: RendererViewportGridSettings?
@@ -143,6 +154,7 @@ public final class MetalRenderer: @MainActor Renderer {
         self.realisticPreviewMaximumDimensionStorage = realisticPreviewMaximumDimension
         self.debugViewMode = configuration.debugViewMode
         self.qualityPreset = configuration.qualityPreset
+        self.realisticPreviewSettings = configuration.realisticPreviewSettings.sanitized()
         self.exposure = configuration.exposure
         self.toneMappingMode = configuration.toneMappingMode
         self.viewportGrid = nil
@@ -168,7 +180,8 @@ public final class MetalRenderer: @MainActor Renderer {
         self.realisticPreviewCoordinator = MetalRealisticPreviewCoordinator(
             device: device,
             maximumDimension: realisticPreviewMaximumDimension,
-            frameSlotCount: Self.maxFramesInFlight
+            frameSlotCount: Self.maxFramesInFlight,
+            qualitySettings: self.realisticPreviewSettings
         )
     }
 

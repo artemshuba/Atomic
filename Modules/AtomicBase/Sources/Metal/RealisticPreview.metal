@@ -1500,7 +1500,8 @@ kernel void realistic_preview_resolve(texture2d<float, access::write> output [[t
     float centerDepth = centerAttributes.w;
     float3 resolvedColor = centerColor;
     uint sampleIndex = uniforms.accumulation.x;
-    if (sampleIndex > 0u && sampleIndex < 96u && centerDepth >= 0.0) {
+    float denoiseStrength = saturate(uniforms.viewOptions.z);
+    if (sampleIndex > 0u && sampleIndex < 96u && centerDepth >= 0.0 && denoiseStrength > 0.0) {
         float centerLuminance = preview_luminance(centerColor);
         float colorSigma = mix(0.22, 0.08, saturate(float(sampleIndex) / 64.0));
         float depthSigma = max(centerDepth * 0.015, 0.02);
@@ -1535,7 +1536,8 @@ kernel void realistic_preview_resolve(texture2d<float, access::write> output [[t
             }
         }
 
-        resolvedColor = weightedColor / max(weightSum, 0.0001);
+        float3 filteredColor = weightedColor / max(weightSum, 0.0001);
+        resolvedColor = mix(centerColor, filteredColor, denoiseStrength);
     }
 
     output.write(float4(preview_apply_view_transform(resolvedColor, uniforms), 1.0), tid);

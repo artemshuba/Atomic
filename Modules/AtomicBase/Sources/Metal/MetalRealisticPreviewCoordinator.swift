@@ -11,13 +11,19 @@ final class MetalRealisticPreviewCoordinator {
     private var cpuDisplayedTexture: MTLTexture?
     private var cpuUploadedFrameKey: RealisticPreviewUploadedFrameKey?
 
-    init(device: MTLDevice, maximumDimension: Int, frameSlotCount: Int) {
+    init(
+        device: MTLDevice,
+        maximumDimension: Int,
+        frameSlotCount: Int,
+        qualitySettings: RendererRealisticPreviewSettings = RendererRealisticPreviewSettings()
+    ) {
         let sanitizedFrameSlotCount = max(1, frameSlotCount)
         self.device = device
         self.pass = MetalRealisticPreviewPass(
             device: device,
             maximumDimension: maximumDimension,
-            frameSlotCount: sanitizedFrameSlotCount
+            frameSlotCount: sanitizedFrameSlotCount,
+            qualitySettings: qualitySettings
         )
         self.metalRTBuilder = MetalRTAccelerationStructureBuilder(device: device)
         self.worker = RealisticPreviewWorker(renderer: FirstHitPreviewRenderer(maximumDimension: 360))
@@ -46,6 +52,10 @@ final class MetalRealisticPreviewCoordinator {
 
     func setMaximumDimension(_ dimension: Int) {
         pass.setMaximumDimension(dimension)
+    }
+
+    func setQualitySettings(_ settings: RendererRealisticPreviewSettings) {
+        pass.setQualitySettings(settings)
     }
 
     func reset() {

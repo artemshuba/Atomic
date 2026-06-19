@@ -69,11 +69,18 @@ final class MetalRealisticPreviewPass {
     private var materialTextureReferencesKey: [TextureReference]?
     private var fallbackMaterialTexture: MTLTexture?
     private var materialSamplerState: MTLSamplerState?
+    private var qualitySettings: RendererRealisticPreviewSettings
 
-    init(device: MTLDevice, maximumDimension: Int = 720, frameSlotCount: Int = 3) {
+    init(
+        device: MTLDevice,
+        maximumDimension: Int = 720,
+        frameSlotCount: Int = 3,
+        qualitySettings: RendererRealisticPreviewSettings = RendererRealisticPreviewSettings()
+    ) {
         self.device = device
         self.maximumDimension = max(32, maximumDimension)
         self.outputTextures = Array(repeating: nil, count: max(1, frameSlotCount))
+        self.qualitySettings = qualitySettings.sanitized()
     }
 
     var configuredMaximumDimension: Int { maximumDimension }
@@ -102,6 +109,22 @@ final class MetalRealisticPreviewPass {
 
         maximumDimension = sanitizedDimension
         resetSizeDependentTextures()
+    }
+
+    func setQualitySettings(_ settings: RendererRealisticPreviewSettings) {
+        let sanitizedSettings = settings.sanitized()
+        guard sanitizedSettings != qualitySettings else { return }
+
+        let didChangeTextureBindingLimit =
+            sanitizedSettings.materialTextureBindingLimit != qualitySettings.materialTextureBindingLimit
+        qualitySettings = sanitizedSettings
+        if didChangeTextureBindingLimit {
+            triangleBufferKey = nil
+            materialTextures = Array(repeating: nil, count: Self.maxMaterialTextures)
+            materialTextureReferencesKey = nil
+            accumulationKey = nil
+            accumulationSampleCount = 0
+        }
     }
 
     func reset() {
@@ -430,7 +453,11 @@ final class MetalRealisticPreviewPass {
 
         guard triangleKey != triangleBufferKey || triangleBuffer == nil else { return }
 
-        let gpuAcceleration = Self.packAccelerationStructure(from: snapshot, accelerationStructure: acceleration)
+        let gpuAcceleration = Self.packAccelerationStructure(
+            from: snapshot,
+            accelerationStructure: acceleration,
+            materialTextureBindingLimit: qualitySettings.materialTextureBindingLimit
+        )
         triangleCount = gpuAcceleration.triangleCount
         textureReferences = gpuAcceleration.textureReferences
         materialTextures = Array(repeating: nil, count: Self.maxMaterialTextures)
@@ -571,7 +598,12 @@ final class MetalRealisticPreviewPass {
             backgroundZenith: background.zenith,
             backgroundHorizon: background.horizon,
             backgroundGround: background.ground,
-            viewOptions: SIMD4<Float>(exposure, Float(toneMappingMode.rawValue), 0, 0),
+            viewOptions: SIMD4<Float>(
+                exposure,
+                Float(toneMappingMode.rawValue),
+                qualitySettings.denoiseStrength,
+                0
+            ),
             acceleration: SIMD4<UInt32>(UInt32(nodeCount), rootNodeIndex, 0, 0),
             accumulation: SIMD4<UInt32>(sampleIndex, 0, 0, 0)
         )
@@ -579,22 +611,33 @@ final class MetalRealisticPreviewPass {
 
     static func packAccelerationStructure(
         from snapshot: SceneRenderSnapshot,
-        leafTriangleLimit: Int = 4
+        leafTriangleLimit: Int = 4,
+        materialTextureBindingLimit: Int = RendererRealisticPreviewSettings.maximumMaterialTextureBindings
     ) -> GPURealisticPreviewAcceleration {
         let accelerationStructure = RenderAccelerationStructure(
             snapshot: snapshot,
             leafTriangleLimit: leafTriangleLimit
         )
-        return packAccelerationStructure(from: snapshot, accelerationStructure: accelerationStructure)
+        return packAccelerationStructure(
+            from: snapshot,
+            accelerationStructure: accelerationStructure,
+            materialTextureBindingLimit: materialTextureBindingLimit
+        )
     }
 
     static func packAccelerationStructure(
         from snapshot: SceneRenderSnapshot,
-        accelerationStructure: RenderAccelerationStructure
+        accelerationStructure: RenderAccelerationStructure,
+        materialTextureBindingLimit: Int = RendererRealisticPreviewSettings.maximumMaterialTextureBindings
     ) -> GPURealisticPreviewAcceleration {
+        let sanitizedTextureLimit = min(
+            max(materialTextureBindingLimit, 1),
+            RendererRealisticPreviewSettings.maximumMaterialTextureBindings
+        )
         let textureReferences = Self.materialTextureReferences(
             from: accelerationStructure.triangles,
-            snapshot: snapshot
+            snapshot: snapshot,
+            materialTextureBindingLimit: sanitizedTextureLimit
         )
         let textureSlotsByReference = Self.textureSlotsByReference(textureReferences)
         return GPURealisticPreviewAcceleration(
@@ -785,14 +828,19 @@ final class MetalRealisticPreviewPass {
 
     private static func materialTextureReferences(
         from triangles: [RenderTriangle],
-        snapshot: SceneRenderSnapshot
+        snapshot: SceneRenderSnapshot,
+        materialTextureBindingLimit: Int = RendererRealisticPreviewSettings.maximumMaterialTextureBindings
     ) -> [TextureReference] {
+        let sanitizedTextureLimit = min(
+            max(materialTextureBindingLimit, 1),
+            RendererRealisticPreviewSettings.maximumMaterialTextureBindings
+        )
         var references: [TextureReference] = []
         var referenceSet = Set<TextureReference>()
         for triangle in triangles {
             guard case .texture(let material) = material(for: triangle, in: snapshot) else { continue }
             for reference in textureReferences(for: material)
-                where !referenceSet.contains(reference) && references.count < Self.maxMaterialTextures {
+                where !referenceSet.contains(reference) && references.count < sanitizedTextureLimit {
                 references.append(reference)
                 referenceSet.insert(reference)
             }

@@ -133,7 +133,7 @@ final class RendererStatsTests: XCTestCase {
         XCTAssertEqual(settings.fadeEndDistance, 0)
     }
 
-    func testRenderConfigurationAppliesQualityPresetShadowsOnlyWhenProvided() {
+    func testRenderConfigurationAppliesQualityPresetSettingsWhenProvided() {
         let configuration = RenderConfiguration(
             qualityPreset: .quality,
             exposure: -2,
@@ -155,6 +155,27 @@ final class RendererStatsTests: XCTestCase {
         XCTAssertEqual(configuration.shadowSettings.bias, 0.001, accuracy: 0.000001)
         XCTAssertEqual(configuration.shadowSettings.slopeBias, 0.0015, accuracy: 0.000001)
         XCTAssertEqual(configuration.shadowSettings.strength, 0.85, accuracy: 0.000001)
+        XCTAssertEqual(configuration.realisticPreviewSettings.denoiseStrength, 0.55, accuracy: 0.000001)
+        XCTAssertEqual(
+            configuration.realisticPreviewSettings.materialTextureBindingLimit,
+            RendererRealisticPreviewSettings.maximumMaterialTextureBindings
+        )
+    }
+
+    func testRealisticPreviewSettingsSanitizeValues() {
+        let low = RendererRealisticPreviewSettings(
+            denoiseStrength: -1,
+            materialTextureBindingLimit: 0
+        )
+        let high = RendererRealisticPreviewSettings(
+            denoiseStrength: 2,
+            materialTextureBindingLimit: 1_000
+        )
+
+        XCTAssertEqual(low.denoiseStrength, 0)
+        XCTAssertEqual(low.materialTextureBindingLimit, 1)
+        XCTAssertEqual(high.denoiseStrength, 1)
+        XCTAssertEqual(high.materialTextureBindingLimit, RendererRealisticPreviewSettings.maximumMaterialTextureBindings)
     }
 
     func testRendererQualityPresetsExposeStableShadowSettings() {
@@ -170,6 +191,15 @@ final class RendererStatsTests: XCTestCase {
         XCTAssertEqual(RendererQualityPreset.performance.settings.shadowSettings.strength, 0.85)
         XCTAssertEqual(RendererQualityPreset.balanced.settings.shadowSettings.strength, 0.85)
         XCTAssertEqual(RendererQualityPreset.quality.settings.shadowSettings.strength, 0.85)
+        XCTAssertEqual(RendererQualityPreset.performance.settings.realisticPreviewSettings.materialTextureBindingLimit, 32)
+        XCTAssertEqual(RendererQualityPreset.balanced.settings.realisticPreviewSettings.materialTextureBindingLimit, 64)
+        XCTAssertEqual(
+            RendererQualityPreset.quality.settings.realisticPreviewSettings.materialTextureBindingLimit,
+            RendererRealisticPreviewSettings.maximumMaterialTextureBindings
+        )
+        XCTAssertEqual(RendererQualityPreset.performance.settings.realisticPreviewSettings.denoiseStrength, 1, accuracy: 0.000001)
+        XCTAssertEqual(RendererQualityPreset.balanced.settings.realisticPreviewSettings.denoiseStrength, 0.85, accuracy: 0.000001)
+        XCTAssertEqual(RendererQualityPreset.quality.settings.realisticPreviewSettings.denoiseStrength, 0.55, accuracy: 0.000001)
     }
 
     func testRendererModeKeepsStableRawValues() {
