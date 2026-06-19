@@ -21,6 +21,8 @@ struct RealisticPreviewTriangle {
     float4 material;
     float4 emissionColorAndStrength;
     float4 clearcoat;
+    float4 sheen;
+    float4 anisotropy;
     float4 uv0uv1;
     float4 uv2AndTexture;
     float4 textureSlots;
@@ -453,6 +455,11 @@ struct PreviewMaterialSample {
     float specularStrength;
     float clearcoat;
     float clearcoatRoughness;
+    float sheen;
+    float3 sheenTint;
+    float sheenRoughness;
+    float anisotropy;
+    float anisotropyRotation;
     float ambientOcclusion;
     float3 normal;
 };
@@ -574,6 +581,49 @@ static float3 preview_mapped_tangent_normal(float3 tangentNormal,
     return length(mappedNormal) > 0.000001 ? normalize(mappedNormal) : surfaceNormal;
 }
 
+static float preview_distribution_ggx_anisotropic(float3 N,
+                                                  float3 H,
+                                                  float3 T,
+                                                  float3 B,
+                                                  float roughness,
+                                                  float anisotropy) {
+    float alpha = max(roughness, 0.04);
+    float aspect = sqrt(max(0.1, 1.0 - 0.9 * saturate(anisotropy)));
+    float alphaX = max(alpha / aspect, 0.001);
+    float alphaY = max(alpha * aspect, 0.001);
+    float TdotH = dot(T, H);
+    float BdotH = dot(B, H);
+    float NdotH = max(dot(N, H), 0.0);
+    float denominator = (TdotH * TdotH) / (alphaX * alphaX)
+        + (BdotH * BdotH) / (alphaY * alphaY)
+        + NdotH * NdotH;
+    return 1.0 / max(pi * alphaX * alphaY * denominator * denominator, 0.0001);
+}
+
+static void preview_rotated_anisotropy_frame(PreviewHit hit,
+                                             float3 normal,
+                                             float rotation,
+                                             thread float3& tangent,
+                                             thread float3& bitangent) {
+    PreviewTangentFrame frame = preview_tangent_frame(hit, normal);
+    float3 T = frame.valid ? frame.tangent : preview_perpendicular(normal);
+    float3 B = frame.valid ? frame.bitangent : normalize(cross(normal, T));
+    float s = sin(rotation);
+    float c = cos(rotation);
+    tangent = normalize(T * c + B * s);
+    bitangent = normalize(-T * s + B * c);
+}
+
+static float3 preview_sheen_brdf(float sheenAmount,
+                                 float3 sheenTint,
+                                 float sheenRoughness,
+                                 float HdotV,
+                                 float metallic) {
+    float exponent = mix(5.0, 2.0, saturate(sheenRoughness));
+    float glancing = pow(saturate(1.0 - HdotV), exponent);
+    return max(sheenTint, float3(0.0)) * saturate(sheenAmount) * glancing * (1.0 - metallic);
+}
+
 static float preview_sample_height(texture2d<float> materialTextureAtlas,
                                    constant RealisticPreviewTextureRegion* materialTextureRegions,
                                    uint materialTextureRegionCount,
@@ -653,6 +703,11 @@ static PreviewMaterialSample preview_material_sample(PreviewHit hit,
     material.specularStrength = max(hit.triangle.material.y, 0.0);
     material.clearcoat = saturate(hit.triangle.clearcoat.x);
     material.clearcoatRoughness = clamp(hit.triangle.clearcoat.y, 0.04, 1.0);
+    material.sheen = saturate(hit.triangle.sheen.w);
+    material.sheenTint = max(hit.triangle.sheen.rgb, float3(0.0));
+    material.sheenRoughness = clamp(hit.triangle.anisotropy.z, 0.04, 1.0);
+    material.anisotropy = saturate(hit.triangle.anisotropy.x);
+    material.anisotropyRotation = hit.triangle.anisotropy.y;
     material.ambientOcclusion = 1.0;
     material.normal = preview_shading_normal(
         hit,
@@ -784,6 +839,11 @@ static float3 preview_direct_lighting(PreviewHit hit,
                                       float specularStrength,
                                       float clearcoat,
                                       float clearcoatRoughness,
+                                      float sheen,
+                                      float3 sheenTint,
+                                      float sheenRoughness,
+                                      float anisotropy,
+                                      float anisotropyRotation,
                                       float3 surfaceNormal,
                                       float3 viewDirection,
                                       bool includeSpecular,
@@ -803,6 +863,12 @@ static float3 preview_direct_lighting(PreviewHit hit,
     float3 F0 = mix(float3(0.08 * specularStrength), baseColor, metallic);
     float clearcoatAmount = saturate(clearcoat);
     float resolvedClearcoatRoughness = clamp(clearcoatRoughness, 0.04, 1.0);
+    float anisotropyAmount = saturate(anisotropy);
+    float3 anisotropicTangent = float3(1.0, 0.0, 0.0);
+    float3 anisotropicBitangent = float3(0.0, 1.0, 0.0);
+    if (anisotropyAmount > 0.0) {
+        preview_rotated_anisotropy_frame(hit, normal, anisotropyRotation, anisotropicTangent, anisotropicBitangent);
+    }
     float3 color = float3(0.0);
     uint lightCount = min((uint)round(uniforms.principalPointAndCounts.w), 8u);
     uint triangleCount = (uint)round(uniforms.principalPointAndCounts.z);
@@ -880,7 +946,16 @@ static float3 preview_direct_lighting(PreviewHit hit,
 
         if (includeSpecular && (specularStrength > 0.0 || metallic > 0.0)) {
             float NdotH = max(dot(normal, H), 0.0);
-            float D = distribution_ggx(NdotH, roughness);
+            float D = anisotropyAmount > 0.0
+                ? preview_distribution_ggx_anisotropic(
+                    normal,
+                    H,
+                    anisotropicTangent,
+                    anisotropicBitangent,
+                    roughness,
+                    anisotropyAmount
+                )
+                : distribution_ggx(NdotH, roughness);
             float G = geometry_smith(NdotV, NdotL, roughness);
             float3 specularBRDF = (D * G * F) / max(4.0 * NdotV * NdotL, 0.0001);
             color += specularBRDF * radiance * NdotL;
@@ -894,6 +969,10 @@ static float3 preview_direct_lighting(PreviewHit hit,
             float3 clearcoatBRDF = (Dcc * Gcc * Fcc) / max(4.0 * NdotV * NdotL, 0.0001);
             color += clearcoatBRDF * radiance * NdotL * clearcoatAmount;
         }
+
+        if (includeSpecular && sheen > 0.0) {
+            color += preview_sheen_brdf(sheen, sheenTint, sheenRoughness, HdotV, metallic) * radiance * NdotL;
+        }
     }
 
     return color;
@@ -906,6 +985,11 @@ static float3 preview_direct_lighting_metal_rt(PreviewHit hit,
                                                float specularStrength,
                                                float clearcoat,
                                                float clearcoatRoughness,
+                                               float sheen,
+                                               float3 sheenTint,
+                                               float sheenRoughness,
+                                               float anisotropy,
+                                               float anisotropyRotation,
                                                float3 surfaceNormal,
                                                float3 viewDirection,
                                                bool includeSpecular,
@@ -927,6 +1011,12 @@ static float3 preview_direct_lighting_metal_rt(PreviewHit hit,
     float3 F0 = mix(float3(0.08 * specularStrength), baseColor, metallic);
     float clearcoatAmount = saturate(clearcoat);
     float resolvedClearcoatRoughness = clamp(clearcoatRoughness, 0.04, 1.0);
+    float anisotropyAmount = saturate(anisotropy);
+    float3 anisotropicTangent = float3(1.0, 0.0, 0.0);
+    float3 anisotropicBitangent = float3(0.0, 1.0, 0.0);
+    if (anisotropyAmount > 0.0) {
+        preview_rotated_anisotropy_frame(hit, normal, anisotropyRotation, anisotropicTangent, anisotropicBitangent);
+    }
     float3 color = float3(0.0);
     uint lightCount = min((uint)round(uniforms.principalPointAndCounts.w), 8u);
     uint triangleCount = (uint)round(uniforms.principalPointAndCounts.z);
@@ -1002,7 +1092,16 @@ static float3 preview_direct_lighting_metal_rt(PreviewHit hit,
 
         if (includeSpecular && (specularStrength > 0.0 || metallic > 0.0)) {
             float NdotH = max(dot(normal, H), 0.0);
-            float D = distribution_ggx(NdotH, roughness);
+            float D = anisotropyAmount > 0.0
+                ? preview_distribution_ggx_anisotropic(
+                    normal,
+                    H,
+                    anisotropicTangent,
+                    anisotropicBitangent,
+                    roughness,
+                    anisotropyAmount
+                )
+                : distribution_ggx(NdotH, roughness);
             float G = geometry_smith(NdotV, NdotL, roughness);
             float3 specularBRDF = (D * G * F) / max(4.0 * NdotV * NdotL, 0.0001);
             color += specularBRDF * radiance * NdotL;
@@ -1015,6 +1114,10 @@ static float3 preview_direct_lighting_metal_rt(PreviewHit hit,
             float3 Fcc = fresnel_schlick(HdotV, float3(0.04));
             float3 clearcoatBRDF = (Dcc * Gcc * Fcc) / max(4.0 * NdotV * NdotL, 0.0001);
             color += clearcoatBRDF * radiance * NdotL * clearcoatAmount;
+        }
+
+        if (includeSpecular && sheen > 0.0) {
+            color += preview_sheen_brdf(sheen, sheenTint, sheenRoughness, HdotV, metallic) * radiance * NdotL;
         }
     }
 
@@ -1049,6 +1152,11 @@ static float3 preview_secondary_surface_radiance(PreviewHit hit,
         material.specularStrength,
         material.clearcoat,
         material.clearcoatRoughness,
+        material.sheen,
+        material.sheenTint,
+        material.sheenRoughness,
+        material.anisotropy,
+        material.anisotropyRotation,
         material.normal,
         viewDirection,
         false,
@@ -1096,6 +1204,11 @@ static float3 preview_secondary_surface_radiance_metal_rt(PreviewHit hit,
         material.specularStrength,
         material.clearcoat,
         material.clearcoatRoughness,
+        material.sheen,
+        material.sheenTint,
+        material.sheenRoughness,
+        material.anisotropy,
+        material.anisotropyRotation,
         material.normal,
         viewDirection,
         false,
@@ -1385,6 +1498,11 @@ static float3 preview_indirect_diffuse(PreviewHit hit,
             bounceMaterial.specularStrength,
             bounceMaterial.clearcoat,
             bounceMaterial.clearcoatRoughness,
+            bounceMaterial.sheen,
+            bounceMaterial.sheenTint,
+            bounceMaterial.sheenRoughness,
+            bounceMaterial.anisotropy,
+            bounceMaterial.anisotropyRotation,
             bounceMaterial.normal,
             -bounceDirection,
             false,
@@ -1452,6 +1570,11 @@ static float3 preview_indirect_diffuse_metal_rt(PreviewHit hit,
             bounceMaterial.specularStrength,
             bounceMaterial.clearcoat,
             bounceMaterial.clearcoatRoughness,
+            bounceMaterial.sheen,
+            bounceMaterial.sheenTint,
+            bounceMaterial.sheenRoughness,
+            bounceMaterial.anisotropy,
+            bounceMaterial.anisotropyRotation,
             bounceMaterial.normal,
             -bounceDirection,
             false,
@@ -1504,6 +1627,11 @@ static float3 preview_shade(PreviewHit hit,
         specularStrength,
         material.clearcoat,
         material.clearcoatRoughness,
+        material.sheen,
+        material.sheenTint,
+        material.sheenRoughness,
+        material.anisotropy,
+        material.anisotropyRotation,
         material.normal,
         viewDirection,
         true,
@@ -1595,6 +1723,11 @@ static float3 preview_shade_metal_rt(PreviewHit hit,
         specularStrength,
         material.clearcoat,
         material.clearcoatRoughness,
+        material.sheen,
+        material.sheenTint,
+        material.sheenRoughness,
+        material.anisotropy,
+        material.anisotropyRotation,
         material.normal,
         viewDirection,
         true,

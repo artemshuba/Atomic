@@ -66,6 +66,11 @@ final class AtomicSceneAssetLoaderTests: XCTestCase {
         XCTAssertEqual(descriptor.metallic, 0, accuracy: 0.001)
         XCTAssertEqual(descriptor.clearcoat, 0.6, accuracy: 0.001)
         XCTAssertEqual(descriptor.clearcoatRoughness, 0.18, accuracy: 0.001)
+        XCTAssertEqual(descriptor.sheen, 0.35, accuracy: 0.001)
+        XCTAssertEqual(descriptor.sheenTint, Vector3(0.9, 0.7, 0.6))
+        XCTAssertEqual(descriptor.sheenRoughness, 0.42, accuracy: 0.001)
+        XCTAssertEqual(descriptor.anisotropy, 0.65, accuracy: 0.001)
+        XCTAssertEqual(descriptor.anisotropyRotation, 1.2, accuracy: 0.001)
         XCTAssertEqual(descriptor.shininess, 48, accuracy: 0.001)
     }
 
@@ -774,6 +779,11 @@ final class AtomicSceneAssetLoaderTests: XCTestCase {
             "shininess": 48,
             "clearcoat": 0.6,
             "clearcoatRoughness": 0.18,
+            "sheen": 0.35,
+            "sheenTint": [0.9, 0.7, 0.6],
+            "sheenRoughness": 0.42,
+            "anisotropy": 0.65,
+            "anisotropyRotation": 1.2,
             "cullMode": "none"
           }
         }

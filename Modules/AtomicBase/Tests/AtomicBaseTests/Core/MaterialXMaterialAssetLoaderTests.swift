@@ -43,6 +43,11 @@ final class MaterialXMaterialAssetLoaderTests: XCTestCase {
         XCTAssertEqual(descriptor.metallic, 0, accuracy: 0.001)
         XCTAssertEqual(descriptor.clearcoat, 0.6, accuracy: 0.001)
         XCTAssertEqual(descriptor.clearcoatRoughness, 0.18, accuracy: 0.001)
+        XCTAssertEqual(descriptor.sheen, 0.35, accuracy: 0.001)
+        XCTAssertEqual(descriptor.sheenTint, Vector3(0.9, 0.7, 0.6))
+        XCTAssertEqual(descriptor.sheenRoughness, 0.42, accuracy: 0.001)
+        XCTAssertEqual(descriptor.anisotropy, 0.65, accuracy: 0.001)
+        XCTAssertEqual(descriptor.anisotropyRotation, 1.2, accuracy: 0.001)
     }
 
     func testThrowsWhenMaterialXHasNoSupportedTextureInputs() async throws {
@@ -122,6 +127,11 @@ final class MaterialXMaterialAssetLoaderTests: XCTestCase {
         <input name="specular_roughness" type="float" value="0.35"/>
         <input name="coat" type="float" value="0.6"/>
         <input name="coat_roughness" type="float" value="0.18"/>
+        <input name="sheen" type="float" value="0.35"/>
+        <input name="sheen_color" type="color3" value="0.9, 0.7, 0.6"/>
+        <input name="sheen_roughness" type="float" value="0.42"/>
+        <input name="anisotropy" type="float" value="0.65"/>
+        <input name="anisotropy_rotation" type="float" value="1.2"/>
         <input name="normal" type="vector3" nodegraph="Wood_NG" output="Normalmap_out"/>
         <input name="displacement" type="float" nodegraph="Wood_NG" output="Displacement_Map_out"/>
       </standard_surface>

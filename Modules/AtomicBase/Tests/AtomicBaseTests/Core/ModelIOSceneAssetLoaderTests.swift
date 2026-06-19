@@ -56,6 +56,12 @@ final class ModelIOSceneAssetLoaderTests: XCTestCase {
         XCTAssertEqual(material.roughness, 0.65, accuracy: 0.001)
         XCTAssertEqual(material.clearcoat, 0.4, accuracy: 0.001)
         XCTAssertEqual(material.clearcoatRoughness, 0.25, accuracy: 0.001)
+        XCTAssertEqual(material.sheen, 0.35, accuracy: 0.001)
+        XCTAssertEqual(material.sheenTint.x, 0.6, accuracy: 0.001)
+        XCTAssertEqual(material.sheenTint.y, 0.65, accuracy: 0.001)
+        XCTAssertEqual(material.sheenTint.z, 0.9, accuracy: 0.001)
+        XCTAssertEqual(material.anisotropy, 0.7, accuracy: 0.001)
+        XCTAssertEqual(material.anisotropyRotation, Float.pi * 0.5, accuracy: 0.001)
 
         let scene = Scene()
         let nodes = scene.addSceneAsset(sceneAsset)
@@ -117,6 +123,10 @@ final class ModelIOSceneAssetLoaderTests: XCTestCase {
         material.setProperty(MDLMaterialProperty(name: "roughness", semantic: .roughness, float: 0.65))
         material.setProperty(MDLMaterialProperty(name: "clearcoat", semantic: .clearcoat, float: 0.4))
         material.setProperty(MDLMaterialProperty(name: "clearcoatGloss", semantic: .clearcoatGloss, float: 0.75))
+        material.setProperty(MDLMaterialProperty(name: "sheen", semantic: .sheen, float: 0.35))
+        material.setProperty(MDLMaterialProperty(name: "sheenTint", semantic: .sheenTint, float: 0.5))
+        material.setProperty(MDLMaterialProperty(name: "anisotropic", semantic: .anisotropic, float: 0.7))
+        material.setProperty(MDLMaterialProperty(name: "anisotropicRotation", semantic: .anisotropicRotation, float: 0.25))
         for case let submesh as MDLSubmesh in mesh.submeshes ?? [] {
             submesh.material = material
         }

@@ -35,6 +35,8 @@ struct MaterialUniforms {
     float4 surface; // x=roughness, y=metallic, z=specularStrength, w=shininess
     float4 emission; // rgb=linear emission color, w=strength
     float4 clearcoat; // x=amount, y=roughness, zw=reserved
+    float4 sheen; // rgb=linear tint, w=amount
+    float4 anisotropy; // x=amount, y=rotation radians, z=sheen roughness, w=reserved
     float4 textureOptions; // x=hasAmbientOcclusion, y=hasORM, z=hasDisplacement, w=reserved
     float4 uvTransform; // xy=offset, zw=scale
     float4 textureFactors; // x=roughness, y=metallic, z=aoStrength, w=displacementScale
@@ -134,6 +136,20 @@ float distribution_ggx(float NdotH, float roughness) {
     return alpha2 / max(pi * denom * denom, 0.0001);
 }
 
+float distribution_ggx_anisotropic(float3 N, float3 H, float3 T, float3 B, float roughness, float anisotropy) {
+    float alpha = max(roughness, 0.04);
+    float aspect = sqrt(max(0.1, 1.0 - 0.9 * saturate(anisotropy)));
+    float alphaX = max(alpha / aspect, 0.001);
+    float alphaY = max(alpha * aspect, 0.001);
+    float TdotH = dot(T, H);
+    float BdotH = dot(B, H);
+    float NdotH = max(dot(N, H), 0.0);
+    float denominator = (TdotH * TdotH) / (alphaX * alphaX)
+        + (BdotH * BdotH) / (alphaY * alphaY)
+        + NdotH * NdotH;
+    return 1.0 / max(pi * alphaX * alphaY * denominator * denominator, 0.0001);
+}
+
 float geometry_schlick_ggx(float NdotV, float roughness) {
     float r = roughness + 1.0;
     float k = (r * r) / 8.0;
@@ -153,6 +169,44 @@ float3 fresnel_schlick(float cosTheta, float3 F0) {
 float3 fresnel_schlick_roughness(float cosTheta, float3 F0, float roughness) {
     float3 Fr = max(float3(1.0 - roughness), F0);
     return F0 + (Fr - F0) * pow(saturate(1.0 - cosTheta), 5.0);
+}
+
+float3 perpendicular_direction(float3 direction) {
+    float3 reference = abs(direction.y) < 0.9 ? float3(0.0, 1.0, 0.0) : float3(1.0, 0.0, 0.0);
+    return normalize(cross(reference, direction));
+}
+
+static void rotated_anisotropy_frame(float3 N,
+                                     float3 worldPosition,
+                                     float2 uv,
+                                     float rotation,
+                                     thread float3& tangent,
+                                     thread float3& bitangent) {
+    float3x3 frame = cotangent_frame(N, -worldPosition, uv);
+    float3 T = frame[0];
+    float3 B = frame[1];
+    if (!(dot(T, T) > 0.000001) || !(dot(B, B) > 0.000001)) {
+        T = perpendicular_direction(N);
+        B = normalize(cross(N, T));
+    } else {
+        T = normalize(T);
+        B = normalize(B);
+    }
+
+    float s = sin(rotation);
+    float c = cos(rotation);
+    tangent = normalize(T * c + B * s);
+    bitangent = normalize(-T * s + B * c);
+}
+
+float3 sheen_brdf(float sheenAmount,
+                  float3 sheenTint,
+                  float sheenRoughness,
+                  float HdotV,
+                  float metallic) {
+    float exponent = mix(5.0, 2.0, saturate(sheenRoughness));
+    float glancing = pow(saturate(1.0 - HdotV), exponent);
+    return max(sheenTint, float3(0.0)) * saturate(sheenAmount) * glancing * (1.0 - metallic);
 }
 
 // Blends a procedural XZ grid into the material base color before lighting. Because the grid is
@@ -345,6 +399,11 @@ fragment float4 f_main(VSOut in [[stage_in]],
     float3 explicitEmission = max(material.emission.rgb, float3(0.0)) * max(material.emission.w, 0.0);
     float clearcoatAmount = saturate(material.clearcoat.x);
     float clearcoatRoughness = clamp(material.clearcoat.y, 0.04, 1.0);
+    float sheenAmount = saturate(material.sheen.w);
+    float3 sheenTint = max(material.sheen.rgb, float3(0.0));
+    float anisotropyAmount = saturate(material.anisotropy.x);
+    float anisotropyRotation = material.anisotropy.y;
+    float sheenRoughness = clamp(material.anisotropy.z, 0.04, 1.0);
     uint debugViewMode = (uint)round(frame.rendererOptions.x);
     float2 materialUV = in.uv * material.uvTransform.zw + material.uvTransform.xy;
     float3 N = normalize(in.normal);
@@ -497,6 +556,18 @@ fragment float4 f_main(VSOut in [[stage_in]],
     float3 cameraPosition = frame.cameraPositionAndTime.xyz;
     float3 viewDir = normalize(cameraPosition - in.worldPos);
     float NdotV = max(dot(N, viewDir), 0.0001);
+    float3 anisotropicTangent = float3(1.0, 0.0, 0.0);
+    float3 anisotropicBitangent = float3(0.0, 1.0, 0.0);
+    if (anisotropyAmount > 0.0) {
+        rotated_anisotropy_frame(
+            N,
+            in.worldPos,
+            materialUV,
+            anisotropyRotation,
+            anisotropicTangent,
+            anisotropicBitangent
+        );
+    }
 
     // ---- Indirect lighting: constant ambient + scalar probe, or HDR image-based lighting. ----
     constexpr sampler iblSampler(coord::normalized, filter::linear, mip_filter::linear);
@@ -553,6 +624,14 @@ fragment float4 f_main(VSOut in [[stage_in]],
     float3 litColor = indirectDiffuse + indirectSpecular;
     float3 lightingOnlyColor = diffuseIrradiance * ambientOcclusion + indirectSpecular;
 
+    if (sheenAmount > 0.0) {
+        float3 sheenIBL = sheen_brdf(sheenAmount, sheenTint, sheenRoughness, NdotV, metallic)
+            * diffuseIrradiance
+            * ambientOcclusion;
+        litColor += sheenIBL;
+        lightingOnlyColor += sheenIBL;
+    }
+
     for (uint i = 0; i < lightCount; ++i) {
         SceneLight light = lights[i];
         float lightType = light.positionAndType.w; // 0 point, 1 directional, 2 spot
@@ -604,7 +683,16 @@ fragment float4 f_main(VSOut in [[stage_in]],
             float NdotH = max(dot(N, halfVector), 0.0);
             float HdotV = max(dot(halfVector, viewDir), 0.0);
 
-            float D = distribution_ggx(NdotH, roughness);
+            float D = anisotropyAmount > 0.0
+                ? distribution_ggx_anisotropic(
+                    N,
+                    halfVector,
+                    anisotropicTangent,
+                    anisotropicBitangent,
+                    roughness,
+                    anisotropyAmount
+                )
+                : distribution_ggx(NdotH, roughness);
             float G = geometry_smith(NdotV, NdotL, roughness);
             float3 F = fresnel_schlick(HdotV, F0);
 
@@ -619,6 +707,12 @@ fragment float4 f_main(VSOut in [[stage_in]],
                 float3 Fcc = fresnel_schlick(HdotV, float3(0.04));
                 float3 clearcoatBRDF = (Dcc * Gcc * Fcc) / max(4.0 * NdotV * NdotL, 0.0001);
                 contribution += clearcoatBRDF * radiance * NdotL * clearcoatAmount;
+            }
+
+            if (sheenAmount > 0.0) {
+                contribution += sheen_brdf(sheenAmount, sheenTint, sheenRoughness, HdotV, metallic)
+                    * radiance
+                    * NdotL;
             }
 
             litColor += contribution;

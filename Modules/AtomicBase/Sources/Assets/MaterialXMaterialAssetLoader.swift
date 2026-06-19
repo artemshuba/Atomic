@@ -9,7 +9,8 @@ public enum MaterialXMaterialAssetLoaderError: Error, Equatable, Sendable {
 }
 
 /// Loads a MaterialX (`.mtlx`) document into a textured ``MaterialAsset``. Parses `standard_surface`
-/// inputs and tiled-image nodes (base color, normal, roughness, metallic, clearcoat, AO, ORM,
+/// inputs and tiled-image nodes (base color, normal, roughness, metallic, clearcoat, sheen,
+/// anisotropy, AO, ORM,
 /// displacement), resolving texture paths relative to the document; it reads the common subset,
 /// not the full spec.
 public final class MaterialXMaterialAssetLoader: AssetLoader {
@@ -86,6 +87,11 @@ private struct MaterialXDocument {
         let emissionStrength = scalarSurfaceInput(["emission", "emission_strength"]) ?? 0
         let clearcoat = scalarSurfaceInput(["coat", "clearcoat"]) ?? 0
         let clearcoatRoughness = scalarSurfaceInput(["coat_roughness", "clearcoat_roughness"]) ?? 0.1
+        let sheen = scalarSurfaceInput(["sheen"]) ?? 0
+        let sheenTint = vectorSurfaceInput(["sheen_color", "sheen_tint"]) ?? Vector3(1, 1, 1)
+        let sheenRoughness = scalarSurfaceInput(["sheen_roughness"]) ?? 0.5
+        let anisotropy = scalarSurfaceInput(["anisotropy"]) ?? 0
+        let anisotropyRotation = scalarSurfaceInput(["anisotropy_rotation"]) ?? 0
         let uvTransform = materialUVTransform(
             surfaceInputNames: ["base_color"],
             fallbackTokens: ["basecolor", "base_color", "albedo", "diffuse"]
@@ -99,7 +105,9 @@ private struct MaterialXDocument {
             occlusionRoughnessMetallic != nil ||
             displacement != nil ||
             emissionStrength > 0 ||
-            clearcoat > 0 else {
+            clearcoat > 0 ||
+            sheen > 0 ||
+            anisotropy > 0 else {
             return nil
         }
 
@@ -121,7 +129,12 @@ private struct MaterialXDocument {
             emissionColor: emissionColor,
             emissionStrength: emissionStrength,
             clearcoat: clearcoat,
-            clearcoatRoughness: clearcoatRoughness
+            clearcoatRoughness: clearcoatRoughness,
+            sheen: sheen,
+            sheenTint: sheenTint,
+            sheenRoughness: sheenRoughness,
+            anisotropy: anisotropy,
+            anisotropyRotation: anisotropyRotation
         ))
     }
 

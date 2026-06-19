@@ -36,6 +36,11 @@ final class LoadedAssetModelTests: XCTestCase {
                 emissionStrength: 2,
                 clearcoat: 0.6,
                 clearcoatRoughness: 0.18,
+                sheen: 0.35,
+                sheenTint: Vector3(0.9, 0.7, 0.6),
+                sheenRoughness: 0.42,
+                anisotropy: 0.65,
+                anisotropyRotation: 1.2,
                 cullMode: .none
             )
         )
@@ -56,6 +61,11 @@ final class LoadedAssetModelTests: XCTestCase {
         XCTAssertEqual(material.emissionStrength, 2)
         XCTAssertEqual(material.clearcoat, 0.6)
         XCTAssertEqual(material.clearcoatRoughness, 0.18)
+        XCTAssertEqual(material.sheen, 0.35)
+        XCTAssertEqual(material.sheenTint, Vector3(0.9, 0.7, 0.6))
+        XCTAssertEqual(material.sheenRoughness, 0.42)
+        XCTAssertEqual(material.anisotropy, 0.65)
+        XCTAssertEqual(material.anisotropyRotation, 1.2)
         XCTAssertEqual(material.shininess, 48, accuracy: 0.0001)
         XCTAssertEqual(material.cullMode, .none)
     }
@@ -96,6 +106,11 @@ final class LoadedAssetModelTests: XCTestCase {
                 emissionStrength: 1.5,
                 clearcoat: 0.45,
                 clearcoatRoughness: 0.22,
+                sheen: 0.25,
+                sheenTint: Vector3(0.8, 0.7, 0.5),
+                sheenRoughness: 0.5,
+                anisotropy: 0.4,
+                anisotropyRotation: 0.75,
                 cullMode: .front
             )
         )
@@ -125,6 +140,11 @@ final class LoadedAssetModelTests: XCTestCase {
         XCTAssertEqual(material.emissionStrength, 1.5)
         XCTAssertEqual(material.clearcoat, 0.45)
         XCTAssertEqual(material.clearcoatRoughness, 0.22)
+        XCTAssertEqual(material.sheen, 0.25)
+        XCTAssertEqual(material.sheenTint, Vector3(0.8, 0.7, 0.5))
+        XCTAssertEqual(material.sheenRoughness, 0.5)
+        XCTAssertEqual(material.anisotropy, 0.4)
+        XCTAssertEqual(material.anisotropyRotation, 0.75)
         XCTAssertEqual(material.shininess, SurfaceProperties.shininess(fromRoughness: 0.3), accuracy: 0.0001)
         XCTAssertEqual(material.cullMode, .front)
     }

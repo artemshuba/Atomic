@@ -20,6 +20,11 @@ public struct AtomicMaterialAssetDocument: Codable, Equatable, Sendable {
     public var emissionStrength: Float?
     public var clearcoat: Float?
     public var clearcoatRoughness: Float?
+    public var sheen: Float?
+    public var sheenTint: [Float]?
+    public var sheenRoughness: Float?
+    public var anisotropy: Float?
+    public var anisotropyRotation: Float?
     public var isEmissive: Bool
     public var lightingEnabled: Bool
     public var usesVertexColor: Bool
@@ -78,6 +83,11 @@ public struct AtomicMaterialAssetDocument: Codable, Equatable, Sendable {
         emissionStrength: Float? = nil,
         clearcoat: Float? = nil,
         clearcoatRoughness: Float? = nil,
+        sheen: Float? = nil,
+        sheenTint: [Float]? = nil,
+        sheenRoughness: Float? = nil,
+        anisotropy: Float? = nil,
+        anisotropyRotation: Float? = nil,
         isEmissive: Bool = false,
         lightingEnabled: Bool = true,
         usesVertexColor: Bool = false,
@@ -104,6 +114,11 @@ public struct AtomicMaterialAssetDocument: Codable, Equatable, Sendable {
         self.emissionStrength = emissionStrength
         self.clearcoat = clearcoat
         self.clearcoatRoughness = clearcoatRoughness
+        self.sheen = sheen
+        self.sheenTint = sheenTint
+        self.sheenRoughness = sheenRoughness
+        self.anisotropy = anisotropy
+        self.anisotropyRotation = anisotropyRotation
         self.isEmissive = isEmissive
         self.lightingEnabled = lightingEnabled
         self.usesVertexColor = usesVertexColor
@@ -141,6 +156,15 @@ public struct AtomicMaterialAssetDocument: Codable, Equatable, Sendable {
                 emissionStrength: basic.surface.emissionStrength,
                 clearcoat: basic.surface.clearcoat,
                 clearcoatRoughness: basic.surface.clearcoatRoughness,
+                sheen: basic.surface.sheen,
+                sheenTint: [
+                    basic.surface.sheenTint.x,
+                    basic.surface.sheenTint.y,
+                    basic.surface.sheenTint.z
+                ],
+                sheenRoughness: basic.surface.sheenRoughness,
+                anisotropy: basic.surface.anisotropy,
+                anisotropyRotation: basic.surface.anisotropyRotation,
                 isEmissive: basic.isEmissive,
                 lightingEnabled: basic.lightingEnabled,
                 usesVertexColor: basic.usesVertexColor,
@@ -165,6 +189,15 @@ public struct AtomicMaterialAssetDocument: Codable, Equatable, Sendable {
                 emissionStrength: textured.surface.emissionStrength,
                 clearcoat: textured.surface.clearcoat,
                 clearcoatRoughness: textured.surface.clearcoatRoughness,
+                sheen: textured.surface.sheen,
+                sheenTint: [
+                    textured.surface.sheenTint.x,
+                    textured.surface.sheenTint.y,
+                    textured.surface.sheenTint.z
+                ],
+                sheenRoughness: textured.surface.sheenRoughness,
+                anisotropy: textured.surface.anisotropy,
+                anisotropyRotation: textured.surface.anisotropyRotation,
                 lightingEnabled: textured.lightingEnabled,
                 cullMode: textured.cullMode
             )
@@ -258,7 +291,12 @@ public struct AtomicMaterialAssetDocument: Codable, Equatable, Sendable {
             emissionColor: vector(emissionColor, default: Vector3(0, 0, 0)),
             emissionStrength: emissionStrength ?? 0,
             clearcoat: clearcoat ?? 0,
-            clearcoatRoughness: clearcoatRoughness ?? 0.1
+            clearcoatRoughness: clearcoatRoughness ?? 0.1,
+            sheen: sheen ?? 0,
+            sheenTint: vector(sheenTint, default: Vector3(1, 1, 1)),
+            sheenRoughness: sheenRoughness ?? 0.5,
+            anisotropy: anisotropy ?? 0,
+            anisotropyRotation: anisotropyRotation ?? 0
         )
     }
 

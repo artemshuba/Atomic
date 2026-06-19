@@ -316,6 +316,12 @@ public final class ModelIOSceneAssetLoader: AssetLoader {
         let clearcoat = materialScalar(material, semantics: [.clearcoat]) ?? 0
         let clearcoatGloss = materialScalar(material, semantics: [.clearcoatGloss])
         let clearcoatRoughness = clearcoatGloss.map { max(0, min(1, 1 - $0)) } ?? 0.1
+        let sheen = materialScalar(material, semantics: [.sheen]) ?? 0
+        let sheenTint = materialColor(material, semantic: .sheenTint)
+            ?? materialScalar(material, semantics: [.sheenTint]).map { mix(Vector3(1, 1, 1), baseColor, max(0, min(1, $0))) }
+            ?? Vector3(1, 1, 1)
+        let anisotropy = materialScalar(material, semantics: [.anisotropic]) ?? 0
+        let anisotropyRotation = (materialScalar(material, semantics: [.anisotropicRotation]) ?? 0) * 2 * Float.pi
         let importedEmissionColor = materialColor(material, semantic: .emission)
         let emissionColor = importedEmissionColor ?? Vector3(0, 0, 0)
         let emissionStrength: Float = importedEmissionColor == nil ? 0 : 1
@@ -351,7 +357,12 @@ public final class ModelIOSceneAssetLoader: AssetLoader {
                 emissionColor: emissionColor,
                 emissionStrength: emissionStrength,
                 clearcoat: clearcoat,
-                clearcoatRoughness: clearcoatRoughness
+                clearcoatRoughness: clearcoatRoughness,
+                sheen: sheen,
+                sheenTint: sheenTint,
+                sheenRoughness: roughness,
+                anisotropy: anisotropy,
+                anisotropyRotation: anisotropyRotation
             ))
         }
 
@@ -365,7 +376,12 @@ public final class ModelIOSceneAssetLoader: AssetLoader {
             emissionColor: emissionColor,
             emissionStrength: emissionStrength,
             clearcoat: clearcoat,
-            clearcoatRoughness: clearcoatRoughness
+            clearcoatRoughness: clearcoatRoughness,
+            sheen: sheen,
+            sheenTint: sheenTint,
+            sheenRoughness: roughness,
+            anisotropy: anisotropy,
+            anisotropyRotation: anisotropyRotation
         ))
     }
 
@@ -385,6 +401,10 @@ public final class ModelIOSceneAssetLoader: AssetLoader {
         }
 
         return nil
+    }
+
+    private func mix(_ a: Vector3, _ b: Vector3, _ t: Float) -> Vector3 {
+        a * (1 - t) + b * t
     }
 
     private func materialColor(_ material: MDLMaterial, semantic: MDLMaterialSemantic) -> Vector3? {

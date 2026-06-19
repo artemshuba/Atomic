@@ -305,6 +305,31 @@ public class BasicMaterial: Material {
         set { surface.clearcoatRoughness = newValue }
     }
 
+    public var sheen: Float {
+        get { surface.sheen }
+        set { surface.sheen = newValue }
+    }
+
+    public var sheenTint: Vector3 {
+        get { surface.sheenTint }
+        set { surface.sheenTint = newValue }
+    }
+
+    public var sheenRoughness: Float {
+        get { surface.sheenRoughness }
+        set { surface.sheenRoughness = newValue }
+    }
+
+    public var anisotropy: Float {
+        get { surface.anisotropy }
+        set { surface.anisotropy = newValue }
+    }
+
+    public var anisotropyRotation: Float {
+        get { surface.anisotropyRotation }
+        set { surface.anisotropyRotation = newValue }
+    }
+
     public var shininess: Float {
         get { surface.shininess }
         set { surface.roughness = SurfaceProperties.roughness(fromShininess: newValue) }
@@ -324,6 +349,11 @@ public class BasicMaterial: Material {
         emissionStrength: Float = 0,
         clearcoat: Float = 0,
         clearcoatRoughness: Float = 0.1,
+        sheen: Float = 0,
+        sheenTint: Vector3 = Vector3(1, 1, 1),
+        sheenRoughness: Float = 0.5,
+        anisotropy: Float = 0,
+        anisotropyRotation: Float = 0,
         cullMode: MaterialCullMode = .back,
         surface: SurfaceProperties? = nil
     ) {
@@ -337,7 +367,12 @@ public class BasicMaterial: Material {
             emissionColor: emissionColor,
             emissionStrength: emissionStrength,
             clearcoat: clearcoat,
-            clearcoatRoughness: clearcoatRoughness
+            clearcoatRoughness: clearcoatRoughness,
+            sheen: sheen,
+            sheenTint: sheenTint,
+            sheenRoughness: sheenRoughness,
+            anisotropy: anisotropy,
+            anisotropyRotation: anisotropyRotation
         )
         self.isEmissive = isEmissive
         self.lightingEnabled = lightingEnabled
@@ -651,6 +686,8 @@ struct MaterialUniforms {
     var surface: SIMD4<Float> // x=roughness, y=metallic, z=specularStrength, w=shininess
     var emission: SIMD4<Float> // rgb=linear emission color, w=strength
     var clearcoat: SIMD4<Float> // x=amount, y=roughness, zw=reserved
+    var sheen: SIMD4<Float> // rgb=linear tint, w=amount
+    var anisotropy: SIMD4<Float> // x=amount, y=rotation radians, z=sheen roughness, w=reserved
     var textureOptions: SIMD4<Float> // x=hasAmbientOcclusion, y=hasORM, z=hasDisplacement, w=reserved
     var uvTransform: SIMD4<Float> // xy=offset, zw=scale
     var textureFactors: SIMD4<Float> // x=roughness, y=metallic, z=aoStrength, w=displacementScale
@@ -691,10 +728,16 @@ struct MaterialUniforms {
         emissionStrength: Float = 0,
         clearcoat: Float = 0,
         clearcoatRoughness: Float = 0.1,
+        sheen: Float = 0,
+        sheenTint: Vector3 = Vector3(1, 1, 1),
+        sheenRoughness: Float = 0.5,
+        anisotropy: Float = 0,
+        anisotropyRotation: Float = 0,
         grid: MaterialGridSettings? = nil
     ) -> MaterialUniforms {
         let linearColor = colorEncoding.decodeToLinear(color)
         let linearEmissionColor = colorEncoding.decodeToLinear(emissionColor)
+        let linearSheenTint = colorEncoding.decodeToLinear(sheenTint)
         let resolvedRoughness = roughness ?? shininess.map(SurfaceProperties.roughness(fromShininess:)) ?? 0.5
         let safeRoughness = max(SurfaceProperties.minimumRoughness, min(1, resolvedRoughness))
         let derivedShininess = shininess ?? SurfaceProperties.shininess(fromRoughness: safeRoughness)
@@ -734,6 +777,18 @@ struct MaterialUniforms {
                 max(0, min(1, clearcoat)),
                 max(SurfaceProperties.minimumRoughness, min(1, clearcoatRoughness)),
                 0,
+                0
+            ),
+            sheen: SIMD4<Float>(
+                linearSheenTint.x,
+                linearSheenTint.y,
+                linearSheenTint.z,
+                max(0, min(1, sheen))
+            ),
+            anisotropy: SIMD4<Float>(
+                max(0, min(1, anisotropy)),
+                anisotropyRotation,
+                max(SurfaceProperties.minimumRoughness, min(1, sheenRoughness)),
                 0
             ),
             textureOptions: SIMD4<Float>(
@@ -820,6 +875,8 @@ struct MaterialUniforms {
             surface: SIMD4<Float>(1, 0, 0, 1),
             emission: .zero,
             clearcoat: .zero,
+            sheen: .zero,
+            anisotropy: .zero,
             textureOptions: .zero,
             uvTransform: SIMD4<Float>(0, 0, 1, 1),
             textureFactors: SIMD4<Float>(1, 1, 1, 0),
@@ -932,6 +989,31 @@ public class TextureMaterial: Material {
         set { surface.clearcoatRoughness = newValue }
     }
 
+    public var sheen: Float {
+        get { surface.sheen }
+        set { surface.sheen = newValue }
+    }
+
+    public var sheenTint: Vector3 {
+        get { surface.sheenTint }
+        set { surface.sheenTint = newValue }
+    }
+
+    public var sheenRoughness: Float {
+        get { surface.sheenRoughness }
+        set { surface.sheenRoughness = newValue }
+    }
+
+    public var anisotropy: Float {
+        get { surface.anisotropy }
+        set { surface.anisotropy = newValue }
+    }
+
+    public var anisotropyRotation: Float {
+        get { surface.anisotropyRotation }
+        set { surface.anisotropyRotation = newValue }
+    }
+
     public var shininess: Float {
         get { surface.shininess }
         set { surface.roughness = SurfaceProperties.roughness(fromShininess: newValue) }
@@ -960,6 +1042,11 @@ public class TextureMaterial: Material {
         emissionStrength: Float = 0,
         clearcoat: Float = 0,
         clearcoatRoughness: Float = 0.1,
+        sheen: Float = 0,
+        sheenTint: Vector3 = Vector3(1, 1, 1),
+        sheenRoughness: Float = 0.5,
+        anisotropy: Float = 0,
+        anisotropyRotation: Float = 0,
         cullMode: MaterialCullMode = .back,
         surface: SurfaceProperties? = nil
     ) {
@@ -973,7 +1060,12 @@ public class TextureMaterial: Material {
             emissionColor: emissionColor,
             emissionStrength: emissionStrength,
             clearcoat: clearcoat,
-            clearcoatRoughness: clearcoatRoughness
+            clearcoatRoughness: clearcoatRoughness,
+            sheen: sheen,
+            sheenTint: sheenTint,
+            sheenRoughness: sheenRoughness,
+            anisotropy: anisotropy,
+            anisotropyRotation: anisotropyRotation
         )
         self.diffuseTexture = diffuse
         self.specularTexture = specular

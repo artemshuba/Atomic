@@ -676,6 +676,11 @@ private struct SceneMaterialFile: Decodable {
     var emissionStrength: Float?
     var clearcoat: Float?
     var clearcoatRoughness: Float?
+    var sheen: Float?
+    var sheenTint: Vector3Value?
+    var sheenRoughness: Float?
+    var anisotropy: Float?
+    var anisotropyRotation: Float?
     var shininess: Float?
     var roughness: Float?
     var metallic: Float?
@@ -752,6 +757,11 @@ private struct SceneMaterialFile: Decodable {
                     emissionStrength: emissionStrength ?? 0,
                     clearcoat: clearcoat ?? 0,
                     clearcoatRoughness: clearcoatRoughness ?? 0.1,
+                    sheen: sheen ?? 0,
+                    sheenTint: try sheenTint?.makeVector(path: "\(path).sheenTint") ?? Vector3(1, 1, 1),
+                    sheenRoughness: sheenRoughness ?? 0.5,
+                    anisotropy: anisotropy ?? 0,
+                    anisotropyRotation: anisotropyRotation ?? 0,
                     cullMode: materialCullMode
                 )
             )
@@ -783,6 +793,11 @@ private struct SceneMaterialFile: Decodable {
                     emissionStrength: emissionStrength ?? 0,
                     clearcoat: clearcoat ?? 0,
                     clearcoatRoughness: clearcoatRoughness ?? 0.1,
+                    sheen: sheen ?? 0,
+                    sheenTint: try sheenTint?.makeVector(path: "\(path).sheenTint") ?? Vector3(1, 1, 1),
+                    sheenRoughness: sheenRoughness ?? 0.5,
+                    anisotropy: anisotropy ?? 0,
+                    anisotropyRotation: anisotropyRotation ?? 0,
                     cullMode: materialCullMode
                 )
             )

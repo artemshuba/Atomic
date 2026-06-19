@@ -36,7 +36,12 @@ final class MaterialTests: XCTestCase {
             specularStrength: 0.4,
             shininess: 64,
             clearcoat: 0.55,
-            clearcoatRoughness: 0.16
+            clearcoatRoughness: 0.16,
+            sheen: 0.35,
+            sheenTint: Vector3(0.9, 0.7, 0.6),
+            sheenRoughness: 0.42,
+            anisotropy: 0.65,
+            anisotropyRotation: 1.2
         )
 
         XCTAssertEqual(material.color.x, 0.8)
@@ -57,6 +62,11 @@ final class MaterialTests: XCTestCase {
         XCTAssertEqual(material.specularStrength, 0.4)
         XCTAssertEqual(material.clearcoat, 0.55)
         XCTAssertEqual(material.clearcoatRoughness, 0.16)
+        XCTAssertEqual(material.sheen, 0.35)
+        XCTAssertEqual(material.sheenTint, Vector3(0.9, 0.7, 0.6))
+        XCTAssertEqual(material.sheenRoughness, 0.42)
+        XCTAssertEqual(material.anisotropy, 0.65)
+        XCTAssertEqual(material.anisotropyRotation, 1.2)
         XCTAssertEqual(material.shininess, 64)
     }
 
@@ -139,6 +149,16 @@ final class MaterialTests: XCTestCase {
         material.clearcoatRoughness = 0.18
         XCTAssertEqual(material.surface.clearcoat, 0.7)
         XCTAssertEqual(material.surface.clearcoatRoughness, 0.18)
+        material.sheen = 0.45
+        material.sheenTint = Vector3(0.9, 0.8, 0.7)
+        material.sheenRoughness = 0.33
+        material.anisotropy = 0.8
+        material.anisotropyRotation = 1.5
+        XCTAssertEqual(material.surface.sheen, 0.45)
+        XCTAssertEqual(material.surface.sheenTint, Vector3(0.9, 0.8, 0.7))
+        XCTAssertEqual(material.surface.sheenRoughness, 0.33)
+        XCTAssertEqual(material.surface.anisotropy, 0.8)
+        XCTAssertEqual(material.surface.anisotropyRotation, 1.5)
         material.shininess = 48
         XCTAssertEqual(material.roughness, 0.2, accuracy: 0.000001)
     }

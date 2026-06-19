@@ -576,6 +576,26 @@ final class RenderAccelerationStructureTests: XCTestCase {
     }
 
     @MainActor
+    func testFirstHitPreviewRendererUsesSheenSpecularLobe() throws {
+        let plain = try specularFloorPixel(roughness: 0.8, specularStrength: 0)
+        let sheened = try specularFloorPixel(
+            roughness: 0.8,
+            specularStrength: 0,
+            sheen: 1,
+            sheenTint: Vector3(1, 1, 1),
+            sheenRoughness: 0.25
+        )
+
+        XCTAssertGreaterThan(
+            Int(sheened.red),
+            Int(plain.red) + 8,
+            "Expected sheen to add a visible grazing fabric highlight even when base specular is disabled"
+        )
+        XCTAssertEqual(sheened.red, sheened.green, accuracy: 1)
+        XCTAssertEqual(sheened.red, sheened.blue, accuracy: 1)
+    }
+
+    @MainActor
     func testFirstHitPreviewRendererSamplesSpecularTexture() throws {
         let blackSpecularURL = try makeSolidTexture(red: 0, green: 0, blue: 0)
         let whiteSpecularURL = try makeSolidTexture(red: 255, green: 255, blue: 255)
@@ -791,6 +811,11 @@ final class RenderAccelerationStructureTests: XCTestCase {
         metallic: Float = 0,
         clearcoat: Float = 0,
         clearcoatRoughness: Float = 0.1,
+        sheen: Float = 0,
+        sheenTint: Vector3 = Vector3(1, 1, 1),
+        sheenRoughness: Float = 0.5,
+        anisotropy: Float = 0,
+        anisotropyRotation: Float = 0,
         specularTexture: TextureReference? = nil,
         sample: SpecularSampleMode = .brightest
     ) throws -> (red: UInt8, green: UInt8, blue: UInt8) {
@@ -818,7 +843,12 @@ final class RenderAccelerationStructureTests: XCTestCase {
                 roughness: roughness,
                 metallic: metallic,
                 clearcoat: clearcoat,
-                clearcoatRoughness: clearcoatRoughness
+                clearcoatRoughness: clearcoatRoughness,
+                sheen: sheen,
+                sheenTint: sheenTint,
+                sheenRoughness: sheenRoughness,
+                anisotropy: anisotropy,
+                anisotropyRotation: anisotropyRotation
             )
         )
 

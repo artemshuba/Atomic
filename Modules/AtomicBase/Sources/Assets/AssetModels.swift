@@ -112,6 +112,31 @@ public struct BasicMaterialDescriptor: Sendable {
         set { surface.clearcoatRoughness = newValue }
     }
 
+    public var sheen: Float {
+        get { surface.sheen }
+        set { surface.sheen = newValue }
+    }
+
+    public var sheenTint: Vector3 {
+        get { surface.sheenTint }
+        set { surface.sheenTint = newValue }
+    }
+
+    public var sheenRoughness: Float {
+        get { surface.sheenRoughness }
+        set { surface.sheenRoughness = newValue }
+    }
+
+    public var anisotropy: Float {
+        get { surface.anisotropy }
+        set { surface.anisotropy = newValue }
+    }
+
+    public var anisotropyRotation: Float {
+        get { surface.anisotropyRotation }
+        set { surface.anisotropyRotation = newValue }
+    }
+
     public var shininess: Float {
         get { surface.shininess }
         set { surface.roughness = SurfaceProperties.roughness(fromShininess: newValue) }
@@ -131,6 +156,11 @@ public struct BasicMaterialDescriptor: Sendable {
         emissionStrength: Float = 0,
         clearcoat: Float = 0,
         clearcoatRoughness: Float = 0.1,
+        sheen: Float = 0,
+        sheenTint: Vector3 = Vector3(1, 1, 1),
+        sheenRoughness: Float = 0.5,
+        anisotropy: Float = 0,
+        anisotropyRotation: Float = 0,
         cullMode: MaterialCullMode = .back,
         surface: SurfaceProperties? = nil
     ) {
@@ -144,7 +174,12 @@ public struct BasicMaterialDescriptor: Sendable {
             emissionColor: emissionColor,
             emissionStrength: emissionStrength,
             clearcoat: clearcoat,
-            clearcoatRoughness: clearcoatRoughness
+            clearcoatRoughness: clearcoatRoughness,
+            sheen: sheen,
+            sheenTint: sheenTint,
+            sheenRoughness: sheenRoughness,
+            anisotropy: anisotropy,
+            anisotropyRotation: anisotropyRotation
         )
         self.isEmissive = isEmissive
         self.lightingEnabled = lightingEnabled
@@ -215,6 +250,31 @@ public struct TextureMaterialDescriptor: Sendable {
         set { surface.clearcoatRoughness = newValue }
     }
 
+    public var sheen: Float {
+        get { surface.sheen }
+        set { surface.sheen = newValue }
+    }
+
+    public var sheenTint: Vector3 {
+        get { surface.sheenTint }
+        set { surface.sheenTint = newValue }
+    }
+
+    public var sheenRoughness: Float {
+        get { surface.sheenRoughness }
+        set { surface.sheenRoughness = newValue }
+    }
+
+    public var anisotropy: Float {
+        get { surface.anisotropy }
+        set { surface.anisotropy = newValue }
+    }
+
+    public var anisotropyRotation: Float {
+        get { surface.anisotropyRotation }
+        set { surface.anisotropyRotation = newValue }
+    }
+
     public var shininess: Float {
         get { surface.shininess }
         set { surface.roughness = SurfaceProperties.roughness(fromShininess: newValue) }
@@ -243,6 +303,11 @@ public struct TextureMaterialDescriptor: Sendable {
         emissionStrength: Float = 0,
         clearcoat: Float = 0,
         clearcoatRoughness: Float = 0.1,
+        sheen: Float = 0,
+        sheenTint: Vector3 = Vector3(1, 1, 1),
+        sheenRoughness: Float = 0.5,
+        anisotropy: Float = 0,
+        anisotropyRotation: Float = 0,
         cullMode: MaterialCullMode = .back,
         surface: SurfaceProperties? = nil
     ) {
@@ -256,7 +321,12 @@ public struct TextureMaterialDescriptor: Sendable {
             emissionColor: emissionColor,
             emissionStrength: emissionStrength,
             clearcoat: clearcoat,
-            clearcoatRoughness: clearcoatRoughness
+            clearcoatRoughness: clearcoatRoughness,
+            sheen: sheen,
+            sheenTint: sheenTint,
+            sheenRoughness: sheenRoughness,
+            anisotropy: anisotropy,
+            anisotropyRotation: anisotropyRotation
         )
         self.diffuseTexture = diffuseTexture
         self.specularTexture = specularTexture

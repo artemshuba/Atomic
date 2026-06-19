@@ -20,6 +20,11 @@ final class AtomicMaterialAssetLoaderTests: XCTestCase {
             emissionStrength: 2,
             clearcoat: 0.6,
             clearcoatRoughness: 0.18,
+            sheen: 0.35,
+            sheenTint: [0.9, 0.7, 0.6],
+            sheenRoughness: 0.42,
+            anisotropy: 0.65,
+            anisotropyRotation: 1.2,
             isEmissive: true,
             lightingEnabled: false,
             usesVertexColor: true,
@@ -48,6 +53,11 @@ final class AtomicMaterialAssetLoaderTests: XCTestCase {
         XCTAssertEqual(descriptor.emissionStrength, 2)
         XCTAssertEqual(descriptor.clearcoat, 0.6)
         XCTAssertEqual(descriptor.clearcoatRoughness, 0.18)
+        XCTAssertEqual(descriptor.sheen, 0.35)
+        XCTAssertEqual(descriptor.sheenTint, Vector3(0.9, 0.7, 0.6))
+        XCTAssertEqual(descriptor.sheenRoughness, 0.42)
+        XCTAssertEqual(descriptor.anisotropy, 0.65)
+        XCTAssertEqual(descriptor.anisotropyRotation, 1.2)
         XCTAssertTrue(descriptor.isEmissive)
         XCTAssertFalse(descriptor.lightingEnabled)
         XCTAssertTrue(descriptor.usesVertexColor)
@@ -125,6 +135,11 @@ final class AtomicMaterialAssetLoaderTests: XCTestCase {
         XCTAssertEqual(descriptor.emissionStrength, 0)
         XCTAssertEqual(descriptor.clearcoat, 0)
         XCTAssertEqual(descriptor.clearcoatRoughness, 0.1)
+        XCTAssertEqual(descriptor.sheen, 0)
+        XCTAssertEqual(descriptor.sheenTint, Vector3(1, 1, 1))
+        XCTAssertEqual(descriptor.sheenRoughness, 0.5)
+        XCTAssertEqual(descriptor.anisotropy, 0)
+        XCTAssertEqual(descriptor.anisotropyRotation, 0)
     }
 }
 

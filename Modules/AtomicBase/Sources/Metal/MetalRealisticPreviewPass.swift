@@ -706,6 +706,8 @@ final class MetalRealisticPreviewPass {
             material: materialOptions(for: item.material, diffuseTextureSlot: -1),
             emissionColorAndStrength: emissionColorAndStrength(for: item.material),
             clearcoat: clearcoatOptions(for: item.material),
+            sheen: sheenOptions(for: item.material),
+            anisotropy: anisotropyOptions(for: item.material),
             uv0uv1: SIMD4<Float>(uv0.x, uv0.y, uv1.x, uv1.y),
             uv2AndTexture: SIMD4<Float>(uv2.x, uv2.y, -1, 0),
             textureSlots: missingTextureSlots,
@@ -735,6 +737,8 @@ final class MetalRealisticPreviewPass {
             material: materialOptions(for: material, diffuseTextureSlot: slots.x),
             emissionColorAndStrength: emissionColorAndStrength(for: material),
             clearcoat: clearcoatOptions(for: material),
+            sheen: sheenOptions(for: material),
+            anisotropy: anisotropyOptions(for: material),
             uv0uv1: SIMD4<Float>(triangle.uv0.x, triangle.uv0.y, triangle.uv1.x, triangle.uv1.y),
             uv2AndTexture: SIMD4<Float>(triangle.uv2.x, triangle.uv2.y, slots.x, 0),
             textureSlots: slots,
@@ -835,6 +839,27 @@ final class MetalRealisticPreviewPass {
             max(0, min(1, surface.clearcoat)),
             max(SurfaceProperties.minimumRoughness, min(1, surface.clearcoatRoughness)),
             0,
+            0
+        )
+    }
+
+    private static func sheenOptions(for material: RenderMaterialSnapshot) -> SIMD4<Float> {
+        let surface = surfaceProperties(for: material)
+        let tint = surface.colorEncoding.decodeToLinear(surface.sheenTint)
+        return SIMD4<Float>(
+            tint.x,
+            tint.y,
+            tint.z,
+            max(0, min(1, surface.sheen))
+        )
+    }
+
+    private static func anisotropyOptions(for material: RenderMaterialSnapshot) -> SIMD4<Float> {
+        let surface = surfaceProperties(for: material)
+        return SIMD4<Float>(
+            max(0, min(1, surface.anisotropy)),
+            surface.anisotropyRotation,
+            max(SurfaceProperties.minimumRoughness, min(1, surface.sheenRoughness)),
             0
         )
     }
@@ -1008,6 +1033,8 @@ private extension GPURealisticPreviewTriangle {
         material: SIMD4<Float>(0, 0, 0, -1),
         emissionColorAndStrength: .zero,
         clearcoat: .zero,
+        sheen: .zero,
+        anisotropy: .zero,
         uv0uv1: .zero,
         uv2AndTexture: SIMD4<Float>(0, 0, -1, 0),
         textureSlots: SIMD4<Float>(repeating: -1),

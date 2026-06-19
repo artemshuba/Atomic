@@ -85,9 +85,16 @@ public struct FirstHitPreviewRenderer: Sendable {
         var specularStrength: Float
         var clearcoat: Float
         var clearcoatRoughness: Float
+        var sheen: Float
+        var sheenTint: Vector3
+        var sheenRoughness: Float
+        var anisotropy: Float
+        var anisotropyRotation: Float
         var emission: Vector3
         var ambientOcclusion: Float
         var normal: Vector3
+        var tangent: Vector3
+        var bitangent: Vector3
         var lightingEnabled: Bool
         var isEmissive: Bool
     }
@@ -652,6 +659,15 @@ public struct FirstHitPreviewRenderer: Sendable {
                     radiance: radiance
                 )
             }
+            if includeSpecular, nDotL > 0, material.sheen > 0 {
+                color = color + directSheen(
+                    material: material,
+                    lightDirection: sample.direction,
+                    viewDirection: resolvedViewDirection,
+                    nDotL: nDotL,
+                    radiance: radiance
+                )
+            }
         }
 
         return color
@@ -862,11 +878,44 @@ public struct FirstHitPreviewRenderer: Sendable {
         let roughness = max(SurfaceProperties.minimumRoughness, min(1, material.roughness))
         let nDotH = max(Vector3.dot(normal, halfVector), 0)
         let hDotV = max(Vector3.dot(halfVector, viewDirection), 0)
-        let distribution = distributionGGX(nDotH: nDotH, roughness: roughness)
+        let distribution: Float
+        if material.anisotropy > 0 {
+            let frame = anisotropyFrame(for: material, normal: normal)
+            distribution = distributionGGXAnisotropic(
+                normal: normal,
+                halfVector: halfVector,
+                tangent: frame.tangent,
+                bitangent: frame.bitangent,
+                roughness: roughness,
+                anisotropy: material.anisotropy
+            )
+        } else {
+            distribution = distributionGGX(nDotH: nDotH, roughness: roughness)
+        }
         let geometry = geometrySmith(nDotV: nDotV, nDotL: nDotL, roughness: roughness)
         let fresnel = fresnelSchlick(cosTheta: hDotV, f0: f0(for: material))
         let denominator = max(4 * nDotV * nDotL, 0.0001)
         return componentMultiply(fresnel * (distribution * geometry / denominator), radiance) * nDotL
+    }
+
+    private func directSheen(
+        material: PreviewMaterialProperties,
+        lightDirection: Vector3,
+        viewDirection: Vector3,
+        nDotL: Float,
+        radiance: Vector3
+    ) -> Vector3 {
+        let halfVector = (lightDirection + viewDirection).normalized()
+        guard halfVector.length() > 0 else { return .zero }
+        let hDotV = max(Vector3.dot(halfVector, viewDirection), 0)
+        let resolvedRoughness = min(max(material.sheenRoughness, 0), 1)
+        let exponent: Float = 5 * (1 - resolvedRoughness) + 2 * resolvedRoughness
+        let glancing = pow(max(1 - hDotV, 0), exponent)
+        let sheenBRDF = material.sheenTint
+            * min(max(material.sheen, 0), 1)
+            * glancing
+            * (1 - material.metallic)
+        return componentMultiply(sheenBRDF, radiance) * nDotL
     }
 
     private func directClearcoatSpecular(
@@ -898,6 +947,40 @@ public struct FirstHitPreviewRenderer: Sendable {
         let alphaSquared = alpha * alpha
         let denominator = nDotH * nDotH * (alphaSquared - 1) + 1
         return alphaSquared / max(Float.pi * denominator * denominator, 0.0001)
+    }
+
+    private func distributionGGXAnisotropic(
+        normal: Vector3,
+        halfVector: Vector3,
+        tangent: Vector3,
+        bitangent: Vector3,
+        roughness: Float,
+        anisotropy: Float
+    ) -> Float {
+        let alpha = max(SurfaceProperties.minimumRoughness, min(1, roughness * roughness))
+        let aspect = sqrt(max(0.1, 1 - 0.9 * min(max(anisotropy, 0), 1)))
+        let alphaX = max(alpha / aspect, 0.001)
+        let alphaY = max(alpha * aspect, 0.001)
+        let tDotH = Vector3.dot(tangent, halfVector)
+        let bDotH = Vector3.dot(bitangent, halfVector)
+        let nDotH = max(Vector3.dot(normal, halfVector), 0)
+        let denominator = (tDotH * tDotH) / (alphaX * alphaX)
+            + (bDotH * bDotH) / (alphaY * alphaY)
+            + nDotH * nDotH
+        return 1 / max(Float.pi * alphaX * alphaY * denominator * denominator, 0.0001)
+    }
+
+    private func anisotropyFrame(for material: PreviewMaterialProperties, normal: Vector3) -> (tangent: Vector3, bitangent: Vector3) {
+        var tangent = material.tangent.normalized()
+        var bitangent = material.bitangent.normalized()
+        if tangent.length() <= 0.000001 || bitangent.length() <= 0.000001 {
+            tangent = perpendicular(to: normal)
+            bitangent = Vector3.cross(normal, tangent).normalized()
+        }
+        let rotation = material.anisotropyRotation
+        let rotatedTangent = (tangent * cos(rotation) + bitangent * sin(rotation)).normalized()
+        let rotatedBitangent = (tangent * -sin(rotation) + bitangent * cos(rotation)).normalized()
+        return (rotatedTangent, rotatedBitangent)
     }
 
     private func geometrySmith(nDotV: Float, nDotL: Float, roughness: Float) -> Float {
@@ -1116,13 +1199,22 @@ public struct FirstHitPreviewRenderer: Sendable {
 
     private func materialProperties(for hit: RenderRayHit, textureSampler: CPUTextureSampler) -> PreviewMaterialProperties {
         let normal = materialNormal(for: hit, textureSampler: textureSampler)
-        return materialProperties(for: hit.material, uv: hit.uv, normal: normal, textureSampler: textureSampler)
+        return materialProperties(
+            for: hit.material,
+            uv: hit.uv,
+            normal: normal,
+            tangent: hit.tangent,
+            bitangent: hit.bitangent,
+            textureSampler: textureSampler
+        )
     }
 
     private func materialProperties(
         for material: RenderMaterialSnapshot,
         uv: Vector2,
         normal: Vector3,
+        tangent: Vector3,
+        bitangent: Vector3,
         textureSampler: CPUTextureSampler
     ) -> PreviewMaterialProperties {
         switch material {
@@ -1134,9 +1226,16 @@ public struct FirstHitPreviewRenderer: Sendable {
                 specularStrength: material.surface.specularStrength,
                 clearcoat: material.surface.clearcoat,
                 clearcoatRoughness: material.surface.clearcoatRoughness,
+                sheen: material.surface.sheen,
+                sheenTint: material.surface.colorEncoding.decodeToLinear(material.surface.sheenTint),
+                sheenRoughness: material.surface.sheenRoughness,
+                anisotropy: material.surface.anisotropy,
+                anisotropyRotation: material.surface.anisotropyRotation,
                 emission: emissionRadiance(for: material.surface),
                 ambientOcclusion: 1,
                 normal: normal,
+                tangent: tangent,
+                bitangent: bitangent,
                 lightingEnabled: material.lightingEnabled,
                 isEmissive: material.isEmissive
             )
@@ -1148,9 +1247,16 @@ public struct FirstHitPreviewRenderer: Sendable {
                 specularStrength: material.surface.specularStrength,
                 clearcoat: material.surface.clearcoat,
                 clearcoatRoughness: material.surface.clearcoatRoughness,
+                sheen: material.surface.sheen,
+                sheenTint: material.surface.colorEncoding.decodeToLinear(material.surface.sheenTint),
+                sheenRoughness: material.surface.sheenRoughness,
+                anisotropy: material.surface.anisotropy,
+                anisotropyRotation: material.surface.anisotropyRotation,
                 emission: emissionRadiance(for: material.surface),
                 ambientOcclusion: 1,
                 normal: normal,
+                tangent: tangent,
+                bitangent: bitangent,
                 lightingEnabled: material.lightingEnabled,
                 isEmissive: false
             )
@@ -1164,9 +1270,16 @@ public struct FirstHitPreviewRenderer: Sendable {
                 specularStrength: materialMaps.specularStrength,
                 clearcoat: material.surface.clearcoat,
                 clearcoatRoughness: material.surface.clearcoatRoughness,
+                sheen: material.surface.sheen,
+                sheenTint: material.surface.colorEncoding.decodeToLinear(material.surface.sheenTint),
+                sheenRoughness: material.surface.sheenRoughness,
+                anisotropy: material.surface.anisotropy,
+                anisotropyRotation: material.surface.anisotropyRotation,
                 emission: emissionRadiance(for: material.surface),
                 ambientOcclusion: materialMaps.ambientOcclusion,
                 normal: normal,
+                tangent: tangent,
+                bitangent: bitangent,
                 lightingEnabled: material.lightingEnabled,
                 isEmissive: false
             )
@@ -1178,9 +1291,16 @@ public struct FirstHitPreviewRenderer: Sendable {
                 specularStrength: 0.5,
                 clearcoat: 0,
                 clearcoatRoughness: 0.1,
+                sheen: 0,
+                sheenTint: Vector3(1, 1, 1),
+                sheenRoughness: 0.5,
+                anisotropy: 0,
+                anisotropyRotation: 0,
                 emission: .zero,
                 ambientOcclusion: 1,
                 normal: normal,
+                tangent: tangent,
+                bitangent: bitangent,
                 lightingEnabled: true,
                 isEmissive: false
             )
