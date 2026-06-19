@@ -449,8 +449,17 @@ struct AtomicEditorTests {
         appState.projectStore.now = { savedAt }
         let packageURL = try appState.projectStore.packageURL(forProjectNamed: "Close Dirty", in: tempDirectory.url)
         let project = try appState.projectStore.createProject(name: "Close Dirty", at: packageURL)
+        let sceneData = Data("""
+        {
+          "version": 1,
+          "nodes": []
+        }
+        """.utf8)
 
         appState.setActiveProject(project, packageURL: packageURL)
+        appState.workspaceCommandCenter.register({ _ in }, mainSceneDataProvider: {
+            sceneData
+        })
         appState.markProjectDirty()
 
         try appState.closeActiveProjectSavingIfNeeded()
@@ -461,6 +470,23 @@ struct AtomicEditorTests {
 
         let loadedProject = try appState.projectStore.loadProject(at: packageURL)
         #expect(loadedProject.metadata.updatedAt == savedAt)
+    }
+
+    @MainActor
+    @Test("Editor app state fails save without active scene data provider")
+    func editorAppStateFailsSaveWithoutActiveSceneDataProvider() throws {
+        let tempDirectory = try TemporaryEditorDirectory()
+        let appState = try makeIsolatedAppState()
+        let packageURL = try appState.projectStore.packageURL(forProjectNamed: "Missing Provider", in: tempDirectory.url)
+        let project = try appState.projectStore.createProject(name: "Missing Provider", at: packageURL)
+
+        appState.setActiveProject(project, packageURL: packageURL)
+        appState.markProjectDirty()
+
+        #expect(throws: AtomicEditorAppStateError.missingMainSceneDataProvider) {
+            try appState.saveActiveProject()
+        }
+        #expect(appState.isProjectDirty)
     }
 
     @MainActor
