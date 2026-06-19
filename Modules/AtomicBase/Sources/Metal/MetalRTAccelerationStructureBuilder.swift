@@ -5,6 +5,8 @@ import simd
 struct MetalRTAccelerationStructureFrame {
     var topLevelAccelerationStructure: any MTLAccelerationStructure
     var bottomLevelAccelerationStructures: [any MTLAccelerationStructure]
+    var instancePrimitiveOffsetBuffer: MTLBuffer
+    var instanceGeometryIndices: [Int]
     var primitiveCount: Int
     var instanceCount: Int
     var memoryByteCount: Int
@@ -15,6 +17,8 @@ final class MetalRTAccelerationStructureBuilder {
     private struct GeometryBuffers {
         var vertexBuffer: MTLBuffer
         var indexBuffer: MTLBuffer?
+        var geometryIndex: Int
+        var primitiveStart: Int
         var triangleCount: Int
         var memoryByteCount: Int
     }
@@ -22,6 +26,7 @@ final class MetalRTAccelerationStructureBuilder {
     private struct RetainedFrameResources {
         var geometryBuffers: [GeometryBuffers]
         var instanceBuffer: MTLBuffer
+        var instancePrimitiveOffsetBuffer: MTLBuffer
         var scratchBuffers: [MTLBuffer]
     }
 
@@ -88,7 +93,9 @@ final class MetalRTAccelerationStructureBuilder {
             memoryByteCount += bottomLevel.allocatedSize + buffers.memoryByteCount
         }
 
+        let instancePrimitiveOffsets = geometryBuffers.map { UInt32(clamping: $0.primitiveStart) }
         guard let instanceBuffer = makeInstanceBuffer(instanceCount: bottomLevelAccelerationStructures.count),
+              let instancePrimitiveOffsetBuffer = makeBuffer(from: instancePrimitiveOffsets),
               let topLevel = encodeTopLevelAccelerationStructure(
                 bottomLevelAccelerationStructures: bottomLevelAccelerationStructures,
                 instanceBuffer: instanceBuffer,
@@ -104,10 +111,13 @@ final class MetalRTAccelerationStructureBuilder {
 
         memoryByteCount += topLevel.allocatedSize
         memoryByteCount += instanceBuffer.length
+        memoryByteCount += instancePrimitiveOffsetBuffer.length
         memoryByteCount += scratchBuffers.reduce(0) { $0 + $1.length }
         let frame = MetalRTAccelerationStructureFrame(
             topLevelAccelerationStructure: topLevel,
             bottomLevelAccelerationStructures: bottomLevelAccelerationStructures,
+            instancePrimitiveOffsetBuffer: instancePrimitiveOffsetBuffer,
+            instanceGeometryIndices: geometryBuffers.map(\.geometryIndex),
             primitiveCount: primitiveCount,
             instanceCount: bottomLevelAccelerationStructures.count,
             memoryByteCount: memoryByteCount
@@ -117,16 +127,35 @@ final class MetalRTAccelerationStructureBuilder {
         retainedResources = RetainedFrameResources(
             geometryBuffers: geometryBuffers,
             instanceBuffer: instanceBuffer,
+            instancePrimitiveOffsetBuffer: instancePrimitiveOffsetBuffer,
             scratchBuffers: scratchBuffers
         )
         return frame
     }
 
     private func makeGeometryBuffers(from snapshot: SceneRenderSnapshot) -> [GeometryBuffers] {
-        snapshot.items.compactMap(makeGeometryBuffers)
+        var primitiveStart = 0
+        var buffers: [GeometryBuffers] = []
+        buffers.reserveCapacity(snapshot.items.count)
+        for (geometryIndex, item) in snapshot.items.enumerated() {
+            guard let geometryBuffers = makeGeometryBuffers(
+                from: item,
+                geometryIndex: geometryIndex,
+                primitiveStart: primitiveStart
+            ) else {
+                continue
+            }
+            buffers.append(geometryBuffers)
+            primitiveStart += geometryBuffers.triangleCount
+        }
+        return buffers
     }
 
-    private func makeGeometryBuffers(from item: RenderGeometrySnapshot) -> GeometryBuffers? {
+    private func makeGeometryBuffers(
+        from item: RenderGeometrySnapshot,
+        geometryIndex: Int,
+        primitiveStart: Int
+    ) -> GeometryBuffers? {
         let triangleCount = item.triangleCount
         guard triangleCount > 0 else { return nil }
 
@@ -149,6 +178,8 @@ final class MetalRTAccelerationStructureBuilder {
         return GeometryBuffers(
             vertexBuffer: vertexBuffer,
             indexBuffer: indexBuffer,
+            geometryIndex: geometryIndex,
+            primitiveStart: primitiveStart,
             triangleCount: triangleCount,
             memoryByteCount: vertexBuffer.length + (indexBuffer?.length ?? 0)
         )

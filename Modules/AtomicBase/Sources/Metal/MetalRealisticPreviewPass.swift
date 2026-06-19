@@ -23,12 +23,19 @@ private struct MetalRealisticPreviewAccumulationKey: Equatable {
     var frameKey: RealisticPreviewFrameKey
     var width: Int
     var height: Int
+    var backend: RealisticPreviewBackendKind
 
-    init(snapshot: SceneRenderSnapshot, width: Int, height: Int) {
+    init(snapshot: SceneRenderSnapshot, width: Int, height: Int, backend: RealisticPreviewBackendKind) {
         self.frameKey = RealisticPreviewFrameKey(snapshot: snapshot)
         self.width = width
         self.height = height
+        self.backend = backend
     }
+}
+
+private struct MetalRTPrimitiveMapKey: Equatable {
+    var geometryKey: RealisticPreviewGeometryKey
+    var instanceGeometryIndices: [Int]
 }
 
 @MainActor
@@ -38,6 +45,7 @@ final class MetalRealisticPreviewPass {
     private let device: MTLDevice
     private var maximumDimension: Int
     private var pipeline: MTLComputePipelineState?
+    private var metalRTPipeline: MTLComputePipelineState?
     private var resolvePipeline: MTLComputePipelineState?
     private var outputTextures: [MTLTexture?]
     private var attributeTexture: MTLTexture?
@@ -49,6 +57,8 @@ final class MetalRealisticPreviewPass {
     private var geometryBufferKey: RealisticPreviewGeometryKey?
     private var triangleBufferKey: RealisticPreviewAccelerationKey?
     private var cachedAccelerationStructure: RenderAccelerationStructure?
+    private var metalRTPrimitiveMapBuffer: MTLBuffer?
+    private var metalRTPrimitiveMapKey: MetalRTPrimitiveMapKey?
     private var triangleCount = 0
     private var nodeCount = 0
     private var rootNodeIndex = UInt32.max
@@ -73,6 +83,11 @@ final class MetalRealisticPreviewPass {
             device: device,
             library: library,
             function: "realistic_preview_first_hit"
+        )
+        metalRTPipeline = try MetalPipelineFactory.makeComputePipelineState(
+            device: device,
+            library: library,
+            function: "realistic_preview_metal_rt_first_hit"
         )
         resolvePipeline = try MetalPipelineFactory.makeComputePipelineState(
             device: device,
@@ -100,6 +115,8 @@ final class MetalRealisticPreviewPass {
         geometryBufferKey = nil
         triangleBufferKey = nil
         cachedAccelerationStructure = nil
+        metalRTPrimitiveMapBuffer = nil
+        metalRTPrimitiveMapKey = nil
         triangleCount = 0
         nodeCount = 0
         rootNodeIndex = UInt32.max
@@ -143,7 +160,67 @@ final class MetalRealisticPreviewPass {
         resourceCache: MetalResourceCache,
         stats: inout RendererStats
     ) -> MetalRealisticPreviewFrame? {
-        guard let pipeline, let resolvePipeline else { return nil }
+        guard let pipeline else { return nil }
+        return renderUsingPipeline(
+            pipeline,
+            backend: .gpuCompute,
+            metalRTAccelerationFrame: nil,
+            snapshot: snapshot,
+            requestedWidth: requestedWidth,
+            requestedHeight: requestedHeight,
+            exposure: exposure,
+            toneMappingMode: toneMappingMode,
+            frameSlot: frameSlot,
+            commandBuffer: commandBuffer,
+            resourceCache: resourceCache,
+            stats: &stats
+        )
+    }
+
+    func renderMetalRT(
+        snapshot: SceneRenderSnapshot,
+        requestedWidth: Int,
+        requestedHeight: Int,
+        exposure: Float,
+        toneMappingMode: RendererToneMappingMode,
+        frameSlot: Int,
+        commandBuffer: MTLCommandBuffer,
+        resourceCache: MetalResourceCache,
+        accelerationFrame: MetalRTAccelerationStructureFrame,
+        stats: inout RendererStats
+    ) -> MetalRealisticPreviewFrame? {
+        guard let metalRTPipeline else { return nil }
+        return renderUsingPipeline(
+            metalRTPipeline,
+            backend: .metalRT,
+            metalRTAccelerationFrame: accelerationFrame,
+            snapshot: snapshot,
+            requestedWidth: requestedWidth,
+            requestedHeight: requestedHeight,
+            exposure: exposure,
+            toneMappingMode: toneMappingMode,
+            frameSlot: frameSlot,
+            commandBuffer: commandBuffer,
+            resourceCache: resourceCache,
+            stats: &stats
+        )
+    }
+
+    private func renderUsingPipeline(
+        _ firstHitPipeline: MTLComputePipelineState,
+        backend: RealisticPreviewBackendKind,
+        metalRTAccelerationFrame: MetalRTAccelerationStructureFrame?,
+        snapshot: SceneRenderSnapshot,
+        requestedWidth: Int,
+        requestedHeight: Int,
+        exposure: Float,
+        toneMappingMode: RendererToneMappingMode,
+        frameSlot: Int,
+        commandBuffer: MTLCommandBuffer,
+        resourceCache: MetalResourceCache,
+        stats: inout RendererStats
+    ) -> MetalRealisticPreviewFrame? {
+        guard let resolvePipeline else { return nil }
 
         let size = renderSize(requestedWidth: requestedWidth, requestedHeight: requestedHeight)
         guard let output = outputTexture(width: size.width, height: size.height, frameSlot: frameSlot),
@@ -154,7 +231,8 @@ final class MetalRealisticPreviewPass {
         let nextAccumulationKey = MetalRealisticPreviewAccumulationKey(
             snapshot: snapshot,
             width: size.width,
-            height: size.height
+            height: size.height,
+            backend: backend
         )
         resetAccumulationIfNeeded(nextAccumulationKey)
         guard let accumulation = accumulationTexturePair(width: size.width, height: size.height) else {
@@ -164,6 +242,19 @@ final class MetalRealisticPreviewPass {
         updateTrianglesIfNeeded(snapshot: snapshot)
         updateMaterialTextures(resourceCache: resourceCache, stats: &stats)
         updateLights(snapshot.lights)
+        let primitiveMapBuffer: MTLBuffer?
+        if let metalRTAccelerationFrame {
+            guard let cachedAccelerationStructure else { return nil }
+            updateMetalRTPrimitiveMapIfNeeded(
+                snapshot: snapshot,
+                accelerationStructure: cachedAccelerationStructure,
+                instanceGeometryIndices: metalRTAccelerationFrame.instanceGeometryIndices
+            )
+            guard let mapBuffer = metalRTPrimitiveMapBuffer else { return nil }
+            primitiveMapBuffer = mapBuffer
+        } else {
+            primitiveMapBuffer = nil
+        }
 
         let sampleIndex = accumulationSampleCount
         stats.realisticPreviewWidth = size.width
@@ -186,7 +277,7 @@ final class MetalRealisticPreviewPass {
         )
 
         guard let encoder = commandBuffer.makeComputeCommandEncoder() else { return nil }
-        encoder.setComputePipelineState(pipeline)
+        encoder.setComputePipelineState(firstHitPipeline)
         encoder.setTexture(previousAccumulation, index: 0)
         encoder.setTexture(nextAccumulation, index: 1)
         encoder.setTexture(attributes, index: 2)
@@ -194,13 +285,18 @@ final class MetalRealisticPreviewPass {
         encoder.setBuffer(lightsBuffer, offset: 0, index: 1)
         encoder.setBytes(&uniforms, length: MemoryLayout<GPURealisticPreviewUniforms>.stride, index: 2)
         encoder.setBuffer(nodeBuffer, offset: 0, index: 3)
+        if let metalRTAccelerationFrame, let primitiveMapBuffer {
+            encoder.setBuffer(metalRTAccelerationFrame.instancePrimitiveOffsetBuffer, offset: 0, index: 4)
+            encoder.setBuffer(primitiveMapBuffer, offset: 0, index: 5)
+            encoder.setAccelerationStructure(metalRTAccelerationFrame.topLevelAccelerationStructure, bufferIndex: 6)
+        }
         encoder.setTextures(materialTextures, range: 3..<(3 + Self.maxMaterialTextures))
         if let materialSamplerState {
             encoder.setSamplerState(materialSamplerState, index: 0)
         }
 
-        let threadsWide = pipeline.threadExecutionWidth
-        let threadsHigh = max(1, pipeline.maxTotalThreadsPerThreadgroup / max(threadsWide, 1))
+        let threadsWide = firstHitPipeline.threadExecutionWidth
+        let threadsHigh = max(1, firstHitPipeline.maxTotalThreadsPerThreadgroup / max(threadsWide, 1))
         encoder.dispatchThreads(
             MTLSize(width: size.width, height: size.height, depth: 1),
             threadsPerThreadgroup: MTLSize(width: threadsWide, height: threadsHigh, depth: 1)
@@ -341,6 +437,41 @@ final class MetalRealisticPreviewPass {
         materialTextureReferencesKey = nil
         triangleBufferKey = triangleKey
         triangleBuffer = makeBuffer(from: gpuAcceleration.triangles.isEmpty ? [GPURealisticPreviewTriangle.empty] : gpuAcceleration.triangles)
+    }
+
+    private func updateMetalRTPrimitiveMapIfNeeded(
+        snapshot: SceneRenderSnapshot,
+        accelerationStructure: RenderAccelerationStructure,
+        instanceGeometryIndices: [Int]
+    ) {
+        let key = MetalRTPrimitiveMapKey(
+            geometryKey: RealisticPreviewGeometryKey(snapshot: snapshot),
+            instanceGeometryIndices: instanceGeometryIndices
+        )
+        guard key != metalRTPrimitiveMapKey || metalRTPrimitiveMapBuffer == nil else { return }
+
+        var primitiveStartsByGeometryIndex: [Int: Int] = [:]
+        var primitiveCount = 0
+        for geometryIndex in instanceGeometryIndices {
+            guard snapshot.items.indices.contains(geometryIndex) else { continue }
+            primitiveStartsByGeometryIndex[geometryIndex] = primitiveCount
+            primitiveCount += snapshot.items[geometryIndex].triangleCount
+        }
+
+        var primitiveTriangleIndices = Array(repeating: UInt32.max, count: max(primitiveCount, 1))
+        for (triangleIndex, triangle) in accelerationStructure.triangles.enumerated() {
+            guard let primitiveStart = primitiveStartsByGeometryIndex[triangle.geometryIndex] else {
+                continue
+            }
+            let primitiveIndex = primitiveStart + triangle.triangleIndex
+            guard primitiveTriangleIndices.indices.contains(primitiveIndex) else {
+                continue
+            }
+            primitiveTriangleIndices[primitiveIndex] = UInt32(clamping: triangleIndex)
+        }
+
+        metalRTPrimitiveMapKey = key
+        metalRTPrimitiveMapBuffer = makeBuffer(from: primitiveTriangleIndices)
     }
 
     private func updateLights(_ lights: [RenderLight]) {

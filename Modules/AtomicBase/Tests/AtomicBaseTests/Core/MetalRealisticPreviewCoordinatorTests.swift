@@ -16,7 +16,7 @@ final class MetalRealisticPreviewCoordinatorTests: XCTestCase {
         XCTAssertTrue(MetalRealisticPreviewCoordinator.shouldUseCPUBackend(.gpuCompute, gpuFrameAvailable: false))
         XCTAssertTrue(MetalRealisticPreviewCoordinator.shouldUseCPUBackend(.cpuBVH, gpuFrameAvailable: true))
         XCTAssertTrue(MetalRealisticPreviewCoordinator.shouldUseCPUBackend(.cpuBVH, gpuFrameAvailable: false))
-        XCTAssertTrue(MetalRealisticPreviewCoordinator.shouldUseCPUBackend(.metalRT, gpuFrameAvailable: true))
+        XCTAssertFalse(MetalRealisticPreviewCoordinator.shouldUseCPUBackend(.metalRT, gpuFrameAvailable: true))
         XCTAssertTrue(MetalRealisticPreviewCoordinator.shouldUseCPUBackend(.metalRT, gpuFrameAvailable: false))
     }
 

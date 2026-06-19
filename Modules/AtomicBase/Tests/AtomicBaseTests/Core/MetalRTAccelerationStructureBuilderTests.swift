@@ -28,6 +28,13 @@ final class MetalRTAccelerationStructureBuilderTests: XCTestCase {
         XCTAssertEqual(frame.primitiveCount, snapshot.items.reduce(0) { $0 + $1.triangleCount })
         XCTAssertEqual(frame.instanceCount, snapshot.items.count)
         XCTAssertEqual(frame.bottomLevelAccelerationStructures.count, snapshot.items.count)
+        XCTAssertEqual(frame.instanceGeometryIndices, Array(snapshot.items.indices))
+        XCTAssertEqual(frame.instancePrimitiveOffsetBuffer.length, snapshot.items.count * MemoryLayout<UInt32>.stride)
+        let offsets = UnsafeBufferPointer(
+            start: frame.instancePrimitiveOffsetBuffer.contents().bindMemory(to: UInt32.self, capacity: frame.instanceCount),
+            count: frame.instanceCount
+        )
+        XCTAssertEqual(Array(offsets), [0, UInt32(snapshot.items[0].triangleCount)])
         XCTAssertGreaterThan(frame.memoryByteCount, 0)
         XCTAssertEqual(builder.memoryByteCount, frame.memoryByteCount)
     }

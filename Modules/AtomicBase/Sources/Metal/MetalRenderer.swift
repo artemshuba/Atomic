@@ -619,13 +619,26 @@ public final class MetalRenderer: @MainActor Renderer {
         let requestedHeight = max(1, Int(drawableSize.height.rounded()))
         let snapshot = SceneRenderSnapshot(submission: submission, camera: camera)
         let backend = realisticPreviewBackend
-        realisticPreviewCoordinator.prepareMetalRTAccelerationIfNeeded(
+        let metalRTAccelerationFrame = realisticPreviewCoordinator.prepareMetalRTAccelerationIfNeeded(
             for: backend,
             snapshot: snapshot,
             commandBuffer: cmd
         )
         let gpuPreviewFrame: MetalRealisticPreviewFrame?
-        if realisticPreviewCoordinator.shouldUseGPU(for: backend) {
+        if backend == .metalRT, let metalRTAccelerationFrame {
+            gpuPreviewFrame = realisticPreviewCoordinator.renderMetalRTFrame(
+                snapshot: snapshot,
+                requestedWidth: requestedWidth,
+                requestedHeight: requestedHeight,
+                exposure: exposure,
+                toneMappingMode: toneMappingMode,
+                frameSlot: frameSlot,
+                commandBuffer: cmd,
+                resourceCache: resourceCache,
+                accelerationFrame: metalRTAccelerationFrame,
+                stats: &stats
+            )
+        } else if realisticPreviewCoordinator.shouldUseGPU(for: backend) {
             gpuPreviewFrame = realisticPreviewCoordinator.renderGPUFrame(
                 snapshot: snapshot,
                 requestedWidth: requestedWidth,

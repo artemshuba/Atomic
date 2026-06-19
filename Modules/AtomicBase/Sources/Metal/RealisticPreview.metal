@@ -1,4 +1,5 @@
 #include "ShaderCommon.h"
+using namespace raytracing;
 
 // Portable GPU realistic-preview path. It traces a CPU-built linear BVH in Metal compute,
 // accumulates jittered samples in an HDR ping-pong buffer, and resolves through a small
@@ -389,6 +390,52 @@ static PreviewHit preview_intersect_scene(float3 origin,
         }
     }
 
+    return hit;
+}
+
+static PreviewHit preview_intersect_scene_metal_rt(float3 origin,
+                                                   float3 direction,
+                                                   constant RealisticPreviewTriangle* triangles,
+                                                   uint triangleCount,
+                                                   constant uint* instancePrimitiveOffsets,
+                                                   constant uint* primitiveTriangleIndices,
+                                                   instance_acceleration_structure accelerationStructure,
+                                                   float maxDistance) {
+    PreviewHit hit;
+    hit.distance = maxDistance;
+    hit.position = float3(0.0);
+    hit.normal = float3(0.0, 1.0, 0.0);
+    hit.uv = float2(0.0);
+    hit.triangle = triangles[0];
+    hit.didHit = false;
+
+    ray rtRay;
+    rtRay.origin = origin;
+    rtRay.direction = direction;
+    rtRay.min_distance = 0.0001;
+    rtRay.max_distance = maxDistance;
+
+    intersector<triangle_data, instancing> intersector;
+    intersector.assume_geometry_type(geometry_type::triangle);
+    auto result = intersector.intersect(rtRay, accelerationStructure);
+    if (result.type != intersection_type::triangle) {
+        return hit;
+    }
+
+    uint primitiveMapIndex = instancePrimitiveOffsets[result.instance_id] + result.primitive_id;
+    uint triangleIndex = primitiveTriangleIndices[primitiveMapIndex];
+    if (triangleIndex >= triangleCount) {
+        return hit;
+    }
+
+    preview_accept_triangle_hit(
+        hit,
+        origin,
+        direction,
+        result.distance,
+        result.triangle_barycentric_coord,
+        triangles[triangleIndex]
+    );
     return hit;
 }
 
@@ -1138,6 +1185,93 @@ kernel void realistic_preview_first_hit(texture2d<float, access::read> previousA
             nodes,
             nodeCount,
             rootNodeIndex,
+            INFINITY
+        );
+        if (hit.didHit) {
+            bool isEmissive = hit.triangle.material.z > 0.5;
+            bool lightingEnabled = hit.triangle.normalAndLighting.w > 0.5;
+            if (isEmissive || !lightingEnabled) {
+                color = preview_base_color(hit, materialTextures, materialSampler);
+                hitNormal = normalize(hit.normal);
+            } else {
+                PreviewMaterialSample material = preview_material_sample(hit, materialTextures, materialSampler);
+                color = preview_shade(
+                    hit,
+                    material,
+                    -direction,
+                    triangles,
+                    nodes,
+                    lights,
+                    uniforms,
+                    materialTextures,
+                    materialSampler,
+                    sampleIndex,
+                    tid.x + tid.y * width
+                );
+                hitNormal = normalize(material.normal);
+            }
+            hitDistance = hit.distance;
+        } else {
+            color = preview_background(direction, uniforms);
+        }
+    }
+
+    float3 accumulatedColor = color;
+    if (sampleIndex > 0u) {
+        float previousWeight = float(sampleIndex);
+        float3 previousColor = max(previousAccumulation.read(tid).rgb, float3(0.0));
+        accumulatedColor = (previousColor * previousWeight + color) / (previousWeight + 1.0);
+    }
+
+    nextAccumulation.write(float4(accumulatedColor, 1.0), tid);
+    attributes.write(float4(hitNormal, hitDistance), tid);
+}
+
+// Metal RT primary traversal path. It resolves the first camera hit through the TLAS, then uses
+// the existing packed triangle/material data and GPU BVH visibility path for the rest of shading.
+kernel void realistic_preview_metal_rt_first_hit(texture2d<float, access::read> previousAccumulation [[texture(0)]],
+                                                 texture2d<float, access::write> nextAccumulation [[texture(1)]],
+                                                 texture2d<float, access::write> attributes [[texture(2)]],
+                                                 constant RealisticPreviewTriangle* triangles [[buffer(0)]],
+                                                 constant RealisticPreviewLight* lights [[buffer(1)]],
+                                                 constant RealisticPreviewUniforms& uniforms [[buffer(2)]],
+                                                 constant RealisticPreviewBVHNode* nodes [[buffer(3)]],
+                                                 constant uint* instancePrimitiveOffsets [[buffer(4)]],
+                                                 constant uint* primitiveTriangleIndices [[buffer(5)]],
+                                                 instance_acceleration_structure accelerationStructure [[buffer(6)]],
+                                                 array<texture2d<float>, previewMaxMaterialTextures> materialTextures [[texture(3)]],
+                                                 sampler materialSampler [[sampler(0)]],
+                                                 uint2 tid [[thread_position_in_grid]]) {
+    uint width = nextAccumulation.get_width();
+    uint height = nextAccumulation.get_height();
+    if (tid.x >= width || tid.y >= height) {
+        return;
+    }
+
+    uint sampleIndex = uniforms.accumulation.x;
+    float2 pixel = float2(tid) + 0.5 + preview_pixel_jitter(sampleIndex);
+    float2 ndc = float2(pixel.x / uniforms.viewport.x, pixel.y / uniforms.viewport.y) * 2.0 - 1.0;
+    ndc.y = -ndc.y;
+    float viewX = (ndc.x + uniforms.principalPointAndCounts.x) * uniforms.viewport.z * uniforms.viewport.w;
+    float viewY = (ndc.y + uniforms.principalPointAndCounts.y) * uniforms.viewport.z;
+    float3 origin = uniforms.cameraPosition.xyz;
+    float3 direction = normalize(uniforms.cameraForward.xyz + uniforms.cameraRight.xyz * viewX + uniforms.cameraUp.xyz * viewY);
+    uint triangleCount = (uint)round(uniforms.principalPointAndCounts.z);
+
+    float3 color;
+    float3 hitNormal = float3(0.0);
+    float hitDistance = -1.0;
+    if (triangleCount == 0) {
+        color = preview_background(direction, uniforms);
+    } else {
+        PreviewHit hit = preview_intersect_scene_metal_rt(
+            origin,
+            direction,
+            triangles,
+            triangleCount,
+            instancePrimitiveOffsets,
+            primitiveTriangleIndices,
+            accelerationStructure,
             INFINITY
         );
         if (hit.didHit) {

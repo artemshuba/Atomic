@@ -93,6 +93,32 @@ final class MetalRealisticPreviewCoordinator {
         )
     }
 
+    func renderMetalRTFrame(
+        snapshot: SceneRenderSnapshot,
+        requestedWidth: Int,
+        requestedHeight: Int,
+        exposure: Float,
+        toneMappingMode: RendererToneMappingMode,
+        frameSlot: Int,
+        commandBuffer: MTLCommandBuffer,
+        resourceCache: MetalResourceCache,
+        accelerationFrame: MetalRTAccelerationStructureFrame,
+        stats: inout RendererStats
+    ) -> MetalRealisticPreviewFrame? {
+        pass.renderMetalRT(
+            snapshot: snapshot,
+            requestedWidth: requestedWidth,
+            requestedHeight: requestedHeight,
+            exposure: exposure,
+            toneMappingMode: toneMappingMode,
+            frameSlot: frameSlot,
+            commandBuffer: commandBuffer,
+            resourceCache: resourceCache,
+            accelerationFrame: accelerationFrame,
+            stats: &stats
+        )
+    }
+
     @discardableResult
     func prepareMetalRTAccelerationIfNeeded(
         for backend: RealisticPreviewBackendKind,
@@ -169,9 +195,9 @@ final class MetalRealisticPreviewCoordinator {
         gpuFrameAvailable: Bool
     ) -> Bool {
         switch backend {
-        case .cpuBVH, .metalRT:
+        case .cpuBVH:
             return true
-        case .automatic, .gpuCompute:
+        case .automatic, .gpuCompute, .metalRT:
             return !gpuFrameAvailable
         }
     }
