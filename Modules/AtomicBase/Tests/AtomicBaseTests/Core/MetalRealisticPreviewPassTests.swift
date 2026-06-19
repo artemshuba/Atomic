@@ -597,13 +597,88 @@ final class MetalRealisticPreviewPassTests: XCTestCase {
         XCTAssertTrue(atlas.hasPendingBuild)
         XCTAssertFalse(atlas.isReady(for: [firstReference, secondReference]))
         XCTAssertEqual(ObjectIdentifier(pendingFrame.texture as AnyObject), ObjectIdentifier(firstFrame.texture as AnyObject))
-        XCTAssertEqual(pendingFrame.regionCount, firstFrame.regionCount)
+        XCTAssertEqual(pendingFrame.regionCount, 2)
         XCTAssertEqual(pendingFrame.contentRevision, firstFrame.contentRevision)
+        let pendingRegions = atlasRegions(in: pendingFrame)
+        XCTAssertTrue(isValidAtlasRegion(pendingRegions[0]))
+        XCTAssertFalse(isValidAtlasRegion(pendingRegions[1]))
 
         try waitForTextureAtlasReady(atlas, references: [firstReference, secondReference])
         let completeFrame = try XCTUnwrap(atlas.frame(for: [firstReference, secondReference]))
         XCTAssertEqual(completeFrame.regionCount, 2)
         XCTAssertGreaterThan(completeFrame.contentRevision, firstFrame.contentRevision)
+    }
+
+    @MainActor
+    func testTextureAtlasReusesMatchingReadySlotsWhileReplacingOrRemovingReferences() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            throw XCTSkip("Metal device unavailable")
+        }
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("AtomicTextureAtlasPartialReuseTests", isDirectory: true)
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let firstURL = directory.appendingPathComponent("first.png")
+        let secondURL = directory.appendingPathComponent("second.png")
+        let thirdURL = directory.appendingPathComponent("third.png")
+        try writeRGBA8PNG(
+            to: firstURL,
+            width: 2,
+            height: 2,
+            pixels: [
+                255, 64, 32, 255, 255, 64, 32, 255,
+                255, 64, 32, 255, 255, 64, 32, 255
+            ]
+        )
+        try writeRGBA8PNG(
+            to: secondURL,
+            width: 2,
+            height: 2,
+            pixels: [
+                32, 255, 64, 255, 32, 255, 64, 255,
+                32, 255, 64, 255, 32, 255, 64, 255
+            ]
+        )
+        try writeRGBA8PNG(
+            to: thirdURL,
+            width: 2,
+            height: 2,
+            pixels: [
+                32, 64, 255, 255, 32, 64, 255, 255,
+                32, 64, 255, 255, 32, 64, 255, 255
+            ]
+        )
+
+        let firstReference = TextureReference.file(firstURL, colorEncoding: .linear)
+        let secondReference = TextureReference.file(secondURL, colorEncoding: .linear)
+        let thirdReference = TextureReference.file(thirdURL, colorEncoding: .linear)
+        let atlas = MetalRealisticPreviewTextureAtlas(device: device)
+        let readyFrame = try XCTUnwrap(atlas.frame(
+            for: [firstReference, secondReference],
+            allowsSynchronousBuild: true
+        ))
+        XCTAssertTrue(atlas.isReady(for: [firstReference, secondReference]))
+
+        let replacementFrame = try XCTUnwrap(atlas.frame(for: [firstReference, thirdReference]))
+        XCTAssertTrue(atlas.hasPendingBuild)
+        XCTAssertFalse(atlas.isReady(for: [firstReference, thirdReference]))
+        XCTAssertEqual(ObjectIdentifier(replacementFrame.texture as AnyObject), ObjectIdentifier(readyFrame.texture as AnyObject))
+        XCTAssertEqual(replacementFrame.contentRevision, readyFrame.contentRevision)
+        let replacementRegions = atlasRegions(in: replacementFrame)
+        XCTAssertTrue(isValidAtlasRegion(replacementRegions[0]))
+        XCTAssertFalse(isValidAtlasRegion(replacementRegions[1]))
+
+        let removalFrame = try XCTUnwrap(atlas.frame(for: [firstReference]))
+        XCTAssertTrue(atlas.hasPendingBuild)
+        XCTAssertFalse(atlas.isReady(for: [firstReference]))
+        XCTAssertEqual(ObjectIdentifier(removalFrame.texture as AnyObject), ObjectIdentifier(readyFrame.texture as AnyObject))
+        XCTAssertEqual(removalFrame.regionCount, 1)
+        XCTAssertTrue(isValidAtlasRegion(atlasRegions(in: removalFrame)[0]))
+
+        try waitForTextureAtlasReady(atlas, references: [firstReference])
+        let completeFrame = try XCTUnwrap(atlas.frame(for: [firstReference]))
+        XCTAssertEqual(completeFrame.regionCount, 1)
+        XCTAssertGreaterThan(completeFrame.contentRevision, readyFrame.contentRevision)
     }
 
     @MainActor
@@ -1275,6 +1350,19 @@ final class MetalRealisticPreviewPassTests: XCTestCase {
             }
         }
         return pixels
+    }
+
+    @MainActor
+    private func atlasRegions(in frame: MetalRealisticPreviewTextureAtlasFrame) -> [GPURealisticPreviewTextureRegion] {
+        let regions = frame.regionsBuffer.contents().bindMemory(
+            to: GPURealisticPreviewTextureRegion.self,
+            capacity: max(frame.regionCount, 1)
+        )
+        return Array(UnsafeBufferPointer(start: regions, count: max(frame.regionCount, 1)))
+    }
+
+    private func isValidAtlasRegion(_ region: GPURealisticPreviewTextureRegion) -> Bool {
+        region.originAndScale.z > 0 && region.originAndScale.w > 0
     }
 
     private func decodeSRGB(_ value: Float) -> Float {

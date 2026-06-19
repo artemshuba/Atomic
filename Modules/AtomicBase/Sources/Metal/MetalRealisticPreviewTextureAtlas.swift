@@ -46,11 +46,14 @@ final class MetalRealisticPreviewTextureAtlas {
     private var referencesKey: [TextureReference]?
     private var texture: MTLTexture?
     private var regionsBuffer: MTLBuffer?
+    private var regions: [GPURealisticPreviewTextureRegion] = []
     private var regionCount = 0
     private var contentRevision: UInt64 = 0
     private var fallbackTexture: MTLTexture?
     private var fallbackRegionsBuffer: MTLBuffer?
     private var fallbackRegionCount = -1
+    private var partialRegionsKey: [TextureReference]?
+    private var partialRegionsBuffer: MTLBuffer?
     private(set) var rebuildCount = 0
 
     init(device: MTLDevice) {
@@ -58,7 +61,9 @@ final class MetalRealisticPreviewTextureAtlas {
     }
 
     var memoryByteCount: Int {
-        (texture?.allocatedSize ?? 0) + (regionsBuffer?.length ?? 0)
+        (texture?.allocatedSize ?? 0)
+            + (regionsBuffer?.length ?? 0)
+            + (partialRegionsBuffer?.length ?? 0)
     }
 
     var hasPendingBuild: Bool {
@@ -80,11 +85,14 @@ final class MetalRealisticPreviewTextureAtlas {
         referencesKey = nil
         texture = nil
         regionsBuffer = nil
+        regions = []
         regionCount = 0
         contentRevision = 0
         fallbackTexture = nil
         fallbackRegionsBuffer = nil
         fallbackRegionCount = -1
+        partialRegionsKey = nil
+        partialRegionsBuffer = nil
         rebuildCount = 0
     }
 
@@ -109,6 +117,8 @@ final class MetalRealisticPreviewTextureAtlas {
                 buildGeneration &+= 1
                 pendingReferencesKey = nil
             }
+            partialRegionsKey = nil
+            partialRegionsBuffer = nil
             return fallbackFrame(referenceCount: 0)
         }
 
@@ -128,25 +138,59 @@ final class MetalRealisticPreviewTextureAtlas {
         }
 
         scheduleBuildIfNeeded(for: references)
-        if let prefixFrame = readyPrefixFrame(for: references) {
-            return prefixFrame
+        if let reusableFrame = partiallyReusableFrame(for: references) {
+            return reusableFrame
         }
         return fallbackFrame(referenceCount: references.count)
     }
 
-    private func readyPrefixFrame(for references: [TextureReference]) -> MetalRealisticPreviewTextureAtlasFrame? {
+    private func partiallyReusableFrame(for references: [TextureReference]) -> MetalRealisticPreviewTextureAtlasFrame? {
         guard let referencesKey,
-              references.count > referencesKey.count,
-              references.starts(with: referencesKey),
               let texture,
-              let regionsBuffer else {
+              !regions.isEmpty else {
             return nil
         }
 
+        if partialRegionsKey == references,
+           let partialRegionsBuffer {
+            return MetalRealisticPreviewTextureAtlasFrame(
+                texture: texture,
+                regionsBuffer: partialRegionsBuffer,
+                regionCount: references.count,
+                contentRevision: contentRevision
+            )
+        }
+
+        var regionsByReference: [TextureReference: GPURealisticPreviewTextureRegion] = [:]
+        regionsByReference.reserveCapacity(min(referencesKey.count, regions.count))
+        for (index, reference) in referencesKey.enumerated() where regions.indices.contains(index) {
+            let region = regions[index]
+            guard Self.isValid(region) else { continue }
+            regionsByReference[reference] = region
+        }
+
+        var partialRegions = Array(repeating: Self.invalidRegion, count: max(references.count, 1))
+        var didReuseRegion = false
+        for (index, reference) in references.enumerated() {
+            guard let region = regionsByReference[reference] else { continue }
+            partialRegions[index] = region
+            didReuseRegion = true
+        }
+        guard didReuseRegion else {
+            partialRegionsKey = nil
+            partialRegionsBuffer = nil
+            return nil
+        }
+        guard let partialBuffer = makeRegionsBuffer(regions: partialRegions) else {
+            return nil
+        }
+
+        partialRegionsKey = references
+        partialRegionsBuffer = partialBuffer
         return MetalRealisticPreviewTextureAtlasFrame(
             texture: texture,
-            regionsBuffer: regionsBuffer,
-            regionCount: regionCount,
+            regionsBuffer: partialBuffer,
+            regionCount: references.count,
             contentRevision: contentRevision
         )
     }
@@ -167,6 +211,9 @@ final class MetalRealisticPreviewTextureAtlas {
         contentRevision &+= 1
         self.texture = texture
         self.regionsBuffer = regionsBuffer
+        self.regions = atlas.regions
+        partialRegionsKey = nil
+        partialRegionsBuffer = nil
     }
 
     private func scheduleBuildIfNeeded(for references: [TextureReference]) {
@@ -210,6 +257,9 @@ final class MetalRealisticPreviewTextureAtlas {
         contentRevision &+= 1
         self.texture = texture
         self.regionsBuffer = regionsBuffer
+        self.regions = atlas.regions
+        partialRegionsKey = nil
+        partialRegionsBuffer = nil
     }
 
     private func fallbackFrame(referenceCount: Int) -> MetalRealisticPreviewTextureAtlasFrame? {
@@ -239,10 +289,14 @@ final class MetalRealisticPreviewTextureAtlas {
         guard let fallback = fallbackFrame(referenceCount: references.count) else {
             texture = nil
             regionsBuffer = nil
+            regions = []
             return
         }
         texture = fallback.texture
         regionsBuffer = fallback.regionsBuffer
+        regions = Array(repeating: Self.invalidRegion, count: max(references.count, 1))
+        partialRegionsKey = nil
+        partialRegionsBuffer = nil
     }
 
     private func makeFallbackTexture() -> MTLTexture? {
@@ -349,6 +403,10 @@ final class MetalRealisticPreviewTextureAtlas {
             originAndScale: SIMD4<Float>(0, 0, 0, 0),
             texelSizeAndFlags: SIMD4<Float>(0, 0, 0, 0)
         )
+    }
+
+    private nonisolated static func isValid(_ region: GPURealisticPreviewTextureRegion) -> Bool {
+        region.originAndScale.z > 0 && region.originAndScale.w > 0
     }
 
     private nonisolated static func loadImage(reference: TextureReference, sourceIndex: Int) -> SourceImage? {
