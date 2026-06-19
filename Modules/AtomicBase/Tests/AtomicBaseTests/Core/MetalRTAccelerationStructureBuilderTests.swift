@@ -9,7 +9,11 @@ final class MetalRTAccelerationStructureBuilderTests: XCTestCase {
         let commandBuffer = try makeCommandBuffer(device: device)
         let builder = MetalRTAccelerationStructureBuilder(device: device)
 
-        XCTAssertNil(builder.makeFrame(snapshot: try makeEmptySnapshot(), commandBuffer: commandBuffer))
+        let result = builder.makeFrameResult(snapshot: try makeEmptySnapshot(), commandBuffer: commandBuffer)
+
+        XCTAssertNil(result.frame)
+        XCTAssertFalse(result.didReuseCachedFrame)
+        XCTAssertGreaterThanOrEqual(result.buildTimeSeconds, 0)
         XCTAssertEqual(builder.memoryByteCount, 0)
     }
 
@@ -45,15 +49,21 @@ final class MetalRTAccelerationStructureBuilderTests: XCTestCase {
         let snapshot = try makeGeometrySnapshot()
 
         let firstCommandBuffer = try makeCommandBuffer(device: device)
-        let firstFrame = try XCTUnwrap(builder.makeFrame(snapshot: snapshot, commandBuffer: firstCommandBuffer))
+        let firstResult = builder.makeFrameResult(snapshot: snapshot, commandBuffer: firstCommandBuffer)
+        let firstFrame = try XCTUnwrap(firstResult.frame)
         firstCommandBuffer.commit()
         firstCommandBuffer.waitUntilCompleted()
 
         let secondCommandBuffer = try makeCommandBuffer(device: device)
-        let secondFrame = try XCTUnwrap(builder.makeFrame(snapshot: snapshot, commandBuffer: secondCommandBuffer))
+        let secondResult = builder.makeFrameResult(snapshot: snapshot, commandBuffer: secondCommandBuffer)
+        let secondFrame = try XCTUnwrap(secondResult.frame)
         secondCommandBuffer.commit()
         secondCommandBuffer.waitUntilCompleted()
 
+        XCTAssertFalse(firstResult.didReuseCachedFrame)
+        XCTAssertTrue(secondResult.didReuseCachedFrame)
+        XCTAssertGreaterThanOrEqual(firstResult.buildTimeSeconds, 0)
+        XCTAssertGreaterThanOrEqual(secondResult.buildTimeSeconds, 0)
         XCTAssertEqual(resourceIdentity(firstFrame.topLevelAccelerationStructure), resourceIdentity(secondFrame.topLevelAccelerationStructure))
         XCTAssertEqual(firstFrame.memoryByteCount, secondFrame.memoryByteCount)
         XCTAssertEqual(firstFrame.primitiveCount, secondFrame.primitiveCount)

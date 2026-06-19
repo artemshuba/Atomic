@@ -123,10 +123,18 @@ final class MetalRealisticPreviewCoordinator {
     func prepareMetalRTAccelerationIfNeeded(
         for backend: RealisticPreviewBackendKind,
         snapshot: SceneRenderSnapshot,
-        commandBuffer: MTLCommandBuffer
+        commandBuffer: MTLCommandBuffer,
+        stats: inout RendererStats
     ) -> MetalRTAccelerationStructureFrame? {
         guard backend == .metalRT else { return nil }
-        return metalRTBuilder.makeFrame(snapshot: snapshot, commandBuffer: commandBuffer)
+        let result = metalRTBuilder.makeFrameResult(snapshot: snapshot, commandBuffer: commandBuffer)
+        stats.realisticPreviewAccelerationBuildTimeSeconds = result.buildTimeSeconds
+        stats.realisticPreviewAccelerationDidReuse = result.didReuseCachedFrame
+        if let frame = result.frame {
+            stats.realisticPreviewAccelerationPrimitiveCount = frame.primitiveCount
+            stats.realisticPreviewAccelerationInstanceCount = frame.instanceCount
+        }
+        return result.frame
     }
 
     func requestCPUFrame(

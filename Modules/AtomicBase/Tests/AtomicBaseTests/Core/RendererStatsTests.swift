@@ -229,9 +229,14 @@ final class RendererStatsTests: XCTestCase {
         XCTAssertEqual(stats.textureResourceMemoryByteCount, 0)
         XCTAssertEqual(stats.transientRenderMemory, RendererTransientMemoryStats())
         XCTAssertEqual(stats.transientRenderMemoryByteCount, 0)
+        XCTAssertEqual(stats.realisticPreviewResolvedBackend, .automatic)
         XCTAssertEqual(stats.realisticPreviewWidth, 0)
         XCTAssertEqual(stats.realisticPreviewHeight, 0)
         XCTAssertEqual(stats.realisticPreviewSampleCount, 0)
+        XCTAssertEqual(stats.realisticPreviewAccelerationBuildTimeSeconds, 0)
+        XCTAssertFalse(stats.realisticPreviewAccelerationDidReuse)
+        XCTAssertEqual(stats.realisticPreviewAccelerationPrimitiveCount, 0)
+        XCTAssertEqual(stats.realisticPreviewAccelerationInstanceCount, 0)
         XCTAssertEqual(stats.totalResourceMemoryByteCount, 0)
     }
 
@@ -253,6 +258,7 @@ final class RendererStatsTests: XCTestCase {
             realisticPreviewAttributeTextureByteCount: 64,
             realisticPreviewAccumulationTextureByteCount: 96,
             realisticPreviewAccelerationBufferByteCount: 32,
+            realisticPreviewMetalRTAccelerationStructureByteCount: 48,
             realisticPreviewLightBufferByteCount: 16,
             realisticPreviewFallbackTextureByteCount: 16
         )
@@ -289,9 +295,14 @@ final class RendererStatsTests: XCTestCase {
             textureResourceMemoryByteCount: 2048,
             transientRenderMemory: transientMemory,
             transientRenderMemoryByteCount: transientMemory.totalByteCount,
+            realisticPreviewResolvedBackend: .metalRT,
             realisticPreviewWidth: 320,
             realisticPreviewHeight: 180,
             realisticPreviewSampleCount: 4,
+            realisticPreviewAccelerationBuildTimeSeconds: 0.0007,
+            realisticPreviewAccelerationDidReuse: true,
+            realisticPreviewAccelerationPrimitiveCount: 42,
+            realisticPreviewAccelerationInstanceCount: 3,
             lightCount: 1
         )
 
@@ -329,11 +340,16 @@ final class RendererStatsTests: XCTestCase {
         XCTAssertEqual(erased.stats.textureResourceCacheCount, 1)
         XCTAssertEqual(erased.stats.textureResourceMemoryByteCount, 2048)
         XCTAssertEqual(erased.stats.transientRenderMemory, transientMemory)
-        XCTAssertEqual(erased.stats.transientRenderMemoryByteCount, 512)
+        XCTAssertEqual(erased.stats.transientRenderMemoryByteCount, 560)
+        XCTAssertEqual(erased.stats.realisticPreviewResolvedBackend, .metalRT)
         XCTAssertEqual(erased.stats.realisticPreviewWidth, 320)
         XCTAssertEqual(erased.stats.realisticPreviewHeight, 180)
         XCTAssertEqual(erased.stats.realisticPreviewSampleCount, 4)
-        XCTAssertEqual(erased.stats.totalResourceMemoryByteCount, 3584)
+        XCTAssertEqual(erased.stats.realisticPreviewAccelerationBuildTimeSeconds, 0.0007)
+        XCTAssertTrue(erased.stats.realisticPreviewAccelerationDidReuse)
+        XCTAssertEqual(erased.stats.realisticPreviewAccelerationPrimitiveCount, 42)
+        XCTAssertEqual(erased.stats.realisticPreviewAccelerationInstanceCount, 3)
+        XCTAssertEqual(erased.stats.totalResourceMemoryByteCount, 3632)
     }
 }
 

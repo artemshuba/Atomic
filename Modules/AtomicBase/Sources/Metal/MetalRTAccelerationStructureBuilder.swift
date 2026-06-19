@@ -1,4 +1,5 @@
 import Metal
+import QuartzCore
 import simd
 
 @MainActor
@@ -10,6 +11,13 @@ struct MetalRTAccelerationStructureFrame {
     var primitiveCount: Int
     var instanceCount: Int
     var memoryByteCount: Int
+}
+
+@MainActor
+struct MetalRTAccelerationStructureBuildResult {
+    var frame: MetalRTAccelerationStructureFrame?
+    var buildTimeSeconds: Double
+    var didReuseCachedFrame: Bool
 }
 
 @MainActor
@@ -57,21 +65,41 @@ final class MetalRTAccelerationStructureBuilder {
         snapshot: SceneRenderSnapshot,
         commandBuffer: MTLCommandBuffer
     ) -> MetalRTAccelerationStructureFrame? {
+        makeFrameResult(snapshot: snapshot, commandBuffer: commandBuffer).frame
+    }
+
+    func makeFrameResult(
+        snapshot: SceneRenderSnapshot,
+        commandBuffer: MTLCommandBuffer
+    ) -> MetalRTAccelerationStructureBuildResult {
+        let buildStart = CACurrentMediaTime()
+
+        func result(
+            frame: MetalRTAccelerationStructureFrame?,
+            didReuseCachedFrame: Bool = false
+        ) -> MetalRTAccelerationStructureBuildResult {
+            MetalRTAccelerationStructureBuildResult(
+                frame: frame,
+                buildTimeSeconds: CACurrentMediaTime() - buildStart,
+                didReuseCachedFrame: didReuseCachedFrame
+            )
+        }
+
         guard isSupported else {
             reset()
-            return nil
+            return result(frame: nil)
         }
 
         let geometryKey = RealisticPreviewGeometryKey(snapshot: snapshot)
         if cachedGeometryKey == geometryKey, let cachedFrame {
-            return cachedFrame
+            return result(frame: cachedFrame, didReuseCachedFrame: true)
         }
 
         let geometryBuffers = makeGeometryBuffers(from: snapshot)
         guard !geometryBuffers.isEmpty,
               let encoder = commandBuffer.makeAccelerationStructureCommandEncoder() else {
             reset()
-            return nil
+            return result(frame: nil)
         }
 
         var scratchBuffers: [MTLBuffer] = []
@@ -86,7 +114,7 @@ final class MetalRTAccelerationStructureBuilder {
             ) else {
                 encoder.endEncoding()
                 reset()
-                return nil
+                return result(frame: nil)
             }
             bottomLevelAccelerationStructures.append(bottomLevel)
             primitiveCount += buffers.triangleCount
@@ -104,7 +132,7 @@ final class MetalRTAccelerationStructureBuilder {
               ) else {
             encoder.endEncoding()
             reset()
-            return nil
+            return result(frame: nil)
         }
 
         encoder.endEncoding()
@@ -130,7 +158,7 @@ final class MetalRTAccelerationStructureBuilder {
             instancePrimitiveOffsetBuffer: instancePrimitiveOffsetBuffer,
             scratchBuffers: scratchBuffers
         )
-        return frame
+        return result(frame: frame)
     }
 
     private func makeGeometryBuffers(from snapshot: SceneRenderSnapshot) -> [GeometryBuffers] {

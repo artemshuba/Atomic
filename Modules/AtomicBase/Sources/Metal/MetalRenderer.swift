@@ -366,8 +366,8 @@ public final class MetalRenderer: @MainActor Renderer {
                 realisticPreviewOutputTextureByteCount: realisticPreviewMemory.realisticPreviewOutputTextureByteCount,
                 realisticPreviewAttributeTextureByteCount: realisticPreviewMemory.realisticPreviewAttributeTextureByteCount,
                 realisticPreviewAccumulationTextureByteCount: realisticPreviewMemory.realisticPreviewAccumulationTextureByteCount,
-                realisticPreviewAccelerationBufferByteCount: realisticPreviewMemory.realisticPreviewAccelerationBufferByteCount
-                    + realisticPreviewCoordinator.metalRTAccelerationMemoryByteCount,
+                realisticPreviewAccelerationBufferByteCount: realisticPreviewMemory.realisticPreviewAccelerationBufferByteCount,
+                realisticPreviewMetalRTAccelerationStructureByteCount: realisticPreviewCoordinator.metalRTAccelerationMemoryByteCount,
                 realisticPreviewLightBufferByteCount: realisticPreviewMemory.realisticPreviewLightBufferByteCount,
                 realisticPreviewFallbackTextureByteCount: realisticPreviewMemory.realisticPreviewFallbackTextureByteCount
             )
@@ -622,7 +622,8 @@ public final class MetalRenderer: @MainActor Renderer {
         let metalRTAccelerationFrame = realisticPreviewCoordinator.prepareMetalRTAccelerationIfNeeded(
             for: backend,
             snapshot: snapshot,
-            commandBuffer: cmd
+            commandBuffer: cmd,
+            stats: &stats
         )
         let gpuPreviewFrame: MetalRealisticPreviewFrame?
         if backend == .metalRT, let metalRTAccelerationFrame {
@@ -638,6 +639,9 @@ public final class MetalRenderer: @MainActor Renderer {
                 accelerationFrame: metalRTAccelerationFrame,
                 stats: &stats
             )
+            if gpuPreviewFrame != nil {
+                stats.realisticPreviewResolvedBackend = .metalRT
+            }
         } else if realisticPreviewCoordinator.shouldUseGPU(for: backend) {
             gpuPreviewFrame = realisticPreviewCoordinator.renderGPUFrame(
                 snapshot: snapshot,
@@ -650,6 +654,9 @@ public final class MetalRenderer: @MainActor Renderer {
                 resourceCache: resourceCache,
                 stats: &stats
             )
+            if gpuPreviewFrame != nil {
+                stats.realisticPreviewResolvedBackend = .gpuCompute
+            }
         } else {
             gpuPreviewFrame = nil
         }
@@ -676,6 +683,7 @@ public final class MetalRenderer: @MainActor Renderer {
             sourceTexture = texture
             sourceWidth = cpuPreviewFrame.image.width
             sourceHeight = cpuPreviewFrame.image.height
+            stats.realisticPreviewResolvedBackend = .cpuBVH
         } else {
             sourceTexture = nil
             sourceWidth = 1

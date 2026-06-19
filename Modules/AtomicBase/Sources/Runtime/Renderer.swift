@@ -402,6 +402,8 @@ public struct RendererTransientMemoryStats: Equatable, Sendable {
     public var realisticPreviewAccumulationTextureByteCount: Int
     /// GPU realistic-preview linear BVH triangle/node buffers.
     public var realisticPreviewAccelerationBufferByteCount: Int
+    /// Metal RT acceleration structures and their retained build buffers.
+    public var realisticPreviewMetalRTAccelerationStructureByteCount: Int
     /// GPU realistic-preview light-list buffer.
     public var realisticPreviewLightBufferByteCount: Int
     /// Fallback material texture used when a sampled material map is unavailable.
@@ -413,6 +415,7 @@ public struct RendererTransientMemoryStats: Equatable, Sendable {
             + realisticPreviewAttributeTextureByteCount
             + realisticPreviewAccumulationTextureByteCount
             + realisticPreviewAccelerationBufferByteCount
+            + realisticPreviewMetalRTAccelerationStructureByteCount
             + realisticPreviewLightBufferByteCount
             + realisticPreviewFallbackTextureByteCount
     }
@@ -433,6 +436,7 @@ public struct RendererTransientMemoryStats: Equatable, Sendable {
         realisticPreviewAttributeTextureByteCount: Int = 0,
         realisticPreviewAccumulationTextureByteCount: Int = 0,
         realisticPreviewAccelerationBufferByteCount: Int = 0,
+        realisticPreviewMetalRTAccelerationStructureByteCount: Int = 0,
         realisticPreviewLightBufferByteCount: Int = 0,
         realisticPreviewFallbackTextureByteCount: Int = 0
     ) {
@@ -443,6 +447,7 @@ public struct RendererTransientMemoryStats: Equatable, Sendable {
         self.realisticPreviewAttributeTextureByteCount = realisticPreviewAttributeTextureByteCount
         self.realisticPreviewAccumulationTextureByteCount = realisticPreviewAccumulationTextureByteCount
         self.realisticPreviewAccelerationBufferByteCount = realisticPreviewAccelerationBufferByteCount
+        self.realisticPreviewMetalRTAccelerationStructureByteCount = realisticPreviewMetalRTAccelerationStructureByteCount
         self.realisticPreviewLightBufferByteCount = realisticPreviewLightBufferByteCount
         self.realisticPreviewFallbackTextureByteCount = realisticPreviewFallbackTextureByteCount
     }
@@ -489,9 +494,20 @@ public struct RendererStats: Equatable, Sendable {
     public var transientRenderMemory: RendererTransientMemoryStats
     /// Total transient render memory for compatibility with older diagnostics UIs.
     public var transientRenderMemoryByteCount: Int
+    /// Actual backend that produced the current realistic-preview frame.
+    /// `.automatic` means no concrete preview backend produced a frame this tick.
+    public var realisticPreviewResolvedBackend: RealisticPreviewBackendKind
     public var realisticPreviewWidth: Int
     public var realisticPreviewHeight: Int
     public var realisticPreviewSampleCount: Int
+    /// CPU time spent preparing realistic-preview acceleration data for this frame.
+    public var realisticPreviewAccelerationBuildTimeSeconds: Double
+    /// True when the acceleration data came from the cached geometry key instead of a rebuild.
+    public var realisticPreviewAccelerationDidReuse: Bool
+    /// Primitive count represented by the realistic-preview acceleration data.
+    public var realisticPreviewAccelerationPrimitiveCount: Int
+    /// Instance/geometry count represented by the realistic-preview acceleration data.
+    public var realisticPreviewAccelerationInstanceCount: Int
     public var lightCount: Int
 
     public var totalResourceMemoryByteCount: Int {
@@ -531,9 +547,14 @@ public struct RendererStats: Equatable, Sendable {
         textureResourceMemoryByteCount: Int = 0,
         transientRenderMemory: RendererTransientMemoryStats = RendererTransientMemoryStats(),
         transientRenderMemoryByteCount: Int = 0,
+        realisticPreviewResolvedBackend: RealisticPreviewBackendKind = .automatic,
         realisticPreviewWidth: Int = 0,
         realisticPreviewHeight: Int = 0,
         realisticPreviewSampleCount: Int = 0,
+        realisticPreviewAccelerationBuildTimeSeconds: Double = 0,
+        realisticPreviewAccelerationDidReuse: Bool = false,
+        realisticPreviewAccelerationPrimitiveCount: Int = 0,
+        realisticPreviewAccelerationInstanceCount: Int = 0,
         lightCount: Int = 0
     ) {
         self.frameIndex = frameIndex
@@ -568,9 +589,14 @@ public struct RendererStats: Equatable, Sendable {
         self.textureResourceMemoryByteCount = textureResourceMemoryByteCount
         self.transientRenderMemory = transientRenderMemory
         self.transientRenderMemoryByteCount = transientRenderMemoryByteCount
+        self.realisticPreviewResolvedBackend = realisticPreviewResolvedBackend
         self.realisticPreviewWidth = realisticPreviewWidth
         self.realisticPreviewHeight = realisticPreviewHeight
         self.realisticPreviewSampleCount = realisticPreviewSampleCount
+        self.realisticPreviewAccelerationBuildTimeSeconds = realisticPreviewAccelerationBuildTimeSeconds
+        self.realisticPreviewAccelerationDidReuse = realisticPreviewAccelerationDidReuse
+        self.realisticPreviewAccelerationPrimitiveCount = realisticPreviewAccelerationPrimitiveCount
+        self.realisticPreviewAccelerationInstanceCount = realisticPreviewAccelerationInstanceCount
         self.lightCount = lightCount
     }
 }
