@@ -102,6 +102,30 @@ final class RenderAccelerationStructureTests: XCTestCase {
     }
 
     @MainActor
+    func testFirstHitPreviewRendererClampsFirefliesBeforeDisplay() throws {
+        let scene = Scene(environment: SceneEnvironment(
+            background: .color(Vector3(100, 100, 100), colorEncoding: .linear)
+        ))
+        let cameraNode = scene.addCamera(position: Vector3(0, 0, 5), lookAt: Vector3(0, 0, 0), fov: 60, far: 20)
+        let camera = try XCTUnwrap(cameraNode.getComponent(CameraComponent.self))
+        let snapshot = SceneRenderSnapshot.make(scene: scene, camera: camera)
+        let accelerationStructure = RenderAccelerationStructure(snapshot: snapshot)
+
+        let frame = FirstHitPreviewRenderer(maximumDimension: 32).renderFrame(
+            snapshot: snapshot,
+            accelerationStructure: accelerationStructure,
+            requestedWidth: 32,
+            requestedHeight: 32,
+            exposure: -5,
+            toneMappingMode: .none
+        )
+        let center = ((frame.image.height / 2) * frame.image.width + (frame.image.width / 2)) * 4
+
+        XCTAssertGreaterThan(frame.image.rgba8Pixels[center], 200)
+        XCTAssertLessThan(frame.image.rgba8Pixels[center], 245)
+    }
+
+    @MainActor
     func testFirstHitPreviewRendererProducesVisibleHitPixels() throws {
         let scene = Scene(environment: SceneEnvironment(background: .color(Vector3(0, 0, 0), colorEncoding: .linear)))
         let cameraNode = scene.addCamera(position: Vector3(0, 0, 5), lookAt: Vector3(0, 0, 0), fov: 60, far: 20)

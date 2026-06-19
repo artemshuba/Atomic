@@ -262,6 +262,7 @@ enum MetalPipelineFactory {
         descriptor.mipFilter = .linear
         descriptor.sAddressMode = .repeat
         descriptor.tAddressMode = .repeat
+        descriptor.maxAnisotropy = 8
         return device.makeSamplerState(descriptor: descriptor)
     }
 

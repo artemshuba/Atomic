@@ -1,5 +1,17 @@
 import Foundation
 
+private let firstHitPreviewFireflyLuminanceLimit: Float = 24
+
+private func firstHitPreviewFireflyClamped(_ color: Vector3) -> Vector3 {
+    let safeColor = Vector3(max(color.x, 0), max(color.y, 0), max(color.z, 0))
+    let luminance = Vector3.dot(safeColor, Vector3(0.2126, 0.7152, 0.0722))
+    guard luminance > firstHitPreviewFireflyLuminanceLimit else {
+        return safeColor
+    }
+
+    return safeColor * (firstHitPreviewFireflyLuminanceLimit / max(luminance, 0.0001))
+}
+
 /// Accumulates progressive preview samples into a running average (linear RGB), so repeated
 /// `renderProgressive` calls converge toward a noise-free image. Carry one across frames per preview.
 public struct FirstHitPreviewAccumulator: Sendable, Equatable {
@@ -39,7 +51,8 @@ public struct FirstHitPreviewAccumulator: Sendable, Equatable {
     fileprivate mutating func accumulate(_ color: Vector3, at index: Int) -> Vector3 {
         let nextSampleCount = sampleCount + 1
         let previousWeight = Float(sampleCount)
-        let next = (linearRGB[index] * previousWeight + color) / Float(nextSampleCount)
+        let clampedColor = firstHitPreviewFireflyClamped(color)
+        let next = (linearRGB[index] * previousWeight + clampedColor) / Float(nextSampleCount)
         linearRGB[index] = next
         return next
     }
@@ -192,7 +205,7 @@ public struct FirstHitPreviewRenderer: Sendable {
                 }
                 write(
                     color: applyViewTransform(
-                        color,
+                        firstHitPreviewFireflyClamped(color),
                         exposure: exposure,
                         toneMappingMode: toneMappingMode
                     ),

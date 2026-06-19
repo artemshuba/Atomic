@@ -1570,6 +1570,23 @@ static float preview_luminance(float3 color) {
     return dot(color, float3(0.2126, 0.7152, 0.0722));
 }
 
+static float3 preview_firefly_clamp(float3 color) {
+    float3 safeColor = max(color, float3(0.0));
+    float luminance = preview_luminance(safeColor);
+    float maximumLuminance = 24.0;
+    if (luminance <= maximumLuminance) {
+        return safeColor;
+    }
+    return safeColor * (maximumLuminance / max(luminance, 0.0001));
+}
+
+static float3 preview_bloom_extract(float3 color) {
+    float3 safeColor = max(color, float3(0.0));
+    float luminance = preview_luminance(safeColor);
+    float weight = smoothstep(1.2, 8.0, luminance) * 0.06;
+    return safeColor * weight;
+}
+
 static uint2 preview_clamped_coord(uint2 coord, int2 offset, uint width, uint height) {
     int2 maximum = int2(int(width) - 1, int(height) - 1);
     int2 resolved = clamp(int2(coord) + offset, int2(0), maximum);
@@ -1634,6 +1651,21 @@ kernel void realistic_preview_resolve(texture2d<float, access::write> output [[t
         float3 filteredColor = weightedColor / max(weightSum, 0.0001);
         resolvedColor = mix(centerColor, filteredColor, denoiseStrength);
     }
+
+    float3 bloomColor = preview_bloom_extract(centerColor) * 0.35;
+    for (int y = -1; y <= 1; ++y) {
+        for (int x = -1; x <= 1; ++x) {
+            if (x == 0 && y == 0) {
+                continue;
+            }
+
+            uint2 sampleCoord = preview_clamped_coord(tid, int2(x, y), width, height);
+            float3 sampleColor = max(accumulation.read(sampleCoord).rgb, float3(0.0));
+            float spatialWeight = (x == 0 || y == 0) ? 0.08 : 0.05;
+            bloomColor += preview_bloom_extract(sampleColor) * spatialWeight;
+        }
+    }
+    resolvedColor += bloomColor;
 
     output.write(float4(preview_apply_view_transform(resolvedColor, uniforms), 1.0), tid);
 }
@@ -1782,6 +1814,8 @@ kernel void realistic_preview_first_hit(texture2d<float, access::read> previousA
         }
     }
 
+    color = preview_firefly_clamp(color);
+
     float3 accumulatedColor = color;
     if (sampleIndex > 0u) {
         float previousWeight = float(sampleIndex);
@@ -1875,6 +1909,8 @@ kernel void realistic_preview_metal_rt_first_hit(texture2d<float, access::read> 
             color = preview_background(direction, uniforms);
         }
     }
+
+    color = preview_firefly_clamp(color);
 
     float3 accumulatedColor = color;
     if (sampleIndex > 0u) {

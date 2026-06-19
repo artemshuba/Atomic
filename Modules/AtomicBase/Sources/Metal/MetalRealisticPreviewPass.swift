@@ -539,6 +539,7 @@ final class MetalRealisticPreviewPass {
         descriptor.mipFilter = .linear
         descriptor.sAddressMode = .clampToEdge
         descriptor.tAddressMode = .clampToEdge
+        descriptor.maxAnisotropy = 8
         return device.makeSamplerState(descriptor: descriptor)
     }
 

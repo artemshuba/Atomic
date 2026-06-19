@@ -733,6 +733,41 @@ final class MetalRealisticPreviewPassTests: XCTestCase {
         XCTAssertFalse(source.contains("previewMaxMaterialTextures"))
     }
 
+    func testRendererMaterialSamplersUseAnisotropicFiltering() throws {
+        let metalSourcesURL = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent("Sources/Metal")
+        let pipelineSource = try String(
+            contentsOf: metalSourcesURL.appendingPathComponent("MetalPipelineFactory.swift"),
+            encoding: .utf8
+        )
+        let realisticPreviewSource = try String(
+            contentsOf: metalSourcesURL.appendingPathComponent("MetalRealisticPreviewPass.swift"),
+            encoding: .utf8
+        )
+
+        XCTAssertTrue(pipelineSource.contains("descriptor.maxAnisotropy = 8"))
+        XCTAssertTrue(realisticPreviewSource.contains("descriptor.maxAnisotropy = 8"))
+    }
+
+    func testRealisticPreviewShaderClampsFirefliesAndAddsSmallBloom() throws {
+        let sourceURL = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent("Sources/Metal/RealisticPreview.metal")
+        let source = try String(contentsOf: sourceURL, encoding: .utf8)
+
+        XCTAssertTrue(source.contains("preview_firefly_clamp"))
+        XCTAssertEqual(source.components(separatedBy: "color = preview_firefly_clamp(color);").count - 1, 2)
+        XCTAssertTrue(source.contains("preview_bloom_extract"))
+        XCTAssertTrue(source.contains("resolvedColor += bloomColor"))
+    }
+
     @MainActor
     func testRealisticPreviewDepthPipelineCanEncodeDepthTexture() throws {
         guard let device = MTLCreateSystemDefaultDevice() else {
