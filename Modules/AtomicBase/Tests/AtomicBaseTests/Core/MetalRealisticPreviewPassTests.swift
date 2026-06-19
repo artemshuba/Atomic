@@ -243,6 +243,63 @@ final class MetalRealisticPreviewPassTests: XCTestCase {
     }
 
     @MainActor
+    func testMetalRTPreviewMatchesGPUComputeSmoke() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            throw XCTSkip("Metal device unavailable")
+        }
+        try XCTSkipIf(!device.supportsRaytracing, "Metal ray tracing is unavailable on this device")
+
+        let library = try makeAtomicBaseLibrary(device: device)
+        let snapshot = try makePreviewParitySnapshot()
+        let size = 32
+        let gpuPixels = try renderPreviewPixels(
+            backend: .gpuCompute,
+            snapshot: snapshot,
+            width: size,
+            height: size,
+            device: device,
+            library: library
+        )
+        let metalRTPixels = try renderPreviewPixels(
+            backend: .metalRT,
+            snapshot: snapshot,
+            width: size,
+            height: size,
+            device: device,
+            library: library
+        )
+        let cpuImage = FirstHitPreviewRenderer(maximumDimension: size).render(
+            snapshot: snapshot,
+            requestedWidth: size,
+            requestedHeight: size
+        )
+
+        XCTAssertEqual(gpuPixels.count, metalRTPixels.count)
+        var totalDifference: Float = 0
+        var maximumDifference: Float = 0
+        for (gpuPixel, metalRTPixel) in zip(gpuPixels, metalRTPixels) {
+            let difference = abs(gpuPixel.x - metalRTPixel.x)
+                + abs(gpuPixel.y - metalRTPixel.y)
+                + abs(gpuPixel.z - metalRTPixel.z)
+            totalDifference += difference
+            maximumDifference = max(maximumDifference, difference)
+        }
+        let meanDifference = totalDifference / Float(max(gpuPixels.count, 1))
+        XCTAssertLessThan(meanDifference, 0.025)
+        XCTAssertLessThan(maximumDifference, 0.20)
+
+        let centerIndex = (size / 2) + (size / 2) * size
+        let gpuCenter = gpuPixels[centerIndex]
+        let cpuCenter = normalizedPixel(in: cpuImage, x: size / 2, y: size / 2)
+        XCTAssertGreaterThan(gpuCenter.x + gpuCenter.y + gpuCenter.z, 0.05)
+        XCTAssertGreaterThan(cpuCenter.x + cpuCenter.y + cpuCenter.z, 0.05)
+        XCTAssertGreaterThan(gpuCenter.x, gpuCenter.y)
+        XCTAssertGreaterThan(gpuCenter.y, gpuCenter.z)
+        XCTAssertGreaterThan(cpuCenter.x, cpuCenter.y)
+        XCTAssertGreaterThan(cpuCenter.y, cpuCenter.z)
+    }
+
+    @MainActor
     func testGeometryKeyIgnoresMaterialTextureChanges() throws {
         let firstTexture = TextureReference.file(URL(fileURLWithPath: "/tmp/rt-frame-0.png"), colorEncoding: .sRGB)
         let secondTexture = TextureReference.file(URL(fileURLWithPath: "/tmp/rt-frame-1.png"), colorEncoding: .sRGB)
@@ -269,6 +326,182 @@ final class MetalRealisticPreviewPassTests: XCTestCase {
             RealisticPreviewAccelerationKey(snapshot: firstSnapshot),
             RealisticPreviewAccelerationKey(snapshot: secondSnapshot)
         )
+    }
+
+    private enum PreviewParityBackend {
+        case gpuCompute
+        case metalRT
+    }
+
+    @MainActor
+    private func renderPreviewPixels(
+        backend: PreviewParityBackend,
+        snapshot: SceneRenderSnapshot,
+        width: Int,
+        height: Int,
+        device: MTLDevice,
+        library: MTLLibrary
+    ) throws -> [SIMD4<Float>] {
+        let queue = try XCTUnwrap(device.makeCommandQueue())
+        let commandBuffer = try XCTUnwrap(queue.makeCommandBuffer())
+        let pass = MetalRealisticPreviewPass(device: device, maximumDimension: max(width, height), frameSlotCount: 1)
+        try pass.configure(library: library)
+        let resourceCache = MetalResourceCache(device: device)
+        var stats = RendererStats()
+        let frame: MetalRealisticPreviewFrame?
+        switch backend {
+        case .gpuCompute:
+            frame = pass.render(
+                snapshot: snapshot,
+                requestedWidth: width,
+                requestedHeight: height,
+                exposure: 0,
+                toneMappingMode: .none,
+                frameSlot: 0,
+                commandBuffer: commandBuffer,
+                resourceCache: resourceCache,
+                stats: &stats
+            )
+        case .metalRT:
+            let builder = MetalRTAccelerationStructureBuilder(device: device)
+            let accelerationFrame = try XCTUnwrap(
+                builder.makeFrame(snapshot: snapshot, commandBuffer: commandBuffer),
+                "Metal RT acceleration frame should build for the parity scene"
+            )
+            frame = pass.renderMetalRT(
+                snapshot: snapshot,
+                requestedWidth: width,
+                requestedHeight: height,
+                exposure: 0,
+                toneMappingMode: .none,
+                frameSlot: 0,
+                commandBuffer: commandBuffer,
+                resourceCache: resourceCache,
+                accelerationFrame: accelerationFrame,
+                stats: &stats
+            )
+        }
+
+        let resolvedFrame = try XCTUnwrap(frame)
+        XCTAssertEqual(resolvedFrame.width, width)
+        XCTAssertEqual(resolvedFrame.height, height)
+        let readbackBuffer = try makeReadbackBuffer(for: resolvedFrame.texture, device: device)
+        encodeReadback(from: resolvedFrame.texture, into: readbackBuffer, commandBuffer: commandBuffer)
+        commandBuffer.commit()
+        commandBuffer.waitUntilCompleted()
+        XCTAssertEqual(commandBuffer.status, .completed)
+        XCTAssertNil(commandBuffer.error)
+        return unpackRGBA16FloatPixels(
+            from: readbackBuffer,
+            width: resolvedFrame.width,
+            height: resolvedFrame.height
+        )
+    }
+
+    private func makeAtomicBaseLibrary(device: MTLDevice) throws -> MTLLibrary {
+        let testBundle = Bundle(for: MetalRealisticPreviewPassTests.self)
+        let candidateBundles = [testBundle, Bundle.main]
+        for bundle in candidateBundles {
+            if let resourceURL = bundle.url(forResource: "Atomic_AtomicBase", withExtension: "bundle"),
+               let resourceBundle = Bundle(url: resourceURL),
+               let library = try? device.makeDefaultLibrary(bundle: resourceBundle) {
+                return library
+            }
+            if let library = try? device.makeDefaultLibrary(bundle: bundle) {
+                return library
+            }
+        }
+        throw XCTSkip("AtomicBase Metal library unavailable")
+    }
+
+    private func makeReadbackBuffer(for texture: MTLTexture, device: MTLDevice) throws -> MTLBuffer {
+        XCTAssertEqual(texture.pixelFormat, .rgba16Float)
+        let bytesPerRow = texture.width * 4 * MemoryLayout<Float16>.stride
+        return try XCTUnwrap(device.makeBuffer(length: bytesPerRow * texture.height, options: .storageModeShared))
+    }
+
+    private func encodeReadback(from texture: MTLTexture, into buffer: MTLBuffer, commandBuffer: MTLCommandBuffer) {
+        let bytesPerRow = texture.width * 4 * MemoryLayout<Float16>.stride
+        let blitEncoder = commandBuffer.makeBlitCommandEncoder()
+        blitEncoder?.copy(
+            from: texture,
+            sourceSlice: 0,
+            sourceLevel: 0,
+            sourceOrigin: MTLOrigin(x: 0, y: 0, z: 0),
+            sourceSize: MTLSize(width: texture.width, height: texture.height, depth: 1),
+            to: buffer,
+            destinationOffset: 0,
+            destinationBytesPerRow: bytesPerRow,
+            destinationBytesPerImage: bytesPerRow * texture.height
+        )
+        blitEncoder?.endEncoding()
+    }
+
+    private func unpackRGBA16FloatPixels(from buffer: MTLBuffer, width: Int, height: Int) -> [SIMD4<Float>] {
+        let componentCount = width * height * 4
+        let components = buffer.contents().bindMemory(to: Float16.self, capacity: componentCount)
+        var pixels: [SIMD4<Float>] = []
+        pixels.reserveCapacity(width * height)
+        for index in 0..<(width * height) {
+            let base = index * 4
+            pixels.append(SIMD4<Float>(
+                Float(components[base]),
+                Float(components[base + 1]),
+                Float(components[base + 2]),
+                Float(components[base + 3])
+            ))
+        }
+        return pixels
+    }
+
+    private func normalizedPixel(in image: RenderedImage, x: Int, y: Int) -> SIMD4<Float> {
+        let index = (x + y * image.width) * 4
+        return SIMD4<Float>(
+            Float(image.rgba8Pixels[index]) / 255,
+            Float(image.rgba8Pixels[index + 1]) / 255,
+            Float(image.rgba8Pixels[index + 2]) / 255,
+            Float(image.rgba8Pixels[index + 3]) / 255
+        )
+    }
+
+    @MainActor
+    private func makePreviewParitySnapshot() throws -> SceneRenderSnapshot {
+        let scene = Scene(environment: SceneEnvironment(
+            background: .color(Vector3(0.02, 0.025, 0.03), colorEncoding: .linear),
+            ambientLight: Vector3(0.03, 0.03, 0.03)
+        ))
+        let cameraNode = scene.addCamera(position: Vector3(0, 0, 5), lookAt: Vector3(0, 0, 0), fov: 42, far: 20)
+        let camera = try XCTUnwrap(cameraNode.getComponent(CameraComponent.self))
+        let mesh = Mesh(vertices: [
+            Vertex(position: Vector3(-1.1, -0.9, 0), color: Vector3(1, 1, 1), uv: Vector2(0, 0)),
+            Vertex(position: Vector3(1.1, -0.9, 0), color: Vector3(1, 1, 1), uv: Vector2(1, 0)),
+            Vertex(position: Vector3(-1.1, 0.9, 0), color: Vector3(1, 1, 1), uv: Vector2(0, 1)),
+            Vertex(position: Vector3(1.1, -0.9, 0), color: Vector3(1, 1, 1), uv: Vector2(1, 0)),
+            Vertex(position: Vector3(1.1, 0.9, 0), color: Vector3(1, 1, 1), uv: Vector2(1, 1)),
+            Vertex(position: Vector3(-1.1, 0.9, 0), color: Vector3(1, 1, 1), uv: Vector2(0, 1))
+        ])
+        scene.addMesh(
+            name: "Parity Surface",
+            mesh: mesh,
+            material: BasicMaterial(
+                color: Vector3(0.65, 0.34, 0.18),
+                colorEncoding: .linear,
+                specularStrength: 0.25,
+                roughness: 0.42,
+                metallic: 0.05
+            )
+        )
+        scene.addLight(
+            name: "Parity Key",
+            type: .point,
+            color: Vector3(1.0, 0.92, 0.82),
+            intensity: 3.5,
+            range: 8,
+            sourceRadius: 0.05,
+            castsShadows: true,
+            position: Vector3(0.15, 0.2, 3.0)
+        )
+        return SceneRenderSnapshot.make(scene: scene, camera: camera)
     }
 
     @MainActor
