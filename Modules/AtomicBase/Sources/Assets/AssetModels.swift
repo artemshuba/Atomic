@@ -102,6 +102,16 @@ public struct BasicMaterialDescriptor: Sendable {
         set { surface.emissionStrength = newValue }
     }
 
+    public var clearcoat: Float {
+        get { surface.clearcoat }
+        set { surface.clearcoat = newValue }
+    }
+
+    public var clearcoatRoughness: Float {
+        get { surface.clearcoatRoughness }
+        set { surface.clearcoatRoughness = newValue }
+    }
+
     public var shininess: Float {
         get { surface.shininess }
         set { surface.roughness = SurfaceProperties.roughness(fromShininess: newValue) }
@@ -119,6 +129,8 @@ public struct BasicMaterialDescriptor: Sendable {
         metallic: Float = 0,
         emissionColor: Vector3 = Vector3(0, 0, 0),
         emissionStrength: Float = 0,
+        clearcoat: Float = 0,
+        clearcoatRoughness: Float = 0.1,
         cullMode: MaterialCullMode = .back,
         surface: SurfaceProperties? = nil
     ) {
@@ -130,7 +142,9 @@ public struct BasicMaterialDescriptor: Sendable {
             roughness: roughness,
             metallic: metallic,
             emissionColor: emissionColor,
-            emissionStrength: emissionStrength
+            emissionStrength: emissionStrength,
+            clearcoat: clearcoat,
+            clearcoatRoughness: clearcoatRoughness
         )
         self.isEmissive = isEmissive
         self.lightingEnabled = lightingEnabled
@@ -191,6 +205,16 @@ public struct TextureMaterialDescriptor: Sendable {
         set { surface.emissionStrength = newValue }
     }
 
+    public var clearcoat: Float {
+        get { surface.clearcoat }
+        set { surface.clearcoat = newValue }
+    }
+
+    public var clearcoatRoughness: Float {
+        get { surface.clearcoatRoughness }
+        set { surface.clearcoatRoughness = newValue }
+    }
+
     public var shininess: Float {
         get { surface.shininess }
         set { surface.roughness = SurfaceProperties.roughness(fromShininess: newValue) }
@@ -217,6 +241,8 @@ public struct TextureMaterialDescriptor: Sendable {
         metallic: Float = 0,
         emissionColor: Vector3 = Vector3(0, 0, 0),
         emissionStrength: Float = 0,
+        clearcoat: Float = 0,
+        clearcoatRoughness: Float = 0.1,
         cullMode: MaterialCullMode = .back,
         surface: SurfaceProperties? = nil
     ) {
@@ -228,7 +254,9 @@ public struct TextureMaterialDescriptor: Sendable {
             roughness: roughness,
             metallic: metallic,
             emissionColor: emissionColor,
-            emissionStrength: emissionStrength
+            emissionStrength: emissionStrength,
+            clearcoat: clearcoat,
+            clearcoatRoughness: clearcoatRoughness
         )
         self.diffuseTexture = diffuseTexture
         self.specularTexture = specularTexture

@@ -34,6 +34,7 @@ struct MaterialUniforms {
     float4 extra; // x=isEmissive, y=usesVertexColor, z=hasRoughness, w=hasMetallic
     float4 surface; // x=roughness, y=metallic, z=specularStrength, w=shininess
     float4 emission; // rgb=linear emission color, w=strength
+    float4 clearcoat; // x=amount, y=roughness, zw=reserved
     float4 textureOptions; // x=hasAmbientOcclusion, y=hasORM, z=hasDisplacement, w=reserved
     float4 uvTransform; // xy=offset, zw=scale
     float4 textureFactors; // x=roughness, y=metallic, z=aoStrength, w=displacementScale
@@ -342,6 +343,8 @@ fragment float4 f_main(VSOut in [[stage_in]],
     float metallic = saturate(material.surface.y);
     float specularStrength = max(material.surface.z, 0.0);
     float3 explicitEmission = max(material.emission.rgb, float3(0.0)) * max(material.emission.w, 0.0);
+    float clearcoatAmount = saturate(material.clearcoat.x);
+    float clearcoatRoughness = clamp(material.clearcoat.y, 0.04, 1.0);
     uint debugViewMode = (uint)round(frame.rendererOptions.x);
     float2 materialUV = in.uv * material.uvTransform.zw + material.uvTransform.xy;
     float3 N = normalize(in.normal);
@@ -516,8 +519,29 @@ fragment float4 f_main(VSOut in [[stage_in]],
         float2 brdf = brdfLUT.sample(iblSampler, float2(NdotV, roughness)).rg;
         indirectSpecular = prefiltered * (fresnelIBL * brdf.x + brdf.y);
         specularReflectance = fresnelIBL;
+
+        if (clearcoatAmount > 0.0) {
+            float3 clearcoatFresnel = fresnel_schlick_roughness(NdotV, float3(0.04), clearcoatRoughness);
+            float3 clearcoatPrefiltered = prefilteredTexture.sample(
+                iblSampler,
+                reflection,
+                level(clearcoatRoughness * frame.iblParameters.z)
+            ).rgb * frame.iblParameters.w;
+            float2 clearcoatBRDF = brdfLUT.sample(iblSampler, float2(NdotV, clearcoatRoughness)).rg;
+            indirectSpecular += clearcoatPrefiltered
+                * (clearcoatFresnel * clearcoatBRDF.x + clearcoatBRDF.y)
+                * clearcoatAmount;
+            specularReflectance = min(specularReflectance + clearcoatFresnel * clearcoatAmount, float3(1.0));
+        }
     } else {
         indirectSpecular = F0 * max(frame.environmentSpecularLighting.rgb, float3(0.0)) * (1.0 - roughness * 0.75);
+        if (clearcoatAmount > 0.0) {
+            float3 clearcoatFresnel = fresnel_schlick_roughness(NdotV, float3(0.04), clearcoatRoughness);
+            indirectSpecular += clearcoatFresnel
+                * max(frame.environmentSpecularLighting.rgb, float3(0.0))
+                * (1.0 - clearcoatRoughness * 0.75)
+                * clearcoatAmount;
+        }
         specularReflectance = float3(0.0); // legacy path preserves the previous diffuse look
     }
 
@@ -588,6 +612,14 @@ fragment float4 f_main(VSOut in [[stage_in]],
             float3 kD = (1.0 - F) * (1.0 - metallic);
             float3 diffuseBRDF = kD * baseColor.rgb / pi;
             float3 contribution = (diffuseBRDF + specularBRDF) * radiance * NdotL;
+
+            if (clearcoatAmount > 0.0) {
+                float Dcc = distribution_ggx(NdotH, clearcoatRoughness);
+                float Gcc = geometry_smith(NdotV, NdotL, clearcoatRoughness);
+                float3 Fcc = fresnel_schlick(HdotV, float3(0.04));
+                float3 clearcoatBRDF = (Dcc * Gcc * Fcc) / max(4.0 * NdotV * NdotL, 0.0001);
+                contribution += clearcoatBRDF * radiance * NdotL * clearcoatAmount;
+            }
 
             litColor += contribution;
             lightingOnlyColor += contribution;

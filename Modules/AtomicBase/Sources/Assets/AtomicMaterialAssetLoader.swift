@@ -18,6 +18,8 @@ public struct AtomicMaterialAssetDocument: Codable, Equatable, Sendable {
     public var specularStrength: Float
     public var emissionColor: [Float]?
     public var emissionStrength: Float?
+    public var clearcoat: Float?
+    public var clearcoatRoughness: Float?
     public var isEmissive: Bool
     public var lightingEnabled: Bool
     public var usesVertexColor: Bool
@@ -74,6 +76,8 @@ public struct AtomicMaterialAssetDocument: Codable, Equatable, Sendable {
         specularStrength: Float = 0.5,
         emissionColor: [Float]? = nil,
         emissionStrength: Float? = nil,
+        clearcoat: Float? = nil,
+        clearcoatRoughness: Float? = nil,
         isEmissive: Bool = false,
         lightingEnabled: Bool = true,
         usesVertexColor: Bool = false,
@@ -98,6 +102,8 @@ public struct AtomicMaterialAssetDocument: Codable, Equatable, Sendable {
         self.specularStrength = specularStrength
         self.emissionColor = emissionColor
         self.emissionStrength = emissionStrength
+        self.clearcoat = clearcoat
+        self.clearcoatRoughness = clearcoatRoughness
         self.isEmissive = isEmissive
         self.lightingEnabled = lightingEnabled
         self.usesVertexColor = usesVertexColor
@@ -133,6 +139,8 @@ public struct AtomicMaterialAssetDocument: Codable, Equatable, Sendable {
                     basic.surface.emissionColor.z
                 ],
                 emissionStrength: basic.surface.emissionStrength,
+                clearcoat: basic.surface.clearcoat,
+                clearcoatRoughness: basic.surface.clearcoatRoughness,
                 isEmissive: basic.isEmissive,
                 lightingEnabled: basic.lightingEnabled,
                 usesVertexColor: basic.usesVertexColor,
@@ -155,6 +163,8 @@ public struct AtomicMaterialAssetDocument: Codable, Equatable, Sendable {
                     textured.surface.emissionColor.z
                 ],
                 emissionStrength: textured.surface.emissionStrength,
+                clearcoat: textured.surface.clearcoat,
+                clearcoatRoughness: textured.surface.clearcoatRoughness,
                 lightingEnabled: textured.lightingEnabled,
                 cullMode: textured.cullMode
             )
@@ -246,7 +256,9 @@ public struct AtomicMaterialAssetDocument: Codable, Equatable, Sendable {
             metallic: metallic,
             specularStrength: specularStrength,
             emissionColor: vector(emissionColor, default: Vector3(0, 0, 0)),
-            emissionStrength: emissionStrength ?? 0
+            emissionStrength: emissionStrength ?? 0,
+            clearcoat: clearcoat ?? 0,
+            clearcoatRoughness: clearcoatRoughness ?? 0.1
         )
     }
 

@@ -24,6 +24,7 @@ final class MetalRealisticPreviewPassTests: XCTestCase {
         XCTAssertEqual(triangle.normalAndLighting.w, 0)
         XCTAssertEqual(triangle.baseColorAndRoughness, SIMD4<Float>(0.2, 0.3, 0.4, 0.25))
         XCTAssertEqual(triangle.material, SIMD4<Float>(0.5, 0.7, 0, -1))
+        XCTAssertEqual(triangle.clearcoat, SIMD4<Float>(0.6, 0.18, 0, 0))
         XCTAssertEqual(triangle.textureSlots, SIMD4<Float>(repeating: -1))
         XCTAssertEqual(triangle.textureSlots2, SIMD4<Float>(repeating: -1))
         XCTAssertEqual(triangle.textureFactors, SIMD4<Float>(1, 1, 1, 0))
@@ -1678,7 +1679,9 @@ final class MetalRealisticPreviewPassTests: XCTestCase {
                 lightingEnabled: false,
                 specularStrength: 0.7,
                 roughness: 0.25,
-                metallic: 0.5
+                metallic: 0.5,
+                clearcoat: 0.6,
+                clearcoatRoughness: 0.18
             ),
             position: Vector3(2, 3, 4)
         )

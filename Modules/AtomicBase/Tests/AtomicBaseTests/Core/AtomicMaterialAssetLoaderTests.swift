@@ -18,6 +18,8 @@ final class AtomicMaterialAssetLoaderTests: XCTestCase {
             specularStrength: 0.8,
             emissionColor: [0.1, 0.2, 0.3],
             emissionStrength: 2,
+            clearcoat: 0.6,
+            clearcoatRoughness: 0.18,
             isEmissive: true,
             lightingEnabled: false,
             usesVertexColor: true,
@@ -44,6 +46,8 @@ final class AtomicMaterialAssetLoaderTests: XCTestCase {
         XCTAssertEqual(descriptor.specularStrength, 0.8, accuracy: 0.001)
         XCTAssertEqual(descriptor.emissionColor, Vector3(0.1, 0.2, 0.3))
         XCTAssertEqual(descriptor.emissionStrength, 2)
+        XCTAssertEqual(descriptor.clearcoat, 0.6)
+        XCTAssertEqual(descriptor.clearcoatRoughness, 0.18)
         XCTAssertTrue(descriptor.isEmissive)
         XCTAssertFalse(descriptor.lightingEnabled)
         XCTAssertTrue(descriptor.usesVertexColor)
@@ -94,7 +98,7 @@ final class AtomicMaterialAssetLoaderTests: XCTestCase {
         XCTAssertTrue(descriptor.usesVertexColor)
     }
 
-    func testDecodesOldMaterialDocumentsWithEmissionDefaults() throws {
+    func testDecodesOldMaterialDocumentsWithMaterialV2Defaults() throws {
         let data = """
         {
           "version": 1,
@@ -119,6 +123,8 @@ final class AtomicMaterialAssetLoaderTests: XCTestCase {
 
         XCTAssertEqual(descriptor.emissionColor, Vector3(0, 0, 0))
         XCTAssertEqual(descriptor.emissionStrength, 0)
+        XCTAssertEqual(descriptor.clearcoat, 0)
+        XCTAssertEqual(descriptor.clearcoatRoughness, 0.1)
     }
 }
 

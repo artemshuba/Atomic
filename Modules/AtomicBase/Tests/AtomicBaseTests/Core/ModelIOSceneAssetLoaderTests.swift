@@ -54,6 +54,8 @@ final class ModelIOSceneAssetLoaderTests: XCTestCase {
         XCTAssertEqual(material.color.y, 0.3, accuracy: 0.01)
         XCTAssertEqual(material.color.z, 0.8, accuracy: 0.01)
         XCTAssertEqual(material.roughness, 0.65, accuracy: 0.001)
+        XCTAssertEqual(material.clearcoat, 0.4, accuracy: 0.001)
+        XCTAssertEqual(material.clearcoatRoughness, 0.25, accuracy: 0.001)
 
         let scene = Scene()
         let nodes = scene.addSceneAsset(sceneAsset)
@@ -113,6 +115,8 @@ final class ModelIOSceneAssetLoaderTests: XCTestCase {
             color: baseColor
         ))
         material.setProperty(MDLMaterialProperty(name: "roughness", semantic: .roughness, float: 0.65))
+        material.setProperty(MDLMaterialProperty(name: "clearcoat", semantic: .clearcoat, float: 0.4))
+        material.setProperty(MDLMaterialProperty(name: "clearcoatGloss", semantic: .clearcoatGloss, float: 0.75))
         for case let submesh as MDLSubmesh in mesh.submeshes ?? [] {
             submesh.material = material
         }

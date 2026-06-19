@@ -705,6 +705,7 @@ final class MetalRealisticPreviewPass {
             baseColorAndRoughness: baseColorAndRoughness(for: item.material),
             material: materialOptions(for: item.material, diffuseTextureSlot: -1),
             emissionColorAndStrength: emissionColorAndStrength(for: item.material),
+            clearcoat: clearcoatOptions(for: item.material),
             uv0uv1: SIMD4<Float>(uv0.x, uv0.y, uv1.x, uv1.y),
             uv2AndTexture: SIMD4<Float>(uv2.x, uv2.y, -1, 0),
             textureSlots: missingTextureSlots,
@@ -733,6 +734,7 @@ final class MetalRealisticPreviewPass {
             baseColorAndRoughness: baseColorAndRoughness(for: material),
             material: materialOptions(for: material, diffuseTextureSlot: slots.x),
             emissionColorAndStrength: emissionColorAndStrength(for: material),
+            clearcoat: clearcoatOptions(for: material),
             uv0uv1: SIMD4<Float>(triangle.uv0.x, triangle.uv0.y, triangle.uv1.x, triangle.uv1.y),
             uv2AndTexture: SIMD4<Float>(triangle.uv2.x, triangle.uv2.y, slots.x, 0),
             textureSlots: slots,
@@ -824,6 +826,16 @@ final class MetalRealisticPreviewPass {
             color.y,
             color.z,
             max(0, surface.emissionStrength)
+        )
+    }
+
+    private static func clearcoatOptions(for material: RenderMaterialSnapshot) -> SIMD4<Float> {
+        let surface = surfaceProperties(for: material)
+        return SIMD4<Float>(
+            max(0, min(1, surface.clearcoat)),
+            max(SurfaceProperties.minimumRoughness, min(1, surface.clearcoatRoughness)),
+            0,
+            0
         )
     }
 
@@ -995,6 +1007,7 @@ private extension GPURealisticPreviewTriangle {
         baseColorAndRoughness: .zero,
         material: SIMD4<Float>(0, 0, 0, -1),
         emissionColorAndStrength: .zero,
+        clearcoat: .zero,
         uv0uv1: .zero,
         uv2AndTexture: SIMD4<Float>(0, 0, -1, 0),
         textureSlots: SIMD4<Float>(repeating: -1),

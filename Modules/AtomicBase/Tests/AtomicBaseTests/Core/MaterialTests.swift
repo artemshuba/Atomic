@@ -34,7 +34,9 @@ final class MaterialTests: XCTestCase {
             lightingEnabled: false,
             usesVertexColor: true,
             specularStrength: 0.4,
-            shininess: 64
+            shininess: 64,
+            clearcoat: 0.55,
+            clearcoatRoughness: 0.16
         )
 
         XCTAssertEqual(material.color.x, 0.8)
@@ -53,6 +55,8 @@ final class MaterialTests: XCTestCase {
         XCTAssertFalse(material.lightingEnabled)
         XCTAssertTrue(material.usesVertexColor)
         XCTAssertEqual(material.specularStrength, 0.4)
+        XCTAssertEqual(material.clearcoat, 0.55)
+        XCTAssertEqual(material.clearcoatRoughness, 0.16)
         XCTAssertEqual(material.shininess, 64)
     }
 
@@ -131,6 +135,10 @@ final class MaterialTests: XCTestCase {
         material.emissionStrength = 2
         XCTAssertEqual(material.surface.emissionColor, Vector3(0.1, 0.2, 0.3))
         XCTAssertEqual(material.surface.emissionStrength, 2)
+        material.clearcoat = 0.7
+        material.clearcoatRoughness = 0.18
+        XCTAssertEqual(material.surface.clearcoat, 0.7)
+        XCTAssertEqual(material.surface.clearcoatRoughness, 0.18)
         material.shininess = 48
         XCTAssertEqual(material.roughness, 0.2, accuracy: 0.000001)
     }

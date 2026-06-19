@@ -295,6 +295,16 @@ public class BasicMaterial: Material {
         set { surface.emissionStrength = newValue }
     }
 
+    public var clearcoat: Float {
+        get { surface.clearcoat }
+        set { surface.clearcoat = newValue }
+    }
+
+    public var clearcoatRoughness: Float {
+        get { surface.clearcoatRoughness }
+        set { surface.clearcoatRoughness = newValue }
+    }
+
     public var shininess: Float {
         get { surface.shininess }
         set { surface.roughness = SurfaceProperties.roughness(fromShininess: newValue) }
@@ -312,6 +322,8 @@ public class BasicMaterial: Material {
         metallic: Float = 0,
         emissionColor: Vector3 = Vector3(0, 0, 0),
         emissionStrength: Float = 0,
+        clearcoat: Float = 0,
+        clearcoatRoughness: Float = 0.1,
         cullMode: MaterialCullMode = .back,
         surface: SurfaceProperties? = nil
     ) {
@@ -323,7 +335,9 @@ public class BasicMaterial: Material {
             roughness: roughness,
             metallic: metallic,
             emissionColor: emissionColor,
-            emissionStrength: emissionStrength
+            emissionStrength: emissionStrength,
+            clearcoat: clearcoat,
+            clearcoatRoughness: clearcoatRoughness
         )
         self.isEmissive = isEmissive
         self.lightingEnabled = lightingEnabled
@@ -636,6 +650,7 @@ struct MaterialUniforms {
     var extra: SIMD4<Float> // x=isEmissive, y=usesVertexColor, z=hasRoughness, w=hasMetallic
     var surface: SIMD4<Float> // x=roughness, y=metallic, z=specularStrength, w=shininess
     var emission: SIMD4<Float> // rgb=linear emission color, w=strength
+    var clearcoat: SIMD4<Float> // x=amount, y=roughness, zw=reserved
     var textureOptions: SIMD4<Float> // x=hasAmbientOcclusion, y=hasORM, z=hasDisplacement, w=reserved
     var uvTransform: SIMD4<Float> // xy=offset, zw=scale
     var textureFactors: SIMD4<Float> // x=roughness, y=metallic, z=aoStrength, w=displacementScale
@@ -674,6 +689,8 @@ struct MaterialUniforms {
         shininess: Float? = nil,
         emissionColor: Vector3 = Vector3(0, 0, 0),
         emissionStrength: Float = 0,
+        clearcoat: Float = 0,
+        clearcoatRoughness: Float = 0.1,
         grid: MaterialGridSettings? = nil
     ) -> MaterialUniforms {
         let linearColor = colorEncoding.decodeToLinear(color)
@@ -712,6 +729,12 @@ struct MaterialUniforms {
                 linearEmissionColor.y,
                 linearEmissionColor.z,
                 max(0, emissionStrength)
+            ),
+            clearcoat: SIMD4<Float>(
+                max(0, min(1, clearcoat)),
+                max(SurfaceProperties.minimumRoughness, min(1, clearcoatRoughness)),
+                0,
+                0
             ),
             textureOptions: SIMD4<Float>(
                 hasAmbientOcclusionTexture ? 1.0 : 0.0,
@@ -796,6 +819,7 @@ struct MaterialUniforms {
             extra: SIMD4<Float>(1, 0, 0, 0),
             surface: SIMD4<Float>(1, 0, 0, 1),
             emission: .zero,
+            clearcoat: .zero,
             textureOptions: .zero,
             uvTransform: SIMD4<Float>(0, 0, 1, 1),
             textureFactors: SIMD4<Float>(1, 1, 1, 0),
@@ -898,6 +922,16 @@ public class TextureMaterial: Material {
         set { surface.emissionStrength = newValue }
     }
 
+    public var clearcoat: Float {
+        get { surface.clearcoat }
+        set { surface.clearcoat = newValue }
+    }
+
+    public var clearcoatRoughness: Float {
+        get { surface.clearcoatRoughness }
+        set { surface.clearcoatRoughness = newValue }
+    }
+
     public var shininess: Float {
         get { surface.shininess }
         set { surface.roughness = SurfaceProperties.roughness(fromShininess: newValue) }
@@ -924,6 +958,8 @@ public class TextureMaterial: Material {
         metallic: Float = 0,
         emissionColor: Vector3 = Vector3(0, 0, 0),
         emissionStrength: Float = 0,
+        clearcoat: Float = 0,
+        clearcoatRoughness: Float = 0.1,
         cullMode: MaterialCullMode = .back,
         surface: SurfaceProperties? = nil
     ) {
@@ -935,7 +971,9 @@ public class TextureMaterial: Material {
             roughness: roughness,
             metallic: metallic,
             emissionColor: emissionColor,
-            emissionStrength: emissionStrength
+            emissionStrength: emissionStrength,
+            clearcoat: clearcoat,
+            clearcoatRoughness: clearcoatRoughness
         )
         self.diffuseTexture = diffuse
         self.specularTexture = specular

@@ -41,6 +41,8 @@ final class MaterialXMaterialAssetLoaderTests: XCTestCase {
         XCTAssertEqual(descriptor.specularStrength, 1, accuracy: 0.001)
         XCTAssertEqual(descriptor.roughness, 0.35, accuracy: 0.001)
         XCTAssertEqual(descriptor.metallic, 0, accuracy: 0.001)
+        XCTAssertEqual(descriptor.clearcoat, 0.6, accuracy: 0.001)
+        XCTAssertEqual(descriptor.clearcoatRoughness, 0.18, accuracy: 0.001)
     }
 
     func testThrowsWhenMaterialXHasNoSupportedTextureInputs() async throws {
@@ -118,6 +120,8 @@ final class MaterialXMaterialAssetLoaderTests: XCTestCase {
         <input name="specular" type="float" value="1"/>
         <input name="specular_roughness" type="float" value="0.35" nodegraph="Wood_NG" output="Roughness_Map_out"/>
         <input name="specular_roughness" type="float" value="0.35"/>
+        <input name="coat" type="float" value="0.6"/>
+        <input name="coat_roughness" type="float" value="0.18"/>
         <input name="normal" type="vector3" nodegraph="Wood_NG" output="Normalmap_out"/>
         <input name="displacement" type="float" nodegraph="Wood_NG" output="Displacement_Map_out"/>
       </standard_surface>

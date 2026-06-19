@@ -125,6 +125,7 @@ public final class MaterialThumbnailRenderer {
                 "basic", color(s.baseColor), "\(s.colorEncoding)",
                 "\(s.roughness)", "\(s.metallic)", "\(s.specularStrength)",
                 "e:\(color(s.emissionColor)),\(s.emissionStrength)",
+                "cc:\(s.clearcoat),\(s.clearcoatRoughness)",
                 "\(basic.isEmissive)", "\(basic.lightingEnabled)", "\(basic.usesVertexColor)",
                 "\(basic.cullMode)"
             ].joined(separator: "|")
@@ -134,6 +135,7 @@ public final class MaterialThumbnailRenderer {
                 "textured", color(s.baseColor), "\(s.colorEncoding)",
                 "\(s.roughness)", "\(s.metallic)", "\(s.specularStrength)",
                 "e:\(color(s.emissionColor)),\(s.emissionStrength)",
+                "cc:\(s.clearcoat),\(s.clearcoatRoughness)",
                 "\(textured.lightingEnabled)", "\(textured.usesVertexColor)", "\(textured.cullMode)",
                 "d:" + tex(textured.diffuseTexture),
                 "s:" + tex(textured.specularTexture),

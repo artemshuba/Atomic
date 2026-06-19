@@ -557,6 +557,25 @@ final class RenderAccelerationStructureTests: XCTestCase {
     }
 
     @MainActor
+    func testFirstHitPreviewRendererUsesClearcoatSpecularLobe() throws {
+        let uncoated = try specularFloorPixel(roughness: 0.8, specularStrength: 0)
+        let coated = try specularFloorPixel(
+            roughness: 0.8,
+            specularStrength: 0,
+            clearcoat: 1,
+            clearcoatRoughness: 0.06
+        )
+
+        XCTAssertGreaterThan(
+            Int(coated.red),
+            Int(uncoated.red) + 20,
+            "Expected clearcoat to add a visible dielectric highlight even when base specular is disabled"
+        )
+        XCTAssertEqual(coated.red, coated.green, accuracy: 1)
+        XCTAssertEqual(coated.red, coated.blue, accuracy: 1)
+    }
+
+    @MainActor
     func testFirstHitPreviewRendererSamplesSpecularTexture() throws {
         let blackSpecularURL = try makeSolidTexture(red: 0, green: 0, blue: 0)
         let whiteSpecularURL = try makeSolidTexture(red: 255, green: 255, blue: 255)
@@ -770,6 +789,8 @@ final class RenderAccelerationStructureTests: XCTestCase {
         specularStrength: Float,
         color: Vector3 = Vector3(0, 0, 0),
         metallic: Float = 0,
+        clearcoat: Float = 0,
+        clearcoatRoughness: Float = 0.1,
         specularTexture: TextureReference? = nil,
         sample: SpecularSampleMode = .brightest
     ) throws -> (red: UInt8, green: UInt8, blue: UInt8) {
@@ -795,7 +816,9 @@ final class RenderAccelerationStructureTests: XCTestCase {
                 specular: specularTexture,
                 specularStrength: specularStrength,
                 roughness: roughness,
-                metallic: metallic
+                metallic: metallic,
+                clearcoat: clearcoat,
+                clearcoatRoughness: clearcoatRoughness
             )
         )
 

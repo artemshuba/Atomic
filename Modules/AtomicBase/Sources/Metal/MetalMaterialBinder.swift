@@ -51,7 +51,9 @@ final class MetalMaterialBinder {
             specularStrength: material.specularStrength,
             shininess: material.shininess,
             emissionColor: material.emissionColor,
-            emissionStrength: material.emissionStrength
+            emissionStrength: material.emissionStrength,
+            clearcoat: material.clearcoat,
+            clearcoatRoughness: material.clearcoatRoughness
         )
         encoder.setFragmentBytes(&uniforms, length: MemoryLayout<MaterialUniforms>.stride, index: 0)
     }
@@ -66,6 +68,8 @@ final class MetalMaterialBinder {
             specularStrength: material.specularStrength,
             emissionColor: material.surface.emissionColor,
             emissionStrength: material.surface.emissionStrength,
+            clearcoat: material.surface.clearcoat,
+            clearcoatRoughness: material.surface.clearcoatRoughness,
             grid: material.grid
         )
         encoder.setFragmentBytes(&uniforms, length: MemoryLayout<MaterialUniforms>.stride, index: 0)
@@ -133,7 +137,9 @@ final class MetalMaterialBinder {
             specularStrength: material.specularStrength,
             shininess: material.shininess,
             emissionColor: material.emissionColor,
-            emissionStrength: material.emissionStrength
+            emissionStrength: material.emissionStrength,
+            clearcoat: material.clearcoat,
+            clearcoatRoughness: material.clearcoatRoughness
         )
         encoder.setFragmentBytes(&uniforms, length: MemoryLayout<MaterialUniforms>.stride, index: 0)
     }

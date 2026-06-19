@@ -83,6 +83,8 @@ public struct FirstHitPreviewRenderer: Sendable {
         var roughness: Float
         var metallic: Float
         var specularStrength: Float
+        var clearcoat: Float
+        var clearcoatRoughness: Float
         var emission: Vector3
         var ambientOcclusion: Float
         var normal: Vector3
@@ -639,6 +641,17 @@ public struct FirstHitPreviewRenderer: Sendable {
                 )
                 color = color + specular
             }
+            if includeSpecular, nDotL > 0, material.clearcoat > 0 {
+                color = color + directClearcoatSpecular(
+                    material: material,
+                    normal: normal,
+                    lightDirection: sample.direction,
+                    viewDirection: resolvedViewDirection,
+                    nDotL: nDotL,
+                    nDotV: nDotV,
+                    radiance: radiance
+                )
+            }
         }
 
         return color
@@ -699,8 +712,8 @@ public struct FirstHitPreviewRenderer: Sendable {
         guard reflectedSpecularIntensity > 0,
               material.lightingEnabled,
               !material.isEmissive,
-              material.roughness < 0.98,
-              material.specularStrength > 0 || material.metallic > 0 else {
+              material.roughness < 0.98 ||
+              (material.clearcoat > 0 && material.clearcoatRoughness < 0.98) else {
             return .zero
         }
 
@@ -709,7 +722,15 @@ public struct FirstHitPreviewRenderer: Sendable {
         let nDotV = max(Vector3.dot(normal, resolvedViewDirection), 0)
         guard nDotV > 0 else { return .zero }
 
-        let roughness = max(SurfaceProperties.minimumRoughness, min(1, material.roughness))
+        let hasBaseReflection = material.roughness < 0.98 && (material.specularStrength > 0 || material.metallic > 0)
+        let hasClearcoatReflection = material.clearcoat > 0 && material.clearcoatRoughness < 0.98
+        guard hasBaseReflection || hasClearcoatReflection else { return .zero }
+
+        let baseRoughness = max(SurfaceProperties.minimumRoughness, min(1, material.roughness))
+        let clearcoatRoughness = max(SurfaceProperties.minimumRoughness, min(1, material.clearcoatRoughness))
+        let roughness = hasBaseReflection && hasClearcoatReflection
+            ? min(baseRoughness, clearcoatRoughness)
+            : (hasBaseReflection ? baseRoughness : clearcoatRoughness)
         let mirrorDirection = reflect(-resolvedViewDirection, around: normal).normalized()
         let reflectionDirection = Self.sampledReflectionDirection(
             mirrorDirection: mirrorDirection,
@@ -724,9 +745,17 @@ public struct FirstHitPreviewRenderer: Sendable {
         }
 
         let smoothness = max(1 - roughness, 0)
-        let fresnel = fresnelSchlick(cosTheta: nDotV, f0: f0(for: material))
-        let reflectionWeight = smoothness * smoothness * reflectedSpecularIntensity * material.ambientOcclusion
-        guard maxComponent(fresnel) * reflectionWeight > 0.0001 else { return .zero }
+        let baseFresnel = hasBaseReflection ? fresnelSchlick(cosTheta: nDotV, f0: f0(for: material)) : .zero
+        let baseWeight = hasBaseReflection ? smoothness * smoothness : 0
+        let clearcoatSmoothness = max(1 - clearcoatRoughness, 0)
+        let clearcoatFresnel = hasClearcoatReflection
+            ? fresnelSchlick(cosTheta: nDotV, f0: Vector3(0.04, 0.04, 0.04))
+            : .zero
+        let clearcoatWeight = hasClearcoatReflection ? clearcoatSmoothness * clearcoatSmoothness * material.clearcoat : 0
+        let reflectionFactor = (baseFresnel * baseWeight + clearcoatFresnel * clearcoatWeight)
+            * reflectedSpecularIntensity
+            * material.ambientOcclusion
+        guard maxComponent(reflectionFactor) > 0.0001 else { return .zero }
 
         let rayBias: Float = 0.001
         let reflectionRay = Ray(origin: hit.position + reflectionDirection * rayBias, direction: reflectionDirection)
@@ -746,7 +775,7 @@ public struct FirstHitPreviewRenderer: Sendable {
             reflectedRadiance = backgroundColor(direction: reflectionDirection, environment: snapshot.environment)
         }
 
-        return componentMultiply(reflectedRadiance, fresnel) * reflectionWeight
+        return componentMultiply(reflectedRadiance, reflectionFactor)
     }
 
     private func secondarySurfaceRadiance(
@@ -838,6 +867,30 @@ public struct FirstHitPreviewRenderer: Sendable {
         let fresnel = fresnelSchlick(cosTheta: hDotV, f0: f0(for: material))
         let denominator = max(4 * nDotV * nDotL, 0.0001)
         return componentMultiply(fresnel * (distribution * geometry / denominator), radiance) * nDotL
+    }
+
+    private func directClearcoatSpecular(
+        material: PreviewMaterialProperties,
+        normal: Vector3,
+        lightDirection: Vector3,
+        viewDirection: Vector3,
+        nDotL: Float,
+        nDotV: Float,
+        radiance: Vector3
+    ) -> Vector3 {
+        let halfVector = (lightDirection + viewDirection).normalized()
+        guard halfVector.length() > 0 else { return .zero }
+
+        let roughness = max(SurfaceProperties.minimumRoughness, min(1, material.clearcoatRoughness))
+        let nDotH = max(Vector3.dot(normal, halfVector), 0)
+        let hDotV = max(Vector3.dot(halfVector, viewDirection), 0)
+        let distribution = distributionGGX(nDotH: nDotH, roughness: roughness)
+        let geometry = geometrySmith(nDotV: nDotV, nDotL: nDotL, roughness: roughness)
+        let fresnel = fresnelSchlick(cosTheta: hDotV, f0: Vector3(0.04, 0.04, 0.04))
+        let denominator = max(4 * nDotV * nDotL, 0.0001)
+        return componentMultiply(fresnel * (distribution * geometry / denominator), radiance)
+            * nDotL
+            * material.clearcoat
     }
 
     private func distributionGGX(nDotH: Float, roughness: Float) -> Float {
@@ -1079,6 +1132,8 @@ public struct FirstHitPreviewRenderer: Sendable {
                 roughness: material.surface.roughness,
                 metallic: material.surface.metallic,
                 specularStrength: material.surface.specularStrength,
+                clearcoat: material.surface.clearcoat,
+                clearcoatRoughness: material.surface.clearcoatRoughness,
                 emission: emissionRadiance(for: material.surface),
                 ambientOcclusion: 1,
                 normal: normal,
@@ -1091,6 +1146,8 @@ public struct FirstHitPreviewRenderer: Sendable {
                 roughness: material.surface.roughness,
                 metallic: material.surface.metallic,
                 specularStrength: material.surface.specularStrength,
+                clearcoat: material.surface.clearcoat,
+                clearcoatRoughness: material.surface.clearcoatRoughness,
                 emission: emissionRadiance(for: material.surface),
                 ambientOcclusion: 1,
                 normal: normal,
@@ -1105,6 +1162,8 @@ public struct FirstHitPreviewRenderer: Sendable {
                 roughness: materialMaps.roughness,
                 metallic: materialMaps.metallic,
                 specularStrength: materialMaps.specularStrength,
+                clearcoat: material.surface.clearcoat,
+                clearcoatRoughness: material.surface.clearcoatRoughness,
                 emission: emissionRadiance(for: material.surface),
                 ambientOcclusion: materialMaps.ambientOcclusion,
                 normal: normal,
@@ -1117,6 +1176,8 @@ public struct FirstHitPreviewRenderer: Sendable {
                 roughness: 0.5,
                 metallic: 0,
                 specularStrength: 0.5,
+                clearcoat: 0,
+                clearcoatRoughness: 0.1,
                 emission: .zero,
                 ambientOcclusion: 1,
                 normal: normal,

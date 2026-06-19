@@ -20,6 +20,7 @@ struct RealisticPreviewTriangle {
     float4 baseColorAndRoughness;
     float4 material;
     float4 emissionColorAndStrength;
+    float4 clearcoat;
     float4 uv0uv1;
     float4 uv2AndTexture;
     float4 textureSlots;
@@ -450,6 +451,8 @@ struct PreviewMaterialSample {
     float roughness;
     float metallic;
     float specularStrength;
+    float clearcoat;
+    float clearcoatRoughness;
     float ambientOcclusion;
     float3 normal;
 };
@@ -648,6 +651,8 @@ static PreviewMaterialSample preview_material_sample(PreviewHit hit,
     material.roughness = clamp(hit.triangle.baseColorAndRoughness.w, 0.04, 1.0);
     material.metallic = saturate(hit.triangle.material.x);
     material.specularStrength = max(hit.triangle.material.y, 0.0);
+    material.clearcoat = saturate(hit.triangle.clearcoat.x);
+    material.clearcoatRoughness = clamp(hit.triangle.clearcoat.y, 0.04, 1.0);
     material.ambientOcclusion = 1.0;
     material.normal = preview_shading_normal(
         hit,
@@ -777,6 +782,8 @@ static float3 preview_direct_lighting(PreviewHit hit,
                                       float roughness,
                                       float metallic,
                                       float specularStrength,
+                                      float clearcoat,
+                                      float clearcoatRoughness,
                                       float3 surfaceNormal,
                                       float3 viewDirection,
                                       bool includeSpecular,
@@ -794,6 +801,8 @@ static float3 preview_direct_lighting(PreviewHit hit,
     float3 V = normalize(viewDirection);
     float NdotV = max(dot(normal, V), 0.0001);
     float3 F0 = mix(float3(0.08 * specularStrength), baseColor, metallic);
+    float clearcoatAmount = saturate(clearcoat);
+    float resolvedClearcoatRoughness = clamp(clearcoatRoughness, 0.04, 1.0);
     float3 color = float3(0.0);
     uint lightCount = min((uint)round(uniforms.principalPointAndCounts.w), 8u);
     uint triangleCount = (uint)round(uniforms.principalPointAndCounts.z);
@@ -876,6 +885,15 @@ static float3 preview_direct_lighting(PreviewHit hit,
             float3 specularBRDF = (D * G * F) / max(4.0 * NdotV * NdotL, 0.0001);
             color += specularBRDF * radiance * NdotL;
         }
+
+        if (includeSpecular && clearcoatAmount > 0.0) {
+            float NdotH = max(dot(normal, H), 0.0);
+            float Dcc = distribution_ggx(NdotH, resolvedClearcoatRoughness);
+            float Gcc = geometry_smith(NdotV, NdotL, resolvedClearcoatRoughness);
+            float3 Fcc = fresnel_schlick(HdotV, float3(0.04));
+            float3 clearcoatBRDF = (Dcc * Gcc * Fcc) / max(4.0 * NdotV * NdotL, 0.0001);
+            color += clearcoatBRDF * radiance * NdotL * clearcoatAmount;
+        }
     }
 
     return color;
@@ -886,6 +904,8 @@ static float3 preview_direct_lighting_metal_rt(PreviewHit hit,
                                                float roughness,
                                                float metallic,
                                                float specularStrength,
+                                               float clearcoat,
+                                               float clearcoatRoughness,
                                                float3 surfaceNormal,
                                                float3 viewDirection,
                                                bool includeSpecular,
@@ -905,6 +925,8 @@ static float3 preview_direct_lighting_metal_rt(PreviewHit hit,
     float3 V = normalize(viewDirection);
     float NdotV = max(dot(normal, V), 0.0001);
     float3 F0 = mix(float3(0.08 * specularStrength), baseColor, metallic);
+    float clearcoatAmount = saturate(clearcoat);
+    float resolvedClearcoatRoughness = clamp(clearcoatRoughness, 0.04, 1.0);
     float3 color = float3(0.0);
     uint lightCount = min((uint)round(uniforms.principalPointAndCounts.w), 8u);
     uint triangleCount = (uint)round(uniforms.principalPointAndCounts.z);
@@ -985,6 +1007,15 @@ static float3 preview_direct_lighting_metal_rt(PreviewHit hit,
             float3 specularBRDF = (D * G * F) / max(4.0 * NdotV * NdotL, 0.0001);
             color += specularBRDF * radiance * NdotL;
         }
+
+        if (includeSpecular && clearcoatAmount > 0.0) {
+            float NdotH = max(dot(normal, H), 0.0);
+            float Dcc = distribution_ggx(NdotH, resolvedClearcoatRoughness);
+            float Gcc = geometry_smith(NdotV, NdotL, resolvedClearcoatRoughness);
+            float3 Fcc = fresnel_schlick(HdotV, float3(0.04));
+            float3 clearcoatBRDF = (Dcc * Gcc * Fcc) / max(4.0 * NdotV * NdotL, 0.0001);
+            color += clearcoatBRDF * radiance * NdotL * clearcoatAmount;
+        }
     }
 
     return color;
@@ -1016,6 +1047,8 @@ static float3 preview_secondary_surface_radiance(PreviewHit hit,
         material.roughness,
         material.metallic,
         material.specularStrength,
+        material.clearcoat,
+        material.clearcoatRoughness,
         material.normal,
         viewDirection,
         false,
@@ -1061,6 +1094,8 @@ static float3 preview_secondary_surface_radiance_metal_rt(PreviewHit hit,
         material.roughness,
         material.metallic,
         material.specularStrength,
+        material.clearcoat,
+        material.clearcoatRoughness,
         material.normal,
         viewDirection,
         false,
@@ -1110,6 +1145,8 @@ static float3 preview_reflected_specular(PreviewHit hit,
                                          float roughness,
                                          float metallic,
                                          float specularStrength,
+                                         float clearcoat,
+                                         float clearcoatRoughness,
                                          float ambientOcclusion,
                                          float3 surfaceNormal,
                                          float3 viewDirection,
@@ -1123,7 +1160,11 @@ static float3 preview_reflected_specular(PreviewHit hit,
                                          sampler materialSampler,
                                          uint sampleIndex,
                                          uint pixelSeed) {
-    if (roughness >= 0.98 || (specularStrength <= 0.0 && metallic <= 0.0)) {
+    float clearcoatAmount = saturate(clearcoat);
+    float resolvedClearcoatRoughness = clamp(clearcoatRoughness, 0.04, 1.0);
+    bool hasBaseReflection = roughness < 0.98 && (specularStrength > 0.0 || metallic > 0.0);
+    bool hasClearcoatReflection = clearcoatAmount > 0.0 && resolvedClearcoatRoughness < 0.98;
+    if (!hasBaseReflection && !hasClearcoatReflection) {
         return float3(0.0);
     }
 
@@ -1134,7 +1175,12 @@ static float3 preview_reflected_specular(PreviewHit hit,
         return float3(0.0);
     }
 
-    float resolvedRoughness = clamp(roughness, 0.04, 1.0);
+    float resolvedRoughness = hasBaseReflection
+        ? clamp(roughness, 0.04, 1.0)
+        : resolvedClearcoatRoughness;
+    if (hasBaseReflection && hasClearcoatReflection) {
+        resolvedRoughness = min(resolvedRoughness, resolvedClearcoatRoughness);
+    }
     float3 mirrorDirection = normalize(reflect(-V, normal));
     float3 reflectionDirection = preview_sampled_reflection_direction(
         mirrorDirection,
@@ -1149,9 +1195,13 @@ static float3 preview_reflected_specular(PreviewHit hit,
 
     float smoothness = max(1.0 - resolvedRoughness, 0.0);
     float3 F0 = mix(float3(0.08 * specularStrength), baseColor, metallic);
-    float3 fresnel = fresnel_schlick(NdotV, F0);
-    float reflectionWeight = smoothness * smoothness * ambientOcclusion;
-    if (max(max(fresnel.x, fresnel.y), fresnel.z) * reflectionWeight <= 0.0001) {
+    float3 baseFresnel = hasBaseReflection ? fresnel_schlick(NdotV, F0) : float3(0.0);
+    float baseWeight = hasBaseReflection ? smoothness * smoothness : 0.0;
+    float clearcoatSmoothness = max(1.0 - resolvedClearcoatRoughness, 0.0);
+    float3 clearcoatFresnel = hasClearcoatReflection ? fresnel_schlick(NdotV, float3(0.04)) : float3(0.0);
+    float clearcoatWeight = hasClearcoatReflection ? clearcoatSmoothness * clearcoatSmoothness * clearcoatAmount : 0.0;
+    float3 reflectionFactor = (baseFresnel * baseWeight + clearcoatFresnel * clearcoatWeight) * ambientOcclusion;
+    if (max(max(reflectionFactor.x, reflectionFactor.y), reflectionFactor.z) <= 0.0001) {
         return float3(0.0);
     }
 
@@ -1184,7 +1234,7 @@ static float3 preview_reflected_specular(PreviewHit hit,
             pixelSeed * 73u + 29u
         )
         : preview_background(reflectionDirection, uniforms);
-    return reflectedRadiance * fresnel * reflectionWeight;
+    return reflectedRadiance * reflectionFactor;
 }
 
 static float3 preview_reflected_specular_metal_rt(PreviewHit hit,
@@ -1192,6 +1242,8 @@ static float3 preview_reflected_specular_metal_rt(PreviewHit hit,
                                                   float roughness,
                                                   float metallic,
                                                   float specularStrength,
+                                                  float clearcoat,
+                                                  float clearcoatRoughness,
                                                   float ambientOcclusion,
                                                   float3 surfaceNormal,
                                                   float3 viewDirection,
@@ -1207,7 +1259,11 @@ static float3 preview_reflected_specular_metal_rt(PreviewHit hit,
                                                   sampler materialSampler,
                                                   uint sampleIndex,
                                                   uint pixelSeed) {
-    if (roughness >= 0.98 || (specularStrength <= 0.0 && metallic <= 0.0)) {
+    float clearcoatAmount = saturate(clearcoat);
+    float resolvedClearcoatRoughness = clamp(clearcoatRoughness, 0.04, 1.0);
+    bool hasBaseReflection = roughness < 0.98 && (specularStrength > 0.0 || metallic > 0.0);
+    bool hasClearcoatReflection = clearcoatAmount > 0.0 && resolvedClearcoatRoughness < 0.98;
+    if (!hasBaseReflection && !hasClearcoatReflection) {
         return float3(0.0);
     }
 
@@ -1218,7 +1274,12 @@ static float3 preview_reflected_specular_metal_rt(PreviewHit hit,
         return float3(0.0);
     }
 
-    float resolvedRoughness = clamp(roughness, 0.04, 1.0);
+    float resolvedRoughness = hasBaseReflection
+        ? clamp(roughness, 0.04, 1.0)
+        : resolvedClearcoatRoughness;
+    if (hasBaseReflection && hasClearcoatReflection) {
+        resolvedRoughness = min(resolvedRoughness, resolvedClearcoatRoughness);
+    }
     float3 mirrorDirection = normalize(reflect(-V, normal));
     float3 reflectionDirection = preview_sampled_reflection_direction(
         mirrorDirection,
@@ -1233,9 +1294,13 @@ static float3 preview_reflected_specular_metal_rt(PreviewHit hit,
 
     float smoothness = max(1.0 - resolvedRoughness, 0.0);
     float3 F0 = mix(float3(0.08 * specularStrength), baseColor, metallic);
-    float3 fresnel = fresnel_schlick(NdotV, F0);
-    float reflectionWeight = smoothness * smoothness * ambientOcclusion;
-    if (max(max(fresnel.x, fresnel.y), fresnel.z) * reflectionWeight <= 0.0001) {
+    float3 baseFresnel = hasBaseReflection ? fresnel_schlick(NdotV, F0) : float3(0.0);
+    float baseWeight = hasBaseReflection ? smoothness * smoothness : 0.0;
+    float clearcoatSmoothness = max(1.0 - resolvedClearcoatRoughness, 0.0);
+    float3 clearcoatFresnel = hasClearcoatReflection ? fresnel_schlick(NdotV, float3(0.04)) : float3(0.0);
+    float clearcoatWeight = hasClearcoatReflection ? clearcoatSmoothness * clearcoatSmoothness * clearcoatAmount : 0.0;
+    float3 reflectionFactor = (baseFresnel * baseWeight + clearcoatFresnel * clearcoatWeight) * ambientOcclusion;
+    if (max(max(reflectionFactor.x, reflectionFactor.y), reflectionFactor.z) <= 0.0001) {
         return float3(0.0);
     }
 
@@ -1268,7 +1333,7 @@ static float3 preview_reflected_specular_metal_rt(PreviewHit hit,
             pixelSeed * 73u + 29u
         )
         : preview_background(reflectionDirection, uniforms);
-    return reflectedRadiance * fresnel * reflectionWeight;
+    return reflectedRadiance * reflectionFactor;
 }
 
 static float3 preview_indirect_diffuse(PreviewHit hit,
@@ -1318,6 +1383,8 @@ static float3 preview_indirect_diffuse(PreviewHit hit,
             bounceMaterial.roughness,
             bounceMaterial.metallic,
             bounceMaterial.specularStrength,
+            bounceMaterial.clearcoat,
+            bounceMaterial.clearcoatRoughness,
             bounceMaterial.normal,
             -bounceDirection,
             false,
@@ -1383,6 +1450,8 @@ static float3 preview_indirect_diffuse_metal_rt(PreviewHit hit,
             bounceMaterial.roughness,
             bounceMaterial.metallic,
             bounceMaterial.specularStrength,
+            bounceMaterial.clearcoat,
+            bounceMaterial.clearcoatRoughness,
             bounceMaterial.normal,
             -bounceDirection,
             false,
@@ -1433,6 +1502,8 @@ static float3 preview_shade(PreviewHit hit,
         roughness,
         metallic,
         specularStrength,
+        material.clearcoat,
+        material.clearcoatRoughness,
         material.normal,
         viewDirection,
         true,
@@ -1470,6 +1541,8 @@ static float3 preview_shade(PreviewHit hit,
         roughness,
         metallic,
         specularStrength,
+        material.clearcoat,
+        material.clearcoatRoughness,
         material.ambientOcclusion,
         material.normal,
         viewDirection,
@@ -1520,6 +1593,8 @@ static float3 preview_shade_metal_rt(PreviewHit hit,
         roughness,
         metallic,
         specularStrength,
+        material.clearcoat,
+        material.clearcoatRoughness,
         material.normal,
         viewDirection,
         true,
@@ -1561,6 +1636,8 @@ static float3 preview_shade_metal_rt(PreviewHit hit,
         roughness,
         metallic,
         specularStrength,
+        material.clearcoat,
+        material.clearcoatRoughness,
         material.ambientOcclusion,
         material.normal,
         viewDirection,

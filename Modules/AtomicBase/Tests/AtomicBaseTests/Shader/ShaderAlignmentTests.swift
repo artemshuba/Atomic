@@ -11,8 +11,8 @@ import simd
 
 final class ShaderAlignmentTests: XCTestCase {
     func testMaterialUniformsAlignment() {
-        XCTAssertEqual(MemoryLayout<MaterialUniforms>.size, 320)
-        XCTAssertEqual(MemoryLayout<MaterialUniforms>.stride, 320)
+        XCTAssertEqual(MemoryLayout<MaterialUniforms>.size, 336)
+        XCTAssertEqual(MemoryLayout<MaterialUniforms>.stride, 336)
         XCTAssertEqual(MemoryLayout<MaterialUniforms>.alignment, 16)
 
         XCTAssertEqual(MemoryLayout<MaterialUniforms>.offset(of: \.color), 0)
@@ -20,21 +20,22 @@ final class ShaderAlignmentTests: XCTestCase {
         XCTAssertEqual(MemoryLayout<MaterialUniforms>.offset(of: \.extra), 32)
         XCTAssertEqual(MemoryLayout<MaterialUniforms>.offset(of: \.surface), 48)
         XCTAssertEqual(MemoryLayout<MaterialUniforms>.offset(of: \.emission), 64)
-        XCTAssertEqual(MemoryLayout<MaterialUniforms>.offset(of: \.textureOptions), 80)
-        XCTAssertEqual(MemoryLayout<MaterialUniforms>.offset(of: \.uvTransform), 96)
-        XCTAssertEqual(MemoryLayout<MaterialUniforms>.offset(of: \.textureFactors), 112)
-        XCTAssertEqual(MemoryLayout<MaterialUniforms>.offset(of: \.procedural), 128)
-        XCTAssertEqual(MemoryLayout<MaterialUniforms>.offset(of: \.gridMinorColorAlpha), 144)
-        XCTAssertEqual(MemoryLayout<MaterialUniforms>.offset(of: \.gridMajorColorAlpha), 160)
-        XCTAssertEqual(MemoryLayout<MaterialUniforms>.offset(of: \.gridXAxisColorAlpha), 176)
-        XCTAssertEqual(MemoryLayout<MaterialUniforms>.offset(of: \.gridZAxisColorAlpha), 192)
-        XCTAssertEqual(MemoryLayout<MaterialUniforms>.offset(of: \.gridLineOptions), 208)
-        XCTAssertEqual(MemoryLayout<MaterialUniforms>.offset(of: \.gridFade), 224)
-        XCTAssertEqual(MemoryLayout<MaterialUniforms>.offset(of: \.backdropOptions), 240)
-        XCTAssertEqual(MemoryLayout<MaterialUniforms>.offset(of: \.backdropLayer0Transform), 256)
-        XCTAssertEqual(MemoryLayout<MaterialUniforms>.offset(of: \.backdropLayer0ScrollOpacity), 272)
-        XCTAssertEqual(MemoryLayout<MaterialUniforms>.offset(of: \.backdropLayer1Transform), 288)
-        XCTAssertEqual(MemoryLayout<MaterialUniforms>.offset(of: \.backdropLayer1ScrollOpacity), 304)
+        XCTAssertEqual(MemoryLayout<MaterialUniforms>.offset(of: \.clearcoat), 80)
+        XCTAssertEqual(MemoryLayout<MaterialUniforms>.offset(of: \.textureOptions), 96)
+        XCTAssertEqual(MemoryLayout<MaterialUniforms>.offset(of: \.uvTransform), 112)
+        XCTAssertEqual(MemoryLayout<MaterialUniforms>.offset(of: \.textureFactors), 128)
+        XCTAssertEqual(MemoryLayout<MaterialUniforms>.offset(of: \.procedural), 144)
+        XCTAssertEqual(MemoryLayout<MaterialUniforms>.offset(of: \.gridMinorColorAlpha), 160)
+        XCTAssertEqual(MemoryLayout<MaterialUniforms>.offset(of: \.gridMajorColorAlpha), 176)
+        XCTAssertEqual(MemoryLayout<MaterialUniforms>.offset(of: \.gridXAxisColorAlpha), 192)
+        XCTAssertEqual(MemoryLayout<MaterialUniforms>.offset(of: \.gridZAxisColorAlpha), 208)
+        XCTAssertEqual(MemoryLayout<MaterialUniforms>.offset(of: \.gridLineOptions), 224)
+        XCTAssertEqual(MemoryLayout<MaterialUniforms>.offset(of: \.gridFade), 240)
+        XCTAssertEqual(MemoryLayout<MaterialUniforms>.offset(of: \.backdropOptions), 256)
+        XCTAssertEqual(MemoryLayout<MaterialUniforms>.offset(of: \.backdropLayer0Transform), 272)
+        XCTAssertEqual(MemoryLayout<MaterialUniforms>.offset(of: \.backdropLayer0ScrollOpacity), 288)
+        XCTAssertEqual(MemoryLayout<MaterialUniforms>.offset(of: \.backdropLayer1Transform), 304)
+        XCTAssertEqual(MemoryLayout<MaterialUniforms>.offset(of: \.backdropLayer1ScrollOpacity), 320)
     }
 
     func testMaterialUniformsSurfaceEncoding() {
@@ -67,7 +68,9 @@ final class ShaderAlignmentTests: XCTestCase {
             specularStrength: 0.35,
             shininess: 48,
             emissionColor: Vector3(0.1, 0.2, 0.3),
-            emissionStrength: 2
+            emissionStrength: 2,
+            clearcoat: 0.7,
+            clearcoatRoughness: 0.18
         )
 
         XCTAssertEqual(uniforms.color, SIMD4<Float>(0.2, 0.3, 0.4, 1.0))
@@ -75,6 +78,7 @@ final class ShaderAlignmentTests: XCTestCase {
         XCTAssertEqual(uniforms.extra, SIMD4<Float>(1.0, 1.0, 1.0, 1.0))
         XCTAssertEqual(uniforms.surface, SIMD4<Float>(0.2, 0.3, 0.35, 48.0))
         XCTAssertEqual(uniforms.emission, SIMD4<Float>(0.1, 0.2, 0.3, 2.0))
+        XCTAssertEqual(uniforms.clearcoat, SIMD4<Float>(0.7, 0.18, 0.0, 0.0))
         XCTAssertEqual(uniforms.textureOptions, SIMD4<Float>(1.0, 1.0, 1.0, 0.0))
         XCTAssertEqual(uniforms.uvTransform, SIMD4<Float>(0.25, 0.5, 2.0, 3.0))
         XCTAssertEqual(uniforms.textureFactors, SIMD4<Float>(0.75, 0.5, 0.25, 0.08))
@@ -200,8 +204,8 @@ final class ShaderAlignmentTests: XCTestCase {
 
 
     func testRealisticPreviewShaderLayouts() {
-        XCTAssertEqual(MemoryLayout<GPURealisticPreviewTriangle>.size, 192)
-        XCTAssertEqual(MemoryLayout<GPURealisticPreviewTriangle>.stride, 192)
+        XCTAssertEqual(MemoryLayout<GPURealisticPreviewTriangle>.size, 208)
+        XCTAssertEqual(MemoryLayout<GPURealisticPreviewTriangle>.stride, 208)
         XCTAssertEqual(MemoryLayout<GPURealisticPreviewTriangle>.alignment, 16)
         XCTAssertEqual(MemoryLayout<GPURealisticPreviewTriangle>.offset(of: \.v0), 0)
         XCTAssertEqual(MemoryLayout<GPURealisticPreviewTriangle>.offset(of: \.v1), 16)
@@ -210,11 +214,12 @@ final class ShaderAlignmentTests: XCTestCase {
         XCTAssertEqual(MemoryLayout<GPURealisticPreviewTriangle>.offset(of: \.baseColorAndRoughness), 64)
         XCTAssertEqual(MemoryLayout<GPURealisticPreviewTriangle>.offset(of: \.material), 80)
         XCTAssertEqual(MemoryLayout<GPURealisticPreviewTriangle>.offset(of: \.emissionColorAndStrength), 96)
-        XCTAssertEqual(MemoryLayout<GPURealisticPreviewTriangle>.offset(of: \.uv0uv1), 112)
-        XCTAssertEqual(MemoryLayout<GPURealisticPreviewTriangle>.offset(of: \.uv2AndTexture), 128)
-        XCTAssertEqual(MemoryLayout<GPURealisticPreviewTriangle>.offset(of: \.textureSlots), 144)
-        XCTAssertEqual(MemoryLayout<GPURealisticPreviewTriangle>.offset(of: \.textureSlots2), 160)
-        XCTAssertEqual(MemoryLayout<GPURealisticPreviewTriangle>.offset(of: \.textureFactors), 176)
+        XCTAssertEqual(MemoryLayout<GPURealisticPreviewTriangle>.offset(of: \.clearcoat), 112)
+        XCTAssertEqual(MemoryLayout<GPURealisticPreviewTriangle>.offset(of: \.uv0uv1), 128)
+        XCTAssertEqual(MemoryLayout<GPURealisticPreviewTriangle>.offset(of: \.uv2AndTexture), 144)
+        XCTAssertEqual(MemoryLayout<GPURealisticPreviewTriangle>.offset(of: \.textureSlots), 160)
+        XCTAssertEqual(MemoryLayout<GPURealisticPreviewTriangle>.offset(of: \.textureSlots2), 176)
+        XCTAssertEqual(MemoryLayout<GPURealisticPreviewTriangle>.offset(of: \.textureFactors), 192)
 
         XCTAssertEqual(MemoryLayout<GPURealisticPreviewBVHNode>.size, 48)
         XCTAssertEqual(MemoryLayout<GPURealisticPreviewBVHNode>.stride, 48)

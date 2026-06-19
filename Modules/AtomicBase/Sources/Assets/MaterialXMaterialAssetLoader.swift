@@ -9,8 +9,9 @@ public enum MaterialXMaterialAssetLoaderError: Error, Equatable, Sendable {
 }
 
 /// Loads a MaterialX (`.mtlx`) document into a textured ``MaterialAsset``. Parses `standard_surface`
-/// inputs and tiled-image nodes (base color, normal, roughness, metallic, AO, ORM, displacement),
-/// resolving texture paths relative to the document; it reads the common subset, not the full spec.
+/// inputs and tiled-image nodes (base color, normal, roughness, metallic, clearcoat, AO, ORM,
+/// displacement), resolving texture paths relative to the document; it reads the common subset,
+/// not the full spec.
 public final class MaterialXMaterialAssetLoader: AssetLoader {
     public let supportedFileExtensions: Set<String>
 
@@ -83,6 +84,8 @@ private struct MaterialXDocument {
         )
         let emissionColor = vectorSurfaceInput(["emission_color", "emissive_color"]) ?? Vector3(0, 0, 0)
         let emissionStrength = scalarSurfaceInput(["emission", "emission_strength"]) ?? 0
+        let clearcoat = scalarSurfaceInput(["coat", "clearcoat"]) ?? 0
+        let clearcoatRoughness = scalarSurfaceInput(["coat_roughness", "clearcoat_roughness"]) ?? 0.1
         let uvTransform = materialUVTransform(
             surfaceInputNames: ["base_color"],
             fallbackTokens: ["basecolor", "base_color", "albedo", "diffuse"]
@@ -95,7 +98,8 @@ private struct MaterialXDocument {
             ambientOcclusion != nil ||
             occlusionRoughnessMetallic != nil ||
             displacement != nil ||
-            emissionStrength > 0 else {
+            emissionStrength > 0 ||
+            clearcoat > 0 else {
             return nil
         }
 
@@ -115,7 +119,9 @@ private struct MaterialXDocument {
             roughness: scalarSurfaceInput(["specular_roughness", "roughness"]),
             metallic: scalarSurfaceInput(["metalness", "metallic"]) ?? 0,
             emissionColor: emissionColor,
-            emissionStrength: emissionStrength
+            emissionStrength: emissionStrength,
+            clearcoat: clearcoat,
+            clearcoatRoughness: clearcoatRoughness
         ))
     }
 

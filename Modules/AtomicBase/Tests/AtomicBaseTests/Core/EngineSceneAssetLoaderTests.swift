@@ -64,6 +64,8 @@ final class AtomicSceneAssetLoaderTests: XCTestCase {
         XCTAssertEqual(descriptor.specularStrength, 0.25, accuracy: 0.001)
         XCTAssertEqual(descriptor.roughness, SurfaceProperties.roughness(fromShininess: 48), accuracy: 0.001)
         XCTAssertEqual(descriptor.metallic, 0, accuracy: 0.001)
+        XCTAssertEqual(descriptor.clearcoat, 0.6, accuracy: 0.001)
+        XCTAssertEqual(descriptor.clearcoatRoughness, 0.18, accuracy: 0.001)
         XCTAssertEqual(descriptor.shininess, 48, accuracy: 0.001)
     }
 
@@ -770,6 +772,8 @@ final class AtomicSceneAssetLoaderTests: XCTestCase {
             "lightingEnabled": false,
             "specularStrength": 0.25,
             "shininess": 48,
+            "clearcoat": 0.6,
+            "clearcoatRoughness": 0.18,
             "cullMode": "none"
           }
         }

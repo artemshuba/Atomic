@@ -674,6 +674,8 @@ private struct SceneMaterialFile: Decodable {
     var specularStrength: Float?
     var emissionColor: Vector3Value?
     var emissionStrength: Float?
+    var clearcoat: Float?
+    var clearcoatRoughness: Float?
     var shininess: Float?
     var roughness: Float?
     var metallic: Float?
@@ -748,6 +750,8 @@ private struct SceneMaterialFile: Decodable {
                     metallic: metallic ?? 0,
                     emissionColor: try emissionColor?.makeVector(path: "\(path).emissionColor") ?? Vector3(0, 0, 0),
                     emissionStrength: emissionStrength ?? 0,
+                    clearcoat: clearcoat ?? 0,
+                    clearcoatRoughness: clearcoatRoughness ?? 0.1,
                     cullMode: materialCullMode
                 )
             )
@@ -777,6 +781,8 @@ private struct SceneMaterialFile: Decodable {
                     metallic: metallic ?? 0,
                     emissionColor: try emissionColor?.makeVector(path: "\(path).emissionColor") ?? Vector3(0, 0, 0),
                     emissionStrength: emissionStrength ?? 0,
+                    clearcoat: clearcoat ?? 0,
+                    clearcoatRoughness: clearcoatRoughness ?? 0.1,
                     cullMode: materialCullMode
                 )
             )

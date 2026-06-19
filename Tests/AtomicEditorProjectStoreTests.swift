@@ -180,11 +180,15 @@ struct AtomicEditorProjectStoreTests {
         var document = try store.loadMaterialDocument(at: created.relativePath, in: project, at: packageURL)
         document.color = [0.3, 0.5, 0.7]
         document.roughness = 0.25
+        document.clearcoat = 0.6
+        document.clearcoatRoughness = 0.18
         try store.saveMaterialDocument(document, at: created.relativePath, in: project, at: packageURL)
 
         let saved = try store.loadMaterialDocument(at: created.relativePath, in: project, at: packageURL)
         #expect(saved.color == [0.3, 0.5, 0.7])
         #expect(saved.roughness == 0.25)
+        #expect(saved.clearcoat == 0.6)
+        #expect(saved.clearcoatRoughness == 0.18)
 
         let duplicated = try store.duplicateAsset(relativePath: created.relativePath, in: project, at: packageURL)
         #expect(duplicated.relativePath == "Materials/Oak 2.amaterial")

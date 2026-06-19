@@ -313,6 +313,9 @@ public final class ModelIOSceneAssetLoader: AssetLoader {
         let roughness = materialScalar(material, semantics: [.roughness]) ?? 0.5
         let metallic = materialScalar(material, semantics: [.metallic]) ?? 0
         let specular = materialScalar(material, semantics: [.specular]) ?? 0.5
+        let clearcoat = materialScalar(material, semantics: [.clearcoat]) ?? 0
+        let clearcoatGloss = materialScalar(material, semantics: [.clearcoatGloss])
+        let clearcoatRoughness = clearcoatGloss.map { max(0, min(1, 1 - $0)) } ?? 0.1
         let importedEmissionColor = materialColor(material, semantic: .emission)
         let emissionColor = importedEmissionColor ?? Vector3(0, 0, 0)
         let emissionStrength: Float = importedEmissionColor == nil ? 0 : 1
@@ -346,7 +349,9 @@ public final class ModelIOSceneAssetLoader: AssetLoader {
                 roughness: roughness,
                 metallic: metallic,
                 emissionColor: emissionColor,
-                emissionStrength: emissionStrength
+                emissionStrength: emissionStrength,
+                clearcoat: clearcoat,
+                clearcoatRoughness: clearcoatRoughness
             ))
         }
 
@@ -358,7 +363,9 @@ public final class ModelIOSceneAssetLoader: AssetLoader {
             roughness: roughness,
             metallic: metallic,
             emissionColor: emissionColor,
-            emissionStrength: emissionStrength
+            emissionStrength: emissionStrength,
+            clearcoat: clearcoat,
+            clearcoatRoughness: clearcoatRoughness
         ))
     }
 

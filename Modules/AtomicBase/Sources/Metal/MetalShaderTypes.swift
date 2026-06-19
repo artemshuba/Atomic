@@ -114,6 +114,8 @@ struct GPURealisticPreviewTriangle {
     var material: SIMD4<Float>
     /// rgb = linear explicit emission color, w = emission strength.
     var emissionColorAndStrength: SIMD4<Float>
+    /// x = clearcoat amount, y = clearcoat roughness, zw = reserved.
+    var clearcoat: SIMD4<Float>
     /// xy = vertex 0 uv, zw = vertex 1 uv.
     var uv0uv1: SIMD4<Float>
     /// xy = vertex 2 uv, z = legacy diffuse texture slot for compatibility, w = reserved.
