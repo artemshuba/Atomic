@@ -960,6 +960,49 @@ static float3 preview_secondary_surface_radiance(PreviewHit hit,
     return color;
 }
 
+static float3 preview_secondary_surface_radiance_metal_rt(PreviewHit hit,
+                                                          float3 viewDirection,
+                                                          constant RealisticPreviewTriangle* triangles,
+                                                          constant uint* instancePrimitiveOffsets,
+                                                          constant uint* primitiveTriangleIndices,
+                                                          instance_acceleration_structure accelerationStructure,
+                                                          constant RealisticPreviewLight* lights,
+                                                          constant RealisticPreviewUniforms& uniforms,
+                                                          array<texture2d<float>, previewMaxMaterialTextures> materialTextures,
+                                                          sampler materialSampler,
+                                                          uint sampleIndex,
+                                                          uint pixelSeed) {
+    bool isEmissive = hit.triangle.material.z > 0.5;
+    bool lightingEnabled = hit.triangle.normalAndLighting.w > 0.5;
+    if (isEmissive || !lightingEnabled) {
+        return preview_base_color(hit, materialTextures, materialSampler);
+    }
+
+    PreviewMaterialSample material = preview_material_sample(hit, materialTextures, materialSampler);
+    float3 color = material.baseColor * max(uniforms.ambient.rgb, float3(0.0)) * material.ambientOcclusion;
+    color += preview_direct_lighting_metal_rt(
+        hit,
+        material.baseColor,
+        material.roughness,
+        material.metallic,
+        material.specularStrength,
+        material.normal,
+        viewDirection,
+        false,
+        triangles,
+        instancePrimitiveOffsets,
+        primitiveTriangleIndices,
+        accelerationStructure,
+        lights,
+        uniforms,
+        materialTextures,
+        materialSampler,
+        sampleIndex,
+        pixelSeed
+    );
+    return color;
+}
+
 // Preview-only glossy reflection approximation. Sample zero remains sharp for immediate feedback;
 // later samples jitter one bounded ray around the mirror direction. This is intentionally cheaper
 // than full GGX VNDF/PDF path sampling, which is tracked separately in the roadmap.
@@ -1063,6 +1106,86 @@ static float3 preview_reflected_specular(PreviewHit hit,
     return reflectedRadiance * fresnel * reflectionWeight;
 }
 
+static float3 preview_reflected_specular_metal_rt(PreviewHit hit,
+                                                  float3 baseColor,
+                                                  float roughness,
+                                                  float metallic,
+                                                  float specularStrength,
+                                                  float ambientOcclusion,
+                                                  float3 surfaceNormal,
+                                                  float3 viewDirection,
+                                                  constant RealisticPreviewTriangle* triangles,
+                                                  constant uint* instancePrimitiveOffsets,
+                                                  constant uint* primitiveTriangleIndices,
+                                                  instance_acceleration_structure accelerationStructure,
+                                                  constant RealisticPreviewLight* lights,
+                                                  constant RealisticPreviewUniforms& uniforms,
+                                                  array<texture2d<float>, previewMaxMaterialTextures> materialTextures,
+                                                  sampler materialSampler,
+                                                  uint sampleIndex,
+                                                  uint pixelSeed) {
+    if (roughness >= 0.98 || (specularStrength <= 0.0 && metallic <= 0.0)) {
+        return float3(0.0);
+    }
+
+    float3 normal = normalize(surfaceNormal);
+    float3 V = normalize(viewDirection);
+    float NdotV = max(dot(normal, V), 0.0);
+    if (NdotV <= 0.0) {
+        return float3(0.0);
+    }
+
+    float resolvedRoughness = clamp(roughness, 0.04, 1.0);
+    float3 mirrorDirection = normalize(reflect(-V, normal));
+    float3 reflectionDirection = preview_sampled_reflection_direction(
+        mirrorDirection,
+        normal,
+        resolvedRoughness,
+        sampleIndex,
+        pixelSeed
+    );
+    if (dot(reflectionDirection, normal) <= 0.0001) {
+        return float3(0.0);
+    }
+
+    float smoothness = max(1.0 - resolvedRoughness, 0.0);
+    float3 F0 = mix(float3(0.08 * specularStrength), baseColor, metallic);
+    float3 fresnel = fresnel_schlick(NdotV, F0);
+    float reflectionWeight = smoothness * smoothness * ambientOcclusion;
+    if (max(max(fresnel.x, fresnel.y), fresnel.z) * reflectionWeight <= 0.0001) {
+        return float3(0.0);
+    }
+
+    uint triangleCount = (uint)round(uniforms.principalPointAndCounts.z);
+    PreviewHit reflectionHit = preview_intersect_scene_metal_rt(
+        hit.position + reflectionDirection * 0.001,
+        reflectionDirection,
+        triangles,
+        triangleCount,
+        instancePrimitiveOffsets,
+        primitiveTriangleIndices,
+        accelerationStructure,
+        INFINITY
+    );
+    float3 reflectedRadiance = reflectionHit.didHit
+        ? preview_secondary_surface_radiance_metal_rt(
+            reflectionHit,
+            -reflectionDirection,
+            triangles,
+            instancePrimitiveOffsets,
+            primitiveTriangleIndices,
+            accelerationStructure,
+            lights,
+            uniforms,
+            materialTextures,
+            materialSampler,
+            sampleIndex,
+            pixelSeed * 73u + 29u
+        )
+        : preview_background(reflectionDirection, uniforms);
+    return reflectedRadiance * fresnel * reflectionWeight;
+}
+
 static float3 preview_indirect_diffuse(PreviewHit hit,
                                        float3 baseColor,
                                        float metallic,
@@ -1113,6 +1236,69 @@ static float3 preview_indirect_diffuse(PreviewHit hit,
             false,
             triangles,
             nodes,
+            lights,
+            uniforms,
+            materialTextures,
+            materialSampler,
+            sampleIndex,
+            pixelSeed * 31u + 17u
+        );
+    float3 diffuseBaseColor = baseColor * (1.0 - metallic);
+    return diffuseBaseColor * bounceDirect * indirectDiffuseBounceIntensity * ambientOcclusion;
+}
+
+static float3 preview_indirect_diffuse_metal_rt(PreviewHit hit,
+                                                float3 baseColor,
+                                                float metallic,
+                                                float ambientOcclusion,
+                                                float3 surfaceNormal,
+                                                constant RealisticPreviewTriangle* triangles,
+                                                constant uint* instancePrimitiveOffsets,
+                                                constant uint* primitiveTriangleIndices,
+                                                instance_acceleration_structure accelerationStructure,
+                                                constant RealisticPreviewLight* lights,
+                                                constant RealisticPreviewUniforms& uniforms,
+                                                array<texture2d<float>, previewMaxMaterialTextures> materialTextures,
+                                                sampler materialSampler,
+                                                uint sampleIndex,
+                                                uint pixelSeed) {
+    constexpr float indirectDiffuseBounceIntensity = 0.35;
+    float3 normal = normalize(surfaceNormal);
+    float3 bounceDirection = preview_cosine_weighted_hemisphere_direction(normal, sampleIndex, pixelSeed);
+    float3 bounceOrigin = hit.position + normal * 0.001;
+    uint triangleCount = (uint)round(uniforms.principalPointAndCounts.z);
+    PreviewHit bounceHit = preview_intersect_scene_metal_rt(
+        bounceOrigin,
+        bounceDirection,
+        triangles,
+        triangleCount,
+        instancePrimitiveOffsets,
+        primitiveTriangleIndices,
+        accelerationStructure,
+        INFINITY
+    );
+    if (!bounceHit.didHit) {
+        return float3(0.0);
+    }
+
+    PreviewMaterialSample bounceMaterial = preview_material_sample(bounceHit, materialTextures, materialSampler);
+    bool bounceIsEmissive = bounceHit.triangle.material.z > 0.5;
+    bool bounceLightingEnabled = bounceHit.triangle.normalAndLighting.w > 0.5;
+    float3 bounceDirect = bounceIsEmissive || !bounceLightingEnabled
+        ? bounceMaterial.baseColor
+        : preview_direct_lighting_metal_rt(
+            bounceHit,
+            bounceMaterial.baseColor,
+            bounceMaterial.roughness,
+            bounceMaterial.metallic,
+            bounceMaterial.specularStrength,
+            bounceMaterial.normal,
+            -bounceDirection,
+            false,
+            triangles,
+            instancePrimitiveOffsets,
+            primitiveTriangleIndices,
+            accelerationStructure,
             lights,
             uniforms,
             materialTextures,
@@ -1245,14 +1431,16 @@ static float3 preview_shade_metal_rt(PreviewHit hit,
         sampleIndex,
         pixelSeed
     );
-    color += preview_indirect_diffuse(
+    color += preview_indirect_diffuse_metal_rt(
         hit,
         baseColor,
         metallic,
         material.ambientOcclusion,
         material.normal,
         triangles,
-        nodes,
+        instancePrimitiveOffsets,
+        primitiveTriangleIndices,
+        accelerationStructure,
         lights,
         uniforms,
         materialTextures,
@@ -1260,7 +1448,7 @@ static float3 preview_shade_metal_rt(PreviewHit hit,
         sampleIndex,
         pixelSeed
     );
-    color += preview_reflected_specular(
+    color += preview_reflected_specular_metal_rt(
         hit,
         baseColor,
         roughness,
@@ -1270,7 +1458,9 @@ static float3 preview_shade_metal_rt(PreviewHit hit,
         material.normal,
         viewDirection,
         triangles,
-        nodes,
+        instancePrimitiveOffsets,
+        primitiveTriangleIndices,
+        accelerationStructure,
         lights,
         uniforms,
         materialTextures,
@@ -1438,8 +1628,8 @@ kernel void realistic_preview_first_hit(texture2d<float, access::read> previousA
     attributes.write(float4(hitNormal, hitDistance), tid);
 }
 
-// Metal RT primary traversal path. It resolves camera hits and primary direct-light visibility
-// through the TLAS, while secondary reflection/bounce visibility still uses the GPU BVH path.
+// Metal RT traversal path. It resolves camera hits, direct-light visibility, reflected specular
+// rays, and the one diffuse bounce through the TLAS.
 kernel void realistic_preview_metal_rt_first_hit(texture2d<float, access::read> previousAccumulation [[texture(0)]],
                                                  texture2d<float, access::write> nextAccumulation [[texture(1)]],
                                                  texture2d<float, access::write> attributes [[texture(2)]],
