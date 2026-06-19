@@ -35,6 +35,7 @@ final class MetalRealisticPreviewTextureAtlas {
     private var texture: MTLTexture?
     private var regionsBuffer: MTLBuffer?
     private var regionCount = 0
+    private(set) var rebuildCount = 0
 
     init(device: MTLDevice) {
         self.device = device
@@ -49,6 +50,7 @@ final class MetalRealisticPreviewTextureAtlas {
         texture = nil
         regionsBuffer = nil
         regionCount = 0
+        rebuildCount = 0
     }
 
     func frame(for references: [TextureReference]) -> MetalRealisticPreviewTextureAtlasFrame? {
@@ -65,6 +67,7 @@ final class MetalRealisticPreviewTextureAtlas {
     }
 
     private func rebuild(for references: [TextureReference]) {
+        rebuildCount += 1
         referencesKey = references
         regionCount = references.count
 

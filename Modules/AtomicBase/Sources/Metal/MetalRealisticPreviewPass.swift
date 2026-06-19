@@ -81,6 +81,7 @@ final class MetalRealisticPreviewPass {
     }
 
     var configuredMaximumDimension: Int { maximumDimension }
+    var materialTextureAtlasRebuildCount: Int { materialTextureAtlas.rebuildCount }
 
     func configure(library: MTLLibrary) throws {
         pipeline = try MetalPipelineFactory.makeComputePipelineState(
@@ -460,7 +461,6 @@ final class MetalRealisticPreviewPass {
         )
         triangleCount = gpuAcceleration.triangleCount
         textureReferences = gpuAcceleration.textureReferences
-        materialTextureAtlas.reset()
         triangleBufferKey = triangleKey
         triangleBuffer = makeBuffer(from: gpuAcceleration.triangles.isEmpty ? [GPURealisticPreviewTriangle.empty] : gpuAcceleration.triangles)
     }

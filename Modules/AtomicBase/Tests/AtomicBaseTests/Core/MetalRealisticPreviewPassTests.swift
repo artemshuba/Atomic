@@ -386,6 +386,72 @@ final class MetalRealisticPreviewPassTests: XCTestCase {
         XCTAssertLessThan(center.z, 0.08)
     }
 
+    @MainActor
+    func testMaterialScalarChangesReuseRealisticPreviewTextureAtlas() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            throw XCTSkip("Metal device unavailable")
+        }
+        let library = try makeAtomicBaseLibrary(device: device)
+        let queue = try XCTUnwrap(device.makeCommandQueue())
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("AtomicTextureAtlasReuseTests", isDirectory: true)
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let textureURL = directory.appendingPathComponent("material.png")
+        try writeRGBA8PNG(
+            to: textureURL,
+            width: 2,
+            height: 2,
+            pixels: [
+                255, 128, 32, 255, 255, 128, 32, 255,
+                255, 128, 32, 255, 255, 128, 32, 255
+            ]
+        )
+
+        let textureReference = TextureReference.file(textureURL, colorEncoding: .linear)
+        let scene = Scene(environment: SceneEnvironment(background: .color(Vector3(0, 0, 0), colorEncoding: .linear)))
+        let cameraNode = scene.addCamera(position: Vector3(0, 0, 5), lookAt: Vector3(0, 0, 0), fov: 45, far: 20)
+        let camera = try XCTUnwrap(cameraNode.getComponent(CameraComponent.self))
+        let material = TextureMaterial(diffuse: textureReference, lightingEnabled: false, roughness: 0.2)
+        let mesh = Mesh(vertices: [
+            Vertex(position: Vector3(-1, -1, 0), color: Vector3(1, 1, 1), uv: Vector2(0, 0)),
+            Vertex(position: Vector3(1, -1, 0), color: Vector3(1, 1, 1), uv: Vector2(1, 0)),
+            Vertex(position: Vector3(0, 1, 0), color: Vector3(1, 1, 1), uv: Vector2(0.5, 1))
+        ])
+        scene.addMesh(name: "Textured", mesh: mesh, material: material)
+
+        let pass = MetalRealisticPreviewPass(device: device, maximumDimension: 16, frameSlotCount: 1)
+        try pass.configure(library: library)
+        let resourceCache = MetalResourceCache(device: device)
+        let firstSnapshot = SceneRenderSnapshot.make(scene: scene, camera: camera)
+        try renderPreviewFrame(
+            pass: pass,
+            snapshot: firstSnapshot,
+            queue: queue,
+            resourceCache: resourceCache
+        )
+        XCTAssertEqual(pass.materialTextureAtlasRebuildCount, 1)
+
+        material.roughness = 0.85
+        let secondSnapshot = SceneRenderSnapshot.make(scene: scene, camera: camera)
+        XCTAssertNotEqual(
+            RealisticPreviewAccelerationKey(snapshot: firstSnapshot),
+            RealisticPreviewAccelerationKey(snapshot: secondSnapshot)
+        )
+        XCTAssertEqual(
+            MetalRealisticPreviewPass.packAccelerationStructure(from: secondSnapshot).textureReferences,
+            [textureReference]
+        )
+
+        try renderPreviewFrame(
+            pass: pass,
+            snapshot: secondSnapshot,
+            queue: queue,
+            resourceCache: resourceCache
+        )
+        XCTAssertEqual(pass.materialTextureAtlasRebuildCount, 1)
+    }
+
     func testRealisticPreviewShaderUsesTextureAtlasInsteadOfStaticTextureArray() throws {
         let sourceURL = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent()
@@ -621,6 +687,35 @@ final class MetalRealisticPreviewPassTests: XCTestCase {
             width: resolvedFrame.width,
             height: resolvedFrame.height
         )
+    }
+
+    @MainActor
+    private func renderPreviewFrame(
+        pass: MetalRealisticPreviewPass,
+        snapshot: SceneRenderSnapshot,
+        queue: MTLCommandQueue,
+        resourceCache: MetalResourceCache,
+        width: Int = 16,
+        height: Int = 16
+    ) throws {
+        let commandBuffer = try XCTUnwrap(queue.makeCommandBuffer())
+        var stats = RendererStats()
+        let frame = pass.render(
+            snapshot: snapshot,
+            requestedWidth: width,
+            requestedHeight: height,
+            exposure: 0,
+            toneMappingMode: .none,
+            frameSlot: 0,
+            commandBuffer: commandBuffer,
+            resourceCache: resourceCache,
+            stats: &stats
+        )
+        XCTAssertNotNil(frame)
+        commandBuffer.commit()
+        commandBuffer.waitUntilCompleted()
+        XCTAssertEqual(commandBuffer.status, .completed)
+        XCTAssertNil(commandBuffer.error)
     }
 
     private func makeAtomicBaseLibrary(device: MTLDevice) throws -> MTLLibrary {
