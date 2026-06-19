@@ -62,8 +62,9 @@ public enum RealisticPreviewBackendKind: String, Codable, CaseIterable, Sendable
 /// Presentation scaler requested for realistic-preview output.
 ///
 /// `.native` keeps the current fullscreen presentation path. `.spatial` asks the Metal backend
-/// to spatially upscale the low-resolution progressive/RT texture when a supported GPU scaler is
-/// available, falling back to native presentation without changing scene semantics.
+/// to spatially upscale the low-resolution progressive/RT texture when the current runtime
+/// supports Atomic's preview inputs, falling back to native presentation without changing scene
+/// semantics.
 public enum RendererUpscalerMode: String, Codable, CaseIterable, Sendable, Equatable {
     case native
     case spatial

@@ -60,6 +60,9 @@ final class MetalSpatialUpscaler {
         ) else {
             return nil
         }
+        guard Self.canEncodeCurrentPreviewSpatialUpscale else {
+            return nil
+        }
 
         #if canImport(MetalFX)
         guard MTLFXSpatialScalerDescriptor.supportsDevice(device),
@@ -108,6 +111,14 @@ final class MetalSpatialUpscaler {
         }
 
         return outputWidth > sourceWidth || outputHeight > sourceHeight
+    }
+
+    static var canEncodeCurrentPreviewSpatialUpscale: Bool {
+        // The current macOS 27 MetalFX runtime asserts inside spatial encode unless a
+        // motion texture is present, but Atomic's spatial preview path has no motion
+        // vectors yet. Treat MetalFX spatial as unavailable and fall back to native
+        // presentation until the renderer exports the temporal/motion-vector inputs.
+        false
     }
 
     #if canImport(MetalFX)

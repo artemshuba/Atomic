@@ -64,4 +64,30 @@ final class MetalRealisticPreviewCoordinatorTests: XCTestCase {
             outputHeight: 360
         ))
     }
+
+    func testSpatialUpscalerSkipsUnsafeMetalFXEncodeUntilMotionVectorsExist() {
+        XCTAssertFalse(MetalSpatialUpscaler.canEncodeCurrentPreviewSpatialUpscale)
+        XCTAssertTrue(MetalSpatialUpscaler.shouldAttempt(
+            mode: .spatial,
+            sourceWidth: 320,
+            sourceHeight: 180,
+            outputWidth: 640,
+            outputHeight: 360
+        ))
+    }
+
+    func testSpatialUpscalerGuardStaysBeforeMetalFXEncode() throws {
+        let sourceURL = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent("Sources/Metal/MetalSpatialUpscaler.swift")
+        let source = try String(contentsOf: sourceURL, encoding: .utf8)
+
+        let guardRange = try XCTUnwrap(source.range(of: "guard Self.canEncodeCurrentPreviewSpatialUpscale"))
+        let encodeRange = try XCTUnwrap(source.range(of: "scaler.encode(commandBuffer: commandBuffer)"))
+
+        XCTAssertLessThan(guardRange.lowerBound, encodeRange.lowerBound)
+    }
 }
