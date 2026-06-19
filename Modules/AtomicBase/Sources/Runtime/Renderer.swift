@@ -55,6 +55,16 @@ public enum RealisticPreviewBackendKind: String, Codable, CaseIterable, Sendable
     case metalRT
 }
 
+/// Presentation scaler requested for realistic-preview output.
+///
+/// `.native` keeps the current fullscreen presentation path. `.spatial` asks the Metal backend
+/// to spatially upscale the low-resolution progressive/RT texture when a supported GPU scaler is
+/// available, falling back to native presentation without changing scene semantics.
+public enum RendererUpscalerMode: String, Codable, CaseIterable, Sendable, Equatable {
+    case native
+    case spatial
+}
+
 public struct RendererRealisticPreviewSettings: Equatable, Sendable {
     public static let maximumMaterialTextureBindings = 96
 
@@ -62,22 +72,27 @@ public struct RendererRealisticPreviewSettings: Equatable, Sendable {
     public var denoiseStrength: Float
     /// Upper bound for material textures bound to the realistic-preview shader table.
     public var materialTextureBindingLimit: Int
+    /// Presentation upscaler for the realistic-preview result.
+    public var upscalerMode: RendererUpscalerMode
 
     public init(
         denoiseStrength: Float = 1,
-        materialTextureBindingLimit: Int = RendererRealisticPreviewSettings.maximumMaterialTextureBindings
+        materialTextureBindingLimit: Int = RendererRealisticPreviewSettings.maximumMaterialTextureBindings,
+        upscalerMode: RendererUpscalerMode = .native
     ) {
         self.denoiseStrength = min(max(denoiseStrength, 0), 1)
         self.materialTextureBindingLimit = min(
             max(materialTextureBindingLimit, 1),
             RendererRealisticPreviewSettings.maximumMaterialTextureBindings
         )
+        self.upscalerMode = upscalerMode
     }
 
     public func sanitized() -> RendererRealisticPreviewSettings {
         RendererRealisticPreviewSettings(
             denoiseStrength: denoiseStrength,
-            materialTextureBindingLimit: materialTextureBindingLimit
+            materialTextureBindingLimit: materialTextureBindingLimit,
+            upscalerMode: upscalerMode
         )
     }
 }
@@ -680,6 +695,7 @@ public protocol Renderer: AnyObject {
     var renderMode: RendererMode { get set }
     var realisticPreviewBackend: RealisticPreviewBackendKind { get set }
     var realisticPreviewMaximumDimension: Int { get set }
+    var realisticPreviewSettings: RendererRealisticPreviewSettings { get set }
     var debugViewMode: RendererDebugViewMode { get set }
     var qualityPreset: RendererQualityPreset? { get set }
     var exposure: Float { get set }
@@ -733,6 +749,11 @@ public extension Renderer {
 
     var realisticPreviewMaximumDimension: Int {
         get { 720 }
+        set {}
+    }
+
+    var realisticPreviewSettings: RendererRealisticPreviewSettings {
+        get { RendererRealisticPreviewSettings() }
         set {}
     }
 

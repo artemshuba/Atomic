@@ -9,6 +9,7 @@ final class RendererStatsTests: XCTestCase {
         XCTAssertEqual(configuration.colorPixelFormat, .bgra8Unorm_srgb)
         XCTAssertEqual(configuration.renderMode, .realtime)
         XCTAssertEqual(configuration.realisticPreviewBackend, .automatic)
+        XCTAssertEqual(configuration.realisticPreviewSettings.upscalerMode, .native)
         XCTAssertEqual(configuration.debugViewMode, .shaded)
         XCTAssertNil(configuration.qualityPreset)
         XCTAssertEqual(configuration.exposure, 0)
@@ -165,7 +166,8 @@ final class RendererStatsTests: XCTestCase {
     func testRealisticPreviewSettingsSanitizeValues() {
         let low = RendererRealisticPreviewSettings(
             denoiseStrength: -1,
-            materialTextureBindingLimit: 0
+            materialTextureBindingLimit: 0,
+            upscalerMode: .spatial
         )
         let high = RendererRealisticPreviewSettings(
             denoiseStrength: 2,
@@ -174,8 +176,10 @@ final class RendererStatsTests: XCTestCase {
 
         XCTAssertEqual(low.denoiseStrength, 0)
         XCTAssertEqual(low.materialTextureBindingLimit, 1)
+        XCTAssertEqual(low.upscalerMode, .spatial)
         XCTAssertEqual(high.denoiseStrength, 1)
         XCTAssertEqual(high.materialTextureBindingLimit, RendererRealisticPreviewSettings.maximumMaterialTextureBindings)
+        XCTAssertEqual(high.upscalerMode, .native)
     }
 
     func testRendererQualityPresetsExposeStableShadowSettings() {
@@ -200,6 +204,9 @@ final class RendererStatsTests: XCTestCase {
         XCTAssertEqual(RendererQualityPreset.performance.settings.realisticPreviewSettings.denoiseStrength, 1, accuracy: 0.000001)
         XCTAssertEqual(RendererQualityPreset.balanced.settings.realisticPreviewSettings.denoiseStrength, 0.85, accuracy: 0.000001)
         XCTAssertEqual(RendererQualityPreset.quality.settings.realisticPreviewSettings.denoiseStrength, 0.55, accuracy: 0.000001)
+        XCTAssertEqual(RendererQualityPreset.performance.settings.realisticPreviewSettings.upscalerMode, .native)
+        XCTAssertEqual(RendererQualityPreset.balanced.settings.realisticPreviewSettings.upscalerMode, .native)
+        XCTAssertEqual(RendererQualityPreset.quality.settings.realisticPreviewSettings.upscalerMode, .native)
     }
 
     func testRendererModeKeepsStableRawValues() {
@@ -212,6 +219,11 @@ final class RendererStatsTests: XCTestCase {
         XCTAssertEqual(RealisticPreviewBackendKind.cpuBVH.rawValue, "cpuBVH")
         XCTAssertEqual(RealisticPreviewBackendKind.gpuCompute.rawValue, "gpuCompute")
         XCTAssertEqual(RealisticPreviewBackendKind.metalRT.rawValue, "metalRT")
+    }
+
+    func testRendererUpscalerModeKeepsStableRawValues() {
+        XCTAssertEqual(RendererUpscalerMode.native.rawValue, "native")
+        XCTAssertEqual(RendererUpscalerMode.spatial.rawValue, "spatial")
     }
 
     func testRendererDebugViewModesKeepShaderRawValues() {

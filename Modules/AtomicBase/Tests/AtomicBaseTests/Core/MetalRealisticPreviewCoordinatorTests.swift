@@ -33,4 +33,35 @@ final class MetalRealisticPreviewCoordinatorTests: XCTestCase {
         coordinator.setMaximumDimension(1)
         XCTAssertEqual(coordinator.configuredMaximumDimension, 32)
     }
+
+    func testSpatialUpscalerPolicyOnlyAttemptsActualUpscaling() {
+        XCTAssertFalse(MetalSpatialUpscaler.shouldAttempt(
+            mode: .native,
+            sourceWidth: 320,
+            sourceHeight: 180,
+            outputWidth: 640,
+            outputHeight: 360
+        ))
+        XCTAssertFalse(MetalSpatialUpscaler.shouldAttempt(
+            mode: .spatial,
+            sourceWidth: 640,
+            sourceHeight: 360,
+            outputWidth: 640,
+            outputHeight: 360
+        ))
+        XCTAssertFalse(MetalSpatialUpscaler.shouldAttempt(
+            mode: .spatial,
+            sourceWidth: 640,
+            sourceHeight: 360,
+            outputWidth: 320,
+            outputHeight: 180
+        ))
+        XCTAssertTrue(MetalSpatialUpscaler.shouldAttempt(
+            mode: .spatial,
+            sourceWidth: 320,
+            sourceHeight: 180,
+            outputWidth: 640,
+            outputHeight: 360
+        ))
+    }
 }

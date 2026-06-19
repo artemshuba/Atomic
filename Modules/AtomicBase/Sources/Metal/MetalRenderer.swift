@@ -137,6 +137,7 @@ public final class MetalRenderer: @MainActor Renderer {
     private var environmentSourceURL: URL?
     private var environmentSourceTextureIdentifier: ObjectIdentifier?
     private let realisticPreviewCoordinator: MetalRealisticPreviewCoordinator
+    private let spatialUpscaler: MetalSpatialUpscaler
     private var frameTiming = MetalFrameTiming()
     private let gpuFrameTime = MetalGPUFrameTimeStore()
     
@@ -184,6 +185,7 @@ public final class MetalRenderer: @MainActor Renderer {
             frameSlotCount: Self.maxFramesInFlight,
             qualitySettings: self.realisticPreviewSettings
         )
+        self.spatialUpscaler = MetalSpatialUpscaler(device: device)
     }
 
     public func setEnvironmentTexture(_ texture: MTLTexture?, sourceURL: URL?) {
@@ -282,6 +284,7 @@ public final class MetalRenderer: @MainActor Renderer {
     public func clearResourceCache() {
         resourceCache.clear()
         realisticPreviewCoordinator.reset()
+        spatialUpscaler.reset()
         selectionWirePass.clearCache()
         stats.meshBufferCacheCount = 0
         stats.meshBufferMemoryByteCount = 0
@@ -688,9 +691,9 @@ public final class MetalRenderer: @MainActor Renderer {
             cpuPreviewFrame = nil
         }
 
-        let sourceTexture: MTLTexture?
-        let sourceWidth: Int
-        let sourceHeight: Int
+        var sourceTexture: MTLTexture?
+        var sourceWidth: Int
+        var sourceHeight: Int
         if let gpuPreviewFrame {
             sourceTexture = gpuPreviewFrame.texture
             sourceWidth = gpuPreviewFrame.width
@@ -704,6 +707,21 @@ public final class MetalRenderer: @MainActor Renderer {
             sourceTexture = nil
             sourceWidth = 1
             sourceHeight = 1
+        }
+
+        if let texture = sourceTexture,
+           let upscaledFrame = spatialUpscaler.encodeSpatialUpscale(
+               sourceTexture: texture,
+               sourceWidth: sourceWidth,
+               sourceHeight: sourceHeight,
+               outputWidth: requestedWidth,
+               outputHeight: requestedHeight,
+               mode: realisticPreviewSettings.upscalerMode,
+               commandBuffer: cmd
+           ) {
+            sourceTexture = upscaledFrame.texture
+            sourceWidth = upscaledFrame.width
+            sourceHeight = upscaledFrame.height
         }
 
         let descriptor = MTLRenderPassDescriptor()
