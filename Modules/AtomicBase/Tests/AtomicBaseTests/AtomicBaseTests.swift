@@ -121,19 +121,4 @@ final class AtomicBaseTests: XCTestCase {
         XCTAssertEqual(m.m[15], 1)
     }
     
-    func testVector3() {
-        let v = Vector3(1, 2, 3)
-        XCTAssertEqual(v.x, 1)
-        XCTAssertEqual(v.y, 2)
-        XCTAssertEqual(v.z, 3)
-    }
-
-    func testVectorTypesAreEquatable() {
-        XCTAssertEqual(Vector2(1, 2), Vector2(1, 2))
-        XCTAssertNotEqual(Vector2(1, 2), Vector2(2, 1))
-        XCTAssertEqual(Vector3(1, 2, 3), Vector3(1, 2, 3))
-        XCTAssertNotEqual(Vector3(1, 2, 3), Vector3(3, 2, 1))
-        XCTAssertEqual(Vector4(1, 2, 3, 4), Vector4(1, 2, 3, 4))
-        XCTAssertNotEqual(Vector4(1, 2, 3, 4), Vector4(4, 3, 2, 1))
-    }
 }

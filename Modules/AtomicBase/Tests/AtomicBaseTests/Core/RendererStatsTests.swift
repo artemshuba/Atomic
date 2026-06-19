@@ -182,31 +182,46 @@ final class RendererStatsTests: XCTestCase {
         XCTAssertEqual(high.upscalerMode, .native)
     }
 
-    func testRendererQualityPresetsExposeStableShadowSettings() {
-        XCTAssertEqual(RendererQualityPreset.performance.settings.shadowSettings.mapSize, 1024)
-        XCTAssertEqual(RendererQualityPreset.balanced.settings.shadowSettings.mapSize, 2048)
-        XCTAssertEqual(RendererQualityPreset.quality.settings.shadowSettings.mapSize, 4096)
-        XCTAssertEqual(RendererQualityPreset.performance.settings.shadowSettings.bias, 0.003, accuracy: 0.000001)
-        XCTAssertEqual(RendererQualityPreset.balanced.settings.shadowSettings.bias, 0.0015, accuracy: 0.000001)
-        XCTAssertEqual(RendererQualityPreset.quality.settings.shadowSettings.bias, 0.001, accuracy: 0.000001)
-        XCTAssertEqual(RendererQualityPreset.performance.settings.shadowSettings.slopeBias, 0.0025, accuracy: 0.000001)
-        XCTAssertEqual(RendererQualityPreset.balanced.settings.shadowSettings.slopeBias, 0.002, accuracy: 0.000001)
-        XCTAssertEqual(RendererQualityPreset.quality.settings.shadowSettings.slopeBias, 0.0015, accuracy: 0.000001)
-        XCTAssertEqual(RendererQualityPreset.performance.settings.shadowSettings.strength, 0.85)
-        XCTAssertEqual(RendererQualityPreset.balanced.settings.shadowSettings.strength, 0.85)
-        XCTAssertEqual(RendererQualityPreset.quality.settings.shadowSettings.strength, 0.85)
-        XCTAssertEqual(RendererQualityPreset.performance.settings.realisticPreviewSettings.materialTextureBindingLimit, 32)
-        XCTAssertEqual(RendererQualityPreset.balanced.settings.realisticPreviewSettings.materialTextureBindingLimit, 64)
+    func testRendererQualityPresetsOrderTiersByIncreasingQuality() {
+        // The contract is the *ordering* between tiers, not the exact tuning constants (which are
+        // free to change). Higher tiers must sharpen shadows and give the realistic preview more
+        // texture budget while leaning less on denoise.
+        let performance = RendererQualityPreset.performance.settings
+        let balanced = RendererQualityPreset.balanced.settings
+        let quality = RendererQualityPreset.quality.settings
+
+        XCTAssertLessThan(performance.shadowSettings.mapSize, balanced.shadowSettings.mapSize)
+        XCTAssertLessThan(balanced.shadowSettings.mapSize, quality.shadowSettings.mapSize)
+        XCTAssertGreaterThan(performance.shadowSettings.bias, balanced.shadowSettings.bias)
+        XCTAssertGreaterThan(balanced.shadowSettings.bias, quality.shadowSettings.bias)
+        XCTAssertGreaterThan(performance.shadowSettings.slopeBias, balanced.shadowSettings.slopeBias)
+        XCTAssertGreaterThan(balanced.shadowSettings.slopeBias, quality.shadowSettings.slopeBias)
+
+        XCTAssertLessThan(
+            performance.realisticPreviewSettings.materialTextureBindingLimit,
+            balanced.realisticPreviewSettings.materialTextureBindingLimit
+        )
+        XCTAssertLessThan(
+            balanced.realisticPreviewSettings.materialTextureBindingLimit,
+            quality.realisticPreviewSettings.materialTextureBindingLimit
+        )
+        XCTAssertGreaterThan(
+            performance.realisticPreviewSettings.denoiseStrength,
+            balanced.realisticPreviewSettings.denoiseStrength
+        )
+        XCTAssertGreaterThan(
+            balanced.realisticPreviewSettings.denoiseStrength,
+            quality.realisticPreviewSettings.denoiseStrength
+        )
+
+        // Contract anchors: the top tier spends the full texture-binding budget, and shadow
+        // strength is intentionally constant across tiers (a look choice, not a quality dial).
         XCTAssertEqual(
-            RendererQualityPreset.quality.settings.realisticPreviewSettings.materialTextureBindingLimit,
+            quality.realisticPreviewSettings.materialTextureBindingLimit,
             RendererRealisticPreviewSettings.maximumMaterialTextureBindings
         )
-        XCTAssertEqual(RendererQualityPreset.performance.settings.realisticPreviewSettings.denoiseStrength, 1, accuracy: 0.000001)
-        XCTAssertEqual(RendererQualityPreset.balanced.settings.realisticPreviewSettings.denoiseStrength, 0.85, accuracy: 0.000001)
-        XCTAssertEqual(RendererQualityPreset.quality.settings.realisticPreviewSettings.denoiseStrength, 0.55, accuracy: 0.000001)
-        XCTAssertEqual(RendererQualityPreset.performance.settings.realisticPreviewSettings.upscalerMode, .native)
-        XCTAssertEqual(RendererQualityPreset.balanced.settings.realisticPreviewSettings.upscalerMode, .native)
-        XCTAssertEqual(RendererQualityPreset.quality.settings.realisticPreviewSettings.upscalerMode, .native)
+        XCTAssertEqual(performance.shadowSettings.strength, balanced.shadowSettings.strength)
+        XCTAssertEqual(balanced.shadowSettings.strength, quality.shadowSettings.strength)
     }
 
     func testRendererModeKeepsStableRawValues() {

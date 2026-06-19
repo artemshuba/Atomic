@@ -69,10 +69,12 @@ final class CameraFoundationTests: XCTestCase {
     func testCameraComponentProjectionSanitizesInvalidInput() {
         let camera = CameraComponent(fov: -1, near: -5, far: 0, aspect: 0)
 
-        XCTAssertGreaterThan(camera.fieldOfViewYRadians, 0)
-        XCTAssertGreaterThan(camera.near, 0)
-        XCTAssertGreaterThan(camera.far, camera.near)
-        XCTAssertGreaterThan(camera.aspect, 0)
+        // Invalid input is clamped to the documented defaults — assert the exact values, not just
+        // "something positive".
+        XCTAssertEqual(camera.fieldOfViewYRadians, CameraProjection.defaultFieldOfViewYDegrees * .pi / 180, accuracy: 0.0001)
+        XCTAssertEqual(camera.near, CameraProjection.defaultNearClip, accuracy: 0.0001)
+        XCTAssertEqual(camera.far, CameraProjection.defaultFarClip, accuracy: 0.0001)
+        XCTAssertEqual(camera.aspect, CameraProjection.defaultAspectRatio, accuracy: 0.0001)
     }
 
     @MainActor

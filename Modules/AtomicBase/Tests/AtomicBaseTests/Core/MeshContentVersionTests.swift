@@ -11,8 +11,11 @@ final class MeshContentVersionTests: XCTestCase {
         mesh.vertices = Primitives.cube(size: 2).vertices
 
         XCTAssertGreaterThan(mesh.contentVersion, initialVersion)
-        XCTAssertNotNil(mesh.bounds)
-        XCTAssertNotEqual(mesh.bounds?.max.x, initialBounds?.max.x)
+        // Bounds must refresh to the new geometry's actual extent, not merely "change".
+        // cube(size: 2) has half-extent 1.0; the original cube(size: 1) had 0.5.
+        XCTAssertNotEqual(initialBounds?.max.x, 1.0)
+        XCTAssertEqual(mesh.bounds?.max.x, 1.0)
+        XCTAssertEqual(mesh.bounds?.min.x, -1.0)
     }
 
     func testIndexMutationBumpsContentVersion() {

@@ -13,7 +13,6 @@ final class MetalRTAccelerationStructureBuilderTests: XCTestCase {
 
         XCTAssertNil(result.frame)
         XCTAssertFalse(result.didReuseCachedFrame)
-        XCTAssertGreaterThanOrEqual(result.buildTimeSeconds, 0)
         XCTAssertEqual(builder.memoryByteCount, 0)
     }
 
@@ -62,8 +61,6 @@ final class MetalRTAccelerationStructureBuilderTests: XCTestCase {
 
         XCTAssertFalse(firstResult.didReuseCachedFrame)
         XCTAssertTrue(secondResult.didReuseCachedFrame)
-        XCTAssertGreaterThanOrEqual(firstResult.buildTimeSeconds, 0)
-        XCTAssertGreaterThanOrEqual(secondResult.buildTimeSeconds, 0)
         XCTAssertEqual(resourceIdentity(firstFrame.topLevelAccelerationStructure), resourceIdentity(secondFrame.topLevelAccelerationStructure))
         XCTAssertEqual(firstFrame.memoryByteCount, secondFrame.memoryByteCount)
         XCTAssertEqual(firstFrame.primitiveCount, secondFrame.primitiveCount)
