@@ -88,6 +88,19 @@ final class RenderAccelerationStructureTests: XCTestCase {
         XCTAssertFalse(previewSource.contains("accelerationStructure.intersect(ray, tMin: shadowBias, tMax: tMax)"))
     }
 
+    func testCPUPreviewDirectLightingUsesPBRDiffuseBRDFSourceGuard() throws {
+        let sourceURL = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent("Sources/Rendering/FirstHitPreviewRenderer.swift")
+        let source = try String(contentsOf: sourceURL, encoding: .utf8)
+
+        XCTAssertTrue(source.contains("fresnelSchlick(cosTheta: hDotV, f0: f0)"))
+        XCTAssertTrue(source.contains("componentMultiply(diffuseWeight, material.baseColor) / Float.pi"))
+    }
+
     @MainActor
     func testFirstHitPreviewRendererProducesVisibleHitPixels() throws {
         let scene = Scene(environment: SceneEnvironment(background: .color(Vector3(0, 0, 0), colorEncoding: .linear)))
@@ -104,6 +117,50 @@ final class RenderAccelerationStructureTests: XCTestCase {
         XCTAssertEqual(image.height, 64)
         XCTAssertGreaterThan(image.rgba8Pixels[center], image.rgba8Pixels[center + 1])
         XCTAssertGreaterThan(image.rgba8Pixels[center], image.rgba8Pixels[center + 2])
+    }
+
+    @MainActor
+    func testFirstHitPreviewRendererPublishesHitAttributes() throws {
+        let scene = Scene(environment: SceneEnvironment(background: .color(Vector3(0, 0, 0), colorEncoding: .linear)))
+        let cameraNode = scene.addCamera(position: Vector3(0, 0, 5), lookAt: Vector3(0, 0, 0), fov: 60, far: 20)
+        let camera = try XCTUnwrap(cameraNode.getComponent(CameraComponent.self))
+        scene.addLight(type: .directional, color: Vector3(1, 1, 1), intensity: 1, rotation: Vector3(-0.4, 0, 0))
+        scene.addMesh(name: "Cube", mesh: Primitives.cube(size: 2), material: BasicMaterial(color: Vector3(1, 0, 0)))
+
+        let snapshot = SceneRenderSnapshot.make(scene: scene, camera: camera)
+        let frame = FirstHitPreviewRenderer(maximumDimension: 64).renderFrame(
+            snapshot: snapshot,
+            accelerationStructure: RenderAccelerationStructure(snapshot: snapshot),
+            requestedWidth: 64,
+            requestedHeight: 64
+        )
+        let centerIndex = (frame.image.height / 2) * frame.image.width + (frame.image.width / 2)
+        let centerAttributes = frame.attributes[centerIndex]
+
+        XCTAssertEqual(frame.attributes.count, frame.image.width * frame.image.height)
+        XCTAssertGreaterThan(centerAttributes.hitDistance, 0)
+        XCTAssertGreaterThan(centerAttributes.normal.length(), 0.9)
+        XCTAssertLessThan(centerAttributes.normal.length(), 1.1)
+    }
+
+    @MainActor
+    func testCPUTextureSamplerUsesBilinearFiltering() throws {
+        let textureURL = try makeHorizontalTexture(left: 0, right: 255)
+        let scene = Scene(environment: SceneEnvironment(background: .color(Vector3(0, 0, 0), colorEncoding: .linear)))
+        let cameraNode = scene.addCamera(position: Vector3(0, 3, 4), lookAt: .zero, fov: 45, far: 20)
+        let camera = try XCTUnwrap(cameraNode.getComponent(CameraComponent.self))
+        scene.addMesh(
+            name: "Textured Floor",
+            mesh: Primitives.plane(width: 4, depth: 4),
+            material: TextureMaterial(diffuse: .file(textureURL, colorEncoding: .linear))
+        )
+        let snapshot = SceneRenderSnapshot.make(scene: scene, camera: camera)
+        let sampler = CPUTextureSampler(snapshot: snapshot)
+        let sample = try XCTUnwrap(sampler.sample(reference: .file(textureURL, colorEncoding: .linear), uv: Vector2(0.5, 0.5)))
+
+        XCTAssertEqual(sample.x, 0.5, accuracy: 0.02)
+        XCTAssertEqual(sample.y, 0.5, accuracy: 0.02)
+        XCTAssertEqual(sample.z, 0.5, accuracy: 0.02)
     }
 
     @MainActor
@@ -760,6 +817,34 @@ final class RenderAccelerationStructureTests: XCTestCase {
             bitsPerComponent: 8,
             bitsPerPixel: 32,
             bytesPerRow: 4,
+            space: CGColorSpace(name: CGColorSpace.sRGB)!,
+            bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue | CGImageByteOrderInfo.order32Big.rawValue),
+            provider: provider,
+            decode: nil,
+            shouldInterpolate: false,
+            intent: .defaultIntent
+        ))
+        let destination = try XCTUnwrap(CGImageDestinationCreateWithURL(url as CFURL, "public.png" as CFString, 1, nil))
+        CGImageDestinationAddImage(destination, image, nil)
+        XCTAssertTrue(CGImageDestinationFinalize(destination))
+        return url
+    }
+
+    private func makeHorizontalTexture(left: UInt8, right: UInt8) throws -> URL {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let url = directory.appendingPathComponent("horizontal.png")
+        let pixels: [UInt8] = [
+            left, left, left, 255,
+            right, right, right, 255
+        ]
+        let provider = try XCTUnwrap(CGDataProvider(data: Data(pixels) as CFData))
+        let image = try XCTUnwrap(CGImage(
+            width: 2,
+            height: 1,
+            bitsPerComponent: 8,
+            bitsPerPixel: 32,
+            bytesPerRow: 8,
             space: CGColorSpace(name: CGColorSpace.sRGB)!,
             bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue | CGImageByteOrderInfo.order32Big.rawValue),
             provider: provider,

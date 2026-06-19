@@ -367,6 +367,9 @@ final class RendererStatsTests: XCTestCase {
 
         let methodSource = source[methodStart.lowerBound..<methodEnd.lowerBound]
         XCTAssertTrue(methodSource.contains("encodeRealisticPreviewDepth("))
+        XCTAssertTrue(methodSource.contains("displayFrame(for: cpuPreviewFrame, snapshot: snapshot)"))
+        XCTAssertTrue(methodSource.contains("depthFrame = cpuFrame"))
+        XCTAssertTrue(methodSource.contains("stats.realisticPreviewSampleCount = cpuPreviewFrame.sampleCount"))
         XCTAssertTrue(methodSource.contains("drawViewportGridOverlayIfNeeded"))
         XCTAssertTrue(methodSource.contains("selectionOutlinePass.render"))
         XCTAssertTrue(methodSource.contains("selectionWirePass.render"))

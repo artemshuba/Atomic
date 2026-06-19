@@ -49,6 +49,19 @@ public struct FirstHitPreviewAccumulator: Sendable, Equatable {
     }
 }
 
+struct FirstHitPreviewPixelAttributes: Sendable, Equatable {
+    var normal: Vector3
+    var hitDistance: Float
+
+    static let miss = FirstHitPreviewPixelAttributes(normal: .zero, hitDistance: -1)
+}
+
+struct FirstHitPreviewFrame: Sendable {
+    var image: RenderedImage
+    var attributes: [FirstHitPreviewPixelAttributes]
+    var sampleCount: Int
+}
+
 /// Minimal CPU first-hit preview used to make `realisticPreview` visibly distinct before the
 /// full progressive/path-traced Metal backend exists. It shares the same snapshot/BVH contract.
 public struct FirstHitPreviewRenderer: Sendable {
@@ -73,6 +86,7 @@ public struct FirstHitPreviewRenderer: Sendable {
     fileprivate struct TileRenderResult: Sendable {
         var tile: Tile
         var colors: [Vector3]
+        var attributes: [FirstHitPreviewPixelAttributes]
     }
 
     /// Longest output side in pixels; larger requests are scaled down to this (preview is cheap-ish).
@@ -105,12 +119,12 @@ public struct FirstHitPreviewRenderer: Sendable {
     ///   repeated renders of unchanged geometry, build it once and use the overload that takes a
     ///   prebuilt `accelerationStructure`.
     public func render(snapshot: SceneRenderSnapshot, requestedWidth: Int, requestedHeight: Int) -> RenderedImage {
-        render(
+        renderFrame(
             snapshot: snapshot,
             accelerationStructure: RenderAccelerationStructure(snapshot: snapshot),
             requestedWidth: requestedWidth,
             requestedHeight: requestedHeight
-        )
+        ).image
     }
 
     /// Renders a single-sample preview image against a prebuilt `accelerationStructure` (reuse it
@@ -121,13 +135,34 @@ public struct FirstHitPreviewRenderer: Sendable {
         requestedWidth: Int,
         requestedHeight: Int
     ) -> RenderedImage {
+        renderFrame(
+            snapshot: snapshot,
+            accelerationStructure: accelerationStructure,
+            requestedWidth: requestedWidth,
+            requestedHeight: requestedHeight
+        ).image
+    }
+
+    func renderFrame(
+        snapshot: SceneRenderSnapshot,
+        accelerationStructure: RenderAccelerationStructure,
+        requestedWidth: Int,
+        requestedHeight: Int,
+        exposure: Float = 0,
+        toneMappingMode: RendererToneMappingMode = .none
+    ) -> FirstHitPreviewFrame {
         let size = renderSize(requestedWidth: requestedWidth, requestedHeight: requestedHeight)
         let textureSampler = CPUTextureSampler(snapshot: snapshot)
         var pixels = [UInt8](repeating: 255, count: size.width * size.height * 4)
+        var attributes = [FirstHitPreviewPixelAttributes](
+            repeating: .miss,
+            count: size.width * size.height
+        )
         var traversalScratch = RenderAccelerationTraversalScratch()
 
         for y in 0..<size.height {
             for x in 0..<size.width {
+                let pixelIndex = y * size.width + x
                 let ray = makeCameraRay(
                     snapshot: snapshot,
                     x: x,
@@ -138,23 +173,42 @@ public struct FirstHitPreviewRenderer: Sendable {
                 )
                 let color: Vector3
                 if let hit = accelerationStructure.intersect(ray, scratch: &traversalScratch) {
-                    color = shade(
+                    let shaded = shadeResult(
                         hit: hit,
                         snapshot: snapshot,
                         accelerationStructure: accelerationStructure,
                         textureSampler: textureSampler,
                         sampleIndex: 0,
-                        pixelIndex: y * size.width + x,
+                        pixelIndex: pixelIndex,
                         traversalScratch: &traversalScratch
+                    )
+                    color = shaded.color
+                    attributes[pixelIndex] = FirstHitPreviewPixelAttributes(
+                        normal: shaded.normal,
+                        hitDistance: hit.distance
                     )
                 } else {
                     color = backgroundColor(direction: ray.direction, environment: snapshot.environment)
                 }
-                write(color: color, to: &pixels, x: x, y: y, width: size.width)
+                write(
+                    color: applyViewTransform(
+                        color,
+                        exposure: exposure,
+                        toneMappingMode: toneMappingMode
+                    ),
+                    to: &pixels,
+                    x: x,
+                    y: y,
+                    width: size.width
+                )
             }
         }
 
-        return RenderedImage(width: size.width, height: size.height, rgba8Pixels: pixels)
+        return FirstHitPreviewFrame(
+            image: RenderedImage(width: size.width, height: size.height, rgba8Pixels: pixels),
+            attributes: attributes,
+            sampleCount: 1
+        )
     }
 
     /// Adds one jittered sample to `accumulator` and returns the current converged image. Call
@@ -166,14 +220,14 @@ public struct FirstHitPreviewRenderer: Sendable {
         requestedHeight: Int,
         accumulator: inout FirstHitPreviewAccumulator
     ) -> RenderedImage {
-        renderProgressive(
+        renderProgressiveFrame(
             snapshot: snapshot,
             accelerationStructure: accelerationStructure,
             requestedWidth: requestedWidth,
             requestedHeight: requestedHeight,
             accumulator: &accumulator,
             shouldCancel: { false }
-        )!
+        )!.image
     }
 
     /// Cancellable progressive render: renders tiles in parallel, periodically checking
@@ -186,6 +240,26 @@ public struct FirstHitPreviewRenderer: Sendable {
         accumulator: inout FirstHitPreviewAccumulator,
         shouldCancel: @escaping @Sendable () -> Bool
     ) -> RenderedImage? {
+        renderProgressiveFrame(
+            snapshot: snapshot,
+            accelerationStructure: accelerationStructure,
+            requestedWidth: requestedWidth,
+            requestedHeight: requestedHeight,
+            accumulator: &accumulator,
+            shouldCancel: shouldCancel
+        )?.image
+    }
+
+    func renderProgressiveFrame(
+        snapshot: SceneRenderSnapshot,
+        accelerationStructure: RenderAccelerationStructure,
+        requestedWidth: Int,
+        requestedHeight: Int,
+        accumulator: inout FirstHitPreviewAccumulator,
+        exposure: Float = 0,
+        toneMappingMode: RendererToneMappingMode = .none,
+        shouldCancel: @escaping @Sendable () -> Bool
+    ) -> FirstHitPreviewFrame? {
         let size = renderSize(requestedWidth: requestedWidth, requestedHeight: requestedHeight)
         let textureSampler = CPUTextureSampler(snapshot: snapshot)
         accumulator.prepare(width: size.width, height: size.height)
@@ -205,20 +279,39 @@ public struct FirstHitPreviewRenderer: Sendable {
         guard let tileResults, !shouldCancel() else { return nil }
 
         var pixels = [UInt8](repeating: 255, count: size.width * size.height * 4)
+        var attributes = [FirstHitPreviewPixelAttributes](
+            repeating: .miss,
+            count: size.width * size.height
+        )
         for result in tileResults {
             var localIndex = 0
             for y in result.tile.minY..<result.tile.maxY {
                 for x in result.tile.minX..<result.tile.maxX {
                     let accumulationIndex = y * size.width + x
                     let averagedColor = accumulator.accumulate(result.colors[localIndex], at: accumulationIndex)
-                    write(color: averagedColor, to: &pixels, x: x, y: y, width: size.width)
+                    write(
+                        color: applyViewTransform(
+                            averagedColor,
+                            exposure: exposure,
+                            toneMappingMode: toneMappingMode
+                        ),
+                        to: &pixels,
+                        x: x,
+                        y: y,
+                        width: size.width
+                    )
+                    attributes[accumulationIndex] = result.attributes[localIndex]
                     localIndex += 1
                 }
             }
         }
 
         accumulator.finishSample()
-        return RenderedImage(width: size.width, height: size.height, rgba8Pixels: pixels)
+        return FirstHitPreviewFrame(
+            image: RenderedImage(width: size.width, height: size.height, rgba8Pixels: pixels),
+            attributes: attributes,
+            sampleCount: accumulator.sampleCount
+        )
     }
 
     private func renderSampleTiles(
@@ -289,7 +382,10 @@ public struct FirstHitPreviewRenderer: Sendable {
         shouldCancel: @escaping @Sendable () -> Bool
     ) -> TileRenderResult? {
         var colors: [Vector3] = []
-        colors.reserveCapacity((tile.maxX - tile.minX) * (tile.maxY - tile.minY))
+        var attributes: [FirstHitPreviewPixelAttributes] = []
+        let pixelCount = (tile.maxX - tile.minX) * (tile.maxY - tile.minY)
+        colors.reserveCapacity(pixelCount)
+        attributes.reserveCapacity(pixelCount)
         var traversalScratch = RenderAccelerationTraversalScratch()
 
         for y in tile.minY..<tile.maxY {
@@ -305,7 +401,7 @@ public struct FirstHitPreviewRenderer: Sendable {
                 )
                 let pixelIndex = y * width + x
                 if let hit = accelerationStructure.intersect(ray, scratch: &traversalScratch) {
-                    colors.append(shade(
+                    let shaded = shadeResult(
                         hit: hit,
                         snapshot: snapshot,
                         accelerationStructure: accelerationStructure,
@@ -313,14 +409,20 @@ public struct FirstHitPreviewRenderer: Sendable {
                         sampleIndex: sampleIndex,
                         pixelIndex: pixelIndex,
                         traversalScratch: &traversalScratch
+                    )
+                    colors.append(shaded.color)
+                    attributes.append(FirstHitPreviewPixelAttributes(
+                        normal: shaded.normal,
+                        hitDistance: hit.distance
                     ))
                 } else {
                     colors.append(backgroundColor(direction: ray.direction, environment: snapshot.environment))
+                    attributes.append(.miss)
                 }
             }
         }
 
-        return TileRenderResult(tile: tile, colors: colors)
+        return TileRenderResult(tile: tile, colors: colors, attributes: attributes)
     }
 
     private func makeTiles(width: Int, height: Int) -> [Tile] {
@@ -397,9 +499,29 @@ public struct FirstHitPreviewRenderer: Sendable {
         pixelIndex: Int,
         traversalScratch: inout RenderAccelerationTraversalScratch
     ) -> Vector3 {
+        shadeResult(
+            hit: hit,
+            snapshot: snapshot,
+            accelerationStructure: accelerationStructure,
+            textureSampler: textureSampler,
+            sampleIndex: sampleIndex,
+            pixelIndex: pixelIndex,
+            traversalScratch: &traversalScratch
+        ).color
+    }
+
+    private func shadeResult(
+        hit: RenderRayHit,
+        snapshot: SceneRenderSnapshot,
+        accelerationStructure: RenderAccelerationStructure,
+        textureSampler: CPUTextureSampler,
+        sampleIndex: Int,
+        pixelIndex: Int,
+        traversalScratch: inout RenderAccelerationTraversalScratch
+    ) -> (color: Vector3, normal: Vector3) {
         let material = materialProperties(for: hit, textureSampler: textureSampler)
         if material.isEmissive || !material.lightingEnabled {
-            return material.baseColor
+            return (material.baseColor, hit.normal.normalized())
         }
 
         let viewDirection = (snapshot.camera.position - hit.position).normalized()
@@ -437,7 +559,7 @@ public struct FirstHitPreviewRenderer: Sendable {
             pixelIndex: pixelIndex,
             traversalScratch: &traversalScratch
         )
-        return color
+        return (color, material.normal.normalized())
     }
 
     private func directLighting(
@@ -480,8 +602,15 @@ public struct FirstHitPreviewRenderer: Sendable {
             let nDotL = max(Vector3.dot(normal, sample.direction), 0)
             let lightScale = sample.attenuation * visibility * light.intensity
             let radiance = clampedNonNegative(light.color) * lightScale
-            let diffuseBaseColor = material.baseColor * (1 - material.metallic)
-            color = color + componentMultiply(diffuseBaseColor, radiance) * nDotL
+            let f0 = f0(for: material)
+            let halfVector = (sample.direction + resolvedViewDirection).normalized()
+            let hDotV = max(Vector3.dot(halfVector, resolvedViewDirection), 0)
+            let fresnel = includeSpecular ? fresnelSchlick(cosTheta: hDotV, f0: f0) : .zero
+            let diffuseWeight = includeSpecular
+                ? (Vector3(1, 1, 1) - fresnel) * (1 - material.metallic)
+                : Vector3(1 - material.metallic, 1 - material.metallic, 1 - material.metallic)
+            let diffuseBRDF = componentMultiply(diffuseWeight, material.baseColor) / Float.pi
+            color = color + componentMultiply(diffuseBRDF, radiance) * nDotL
 
             if includeSpecular, nDotL > 0, material.specularStrength > 0 || material.metallic > 0 {
                 let specular = directSpecular(
@@ -1118,6 +1247,45 @@ public struct FirstHitPreviewRenderer: Sendable {
         pixels[index + 1] = encodeSRGB(color.y)
         pixels[index + 2] = encodeSRGB(color.z)
         pixels[index + 3] = 255
+    }
+
+    private func applyViewTransform(
+        _ linearColor: Vector3,
+        exposure: Float,
+        toneMappingMode: RendererToneMappingMode
+    ) -> Vector3 {
+        let exposureMultiplier = pow(2, min(max(exposure, -10), 10))
+        let exposed = clampedNonNegative(linearColor) * exposureMultiplier
+        switch toneMappingMode {
+        case .none:
+            return exposed
+        case .reinhard:
+            return Vector3(
+                exposed.x / (exposed.x + 1),
+                exposed.y / (exposed.y + 1),
+                exposed.z / (exposed.z + 1)
+            )
+        case .acesApproximation:
+            return acesFittedApproximation(exposed)
+        }
+    }
+
+    private func acesFittedApproximation(_ color: Vector3) -> Vector3 {
+        let a: Float = 2.51
+        let b: Float = 0.03
+        let c: Float = 2.43
+        let d: Float = 0.59
+        let e: Float = 0.14
+        return Vector3(
+            acesChannel(color.x, a: a, b: b, c: c, d: d, e: e),
+            acesChannel(color.y, a: a, b: b, c: c, d: d, e: e),
+            acesChannel(color.z, a: a, b: b, c: c, d: d, e: e)
+        )
+    }
+
+    private func acesChannel(_ value: Float, a: Float, b: Float, c: Float, d: Float, e: Float) -> Float {
+        let mapped = (value * (a * value + b)) / (value * (c * value + d) + e)
+        return min(max(mapped, 0), 1)
     }
 
     private func encodeSRGB(_ linear: Float) -> UInt8 {

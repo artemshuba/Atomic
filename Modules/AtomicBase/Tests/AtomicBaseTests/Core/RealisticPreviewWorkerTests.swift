@@ -13,6 +13,8 @@ final class RealisticPreviewWorkerTests: XCTestCase {
         XCTAssertEqual(frame.key, key)
         XCTAssertEqual(frame.image.width, 64)
         XCTAssertEqual(frame.image.height, 64)
+        XCTAssertEqual(frame.attributes.count, frame.image.width * frame.image.height)
+        XCTAssertTrue(frame.attributes.contains { $0.hitDistance > 0 })
         XCTAssertEqual(frame.sampleCount, 1)
     }
 
@@ -42,6 +44,37 @@ final class RealisticPreviewWorkerTests: XCTestCase {
 
         XCTAssertNil(worker.completedFrame(for: firstKey))
         XCTAssertEqual(latestFrame.key, latestKey)
+    }
+
+    @MainActor
+    func testWorkerRequestKeyTracksViewTransform() throws {
+        let worker = RealisticPreviewWorker(renderer: testRenderer())
+        let snapshot = try previewSnapshot(color: Vector3(0.8, 0.8, 0.8))
+
+        let baseKey = worker.request(
+            snapshot: snapshot,
+            requestedWidth: 128,
+            requestedHeight: 128,
+            exposure: 0,
+            toneMappingMode: .none
+        )
+        let exposedKey = worker.request(
+            snapshot: snapshot,
+            requestedWidth: 128,
+            requestedHeight: 128,
+            exposure: 1,
+            toneMappingMode: .none
+        )
+        let toneMappedKey = worker.request(
+            snapshot: snapshot,
+            requestedWidth: 128,
+            requestedHeight: 128,
+            exposure: 0,
+            toneMappingMode: .acesApproximation
+        )
+
+        XCTAssertNotEqual(baseKey, exposedKey)
+        XCTAssertNotEqual(baseKey, toneMappedKey)
     }
 
     @MainActor

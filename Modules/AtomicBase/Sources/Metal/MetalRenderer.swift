@@ -732,7 +732,9 @@ public final class MetalRenderer: @MainActor Renderer {
             cpuPreviewFrame = realisticPreviewCoordinator.requestCPUFrame(
                 snapshot: snapshot,
                 requestedWidth: requestedWidth,
-                requestedHeight: requestedHeight
+                requestedHeight: requestedHeight,
+                exposure: exposure,
+                toneMappingMode: toneMappingMode
             )
         } else {
             cpuPreviewFrame = nil
@@ -741,14 +743,20 @@ public final class MetalRenderer: @MainActor Renderer {
         var sourceTexture: MTLTexture?
         var sourceWidth: Int
         var sourceHeight: Int
+        var depthFrame = gpuPreviewFrame
         if let gpuPreviewFrame {
             sourceTexture = gpuPreviewFrame.texture
             sourceWidth = gpuPreviewFrame.width
             sourceHeight = gpuPreviewFrame.height
-        } else if let cpuPreviewFrame, let texture = realisticPreviewCoordinator.displayTexture(for: cpuPreviewFrame) {
-            sourceTexture = texture
+        } else if let cpuPreviewFrame,
+                  let cpuFrame = realisticPreviewCoordinator.displayFrame(for: cpuPreviewFrame, snapshot: snapshot) {
+            sourceTexture = cpuFrame.texture
+            depthFrame = cpuFrame
             sourceWidth = cpuPreviewFrame.image.width
             sourceHeight = cpuPreviewFrame.image.height
+            stats.realisticPreviewWidth = cpuPreviewFrame.image.width
+            stats.realisticPreviewHeight = cpuPreviewFrame.image.height
+            stats.realisticPreviewSampleCount = cpuPreviewFrame.sampleCount
             stats.realisticPreviewResolvedBackend = .cpuBVH
         } else {
             sourceTexture = nil
@@ -802,7 +810,7 @@ public final class MetalRenderer: @MainActor Renderer {
         let previewDepthTexture = updateRealisticPreviewDepthTexture(to: drawableSize)
         if let previewDepthTexture {
             encodeRealisticPreviewDepth(
-                frame: gpuPreviewFrame,
+                frame: depthFrame,
                 depthTexture: previewDepthTexture,
                 commandBuffer: cmd
             )
@@ -1056,11 +1064,14 @@ public final class MetalRenderer: @MainActor Renderer {
         }
 
         let previewRenderer = FirstHitPreviewRenderer(maximumDimension: max(renderWidth, renderHeight))
-        let supersampled = previewRenderer.render(
+        let supersampled = previewRenderer.renderFrame(
             snapshot: snapshot,
+            accelerationStructure: RenderAccelerationStructure(snapshot: snapshot),
             requestedWidth: renderWidth,
-            requestedHeight: renderHeight
-        )
+            requestedHeight: renderHeight,
+            exposure: exposure,
+            toneMappingMode: toneMappingMode
+        ).image
         guard factor > 1 else { return supersampled }
         return Self.downsampleRGBA8(supersampled, width: targetWidth, height: targetHeight, factor: factor)
     }

@@ -60,8 +60,10 @@ struct RealisticPreviewFrameKey: Equatable, Sendable {
     var lights: [RenderLight]
     var environment: SceneEnvironment
     var ambientLight: Vector3
+    var exposure: Float
+    var toneMappingMode: RendererToneMappingMode
 
-    init(snapshot: SceneRenderSnapshot) {
+    init(snapshot: SceneRenderSnapshot, exposure: Float = 0, toneMappingMode: RendererToneMappingMode = .none) {
         self.accelerationKey = RealisticPreviewAccelerationKey(snapshot: snapshot)
         self.camera = Camera(
             position: snapshot.camera.position,
@@ -77,6 +79,8 @@ struct RealisticPreviewFrameKey: Equatable, Sendable {
         self.lights = snapshot.lights
         self.environment = snapshot.environment
         self.ambientLight = snapshot.ambientLight
+        self.exposure = exposure
+        self.toneMappingMode = toneMappingMode
     }
 }
 
@@ -85,9 +89,20 @@ struct RealisticPreviewRequestKey: Equatable, Sendable {
     var width: Int
     var height: Int
 
-    init(snapshot: SceneRenderSnapshot, renderer: FirstHitPreviewRenderer, requestedWidth: Int, requestedHeight: Int) {
+    init(
+        snapshot: SceneRenderSnapshot,
+        renderer: FirstHitPreviewRenderer,
+        requestedWidth: Int,
+        requestedHeight: Int,
+        exposure: Float = 0,
+        toneMappingMode: RendererToneMappingMode = .none
+    ) {
         let size = renderer.renderSize(requestedWidth: requestedWidth, requestedHeight: requestedHeight)
-        self.frameKey = RealisticPreviewFrameKey(snapshot: snapshot)
+        self.frameKey = RealisticPreviewFrameKey(
+            snapshot: snapshot,
+            exposure: exposure,
+            toneMappingMode: toneMappingMode
+        )
         self.width = size.width
         self.height = size.height
     }
@@ -102,6 +117,7 @@ final class RealisticPreviewWorker: @unchecked Sendable {
     struct CompletedFrame: Sendable {
         var key: RealisticPreviewRequestKey
         var image: RenderedImage
+        var attributes: [FirstHitPreviewPixelAttributes]
         var sampleCount: Int
     }
 
@@ -111,7 +127,7 @@ final class RealisticPreviewWorker: @unchecked Sendable {
         var generation: UInt64
     }
 
-    private let renderer: FirstHitPreviewRenderer
+    private var renderer: FirstHitPreviewRenderer
     private let queue: DispatchQueue
     private let lock = NSLock()
 
@@ -135,16 +151,24 @@ final class RealisticPreviewWorker: @unchecked Sendable {
     }
 
     @discardableResult
-    func request(snapshot: SceneRenderSnapshot, requestedWidth: Int, requestedHeight: Int) -> RealisticPreviewRequestKey {
+    func request(
+        snapshot: SceneRenderSnapshot,
+        requestedWidth: Int,
+        requestedHeight: Int,
+        exposure: Float = 0,
+        toneMappingMode: RendererToneMappingMode = .none
+    ) -> RealisticPreviewRequestKey {
+        lock.lock()
         let key = RealisticPreviewRequestKey(
             snapshot: snapshot,
             renderer: renderer,
             requestedWidth: requestedWidth,
-            requestedHeight: requestedHeight
+            requestedHeight: requestedHeight,
+            exposure: exposure,
+            toneMappingMode: toneMappingMode
         )
         var shouldStartRendering = false
 
-        lock.lock()
         latestRequest = Request(snapshot: snapshot, key: key, generation: generation)
         if !isRendering {
             isRendering = true
@@ -174,6 +198,22 @@ final class RealisticPreviewWorker: @unchecked Sendable {
         return completedFrame
     }
 
+    func setMaximumDimension(_ dimension: Int) {
+        lock.lock()
+        renderer.maximumDimension = max(32, dimension)
+        generation &+= 1
+        latestRequest = nil
+        completedFrame = nil
+        lock.unlock()
+
+        queue.async { [self] in
+            queuedRequestKey = nil
+            queuedAccelerationKey = nil
+            queuedAccelerationStructure = nil
+            queuedAccumulator.reset()
+        }
+    }
+
     func reset() {
         lock.lock()
         generation &+= 1
@@ -198,17 +238,21 @@ final class RealisticPreviewWorker: @unchecked Sendable {
         }
         lock.unlock()
 
-        guard let image = renderImage(for: request) else {
+        guard let frame = renderFrame(for: request) else {
             scheduleLatestRequestAfterCancellation()
             return
         }
 
-        let sampleCount = queuedAccumulator.sampleCount
         var shouldRenderLatestRequest = false
 
         lock.lock()
         if latestRequest?.generation == request.generation, latestRequest?.key == request.key {
-            completedFrame = CompletedFrame(key: request.key, image: image, sampleCount: sampleCount)
+            completedFrame = CompletedFrame(
+                key: request.key,
+                image: frame.image,
+                attributes: frame.attributes,
+                sampleCount: frame.sampleCount
+            )
             isRendering = false
         } else {
             shouldRenderLatestRequest = true
@@ -239,7 +283,7 @@ final class RealisticPreviewWorker: @unchecked Sendable {
         }
     }
 
-    private func renderImage(for request: Request) -> RenderedImage? {
+    private func renderFrame(for request: Request) -> FirstHitPreviewFrame? {
         if queuedRequestKey != request.key {
             queuedRequestKey = request.key
             queuedAccumulator.reset()
@@ -252,14 +296,23 @@ final class RealisticPreviewWorker: @unchecked Sendable {
         }
 
         let accelerationStructure = queuedAccelerationStructure ?? RenderAccelerationStructure(snapshot: request.snapshot)
-        return renderer.renderProgressive(
+        let renderer = currentRenderer()
+        return renderer.renderProgressiveFrame(
             snapshot: request.snapshot,
             accelerationStructure: accelerationStructure,
             requestedWidth: request.key.width,
             requestedHeight: request.key.height,
             accumulator: &queuedAccumulator,
+            exposure: request.key.frameKey.exposure,
+            toneMappingMode: request.key.frameKey.toneMappingMode,
             shouldCancel: { [self] in isRequestStale(request) }
         )
+    }
+
+    private func currentRenderer() -> FirstHitPreviewRenderer {
+        lock.lock()
+        defer { lock.unlock() }
+        return renderer
     }
 
     private func isRequestStale(_ request: Request) -> Bool {

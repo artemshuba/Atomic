@@ -14,15 +14,42 @@ struct CPUTextureSampler: Sendable {
 
             let wrappedU = uv.x - floor(uv.x)
             let wrappedV = uv.y - floor(uv.y)
-            let x = min(width - 1, max(0, Int(wrappedU * Float(width))))
-            let y = min(height - 1, max(0, Int(wrappedV * Float(height))))
+            let sampleX = wrappedU * Float(width) - 0.5
+            let sampleY = wrappedV * Float(height) - 0.5
+            let x0 = floor(sampleX)
+            let y0 = floor(sampleY)
+            let tx = sampleX - x0
+            let ty = sampleY - y0
+            let ix0 = wrappedIndex(Int(x0), count: width)
+            let iy0 = wrappedIndex(Int(y0), count: height)
+            let ix1 = wrappedIndex(ix0 + 1, count: width)
+            let iy1 = wrappedIndex(iy0 + 1, count: height)
+            let c00 = texel(x: ix0, y: iy0)
+            let c10 = texel(x: ix1, y: iy0)
+            let c01 = texel(x: ix0, y: iy1)
+            let c11 = texel(x: ix1, y: iy1)
+            let cx0 = mix(c00, c10, tx)
+            let cx1 = mix(c01, c11, tx)
+            return mix(cx0, cx1, ty)
+        }
+
+        private func wrappedIndex(_ value: Int, count: Int) -> Int {
+            let remainder = value % count
+            return remainder >= 0 ? remainder : remainder + count
+        }
+
+        private func texel(x: Int, y: Int) -> Vector3 {
             let index = (y * width + x) * 4
-            let color = Vector3(
+            let encoded = Vector3(
                 Float(pixels[index]) / 255,
                 Float(pixels[index + 1]) / 255,
                 Float(pixels[index + 2]) / 255
             )
-            return colorEncoding.decodeToLinear(color)
+            return colorEncoding.decodeToLinear(encoded)
+        }
+
+        private func mix(_ a: Vector3, _ b: Vector3, _ t: Float) -> Vector3 {
+            a * (1 - t) + b * t
         }
     }
 

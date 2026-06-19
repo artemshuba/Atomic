@@ -677,6 +677,38 @@ final class MetalRealisticPreviewPassTests: XCTestCase {
     }
 
     @MainActor
+    func testCPUPreviewCenterTracksGPUComputeBaseline() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            throw XCTSkip("Metal device unavailable")
+        }
+
+        let snapshot = try makePreviewParitySnapshot()
+        let size = 32
+        let gpuPixels = try renderPreviewPixels(
+            backend: .gpuCompute,
+            snapshot: snapshot,
+            width: size,
+            height: size,
+            device: device,
+            library: try makeAtomicBaseLibrary(device: device)
+        )
+        let cpuImage = FirstHitPreviewRenderer(maximumDimension: size).render(
+            snapshot: snapshot,
+            requestedWidth: size,
+            requestedHeight: size
+        )
+
+        let centerIndex = (size / 2) + (size / 2) * size
+        let gpuCenter = gpuPixels[centerIndex]
+        let cpuCenter = linearPixel(in: cpuImage, x: size / 2, y: size / 2)
+        let difference = abs(gpuCenter.x - cpuCenter.x)
+            + abs(gpuCenter.y - cpuCenter.y)
+            + abs(gpuCenter.z - cpuCenter.z)
+
+        XCTAssertLessThan(difference, 0.35)
+    }
+
+    @MainActor
     func testMetalRTPreviewMatchesGPUComputeSmoke() throws {
         let snapshot = try makePreviewParitySnapshot()
         let size = 32
@@ -1041,6 +1073,20 @@ final class MetalRealisticPreviewPassTests: XCTestCase {
             Float(image.rgba8Pixels[index + 2]) / 255,
             Float(image.rgba8Pixels[index + 3]) / 255
         )
+    }
+
+    private func linearPixel(in image: RenderedImage, x: Int, y: Int) -> SIMD4<Float> {
+        let encoded = normalizedPixel(in: image, x: x, y: y)
+        return SIMD4<Float>(
+            decodeSRGB(encoded.x),
+            decodeSRGB(encoded.y),
+            decodeSRGB(encoded.z),
+            encoded.w
+        )
+    }
+
+    private func decodeSRGB(_ value: Float) -> Float {
+        value <= 0.04045 ? value / 12.92 : pow((value + 0.055) / 1.055, 2.4)
     }
 
     private func maximumLuminance(_ pixels: [SIMD4<Float>]) -> Float {
