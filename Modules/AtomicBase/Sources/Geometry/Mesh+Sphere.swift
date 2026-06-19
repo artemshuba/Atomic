@@ -10,7 +10,7 @@ import Foundation
 public extension Mesh {
     static func generateSphere(radius: Float, rings: Int, sectors: Int) -> Mesh {
         var vertices: [Vertex] = []
-        var indices: [UInt16] = []
+        var indices: [UInt32] = []
         
         let R = 1.0 / Float(rings - 1)
         let S = 1.0 / Float(sectors - 1)
@@ -34,10 +34,10 @@ public extension Mesh {
                 let curRow = r * sectors
                 let nextRow = (r + 1) * sectors
                 
-                let i0 = UInt16(curRow + s)
-                let i1 = UInt16(nextRow + s)
-                let i2 = UInt16(nextRow + (s + 1))
-                let i3 = UInt16(curRow + (s + 1))
+                let i0 = UInt32(curRow + s)
+                let i1 = UInt32(nextRow + s)
+                let i2 = UInt32(nextRow + (s + 1))
+                let i3 = UInt32(curRow + (s + 1))
                 
                 indices.append(contentsOf: [i0, i1, i2])
                 indices.append(contentsOf: [i0, i2, i3])

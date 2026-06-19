@@ -188,7 +188,7 @@ final class MetalSelectionOutlinePass {
             encoder.drawIndexedPrimitives(
                 type: .triangle,
                 indexCount: buffers.indexCount,
-                indexType: .uint16,
+                indexType: .uint32,
                 indexBuffer: indexBuffer,
                 indexBufferOffset: 0
             )

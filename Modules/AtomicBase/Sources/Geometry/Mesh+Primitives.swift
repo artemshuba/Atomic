@@ -70,7 +70,7 @@ public extension Mesh {
             Vertex(position: p0, color: color, normal: bottom, uv: uv01),
         ]
         
-        let indices: [UInt16] = [
+        let indices: [UInt32] = [
             0, 1, 2, 2, 3, 0,       // Front
             4, 5, 6, 6, 7, 4,       // Back
             8, 9, 10, 10, 11, 8,    // Left

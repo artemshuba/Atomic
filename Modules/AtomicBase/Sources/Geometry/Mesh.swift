@@ -7,7 +7,7 @@
 
 import Foundation
 
-/// Geometry data: a vertex buffer with optional `UInt16` indices. Identified by a stable ``id``
+/// Geometry data: a vertex buffer with optional `UInt32` indices. Identified by a stable ``id``
 /// and a ``contentVersion`` so the renderer can cache GPU buffers and detect in-place edits.
 public struct Mesh {
     /// Stable identity used as the GPU buffer cache key.
@@ -20,7 +20,7 @@ public struct Mesh {
         }
     }
     /// Triangle indices into ``vertices``; empty means non-indexed (sequential triples).
-    public var indices: [UInt16] {
+    public var indices: [UInt32] {
         didSet {
             contentVersion &+= 1
         }
@@ -31,7 +31,7 @@ public struct Mesh {
     /// `contentVersion` changes whenever vertices or indices are mutated in place.
     public private(set) var contentVersion: UInt64 = 0
 
-    public init(id: UUID = UUID(), vertices: [Vertex], indices: [UInt16] = []) {
+    public init(id: UUID = UUID(), vertices: [Vertex], indices: [UInt32] = []) {
         self.id = id
         self.vertices = vertices
         self.indices = indices

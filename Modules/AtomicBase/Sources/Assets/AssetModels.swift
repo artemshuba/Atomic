@@ -5,9 +5,9 @@ import Foundation
 public struct MeshAsset: Sendable {
     public var id: UUID
     public var vertices: [Vertex]
-    public var indices: [UInt16]
+    public var indices: [UInt32]
 
-    public init(id: UUID = UUID(), vertices: [Vertex], indices: [UInt16] = []) {
+    public init(id: UUID = UUID(), vertices: [Vertex], indices: [UInt32] = []) {
         self.id = id
         self.vertices = vertices
         self.indices = indices

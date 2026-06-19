@@ -139,6 +139,34 @@ final class AtomicMeshAssetLoaderTests: XCTestCase {
         }
     }
 
+    func testDecodesUInt32IndexValues() async throws {
+        let url = try writeTemporaryMeshFile(
+            name: "wide-index.amesh",
+            contents: """
+            {
+              "vertices": [
+                { "position": [0, 0, 0] }
+              ],
+              "indices": [65536]
+            }
+            """
+        )
+
+        let registry = AssetRegistry()
+        registry.register(AtomicMeshAssetLoader())
+
+        let renderer = try XCTUnwrap(MeshLoaderStubRenderer())
+        let context = AssetLoadingContext(renderer: renderer, registry: registry)
+        let request = AssetLoadRequest(url: url, requestedKind: .mesh)
+
+        do {
+            _ = try await registry.load(request, context: context)
+            XCTFail("Expected invalid index error")
+        } catch let error as AtomicMeshAssetLoaderError {
+            XCTAssertEqual(error, .indexOutOfBounds(index: 65536, vertexCount: 1))
+        }
+    }
+
     private func writeTemporaryMeshFile(name: String, contents: String) throws -> URL {
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent(UUID().uuidString, isDirectory: true)

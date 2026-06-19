@@ -4,7 +4,7 @@ import Foundation
 import ModelIO
 import simd
 
-/// Errors thrown while importing ModelIO-backed scene files such as `.usdz`.
+/// Errors thrown while importing ModelIO-backed scene files such as `.usdz` or `.obj`.
 public enum ModelIOSceneAssetLoaderError: Error, Equatable, LocalizedError, Sendable {
     case emptyAsset(URL)
     case noSupportedSceneContent(URL)
@@ -15,7 +15,6 @@ public enum ModelIOSceneAssetLoaderError: Error, Equatable, LocalizedError, Send
     case unsupportedVertexAttributeFormat(path: String, meshName: String, attribute: String, format: Int)
     case unsupportedGeometryType(path: String, meshName: String, geometryType: Int)
     case unsupportedIndexBitDepth(path: String, meshName: String, bitDepth: UInt)
-    case indexOutOfRange(path: String, meshName: String, index: UInt32)
 
     public var errorDescription: String? {
         switch self {
@@ -37,13 +36,11 @@ public enum ModelIOSceneAssetLoaderError: Error, Equatable, LocalizedError, Send
             return "Mesh '\(meshName)' at \(path) uses unsupported geometry type \(geometryType); only triangle submeshes are supported."
         case .unsupportedIndexBitDepth(let path, let meshName, let bitDepth):
             return "Mesh '\(meshName)' at \(path) uses unsupported index bit depth \(bitDepth)."
-        case .indexOutOfRange(let path, let meshName, let index):
-            return "Mesh '\(meshName)' at \(path) uses index \(index), but Atomic MeshAsset currently supports UInt16 indices."
         }
     }
 }
 
-/// Loads ModelIO-backed scene assets, starting with `.usdz`, into engine-native ``SceneAsset`` data.
+/// Loads ModelIO-backed scene assets into engine-native ``SceneAsset`` data.
 ///
 /// The loader preserves the authored node hierarchy for regular TRS transforms, splits multi-
 /// material meshes into child nodes, and maps common PBR material fields into ``MaterialAsset``.
@@ -52,7 +49,9 @@ public enum ModelIOSceneAssetLoaderError: Error, Equatable, LocalizedError, Send
 public final class ModelIOSceneAssetLoader: AssetLoader {
     public let supportedFileExtensions: Set<String>
 
-    public init(supportedFileExtensions: Set<String> = ["usdz", "usd", "usda", "usdc"]) {
+    public init(
+        supportedFileExtensions: Set<String> = ["usdz", "usd", "usda", "usdc", "obj", "abc", "ply", "stl"]
+    ) {
         self.supportedFileExtensions = supportedFileExtensions
     }
 
@@ -262,35 +261,31 @@ public final class ModelIOSceneAssetLoader: AssetLoader {
         return vertices
     }
 
-    private func makeIndices(from submesh: MDLSubmesh, path: String, meshName: String) throws -> [UInt16] {
+    private func makeIndices(from submesh: MDLSubmesh, path: String, meshName: String) throws -> [UInt32] {
         guard submesh.indexCount > 0 else {
             return []
         }
 
         let map = submesh.indexBuffer.map()
         let baseAddress = map.bytes
-        var indices: [UInt16] = []
+        var indices: [UInt32] = []
         indices.reserveCapacity(submesh.indexCount)
 
         switch submesh.indexType {
         case .uInt8:
             let pointer = baseAddress.assumingMemoryBound(to: UInt8.self)
             for index in 0..<submesh.indexCount {
-                indices.append(UInt16(pointer[index]))
+                indices.append(UInt32(pointer[index]))
             }
         case .uInt16:
             let pointer = baseAddress.assumingMemoryBound(to: UInt16.self)
             for index in 0..<submesh.indexCount {
-                indices.append(pointer[index])
+                indices.append(UInt32(pointer[index]))
             }
         case .uInt32:
             let pointer = baseAddress.assumingMemoryBound(to: UInt32.self)
             for index in 0..<submesh.indexCount {
-                let value = pointer[index]
-                guard value <= UInt32(UInt16.max) else {
-                    throw ModelIOSceneAssetLoaderError.indexOutOfRange(path: path, meshName: meshName, index: value)
-                }
-                indices.append(UInt16(value))
+                indices.append(pointer[index])
             }
         case .invalid:
             throw ModelIOSceneAssetLoaderError.unsupportedIndexBitDepth(

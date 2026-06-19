@@ -196,7 +196,7 @@ final class MetalSpotShadowPass {
         encoder.setVertexBuffer(buffers.vertexBuffer, offset: 0, index: 0)
         if let indexBuffer = buffers.indexBuffer {
             encoder.drawIndexedPrimitives(
-                type: .triangle, indexCount: buffers.indexCount, indexType: .uint16,
+                type: .triangle, indexCount: buffers.indexCount, indexType: .uint32,
                 indexBuffer: indexBuffer, indexBufferOffset: 0
             )
         } else {

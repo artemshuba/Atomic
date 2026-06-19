@@ -84,7 +84,7 @@ public struct RenderGeometrySnapshot: Sendable {
     public let meshID: UUID
     public let meshContentVersion: UInt64
     public let vertices: [Vertex]
-    public let indices: [UInt16]
+    public let indices: [UInt32]
     public let localBounds: AxisAlignedBoundingBox?
     public let worldBounds: AxisAlignedBoundingBox?
     public let worldMatrix: Matrix4x4

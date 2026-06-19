@@ -94,7 +94,7 @@ final class MetalResourceCache {
         } else {
             indexBuffer = device.makeBuffer(
                 bytes: mesh.indices,
-                length: mesh.indices.count * MemoryLayout<UInt16>.stride,
+                length: mesh.indices.count * MemoryLayout<UInt32>.stride,
                 options: .storageModeShared
             )
         }

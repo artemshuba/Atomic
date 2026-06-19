@@ -225,7 +225,7 @@ final class MetalRTAccelerationStructureBuilder {
         geometryDescriptor.triangleCount = geometryBuffers.triangleCount
         if let indexBuffer = geometryBuffers.indexBuffer {
             geometryDescriptor.indexBuffer = indexBuffer
-            geometryDescriptor.indexType = .uint16
+            geometryDescriptor.indexType = .uint32
         }
 
         let descriptor = MTLPrimitiveAccelerationStructureDescriptor()

@@ -17,7 +17,7 @@ public enum Primitives {
             .init(position: .init( 1, -1, 0), color: .init(0, 0, 1), normal: .init(0, 0, 1), uv: .init(1, 0)),   // bottom-right
         ]
         // CCW winding (top → left → right)
-        let i: [UInt16] = [0, 1, 2]
+        let i: [UInt32] = [0, 1, 2]
         return Mesh(vertices: v, indices: i)
     }
     
@@ -31,7 +31,7 @@ public enum Primitives {
             .init(position: .init( h,  h, 0), color: .init(0, 0, 1), normal: .init(0, 0, 1), uv: .init(1, 1)), // 2
             .init(position: .init( h, -h, 0), color: .init(1, 1, 0), normal: .init(0, 0, 1), uv: .init(1, 0)), // 3
         ]
-        let i: [UInt16] = [
+        let i: [UInt32] = [
             0, 2, 1,  // upper triangle (0->2->1 is CCW)
             0, 3, 2,  // lower triangle (0->3->2 is CCW)
         ]
@@ -98,7 +98,7 @@ public enum Primitives {
         }
 
         // Indices: CW outward (derived from a known-good 8-vertex cube, mapped to 24-vertex layout)
-        let idx: [UInt16] = [
+        let idx: [UInt32] = [
             // FRONT  (0..3)
             0,3,2,  0,2,1,
             // RIGHT  (4..7)
@@ -142,15 +142,15 @@ public enum Primitives {
             }
         }
 
-        var indices: [UInt16] = []
+        var indices: [UInt32] = []
         indices.reserveCapacity(segmentsX * segmentsZ * 6)
 
         for z in 0..<segmentsZ {
             for x in 0..<segmentsX {
-                let a = UInt16(z * nx + x)
-                let b = UInt16(z * nx + x + 1)
-                let c = UInt16((z + 1) * nx + x + 1)
-                let d = UInt16((z + 1) * nx + x)
+                let a = UInt32(z * nx + x)
+                let b = UInt32(z * nx + x + 1)
+                let c = UInt32((z + 1) * nx + x + 1)
+                let d = UInt32((z + 1) * nx + x)
                 // Two triangles per cell wound so the +Y (normal) side is front-facing
                 // under the renderer's CCW front convention — a plane lit/shadowed from
                 // above, matching its Y-up normal, instead of on its underside.
@@ -171,10 +171,10 @@ public enum Primitives {
         precondition(radius > 0)
         precondition(latitudeSegments >= 3)
         precondition(longitudeSegments >= 3)
-        precondition((latitudeSegments + 1) * (longitudeSegments + 1) <= Int(UInt16.max))
+        precondition((latitudeSegments + 1) * (longitudeSegments + 1) <= Int(UInt32.max))
 
         var vertices: [Vertex] = []
-        var indices: [UInt16] = []
+        var indices: [UInt32] = []
         vertices.reserveCapacity((latitudeSegments + 1) * (longitudeSegments + 1))
         indices.reserveCapacity(latitudeSegments * longitudeSegments * 6)
 
@@ -204,10 +204,10 @@ public enum Primitives {
         let rowStride = longitudeSegments + 1
         for latitude in 0..<latitudeSegments {
             for longitude in 0..<longitudeSegments {
-                let a = UInt16(latitude * rowStride + longitude)
-                let b = UInt16(latitude * rowStride + longitude + 1)
-                let c = UInt16((latitude + 1) * rowStride + longitude)
-                let d = UInt16((latitude + 1) * rowStride + longitude + 1)
+                let a = UInt32(latitude * rowStride + longitude)
+                let b = UInt32(latitude * rowStride + longitude + 1)
+                let c = UInt32((latitude + 1) * rowStride + longitude)
+                let d = UInt32((latitude + 1) * rowStride + longitude + 1)
 
                 indices += [a, c, b, b, c, d]
             }
@@ -234,7 +234,7 @@ public enum Primitives {
         let majorInterval = majorLineEvery ?? divisions
         let clampedLineWidth = min(lineWidth, step)
         var vertices: [Vertex] = []
-        var indices: [UInt16] = []
+        var indices: [UInt32] = []
         vertices.reserveCapacity((divisions + 1) * 8)
         indices.reserveCapacity((divisions + 1) * 12)
 
@@ -273,7 +273,7 @@ public enum Primitives {
 
         let halfWidth = lineWidth * 0.5
         var vertices: [Vertex] = []
-        var indices: [UInt16] = []
+        var indices: [UInt32] = []
         vertices.reserveCapacity(12 * 24)
         indices.reserveCapacity(12 * 36)
 
@@ -322,9 +322,9 @@ public enum Primitives {
         width: Float,
         color: Vector3,
         vertices: inout [Vertex],
-        indices: inout [UInt16]
+        indices: inout [UInt32]
     ) {
-        guard vertices.count <= Int(UInt16.max) - 4 else { return }
+        guard vertices.count <= Int(UInt32.max) - 4 else { return }
 
         let direction = end - start
         let length = sqrt(direction.x * direction.x + direction.z * direction.z)
@@ -333,7 +333,7 @@ public enum Primitives {
         let halfWidth = width * 0.5
         let perpendicular = Vector3(-direction.z / length * halfWidth, 0, direction.x / length * halfWidth)
         let normal = Vector3(0, 1, 0)
-        let base = UInt16(vertices.count)
+        let base = UInt32(vertices.count)
 
         vertices.append(Vertex(position: start + perpendicular, color: color, normal: normal, uv: Vector2(0, 0)))
         vertices.append(Vertex(position: end + perpendicular, color: color, normal: normal, uv: Vector2(1, 0)))
@@ -347,9 +347,9 @@ public enum Primitives {
         max: Vector3,
         color: Vector3,
         vertices: inout [Vertex],
-        indices: inout [UInt16]
+        indices: inout [UInt32]
     ) {
-        guard vertices.count <= Int(UInt16.max) - 24 else { return }
+        guard vertices.count <= Int(UInt32.max) - 24 else { return }
         guard min.x < max.x, min.y < max.y, min.z < max.z else { return }
 
         let p: [Vector3] = [
@@ -373,12 +373,12 @@ public enum Primitives {
             Vector2(0, 0), Vector2(0, 1), Vector2(1, 1), Vector2(1, 0),
         ]
 
-        let base = UInt16(vertices.count)
+        let base = UInt32(vertices.count)
         for index in 0..<24 {
             vertices.append(Vertex(position: p[index], color: color, normal: normals[index / 4], uv: uvs[index]))
         }
 
-        let localIndices: [UInt16] = [
+        let localIndices: [UInt32] = [
             0,3,2, 0,2,1,
             4,7,6, 4,6,5,
             8,11,10, 8,10,9,

@@ -3,7 +3,7 @@ import Foundation
 /// Errors thrown while parsing an `.amesh` document.
 public enum AtomicMeshAssetLoaderError: Error, Equatable, Sendable {
     case invalidVectorLength(field: String, expected: Int, actual: Int)
-    case indexOutOfBounds(index: UInt16, vertexCount: Int)
+    case indexOutOfBounds(index: UInt32, vertexCount: Int)
 }
 
 /// Loads `.amesh` (and legacy `.hmesh`) geometry documents into a ``MeshAsset``.
@@ -31,7 +31,7 @@ public final class AtomicMeshAssetLoader: AssetLoader {
         return .mesh(MeshAsset(id: id, vertices: vertices, indices: indices))
     }
 
-    private func validate(indices: [UInt16], vertexCount: Int) throws {
+    private func validate(indices: [UInt32], vertexCount: Int) throws {
         for index in indices where Int(index) >= vertexCount {
             throw AtomicMeshAssetLoaderError.indexOutOfBounds(index: index, vertexCount: vertexCount)
         }
@@ -41,7 +41,7 @@ public final class AtomicMeshAssetLoader: AssetLoader {
 private struct MeshAssetFile: Decodable {
     var id: String?
     var vertices: [MeshAssetVertex]
-    var indices: [UInt16]?
+    var indices: [UInt32]?
 }
 
 private struct MeshAssetVertex: Decodable {

@@ -4,14 +4,21 @@ import XCTest
 
 @MainActor
 final class ModelIOSceneAssetLoaderTests: XCTestCase {
-    func testDefaultLoaderAdvertisesUSDSceneExtensions() {
+    func testDefaultLoaderAdvertisesModelIOSceneExtensions() {
         let loader = ModelIOSceneAssetLoader()
 
-        XCTAssertTrue(loader.supportedFileExtensions.contains("usdz"))
-        XCTAssertTrue(loader.supportedFileExtensions.contains("usd"))
-        XCTAssertTrue(loader.supportedFileExtensions.contains("usda"))
-        XCTAssertTrue(loader.supportedFileExtensions.contains("usdc"))
+        XCTAssertTrue(loader.supportedFileExtensions.isSuperset(of: [
+            "usdz",
+            "usd",
+            "usda",
+            "usdc",
+            "obj",
+            "abc",
+            "ply",
+            "stl"
+        ]))
         XCTAssertTrue(loader.canLoad(AssetLoadRequest(url: URL(fileURLWithPath: "/tmp/model.usdz"))))
+        XCTAssertTrue(loader.canLoad(AssetLoadRequest(url: URL(fileURLWithPath: "/tmp/model.obj"))))
     }
 
     func testAssetRegistryRoutesUSDScenesToLoader() {
