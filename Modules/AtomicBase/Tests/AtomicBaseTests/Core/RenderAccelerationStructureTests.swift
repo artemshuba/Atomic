@@ -39,6 +39,56 @@ final class RenderAccelerationStructureTests: XCTestCase {
     }
 
     @MainActor
+    func testReusableTraversalScratchMatchesConvenienceIntersect() throws {
+        let scene = Scene()
+        let cameraNode = scene.addCamera(position: Vector3(0, 0, 5), lookAt: Vector3(0, 0, 0), fov: 90, far: 20)
+        let camera = try XCTUnwrap(cameraNode.getComponent(CameraComponent.self))
+        scene.addMesh(name: "Near", mesh: Primitives.quad(size: 2), material: BasicMaterial(color: Vector3(1, 0, 0)), position: Vector3(0, 0, 0))
+        scene.addMesh(name: "Far", mesh: Primitives.quad(size: 2), material: BasicMaterial(color: Vector3(0, 1, 0)), position: Vector3(0, 0, -2))
+
+        let snapshot = SceneRenderSnapshot.make(scene: scene, camera: camera)
+        let accelerationStructure = RenderAccelerationStructure(snapshot: snapshot)
+        var scratch = RenderAccelerationTraversalScratch(reservedCapacity: 1)
+        let hitRay = Ray(origin: Vector3(0, 0, 5), direction: Vector3(0, 0, -1))
+        let missRay = Ray(origin: Vector3(4, 4, 5), direction: Vector3(0, 0, -1))
+
+        XCTAssertEqual(
+            accelerationStructure.intersect(hitRay),
+            accelerationStructure.intersect(hitRay, scratch: &scratch)
+        )
+        XCTAssertEqual(
+            accelerationStructure.intersect(missRay),
+            accelerationStructure.intersect(missRay, scratch: &scratch)
+        )
+    }
+
+    func testCPUPreviewBVHTraversalUsesReusableScratchStorage() throws {
+        let renderingSourcesURL = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent("Sources/Rendering")
+        let accelerationSource = try String(
+            contentsOf: renderingSourcesURL.appendingPathComponent("RenderAccelerationStructure.swift"),
+            encoding: .utf8
+        )
+        let previewSource = try String(
+            contentsOf: renderingSourcesURL.appendingPathComponent("FirstHitPreviewRenderer.swift"),
+            encoding: .utf8
+        )
+
+        XCTAssertFalse(accelerationSource.contains("var stack = [rootNodeIndex]"))
+        XCTAssertTrue(accelerationSource.contains("stack.removeAll(keepingCapacity: true)"))
+        XCTAssertTrue(accelerationSource.contains("scratch.stack.popLast()"))
+        XCTAssertTrue(previewSource.contains("RenderAccelerationTraversalScratch()"))
+        XCTAssertFalse(previewSource.contains("accelerationStructure.intersect(ray)"))
+        XCTAssertFalse(previewSource.contains("accelerationStructure.intersect(bounceRay, tMin: rayBias)"))
+        XCTAssertFalse(previewSource.contains("accelerationStructure.intersect(reflectionRay, tMin: rayBias)"))
+        XCTAssertFalse(previewSource.contains("accelerationStructure.intersect(ray, tMin: shadowBias, tMax: tMax)"))
+    }
+
+    @MainActor
     func testFirstHitPreviewRendererProducesVisibleHitPixels() throws {
         let scene = Scene(environment: SceneEnvironment(background: .color(Vector3(0, 0, 0), colorEncoding: .linear)))
         let cameraNode = scene.addCamera(position: Vector3(0, 0, 5), lookAt: Vector3(0, 0, 0), fov: 60, far: 20)

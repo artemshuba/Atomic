@@ -103,6 +103,25 @@ public struct RenderAccelerationNode: Sendable, Equatable {
     }
 }
 
+/// Reusable traversal storage for CPU BVH ray queries.
+///
+/// Create one scratch value per rendering worker/tile and pass it into repeated
+/// ``RenderAccelerationStructure/intersect(_:tMin:tMax:scratch:)`` calls to avoid allocating
+/// a traversal stack for every ray.
+public struct RenderAccelerationTraversalScratch: Sendable {
+    fileprivate var stack: [Int]
+
+    public init(reservedCapacity: Int = 64) {
+        self.stack = []
+        self.stack.reserveCapacity(max(1, reservedCapacity))
+    }
+
+    fileprivate mutating func reset(rootNodeIndex: Int) {
+        stack.removeAll(keepingCapacity: true)
+        stack.append(rootNodeIndex)
+    }
+}
+
 /// CPU fallback acceleration structure for ray/progressive render paths.
 /// It is intentionally backend-neutral; a future Metal RT backend can build GPU AS from the same snapshot.
 public struct RenderAccelerationStructure: Sendable, Equatable {
@@ -123,12 +142,35 @@ public struct RenderAccelerationStructure: Sendable, Equatable {
 
     public func intersect(_ ray: Ray, tMin: Float = 0.0001, tMax: Float = .greatestFiniteMagnitude) -> RenderRayHit? {
         guard let rootNodeIndex else { return nil }
+        var scratch = RenderAccelerationTraversalScratch()
+        return intersect(ray, tMin: tMin, tMax: tMax, rootNodeIndex: rootNodeIndex, scratch: &scratch)
+    }
 
+    /// Returns the closest triangle hit using caller-owned traversal storage.
+    ///
+    /// Use this overload in CPU ray-tracing loops to avoid a per-ray stack allocation.
+    public func intersect(
+        _ ray: Ray,
+        tMin: Float = 0.0001,
+        tMax: Float = .greatestFiniteMagnitude,
+        scratch: inout RenderAccelerationTraversalScratch
+    ) -> RenderRayHit? {
+        guard let rootNodeIndex else { return nil }
+        return intersect(ray, tMin: tMin, tMax: tMax, rootNodeIndex: rootNodeIndex, scratch: &scratch)
+    }
+
+    private func intersect(
+        _ ray: Ray,
+        tMin: Float,
+        tMax: Float,
+        rootNodeIndex: Int,
+        scratch: inout RenderAccelerationTraversalScratch
+    ) -> RenderRayHit? {
         var closestDistance = tMax
         var closestHit: RenderRayHit?
-        var stack = [rootNodeIndex]
+        scratch.reset(rootNodeIndex: rootNodeIndex)
 
-        while let nodeIndex = stack.popLast() {
+        while let nodeIndex = scratch.stack.popLast() {
             let node = nodes[nodeIndex]
             guard let boundsDistance = node.bounds.intersectionDistance(with: ray),
                   boundsDistance <= closestDistance else {
@@ -146,8 +188,8 @@ public struct RenderAccelerationStructure: Sendable, Equatable {
                     closestHit = hit
                 }
             } else {
-                if let right = node.rightChildIndex { stack.append(right) }
-                if let left = node.leftChildIndex { stack.append(left) }
+                if let right = node.rightChildIndex { scratch.stack.append(right) }
+                if let left = node.leftChildIndex { scratch.stack.append(left) }
             }
         }
 

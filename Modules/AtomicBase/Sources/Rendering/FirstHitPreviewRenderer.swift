@@ -109,6 +109,7 @@ public struct FirstHitPreviewRenderer: Sendable {
         let size = renderSize(requestedWidth: requestedWidth, requestedHeight: requestedHeight)
         let textureSampler = CPUTextureSampler(snapshot: snapshot)
         var pixels = [UInt8](repeating: 255, count: size.width * size.height * 4)
+        var traversalScratch = RenderAccelerationTraversalScratch()
 
         for y in 0..<size.height {
             for x in 0..<size.width {
@@ -121,14 +122,15 @@ public struct FirstHitPreviewRenderer: Sendable {
                     jitter: .zero
                 )
                 let color: Vector3
-                if let hit = accelerationStructure.intersect(ray) {
+                if let hit = accelerationStructure.intersect(ray, scratch: &traversalScratch) {
                     color = shade(
                         hit: hit,
                         snapshot: snapshot,
                         accelerationStructure: accelerationStructure,
                         textureSampler: textureSampler,
                         sampleIndex: 0,
-                        pixelIndex: y * size.width + x
+                        pixelIndex: y * size.width + x,
+                        traversalScratch: &traversalScratch
                     )
                 } else {
                     color = backgroundColor(direction: ray.direction, environment: snapshot.environment)
@@ -269,6 +271,7 @@ public struct FirstHitPreviewRenderer: Sendable {
     ) -> TileRenderResult? {
         var colors: [Vector3] = []
         colors.reserveCapacity((tile.maxX - tile.minX) * (tile.maxY - tile.minY))
+        var traversalScratch = RenderAccelerationTraversalScratch()
 
         for y in tile.minY..<tile.maxY {
             guard !shouldCancel() else { return nil }
@@ -282,14 +285,15 @@ public struct FirstHitPreviewRenderer: Sendable {
                     jitter: jitter
                 )
                 let pixelIndex = y * width + x
-                if let hit = accelerationStructure.intersect(ray) {
+                if let hit = accelerationStructure.intersect(ray, scratch: &traversalScratch) {
                     colors.append(shade(
                         hit: hit,
                         snapshot: snapshot,
                         accelerationStructure: accelerationStructure,
                         textureSampler: textureSampler,
                         sampleIndex: sampleIndex,
-                        pixelIndex: pixelIndex
+                        pixelIndex: pixelIndex,
+                        traversalScratch: &traversalScratch
                     ))
                 } else {
                     colors.append(backgroundColor(direction: ray.direction, environment: snapshot.environment))
@@ -370,7 +374,8 @@ public struct FirstHitPreviewRenderer: Sendable {
         accelerationStructure: RenderAccelerationStructure,
         textureSampler: CPUTextureSampler,
         sampleIndex: Int,
-        pixelIndex: Int
+        pixelIndex: Int,
+        traversalScratch: inout RenderAccelerationTraversalScratch
     ) -> Vector3 {
         let material = materialProperties(for: hit, textureSampler: textureSampler)
         if material.isEmissive || !material.lightingEnabled {
@@ -388,7 +393,8 @@ public struct FirstHitPreviewRenderer: Sendable {
             accelerationStructure: accelerationStructure,
             textureSampler: textureSampler,
             sampleIndex: sampleIndex,
-            pixelIndex: pixelIndex
+            pixelIndex: pixelIndex,
+            traversalScratch: &traversalScratch
         )
         color = color + indirectDiffuseLighting(
             from: hit,
@@ -397,7 +403,8 @@ public struct FirstHitPreviewRenderer: Sendable {
             accelerationStructure: accelerationStructure,
             textureSampler: textureSampler,
             sampleIndex: sampleIndex,
-            pixelIndex: pixelIndex
+            pixelIndex: pixelIndex,
+            traversalScratch: &traversalScratch
         )
         color = color + reflectedSpecularLighting(
             from: hit,
@@ -407,7 +414,8 @@ public struct FirstHitPreviewRenderer: Sendable {
             accelerationStructure: accelerationStructure,
             textureSampler: textureSampler,
             sampleIndex: sampleIndex,
-            pixelIndex: pixelIndex
+            pixelIndex: pixelIndex,
+            traversalScratch: &traversalScratch
         )
         return color
     }
@@ -421,7 +429,8 @@ public struct FirstHitPreviewRenderer: Sendable {
         accelerationStructure: RenderAccelerationStructure,
         textureSampler: CPUTextureSampler,
         sampleIndex: Int,
-        pixelIndex: Int
+        pixelIndex: Int,
+        traversalScratch: inout RenderAccelerationTraversalScratch
     ) -> Vector3 {
         guard material.lightingEnabled, !material.isEmissive else { return .zero }
 
@@ -445,7 +454,8 @@ public struct FirstHitPreviewRenderer: Sendable {
                 toward: sample.direction,
                 light: light,
                 maxDistance: sample.maxDistance,
-                accelerationStructure: accelerationStructure
+                accelerationStructure: accelerationStructure,
+                traversalScratch: &traversalScratch
             )
             let nDotL = max(Vector3.dot(normal, sample.direction), 0)
             let lightScale = sample.attenuation * visibility * light.intensity
@@ -477,7 +487,8 @@ public struct FirstHitPreviewRenderer: Sendable {
         accelerationStructure: RenderAccelerationStructure,
         textureSampler: CPUTextureSampler,
         sampleIndex: Int,
-        pixelIndex: Int
+        pixelIndex: Int,
+        traversalScratch: inout RenderAccelerationTraversalScratch
     ) -> Vector3 {
         guard indirectDiffuseBounceIntensity > 0, material.lightingEnabled, !material.isEmissive else { return .zero }
 
@@ -489,7 +500,7 @@ public struct FirstHitPreviewRenderer: Sendable {
         let rayBias: Float = 0.001
         let bounceNormal = material.normal.normalized()
         let bounceRay = Ray(origin: hit.position + bounceNormal * rayBias, direction: bounceDirection)
-        guard let bounceHit = accelerationStructure.intersect(bounceRay, tMin: rayBias) else {
+        guard let bounceHit = accelerationStructure.intersect(bounceRay, tMin: rayBias, scratch: &traversalScratch) else {
             return .zero
         }
 
@@ -503,7 +514,8 @@ public struct FirstHitPreviewRenderer: Sendable {
             accelerationStructure: accelerationStructure,
             textureSampler: textureSampler,
             sampleIndex: sampleIndex,
-            pixelIndex: pixelIndex &* 31 &+ 17
+            pixelIndex: pixelIndex &* 31 &+ 17,
+            traversalScratch: &traversalScratch
         )
         let diffuseBaseColor = material.baseColor * (1 - material.metallic)
         return componentMultiply(diffuseBaseColor, bounceDirect) * indirectDiffuseBounceIntensity * material.ambientOcclusion
@@ -517,7 +529,8 @@ public struct FirstHitPreviewRenderer: Sendable {
         accelerationStructure: RenderAccelerationStructure,
         textureSampler: CPUTextureSampler,
         sampleIndex: Int,
-        pixelIndex: Int
+        pixelIndex: Int,
+        traversalScratch: inout RenderAccelerationTraversalScratch
     ) -> Vector3 {
         guard reflectedSpecularIntensity > 0,
               material.lightingEnabled,
@@ -554,7 +567,7 @@ public struct FirstHitPreviewRenderer: Sendable {
         let rayBias: Float = 0.001
         let reflectionRay = Ray(origin: hit.position + reflectionDirection * rayBias, direction: reflectionDirection)
         let reflectedRadiance: Vector3
-        if let reflectionHit = accelerationStructure.intersect(reflectionRay, tMin: rayBias) {
+        if let reflectionHit = accelerationStructure.intersect(reflectionRay, tMin: rayBias, scratch: &traversalScratch) {
             reflectedRadiance = secondarySurfaceRadiance(
                 hit: reflectionHit,
                 viewDirection: -reflectionDirection,
@@ -562,7 +575,8 @@ public struct FirstHitPreviewRenderer: Sendable {
                 accelerationStructure: accelerationStructure,
                 textureSampler: textureSampler,
                 sampleIndex: sampleIndex,
-                pixelIndex: pixelIndex &* 73 &+ 29
+                pixelIndex: pixelIndex &* 73 &+ 29,
+                traversalScratch: &traversalScratch
             )
         } else {
             reflectedRadiance = backgroundColor(direction: reflectionDirection, environment: snapshot.environment)
@@ -578,7 +592,8 @@ public struct FirstHitPreviewRenderer: Sendable {
         accelerationStructure: RenderAccelerationStructure,
         textureSampler: CPUTextureSampler,
         sampleIndex: Int,
-        pixelIndex: Int
+        pixelIndex: Int,
+        traversalScratch: inout RenderAccelerationTraversalScratch
     ) -> Vector3 {
         let material = materialProperties(for: hit, textureSampler: textureSampler)
         if material.isEmissive || !material.lightingEnabled {
@@ -595,7 +610,8 @@ public struct FirstHitPreviewRenderer: Sendable {
             accelerationStructure: accelerationStructure,
             textureSampler: textureSampler,
             sampleIndex: sampleIndex,
-            pixelIndex: pixelIndex
+            pixelIndex: pixelIndex,
+            traversalScratch: &traversalScratch
         )
         return color
     }
@@ -870,14 +886,15 @@ public struct FirstHitPreviewRenderer: Sendable {
         toward lightDirection: Vector3,
         light: RenderLight,
         maxDistance: Float?,
-        accelerationStructure: RenderAccelerationStructure
+        accelerationStructure: RenderAccelerationStructure,
+        traversalScratch: inout RenderAccelerationTraversalScratch
     ) -> Float {
         guard light.castsShadows else { return 1 }
 
         let shadowBias: Float = 0.001
         let ray = Ray(origin: hit.position + lightDirection * shadowBias, direction: lightDirection)
         let tMax = maxDistance ?? .greatestFiniteMagnitude
-        return accelerationStructure.intersect(ray, tMin: shadowBias, tMax: tMax) == nil ? 1 : 0
+        return accelerationStructure.intersect(ray, tMin: shadowBias, tMax: tMax, scratch: &traversalScratch) == nil ? 1 : 0
     }
 
     private func materialProperties(for hit: RenderRayHit, textureSampler: CPUTextureSampler) -> PreviewMaterialProperties {
