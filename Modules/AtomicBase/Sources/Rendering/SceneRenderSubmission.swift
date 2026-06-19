@@ -6,6 +6,95 @@ public enum RenderItemSortMode: Sendable, Equatable {
     case byRenderState
 }
 
+struct MeshRenderSortKey: Equatable, Comparable {
+    var high: UInt64
+    var low: UInt64
+
+    static let zero = MeshRenderSortKey(high: 0, low: 0)
+
+    init(high: UInt64, low: UInt64) {
+        self.high = high
+        self.low = low
+    }
+
+    init(uuid: UUID) {
+        let bytes = uuid.uuid
+        self.high =
+            UInt64(bytes.0) << 56 |
+            UInt64(bytes.1) << 48 |
+            UInt64(bytes.2) << 40 |
+            UInt64(bytes.3) << 32 |
+            UInt64(bytes.4) << 24 |
+            UInt64(bytes.5) << 16 |
+            UInt64(bytes.6) << 8 |
+            UInt64(bytes.7)
+        self.low =
+            UInt64(bytes.8) << 56 |
+            UInt64(bytes.9) << 48 |
+            UInt64(bytes.10) << 40 |
+            UInt64(bytes.11) << 32 |
+            UInt64(bytes.12) << 24 |
+            UInt64(bytes.13) << 16 |
+            UInt64(bytes.14) << 8 |
+            UInt64(bytes.15)
+    }
+
+    static func < (lhs: MeshRenderSortKey, rhs: MeshRenderSortKey) -> Bool {
+        if lhs.high != rhs.high {
+            return lhs.high < rhs.high
+        }
+        return lhs.low < rhs.low
+    }
+}
+
+struct RenderItemSortKey: Equatable, Comparable {
+    var renderLayerRank: Int
+    var cullRank: Int
+    var materialKindRank: Int
+    var materialIdentity: ObjectIdentifier?
+    var meshIdentity: MeshRenderSortKey
+    var traversalIndex: Int
+
+    static func < (lhs: RenderItemSortKey, rhs: RenderItemSortKey) -> Bool {
+        if lhs.renderLayerRank != rhs.renderLayerRank {
+            return lhs.renderLayerRank < rhs.renderLayerRank
+        }
+        if lhs.cullRank != rhs.cullRank {
+            return lhs.cullRank < rhs.cullRank
+        }
+        if lhs.materialKindRank != rhs.materialKindRank {
+            return lhs.materialKindRank < rhs.materialKindRank
+        }
+        if lhs.materialIdentity != rhs.materialIdentity {
+            switch (lhs.materialIdentity, rhs.materialIdentity) {
+            case (nil, .some):
+                return true
+            case (.some, nil):
+                return false
+            case let (.some(lhsIdentity), .some(rhsIdentity)):
+                return lhsIdentity < rhsIdentity
+            case (nil, nil):
+                break
+            }
+        }
+        if lhs.meshIdentity != rhs.meshIdentity {
+            return lhs.meshIdentity < rhs.meshIdentity
+        }
+        return lhs.traversalIndex < rhs.traversalIndex
+    }
+
+    static func traversal(renderLayer: MeshRenderLayer, traversalIndex: Int) -> RenderItemSortKey {
+        RenderItemSortKey(
+            renderLayerRank: renderLayer.rawValue,
+            cullRank: 0,
+            materialKindRank: 0,
+            materialIdentity: nil,
+            meshIdentity: .zero,
+            traversalIndex: traversalIndex
+        )
+    }
+}
+
 public struct RenderItem {
     public var node: Node
     public var mesh: Mesh
@@ -15,6 +104,7 @@ public struct RenderItem {
     public var worldBounds: AxisAlignedBoundingBox?
     public var traversalIndex: Int
     public var renderLayer: MeshRenderLayer
+    var renderSortKey: RenderItemSortKey
 
     public init(
         node: Node,
@@ -34,6 +124,7 @@ public struct RenderItem {
         self.worldBounds = worldBounds
         self.traversalIndex = traversalIndex
         self.renderLayer = renderLayer
+        self.renderSortKey = .traversal(renderLayer: renderLayer, traversalIndex: traversalIndex)
     }
 }
 
@@ -181,7 +272,7 @@ public final class SceneRenderCollector {
         submission.sceneTriangleCount += triangleCount(for: mesh)
 
         let worldBounds = meshComponent.worldBounds
-        let renderItem = RenderItem(
+        var renderItem = RenderItem(
             node: node,
             mesh: mesh,
             material: meshComponent.material,
@@ -190,6 +281,12 @@ public final class SceneRenderCollector {
             worldBounds: worldBounds,
             traversalIndex: submission.sceneItems.count,
             renderLayer: meshComponent.renderLayer
+        )
+        renderItem.renderSortKey = makeRenderSortKey(
+            mesh: mesh,
+            material: meshComponent.material,
+            renderLayer: meshComponent.renderLayer,
+            traversalIndex: renderItem.traversalIndex
         )
         submission.sceneItems.append(renderItem)
         // Only shadow casters go in shadowItems — receivers (ground planes, floor slabs) are
@@ -206,6 +303,12 @@ public final class SceneRenderCollector {
 
         var visibleRenderItem = renderItem
         visibleRenderItem.traversalIndex = submission.renderItems.count
+        visibleRenderItem.renderSortKey = makeRenderSortKey(
+            mesh: mesh,
+            material: meshComponent.material,
+            renderLayer: meshComponent.renderLayer,
+            traversalIndex: visibleRenderItem.traversalIndex
+        )
         submission.renderItems.append(visibleRenderItem)
     }
 
@@ -270,37 +373,10 @@ public final class SceneRenderCollector {
         case .sceneTraversal:
             return
         case .byRenderState:
-            renderItems.sort(by: renderStateSortPrecedes)
+            renderItems.sort { lhs, rhs in
+                lhs.renderSortKey < rhs.renderSortKey
+            }
         }
-    }
-
-    private func renderStateSortPrecedes(_ lhs: RenderItem, _ rhs: RenderItem) -> Bool {
-        if lhs.renderLayer != rhs.renderLayer {
-            return lhs.renderLayer.rawValue < rhs.renderLayer.rawValue
-        }
-
-        let lhsCullRank = cullRank(for: lhs.material?.cullMode ?? .back)
-        let rhsCullRank = cullRank(for: rhs.material?.cullMode ?? .back)
-        if lhsCullRank != rhsCullRank {
-            return lhsCullRank < rhsCullRank
-        }
-
-        let lhsMaterialKey = materialSortKey(for: lhs.material)
-        let rhsMaterialKey = materialSortKey(for: rhs.material)
-        if lhsMaterialKey.kindRank != rhsMaterialKey.kindRank {
-            return lhsMaterialKey.kindRank < rhsMaterialKey.kindRank
-        }
-        if lhsMaterialKey.identity != rhsMaterialKey.identity {
-            return lhsMaterialKey.identity < rhsMaterialKey.identity
-        }
-
-        let lhsMeshID = lhs.mesh.id.uuidString
-        let rhsMeshID = rhs.mesh.id.uuidString
-        if lhsMeshID != rhsMeshID {
-            return lhsMeshID < rhsMeshID
-        }
-
-        return lhs.traversalIndex < rhs.traversalIndex
     }
 
     private func cullRank(for mode: MaterialCullMode) -> Int {
@@ -314,18 +390,35 @@ public final class SceneRenderCollector {
         }
     }
 
-    private func materialSortKey(for material: (any Material)?) -> (kindRank: Int, identity: String) {
+    private func makeRenderSortKey(
+        mesh: Mesh,
+        material: (any Material)?,
+        renderLayer: MeshRenderLayer,
+        traversalIndex: Int
+    ) -> RenderItemSortKey {
+        let materialKey = materialSortKey(for: material)
+        return RenderItemSortKey(
+            renderLayerRank: renderLayer.rawValue,
+            cullRank: cullRank(for: material?.cullMode ?? .back),
+            materialKindRank: materialKey.kindRank,
+            materialIdentity: materialKey.identity,
+            meshIdentity: MeshRenderSortKey(uuid: mesh.id),
+            traversalIndex: traversalIndex
+        )
+    }
+
+    private func materialSortKey(for material: (any Material)?) -> (kindRank: Int, identity: ObjectIdentifier?) {
         switch material {
         case nil:
-            return (0, "")
+            return (0, nil)
         case let material as BasicMaterial:
-            return (1, String(describing: ObjectIdentifier(material)))
+            return (1, ObjectIdentifier(material))
         case let material as TextureMaterial:
-            return (2, String(describing: ObjectIdentifier(material)))
+            return (2, ObjectIdentifier(material))
         case let material as GridMaterial:
-            return (3, String(describing: ObjectIdentifier(material)))
-        case .some(let material):
-            return (4, String(describing: type(of: material)))
+            return (3, ObjectIdentifier(material))
+        case .some:
+            return (4, nil)
         }
     }
 }

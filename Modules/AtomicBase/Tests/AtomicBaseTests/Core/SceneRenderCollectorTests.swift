@@ -183,6 +183,66 @@ final class SceneRenderCollectorTests: XCTestCase {
     }
 
     @MainActor
+    func testRenderStateSortUsesPrecomputedKeysAndStaysStable() throws {
+        let scene = Scene()
+        let cameraNode = scene.addCamera(position: Vector3(0, 0, 10), lookAt: Vector3(0, 0, 0), fov: 90, far: 30)
+        let camera = try XCTUnwrap(cameraNode.getComponent(CameraComponent.self))
+        let sharedBasic = BasicMaterial(color: Vector3(0.2, 0.4, 0.6))
+        let textureMaterial = TextureMaterial(color: Vector3(0.8, 0.8, 0.8))
+        let frontMaterial = BasicMaterial(color: Vector3(0.4, 0.4, 0.9), cullMode: .front)
+        let cullNoneMaterial = BasicMaterial(color: Vector3(1, 1, 1), cullMode: .none)
+        let backgroundMaterial = BasicMaterial(color: Vector3(0.1, 0.1, 0.1), cullMode: .none)
+        let lowMesh = fixedCubeMesh(id: "00000000-0000-0000-0000-000000000001")
+        let highMesh = fixedCubeMesh(id: "00000000-0000-0000-0000-000000000002")
+
+        scene.addMesh(name: "Cull None", mesh: Primitives.cube(), material: cullNoneMaterial, position: Vector3(-4, 0, 0))
+        scene.addMesh(name: "Front", mesh: Primitives.cube(), material: frontMaterial, position: Vector3(-3, 0, 0))
+        scene.addMesh(name: "Texture", mesh: Primitives.cube(), material: textureMaterial, position: Vector3(-2, 0, 0))
+        scene.addMesh(name: "Mesh Low", mesh: lowMesh, material: sharedBasic, position: Vector3(-1, 0, 0))
+        scene.addMesh(name: "Mesh High", mesh: highMesh, material: sharedBasic, position: Vector3(1, 0, 0))
+        scene.addMesh(name: "No Material", mesh: Primitives.cube(), position: Vector3(2, 0, 0))
+        scene.addMesh(
+            name: "Background",
+            mesh: Primitives.plane(),
+            material: backgroundMaterial,
+            position: Vector3(0, -2, 0),
+            renderLayer: .background
+        )
+
+        let collector = SceneRenderCollector(renderItemSortMode: .byRenderState)
+        let first = collector.collect(scene: scene, camera: camera)
+        let second = collector.collect(scene: scene, camera: camera)
+        let expectedOrder = [
+            "Background",
+            "No Material",
+            "Mesh Low",
+            "Mesh High",
+            "Texture",
+            "Front",
+            "Cull None"
+        ]
+
+        XCTAssertEqual(first.renderItems.map(\.node.name), expectedOrder)
+        XCTAssertEqual(second.renderItems.map(\.node.name), expectedOrder)
+        XCTAssertEqual(first.renderItems.map(\.renderSortKey), second.renderItems.map(\.renderSortKey))
+    }
+
+    func testSceneRenderSubmissionDoesNotUseStringSortKeysOnHotPath() throws {
+        let sourceURL = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .appendingPathComponent("../../../Sources/Rendering/SceneRenderSubmission.swift")
+            .standardizedFileURL
+        let source = try String(contentsOf: sourceURL, encoding: .utf8)
+
+        for forbiddenPattern in ["uuidString", "String(describing:", "type(of:"] {
+            XCTAssertFalse(
+                source.contains(forbiddenPattern),
+                "Per-frame string allocation reintroduced in render-state sorting: \(forbiddenPattern)"
+            )
+        }
+    }
+
+    @MainActor
     func testCollectsActiveTextureReferencesForTextureMaterials() throws {
         let scene = Scene()
         let cameraNode = scene.addCamera(position: Vector3(0, 0, 5), lookAt: Vector3(0, 0, 0), fov: 90, far: 20)
@@ -219,6 +279,11 @@ final class SceneRenderCollectorTests: XCTestCase {
             orm,
             displacement
         ]))
+    }
+
+    private func fixedCubeMesh(id: String) -> Mesh {
+        let cube = Primitives.cube()
+        return Mesh(id: UUID(uuidString: id)!, vertices: cube.vertices, indices: cube.indices)
     }
 
 }
