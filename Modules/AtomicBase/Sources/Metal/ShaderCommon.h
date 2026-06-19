@@ -24,6 +24,13 @@ static inline float grid_line_alpha(float2 coordinate, float widthPixels) {
                grid_line_alpha(coordinate.y, widthPixels));
 }
 
+static inline float grid_axis_alpha(float worldCoordinate, float widthPixels) {
+    float derivative = max(fwidth(worldCoordinate), 1e-5);
+    float pixelDistance = abs(worldCoordinate) / derivative;
+    float halfWidth = max(widthPixels, 0.0) * 0.5;
+    return 1.0 - smoothstep(halfWidth, halfWidth + 1.0, pixelDistance);
+}
+
 static inline float4 grid_layered_color_alpha(float minor,
                                               float major,
                                               float xAxis,

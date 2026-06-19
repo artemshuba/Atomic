@@ -69,8 +69,8 @@ fragment float4 f_viewport_grid_plane(ViewportGridPlaneOut in [[stage_in]],
 
     float minor = grid_line_alpha(world / spacing, G.spacingAndLineWidths.z) * G.minorColorAlpha.a;
     float major = grid_line_alpha(world / (spacing * majorEvery), G.spacingAndLineWidths.w) * G.majorColorAlpha.a;
-    float xAxis = grid_line_alpha(world.y / spacing, G.axisAndFade.x) * G.xAxisColorAlpha.a;
-    float zAxis = grid_line_alpha(world.x / spacing, G.axisAndFade.x) * G.zAxisColorAlpha.a;
+    float xAxis = grid_axis_alpha(world.y, G.axisAndFade.x) * G.xAxisColorAlpha.a;
+    float zAxis = grid_axis_alpha(world.x, G.axisAndFade.x) * G.zAxisColorAlpha.a;
 
     float4 gridSample = grid_layered_color_alpha(minor,
                                                  major,

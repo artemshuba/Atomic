@@ -51,7 +51,7 @@ public enum RealisticPreviewBackendKind: String, Codable, CaseIterable, Sendable
     case cpuBVH
     /// Portable Metal compute path backed by renderer-owned GPU buffers.
     case gpuCompute
-    /// Reserved for a future backend built on Metal acceleration structures.
+    /// Experimental backend built on Metal acceleration structures.
     case metalRT
 }
 
