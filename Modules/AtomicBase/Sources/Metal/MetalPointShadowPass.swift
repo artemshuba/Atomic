@@ -161,6 +161,9 @@ final class MetalPointShadowPass {
     }
 
     private func castsShadow(_ item: RenderItem) -> Bool {
+        if (item.material?.rasterTransmission ?? 0) > 0.001 {
+            return false
+        }
         switch item.material {
         case let material as BasicMaterial:
             return material.lightingEnabled && !material.isEmissive

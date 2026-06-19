@@ -37,7 +37,7 @@ struct MaterialUniforms {
     float4 clearcoat; // x=amount, y=roughness, zw=reserved
     float4 sheen; // rgb=linear tint, w=amount
     float4 anisotropy; // x=amount, y=rotation radians, z=sheen roughness, w=reserved
-    float4 textureOptions; // x=hasAmbientOcclusion, y=hasORM, z=hasDisplacement, w=reserved
+    float4 textureOptions; // x=hasAmbientOcclusion, y=hasORM, z=hasDisplacement, w=transmission
     float4 uvTransform; // xy=offset, zw=scale
     float4 textureFactors; // x=roughness, y=metallic, z=aoStrength, w=displacementScale
     float4 procedural; // x=grid enabled, y=spacing, z=major interval, w=reserved
@@ -392,6 +392,7 @@ fragment float4 f_main(VSOut in [[stage_in]],
     bool hasAmbientOcclusion = material.textureOptions.x > 0.5;
     bool hasOcclusionRoughnessMetallic = material.textureOptions.y > 0.5;
     bool hasDisplacement = material.textureOptions.z > 0.5;
+    float transmission = saturate(material.textureOptions.w);
     bool isPortalBackdrop = material.backdropOptions.x > 0.5;
     float roughness = clamp(material.surface.x, 0.04, 1.0);
     float metallic = saturate(material.surface.y);
@@ -455,6 +456,7 @@ fragment float4 f_main(VSOut in [[stage_in]],
         float4 textureColor = diffuseTexture.sample(textureSampler, materialUV);
         baseColor *= textureColor;
     }
+    baseColor.a = saturate(baseColor.a * (1.0 - transmission));
 
     apply_procedural_grid(baseColor, in.worldPos, frame.cameraPositionAndTime.xyz, material);
 

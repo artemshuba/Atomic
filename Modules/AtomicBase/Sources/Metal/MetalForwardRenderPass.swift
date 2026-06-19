@@ -40,6 +40,8 @@ final class MetalForwardRenderPass {
 
     private var pipeline: MTLRenderPipelineState?
     private var multisamplePipeline: MTLRenderPipelineState?
+    private var transparentPipeline: MTLRenderPipelineState?
+    private var transparentMultisamplePipeline: MTLRenderPipelineState?
     private var viewportGridPlanePipeline: MTLRenderPipelineState?
     private var singleSampleViewportGridPlanePipeline: MTLRenderPipelineState?
     private var skyboxPipeline: MTLRenderPipelineState?
@@ -56,6 +58,8 @@ final class MetalForwardRenderPass {
     private var dummyEnvironmentCubeTexture: MTLTexture?
     private var dummyPointShadowCubeArray: MTLTexture?
     private var dummySpotShadowArray: MTLTexture?
+    private var opaqueMainItems: [RenderItem] = []
+    private var transparentMainItems: [RenderItem] = []
 
     init(device: MTLDevice, materialBinder: MetalMaterialBinder, resourceCache: MetalResourceCache) {
         self.device = device
@@ -71,12 +75,23 @@ final class MetalForwardRenderPass {
         useMSAA ? (multisamplePipeline ?? pipeline) : pipeline
     }
 
+    func transparentPipelineForRenderPass(useMSAA: Bool) -> MTLRenderPipelineState? {
+        useMSAA ? (transparentMultisamplePipeline ?? transparentPipeline) : transparentPipeline
+    }
+
     func configureCore(library: MTLLibrary, configuration: RenderConfiguration) throws {
         pipeline = try MetalPipelineFactory.makeForwardPipelineState(
             device: device,
             library: library,
             colorPixelFormat: configuration.colorPixelFormat,
             depthPixelFormat: .depth32Float
+        )
+        transparentPipeline = try MetalPipelineFactory.makeForwardPipelineState(
+            device: device,
+            library: library,
+            colorPixelFormat: configuration.colorPixelFormat,
+            depthPixelFormat: .depth32Float,
+            isBlendingEnabled: true
         )
         depthState = MetalPipelineFactory.makeDepthState(device: device)
         depthReadOnlyState = MetalPipelineFactory.makeDepthReadOnlyState(device: device)
@@ -88,6 +103,16 @@ final class MetalForwardRenderPass {
     func configureView(library: MTLLibrary, view: MTKView, sampleCount: Int) throws {
         multisamplePipeline = sampleCount > 1
             ? try MetalPipelineFactory.makeForwardPipelineState(device: device, library: library, view: view)
+            : nil
+        transparentMultisamplePipeline = sampleCount > 1
+            ? try MetalPipelineFactory.makeForwardPipelineState(
+                device: device,
+                library: library,
+                colorPixelFormat: view.colorPixelFormat,
+                depthPixelFormat: view.depthStencilPixelFormat,
+                sampleCount: sampleCount,
+                isBlendingEnabled: true
+            )
             : nil
         viewportGridPlanePipeline = try MetalPipelineFactory.makeViewportGridPlanePipelineState(
             device: device,
@@ -231,6 +256,7 @@ final class MetalForwardRenderPass {
         submission: SceneRenderSubmission,
         frameUniforms: inout GPUFrameUniforms,
         pipeline: MTLRenderPipelineState,
+        transparentPipeline: MTLRenderPipelineState?,
         viewportSize: CGSize,
         drawsViewportGrid: Bool,
         environment: EnvironmentBindings,
@@ -311,10 +337,22 @@ final class MetalForwardRenderPass {
 
         if !mainItems.isEmpty {
             encoder.setRenderPipelineState(pipeline)
+            encoder.setTriangleFillMode(options.isWireframeModeEnabled ? .lines : .fill)
             encoder.setVertexBytes(&frameUniforms, length: MemoryLayout<GPUFrameUniforms>.stride, index: 1)
             encoder.setFragmentBytes(&frameUniforms, length: MemoryLayout<GPUFrameUniforms>.stride, index: 1)
             encoder.setDepthStencilState(depthState)
-            drawRenderItems(mainItems, encoder: encoder, stats: &stats)
+            splitMainItems(mainItems, cameraPosition: frameUniforms.cameraPositionAndTime)
+            drawRenderItems(opaqueMainItems, encoder: encoder, stats: &stats)
+
+            if !transparentMainItems.isEmpty,
+               let transparentPipeline,
+               let depthReadOnlyState {
+                encoder.setRenderPipelineState(transparentPipeline)
+                encoder.setVertexBytes(&frameUniforms, length: MemoryLayout<GPUFrameUniforms>.stride, index: 1)
+                encoder.setFragmentBytes(&frameUniforms, length: MemoryLayout<GPUFrameUniforms>.stride, index: 1)
+                encoder.setDepthStencilState(depthReadOnlyState)
+                drawRenderItems(transparentMainItems, encoder: encoder, stats: &stats)
+            }
         }
     }
 
@@ -324,6 +362,53 @@ final class MetalForwardRenderPass {
         for item in items {
             drawMesh(item: item, encoder: encoder, stats: &stats)
         }
+    }
+
+    private func drawRenderItems(_ items: [RenderItem],
+                                 encoder: MTLRenderCommandEncoder,
+                                 stats: inout RendererStats) {
+        for item in items {
+            drawMesh(item: item, encoder: encoder, stats: &stats)
+        }
+    }
+
+    private func splitMainItems(_ items: ArraySlice<RenderItem>, cameraPosition: SIMD4<Float>) {
+        opaqueMainItems.removeAll(keepingCapacity: true)
+        transparentMainItems.removeAll(keepingCapacity: true)
+
+        for item in items {
+            if isRasterTransparent(item) {
+                transparentMainItems.append(item)
+            } else {
+                opaqueMainItems.append(item)
+            }
+        }
+
+        guard transparentMainItems.count > 1 else { return }
+        let camera = Vector3(cameraPosition.x, cameraPosition.y, cameraPosition.z)
+        transparentMainItems.sort { lhs, rhs in
+            let lhsDistance = distanceSquared(from: camera, to: lhs)
+            let rhsDistance = distanceSquared(from: camera, to: rhs)
+            if lhsDistance != rhsDistance {
+                return lhsDistance > rhsDistance
+            }
+            return lhs.traversalIndex < rhs.traversalIndex
+        }
+    }
+
+    private func isRasterTransparent(_ item: RenderItem) -> Bool {
+        (item.material?.rasterTransmission ?? 0) > 0.001
+    }
+
+    private func distanceSquared(from camera: Vector3, to item: RenderItem) -> Float {
+        let center = item.worldBounds?.center ?? transformPoint(Vector3(0, 0, 0), by: item.worldMatrix)
+        let delta = center - camera
+        return Vector3.dot(delta, delta)
+    }
+
+    private func transformPoint(_ point: Vector3, by matrix: Matrix4x4) -> Vector3 {
+        let transformed = matrix * Vector4(point.x, point.y, point.z, 1)
+        return Vector3(transformed.x, transformed.y, transformed.z)
     }
 
     private func drawMesh(item: RenderItem, encoder: MTLRenderCommandEncoder, stats: inout RendererStats) {

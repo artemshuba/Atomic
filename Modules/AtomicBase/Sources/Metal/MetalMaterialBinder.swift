@@ -58,7 +58,8 @@ final class MetalMaterialBinder {
             sheenTint: material.sheenTint,
             sheenRoughness: material.sheenRoughness,
             anisotropy: material.anisotropy,
-            anisotropyRotation: material.anisotropyRotation
+            anisotropyRotation: material.anisotropyRotation,
+            transmission: material.transmission
         )
         encoder.setFragmentBytes(&uniforms, length: MemoryLayout<MaterialUniforms>.stride, index: 0)
     }
@@ -80,6 +81,7 @@ final class MetalMaterialBinder {
             sheenRoughness: material.surface.sheenRoughness,
             anisotropy: material.surface.anisotropy,
             anisotropyRotation: material.surface.anisotropyRotation,
+            transmission: material.surface.transmission,
             grid: material.grid
         )
         encoder.setFragmentBytes(&uniforms, length: MemoryLayout<MaterialUniforms>.stride, index: 0)
@@ -154,7 +156,8 @@ final class MetalMaterialBinder {
             sheenTint: material.sheenTint,
             sheenRoughness: material.sheenRoughness,
             anisotropy: material.anisotropy,
-            anisotropyRotation: material.anisotropyRotation
+            anisotropyRotation: material.anisotropyRotation,
+            transmission: material.transmission
         )
         encoder.setFragmentBytes(&uniforms, length: MemoryLayout<MaterialUniforms>.stride, index: 0)
     }

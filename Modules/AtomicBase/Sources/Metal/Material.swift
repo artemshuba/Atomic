@@ -248,6 +248,21 @@ public extension Material {
     var cullMode: MaterialCullMode { .back }
 }
 
+extension Material {
+    var rasterTransmission: Float {
+        switch self {
+        case let material as BasicMaterial:
+            return material.surface.transmission
+        case let material as TextureMaterial:
+            return material.surface.transmission
+        case let material as GridMaterial:
+            return material.surface.transmission
+        default:
+            return 0
+        }
+    }
+}
+
 /// An untextured material: a solid base color shaded with the ``surface`` PBR parameters. The
 /// color/roughness/metallic/etc. accessors are conveniences that forward to ``surface``.
 public class BasicMaterial: Material {
@@ -744,7 +759,7 @@ struct MaterialUniforms {
     var clearcoat: SIMD4<Float> // x=amount, y=roughness, zw=reserved
     var sheen: SIMD4<Float> // rgb=linear tint, w=amount
     var anisotropy: SIMD4<Float> // x=amount, y=rotation radians, z=sheen roughness, w=reserved
-    var textureOptions: SIMD4<Float> // x=hasAmbientOcclusion, y=hasORM, z=hasDisplacement, w=reserved
+    var textureOptions: SIMD4<Float> // x=hasAmbientOcclusion, y=hasORM, z=hasDisplacement, w=transmission
     var uvTransform: SIMD4<Float> // xy=offset, zw=scale
     var textureFactors: SIMD4<Float> // x=roughness, y=metallic, z=aoStrength, w=displacementScale
     var procedural: SIMD4<Float> // x=grid enabled, y=spacing, z=major interval, w=reserved
@@ -789,6 +804,7 @@ struct MaterialUniforms {
         sheenRoughness: Float = 0.5,
         anisotropy: Float = 0,
         anisotropyRotation: Float = 0,
+        transmission: Float = 0,
         grid: MaterialGridSettings? = nil
     ) -> MaterialUniforms {
         let linearColor = colorEncoding.decodeToLinear(color)
@@ -851,7 +867,7 @@ struct MaterialUniforms {
                 hasAmbientOcclusionTexture ? 1.0 : 0.0,
                 hasOcclusionRoughnessMetallicTexture ? 1.0 : 0.0,
                 hasDisplacementTexture ? 1.0 : 0.0,
-                0.0
+                max(0, min(1, transmission))
             ),
             uvTransform: SIMD4<Float>(
                 uvTransform.offset.x,

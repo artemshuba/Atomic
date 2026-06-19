@@ -77,7 +77,8 @@ final class ShaderAlignmentTests: XCTestCase {
             sheenTint: Vector3(0.9, 0.7, 0.5),
             sheenRoughness: 0.42,
             anisotropy: 0.65,
-            anisotropyRotation: 1.2
+            anisotropyRotation: 1.2,
+            transmission: 0.35
         )
 
         XCTAssertEqual(uniforms.color, SIMD4<Float>(0.2, 0.3, 0.4, 1.0))
@@ -88,7 +89,7 @@ final class ShaderAlignmentTests: XCTestCase {
         XCTAssertEqual(uniforms.clearcoat, SIMD4<Float>(0.7, 0.18, 0.0, 0.0))
         XCTAssertEqual(uniforms.sheen, SIMD4<Float>(0.9, 0.7, 0.5, 0.45))
         XCTAssertEqual(uniforms.anisotropy, SIMD4<Float>(0.65, 1.2, 0.42, 0.0))
-        XCTAssertEqual(uniforms.textureOptions, SIMD4<Float>(1.0, 1.0, 1.0, 0.0))
+        XCTAssertEqual(uniforms.textureOptions, SIMD4<Float>(1.0, 1.0, 1.0, 0.35))
         XCTAssertEqual(uniforms.uvTransform, SIMD4<Float>(0.25, 0.5, 2.0, 3.0))
         XCTAssertEqual(uniforms.textureFactors, SIMD4<Float>(0.75, 0.5, 0.25, 0.08))
         XCTAssertEqual(uniforms.procedural, SIMD4<Float>(0.0, 1.0, 4.0, 0.0))

@@ -285,6 +285,39 @@ final class SceneRenderCollectorTests: XCTestCase {
             source.contains("renderItems.filter"),
             "Per-frame layer array filters reintroduced in MetalForwardRenderPass"
         )
+        XCTAssertFalse(
+            source.contains("mainItems.filter"),
+            "Per-frame main-item filters reintroduced in MetalForwardRenderPass"
+        )
+    }
+
+    func testMetalForwardRenderPassUsesReusableTransparentBuckets() throws {
+        let sourceURL = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .appendingPathComponent("../../../Sources/Metal/MetalForwardRenderPass.swift")
+            .standardizedFileURL
+        let source = try String(contentsOf: sourceURL, encoding: .utf8)
+
+        XCTAssertTrue(source.contains("opaqueMainItems.removeAll(keepingCapacity: true)"))
+        XCTAssertTrue(source.contains("transparentMainItems.removeAll(keepingCapacity: true)"))
+        XCTAssertTrue(source.contains("transparentMainItems.sort"))
+        XCTAssertTrue(source.contains("depthReadOnlyState"))
+        XCTAssertTrue(source.contains("transparentPipeline"))
+    }
+
+    func testRasterTransparentMaterialsAreExcludedFromShadowCasterPasses() throws {
+        let baseURL = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .appendingPathComponent("../../../Sources/Metal")
+            .standardizedFileURL
+
+        for fileName in ["MetalShadowPass.swift", "MetalPointShadowPass.swift", "MetalSpotShadowPass.swift"] {
+            let source = try String(contentsOf: baseURL.appendingPathComponent(fileName), encoding: .utf8)
+            XCTAssertTrue(
+                source.contains("rasterTransmission"),
+                "\(fileName) must skip raster-transparent materials until transparent shadows ship"
+            )
+        }
     }
 
     @MainActor
