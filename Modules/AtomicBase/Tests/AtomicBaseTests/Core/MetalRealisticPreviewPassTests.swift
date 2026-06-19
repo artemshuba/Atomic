@@ -557,6 +557,93 @@ final class MetalRealisticPreviewPassTests: XCTestCase {
         XCTAssertTrue(atlas.isReady(for: [firstReference]))
     }
 
+    @MainActor
+    func testTextureAtlasReusesReadyPrefixWhileAppendingReferences() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            throw XCTSkip("Metal device unavailable")
+        }
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("AtomicTextureAtlasPrefixReuseTests", isDirectory: true)
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let firstURL = directory.appendingPathComponent("first.png")
+        let secondURL = directory.appendingPathComponent("second.png")
+        try writeRGBA8PNG(
+            to: firstURL,
+            width: 2,
+            height: 2,
+            pixels: [
+                255, 32, 16, 255, 255, 32, 16, 255,
+                255, 32, 16, 255, 255, 32, 16, 255
+            ]
+        )
+        try writeRGBA8PNG(
+            to: secondURL,
+            width: 2,
+            height: 2,
+            pixels: [
+                16, 96, 255, 255, 16, 96, 255, 255,
+                16, 96, 255, 255, 16, 96, 255, 255
+            ]
+        )
+
+        let firstReference = TextureReference.file(firstURL, colorEncoding: .linear)
+        let secondReference = TextureReference.file(secondURL, colorEncoding: .linear)
+        let atlas = MetalRealisticPreviewTextureAtlas(device: device)
+        let firstFrame = try XCTUnwrap(atlas.frame(for: [firstReference], allowsSynchronousBuild: true))
+        XCTAssertTrue(atlas.isReady(for: [firstReference]))
+
+        let pendingFrame = try XCTUnwrap(atlas.frame(for: [firstReference, secondReference]))
+        XCTAssertTrue(atlas.hasPendingBuild)
+        XCTAssertFalse(atlas.isReady(for: [firstReference, secondReference]))
+        XCTAssertEqual(ObjectIdentifier(pendingFrame.texture as AnyObject), ObjectIdentifier(firstFrame.texture as AnyObject))
+        XCTAssertEqual(pendingFrame.regionCount, firstFrame.regionCount)
+        XCTAssertEqual(pendingFrame.contentRevision, firstFrame.contentRevision)
+
+        try waitForTextureAtlasReady(atlas, references: [firstReference, secondReference])
+        let completeFrame = try XCTUnwrap(atlas.frame(for: [firstReference, secondReference]))
+        XCTAssertEqual(completeFrame.regionCount, 2)
+        XCTAssertGreaterThan(completeFrame.contentRevision, firstFrame.contentRevision)
+    }
+
+    @MainActor
+    func testTextureAtlasBuildsManyReferencesForStressBaseline() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            throw XCTSkip("Metal device unavailable")
+        }
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("AtomicTextureAtlasStressTests", isDirectory: true)
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let textureCount = 96
+        var references: [TextureReference] = []
+        references.reserveCapacity(textureCount)
+        for index in 0..<textureCount {
+            let url = directory.appendingPathComponent("texture-\(index).png")
+            let red = UInt8((index * 29) % 255)
+            let green = UInt8((index * 47 + 64) % 255)
+            let blue = UInt8((index * 71 + 128) % 255)
+            try writeRGBA8PNG(
+                to: url,
+                width: 2,
+                height: 2,
+                pixels: [
+                    red, green, blue, 255, red, green, blue, 255,
+                    red, green, blue, 255, red, green, blue, 255
+                ]
+            )
+            references.append(TextureReference.file(url, colorEncoding: .linear))
+        }
+
+        let atlas = MetalRealisticPreviewTextureAtlas(device: device)
+        let frame = try XCTUnwrap(atlas.frame(for: references, allowsSynchronousBuild: true))
+
+        XCTAssertTrue(atlas.isReady(for: references))
+        XCTAssertEqual(frame.regionCount, textureCount)
+        XCTAssertGreaterThan(atlas.memoryByteCount, textureCount * 4 * MemoryLayout<Float16>.stride)
+        XCTAssertEqual(atlas.rebuildCount, 1)
+    }
+
     func testRealisticPreviewShaderUsesTextureAtlasInsteadOfStaticTextureArray() throws {
         let sourceURL = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent()

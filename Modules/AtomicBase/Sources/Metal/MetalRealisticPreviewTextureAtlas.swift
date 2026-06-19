@@ -128,7 +128,27 @@ final class MetalRealisticPreviewTextureAtlas {
         }
 
         scheduleBuildIfNeeded(for: references)
+        if let prefixFrame = readyPrefixFrame(for: references) {
+            return prefixFrame
+        }
         return fallbackFrame(referenceCount: references.count)
+    }
+
+    private func readyPrefixFrame(for references: [TextureReference]) -> MetalRealisticPreviewTextureAtlasFrame? {
+        guard let referencesKey,
+              references.count > referencesKey.count,
+              references.starts(with: referencesKey),
+              let texture,
+              let regionsBuffer else {
+            return nil
+        }
+
+        return MetalRealisticPreviewTextureAtlasFrame(
+            texture: texture,
+            regionsBuffer: regionsBuffer,
+            regionCount: regionCount,
+            contentRevision: contentRevision
+        )
     }
 
     private func buildSynchronously(for references: [TextureReference]) {
