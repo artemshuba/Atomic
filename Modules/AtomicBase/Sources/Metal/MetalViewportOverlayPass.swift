@@ -1,6 +1,19 @@
 import MetalKit
 import simd
 
+struct OverlayClipSegment: Equatable {
+    var start: SIMD4<Float>
+    var end: SIMD4<Float>
+    var startWasClipped: Bool
+    var endWasClipped: Bool
+}
+
+private struct ProjectedOverlayLineSegment {
+    var start: SIMD2<Float>
+    var end: SIMD2<Float>
+    var endWasClipped: Bool
+}
+
 @MainActor
 final class MetalViewportOverlayPass {
     private let device: MTLDevice
@@ -222,13 +235,8 @@ final class MetalViewportOverlayPass {
         }
 
         for line in settings.projectedLines {
-            guard let start = project(
-                worldPosition: line.start,
-                viewProjectionMatrix: viewProjectionMatrix,
-                drawableSize: drawableSize
-            ),
-            let end = project(
-                worldPosition: line.end,
+            guard let segment = projectedLineSegment(
+                line,
                 viewProjectionMatrix: viewProjectionMatrix,
                 drawableSize: drawableSize
             ) else {
@@ -237,26 +245,112 @@ final class MetalViewportOverlayPass {
 
             let color = SIMD4<Float>(line.color.x, line.color.y, line.color.z, line.alpha)
             appendLine(
-                from: start,
-                to: end,
+                from: segment.start,
+                to: segment.end,
                 color: color,
                 thicknessInPixels: line.thicknessInPixels,
                 drawableSize: drawableSize,
                 vertices: &vertices
             )
-            appendArrowHeadIfNeeded(
-                at: end,
-                from: start,
-                lengthInPixels: line.arrowHeadLengthInPixels,
-                widthInPixels: line.arrowHeadWidthInPixels,
-                color: color,
-                thicknessInPixels: line.thicknessInPixels,
-                drawableSize: drawableSize,
-                vertices: &vertices
-            )
+            if !segment.endWasClipped {
+                appendArrowHeadIfNeeded(
+                    at: segment.end,
+                    from: segment.start,
+                    lengthInPixels: line.arrowHeadLengthInPixels,
+                    widthInPixels: line.arrowHeadWidthInPixels,
+                    color: color,
+                    thicknessInPixels: line.thicknessInPixels,
+                    drawableSize: drawableSize,
+                    vertices: &vertices
+                )
+            }
         }
 
         return vertices
+    }
+
+    private func projectedLineSegment(
+        _ line: RendererOverlayProjectedLine,
+        viewProjectionMatrix: Matrix4x4,
+        drawableSize: CGSize
+    ) -> ProjectedOverlayLineSegment? {
+        guard let clipped = Self.clipLineSegmentToClipVolume(
+            start: clipPosition(line.start, viewProjectionMatrix: viewProjectionMatrix),
+            end: clipPosition(line.end, viewProjectionMatrix: viewProjectionMatrix)
+        ) else {
+            return nil
+        }
+
+        guard let start = screenPosition(fromClipPosition: clipped.start, drawableSize: drawableSize),
+              let end = screenPosition(fromClipPosition: clipped.end, drawableSize: drawableSize) else {
+            return nil
+        }
+
+        return ProjectedOverlayLineSegment(
+            start: start,
+            end: end,
+            endWasClipped: clipped.endWasClipped
+        )
+    }
+
+    nonisolated static func clipLineSegmentToClipVolume(
+        start: SIMD4<Float>,
+        end: SIMD4<Float>
+    ) -> OverlayClipSegment? {
+        var t0: Float = 0
+        var t1: Float = 1
+        let delta = end - start
+
+        let planes: [(SIMD4<Float>) -> Float] = [
+            { $0.x + $0.w },
+            { -$0.x + $0.w },
+            { $0.y + $0.w },
+            { -$0.y + $0.w },
+            { $0.z },
+            { -$0.z + $0.w }
+        ]
+
+        for distance in planes {
+            let startDistance = distance(start)
+            let endDistance = distance(end)
+
+            if startDistance < 0, endDistance < 0 {
+                return nil
+            }
+
+            guard startDistance < 0 || endDistance < 0 else {
+                continue
+            }
+
+            let denominator = startDistance - endDistance
+            guard abs(denominator) > 0.000001 else {
+                return nil
+            }
+
+            let t = startDistance / denominator
+            if startDistance < 0 {
+                t0 = max(t0, t)
+            } else {
+                t1 = min(t1, t)
+            }
+
+            if t0 > t1 {
+                return nil
+            }
+        }
+
+        let clippedStart = start + delta * t0
+        let clippedEnd = start + delta * t1
+        guard clippedStart.w > 0.000001, clippedEnd.w > 0.000001 else {
+            return nil
+        }
+
+        return OverlayClipSegment(
+            start: clippedStart,
+            end: clippedEnd,
+            startWasClipped: t0 > 0.000001,
+            endWasClipped: t1 < 0.999999
+        )
     }
 
     private func project(
@@ -273,6 +367,21 @@ final class MetalViewportOverlayPass {
             return nil
         }
 
+        return SIMD2<Float>(
+            (ndcX + 1) * 0.5 * Float(drawableSize.width),
+            (1 - ndcY) * 0.5 * Float(drawableSize.height)
+        )
+    }
+
+    private func clipPosition(_ worldPosition: Vector3, viewProjectionMatrix: Matrix4x4) -> SIMD4<Float> {
+        let clip = viewProjectionMatrix * Vector4(worldPosition.x, worldPosition.y, worldPosition.z, 1)
+        return SIMD4<Float>(clip.x, clip.y, clip.z, clip.w)
+    }
+
+    private func screenPosition(fromClipPosition clip: SIMD4<Float>, drawableSize: CGSize) -> SIMD2<Float>? {
+        guard clip.w > 0.000001 else { return nil }
+        let ndcX = clip.x / clip.w
+        let ndcY = clip.y / clip.w
         return SIMD2<Float>(
             (ndcX + 1) * 0.5 * Float(drawableSize.width),
             (1 - ndcY) * 0.5 * Float(drawableSize.height)
