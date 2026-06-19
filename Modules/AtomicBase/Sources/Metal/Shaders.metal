@@ -37,6 +37,7 @@ struct MaterialUniforms {
     float4 clearcoat; // x=amount, y=roughness, zw=reserved
     float4 sheen; // rgb=linear tint, w=amount
     float4 anisotropy; // x=amount, y=rotation radians, z=sheen roughness, w=reserved
+    float4 subsurface; // rgb=linear scattering color, w=amount
     float4 textureOptions; // x=hasAmbientOcclusion, y=hasORM, z=hasDisplacement, w=transmission
     float4 uvTransform; // xy=offset, zw=scale
     float4 textureFactors; // x=roughness, y=metallic, z=aoStrength, w=displacementScale
@@ -405,6 +406,8 @@ fragment float4 f_main(VSOut in [[stage_in]],
     float anisotropyAmount = saturate(material.anisotropy.x);
     float anisotropyRotation = material.anisotropy.y;
     float sheenRoughness = clamp(material.anisotropy.z, 0.04, 1.0);
+    float3 subsurfaceColor = max(material.subsurface.rgb, float3(0.0));
+    float subsurfaceAmount = saturate(material.subsurface.w) * (1.0 - metallic);
     uint debugViewMode = (uint)round(frame.rendererOptions.x);
     float2 materialUV = in.uv * material.uvTransform.zw + material.uvTransform.xy;
     float3 N = normalize(in.normal);
@@ -626,6 +629,16 @@ fragment float4 f_main(VSOut in [[stage_in]],
     float3 litColor = indirectDiffuse + indirectSpecular;
     float3 lightingOnlyColor = diffuseIrradiance * ambientOcclusion + indirectSpecular;
 
+    if (subsurfaceAmount > 0.0) {
+        float3 subsurfaceIBL = subsurfaceColor
+            * diffuseIrradiance
+            * ambientOcclusion
+            * subsurfaceAmount
+            * 0.35;
+        litColor += subsurfaceIBL;
+        lightingOnlyColor += subsurfaceIBL;
+    }
+
     if (sheenAmount > 0.0) {
         float3 sheenIBL = sheen_brdf(sheenAmount, sheenTint, sheenRoughness, NdotV, metallic)
             * diffuseIrradiance
@@ -679,6 +692,15 @@ fragment float4 f_main(VSOut in [[stage_in]],
                                                    pointShadowTexture, textureSampler);
         }
         radiance *= shadowVisibility;
+
+        if (subsurfaceAmount > 0.0) {
+            float wrappedNdotL = saturate((dot(N, lightDir) + 0.45) / 1.45);
+            float backScatter = pow(saturate(dot(viewDir, -lightDir)), 2.0) * (1.0 - saturate(NdotL));
+            float scatterWeight = wrappedNdotL * 0.35 + backScatter * 0.55;
+            float3 subsurfaceDirect = subsurfaceColor * radiance * subsurfaceAmount * scatterWeight;
+            litColor += subsurfaceDirect;
+            lightingOnlyColor += subsurfaceDirect;
+        }
 
         if (NdotL > 0.0) {
             float3 halfVector = normalize(lightDir + viewDir);
