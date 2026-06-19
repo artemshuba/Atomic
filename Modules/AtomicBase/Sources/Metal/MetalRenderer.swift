@@ -638,6 +638,10 @@ public final class MetalRenderer: @MainActor Renderer {
         let drawableSize = view.drawableSize
         let requestedWidth = max(1, Int(drawableSize.width.rounded()))
         let requestedHeight = max(1, Int(drawableSize.height.rounded()))
+        stats.realisticPreviewRequestedUpscaler = realisticPreviewSettings.upscalerMode
+        stats.realisticPreviewAppliedUpscaler = .native
+        stats.realisticPreviewPresentationWidth = requestedWidth
+        stats.realisticPreviewPresentationHeight = requestedHeight
         let snapshot = SceneRenderSnapshot(submission: submission, camera: camera)
         let backend = realisticPreviewBackend
         let metalRTAccelerationFrame = realisticPreviewCoordinator.prepareMetalRTAccelerationIfNeeded(
@@ -720,10 +724,11 @@ public final class MetalRenderer: @MainActor Renderer {
                outputHeight: requestedHeight,
                mode: realisticPreviewSettings.upscalerMode,
                commandBuffer: cmd
-           ) {
+        ) {
             sourceTexture = upscaledFrame.texture
             sourceWidth = upscaledFrame.width
             sourceHeight = upscaledFrame.height
+            stats.realisticPreviewAppliedUpscaler = realisticPreviewSettings.upscalerMode
         }
 
         let descriptor = MTLRenderPassDescriptor()

@@ -275,6 +275,10 @@ final class RendererStatsTests: XCTestCase {
         XCTAssertEqual(stats.realisticPreviewWidth, 0)
         XCTAssertEqual(stats.realisticPreviewHeight, 0)
         XCTAssertEqual(stats.realisticPreviewSampleCount, 0)
+        XCTAssertEqual(stats.realisticPreviewRequestedUpscaler, .native)
+        XCTAssertEqual(stats.realisticPreviewAppliedUpscaler, .native)
+        XCTAssertEqual(stats.realisticPreviewPresentationWidth, 0)
+        XCTAssertEqual(stats.realisticPreviewPresentationHeight, 0)
         XCTAssertEqual(stats.realisticPreviewAccelerationBuildTimeSeconds, 0)
         XCTAssertFalse(stats.realisticPreviewAccelerationDidReuse)
         XCTAssertEqual(stats.realisticPreviewAccelerationPrimitiveCount, 0)
@@ -440,6 +444,10 @@ final class RendererStatsTests: XCTestCase {
             realisticPreviewWidth: 320,
             realisticPreviewHeight: 180,
             realisticPreviewSampleCount: 4,
+            realisticPreviewRequestedUpscaler: .spatial,
+            realisticPreviewAppliedUpscaler: .spatial,
+            realisticPreviewPresentationWidth: 640,
+            realisticPreviewPresentationHeight: 360,
             realisticPreviewAccelerationBuildTimeSeconds: 0.0007,
             realisticPreviewAccelerationDidReuse: true,
             realisticPreviewAccelerationPrimitiveCount: 42,
@@ -487,6 +495,10 @@ final class RendererStatsTests: XCTestCase {
         XCTAssertEqual(erased.stats.realisticPreviewWidth, 320)
         XCTAssertEqual(erased.stats.realisticPreviewHeight, 180)
         XCTAssertEqual(erased.stats.realisticPreviewSampleCount, 4)
+        XCTAssertEqual(erased.stats.realisticPreviewRequestedUpscaler, .spatial)
+        XCTAssertEqual(erased.stats.realisticPreviewAppliedUpscaler, .spatial)
+        XCTAssertEqual(erased.stats.realisticPreviewPresentationWidth, 640)
+        XCTAssertEqual(erased.stats.realisticPreviewPresentationHeight, 360)
         XCTAssertEqual(erased.stats.realisticPreviewAccelerationBuildTimeSeconds, 0.0007)
         XCTAssertTrue(erased.stats.realisticPreviewAccelerationDidReuse)
         XCTAssertEqual(erased.stats.realisticPreviewAccelerationPrimitiveCount, 42)

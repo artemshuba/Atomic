@@ -561,6 +561,14 @@ public struct RendererStats: Equatable, Sendable {
     public var realisticPreviewWidth: Int
     public var realisticPreviewHeight: Int
     public var realisticPreviewSampleCount: Int
+    /// Upscaler requested by the host for realistic-preview presentation.
+    public var realisticPreviewRequestedUpscaler: RendererUpscalerMode
+    /// Upscaler that was actually applied this frame; `.native` means no upscaling pass ran.
+    public var realisticPreviewAppliedUpscaler: RendererUpscalerMode
+    /// Width presented to the drawable after optional upscaling.
+    public var realisticPreviewPresentationWidth: Int
+    /// Height presented to the drawable after optional upscaling.
+    public var realisticPreviewPresentationHeight: Int
     /// CPU time spent preparing realistic-preview acceleration data for this frame.
     public var realisticPreviewAccelerationBuildTimeSeconds: Double
     /// True when the acceleration data came from the cached geometry key instead of a rebuild.
@@ -612,6 +620,10 @@ public struct RendererStats: Equatable, Sendable {
         realisticPreviewWidth: Int = 0,
         realisticPreviewHeight: Int = 0,
         realisticPreviewSampleCount: Int = 0,
+        realisticPreviewRequestedUpscaler: RendererUpscalerMode = .native,
+        realisticPreviewAppliedUpscaler: RendererUpscalerMode = .native,
+        realisticPreviewPresentationWidth: Int = 0,
+        realisticPreviewPresentationHeight: Int = 0,
         realisticPreviewAccelerationBuildTimeSeconds: Double = 0,
         realisticPreviewAccelerationDidReuse: Bool = false,
         realisticPreviewAccelerationPrimitiveCount: Int = 0,
@@ -654,6 +666,10 @@ public struct RendererStats: Equatable, Sendable {
         self.realisticPreviewWidth = realisticPreviewWidth
         self.realisticPreviewHeight = realisticPreviewHeight
         self.realisticPreviewSampleCount = realisticPreviewSampleCount
+        self.realisticPreviewRequestedUpscaler = realisticPreviewRequestedUpscaler
+        self.realisticPreviewAppliedUpscaler = realisticPreviewAppliedUpscaler
+        self.realisticPreviewPresentationWidth = realisticPreviewPresentationWidth
+        self.realisticPreviewPresentationHeight = realisticPreviewPresentationHeight
         self.realisticPreviewAccelerationBuildTimeSeconds = realisticPreviewAccelerationBuildTimeSeconds
         self.realisticPreviewAccelerationDidReuse = realisticPreviewAccelerationDidReuse
         self.realisticPreviewAccelerationPrimitiveCount = realisticPreviewAccelerationPrimitiveCount
