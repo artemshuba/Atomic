@@ -279,6 +279,60 @@ final class MetalRealisticPreviewPassTests: XCTestCase {
     }
 
     @MainActor
+    func testGPURealisticStillImageRendererProducesRGBA8Image() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            throw XCTSkip("Metal device unavailable")
+        }
+        let queue = try XCTUnwrap(device.makeCommandQueue())
+        let library = try makeAtomicBaseLibrary(device: device)
+        let snapshot = try makePreviewParitySnapshot()
+        let renderer = MetalRealisticStillImageRenderer(device: device, queue: queue)
+        let image = try XCTUnwrap(renderer.renderImage(
+            snapshot: snapshot,
+            backend: .gpuCompute,
+            targetWidth: 12,
+            targetHeight: 8,
+            supersampleFactor: 2,
+            exposure: 0,
+            toneMappingMode: .none,
+            qualitySettings: RendererRealisticPreviewSettings(),
+            library: library,
+            resourceCache: MetalResourceCache(device: device)
+        ))
+
+        XCTAssertEqual(image.width, 12)
+        XCTAssertEqual(image.height, 8)
+        XCTAssertEqual(image.rgba8Pixels.count, 12 * 8 * 4)
+        let center = normalizedPixel(in: image, x: 6, y: 4)
+        XCTAssertGreaterThan(center.x + center.y + center.z, 0.05)
+        XCTAssertEqual(center.w, 1, accuracy: 0.001)
+    }
+
+    func testMetalRendererRealisticStillImageAttemptsGPUBeforeCPUFallback() throws {
+        let sourceURL = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent("Sources/Metal/MetalRenderer.swift")
+        let source = try String(contentsOf: sourceURL, encoding: .utf8)
+
+        guard let methodRange = source.range(of: "private func renderRealisticPreviewImage"),
+              let fallbackRange = source.range(
+                of: "let previewRenderer = FirstHitPreviewRenderer",
+                range: methodRange.upperBound..<source.endIndex
+              )
+        else {
+            XCTFail("MetalRenderer realistic still-image path must keep an explicit CPU fallback")
+            return
+        }
+
+        let gpuAttemptRange = methodRange.upperBound..<fallbackRange.lowerBound
+        XCTAssertNotNil(source.range(of: "MetalRealisticStillImageRenderer", range: gpuAttemptRange))
+        XCTAssertNotNil(source.range(of: "realisticPreviewBackend", range: gpuAttemptRange))
+    }
+
+    @MainActor
     func testMetalRTPreviewMatchesGPUComputeSmoke() throws {
         guard let device = MTLCreateSystemDefaultDevice() else {
             throw XCTSkip("Metal device unavailable")

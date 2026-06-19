@@ -869,7 +869,23 @@ public final class MetalRenderer: @MainActor Renderer {
         camera.setAspect(width: Float(renderWidth), height: Float(renderHeight))
         defer { camera.aspect = savedAspect }
 
-        let snapshot = SceneRenderSnapshot.make(scene: scene, camera: camera)
+        let snapshot = SceneRenderSnapshot.make(scene: scene, camera: camera, collector: sceneRenderCollector)
+        if let library = try? loadCoreResourcesIfNeeded(),
+           let gpuImage = MetalRealisticStillImageRenderer(device: device, queue: queue).renderImage(
+               snapshot: snapshot,
+               backend: realisticPreviewBackend,
+               targetWidth: targetWidth,
+               targetHeight: targetHeight,
+               supersampleFactor: factor,
+               exposure: exposure,
+               toneMappingMode: toneMappingMode,
+               qualitySettings: realisticPreviewSettings,
+               library: library,
+               resourceCache: resourceCache
+           ) {
+            return gpuImage
+        }
+
         let previewRenderer = FirstHitPreviewRenderer(maximumDimension: max(renderWidth, renderHeight))
         let supersampled = previewRenderer.render(
             snapshot: snapshot,
