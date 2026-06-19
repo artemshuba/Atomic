@@ -16,6 +16,8 @@ final class AtomicMaterialAssetLoaderTests: XCTestCase {
             roughness: 0.28,
             metallic: 0.12,
             specularStrength: 0.8,
+            emissionColor: [0.1, 0.2, 0.3],
+            emissionStrength: 2,
             isEmissive: true,
             lightingEnabled: false,
             usesVertexColor: true,
@@ -40,6 +42,8 @@ final class AtomicMaterialAssetLoaderTests: XCTestCase {
         XCTAssertEqual(descriptor.roughness, 0.28, accuracy: 0.001)
         XCTAssertEqual(descriptor.metallic, 0.12, accuracy: 0.001)
         XCTAssertEqual(descriptor.specularStrength, 0.8, accuracy: 0.001)
+        XCTAssertEqual(descriptor.emissionColor, Vector3(0.1, 0.2, 0.3))
+        XCTAssertEqual(descriptor.emissionStrength, 2)
         XCTAssertTrue(descriptor.isEmissive)
         XCTAssertFalse(descriptor.lightingEnabled)
         XCTAssertTrue(descriptor.usesVertexColor)
@@ -88,6 +92,33 @@ final class AtomicMaterialAssetLoaderTests: XCTestCase {
         XCTAssertNil(descriptor.normalTexture)
         XCTAssertEqual(descriptor.color, Vector3(0.6, 0.6, 0.6))
         XCTAssertTrue(descriptor.usesVertexColor)
+    }
+
+    func testDecodesOldMaterialDocumentsWithEmissionDefaults() throws {
+        let data = """
+        {
+          "version": 1,
+          "type": "basic",
+          "color": [0.2, 0.3, 0.4],
+          "colorEncoding": "sRGB",
+          "roughness": 0.5,
+          "metallic": 0,
+          "specularStrength": 0.5,
+          "isEmissive": false,
+          "lightingEnabled": true,
+          "usesVertexColor": false,
+          "cullMode": "back"
+        }
+        """.data(using: .utf8)!
+
+        let document = try JSONDecoder().decode(AtomicMaterialAssetDocument.self, from: data)
+        let asset = try document.makeMaterialAsset()
+        guard case .basic(let descriptor) = asset else {
+            return XCTFail("Expected basic material")
+        }
+
+        XCTAssertEqual(descriptor.emissionColor, Vector3(0, 0, 0))
+        XCTAssertEqual(descriptor.emissionStrength, 0)
     }
 }
 

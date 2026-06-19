@@ -16,6 +16,8 @@ public struct AtomicMaterialAssetDocument: Codable, Equatable, Sendable {
     public var roughness: Float
     public var metallic: Float
     public var specularStrength: Float
+    public var emissionColor: [Float]?
+    public var emissionStrength: Float?
     public var isEmissive: Bool
     public var lightingEnabled: Bool
     public var usesVertexColor: Bool
@@ -70,6 +72,8 @@ public struct AtomicMaterialAssetDocument: Codable, Equatable, Sendable {
         roughness: Float = 0.5,
         metallic: Float = 0,
         specularStrength: Float = 0.5,
+        emissionColor: [Float]? = nil,
+        emissionStrength: Float? = nil,
         isEmissive: Bool = false,
         lightingEnabled: Bool = true,
         usesVertexColor: Bool = false,
@@ -92,6 +96,8 @@ public struct AtomicMaterialAssetDocument: Codable, Equatable, Sendable {
         self.roughness = roughness
         self.metallic = metallic
         self.specularStrength = specularStrength
+        self.emissionColor = emissionColor
+        self.emissionStrength = emissionStrength
         self.isEmissive = isEmissive
         self.lightingEnabled = lightingEnabled
         self.usesVertexColor = usesVertexColor
@@ -121,6 +127,12 @@ public struct AtomicMaterialAssetDocument: Codable, Equatable, Sendable {
                 roughness: basic.surface.roughness,
                 metallic: basic.surface.metallic,
                 specularStrength: basic.surface.specularStrength,
+                emissionColor: [
+                    basic.surface.emissionColor.x,
+                    basic.surface.emissionColor.y,
+                    basic.surface.emissionColor.z
+                ],
+                emissionStrength: basic.surface.emissionStrength,
                 isEmissive: basic.isEmissive,
                 lightingEnabled: basic.lightingEnabled,
                 usesVertexColor: basic.usesVertexColor,
@@ -137,6 +149,12 @@ public struct AtomicMaterialAssetDocument: Codable, Equatable, Sendable {
                 roughness: textured.surface.roughness,
                 metallic: textured.surface.metallic,
                 specularStrength: textured.surface.specularStrength,
+                emissionColor: [
+                    textured.surface.emissionColor.x,
+                    textured.surface.emissionColor.y,
+                    textured.surface.emissionColor.z
+                ],
+                emissionStrength: textured.surface.emissionStrength,
                 lightingEnabled: textured.lightingEnabled,
                 cullMode: textured.cullMode
             )
@@ -158,20 +176,14 @@ public struct AtomicMaterialAssetDocument: Codable, Equatable, Sendable {
         switch type {
         case "basic":
             return .basic(BasicMaterialDescriptor(
-                color: Vector3(color[0], color[1], color[2]),
-                colorEncoding: colorEncoding,
                 isEmissive: isEmissive,
                 lightingEnabled: lightingEnabled,
                 usesVertexColor: usesVertexColor,
-                specularStrength: specularStrength,
-                roughness: roughness,
-                metallic: metallic,
-                cullMode: cullMode
+                cullMode: cullMode,
+                surface: makeSurfaceProperties()
             ))
         case "textured":
             return .textured(TextureMaterialDescriptor(
-                color: Vector3(color[0], color[1], color[2]),
-                colorEncoding: colorEncoding,
                 diffuseTexture: textureReference(diffuseTexture, baseURL: baseURL, colorEncoding: .sRGB),
                 specularTexture: textureReference(specularTexture, baseURL: baseURL, colorEncoding: .linear),
                 normalTexture: textureReference(normalTexture, baseURL: baseURL, colorEncoding: .linear),
@@ -186,10 +198,8 @@ public struct AtomicMaterialAssetDocument: Codable, Equatable, Sendable {
                 textureFactors: makeTextureFactors(),
                 lightingEnabled: lightingEnabled,
                 usesVertexColor: usesVertexColor,
-                specularStrength: specularStrength,
-                roughness: roughness,
-                metallic: metallic,
-                cullMode: cullMode
+                cullMode: cullMode,
+                surface: makeSurfaceProperties()
             ))
         default:
             throw AtomicMaterialAssetDocumentError.unsupportedType(type)
@@ -226,6 +236,23 @@ public struct AtomicMaterialAssetDocument: Codable, Equatable, Sendable {
             ambientOcclusionStrength: textureFactors?.ambientOcclusionStrength ?? 1,
             displacementScale: textureFactors?.displacementScale ?? MaterialTextureFactors().displacementScale
         )
+    }
+
+    private func makeSurfaceProperties() -> SurfaceProperties {
+        SurfaceProperties(
+            baseColor: Vector3(color[0], color[1], color[2]),
+            colorEncoding: colorEncoding,
+            roughness: roughness,
+            metallic: metallic,
+            specularStrength: specularStrength,
+            emissionColor: vector(emissionColor, default: Vector3(0, 0, 0)),
+            emissionStrength: emissionStrength ?? 0
+        )
+    }
+
+    private func vector(_ values: [Float]?, default fallback: Vector3) -> Vector3 {
+        guard let values, values.count == 3 else { return fallback }
+        return Vector3(values[0], values[1], values[2])
     }
 }
 

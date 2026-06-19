@@ -704,6 +704,7 @@ final class MetalRealisticPreviewPass {
             normalAndLighting: SIMD4<Float>(normal.x, normal.y, normal.z, lightingEnabled(for: item.material) ? 1 : 0),
             baseColorAndRoughness: baseColorAndRoughness(for: item.material),
             material: materialOptions(for: item.material, diffuseTextureSlot: -1),
+            emissionColorAndStrength: emissionColorAndStrength(for: item.material),
             uv0uv1: SIMD4<Float>(uv0.x, uv0.y, uv1.x, uv1.y),
             uv2AndTexture: SIMD4<Float>(uv2.x, uv2.y, -1, 0),
             textureSlots: missingTextureSlots,
@@ -731,6 +732,7 @@ final class MetalRealisticPreviewPass {
             ),
             baseColorAndRoughness: baseColorAndRoughness(for: material),
             material: materialOptions(for: material, diffuseTextureSlot: slots.x),
+            emissionColorAndStrength: emissionColorAndStrength(for: material),
             uv0uv1: SIMD4<Float>(triangle.uv0.x, triangle.uv0.y, triangle.uv1.x, triangle.uv1.y),
             uv2AndTexture: SIMD4<Float>(triangle.uv2.x, triangle.uv2.y, slots.x, 0),
             textureSlots: slots,
@@ -811,6 +813,17 @@ final class MetalRealisticPreviewPass {
             surface.specularStrength,
             isEmissive(material) ? 1 : 0,
             diffuseTextureSlot
+        )
+    }
+
+    private static func emissionColorAndStrength(for material: RenderMaterialSnapshot) -> SIMD4<Float> {
+        let surface = surfaceProperties(for: material)
+        let color = surface.colorEncoding.decodeToLinear(surface.emissionColor)
+        return SIMD4<Float>(
+            color.x,
+            color.y,
+            color.z,
+            max(0, surface.emissionStrength)
         )
     }
 
@@ -981,6 +994,7 @@ private extension GPURealisticPreviewTriangle {
         normalAndLighting: .zero,
         baseColorAndRoughness: .zero,
         material: SIMD4<Float>(0, 0, 0, -1),
+        emissionColorAndStrength: .zero,
         uv0uv1: .zero,
         uv2AndTexture: SIMD4<Float>(0, 0, -1, 0),
         textureSlots: SIMD4<Float>(repeating: -1),

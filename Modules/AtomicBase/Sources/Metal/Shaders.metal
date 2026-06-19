@@ -33,6 +33,7 @@ struct MaterialUniforms {
     float4 flags; // x=hasDiffuse, y=hasSpecular, z=hasNormal, w=lightingEnabled
     float4 extra; // x=isEmissive, y=usesVertexColor, z=hasRoughness, w=hasMetallic
     float4 surface; // x=roughness, y=metallic, z=specularStrength, w=shininess
+    float4 emission; // rgb=linear emission color, w=strength
     float4 textureOptions; // x=hasAmbientOcclusion, y=hasORM, z=hasDisplacement, w=reserved
     float4 uvTransform; // xy=offset, zw=scale
     float4 textureFactors; // x=roughness, y=metallic, z=aoStrength, w=displacementScale
@@ -340,6 +341,7 @@ fragment float4 f_main(VSOut in [[stage_in]],
     float roughness = clamp(material.surface.x, 0.04, 1.0);
     float metallic = saturate(material.surface.y);
     float specularStrength = max(material.surface.z, 0.0);
+    float3 explicitEmission = max(material.emission.rgb, float3(0.0)) * max(material.emission.w, 0.0);
     uint debugViewMode = (uint)round(frame.rendererOptions.x);
     float2 materialUV = in.uv * material.uvTransform.zw + material.uvTransform.xy;
     float3 N = normalize(in.normal);
@@ -486,7 +488,7 @@ fragment float4 f_main(VSOut in [[stage_in]],
         if (debugViewMode == debugViewLightingOnly) {
             return float4(0.0, 0.0, 0.0, baseColor.a);
         }
-        return float4(apply_view_transform(baseColor.rgb, frame), baseColor.a);
+        return float4(apply_view_transform(baseColor.rgb + explicitEmission, frame), baseColor.a);
     }
     
     float3 cameraPosition = frame.cameraPositionAndTime.xyz;
@@ -594,5 +596,5 @@ fragment float4 f_main(VSOut in [[stage_in]],
     if (debugViewMode == debugViewLightingOnly) {
         return float4(max(lightingOnlyColor, float3(0.0)), baseColor.a);
     }
-    return float4(apply_view_transform(litColor, frame), baseColor.a);
+    return float4(apply_view_transform(litColor + explicitEmission, frame), baseColor.a);
 }

@@ -81,12 +81,21 @@ private struct MaterialXDocument {
             baseURL: baseURL,
             colorEncoding: .linear
         )
+        let emissionColor = vectorSurfaceInput(["emission_color", "emissive_color"]) ?? Vector3(0, 0, 0)
+        let emissionStrength = scalarSurfaceInput(["emission", "emission_strength"]) ?? 0
         let uvTransform = materialUVTransform(
             surfaceInputNames: ["base_color"],
             fallbackTokens: ["basecolor", "base_color", "albedo", "diffuse"]
         )
 
-        guard baseColor != nil || normal != nil || roughness != nil || metallic != nil || ambientOcclusion != nil || occlusionRoughnessMetallic != nil || displacement != nil else {
+        guard baseColor != nil ||
+            normal != nil ||
+            roughness != nil ||
+            metallic != nil ||
+            ambientOcclusion != nil ||
+            occlusionRoughnessMetallic != nil ||
+            displacement != nil ||
+            emissionStrength > 0 else {
             return nil
         }
 
@@ -104,7 +113,9 @@ private struct MaterialXDocument {
             lightingEnabled: true,
             specularStrength: scalarSurfaceInput(["specular"]) ?? 0.5,
             roughness: scalarSurfaceInput(["specular_roughness", "roughness"]),
-            metallic: scalarSurfaceInput(["metalness", "metallic"]) ?? 0
+            metallic: scalarSurfaceInput(["metalness", "metallic"]) ?? 0,
+            emissionColor: emissionColor,
+            emissionStrength: emissionStrength
         ))
     }
 
@@ -202,6 +213,28 @@ private struct MaterialXDocument {
             }
         }
         return nil
+    }
+
+    private func vectorSurfaceInput(_ names: [String]) -> Vector3? {
+        for name in names {
+            for input in surfaceInputs[name] ?? [] where input.output == nil && input.nodeName == nil {
+                if let value = input.value, let vector = Self.parseVector3(value) {
+                    return vector
+                }
+            }
+        }
+        return nil
+    }
+
+    private static func parseVector3(_ value: String) -> Vector3? {
+        let components = value
+            .split { character in
+                character == "," || character == " " || character == "\t" || character == "\n"
+            }
+            .compactMap { Float($0.trimmingCharacters(in: .whitespacesAndNewlines)) }
+
+        guard components.count >= 3 else { return nil }
+        return Vector3(components[0], components[1], components[2])
     }
 }
 

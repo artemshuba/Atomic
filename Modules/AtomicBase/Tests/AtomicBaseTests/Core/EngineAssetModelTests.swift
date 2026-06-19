@@ -32,6 +32,8 @@ final class LoadedAssetModelTests: XCTestCase {
                 shininess: 48,
                 roughness: 0.2,
                 metallic: 0.4,
+                emissionColor: Vector3(0.1, 0.2, 0.3),
+                emissionStrength: 2,
                 cullMode: .none
             )
         )
@@ -48,6 +50,8 @@ final class LoadedAssetModelTests: XCTestCase {
         XCTAssertEqual(material.specularStrength, 0.3)
         XCTAssertEqual(material.roughness, 0.2, accuracy: 0.000001)
         XCTAssertEqual(material.metallic, 0.4)
+        XCTAssertEqual(material.emissionColor, Vector3(0.1, 0.2, 0.3))
+        XCTAssertEqual(material.emissionStrength, 2)
         XCTAssertEqual(material.shininess, 48, accuracy: 0.0001)
         XCTAssertEqual(material.cullMode, .none)
     }
@@ -84,6 +88,8 @@ final class LoadedAssetModelTests: XCTestCase {
                 shininess: 64,
                 roughness: 0.3,
                 metallic: 0.7,
+                emissionColor: Vector3(0.3, 0.2, 0.1),
+                emissionStrength: 1.5,
                 cullMode: .front
             )
         )
@@ -109,6 +115,8 @@ final class LoadedAssetModelTests: XCTestCase {
         XCTAssertEqual(material.specularStrength, 0.5)
         XCTAssertEqual(material.roughness, 0.3, accuracy: 0.000001)
         XCTAssertEqual(material.metallic, 0.7)
+        XCTAssertEqual(material.emissionColor, Vector3(0.3, 0.2, 0.1))
+        XCTAssertEqual(material.emissionStrength, 1.5)
         XCTAssertEqual(material.shininess, SurfaceProperties.shininess(fromRoughness: 0.3), accuracy: 0.0001)
         XCTAssertEqual(material.cullMode, .front)
     }

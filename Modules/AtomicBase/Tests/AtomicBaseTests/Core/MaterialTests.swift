@@ -69,6 +69,44 @@ final class MaterialTests: XCTestCase {
         XCTAssertEqual(surface.specularStrength, 0)
     }
 
+    func testSurfacePropertiesExposeMaterialV2DefaultsAndClampRanges() {
+        var surface = SurfaceProperties(
+            emissionStrength: -1,
+            clearcoat: 2,
+            clearcoatRoughness: -1,
+            sheen: 2,
+            sheenRoughness: -1,
+            anisotropy: 2,
+            transmission: 2,
+            ior: 0.5,
+            thickness: -1,
+            attenuationDistance: -1,
+            subsurface: 2,
+            subsurfaceRadius: -1
+        )
+
+        XCTAssertEqual(surface.emissionColor, Vector3(0, 0, 0))
+        XCTAssertEqual(surface.emissionStrength, 0)
+        XCTAssertEqual(surface.clearcoat, 1)
+        XCTAssertEqual(surface.clearcoatRoughness, SurfaceProperties.minimumRoughness)
+        XCTAssertEqual(surface.sheen, 1)
+        XCTAssertEqual(surface.sheenTint, Vector3(1, 1, 1))
+        XCTAssertEqual(surface.sheenRoughness, SurfaceProperties.minimumRoughness)
+        XCTAssertEqual(surface.anisotropy, 1)
+        XCTAssertEqual(surface.anisotropyRotation, 0)
+        XCTAssertEqual(surface.transmission, 1)
+        XCTAssertEqual(surface.ior, 1)
+        XCTAssertEqual(surface.thickness, 0)
+        XCTAssertEqual(surface.attenuationColor, Vector3(1, 1, 1))
+        XCTAssertEqual(surface.attenuationDistance, 0)
+        XCTAssertEqual(surface.subsurface, 1)
+        XCTAssertEqual(surface.subsurfaceColor, surface.baseColor)
+        XCTAssertEqual(surface.subsurfaceRadius, 0)
+
+        surface.emissionStrength = 3
+        XCTAssertEqual(surface.emissionStrength, 3)
+    }
+
     func testSurfacePropertiesConvertBetweenLegacyShininessAndRoughness() {
         let roughness = SurfaceProperties.roughness(fromShininess: 48)
         let shininess = SurfaceProperties.shininess(fromRoughness: roughness)
@@ -89,6 +127,10 @@ final class MaterialTests: XCTestCase {
         XCTAssertEqual(material.roughness, 0.35)
         XCTAssertEqual(material.metallic, 0.8)
         XCTAssertEqual(material.specularStrength, 0.25)
+        material.emissionColor = Vector3(0.1, 0.2, 0.3)
+        material.emissionStrength = 2
+        XCTAssertEqual(material.surface.emissionColor, Vector3(0.1, 0.2, 0.3))
+        XCTAssertEqual(material.surface.emissionStrength, 2)
         material.shininess = 48
         XCTAssertEqual(material.roughness, 0.2, accuracy: 0.000001)
     }

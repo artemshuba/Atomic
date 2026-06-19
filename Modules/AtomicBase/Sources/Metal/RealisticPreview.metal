@@ -19,6 +19,7 @@ struct RealisticPreviewTriangle {
     float4 normalAndLighting;
     float4 baseColorAndRoughness;
     float4 material;
+    float4 emissionColorAndStrength;
     float4 uv0uv1;
     float4 uv2AndTexture;
     float4 textureSlots;
@@ -501,6 +502,19 @@ static float3 preview_base_color(PreviewHit hit,
         float3(1.0)
     ), float3(0.0));
     return baseColor;
+}
+
+static float3 preview_explicit_emission(RealisticPreviewTriangle triangle) {
+    return max(triangle.emissionColorAndStrength.rgb, float3(0.0)) * max(triangle.emissionColorAndStrength.w, 0.0);
+}
+
+static float3 preview_unlit_surface_radiance(PreviewHit hit,
+                                             texture2d<float> materialTextureAtlas,
+                                             constant RealisticPreviewTextureRegion* materialTextureRegions,
+                                             uint materialTextureRegionCount,
+                                             sampler materialSampler) {
+    return preview_base_color(hit, materialTextureAtlas, materialTextureRegions, materialTextureRegionCount, materialSampler)
+        + preview_explicit_emission(hit.triangle);
 }
 
 static PreviewTangentFrame preview_tangent_frame(PreviewHit hit, float3 surfaceNormal) {
@@ -991,7 +1005,7 @@ static float3 preview_secondary_surface_radiance(PreviewHit hit,
     bool isEmissive = hit.triangle.material.z > 0.5;
     bool lightingEnabled = hit.triangle.normalAndLighting.w > 0.5;
     if (isEmissive || !lightingEnabled) {
-        return preview_base_color(hit, materialTextureAtlas, materialTextureRegions, materialTextureRegionCount, materialSampler);
+        return preview_unlit_surface_radiance(hit, materialTextureAtlas, materialTextureRegions, materialTextureRegionCount, materialSampler);
     }
 
     PreviewMaterialSample material = preview_material_sample(hit, materialTextureAtlas, materialTextureRegions, materialTextureRegionCount, materialSampler);
@@ -1016,7 +1030,7 @@ static float3 preview_secondary_surface_radiance(PreviewHit hit,
         sampleIndex,
         pixelSeed
     );
-    return color;
+    return color + preview_explicit_emission(hit.triangle);
 }
 
 static float3 preview_secondary_surface_radiance_metal_rt(PreviewHit hit,
@@ -1036,7 +1050,7 @@ static float3 preview_secondary_surface_radiance_metal_rt(PreviewHit hit,
     bool isEmissive = hit.triangle.material.z > 0.5;
     bool lightingEnabled = hit.triangle.normalAndLighting.w > 0.5;
     if (isEmissive || !lightingEnabled) {
-        return preview_base_color(hit, materialTextureAtlas, materialTextureRegions, materialTextureRegionCount, materialSampler);
+        return preview_unlit_surface_radiance(hit, materialTextureAtlas, materialTextureRegions, materialTextureRegionCount, materialSampler);
     }
 
     PreviewMaterialSample material = preview_material_sample(hit, materialTextureAtlas, materialTextureRegions, materialTextureRegionCount, materialSampler);
@@ -1063,7 +1077,7 @@ static float3 preview_secondary_surface_radiance_metal_rt(PreviewHit hit,
         sampleIndex,
         pixelSeed
     );
-    return color;
+    return color + preview_explicit_emission(hit.triangle);
 }
 
 // Preview-only glossy reflection approximation. Sample zero remains sharp for immediate feedback;
@@ -1409,7 +1423,7 @@ static float3 preview_shade(PreviewHit hit,
     bool isEmissive = hit.triangle.material.z > 0.5;
     bool lightingEnabled = hit.triangle.normalAndLighting.w > 0.5;
     if (isEmissive || !lightingEnabled) {
-        return baseColor;
+        return baseColor + preview_explicit_emission(hit.triangle);
     }
 
     float3 color = baseColor * max(uniforms.ambient.rgb, float3(0.0)) * material.ambientOcclusion;
@@ -1470,7 +1484,7 @@ static float3 preview_shade(PreviewHit hit,
         sampleIndex,
         pixelSeed
     );
-    return color;
+    return color + preview_explicit_emission(hit.triangle);
 }
 
 static float3 preview_shade_metal_rt(PreviewHit hit,
@@ -1496,7 +1510,7 @@ static float3 preview_shade_metal_rt(PreviewHit hit,
     bool isEmissive = hit.triangle.material.z > 0.5;
     bool lightingEnabled = hit.triangle.normalAndLighting.w > 0.5;
     if (isEmissive || !lightingEnabled) {
-        return baseColor;
+        return baseColor + preview_explicit_emission(hit.triangle);
     }
 
     float3 color = baseColor * max(uniforms.ambient.rgb, float3(0.0)) * material.ambientOcclusion;
@@ -1563,7 +1577,7 @@ static float3 preview_shade_metal_rt(PreviewHit hit,
         sampleIndex,
         pixelSeed
     );
-    return color;
+    return color + preview_explicit_emission(hit.triangle);
 }
 
 static float preview_luminance(float3 color) {
@@ -1787,7 +1801,7 @@ kernel void realistic_preview_first_hit(texture2d<float, access::read> previousA
             bool isEmissive = hit.triangle.material.z > 0.5;
             bool lightingEnabled = hit.triangle.normalAndLighting.w > 0.5;
             if (isEmissive || !lightingEnabled) {
-                color = preview_base_color(hit, materialTextureAtlas, materialTextureRegions, materialTextureRegionCount, materialSampler);
+                color = preview_unlit_surface_radiance(hit, materialTextureAtlas, materialTextureRegions, materialTextureRegionCount, materialSampler);
                 hitNormal = normalize(hit.normal);
             } else {
                 PreviewMaterialSample material = preview_material_sample(hit, materialTextureAtlas, materialTextureRegions, materialTextureRegionCount, materialSampler);
@@ -1880,7 +1894,7 @@ kernel void realistic_preview_metal_rt_first_hit(texture2d<float, access::read> 
             bool isEmissive = hit.triangle.material.z > 0.5;
             bool lightingEnabled = hit.triangle.normalAndLighting.w > 0.5;
             if (isEmissive || !lightingEnabled) {
-                color = preview_base_color(hit, materialTextureAtlas, materialTextureRegions, materialTextureRegionCount, materialSampler);
+                color = preview_unlit_surface_radiance(hit, materialTextureAtlas, materialTextureRegions, materialTextureRegionCount, materialSampler);
                 hitNormal = normalize(hit.normal);
             } else {
                 PreviewMaterialSample material = preview_material_sample(hit, materialTextureAtlas, materialTextureRegions, materialTextureRegionCount, materialSampler);

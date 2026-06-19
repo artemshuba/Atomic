@@ -83,6 +83,7 @@ public struct FirstHitPreviewRenderer: Sendable {
         var roughness: Float
         var metallic: Float
         var specularStrength: Float
+        var emission: Vector3
         var ambientOcclusion: Float
         var normal: Vector3
         var lightingEnabled: Bool
@@ -534,7 +535,7 @@ public struct FirstHitPreviewRenderer: Sendable {
     ) -> (color: Vector3, normal: Vector3) {
         let material = materialProperties(for: hit, textureSampler: textureSampler)
         if material.isEmissive || !material.lightingEnabled {
-            return (material.baseColor, hit.normal.normalized())
+            return (material.baseColor + material.emission, hit.normal.normalized())
         }
 
         let viewDirection = (snapshot.camera.position - hit.position).normalized()
@@ -572,6 +573,7 @@ public struct FirstHitPreviewRenderer: Sendable {
             pixelIndex: pixelIndex,
             traversalScratch: &traversalScratch
         )
+        color = color + material.emission
         return (color, material.normal.normalized())
     }
 
@@ -1077,6 +1079,7 @@ public struct FirstHitPreviewRenderer: Sendable {
                 roughness: material.surface.roughness,
                 metallic: material.surface.metallic,
                 specularStrength: material.surface.specularStrength,
+                emission: emissionRadiance(for: material.surface),
                 ambientOcclusion: 1,
                 normal: normal,
                 lightingEnabled: material.lightingEnabled,
@@ -1088,6 +1091,7 @@ public struct FirstHitPreviewRenderer: Sendable {
                 roughness: material.surface.roughness,
                 metallic: material.surface.metallic,
                 specularStrength: material.surface.specularStrength,
+                emission: emissionRadiance(for: material.surface),
                 ambientOcclusion: 1,
                 normal: normal,
                 lightingEnabled: material.lightingEnabled,
@@ -1101,6 +1105,7 @@ public struct FirstHitPreviewRenderer: Sendable {
                 roughness: materialMaps.roughness,
                 metallic: materialMaps.metallic,
                 specularStrength: materialMaps.specularStrength,
+                emission: emissionRadiance(for: material.surface),
                 ambientOcclusion: materialMaps.ambientOcclusion,
                 normal: normal,
                 lightingEnabled: material.lightingEnabled,
@@ -1112,12 +1117,17 @@ public struct FirstHitPreviewRenderer: Sendable {
                 roughness: 0.5,
                 metallic: 0,
                 specularStrength: 0.5,
+                emission: .zero,
                 ambientOcclusion: 1,
                 normal: normal,
                 lightingEnabled: true,
                 isEmissive: false
             )
         }
+    }
+
+    private func emissionRadiance(for surface: SurfaceProperties) -> Vector3 {
+        surface.colorEncoding.decodeToLinear(surface.emissionColor) * surface.emissionStrength
     }
 
     private func materialNormal(for hit: RenderRayHit, textureSampler: CPUTextureSampler) -> Vector3 {
