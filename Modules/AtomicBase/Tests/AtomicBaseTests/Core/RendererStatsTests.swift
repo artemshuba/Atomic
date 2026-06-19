@@ -319,6 +319,68 @@ final class RendererStatsTests: XCTestCase {
         XCTAssertTrue(guardedSource.contains("realisticPreviewCoordinator.metalRTAccelerationMemoryByteCount"))
     }
 
+    func testMetalRendererQualityPresetSetterAppliesShadowSettingsSourceGuard() throws {
+        let sourceURL = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent("Sources/Metal/MetalRenderer.swift")
+        let source = try String(contentsOf: sourceURL, encoding: .utf8)
+
+        guard let setterStart = source.range(of: "public var qualityPreset: RendererQualityPreset?"),
+              let setterEnd = source.range(
+                  of: "public var realisticPreviewSettings: RendererRealisticPreviewSettings",
+                  range: setterStart.upperBound..<source.endIndex
+              )
+        else {
+            XCTFail("MetalRenderer qualityPreset setter must stay visible to the source guard")
+            return
+        }
+
+        let setterSource = source[setterStart.lowerBound..<setterEnd.lowerBound]
+        XCTAssertTrue(setterSource.contains("realisticPreviewSettings = settings.realisticPreviewSettings"))
+        XCTAssertTrue(setterSource.contains("shadowSettings = settings.shadowSettings"))
+    }
+
+    @MainActor
+    func testMetalRendererQualityPresetSetterAppliesFullPresetSettings() throws {
+        guard MTLCreateSystemDefaultDevice() != nil else {
+            throw XCTSkip("Metal device unavailable")
+        }
+
+        let renderer = try MetalRenderer(configuration: RenderConfiguration(
+            qualityPreset: nil,
+            shadowSettings: RendererShadowSettings(
+                isEnabled: false,
+                mapSize: 1024,
+                bias: 0.02,
+                slopeBias: 0.03,
+                strength: 0.25
+            )
+        ))
+        renderer.realisticPreviewSettings = RendererRealisticPreviewSettings(
+            denoiseStrength: 0,
+            materialTextureBindingLimit: 1,
+            upscalerMode: .spatial
+        )
+
+        renderer.qualityPreset = .quality
+
+        XCTAssertEqual(renderer.qualityPreset, .quality)
+        XCTAssertEqual(renderer.realisticPreviewSettings.denoiseStrength, 0.55, accuracy: 0.000001)
+        XCTAssertEqual(
+            renderer.realisticPreviewSettings.materialTextureBindingLimit,
+            RendererRealisticPreviewSettings.maximumMaterialTextureBindings
+        )
+        XCTAssertEqual(renderer.realisticPreviewSettings.upscalerMode, .native)
+        XCTAssertTrue(renderer.shadowSettings.isEnabled)
+        XCTAssertEqual(renderer.shadowSettings.mapSize, 4096)
+        XCTAssertEqual(renderer.shadowSettings.bias, 0.001, accuracy: 0.000001)
+        XCTAssertEqual(renderer.shadowSettings.slopeBias, 0.0015, accuracy: 0.000001)
+        XCTAssertEqual(renderer.shadowSettings.strength, 0.85, accuracy: 0.000001)
+    }
+
     @MainActor
     func testRendererStatsArePartOfPublicRendererContract() throws {
         let renderer = StatsPublishingRenderer()

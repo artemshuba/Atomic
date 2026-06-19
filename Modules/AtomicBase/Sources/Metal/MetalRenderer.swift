@@ -36,7 +36,9 @@ public final class MetalRenderer: @MainActor Renderer {
     public var qualityPreset: RendererQualityPreset? {
         didSet {
             guard let qualityPreset else { return }
-            realisticPreviewSettings = qualityPreset.settings.realisticPreviewSettings
+            let settings = qualityPreset.settings
+            realisticPreviewSettings = settings.realisticPreviewSettings
+            shadowSettings = settings.shadowSettings
         }
     }
     public var realisticPreviewSettings: RendererRealisticPreviewSettings {

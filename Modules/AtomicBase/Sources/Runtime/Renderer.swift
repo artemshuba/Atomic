@@ -697,6 +697,8 @@ public protocol Renderer: AnyObject {
     var realisticPreviewMaximumDimension: Int { get set }
     var realisticPreviewSettings: RendererRealisticPreviewSettings { get set }
     var debugViewMode: RendererDebugViewMode { get set }
+    /// The selected quality tier, or `nil` for custom settings. Concrete renderers should apply
+    /// the preset's complete ``RendererQualitySettings`` when this is assigned.
     var qualityPreset: RendererQualityPreset? { get set }
     var exposure: Float { get set }
     var toneMappingMode: RendererToneMappingMode { get set }
@@ -841,6 +843,8 @@ public extension Renderer {
         render(scene: scene)
     }
 
+    /// Applies a quality preset in full: both ``RendererShadowSettings`` and the realistic-preview
+    /// settings. This is the backend-neutral convenience for hosts that want one-call preset setup.
     func applyQualityPreset(_ preset: RendererQualityPreset) {
         let settings = preset.settings
         qualityPreset = preset
