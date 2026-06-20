@@ -477,10 +477,14 @@ final class MetalForwardRenderPass {
             ) else {
                 continue
             }
-            for tileY in bounds.minY...bounds.maxY {
-                for tileX in bounds.minX...bounds.maxX {
+            var tileY = bounds.minY
+            while tileY <= bounds.maxY {
+                var tileX = bounds.minX
+                while tileX <= bounds.maxX {
                     countForwardLight(tileX: tileX, tileY: tileY, columns: columns)
+                    tileX += 1
                 }
+                tileY += 1
             }
         }
 
@@ -509,10 +513,14 @@ final class MetalForwardRenderPass {
             ) else {
                 continue
             }
-            for tileY in bounds.minY...bounds.maxY {
-                for tileX in bounds.minX...bounds.maxX {
+            var tileY = bounds.minY
+            while tileY <= bounds.maxY {
+                var tileX = bounds.minX
+                while tileX <= bounds.maxX {
                     writeForwardLight(lightIndex, tileX: tileX, tileY: tileY, columns: columns)
+                    tileX += 1
                 }
+                tileY += 1
             }
         }
 
