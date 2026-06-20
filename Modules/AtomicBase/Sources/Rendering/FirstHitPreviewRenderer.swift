@@ -97,6 +97,15 @@ public struct FirstHitPreviewRenderer: Sendable {
         var bitangent: Vector3
         var lightingEnabled: Bool
         var isEmissive: Bool
+        // Principled glass/scatter channels (preview-approximate).
+        var transmission: Float
+        var ior: Float
+        var thickness: Float
+        var attenuationColor: Vector3
+        var attenuationDistance: Float
+        var subsurface: Float
+        var subsurfaceColor: Vector3
+        var subsurfaceRadius: Float
     }
 
     fileprivate struct Tile: Sendable {
@@ -548,8 +557,8 @@ public struct FirstHitPreviewRenderer: Sendable {
         }
 
         let viewDirection = (snapshot.camera.position - hit.position).normalized()
-        var color = componentMultiply(material.baseColor, clampedNonNegative(snapshot.ambientLight)) * material.ambientOcclusion
-        color = color + directLighting(
+        var opaque = componentMultiply(material.baseColor, clampedNonNegative(snapshot.ambientLight)) * material.ambientOcclusion
+        opaque = opaque + directLighting(
             hit: hit,
             material: material,
             viewDirection: viewDirection,
@@ -561,7 +570,7 @@ public struct FirstHitPreviewRenderer: Sendable {
             pixelIndex: pixelIndex,
             traversalScratch: &traversalScratch
         )
-        color = color + indirectDiffuseLighting(
+        opaque = opaque + indirectDiffuseLighting(
             from: hit,
             material: material,
             snapshot: snapshot,
@@ -571,6 +580,25 @@ public struct FirstHitPreviewRenderer: Sendable {
             pixelIndex: pixelIndex,
             traversalScratch: &traversalScratch
         )
+
+        // Transmission fades the opaque body toward the refracted background; the Fresnel
+        // reflection lobe is added on top afterward so glass keeps its specular highlight.
+        var color = opaque
+        if material.transmission > 0 {
+            let transmitted = transmittedRefractionLighting(
+                from: hit,
+                material: material,
+                viewDirection: viewDirection,
+                snapshot: snapshot,
+                accelerationStructure: accelerationStructure,
+                textureSampler: textureSampler,
+                sampleIndex: sampleIndex,
+                pixelIndex: pixelIndex,
+                traversalScratch: &traversalScratch
+            )
+            color = mix(opaque, transmitted, min(material.transmission, 1))
+        }
+
         color = color + reflectedSpecularLighting(
             from: hit,
             material: material,
@@ -667,6 +695,17 @@ public struct FirstHitPreviewRenderer: Sendable {
                     nDotL: nDotL,
                     radiance: radiance
                 )
+            }
+            if includeSpecular, material.subsurface > 0 {
+                // Approximate subsurface translucency: a wrapped front term plus a back-lit glow
+                // that ignores the surface's own shadowing so thin objects transmit light through.
+                let nDotLSigned = Vector3.dot(normal, sample.direction)
+                let wrap: Float = 0.5
+                let wrappedFront = max((nDotLSigned + wrap) / (1 + wrap), 0)
+                let back = max(-nDotLSigned, 0)
+                let unshadowedRadiance = clampedNonNegative(light.color) * (sample.attenuation * light.intensity)
+                let scatter = (wrappedFront * 0.25 + back * 0.5) * material.subsurface * (1 - material.metallic)
+                color = color + componentMultiply(material.subsurfaceColor, unshadowedRadiance) * scatter
             }
         }
 
@@ -792,6 +831,93 @@ public struct FirstHitPreviewRenderer: Sendable {
         }
 
         return componentMultiply(reflectedRadiance, reflectionFactor)
+    }
+
+    /// One refracted secondary ray for transparent (glass) materials: Snell refraction through the
+    /// front interface, Beer-Lambert volume attenuation over the traversed segment, and Fresnel
+    /// transmittance weighting. The Fresnel-reflected lobe is added by `reflectedSpecularLighting`.
+    private func transmittedRefractionLighting(
+        from hit: RenderRayHit,
+        material: PreviewMaterialProperties,
+        viewDirection: Vector3,
+        snapshot: SceneRenderSnapshot,
+        accelerationStructure: RenderAccelerationStructure,
+        textureSampler: CPUTextureSampler,
+        sampleIndex: Int,
+        pixelIndex: Int,
+        traversalScratch: inout RenderAccelerationTraversalScratch
+    ) -> Vector3 {
+        let normal = material.normal.normalized()
+        let resolvedViewDirection = viewDirection.length() > 0 ? viewDirection.normalized() : normal
+        let nDotV = max(Vector3.dot(normal, resolvedViewDirection), 0)
+        let ior = max(material.ior, 1.0001)
+
+        // Dielectric Fresnel reflectance at normal incidence derived from the IOR.
+        let r0 = ((ior - 1) / (ior + 1)) * ((ior - 1) / (ior + 1))
+        let fresnel = fresnelSchlick(cosTheta: nDotV, f0: Vector3(r0, r0, r0))
+        let transmitWeight = clampedNonNegative(Vector3(1, 1, 1) - fresnel)
+        guard maxComponent(transmitWeight) > 0.0001 else { return .zero }
+
+        // Refract the view ray into the denser medium (entering: eta = 1 / ior).
+        let incident = -resolvedViewDirection
+        let refractionDirection: Vector3
+        if let refracted = refract(incident, normal: normal, eta: 1 / ior), refracted.length() > 0 {
+            refractionDirection = refracted.normalized()
+        } else {
+            // Total internal reflection at entry is impossible for eta < 1; degrade to straight-through.
+            refractionDirection = incident
+        }
+
+        let rayBias: Float = 0.001
+        let ray = Ray(origin: hit.position - normal * rayBias, direction: refractionDirection)
+        let transmitted: Vector3
+        let traveled: Float
+        if let refractionHit = accelerationStructure.intersect(ray, tMin: rayBias, scratch: &traversalScratch) {
+            transmitted = secondarySurfaceRadiance(
+                hit: refractionHit,
+                viewDirection: -refractionDirection,
+                snapshot: snapshot,
+                accelerationStructure: accelerationStructure,
+                textureSampler: textureSampler,
+                sampleIndex: sampleIndex,
+                pixelIndex: pixelIndex &* 97 &+ 41,
+                traversalScratch: &traversalScratch
+            )
+            traveled = refractionHit.distance
+        } else {
+            transmitted = backgroundColor(direction: refractionDirection, environment: snapshot.environment)
+            traveled = max(material.thickness, 0)
+        }
+
+        let attenuation = beerLambertTransmittance(
+            color: material.attenuationColor,
+            distance: material.attenuationDistance,
+            traveled: traveled
+        )
+        return componentMultiply(componentMultiply(transmitted, attenuation), transmitWeight)
+    }
+
+    /// Snell refraction (GLSL convention). `incident` points toward the surface; returns `nil` on
+    /// total internal reflection.
+    private func refract(_ incident: Vector3, normal: Vector3, eta: Float) -> Vector3? {
+        let i = incident.normalized()
+        let nDotI = Vector3.dot(normal, i)
+        let k = 1 - eta * eta * (1 - nDotI * nDotI)
+        if k < 0 { return nil }
+        return i * eta - normal * (eta * nDotI + sqrt(k))
+    }
+
+    /// Per-channel Beer-Lambert transmittance: at `traveled == distance` the result equals
+    /// `attenuationColor`. An infinite or zero distance means no volume absorption.
+    private func beerLambertTransmittance(color: Vector3, distance: Float, traveled: Float) -> Vector3 {
+        guard distance.isFinite, distance > 0, traveled > 0 else { return Vector3(1, 1, 1) }
+        let exponent = traveled / distance
+        let c = clampedNonNegative(color)
+        return Vector3(
+            pow(max(c.x, 0.00001), exponent),
+            pow(max(c.y, 0.00001), exponent),
+            pow(max(c.z, 0.00001), exponent)
+        )
     }
 
     private func secondarySurfaceRadiance(
@@ -1237,7 +1363,15 @@ public struct FirstHitPreviewRenderer: Sendable {
                 tangent: tangent,
                 bitangent: bitangent,
                 lightingEnabled: material.lightingEnabled,
-                isEmissive: material.isEmissive
+                isEmissive: material.isEmissive,
+                transmission: material.surface.transmission,
+                ior: material.surface.ior,
+                thickness: material.surface.thickness,
+                attenuationColor: material.surface.colorEncoding.decodeToLinear(material.surface.attenuationColor),
+                attenuationDistance: material.surface.attenuationDistance,
+                subsurface: material.surface.subsurface,
+                subsurfaceColor: material.surface.colorEncoding.decodeToLinear(material.surface.subsurfaceColor),
+                subsurfaceRadius: material.surface.subsurfaceRadius
             )
         case .grid(let material):
             return PreviewMaterialProperties(
@@ -1258,7 +1392,15 @@ public struct FirstHitPreviewRenderer: Sendable {
                 tangent: tangent,
                 bitangent: bitangent,
                 lightingEnabled: material.lightingEnabled,
-                isEmissive: false
+                isEmissive: false,
+                transmission: material.surface.transmission,
+                ior: material.surface.ior,
+                thickness: material.surface.thickness,
+                attenuationColor: material.surface.colorEncoding.decodeToLinear(material.surface.attenuationColor),
+                attenuationDistance: material.surface.attenuationDistance,
+                subsurface: material.surface.subsurface,
+                subsurfaceColor: material.surface.colorEncoding.decodeToLinear(material.surface.subsurfaceColor),
+                subsurfaceRadius: material.surface.subsurfaceRadius
             )
         case .texture(let material):
             let baseColor = textureBaseColor(material: material, uv: uv, textureSampler: textureSampler)
@@ -1281,7 +1423,15 @@ public struct FirstHitPreviewRenderer: Sendable {
                 tangent: tangent,
                 bitangent: bitangent,
                 lightingEnabled: material.lightingEnabled,
-                isEmissive: false
+                isEmissive: false,
+                transmission: material.surface.transmission,
+                ior: material.surface.ior,
+                thickness: material.surface.thickness,
+                attenuationColor: material.surface.colorEncoding.decodeToLinear(material.surface.attenuationColor),
+                attenuationDistance: material.surface.attenuationDistance,
+                subsurface: material.surface.subsurface,
+                subsurfaceColor: material.surface.colorEncoding.decodeToLinear(material.surface.subsurfaceColor),
+                subsurfaceRadius: material.surface.subsurfaceRadius
             )
         case .fallback:
             return PreviewMaterialProperties(
@@ -1302,7 +1452,15 @@ public struct FirstHitPreviewRenderer: Sendable {
                 tangent: tangent,
                 bitangent: bitangent,
                 lightingEnabled: true,
-                isEmissive: false
+                isEmissive: false,
+                transmission: 0,
+                ior: 1.5,
+                thickness: 0,
+                attenuationColor: Vector3(1, 1, 1),
+                attenuationDistance: .infinity,
+                subsurface: 0,
+                subsurfaceColor: Vector3(0.78, 0.80, 0.84),
+                subsurfaceRadius: 0
             )
         }
     }
