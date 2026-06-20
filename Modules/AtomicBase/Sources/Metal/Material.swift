@@ -760,6 +760,8 @@ struct MaterialUniforms {
     var sheen: SIMD4<Float> // rgb=linear tint, w=amount
     var anisotropy: SIMD4<Float> // x=amount, y=rotation radians, z=sheen roughness, w=reserved
     var subsurface: SIMD4<Float> // rgb=linear scattering color, w=amount
+    var transmissionOptions: SIMD4<Float> // x=ior, y=thickness, z=attenuation distance, w=reserved
+    var attenuation: SIMD4<Float> // rgb=linear attenuation color, w=reserved
     var textureOptions: SIMD4<Float> // x=hasAmbientOcclusion, y=hasORM, z=hasDisplacement, w=transmission
     var uvTransform: SIMD4<Float> // xy=offset, zw=scale
     var textureFactors: SIMD4<Float> // x=roughness, y=metallic, z=aoStrength, w=displacementScale
@@ -806,6 +808,10 @@ struct MaterialUniforms {
         anisotropy: Float = 0,
         anisotropyRotation: Float = 0,
         transmission: Float = 0,
+        ior: Float = 1.5,
+        thickness: Float = 0,
+        attenuationColor: Vector3 = Vector3(1, 1, 1),
+        attenuationDistance: Float = .infinity,
         subsurface: Float = 0,
         subsurfaceColor: Vector3? = nil,
         grid: MaterialGridSettings? = nil
@@ -813,10 +819,14 @@ struct MaterialUniforms {
         let linearColor = colorEncoding.decodeToLinear(color)
         let linearEmissionColor = colorEncoding.decodeToLinear(emissionColor)
         let linearSheenTint = colorEncoding.decodeToLinear(sheenTint)
+        let linearAttenuationColor = colorEncoding.decodeToLinear(attenuationColor)
         let linearSubsurfaceColor = subsurfaceColor.map { colorEncoding.decodeToLinear($0) } ?? linearColor
         let resolvedRoughness = roughness ?? shininess.map(SurfaceProperties.roughness(fromShininess:)) ?? 0.5
         let safeRoughness = max(SurfaceProperties.minimumRoughness, min(1, resolvedRoughness))
         let derivedShininess = shininess ?? SurfaceProperties.shininess(fromRoughness: safeRoughness)
+        let safeIOR = ior.isFinite ? max(1, ior) : 1.5
+        let safeThickness = thickness.isFinite ? max(0, thickness) : 0
+        let safeAttenuationDistance = attenuationDistance.isNaN ? Float.infinity : max(0, attenuationDistance)
         let resolvedGrid = grid ?? MaterialGridSettings(isEnabled: false)
         let gridEncoding = resolvedGrid.colorEncoding
         let minorGridColor = gridEncoding.decodeToLinear(resolvedGrid.minorColor)
@@ -872,6 +882,18 @@ struct MaterialUniforms {
                 max(0, linearSubsurfaceColor.y),
                 max(0, linearSubsurfaceColor.z),
                 max(0, min(1, subsurface))
+            ),
+            transmissionOptions: SIMD4<Float>(
+                safeIOR,
+                safeThickness,
+                safeAttenuationDistance,
+                0
+            ),
+            attenuation: SIMD4<Float>(
+                max(0, linearAttenuationColor.x),
+                max(0, linearAttenuationColor.y),
+                max(0, linearAttenuationColor.z),
+                0
             ),
             textureOptions: SIMD4<Float>(
                 hasAmbientOcclusionTexture ? 1.0 : 0.0,
@@ -960,6 +982,8 @@ struct MaterialUniforms {
             sheen: .zero,
             anisotropy: .zero,
             subsurface: .zero,
+            transmissionOptions: SIMD4<Float>(1.5, 0, .infinity, 0),
+            attenuation: SIMD4<Float>(1, 1, 1, 0),
             textureOptions: .zero,
             uvTransform: SIMD4<Float>(0, 0, 1, 1),
             textureFactors: SIMD4<Float>(1, 1, 1, 0),

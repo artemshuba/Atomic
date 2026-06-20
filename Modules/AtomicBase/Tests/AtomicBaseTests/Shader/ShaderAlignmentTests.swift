@@ -11,8 +11,8 @@ import simd
 
 final class ShaderAlignmentTests: XCTestCase {
     func testMaterialUniformsAlignment() {
-        XCTAssertEqual(MemoryLayout<MaterialUniforms>.size, 384)
-        XCTAssertEqual(MemoryLayout<MaterialUniforms>.stride, 384)
+        XCTAssertEqual(MemoryLayout<MaterialUniforms>.size, 416)
+        XCTAssertEqual(MemoryLayout<MaterialUniforms>.stride, 416)
         XCTAssertEqual(MemoryLayout<MaterialUniforms>.alignment, 16)
 
         XCTAssertEqual(MemoryLayout<MaterialUniforms>.offset(of: \.color), 0)
@@ -24,21 +24,23 @@ final class ShaderAlignmentTests: XCTestCase {
         XCTAssertEqual(MemoryLayout<MaterialUniforms>.offset(of: \.sheen), 96)
         XCTAssertEqual(MemoryLayout<MaterialUniforms>.offset(of: \.anisotropy), 112)
         XCTAssertEqual(MemoryLayout<MaterialUniforms>.offset(of: \.subsurface), 128)
-        XCTAssertEqual(MemoryLayout<MaterialUniforms>.offset(of: \.textureOptions), 144)
-        XCTAssertEqual(MemoryLayout<MaterialUniforms>.offset(of: \.uvTransform), 160)
-        XCTAssertEqual(MemoryLayout<MaterialUniforms>.offset(of: \.textureFactors), 176)
-        XCTAssertEqual(MemoryLayout<MaterialUniforms>.offset(of: \.procedural), 192)
-        XCTAssertEqual(MemoryLayout<MaterialUniforms>.offset(of: \.gridMinorColorAlpha), 208)
-        XCTAssertEqual(MemoryLayout<MaterialUniforms>.offset(of: \.gridMajorColorAlpha), 224)
-        XCTAssertEqual(MemoryLayout<MaterialUniforms>.offset(of: \.gridXAxisColorAlpha), 240)
-        XCTAssertEqual(MemoryLayout<MaterialUniforms>.offset(of: \.gridZAxisColorAlpha), 256)
-        XCTAssertEqual(MemoryLayout<MaterialUniforms>.offset(of: \.gridLineOptions), 272)
-        XCTAssertEqual(MemoryLayout<MaterialUniforms>.offset(of: \.gridFade), 288)
-        XCTAssertEqual(MemoryLayout<MaterialUniforms>.offset(of: \.backdropOptions), 304)
-        XCTAssertEqual(MemoryLayout<MaterialUniforms>.offset(of: \.backdropLayer0Transform), 320)
-        XCTAssertEqual(MemoryLayout<MaterialUniforms>.offset(of: \.backdropLayer0ScrollOpacity), 336)
-        XCTAssertEqual(MemoryLayout<MaterialUniforms>.offset(of: \.backdropLayer1Transform), 352)
-        XCTAssertEqual(MemoryLayout<MaterialUniforms>.offset(of: \.backdropLayer1ScrollOpacity), 368)
+        XCTAssertEqual(MemoryLayout<MaterialUniforms>.offset(of: \.transmissionOptions), 144)
+        XCTAssertEqual(MemoryLayout<MaterialUniforms>.offset(of: \.attenuation), 160)
+        XCTAssertEqual(MemoryLayout<MaterialUniforms>.offset(of: \.textureOptions), 176)
+        XCTAssertEqual(MemoryLayout<MaterialUniforms>.offset(of: \.uvTransform), 192)
+        XCTAssertEqual(MemoryLayout<MaterialUniforms>.offset(of: \.textureFactors), 208)
+        XCTAssertEqual(MemoryLayout<MaterialUniforms>.offset(of: \.procedural), 224)
+        XCTAssertEqual(MemoryLayout<MaterialUniforms>.offset(of: \.gridMinorColorAlpha), 240)
+        XCTAssertEqual(MemoryLayout<MaterialUniforms>.offset(of: \.gridMajorColorAlpha), 256)
+        XCTAssertEqual(MemoryLayout<MaterialUniforms>.offset(of: \.gridXAxisColorAlpha), 272)
+        XCTAssertEqual(MemoryLayout<MaterialUniforms>.offset(of: \.gridZAxisColorAlpha), 288)
+        XCTAssertEqual(MemoryLayout<MaterialUniforms>.offset(of: \.gridLineOptions), 304)
+        XCTAssertEqual(MemoryLayout<MaterialUniforms>.offset(of: \.gridFade), 320)
+        XCTAssertEqual(MemoryLayout<MaterialUniforms>.offset(of: \.backdropOptions), 336)
+        XCTAssertEqual(MemoryLayout<MaterialUniforms>.offset(of: \.backdropLayer0Transform), 352)
+        XCTAssertEqual(MemoryLayout<MaterialUniforms>.offset(of: \.backdropLayer0ScrollOpacity), 368)
+        XCTAssertEqual(MemoryLayout<MaterialUniforms>.offset(of: \.backdropLayer1Transform), 384)
+        XCTAssertEqual(MemoryLayout<MaterialUniforms>.offset(of: \.backdropLayer1ScrollOpacity), 400)
     }
 
     func testMaterialUniformsSurfaceEncoding() {
@@ -80,6 +82,10 @@ final class ShaderAlignmentTests: XCTestCase {
             anisotropy: 0.65,
             anisotropyRotation: 1.2,
             transmission: 0.35,
+            ior: 1.33,
+            thickness: 0.2,
+            attenuationColor: Vector3(0.7, 0.9, 1.0),
+            attenuationDistance: 4,
             subsurface: 0.4,
             subsurfaceColor: Vector3(0.8, 0.45, 0.25)
         )
@@ -93,6 +99,8 @@ final class ShaderAlignmentTests: XCTestCase {
         XCTAssertEqual(uniforms.sheen, SIMD4<Float>(0.9, 0.7, 0.5, 0.45))
         XCTAssertEqual(uniforms.anisotropy, SIMD4<Float>(0.65, 1.2, 0.42, 0.0))
         XCTAssertEqual(uniforms.subsurface, SIMD4<Float>(0.8, 0.45, 0.25, 0.4))
+        XCTAssertEqual(uniforms.transmissionOptions, SIMD4<Float>(1.33, 0.2, 4, 0))
+        XCTAssertEqual(uniforms.attenuation, SIMD4<Float>(0.7, 0.9, 1.0, 0))
         XCTAssertEqual(uniforms.textureOptions, SIMD4<Float>(1.0, 1.0, 1.0, 0.35))
         XCTAssertEqual(uniforms.uvTransform, SIMD4<Float>(0.25, 0.5, 2.0, 3.0))
         XCTAssertEqual(uniforms.textureFactors, SIMD4<Float>(0.75, 0.5, 0.25, 0.08))
@@ -143,7 +151,20 @@ final class ShaderAlignmentTests: XCTestCase {
         XCTAssertEqual(uniforms.surface.z, 0.5)
     }
 
-    func testForwardShaderConsumesSubsurfaceUniform() throws {
+    func testMaterialUniformsSanitizeTransmissionOptionsForGPU() {
+        let uniforms = MaterialUniforms.surface(
+            transmission: 1,
+            ior: .nan,
+            thickness: .infinity,
+            attenuationDistance: .nan
+        )
+
+        XCTAssertEqual(uniforms.transmissionOptions.x, 1.5)
+        XCTAssertEqual(uniforms.transmissionOptions.y, 0)
+        XCTAssertTrue(uniforms.transmissionOptions.z.isInfinite)
+    }
+
+    func testForwardShaderConsumesMaterialV2Uniforms() throws {
         let sourceURL = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent()
             .appendingPathComponent("../../../Sources/Metal/Shaders.metal")
@@ -154,6 +175,10 @@ final class ShaderAlignmentTests: XCTestCase {
         XCTAssertTrue(source.contains("subsurfaceAmount"))
         XCTAssertTrue(source.contains("subsurfaceIBL"))
         XCTAssertTrue(source.contains("subsurfaceDirect"))
+        XCTAssertTrue(source.contains("float4 transmissionOptions"))
+        XCTAssertTrue(source.contains("float4 attenuation"))
+        XCTAssertTrue(source.contains("attenuationDistance"))
+        XCTAssertTrue(source.contains("transmittance"))
     }
 
     func testMaterialUniformsEncodePortalBackdropLayers() {

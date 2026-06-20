@@ -60,6 +60,10 @@ final class MetalMaterialBinder {
             anisotropy: material.anisotropy,
             anisotropyRotation: material.anisotropyRotation,
             transmission: material.transmission,
+            ior: material.ior,
+            thickness: material.thickness,
+            attenuationColor: material.attenuationColor,
+            attenuationDistance: material.attenuationDistance,
             subsurface: material.subsurface,
             subsurfaceColor: material.subsurfaceColor
         )
@@ -84,6 +88,10 @@ final class MetalMaterialBinder {
             anisotropy: material.surface.anisotropy,
             anisotropyRotation: material.surface.anisotropyRotation,
             transmission: material.surface.transmission,
+            ior: material.surface.ior,
+            thickness: material.surface.thickness,
+            attenuationColor: material.surface.attenuationColor,
+            attenuationDistance: material.surface.attenuationDistance,
             subsurface: material.surface.subsurface,
             subsurfaceColor: material.surface.subsurfaceColor,
             grid: material.grid
@@ -162,6 +170,10 @@ final class MetalMaterialBinder {
             anisotropy: material.anisotropy,
             anisotropyRotation: material.anisotropyRotation,
             transmission: material.transmission,
+            ior: material.ior,
+            thickness: material.thickness,
+            attenuationColor: material.attenuationColor,
+            attenuationDistance: material.attenuationDistance,
             subsurface: material.subsurface,
             subsurfaceColor: material.subsurfaceColor
         )

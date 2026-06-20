@@ -38,6 +38,8 @@ struct MaterialUniforms {
     float4 sheen; // rgb=linear tint, w=amount
     float4 anisotropy; // x=amount, y=rotation radians, z=sheen roughness, w=reserved
     float4 subsurface; // rgb=linear scattering color, w=amount
+    float4 transmissionOptions; // x=ior, y=thickness, z=attenuation distance, w=reserved
+    float4 attenuation; // rgb=linear attenuation color, w=reserved
     float4 textureOptions; // x=hasAmbientOcclusion, y=hasORM, z=hasDisplacement, w=transmission
     float4 uvTransform; // xy=offset, zw=scale
     float4 textureFactors; // x=roughness, y=metallic, z=aoStrength, w=displacementScale
@@ -406,6 +408,10 @@ fragment float4 f_main(VSOut in [[stage_in]],
     float anisotropyAmount = saturate(material.anisotropy.x);
     float anisotropyRotation = material.anisotropy.y;
     float sheenRoughness = clamp(material.anisotropy.z, 0.04, 1.0);
+    float ior = max(material.transmissionOptions.x, 1.0);
+    float thickness = max(material.transmissionOptions.y, 0.0);
+    float attenuationDistance = max(material.transmissionOptions.z, 0.0);
+    float3 attenuationColor = max(material.attenuation.rgb, float3(0.0));
     float3 subsurfaceColor = max(material.subsurface.rgb, float3(0.0));
     float subsurfaceAmount = saturate(material.subsurface.w) * (1.0 - metallic);
     uint debugViewMode = (uint)round(frame.rendererOptions.x);
@@ -459,7 +465,6 @@ fragment float4 f_main(VSOut in [[stage_in]],
         float4 textureColor = diffuseTexture.sample(textureSampler, materialUV);
         baseColor *= textureColor;
     }
-    baseColor.a = saturate(baseColor.a * (1.0 - transmission));
 
     apply_procedural_grid(baseColor, in.worldPos, frame.cameraPositionAndTime.xyz, material);
 
@@ -494,6 +499,22 @@ fragment float4 f_main(VSOut in [[stage_in]],
         N = normalize(TBN * mapNormal);
     } else if (hasDisplacement && displacementScale > 0.0) {
         N = height_bump_normal(N, in.worldPos, materialUV, displacementTexture, textureSampler, displacementScale);
+    }
+
+    float3 cameraPosition = frame.cameraPositionAndTime.xyz;
+    float3 viewDir = normalize(cameraPosition - in.worldPos);
+    float NdotV = max(dot(N, viewDir), 0.0001);
+
+    if (transmission > 0.0) {
+        float eta = (ior - 1.0) / max(ior + 1.0, 0.0001);
+        float fresnel = fresnel_schlick(NdotV, float3(eta * eta)).x;
+        baseColor.a = saturate(baseColor.a * (1.0 - transmission * (1.0 - fresnel)));
+
+        if (thickness > 0.0 && attenuationDistance > 0.0 && attenuationDistance < 1.0e20) {
+            float opticalDepth = (thickness / max(NdotV, 0.2)) / attenuationDistance;
+            float3 transmittance = pow(max(attenuationColor, float3(0.0001)), float3(opticalDepth));
+            baseColor.rgb = mix(baseColor.rgb, baseColor.rgb * transmittance, transmission);
+        }
     }
 
     if (debugViewMode == debugViewAlbedo) {
@@ -558,9 +579,6 @@ fragment float4 f_main(VSOut in [[stage_in]],
         return float4(apply_view_transform(baseColor.rgb + explicitEmission, frame), baseColor.a);
     }
     
-    float3 cameraPosition = frame.cameraPositionAndTime.xyz;
-    float3 viewDir = normalize(cameraPosition - in.worldPos);
-    float NdotV = max(dot(N, viewDir), 0.0001);
     float3 anisotropicTangent = float3(1.0, 0.0, 0.0);
     float3 anisotropicBitangent = float3(0.0, 1.0, 0.0);
     if (anisotropyAmount > 0.0) {
