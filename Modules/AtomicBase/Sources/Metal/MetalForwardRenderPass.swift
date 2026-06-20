@@ -420,6 +420,20 @@ final class MetalForwardRenderPass {
         var options: SIMD4<Float>
     }
 
+    /// Resets `array` to `count` copies of `value`, filling existing storage in place when the size
+    /// is unchanged and only reallocating when the tile grid resizes.
+    ///
+    /// - Performance: Replaces `append(contentsOf: repeatElement(...))`, whose generic `Sequence`
+    ///   copy (`_copySequenceContents` over `Repeated`) and metadata instantiation dominated the
+    ///   per-frame CPU cost of tiled-light binning at typical viewport tile counts.
+    private func resetTileArray<T>(_ array: inout [T], to value: T, count: Int) {
+        if array.count == count {
+            array.withUnsafeMutableBufferPointer { _ = $0.update(repeating: value) }
+        } else {
+            array = [T](repeating: value, count: count)
+        }
+    }
+
     private func updateForwardLightTiles(
         submission: SceneRenderSubmission,
         viewProjection: simd_float4x4,
@@ -434,13 +448,9 @@ final class MetalForwardRenderPass {
         let rows = max(1, (height + tileSize - 1) / tileSize)
         let tileCount = max(1, columns * rows)
 
-        forwardLightTileHeaders.removeAll(keepingCapacity: true)
-        forwardLightTileIndices.removeAll(keepingCapacity: true)
-        forwardLightTileWriteCounts.removeAll(keepingCapacity: true)
-
         if lightCount == 0 || viewportSize.width <= 0 || viewportSize.height <= 0 {
-            forwardLightTileHeaders.append(.zero)
-            forwardLightTileIndices.append(UInt32.max)
+            resetTileArray(&forwardLightTileHeaders, to: .zero, count: 1)
+            resetTileArray(&forwardLightTileIndices, to: .max, count: 1)
             guard let headerBuffer = uploadForwardLightTileHeaders(),
                   let indexBuffer = uploadForwardLightTileIndices() else {
                 return nil
@@ -452,7 +462,7 @@ final class MetalForwardRenderPass {
             )
         }
 
-        forwardLightTileHeaders.append(contentsOf: repeatElement(SIMD4<UInt32>(0, 0, 0, 0), count: tileCount))
+        resetTileArray(&forwardLightTileHeaders, to: .zero, count: tileCount)
 
         for lightIndex in 0..<lightCount {
             let light = submission.lights[lightIndex]
@@ -483,8 +493,8 @@ final class MetalForwardRenderPass {
         }
 
         let indexCount = max(Int(tileIndexOffset), 1)
-        forwardLightTileIndices.append(contentsOf: repeatElement(UInt32.max, count: indexCount))
-        forwardLightTileWriteCounts.append(contentsOf: repeatElement(0, count: tileCount))
+        resetTileArray(&forwardLightTileIndices, to: .max, count: indexCount)
+        resetTileArray(&forwardLightTileWriteCounts, to: 0, count: tileCount)
 
         for lightIndex in 0..<lightCount {
             let light = submission.lights[lightIndex]
