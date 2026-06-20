@@ -44,17 +44,21 @@ struct GPUFrameUniforms {
 }
 
 /// Uniforms for the raster post pass (`f_raster_bloom_composite`). Carries the color-grade controls
-/// applied after the bloom composite and tone mapping. Built from ``RendererColorGradeSettings``;
-/// ``identity`` leaves the composited image unchanged.
+/// and screen-space ambient occlusion controls applied after the bloom composite and tone mapping.
+/// Built from ``RendererColorGradeSettings`` and ``RendererAmbientOcclusionSettings``; ``identity``
+/// leaves the composited image unchanged.
 struct GPURasterPostUniforms {
     /// rgb = multiplicative tint, w = saturation.
     var tintAndSaturation: SIMD4<Float>
     /// x = grade enabled (0/1), y = contrast, z = lift, w = reserved.
     var gradeParams: SIMD4<Float>
+    /// x = AO enabled (0/1), y = intensity, z = radius pixels, w = depth bias.
+    var aoParams: SIMD4<Float>
 
     static let identity = GPURasterPostUniforms(
         tintAndSaturation: SIMD4<Float>(1, 1, 1, 1),
-        gradeParams: SIMD4<Float>(0, 1, 0, 0)
+        gradeParams: SIMD4<Float>(0, 1, 0, 0),
+        aoParams: SIMD4<Float>(0, 0.35, 4, 0.002)
     )
 }
 

@@ -81,6 +81,38 @@ final class FogAndColorGradeTests: XCTestCase {
     func testRasterPostIdentityLeavesGradeDisabled() {
         XCTAssertEqual(GPURasterPostUniforms.identity.gradeParams.x, 0)
         XCTAssertEqual(GPURasterPostUniforms.identity.tintAndSaturation, SIMD4<Float>(1, 1, 1, 1))
+        XCTAssertEqual(GPURasterPostUniforms.identity.aoParams.x, 0)
+    }
+
+    // MARK: - Ambient occlusion settings + packing
+
+    func testAmbientOcclusionDefaultsAreDisabledAndPackZeroEnableFlag() {
+        let ambientOcclusion = RendererAmbientOcclusionSettings()
+        XCTAssertFalse(ambientOcclusion.isEnabled)
+        XCTAssertEqual(ambientOcclusion.gpuParams.x, 0)
+    }
+
+    func testAmbientOcclusionPackingCarriesIntensityRadiusAndBias() {
+        let ambientOcclusion = RendererAmbientOcclusionSettings(
+            isEnabled: true,
+            intensity: 0.5,
+            radius: 6,
+            bias: 0.01
+        )
+        XCTAssertEqual(ambientOcclusion.gpuParams, SIMD4<Float>(1, 0.5, 6, 0.01))
+    }
+
+    func testAmbientOcclusionSanitizesOutOfRangeInputs() {
+        let ambientOcclusion = RendererAmbientOcclusionSettings(
+            isEnabled: true,
+            intensity: 9,
+            radius: -4,
+            bias: -2
+        )
+        XCTAssertEqual(ambientOcclusion.intensity, 2)
+        XCTAssertEqual(ambientOcclusion.radius, 1)
+        XCTAssertEqual(ambientOcclusion.bias, 0)
+        XCTAssertEqual(ambientOcclusion.gpuParams, SIMD4<Float>(1, 2, 1, 0))
     }
 
     // MARK: - Configuration round-trip
@@ -88,13 +120,16 @@ final class FogAndColorGradeTests: XCTestCase {
     func testRenderConfigurationPropagatesFogAndGradeToRenderer() throws {
         let configuration = RenderConfiguration(
             fog: RendererFogSettings(isEnabled: true, color: Vector3(0.2, 0.3, 0.4), density: 0.1),
-            colorGrading: RendererColorGradeSettings(isEnabled: true, saturation: 0.5)
+            colorGrading: RendererColorGradeSettings(isEnabled: true, saturation: 0.5),
+            ambientOcclusion: RendererAmbientOcclusionSettings(isEnabled: true, intensity: 0.6)
         )
         let renderer = try MetalRenderer(configuration: configuration)
         XCTAssertTrue(renderer.fog.isEnabled)
         XCTAssertEqual(renderer.fog.color, Vector3(0.2, 0.3, 0.4))
         XCTAssertTrue(renderer.colorGrading.isEnabled)
         XCTAssertEqual(renderer.colorGrading.saturation, 0.5)
+        XCTAssertTrue(renderer.ambientOcclusion.isEnabled)
+        XCTAssertEqual(renderer.ambientOcclusion.intensity, 0.6)
     }
 
     // MARK: - Behavioral: fog shifts distant surfaces toward the fog color

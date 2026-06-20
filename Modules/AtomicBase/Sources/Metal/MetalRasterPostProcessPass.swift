@@ -15,6 +15,7 @@ final class MetalRasterPostProcessPass {
     private var oitRevealageTexture: MTLTexture?
     private var emptyOITAccumulationTexture: MTLTexture?
     private var emptyOITRevealageTexture: MTLTexture?
+    private var emptyDepthTexture: MTLTexture?
 
     init(device: MTLDevice) {
         self.device = device
@@ -37,6 +38,7 @@ final class MetalRasterPostProcessPass {
         oitRevealageTexture = nil
         emptyOITAccumulationTexture = nil
         emptyOITRevealageTexture = nil
+        emptyDepthTexture = nil
     }
 
     func sceneColorTarget(to size: CGSize, pixelFormat: MTLPixelFormat) -> MTLTexture? {
@@ -182,13 +184,15 @@ final class MetalRasterPostProcessPass {
         return true
     }
 
-    /// Composites bloom and applies color grading from `postUniforms` into the drawable.
-    /// - Parameter postUniforms: Color-grade controls; ``GPURasterPostUniforms/identity`` leaves the
+    /// Composites bloom, optional screen-space AO, and color grading from `postUniforms` into the
+    /// drawable.
+    /// - Parameter postUniforms: Post controls; ``GPURasterPostUniforms/identity`` leaves the
     ///   composited image unchanged. Passed by value and uploaded with `setFragmentBytes` each frame.
     func render(
         sceneColorTexture: MTLTexture,
         drawableTexture: MTLTexture,
         weightedOITTargets: WeightedOITTargets? = nil,
+        depthTexture: MTLTexture? = nil,
         postUniforms: GPURasterPostUniforms,
         commandBuffer: MTLCommandBuffer
     ) -> Bool {
@@ -203,7 +207,8 @@ final class MetalRasterPostProcessPass {
             return false
         }
         guard let accumulationTexture = weightedOITTargets?.accumulationTexture ?? emptyAccumulationTexture(),
-              let revealageTexture = weightedOITTargets?.revealageTexture ?? emptyRevealageTexture() else {
+              let revealageTexture = weightedOITTargets?.revealageTexture ?? emptyRevealageTexture(),
+              let depthTexture = depthTexture ?? emptyRasterDepthTexture() else {
             encoder.endEncoding()
             return false
         }
@@ -212,6 +217,7 @@ final class MetalRasterPostProcessPass {
         encoder.setFragmentTexture(sceneColorTexture, index: 0)
         encoder.setFragmentTexture(accumulationTexture, index: 1)
         encoder.setFragmentTexture(revealageTexture, index: 2)
+        encoder.setFragmentTexture(depthTexture, index: 3)
         var uniforms = postUniforms
         encoder.setFragmentBytes(&uniforms, length: MemoryLayout<GPURasterPostUniforms>.stride, index: 0)
         encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
@@ -245,5 +251,21 @@ final class MetalRasterPostProcessPass {
         }
         emptyOITRevealageTexture = makeOITTexture(pixelFormat: .r8Unorm, width: 1, height: 1)
         return emptyOITRevealageTexture
+    }
+
+    private func emptyRasterDepthTexture() -> MTLTexture? {
+        if let emptyDepthTexture {
+            return emptyDepthTexture
+        }
+        let descriptor = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: .depth32Float,
+            width: 1,
+            height: 1,
+            mipmapped: false
+        )
+        descriptor.storageMode = .private
+        descriptor.usage = [.shaderRead]
+        emptyDepthTexture = device.makeTexture(descriptor: descriptor)
+        return emptyDepthTexture
     }
 }

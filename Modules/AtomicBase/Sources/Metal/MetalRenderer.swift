@@ -59,6 +59,10 @@ public final class MetalRenderer: @MainActor Renderer {
     public var colorGrading: RendererColorGradeSettings {
         didSet { colorGrading = colorGrading.sanitized() }
     }
+    /// Live raster screen-space ambient occlusion. Sanitized on assignment; default disabled.
+    public var ambientOcclusion: RendererAmbientOcclusionSettings {
+        didSet { ambientOcclusion = ambientOcclusion.sanitized() }
+    }
     public var viewportGrid: RendererViewportGridSettings?
     public var viewportOverlays: RendererViewportOverlaySettings?
     public var objectOutlines: RendererObjectOutlineSettings?
@@ -181,6 +185,7 @@ public final class MetalRenderer: @MainActor Renderer {
         self.toneMappingMode = configuration.toneMappingMode
         self.fog = configuration.fog.sanitized()
         self.colorGrading = configuration.colorGrading.sanitized()
+        self.ambientOcclusion = configuration.ambientOcclusion.sanitized()
         self.viewportGrid = nil
         self.viewportOverlays = nil
         self.objectOutlines = nil
@@ -705,14 +710,19 @@ public final class MetalRenderer: @MainActor Renderer {
             transparentEncoder.endEncoding()
         }
 
+        let rasterPostDepthTexture = postForwardDepth?.usage.contains(.shaderRead) == true
+            ? postForwardDepth
+            : nil
         if let rasterSceneColorTexture,
            !rasterPostProcessPass.render(
             sceneColorTexture: rasterSceneColorTexture,
             drawableTexture: drawable.texture,
             weightedOITTargets: usesWeightedOIT ? weightedOITTargets : nil,
+            depthTexture: rasterPostDepthTexture,
             postUniforms: GPURasterPostUniforms(
                 tintAndSaturation: colorGrading.gpuTintAndSaturation,
-                gradeParams: colorGrading.gpuParams
+                gradeParams: colorGrading.gpuParams,
+                aoParams: ambientOcclusion.gpuParams
             ),
             commandBuffer: cmd
            ) {

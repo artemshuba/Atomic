@@ -133,6 +133,43 @@ public struct RendererColorGradeSettings: Equatable, Sendable {
     }
 }
 
+/// Screen-space ambient occlusion for the live realtime raster path. This is a post-process contact
+/// shadow approximation that samples the resolved depth buffer after opaque raster rendering and
+/// before editor/host overlays. It is intentionally conservative: the default is disabled and leaves
+/// existing scenes unchanged.
+public struct RendererAmbientOcclusionSettings: Equatable, Sendable {
+    /// Whether screen-space AO is applied in the live raster post pass.
+    public var isEnabled: Bool
+    /// Multiplier for the darkening amount. Clamped to `0...2`.
+    public var intensity: Float
+    /// Sampling radius in output pixels. Clamped to `1...24`.
+    public var radius: Float
+    /// Minimum depth delta before a neighboring pixel can occlude the current pixel. Clamped to be
+    /// non-negative; larger values reduce halos and false contact shadows.
+    public var bias: Float
+
+    public init(
+        isEnabled: Bool = false,
+        intensity: Float = 0.35,
+        radius: Float = 4,
+        bias: Float = 0.002
+    ) {
+        self.isEnabled = isEnabled
+        self.intensity = max(0, min(2, intensity))
+        self.radius = max(1, min(24, radius))
+        self.bias = max(0, bias)
+    }
+
+    public func sanitized() -> RendererAmbientOcclusionSettings {
+        RendererAmbientOcclusionSettings(
+            isEnabled: isEnabled,
+            intensity: intensity,
+            radius: radius,
+            bias: bias
+        )
+    }
+}
+
 extension RendererColorGradeSettings {
     /// `GPURasterPostUniforms.tintAndSaturation`: rgb = tint, w = saturation.
     var gpuTintAndSaturation: SIMD4<Float> {
@@ -142,6 +179,19 @@ extension RendererColorGradeSettings {
     /// `GPURasterPostUniforms.gradeParams`: x = enabled flag, y = contrast, z = lift, w = reserved.
     var gpuParams: SIMD4<Float> {
         SIMD4<Float>(isEnabled ? 1 : 0, max(0, min(4, contrast)), max(-1, min(1, lift)), 0)
+    }
+}
+
+extension RendererAmbientOcclusionSettings {
+    /// `GPURasterPostUniforms.aoParams`: x = enabled flag, y = intensity, z = radius pixels,
+    /// w = depth bias.
+    var gpuParams: SIMD4<Float> {
+        SIMD4<Float>(
+            isEnabled ? 1 : 0,
+            max(0, min(2, intensity)),
+            max(1, min(24, radius)),
+            max(0, bias)
+        )
     }
 }
 
@@ -524,6 +574,8 @@ public struct RenderConfiguration {
     public var fog: RendererFogSettings
     /// Final-image color grading applied in the raster post pass. Default identity/disabled.
     public var colorGrading: RendererColorGradeSettings
+    /// Live raster screen-space ambient occlusion. Default disabled.
+    public var ambientOcclusion: RendererAmbientOcclusionSettings
 
     public init(
         clearColor: MTLClearColor = MTLClearColor(red: 0.07, green: 0.07, blue: 0.09, alpha: 1),
@@ -539,7 +591,8 @@ public struct RenderConfiguration {
         toneMappingMode: RendererToneMappingMode = .none,
         shadowSettings: RendererShadowSettings = RendererShadowSettings(),
         fog: RendererFogSettings = RendererFogSettings(),
-        colorGrading: RendererColorGradeSettings = RendererColorGradeSettings()
+        colorGrading: RendererColorGradeSettings = RendererColorGradeSettings(),
+        ambientOcclusion: RendererAmbientOcclusionSettings = RendererAmbientOcclusionSettings()
     ) {
         self.clearColor = clearColorEncoding.decodeToLinear(clearColor)
         self.colorPixelFormat = colorPixelFormat
@@ -560,6 +613,7 @@ public struct RenderConfiguration {
         }
         self.fog = fog.sanitized()
         self.colorGrading = colorGrading.sanitized()
+        self.ambientOcclusion = ambientOcclusion.sanitized()
     }
 }
 

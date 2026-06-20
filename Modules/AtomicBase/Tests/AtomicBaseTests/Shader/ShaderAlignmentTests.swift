@@ -288,7 +288,7 @@ final class ShaderAlignmentTests: XCTestCase {
 
         XCTAssertTrue(metalSource.contains("f_raster_bloom_composite"))
         XCTAssertTrue(metalSource.contains("smoothstep(0.78, 1.0, luminance)"))
-        XCTAssertTrue(metalSource.contains("min(centerColor + bloom, float3(1.0))"))
+        XCTAssertTrue(metalSource.contains("min(centerColor * ao + bloom, float3(1.0))"))
 
         let rendererSourceURL = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent()
@@ -326,10 +326,13 @@ final class ShaderAlignmentTests: XCTestCase {
         let metalSource = try String(contentsOf: metalSourceURL, encoding: .utf8)
 
         XCTAssertTrue(metalSource.contains("struct RasterPostUniforms"))
+        XCTAssertTrue(metalSource.contains("float raster_ssao_factor("))
+        XCTAssertTrue(metalSource.contains("depth2d<float> sceneDepth [[texture(3)]]"))
+        XCTAssertTrue(metalSource.contains("post.aoParams.x <= 0.5"))
         XCTAssertTrue(metalSource.contains("float3 apply_color_grade("))
         XCTAssertTrue(metalSource.contains("post.gradeParams.x > 0.5"))
-        // Grade is gated and applied to the bloom-composited color.
-        XCTAssertTrue(metalSource.contains("min(centerColor + bloom, float3(1.0))"))
+        // AO is applied before the bloom-composited color is optionally graded.
+        XCTAssertTrue(metalSource.contains("min(centerColor * ao + bloom, float3(1.0))"))
     }
 
     func testMaterialUniformsEncodePortalBackdropLayers() {
@@ -403,11 +406,12 @@ final class ShaderAlignmentTests: XCTestCase {
     }
 
     func testRasterPostUniformsAlignment() {
-        XCTAssertEqual(MemoryLayout<GPURasterPostUniforms>.size, 32)
-        XCTAssertEqual(MemoryLayout<GPURasterPostUniforms>.stride, 32)
+        XCTAssertEqual(MemoryLayout<GPURasterPostUniforms>.size, 48)
+        XCTAssertEqual(MemoryLayout<GPURasterPostUniforms>.stride, 48)
         XCTAssertEqual(MemoryLayout<GPURasterPostUniforms>.alignment, 16)
         XCTAssertEqual(MemoryLayout<GPURasterPostUniforms>.offset(of: \.tintAndSaturation), 0)
         XCTAssertEqual(MemoryLayout<GPURasterPostUniforms>.offset(of: \.gradeParams), 16)
+        XCTAssertEqual(MemoryLayout<GPURasterPostUniforms>.offset(of: \.aoParams), 32)
     }
 
     func testRasterDrawUniformsAlignment() {
