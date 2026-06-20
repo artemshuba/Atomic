@@ -103,7 +103,7 @@ struct AtomicEditorProjectStoreTests {
 
         let firstTextureURL = sourceDirectoryURL.appendingPathComponent("Oak.png")
         let secondTextureURL = sourceDirectoryURL.appendingPathComponent("Nested/Oak.png")
-        let materialURL = sourceDirectoryURL.appendingPathComponent("Wall.mtlx")
+        let materialURL = sourceDirectoryURL.appendingPathComponent("Wall.amaterial")
         try FileManager.default.createDirectory(
             at: secondTextureURL.deletingLastPathComponent(),
             withIntermediateDirectories: true
@@ -122,11 +122,11 @@ struct AtomicEditorProjectStoreTests {
         #expect(imports.map(\.relativePath) == [
             "Textures/Oak.png",
             "Textures/Oak 2.png",
-            "Materials/Wall.mtlx"
+            "Materials/Wall.amaterial"
         ])
         #expect(imports.map(\.kind) == [.texture, .texture, .material])
         #expect(index.assets.map(\.relativePath) == [
-            "Materials/Wall.mtlx",
+            "Materials/Wall.amaterial",
             "Textures/Oak 2.png",
             "Textures/Oak.png"
         ])
@@ -135,6 +135,57 @@ struct AtomicEditorProjectStoreTests {
         let importedSecondData = try Data(contentsOf: packageURL.appendingPathComponent("Assets/Textures/Oak 2.png"))
         #expect(String(decoding: importedFirstData, as: UTF8.self) == "first")
         #expect(String(decoding: importedSecondData, as: UTF8.self) == "second")
+    }
+
+    @Test("Imports MaterialX as editable material with texture companions")
+    func importsMaterialXAsEditableMaterialWithTextureCompanions() throws {
+        let tempDirectory = try TemporaryEditorDirectory()
+        let store = AtomicEditorProjectStore()
+        let packageURL = try store.packageURL(forProjectNamed: "MaterialX Import Test", in: tempDirectory.url)
+        let project = try store.createProject(name: "MaterialX Import Test", at: packageURL)
+        let sourceDirectoryURL = tempDirectory.url.appendingPathComponent("Source Assets")
+        let textureDirectoryURL = sourceDirectoryURL.appendingPathComponent("textures")
+        try FileManager.default.createDirectory(at: textureDirectoryURL, withIntermediateDirectories: true)
+
+        let materialURL = sourceDirectoryURL.appendingPathComponent("Wood.mtlx")
+        try Data(Self.materialX.utf8).write(to: materialURL)
+        try Data("base".utf8).write(to: textureDirectoryURL.appendingPathComponent("Wood_BaseColor.png"))
+        try Data("normal".utf8).write(to: textureDirectoryURL.appendingPathComponent("Wood_Normal.png"))
+        try Data("height".utf8).write(to: textureDirectoryURL.appendingPathComponent("Wood_Height.png"))
+
+        let imports = try store.importAssets(from: [materialURL], into: project, at: packageURL)
+        let index = try EditorProjectAssetScanner().scan(project: project, at: packageURL)
+
+        #expect(imports.map(\.relativePath) == ["Materials/Wood.amaterial"])
+        #expect(imports.map(\.kind) == [.material])
+        #expect(Set(index.assets.map(\.relativePath)) == Set([
+            "Materials/Wood.amaterial",
+            "Materials/textures/Wood_BaseColor.png",
+            "Materials/textures/Wood_Height.png",
+            "Materials/textures/Wood_Normal.png"
+        ]))
+
+        let document = try store.loadMaterialDocument(at: "Materials/Wood.amaterial", in: project, at: packageURL)
+        #expect(document.type == "textured")
+        #expect(document.diffuseTexture == "textures/Wood_BaseColor.png")
+        #expect(document.normalTexture == "textures/Wood_Normal.png")
+        #expect(document.displacementTexture == "textures/Wood_Height.png")
+        #expect(document.roughness == 0.35)
+        #expect(document.clearcoat == 0.6)
+        #expect(document.uvTransform?.scale == [2, 3])
+
+        let importedBaseColor = try Data(
+            contentsOf: packageURL.appendingPathComponent("Assets/Materials/textures/Wood_BaseColor.png")
+        )
+        let importedNormal = try Data(
+            contentsOf: packageURL.appendingPathComponent("Assets/Materials/textures/Wood_Normal.png")
+        )
+        let importedHeight = try Data(
+            contentsOf: packageURL.appendingPathComponent("Assets/Materials/textures/Wood_Height.png")
+        )
+        #expect(String(decoding: importedBaseColor, as: UTF8.self) == "base")
+        #expect(String(decoding: importedNormal, as: UTF8.self) == "normal")
+        #expect(String(decoding: importedHeight, as: UTF8.self) == "height")
     }
 
     @Test("Imports OBJ companion material and texture files")
@@ -343,6 +394,37 @@ struct AtomicEditorProjectStoreTests {
         _ = try store.loadMaterialDocument(at: created.relativePath, in: project, at: packageURL)
         #expect(created.relativePath == "Materials/Wood.amaterial")
     }
+
+    static let materialX = """
+    <?xml version="1.0"?>
+    <materialx version="1.38">
+      <nodegraph name="Wood_NG">
+        <tiledimage name="BaseColor_Map" type="color3">
+          <input name="file" type="filename" value="textures/Wood_BaseColor.png" colorspace="srgb_texture"/>
+          <input name="uvtiling" type="vector2" value="2, 3"/>
+        </tiledimage>
+        <output name="BaseColor_Map_out" type="color3" nodename="BaseColor_Map"/>
+        <tiledimage name="Normal_Map" type="vector3">
+          <input name="file" type="filename" value="textures/Wood_Normal.png" colorspace="linear_texture"/>
+        </tiledimage>
+        <normalmap name="Normalmap" type="vector3">
+          <input name="in" type="vector3" nodename="Normal_Map"/>
+        </normalmap>
+        <output name="Normalmap_out" type="vector3" nodename="Normalmap"/>
+        <tiledimage name="Height_Map" type="float">
+          <input name="file" type="filename" value="textures/Wood_Height.png" colorspace="linear_texture"/>
+        </tiledimage>
+        <output name="Height_Map_out" type="float" nodename="Height_Map"/>
+      </nodegraph>
+      <standard_surface name="Wood" type="surfaceshader">
+        <input name="base_color" type="color3" nodegraph="Wood_NG" output="BaseColor_Map_out"/>
+        <input name="specular_roughness" type="float" value="0.35"/>
+        <input name="coat" type="float" value="0.6"/>
+        <input name="normal" type="vector3" nodegraph="Wood_NG" output="Normalmap_out"/>
+        <input name="displacement" type="float" nodegraph="Wood_NG" output="Height_Map_out"/>
+      </standard_surface>
+    </materialx>
+    """
 }
 
 private struct TemporaryEditorDirectory {

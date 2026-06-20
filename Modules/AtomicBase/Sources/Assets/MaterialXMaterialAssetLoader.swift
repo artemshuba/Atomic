@@ -20,17 +20,23 @@ public final class MaterialXMaterialAssetLoader: AssetLoader {
         self.supportedFileExtensions = supportedFileExtensions
     }
 
-    public func load(_ request: AssetLoadRequest, context: AssetLoadingContext) async throws -> LoadedAsset {
+    /// Parses a MaterialX document into Atomic's material asset contract without going through an
+    /// ``AssetRegistry``. Texture paths are resolved relative to the `.mtlx` file's directory.
+    public func loadMaterialAsset(at url: URL) throws -> MaterialAsset {
         let parser = MaterialXDocumentParser()
-        guard let document = parser.parse(url: request.url) else {
-            throw MaterialXMaterialAssetLoaderError.parsingFailed(request.url)
+        guard let document = parser.parse(url: url) else {
+            throw MaterialXMaterialAssetLoaderError.parsingFailed(url)
         }
 
-        guard let material = document.makeMaterialAsset(baseURL: request.url.deletingLastPathComponent()) else {
-            throw MaterialXMaterialAssetLoaderError.noSupportedMaterial(request.url)
+        guard let material = document.makeMaterialAsset(baseURL: url.deletingLastPathComponent()) else {
+            throw MaterialXMaterialAssetLoaderError.noSupportedMaterial(url)
         }
 
-        return .material(material)
+        return material
+    }
+
+    public func load(_ request: AssetLoadRequest, context: AssetLoadingContext) async throws -> LoadedAsset {
+        try .material(loadMaterialAsset(at: request.url))
     }
 }
 
