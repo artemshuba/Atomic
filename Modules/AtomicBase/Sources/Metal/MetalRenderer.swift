@@ -511,12 +511,20 @@ public final class MetalRenderer: @MainActor Renderer {
         }
 
         let drawableSize = view?.drawableSize ?? .zero
+        let hasRasterTransparentMainItems = forwardPass.hasRasterTransparentMainItems(in: submission)
         let rasterSceneColorTexture = rasterPostProcessPass.isReady
             ? rasterPostProcessPass.sceneColorTarget(
                 to: drawableSize,
                 pixelFormat: configuration.colorPixelFormat
             )
             : nil
+        let refractionSourceTexture = hasRasterTransparentMainItems
+            ? rasterPostProcessPass.refractionSourceTarget(
+                to: drawableSize,
+                pixelFormat: configuration.colorPixelFormat
+            )
+            : nil
+        let usesRefractionSplit = rasterSceneColorTexture != nil && refractionSourceTexture != nil
 
         rpd.colorAttachments[0].clearColor = clearColor(for: submission.environment.background)
 
@@ -619,9 +627,49 @@ public final class MetalRenderer: @MainActor Renderer {
             shadows: forwardShadows,
             options: forwardOptions,
             encoder: enc,
-            stats: &frameStats
+            stats: &frameStats,
+            layerMode: usesRefractionSplit ? .opaqueOnly : .all
         )
         enc.endEncoding()
+
+        if usesRefractionSplit,
+           let rasterSceneColorTexture,
+           let refractionSourceTexture {
+            guard rasterPostProcessPass.copySceneColorToRefractionSource(
+                sceneColorTexture: rasterSceneColorTexture,
+                refractionSourceTexture: refractionSourceTexture,
+                commandBuffer: cmd
+            ),
+            let transparentPipeline = forwardPass.transparentPipelineForRenderPass(useMSAA: false),
+            let singleSamplePipeline = forwardPass.singleSamplePipeline,
+            let postForwardDepth,
+            let transparentEncoder = makeDrawableLoadRenderCommandEncoder(
+                drawableTexture: rasterSceneColorTexture,
+                depthTexture: postForwardDepth,
+                commandBuffer: cmd
+            ) else {
+                frameStats.frameStatus = .skippedDrawableUnavailable
+                cmd.commit()
+                return
+            }
+
+            forwardPass.encodeForwardPass(
+                submission: submission,
+                frameUniforms: &frameU,
+                pipeline: singleSamplePipeline,
+                transparentPipeline: transparentPipeline,
+                viewportSize: drawableSize,
+                drawsViewportGrid: false,
+                environment: forwardEnvironment,
+                shadows: forwardShadows,
+                options: forwardOptions,
+                encoder: transparentEncoder,
+                stats: &frameStats,
+                layerMode: .transparentOnly,
+                refractionTexture: refractionSourceTexture
+            )
+            transparentEncoder.endEncoding()
+        }
 
         if let rasterSceneColorTexture,
            !rasterPostProcessPass.render(

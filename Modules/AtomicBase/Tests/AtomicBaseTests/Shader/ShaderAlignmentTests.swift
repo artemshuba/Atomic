@@ -199,6 +199,40 @@ final class ShaderAlignmentTests: XCTestCase {
         XCTAssertFalse(source.contains("tileIndex * maxForwardLightsPerTile"))
     }
 
+    func testForwardShaderSamplesOpaqueSceneForRasterRefraction() throws {
+        let sourceURL = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .appendingPathComponent("../../../Sources/Metal/Shaders.metal")
+            .standardizedFileURL
+        let source = try String(contentsOf: sourceURL, encoding: .utf8)
+
+        XCTAssertTrue(source.contains("texture2d<float> refractiveSceneTexture [[texture(16)]]"))
+        XCTAssertTrue(source.contains("sample_refracted_scene_color"))
+        XCTAssertTrue(source.contains("frame.viewProj * float4(worldPosition + normal * distortionScale, 1.0)"))
+        XCTAssertTrue(source.contains("refractiveSceneTexture.get_width() > 1"))
+        XCTAssertTrue(source.contains("outputColor = mix(outputColor, refractedColor, refractionWeight)"))
+    }
+
+    func testRasterRefractionCopiesOpaqueSceneBeforeTransparentPass() throws {
+        let rendererSourceURL = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .appendingPathComponent("../../../Sources/Metal/MetalRenderer.swift")
+            .standardizedFileURL
+        let rendererSource = try String(contentsOf: rendererSourceURL, encoding: .utf8)
+        let opaqueRange = try XCTUnwrap(rendererSource.range(of: "layerMode: usesRefractionSplit ? .opaqueOnly : .all"))
+        let copyRange = try XCTUnwrap(rendererSource.range(of: "copySceneColorToRefractionSource"))
+        let transparentRange = try XCTUnwrap(rendererSource.range(of: "layerMode: .transparentOnly"))
+
+        XCTAssertLessThan(
+            rendererSource.distance(from: rendererSource.startIndex, to: opaqueRange.lowerBound),
+            rendererSource.distance(from: rendererSource.startIndex, to: copyRange.lowerBound)
+        )
+        XCTAssertLessThan(
+            rendererSource.distance(from: rendererSource.startIndex, to: copyRange.lowerBound),
+            rendererSource.distance(from: rendererSource.startIndex, to: transparentRange.lowerBound)
+        )
+    }
+
     func testRasterPostProcessUsesConservativeBloomBeforeEditorOverlays() throws {
         let metalSourceURL = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent()

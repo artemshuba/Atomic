@@ -357,6 +357,40 @@ static float3 height_bump_normal(float3 surfaceNormal,
     return normalize(TBN * tangentNormal);
 }
 
+static float3 sample_refracted_scene_color(texture2d<float> sceneColor,
+                                           float4 fragmentPosition,
+                                           float3 worldPosition,
+                                           float3 normal,
+                                           float transmission,
+                                           float roughness,
+                                           float thickness,
+                                           constant FrameUniforms& frame) {
+    constexpr sampler refractionSampler(coord::normalized, address::clamp_to_edge, filter::linear);
+    float2 sceneSize = float2(sceneColor.get_width(), sceneColor.get_height());
+    if (sceneSize.x <= 1.0 || sceneSize.y <= 1.0 || transmission <= 0.0) {
+        return float3(0.0);
+    }
+
+    float fallbackThickness = mix(0.025, 0.18, saturate(transmission));
+    float opticalThickness = thickness > 0.0 ? thickness : fallbackThickness;
+    float distortionScale = saturate(transmission)
+        * (1.0 - saturate(roughness) * 0.75)
+        * clamp(opticalThickness, 0.01, 0.55);
+
+    float4 currentClip = frame.viewProj * float4(worldPosition, 1.0);
+    float4 offsetClip = frame.viewProj * float4(worldPosition + normal * distortionScale, 1.0);
+    float2 screenOffset = float2(0.0);
+    if (abs(currentClip.w) > 0.0001 && abs(offsetClip.w) > 0.0001) {
+        float2 currentNDC = currentClip.xy / currentClip.w;
+        float2 offsetNDC = offsetClip.xy / offsetClip.w;
+        float2 ndcOffset = clamp(offsetNDC - currentNDC, float2(-0.08), float2(0.08));
+        screenOffset = float2(ndcOffset.x * 0.5, -ndcOffset.y * 0.5);
+    }
+
+    float2 screenUV = fragmentPosition.xy / sceneSize;
+    return sceneColor.sample(refractionSampler, screenUV + screenOffset).rgb;
+}
+
 // MARK: - Fragment Shader
 
 // Main shaded material fragment. Texture channel precedence matches the asset/material contract:
@@ -379,6 +413,7 @@ fragment float4 f_main(VSOut in [[stage_in]],
                        texture2d<float> displacementTexture [[texture(13)]],
                        texture2d<float> backdropLayer0Texture [[texture(14)]],
                        texture2d<float> backdropLayer1Texture [[texture(15)]],
+                       texture2d<float> refractiveSceneTexture [[texture(16)]],
                        sampler textureSampler [[sampler(0)]],
                        sampler shadowSampler [[sampler(1)]],
                        constant MaterialUniforms& material [[buffer(0)]],
@@ -416,6 +451,7 @@ fragment float4 f_main(VSOut in [[stage_in]],
     float thickness = max(material.transmissionOptions.y, 0.0);
     float attenuationDistance = max(material.transmissionOptions.z, 0.0);
     float3 attenuationColor = max(material.attenuation.rgb, float3(0.0));
+    float3 transmissionTint = float3(1.0);
     float3 subsurfaceColor = max(material.subsurface.rgb, float3(0.0));
     float subsurfaceAmount = saturate(material.subsurface.w) * (1.0 - metallic);
     uint debugViewMode = (uint)round(frame.rendererOptions.x);
@@ -517,6 +553,7 @@ fragment float4 f_main(VSOut in [[stage_in]],
         if (thickness > 0.0 && attenuationDistance > 0.0 && attenuationDistance < 1.0e20) {
             float opticalDepth = (thickness / max(NdotV, 0.2)) / attenuationDistance;
             float3 transmittance = pow(max(attenuationColor, float3(0.0001)), float3(opticalDepth));
+            transmissionTint = transmittance;
             baseColor.rgb = mix(baseColor.rgb, baseColor.rgb * transmittance, transmission);
         }
     }
@@ -790,5 +827,25 @@ fragment float4 f_main(VSOut in [[stage_in]],
     if (debugViewMode == debugViewLightingOnly) {
         return float4(max(lightingOnlyColor, float3(0.0)), baseColor.a);
     }
-    return float4(apply_view_transform(litColor + explicitEmission, frame), baseColor.a);
+    float3 outputColor = apply_view_transform(litColor + explicitEmission, frame);
+    if (transmission > 0.0
+        && refractiveSceneTexture.get_width() > 1
+        && refractiveSceneTexture.get_height() > 1) {
+        float eta = (ior - 1.0) / max(ior + 1.0, 0.0001);
+        float fresnel = fresnel_schlick(NdotV, float3(eta * eta)).x;
+        float refractionWeight = saturate(transmission * (1.0 - fresnel) * (1.0 - metallic) * (1.0 - roughness * 0.5));
+        float3 refractedColor = sample_refracted_scene_color(
+            refractiveSceneTexture,
+            in.position,
+            in.worldPos,
+            N,
+            transmission,
+            roughness,
+            thickness,
+            frame
+        ) * transmissionTint;
+        outputColor = mix(outputColor, refractedColor, refractionWeight);
+        baseColor.a = max(baseColor.a, refractionWeight);
+    }
+    return float4(outputColor, baseColor.a);
 }

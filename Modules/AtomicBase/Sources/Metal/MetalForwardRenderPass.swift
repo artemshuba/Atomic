@@ -34,6 +34,12 @@ final class MetalForwardRenderPass {
         var isWireframeModeEnabled: Bool
     }
 
+    enum LayerMode {
+        case all
+        case opaqueOnly
+        case transparentOnly
+    }
+
     private let device: MTLDevice
     private let materialBinder: MetalMaterialBinder
     private let resourceCache: MetalResourceCache
@@ -84,6 +90,17 @@ final class MetalForwardRenderPass {
 
     func transparentPipelineForRenderPass(useMSAA: Bool) -> MTLRenderPipelineState? {
         useMSAA ? (transparentMultisamplePipeline ?? transparentPipeline) : transparentPipeline
+    }
+
+    func hasRasterTransparentMainItems(in submission: SceneRenderSubmission) -> Bool {
+        let firstMainIndex = submission.renderItems.firstIndex { $0.renderLayer == .main }
+            ?? submission.renderItems.endIndex
+        guard firstMainIndex < submission.renderItems.endIndex else { return false }
+
+        for item in submission.renderItems[firstMainIndex...] where isRasterTransparent(item) {
+            return true
+        }
+        return false
     }
 
     func configureCore(library: MTLLibrary, configuration: RenderConfiguration) throws {
@@ -271,7 +288,9 @@ final class MetalForwardRenderPass {
         shadows: ShadowBindings,
         options: RenderOptions,
         encoder: MTLRenderCommandEncoder,
-        stats: inout RendererStats
+        stats: inout RendererStats,
+        layerMode: LayerMode = .all,
+        refractionTexture: MTLTexture? = nil
     ) {
         encoder.setRenderPipelineState(pipeline)
         encoder.setFrontFacing(.counterClockwise)
@@ -294,6 +313,7 @@ final class MetalForwardRenderPass {
         encoder.setFragmentTexture(shadows.spotShadowDepthArray ?? placeholderSpotShadowArray(), index: 12)
         encoder.setFragmentTexture(placeholderEnvironmentTexture(), index: 14)
         encoder.setFragmentTexture(placeholderEnvironmentTexture(), index: 15)
+        encoder.setFragmentTexture(refractionTexture ?? placeholderEnvironmentTexture(), index: 16)
 
         encoder.setViewport(MTLViewport(
             originX: 0,
@@ -339,13 +359,15 @@ final class MetalForwardRenderPass {
             ?? submission.renderItems.endIndex
         let backgroundItems = submission.renderItems[..<firstMainIndex]
         let mainItems = submission.renderItems[firstMainIndex...]
+        let drawsOpaqueLayers = layerMode != .transparentOnly
+        let drawsTransparentLayer = layerMode != .opaqueOnly
 
-        if !backgroundItems.isEmpty {
+        if drawsOpaqueLayers && !backgroundItems.isEmpty {
             encoder.setDepthStencilState(depthState)
             drawRenderItems(backgroundItems, encoder: encoder, stats: &stats)
         }
 
-        if drawsViewportGrid {
+        if drawsOpaqueLayers && drawsViewportGrid {
             drawViewportGridIfNeeded(
                 settings: options.viewportGrid,
                 frameUniforms: frameUniforms,
@@ -362,9 +384,12 @@ final class MetalForwardRenderPass {
             encoder.setFragmentBytes(&frameUniforms, length: MemoryLayout<GPUFrameUniforms>.stride, index: 1)
             encoder.setDepthStencilState(depthState)
             splitMainItems(mainItems, cameraPosition: frameUniforms.cameraPositionAndTime)
-            drawRenderItems(opaqueMainItems, encoder: encoder, stats: &stats)
+            if drawsOpaqueLayers {
+                drawRenderItems(opaqueMainItems, encoder: encoder, stats: &stats)
+            }
 
-            if !transparentMainItems.isEmpty,
+            if drawsTransparentLayer,
+               !transparentMainItems.isEmpty,
                let transparentPipeline,
                let depthReadOnlyState {
                 encoder.setRenderPipelineState(transparentPipeline)
