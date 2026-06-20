@@ -141,6 +141,7 @@ public final class MetalRenderer: @MainActor Renderer {
     private let selectionOutlinePass: MetalSelectionOutlinePass
     private let selectionWirePass: MetalSelectionWirePass
     private let viewportOverlayPass: MetalViewportOverlayPass
+    private let rasterPostProcessPass: MetalRasterPostProcessPass
     private let environmentIBLPass: MetalEnvironmentIBLPass
     private let offscreenImageRenderer: MetalOffscreenImageRenderer
     private var environmentSourceURL: URL?
@@ -186,6 +187,7 @@ public final class MetalRenderer: @MainActor Renderer {
         self.selectionOutlinePass = MetalSelectionOutlinePass(device: device)
         self.selectionWirePass = MetalSelectionWirePass(device: device)
         self.viewportOverlayPass = MetalViewportOverlayPass(device: device, frameSlotCount: Self.maxFramesInFlight)
+        self.rasterPostProcessPass = MetalRasterPostProcessPass(device: device)
         self.environmentIBLPass = MetalEnvironmentIBLPass(device: device)
         self.offscreenImageRenderer = MetalOffscreenImageRenderer(device: device, queue: commandQueue)
         self.realisticPreviewCoordinator = MetalRealisticPreviewCoordinator(
@@ -248,6 +250,7 @@ public final class MetalRenderer: @MainActor Renderer {
             depthPixelFormat: .depth32Float
         )
         realisticPreviewDepthWriteState = MetalPipelineFactory.makeDepthAlwaysWriteState(device: device)
+        try rasterPostProcessPass.configure(library: lib, colorPixelFormat: configuration.colorPixelFormat)
         try shadowPass.configure(library: lib)
         try pointShadowPass.configure(library: lib)
         try spotShadowPass.configure(library: lib)
@@ -329,6 +332,7 @@ public final class MetalRenderer: @MainActor Renderer {
         resourceCache.clear()
         realisticPreviewCoordinator.reset()
         spatialUpscaler.reset()
+        rasterPostProcessPass.reset()
         selectionWirePass.clearCache()
         stats.meshBufferCacheCount = 0
         stats.meshBufferMemoryByteCount = 0
@@ -506,13 +510,32 @@ public final class MetalRenderer: @MainActor Renderer {
             framesInFlight.signalFrameCompleted()
         }
 
+        let drawableSize = view?.drawableSize ?? .zero
+        let rasterSceneColorTexture = rasterPostProcessPass.isReady
+            ? rasterPostProcessPass.sceneColorTarget(
+                to: drawableSize,
+                pixelFormat: configuration.colorPixelFormat
+            )
+            : nil
+
         rpd.colorAttachments[0].clearColor = clearColor(for: submission.environment.background)
 
         // MTKView gives an MSAA colour + depth attachment (auto-resolving colour to the
         // drawable). We additionally resolve the depth into a single-sample texture so the
-        // post-resolve passes (selection mask/outline, wire, overlays) — which draw onto the
-        // resolved single-sample drawable — depth-test against a matching texture.
+        // post-resolve passes (raster bloom, selection mask/outline, wire, overlays) depth-test
+        // against a matching texture. Raster bloom resolves scene colour to an intermediate
+        // texture first, then composites into the drawable before editor chrome.
         let useMSAA = sampleCount > 1 && forwardPass.hasMultisamplePipeline && resolvedDepthTexture != nil
+        if let rasterSceneColorTexture {
+            if useMSAA {
+                rpd.colorAttachments[0].storeAction = .multisampleResolve
+                rpd.colorAttachments[0].resolveTexture = rasterSceneColorTexture
+            } else {
+                rpd.colorAttachments[0].texture = rasterSceneColorTexture
+                rpd.colorAttachments[0].resolveTexture = nil
+                rpd.colorAttachments[0].storeAction = .store
+            }
+        }
         if useMSAA {
             rpd.depthAttachment.storeAction = .storeAndMultisampleResolve
             rpd.depthAttachment.resolveTexture = resolvedDepthTexture
@@ -590,7 +613,7 @@ public final class MetalRenderer: @MainActor Renderer {
             frameUniforms: &frameU,
             pipeline: forwardPipeline,
             transparentPipeline: forwardPass.transparentPipelineForRenderPass(useMSAA: useMSAA),
-            viewportSize: view?.drawableSize ?? .zero,
+            viewportSize: drawableSize,
             drawsViewportGrid: true,
             environment: forwardEnvironment,
             shadows: forwardShadows,
@@ -600,13 +623,24 @@ public final class MetalRenderer: @MainActor Renderer {
         )
         enc.endEncoding()
 
+        if let rasterSceneColorTexture,
+           !rasterPostProcessPass.render(
+            sceneColorTexture: rasterSceneColorTexture,
+            drawableTexture: drawable.texture,
+            commandBuffer: cmd
+           ) {
+            frameStats.frameStatus = .skippedDrawableUnavailable
+            cmd.commit()
+            return
+        }
+
         selectionOutlinePass.render(
             settings: objectOutlines,
             submission: submission,
             frameUniforms: frameU,
             drawableTexture: drawable.texture,
             depthTexture: postForwardDepth,
-            drawableSize: view?.drawableSize ?? .zero,
+            drawableSize: drawableSize,
             commandBuffer: cmd,
             resourceCache: resourceCache,
             stats: &frameStats
@@ -618,7 +652,7 @@ public final class MetalRenderer: @MainActor Renderer {
             frameUniforms: frameU,
             drawableTexture: drawable.texture,
             depthTexture: postForwardDepth,
-            drawableSize: view?.drawableSize ?? .zero,
+            drawableSize: drawableSize,
             commandBuffer: cmd
         )
 
@@ -631,7 +665,7 @@ public final class MetalRenderer: @MainActor Renderer {
                 settings: viewportOverlays,
                 frameUniforms: frameU,
                 viewProjectionMatrix: viewProjectionMatrix,
-                drawableSize: view?.drawableSize ?? .zero,
+                drawableSize: drawableSize,
                 frameSlot: frameSlot,
                 depthReadOnlyState: forwardPass.depthReadOnlyState,
                 depthAlwaysReadOnlyState: forwardPass.depthAlwaysReadOnlyState,

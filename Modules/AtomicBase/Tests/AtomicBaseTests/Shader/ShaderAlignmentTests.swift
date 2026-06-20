@@ -199,6 +199,30 @@ final class ShaderAlignmentTests: XCTestCase {
         XCTAssertFalse(source.contains("tileIndex * maxForwardLightsPerTile"))
     }
 
+    func testRasterPostProcessUsesConservativeBloomBeforeEditorOverlays() throws {
+        let metalSourceURL = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .appendingPathComponent("../../../Sources/Metal/PostProcess.metal")
+            .standardizedFileURL
+        let metalSource = try String(contentsOf: metalSourceURL, encoding: .utf8)
+
+        XCTAssertTrue(metalSource.contains("f_raster_bloom_composite"))
+        XCTAssertTrue(metalSource.contains("smoothstep(0.78, 1.0, luminance)"))
+        XCTAssertTrue(metalSource.contains("min(centerColor + bloom, float3(1.0))"))
+
+        let rendererSourceURL = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .appendingPathComponent("../../../Sources/Metal/MetalRenderer.swift")
+            .standardizedFileURL
+        let rendererSource = try String(contentsOf: rendererSourceURL, encoding: .utf8)
+        let postRange = try XCTUnwrap(rendererSource.range(of: "rasterPostProcessPass.render"))
+        let selectionRange = try XCTUnwrap(rendererSource.range(of: "selectionOutlinePass.render"))
+        XCTAssertLessThan(
+            rendererSource.distance(from: rendererSource.startIndex, to: postRange.lowerBound),
+            rendererSource.distance(from: rendererSource.startIndex, to: selectionRange.lowerBound)
+        )
+    }
+
     func testMaterialUniformsEncodePortalBackdropLayers() {
         let material = PortalBackdropMaterial(
             layers: [

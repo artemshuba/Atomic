@@ -237,6 +237,18 @@ enum MetalPipelineFactory {
         return try device.makeRenderPipelineState(descriptor: descriptor)
     }
 
+    static func makeRasterBloomCompositePipelineState(
+        device: MTLDevice,
+        library: MTLLibrary,
+        colorPixelFormat: MTLPixelFormat
+    ) throws -> MTLRenderPipelineState {
+        let descriptor = MTLRenderPipelineDescriptor()
+        descriptor.vertexFunction = library.makeFunction(name: "v_raster_post_fullscreen")
+        descriptor.fragmentFunction = library.makeFunction(name: "f_raster_bloom_composite")
+        descriptor.colorAttachments[0].pixelFormat = colorPixelFormat
+        return try device.makeRenderPipelineState(descriptor: descriptor)
+    }
+
     static func makeDepthState(device: MTLDevice) -> MTLDepthStencilState? {
         let descriptor = MTLDepthStencilDescriptor()
         descriptor.depthCompareFunction = .less
