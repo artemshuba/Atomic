@@ -110,6 +110,19 @@ public final class MetalRenderer: @MainActor Renderer {
     public var hasPendingRenderResources: Bool {
         renderMode == .realisticPreview && realisticPreviewCoordinator.hasPendingRenderResources
     }
+
+    /// Realistic-preview accumulation keeps requesting frames until it reaches this many samples,
+    /// after which on-demand hosts let the GPU idle on the converged image.
+    static let realisticPreviewConvergenceSampleTarget = 256
+
+    public var wantsContinuousRendering: Bool {
+        guard renderMode == .realisticPreview else { return false }
+        // Keep driving frames while the progressive preview is still accumulating toward its sample
+        // target (covers denoise/upscale passes too). A reported sample count of 0 means no preview
+        // frame was produced yet, so there is nothing to converge.
+        let samples = stats.realisticPreviewSampleCount
+        return samples >= 1 && samples < Self.realisticPreviewConvergenceSampleTarget
+    }
     nonisolated static let maxShaderLights = 8
     nonisolated static let maxRasterForwardLights = 64
     private static let maxLights = maxRasterForwardLights

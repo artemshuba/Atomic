@@ -30,6 +30,27 @@ final class RenderLoopTests: XCTestCase {
     }
 
     @MainActor
+    func testTickKeepsRenderingWhileRendererWantsContinuousThenStopsWhenConverged() throws {
+        let renderer = try RenderLoopSpyRenderer()
+        let renderLoop = RenderLoop(renderer: renderer)
+        let scene = Scene()
+        renderLoop.setScene(scene)
+        var continuousRequestCount = 0
+        renderLoop.continuousRenderingRequestHandler = { _ in continuousRequestCount += 1 }
+
+        // Still converging: each tick re-arms the continuous window.
+        renderer.wantsContinuousRendering = true
+        renderLoop.tick(1.0 / 60.0)
+        renderLoop.tick(1.0 / 60.0)
+        XCTAssertEqual(continuousRequestCount, 2)
+
+        // Converged: an unchanged static frame must not re-arm continuous rendering.
+        renderer.wantsContinuousRendering = false
+        renderLoop.tick(1.0 / 60.0)
+        XCTAssertEqual(continuousRequestCount, 2)
+    }
+
+    @MainActor
     func testTickAccumulatesSubFixedDeltasButStillRendersEveryCall() throws {
         let renderer = try RenderLoopSpyRenderer()
         let renderLoop = RenderLoop(renderer: renderer)
@@ -183,6 +204,7 @@ private final class RenderLoopSpyRenderer: Renderer {
     let device: MTLDevice
     var isWireframeModeEnabled = false
     var hasPendingRenderResources = false
+    var wantsContinuousRendering = false
     private(set) var clearResourceCacheCallCount = 0
     private(set) var renderedScenes: [Scene] = []
     private(set) var renderedCameraOverrides: [Node?] = []

@@ -124,7 +124,10 @@ public final class RenderLoop {
         }
         
         renderer.render(scene: scene, cameraOverride: renderCameraOverride)
-        if renderer.hasPendingRenderResources {
+        // Keep on-demand hosts awake while the renderer is loading resources or while a progressive
+        // preview is still converging (sample accumulation, denoise, upscale). Each still-unconverged
+        // frame re-arms the window; once converged the window lapses and the view idles.
+        if renderer.hasPendingRenderResources || renderer.wantsContinuousRendering {
             requestContinuousRendering(for: RenderLoop.defaultContinuousRenderDuration)
         }
     }

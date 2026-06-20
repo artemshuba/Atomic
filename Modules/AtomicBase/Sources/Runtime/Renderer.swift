@@ -930,6 +930,14 @@ public protocol Renderer: AnyObject {
     /// `true` while the renderer is preparing background resources whose completion should be
     /// picked up by another frame, even in on-demand hosts.
     var hasPendingRenderResources: Bool { get }
+    /// `true` while the renderer still wants additional frames even though scene inputs are
+    /// unchanged — e.g. a progressive realistic-preview/path-traced image still accumulating
+    /// samples toward convergence, or denoise/upscale that needs more passes.
+    ///
+    /// On-demand hosts should keep rendering while this is `true` and stop once it returns `false`
+    /// (the image has converged), so the GPU idles instead of refreshing a finished static frame.
+    /// - Important: This is a self-terminating keepalive, not an "always continuous" flag.
+    var wantsContinuousRendering: Bool { get }
     /// Enables expensive per-frame diagnostics such as renderer memory totals.
     ///
     /// Keep this disabled unless a host is actively showing a diagnostics UI or
@@ -1051,6 +1059,8 @@ public extension Renderer {
     }
 
     var hasPendingRenderResources: Bool { false }
+
+    var wantsContinuousRendering: Bool { false }
 
     var collectsDetailedStats: Bool {
         get { false }
