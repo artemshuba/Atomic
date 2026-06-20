@@ -132,6 +132,12 @@ struct GPURealisticPreviewTriangle {
     var textureSlots2: SIMD4<Float>
     /// x=roughness factor, y=metallic factor, z=AO strength, w=displacement scale.
     var textureFactors: SIMD4<Float>
+    /// x = transmission, y = ior, z = thickness, w = attenuation distance.
+    var transmission: SIMD4<Float>
+    /// rgb = linear attenuation color, w = subsurface amount.
+    var attenuationAndSubsurface: SIMD4<Float>
+    /// rgb = linear subsurface color, w = subsurface radius.
+    var subsurfaceColorAndRadius: SIMD4<Float>
 }
 
 struct GPURealisticPreviewBVHNode {

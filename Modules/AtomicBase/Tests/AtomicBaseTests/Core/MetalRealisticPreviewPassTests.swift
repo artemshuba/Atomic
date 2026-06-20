@@ -437,6 +437,43 @@ final class MetalRealisticPreviewPassTests: XCTestCase {
     }
 
     @MainActor
+    func testGPUPreviewTransmissionRevealsBackground() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            throw XCTSkip("Metal device unavailable")
+        }
+        let library = try makeAtomicBaseLibrary(device: device)
+
+        let scene = Scene(environment: SceneEnvironment(
+            background: .color(Vector3(1, 0, 0), colorEncoding: .linear),
+            ambientLight: .zero
+        ))
+        let cameraNode = scene.addCamera(position: Vector3(0, 3, 4), lookAt: .zero, fov: 45, far: 20)
+        let camera = try XCTUnwrap(cameraNode.getComponent(CameraComponent.self))
+        scene.addLight(type: .point, color: Vector3(1, 1, 1), intensity: 8, range: 20, position: Vector3(0, 3, -1))
+        let glass = BasicMaterial(color: Vector3(0.5, 0.5, 0.5), colorEncoding: .linear, specularStrength: 0, roughness: 0.5)
+        glass.transmission = 1
+        glass.ior = 1.5
+        scene.addMesh(name: "Glass", mesh: Primitives.plane(width: 4, depth: 4), material: glass)
+        let snapshot = SceneRenderSnapshot.make(scene: scene, camera: camera)
+
+        let pixels = try renderPreviewPixels(
+            backend: .gpuCompute,
+            snapshot: snapshot,
+            width: 16,
+            height: 16,
+            device: device,
+            library: library
+        )
+
+        // The red background refracts through the glass plane on the GPU path, matching the
+        // CPU reference (FirstHitPreviewGlassSubsurfaceTests): the center pixel reads red-dominant.
+        let center = pixels[8 + 8 * 16]
+        XCTAssertGreaterThan(center.x, center.y + 0.3)
+        XCTAssertGreaterThan(center.x, center.z + 0.3)
+        XCTAssertLessThan(center.y, 0.2)
+    }
+
+    @MainActor
     func testMaterialScalarChangesReuseRealisticPreviewTextureAtlas() throws {
         guard let device = MTLCreateSystemDefaultDevice() else {
             throw XCTSkip("Metal device unavailable")

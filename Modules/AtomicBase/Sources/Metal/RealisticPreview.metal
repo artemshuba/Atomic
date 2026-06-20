@@ -28,6 +28,12 @@ struct RealisticPreviewTriangle {
     float4 textureSlots;
     float4 textureSlots2;
     float4 textureFactors;
+    // x = transmission, y = ior, z = thickness, w = attenuation distance.
+    float4 transmission;
+    // rgb = linear attenuation color, w = subsurface amount.
+    float4 attenuationAndSubsurface;
+    // rgb = linear subsurface color, w = subsurface radius.
+    float4 subsurfaceColorAndRadius;
 };
 
 struct RealisticPreviewBVHNode {
@@ -914,6 +920,19 @@ static float3 preview_direct_lighting(PreviewHit hit,
             }
         }
 
+        // Approximate subsurface translucency, evaluated before the front-facing early-out so a
+        // back light still bleeds through. Uses unshadowed radiance so thin objects transmit light.
+        float sssAmount = saturate(hit.triangle.attenuationAndSubsurface.w);
+        if (includeSpecular && sssAmount > 0.0) {
+            float signedNdotL = dot(normal, L);
+            float wrappedFront = max((signedNdotL + 0.5) / 1.5, 0.0);
+            float backFacing = max(-signedNdotL, 0.0);
+            float scatter = (wrappedFront * 0.25 + backFacing * 0.5) * sssAmount * (1.0 - metallic);
+            float3 sssColor = max(hit.triangle.subsurfaceColorAndRadius.rgb, float3(0.0));
+            float3 unshadowedRadiance = light.colorAndIntensity.rgb * light.colorAndIntensity.w * attenuation;
+            color += sssColor * unshadowedRadiance * scatter;
+        }
+
         float NdotL = max(dot(normal, L), 0.0);
         if (NdotL <= 0.0 || attenuation <= 0.0) {
             continue;
@@ -1058,6 +1077,19 @@ static float3 preview_direct_lighting_metal_rt(PreviewHit hit,
                 float cosAngle = dot(spotAxis, -L);
                 attenuation *= smoothstep(light.shadowData.w, light.shadowData.z, cosAngle);
             }
+        }
+
+        // Approximate subsurface translucency, evaluated before the front-facing early-out so a
+        // back light still bleeds through. Uses unshadowed radiance so thin objects transmit light.
+        float sssAmount = saturate(hit.triangle.attenuationAndSubsurface.w);
+        if (includeSpecular && sssAmount > 0.0) {
+            float signedNdotL = dot(normal, L);
+            float wrappedFront = max((signedNdotL + 0.5) / 1.5, 0.0);
+            float backFacing = max(-signedNdotL, 0.0);
+            float scatter = (wrappedFront * 0.25 + backFacing * 0.5) * sssAmount * (1.0 - metallic);
+            float3 sssColor = max(hit.triangle.subsurfaceColorAndRadius.rgb, float3(0.0));
+            float3 unshadowedRadiance = light.colorAndIntensity.rgb * light.colorAndIntensity.w * attenuation;
+            color += sssColor * unshadowedRadiance * scatter;
         }
 
         float NdotL = max(dot(normal, L), 0.0);
@@ -1595,6 +1627,161 @@ static float3 preview_indirect_diffuse_metal_rt(PreviewHit hit,
     return diffuseBaseColor * bounceDirect * indirectDiffuseBounceIntensity * ambientOcclusion;
 }
 
+// Per-channel Beer-Lambert transmittance: at traveled == distance the result equals `color`.
+// A non-finite or non-positive distance means no volume absorption.
+static float3 preview_beer_lambert(float3 color, float distance, float traveled) {
+    if (!isfinite(distance) || distance <= 0.0 || traveled <= 0.0) {
+        return float3(1.0);
+    }
+    float exponent = traveled / distance;
+    return pow(max(color, float3(1e-5)), float3(exponent));
+}
+
+// One refracted secondary ray for transparent (glass) materials: Snell refraction through the
+// front interface, Beer-Lambert attenuation over the traversed segment, and Fresnel transmittance
+// weighting. The Fresnel-reflected lobe is added by preview_reflected_specular.
+static float3 preview_transmitted_refraction(PreviewHit hit,
+                                             float3 surfaceNormal,
+                                             float3 viewDirection,
+                                             constant RealisticPreviewTriangle* triangles,
+                                             constant RealisticPreviewBVHNode* nodes,
+                                             constant RealisticPreviewLight* lights,
+                                             constant RealisticPreviewUniforms& uniforms,
+                                             texture2d<float> materialTextureAtlas,
+                                             constant RealisticPreviewTextureRegion* materialTextureRegions,
+                                             uint materialTextureRegionCount,
+                                             sampler materialSampler,
+                                             uint sampleIndex,
+                                             uint pixelSeed) {
+    float3 normal = normalize(surfaceNormal);
+    float3 V = normalize(viewDirection);
+    float NdotV = max(dot(normal, V), 0.0);
+    float ior = max(hit.triangle.transmission.y, 1.0001);
+    float r0 = (ior - 1.0) / (ior + 1.0);
+    r0 = r0 * r0;
+    float3 transmitWeight = max(float3(1.0) - fresnel_schlick(NdotV, float3(r0)), float3(0.0));
+
+    float3 refractDir = refract(-V, normal, 1.0 / ior);
+    if (dot(refractDir, refractDir) < 1e-6) {
+        refractDir = -V; // TIR at entry is impossible for eta < 1; degrade to straight-through.
+    }
+    refractDir = normalize(refractDir);
+
+    uint triangleCount = (uint)round(uniforms.principalPointAndCounts.z);
+    uint nodeCount = uniforms.acceleration.x;
+    uint rootNodeIndex = uniforms.acceleration.y;
+    PreviewHit refractionHit = preview_intersect_scene(
+        hit.position - normal * 0.001,
+        refractDir,
+        triangles,
+        triangleCount,
+        nodes,
+        nodeCount,
+        rootNodeIndex,
+        INFINITY
+    );
+    float3 transmitted;
+    float traveled;
+    if (refractionHit.didHit) {
+        transmitted = preview_secondary_surface_radiance(
+            refractionHit,
+            -refractDir,
+            triangles,
+            nodes,
+            lights,
+            uniforms,
+            materialTextureAtlas,
+            materialTextureRegions,
+            materialTextureRegionCount,
+            materialSampler,
+            sampleIndex,
+            pixelSeed * 97u + 41u
+        );
+        traveled = refractionHit.distance;
+    } else {
+        transmitted = preview_background(refractDir, uniforms);
+        traveled = max(hit.triangle.transmission.z, 0.0);
+    }
+    float3 attenuation = preview_beer_lambert(
+        max(hit.triangle.attenuationAndSubsurface.rgb, float3(0.0)),
+        hit.triangle.transmission.w,
+        traveled
+    );
+    return transmitted * attenuation * transmitWeight;
+}
+
+static float3 preview_transmitted_refraction_metal_rt(PreviewHit hit,
+                                                      float3 surfaceNormal,
+                                                      float3 viewDirection,
+                                                      constant RealisticPreviewTriangle* triangles,
+                                                      constant uint* instancePrimitiveOffsets,
+                                                      constant uint* primitiveTriangleIndices,
+                                                      instance_acceleration_structure accelerationStructure,
+                                                      constant RealisticPreviewLight* lights,
+                                                      constant RealisticPreviewUniforms& uniforms,
+                                                      texture2d<float> materialTextureAtlas,
+                                                      constant RealisticPreviewTextureRegion* materialTextureRegions,
+                                                      uint materialTextureRegionCount,
+                                                      sampler materialSampler,
+                                                      uint sampleIndex,
+                                                      uint pixelSeed) {
+    float3 normal = normalize(surfaceNormal);
+    float3 V = normalize(viewDirection);
+    float NdotV = max(dot(normal, V), 0.0);
+    float ior = max(hit.triangle.transmission.y, 1.0001);
+    float r0 = (ior - 1.0) / (ior + 1.0);
+    r0 = r0 * r0;
+    float3 transmitWeight = max(float3(1.0) - fresnel_schlick(NdotV, float3(r0)), float3(0.0));
+
+    float3 refractDir = refract(-V, normal, 1.0 / ior);
+    if (dot(refractDir, refractDir) < 1e-6) {
+        refractDir = -V;
+    }
+    refractDir = normalize(refractDir);
+
+    uint triangleCount = (uint)round(uniforms.principalPointAndCounts.z);
+    PreviewHit refractionHit = preview_intersect_scene_metal_rt(
+        hit.position - normal * 0.001,
+        refractDir,
+        triangles,
+        triangleCount,
+        instancePrimitiveOffsets,
+        primitiveTriangleIndices,
+        accelerationStructure,
+        INFINITY
+    );
+    float3 transmitted;
+    float traveled;
+    if (refractionHit.didHit) {
+        transmitted = preview_secondary_surface_radiance_metal_rt(
+            refractionHit,
+            -refractDir,
+            triangles,
+            instancePrimitiveOffsets,
+            primitiveTriangleIndices,
+            accelerationStructure,
+            lights,
+            uniforms,
+            materialTextureAtlas,
+            materialTextureRegions,
+            materialTextureRegionCount,
+            materialSampler,
+            sampleIndex,
+            pixelSeed * 97u + 41u
+        );
+        traveled = refractionHit.distance;
+    } else {
+        transmitted = preview_background(refractDir, uniforms);
+        traveled = max(hit.triangle.transmission.z, 0.0);
+    }
+    float3 attenuation = preview_beer_lambert(
+        max(hit.triangle.attenuationAndSubsurface.rgb, float3(0.0)),
+        hit.triangle.transmission.w,
+        traveled
+    );
+    return transmitted * attenuation * transmitWeight;
+}
+
 static float3 preview_shade(PreviewHit hit,
                             PreviewMaterialSample material,
                             float3 viewDirection,
@@ -1618,8 +1805,8 @@ static float3 preview_shade(PreviewHit hit,
         return baseColor + preview_explicit_emission(hit.triangle);
     }
 
-    float3 color = baseColor * max(uniforms.ambient.rgb, float3(0.0)) * material.ambientOcclusion;
-    color += preview_direct_lighting(
+    float3 opaque = baseColor * max(uniforms.ambient.rgb, float3(0.0)) * material.ambientOcclusion;
+    opaque += preview_direct_lighting(
         hit,
         baseColor,
         roughness,
@@ -1646,7 +1833,7 @@ static float3 preview_shade(PreviewHit hit,
         sampleIndex,
         pixelSeed
     );
-    color += preview_indirect_diffuse(
+    opaque += preview_indirect_diffuse(
         hit,
         baseColor,
         metallic,
@@ -1663,6 +1850,27 @@ static float3 preview_shade(PreviewHit hit,
         sampleIndex,
         pixelSeed
     );
+
+    float transmission = saturate(hit.triangle.transmission.x);
+    float3 color = opaque;
+    if (transmission > 0.0) {
+        float3 transmitted = preview_transmitted_refraction(
+            hit,
+            material.normal,
+            viewDirection,
+            triangles,
+            nodes,
+            lights,
+            uniforms,
+            materialTextureAtlas,
+            materialTextureRegions,
+            materialTextureRegionCount,
+            materialSampler,
+            sampleIndex,
+            pixelSeed
+        );
+        color = mix(opaque, transmitted, transmission);
+    }
     color += preview_reflected_specular(
         hit,
         baseColor,
@@ -1714,8 +1922,8 @@ static float3 preview_shade_metal_rt(PreviewHit hit,
         return baseColor + preview_explicit_emission(hit.triangle);
     }
 
-    float3 color = baseColor * max(uniforms.ambient.rgb, float3(0.0)) * material.ambientOcclusion;
-    color += preview_direct_lighting_metal_rt(
+    float3 opaque = baseColor * max(uniforms.ambient.rgb, float3(0.0)) * material.ambientOcclusion;
+    opaque += preview_direct_lighting_metal_rt(
         hit,
         baseColor,
         roughness,
@@ -1744,7 +1952,7 @@ static float3 preview_shade_metal_rt(PreviewHit hit,
         sampleIndex,
         pixelSeed
     );
-    color += preview_indirect_diffuse_metal_rt(
+    opaque += preview_indirect_diffuse_metal_rt(
         hit,
         baseColor,
         metallic,
@@ -1763,6 +1971,29 @@ static float3 preview_shade_metal_rt(PreviewHit hit,
         sampleIndex,
         pixelSeed
     );
+
+    float transmission = saturate(hit.triangle.transmission.x);
+    float3 color = opaque;
+    if (transmission > 0.0) {
+        float3 transmitted = preview_transmitted_refraction_metal_rt(
+            hit,
+            material.normal,
+            viewDirection,
+            triangles,
+            instancePrimitiveOffsets,
+            primitiveTriangleIndices,
+            accelerationStructure,
+            lights,
+            uniforms,
+            materialTextureAtlas,
+            materialTextureRegions,
+            materialTextureRegionCount,
+            materialSampler,
+            sampleIndex,
+            pixelSeed
+        );
+        color = mix(opaque, transmitted, transmission);
+    }
     color += preview_reflected_specular_metal_rt(
         hit,
         baseColor,

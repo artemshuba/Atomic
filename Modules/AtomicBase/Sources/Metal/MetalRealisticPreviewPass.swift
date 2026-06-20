@@ -712,7 +712,10 @@ final class MetalRealisticPreviewPass {
             uv2AndTexture: SIMD4<Float>(uv2.x, uv2.y, -1, 0),
             textureSlots: missingTextureSlots,
             textureSlots2: missingTextureSlots,
-            textureFactors: textureFactors(for: item.material)
+            textureFactors: textureFactors(for: item.material),
+            transmission: transmissionOptions(for: item.material),
+            attenuationAndSubsurface: attenuationAndSubsurfaceOptions(for: item.material),
+            subsurfaceColorAndRadius: subsurfaceColorAndRadiusOptions(for: item.material)
         ))
     }
 
@@ -743,7 +746,10 @@ final class MetalRealisticPreviewPass {
             uv2AndTexture: SIMD4<Float>(triangle.uv2.x, triangle.uv2.y, slots.x, 0),
             textureSlots: slots,
             textureSlots2: secondarySlots,
-            textureFactors: textureFactors(for: material)
+            textureFactors: textureFactors(for: material),
+            transmission: transmissionOptions(for: material),
+            attenuationAndSubsurface: attenuationAndSubsurfaceOptions(for: material),
+            subsurfaceColorAndRadius: subsurfaceColorAndRadiusOptions(for: material)
         )
     }
 
@@ -862,6 +868,28 @@ final class MetalRealisticPreviewPass {
             max(SurfaceProperties.minimumRoughness, min(1, surface.sheenRoughness)),
             0
         )
+    }
+
+    private static func transmissionOptions(for material: RenderMaterialSnapshot) -> SIMD4<Float> {
+        let surface = surfaceProperties(for: material)
+        return SIMD4<Float>(
+            max(0, min(1, surface.transmission)),
+            max(1, surface.ior),
+            max(0, surface.thickness),
+            surface.attenuationDistance
+        )
+    }
+
+    private static func attenuationAndSubsurfaceOptions(for material: RenderMaterialSnapshot) -> SIMD4<Float> {
+        let surface = surfaceProperties(for: material)
+        let color = surface.colorEncoding.decodeToLinear(surface.attenuationColor)
+        return SIMD4<Float>(color.x, color.y, color.z, max(0, min(1, surface.subsurface)))
+    }
+
+    private static func subsurfaceColorAndRadiusOptions(for material: RenderMaterialSnapshot) -> SIMD4<Float> {
+        let surface = surfaceProperties(for: material)
+        let color = surface.colorEncoding.decodeToLinear(surface.subsurfaceColor)
+        return SIMD4<Float>(color.x, color.y, color.z, max(0, surface.subsurfaceRadius))
     }
 
     private static var missingTextureSlots: SIMD4<Float> { SIMD4<Float>(repeating: -1) }
@@ -1039,7 +1067,10 @@ private extension GPURealisticPreviewTriangle {
         uv2AndTexture: SIMD4<Float>(0, 0, -1, 0),
         textureSlots: SIMD4<Float>(repeating: -1),
         textureSlots2: SIMD4<Float>(repeating: -1),
-        textureFactors: SIMD4<Float>(1, 1, 1, 0)
+        textureFactors: SIMD4<Float>(1, 1, 1, 0),
+        transmission: SIMD4<Float>(0, 1.5, 0, .infinity),
+        attenuationAndSubsurface: SIMD4<Float>(1, 1, 1, 0),
+        subsurfaceColorAndRadius: SIMD4<Float>(1, 1, 1, 0)
     )
 }
 

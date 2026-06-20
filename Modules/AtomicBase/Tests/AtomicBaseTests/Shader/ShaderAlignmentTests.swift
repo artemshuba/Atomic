@@ -379,8 +379,8 @@ final class ShaderAlignmentTests: XCTestCase {
 
 
     func testRealisticPreviewShaderLayouts() {
-        XCTAssertEqual(MemoryLayout<GPURealisticPreviewTriangle>.size, 240)
-        XCTAssertEqual(MemoryLayout<GPURealisticPreviewTriangle>.stride, 240)
+        XCTAssertEqual(MemoryLayout<GPURealisticPreviewTriangle>.size, 288)
+        XCTAssertEqual(MemoryLayout<GPURealisticPreviewTriangle>.stride, 288)
         XCTAssertEqual(MemoryLayout<GPURealisticPreviewTriangle>.alignment, 16)
         XCTAssertEqual(MemoryLayout<GPURealisticPreviewTriangle>.offset(of: \.v0), 0)
         XCTAssertEqual(MemoryLayout<GPURealisticPreviewTriangle>.offset(of: \.v1), 16)
@@ -397,6 +397,9 @@ final class ShaderAlignmentTests: XCTestCase {
         XCTAssertEqual(MemoryLayout<GPURealisticPreviewTriangle>.offset(of: \.textureSlots), 192)
         XCTAssertEqual(MemoryLayout<GPURealisticPreviewTriangle>.offset(of: \.textureSlots2), 208)
         XCTAssertEqual(MemoryLayout<GPURealisticPreviewTriangle>.offset(of: \.textureFactors), 224)
+        XCTAssertEqual(MemoryLayout<GPURealisticPreviewTriangle>.offset(of: \.transmission), 240)
+        XCTAssertEqual(MemoryLayout<GPURealisticPreviewTriangle>.offset(of: \.attenuationAndSubsurface), 256)
+        XCTAssertEqual(MemoryLayout<GPURealisticPreviewTriangle>.offset(of: \.subsurfaceColorAndRadius), 272)
 
         XCTAssertEqual(MemoryLayout<GPURealisticPreviewBVHNode>.size, 48)
         XCTAssertEqual(MemoryLayout<GPURealisticPreviewBVHNode>.stride, 48)
