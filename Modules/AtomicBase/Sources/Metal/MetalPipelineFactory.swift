@@ -71,6 +71,39 @@ enum MetalPipelineFactory {
         return try device.makeRenderPipelineState(descriptor: descriptor)
     }
 
+    static func makeForwardWeightedOITPipelineState(
+        device: MTLDevice,
+        library: MTLLibrary,
+        depthPixelFormat: MTLPixelFormat
+    ) throws -> MTLRenderPipelineState {
+        let descriptor = MTLRenderPipelineDescriptor()
+        descriptor.vertexDescriptor = makeVertexDescriptor()
+        descriptor.vertexFunction = library.makeFunction(name: "v_main")
+        descriptor.fragmentFunction = library.makeFunction(name: "f_main_oit")
+
+        descriptor.colorAttachments[0].pixelFormat = .rgba16Float
+        descriptor.colorAttachments[0].isBlendingEnabled = true
+        descriptor.colorAttachments[0].rgbBlendOperation = .add
+        descriptor.colorAttachments[0].alphaBlendOperation = .add
+        descriptor.colorAttachments[0].sourceRGBBlendFactor = .one
+        descriptor.colorAttachments[0].sourceAlphaBlendFactor = .one
+        descriptor.colorAttachments[0].destinationRGBBlendFactor = .one
+        descriptor.colorAttachments[0].destinationAlphaBlendFactor = .one
+
+        descriptor.colorAttachments[1].pixelFormat = .r8Unorm
+        descriptor.colorAttachments[1].isBlendingEnabled = true
+        descriptor.colorAttachments[1].rgbBlendOperation = .add
+        descriptor.colorAttachments[1].alphaBlendOperation = .add
+        descriptor.colorAttachments[1].sourceRGBBlendFactor = .zero
+        descriptor.colorAttachments[1].sourceAlphaBlendFactor = .zero
+        descriptor.colorAttachments[1].destinationRGBBlendFactor = .oneMinusSourceColor
+        descriptor.colorAttachments[1].destinationAlphaBlendFactor = .oneMinusSourceAlpha
+
+        descriptor.depthAttachmentPixelFormat = depthPixelFormat
+        descriptor.rasterSampleCount = 1
+        return try device.makeRenderPipelineState(descriptor: descriptor)
+    }
+
     static func makeShadowPipelineState(device: MTLDevice, library: MTLLibrary) throws -> MTLRenderPipelineState {
         let descriptor = MTLRenderPipelineDescriptor()
         descriptor.vertexDescriptor = makeVertexDescriptor()

@@ -393,34 +393,35 @@ static float3 sample_refracted_scene_color(texture2d<float> sceneColor,
 
 // MARK: - Fragment Shader
 
-// Main shaded material fragment. Texture channel precedence matches the asset/material contract:
-// separate AO/roughness/metallic maps override the matching packed ORM channel when present.
-fragment float4 f_main(VSOut in [[stage_in]],
-                       bool frontFacing [[front_facing]],
-                       texture2d<float> diffuseTexture [[texture(0)]],
-                       texture2d<float> specularTexture [[texture(1)]],
-                       texture2d<float> normalTexture [[texture(2)]],
-                       depth2d_array<float> shadowTexture [[texture(3)]],
-                       texture2d<float> roughnessTexture [[texture(4)]],
-                       texture2d<float> metallicTexture [[texture(5)]],
-                       texture2d<float> ambientOcclusionTexture [[texture(6)]],
-                       texture2d<float> occlusionRoughnessMetallicTexture [[texture(7)]],
-                       texturecube<float> irradianceTexture [[texture(8)]],
-                       texturecube<float> prefilteredTexture [[texture(9)]],
-                       texture2d<float> brdfLUT [[texture(10)]],
-                       texturecube_array<float> pointShadowTexture [[texture(11)]],
-                       depth2d_array<float> spotShadowTexture [[texture(12)]],
-                       texture2d<float> displacementTexture [[texture(13)]],
-                       texture2d<float> backdropLayer0Texture [[texture(14)]],
-                       texture2d<float> backdropLayer1Texture [[texture(15)]],
-                       texture2d<float> refractiveSceneTexture [[texture(16)]],
-                       sampler textureSampler [[sampler(0)]],
-                       sampler shadowSampler [[sampler(1)]],
-                       constant MaterialUniforms& material [[buffer(0)]],
-                       constant FrameUniforms& frame [[buffer(1)]],
-                       constant SceneLight* lights [[buffer(2)]],
-                       constant uint4* lightTileHeaders [[buffer(3)]],
-                       constant uint* lightTileIndices [[buffer(4)]]) {
+// Main shaded material evaluator. Texture channel precedence matches the asset/material
+// contract: separate AO/roughness/metallic maps override the matching packed ORM channel when
+// present.
+static float4 shade_forward_main(VSOut in,
+                                 bool frontFacing,
+                                 texture2d<float> diffuseTexture,
+                                 texture2d<float> specularTexture,
+                                 texture2d<float> normalTexture,
+                                 depth2d_array<float> shadowTexture,
+                                 texture2d<float> roughnessTexture,
+                                 texture2d<float> metallicTexture,
+                                 texture2d<float> ambientOcclusionTexture,
+                                 texture2d<float> occlusionRoughnessMetallicTexture,
+                                 texturecube<float> irradianceTexture,
+                                 texturecube<float> prefilteredTexture,
+                                 texture2d<float> brdfLUT,
+                                 texturecube_array<float> pointShadowTexture,
+                                 depth2d_array<float> spotShadowTexture,
+                                 texture2d<float> displacementTexture,
+                                 texture2d<float> backdropLayer0Texture,
+                                 texture2d<float> backdropLayer1Texture,
+                                 texture2d<float> refractiveSceneTexture,
+                                 sampler textureSampler,
+                                 sampler shadowSampler,
+                                 constant MaterialUniforms& material,
+                                 constant FrameUniforms& frame,
+                                 constant SceneLight* lights,
+                                 constant uint4* lightTileHeaders,
+                                 constant uint* lightTileIndices) {
     
     bool hasDiffuse  = material.flags.x > 0.5;
     bool hasSpecular = material.flags.y > 0.5;
@@ -848,4 +849,133 @@ fragment float4 f_main(VSOut in [[stage_in]],
         baseColor.a = max(baseColor.a, refractionWeight);
     }
     return float4(outputColor, baseColor.a);
+}
+
+struct OITFragmentOut {
+    float4 accumulation [[color(0)]];
+    float revealage [[color(1)]];
+};
+
+static OITFragmentOut encode_weighted_oit(float4 color, float depth) {
+    float alpha = saturate(color.a);
+    float depthWeight = max(0.01, pow(1.0 - saturate(depth), 3.0));
+    float weight = clamp(max(alpha, 0.01) * depthWeight * 16.0, 0.01, 16.0);
+
+    OITFragmentOut out;
+    out.accumulation = float4(max(color.rgb, float3(0.0)) * alpha, alpha) * weight;
+    out.revealage = alpha;
+    return out;
+}
+
+fragment float4 f_main(VSOut in [[stage_in]],
+                       bool frontFacing [[front_facing]],
+                       texture2d<float> diffuseTexture [[texture(0)]],
+                       texture2d<float> specularTexture [[texture(1)]],
+                       texture2d<float> normalTexture [[texture(2)]],
+                       depth2d_array<float> shadowTexture [[texture(3)]],
+                       texture2d<float> roughnessTexture [[texture(4)]],
+                       texture2d<float> metallicTexture [[texture(5)]],
+                       texture2d<float> ambientOcclusionTexture [[texture(6)]],
+                       texture2d<float> occlusionRoughnessMetallicTexture [[texture(7)]],
+                       texturecube<float> irradianceTexture [[texture(8)]],
+                       texturecube<float> prefilteredTexture [[texture(9)]],
+                       texture2d<float> brdfLUT [[texture(10)]],
+                       texturecube_array<float> pointShadowTexture [[texture(11)]],
+                       depth2d_array<float> spotShadowTexture [[texture(12)]],
+                       texture2d<float> displacementTexture [[texture(13)]],
+                       texture2d<float> backdropLayer0Texture [[texture(14)]],
+                       texture2d<float> backdropLayer1Texture [[texture(15)]],
+                       texture2d<float> refractiveSceneTexture [[texture(16)]],
+                       sampler textureSampler [[sampler(0)]],
+                       sampler shadowSampler [[sampler(1)]],
+                       constant MaterialUniforms& material [[buffer(0)]],
+                       constant FrameUniforms& frame [[buffer(1)]],
+                       constant SceneLight* lights [[buffer(2)]],
+                       constant uint4* lightTileHeaders [[buffer(3)]],
+                       constant uint* lightTileIndices [[buffer(4)]]) {
+    return shade_forward_main(
+        in,
+        frontFacing,
+        diffuseTexture,
+        specularTexture,
+        normalTexture,
+        shadowTexture,
+        roughnessTexture,
+        metallicTexture,
+        ambientOcclusionTexture,
+        occlusionRoughnessMetallicTexture,
+        irradianceTexture,
+        prefilteredTexture,
+        brdfLUT,
+        pointShadowTexture,
+        spotShadowTexture,
+        displacementTexture,
+        backdropLayer0Texture,
+        backdropLayer1Texture,
+        refractiveSceneTexture,
+        textureSampler,
+        shadowSampler,
+        material,
+        frame,
+        lights,
+        lightTileHeaders,
+        lightTileIndices
+    );
+}
+
+fragment OITFragmentOut f_main_oit(VSOut in [[stage_in]],
+                                   bool frontFacing [[front_facing]],
+                                   texture2d<float> diffuseTexture [[texture(0)]],
+                                   texture2d<float> specularTexture [[texture(1)]],
+                                   texture2d<float> normalTexture [[texture(2)]],
+                                   depth2d_array<float> shadowTexture [[texture(3)]],
+                                   texture2d<float> roughnessTexture [[texture(4)]],
+                                   texture2d<float> metallicTexture [[texture(5)]],
+                                   texture2d<float> ambientOcclusionTexture [[texture(6)]],
+                                   texture2d<float> occlusionRoughnessMetallicTexture [[texture(7)]],
+                                   texturecube<float> irradianceTexture [[texture(8)]],
+                                   texturecube<float> prefilteredTexture [[texture(9)]],
+                                   texture2d<float> brdfLUT [[texture(10)]],
+                                   texturecube_array<float> pointShadowTexture [[texture(11)]],
+                                   depth2d_array<float> spotShadowTexture [[texture(12)]],
+                                   texture2d<float> displacementTexture [[texture(13)]],
+                                   texture2d<float> backdropLayer0Texture [[texture(14)]],
+                                   texture2d<float> backdropLayer1Texture [[texture(15)]],
+                                   texture2d<float> refractiveSceneTexture [[texture(16)]],
+                                   sampler textureSampler [[sampler(0)]],
+                                   sampler shadowSampler [[sampler(1)]],
+                                   constant MaterialUniforms& material [[buffer(0)]],
+                                   constant FrameUniforms& frame [[buffer(1)]],
+                                   constant SceneLight* lights [[buffer(2)]],
+                                   constant uint4* lightTileHeaders [[buffer(3)]],
+                                   constant uint* lightTileIndices [[buffer(4)]]) {
+    float4 shaded = shade_forward_main(
+        in,
+        frontFacing,
+        diffuseTexture,
+        specularTexture,
+        normalTexture,
+        shadowTexture,
+        roughnessTexture,
+        metallicTexture,
+        ambientOcclusionTexture,
+        occlusionRoughnessMetallicTexture,
+        irradianceTexture,
+        prefilteredTexture,
+        brdfLUT,
+        pointShadowTexture,
+        spotShadowTexture,
+        displacementTexture,
+        backdropLayer0Texture,
+        backdropLayer1Texture,
+        refractiveSceneTexture,
+        textureSampler,
+        shadowSampler,
+        material,
+        frame,
+        lights,
+        lightTileHeaders,
+        lightTileIndices
+    );
+    return encode_weighted_oit(shaded, in.position.z);
 }

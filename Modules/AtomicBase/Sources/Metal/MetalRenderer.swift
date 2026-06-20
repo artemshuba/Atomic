@@ -524,7 +524,13 @@ public final class MetalRenderer: @MainActor Renderer {
                 pixelFormat: configuration.colorPixelFormat
             )
             : nil
+        let weightedOITTargets = hasRasterTransparentMainItems
+            ? rasterPostProcessPass.weightedOITTargets(to: drawableSize)
+            : nil
         let usesRefractionSplit = rasterSceneColorTexture != nil && refractionSourceTexture != nil
+        let usesWeightedOIT = usesRefractionSplit
+            && weightedOITTargets != nil
+            && forwardPass.transparentWeightedOITPipelineForRenderPass() != nil
 
         rpd.colorAttachments[0].clearColor = clearColor(for: submission.environment.background)
 
@@ -640,14 +646,29 @@ public final class MetalRenderer: @MainActor Renderer {
                 refractionSourceTexture: refractionSourceTexture,
                 commandBuffer: cmd
             ),
-            let transparentPipeline = forwardPass.transparentPipelineForRenderPass(useMSAA: false),
             let singleSamplePipeline = forwardPass.singleSamplePipeline,
             let postForwardDepth,
-            let transparentEncoder = makeDrawableLoadRenderCommandEncoder(
-                drawableTexture: rasterSceneColorTexture,
-                depthTexture: postForwardDepth,
-                commandBuffer: cmd
-            ) else {
+            let transparentPipeline = usesWeightedOIT
+                ? forwardPass.transparentWeightedOITPipelineForRenderPass()
+                : forwardPass.transparentPipelineForRenderPass(useMSAA: false) else {
+                frameStats.frameStatus = .skippedDrawableUnavailable
+                cmd.commit()
+                return
+            }
+
+            let transparentDescriptor: MTLRenderPassDescriptor
+            if usesWeightedOIT, let weightedOITTargets {
+                transparentDescriptor = rasterPostProcessPass.makeWeightedOITRenderPassDescriptor(
+                    targets: weightedOITTargets,
+                    depthTexture: postForwardDepth
+                )
+            } else {
+                transparentDescriptor = makeDrawableLoadRenderPassDescriptor(
+                    drawableTexture: rasterSceneColorTexture,
+                    depthTexture: postForwardDepth
+                )
+            }
+            guard let transparentEncoder = cmd.makeRenderCommandEncoder(descriptor: transparentDescriptor) else {
                 frameStats.frameStatus = .skippedDrawableUnavailable
                 cmd.commit()
                 return
@@ -656,7 +677,7 @@ public final class MetalRenderer: @MainActor Renderer {
             forwardPass.encodeForwardPass(
                 submission: submission,
                 frameUniforms: &frameU,
-                pipeline: singleSamplePipeline,
+                pipeline: usesWeightedOIT ? transparentPipeline : singleSamplePipeline,
                 transparentPipeline: transparentPipeline,
                 viewportSize: drawableSize,
                 drawsViewportGrid: false,
@@ -675,6 +696,7 @@ public final class MetalRenderer: @MainActor Renderer {
            !rasterPostProcessPass.render(
             sceneColorTexture: rasterSceneColorTexture,
             drawableTexture: drawable.texture,
+            weightedOITTargets: usesWeightedOIT ? weightedOITTargets : nil,
             commandBuffer: cmd
            ) {
             frameStats.frameStatus = .skippedDrawableUnavailable
@@ -1200,6 +1222,17 @@ public final class MetalRenderer: @MainActor Renderer {
         depthTexture: MTLTexture?,
         commandBuffer: MTLCommandBuffer
     ) -> MTLRenderCommandEncoder? {
+        let descriptor = makeDrawableLoadRenderPassDescriptor(
+            drawableTexture: drawableTexture,
+            depthTexture: depthTexture
+        )
+        return commandBuffer.makeRenderCommandEncoder(descriptor: descriptor)
+    }
+
+    private func makeDrawableLoadRenderPassDescriptor(
+        drawableTexture: MTLTexture,
+        depthTexture: MTLTexture?
+    ) -> MTLRenderPassDescriptor {
         let descriptor = MTLRenderPassDescriptor()
         descriptor.colorAttachments[0].texture = drawableTexture
         descriptor.colorAttachments[0].loadAction = .load
@@ -1209,7 +1242,7 @@ public final class MetalRenderer: @MainActor Renderer {
             descriptor.depthAttachment.loadAction = .load
             descriptor.depthAttachment.storeAction = .store
         }
-        return commandBuffer.makeRenderCommandEncoder(descriptor: descriptor)
+        return descriptor
     }
 
     private func clearColor(for background: SceneBackground) -> MTLClearColor {

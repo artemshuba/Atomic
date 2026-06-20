@@ -50,6 +50,7 @@ final class MetalForwardRenderPass {
     private var multisamplePipeline: MTLRenderPipelineState?
     private var transparentPipeline: MTLRenderPipelineState?
     private var transparentMultisamplePipeline: MTLRenderPipelineState?
+    private var transparentWeightedOITPipeline: MTLRenderPipelineState?
     private var viewportGridPlanePipeline: MTLRenderPipelineState?
     private var singleSampleViewportGridPlanePipeline: MTLRenderPipelineState?
     private var skyboxPipeline: MTLRenderPipelineState?
@@ -92,6 +93,10 @@ final class MetalForwardRenderPass {
         useMSAA ? (transparentMultisamplePipeline ?? transparentPipeline) : transparentPipeline
     }
 
+    func transparentWeightedOITPipelineForRenderPass() -> MTLRenderPipelineState? {
+        transparentWeightedOITPipeline
+    }
+
     func hasRasterTransparentMainItems(in submission: SceneRenderSubmission) -> Bool {
         let firstMainIndex = submission.renderItems.firstIndex { $0.renderLayer == .main }
             ?? submission.renderItems.endIndex
@@ -116,6 +121,11 @@ final class MetalForwardRenderPass {
             colorPixelFormat: configuration.colorPixelFormat,
             depthPixelFormat: .depth32Float,
             isBlendingEnabled: true
+        )
+        transparentWeightedOITPipeline = try MetalPipelineFactory.makeForwardWeightedOITPipelineState(
+            device: device,
+            library: library,
+            depthPixelFormat: .depth32Float
         )
         depthState = MetalPipelineFactory.makeDepthState(device: device)
         depthReadOnlyState = MetalPipelineFactory.makeDepthReadOnlyState(device: device)

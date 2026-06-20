@@ -35,11 +35,33 @@ static float3 raster_bloom_extract(float3 color) {
     return safeColor * weight;
 }
 
+static float3 composite_weighted_oit(float3 opaqueColor,
+                                     float2 uv,
+                                     texture2d<float> accumulationTexture,
+                                     texture2d<float> revealageTexture) {
+    if (accumulationTexture.get_width() <= 1 || revealageTexture.get_width() <= 1) {
+        return opaqueColor;
+    }
+
+    constexpr sampler oitSampler(coord::normalized, address::clamp_to_edge, filter::nearest);
+    float4 accumulation = accumulationTexture.sample(oitSampler, uv);
+    float revealage = saturate(revealageTexture.sample(oitSampler, uv).r);
+    if (accumulation.a <= 0.00001 || revealage >= 0.9999) {
+        return opaqueColor;
+    }
+
+    float3 transparentColor = accumulation.rgb / max(accumulation.a, 0.00001);
+    return opaqueColor * revealage + transparentColor * (1.0 - revealage);
+}
+
 fragment float4 f_raster_bloom_composite(RasterPostOut in [[stage_in]],
-                                         texture2d<float> sceneColor [[texture(0)]]) {
+                                         texture2d<float> sceneColor [[texture(0)]],
+                                         texture2d<float> oitAccumulation [[texture(1)]],
+                                         texture2d<float> oitRevealage [[texture(2)]]) {
     constexpr sampler colorSampler(coord::normalized, address::clamp_to_edge, filter::linear);
     float2 texelSize = 1.0 / float2(sceneColor.get_width(), sceneColor.get_height());
     float3 centerColor = max(sceneColor.sample(colorSampler, in.uv).rgb, float3(0.0));
+    centerColor = max(composite_weighted_oit(centerColor, in.uv, oitAccumulation, oitRevealage), float3(0.0));
 
     float3 bloom = raster_bloom_extract(centerColor) * 0.30;
     float2 offsets[8] = {
@@ -64,7 +86,9 @@ fragment float4 f_raster_bloom_composite(RasterPostOut in [[stage_in]],
     };
 
     for (uint i = 0; i < 8; ++i) {
-        float3 sampleColor = max(sceneColor.sample(colorSampler, in.uv + offsets[i] * texelSize).rgb, float3(0.0));
+        float2 sampleUV = in.uv + offsets[i] * texelSize;
+        float3 sampleColor = max(sceneColor.sample(colorSampler, sampleUV).rgb, float3(0.0));
+        sampleColor = max(composite_weighted_oit(sampleColor, sampleUV, oitAccumulation, oitRevealage), float3(0.0));
         bloom += raster_bloom_extract(sampleColor) * weights[i];
     }
 

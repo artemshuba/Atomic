@@ -233,6 +233,52 @@ final class ShaderAlignmentTests: XCTestCase {
         )
     }
 
+    func testRasterTransparentPassUsesWeightedOITTargets() throws {
+        let shaderSourceURL = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .appendingPathComponent("../../../Sources/Metal/Shaders.metal")
+            .standardizedFileURL
+        let shaderSource = try String(contentsOf: shaderSourceURL, encoding: .utf8)
+
+        XCTAssertTrue(shaderSource.contains("struct OITFragmentOut"))
+        XCTAssertTrue(shaderSource.contains("float4 accumulation [[color(0)]]"))
+        XCTAssertTrue(shaderSource.contains("float revealage [[color(1)]]"))
+        XCTAssertTrue(shaderSource.contains("fragment OITFragmentOut f_main_oit"))
+        XCTAssertTrue(shaderSource.contains("return encode_weighted_oit(shaded, in.position.z)"))
+
+        let postSourceURL = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .appendingPathComponent("../../../Sources/Metal/PostProcess.metal")
+            .standardizedFileURL
+        let postSource = try String(contentsOf: postSourceURL, encoding: .utf8)
+
+        XCTAssertTrue(postSource.contains("composite_weighted_oit"))
+        XCTAssertTrue(postSource.contains("texture2d<float> oitAccumulation [[texture(1)]]"))
+        XCTAssertTrue(postSource.contains("texture2d<float> oitRevealage [[texture(2)]]"))
+        XCTAssertTrue(postSource.contains("opaqueColor * revealage + transparentColor * (1.0 - revealage)"))
+
+        let factorySourceURL = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .appendingPathComponent("../../../Sources/Metal/MetalPipelineFactory.swift")
+            .standardizedFileURL
+        let factorySource = try String(contentsOf: factorySourceURL, encoding: .utf8)
+
+        XCTAssertTrue(factorySource.contains("makeForwardWeightedOITPipelineState"))
+        XCTAssertTrue(factorySource.contains("descriptor.colorAttachments[0].pixelFormat = .rgba16Float"))
+        XCTAssertTrue(factorySource.contains("descriptor.colorAttachments[1].pixelFormat = .r8Unorm"))
+        XCTAssertTrue(factorySource.contains("destinationRGBBlendFactor = .oneMinusSourceColor"))
+
+        let rendererSourceURL = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .appendingPathComponent("../../../Sources/Metal/MetalRenderer.swift")
+            .standardizedFileURL
+        let rendererSource = try String(contentsOf: rendererSourceURL, encoding: .utf8)
+
+        XCTAssertTrue(rendererSource.contains("weightedOITTargets(to: drawableSize)"))
+        XCTAssertTrue(rendererSource.contains("makeWeightedOITRenderPassDescriptor"))
+        XCTAssertTrue(rendererSource.contains("weightedOITTargets: usesWeightedOIT ? weightedOITTargets : nil"))
+    }
+
     func testRasterPostProcessUsesConservativeBloomBeforeEditorOverlays() throws {
         let metalSourceURL = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent()
