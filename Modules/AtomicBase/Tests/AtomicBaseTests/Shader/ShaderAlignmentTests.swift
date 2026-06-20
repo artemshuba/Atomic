@@ -303,6 +303,35 @@ final class ShaderAlignmentTests: XCTestCase {
         )
     }
 
+    func testForwardShaderAppliesAtmosphericFogBeforeToneMapping() throws {
+        let sourceURL = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .appendingPathComponent("../../../Sources/Metal/Shaders.metal")
+            .standardizedFileURL
+        let source = try String(contentsOf: sourceURL, encoding: .utf8)
+
+        XCTAssertTrue(source.contains("float3 apply_fog("))
+        XCTAssertTrue(source.contains("frame.fogParams"))
+        XCTAssertTrue(source.contains("frame.fogColorAndDensity"))
+        // Fog wraps the shaded radiance, and the tone-map transform runs on the fogged result.
+        XCTAssertTrue(source.contains("apply_fog(litColor + explicitEmission, in.worldPos, frame)"))
+        XCTAssertTrue(source.contains("apply_view_transform(shaded, frame)"))
+    }
+
+    func testRasterPostAppliesColorGradeAfterBloomComposite() throws {
+        let metalSourceURL = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .appendingPathComponent("../../../Sources/Metal/PostProcess.metal")
+            .standardizedFileURL
+        let metalSource = try String(contentsOf: metalSourceURL, encoding: .utf8)
+
+        XCTAssertTrue(metalSource.contains("struct RasterPostUniforms"))
+        XCTAssertTrue(metalSource.contains("float3 apply_color_grade("))
+        XCTAssertTrue(metalSource.contains("post.gradeParams.x > 0.5"))
+        // Grade is gated and applied to the bloom-composited color.
+        XCTAssertTrue(metalSource.contains("min(centerColor + bloom, float3(1.0))"))
+    }
+
     func testMaterialUniformsEncodePortalBackdropLayers() {
         let material = PortalBackdropMaterial(
             layers: [
@@ -340,8 +369,8 @@ final class ShaderAlignmentTests: XCTestCase {
     }
 
     func testRasterFrameUniformsAlignment() {
-        XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.size, 784)
-        XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.stride, 784)
+        XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.size, 816)
+        XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.stride, 816)
         XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.alignment, 16)
 
         XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.offset(of: \.viewProj), 0)
@@ -366,9 +395,19 @@ final class ShaderAlignmentTests: XCTestCase {
         XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.offset(of: \.spotShadowViewProj3), 688)
         XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.offset(of: \.spotShadowParams), 752)
         XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.offset(of: \.forwardTileOptions), 768)
+        XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.offset(of: \.fogColorAndDensity), 784)
+        XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.offset(of: \.fogParams), 800)
 
         // The mirror must stay byte-identical to the real GPU struct for this test to mean anything.
         XCTAssertEqual(MemoryLayout<GPUFrameUniforms>.stride, MemoryLayout<RasterFrameUniformsLayout>.stride)
+    }
+
+    func testRasterPostUniformsAlignment() {
+        XCTAssertEqual(MemoryLayout<GPURasterPostUniforms>.size, 32)
+        XCTAssertEqual(MemoryLayout<GPURasterPostUniforms>.stride, 32)
+        XCTAssertEqual(MemoryLayout<GPURasterPostUniforms>.alignment, 16)
+        XCTAssertEqual(MemoryLayout<GPURasterPostUniforms>.offset(of: \.tintAndSaturation), 0)
+        XCTAssertEqual(MemoryLayout<GPURasterPostUniforms>.offset(of: \.gradeParams), 16)
     }
 
     func testRasterDrawUniformsAlignment() {
@@ -459,6 +498,8 @@ private struct RasterFrameUniformsLayout {
     var spotShadowViewProj3: simd_float4x4
     var spotShadowParams: SIMD4<Float>
     var forwardTileOptions: SIMD4<Float>
+    var fogColorAndDensity: SIMD4<Float>
+    var fogParams: SIMD4<Float>
 }
 
 private struct RasterDrawUniformsLayout {

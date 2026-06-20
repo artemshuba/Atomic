@@ -29,6 +29,7 @@ final class MetalForwardRenderPass {
         var debugViewMode: RendererDebugViewMode
         var exposure: Float
         var toneMappingMode: RendererToneMappingMode
+        var fog: RendererFogSettings
         var shadowSettings: RendererShadowSettings
         var viewportGrid: RendererViewportGridSettings?
         var isWireframeModeEnabled: Bool
@@ -239,7 +240,9 @@ final class MetalForwardRenderPass {
                 shadows.spotShadowNormalOffset,
                 0
             ),
-            forwardTileOptions: .zero
+            forwardTileOptions: .zero,
+            fogColorAndDensity: options.fog.gpuColorAndDensity,
+            fogParams: options.fog.gpuParams
         )
     }
 

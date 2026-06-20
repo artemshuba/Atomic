@@ -6,6 +6,12 @@ struct RasterPostOut {
     float2 uv;
 };
 
+// Color-grade controls for the post pass. Mirrors Swift `GPURasterPostUniforms`.
+struct RasterPostUniforms {
+    float4 tintAndSaturation; // rgb = multiplicative tint, w = saturation
+    float4 gradeParams;       // x = grade enabled (0/1), y = contrast, z = lift, w = reserved
+};
+
 vertex RasterPostOut v_raster_post_fullscreen(uint vertexID [[vertex_id]]) {
     float2 positions[3] = {
         float2(-1.0, -1.0),
@@ -54,10 +60,24 @@ static float3 composite_weighted_oit(float3 opaqueColor,
     return opaqueColor * revealage + transparentColor * (1.0 - revealage);
 }
 
+// Final-image color grade applied after the bloom composite and tone mapping. Order: tint multiply,
+// contrast about mid-gray (0.5), saturation, then lift; result clamped to [0,1]. Identity params
+// (tint 1, contrast 1, saturation 1, lift 0) leave the input unchanged.
+static float3 apply_color_grade(float3 color, constant RasterPostUniforms& post) {
+    float3 graded = color * post.tintAndSaturation.rgb;
+    float contrast = post.gradeParams.y;
+    graded = (graded - float3(0.5)) * contrast + float3(0.5);
+    float luma = raster_post_luminance(graded);
+    graded = mix(float3(luma), graded, post.tintAndSaturation.w);
+    graded += float3(post.gradeParams.z);
+    return saturate(graded);
+}
+
 fragment float4 f_raster_bloom_composite(RasterPostOut in [[stage_in]],
                                          texture2d<float> sceneColor [[texture(0)]],
                                          texture2d<float> oitAccumulation [[texture(1)]],
-                                         texture2d<float> oitRevealage [[texture(2)]]) {
+                                         texture2d<float> oitRevealage [[texture(2)]],
+                                         constant RasterPostUniforms& post [[buffer(0)]]) {
     constexpr sampler colorSampler(coord::normalized, address::clamp_to_edge, filter::linear);
     float2 texelSize = 1.0 / float2(sceneColor.get_width(), sceneColor.get_height());
     float3 centerColor = max(sceneColor.sample(colorSampler, in.uv).rgb, float3(0.0));
@@ -92,5 +112,9 @@ fragment float4 f_raster_bloom_composite(RasterPostOut in [[stage_in]],
         bloom += raster_bloom_extract(sampleColor) * weights[i];
     }
 
-    return float4(min(centerColor + bloom, float3(1.0)), 1.0);
+    float3 composited = min(centerColor + bloom, float3(1.0));
+    if (post.gradeParams.x > 0.5) {
+        composited = apply_color_grade(composited, post);
+    }
+    return float4(composited, 1.0);
 }

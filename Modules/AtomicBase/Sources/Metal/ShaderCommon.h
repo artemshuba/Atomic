@@ -90,6 +90,8 @@ struct FrameUniforms {
     float4x4 spotShadowViewProj[4]; // one perspective light view-projection per shadow-casting spot
     float4 spotShadowParams; // x=texel size (1/mapSize), y=spot shadow count, z=world normal offset, w=reserved
     float4 forwardTileOptions; // x=tile size px, y=tile columns, z=tile rows, w=max lights per tile
+    float4 fogColorAndDensity; // rgb=linear fog color, w=exponential density
+    float4 fogParams; // x=enabled (0/1), y=start distance, z=max opacity, w=reserved
 };
 
 struct DrawUniforms {

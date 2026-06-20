@@ -49,6 +49,16 @@ public final class MetalRenderer: @MainActor Renderer {
     }
     public var exposure: Float
     public var toneMappingMode: RendererToneMappingMode
+    /// Atmospheric distance fog applied in the forward pass (also affects raster stills). Sanitized
+    /// on assignment; default disabled.
+    public var fog: RendererFogSettings {
+        didSet { fog = fog.sanitized() }
+    }
+    /// Final-image color grading applied in the raster post pass. Sanitized on assignment; default
+    /// identity/disabled.
+    public var colorGrading: RendererColorGradeSettings {
+        didSet { colorGrading = colorGrading.sanitized() }
+    }
     public var viewportGrid: RendererViewportGridSettings?
     public var viewportOverlays: RendererViewportOverlaySettings?
     public var objectOutlines: RendererObjectOutlineSettings?
@@ -169,6 +179,8 @@ public final class MetalRenderer: @MainActor Renderer {
         self.realisticPreviewSettings = configuration.realisticPreviewSettings.sanitized()
         self.exposure = configuration.exposure
         self.toneMappingMode = configuration.toneMappingMode
+        self.fog = configuration.fog.sanitized()
+        self.colorGrading = configuration.colorGrading.sanitized()
         self.viewportGrid = nil
         self.viewportOverlays = nil
         self.objectOutlines = nil
@@ -395,6 +407,7 @@ public final class MetalRenderer: @MainActor Renderer {
             debugViewMode: debugViewMode,
             exposure: exposure,
             toneMappingMode: toneMappingMode,
+            fog: fog,
             shadowSettings: shadowSettings,
             viewportGrid: viewportGrid,
             isWireframeModeEnabled: isWireframeModeEnabled
@@ -697,6 +710,10 @@ public final class MetalRenderer: @MainActor Renderer {
             sceneColorTexture: rasterSceneColorTexture,
             drawableTexture: drawable.texture,
             weightedOITTargets: usesWeightedOIT ? weightedOITTargets : nil,
+            postUniforms: GPURasterPostUniforms(
+                tintAndSaturation: colorGrading.gpuTintAndSaturation,
+                gradeParams: colorGrading.gpuParams
+            ),
             commandBuffer: cmd
            ) {
             frameStats.frameStatus = .skippedDrawableUnavailable

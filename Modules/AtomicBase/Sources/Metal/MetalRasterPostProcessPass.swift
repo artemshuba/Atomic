@@ -182,10 +182,14 @@ final class MetalRasterPostProcessPass {
         return true
     }
 
+    /// Composites bloom and applies color grading from `postUniforms` into the drawable.
+    /// - Parameter postUniforms: Color-grade controls; ``GPURasterPostUniforms/identity`` leaves the
+    ///   composited image unchanged. Passed by value and uploaded with `setFragmentBytes` each frame.
     func render(
         sceneColorTexture: MTLTexture,
         drawableTexture: MTLTexture,
         weightedOITTargets: WeightedOITTargets? = nil,
+        postUniforms: GPURasterPostUniforms,
         commandBuffer: MTLCommandBuffer
     ) -> Bool {
         guard let bloomCompositePipeline else { return false }
@@ -208,6 +212,8 @@ final class MetalRasterPostProcessPass {
         encoder.setFragmentTexture(sceneColorTexture, index: 0)
         encoder.setFragmentTexture(accumulationTexture, index: 1)
         encoder.setFragmentTexture(revealageTexture, index: 2)
+        var uniforms = postUniforms
+        encoder.setFragmentBytes(&uniforms, length: MemoryLayout<GPURasterPostUniforms>.stride, index: 0)
         encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
         encoder.endEncoding()
         return true

@@ -37,6 +37,25 @@ struct GPUFrameUniforms {
     var spotShadowParams: SIMD4<Float>
     /// x = tile size in pixels, y = tile columns, z = tile rows, w = max lights per tile.
     var forwardTileOptions: SIMD4<Float>
+    /// rgb = linear fog color, w = exponential fog density. Packed by ``RendererFogSettings``.
+    var fogColorAndDensity: SIMD4<Float>
+    /// x = fog enabled (0/1), y = start distance, z = max opacity, w = reserved.
+    var fogParams: SIMD4<Float>
+}
+
+/// Uniforms for the raster post pass (`f_raster_bloom_composite`). Carries the color-grade controls
+/// applied after the bloom composite and tone mapping. Built from ``RendererColorGradeSettings``;
+/// ``identity`` leaves the composited image unchanged.
+struct GPURasterPostUniforms {
+    /// rgb = multiplicative tint, w = saturation.
+    var tintAndSaturation: SIMD4<Float>
+    /// x = grade enabled (0/1), y = contrast, z = lift, w = reserved.
+    var gradeParams: SIMD4<Float>
+
+    static let identity = GPURasterPostUniforms(
+        tintAndSaturation: SIMD4<Float>(1, 1, 1, 1),
+        gradeParams: SIMD4<Float>(0, 1, 0, 0)
+    )
 }
 
 struct GPUDrawUniforms {

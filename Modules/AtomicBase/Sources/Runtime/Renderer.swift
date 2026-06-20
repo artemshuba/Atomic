@@ -37,6 +37,114 @@ public enum RendererToneMappingMode: Int, CaseIterable, Sendable, Equatable {
     case acesApproximation = 2
 }
 
+/// Atmospheric distance fog for the realtime raster path. Blends shaded radiance toward ``color`` by
+/// world-space camera distance, so corridors and large rooms read with depth. Fog is evaluated in the
+/// forward shader before tone mapping, so it also applies to raster still output (`renderImage`).
+/// Values are clamped on init; the default is disabled and leaves rendering byte-identical.
+public struct RendererFogSettings: Equatable, Sendable {
+    /// Whether fog is applied. When `false`, output matches the no-fog path exactly.
+    public var isEnabled: Bool
+    /// Linear RGB in-scatter color that distant surfaces fade toward.
+    public var color: Vector3
+    /// Exponential density. The fog factor grows as `1 - exp(-(density * (distance - startDistance))²)`,
+    /// so larger values thicken fog nearer the camera. Clamped to be non-negative.
+    public var density: Float
+    /// World-space distance from the camera before fog begins. Clamped to be non-negative.
+    public var startDistance: Float
+    /// Upper bound on fog opacity in `0...1`. Below 1 keeps distant geometry partly visible instead of
+    /// fully dissolving into ``color``.
+    public var maxOpacity: Float
+
+    public init(
+        isEnabled: Bool = false,
+        color: Vector3 = Vector3(0.6, 0.62, 0.65),
+        density: Float = 0.05,
+        startDistance: Float = 0,
+        maxOpacity: Float = 1
+    ) {
+        self.isEnabled = isEnabled
+        self.color = color
+        self.density = max(0, density)
+        self.startDistance = max(0, startDistance)
+        self.maxOpacity = max(0, min(1, maxOpacity))
+    }
+
+    public func sanitized() -> RendererFogSettings {
+        RendererFogSettings(
+            isEnabled: isEnabled,
+            color: color,
+            density: density,
+            startDistance: startDistance,
+            maxOpacity: maxOpacity
+        )
+    }
+}
+
+extension RendererFogSettings {
+    /// `FrameUniforms.fogColorAndDensity`: rgb = linear color, w = density.
+    var gpuColorAndDensity: SIMD4<Float> {
+        SIMD4<Float>(color.x, color.y, color.z, max(0, density))
+    }
+
+    /// `FrameUniforms.fogParams`: x = enabled flag, y = start distance, z = max opacity, w = reserved.
+    var gpuParams: SIMD4<Float> {
+        SIMD4<Float>(isEnabled ? 1 : 0, max(0, startDistance), max(0, min(1, maxOpacity)), 0)
+    }
+}
+
+/// Final-image color grading for the realtime raster path, applied in the post pass after the bloom
+/// composite and tone mapping. Order of operations: tint multiply → contrast about mid-gray →
+/// saturation → lift, then clamp to `0...1`. Like bloom, grading runs only in the live raster path,
+/// not the raster still path. Values are clamped on init; the default is identity and disabled.
+public struct RendererColorGradeSettings: Equatable, Sendable {
+    /// Whether grading is applied. When `false`, the post pass leaves the composited image unchanged.
+    public var isEnabled: Bool
+    /// Per-channel multiplicative tint (white balance). `(1, 1, 1)` is neutral.
+    public var tint: Vector3
+    /// Saturation: `0` is grayscale, `1` is unchanged, `>1` boosts. Clamped to `0...4`.
+    public var saturation: Float
+    /// Contrast about mid-gray (0.5): `1` is unchanged. Clamped to `0...4`.
+    public var contrast: Float
+    /// Lift added to all channels after grading, raising the black floor. Clamped to `-1...1`.
+    public var lift: Float
+
+    public init(
+        isEnabled: Bool = false,
+        tint: Vector3 = Vector3(1, 1, 1),
+        saturation: Float = 1,
+        contrast: Float = 1,
+        lift: Float = 0
+    ) {
+        self.isEnabled = isEnabled
+        self.tint = tint
+        self.saturation = max(0, min(4, saturation))
+        self.contrast = max(0, min(4, contrast))
+        self.lift = max(-1, min(1, lift))
+    }
+
+    public func sanitized() -> RendererColorGradeSettings {
+        RendererColorGradeSettings(
+            isEnabled: isEnabled,
+            tint: tint,
+            saturation: saturation,
+            contrast: contrast,
+            lift: lift
+        )
+    }
+}
+
+extension RendererColorGradeSettings {
+    /// `GPURasterPostUniforms.tintAndSaturation`: rgb = tint, w = saturation.
+    var gpuTintAndSaturation: SIMD4<Float> {
+        SIMD4<Float>(tint.x, tint.y, tint.z, max(0, min(4, saturation)))
+    }
+
+    /// `GPURasterPostUniforms.gradeParams`: x = enabled flag, y = contrast, z = lift, w = reserved.
+    var gpuParams: SIMD4<Float> {
+        SIMD4<Float>(isEnabled ? 1 : 0, max(0, min(4, contrast)), max(-1, min(1, lift)), 0)
+    }
+}
+
 /// High-level renderer path requested by a host. `realisticPreview` is the public contract
 /// for a future progressive path-traced mode; renderers that do not support it must fall
 /// back to the realtime path without changing scene semantics.
@@ -412,6 +520,10 @@ public struct RenderConfiguration {
     public var exposure: Float
     public var toneMappingMode: RendererToneMappingMode
     public var shadowSettings: RendererShadowSettings
+    /// Atmospheric distance fog applied in the forward pass. Default disabled.
+    public var fog: RendererFogSettings
+    /// Final-image color grading applied in the raster post pass. Default identity/disabled.
+    public var colorGrading: RendererColorGradeSettings
 
     public init(
         clearColor: MTLClearColor = MTLClearColor(red: 0.07, green: 0.07, blue: 0.09, alpha: 1),
@@ -425,7 +537,9 @@ public struct RenderConfiguration {
         qualityPreset: RendererQualityPreset? = nil,
         exposure: Float = 0,
         toneMappingMode: RendererToneMappingMode = .none,
-        shadowSettings: RendererShadowSettings = RendererShadowSettings()
+        shadowSettings: RendererShadowSettings = RendererShadowSettings(),
+        fog: RendererFogSettings = RendererFogSettings(),
+        colorGrading: RendererColorGradeSettings = RendererColorGradeSettings()
     ) {
         self.clearColor = clearColorEncoding.decodeToLinear(clearColor)
         self.colorPixelFormat = colorPixelFormat
@@ -444,6 +558,8 @@ public struct RenderConfiguration {
         } else {
             self.shadowSettings = shadowSettings.sanitized()
         }
+        self.fog = fog.sanitized()
+        self.colorGrading = colorGrading.sanitized()
     }
 }
 

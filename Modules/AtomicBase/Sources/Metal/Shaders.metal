@@ -134,6 +134,23 @@ float3 apply_view_transform(float3 linearColor, constant FrameUniforms& frame) {
     return exposedColor;
 }
 
+// Atmospheric distance fog. Blends linear shaded radiance toward the fog color by world-space
+// camera distance, with an exponential-squared falloff past `startDistance` clamped to `maxOpacity`.
+// Applied before `apply_view_transform` (i.e. in linear HDR, before exposure/tone mapping). Returns
+// the input unchanged when disabled (`fogParams.x < 0.5`), keeping the no-fog path byte-identical.
+float3 apply_fog(float3 linearColor, float3 worldPos, constant FrameUniforms& frame) {
+    if (frame.fogParams.x < 0.5) {
+        return linearColor;
+    }
+    float density = max(frame.fogColorAndDensity.w, 0.0);
+    float startDistance = max(frame.fogParams.y, 0.0);
+    float maxOpacity = clamp(frame.fogParams.z, 0.0, 1.0);
+    float distance = length(worldPos - frame.cameraPositionAndTime.xyz);
+    float scaled = max(distance - startDistance, 0.0) * density;
+    float fogFactor = min(1.0 - exp(-scaled * scaled), maxOpacity);
+    return mix(linearColor, frame.fogColorAndDensity.rgb, fogFactor);
+}
+
 float distribution_ggx(float NdotH, float roughness) {
     float alpha = max(roughness, 0.04);
     float alpha2 = alpha * alpha;
@@ -618,7 +635,8 @@ static float4 shade_forward_main(VSOut in,
         if (debugViewMode == debugViewLightingOnly) {
             return float4(0.0, 0.0, 0.0, baseColor.a);
         }
-        return float4(apply_view_transform(baseColor.rgb + explicitEmission, frame), baseColor.a);
+        float3 emissiveShaded = apply_fog(baseColor.rgb + explicitEmission, in.worldPos, frame);
+        return float4(apply_view_transform(emissiveShaded, frame), baseColor.a);
     }
     
     float3 anisotropicTangent = float3(1.0, 0.0, 0.0);
@@ -828,7 +846,10 @@ static float4 shade_forward_main(VSOut in,
     if (debugViewMode == debugViewLightingOnly) {
         return float4(max(lightingOnlyColor, float3(0.0)), baseColor.a);
     }
-    float3 outputColor = apply_view_transform(litColor + explicitEmission, frame);
+    // Fog the surface's own lit radiance in linear HDR before tone mapping; the refracted scene
+    // behind glass is sampled from an already-fogged scene texture, so it needs no extra fog here.
+    float3 shaded = apply_fog(litColor + explicitEmission, in.worldPos, frame);
+    float3 outputColor = apply_view_transform(shaded, frame);
     if (transmission > 0.0
         && refractiveSceneTexture.get_width() > 1
         && refractiveSceneTexture.get_height() > 1) {
