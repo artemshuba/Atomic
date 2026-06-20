@@ -76,6 +76,8 @@ constant uint debugViewSpecular = 8;
 constant uint debugViewAmbientOcclusion = 9;
 constant uint toneMappingReinhard = 1;
 constant uint toneMappingACESApproximation = 2;
+constant uint maxForwardLights = 64;
+constant uint maxForwardLightsPerTile = 64;
 // `pi` is shared via ShaderCommon.h.
 
 // Derivative-based TBN calculation (Perturb Normal)
@@ -381,7 +383,9 @@ fragment float4 f_main(VSOut in [[stage_in]],
                        sampler shadowSampler [[sampler(1)]],
                        constant MaterialUniforms& material [[buffer(0)]],
                        constant FrameUniforms& frame [[buffer(1)]],
-                       constant SceneLight* lights [[buffer(2)]]) {
+                       constant SceneLight* lights [[buffer(2)]],
+                       constant uint4* lightTileHeaders [[buffer(3)]],
+                       constant uint* lightTileIndices [[buffer(4)]]) {
     
     bool hasDiffuse  = material.flags.x > 0.5;
     bool hasSpecular = material.flags.y > 0.5;
@@ -533,12 +537,12 @@ fragment float4 f_main(VSOut in [[stage_in]],
         return float4(float3(ambientOcclusion), baseColor.a);
     }
 
-    uint lightCount = min((uint)frame.ambientColorAndLightCount.w, 8u);
+    uint submittedLightCount = min((uint)frame.ambientColorAndLightCount.w, maxForwardLights);
     uint shadowedLightIndex = (uint)round(frame.rendererOptions.w);
 
     if (debugViewMode == debugViewShadows) {
         float3 shadowLightDir = float3(0.0, 1.0, 0.0);
-        if (shadowedLightIndex < lightCount && lights[shadowedLightIndex].positionAndType.w > 0.5) {
+        if (shadowedLightIndex < submittedLightCount && lights[shadowedLightIndex].positionAndType.w > 0.5) {
             shadowLightDir = normalize(-lights[shadowedLightIndex].directionAndRange.xyz);
         }
         float shadowVisibility = sample_directional_shadow(
@@ -665,8 +669,30 @@ fragment float4 f_main(VSOut in [[stage_in]],
         lightingOnlyColor += sheenIBL;
     }
 
-    for (uint i = 0; i < lightCount; ++i) {
-        SceneLight light = lights[i];
+    bool hasTileGrid = frame.forwardTileOptions.x > 0.5
+        && frame.forwardTileOptions.y > 0.5
+        && frame.forwardTileOptions.z > 0.5;
+    uint tileLightBase = 0;
+    uint tileLightCount = submittedLightCount;
+    if (hasTileGrid) {
+        uint tileSize = max((uint)round(frame.forwardTileOptions.x), 1u);
+        uint tileColumns = max((uint)round(frame.forwardTileOptions.y), 1u);
+        uint tileRows = max((uint)round(frame.forwardTileOptions.z), 1u);
+        uint tileX = min((uint)(in.position.x / float(tileSize)), tileColumns - 1u);
+        uint tileY = min((uint)(in.position.y / float(tileSize)), tileRows - 1u);
+        uint tileIndex = tileY * tileColumns + tileX;
+        uint4 tileHeader = lightTileHeaders[tileIndex];
+        tileLightBase = tileHeader.x;
+        tileLightCount = min(tileHeader.y, maxForwardLightsPerTile);
+    }
+
+    for (uint tileSlot = 0; tileSlot < tileLightCount; ++tileSlot) {
+        uint lightIndex = hasTileGrid ? lightTileIndices[tileLightBase + tileSlot] : tileSlot;
+        if (lightIndex >= submittedLightCount) {
+            continue;
+        }
+
+        SceneLight light = lights[lightIndex];
         float lightType = light.positionAndType.w; // 0 point, 1 directional, 2 spot
         bool isDirectional = lightType > 0.5 && lightType < 1.5;
         bool isSpot = lightType > 1.5;
@@ -695,7 +721,7 @@ fragment float4 f_main(VSOut in [[stage_in]],
         float3 radiance = light.colorAndIntensity.rgb * light.colorAndIntensity.w * attenuation;
         float shadowVisibility = 1.0;
         if (isDirectional) {
-            if (i == shadowedLightIndex) {
+            if (lightIndex == shadowedLightIndex) {
                 shadowVisibility = sample_directional_shadow(in.worldPos, shadowTexture, shadowSampler, frame, N, lightDir);
             }
         } else if (isSpot) {

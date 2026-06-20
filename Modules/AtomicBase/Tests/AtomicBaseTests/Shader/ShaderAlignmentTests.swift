@@ -181,6 +181,24 @@ final class ShaderAlignmentTests: XCTestCase {
         XCTAssertTrue(source.contains("transmittance"))
     }
 
+    func testForwardShaderUsesTiledLightListsInsteadOfLegacyEightLightLoop() throws {
+        let sourceURL = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .appendingPathComponent("../../../Sources/Metal/Shaders.metal")
+            .standardizedFileURL
+        let source = try String(contentsOf: sourceURL, encoding: .utf8)
+
+        XCTAssertTrue(source.contains("maxForwardLights = 64"))
+        XCTAssertTrue(source.contains("lightTileHeaders"))
+        XCTAssertTrue(source.contains("lightTileIndices"))
+        XCTAssertTrue(source.contains("frame.forwardTileOptions"))
+        XCTAssertTrue(source.contains("uint4 tileHeader = lightTileHeaders[tileIndex]"))
+        XCTAssertTrue(source.contains("tileLightBase = tileHeader.x"))
+        XCTAssertTrue(source.contains("tileLightCount = min(tileHeader.y, maxForwardLightsPerTile)"))
+        XCTAssertFalse(source.contains("min((uint)frame.ambientColorAndLightCount.w, 8u)"))
+        XCTAssertFalse(source.contains("tileIndex * maxForwardLightsPerTile"))
+    }
+
     func testMaterialUniformsEncodePortalBackdropLayers() {
         let material = PortalBackdropMaterial(
             layers: [
@@ -218,8 +236,8 @@ final class ShaderAlignmentTests: XCTestCase {
     }
 
     func testRasterFrameUniformsAlignment() {
-        XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.size, 768)
-        XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.stride, 768)
+        XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.size, 784)
+        XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.stride, 784)
         XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.alignment, 16)
 
         XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.offset(of: \.viewProj), 0)
@@ -243,6 +261,7 @@ final class ShaderAlignmentTests: XCTestCase {
         XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.offset(of: \.spotShadowViewProj2), 624)
         XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.offset(of: \.spotShadowViewProj3), 688)
         XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.offset(of: \.spotShadowParams), 752)
+        XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.offset(of: \.forwardTileOptions), 768)
 
         // The mirror must stay byte-identical to the real GPU struct for this test to mean anything.
         XCTAssertEqual(MemoryLayout<GPUFrameUniforms>.stride, MemoryLayout<RasterFrameUniformsLayout>.stride)
@@ -332,6 +351,7 @@ private struct RasterFrameUniformsLayout {
     var spotShadowViewProj2: simd_float4x4
     var spotShadowViewProj3: simd_float4x4
     var spotShadowParams: SIMD4<Float>
+    var forwardTileOptions: SIMD4<Float>
 }
 
 private struct RasterDrawUniformsLayout {

@@ -37,6 +37,8 @@ final class MetalForwardRenderPass {
     private let device: MTLDevice
     private let materialBinder: MetalMaterialBinder
     private let resourceCache: MetalResourceCache
+    private static let forwardTileSizePixels = 32
+    private static let maxForwardLightsPerTile = 64
 
     private var pipeline: MTLRenderPipelineState?
     private var multisamplePipeline: MTLRenderPipelineState?
@@ -60,6 +62,11 @@ final class MetalForwardRenderPass {
     private var dummySpotShadowArray: MTLTexture?
     private var opaqueMainItems: [RenderItem] = []
     private var transparentMainItems: [RenderItem] = []
+    private var forwardLightTileHeaders: [SIMD4<UInt32>] = []
+    private var forwardLightTileIndices: [UInt32] = []
+    private var forwardLightTileWriteCounts: [UInt32] = []
+    private var forwardLightTileHeaderBuffer: MTLBuffer?
+    private var forwardLightTileIndexBuffer: MTLBuffer?
 
     init(device: MTLDevice, materialBinder: MetalMaterialBinder, resourceCache: MetalResourceCache) {
         self.device = device
@@ -204,7 +211,8 @@ final class MetalForwardRenderPass {
                 Float(spotShadowCount),
                 shadows.spotShadowNormalOffset,
                 0
-            )
+            ),
+            forwardTileOptions: .zero
         )
     }
 
@@ -297,6 +305,18 @@ final class MetalForwardRenderPass {
         ))
         encoder.setTriangleFillMode(options.isWireframeModeEnabled ? .lines : .fill)
 
+        if let tileBindings = updateForwardLightTiles(
+            submission: submission,
+            viewProjection: frameUniforms.viewProj,
+            viewportSize: viewportSize
+        ) {
+            frameUniforms.forwardTileOptions = tileBindings.options
+            encoder.setFragmentBuffer(tileBindings.headerBuffer, offset: 0, index: 3)
+            encoder.setFragmentBuffer(tileBindings.indexBuffer, offset: 0, index: 4)
+        } else {
+            frameUniforms.forwardTileOptions = .zero
+        }
+
         encoder.setVertexBytes(&frameUniforms, length: MemoryLayout<GPUFrameUniforms>.stride, index: 1)
         encoder.setFragmentBytes(&frameUniforms, length: MemoryLayout<GPUFrameUniforms>.stride, index: 1)
 
@@ -354,6 +374,249 @@ final class MetalForwardRenderPass {
                 drawRenderItems(transparentMainItems, encoder: encoder, stats: &stats)
             }
         }
+    }
+
+    private struct ForwardLightTileBindings {
+        var headerBuffer: MTLBuffer
+        var indexBuffer: MTLBuffer
+        var options: SIMD4<Float>
+    }
+
+    private func updateForwardLightTiles(
+        submission: SceneRenderSubmission,
+        viewProjection: simd_float4x4,
+        viewportSize: CGSize
+    ) -> ForwardLightTileBindings? {
+        let tileSize = Self.forwardTileSizePixels
+        let maxLightsPerTile = Self.maxForwardLightsPerTile
+        let lightCount = min(submission.lights.count, MetalRenderer.maxRasterForwardLights)
+        let width = max(Int(ceil(Double(viewportSize.width))), 1)
+        let height = max(Int(ceil(Double(viewportSize.height))), 1)
+        let columns = max(1, (width + tileSize - 1) / tileSize)
+        let rows = max(1, (height + tileSize - 1) / tileSize)
+        let tileCount = max(1, columns * rows)
+
+        forwardLightTileHeaders.removeAll(keepingCapacity: true)
+        forwardLightTileIndices.removeAll(keepingCapacity: true)
+        forwardLightTileWriteCounts.removeAll(keepingCapacity: true)
+
+        if lightCount == 0 || viewportSize.width <= 0 || viewportSize.height <= 0 {
+            forwardLightTileHeaders.append(.zero)
+            forwardLightTileIndices.append(UInt32.max)
+            guard let headerBuffer = uploadForwardLightTileHeaders(),
+                  let indexBuffer = uploadForwardLightTileIndices() else {
+                return nil
+            }
+            return ForwardLightTileBindings(
+                headerBuffer: headerBuffer,
+                indexBuffer: indexBuffer,
+                options: .zero
+            )
+        }
+
+        forwardLightTileHeaders.append(contentsOf: repeatElement(SIMD4<UInt32>(0, 0, 0, 0), count: tileCount))
+
+        for lightIndex in 0..<lightCount {
+            let light = submission.lights[lightIndex]
+            guard light.intensity > 0 else { continue }
+            guard let bounds = tileBounds(
+                for: light,
+                viewProjection: viewProjection,
+                width: width,
+                height: height,
+                columns: columns,
+                rows: rows
+            ) else {
+                continue
+            }
+            for tileY in bounds.minY...bounds.maxY {
+                for tileX in bounds.minX...bounds.maxX {
+                    countForwardLight(tileX: tileX, tileY: tileY, columns: columns)
+                }
+            }
+        }
+
+        var tileIndexOffset: UInt32 = 0
+        for tileIndex in forwardLightTileHeaders.indices {
+            let lightCount = min(forwardLightTileHeaders[tileIndex].y, UInt32(maxLightsPerTile))
+            forwardLightTileHeaders[tileIndex].x = tileIndexOffset
+            forwardLightTileHeaders[tileIndex].y = lightCount
+            tileIndexOffset += lightCount
+        }
+
+        let indexCount = max(Int(tileIndexOffset), 1)
+        forwardLightTileIndices.append(contentsOf: repeatElement(UInt32.max, count: indexCount))
+        forwardLightTileWriteCounts.append(contentsOf: repeatElement(0, count: tileCount))
+
+        for lightIndex in 0..<lightCount {
+            let light = submission.lights[lightIndex]
+            guard light.intensity > 0 else { continue }
+            guard let bounds = tileBounds(
+                for: light,
+                viewProjection: viewProjection,
+                width: width,
+                height: height,
+                columns: columns,
+                rows: rows
+            ) else {
+                continue
+            }
+            for tileY in bounds.minY...bounds.maxY {
+                for tileX in bounds.minX...bounds.maxX {
+                    writeForwardLight(lightIndex, tileX: tileX, tileY: tileY, columns: columns)
+                }
+            }
+        }
+
+        guard let headerBuffer = uploadForwardLightTileHeaders(),
+              let indexBuffer = uploadForwardLightTileIndices() else {
+            return nil
+        }
+        return ForwardLightTileBindings(
+            headerBuffer: headerBuffer,
+            indexBuffer: indexBuffer,
+            options: SIMD4<Float>(
+                Float(tileSize),
+                Float(columns),
+                Float(rows),
+                Float(maxLightsPerTile)
+            )
+        )
+    }
+
+    private func countForwardLight(tileX: Int, tileY: Int, columns: Int) {
+        let tileIndex = tileY * columns + tileX
+        let currentCount = forwardLightTileHeaders[tileIndex].y
+        guard currentCount < UInt32(Self.maxForwardLightsPerTile) else { return }
+
+        forwardLightTileHeaders[tileIndex].y = currentCount + 1
+    }
+
+    private func writeForwardLight(_ lightIndex: Int, tileX: Int, tileY: Int, columns: Int) {
+        let tileIndex = tileY * columns + tileX
+        let writtenCount = forwardLightTileWriteCounts[tileIndex]
+        let tileLightCount = forwardLightTileHeaders[tileIndex].y
+        guard writtenCount < tileLightCount else { return }
+
+        let indexOffset = Int(forwardLightTileHeaders[tileIndex].x + writtenCount)
+        guard indexOffset < forwardLightTileIndices.count else { return }
+        forwardLightTileIndices[indexOffset] = UInt32(lightIndex)
+        forwardLightTileWriteCounts[tileIndex] = writtenCount + 1
+    }
+
+    private func tileBounds(
+        for light: RenderLight,
+        viewProjection: simd_float4x4,
+        width: Int,
+        height: Int,
+        columns: Int,
+        rows: Int
+    ) -> (minX: Int, maxX: Int, minY: Int, maxY: Int)? {
+        let allTiles = (minX: 0, maxX: columns - 1, minY: 0, maxY: rows - 1)
+        guard light.type != .directional else { return allTiles }
+
+        let radius = max(light.range, 0.001)
+        guard let pixelBounds = projectedPixelBounds(
+            center: light.position,
+            radius: radius,
+            viewProjection: viewProjection,
+            width: width,
+            height: height
+        ) else {
+            return allTiles
+        }
+
+        guard pixelBounds.maxX >= 0,
+              pixelBounds.minX < Float(width),
+              pixelBounds.maxY >= 0,
+              pixelBounds.minY < Float(height) else {
+            return nil
+        }
+
+        let tileSize = Float(Self.forwardTileSizePixels)
+        let minTileX = max(0, min(columns - 1, Int(floor(pixelBounds.minX / tileSize))))
+        let maxTileX = max(0, min(columns - 1, Int(floor(pixelBounds.maxX / tileSize))))
+        let minTileY = max(0, min(rows - 1, Int(floor(pixelBounds.minY / tileSize))))
+        let maxTileY = max(0, min(rows - 1, Int(floor(pixelBounds.maxY / tileSize))))
+        return (minTileX, maxTileX, minTileY, maxTileY)
+    }
+
+    private func projectedPixelBounds(
+        center: Vector3,
+        radius: Float,
+        viewProjection: simd_float4x4,
+        width: Int,
+        height: Int
+    ) -> (minX: Float, maxX: Float, minY: Float, maxY: Float)? {
+        let samples = [
+            center,
+            center + Vector3(radius, 0, 0),
+            center - Vector3(radius, 0, 0),
+            center + Vector3(0, radius, 0),
+            center - Vector3(0, radius, 0),
+            center + Vector3(0, 0, radius),
+            center - Vector3(0, 0, radius)
+        ]
+
+        var minX = Float.greatestFiniteMagnitude
+        var maxX = -Float.greatestFiniteMagnitude
+        var minY = Float.greatestFiniteMagnitude
+        var maxY = -Float.greatestFiniteMagnitude
+
+        for sample in samples {
+            guard let pixel = projectToPixel(
+                sample,
+                viewProjection: viewProjection,
+                width: width,
+                height: height
+            ) else {
+                return nil
+            }
+            minX = min(minX, pixel.x)
+            maxX = max(maxX, pixel.x)
+            minY = min(minY, pixel.y)
+            maxY = max(maxY, pixel.y)
+        }
+
+        return (minX, maxX, minY, maxY)
+    }
+
+    private func projectToPixel(
+        _ point: Vector3,
+        viewProjection: simd_float4x4,
+        width: Int,
+        height: Int
+    ) -> SIMD2<Float>? {
+        let clip = viewProjection * SIMD4<Float>(point.x, point.y, point.z, 1)
+        guard clip.w.isFinite, clip.w > 0.0001 else { return nil }
+
+        let ndc = SIMD2<Float>(clip.x / clip.w, clip.y / clip.w)
+        guard ndc.x.isFinite, ndc.y.isFinite else { return nil }
+        return SIMD2<Float>(
+            (ndc.x * 0.5 + 0.5) * Float(width),
+            (0.5 - ndc.y * 0.5) * Float(height)
+        )
+    }
+
+    private func uploadForwardLightTileHeaders() -> MTLBuffer? {
+        uploadForwardLightTileValues(forwardLightTileHeaders, into: &forwardLightTileHeaderBuffer)
+    }
+
+    private func uploadForwardLightTileIndices() -> MTLBuffer? {
+        uploadForwardLightTileValues(forwardLightTileIndices, into: &forwardLightTileIndexBuffer)
+    }
+
+    private func uploadForwardLightTileValues<T>(_ values: [T], into buffer: inout MTLBuffer?) -> MTLBuffer? {
+        let byteCount = max(values.count * MemoryLayout<T>.stride, 1)
+        if buffer == nil || (buffer?.length ?? 0) < byteCount {
+            buffer = device.makeBuffer(length: byteCount, options: [])
+        }
+        guard let buffer else { return nil }
+        values.withUnsafeBytes { bytes in
+            guard let source = bytes.baseAddress else { return }
+            memcpy(buffer.contents(), source, bytes.count)
+        }
+        return buffer
     }
 
     private func drawRenderItems(_ items: ArraySlice<RenderItem>,

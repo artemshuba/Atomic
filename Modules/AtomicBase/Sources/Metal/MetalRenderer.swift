@@ -97,7 +97,8 @@ public final class MetalRenderer: @MainActor Renderer {
         renderMode == .realisticPreview && realisticPreviewCoordinator.hasPendingRenderResources
     }
     nonisolated static let maxShaderLights = 8
-    private static let maxLights = maxShaderLights
+    nonisolated static let maxRasterForwardLights = 64
+    private static let maxLights = maxRasterForwardLights
 
     public let device: MTLDevice
     private let queue:  MTLCommandQueue

@@ -35,6 +35,8 @@ struct GPUFrameUniforms {
     /// x = 1 / spot shadow map size (texel size), y = active spot shadow count, z = world-space
     /// normal offset for the spot shadow lookup (acne control), w = reserved.
     var spotShadowParams: SIMD4<Float>
+    /// x = tile size in pixels, y = tile columns, z = tile rows, w = max lights per tile.
+    var forwardTileOptions: SIMD4<Float>
 }
 
 struct GPUDrawUniforms {

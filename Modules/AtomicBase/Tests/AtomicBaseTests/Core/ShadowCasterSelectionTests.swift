@@ -17,6 +17,11 @@ final class ShadowCasterSelectionTests: XCTestCase {
                     color: Vector3(1, 1, 1), intensity: 1, range: 10, castsShadows: castsShadows)
     }
 
+    func testRasterForwardAndRealisticPreviewKeepSeparateLightBudgets() {
+        XCTAssertEqual(MetalRenderer.maxShaderLights, 8)
+        XCTAssertEqual(MetalRenderer.maxRasterForwardLights, 64)
+    }
+
     // MARK: Directional
 
     func testDirectionalFallsBackToFirstDirectionalWhenNoneOptsIn() {
