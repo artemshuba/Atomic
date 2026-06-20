@@ -57,6 +57,53 @@ final class InputCaptureViewContractTests: XCTestCase {
         XCTAssertFalse(Input.shared.isKeyPressed(KeyCode.escape))
     }
 
+    func testPassivePointerMoveDoesNotReportInputEventOrMouseDelta() {
+        resetInputState()
+        defer { resetInputState() }
+        var inputEventCount = 0
+        var observedHovers: [PointerHover] = []
+        let view = InputCaptureNSView(
+            onInputEvent: {
+                inputEventCount += 1
+            },
+            onPointerMove: { hover in
+                observedHovers.append(hover)
+                return false
+            },
+            onCancelGesture: nil,
+            onSecondaryClick: nil,
+            onPrimaryDrag: nil,
+            onTrackpadPan: nil,
+            onMagnify: nil,
+            onRotate: nil
+        )
+        view.frame = CGRect(x: 0, y: 0, width: 100, height: 80)
+
+        view.handlePointerMove(point: CGPoint(x: 10, y: 20), modifierFlags: [.shift])
+        view.handlePointerMove(point: CGPoint(x: 14, y: 25), modifierFlags: [.shift])
+
+        XCTAssertEqual(inputEventCount, 0)
+        XCTAssertEqual(observedHovers.count, 2)
+        XCTAssertEqual(observedHovers.last?.position, Vector2(14, 55))
+        XCTAssertEqual(observedHovers.last?.viewportSize, Vector2(100, 80))
+        XCTAssertEqual(observedHovers.last?.delta, Vector2(4, -5))
+        XCTAssertEqual(observedHovers.last?.modifiers, [.shift])
+        XCTAssertTrue(Input.shared.isModifierPressed(.shift))
+        XCTAssertEqual(Input.shared.mousePosition, Vector2(14, 55))
+        XCTAssertEqual(Input.shared.viewportSize, Vector2(100, 80))
+        XCTAssertEqual(Input.shared.getMouseDelta(), .zero)
+    }
+
+    func testMouseMovedDoesNotWakeOnDemandRenderingSourceTripwire() throws {
+        let source = try String(contentsOf: inputCaptureSourceURL(), encoding: .utf8)
+        let mouseMovedRange = try XCTUnwrap(source.range(of: "override func mouseMoved"))
+        let mouseDraggedRange = try XCTUnwrap(source.range(of: "override func mouseDragged"))
+        let mouseMovedBody = String(source[mouseMovedRange.lowerBound..<mouseDraggedRange.lowerBound])
+
+        XCTAssertFalse(mouseMovedBody.contains("notifyInputEvent()"))
+        XCTAssertFalse(mouseMovedBody.contains("setMouseDelta"))
+    }
+
     private func keyEvent(type: NSEvent.EventType, keyCode: UInt16, isARepeat: Bool) -> NSEvent? {
         NSEvent.keyEvent(
             with: type,
@@ -70,6 +117,16 @@ final class InputCaptureViewContractTests: XCTestCase {
             isARepeat: isARepeat,
             keyCode: keyCode
         )
+    }
+
+    private func inputCaptureSourceURL() -> URL {
+        var directory = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+        while directory.lastPathComponent != "AtomicBase" {
+            let parent = directory.deletingLastPathComponent()
+            precondition(parent != directory, "Could not locate AtomicBase package root")
+            directory = parent
+        }
+        return directory.appendingPathComponent("Sources/Input/InputCaptureView.swift")
     }
 #endif
 

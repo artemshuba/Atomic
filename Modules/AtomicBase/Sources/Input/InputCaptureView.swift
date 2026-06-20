@@ -225,22 +225,26 @@ final class InputCaptureNSView: NSView {
 
     override func mouseMoved(with event: NSEvent) {
         guard window?.isKeyWindow == true else { return }
-        notifyInputEvent()
-        updateModifierKeys(with: event)
         let point = convert(event.locationInWindow, from: nil)
+        handlePointerMove(point: point, modifierFlags: event.modifierFlags)
+    }
+
+    @discardableResult
+    func handlePointerMove(
+        point: CGPoint,
+        modifierFlags: NSEvent.ModifierFlags
+    ) -> Bool {
+        updateModifierKeys(with: modifierFlags)
         updatePointerPosition(point)
         let pointer = pointerPosition(from: point)
         let delta = pointerDelta(from: lastPointerMovePoint, to: point)
         lastPointerMovePoint = point
-        let wasHandled = onPointerMove?(PointerHover(
+        return onPointerMove?(PointerHover(
             position: pointer.position,
             viewportSize: pointer.viewportSize,
             delta: delta,
-            modifiers: modifiers(from: event.modifierFlags)
+            modifiers: modifiers(from: modifierFlags)
         )) ?? false
-        if !wasHandled {
-            Input.shared.setMouseDelta(Vector2(Float(event.deltaX), Float(event.deltaY)))
-        }
     }
 
     override func mouseDragged(with event: NSEvent) {
@@ -369,7 +373,10 @@ final class InputCaptureNSView: NSView {
     }
 
     private func updateModifierKeys(with event: NSEvent) {
-        let flags = event.modifierFlags
+        updateModifierKeys(with: event.modifierFlags)
+    }
+
+    private func updateModifierKeys(with flags: NSEvent.ModifierFlags) {
         Input.shared.setKeyPressed(KeyCode.shift, pressed: flags.contains(.shift))
         Input.shared.setKeyPressed(KeyCode.command, pressed: flags.contains(.command))
         Input.shared.setKeyPressed(KeyCode.option, pressed: flags.contains(.option))
