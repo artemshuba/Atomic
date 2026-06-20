@@ -16,8 +16,14 @@ public struct InputCaptureView: View {
     private let onTrackpadPan: ((PointerDrag) -> Bool)?
     private let onMagnify: ((PointerMagnification) -> Bool)?
     private let onRotate: ((PointerRotation) -> Bool)?
+    private let onKeyDown: ((UInt16) -> Bool)?
 
     /// Creates an input-capture view. Each closure is optional; omit the gestures you don't need.
+    ///
+    /// - Parameter onKeyDown: Called on key-down with the platform `keyCode` (see ``KeyCode``) while
+    ///   the capture view is first responder. Return `true` to consume the key; returning `false` or
+    ///   omitting the closure forwards the event up the responder chain so menu shortcuts still work.
+    ///   `Escape` is handled by `onCancelGesture` and is not delivered here.
     public init(
         onInputEvent: (() -> Void)? = nil,
         onPointerMove: ((PointerHover) -> Bool)? = nil,
@@ -26,7 +32,8 @@ public struct InputCaptureView: View {
         onPrimaryDrag: ((PointerDrag) -> Bool)? = nil,
         onTrackpadPan: ((PointerDrag) -> Bool)? = nil,
         onMagnify: ((PointerMagnification) -> Bool)? = nil,
-        onRotate: ((PointerRotation) -> Bool)? = nil
+        onRotate: ((PointerRotation) -> Bool)? = nil,
+        onKeyDown: ((UInt16) -> Bool)? = nil
     ) {
         self.onInputEvent = onInputEvent
         self.onPointerMove = onPointerMove
@@ -36,6 +43,7 @@ public struct InputCaptureView: View {
         self.onTrackpadPan = onTrackpadPan
         self.onMagnify = onMagnify
         self.onRotate = onRotate
+        self.onKeyDown = onKeyDown
     }
 
     public var body: some View {
@@ -47,7 +55,8 @@ public struct InputCaptureView: View {
             onPrimaryDrag: onPrimaryDrag,
             onTrackpadPan: onTrackpadPan,
             onMagnify: onMagnify,
-            onRotate: onRotate
+            onRotate: onRotate,
+            onKeyDown: onKeyDown
         )
     }
 }
@@ -62,6 +71,7 @@ private struct PlatformInputCaptureView: NSViewRepresentable {
     let onTrackpadPan: ((PointerDrag) -> Bool)?
     let onMagnify: ((PointerMagnification) -> Bool)?
     let onRotate: ((PointerRotation) -> Bool)?
+    let onKeyDown: ((UInt16) -> Bool)?
 
     func makeNSView(context: Context) -> NSView {
         InputCaptureNSView(
@@ -72,7 +82,8 @@ private struct PlatformInputCaptureView: NSViewRepresentable {
             onPrimaryDrag: onPrimaryDrag,
             onTrackpadPan: onTrackpadPan,
             onMagnify: onMagnify,
-            onRotate: onRotate
+            onRotate: onRotate,
+            onKeyDown: onKeyDown
         )
     }
 
@@ -85,6 +96,7 @@ private struct PlatformInputCaptureView: NSViewRepresentable {
         (nsView as? InputCaptureNSView)?.onTrackpadPan = onTrackpadPan
         (nsView as? InputCaptureNSView)?.onMagnify = onMagnify
         (nsView as? InputCaptureNSView)?.onRotate = onRotate
+        (nsView as? InputCaptureNSView)?.onKeyDown = onKeyDown
     }
 }
 
@@ -105,6 +117,7 @@ final class InputCaptureNSView: NSView {
     var onTrackpadPan: ((PointerDrag) -> Bool)?
     var onMagnify: ((PointerMagnification) -> Bool)?
     var onRotate: ((PointerRotation) -> Bool)?
+    var onKeyDown: ((UInt16) -> Bool)?
 
     init(
         onInputEvent: (() -> Void)?,
@@ -114,7 +127,8 @@ final class InputCaptureNSView: NSView {
         onPrimaryDrag: ((PointerDrag) -> Bool)?,
         onTrackpadPan: ((PointerDrag) -> Bool)?,
         onMagnify: ((PointerMagnification) -> Bool)?,
-        onRotate: ((PointerRotation) -> Bool)?
+        onRotate: ((PointerRotation) -> Bool)?,
+        onKeyDown: ((UInt16) -> Bool)?
     ) {
         self.onInputEvent = onInputEvent
         self.onPointerMove = onPointerMove
@@ -124,6 +138,7 @@ final class InputCaptureNSView: NSView {
         self.onTrackpadPan = onTrackpadPan
         self.onMagnify = onMagnify
         self.onRotate = onRotate
+        self.onKeyDown = onKeyDown
         super.init(frame: .zero)
     }
 
@@ -138,7 +153,13 @@ final class InputCaptureNSView: NSView {
         Input.shared.setKeyPressed(event.keyCode, pressed: true)
         if event.keyCode == KeyCode.escape && !event.isARepeat {
             _ = onCancelGesture?()
+            return
         }
+        if onKeyDown?(event.keyCode) == true {
+            return
+        }
+        // Forward unhandled keys so menu shortcuts and the responder chain still work.
+        super.keyDown(with: event)
     }
 
     override func keyUp(with event: NSEvent) {

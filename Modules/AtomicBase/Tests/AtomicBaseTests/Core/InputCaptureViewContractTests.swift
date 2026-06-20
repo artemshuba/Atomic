@@ -39,7 +39,8 @@ final class InputCaptureViewContractTests: XCTestCase {
             onPrimaryDrag: nil,
             onTrackpadPan: nil,
             onMagnify: nil,
-            onRotate: nil
+            onRotate: nil,
+            onKeyDown: nil
         )
         let escapeDown = try XCTUnwrap(keyEvent(type: .keyDown, keyCode: KeyCode.escape, isARepeat: false))
         let repeatedEscapeDown = try XCTUnwrap(keyEvent(type: .keyDown, keyCode: KeyCode.escape, isARepeat: true))
@@ -55,6 +56,34 @@ final class InputCaptureViewContractTests: XCTestCase {
         view.keyUp(with: escapeUp)
 
         XCTAssertFalse(Input.shared.isKeyPressed(KeyCode.escape))
+    }
+
+    func testKeyDownForwardsNonEscapeKeysToOnKeyDownButNotEscape() throws {
+        resetInputState()
+        defer { resetInputState() }
+        var observedKeyCodes: [UInt16] = []
+        let view = InputCaptureNSView(
+            onInputEvent: nil,
+            onPointerMove: nil,
+            onCancelGesture: { true },
+            onSecondaryClick: nil,
+            onPrimaryDrag: nil,
+            onTrackpadPan: nil,
+            onMagnify: nil,
+            onRotate: nil,
+            onKeyDown: { keyCode in
+                observedKeyCodes.append(keyCode)
+                return true
+            }
+        )
+
+        let deleteDown = try XCTUnwrap(keyEvent(type: .keyDown, keyCode: KeyCode.delete, isARepeat: false))
+        view.keyDown(with: deleteDown)
+        // Escape is consumed by onCancelGesture and must not be delivered to onKeyDown.
+        let escapeDown = try XCTUnwrap(keyEvent(type: .keyDown, keyCode: KeyCode.escape, isARepeat: false))
+        view.keyDown(with: escapeDown)
+
+        XCTAssertEqual(observedKeyCodes, [KeyCode.delete])
     }
 
     func testPassivePointerMoveDoesNotReportInputEventOrMouseDelta() {
@@ -75,7 +104,8 @@ final class InputCaptureViewContractTests: XCTestCase {
             onPrimaryDrag: nil,
             onTrackpadPan: nil,
             onMagnify: nil,
-            onRotate: nil
+            onRotate: nil,
+            onKeyDown: nil
         )
         view.frame = CGRect(x: 0, y: 0, width: 100, height: 80)
 

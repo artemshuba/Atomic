@@ -233,4 +233,8 @@ public enum KeyCode {
     public static let option: UInt16 = 58
     public static let control: UInt16 = 59
     public static let escape: UInt16 = 53
+    /// Backspace / Delete key (deletes backward). The key above Return on Mac keyboards.
+    public static let delete: UInt16 = 51
+    /// Forward delete key (⌦ / Fn+Delete).
+    public static let forwardDelete: UInt16 = 117
 }
