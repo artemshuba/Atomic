@@ -552,25 +552,31 @@ public final class MetalRenderer: @MainActor Renderer {
 
         let drawableSize = view?.drawableSize ?? .zero
         let hasRasterTransparentMainItems = forwardPass.hasRasterTransparentMainItems(in: submission)
-        let rasterSceneColorTexture = rasterPostProcessPass.isReady
-            ? rasterPostProcessPass.sceneColorTarget(
-                to: drawableSize,
-                pixelFormat: configuration.colorPixelFormat
-            )
+        let postProcessReady = rasterPostProcessPass.isReady
+        // The raster post pass's own intermediate targets back the classic path only. The graph path
+        // owns its intermediates in the transient pool, so it does not allocate these here — that
+        // avoids a transitional double-allocation in graph mode.
+        let rasterSceneColorTexture = (postProcessReady && !useRenderGraph)
+            ? rasterPostProcessPass.sceneColorTarget(to: drawableSize, pixelFormat: configuration.colorPixelFormat)
             : nil
-        let refractionSourceTexture = hasRasterTransparentMainItems
-            ? rasterPostProcessPass.refractionSourceTarget(
-                to: drawableSize,
-                pixelFormat: configuration.colorPixelFormat
-            )
+        let refractionSourceTexture = (hasRasterTransparentMainItems && !useRenderGraph)
+            ? rasterPostProcessPass.refractionSourceTarget(to: drawableSize, pixelFormat: configuration.colorPixelFormat)
             : nil
-        let weightedOITTargets = hasRasterTransparentMainItems
+        let weightedOITTargets = (hasRasterTransparentMainItems && !useRenderGraph)
             ? rasterPostProcessPass.weightedOITTargets(to: drawableSize)
             : nil
-        let usesRefractionSplit = rasterSceneColorTexture != nil && refractionSourceTexture != nil
-        let usesWeightedOIT = usesRefractionSplit
-            && weightedOITTargets != nil
-            && forwardPass.transparentWeightedOITPipelineForRenderPass() != nil
+        // Effect decisions: the classic path keys off whether its textures actually allocated; the
+        // graph path keys off availability (its textures are realised from the pool after compile).
+        let hasWeightedOITPipeline = forwardPass.transparentWeightedOITPipelineForRenderPass() != nil
+        let usesRefractionSplit: Bool
+        let usesWeightedOIT: Bool
+        if useRenderGraph {
+            usesRefractionSplit = postProcessReady && hasRasterTransparentMainItems
+            usesWeightedOIT = usesRefractionSplit && hasWeightedOITPipeline
+        } else {
+            usesRefractionSplit = rasterSceneColorTexture != nil && refractionSourceTexture != nil
+            usesWeightedOIT = usesRefractionSplit && weightedOITTargets != nil && hasWeightedOITPipeline
+        }
 
         rpd.colorAttachments[0].clearColor = clearColor(for: submission.environment.background)
 
@@ -619,14 +625,10 @@ public final class MetalRenderer: @MainActor Renderer {
             // The colour pipeline's intermediate targets (scene colour, refraction source, weighted-OIT
             // accumulation/revealage) are owned by the graph's transient pool: each is declared as a
             // transient with a descriptor, the graph is compiled, the pool realises the planned slots,
-            // and the textures are bound before the pass closures run.
-            //
-            // NOTE (transitional): prep above still allocates the raster post pass's own copies of these
-            // targets, which only the classic path uses; in graph mode they are left unused, so graph
-            // mode temporarily holds extra textures. That disappears once prep is split per backend, so
-            // don't read memory stats as a backend comparison yet.
+            // and the textures are bound before the pass closures run. In graph mode prep does not
+            // allocate the raster post pass's own copies, so there is no double-allocation.
             var pipelineFailure: RendererFrameStatus?
-            let sceneColorActive = rasterSceneColorTexture != nil
+            let sceneColorActive = postProcessReady
             var graphSceneColor: MTLTexture?
             var graphRefraction: MTLTexture?
             var graphOITTargets: MetalRasterPostProcessPass.WeightedOITTargets?
