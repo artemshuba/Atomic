@@ -712,6 +712,9 @@ public struct RendererStats: Equatable, Sendable {
     public var frameIndex: UInt64
     public var frameStatus: RendererFrameStatus
     public var didRenderFrame: Bool
+    /// True when this frame's colour pipeline was orchestrated through the experimental render-graph
+    /// backend (`Renderer.useRenderGraph`); false for the classic inline path. Diagnostics only.
+    public var usedRenderGraph = false
     public var framesPerSecond: Double
     public var cpuFrameTimeSeconds: Double
     public var cpuAverageFrameTimeSeconds: Double

@@ -775,6 +775,7 @@ public final class MetalRenderer: @MainActor Renderer {
             resourceCache.pruneTextureResourceCache(retaining: submission.activeTextureReferences, stats: &frameStats)
             selectionWirePass.pruneBufferCache(retaining: submission.activeMeshIDs)
 
+            frameStats.usedRenderGraph = true
             frameStats.didRenderFrame = true
             frameStats.frameStatus = .rendered
             cmd.present(drawable)
