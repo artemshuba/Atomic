@@ -777,6 +777,7 @@ struct MaterialUniforms {
     var backdropLayer0ScrollOpacity: SIMD4<Float> // xy=scroll velocity, z=opacity, w=has texture
     var backdropLayer1Transform: SIMD4<Float> // xy=offset, zw=scale
     var backdropLayer1ScrollOpacity: SIMD4<Float> // xy=scroll velocity, z=opacity, w=has texture
+    var emissionTextureOptions: SIMD4<Float> // x=has emission texture, yzw=reserved
 
     static func surface(
         color: Vector3 = Vector3(1, 1, 1),
@@ -791,6 +792,7 @@ struct MaterialUniforms {
         hasAmbientOcclusionTexture: Bool = false,
         hasOcclusionRoughnessMetallicTexture: Bool = false,
         hasDisplacementTexture: Bool = false,
+        hasEmissionTexture: Bool = false,
         uvTransform: MaterialUVTransform = MaterialUVTransform(),
         textureFactors: MaterialTextureFactors = MaterialTextureFactors(),
         lightingEnabled: Bool = true,
@@ -959,7 +961,8 @@ struct MaterialUniforms {
             backdropLayer0Transform: SIMD4<Float>(0, 0, 1, 1),
             backdropLayer0ScrollOpacity: .zero,
             backdropLayer1Transform: SIMD4<Float>(0, 0, 1, 1),
-            backdropLayer1ScrollOpacity: .zero
+            backdropLayer1ScrollOpacity: .zero,
+            emissionTextureOptions: SIMD4<Float>(hasEmissionTexture ? 1 : 0, 0, 0, 0)
         )
     }
 
@@ -1003,7 +1006,8 @@ struct MaterialUniforms {
             backdropLayer0Transform: backdropTransform(layer0),
             backdropLayer0ScrollOpacity: backdropScrollOpacity(layer0, hasTexture: hasLayer0Texture),
             backdropLayer1Transform: backdropTransform(layer1),
-            backdropLayer1ScrollOpacity: backdropScrollOpacity(layer1, hasTexture: hasLayer1Texture)
+            backdropLayer1ScrollOpacity: backdropScrollOpacity(layer1, hasTexture: hasLayer1Texture),
+            emissionTextureOptions: .zero
         )
     }
 
@@ -1029,9 +1033,9 @@ struct MaterialUniforms {
 }
 
 /// A textured PBR material: a ``surface`` base plus optional data maps (diffuse, specular, normal,
-/// roughness, metallic, AO, packed ORM, displacement). Unset maps fall back to the corresponding
-/// ``surface``/``textureFactors`` scalar. Each map's ``TextureReference`` carries its color-space
-/// intent (sRGB for diffuse, linear for data maps).
+/// roughness, metallic, AO, packed ORM, emission, displacement). Unset maps fall back to the
+/// corresponding ``surface``/``textureFactors`` scalar. Each map's ``TextureReference`` carries
+/// its color-space intent (sRGB for diffuse, linear for data/emission maps).
 public class TextureMaterial: Material {
     public var surface: SurfaceProperties
     public var diffuseTexture: TextureReference?
@@ -1042,6 +1046,10 @@ public class TextureMaterial: Material {
     public var ambientOcclusionTexture: TextureReference?
     /// Packed occlusion/roughness/metallic map (R=AO, G=roughness, B=metallic).
     public var occlusionRoughnessMetallicTexture: TextureReference?
+    /// Linear RGB multiplier for explicit emission. Final emission is
+    /// `emissionTexture.rgb * surface.emissionColor * surface.emissionStrength`; when nil, the
+    /// multiplier is white and existing uniform emission behavior is preserved.
+    public var emissionTexture: TextureReference?
     public var displacementTexture: TextureReference?
     /// Tiling/offset applied to all texture lookups.
     public var uvTransform: MaterialUVTransform
@@ -1176,6 +1184,7 @@ public class TextureMaterial: Material {
         metallicTexture: TextureReference? = nil,
         ambientOcclusionTexture: TextureReference? = nil,
         occlusionRoughnessMetallicTexture: TextureReference? = nil,
+        emissionTexture: TextureReference? = nil,
         displacementTexture: TextureReference? = nil,
         uvTransform: MaterialUVTransform = MaterialUVTransform(),
         textureFactors: MaterialTextureFactors = MaterialTextureFactors(),
@@ -1237,6 +1246,7 @@ public class TextureMaterial: Material {
         self.metallicTexture = metallicTexture
         self.ambientOcclusionTexture = ambientOcclusionTexture
         self.occlusionRoughnessMetallicTexture = occlusionRoughnessMetallicTexture
+        self.emissionTexture = emissionTexture
         self.displacementTexture = displacementTexture
         self.uvTransform = uvTransform
         self.textureFactors = textureFactors

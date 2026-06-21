@@ -1417,7 +1417,7 @@ public struct FirstHitPreviewRenderer: Sendable {
                 sheenRoughness: material.surface.sheenRoughness,
                 anisotropy: material.surface.anisotropy,
                 anisotropyRotation: material.surface.anisotropyRotation,
-                emission: emissionRadiance(for: material.surface),
+                emission: emissionRadiance(for: material, uv: uv, textureSampler: textureSampler),
                 ambientOcclusion: materialMaps.ambientOcclusion,
                 normal: normal,
                 tangent: tangent,
@@ -1467,6 +1467,23 @@ public struct FirstHitPreviewRenderer: Sendable {
 
     private func emissionRadiance(for surface: SurfaceProperties) -> Vector3 {
         surface.colorEncoding.decodeToLinear(surface.emissionColor) * surface.emissionStrength
+    }
+
+    private func emissionRadiance(
+        for material: RenderTextureMaterialSnapshot,
+        uv: Vector2,
+        textureSampler: CPUTextureSampler
+    ) -> Vector3 {
+        var radiance = emissionRadiance(for: material.surface)
+        if let emissionTexture = material.emissionTexture,
+           let sample = textureSampler.sample(reference: emissionTexture, uv: uv) {
+            radiance = Vector3(
+                radiance.x * max(0, sample.x),
+                radiance.y * max(0, sample.y),
+                radiance.z * max(0, sample.z)
+            )
+        }
+        return radiance
     }
 
     private func materialNormal(for hit: RenderRayHit, textureSampler: CPUTextureSampler) -> Vector3 {

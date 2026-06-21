@@ -98,6 +98,7 @@ struct CPUTextureSampler: Sendable {
             material.metallicTexture,
             material.ambientOcclusionTexture,
             material.occlusionRoughnessMetallicTexture,
+            material.emissionTexture,
             material.displacementTexture
         ].compactMap { $0 }
     }

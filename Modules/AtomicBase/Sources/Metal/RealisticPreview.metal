@@ -27,6 +27,7 @@ struct RealisticPreviewTriangle {
     float4 uv2AndTexture;
     float4 textureSlots;
     float4 textureSlots2;
+    float4 textureSlots3;
     float4 textureFactors;
     // x = transmission, y = ior, z = thickness, w = attenuation distance.
     float4 transmission;
@@ -467,6 +468,7 @@ struct PreviewMaterialSample {
     float anisotropy;
     float anisotropyRotation;
     float ambientOcclusion;
+    float3 emission;
     float3 normal;
 };
 
@@ -524,13 +526,33 @@ static float3 preview_explicit_emission(RealisticPreviewTriangle triangle) {
     return max(triangle.emissionColorAndStrength.rgb, float3(0.0)) * max(triangle.emissionColorAndStrength.w, 0.0);
 }
 
+static float3 preview_emission(PreviewHit hit,
+                               texture2d<float> materialTextureAtlas,
+                               constant RealisticPreviewTextureRegion* materialTextureRegions,
+                               uint materialTextureRegionCount,
+                               sampler materialSampler) {
+    float3 emission = preview_explicit_emission(hit.triangle);
+    if (preview_valid_texture_slot(hit.triangle.textureSlots3.x, materialTextureRegionCount)) {
+        emission *= max(preview_sample_texture(
+            materialTextureAtlas,
+            materialTextureRegions,
+            materialTextureRegionCount,
+            materialSampler,
+            hit.triangle.textureSlots3.x,
+            hit.uv,
+            float3(1.0)
+        ), float3(0.0));
+    }
+    return emission;
+}
+
 static float3 preview_unlit_surface_radiance(PreviewHit hit,
                                              texture2d<float> materialTextureAtlas,
                                              constant RealisticPreviewTextureRegion* materialTextureRegions,
                                              uint materialTextureRegionCount,
                                              sampler materialSampler) {
     return preview_base_color(hit, materialTextureAtlas, materialTextureRegions, materialTextureRegionCount, materialSampler)
-        + preview_explicit_emission(hit.triangle);
+        + preview_emission(hit, materialTextureAtlas, materialTextureRegions, materialTextureRegionCount, materialSampler);
 }
 
 static PreviewTangentFrame preview_tangent_frame(PreviewHit hit, float3 surfaceNormal) {
@@ -715,6 +737,13 @@ static PreviewMaterialSample preview_material_sample(PreviewHit hit,
     material.anisotropy = saturate(hit.triangle.anisotropy.x);
     material.anisotropyRotation = hit.triangle.anisotropy.y;
     material.ambientOcclusion = 1.0;
+    material.emission = preview_emission(
+        hit,
+        materialTextureAtlas,
+        materialTextureRegions,
+        materialTextureRegionCount,
+        materialSampler
+    );
     material.normal = preview_shading_normal(
         hit,
         materialTextureAtlas,
@@ -1203,7 +1232,7 @@ static float3 preview_secondary_surface_radiance(PreviewHit hit,
         sampleIndex,
         pixelSeed
     );
-    return color + preview_explicit_emission(hit.triangle);
+    return color + material.emission;
 }
 
 static float3 preview_secondary_surface_radiance_metal_rt(PreviewHit hit,
@@ -1257,7 +1286,7 @@ static float3 preview_secondary_surface_radiance_metal_rt(PreviewHit hit,
         sampleIndex,
         pixelSeed
     );
-    return color + preview_explicit_emission(hit.triangle);
+    return color + material.emission;
 }
 
 // Preview-only glossy reflection approximation. Sample zero remains sharp for immediate feedback;
@@ -1802,7 +1831,7 @@ static float3 preview_shade(PreviewHit hit,
     bool isEmissive = hit.triangle.material.z > 0.5;
     bool lightingEnabled = hit.triangle.normalAndLighting.w > 0.5;
     if (isEmissive || !lightingEnabled) {
-        return baseColor + preview_explicit_emission(hit.triangle);
+        return baseColor + material.emission;
     }
 
     float3 opaque = baseColor * max(uniforms.ambient.rgb, float3(0.0)) * material.ambientOcclusion;
@@ -1893,7 +1922,7 @@ static float3 preview_shade(PreviewHit hit,
         sampleIndex,
         pixelSeed
     );
-    return color + preview_explicit_emission(hit.triangle);
+    return color + material.emission;
 }
 
 static float3 preview_shade_metal_rt(PreviewHit hit,
@@ -1919,7 +1948,7 @@ static float3 preview_shade_metal_rt(PreviewHit hit,
     bool isEmissive = hit.triangle.material.z > 0.5;
     bool lightingEnabled = hit.triangle.normalAndLighting.w > 0.5;
     if (isEmissive || !lightingEnabled) {
-        return baseColor + preview_explicit_emission(hit.triangle);
+        return baseColor + material.emission;
     }
 
     float3 opaque = baseColor * max(uniforms.ambient.rgb, float3(0.0)) * material.ambientOcclusion;
@@ -2018,7 +2047,7 @@ static float3 preview_shade_metal_rt(PreviewHit hit,
         sampleIndex,
         pixelSeed
     );
-    return color + preview_explicit_emission(hit.triangle);
+    return color + material.emission;
 }
 
 static float preview_luminance(float3 color) {

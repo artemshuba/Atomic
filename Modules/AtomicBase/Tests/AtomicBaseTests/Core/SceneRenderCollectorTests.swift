@@ -332,6 +332,7 @@ final class SceneRenderCollectorTests: XCTestCase {
         let metallic = TextureReference.file(URL(fileURLWithPath: "/tmp/collector-metallic.png"), colorEncoding: .linear)
         let ambientOcclusion = TextureReference.file(URL(fileURLWithPath: "/tmp/collector-ao.png"), colorEncoding: .linear)
         let orm = TextureReference.file(URL(fileURLWithPath: "/tmp/collector-orm.png"), colorEncoding: .linear)
+        let emission = TextureReference.file(URL(fileURLWithPath: "/tmp/collector-emission.png"), colorEncoding: .linear)
         let displacement = TextureReference.file(URL(fileURLWithPath: "/tmp/collector-height.png"), colorEncoding: .linear)
         let material = TextureMaterial(
             diffuse: diffuse,
@@ -341,6 +342,7 @@ final class SceneRenderCollectorTests: XCTestCase {
             metallicTexture: metallic,
             ambientOcclusionTexture: ambientOcclusion,
             occlusionRoughnessMetallicTexture: orm,
+            emissionTexture: emission,
             displacementTexture: displacement
         )
         scene.addMesh(name: "Textured", mesh: Primitives.cube(), material: material)
@@ -355,6 +357,7 @@ final class SceneRenderCollectorTests: XCTestCase {
             metallic,
             ambientOcclusion,
             orm,
+            emission,
             displacement
         ]))
     }

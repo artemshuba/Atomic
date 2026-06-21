@@ -229,6 +229,7 @@ public struct RenderTextureMaterialSnapshot: Sendable, Equatable {
     public let metallicTexture: TextureReference?
     public let ambientOcclusionTexture: TextureReference?
     public let occlusionRoughnessMetallicTexture: TextureReference?
+    public let emissionTexture: TextureReference?
     public let displacementTexture: TextureReference?
     public let uvTransform: MaterialUVTransform
     public let textureFactors: MaterialTextureFactors
@@ -245,6 +246,7 @@ public struct RenderTextureMaterialSnapshot: Sendable, Equatable {
         self.metallicTexture = material.metallicTexture
         self.ambientOcclusionTexture = material.ambientOcclusionTexture
         self.occlusionRoughnessMetallicTexture = material.occlusionRoughnessMetallicTexture
+        self.emissionTexture = material.emissionTexture
         self.displacementTexture = material.displacementTexture
         self.uvTransform = material.uvTransform
         self.textureFactors = material.textureFactors

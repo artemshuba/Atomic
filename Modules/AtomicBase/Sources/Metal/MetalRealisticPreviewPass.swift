@@ -712,6 +712,7 @@ final class MetalRealisticPreviewPass {
             uv2AndTexture: SIMD4<Float>(uv2.x, uv2.y, -1, 0),
             textureSlots: missingTextureSlots,
             textureSlots2: missingTextureSlots,
+            textureSlots3: missingTextureSlots,
             textureFactors: textureFactors(for: item.material),
             transmission: transmissionOptions(for: item.material),
             attenuationAndSubsurface: attenuationAndSubsurfaceOptions(for: item.material),
@@ -726,6 +727,7 @@ final class MetalRealisticPreviewPass {
     ) -> GPURealisticPreviewTriangle {
         let slots = textureSlots(for: material, in: textureSlotsByReference)
         let secondarySlots = secondaryTextureSlots(for: material, in: textureSlotsByReference)
+        let tertiarySlots = tertiaryTextureSlots(for: material, in: textureSlotsByReference)
         return GPURealisticPreviewTriangle(
             v0: SIMD4<Float>(triangle.v0.x, triangle.v0.y, triangle.v0.z, 0),
             v1: SIMD4<Float>(triangle.v1.x, triangle.v1.y, triangle.v1.z, 0),
@@ -746,6 +748,7 @@ final class MetalRealisticPreviewPass {
             uv2AndTexture: SIMD4<Float>(triangle.uv2.x, triangle.uv2.y, slots.x, 0),
             textureSlots: slots,
             textureSlots2: secondarySlots,
+            textureSlots3: tertiarySlots,
             textureFactors: textureFactors(for: material),
             transmission: transmissionOptions(for: material),
             attenuationAndSubsurface: attenuationAndSubsurfaceOptions(for: material),
@@ -933,6 +936,7 @@ final class MetalRealisticPreviewPass {
             material.occlusionRoughnessMetallicTexture,
             material.specularTexture,
             material.normalTexture,
+            material.emissionTexture,
             material.displacementTexture
         ].compactMap { $0 }
     }
@@ -960,6 +964,19 @@ final class MetalRealisticPreviewPass {
             textureSlot(for: material.specularTexture, in: slotsByReference),
             textureSlot(for: material.normalTexture, in: slotsByReference),
             textureSlot(for: material.displacementTexture, in: slotsByReference)
+        )
+    }
+
+    private static func tertiaryTextureSlots(
+        for material: RenderMaterialSnapshot,
+        in slotsByReference: [TextureReference: Float]
+    ) -> SIMD4<Float> {
+        guard case .texture(let material) = material else { return missingTextureSlots }
+        return SIMD4<Float>(
+            textureSlot(for: material.emissionTexture, in: slotsByReference),
+            -1,
+            -1,
+            -1
         )
     }
 
@@ -1067,6 +1084,7 @@ private extension GPURealisticPreviewTriangle {
         uv2AndTexture: SIMD4<Float>(0, 0, -1, 0),
         textureSlots: SIMD4<Float>(repeating: -1),
         textureSlots2: SIMD4<Float>(repeating: -1),
+        textureSlots3: SIMD4<Float>(repeating: -1),
         textureFactors: SIMD4<Float>(1, 1, 1, 0),
         transmission: SIMD4<Float>(0, 1.5, 0, .infinity),
         attenuationAndSubsurface: SIMD4<Float>(1, 1, 1, 0),

@@ -55,6 +55,7 @@ struct MaterialUniforms {
     float4 backdropLayer0ScrollOpacity; // xy=scroll velocity, z=opacity, w=has texture
     float4 backdropLayer1Transform; // xy=offset, zw=scale
     float4 backdropLayer1ScrollOpacity; // xy=scroll velocity, z=opacity, w=has texture
+    float4 emissionTextureOptions; // x=has emission texture, yzw=reserved
 };
 
 struct SceneLight {
@@ -432,6 +433,7 @@ static float4 shade_forward_main(VSOut in,
                                  texture2d<float> backdropLayer0Texture,
                                  texture2d<float> backdropLayer1Texture,
                                  texture2d<float> refractiveSceneTexture,
+                                 texture2d<float> emissionTexture,
                                  sampler textureSampler,
                                  sampler shadowSampler,
                                  constant MaterialUniforms& material,
@@ -452,6 +454,7 @@ static float4 shade_forward_main(VSOut in,
     bool hasAmbientOcclusion = material.textureOptions.x > 0.5;
     bool hasOcclusionRoughnessMetallic = material.textureOptions.y > 0.5;
     bool hasDisplacement = material.textureOptions.z > 0.5;
+    bool hasEmissionTexture = material.emissionTextureOptions.x > 0.5;
     float transmission = saturate(material.textureOptions.w);
     bool isPortalBackdrop = material.backdropOptions.x > 0.5;
     float roughness = clamp(material.surface.x, 0.04, 1.0);
@@ -545,6 +548,10 @@ static float4 shade_forward_main(VSOut in,
     if (hasAmbientOcclusion) {
         float sampledAmbientOcclusion = saturate(ambientOcclusionTexture.sample(textureSampler, materialUV).r);
         ambientOcclusion = mix(1.0, sampledAmbientOcclusion, ambientOcclusionStrength);
+    }
+
+    if (hasEmissionTexture) {
+        explicitEmission *= max(emissionTexture.sample(textureSampler, materialUV).rgb, float3(0.0));
     }
 
     // Normal Mapping
@@ -907,6 +914,7 @@ fragment float4 f_main(VSOut in [[stage_in]],
                        texture2d<float> backdropLayer0Texture [[texture(14)]],
                        texture2d<float> backdropLayer1Texture [[texture(15)]],
                        texture2d<float> refractiveSceneTexture [[texture(16)]],
+                       texture2d<float> emissionTexture [[texture(17)]],
                        sampler textureSampler [[sampler(0)]],
                        sampler shadowSampler [[sampler(1)]],
                        constant MaterialUniforms& material [[buffer(0)]],
@@ -934,6 +942,7 @@ fragment float4 f_main(VSOut in [[stage_in]],
         backdropLayer0Texture,
         backdropLayer1Texture,
         refractiveSceneTexture,
+        emissionTexture,
         textureSampler,
         shadowSampler,
         material,
@@ -963,6 +972,7 @@ fragment OITFragmentOut f_main_oit(VSOut in [[stage_in]],
                                    texture2d<float> backdropLayer0Texture [[texture(14)]],
                                    texture2d<float> backdropLayer1Texture [[texture(15)]],
                                    texture2d<float> refractiveSceneTexture [[texture(16)]],
+                                   texture2d<float> emissionTexture [[texture(17)]],
                                    sampler textureSampler [[sampler(0)]],
                                    sampler shadowSampler [[sampler(1)]],
                                    constant MaterialUniforms& material [[buffer(0)]],
@@ -990,6 +1000,7 @@ fragment OITFragmentOut f_main_oit(VSOut in [[stage_in]],
         backdropLayer0Texture,
         backdropLayer1Texture,
         refractiveSceneTexture,
+        emissionTexture,
         textureSampler,
         shadowSampler,
         material,

@@ -320,6 +320,11 @@ final class AtomicSceneAssetLoaderTests: XCTestCase {
         )
         XCTAssertEqual(descriptor.occlusionRoughnessMetallicTexture?.colorEncoding, .linear)
         XCTAssertEqual(
+            descriptor.emissionTexture?.url,
+            directory.appendingPathComponent("textures/checker_emission.png").standardizedFileURL
+        )
+        XCTAssertEqual(descriptor.emissionTexture?.colorEncoding, .linear)
+        XCTAssertEqual(
             descriptor.displacementTexture?.url,
             directory.appendingPathComponent("textures/checker_displacement.png").standardizedFileURL
         )
@@ -972,6 +977,7 @@ final class AtomicSceneAssetLoaderTests: XCTestCase {
             "metallicTexture": "textures/checker_metallic.png",
             "ambientOcclusionTexture": "textures/checker_ao.png",
             "occlusionRoughnessMetallicTexture": "textures/checker_orm.png",
+            "emissionTexture": "textures/checker_emission.png",
             "displacementTexture": "textures/checker_displacement.png",
             "uvTransform": {
               "scale": [2, 3],

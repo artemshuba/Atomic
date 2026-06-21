@@ -403,6 +403,9 @@ public final class SceneRenderCollector {
         if let occlusionRoughnessMetallicTexture = material.occlusionRoughnessMetallicTexture {
             references.insert(occlusionRoughnessMetallicTexture)
         }
+        if let emissionTexture = material.emissionTexture {
+            references.insert(emissionTexture)
+        }
         if let displacementTexture = material.displacementTexture {
             references.insert(displacementTexture)
         }

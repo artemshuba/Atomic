@@ -335,6 +335,7 @@ public final class ModelIOSceneAssetLoader: AssetLoader {
         let roughnessTexture = materialTexture(material, semantic: .roughness, baseURL: baseURL, colorEncoding: .linear)
         let metallicTexture = materialTexture(material, semantic: .metallic, baseURL: baseURL, colorEncoding: .linear)
         let ambientOcclusionTexture = materialTexture(material, semantic: .ambientOcclusion, baseURL: baseURL, colorEncoding: .linear)
+        let emissionTexture = materialTexture(material, semantic: .emission, baseURL: baseURL, colorEncoding: .linear)
         let displacementTexture = materialTexture(material, semantic: .displacement, baseURL: baseURL, colorEncoding: .linear)
 
         if baseColorTexture != nil ||
@@ -343,6 +344,7 @@ public final class ModelIOSceneAssetLoader: AssetLoader {
             roughnessTexture != nil ||
             metallicTexture != nil ||
             ambientOcclusionTexture != nil ||
+            emissionTexture != nil ||
             displacementTexture != nil {
             return .textured(TextureMaterialDescriptor(
                 color: baseColor,
@@ -353,6 +355,7 @@ public final class ModelIOSceneAssetLoader: AssetLoader {
                 roughnessTexture: roughnessTexture,
                 metallicTexture: metallicTexture,
                 ambientOcclusionTexture: ambientOcclusionTexture,
+                emissionTexture: emissionTexture,
                 displacementTexture: displacementTexture,
                 lightingEnabled: true,
                 specularStrength: specular,

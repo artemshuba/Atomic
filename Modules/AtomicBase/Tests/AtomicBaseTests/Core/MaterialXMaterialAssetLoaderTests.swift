@@ -34,6 +34,8 @@ final class MaterialXMaterialAssetLoaderTests: XCTestCase {
         XCTAssertEqual(descriptor.ambientOcclusionTexture?.colorEncoding, .linear)
         XCTAssertEqual(descriptor.occlusionRoughnessMetallicTexture?.url, directory.appendingPathComponent("wood_ORM.png").standardizedFileURL)
         XCTAssertEqual(descriptor.occlusionRoughnessMetallicTexture?.colorEncoding, .linear)
+        XCTAssertEqual(descriptor.emissionTexture?.url, directory.appendingPathComponent("wood_Emission.png").standardizedFileURL)
+        XCTAssertEqual(descriptor.emissionTexture?.colorEncoding, .linear)
         XCTAssertEqual(descriptor.displacementTexture?.url, directory.appendingPathComponent("wood_Displacement.png").standardizedFileURL)
         XCTAssertEqual(descriptor.displacementTexture?.colorEncoding, .linear)
         XCTAssertEqual(descriptor.uvTransform.scale, Vector2(2, 3))
@@ -123,6 +125,10 @@ final class MaterialXMaterialAssetLoaderTests: XCTestCase {
           <input name="file" type="filename" value="wood_Displacement.png" colorspace="linear_texture"/>
         </tiledimage>
         <output name="Displacement_Map_out" type="float" nodename="Displacement_Map"/>
+        <tiledimage name="Emission_Map" type="color3">
+          <input name="file" type="filename" value="wood_Emission.png" colorspace="linear_texture"/>
+        </tiledimage>
+        <output name="Emission_Map_out" type="color3" nodename="Emission_Map"/>
       </nodegraph>
       <standard_surface name="Wood" type="surfaceshader">
         <input name="base_color" type="color3" nodegraph="Wood_NG" output="BaseColor_Map_out"/>
@@ -148,6 +154,7 @@ final class MaterialXMaterialAssetLoaderTests: XCTestCase {
         <input name="subsurface" type="float" value="0.25"/>
         <input name="subsurface_color" type="color3" value="0.8, 0.45, 0.35"/>
         <input name="subsurface_radius" type="float" value="0.12"/>
+        <input name="emission_color" type="color3" nodegraph="Wood_NG" output="Emission_Map_out"/>
         <input name="normal" type="vector3" nodegraph="Wood_NG" output="Normalmap_out"/>
         <input name="displacement" type="float" nodegraph="Wood_NG" output="Displacement_Map_out"/>
       </standard_surface>
