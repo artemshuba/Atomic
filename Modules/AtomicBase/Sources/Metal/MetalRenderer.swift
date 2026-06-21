@@ -600,28 +600,12 @@ public final class MetalRenderer: @MainActor Renderer {
 
         // Spot-light perspective shadows must be resolved and rendered *before* the frame uniforms
         // are built: each spot's view-projection is uploaded in FrameUniforms.spotShadowViewProj.
-        let spotShadowLights = resolveSpotShadowLights(from: submission)
-        spotShadowPass.render(submission: submission, lights: spotShadowLights,
-                              commandBuffer: cmd, resourceCache: resourceCache, stats: &frameStats)
-
-        if shadowFrame.isEnabled && shadowSettings.isEnabled {
-            shadowPass.render(
-                submission: submission,
-                shadowFrame: shadowFrame,
-                settings: shadowSettings,
-                commandBuffer: cmd,
-                resourceCache: resourceCache,
-                stats: &frameStats
-            )
-        }
-
-        // Point-light cube shadows (also sets pointShadowSlices for the forward pass).
-        let pointShadowLights = resolvePointShadowLights(from: submission)
-        pointShadowPass.render(submission: submission, lights: pointShadowLights,
-                               commandBuffer: cmd, resourceCache: resourceCache, stats: &frameStats)
-
-        updateShadowDiagnostics(submission: submission, shadowFrame: shadowFrame,
-                                pointLights: pointShadowLights, spotLights: spotShadowLights)
+        encodeShadows(
+            submission: submission,
+            shadowFrame: shadowFrame,
+            commandBuffer: cmd,
+            stats: &frameStats
+        )
         let forwardEnvironment = forwardEnvironmentBindings()
         let forwardShadows = forwardShadowBindings()
         let forwardOptions = forwardRenderOptions()
@@ -744,45 +728,17 @@ public final class MetalRenderer: @MainActor Renderer {
             return
         }
 
-        selectionOutlinePass.render(
-            settings: objectOutlines,
+        encodeEditorChrome(
             submission: submission,
             frameUniforms: frameU,
+            viewProjectionMatrix: viewProjectionMatrix,
             drawableTexture: drawable.texture,
             depthTexture: postForwardDepth,
             drawableSize: drawableSize,
+            frameSlot: frameSlot,
             commandBuffer: cmd,
-            resourceCache: resourceCache,
             stats: &frameStats
         )
-
-        selectionWirePass.render(
-            settings: objectOutlines,
-            submission: submission,
-            frameUniforms: frameU,
-            drawableTexture: drawable.texture,
-            depthTexture: postForwardDepth,
-            drawableSize: drawableSize,
-            commandBuffer: cmd
-        )
-
-        if let overlayEncoder = makeDrawableLoadRenderCommandEncoder(
-            drawableTexture: drawable.texture,
-            depthTexture: postForwardDepth,
-            commandBuffer: cmd
-        ) {
-            viewportOverlayPass.render(
-                settings: viewportOverlays,
-                frameUniforms: frameU,
-                viewProjectionMatrix: viewProjectionMatrix,
-                drawableSize: drawableSize,
-                frameSlot: frameSlot,
-                depthReadOnlyState: forwardPass.depthReadOnlyState,
-                depthAlwaysReadOnlyState: forwardPass.depthAlwaysReadOnlyState,
-                encoder: overlayEncoder
-            )
-            overlayEncoder.endEncoding()
-        }
 
         resourceCache.pruneMeshBufferCache(retaining: submission.activeMeshIDs)
         resourceCache.pruneTextureResourceCache(retaining: submission.activeTextureReferences, stats: &frameStats)
@@ -792,6 +748,97 @@ public final class MetalRenderer: @MainActor Renderer {
         frameStats.frameStatus = .rendered
         cmd.present(drawable)
         cmd.commit()
+    }
+
+    /// Shadow stage: spot (perspective), directional cascade, and point (cube) shadow maps. Must run
+    /// before the frame uniforms are built — each spot's view-projection is uploaded into
+    /// `FrameUniforms.spotShadowViewProj` — and it sets the point/spot slice tables the forward pass
+    /// reads. Writes the shadow-map textures owned by the shadow passes. Extracted as a discrete
+    /// stage so both the classic orchestration and the render-graph path drive it as one unit.
+    private func encodeShadows(
+        submission: SceneRenderSubmission,
+        shadowFrame: MetalShadowFrame,
+        commandBuffer: MTLCommandBuffer,
+        stats: inout RendererStats
+    ) {
+        let spotShadowLights = resolveSpotShadowLights(from: submission)
+        spotShadowPass.render(submission: submission, lights: spotShadowLights,
+                              commandBuffer: commandBuffer, resourceCache: resourceCache, stats: &stats)
+
+        if shadowFrame.isEnabled && shadowSettings.isEnabled {
+            shadowPass.render(
+                submission: submission,
+                shadowFrame: shadowFrame,
+                settings: shadowSettings,
+                commandBuffer: commandBuffer,
+                resourceCache: resourceCache,
+                stats: &stats
+            )
+        }
+
+        // Point-light cube shadows (also sets pointShadowSlices for the forward pass).
+        let pointShadowLights = resolvePointShadowLights(from: submission)
+        pointShadowPass.render(submission: submission, lights: pointShadowLights,
+                               commandBuffer: commandBuffer, resourceCache: resourceCache, stats: &stats)
+
+        updateShadowDiagnostics(submission: submission, shadowFrame: shadowFrame,
+                                pointLights: pointShadowLights, spotLights: spotShadowLights)
+    }
+
+    /// Editor-chrome composition stage: selection outline + selection wireframe + viewport overlays
+    /// (grid/gizmos), drawn over the resolved drawable. Reads the drawable colour and post-forward
+    /// depth, writes the drawable. Extracted as a discrete stage so both the classic orchestration
+    /// and the render-graph path can drive it as one unit.
+    private func encodeEditorChrome(
+        submission: SceneRenderSubmission,
+        frameUniforms: GPUFrameUniforms,
+        viewProjectionMatrix: Matrix4x4,
+        drawableTexture: MTLTexture,
+        depthTexture: MTLTexture?,
+        drawableSize: CGSize,
+        frameSlot: Int,
+        commandBuffer: MTLCommandBuffer,
+        stats: inout RendererStats
+    ) {
+        selectionOutlinePass.render(
+            settings: objectOutlines,
+            submission: submission,
+            frameUniforms: frameUniforms,
+            drawableTexture: drawableTexture,
+            depthTexture: depthTexture,
+            drawableSize: drawableSize,
+            commandBuffer: commandBuffer,
+            resourceCache: resourceCache,
+            stats: &stats
+        )
+
+        selectionWirePass.render(
+            settings: objectOutlines,
+            submission: submission,
+            frameUniforms: frameUniforms,
+            drawableTexture: drawableTexture,
+            depthTexture: depthTexture,
+            drawableSize: drawableSize,
+            commandBuffer: commandBuffer
+        )
+
+        if let overlayEncoder = makeDrawableLoadRenderCommandEncoder(
+            drawableTexture: drawableTexture,
+            depthTexture: depthTexture,
+            commandBuffer: commandBuffer
+        ) {
+            viewportOverlayPass.render(
+                settings: viewportOverlays,
+                frameUniforms: frameUniforms,
+                viewProjectionMatrix: viewProjectionMatrix,
+                drawableSize: drawableSize,
+                frameSlot: frameSlot,
+                depthReadOnlyState: forwardPass.depthReadOnlyState,
+                depthAlwaysReadOnlyState: forwardPass.depthAlwaysReadOnlyState,
+                encoder: overlayEncoder
+            )
+            overlayEncoder.endEncoding()
+        }
     }
 
     private func renderFirstHitPreview(
