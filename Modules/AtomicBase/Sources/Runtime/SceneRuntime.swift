@@ -85,6 +85,22 @@ public final class SceneRuntime {
         renderLoop.requestContinuousRendering(for: duration)
     }
 
+    /// Registers `observer` to be called once per render tick, after a frame has been produced (so
+    /// `renderer.stats` is current). Fires only when frames actually render — an idle on-demand
+    /// runtime produces no callbacks. Multiple observers are supported.
+    ///
+    /// - Returns: a subscription; the observer stays active until it is cancelled or deallocated.
+    ///   A game HUD can read `renderer.stats` here, or a host can drive a stats display without
+    ///   polling on a timer.
+    @discardableResult
+    public func addRenderObserver(_ observer: @escaping @MainActor () -> Void) -> EventSubscription {
+        // `frameRendered` is fired from `RenderLoop.tick`, which always runs on the main actor, so
+        // bridging the non-isolated event back to a `@MainActor` observer is safe.
+        renderLoop.frameRendered.addObserver { _ in
+            MainActor.assumeIsolated { observer() }
+        }
+    }
+
     /// Rebuilds the scene with `builder` and the current ``context``, then installs it.
     public func rebuildScene(using builder: SceneRuntimeBuilder) throws {
         let scene = try builder(context)

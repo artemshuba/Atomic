@@ -55,6 +55,10 @@ public final class RenderLoop {
     var renderRequestHandler: (@MainActor () -> Void)?
     var continuousRenderingRequestHandler: (@MainActor (TimeInterval) -> Void)?
 
+    /// Fires once per render tick, after the renderer has produced a frame (so `renderer.stats` is
+    /// current). Internal multicast; hosts subscribe via `SceneRuntime.addRenderObserver(_:)`.
+    let frameRendered = EventSource<Void>()
+
     /// Drawable regions covered by host chrome. Setting this re-frames the camera so
     /// content stays centered in the visible area (the content itself still renders
     /// edge-to-edge under the chrome). In the same pixel space as `drawableSize`.
@@ -130,6 +134,8 @@ public final class RenderLoop {
         if renderer.hasPendingRenderResources || renderer.wantsContinuousRendering {
             requestContinuousRendering(for: RenderLoop.defaultContinuousRenderDuration)
         }
+
+        frameRendered.send()
     }
 
     /// Re-applies aspect + safe-area framing to every camera the loop may render through.

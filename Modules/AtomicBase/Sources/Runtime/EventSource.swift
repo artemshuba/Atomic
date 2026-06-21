@@ -63,9 +63,13 @@ extension EventSource where Value == Void {
     }
 }
 
-/// A cancellable handle for an ``EventSource`` observer. Removes the observer on ``cancel()`` or when
-/// deallocated. Thread-safe and idempotent.
-final class EventSubscription: @unchecked Sendable {
+/// A cancellable handle for an observer registered through a host subscription API (e.g.
+/// ``SceneRuntime/addRenderObserver(_:)``). Removes the observer on ``cancel()`` or when
+/// deallocated, so hold onto it for as long as the observer should stay active. Thread-safe and
+/// idempotent.
+///
+/// This is the only public part of the otherwise-internal `EventSource` machinery.
+public final class EventSubscription: @unchecked Sendable {
     private let lock = NSLock()
     private var onCancel: (() -> Void)?
 
@@ -74,7 +78,7 @@ final class EventSubscription: @unchecked Sendable {
     }
 
     /// Removes the observer. Idempotent; subsequent calls do nothing.
-    func cancel() {
+    public func cancel() {
         lock.lock()
         let callback = onCancel
         onCancel = nil
