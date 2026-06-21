@@ -945,6 +945,10 @@ public protocol Renderer: AnyObject {
     var collectsDetailedStats: Bool { get set }
     /// The latest per-frame diagnostics (see ``RendererStats``).
     var stats: RendererStats { get }
+    /// Experimental A/B toggle: route the realtime raster colour pipeline through the render-graph
+    /// backend instead of the classic inline sequence. A default (off, no-op) is provided, so only
+    /// backends that implement a graph path need to override it.
+    var useRenderGraph: Bool { get set }
 
     /// Binds the renderer to a Metal view and creates view-dependent resources.
     func attachTo(view: MTKView) throws
@@ -975,6 +979,13 @@ public protocol Renderer: AnyObject {
 public extension Renderer {
     func renderImage(scene: Scene, camera: Node, size: CGSize, supersampleFactor: Int) -> RenderedImage? {
         nil
+    }
+
+    /// Default: no graph backend. Backends that implement one (e.g. `MetalRenderer`) override this
+    /// with a stored property.
+    var useRenderGraph: Bool {
+        get { false }
+        set { }
     }
 }
 
