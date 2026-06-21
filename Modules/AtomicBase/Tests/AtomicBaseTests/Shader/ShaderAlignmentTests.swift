@@ -320,8 +320,21 @@ final class ShaderAlignmentTests: XCTestCase {
         XCTAssertTrue(source.contains("frame.fogParams"))
         XCTAssertTrue(source.contains("frame.fogColorAndDensity"))
         // Fog wraps the shaded radiance, and the tone-map transform runs on the fogged result.
-        XCTAssertTrue(source.contains("apply_fog(litColor + explicitEmission, in.worldPos, frame)"))
+        XCTAssertTrue(source.contains("shaded = apply_fog(shaded, in.worldPos, frame)"))
         XCTAssertTrue(source.contains("apply_view_transform(shaded, frame)"))
+    }
+
+    func testForwardShaderAppliesVolumetricsBeforeAtmosphericFog() throws {
+        let sourceURL = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .appendingPathComponent("../../../Sources/Metal/Shaders.metal")
+            .standardizedFileURL
+        let source = try String(contentsOf: sourceURL, encoding: .utf8)
+
+        XCTAssertTrue(source.contains("static float3 apply_volumetric_medium("))
+        XCTAssertTrue(source.contains("frame.volumetricParams"))
+        XCTAssertTrue(source.contains("light.volumetricData.x"))
+        XCTAssertTrue(source.contains("shaded = apply_fog(shaded, in.worldPos, frame)"))
     }
 
     func testRasterPostAppliesColorGradeAfterBloomComposite() throws {
@@ -378,8 +391,8 @@ final class ShaderAlignmentTests: XCTestCase {
     }
 
     func testRasterFrameUniformsAlignment() {
-        XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.size, 816)
-        XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.stride, 816)
+        XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.size, 864)
+        XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.stride, 864)
         XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.alignment, 16)
 
         XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.offset(of: \.viewProj), 0)
@@ -406,6 +419,9 @@ final class ShaderAlignmentTests: XCTestCase {
         XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.offset(of: \.forwardTileOptions), 768)
         XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.offset(of: \.fogColorAndDensity), 784)
         XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.offset(of: \.fogParams), 800)
+        XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.offset(of: \.volumetricParams), 816)
+        XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.offset(of: \.volumetricAmbient), 832)
+        XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.offset(of: \.volumetricOptions), 848)
 
         // The mirror must stay byte-identical to the real GPU struct for this test to mean anything.
         XCTAssertEqual(MemoryLayout<GPUFrameUniforms>.stride, MemoryLayout<RasterFrameUniformsLayout>.stride)
@@ -458,8 +474,8 @@ final class ShaderAlignmentTests: XCTestCase {
         XCTAssertEqual(MemoryLayout<GPURealisticPreviewBVHNode>.offset(of: \.boundsMax), 16)
         XCTAssertEqual(MemoryLayout<GPURealisticPreviewBVHNode>.offset(of: \.data), 32)
 
-        XCTAssertEqual(MemoryLayout<GPURealisticPreviewUniforms>.size, 272)
-        XCTAssertEqual(MemoryLayout<GPURealisticPreviewUniforms>.stride, 272)
+        XCTAssertEqual(MemoryLayout<GPURealisticPreviewUniforms>.size, 320)
+        XCTAssertEqual(MemoryLayout<GPURealisticPreviewUniforms>.stride, 320)
         XCTAssertEqual(MemoryLayout<GPURealisticPreviewUniforms>.alignment, 16)
         XCTAssertEqual(MemoryLayout<GPURealisticPreviewUniforms>.offset(of: \.cameraPosition), 0)
         XCTAssertEqual(MemoryLayout<GPURealisticPreviewUniforms>.offset(of: \.cameraForward), 16)
@@ -475,11 +491,14 @@ final class ShaderAlignmentTests: XCTestCase {
         XCTAssertEqual(MemoryLayout<GPURealisticPreviewUniforms>.offset(of: \.acceleration), 176)
         XCTAssertEqual(MemoryLayout<GPURealisticPreviewUniforms>.offset(of: \.accumulation), 192)
         XCTAssertEqual(MemoryLayout<GPURealisticPreviewUniforms>.offset(of: \.viewProjection), 208)
+        XCTAssertEqual(MemoryLayout<GPURealisticPreviewUniforms>.offset(of: \.volumetricParams), 272)
+        XCTAssertEqual(MemoryLayout<GPURealisticPreviewUniforms>.offset(of: \.volumetricAmbient), 288)
+        XCTAssertEqual(MemoryLayout<GPURealisticPreviewUniforms>.offset(of: \.volumetricOptions), 304)
     }
 
     func testSceneLightShaderLayout() {
-        XCTAssertEqual(MemoryLayout<SceneLightLayout>.size, 64)
-        XCTAssertEqual(MemoryLayout<SceneLightLayout>.stride, 64)
+        XCTAssertEqual(MemoryLayout<SceneLightLayout>.size, 80)
+        XCTAssertEqual(MemoryLayout<SceneLightLayout>.stride, 80)
         XCTAssertEqual(MemoryLayout<SceneLightLayout>.alignment, 16)
         // The mirror must stay byte-identical to the GPULight the renderer uploads.
         XCTAssertEqual(MemoryLayout<GPULight>.stride, MemoryLayout<SceneLightLayout>.stride)
@@ -511,6 +530,9 @@ private struct RasterFrameUniformsLayout {
     var forwardTileOptions: SIMD4<Float>
     var fogColorAndDensity: SIMD4<Float>
     var fogParams: SIMD4<Float>
+    var volumetricParams: SIMD4<Float>
+    var volumetricAmbient: SIMD4<Float>
+    var volumetricOptions: SIMD4<Float>
 }
 
 private struct RasterDrawUniformsLayout {
@@ -523,4 +545,5 @@ private struct SceneLightLayout {
     var directionAndRange: SIMD4<Float>
     var colorAndIntensity: SIMD4<Float>
     var shadowData: SIMD4<Float>
+    var volumetricData: SIMD4<Float>
 }

@@ -76,6 +76,23 @@ final class SceneRenderCollectorTests: XCTestCase {
     }
 
     @MainActor
+    func testCollectsVolumetricParticipationFromLightComponents() throws {
+        let scene = Scene()
+        let cameraNode = scene.addCamera(position: Vector3(0, 0, 5), lookAt: Vector3(0, 0, 0))
+        let camera = try XCTUnwrap(cameraNode.getComponent(CameraComponent.self))
+
+        scene.addLight(name: "Volume Light", type: .point, participatesInVolumetrics: true, position: Vector3(-1, 0, 0))
+        scene.addLight(name: "Direct Only", type: .point, participatesInVolumetrics: false, position: Vector3(1, 0, 0))
+
+        let submission = SceneRenderCollector().collect(scene: scene, camera: camera)
+        let volumeLight = try XCTUnwrap(submission.lights.first { $0.position == Vector3(-1, 0, 0) })
+        let directOnly = try XCTUnwrap(submission.lights.first { $0.position == Vector3(1, 0, 0) })
+
+        XCTAssertTrue(volumeLight.participatesInVolumetrics)
+        XCTAssertFalse(directOnly.participatesInVolumetrics)
+    }
+
+    @MainActor
     func testNonCastingMeshesReceiveButAreExcludedFromShadowCasters() throws {
         let scene = Scene()
         let cameraNode = scene.addCamera(position: Vector3(0, 0, 5), lookAt: Vector3(0, 0, 0), fov: 90, far: 20)

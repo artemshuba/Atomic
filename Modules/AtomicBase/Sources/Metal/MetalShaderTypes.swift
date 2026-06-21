@@ -41,6 +41,12 @@ struct GPUFrameUniforms {
     var fogColorAndDensity: SIMD4<Float>
     /// x = fog enabled (0/1), y = start distance, z = max opacity, w = reserved.
     var fogParams: SIMD4<Float>
+    /// x = volumetrics enabled, y = scattering, z = absorption, w = anisotropy.
+    var volumetricParams: SIMD4<Float>
+    /// rgb = ambient in-scatter color, w = ambient intensity.
+    var volumetricAmbient: SIMD4<Float>
+    /// x = max distance, y = sample count, z = height falloff, w = height.
+    var volumetricOptions: SIMD4<Float>
 }
 
 /// Uniforms for the raster post pass (`f_raster_bloom_composite`). Carries the color-grade controls
@@ -205,6 +211,12 @@ struct GPURealisticPreviewUniforms {
     var accumulation: SIMD4<UInt32>
     /// View-projection matrix for exporting RT hit distances into a raster depth target.
     var viewProjection: simd_float4x4
+    /// x = volumetrics enabled, y = scattering, z = absorption, w = anisotropy.
+    var volumetricParams: SIMD4<Float>
+    /// rgb = ambient in-scatter color, w = ambient intensity.
+    var volumetricAmbient: SIMD4<Float>
+    /// x = max distance, y = sample count, z = height falloff, w = height.
+    var volumetricOptions: SIMD4<Float>
 }
 
 struct GPUSelectionWireVertex {
@@ -220,12 +232,15 @@ struct GPULight {
     /// (-1 = none), z = cos(inner cone half-angle), w = cos(outer cone half-angle). z/w are only
     /// meaningful for spot lights.
     var shadowData: SIMD4<Float>
+    /// x = participates in renderer volumetrics (0/1), yzw = reserved.
+    var volumetricData: SIMD4<Float>
 
     static let empty = GPULight(
         positionAndType: SIMD4<Float>(0, 0, 0, 0),
         directionAndRange: SIMD4<Float>(0, -1, 0, 1),
         colorAndIntensity: SIMD4<Float>(0, 0, 0, 0),
-        shadowData: SIMD4<Float>(-1, -1, 1, 1)
+        shadowData: SIMD4<Float>(-1, -1, 1, 1),
+        volumetricData: .zero
     )
 }
 

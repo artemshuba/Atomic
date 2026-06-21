@@ -595,7 +595,10 @@ final class MetalRealisticPreviewPass {
                 0,
                 0
             ),
-            viewProjection: camera.viewProjectionMatrix.metalSIMD
+            viewProjection: camera.viewProjectionMatrix.metalSIMD,
+            volumetricParams: snapshot.volumetric.gpuParams,
+            volumetricAmbient: snapshot.volumetric.gpuAmbient,
+            volumetricOptions: snapshot.volumetric.gpuOptions
         )
     }
 
@@ -800,7 +803,8 @@ final class MetalRealisticPreviewPass {
                     light.sourceRadius,
                     cos(light.innerConeAngle),
                     cos(light.outerConeAngle)
-                )
+                ),
+                volumetricData: SIMD4<Float>(light.participatesInVolumetrics ? 1 : 0, 0, 0, 0)
             )
         }
         return result

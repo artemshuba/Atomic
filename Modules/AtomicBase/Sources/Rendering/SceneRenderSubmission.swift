@@ -154,6 +154,8 @@ public struct RenderLight: Sendable, Equatable {
     public var range: Float
     public var sourceRadius: Float
     public var castsShadows: Bool
+    /// Whether this light contributes to participating media when renderer volumetrics are enabled.
+    public var participatesInVolumetrics: Bool
     /// Spot cone half-angles in radians (only meaningful for `.spot`).
     public var innerConeAngle: Float
     public var outerConeAngle: Float
@@ -167,6 +169,7 @@ public struct RenderLight: Sendable, Equatable {
         range: Float,
         sourceRadius: Float = LightComponent.defaultSourceRadius,
         castsShadows: Bool = false,
+        participatesInVolumetrics: Bool = true,
         innerConeAngle: Float = LightComponent.defaultInnerConeAngle,
         outerConeAngle: Float = LightComponent.defaultOuterConeAngle
     ) {
@@ -178,6 +181,7 @@ public struct RenderLight: Sendable, Equatable {
         self.range = range
         self.sourceRadius = max(0, sourceRadius)
         self.castsShadows = castsShadows
+        self.participatesInVolumetrics = participatesInVolumetrics
         self.innerConeAngle = innerConeAngle
         self.outerConeAngle = outerConeAngle
     }
@@ -431,6 +435,7 @@ public final class SceneRenderCollector {
                 range: lightComponent.range,
                 sourceRadius: lightComponent.sourceRadius,
                 castsShadows: lightComponent.castsShadows,
+                participatesInVolumetrics: lightComponent.participatesInVolumetrics,
                 innerConeAngle: lightComponent.innerConeAngle,
                 outerConeAngle: lightComponent.outerConeAngle
             ))

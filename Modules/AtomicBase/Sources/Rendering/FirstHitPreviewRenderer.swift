@@ -214,13 +214,27 @@ public struct FirstHitPreviewRenderer: Sendable {
                         pixelIndex: pixelIndex,
                         traversalScratch: &traversalScratch
                     )
-                    color = shaded.color
+                    color = applyVolumetricMedium(
+                        shaded.color,
+                        ray: ray,
+                        hitDistance: hit.distance,
+                        snapshot: snapshot,
+                        sampleIndex: 0,
+                        pixelIndex: pixelIndex
+                    )
                     attributes[pixelIndex] = FirstHitPreviewPixelAttributes(
                         normal: shaded.normal,
                         hitDistance: hit.distance
                     )
                 } else {
-                    color = backgroundColor(direction: ray.direction, environment: snapshot.environment)
+                    color = applyVolumetricMedium(
+                        backgroundColor(direction: ray.direction, environment: snapshot.environment),
+                        ray: ray,
+                        hitDistance: nil,
+                        snapshot: snapshot,
+                        sampleIndex: 0,
+                        pixelIndex: pixelIndex
+                    )
                 }
                 write(
                     color: applyViewTransform(
@@ -442,13 +456,27 @@ public struct FirstHitPreviewRenderer: Sendable {
                         pixelIndex: pixelIndex,
                         traversalScratch: &traversalScratch
                     )
-                    colors.append(shaded.color)
+                    colors.append(applyVolumetricMedium(
+                        shaded.color,
+                        ray: ray,
+                        hitDistance: hit.distance,
+                        snapshot: snapshot,
+                        sampleIndex: sampleIndex,
+                        pixelIndex: pixelIndex
+                    ))
                     attributes.append(FirstHitPreviewPixelAttributes(
                         normal: shaded.normal,
                         hitDistance: hit.distance
                     ))
                 } else {
-                    colors.append(backgroundColor(direction: ray.direction, environment: snapshot.environment))
+                    colors.append(applyVolumetricMedium(
+                        backgroundColor(direction: ray.direction, environment: snapshot.environment),
+                        ray: ray,
+                        hitDistance: nil,
+                        snapshot: snapshot,
+                        sampleIndex: sampleIndex,
+                        pixelIndex: pixelIndex
+                    ))
                     attributes.append(.miss)
                 }
             }
@@ -612,6 +640,136 @@ public struct FirstHitPreviewRenderer: Sendable {
         )
         color = color + material.emission
         return (color, material.normal.normalized())
+    }
+
+    private func applyVolumetricMedium(
+        _ linearColor: Vector3,
+        ray: Ray,
+        hitDistance: Float?,
+        snapshot: SceneRenderSnapshot,
+        sampleIndex: Int,
+        pixelIndex: Int
+    ) -> Vector3 {
+        let volumetric = snapshot.volumetric.sanitized()
+        guard volumetric.isEnabled else { return linearColor }
+
+        let maxDistance = max(volumetric.maxDistance, 0.001)
+        let marchDistance = min(hitDistance ?? maxDistance, maxDistance)
+        let sampleCount = max(1, min(32, volumetric.sampleCount))
+        let stepLength = marchDistance / Float(sampleCount)
+        let scattering = max(volumetric.scattering, 0)
+        let absorption = max(volumetric.absorption, 0)
+        let extinction = scattering + absorption
+        guard extinction > 0, stepLength > 0 else { return linearColor }
+
+        let rayDirection = ray.direction.normalized()
+        let ambientScatter = clampedNonNegative(volumetric.ambientColor) * max(volumetric.ambientIntensity, 0)
+        var opticalDepth: Float = 0
+        var inScatter = Vector3.zero
+
+        for sample in 0..<sampleCount {
+            let travel = (Float(sample) + 0.5) * stepLength
+            let position = ray.origin + rayDirection * travel
+            let density = volumetricDensity(at: position, settings: volumetric)
+            guard density > 0.00001 else { continue }
+
+            let transmittance = exp(-extinction * opticalDepth)
+            var source = ambientScatter
+            for light in snapshot.lights {
+                source = source + volumetricLightRadiance(
+                    light: light,
+                    samplePosition: position,
+                    rayDirection: rayDirection,
+                    settings: volumetric,
+                    sampleIndex: sampleIndex,
+                    pixelIndex: pixelIndex
+                )
+            }
+
+            inScatter = inScatter + source * (scattering * density * transmittance * stepLength)
+            opticalDepth += density * stepLength
+        }
+
+        let surfaceTransmittance = exp(-extinction * opticalDepth)
+        return linearColor * surfaceTransmittance + inScatter
+    }
+
+    private func volumetricDensity(at position: Vector3, settings: RendererVolumetricSettings) -> Float {
+        guard settings.heightFalloff > 0 else { return 1 }
+        let altitude = max(position.y - settings.height, 0)
+        return exp(-altitude * settings.heightFalloff)
+    }
+
+    private func volumetricLightRadiance(
+        light: RenderLight,
+        samplePosition: Vector3,
+        rayDirection: Vector3,
+        settings: RendererVolumetricSettings,
+        sampleIndex: Int,
+        pixelIndex: Int
+    ) -> Vector3 {
+        guard light.participatesInVolumetrics, light.intensity > 0 else { return .zero }
+
+        let lightDirection: Vector3
+        var attenuation: Float = 1
+        switch light.type {
+        case .directional:
+            lightDirection = sampledDirectionalLightDirection(
+                baseDirection: (-light.direction).normalized(),
+                sampleIndex: sampleIndex,
+                pixelIndex: pixelIndex
+            )
+        case .point, .spot:
+            let centerToLight = light.position - samplePosition
+            let centerDistance = centerToLight.length()
+            guard centerDistance > 0.0001 else { return .zero }
+
+            let centerDirection = centerToLight / centerDistance
+            let sampledPosition = sampledLocalLightPosition(
+                lightPosition: light.position,
+                directionToLight: centerDirection,
+                sourceRadius: light.sourceRadius,
+                sampleIndex: sampleIndex,
+                pixelIndex: pixelIndex
+            )
+            let toLight = sampledPosition - samplePosition
+            let distanceToLight = toLight.length()
+            guard distanceToLight > 0.0001 else { return .zero }
+
+            lightDirection = toLight / distanceToLight
+            let range = max(light.range, 0.0001)
+            let normalizedDistance = min(max(distanceToLight / range, 0), 1)
+            attenuation = (1 - normalizedDistance) * (1 - normalizedDistance)
+
+            if light.type == .spot {
+                let spotAxis = light.direction.normalized()
+                let outerConeAngle = max(light.outerConeAngle, 0)
+                let innerConeAngle = min(max(light.innerConeAngle, 0), outerConeAngle)
+                let cosAngle = Vector3.dot(spotAxis, -lightDirection)
+                attenuation *= smoothstep(
+                    edge0: cos(outerConeAngle),
+                    edge1: cos(innerConeAngle),
+                    value: cosAngle
+                )
+            }
+
+        case .ambient:
+            return .zero
+        }
+
+        guard attenuation > 0 else { return .zero }
+        let phase = henyeyGreensteinPhase(
+            cosTheta: Vector3.dot(lightDirection, -rayDirection),
+            anisotropy: settings.anisotropy
+        )
+        return clampedNonNegative(light.color) * (light.intensity * attenuation * phase)
+    }
+
+    private func henyeyGreensteinPhase(cosTheta: Float, anisotropy: Float) -> Float {
+        let g = min(max(anisotropy, -0.95), 0.95)
+        let gSquared = g * g
+        let denominator = max(1 + gSquared - 2 * g * min(max(cosTheta, -1), 1), 0.001)
+        return (1 - gSquared) / max(4 * Float.pi * pow(denominator, 1.5), 0.0001)
     }
 
     private func directLighting(

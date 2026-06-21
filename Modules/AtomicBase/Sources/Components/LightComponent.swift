@@ -38,6 +38,10 @@ public class LightComponent: Component {
     /// that opt in are given a shadow map (directional → cascaded map, point → cube map,
     /// spot → single perspective map).
     public var castsShadows: Bool
+    /// Whether this light contributes to renderer-level participating media when volumetrics are
+    /// enabled. Default `true` keeps direct lights visible in fog/light shafts; ambient lights are
+    /// ignored by volumetric light injection regardless of this flag.
+    public var participatesInVolumetrics: Bool
     /// Spot cone half-angles in radians (ignored by other light types). Full intensity inside
     /// `innerConeAngle`, smoothly fading to zero at `outerConeAngle`. The light points along the
     /// node's forward axis. `outerConeAngle` also sets the spot shadow map's field of view.
@@ -57,6 +61,7 @@ public class LightComponent: Component {
                 range: Float = 10.0,
                 sourceRadius: Float = LightComponent.defaultSourceRadius,
                 castsShadows: Bool = false,
+                participatesInVolumetrics: Bool = true,
                 innerConeAngle: Float = LightComponent.defaultInnerConeAngle,
                 outerConeAngle: Float = LightComponent.defaultOuterConeAngle) {
         self.type = type
@@ -65,6 +70,7 @@ public class LightComponent: Component {
         self.range = range
         self.sourceRadius = max(0, sourceRadius)
         self.castsShadows = castsShadows
+        self.participatesInVolumetrics = participatesInVolumetrics
         self.innerConeAngle = innerConeAngle
         self.outerConeAngle = outerConeAngle
     }

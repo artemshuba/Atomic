@@ -919,7 +919,10 @@ final class MetalRealisticPreviewPassTests: XCTestCase {
             viewOptions: .zero,
             acceleration: .zero,
             accumulation: .zero,
-            viewProjection: matrix_identity_float4x4
+            viewProjection: matrix_identity_float4x4,
+            volumetricParams: .zero,
+            volumetricAmbient: .zero,
+            volumetricOptions: .zero
         )
 
         let descriptor = MTLRenderPassDescriptor()

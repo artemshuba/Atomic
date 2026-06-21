@@ -30,6 +30,7 @@ final class MetalForwardRenderPass {
         var exposure: Float
         var toneMappingMode: RendererToneMappingMode
         var fog: RendererFogSettings
+        var volumetric: RendererVolumetricSettings
         var shadowSettings: RendererShadowSettings
         var viewportGrid: RendererViewportGridSettings?
         var isWireframeModeEnabled: Bool
@@ -242,7 +243,10 @@ final class MetalForwardRenderPass {
             ),
             forwardTileOptions: .zero,
             fogColorAndDensity: options.fog.gpuColorAndDensity,
-            fogParams: options.fog.gpuParams
+            fogParams: options.fog.gpuParams,
+            volumetricParams: options.volumetric.gpuParams,
+            volumetricAmbient: options.volumetric.gpuAmbient,
+            volumetricOptions: options.volumetric.gpuOptions
         )
     }
 
@@ -937,7 +941,8 @@ final class MetalForwardRenderPass {
             positionAndType: SIMD4<Float>(light.position.x, light.position.y, light.position.z, type),
             directionAndRange: SIMD4<Float>(light.direction.x, light.direction.y, light.direction.z, max(light.range, 0.001)),
             colorAndIntensity: SIMD4<Float>(light.color.x, light.color.y, light.color.z, light.intensity),
-            shadowData: SIMD4<Float>(Float(pointShadowSlice), Float(spotShadowSlice), cosInner, cosOuter)
+            shadowData: SIMD4<Float>(Float(pointShadowSlice), Float(spotShadowSlice), cosInner, cosOuter),
+            volumetricData: SIMD4<Float>(light.participatesInVolumetrics ? 1 : 0, 0, 0, 0)
         )
     }
 

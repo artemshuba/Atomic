@@ -92,6 +92,93 @@ extension RendererFogSettings {
     }
 }
 
+/// Participating-media controls for volumetric haze and single-scattered light. Unlike
+/// ``RendererFogSettings``, this models light traveling through a medium: radiance is attenuated by
+/// extinction and participating lights can add in-scattered energy along the camera ray.
+///
+/// The default is disabled and preserves current output. The first implementation is a lightweight
+/// single-scattering raymarch; the public contract is intentionally renderer-level so a later froxel
+/// or path-traced implementation can replace the internals without changing host code.
+public struct RendererVolumetricSettings: Equatable, Sendable {
+    /// Whether the participating medium is evaluated.
+    public var isEnabled: Bool
+    /// Scattering coefficient/density. Higher values thicken shafts and haze. Clamped non-negative.
+    public var scattering: Float
+    /// Absorption coefficient. Together with scattering this forms extinction. Clamped non-negative.
+    public var absorption: Float
+    /// Henyey-Greenstein phase asymmetry in `[-0.95, 0.95]`; positive values favor forward scatter.
+    public var anisotropy: Float
+    /// Constant ambient in-scatter color used for sky/fill contribution when the medium is lit.
+    public var ambientColor: Vector3
+    /// Multiplier for ``ambientColor``.
+    public var ambientIntensity: Float
+    /// Maximum world-space distance through the medium. Clamped to a small positive value.
+    public var maxDistance: Float
+    /// Raymarch sample count. Higher values reduce banding at increased cost. Clamped to `1...32`.
+    public var sampleCount: Int
+    /// Optional exponential height falloff. `0` disables height shaping; positive values make density
+    /// decrease above ``height``.
+    public var heightFalloff: Float
+    /// Reference world-space height for ``heightFalloff``.
+    public var height: Float
+
+    public init(
+        isEnabled: Bool = false,
+        scattering: Float = 0.03,
+        absorption: Float = 0,
+        anisotropy: Float = 0,
+        ambientColor: Vector3 = Vector3(0.6, 0.65, 0.7),
+        ambientIntensity: Float = 0.2,
+        maxDistance: Float = 60,
+        sampleCount: Int = 8,
+        heightFalloff: Float = 0,
+        height: Float = 0
+    ) {
+        self.isEnabled = isEnabled
+        self.scattering = max(0, scattering)
+        self.absorption = max(0, absorption)
+        self.anisotropy = max(-0.95, min(0.95, anisotropy))
+        self.ambientColor = ambientColor
+        self.ambientIntensity = max(0, ambientIntensity)
+        self.maxDistance = max(0.001, maxDistance)
+        self.sampleCount = max(1, min(32, sampleCount))
+        self.heightFalloff = max(0, heightFalloff)
+        self.height = height
+    }
+
+    public func sanitized() -> RendererVolumetricSettings {
+        RendererVolumetricSettings(
+            isEnabled: isEnabled,
+            scattering: scattering,
+            absorption: absorption,
+            anisotropy: anisotropy,
+            ambientColor: ambientColor,
+            ambientIntensity: ambientIntensity,
+            maxDistance: maxDistance,
+            sampleCount: sampleCount,
+            heightFalloff: heightFalloff,
+            height: height
+        )
+    }
+}
+
+extension RendererVolumetricSettings {
+    /// `FrameUniforms.volumetricParams`: x=enabled, y=scattering, z=absorption, w=anisotropy.
+    var gpuParams: SIMD4<Float> {
+        SIMD4<Float>(isEnabled ? 1 : 0, scattering, absorption, anisotropy)
+    }
+
+    /// `FrameUniforms.volumetricAmbient`: rgb=linear ambient in-scatter, w=intensity.
+    var gpuAmbient: SIMD4<Float> {
+        SIMD4<Float>(ambientColor.x, ambientColor.y, ambientColor.z, ambientIntensity)
+    }
+
+    /// `FrameUniforms.volumetricOptions`: x=max distance, y=sample count, z=height falloff, w=height.
+    var gpuOptions: SIMD4<Float> {
+        SIMD4<Float>(maxDistance, Float(sampleCount), heightFalloff, height)
+    }
+}
+
 /// Final-image color grading for the realtime raster path, applied in the post pass after the bloom
 /// composite and tone mapping. Order of operations: tint multiply → contrast about mid-gray →
 /// saturation → lift, then clamp to `0...1`. Like bloom, grading runs only in the live raster path,
@@ -572,6 +659,8 @@ public struct RenderConfiguration {
     public var shadowSettings: RendererShadowSettings
     /// Atmospheric distance fog applied in the forward pass. Default disabled.
     public var fog: RendererFogSettings
+    /// Participating media / volumetric light scattering. Default disabled.
+    public var volumetric: RendererVolumetricSettings
     /// Final-image color grading applied in the raster post pass. Default identity/disabled.
     public var colorGrading: RendererColorGradeSettings
     /// Live raster screen-space ambient occlusion. Default disabled.
@@ -591,6 +680,7 @@ public struct RenderConfiguration {
         toneMappingMode: RendererToneMappingMode = .none,
         shadowSettings: RendererShadowSettings = RendererShadowSettings(),
         fog: RendererFogSettings = RendererFogSettings(),
+        volumetric: RendererVolumetricSettings = RendererVolumetricSettings(),
         colorGrading: RendererColorGradeSettings = RendererColorGradeSettings(),
         ambientOcclusion: RendererAmbientOcclusionSettings = RendererAmbientOcclusionSettings()
     ) {
@@ -612,6 +702,7 @@ public struct RenderConfiguration {
             self.shadowSettings = shadowSettings.sanitized()
         }
         self.fog = fog.sanitized()
+        self.volumetric = volumetric.sanitized()
         self.colorGrading = colorGrading.sanitized()
         self.ambientOcclusion = ambientOcclusion.sanitized()
     }
@@ -923,6 +1014,7 @@ public protocol Renderer: AnyObject {
     var exposure: Float { get set }
     var toneMappingMode: RendererToneMappingMode { get set }
     var shadowSettings: RendererShadowSettings { get set }
+    var volumetric: RendererVolumetricSettings { get set }
     var viewportGrid: RendererViewportGridSettings? { get set }
     var viewportOverlays: RendererViewportOverlaySettings? { get set }
     var objectOutlines: RendererObjectOutlineSettings? { get set }
@@ -1035,6 +1127,11 @@ public extension Renderer {
 
     var shadowSettings: RendererShadowSettings {
         get { RendererShadowSettings(isEnabled: false) }
+        set {}
+    }
+
+    var volumetric: RendererVolumetricSettings {
+        get { RendererVolumetricSettings() }
         set {}
     }
 

@@ -315,7 +315,10 @@ final class MetalRealisticPreviewCoordinator {
             viewOptions: .zero,
             acceleration: .zero,
             accumulation: SIMD4<UInt32>(UInt32(max(frame.sampleCount - 1, 0)), 0, 0, 0),
-            viewProjection: camera.viewProjectionMatrix.metalSIMD
+            viewProjection: camera.viewProjectionMatrix.metalSIMD,
+            volumetricParams: .zero,
+            volumetricAmbient: .zero,
+            volumetricOptions: .zero
         )
     }
 

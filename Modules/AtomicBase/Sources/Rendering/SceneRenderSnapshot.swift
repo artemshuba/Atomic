@@ -12,13 +12,18 @@ public struct SceneRenderSnapshot: Sendable {
     public let lights: [RenderLight]
     public let environment: SceneEnvironment
     public let ambientLight: Vector3
+    public let volumetric: RendererVolumetricSettings
     public let visitedNodeCount: Int
     public let culledMeshCount: Int
     public let sceneVertexCount: Int
     public let sceneTriangleCount: Int
 
     @MainActor
-    public init(submission: SceneRenderSubmission, camera: CameraComponent) {
+    public init(
+        submission: SceneRenderSubmission,
+        camera: CameraComponent,
+        volumetric: RendererVolumetricSettings = RendererVolumetricSettings()
+    ) {
         self.camera = RenderCameraSnapshot(camera: camera)
         self.items = submission.sceneItems.map(RenderGeometrySnapshot.init(item:))
         self.visibleItems = submission.renderItems.map(RenderGeometrySnapshot.init(item:))
@@ -26,6 +31,7 @@ public struct SceneRenderSnapshot: Sendable {
         self.lights = submission.lights
         self.environment = submission.environment
         self.ambientLight = submission.ambientLight
+        self.volumetric = volumetric.sanitized()
         self.visitedNodeCount = submission.visitedNodeCount
         self.culledMeshCount = submission.culledMeshCount
         self.sceneVertexCount = submission.sceneVertexCount
@@ -36,9 +42,14 @@ public struct SceneRenderSnapshot: Sendable {
     public static func make(
         scene: Scene,
         camera: CameraComponent,
-        collector: SceneRenderCollector = SceneRenderCollector()
+        collector: SceneRenderCollector = SceneRenderCollector(),
+        volumetric: RendererVolumetricSettings = RendererVolumetricSettings()
     ) -> SceneRenderSnapshot {
-        SceneRenderSnapshot(submission: collector.collect(scene: scene, camera: camera), camera: camera)
+        SceneRenderSnapshot(
+            submission: collector.collect(scene: scene, camera: camera),
+            camera: camera,
+            volumetric: volumetric
+        )
     }
 }
 

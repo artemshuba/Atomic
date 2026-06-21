@@ -64,6 +64,7 @@ struct SceneLight {
     float4 colorAndIntensity;   // rgb=color, w=intensity
     float4 shadowData;          // x=point cube slice (-1=none), y=spot map slice (-1=none),
                                 // z=cos(inner cone), w=cos(outer cone)
+    float4 volumetricData;      // x=participates in volumetrics (0/1), yzw=reserved
 };
 
 constant uint debugViewAlbedo = 1;
@@ -150,6 +151,175 @@ float3 apply_fog(float3 linearColor, float3 worldPos, constant FrameUniforms& fr
     float scaled = max(distance - startDistance, 0.0) * density;
     float fogFactor = min(1.0 - exp(-scaled * scaled), maxOpacity);
     return mix(linearColor, frame.fogColorAndDensity.rgb, fogFactor);
+}
+
+static float volumetric_density_at(float3 worldPos, constant FrameUniforms& frame) {
+    float heightFalloff = max(frame.volumetricOptions.z, 0.0);
+    if (heightFalloff <= 0.0) {
+        return 1.0;
+    }
+    float altitude = max(worldPos.y - frame.volumetricOptions.w, 0.0);
+    return exp(-altitude * heightFalloff);
+}
+
+static float volumetric_hg_phase(float cosTheta, float anisotropy) {
+    float g = clamp(anisotropy, -0.95, 0.95);
+    float g2 = g * g;
+    float denominator = max(1.0 + g2 - 2.0 * g * clamp(cosTheta, -1.0, 1.0), 0.001);
+    return (1.0 - g2) / max(4.0 * pi * pow(denominator, 1.5), 0.0001);
+}
+
+static float3 volumetric_light_radiance(float3 samplePosition,
+                                        float3 viewRayDirection,
+                                        uint lightIndex,
+                                        constant FrameUniforms& frame,
+                                        constant SceneLight* lights,
+                                        depth2d_array<float> shadowTexture,
+                                        texturecube_array<float> pointShadowTexture,
+                                        depth2d_array<float> spotShadowTexture,
+                                        sampler textureSampler,
+                                        sampler shadowSampler) {
+    SceneLight light = lights[lightIndex];
+    if (light.volumetricData.x <= 0.5 || light.colorAndIntensity.w <= 0.0) {
+        return float3(0.0);
+    }
+
+    float lightType = light.positionAndType.w;
+    bool isDirectional = lightType > 0.5 && lightType < 1.5;
+    bool isSpot = lightType > 1.5 && lightType < 2.5;
+    if (lightType > 2.5) {
+        return float3(0.0);
+    }
+
+    float3 lightDirection;
+    float attenuation = 1.0;
+    if (isDirectional) {
+        lightDirection = normalize(-light.directionAndRange.xyz);
+    } else {
+        float3 toLight = light.positionAndType.xyz - samplePosition;
+        float distanceToLight = length(toLight);
+        if (distanceToLight <= 0.0001) {
+            return float3(0.0);
+        }
+        lightDirection = toLight / distanceToLight;
+        float range = max(light.directionAndRange.w, 0.0001);
+        float normalizedDistance = saturate(distanceToLight / range);
+        attenuation = (1.0 - normalizedDistance) * (1.0 - normalizedDistance);
+        if (isSpot) {
+            float3 spotAxis = normalize(light.directionAndRange.xyz);
+            float cosAngle = dot(spotAxis, -lightDirection);
+            attenuation *= smoothstep(light.shadowData.w, light.shadowData.z, cosAngle);
+        }
+    }
+
+    if (attenuation <= 0.0) {
+        return float3(0.0);
+    }
+
+    float visibility = 1.0;
+    uint shadowedLightIndex = (uint)round(frame.rendererOptions.w);
+    if (isDirectional) {
+        if (lightIndex == shadowedLightIndex) {
+            visibility = sample_directional_shadow(samplePosition,
+                                                   shadowTexture,
+                                                   shadowSampler,
+                                                   frame,
+                                                   lightDirection,
+                                                   lightDirection);
+        }
+    } else if (isSpot) {
+        if (light.shadowData.y >= 0.0) {
+            visibility = sample_spot_shadow(samplePosition,
+                                            lightDirection,
+                                            lightDirection,
+                                            spotShadowTexture,
+                                            shadowSampler,
+                                            frame,
+                                            uint(light.shadowData.y));
+        }
+    } else if (light.shadowData.x >= 0.0) {
+        visibility = sample_point_shadow(samplePosition,
+                                         light.positionAndType.xyz,
+                                         light.directionAndRange.w,
+                                         uint(light.shadowData.x),
+                                         frame.shadowParameters.y,
+                                         pointShadowTexture,
+                                         textureSampler);
+    }
+
+    float phase = volumetric_hg_phase(dot(lightDirection, -viewRayDirection), frame.volumetricParams.w);
+    return max(light.colorAndIntensity.rgb, float3(0.0))
+        * max(light.colorAndIntensity.w, 0.0)
+        * attenuation
+        * visibility
+        * phase;
+}
+
+static float3 apply_volumetric_medium(float3 linearColor,
+                                      float3 worldPos,
+                                      constant FrameUniforms& frame,
+                                      constant SceneLight* lights,
+                                      depth2d_array<float> shadowTexture,
+                                      texturecube_array<float> pointShadowTexture,
+                                      depth2d_array<float> spotShadowTexture,
+                                      sampler textureSampler,
+                                      sampler shadowSampler) {
+    if (frame.volumetricParams.x < 0.5) {
+        return linearColor;
+    }
+
+    float3 cameraPosition = frame.cameraPositionAndTime.xyz;
+    float3 ray = worldPos - cameraPosition;
+    float surfaceDistance = length(ray);
+    if (surfaceDistance <= 0.0001) {
+        return linearColor;
+    }
+
+    float3 rayDirection = ray / surfaceDistance;
+    float marchDistance = min(surfaceDistance, max(frame.volumetricOptions.x, 0.001));
+    int sampleCount = clamp((int)round(frame.volumetricOptions.y), 1, 32);
+    float stepLength = marchDistance / max((float)sampleCount, 1.0);
+    float scattering = max(frame.volumetricParams.y, 0.0);
+    float absorption = max(frame.volumetricParams.z, 0.0);
+    float extinction = scattering + absorption;
+    if (extinction <= 0.0 || stepLength <= 0.0) {
+        return linearColor;
+    }
+
+    float opticalDepth = 0.0;
+    float3 inScatter = float3(0.0);
+    float3 ambientScatter = max(frame.volumetricAmbient.rgb, float3(0.0)) * max(frame.volumetricAmbient.w, 0.0);
+    uint lightCount = min((uint)frame.ambientColorAndLightCount.w, maxForwardLights);
+
+    for (int i = 0; i < sampleCount; ++i) {
+        float travel = (float(i) + 0.5) * stepLength;
+        float3 samplePosition = cameraPosition + rayDirection * travel;
+        float density = volumetric_density_at(samplePosition, frame);
+        if (density <= 0.00001) {
+            continue;
+        }
+
+        float transmittance = exp(-extinction * opticalDepth);
+        float3 source = ambientScatter;
+        for (uint lightIndex = 0; lightIndex < lightCount; ++lightIndex) {
+            source += volumetric_light_radiance(samplePosition,
+                                                rayDirection,
+                                                lightIndex,
+                                                frame,
+                                                lights,
+                                                shadowTexture,
+                                                pointShadowTexture,
+                                                spotShadowTexture,
+                                                textureSampler,
+                                                shadowSampler);
+        }
+
+        inScatter += source * scattering * density * transmittance * stepLength;
+        opticalDepth += density * stepLength;
+    }
+
+    float surfaceTransmittance = exp(-extinction * opticalDepth);
+    return linearColor * surfaceTransmittance + inScatter;
 }
 
 float distribution_ggx(float NdotH, float roughness) {
@@ -642,7 +812,16 @@ static float4 shade_forward_main(VSOut in,
         if (debugViewMode == debugViewLightingOnly) {
             return float4(0.0, 0.0, 0.0, baseColor.a);
         }
-        float3 emissiveShaded = apply_fog(baseColor.rgb + explicitEmission, in.worldPos, frame);
+        float3 emissiveShaded = apply_volumetric_medium(baseColor.rgb + explicitEmission,
+                                                        in.worldPos,
+                                                        frame,
+                                                        lights,
+                                                        shadowTexture,
+                                                        pointShadowTexture,
+                                                        spotShadowTexture,
+                                                        textureSampler,
+                                                        shadowSampler);
+        emissiveShaded = apply_fog(emissiveShaded, in.worldPos, frame);
         return float4(apply_view_transform(emissiveShaded, frame), baseColor.a);
     }
     
@@ -855,7 +1034,16 @@ static float4 shade_forward_main(VSOut in,
     }
     // Fog the surface's own lit radiance in linear HDR before tone mapping; the refracted scene
     // behind glass is sampled from an already-fogged scene texture, so it needs no extra fog here.
-    float3 shaded = apply_fog(litColor + explicitEmission, in.worldPos, frame);
+    float3 shaded = apply_volumetric_medium(litColor + explicitEmission,
+                                            in.worldPos,
+                                            frame,
+                                            lights,
+                                            shadowTexture,
+                                            pointShadowTexture,
+                                            spotShadowTexture,
+                                            textureSampler,
+                                            shadowSampler);
+    shaded = apply_fog(shaded, in.worldPos, frame);
     float3 outputColor = apply_view_transform(shaded, frame);
     if (transmission > 0.0
         && refractiveSceneTexture.get_width() > 1
