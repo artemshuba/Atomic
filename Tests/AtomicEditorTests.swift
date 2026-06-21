@@ -515,6 +515,42 @@ struct AtomicEditorTests {
     }
 
     @MainActor
+    @Test("Editor app state Save As switches the active project package")
+    func editorAppStateSaveAsSwitchesTheActiveProjectPackage() throws {
+        let tempDirectory = try TemporaryEditorDirectory()
+        let savedAt = Date(timeIntervalSince1970: 1_800_000_350)
+        let appState = try makeIsolatedAppState()
+        appState.projectStore.now = { savedAt }
+        let sourceURL = try appState.projectStore.packageURL(forProjectNamed: "Original", in: tempDirectory.url)
+        let destinationURL = try appState.projectStore.packageURL(forProjectNamed: "Copy", in: tempDirectory.url)
+        let project = try appState.projectStore.createProject(name: "Original", at: sourceURL)
+        let sceneData = Data("""
+        {
+          "version": 1,
+          "nodes": [
+            { "name": "Saved As Scene" }
+          ]
+        }
+        """.utf8)
+
+        appState.setActiveProject(project, packageURL: sourceURL)
+        appState.workspaceCommandCenter.register({ _ in }, mainSceneDataProvider: {
+            sceneData
+        })
+        appState.markProjectDirty()
+
+        try appState.saveActiveProjectAs(to: destinationURL)
+
+        #expect(appState.projectSession?.packageURL == destinationURL)
+        #expect(appState.projectSession?.displayName == "Copy")
+        #expect(appState.isProjectDirty == false)
+        #expect(appState.workspaceWindowTitle == "Copy")
+        #expect(appState.projectRestoreStore.load()?.url == destinationURL)
+        #expect(try Data(contentsOf: destinationURL.appendingPathComponent("Scenes/Main.ascene")) == sceneData)
+        #expect(try Data(contentsOf: sourceURL.appendingPathComponent("Scenes/Main.ascene")) != sceneData)
+    }
+
+    @MainActor
     @Test("Editor app state fails save without active scene data provider")
     func editorAppStateFailsSaveWithoutActiveSceneDataProvider() throws {
         let tempDirectory = try TemporaryEditorDirectory()

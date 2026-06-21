@@ -27,6 +27,7 @@ struct RealisticPreviewTriangle {
     float4 uv2AndTexture;
     float4 textureSlots;
     float4 textureSlots2;
+    float4 textureSlots3;
     float4 textureFactors;
     // x = transmission, y = ior, z = thickness, w = attenuation distance.
     float4 transmission;
@@ -47,6 +48,7 @@ struct RealisticPreviewLight {
     float4 directionAndRange;
     float4 colorAndIntensity;
     float4 shadowData;
+    float4 volumetricData;
 };
 
 struct RealisticPreviewTextureRegion {
@@ -69,6 +71,9 @@ struct RealisticPreviewUniforms {
     uint4 acceleration;
     uint4 accumulation;
     float4x4 viewProjection;
+    float4 volumetricParams;
+    float4 volumetricAmbient;
+    float4 volumetricOptions;
 };
 
 struct PreviewHit {
@@ -112,6 +117,117 @@ static float3 preview_background(float3 direction, constant RealisticPreviewUnif
     }
     float t = saturate(-direction.y * 2.0);
     return mix(uniforms.backgroundHorizon.rgb, uniforms.backgroundGround.rgb, t);
+}
+
+static float preview_volumetric_density_at(float3 worldPos, constant RealisticPreviewUniforms& uniforms) {
+    float heightFalloff = max(uniforms.volumetricOptions.z, 0.0);
+    if (heightFalloff <= 0.0) {
+        return 1.0;
+    }
+    float altitude = max(worldPos.y - uniforms.volumetricOptions.w, 0.0);
+    return exp(-altitude * heightFalloff);
+}
+
+static float preview_volumetric_hg_phase(float cosTheta, float anisotropy) {
+    float g = clamp(anisotropy, -0.95, 0.95);
+    float g2 = g * g;
+    float denominator = max(1.0 + g2 - 2.0 * g * clamp(cosTheta, -1.0, 1.0), 0.001);
+    return (1.0 - g2) / max(4.0 * pi * pow(denominator, 1.5), 0.0001);
+}
+
+static float3 preview_volumetric_light_radiance(float3 samplePosition,
+                                                float3 viewRayDirection,
+                                                RealisticPreviewLight light,
+                                                constant RealisticPreviewUniforms& uniforms) {
+    if (light.volumetricData.x <= 0.5 || light.colorAndIntensity.w <= 0.0) {
+        return float3(0.0);
+    }
+
+    float lightType = light.positionAndType.w;
+    bool isDirectional = lightType > 0.5 && lightType < 1.5;
+    bool isSpot = lightType > 1.5 && lightType < 2.5;
+    if (lightType > 2.5) {
+        return float3(0.0);
+    }
+
+    float3 lightDirection;
+    float attenuation = 1.0;
+    if (isDirectional) {
+        lightDirection = normalize(-light.directionAndRange.xyz);
+    } else {
+        float3 toLight = light.positionAndType.xyz - samplePosition;
+        float distanceToLight = length(toLight);
+        if (distanceToLight <= 0.0001) {
+            return float3(0.0);
+        }
+        lightDirection = toLight / distanceToLight;
+        float range = max(light.directionAndRange.w, 0.0001);
+        float normalizedDistance = saturate(distanceToLight / range);
+        attenuation = (1.0 - normalizedDistance) * (1.0 - normalizedDistance);
+        if (isSpot) {
+            float3 spotAxis = normalize(light.directionAndRange.xyz);
+            float cosAngle = dot(spotAxis, -lightDirection);
+            attenuation *= smoothstep(light.shadowData.w, light.shadowData.z, cosAngle);
+        }
+    }
+
+    if (attenuation <= 0.0) {
+        return float3(0.0);
+    }
+
+    float phase = preview_volumetric_hg_phase(dot(lightDirection, -viewRayDirection), uniforms.volumetricParams.w);
+    return max(light.colorAndIntensity.rgb, float3(0.0))
+        * max(light.colorAndIntensity.w, 0.0)
+        * attenuation
+        * phase;
+}
+
+static float3 preview_apply_volumetric_medium(float3 linearColor,
+                                              float3 origin,
+                                              float3 direction,
+                                              float hitDistance,
+                                              constant RealisticPreviewLight* lights,
+                                              constant RealisticPreviewUniforms& uniforms) {
+    if (uniforms.volumetricParams.x < 0.5) {
+        return linearColor;
+    }
+
+    float3 rayDirection = normalize(direction);
+    float maxDistance = max(uniforms.volumetricOptions.x, 0.001);
+    float marchDistance = hitDistance > 0.0 ? min(hitDistance, maxDistance) : maxDistance;
+    int sampleCount = clamp((int)round(uniforms.volumetricOptions.y), 1, 32);
+    float stepLength = marchDistance / max((float)sampleCount, 1.0);
+    float scattering = max(uniforms.volumetricParams.y, 0.0);
+    float absorption = max(uniforms.volumetricParams.z, 0.0);
+    float extinction = scattering + absorption;
+    if (extinction <= 0.0 || stepLength <= 0.0) {
+        return linearColor;
+    }
+
+    float opticalDepth = 0.0;
+    float3 inScatter = float3(0.0);
+    float3 ambientScatter = max(uniforms.volumetricAmbient.rgb, float3(0.0)) * max(uniforms.volumetricAmbient.w, 0.0);
+    uint lightCount = min((uint)round(uniforms.principalPointAndCounts.w), 8u);
+
+    for (int i = 0; i < sampleCount; ++i) {
+        float travel = (float(i) + 0.5) * stepLength;
+        float3 samplePosition = origin + rayDirection * travel;
+        float density = preview_volumetric_density_at(samplePosition, uniforms);
+        if (density <= 0.00001) {
+            continue;
+        }
+
+        float transmittance = exp(-extinction * opticalDepth);
+        float3 source = ambientScatter;
+        for (uint lightIndex = 0; lightIndex < lightCount; ++lightIndex) {
+            source += preview_volumetric_light_radiance(samplePosition, rayDirection, lights[lightIndex], uniforms);
+        }
+        inScatter += source * scattering * density * transmittance * stepLength;
+        opticalDepth += density * stepLength;
+    }
+
+    float surfaceTransmittance = exp(-extinction * opticalDepth);
+    return linearColor * surfaceTransmittance + inScatter;
 }
 
 static float preview_halton(uint index, uint base) {
@@ -467,6 +583,7 @@ struct PreviewMaterialSample {
     float anisotropy;
     float anisotropyRotation;
     float ambientOcclusion;
+    float3 emission;
     float3 normal;
 };
 
@@ -524,13 +641,33 @@ static float3 preview_explicit_emission(RealisticPreviewTriangle triangle) {
     return max(triangle.emissionColorAndStrength.rgb, float3(0.0)) * max(triangle.emissionColorAndStrength.w, 0.0);
 }
 
+static float3 preview_emission(PreviewHit hit,
+                               texture2d<float> materialTextureAtlas,
+                               constant RealisticPreviewTextureRegion* materialTextureRegions,
+                               uint materialTextureRegionCount,
+                               sampler materialSampler) {
+    float3 emission = preview_explicit_emission(hit.triangle);
+    if (preview_valid_texture_slot(hit.triangle.textureSlots3.x, materialTextureRegionCount)) {
+        emission *= max(preview_sample_texture(
+            materialTextureAtlas,
+            materialTextureRegions,
+            materialTextureRegionCount,
+            materialSampler,
+            hit.triangle.textureSlots3.x,
+            hit.uv,
+            float3(1.0)
+        ), float3(0.0));
+    }
+    return emission;
+}
+
 static float3 preview_unlit_surface_radiance(PreviewHit hit,
                                              texture2d<float> materialTextureAtlas,
                                              constant RealisticPreviewTextureRegion* materialTextureRegions,
                                              uint materialTextureRegionCount,
                                              sampler materialSampler) {
     return preview_base_color(hit, materialTextureAtlas, materialTextureRegions, materialTextureRegionCount, materialSampler)
-        + preview_explicit_emission(hit.triangle);
+        + preview_emission(hit, materialTextureAtlas, materialTextureRegions, materialTextureRegionCount, materialSampler);
 }
 
 static PreviewTangentFrame preview_tangent_frame(PreviewHit hit, float3 surfaceNormal) {
@@ -715,6 +852,13 @@ static PreviewMaterialSample preview_material_sample(PreviewHit hit,
     material.anisotropy = saturate(hit.triangle.anisotropy.x);
     material.anisotropyRotation = hit.triangle.anisotropy.y;
     material.ambientOcclusion = 1.0;
+    material.emission = preview_emission(
+        hit,
+        materialTextureAtlas,
+        materialTextureRegions,
+        materialTextureRegionCount,
+        materialSampler
+    );
     material.normal = preview_shading_normal(
         hit,
         materialTextureAtlas,
@@ -1203,7 +1347,7 @@ static float3 preview_secondary_surface_radiance(PreviewHit hit,
         sampleIndex,
         pixelSeed
     );
-    return color + preview_explicit_emission(hit.triangle);
+    return color + material.emission;
 }
 
 static float3 preview_secondary_surface_radiance_metal_rt(PreviewHit hit,
@@ -1257,7 +1401,7 @@ static float3 preview_secondary_surface_radiance_metal_rt(PreviewHit hit,
         sampleIndex,
         pixelSeed
     );
-    return color + preview_explicit_emission(hit.triangle);
+    return color + material.emission;
 }
 
 // Preview-only glossy reflection approximation. Sample zero remains sharp for immediate feedback;
@@ -1802,7 +1946,7 @@ static float3 preview_shade(PreviewHit hit,
     bool isEmissive = hit.triangle.material.z > 0.5;
     bool lightingEnabled = hit.triangle.normalAndLighting.w > 0.5;
     if (isEmissive || !lightingEnabled) {
-        return baseColor + preview_explicit_emission(hit.triangle);
+        return baseColor + material.emission;
     }
 
     float3 opaque = baseColor * max(uniforms.ambient.rgb, float3(0.0)) * material.ambientOcclusion;
@@ -1893,7 +2037,7 @@ static float3 preview_shade(PreviewHit hit,
         sampleIndex,
         pixelSeed
     );
-    return color + preview_explicit_emission(hit.triangle);
+    return color + material.emission;
 }
 
 static float3 preview_shade_metal_rt(PreviewHit hit,
@@ -1919,7 +2063,7 @@ static float3 preview_shade_metal_rt(PreviewHit hit,
     bool isEmissive = hit.triangle.material.z > 0.5;
     bool lightingEnabled = hit.triangle.normalAndLighting.w > 0.5;
     if (isEmissive || !lightingEnabled) {
-        return baseColor + preview_explicit_emission(hit.triangle);
+        return baseColor + material.emission;
     }
 
     float3 opaque = baseColor * max(uniforms.ambient.rgb, float3(0.0)) * material.ambientOcclusion;
@@ -2018,7 +2162,7 @@ static float3 preview_shade_metal_rt(PreviewHit hit,
         sampleIndex,
         pixelSeed
     );
-    return color + preview_explicit_emission(hit.triangle);
+    return color + material.emission;
 }
 
 static float preview_luminance(float3 color) {
@@ -2269,6 +2413,7 @@ kernel void realistic_preview_first_hit(texture2d<float, access::read> previousA
         }
     }
 
+    color = preview_apply_volumetric_medium(color, origin, direction, hitDistance, lights, uniforms);
     color = preview_firefly_clamp(color);
 
     float3 accumulatedColor = color;
@@ -2365,6 +2510,7 @@ kernel void realistic_preview_metal_rt_first_hit(texture2d<float, access::read> 
         }
     }
 
+    color = preview_apply_volumetric_medium(color, origin, direction, hitDistance, lights, uniforms);
     color = preview_firefly_clamp(color);
 
     float3 accumulatedColor = color;

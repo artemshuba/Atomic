@@ -30,6 +30,7 @@ final class MetalForwardRenderPass {
         var exposure: Float
         var toneMappingMode: RendererToneMappingMode
         var fog: RendererFogSettings
+        var volumetric: RendererVolumetricSettings
         var shadowSettings: RendererShadowSettings
         var viewportGrid: RendererViewportGridSettings?
         var isWireframeModeEnabled: Bool
@@ -75,6 +76,7 @@ final class MetalForwardRenderPass {
     private var forwardLightTileWriteCounts: [UInt32] = []
     private var forwardLightTileHeaderBuffer: MTLBuffer?
     private var forwardLightTileIndexBuffer: MTLBuffer?
+    private var forwardLightBuffer: MTLBuffer?
 
     init(device: MTLDevice, materialBinder: MetalMaterialBinder, resourceCache: MetalResourceCache) {
         self.device = device
@@ -242,7 +244,10 @@ final class MetalForwardRenderPass {
             ),
             forwardTileOptions: .zero,
             fogColorAndDensity: options.fog.gpuColorAndDensity,
-            fogParams: options.fog.gpuParams
+            fogParams: options.fog.gpuParams,
+            volumetricParams: options.volumetric.gpuParams,
+            volumetricAmbient: options.volumetric.gpuAmbient,
+            volumetricOptions: options.volumetric.gpuOptions
         )
     }
 
@@ -353,19 +358,18 @@ final class MetalForwardRenderPass {
         encoder.setVertexBytes(&frameUniforms, length: MemoryLayout<GPUFrameUniforms>.stride, index: 1)
         encoder.setFragmentBytes(&frameUniforms, length: MemoryLayout<GPUFrameUniforms>.stride, index: 1)
 
-        let gpuLights = submission.lights.isEmpty
+        let shaderLights = submission.lights.prefix(MetalRenderer.maxRasterForwardLights)
+        let gpuLights = shaderLights.isEmpty
             ? [GPULight.empty]
-            : submission.lights.enumerated().map { index, light in
+            : shaderLights.enumerated().map { index, light in
                 gpuLight(
                     from: light,
                     pointShadowSlice: shadows.pointShadowSlices.indices.contains(index) ? shadows.pointShadowSlices[index] : -1,
                     spotShadowSlice: shadows.spotShadowSlices.indices.contains(index) ? shadows.spotShadowSlices[index] : -1
                 )
             }
-        gpuLights.withUnsafeBytes { bytes in
-            if let baseAddress = bytes.baseAddress {
-                encoder.setFragmentBytes(baseAddress, length: bytes.count, index: 2)
-            }
+        if let lightBuffer = uploadForwardLights(gpuLights) {
+            encoder.setFragmentBuffer(lightBuffer, offset: 0, index: 2)
         }
 
         let firstMainIndex = submission.renderItems.firstIndex { $0.renderLayer == .main }
@@ -655,14 +659,18 @@ final class MetalForwardRenderPass {
     }
 
     private func uploadForwardLightTileHeaders() -> MTLBuffer? {
-        uploadForwardLightTileValues(forwardLightTileHeaders, into: &forwardLightTileHeaderBuffer)
+        uploadForwardValues(forwardLightTileHeaders, into: &forwardLightTileHeaderBuffer)
     }
 
     private func uploadForwardLightTileIndices() -> MTLBuffer? {
-        uploadForwardLightTileValues(forwardLightTileIndices, into: &forwardLightTileIndexBuffer)
+        uploadForwardValues(forwardLightTileIndices, into: &forwardLightTileIndexBuffer)
     }
 
-    private func uploadForwardLightTileValues<T>(_ values: [T], into buffer: inout MTLBuffer?) -> MTLBuffer? {
+    private func uploadForwardLights(_ lights: [GPULight]) -> MTLBuffer? {
+        uploadForwardValues(lights, into: &forwardLightBuffer)
+    }
+
+    private func uploadForwardValues<T>(_ values: [T], into buffer: inout MTLBuffer?) -> MTLBuffer? {
         let byteCount = max(values.count * MemoryLayout<T>.stride, 1)
         if buffer == nil || (buffer?.length ?? 0) < byteCount {
             buffer = device.makeBuffer(length: byteCount, options: [])
@@ -937,7 +945,8 @@ final class MetalForwardRenderPass {
             positionAndType: SIMD4<Float>(light.position.x, light.position.y, light.position.z, type),
             directionAndRange: SIMD4<Float>(light.direction.x, light.direction.y, light.direction.z, max(light.range, 0.001)),
             colorAndIntensity: SIMD4<Float>(light.color.x, light.color.y, light.color.z, light.intensity),
-            shadowData: SIMD4<Float>(Float(pointShadowSlice), Float(spotShadowSlice), cosInner, cosOuter)
+            shadowData: SIMD4<Float>(Float(pointShadowSlice), Float(spotShadowSlice), cosInner, cosOuter),
+            volumetricData: SIMD4<Float>(light.participatesInVolumetrics ? 1 : 0, 0, 0, 0)
         )
     }
 

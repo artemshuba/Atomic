@@ -700,6 +700,7 @@ private struct SceneMaterialFile: Decodable {
     var metallicTexture: String?
     var ambientOcclusionTexture: String?
     var occlusionRoughnessMetallicTexture: String?
+    var emissionTexture: String?
     var displacementTexture: String?
     var ormTexture: String?
     var uvTransform: SceneUVTransformFile?
@@ -796,6 +797,7 @@ private struct SceneMaterialFile: Decodable {
                         baseURL: baseURL,
                         colorEncoding: .linear
                     ),
+                    emissionTexture: makeTextureReference(emissionTexture, baseURL: baseURL, colorEncoding: .linear),
                     displacementTexture: makeTextureReference(displacementTexture, baseURL: baseURL, colorEncoding: .linear),
                     uvTransform: try uvTransform?.makeUVTransform(path: "\(path).uvTransform") ?? MaterialUVTransform(),
                     textureFactors: textureFactors?.makeTextureFactors() ?? MaterialTextureFactors(),

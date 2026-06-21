@@ -46,6 +46,7 @@ public struct AtomicMaterialAssetDocument: Codable, Equatable, Sendable {
     public var metallicTexture: String?
     public var ambientOcclusionTexture: String?
     public var occlusionRoughnessMetallicTexture: String?
+    public var emissionTexture: String?
     public var displacementTexture: String?
     public var uvTransform: TextureUVTransform?
     public var textureFactors: TextureFactors?
@@ -115,6 +116,7 @@ public struct AtomicMaterialAssetDocument: Codable, Equatable, Sendable {
         metallicTexture: String? = nil,
         ambientOcclusionTexture: String? = nil,
         occlusionRoughnessMetallicTexture: String? = nil,
+        emissionTexture: String? = nil,
         displacementTexture: String? = nil,
         uvTransform: TextureUVTransform? = nil,
         textureFactors: TextureFactors? = nil
@@ -154,6 +156,7 @@ public struct AtomicMaterialAssetDocument: Codable, Equatable, Sendable {
         self.metallicTexture = metallicTexture
         self.ambientOcclusionTexture = ambientOcclusionTexture
         self.occlusionRoughnessMetallicTexture = occlusionRoughnessMetallicTexture
+        self.emissionTexture = emissionTexture
         self.displacementTexture = displacementTexture
         self.uvTransform = uvTransform
         self.textureFactors = textureFactors
@@ -292,6 +295,7 @@ public struct AtomicMaterialAssetDocument: Codable, Equatable, Sendable {
                 occlusionRoughnessMetallicTexture: textureReference(
                     occlusionRoughnessMetallicTexture, baseURL: baseURL, colorEncoding: .linear
                 ),
+                emissionTexture: textureReference(emissionTexture, baseURL: baseURL, colorEncoding: .linear),
                 displacementTexture: textureReference(displacementTexture, baseURL: baseURL, colorEncoding: .linear),
                 uvTransform: makeUVTransform(),
                 textureFactors: makeTextureFactors(),

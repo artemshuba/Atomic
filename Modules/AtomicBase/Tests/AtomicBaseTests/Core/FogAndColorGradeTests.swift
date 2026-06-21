@@ -40,6 +40,54 @@ final class FogAndColorGradeTests: XCTestCase {
         XCTAssertEqual(fog.gpuParams, SIMD4<Float>(1, 0, 1, 0))
     }
 
+    // MARK: - Volumetric settings + packing
+
+    func testVolumetricDefaultsAreDisabledAndPackZeroEnableFlag() {
+        let volumetric = RendererVolumetricSettings()
+        XCTAssertFalse(volumetric.isEnabled)
+        XCTAssertEqual(volumetric.gpuParams.x, 0)
+    }
+
+    func testVolumetricPackingCarriesMediumAndSamplingControls() {
+        let volumetric = RendererVolumetricSettings(
+            isEnabled: true,
+            scattering: 0.2,
+            absorption: 0.05,
+            anisotropy: 0.4,
+            ambientColor: Vector3(0.1, 0.2, 0.3),
+            ambientIntensity: 0.75,
+            maxDistance: 42,
+            sampleCount: 12,
+            heightFalloff: 0.25,
+            height: 1.5
+        )
+
+        XCTAssertEqual(volumetric.gpuParams, SIMD4<Float>(1, 0.2, 0.05, 0.4))
+        XCTAssertEqual(volumetric.gpuAmbient, SIMD4<Float>(0.1, 0.2, 0.3, 0.75))
+        XCTAssertEqual(volumetric.gpuOptions, SIMD4<Float>(42, 12, 0.25, 1.5))
+    }
+
+    func testVolumetricSanitizesOutOfRangeInputs() {
+        let volumetric = RendererVolumetricSettings(
+            isEnabled: true,
+            scattering: -1,
+            absorption: -2,
+            anisotropy: 2,
+            ambientIntensity: -3,
+            maxDistance: -4,
+            sampleCount: 99,
+            heightFalloff: -5
+        )
+
+        XCTAssertEqual(volumetric.scattering, 0)
+        XCTAssertEqual(volumetric.absorption, 0)
+        XCTAssertEqual(volumetric.anisotropy, 0.95)
+        XCTAssertEqual(volumetric.ambientIntensity, 0)
+        XCTAssertEqual(volumetric.maxDistance, 0.001)
+        XCTAssertEqual(volumetric.sampleCount, 32)
+        XCTAssertEqual(volumetric.heightFalloff, 0)
+    }
+
     // MARK: - Color grade settings + packing
 
     func testColorGradeDefaultsAreIdentityAndDisabled() {
@@ -120,12 +168,16 @@ final class FogAndColorGradeTests: XCTestCase {
     func testRenderConfigurationPropagatesFogAndGradeToRenderer() throws {
         let configuration = RenderConfiguration(
             fog: RendererFogSettings(isEnabled: true, color: Vector3(0.2, 0.3, 0.4), density: 0.1),
+            volumetric: RendererVolumetricSettings(isEnabled: true, scattering: 0.07, sampleCount: 5),
             colorGrading: RendererColorGradeSettings(isEnabled: true, saturation: 0.5),
             ambientOcclusion: RendererAmbientOcclusionSettings(isEnabled: true, intensity: 0.6)
         )
         let renderer = try MetalRenderer(configuration: configuration)
         XCTAssertTrue(renderer.fog.isEnabled)
         XCTAssertEqual(renderer.fog.color, Vector3(0.2, 0.3, 0.4))
+        XCTAssertTrue(renderer.volumetric.isEnabled)
+        XCTAssertEqual(renderer.volumetric.scattering, 0.07)
+        XCTAssertEqual(renderer.volumetric.sampleCount, 5)
         XCTAssertTrue(renderer.colorGrading.isEnabled)
         XCTAssertEqual(renderer.colorGrading.saturation, 0.5)
         XCTAssertTrue(renderer.ambientOcclusion.isEnabled)
@@ -174,5 +226,49 @@ final class FogAndColorGradeTests: XCTestCase {
         XCTAssertGreaterThan(Int(foggy.b), Int(baseline.b) + 60)
         XCTAssertLessThan(Int(foggy.r), Int(baseline.r) - 60)
         XCTAssertGreaterThan(foggy.b, foggy.r)
+    }
+
+    // MARK: - Behavioral: volumetrics attenuate surfaces and add in-scatter
+
+    func testEnablingVolumetricsAddsAmbientInScatter() throws {
+        let renderer = try MetalRenderer()
+
+        func renderCenter(volumetric: RendererVolumetricSettings) throws -> (r: UInt8, g: UInt8, b: UInt8) {
+            renderer.volumetric = volumetric
+            let scene = Scene(environment: SceneEnvironment(
+                background: .color(Vector3(0, 0, 0), colorEncoding: .linear)
+            ))
+            let cameraNode = scene.addCamera(position: Vector3(0, 0, 4), lookAt: Vector3(0, 0, 0), fov: 60)
+            scene.addMesh(
+                name: "Cube",
+                mesh: Primitives.cube(size: 1.4),
+                material: BasicMaterial(color: Vector3(1, 0, 0), isEmissive: true, lightingEnabled: false)
+            )
+            let image = try XCTUnwrap(renderer.renderImage(
+                scene: scene,
+                camera: cameraNode,
+                size: CGSize(width: 64, height: 64),
+                supersampleFactor: 1
+            ))
+            let index = (32 * image.width + 32) * 4
+            return (image.rgba8Pixels[index], image.rgba8Pixels[index + 1], image.rgba8Pixels[index + 2])
+        }
+
+        let baseline = try renderCenter(volumetric: RendererVolumetricSettings())
+        let hazy = try renderCenter(volumetric: RendererVolumetricSettings(
+            isEnabled: true,
+            scattering: 0.8,
+            absorption: 0.05,
+            ambientColor: Vector3(0, 0, 1),
+            ambientIntensity: 3,
+            maxDistance: 10,
+            sampleCount: 8
+        ))
+
+        XCTAssertGreaterThan(baseline.r, 150)
+        XCTAssertLessThan(baseline.b, 80)
+        XCTAssertGreaterThan(Int(hazy.b), Int(baseline.b) + 60)
+        XCTAssertLessThan(Int(hazy.r), Int(baseline.r) - 40)
+        XCTAssertGreaterThan(hazy.b, hazy.r)
     }
 }

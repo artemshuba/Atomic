@@ -94,6 +94,7 @@ final class AtomicMaterialAssetLoaderTests: XCTestCase {
             usesVertexColor: true,
             diffuseTexture: "../Textures/Oak_BaseColor.png",
             roughnessTexture: "../Textures/Oak_Roughness.png",
+            emissionTexture: "../Textures/Oak_Emission.png",
             displacementTexture: "../Textures/Oak_Displacement.png"
         )
         try JSONEncoder().encode(document).write(to: materialURL)
@@ -117,6 +118,8 @@ final class AtomicMaterialAssetLoaderTests: XCTestCase {
         XCTAssertEqual(descriptor.diffuseTexture?.colorEncoding, .sRGB)
         XCTAssertEqual(descriptor.roughnessTexture?.url.lastPathComponent, "Oak_Roughness.png")
         XCTAssertEqual(descriptor.roughnessTexture?.colorEncoding, .linear)
+        XCTAssertEqual(descriptor.emissionTexture?.url.lastPathComponent, "Oak_Emission.png")
+        XCTAssertEqual(descriptor.emissionTexture?.colorEncoding, .linear)
         XCTAssertEqual(descriptor.displacementTexture?.url.lastPathComponent, "Oak_Displacement.png")
         XCTAssertEqual(descriptor.displacementTexture?.colorEncoding, .linear)
         XCTAssertNil(descriptor.normalTexture)

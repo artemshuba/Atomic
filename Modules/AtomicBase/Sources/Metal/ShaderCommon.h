@@ -92,6 +92,9 @@ struct FrameUniforms {
     float4 forwardTileOptions; // x=tile size px, y=tile columns, z=tile rows, w=max lights per tile
     float4 fogColorAndDensity; // rgb=linear fog color, w=exponential density
     float4 fogParams; // x=enabled (0/1), y=start distance, z=max opacity, w=reserved
+    float4 volumetricParams; // x=enabled, y=scattering, z=absorption, w=anisotropy
+    float4 volumetricAmbient; // rgb=ambient in-scatter, w=intensity
+    float4 volumetricOptions; // x=max distance, y=sample count, z=height falloff, w=height
 };
 
 struct DrawUniforms {

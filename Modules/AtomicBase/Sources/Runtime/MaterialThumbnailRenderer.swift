@@ -152,6 +152,7 @@ public final class MaterialThumbnailRenderer {
                 "m:" + tex(textured.metallicTexture),
                 "ao:" + tex(textured.ambientOcclusionTexture),
                 "orm:" + tex(textured.occlusionRoughnessMetallicTexture),
+                "eTex:" + tex(textured.emissionTexture),
                 "disp:" + tex(textured.displacementTexture),
                 "uv:\(textured.uvTransform.offset.x),\(textured.uvTransform.offset.y),"
                     + "\(textured.uvTransform.scale.x),\(textured.uvTransform.scale.y)",

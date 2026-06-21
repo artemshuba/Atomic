@@ -10,6 +10,7 @@ final class MaterialTests: XCTestCase {
         let metallic = TextureReference.file(URL(fileURLWithPath: "/tmp/metallic.png"), colorEncoding: .linear)
         let ambientOcclusion = TextureReference.file(URL(fileURLWithPath: "/tmp/ao.png"), colorEncoding: .linear)
         let orm = TextureReference.file(URL(fileURLWithPath: "/tmp/orm.png"), colorEncoding: .linear)
+        let emission = TextureReference.file(URL(fileURLWithPath: "/tmp/emission.png"), colorEncoding: .linear)
         let displacement = TextureReference.file(URL(fileURLWithPath: "/tmp/displacement.png"), colorEncoding: .linear)
         let uvTransform = MaterialUVTransform(offset: Vector2(0.25, 0.5), scale: Vector2(2, 3))
         let textureFactors = MaterialTextureFactors(
@@ -28,6 +29,7 @@ final class MaterialTests: XCTestCase {
             metallicTexture: metallic,
             ambientOcclusionTexture: ambientOcclusion,
             occlusionRoughnessMetallicTexture: orm,
+            emissionTexture: emission,
             displacementTexture: displacement,
             uvTransform: uvTransform,
             textureFactors: textureFactors,
@@ -62,6 +64,7 @@ final class MaterialTests: XCTestCase {
         XCTAssertEqual(material.metallicTexture, metallic)
         XCTAssertEqual(material.ambientOcclusionTexture, ambientOcclusion)
         XCTAssertEqual(material.occlusionRoughnessMetallicTexture, orm)
+        XCTAssertEqual(material.emissionTexture, emission)
         XCTAssertEqual(material.displacementTexture, displacement)
         XCTAssertEqual(material.uvTransform, uvTransform)
         XCTAssertEqual(material.textureFactors, textureFactors)

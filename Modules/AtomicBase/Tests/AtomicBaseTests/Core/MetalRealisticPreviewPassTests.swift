@@ -29,6 +29,7 @@ final class MetalRealisticPreviewPassTests: XCTestCase {
         XCTAssertEqual(triangle.anisotropy, SIMD4<Float>(0.65, 1.2, 0.42, 0))
         XCTAssertEqual(triangle.textureSlots, SIMD4<Float>(repeating: -1))
         XCTAssertEqual(triangle.textureSlots2, SIMD4<Float>(repeating: -1))
+        XCTAssertEqual(triangle.textureSlots3, SIMD4<Float>(repeating: -1))
         XCTAssertEqual(triangle.textureFactors, SIMD4<Float>(1, 1, 1, 0))
     }
 
@@ -91,6 +92,7 @@ final class MetalRealisticPreviewPassTests: XCTestCase {
         XCTAssertEqual(triangle.uv2AndTexture.z, 0)
         XCTAssertEqual(triangle.textureSlots, SIMD4<Float>(0, -1, -1, -1))
         XCTAssertEqual(triangle.textureSlots2, SIMD4<Float>(repeating: -1))
+        XCTAssertEqual(triangle.textureSlots3, SIMD4<Float>(repeating: -1))
         XCTAssertEqual(triangle.uv0uv1.x, 0.1, accuracy: 0.0001)
         XCTAssertEqual(triangle.uv0uv1.y, 0.2, accuracy: 0.0001)
         XCTAssertEqual(triangle.uv0uv1.z, 2.1, accuracy: 0.0001)
@@ -217,6 +219,7 @@ final class MetalRealisticPreviewPassTests: XCTestCase {
         let orm = TextureReference.file(URL(fileURLWithPath: "/tmp/rt-orm.png"), colorEncoding: .linear)
         let specular = TextureReference.file(URL(fileURLWithPath: "/tmp/rt-specular.png"), colorEncoding: .linear)
         let normal = TextureReference.file(URL(fileURLWithPath: "/tmp/rt-normal.png"), colorEncoding: .linear)
+        let emission = TextureReference.file(URL(fileURLWithPath: "/tmp/rt-emission.png"), colorEncoding: .linear)
         let displacement = TextureReference.file(URL(fileURLWithPath: "/tmp/rt-height.png"), colorEncoding: .linear)
         let scene = Scene(environment: SceneEnvironment(background: .color(Vector3(0, 0, 0), colorEncoding: .linear)))
         let cameraNode = scene.addCamera(position: Vector3(0, 0, 5), lookAt: Vector3(0, 0, 0), fov: 45, far: 20)
@@ -237,6 +240,7 @@ final class MetalRealisticPreviewPassTests: XCTestCase {
                 metallicTexture: metallic,
                 ambientOcclusionTexture: ambientOcclusion,
                 occlusionRoughnessMetallicTexture: orm,
+                emissionTexture: emission,
                 displacementTexture: displacement,
                 textureFactors: MaterialTextureFactors(
                     roughness: 0.7,
@@ -251,13 +255,24 @@ final class MetalRealisticPreviewPassTests: XCTestCase {
             from: SceneRenderSnapshot.make(scene: scene, camera: camera)
         )
 
-        XCTAssertEqual(acceleration.textureReferences, [diffuse, roughness, metallic, ambientOcclusion, orm, specular, normal, displacement])
+        XCTAssertEqual(acceleration.textureReferences, [
+            diffuse,
+            roughness,
+            metallic,
+            ambientOcclusion,
+            orm,
+            specular,
+            normal,
+            emission,
+            displacement
+        ])
         let triangle = try XCTUnwrap(acceleration.triangles.first)
         XCTAssertEqual(triangle.textureSlots, SIMD4<Float>(0, 1, 2, 3))
         XCTAssertEqual(triangle.textureSlots2.x, 4)
         XCTAssertEqual(triangle.textureSlots2.y, 5)
         XCTAssertEqual(triangle.textureSlots2.z, 6)
-        XCTAssertEqual(triangle.textureSlots2.w, 7)
+        XCTAssertEqual(triangle.textureSlots2.w, 8)
+        XCTAssertEqual(triangle.textureSlots3, SIMD4<Float>(7, -1, -1, -1))
         XCTAssertEqual(triangle.textureFactors, SIMD4<Float>(0.7, 0.6, 0.5, 0.04))
     }
 
@@ -420,6 +435,45 @@ final class MetalRealisticPreviewPassTests: XCTestCase {
 
         let textureReference = TextureReference.file(textureURL, colorEncoding: .linear)
         let snapshot = try makeUnlitTexturedSnapshot(textureReference: textureReference)
+        let pixels = try renderPreviewPixels(
+            backend: .gpuCompute,
+            snapshot: snapshot,
+            width: 16,
+            height: 16,
+            device: device,
+            library: library,
+            waitForMaterialTextureAtlas: true
+        )
+
+        let center = pixels[8 + 8 * 16]
+        XCTAssertGreaterThan(center.x, 0.75)
+        XCTAssertLessThan(center.y, 0.08)
+        XCTAssertLessThan(center.z, 0.08)
+    }
+
+    @MainActor
+    func testGPURealisticPreviewSamplesEmissionTextureAtlas() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            throw XCTSkip("Metal device unavailable")
+        }
+        let library = try makeAtomicBaseLibrary(device: device)
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("AtomicEmissionAtlasTests", isDirectory: true)
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let textureURL = directory.appendingPathComponent("emission.png")
+        try writeRGBA8PNG(
+            to: textureURL,
+            width: 2,
+            height: 2,
+            pixels: [
+                255, 0, 0, 255, 255, 0, 0, 255,
+                255, 0, 0, 255, 255, 0, 0, 255
+            ]
+        )
+
+        let textureReference = TextureReference.file(textureURL, colorEncoding: .linear)
+        let snapshot = try makeEmissionTexturedSnapshot(textureReference: textureReference)
         let pixels = try renderPreviewPixels(
             backend: .gpuCompute,
             snapshot: snapshot,
@@ -865,7 +919,10 @@ final class MetalRealisticPreviewPassTests: XCTestCase {
             viewOptions: .zero,
             acceleration: .zero,
             accumulation: .zero,
-            viewProjection: matrix_identity_float4x4
+            viewProjection: matrix_identity_float4x4,
+            volumetricParams: .zero,
+            volumetricAmbient: .zero,
+            volumetricOptions: .zero
         )
 
         let descriptor = MTLRenderPassDescriptor()
@@ -1481,6 +1538,36 @@ final class MetalRealisticPreviewPassTests: XCTestCase {
                 colorEncoding: .linear,
                 diffuse: textureReference,
                 lightingEnabled: false
+            )
+        )
+        return SceneRenderSnapshot.make(scene: scene, camera: camera)
+    }
+
+    @MainActor
+    private func makeEmissionTexturedSnapshot(textureReference: TextureReference) throws -> SceneRenderSnapshot {
+        let scene = Scene(environment: SceneEnvironment(
+            background: .color(Vector3(0, 0, 0), colorEncoding: .linear),
+            ambientLight: .zero
+        ))
+        let cameraNode = scene.addCamera(position: Vector3(0, 0, 5), lookAt: Vector3(0, 0, 0), fov: 42, far: 20)
+        let camera = try XCTUnwrap(cameraNode.getComponent(CameraComponent.self))
+        let mesh = Mesh(vertices: [
+            Vertex(position: Vector3(-1.1, -0.9, 0), color: Vector3(1, 1, 1), uv: Vector2(0, 0)),
+            Vertex(position: Vector3(1.1, -0.9, 0), color: Vector3(1, 1, 1), uv: Vector2(1, 0)),
+            Vertex(position: Vector3(-1.1, 0.9, 0), color: Vector3(1, 1, 1), uv: Vector2(0, 1)),
+            Vertex(position: Vector3(1.1, -0.9, 0), color: Vector3(1, 1, 1), uv: Vector2(1, 0)),
+            Vertex(position: Vector3(1.1, 0.9, 0), color: Vector3(1, 1, 1), uv: Vector2(1, 1)),
+            Vertex(position: Vector3(-1.1, 0.9, 0), color: Vector3(1, 1, 1), uv: Vector2(0, 1))
+        ])
+        scene.addMesh(
+            name: "Emission Textured Surface",
+            mesh: mesh,
+            material: TextureMaterial(
+                color: Vector3(0, 0, 0),
+                colorEncoding: .linear,
+                emissionTexture: textureReference,
+                emissionColor: Vector3(1, 1, 1),
+                emissionStrength: 1
             )
         )
         return SceneRenderSnapshot.make(scene: scene, camera: camera)

@@ -139,6 +139,32 @@ final class ScenePickingTests: XCTestCase {
     }
 
     @MainActor
+    func testObjectFocusSelectionCanDisableCameraFocusForPickSelection() throws {
+        let scene = Scene()
+        let cameraNode = scene.addCamera(position: Vector3(0, 1, 5), lookAt: .zero)
+        let cameraController = OrbitCameraControllerComponent(
+            cameraPosition: cameraNode.position,
+            target: Vector3(0, 0.8, 0)
+        )
+        let cube = scene.addMesh(
+            name: "Selectable Cube",
+            mesh: Primitives.cube(),
+            position: Vector3(2, 0, 0)
+        )
+        let selector = ObjectFocusSelectionComponent(
+            sceneRoot: scene.root,
+            cameraController: cameraController,
+            focusesCameraOnSelection: false
+        )
+        let worldBounds = try XCTUnwrap(cube.getComponent(MeshComponent.self)?.mesh.bounds?.transformed(by: cube.worldMatrix))
+
+        selector.select(ScenePickResult(node: cube, distance: 1, worldBounds: worldBounds), focusCamera: false)
+
+        XCTAssertTrue(selector.selectedNode === cube)
+        assertEqual(cameraController.rig.target, Vector3(0, 0.8, 0), accuracy: 0.001)
+    }
+
+    @MainActor
     func testObjectFocusSelectionMaterialHighlightModeRestoresOriginalMaterial() throws {
         let scene = Scene()
         let cameraNode = scene.addCamera(position: Vector3(0, 1, 5), lookAt: .zero)

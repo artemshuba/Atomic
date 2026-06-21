@@ -54,6 +54,10 @@ public final class MetalRenderer: @MainActor Renderer {
     public var fog: RendererFogSettings {
         didSet { fog = fog.sanitized() }
     }
+    /// Participating media / volumetric light scattering. Sanitized on assignment; default disabled.
+    public var volumetric: RendererVolumetricSettings {
+        didSet { volumetric = volumetric.sanitized() }
+    }
     /// Final-image color grading applied in the raster post pass. Sanitized on assignment; default
     /// identity/disabled.
     public var colorGrading: RendererColorGradeSettings {
@@ -207,6 +211,7 @@ public final class MetalRenderer: @MainActor Renderer {
         self.exposure = configuration.exposure
         self.toneMappingMode = configuration.toneMappingMode
         self.fog = configuration.fog.sanitized()
+        self.volumetric = configuration.volumetric.sanitized()
         self.colorGrading = configuration.colorGrading.sanitized()
         self.ambientOcclusion = configuration.ambientOcclusion.sanitized()
         self.viewportGrid = nil
@@ -437,6 +442,7 @@ public final class MetalRenderer: @MainActor Renderer {
             exposure: exposure,
             toneMappingMode: toneMappingMode,
             fog: fog,
+            volumetric: volumetric,
             shadowSettings: shadowSettings,
             viewportGrid: viewportGrid,
             isWireframeModeEnabled: isWireframeModeEnabled
@@ -1167,7 +1173,7 @@ public final class MetalRenderer: @MainActor Renderer {
         stats.realisticPreviewAppliedUpscaler = .native
         stats.realisticPreviewPresentationWidth = requestedWidth
         stats.realisticPreviewPresentationHeight = requestedHeight
-        let snapshot = SceneRenderSnapshot(submission: submission, camera: camera)
+        let snapshot = SceneRenderSnapshot(submission: submission, camera: camera, volumetric: volumetric)
         let backend = realisticPreviewBackend
         let metalRTAccelerationFrame = realisticPreviewCoordinator.prepareMetalRTAccelerationIfNeeded(
             for: backend,
@@ -1531,7 +1537,12 @@ public final class MetalRenderer: @MainActor Renderer {
         camera.setAspect(width: Float(renderWidth), height: Float(renderHeight))
         defer { camera.aspect = savedAspect }
 
-        let snapshot = SceneRenderSnapshot.make(scene: scene, camera: camera, collector: sceneRenderCollector)
+        let snapshot = SceneRenderSnapshot.make(
+            scene: scene,
+            camera: camera,
+            collector: sceneRenderCollector,
+            volumetric: volumetric
+        )
         if let library = try? loadCoreResourcesIfNeeded(),
            let gpuImage = MetalRealisticStillImageRenderer(device: device, queue: queue).renderImage(
                snapshot: snapshot,

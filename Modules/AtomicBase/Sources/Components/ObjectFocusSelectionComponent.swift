@@ -30,6 +30,9 @@ public final class ObjectFocusSelectionComponent: Component {
     public var boundsHighlightLineWidth: Float
     /// Whether selecting eases the camera to the object instead of snapping.
     public var focusesCameraAnimated: Bool
+    /// Whether click/ray-pick selection should move the orbit camera to the selected object.
+    /// Direct callers can still override focus per call with `select(node:focusCamera:)`.
+    public var focusesCameraOnSelection: Bool
     /// Optional custom pick: given the click and camera node, return the node to select (or `nil`).
     public var viewportPickHandler: ((PointerClick, Node) -> Node?)?
     /// Called whenever the selection changes (including to `nil`).
@@ -46,7 +49,8 @@ public final class ObjectFocusSelectionComponent: Component {
         materialHighlightMode: MaterialHighlightMode = .none,
         showsBoundsHighlight: Bool = true,
         boundsHighlightLineWidth: Float = 0.04,
-        focusesCameraAnimated: Bool = false
+        focusesCameraAnimated: Bool = false,
+        focusesCameraOnSelection: Bool = true
     ) {
         self.sceneRoot = sceneRoot
         self.cameraController = cameraController
@@ -55,6 +59,7 @@ public final class ObjectFocusSelectionComponent: Component {
         self.showsBoundsHighlight = showsBoundsHighlight
         self.boundsHighlightLineWidth = boundsHighlightLineWidth
         self.focusesCameraAnimated = focusesCameraAnimated
+        self.focusesCameraOnSelection = focusesCameraOnSelection
     }
 
     /// Per-frame: consumes a pending primary click to (re)select or clear; otherwise keeps the
@@ -73,7 +78,7 @@ public final class ObjectFocusSelectionComponent: Component {
         }
 
         if let pickedNode = viewportPickHandler?(click, cameraNode) {
-            select(node: pickedNode)
+            select(node: pickedNode, focusCamera: focusesCameraOnSelection)
             return
         }
 
@@ -87,7 +92,7 @@ public final class ObjectFocusSelectionComponent: Component {
             return
         }
 
-        select(pick)
+        select(pick, focusCamera: focusesCameraOnSelection)
     }
 
     /// Clears the current selection, restoring the object's material and removing the highlight.
@@ -103,8 +108,8 @@ public final class ObjectFocusSelectionComponent: Component {
         }
     }
 
-    /// Selects the result of a ray pick, highlighting it and focusing the camera.
-    public func select(_ pick: ScenePickResult) {
+    /// Selects the result of a ray pick, highlighting it and optionally focusing the camera.
+    public func select(_ pick: ScenePickResult, focusCamera: Bool = true) {
         selectedWorldBounds = pick.worldBounds
         selectedFocusPoint = pick.focusPoint
 
@@ -121,7 +126,9 @@ public final class ObjectFocusSelectionComponent: Component {
         if didChange {
             onSelectedNodeChange?(pick.node)
         }
-        cameraController?.focus(on: pick.focusPoint, animated: focusesCameraAnimated)
+        if focusCamera {
+            cameraController?.focus(on: pick.focusPoint, animated: focusesCameraAnimated)
+        }
     }
 
     /// Selects `node` directly (e.g. from a hierarchy panel), highlighting its whole subtree's

@@ -406,6 +406,32 @@ final class RendererStatsTests: XCTestCase {
         XCTAssertTrue(source.contains("depthState: depthReadOnlyState"))
     }
 
+    func testForwardPassBindsLightArrayThroughBufferInsteadOfInlineBytes() throws {
+        let sourceURL = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent("Sources/Metal/MetalForwardRenderPass.swift")
+        let source = try String(contentsOf: sourceURL, encoding: .utf8)
+
+        guard let methodStart = source.range(of: "func encodeForwardPass("),
+              let methodEnd = source.range(
+                of: "let firstMainIndex =",
+                range: methodStart.upperBound..<source.endIndex
+              ) else {
+            XCTFail("MetalForwardRenderPass.encodeForwardPass must stay visible to the source guard")
+            return
+        }
+
+        let methodSource = source[methodStart.lowerBound..<methodEnd.lowerBound]
+        XCTAssertTrue(source.contains("private var forwardLightBuffer: MTLBuffer?"))
+        XCTAssertTrue(methodSource.contains("prefix(MetalRenderer.maxRasterForwardLights)"))
+        XCTAssertTrue(methodSource.contains("uploadForwardLights(gpuLights)"))
+        XCTAssertTrue(methodSource.contains("encoder.setFragmentBuffer(lightBuffer, offset: 0, index: 2)"))
+        XCTAssertFalse(methodSource.contains("encoder.setFragmentBytes(baseAddress, length: bytes.count, index: 2)"))
+    }
+
     @MainActor
     func testMetalRendererQualityPresetSetterAppliesFullPresetSettings() throws {
         guard MTLCreateSystemDefaultDevice() != nil else {

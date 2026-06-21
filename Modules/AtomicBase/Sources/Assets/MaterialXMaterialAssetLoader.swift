@@ -9,7 +9,7 @@ public enum MaterialXMaterialAssetLoaderError: Error, Equatable, Sendable {
 }
 
 /// Loads a MaterialX (`.mtlx`) document into a textured ``MaterialAsset``. Parses `standard_surface`
-/// inputs and tiled-image nodes (base color, normal, roughness, metallic, clearcoat, sheen,
+/// inputs and tiled-image nodes (base color, normal, roughness, metallic, emission, clearcoat, sheen,
 /// anisotropy, transmission, subsurface, AO, ORM,
 /// displacement), resolving texture paths relative to the document; it reads the common subset,
 /// not the full spec.
@@ -89,6 +89,12 @@ private struct MaterialXDocument {
             baseURL: baseURL,
             colorEncoding: .linear
         )
+        let emission = textureReference(
+            surfaceInputNames: ["emission_color", "emissive_color", "emission"],
+            fallbackTokens: ["emission", "emissive", "emissioncolor", "emissivecolor"],
+            baseURL: baseURL,
+            colorEncoding: .linear
+        )
         let emissionColor = vectorSurfaceInput(["emission_color", "emissive_color"]) ?? Vector3(0, 0, 0)
         let emissionStrength = scalarSurfaceInput(["emission", "emission_strength"]) ?? 0
         let clearcoat = scalarSurfaceInput(["coat", "clearcoat"]) ?? 0
@@ -118,6 +124,7 @@ private struct MaterialXDocument {
             ambientOcclusion != nil ||
             occlusionRoughnessMetallic != nil ||
             displacement != nil ||
+            emission != nil ||
             emissionStrength > 0 ||
             clearcoat > 0 ||
             sheen > 0 ||
@@ -136,6 +143,7 @@ private struct MaterialXDocument {
             metallicTexture: metallic,
             ambientOcclusionTexture: ambientOcclusion,
             occlusionRoughnessMetallicTexture: occlusionRoughnessMetallic,
+            emissionTexture: emission,
             displacementTexture: displacement,
             uvTransform: uvTransform,
             lightingEnabled: true,
