@@ -107,6 +107,10 @@ public final class MetalRenderer: @MainActor Renderer {
     }
     public var collectsDetailedStats = false
     public private(set) var stats = RendererStats()
+    /// A/B toggle: when true, the realtime raster colour pipeline (forward → transparent → post →
+    /// editor chrome) is orchestrated through `RenderGraph` instead of the classic inline sequence.
+    /// Default off; realistic-preview is unaffected. Lets us compare the two backends at runtime.
+    public var useRenderGraph = false
     public var hasPendingRenderResources: Bool {
         renderMode == .realisticPreview && realisticPreviewCoordinator.hasPendingRenderResources
     }
@@ -619,6 +623,164 @@ public final class MetalRenderer: @MainActor Renderer {
             shadows: forwardShadows,
             options: forwardOptions
         )
+
+        if useRenderGraph {
+            // Render-graph orchestration of the realtime raster colour pipeline. Built inline so the
+            // pass nodes capture the locals prepared above; the graph orders them by their declared
+            // resource reads/writes and runs them in compiled order. Targets still come from the
+            // existing per-pass allocations here — migrating them into the transient pool is next.
+            var pipelineFailure: RendererFrameStatus?
+            let graph = RenderGraph()
+            let drawableResource = graph.importResource("drawable")
+            let sceneColorResource = graph.declareTransient("sceneColor")
+            let forwardTarget = rasterSceneColorTexture != nil ? sceneColorResource : drawableResource
+
+            graph.addPass("forward", writes: [forwardTarget]) { [self] in
+                guard pipelineFailure == nil else { return }
+                guard let enc = cmd.makeRenderCommandEncoder(descriptor: rpd) else {
+                    pipelineFailure = .skippedDrawableUnavailable
+                    return
+                }
+                forwardPass.drawSkyIfNeeded(
+                    sceneEnvironment: submission.environment,
+                    environment: forwardEnvironment,
+                    frameUniforms: frameU,
+                    viewProjection: viewProjectionMatrix,
+                    cameraPosition: cameraPosition,
+                    encoder: enc
+                )
+                forwardPass.encodeForwardPass(
+                    submission: submission,
+                    frameUniforms: &frameU,
+                    pipeline: forwardPipeline,
+                    transparentPipeline: forwardPass.transparentPipelineForRenderPass(useMSAA: useMSAA),
+                    viewportSize: drawableSize,
+                    drawsViewportGrid: true,
+                    environment: forwardEnvironment,
+                    shadows: forwardShadows,
+                    options: forwardOptions,
+                    encoder: enc,
+                    stats: &frameStats,
+                    layerMode: usesRefractionSplit ? .opaqueOnly : .all
+                )
+                enc.endEncoding()
+            }
+
+            if usesRefractionSplit,
+               let rasterSceneColorTexture,
+               let refractionSourceTexture {
+                graph.addPass("transparent", reads: [sceneColorResource], writes: [sceneColorResource]) { [self] in
+                    guard pipelineFailure == nil else { return }
+                    guard rasterPostProcessPass.copySceneColorToRefractionSource(
+                        sceneColorTexture: rasterSceneColorTexture,
+                        refractionSourceTexture: refractionSourceTexture,
+                        commandBuffer: cmd
+                    ),
+                    let singleSamplePipeline = forwardPass.singleSamplePipeline,
+                    let postForwardDepth,
+                    let transparentPipeline = usesWeightedOIT
+                        ? forwardPass.transparentWeightedOITPipelineForRenderPass()
+                        : forwardPass.transparentPipelineForRenderPass(useMSAA: false) else {
+                        pipelineFailure = .skippedDrawableUnavailable
+                        return
+                    }
+
+                    let transparentDescriptor: MTLRenderPassDescriptor
+                    if usesWeightedOIT, let weightedOITTargets {
+                        transparentDescriptor = rasterPostProcessPass.makeWeightedOITRenderPassDescriptor(
+                            targets: weightedOITTargets,
+                            depthTexture: postForwardDepth
+                        )
+                    } else {
+                        transparentDescriptor = makeDrawableLoadRenderPassDescriptor(
+                            drawableTexture: rasterSceneColorTexture,
+                            depthTexture: postForwardDepth
+                        )
+                    }
+                    guard let transparentEncoder = cmd.makeRenderCommandEncoder(descriptor: transparentDescriptor) else {
+                        pipelineFailure = .skippedDrawableUnavailable
+                        return
+                    }
+
+                    forwardPass.encodeForwardPass(
+                        submission: submission,
+                        frameUniforms: &frameU,
+                        pipeline: usesWeightedOIT ? transparentPipeline : singleSamplePipeline,
+                        transparentPipeline: transparentPipeline,
+                        viewportSize: drawableSize,
+                        drawsViewportGrid: false,
+                        environment: forwardEnvironment,
+                        shadows: forwardShadows,
+                        options: forwardOptions,
+                        encoder: transparentEncoder,
+                        stats: &frameStats,
+                        layerMode: .transparentOnly,
+                        refractionTexture: refractionSourceTexture
+                    )
+                    transparentEncoder.endEncoding()
+                }
+            }
+
+            if let rasterSceneColorTexture {
+                let rasterPostDepthTexture = postForwardDepth?.usage.contains(.shaderRead) == true
+                    ? postForwardDepth
+                    : nil
+                graph.addPass("post", reads: [sceneColorResource], writes: [drawableResource]) { [self] in
+                    guard pipelineFailure == nil else { return }
+                    if !rasterPostProcessPass.render(
+                        sceneColorTexture: rasterSceneColorTexture,
+                        drawableTexture: drawable.texture,
+                        weightedOITTargets: usesWeightedOIT ? weightedOITTargets : nil,
+                        depthTexture: rasterPostDepthTexture,
+                        postUniforms: GPURasterPostUniforms(
+                            tintAndSaturation: colorGrading.gpuTintAndSaturation,
+                            gradeParams: colorGrading.gpuParams,
+                            aoParams: ambientOcclusion.gpuParams
+                        ),
+                        commandBuffer: cmd
+                    ) {
+                        pipelineFailure = .skippedDrawableUnavailable
+                    }
+                }
+            }
+
+            graph.addPass("editorChrome", reads: [drawableResource], writes: [drawableResource]) { [self] in
+                guard pipelineFailure == nil else { return }
+                encodeEditorChrome(
+                    submission: submission,
+                    frameUniforms: frameU,
+                    viewProjectionMatrix: viewProjectionMatrix,
+                    drawableTexture: drawable.texture,
+                    depthTexture: postForwardDepth,
+                    drawableSize: drawableSize,
+                    frameSlot: frameSlot,
+                    commandBuffer: cmd,
+                    stats: &frameStats
+                )
+            }
+
+            do {
+                try graph.execute()
+            } catch {
+                pipelineFailure = .skippedDrawableUnavailable
+            }
+
+            if let pipelineFailure {
+                frameStats.frameStatus = pipelineFailure
+                cmd.commit()
+                return
+            }
+
+            resourceCache.pruneMeshBufferCache(retaining: submission.activeMeshIDs)
+            resourceCache.pruneTextureResourceCache(retaining: submission.activeTextureReferences, stats: &frameStats)
+            selectionWirePass.pruneBufferCache(retaining: submission.activeMeshIDs)
+
+            frameStats.didRenderFrame = true
+            frameStats.frameStatus = .rendered
+            cmd.present(drawable)
+            cmd.commit()
+            return
+        }
 
         guard let enc = cmd.makeRenderCommandEncoder(descriptor: rpd) else {
             frameStats.frameStatus = .skippedDrawableUnavailable
