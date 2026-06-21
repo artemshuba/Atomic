@@ -181,6 +181,10 @@ public final class MetalRenderer: @MainActor Renderer {
     private let spatialUpscaler: MetalSpatialUpscaler
     private var frameTiming = MetalFrameTiming()
     private let gpuFrameTime = MetalGPUFrameTimeStore()
+    /// Backs the render-graph path's intermediate targets (e.g. the scene-colour texture). The graph
+    /// declares transients with descriptors; this pool realises them as `MTLTexture`s and reuses them
+    /// across frames. Unused by the classic path. See `useRenderGraph`.
+    private let graphTransientPool: MetalTransientTexturePool
     
     public init(configuration: RenderConfiguration = RenderConfiguration()) throws {
         guard let device = MTLCreateSystemDefaultDevice(),
@@ -209,6 +213,7 @@ public final class MetalRenderer: @MainActor Renderer {
         self.shadowSettings = configuration.shadowSettings.sanitized()
         self.sceneRenderCollector = SceneRenderCollector(maxLights: Self.maxLights)
         self.resourceCache = MetalResourceCache(device: device)
+        self.graphTransientPool = MetalTransientTexturePool(device: device)
         self.materialBinder = MetalMaterialBinder(resourceCache: resourceCache)
         self.forwardPass = MetalForwardRenderPass(
             device: device,
@@ -625,18 +630,57 @@ public final class MetalRenderer: @MainActor Renderer {
         )
 
         if useRenderGraph {
-            // Render-graph orchestration of the realtime raster colour pipeline. Built inline so the
-            // pass nodes capture the locals prepared above; the graph orders them by their declared
-            // resource reads/writes and runs them in compiled order. Targets still come from the
-            // existing per-pass allocations here — migrating them into the transient pool is next.
+            // Render-graph orchestration of the realtime raster colour pipeline (forward + sky ->
+            // transparent/refraction OIT -> raster post -> editor chrome). Built inline so the pass
+            // nodes capture the locals prepared above; the graph orders them by their declared
+            // resource reads/writes and runs them in compiled order.
+            //
+            // The scene-colour intermediate is owned by the graph's transient pool: it is declared as
+            // a transient with a descriptor, the graph is compiled, the pool realises the planned
+            // slots, and the resulting texture is bound before the pass closures run. Refraction/OIT
+            // targets still come from the raster post pass for now — migrating them is the next step.
+            //
+            // NOTE (transitional): prep above still allocates the post pass's scene-colour texture,
+            // which only the classic path uses; in graph mode it is left unused, so graph mode
+            // temporarily holds one extra texture. That disappears once prep is split per backend, so
+            // don't read memory stats as a backend comparison yet.
             var pipelineFailure: RendererFrameStatus?
+            let sceneColorActive = rasterSceneColorTexture != nil
+            var graphSceneColor: MTLTexture?
+
             let graph = RenderGraph()
             let drawableResource = graph.importResource("drawable")
-            let sceneColorResource = graph.declareTransient("sceneColor")
-            let forwardTarget = rasterSceneColorTexture != nil ? sceneColorResource : drawableResource
+            let sceneColorResource: RenderGraph.ResourceHandle? = sceneColorActive
+                ? graph.declareTransient(
+                    "sceneColor",
+                    descriptor: RenderGraph.RenderGraphTextureDescriptor(
+                        width: max(1, Int(drawableSize.width.rounded())),
+                        height: max(1, Int(drawableSize.height.rounded())),
+                        format: configuration.colorPixelFormat.rawValue,
+                        usage: MTLTextureUsage([.renderTarget, .shaderRead]).rawValue
+                    )
+                )
+                : nil
+            let forwardTarget = sceneColorResource ?? drawableResource
 
             graph.addPass("forward", writes: [forwardTarget]) { [self] in
                 guard pipelineFailure == nil else { return }
+                if sceneColorActive {
+                    guard let graphSceneColor else {
+                        pipelineFailure = .skippedDrawableUnavailable
+                        return
+                    }
+                    // Retarget the colour attachment from the classic post-pass texture (bound during
+                    // prep) to the graph-owned transient, keeping the same MSAA resolve/store policy.
+                    if useMSAA {
+                        rpd.colorAttachments[0].storeAction = .multisampleResolve
+                        rpd.colorAttachments[0].resolveTexture = graphSceneColor
+                    } else {
+                        rpd.colorAttachments[0].texture = graphSceneColor
+                        rpd.colorAttachments[0].resolveTexture = nil
+                        rpd.colorAttachments[0].storeAction = .store
+                    }
+                }
                 guard let enc = cmd.makeRenderCommandEncoder(descriptor: rpd) else {
                     pipelineFailure = .skippedDrawableUnavailable
                     return
@@ -667,12 +711,13 @@ public final class MetalRenderer: @MainActor Renderer {
             }
 
             if usesRefractionSplit,
-               let rasterSceneColorTexture,
+               let sceneColorResource,
                let refractionSourceTexture {
                 graph.addPass("transparent", reads: [sceneColorResource], writes: [sceneColorResource]) { [self] in
                     guard pipelineFailure == nil else { return }
-                    guard rasterPostProcessPass.copySceneColorToRefractionSource(
-                        sceneColorTexture: rasterSceneColorTexture,
+                    guard let graphSceneColor,
+                    rasterPostProcessPass.copySceneColorToRefractionSource(
+                        sceneColorTexture: graphSceneColor,
                         refractionSourceTexture: refractionSourceTexture,
                         commandBuffer: cmd
                     ),
@@ -693,7 +738,7 @@ public final class MetalRenderer: @MainActor Renderer {
                         )
                     } else {
                         transparentDescriptor = makeDrawableLoadRenderPassDescriptor(
-                            drawableTexture: rasterSceneColorTexture,
+                            drawableTexture: graphSceneColor,
                             depthTexture: postForwardDepth
                         )
                     }
@@ -721,14 +766,18 @@ public final class MetalRenderer: @MainActor Renderer {
                 }
             }
 
-            if let rasterSceneColorTexture {
+            if let sceneColorResource {
                 let rasterPostDepthTexture = postForwardDepth?.usage.contains(.shaderRead) == true
                     ? postForwardDepth
                     : nil
                 graph.addPass("post", reads: [sceneColorResource], writes: [drawableResource]) { [self] in
                     guard pipelineFailure == nil else { return }
+                    guard let graphSceneColor else {
+                        pipelineFailure = .skippedDrawableUnavailable
+                        return
+                    }
                     if !rasterPostProcessPass.render(
-                        sceneColorTexture: rasterSceneColorTexture,
+                        sceneColorTexture: graphSceneColor,
                         drawableTexture: drawable.texture,
                         weightedOITTargets: usesWeightedOIT ? weightedOITTargets : nil,
                         depthTexture: rasterPostDepthTexture,
@@ -759,8 +808,20 @@ public final class MetalRenderer: @MainActor Renderer {
                 )
             }
 
+            // Compile first so the transient pool can realise the planned slots, then bind the
+            // graph-owned scene-colour texture before executing the pass closures.
             do {
-                try graph.execute()
+                let plan = try graph.compile()
+                if let sceneColorResource, let slot = plan.transientSlots[sceneColorResource] {
+                    guard let slotTextures = graphTransientPool.textures(for: plan.slotDescriptors),
+                          slot < slotTextures.count else {
+                        frameStats.frameStatus = .skippedDrawableUnavailable
+                        cmd.commit()
+                        return
+                    }
+                    graphSceneColor = slotTextures[slot]
+                }
+                graph.execute(plan)
             } catch {
                 pipelineFailure = .skippedDrawableUnavailable
             }

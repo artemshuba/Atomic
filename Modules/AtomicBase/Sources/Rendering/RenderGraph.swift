@@ -182,7 +182,13 @@ final class RenderGraph {
 
     /// Compiles the graph and runs each surviving pass's `execute` closure in order.
     func execute() throws {
-        let plan = try compile()
+        try execute(compile())
+    }
+
+    /// Runs a previously `compile()`d plan's surviving passes in order. Use this when the caller needs
+    /// to realise the plan between compilation and execution — e.g. allocate the transient textures
+    /// described by `slotDescriptors` and bind them before the pass closures run.
+    func execute(_ plan: CompiledPlan) {
         for passIndex in plan.order {
             passes[passIndex].execute()
         }
