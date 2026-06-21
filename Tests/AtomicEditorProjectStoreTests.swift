@@ -314,6 +314,41 @@ struct AtomicEditorProjectStoreTests {
         #expect(savedSceneData == sceneData)
     }
 
+    @Test("Save As copies the full project package and updates metadata")
+    func saveAsCopiesFullProjectPackageAndUpdatesMetadata() throws {
+        let tempDirectory = try TemporaryEditorDirectory()
+        let sourceStore = AtomicEditorProjectStore(now: { Date(timeIntervalSince1970: 1_800_000_000) })
+        let saveAsStore = AtomicEditorProjectStore(now: { Date(timeIntervalSince1970: 1_800_000_200) })
+        let sourceURL = try sourceStore.packageURL(forProjectNamed: "Original", in: tempDirectory.url)
+        let destinationURL = try sourceStore.packageURL(forProjectNamed: "Copy", in: tempDirectory.url)
+        let project = try sourceStore.createProject(name: "Original", at: sourceURL)
+        _ = try sourceStore.createMaterialAsset(named: "Wall Paint", in: project, at: sourceURL)
+        let sceneData = Data("""
+        {
+          "version": 1,
+          "nodes": [
+            { "name": "Copied Scene" }
+          ]
+        }
+        """.utf8)
+
+        let copiedProject = try saveAsStore.saveAs(
+            project,
+            from: sourceURL,
+            to: destinationURL,
+            mainSceneData: sceneData
+        )
+
+        let loadedCopy = try saveAsStore.loadProject(at: destinationURL)
+        #expect(copiedProject == loadedCopy)
+        #expect(loadedCopy.metadata.name == "Copy")
+        #expect(loadedCopy.metadata.createdAt == project.metadata.createdAt)
+        #expect(loadedCopy.metadata.updatedAt == Date(timeIntervalSince1970: 1_800_000_200))
+        #expect(FileManager.default.fileExists(atPath: destinationURL.appendingPathComponent("Assets/Materials/Wall Paint.amaterial").path))
+        #expect(try Data(contentsOf: destinationURL.appendingPathComponent("Scenes/Main.ascene")) == sceneData)
+        #expect(try Data(contentsOf: sourceURL.appendingPathComponent("Scenes/Main.ascene")) != sceneData)
+    }
+
     @Test("Save reports missing main scene when no replacement payload is provided")
     func saveReportsMissingMainSceneWhenNoReplacementPayloadIsProvided() throws {
         let tempDirectory = try TemporaryEditorDirectory()
