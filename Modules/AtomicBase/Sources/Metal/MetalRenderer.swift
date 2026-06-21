@@ -635,31 +635,47 @@ public final class MetalRenderer: @MainActor Renderer {
             // nodes capture the locals prepared above; the graph orders them by their declared
             // resource reads/writes and runs them in compiled order.
             //
-            // The scene-colour intermediate is owned by the graph's transient pool: it is declared as
-            // a transient with a descriptor, the graph is compiled, the pool realises the planned
-            // slots, and the resulting texture is bound before the pass closures run. Refraction/OIT
-            // targets still come from the raster post pass for now — migrating them is the next step.
+            // The colour pipeline's intermediate targets (scene colour, refraction source, weighted-OIT
+            // accumulation/revealage) are owned by the graph's transient pool: each is declared as a
+            // transient with a descriptor, the graph is compiled, the pool realises the planned slots,
+            // and the textures are bound before the pass closures run.
             //
-            // NOTE (transitional): prep above still allocates the post pass's scene-colour texture,
-            // which only the classic path uses; in graph mode it is left unused, so graph mode
-            // temporarily holds one extra texture. That disappears once prep is split per backend, so
+            // NOTE (transitional): prep above still allocates the raster post pass's own copies of these
+            // targets, which only the classic path uses; in graph mode they are left unused, so graph
+            // mode temporarily holds extra textures. That disappears once prep is split per backend, so
             // don't read memory stats as a backend comparison yet.
             var pipelineFailure: RendererFrameStatus?
             let sceneColorActive = rasterSceneColorTexture != nil
             var graphSceneColor: MTLTexture?
+            var graphRefraction: MTLTexture?
+            var graphOITTargets: MetalRasterPostProcessPass.WeightedOITTargets?
 
             let graph = RenderGraph()
             let drawableResource = graph.importResource("drawable")
-            let sceneColorResource: RenderGraph.ResourceHandle? = sceneColorActive
-                ? graph.declareTransient(
-                    "sceneColor",
-                    descriptor: RenderGraph.RenderGraphTextureDescriptor(
-                        width: max(1, Int(drawableSize.width.rounded())),
-                        height: max(1, Int(drawableSize.height.rounded())),
-                        format: configuration.colorPixelFormat.rawValue,
-                        usage: MTLTextureUsage([.renderTarget, .shaderRead]).rawValue
-                    )
+            let graphWidth = max(1, Int(drawableSize.width.rounded()))
+            let graphHeight = max(1, Int(drawableSize.height.rounded()))
+            func transientDescriptor(_ format: MTLPixelFormat, _ usage: MTLTextureUsage) -> RenderGraph.RenderGraphTextureDescriptor {
+                RenderGraph.RenderGraphTextureDescriptor(
+                    width: graphWidth,
+                    height: graphHeight,
+                    format: format.rawValue,
+                    usage: usage.rawValue
                 )
+            }
+            // Declare the colour pipeline's intermediate targets as graph transients (realised from the
+            // pool after compile). Refraction is a shader-read copy of the scene colour; the weighted-OIT
+            // accumulation/revealage targets are written by the transparent pass and read by post.
+            let sceneColorResource: RenderGraph.ResourceHandle? = sceneColorActive
+                ? graph.declareTransient("sceneColor", descriptor: transientDescriptor(configuration.colorPixelFormat, [.renderTarget, .shaderRead]))
+                : nil
+            let refractionResource: RenderGraph.ResourceHandle? = usesRefractionSplit
+                ? graph.declareTransient("refractionSource", descriptor: transientDescriptor(configuration.colorPixelFormat, [.shaderRead]))
+                : nil
+            let oitAccumulationResource: RenderGraph.ResourceHandle? = usesWeightedOIT
+                ? graph.declareTransient("oitAccumulation", descriptor: transientDescriptor(.rgba16Float, [.renderTarget, .shaderRead]))
+                : nil
+            let oitRevealageResource: RenderGraph.ResourceHandle? = usesWeightedOIT
+                ? graph.declareTransient("oitRevealage", descriptor: transientDescriptor(.r8Unorm, [.renderTarget, .shaderRead]))
                 : nil
             let forwardTarget = sceneColorResource ?? drawableResource
 
@@ -712,13 +728,16 @@ public final class MetalRenderer: @MainActor Renderer {
 
             if usesRefractionSplit,
                let sceneColorResource,
-               let refractionSourceTexture {
-                graph.addPass("transparent", reads: [sceneColorResource], writes: [sceneColorResource]) { [self] in
+               let refractionResource {
+                let transparentWrites = [sceneColorResource, refractionResource]
+                    + [oitAccumulationResource, oitRevealageResource].compactMap { $0 }
+                graph.addPass("transparent", reads: [sceneColorResource], writes: transparentWrites) { [self] in
                     guard pipelineFailure == nil else { return }
                     guard let graphSceneColor,
+                    let graphRefraction,
                     rasterPostProcessPass.copySceneColorToRefractionSource(
                         sceneColorTexture: graphSceneColor,
-                        refractionSourceTexture: refractionSourceTexture,
+                        refractionSourceTexture: graphRefraction,
                         commandBuffer: cmd
                     ),
                     let singleSamplePipeline = forwardPass.singleSamplePipeline,
@@ -731,9 +750,9 @@ public final class MetalRenderer: @MainActor Renderer {
                     }
 
                     let transparentDescriptor: MTLRenderPassDescriptor
-                    if usesWeightedOIT, let weightedOITTargets {
+                    if usesWeightedOIT, let graphOITTargets {
                         transparentDescriptor = rasterPostProcessPass.makeWeightedOITRenderPassDescriptor(
-                            targets: weightedOITTargets,
+                            targets: graphOITTargets,
                             depthTexture: postForwardDepth
                         )
                     } else {
@@ -760,7 +779,7 @@ public final class MetalRenderer: @MainActor Renderer {
                         encoder: transparentEncoder,
                         stats: &frameStats,
                         layerMode: .transparentOnly,
-                        refractionTexture: refractionSourceTexture
+                        refractionTexture: graphRefraction
                     )
                     transparentEncoder.endEncoding()
                 }
@@ -770,7 +789,9 @@ public final class MetalRenderer: @MainActor Renderer {
                 let rasterPostDepthTexture = postForwardDepth?.usage.contains(.shaderRead) == true
                     ? postForwardDepth
                     : nil
-                graph.addPass("post", reads: [sceneColorResource], writes: [drawableResource]) { [self] in
+                let postReads = [sceneColorResource]
+                    + [oitAccumulationResource, oitRevealageResource].compactMap { $0 }
+                graph.addPass("post", reads: postReads, writes: [drawableResource]) { [self] in
                     guard pipelineFailure == nil else { return }
                     guard let graphSceneColor else {
                         pipelineFailure = .skippedDrawableUnavailable
@@ -779,7 +800,7 @@ public final class MetalRenderer: @MainActor Renderer {
                     if !rasterPostProcessPass.render(
                         sceneColorTexture: graphSceneColor,
                         drawableTexture: drawable.texture,
-                        weightedOITTargets: usesWeightedOIT ? weightedOITTargets : nil,
+                        weightedOITTargets: usesWeightedOIT ? graphOITTargets : nil,
                         depthTexture: rasterPostDepthTexture,
                         postUniforms: GPURasterPostUniforms(
                             tintAndSaturation: colorGrading.gpuTintAndSaturation,
@@ -809,17 +830,30 @@ public final class MetalRenderer: @MainActor Renderer {
             }
 
             // Compile first so the transient pool can realise the planned slots, then bind the
-            // graph-owned scene-colour texture before executing the pass closures.
+            // graph-owned intermediate textures before executing the pass closures.
             do {
                 let plan = try graph.compile()
-                if let sceneColorResource, let slot = plan.transientSlots[sceneColorResource] {
-                    guard let slotTextures = graphTransientPool.textures(for: plan.slotDescriptors),
-                          slot < slotTextures.count else {
-                        frameStats.frameStatus = .skippedDrawableUnavailable
-                        cmd.commit()
-                        return
-                    }
-                    graphSceneColor = slotTextures[slot]
+                let slotTextures = graphTransientPool.textures(for: plan.slotDescriptors)
+                if !plan.slotDescriptors.isEmpty && slotTextures == nil {
+                    frameStats.frameStatus = .skippedDrawableUnavailable
+                    cmd.commit()
+                    return
+                }
+                func resolve(_ handle: RenderGraph.ResourceHandle?) -> MTLTexture? {
+                    guard let handle,
+                          let slot = plan.transientSlots[handle],
+                          let slotTextures,
+                          slot < slotTextures.count else { return nil }
+                    return slotTextures[slot]
+                }
+                graphSceneColor = resolve(sceneColorResource)
+                graphRefraction = resolve(refractionResource)
+                if let accumulation = resolve(oitAccumulationResource),
+                   let revealage = resolve(oitRevealageResource) {
+                    graphOITTargets = MetalRasterPostProcessPass.WeightedOITTargets(
+                        accumulationTexture: accumulation,
+                        revealageTexture: revealage
+                    )
                 }
                 graph.execute(plan)
             } catch {
