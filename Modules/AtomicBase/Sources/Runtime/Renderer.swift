@@ -806,6 +806,9 @@ public struct RendererStats: Equatable, Sendable {
     /// True when this frame's colour pipeline was orchestrated through the experimental render-graph
     /// backend (`Renderer.useRenderGraph`); false for the classic inline path. Diagnostics only.
     public var usedRenderGraph = false
+    /// True when this frame built its forward per-tile light lists on the GPU
+    /// (`Renderer.useGPULightTiling`); false for the CPU path. Diagnostics only.
+    public var usedGPULightTiling = false
     public var framesPerSecond: Double
     public var cpuFrameTimeSeconds: Double
     public var cpuAverageFrameTimeSeconds: Double
@@ -1044,6 +1047,9 @@ public protocol Renderer: AnyObject {
     /// backend instead of the classic inline sequence. A default (off, no-op) is provided, so only
     /// backends that implement a graph path need to override it.
     var useRenderGraph: Bool { get set }
+    /// Experimental A/B toggle: build per-tile forward light lists on the GPU (compute) instead of on
+    /// the CPU. A default (off, no-op) is provided, so only backends with a GPU path need to override.
+    var useGPULightTiling: Bool { get set }
 
     /// Binds the renderer to a Metal view and creates view-dependent resources.
     func attachTo(view: MTKView) throws
@@ -1079,6 +1085,12 @@ public extension Renderer {
     /// Default: no graph backend. Backends that implement one (e.g. `MetalRenderer`) override this
     /// with a stored property.
     var useRenderGraph: Bool {
+        get { false }
+        set { }
+    }
+
+    /// Default: no GPU light-tiling path. Backends that implement one override this with a stored property.
+    var useGPULightTiling: Bool {
         get { false }
         set { }
     }

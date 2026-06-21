@@ -117,6 +117,9 @@ public final class MetalRenderer: @MainActor Renderer {
     /// of each other (validated by A/B profiling); the classic path is retained as an escape hatch and
     /// is slated for removal after a soak release. Realistic-preview is unaffected by this flag.
     public var useRenderGraph = true
+    /// Experimental A/B toggle: build the forward per-tile light lists on the GPU (compute) instead of
+    /// the CPU, in the graph backend's forward pass. Default off pending validation; CPU otherwise.
+    public var useGPULightTiling = false
     public var hasPendingRenderResources: Bool {
         renderMode == .realisticPreview && realisticPreviewCoordinator.hasPendingRenderResources
     }
@@ -639,6 +642,9 @@ public final class MetalRenderer: @MainActor Renderer {
             let sceneColorActive = postProcessReady
             var graphSceneColor: MTLTexture?
             var graphRefraction: MTLTexture?
+            // GPU-built per-tile light lists (when useGPULightTiling); computed once in the forward
+            // node before its render encoder, reused by the transparent node. nil -> CPU tiling.
+            var graphLightTiles: MetalForwardRenderPass.ForwardLightTileBindings?
             var graphOITTargets: MetalRasterPostProcessPass.WeightedOITTargets?
 
             let graph = RenderGraph()
@@ -697,6 +703,17 @@ public final class MetalRenderer: @MainActor Renderer {
 
             graph.addPass("forward", reads: [shadowMapsResource], writes: [forwardTarget]) { [self] in
                 guard pipelineFailure == nil else { return }
+                // GPU light tiling (opt-in): build the per-tile light lists via a compute pass on cmd
+                // before the forward render encoder; the transparent node reuses the same bindings.
+                if useGPULightTiling, graphLightTiles == nil {
+                    graphLightTiles = forwardPass.computeForwardLightTilesGPU(
+                        submission: submission,
+                        viewProjection: vp,
+                        viewportSize: drawableSize,
+                        commandBuffer: cmd
+                    )
+                    frameStats.usedGPULightTiling = graphLightTiles != nil
+                }
                 if sceneColorActive {
                     guard let graphSceneColor else {
                         pipelineFailure = .skippedDrawableUnavailable
@@ -740,7 +757,8 @@ public final class MetalRenderer: @MainActor Renderer {
                     options: forwardOptions,
                     encoder: enc,
                     stats: &frameStats,
-                    layerMode: usesRefractionSplit ? .opaqueOnly : .all
+                    layerMode: usesRefractionSplit ? .opaqueOnly : .all,
+                    precomputedTileBindings: graphLightTiles
                 )
                 frameU = forwardFrameU
                 enc.endEncoding()
@@ -800,7 +818,8 @@ public final class MetalRenderer: @MainActor Renderer {
                         encoder: transparentEncoder,
                         stats: &frameStats,
                         layerMode: .transparentOnly,
-                        refractionTexture: graphRefraction
+                        refractionTexture: graphRefraction,
+                        precomputedTileBindings: graphLightTiles
                     )
                     frameU = transparentFrameU
                     transparentEncoder.endEncoding()

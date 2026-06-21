@@ -1199,3 +1199,43 @@ fragment OITFragmentOut f_main_oit(VSOut in [[stage_in]],
     );
     return encode_weighted_oit(shaded, in.position.z);
 }
+
+// GPU forward light culling. One thread per screen tile builds that tile's light index list from
+// per-light tile AABBs precomputed on the CPU (cheap, O(lights), identical projection math). This
+// replaces the CPU tile×light binning double-loop (countForwardLight/writeForwardLight), which
+// profiling showed dominates raster CPU time on many-light scenes.
+//
+// Output is fixed-stride (tile * maxLightsPerTile), so the forward fragment shader reads
+// lightTileHeaders[tile] = (indexBase, count, 0, 0) and lightTileIndices[indexBase + slot] exactly as
+// it does for the CPU path — no fragment-shader change. Each tile owns disjoint output slots, so there
+// are no atomics and no races.
+kernel void forwardLightCulling(
+    constant uint4* lightTileBounds [[buffer(0)]],   // per light: (minTileX, minTileY, maxTileX, maxTileY); x = 0xFFFFFFFF means skip
+    constant uint4& params          [[buffer(1)]],   // (tileColumns, tileRows, lightCount, maxLightsPerTile)
+    device uint4* lightTileHeaders  [[buffer(2)]],   // per tile: (indexBase, count, 0, 0)
+    device uint* lightTileIndices   [[buffer(3)]],   // fixed stride: tile * maxLightsPerTile + slot
+    uint tileIndex                  [[thread_position_in_grid]]
+) {
+    uint columns = params.x;
+    uint lightCount = params.z;
+    uint maxPerTile = params.w;
+    uint tileCount = columns * params.y;
+    if (tileIndex >= tileCount) {
+        return;
+    }
+
+    uint tileX = tileIndex % columns;
+    uint tileY = tileIndex / columns;
+    uint base = tileIndex * maxPerTile;
+
+    uint count = 0;
+    for (uint light = 0; light < lightCount && count < maxPerTile; ++light) {
+        uint4 b = lightTileBounds[light];
+        if (tileX >= b.x && tileX <= b.z && tileY >= b.y && tileY <= b.w) {
+            lightTileIndices[base + count] = light;
+            count += 1;
+        }
+    }
+
+    lightTileHeaders[tileIndex] = uint4(base, count, 0, 0);
+}

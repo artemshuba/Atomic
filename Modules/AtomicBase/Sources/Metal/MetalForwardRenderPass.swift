@@ -77,6 +77,10 @@ final class MetalForwardRenderPass {
     private var forwardLightTileHeaderBuffer: MTLBuffer?
     private var forwardLightTileIndexBuffer: MTLBuffer?
     private var forwardLightBuffer: MTLBuffer?
+    /// Per-light tile AABBs uploaded for the GPU light-culling compute pass.
+    private var forwardLightBoundsBuffer: MTLBuffer?
+    /// Compute pipeline that builds per-tile light index lists on the GPU (see `forwardLightCulling`).
+    private var forwardLightCullingPipeline: MTLComputePipelineState?
 
     init(device: MTLDevice, materialBinder: MetalMaterialBinder, resourceCache: MetalResourceCache) {
         self.device = device
@@ -135,6 +139,9 @@ final class MetalForwardRenderPass {
         depthAlwaysReadOnlyState = MetalPipelineFactory.makeDepthAlwaysReadOnlyState(device: device)
         defaultSamplerState = MetalPipelineFactory.makeDefaultSamplerState(device: device)
         shadowSamplerState = MetalPipelineFactory.makeShadowSamplerState(device: device)
+        if let cullingFunction = library.makeFunction(name: "forwardLightCulling") {
+            forwardLightCullingPipeline = try device.makeComputePipelineState(function: cullingFunction)
+        }
     }
 
     func configureView(library: MTLLibrary, view: MTKView, sampleCount: Int) throws {
@@ -308,7 +315,8 @@ final class MetalForwardRenderPass {
         encoder: MTLRenderCommandEncoder,
         stats: inout RendererStats,
         layerMode: LayerMode = .all,
-        refractionTexture: MTLTexture? = nil
+        refractionTexture: MTLTexture? = nil,
+        precomputedTileBindings: ForwardLightTileBindings? = nil
     ) {
         encoder.setRenderPipelineState(pipeline)
         encoder.setFrontFacing(.counterClockwise)
@@ -343,7 +351,7 @@ final class MetalForwardRenderPass {
         ))
         encoder.setTriangleFillMode(options.isWireframeModeEnabled ? .lines : .fill)
 
-        if let tileBindings = updateForwardLightTiles(
+        if let tileBindings = precomputedTileBindings ?? updateForwardLightTiles(
             submission: submission,
             viewProjection: frameUniforms.viewProj,
             viewportSize: viewportSize
@@ -418,7 +426,7 @@ final class MetalForwardRenderPass {
         }
     }
 
-    private struct ForwardLightTileBindings {
+    struct ForwardLightTileBindings {
         var headerBuffer: MTLBuffer
         var indexBuffer: MTLBuffer
         var options: SIMD4<Float>
@@ -542,6 +550,106 @@ final class MetalForwardRenderPass {
                 Float(maxLightsPerTile)
             )
         )
+    }
+
+    /// GPU equivalent of `updateForwardLightTiles`: computes each light's tile AABB on the CPU (cheap,
+    /// O(lights), identical projection math) and dispatches the `forwardLightCulling` compute kernel to
+    /// build the per-tile light index lists on the GPU. Output is fixed-stride (tile * maxLightsPerTile)
+    /// and read by the forward fragment shader exactly like the CPU path. The compute is encoded on
+    /// `commandBuffer` and must run before the forward render encoder; the caller passes the returned
+    /// bindings to `encodeForwardPass(precomputedTileBindings:)`. Returns `nil` if the pipeline or
+    /// buffers are unavailable (caller falls back to CPU tiling).
+    func computeForwardLightTilesGPU(
+        submission: SceneRenderSubmission,
+        viewProjection: simd_float4x4,
+        viewportSize: CGSize,
+        commandBuffer: MTLCommandBuffer
+    ) -> ForwardLightTileBindings? {
+        guard let pipeline = forwardLightCullingPipeline else { return nil }
+
+        let tileSize = Self.forwardTileSizePixels
+        let maxLightsPerTile = Self.maxForwardLightsPerTile
+        let lightCount = min(submission.lights.count, MetalRenderer.maxRasterForwardLights)
+        let width = max(Int(ceil(Double(viewportSize.width))), 1)
+        let height = max(Int(ceil(Double(viewportSize.height))), 1)
+        let columns = max(1, (width + tileSize - 1) / tileSize)
+        let rows = max(1, (height + tileSize - 1) / tileSize)
+        let tileCount = max(1, columns * rows)
+
+        if lightCount == 0 || viewportSize.width <= 0 || viewportSize.height <= 0 {
+            resetTileArray(&forwardLightTileHeaders, to: .zero, count: 1)
+            resetTileArray(&forwardLightTileIndices, to: .max, count: 1)
+            guard let headerBuffer = uploadForwardLightTileHeaders(),
+                  let indexBuffer = uploadForwardLightTileIndices() else {
+                return nil
+            }
+            return ForwardLightTileBindings(headerBuffer: headerBuffer, indexBuffer: indexBuffer, options: .zero)
+        }
+
+        // Per-light tile AABB: (minTileX, minTileY, maxTileX, maxTileY). x == .max marks a skipped
+        // light (zero intensity or fully off-screen) so the kernel's range test never matches it.
+        var bounds = [SIMD4<UInt32>](repeating: SIMD4<UInt32>(.max, 0, 0, 0), count: lightCount)
+        for lightIndex in 0..<lightCount {
+            let light = submission.lights[lightIndex]
+            guard light.intensity > 0,
+                  let tile = tileBounds(
+                    for: light,
+                    viewProjection: viewProjection,
+                    width: width,
+                    height: height,
+                    columns: columns,
+                    rows: rows
+                  ) else {
+                continue
+            }
+            bounds[lightIndex] = SIMD4<UInt32>(
+                UInt32(tile.minX),
+                UInt32(tile.minY),
+                UInt32(tile.maxX),
+                UInt32(tile.maxY)
+            )
+        }
+
+        guard let boundsBuffer = uploadForwardValues(bounds, into: &forwardLightBoundsBuffer) else {
+            return nil
+        }
+
+        let headerByteCount = tileCount * MemoryLayout<SIMD4<UInt32>>.stride
+        let indexByteCount = tileCount * maxLightsPerTile * MemoryLayout<UInt32>.stride
+        guard let headerBuffer = ensureForwardBuffer(&forwardLightTileHeaderBuffer, byteCount: headerByteCount),
+              let indexBuffer = ensureForwardBuffer(&forwardLightTileIndexBuffer, byteCount: indexByteCount),
+              let encoder = commandBuffer.makeComputeCommandEncoder() else {
+            return nil
+        }
+
+        var params = SIMD4<UInt32>(UInt32(columns), UInt32(rows), UInt32(lightCount), UInt32(maxLightsPerTile))
+        encoder.setComputePipelineState(pipeline)
+        encoder.setBuffer(boundsBuffer, offset: 0, index: 0)
+        encoder.setBytes(&params, length: MemoryLayout<SIMD4<UInt32>>.stride, index: 1)
+        encoder.setBuffer(headerBuffer, offset: 0, index: 2)
+        encoder.setBuffer(indexBuffer, offset: 0, index: 3)
+        let threadgroupWidth = min(pipeline.maxTotalThreadsPerThreadgroup, 64)
+        encoder.dispatchThreads(
+            MTLSize(width: tileCount, height: 1, depth: 1),
+            threadsPerThreadgroup: MTLSize(width: threadgroupWidth, height: 1, depth: 1)
+        )
+        encoder.endEncoding()
+
+        return ForwardLightTileBindings(
+            headerBuffer: headerBuffer,
+            indexBuffer: indexBuffer,
+            options: SIMD4<Float>(Float(tileSize), Float(columns), Float(rows), Float(maxLightsPerTile))
+        )
+    }
+
+    /// Ensures `buffer` exists and holds at least `byteCount` bytes, reallocating only when it must grow.
+    /// Shared storage so the same buffers serve both the CPU upload path and GPU compute writes.
+    private func ensureForwardBuffer(_ buffer: inout MTLBuffer?, byteCount: Int) -> MTLBuffer? {
+        let needed = max(byteCount, 1)
+        if buffer == nil || (buffer?.length ?? 0) < needed {
+            buffer = device.makeBuffer(length: needed, options: [])
+        }
+        return buffer
     }
 
     private func countForwardLight(tileX: Int, tileY: Int, columns: Int) {
