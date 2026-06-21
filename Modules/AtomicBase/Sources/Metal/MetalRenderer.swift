@@ -607,28 +607,9 @@ public final class MetalRenderer: @MainActor Renderer {
         // Rebuild or restore the IBL maps if the HDR environment changed (cheap no-op otherwise).
         prepareEnvironmentIBLIfNeeded()
 
-        // Spot-light perspective shadows must be resolved and rendered *before* the frame uniforms
-        // are built: each spot's view-projection is uploaded in FrameUniforms.spotShadowViewProj.
-        encodeShadows(
-            submission: submission,
-            shadowFrame: shadowFrame,
-            commandBuffer: cmd,
-            stats: &frameStats
-        )
-        let forwardEnvironment = forwardEnvironmentBindings()
-        let forwardShadows = forwardShadowBindings()
-        let forwardOptions = forwardRenderOptions()
-        var frameU = forwardPass.makeFrameUniforms(
-            submission: submission,
-            viewProjection: vp,
-            cameraPosition: cameraPosition,
-            time: time,
-            shadowFrame: shadowFrame,
-            environment: forwardEnvironment,
-            shadows: forwardShadows,
-            options: forwardOptions
-        )
-
+        // Shadows + frame uniforms are built per backend below: the classic path runs them inline
+        // before its forward pass, the graph path runs them in a dedicated "shadows" node (they must
+        // precede the colour passes because spot view-projections are uploaded into FrameUniforms).
         if useRenderGraph {
             // Render-graph orchestration of the realtime raster colour pipeline (forward + sky ->
             // transparent/refraction OIT -> raster post -> editor chrome). Built inline so the pass
@@ -678,8 +659,36 @@ public final class MetalRenderer: @MainActor Renderer {
                 ? graph.declareTransient("oitRevealage", descriptor: transientDescriptor(.r8Unorm, [.renderTarget, .shaderRead]))
                 : nil
             let forwardTarget = sceneColorResource ?? drawableResource
+            // Abstract dependency marker: the shadows node "writes" the shadow maps, the forward node
+            // "reads" them, so the graph orders shadows first. (Shadow maps are persistent pass-owned
+            // caches, not pooled transients, so this resource carries no descriptor.)
+            let shadowMapsResource = graph.declareTransient("shadowMaps")
 
-            graph.addPass("forward", writes: [forwardTarget]) { [self] in
+            // Frame uniforms depend on shadow output (spot view-projections), so the shadows node
+            // (re)builds the bindings + uniforms after rendering shadows. These are seeded with a
+            // throwaway value here only so the colour nodes can capture them as plain vars; the shadows
+            // node overwrites them with the correct post-shadow values before any colour node runs.
+            var forwardEnvironment = forwardEnvironmentBindings()
+            var forwardShadows = forwardShadowBindings()
+            var forwardOptions = forwardRenderOptions()
+            var frameU = forwardPass.makeFrameUniforms(
+                submission: submission, viewProjection: vp, cameraPosition: cameraPosition, time: time,
+                shadowFrame: shadowFrame, environment: forwardEnvironment, shadows: forwardShadows, options: forwardOptions
+            )
+
+            graph.addPass("shadows", writes: [shadowMapsResource]) { [self] in
+                guard pipelineFailure == nil else { return }
+                encodeShadows(submission: submission, shadowFrame: shadowFrame, commandBuffer: cmd, stats: &frameStats)
+                forwardEnvironment = forwardEnvironmentBindings()
+                forwardShadows = forwardShadowBindings()
+                forwardOptions = forwardRenderOptions()
+                frameU = forwardPass.makeFrameUniforms(
+                    submission: submission, viewProjection: vp, cameraPosition: cameraPosition, time: time,
+                    shadowFrame: shadowFrame, environment: forwardEnvironment, shadows: forwardShadows, options: forwardOptions
+                )
+            }
+
+            graph.addPass("forward", reads: [shadowMapsResource], writes: [forwardTarget]) { [self] in
                 guard pipelineFailure == nil else { return }
                 if sceneColorActive {
                     guard let graphSceneColor else {
@@ -877,6 +886,23 @@ public final class MetalRenderer: @MainActor Renderer {
             cmd.commit()
             return
         }
+
+        // Classic path: spot-light perspective shadows must be resolved before the frame uniforms are
+        // built (each spot's view-projection is uploaded in FrameUniforms.spotShadowViewProj).
+        encodeShadows(submission: submission, shadowFrame: shadowFrame, commandBuffer: cmd, stats: &frameStats)
+        let forwardEnvironment = forwardEnvironmentBindings()
+        let forwardShadows = forwardShadowBindings()
+        let forwardOptions = forwardRenderOptions()
+        var frameU = forwardPass.makeFrameUniforms(
+            submission: submission,
+            viewProjection: vp,
+            cameraPosition: cameraPosition,
+            time: time,
+            shadowFrame: shadowFrame,
+            environment: forwardEnvironment,
+            shadows: forwardShadows,
+            options: forwardOptions
+        )
 
         guard let enc = cmd.makeRenderCommandEncoder(descriptor: rpd) else {
             frameStats.frameStatus = .skippedDrawableUnavailable
