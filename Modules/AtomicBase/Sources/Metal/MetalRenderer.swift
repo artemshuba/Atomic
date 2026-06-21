@@ -667,16 +667,13 @@ public final class MetalRenderer: @MainActor Renderer {
             let shadowMapsResource = graph.declareTransient("shadowMaps")
 
             // Frame uniforms depend on shadow output (spot view-projections), so the shadows node
-            // (re)builds the bindings + uniforms after rendering shadows. These are seeded with a
-            // throwaway value here only so the colour nodes can capture them as plain vars; the shadows
-            // node overwrites them with the correct post-shadow values before any colour node runs.
-            var forwardEnvironment = forwardEnvironmentBindings()
-            var forwardShadows = forwardShadowBindings()
-            var forwardOptions = forwardRenderOptions()
-            var frameU = forwardPass.makeFrameUniforms(
-                submission: submission, viewProjection: vp, cameraPosition: cameraPosition, time: time,
-                shadowFrame: shadowFrame, environment: forwardEnvironment, shadows: forwardShadows, options: forwardOptions
-            )
+            // builds the bindings + uniforms after rendering shadows. Declared uninitialised here only
+            // so the colour nodes can capture them; the shadows node — which the graph orders first —
+            // assigns them before any colour node runs, so there is no throwaway pre-computation.
+            var forwardEnvironment: MetalForwardRenderPass.EnvironmentBindings! = nil
+            var forwardShadows: MetalForwardRenderPass.ShadowBindings! = nil
+            var forwardOptions: MetalForwardRenderPass.RenderOptions! = nil
+            var frameU: GPUFrameUniforms! = nil
 
             graph.addPass("shadows", writes: [shadowMapsResource]) { [self] in
                 guard pipelineFailure == nil else { return }
@@ -720,9 +717,12 @@ public final class MetalRenderer: @MainActor Renderer {
                     cameraPosition: cameraPosition,
                     encoder: enc
                 )
+                // frameU is an IUO captured var (assigned by the shadows node); take a local for the
+                // inout call, then write it back so the transparent node sees this pass's mutations.
+                var forwardFrameU = frameU!
                 forwardPass.encodeForwardPass(
                     submission: submission,
-                    frameUniforms: &frameU,
+                    frameUniforms: &forwardFrameU,
                     pipeline: forwardPipeline,
                     transparentPipeline: forwardPass.transparentPipelineForRenderPass(useMSAA: useMSAA),
                     viewportSize: drawableSize,
@@ -734,6 +734,7 @@ public final class MetalRenderer: @MainActor Renderer {
                     stats: &frameStats,
                     layerMode: usesRefractionSplit ? .opaqueOnly : .all
                 )
+                frameU = forwardFrameU
                 enc.endEncoding()
             }
 
@@ -777,9 +778,10 @@ public final class MetalRenderer: @MainActor Renderer {
                         return
                     }
 
+                    var transparentFrameU = frameU!
                     forwardPass.encodeForwardPass(
                         submission: submission,
-                        frameUniforms: &frameU,
+                        frameUniforms: &transparentFrameU,
                         pipeline: usesWeightedOIT ? transparentPipeline : singleSamplePipeline,
                         transparentPipeline: transparentPipeline,
                         viewportSize: drawableSize,
@@ -792,6 +794,7 @@ public final class MetalRenderer: @MainActor Renderer {
                         layerMode: .transparentOnly,
                         refractionTexture: graphRefraction
                     )
+                    frameU = transparentFrameU
                     transparentEncoder.endEncoding()
                 }
             }
