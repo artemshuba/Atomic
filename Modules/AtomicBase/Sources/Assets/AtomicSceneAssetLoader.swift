@@ -453,6 +453,8 @@ private struct SceneMeshFile: Decodable {
 
 private struct SceneNodeFile: Decodable {
     var name: String?
+    var visible: Bool?
+    var selectable: Bool?
     var mesh: String?
     var primitive: ProceduralMeshSource?
     var procedural: ProceduralMeshSource?
@@ -509,6 +511,8 @@ private struct SceneNodeFile: Decodable {
 
         return try SceneNodeAsset(
             name: name ?? defaultName,
+            isVisible: visible ?? true,
+            isSelectable: selectable ?? true,
             position: position?.makeVector(path: "\(path).position") ?? .zero,
             rotation: rotation?.makeVector(path: "\(path).rotation") ?? .zero,
             scale: scale?.makeVector(path: "\(path).scale") ?? Vector3(1, 1, 1),

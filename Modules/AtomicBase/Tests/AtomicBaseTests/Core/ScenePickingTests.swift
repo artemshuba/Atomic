@@ -73,6 +73,38 @@ final class ScenePickingTests: XCTestCase {
     }
 
     @MainActor
+    func testScenePickerSkipsInvisibleAndNodeLockedMeshes() {
+        let scene = Scene()
+        scene.addCamera(position: Vector3(0, 0, 5), lookAt: .zero)
+
+        let invisibleNear = scene.addMesh(
+            name: "Hidden Cube",
+            mesh: Primitives.cube(),
+            position: Vector3(0, 0, 1)
+        )
+        invisibleNear.isVisible = false
+        let lockedMiddle = scene.addMesh(
+            name: "Locked Cube",
+            mesh: Primitives.cube(),
+            position: Vector3(0, 0, 0)
+        )
+        lockedMiddle.isSelectable = false
+        let selectableFar = scene.addMesh(
+            name: "Selectable Cube",
+            mesh: Primitives.cube(),
+            position: Vector3(0, 0, -1)
+        )
+
+        let result = ScenePicker.pick(
+            in: scene,
+            screenPoint: Vector2(50, 50),
+            viewportSize: Vector2(100, 100)
+        )
+
+        XCTAssertTrue(result?.node === selectableFar)
+    }
+
+    @MainActor
     func testObjectFocusSelectionAddsBoundsHighlightWithoutMutatingMaterialAndFocusesCamera() throws {
         let scene = Scene()
         let cameraNode = scene.addCamera(position: Vector3(0, 1, 5), lookAt: .zero)

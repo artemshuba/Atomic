@@ -95,6 +95,8 @@ public extension Scene {
             scale: asset.scale,
             parent: parent
         )
+        node.isVisible = asset.isVisible
+        node.isSelectable = asset.isSelectable
 
         if let mesh = asset.mesh {
             node.addComponent(MeshComponent(mesh: mesh.makeMesh(), material: asset.material?.makeMaterial()))

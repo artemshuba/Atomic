@@ -32,6 +32,42 @@ final class SceneRenderCollectorTests: XCTestCase {
     }
 
     @MainActor
+    func testInvisibleNodesAreSkippedByRenderCollection() throws {
+        let scene = Scene()
+        let cameraNode = scene.addCamera(position: Vector3(0, 0, 5), lookAt: Vector3(0, 0, 0), fov: 90, far: 20)
+        let camera = try XCTUnwrap(cameraNode.getComponent(CameraComponent.self))
+
+        let visible = scene.addMesh(name: "Visible", mesh: Primitives.cube(), position: Vector3(0, 0, 0))
+        let hidden = scene.addMesh(name: "Hidden", mesh: Primitives.cube(), position: Vector3(0, 0, -1))
+        hidden.isVisible = false
+        let hiddenChild = Node(name: "Hidden Child")
+        hiddenChild.addComponent(MeshComponent(mesh: Primitives.cube()))
+        hidden.addChild(hiddenChild)
+
+        let submission = SceneRenderCollector().collect(scene: scene, camera: camera)
+
+        XCTAssertEqual(submission.renderItems.count, 1)
+        XCTAssertTrue(submission.renderItems.first?.node === visible)
+        XCTAssertFalse(submission.sceneItems.contains { $0.node === hidden })
+        XCTAssertFalse(submission.sceneItems.contains { $0.node === hiddenChild })
+    }
+
+    @MainActor
+    func testInvisibleLightsAreSkippedByRenderCollection() throws {
+        let scene = Scene()
+        let cameraNode = scene.addCamera(position: Vector3(0, 0, 5), lookAt: Vector3(0, 0, 0), fov: 90, far: 20)
+        let camera = try XCTUnwrap(cameraNode.getComponent(CameraComponent.self))
+        scene.addLight(name: "Visible Light", type: .point, intensity: 1, position: Vector3(0, 1, 0))
+        let hidden = scene.addLight(name: "Hidden Light", type: .point, intensity: 2, position: Vector3(0, 2, 0))
+        hidden.isVisible = false
+
+        let submission = SceneRenderCollector().collect(scene: scene, camera: camera)
+
+        XCTAssertEqual(submission.lights.count, 1)
+        XCTAssertEqual(submission.lights.first?.intensity, 1)
+    }
+
+    @MainActor
     func testRenderItemStoresCachedWorldTransformAndBounds() throws {
         let scene = Scene()
         let cameraNode = scene.addCamera(position: Vector3(0, 0, 6), lookAt: Vector3(0, 0, 0), fov: 90, far: 20)

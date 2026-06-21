@@ -15,6 +15,11 @@ import simd
 public final class Node {
     /// Human-readable name, used for lookup, serialization, and the editor hierarchy.
     public var name: String
+    /// Whether this node and its descendants participate in rendering and picking.
+    public var isVisible: Bool = true
+    /// Whether viewport picking and editor tools may select this node. Hierarchy selection can
+    /// still inspect a non-selectable node so tools can re-enable it.
+    public var isSelectable: Bool = true
 
     /// Local-space position relative to the parent.
     public var position: Vector3 = Vector3(0, 0, 0) { didSet { markLocalTransformDirty() } }

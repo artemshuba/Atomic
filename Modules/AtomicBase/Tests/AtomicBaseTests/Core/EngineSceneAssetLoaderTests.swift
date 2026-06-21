@@ -174,6 +174,8 @@ final class AtomicSceneAssetLoaderTests: XCTestCase {
         XCTAssertNil(sceneAsset.nodes[0].mesh)
         XCTAssertEqual(sceneAsset.nodes[0].children.count, 2)
         XCTAssertEqual(sceneAsset.nodes[0].children[0].name, "Seat")
+        XCTAssertFalse(sceneAsset.nodes[0].children[0].isVisible)
+        XCTAssertFalse(sceneAsset.nodes[0].children[0].isSelectable)
         XCTAssertNotNil(sceneAsset.nodes[0].children[0].mesh)
         XCTAssertEqual(sceneAsset.nodes[0].children[0].position.y, 0.5, accuracy: 0.001)
         let seatMaterial = try XCTUnwrap(sceneAsset.nodes[0].children[0].material)
@@ -190,6 +192,8 @@ final class AtomicSceneAssetLoaderTests: XCTestCase {
         XCTAssertEqual(topLevelNodes.count, 1)
         XCTAssertEqual(group.children.count, 2)
         XCTAssertNotNil(seat.getComponent(MeshComponent.self))
+        XCTAssertFalse(seat.isVisible)
+        XCTAssertFalse(seat.isSelectable)
         XCTAssertEqual(seat.worldPosition.x, 1, accuracy: 0.001)
         XCTAssertEqual(seat.worldPosition.y, 0.5, accuracy: 0.001)
     }
@@ -891,6 +895,8 @@ final class AtomicSceneAssetLoaderTests: XCTestCase {
           "children": [
             {
               "name": "Seat",
+              "visible": false,
+              "selectable": false,
               "procedural": { "type": "cube" },
               "position": [0, 0.5, 0],
               "scale": [2, 0.5, 1],

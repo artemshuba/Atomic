@@ -296,6 +296,9 @@ public final class SceneRenderCollector {
 
         while let node = traversalStack.popLast() {
             reusableSubmission.visitedNodeCount += 1
+            guard node.isVisible else {
+                continue
+            }
 
             if let meshComponent = node.getComponent(MeshComponent.self) {
                 collectMesh(from: meshComponent, node: node, frustum: frustum, submission: &reusableSubmission)

@@ -679,6 +679,8 @@ public struct SceneMeshAsset: Sendable {
 /// nested ``children``. The recursive shape mirrors the on-disk scene node tree.
 public struct SceneNodeAsset: Sendable {
     public var name: String
+    public var isVisible: Bool
+    public var isSelectable: Bool
     public var position: Vector3
     public var rotation: Vector3
     public var scale: Vector3
@@ -690,6 +692,8 @@ public struct SceneNodeAsset: Sendable {
 
     public init(
         name: String,
+        isVisible: Bool = true,
+        isSelectable: Bool = true,
         position: Vector3 = .zero,
         rotation: Vector3 = .zero,
         scale: Vector3 = Vector3(1, 1, 1),
@@ -700,6 +704,8 @@ public struct SceneNodeAsset: Sendable {
         children: [SceneNodeAsset] = []
     ) {
         self.name = name
+        self.isVisible = isVisible
+        self.isSelectable = isSelectable
         self.position = position
         self.rotation = rotation
         self.scale = scale
