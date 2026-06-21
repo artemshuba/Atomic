@@ -247,16 +247,24 @@ final class InputCaptureNSView: NSView {
     override func mouseMoved(with event: NSEvent) {
         guard window?.isKeyWindow == true else { return }
         let point = convert(event.locationInWindow, from: nil)
-        handlePointerMove(point: point, modifierFlags: event.modifierFlags)
+        handlePointerMove(
+            point: point,
+            modifierFlags: event.modifierFlags,
+            rawMouseDelta: Vector2(Float(event.deltaX), Float(event.deltaY))
+        )
     }
 
     @discardableResult
     func handlePointerMove(
         point: CGPoint,
-        modifierFlags: NSEvent.ModifierFlags
+        modifierFlags: NSEvent.ModifierFlags,
+        rawMouseDelta: Vector2? = nil
     ) -> Bool {
         updateModifierKeys(with: modifierFlags)
         updatePointerPosition(point)
+        if let rawMouseDelta {
+            Input.shared.setMouseDelta(rawMouseDelta)
+        }
         let pointer = pointerPosition(from: point)
         let delta = pointerDelta(from: lastPointerMovePoint, to: point)
         lastPointerMovePoint = point
