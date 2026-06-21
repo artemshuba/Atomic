@@ -97,6 +97,62 @@ final class RenderGraphTests: XCTestCase {
         XCTAssertEqual(recorder.order, ["Source", "Output"]) // Dead culled, Source before Output
     }
 
+    // MARK: - Transient aliasing
+
+    private func descriptor(_ format: UInt) -> RenderGraph.RenderGraphTextureDescriptor {
+        RenderGraph.RenderGraphTextureDescriptor(width: 8, height: 8, format: format)
+    }
+
+    func testNonOverlappingSameDescriptorShareSlot() throws {
+        let graph = RenderGraph()
+        let d = descriptor(1)
+        let a = graph.declareTransient("A", descriptor: d)
+        let mid = graph.declareTransient("Mid") // abstract, forces A before B
+        let b = graph.declareTransient("B", descriptor: d)
+        let output = graph.importResource("Out")
+        graph.addPass("P0", writes: [a])               // A: [0,1]
+        graph.addPass("P1", reads: [a], writes: [mid])
+        graph.addPass("P2", reads: [mid], writes: [b]) // B: [2,3]
+        graph.addPass("P3", reads: [b], writes: [output])
+
+        let plan = try graph.compile()
+
+        XCTAssertEqual(plan.slotDescriptors.count, 1) // A and B reuse one physical texture
+        XCTAssertEqual(plan.transientSlots[a], plan.transientSlots[b])
+    }
+
+    func testOverlappingTransientsGetSeparateSlots() throws {
+        let graph = RenderGraph()
+        let d = descriptor(1)
+        let a = graph.declareTransient("A", descriptor: d)
+        let b = graph.declareTransient("B", descriptor: d)
+        let output = graph.importResource("Out")
+        graph.addPass("P0", writes: [a, b])              // both alive [0,1]
+        graph.addPass("P1", reads: [a, b], writes: [output])
+
+        let plan = try graph.compile()
+
+        XCTAssertEqual(plan.slotDescriptors.count, 2)
+        XCTAssertNotEqual(plan.transientSlots[a], plan.transientSlots[b])
+    }
+
+    func testDifferentDescriptorsDoNotShareSlot() throws {
+        let graph = RenderGraph()
+        let a = graph.declareTransient("A", descriptor: descriptor(1))
+        let mid = graph.declareTransient("Mid")
+        let b = graph.declareTransient("B", descriptor: descriptor(2)) // different format
+        let output = graph.importResource("Out")
+        graph.addPass("P0", writes: [a])
+        graph.addPass("P1", reads: [a], writes: [mid])
+        graph.addPass("P2", reads: [mid], writes: [b])
+        graph.addPass("P3", reads: [b], writes: [output])
+
+        let plan = try graph.compile()
+
+        XCTAssertEqual(plan.slotDescriptors.count, 2) // non-overlapping but incompatible
+        XCTAssertNotEqual(plan.transientSlots[a], plan.transientSlots[b])
+    }
+
     func testLifetimesSpanFirstToLastUse() throws {
         let graph = RenderGraph()
         let x = graph.declareTransient("X")

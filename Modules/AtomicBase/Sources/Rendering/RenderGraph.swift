@@ -23,11 +23,31 @@ final class RenderGraph {
         case cycleDetected
     }
 
+    /// Backend-neutral description of a transient texture, used to decide which transients can share
+    /// physical memory (a slot). `format`/`usage` are opaque backend tokens (e.g. the Metal backend
+    /// passes `MTLPixelFormat.rawValue` / `MTLTextureUsage.rawValue`); the planner only compares them
+    /// for equality, so it stays GPU-free.
+    struct RenderGraphTextureDescriptor: Hashable {
+        var width: Int
+        var height: Int
+        var format: UInt
+        var usage: UInt
+
+        init(width: Int, height: Int, format: UInt, usage: UInt = 0) {
+            self.width = width
+            self.height = height
+            self.format = format
+            self.usage = usage
+        }
+    }
+
     private struct ResourceNode {
         let name: String
         /// Imported resources are externally owned and externally visible (e.g. the drawable or a
         /// persistent target). A pass that writes one is a graph output and is never culled.
         let isImported: Bool
+        /// Set for transients eligible for memory aliasing; `nil` for imported or abstract resources.
+        let descriptor: RenderGraphTextureDescriptor?
     }
 
     private struct PassNode {
@@ -45,13 +65,18 @@ final class RenderGraph {
     /// Declares an externally-owned resource (drawable, persistent target, imported texture). Passes
     /// that write it are treated as graph outputs and are never culled.
     func importResource(_ name: String) -> ResourceHandle {
-        resources.append(ResourceNode(name: name, isImported: true))
+        resources.append(ResourceNode(name: name, isImported: true, descriptor: nil))
         return ResourceHandle(index: resources.count - 1)
     }
 
     /// Declares a graph-owned transient resource, alive only for the span of passes that use it.
-    func declareTransient(_ name: String) -> ResourceHandle {
-        resources.append(ResourceNode(name: name, isImported: false))
+    /// Pass a `descriptor` to make it eligible for memory aliasing (sharing a physical texture with
+    /// other non-overlapping transients of the same descriptor); omit it for an abstract dependency.
+    func declareTransient(
+        _ name: String,
+        descriptor: RenderGraphTextureDescriptor? = nil
+    ) -> ResourceHandle {
+        resources.append(ResourceNode(name: name, isImported: false, descriptor: descriptor))
         return ResourceHandle(index: resources.count - 1)
     }
 
@@ -74,6 +99,12 @@ final class RenderGraph {
         /// Per-resource lifetime as `[firstUse, lastUse]` positions within `order`. Absent for
         /// resources that no surviving pass uses.
         let lifetimes: [ResourceHandle: ClosedRange<Int>]
+        /// Physical slot index for each aliasable transient (a `declareTransient` with a descriptor
+        /// that a surviving pass uses). Transients mapped to the same slot share one physical texture.
+        let transientSlots: [ResourceHandle: Int]
+        /// Descriptor of each physical slot; `slotDescriptors.count` textures must be allocated to
+        /// realize the plan.
+        let slotDescriptors: [RenderGraphTextureDescriptor]
     }
 
     /// Compiles the declared passes into an ordered, culled plan with resource lifetimes.
@@ -103,8 +134,50 @@ final class RenderGraph {
             }
         }
 
+        let (transientSlots, slotDescriptors) = planTransientSlots(lifetimes: lifetimes)
         let culled = passes.indices.filter { !live.contains($0) }
-        return CompiledPlan(order: order, culled: culled, lifetimes: lifetimes)
+        return CompiledPlan(
+            order: order,
+            culled: culled,
+            lifetimes: lifetimes,
+            transientSlots: transientSlots,
+            slotDescriptors: slotDescriptors
+        )
+    }
+
+    /// Greedy transient-memory aliasing: assign each used, descriptor-bearing transient to a physical
+    /// slot, reusing a slot whose previous occupant has the same descriptor and a lifetime that ends
+    /// before this one begins. Fewer slots → less GPU memory for the frame's intermediates.
+    private func planTransientSlots(
+        lifetimes: [ResourceHandle: ClosedRange<Int>]
+    ) -> (slots: [ResourceHandle: Int], descriptors: [RenderGraphTextureDescriptor]) {
+        struct SlotState {
+            let descriptor: RenderGraphTextureDescriptor
+            var lastUpperBound: Int
+        }
+
+        let candidates = resources.indices.compactMap { index -> (ResourceHandle, RenderGraphTextureDescriptor, ClosedRange<Int>)? in
+            let node = resources[index]
+            let handle = ResourceHandle(index: index)
+            guard !node.isImported, let descriptor = node.descriptor, let lifetime = lifetimes[handle] else {
+                return nil
+            }
+            return (handle, descriptor, lifetime)
+        }.sorted { $0.2.lowerBound < $1.2.lowerBound }
+
+        var slots: [SlotState] = []
+        var assignment: [ResourceHandle: Int] = [:]
+        for (handle, descriptor, lifetime) in candidates {
+            if let reused = slots.firstIndex(where: { $0.descriptor == descriptor && $0.lastUpperBound < lifetime.lowerBound }) {
+                slots[reused].lastUpperBound = lifetime.upperBound
+                assignment[handle] = reused
+            } else {
+                assignment[handle] = slots.count
+                slots.append(SlotState(descriptor: descriptor, lastUpperBound: lifetime.upperBound))
+            }
+        }
+
+        return (assignment, slots.map(\.descriptor))
     }
 
     /// Compiles the graph and runs each surviving pass's `execute` closure in order.
