@@ -21,9 +21,11 @@ public struct InputCaptureView: View {
     /// Creates an input-capture view. Each closure is optional; omit the gestures you don't need.
     ///
     /// - Parameter onKeyDown: Called on key-down with the platform `keyCode` (see ``KeyCode``) while
-    ///   the capture view is first responder. Return `true` to consume the key; returning `false` or
-    ///   omitting the closure forwards the event up the responder chain so menu shortcuts still work.
-    ///   `Escape` is handled by `onCancelGesture` and is not delivered here.
+    ///   the capture view is first responder. Return `true` to consume the key. Returning `false` or
+    ///   omitting the closure consumes normal keys after updating `Input.shared` so AppKit does not
+    ///   treat WASD-style camera controls as invalid text input; unhandled Command-modified events
+    ///   still forward to the responder chain for menu shortcuts. `Escape` is handled by
+    ///   `onCancelGesture` and is not delivered here.
     public init(
         onInputEvent: (() -> Void)? = nil,
         onPointerMove: ((PointerHover) -> Bool)? = nil,
@@ -158,8 +160,9 @@ final class InputCaptureNSView: NSView {
         if onKeyDown?(event.keyCode) == true {
             return
         }
-        // Forward unhandled keys so menu shortcuts and the responder chain still work.
-        super.keyDown(with: event)
+        if shouldForwardUnhandledKeyDown(event) {
+            super.keyDown(with: event)
+        }
     }
 
     override func keyUp(with event: NSEvent) {
@@ -170,6 +173,10 @@ final class InputCaptureNSView: NSView {
     override func flagsChanged(with event: NSEvent) {
         notifyInputEvent()
         updateModifierKeys(with: event)
+    }
+
+    func shouldForwardUnhandledKeyDown(_ event: NSEvent) -> Bool {
+        event.modifierFlags.contains(.command)
     }
 
     override func mouseDown(with event: NSEvent) {

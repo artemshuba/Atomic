@@ -86,6 +86,36 @@ final class InputCaptureViewContractTests: XCTestCase {
         XCTAssertEqual(observedKeyCodes, [KeyCode.delete])
     }
 
+    func testUnhandledNormalKeyDownIsConsumedButCommandKeyDownForwards() throws {
+        resetInputState()
+        defer { resetInputState() }
+        let view = InputCaptureNSView(
+            onInputEvent: nil,
+            onPointerMove: nil,
+            onCancelGesture: nil,
+            onSecondaryClick: nil,
+            onPrimaryDrag: nil,
+            onTrackpadPan: nil,
+            onMagnify: nil,
+            onRotate: nil,
+            onKeyDown: nil
+        )
+        let wDown = try XCTUnwrap(keyEvent(type: .keyDown, keyCode: KeyCode.w, isARepeat: false))
+        let commandWDown = try XCTUnwrap(keyEvent(
+            type: .keyDown,
+            keyCode: KeyCode.w,
+            isARepeat: false,
+            modifierFlags: [.command]
+        ))
+
+        XCTAssertFalse(view.shouldForwardUnhandledKeyDown(wDown))
+        XCTAssertTrue(view.shouldForwardUnhandledKeyDown(commandWDown))
+
+        view.keyDown(with: wDown)
+
+        XCTAssertTrue(Input.shared.isKeyPressed(KeyCode.w))
+    }
+
     func testPassivePointerMoveDoesNotReportInputEventButPreservesRawMouseDelta() {
         resetInputState()
         defer { resetInputState() }
@@ -143,11 +173,16 @@ final class InputCaptureViewContractTests: XCTestCase {
         XCTAssertTrue(mouseMovedBody.contains("event.deltaY"))
     }
 
-    private func keyEvent(type: NSEvent.EventType, keyCode: UInt16, isARepeat: Bool) -> NSEvent? {
+    private func keyEvent(
+        type: NSEvent.EventType,
+        keyCode: UInt16,
+        isARepeat: Bool,
+        modifierFlags: NSEvent.ModifierFlags = []
+    ) -> NSEvent? {
         NSEvent.keyEvent(
             with: type,
             location: .zero,
-            modifierFlags: [],
+            modifierFlags: modifierFlags,
             timestamp: 0,
             windowNumber: 0,
             context: nil,
@@ -175,6 +210,7 @@ final class InputCaptureViewContractTests: XCTestCase {
         Input.shared.setKeyPressed(KeyCode.command, pressed: false)
         Input.shared.setKeyPressed(KeyCode.option, pressed: false)
         Input.shared.setKeyPressed(KeyCode.control, pressed: false)
+        Input.shared.setKeyPressed(KeyCode.w, pressed: false)
         Input.shared.resetTransientState()
     }
 }
