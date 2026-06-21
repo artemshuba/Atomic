@@ -86,7 +86,7 @@ final class InputCaptureViewContractTests: XCTestCase {
         XCTAssertEqual(observedKeyCodes, [KeyCode.delete])
     }
 
-    func testPassivePointerMoveDoesNotReportInputEventOrMouseDelta() {
+    func testPassivePointerMoveDoesNotReportInputEventButPreservesRawMouseDelta() {
         resetInputState()
         defer { resetInputState() }
         var inputEventCount = 0
@@ -109,8 +109,16 @@ final class InputCaptureViewContractTests: XCTestCase {
         )
         view.frame = CGRect(x: 0, y: 0, width: 100, height: 80)
 
-        view.handlePointerMove(point: CGPoint(x: 10, y: 20), modifierFlags: [.shift])
-        view.handlePointerMove(point: CGPoint(x: 14, y: 25), modifierFlags: [.shift])
+        view.handlePointerMove(
+            point: CGPoint(x: 10, y: 20),
+            modifierFlags: [.shift],
+            rawMouseDelta: Vector2(1, 2)
+        )
+        view.handlePointerMove(
+            point: CGPoint(x: 14, y: 25),
+            modifierFlags: [.shift],
+            rawMouseDelta: Vector2(3, -4)
+        )
 
         XCTAssertEqual(inputEventCount, 0)
         XCTAssertEqual(observedHovers.count, 2)
@@ -121,7 +129,7 @@ final class InputCaptureViewContractTests: XCTestCase {
         XCTAssertTrue(Input.shared.isModifierPressed(.shift))
         XCTAssertEqual(Input.shared.mousePosition, Vector2(14, 55))
         XCTAssertEqual(Input.shared.viewportSize, Vector2(100, 80))
-        XCTAssertEqual(Input.shared.getMouseDelta(), .zero)
+        XCTAssertEqual(Input.shared.getMouseDelta(), Vector2(4, -2))
     }
 
     func testMouseMovedDoesNotWakeOnDemandRenderingSourceTripwire() throws {
@@ -131,7 +139,8 @@ final class InputCaptureViewContractTests: XCTestCase {
         let mouseMovedBody = String(source[mouseMovedRange.lowerBound..<mouseDraggedRange.lowerBound])
 
         XCTAssertFalse(mouseMovedBody.contains("notifyInputEvent()"))
-        XCTAssertFalse(mouseMovedBody.contains("setMouseDelta"))
+        XCTAssertTrue(mouseMovedBody.contains("event.deltaX"))
+        XCTAssertTrue(mouseMovedBody.contains("event.deltaY"))
     }
 
     private func keyEvent(type: NSEvent.EventType, keyCode: UInt16, isARepeat: Bool) -> NSEvent? {
