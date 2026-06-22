@@ -440,7 +440,7 @@ final class MetalForwardRenderPass {
     ///   per-frame CPU cost of tiled-light binning at typical viewport tile counts.
     private func resetTileArray<T>(_ array: inout [T], to value: T, count: Int) {
         if array.count == count {
-            array.withUnsafeMutableBufferPointer { _ = $0.update(repeating: value) }
+            array.withUnsafeMutableBufferPointer { $0.update(repeating: value) }
         } else {
             array = [T](repeating: value, count: count)
         }

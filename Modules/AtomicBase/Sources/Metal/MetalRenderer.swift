@@ -175,6 +175,9 @@ public final class MetalRenderer: @MainActor Renderer {
     /// Single-sample depth resolved from the MSAA forward pass, so the post-resolve passes
     /// (selection mask/outline, wire, overlays) keep their single-sample pipelines and depth.
     private var resolvedDepthTexture: MTLTexture?
+    /// Shader-readable forward depth target used as the conservative Hi-Z source. Under MSAA this keeps
+    /// all samples so `MetalHiZPyramidPass` can max-resolve them instead of relying on sample0 depth.
+    private var hiZForwardDepthTexture: MTLTexture?
     private static let maxFramesInFlight = 3
     private let framesInFlight = MetalFramesInFlight(maxFramesInFlight: MetalRenderer.maxFramesInFlight)
 
@@ -344,6 +347,7 @@ public final class MetalRenderer: @MainActor Renderer {
     public func updateDrawableSize(to size: CGSize) {
         selectionOutlinePass.updateDrawableSize(to: size)
         updateResolvedDepthTexture(to: size)
+        hiZForwardDepthTexture = nil
     }
 
     @discardableResult
@@ -399,6 +403,45 @@ public final class MetalRenderer: @MainActor Renderer {
         descriptor.storageMode = .private
         descriptor.usage = [.renderTarget, .shaderRead]
         resolvedDepthTexture = device.makeTexture(descriptor: descriptor)
+    }
+
+    /// Allocates a depth target that the forward pass can render into and the Hi-Z builder can read.
+    /// This is separate from `resolvedDepthTexture`: post/chrome still consume the sample0-resolved
+    /// single-sample depth, while Hi-Z consumes this conservative source (MSAA max over samples).
+    private func updateHiZForwardDepthTexture(matching source: MTLTexture?, sampleCount depthSampleCount: Int) -> MTLTexture? {
+        guard let source, source.width > 0, source.height > 0 else {
+            hiZForwardDepthTexture = nil
+            return nil
+        }
+
+        let depthSampleCount = max(1, depthSampleCount)
+        let textureType: MTLTextureType = depthSampleCount > 1 ? .type2DMultisample : .type2D
+        if let texture = hiZForwardDepthTexture,
+           texture.width == source.width,
+           texture.height == source.height,
+           texture.pixelFormat == source.pixelFormat,
+           texture.sampleCount == depthSampleCount,
+           texture.textureType == textureType {
+            return texture
+        }
+
+        let descriptor = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: source.pixelFormat,
+            width: source.width,
+            height: source.height,
+            mipmapped: false
+        )
+        descriptor.textureType = textureType
+        descriptor.sampleCount = depthSampleCount
+        descriptor.storageMode = .private
+        descriptor.usage = [.renderTarget, .shaderRead]
+        guard let texture = device.makeTexture(descriptor: descriptor) else {
+            hiZForwardDepthTexture = nil
+            return nil
+        }
+        texture.label = depthSampleCount > 1 ? "Hi-Z Forward MSAA Depth" : "Hi-Z Forward Depth"
+        hiZForwardDepthTexture = texture
+        return texture
     }
 
     public func clearResourceCache() {
@@ -623,6 +666,21 @@ public final class MetalRenderer: @MainActor Renderer {
         // against a matching texture. Raster bloom resolves scene colour to an intermediate
         // texture first, then composites into the drawable before editor chrome.
         let useMSAA = sampleCount > 1 && forwardPass.hasMultisamplePipeline && resolvedDepthTexture != nil
+        let needsHiZDepthSource = buildsHiZPyramid && useRenderGraph
+        let hiZDepthSource: MTLTexture?
+        if needsHiZDepthSource {
+            let hiZForwardDepth = updateHiZForwardDepthTexture(
+                matching: rpd.depthAttachment.texture,
+                sampleCount: useMSAA ? sampleCount : 1
+            )
+            if let hiZForwardDepth {
+                rpd.depthAttachment.texture = hiZForwardDepth
+            }
+            hiZDepthSource = hiZForwardDepth
+        } else {
+            hiZForwardDepthTexture = nil
+            hiZDepthSource = nil
+        }
         if let rasterSceneColorTexture {
             if useMSAA {
                 rpd.colorAttachments[0].storeAction = .multisampleResolve
@@ -793,10 +851,9 @@ public final class MetalRenderer: @MainActor Renderer {
             // Stage 0 Hi-Z: build the max-depth pyramid from the opaque scene depth after the forward
             // pass and before post/chrome. Diagnostics only —
             // nothing reads the pyramid yet, so this changes no draws or pixels. The logical
-            // `hizPyramid` resource only carries ordering intent. NOTE: under MSAA `postForwardDepth`
-            // is the sample0-resolved depth (not conservative / not visibility-usable); Stage 1 needs a
-            // single-sample or shader-readable MSAA-max source before it consumes the pyramid.
-            if buildsHiZPyramid, let hizDepth = postForwardDepth {
+            // `hizPyramid` resource only carries ordering intent. Under MSAA this uses the renderer-owned
+            // shader-readable depth target above, preserving all samples for a conservative max resolve.
+            if buildsHiZPyramid, let hizDepth = hiZDepthSource {
                 // Imported (not transient): the pyramid is a pass-owned persistent target, and importing
                 // it marks hizBuild as a graph output so the compiler never culls it as a dead pass
                 // (nothing reads the pyramid yet in Stage 0).
