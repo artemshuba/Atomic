@@ -1118,16 +1118,22 @@ public final class MetalRenderer: @MainActor Renderer {
 
     /// Order-independent digest of the shadow casters (count + per-caster node identity and world
     /// transform). The static-shadow cache re-renders a light's shadow only when this changes (a caster
-    /// moved, appeared, or disappeared) or the light itself changed. The per-process hash seed is fine:
-    /// the value is only compared within one run, frame to frame.
+    /// moved, appeared, or disappeared) or the light itself changed.
+    ///
+    /// Uses a cheap per-item FNV-1a fold of raw bit patterns rather than `Hasher` (whose per-`combine`
+    /// SipHash cost over every caster's 16 matrix elements dominated the frame); the per-item hashes are
+    /// summed so the result is independent of caster order. Comparison is within one run only.
     private func shadowCasterGeneration(_ submission: SceneRenderSubmission) -> UInt64 {
+        let prime: UInt64 = 1099511628211
         var generation = UInt64(submission.shadowItems.count)
         for item in submission.shadowItems {
-            var hasher = Hasher()
-            hasher.combine(ObjectIdentifier(item.node))
+            var hash: UInt64 = 14695981039346656037
+            hash = (hash ^ UInt64(UInt(bitPattern: ObjectIdentifier(item.node).hashValue))) &* prime
             let matrix = item.worldMatrix
-            for index in 0..<16 { hasher.combine(matrix[index]) }
-            generation = generation &+ UInt64(bitPattern: Int64(hasher.finalize()))
+            for index in 0..<16 {
+                hash = (hash ^ UInt64(matrix[index].bitPattern)) &* prime
+            }
+            generation = generation &+ hash
         }
         return generation
     }
