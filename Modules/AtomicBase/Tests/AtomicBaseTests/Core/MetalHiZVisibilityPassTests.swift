@@ -146,6 +146,10 @@ final class MetalHiZVisibilityPassTests: XCTestCase {
         }
         XCTAssertEqual(try flags(for: opaqueNode) & GPUVisibilityCandidate.keepFlag, 0, "opaque in-view is classifiable")
         XCTAssertNotEqual(try flags(for: glassNode) & GPUVisibilityCandidate.keepFlag, 0, "transparent kept")
+
+        // Object id (for Stage 2 frame-to-frame mapping) is populated.
+        let opaqueIndex = try XCTUnwrap(submission.renderItems.firstIndex { $0.node === opaqueNode })
+        XCTAssertNotEqual(candidates[opaqueIndex].objectIDLow | candidates[opaqueIndex].objectIDHigh, 0)
     }
 
     // MARK: - Helpers

@@ -83,6 +83,11 @@ final class MetalHiZVisibilityPass {
         for (index, item) in renderItems.enumerated() {
             var candidate = GPUVisibilityCandidate()
             candidate.renderItemIndex = UInt32(index)
+            // Stable per-node id (this session): Stage 2 maps frame N-1 results onto frame N's render
+            // items by object id, not by index (the render-item array is rebuilt each frame).
+            let objectID = UInt(bitPattern: Unmanaged.passUnretained(item.node).toOpaque())
+            candidate.objectIDLow = UInt32(truncatingIfNeeded: objectID)
+            candidate.objectIDHigh = UInt32(truncatingIfNeeded: objectID >> 32)
             candidate.flags = GPUVisibilityCandidate.keepFlag
             if let bounds = item.worldBounds,
                !isNonDepthWriting(item),
