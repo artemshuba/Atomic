@@ -117,9 +117,11 @@ public final class MetalRenderer: @MainActor Renderer {
     /// of each other (validated by A/B profiling); the classic path is retained as an escape hatch and
     /// is slated for removal after a soak release. Realistic-preview is unaffected by this flag.
     public var useRenderGraph = true
-    /// Experimental A/B toggle: build the forward per-tile light lists on the GPU (compute) instead of
-    /// the CPU, in the graph backend's forward pass. Default off pending validation; CPU otherwise.
-    public var useGPULightTiling = false
+    /// Build the forward per-tile light lists on the GPU (compute) — the default — instead of on the
+    /// CPU; set false to fall back to CPU tiling. Validated visually identical to the CPU path with a
+    /// large CPU saving on many-light scenes (e.g. ~21 ms → ~8 ms CPU, 40 → 60 fps at 59 lights).
+    /// Applies in the graph backend's forward pass.
+    public var useGPULightTiling = true
     public var hasPendingRenderResources: Bool {
         renderMode == .realisticPreview && realisticPreviewCoordinator.hasPendingRenderResources
     }
