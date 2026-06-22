@@ -803,8 +803,19 @@ public struct TextureReference: Hashable, Sendable {
         case generated(TextureAsset)
     }
 
-    public var source: Source
-    public var colorEncoding: ColorEncoding
+    public var source: Source {
+        didSet { updateIdentity() }
+    }
+    public var colorEncoding: ColorEncoding {
+        didSet { updateIdentity() }
+    }
+
+    /// Precomputed cheap identity for Set/dictionary use. Hashing and equality read these instead of
+    /// rebuilding and retaining a `Source`-derived key (and comparing `URL`s) on every comparison —
+    /// this type is collected into a `Set` for every visible mesh on the per-frame render hot path.
+    /// Recomputed only when `source` or `colorEncoding` changes.
+    private var cachedHash = 0
+    private var comparisonKey = ""
 
     /// Compatibility accessor for file-backed references. Assigning replaces the source with `.file`.
     public var url: URL {
@@ -834,11 +845,13 @@ public struct TextureReference: Hashable, Sendable {
     public init(url: URL, colorEncoding: ColorEncoding = .sRGB) {
         self.source = .file(url)
         self.colorEncoding = colorEncoding
+        updateIdentity()
     }
 
     public init(source: Source, colorEncoding: ColorEncoding = .sRGB) {
         self.source = source
         self.colorEncoding = colorEncoding
+        updateIdentity()
     }
 
     public static func file(_ url: URL, colorEncoding: ColorEncoding = .sRGB) -> TextureReference {
@@ -856,49 +869,29 @@ public struct TextureReference: Hashable, Sendable {
     }
 
     public static func == (lhs: TextureReference, rhs: TextureReference) -> Bool {
-        lhs.colorEncoding == rhs.colorEncoding && lhs.sourceIdentity == rhs.sourceIdentity
+        lhs.cachedHash == rhs.cachedHash
+            && lhs.colorEncoding == rhs.colorEncoding
+            && lhs.comparisonKey == rhs.comparisonKey
     }
 
     public func hash(into hasher: inout Hasher) {
-        hasher.combine(colorEncoding)
-        switch sourceIdentity {
-        case .file(let url):
-            hasher.combine(0)
-            hasher.combine(url)
-        case .generated(let identity):
-            hasher.combine(1)
-            hasher.combine(identity)
-        }
+        hasher.combine(cachedHash)
     }
 
-    private enum SourceIdentity: Hashable {
-        case file(URL)
-        case generated(GeneratedTextureIdentity)
-    }
-
-    private struct GeneratedTextureIdentity: Hashable {
-        var id: UUID
-        var revision: UInt64
-        var width: Int
-        var height: Int
-        var pixelFormat: TextureAssetPixelFormat
-        var bytesPerRow: Int
-    }
-
-    private var sourceIdentity: SourceIdentity {
+    /// Rebuilds the precomputed `comparisonKey` + `cachedHash` from the current source and color
+    /// encoding. Generated textures are identified by id + revision + metadata (not pixel bytes),
+    /// matching the renderer cache contract; file textures by their URL string.
+    private mutating func updateIdentity() {
         switch source {
         case .file(let url):
-            return .file(url)
+            comparisonKey = "f:" + url.absoluteString
         case .generated(let asset):
-            return .generated(GeneratedTextureIdentity(
-                id: asset.id,
-                revision: asset.revision,
-                width: asset.width,
-                height: asset.height,
-                pixelFormat: asset.pixelFormat,
-                bytesPerRow: asset.bytesPerRow
-            ))
+            comparisonKey = "g:\(asset.id.uuidString):\(asset.revision):\(asset.width)x\(asset.height):\(asset.pixelFormat):\(asset.bytesPerRow)"
         }
+        var hasher = Hasher()
+        hasher.combine(comparisonKey)
+        hasher.combine(colorEncoding)
+        cachedHash = hasher.finalize()
     }
 
     private static func generatedURL(for asset: TextureAsset) -> URL {
