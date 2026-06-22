@@ -763,6 +763,11 @@ public final class MetalRenderer: @MainActor Renderer {
             // "reads" them, so the graph orders shadows first. (Shadow maps are persistent pass-owned
             // caches, not pooled transients, so this resource carries no descriptor.)
             let shadowMapsResource = graph.declareTransient("shadowMaps")
+            // Abstract dependency marker for the forward depth attachment. The depth texture itself is
+            // persistent/renderer-owned (or MTKView-owned), but Hi-Z must be ordered immediately after the
+            // forward pass instead of depending on the colour target, which transparent/post/chrome also
+            // mutate later in the graph.
+            let forwardDepthResource = graph.declareTransient("forwardDepth")
 
             // Frame uniforms depend on shadow output (spot view-projections), so the shadows node
             // builds the bindings + uniforms after rendering shadows. Declared uninitialised here only
@@ -785,7 +790,7 @@ public final class MetalRenderer: @MainActor Renderer {
                 )
             }
 
-            graph.addPass("forward", reads: [shadowMapsResource], writes: [forwardTarget]) { [self] in
+            graph.addPass("forward", reads: [shadowMapsResource], writes: [forwardTarget, forwardDepthResource]) { [self] in
                 guard pipelineFailure == nil else { return }
                 // GPU light tiling (opt-in): build the per-tile light lists via a compute pass on cmd
                 // before the forward render encoder; the transparent node reuses the same bindings.
@@ -858,7 +863,7 @@ public final class MetalRenderer: @MainActor Renderer {
                 // it marks hizBuild as a graph output so the compiler never culls it as a dead pass
                 // (nothing reads the pyramid yet in Stage 0).
                 let hizPyramidResource = graph.importResource("hizPyramid")
-                graph.addPass("hizBuild", reads: [forwardTarget], writes: [hizPyramidResource]) { [self] in
+                graph.addPass("hizBuild", reads: [forwardDepthResource], writes: [hizPyramidResource]) { [self] in
                     guard pipelineFailure == nil else { return }
                     hiZPyramidPass.build(source: hizDepth, commandBuffer: cmd)
                     frameStats.hizPyramidWidth = hiZPyramidPass.width
