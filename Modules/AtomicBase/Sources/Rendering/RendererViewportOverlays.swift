@@ -124,18 +124,24 @@ public struct RendererViewportOverlaySettings: Sendable, Equatable {
     public var icons: [RendererOverlayIcon]
     public var screenLines: [RendererOverlayScreenLine]
     public var projectedLines: [RendererOverlayProjectedLine]
+    /// Monotonic revision the host bumps whenever `lines3D` changes, so the renderer can cache the
+    /// built world-line geometry and reuse it without a per-frame content scan. `0` means "unknown /
+    /// not tracked" — the renderer rebuilds every frame (no caching) for hosts that don't set it.
+    public var lines3DRevision: Int
 
     public init(
         isEnabled: Bool = true,
         lines3D: [RendererOverlayLine3D] = [],
         icons: [RendererOverlayIcon] = [],
         screenLines: [RendererOverlayScreenLine] = [],
-        projectedLines: [RendererOverlayProjectedLine] = []
+        projectedLines: [RendererOverlayProjectedLine] = [],
+        lines3DRevision: Int = 0
     ) {
         self.isEnabled = isEnabled
         self.lines3D = lines3D
         self.icons = icons
         self.screenLines = screenLines
         self.projectedLines = projectedLines
+        self.lines3DRevision = lines3DRevision
     }
 }

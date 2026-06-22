@@ -22,10 +22,11 @@ final class MetalViewportOverlayPass {
     private var iconVertexBuffers: [MTLBuffer?]
 
     // World-line geometry cache. lines3D is world-space (projected in the vertex shader), so the built
-    // vertex buffer is camera-independent and only changes when the lines do (the editor rebuilds them
-    // on selection/scene change, not per frame). Reuse the buffer while the line signature is unchanged.
+    // vertex buffer is camera-independent and only changes when the lines do (the host bumps
+    // `lines3DRevision`). Reuse the buffer while the revision is unchanged; rebuild every frame when the
+    // host doesn't track a revision (revision 0).
     private var cachedLineBuffer: MTLBuffer?
-    private var cachedLineSignature: UInt64 = 0
+    private var cachedLineRevision = 0
     private var cachedLineDepthTestedCount = 0
     private var cachedLineAlwaysVisibleCount = 0
 
@@ -65,8 +66,8 @@ final class MetalViewportOverlayPass {
 
         drawWorldLinesIfNeeded(
             lines: settings.lines3D,
+            revision: settings.lines3DRevision,
             frameUniforms: frameUniforms,
-            frameSlot: frameSlot,
             depthReadOnlyState: depthReadOnlyState,
             depthAlwaysReadOnlyState: depthAlwaysReadOnlyState,
             encoder: encoder
@@ -83,8 +84,8 @@ final class MetalViewportOverlayPass {
 
     private func drawWorldLinesIfNeeded(
         lines: [RendererOverlayLine3D],
+        revision: Int,
         frameUniforms: GPUFrameUniforms,
-        frameSlot: Int,
         depthReadOnlyState: MTLDepthStencilState?,
         depthAlwaysReadOnlyState: MTLDepthStencilState?,
         encoder: MTLRenderCommandEncoder
@@ -92,15 +93,14 @@ final class MetalViewportOverlayPass {
         guard !lines.isEmpty, let linePipeline else { return }
 
         let vertexStride = MemoryLayout<GPUViewportGridVertex>.stride
-        let signature = worldLineSignature(lines)
 
         let buffer: MTLBuffer
         let depthTestedCount: Int
         let alwaysVisibleCount: Int
 
-        if signature == cachedLineSignature, let cached = cachedLineBuffer {
+        if revision != 0, revision == cachedLineRevision, let cached = cachedLineBuffer {
             // Lines unchanged since last build (world-space, camera-independent) — reuse the buffer and
-            // skip the per-frame filter / vertex build / upload.
+            // skip the per-frame filter / vertex build / upload. (revision 0 = host not tracking → rebuild.)
             buffer = cached
             depthTestedCount = cachedLineDepthTestedCount
             alwaysVisibleCount = cachedLineAlwaysVisibleCount
@@ -129,7 +129,7 @@ final class MetalViewportOverlayPass {
             depthTestedCount = depthTestedVertices.count
             alwaysVisibleCount = alwaysVisibleVertices.count
             cachedLineBuffer = rebuilt
-            cachedLineSignature = signature
+            cachedLineRevision = revision
             cachedLineDepthTestedCount = depthTestedCount
             cachedLineAlwaysVisibleCount = alwaysVisibleCount
         }
@@ -152,27 +152,6 @@ final class MetalViewportOverlayPass {
             encoder.setVertexBuffer(buffer, offset: depthTestedCount * vertexStride, index: 0)
             encoder.drawPrimitives(type: .line, vertexStart: 0, vertexCount: alwaysVisibleCount)
         }
-    }
-
-    /// Cheap order-independent digest of the world lines (count + per-line endpoints, colour, alpha,
-    /// depth mode), folded from raw bit patterns. Lets the pass skip rebuilding the vertex buffer when
-    /// the lines are unchanged. Compared within one run only.
-    private func worldLineSignature(_ lines: [RendererOverlayLine3D]) -> UInt64 {
-        let prime: UInt64 = 1099511628211
-        func fold(_ hash: UInt64, _ value: Float) -> UInt64 {
-            (hash ^ UInt64(value.bitPattern)) &* prime
-        }
-        var signature = UInt64(lines.count)
-        for line in lines {
-            var hash: UInt64 = 14695981039346656037
-            hash = fold(hash, line.start.x); hash = fold(hash, line.start.y); hash = fold(hash, line.start.z)
-            hash = fold(hash, line.end.x); hash = fold(hash, line.end.y); hash = fold(hash, line.end.z)
-            hash = fold(hash, line.color.x); hash = fold(hash, line.color.y); hash = fold(hash, line.color.z)
-            hash = fold(hash, line.alpha)
-            hash = (hash ^ UInt64(line.depthMode == .depthTested ? 1 : 2)) &* prime
-            signature = signature &+ hash
-        }
-        return signature
     }
 
     private func makeLineVertices(lines: [RendererOverlayLine3D]) -> [GPUViewportGridVertex] {
