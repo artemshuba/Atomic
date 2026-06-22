@@ -264,6 +264,10 @@ public struct SceneRenderSubmission {
 public final class SceneRenderCollector {
     /// Maximum number of direct lights captured per frame; extras are dropped.
     public var maxLights: Int
+    /// When true, point/spot lights whose influence range does not intersect the camera frustum are
+    /// dropped during collection (they cannot affect any visible pixel). Directional lights are kept.
+    /// This also removes their downstream shadow-map work. Default off.
+    public var cullsLightsOutsideFrustum = false
     /// Ambient term used when the scene's environment doesn't specify one.
     public var defaultAmbientLight: Vector3
     /// How ``renderItems`` are ordered (see ``RenderItemSortMode``).
@@ -305,7 +309,7 @@ public final class SceneRenderCollector {
             }
 
             if let lightComponent = node.getComponent(LightComponent.self) {
-                collectLight(from: lightComponent, node: node, submission: &reusableSubmission)
+                collectLight(from: lightComponent, node: node, frustum: frustum, submission: &reusableSubmission)
             }
 
             traversalStack.append(contentsOf: node.children)
@@ -423,15 +427,27 @@ public final class SceneRenderCollector {
         return true
     }
 
-    private func collectLight(from lightComponent: LightComponent, node: Node, submission: inout SceneRenderSubmission) {
+    private func collectLight(from lightComponent: LightComponent, node: Node, frustum: Frustum, submission: inout SceneRenderSubmission) {
         switch lightComponent.type {
         case .ambient:
             submission.ambientLight = submission.ambientLight + lightComponent.color * lightComponent.intensity
         case .point, .directional, .spot:
             guard submission.lights.count < maxLights else { return }
+            let position = node.worldPosition
+            // Frustum-cull finite (point/spot) lights by their influence range: a light whose range
+            // box does not intersect the camera frustum cannot affect any visible pixel, so skip it.
+            // This also drops its downstream shadow-map render. Directional lights are never culled.
+            if cullsLightsOutsideFrustum, lightComponent.type != .directional {
+                let r = max(lightComponent.range, 0)
+                let bounds = AxisAlignedBoundingBox(
+                    min: position - Vector3(r, r, r),
+                    max: position + Vector3(r, r, r)
+                )
+                guard frustum.intersects(bounds) else { return }
+            }
             submission.lights.append(RenderLight(
                 type: lightComponent.type,
-                position: node.worldPosition,
+                position: position,
                 direction: node.forward,
                 color: lightComponent.color,
                 intensity: lightComponent.intensity,

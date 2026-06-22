@@ -1050,6 +1050,9 @@ public protocol Renderer: AnyObject {
     /// Experimental A/B toggle: build per-tile forward light lists on the GPU (compute) instead of on
     /// the CPU. A default (off, no-op) is provided, so only backends with a GPU path need to override.
     var useGPULightTiling: Bool { get set }
+    /// Frustum-cull point/spot lights whose influence range can't reach the camera frustum (drops
+    /// their shading + shadow work). A default (off, no-op) is provided.
+    var cullsLightsOutsideFrustum: Bool { get set }
 
     /// Binds the renderer to a Metal view and creates view-dependent resources.
     func attachTo(view: MTKView) throws
@@ -1091,6 +1094,12 @@ public extension Renderer {
 
     /// Default: no GPU light-tiling path. Backends that implement one override this with a stored property.
     var useGPULightTiling: Bool {
+        get { false }
+        set { }
+    }
+
+    /// Default: no light frustum culling. Backends that support it override this with a stored property.
+    var cullsLightsOutsideFrustum: Bool {
         get { false }
         set { }
     }

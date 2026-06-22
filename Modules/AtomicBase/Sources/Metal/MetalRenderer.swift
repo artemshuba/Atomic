@@ -122,6 +122,10 @@ public final class MetalRenderer: @MainActor Renderer {
     /// large CPU saving on many-light scenes (e.g. ~21 ms → ~8 ms CPU, 40 → 60 fps at 59 lights).
     /// Applies in the graph backend's forward pass.
     public var useGPULightTiling = true
+    /// Frustum-cull point/spot lights whose influence range can't reach the camera frustum (skips
+    /// their shading and downstream shadow work). Default off pending validation; directional lights
+    /// are never culled. A light fully outside the frustum cannot affect any visible pixel.
+    public var cullsLightsOutsideFrustum = false
     public var hasPendingRenderResources: Bool {
         renderMode == .realisticPreview && realisticPreviewCoordinator.hasPendingRenderResources
     }
@@ -527,6 +531,7 @@ public final class MetalRenderer: @MainActor Renderer {
         let viewProjectionMatrix = camera.projectionMatrix * camera.viewMatrix
         let vp = viewProjectionMatrix.metalSIMD
         let cameraPosition = cameraNode.worldPosition
+        sceneRenderCollector.cullsLightsOutsideFrustum = cullsLightsOutsideFrustum
         let submission = sceneRenderCollector.collect(scene: scene, camera: camera)
         frameStats.visitedNodeCount = submission.visitedNodeCount
         frameStats.culledMeshCount = submission.culledMeshCount
@@ -1464,7 +1469,8 @@ public final class MetalRenderer: @MainActor Renderer {
             let viewProjectionMatrix = camera.projectionMatrix * camera.viewMatrix
             let cameraPosition = cameraNode.worldPosition
             var stats = RendererStats()
-            let submission = sceneRenderCollector.collect(scene: scene, camera: camera)
+            sceneRenderCollector.cullsLightsOutsideFrustum = cullsLightsOutsideFrustum
+        let submission = sceneRenderCollector.collect(scene: scene, camera: camera)
             let shadowFrame = shadowPass.makeFrame(from: submission, camera: camera)
             // Rebuild or restore the IBL maps if the HDR environment changed (cheap no-op otherwise).
             prepareEnvironmentIBLIfNeeded()
