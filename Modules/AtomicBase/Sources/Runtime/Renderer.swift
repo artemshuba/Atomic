@@ -1053,6 +1053,9 @@ public protocol Renderer: AnyObject {
     /// Frustum-cull point/spot lights whose influence range can't reach the camera frustum (drops
     /// their shading + shadow work). A default (off, no-op) is provided.
     var cullsLightsOutsideFrustum: Bool { get set }
+    /// Collect the scene from a persistent spatial index instead of walking the graph every frame.
+    /// A default (off, no-op) is provided.
+    var useSpatialIndex: Bool { get set }
     /// Reuse a light's shadow map across frames while it and the shadow casters are unchanged
     /// (static-shadow caching). A default (off, no-op) is provided.
     var cacheStaticShadows: Bool { get set }
@@ -1103,6 +1106,12 @@ public extension Renderer {
 
     /// Default: no light frustum culling. Backends that support it override this with a stored property.
     var cullsLightsOutsideFrustum: Bool {
+        get { false }
+        set { }
+    }
+
+    /// Default: no spatial index. Backends that support it override this with a stored property.
+    var useSpatialIndex: Bool {
         get { false }
         set { }
     }

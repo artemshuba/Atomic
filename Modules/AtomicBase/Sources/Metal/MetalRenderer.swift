@@ -128,6 +128,10 @@ public final class MetalRenderer: @MainActor Renderer {
     /// visibility, so a light behind the camera that still lights the view is kept; only lights whose
     /// reach is entirely outside the frustum are dropped (they cannot affect any visible pixel).
     public var cullsLightsOutsideFrustum = true
+    /// Drive per-frame scene collection from a persistent spatial index (rebuilt only when scene
+    /// content changes) instead of walking the scene graph every frame. Identical output to the graph
+    /// walk; default off (A/B).
+    public var useSpatialIndex = false
     /// Reuse a point light's cube shadow map across frames while the light and the shadow casters are
     /// unchanged (static-shadow caching) — the default — instead of re-rendering it every frame; set
     /// false to disable. Validated visually identical with a large CPU saving on static many-light
@@ -539,6 +543,7 @@ public final class MetalRenderer: @MainActor Renderer {
         let vp = viewProjectionMatrix.metalSIMD
         let cameraPosition = cameraNode.worldPosition
         sceneRenderCollector.cullsLightsOutsideFrustum = cullsLightsOutsideFrustum
+        sceneRenderCollector.useSpatialIndex = useSpatialIndex
         let submission = sceneRenderCollector.collect(scene: scene, camera: camera)
         frameStats.visitedNodeCount = submission.visitedNodeCount
         frameStats.culledMeshCount = submission.culledMeshCount
@@ -1512,6 +1517,7 @@ public final class MetalRenderer: @MainActor Renderer {
             let cameraPosition = cameraNode.worldPosition
             var stats = RendererStats()
             sceneRenderCollector.cullsLightsOutsideFrustum = cullsLightsOutsideFrustum
+            sceneRenderCollector.useSpatialIndex = useSpatialIndex
         let submission = sceneRenderCollector.collect(scene: scene, camera: camera)
             let shadowFrame = shadowPass.makeFrame(from: submission, camera: camera)
             // Rebuild or restore the IBL maps if the HDR environment changed (cheap no-op otherwise).
