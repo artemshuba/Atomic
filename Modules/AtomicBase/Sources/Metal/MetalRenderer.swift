@@ -132,6 +132,10 @@ public final class MetalRenderer: @MainActor Renderer {
     /// content changes) instead of walking the scene graph every frame. Identical output to the graph
     /// walk; default off (A/B).
     public var useSpatialIndex = false
+    /// Build the GPU Hi-Z depth pyramid each frame.
+    /// Diagnostics only: it produces the pyramid + size stats but changes no draws or pixels. Requires
+    /// the render-graph backend. Default off (A/B).
+    public var buildsHiZPyramid = false
     /// Reuse a point light's cube shadow map across frames while the light and the shadow casters are
     /// unchanged (static-shadow caching) — the default — instead of re-rendering it every frame; set
     /// false to disable. Validated visually identical with a large CPU saving on static many-light
@@ -200,6 +204,7 @@ public final class MetalRenderer: @MainActor Renderer {
     private let viewportOverlayPass: MetalViewportOverlayPass
     private let rasterPostProcessPass: MetalRasterPostProcessPass
     private let environmentIBLPass: MetalEnvironmentIBLPass
+    private let hiZPyramidPass: MetalHiZPyramidPass
     private let offscreenImageRenderer: MetalOffscreenImageRenderer
     private var environmentSourceURL: URL?
     private var environmentSourceTextureIdentifier: ObjectIdentifier?
@@ -255,6 +260,7 @@ public final class MetalRenderer: @MainActor Renderer {
         self.viewportOverlayPass = MetalViewportOverlayPass(device: device, frameSlotCount: Self.maxFramesInFlight)
         self.rasterPostProcessPass = MetalRasterPostProcessPass(device: device)
         self.environmentIBLPass = MetalEnvironmentIBLPass(device: device)
+        self.hiZPyramidPass = MetalHiZPyramidPass(device: device)
         self.offscreenImageRenderer = MetalOffscreenImageRenderer(device: device, queue: commandQueue)
         self.realisticPreviewCoordinator = MetalRealisticPreviewCoordinator(
             device: device,
@@ -321,6 +327,7 @@ public final class MetalRenderer: @MainActor Renderer {
         try pointShadowPass.configure(library: lib)
         try spotShadowPass.configure(library: lib)
         try environmentIBLPass.configure(library: lib)
+        try hiZPyramidPass.configure(library: lib)
         try realisticPreviewCoordinator.configure(library: lib)
         shadowPass.updateMapSize(shadowSettings.mapSize, cascadeCount: shadowSettings.cascadeCount)
         return lib
@@ -781,6 +788,23 @@ public final class MetalRenderer: @MainActor Renderer {
                 )
                 frameU = forwardFrameU
                 enc.endEncoding()
+            }
+
+            // Stage 0 Hi-Z: build the max-depth pyramid from the opaque scene depth after the forward
+            // pass and before post/chrome. Diagnostics only —
+            // nothing reads the pyramid yet, so this changes no draws or pixels. The logical
+            // `hizPyramid` resource only carries ordering intent. NOTE: under MSAA `postForwardDepth`
+            // is the sample0-resolved depth (not conservative / not visibility-usable); Stage 1 needs a
+            // single-sample or shader-readable MSAA-max source before it consumes the pyramid.
+            if buildsHiZPyramid, let hizDepth = postForwardDepth {
+                let hizPyramidResource = graph.declareTransient("hizPyramid")
+                graph.addPass("hizBuild", reads: [forwardTarget], writes: [hizPyramidResource]) { [self] in
+                    guard pipelineFailure == nil else { return }
+                    hiZPyramidPass.build(source: hizDepth, commandBuffer: cmd)
+                    frameStats.hizPyramidWidth = hiZPyramidPass.width
+                    frameStats.hizPyramidHeight = hiZPyramidPass.height
+                    frameStats.hizPyramidMipCount = hiZPyramidPass.mipCount
+                }
             }
 
             if usesRefractionSplit,

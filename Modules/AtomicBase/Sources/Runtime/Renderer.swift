@@ -831,6 +831,11 @@ public struct RendererStats: Equatable, Sendable {
     public var drawnTriangleCount: Int
     public var sceneVertexCount: Int
     public var sceneTriangleCount: Int
+    /// GPU Hi-Z depth-pyramid dimensions / mip count built this frame (`Renderer.buildsHiZPyramid`);
+    /// `0` when the pyramid was not built. Diagnostics only — the pyramid is not yet used for culling.
+    public var hizPyramidWidth = 0
+    public var hizPyramidHeight = 0
+    public var hizPyramidMipCount = 0
     public var meshCacheHitCount: Int
     public var meshCacheMissCount: Int
     public var meshUploadCount: Int
@@ -1056,6 +1061,9 @@ public protocol Renderer: AnyObject {
     /// Collect the scene from a persistent spatial index instead of walking the graph every frame.
     /// A default (off, no-op) is provided.
     var useSpatialIndex: Bool { get set }
+    /// Build the GPU Hi-Z depth pyramid each frame (diagnostics only; does not change draws or pixels).
+    /// the design notes. A default (off, no-op) is provided.
+    var buildsHiZPyramid: Bool { get set }
     /// Reuse a light's shadow map across frames while it and the shadow casters are unchanged
     /// (static-shadow caching). A default (off, no-op) is provided.
     var cacheStaticShadows: Bool { get set }
@@ -1112,6 +1120,12 @@ public extension Renderer {
 
     /// Default: no spatial index. Backends that support it override this with a stored property.
     var useSpatialIndex: Bool {
+        get { false }
+        set { }
+    }
+
+    /// Default: no Hi-Z pyramid. Backends that support it override this with a stored property.
+    var buildsHiZPyramid: Bool {
         get { false }
         set { }
     }
