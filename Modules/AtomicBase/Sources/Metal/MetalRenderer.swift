@@ -208,6 +208,7 @@ public final class MetalRenderer: @MainActor Renderer {
     private let rasterPostProcessPass: MetalRasterPostProcessPass
     private let environmentIBLPass: MetalEnvironmentIBLPass
     private let hiZPyramidPass: MetalHiZPyramidPass
+    private let hiZVisibilityPass: MetalHiZVisibilityPass
     private let offscreenImageRenderer: MetalOffscreenImageRenderer
     private var environmentSourceURL: URL?
     private var environmentSourceTextureIdentifier: ObjectIdentifier?
@@ -264,6 +265,7 @@ public final class MetalRenderer: @MainActor Renderer {
         self.rasterPostProcessPass = MetalRasterPostProcessPass(device: device)
         self.environmentIBLPass = MetalEnvironmentIBLPass(device: device)
         self.hiZPyramidPass = MetalHiZPyramidPass(device: device)
+        self.hiZVisibilityPass = MetalHiZVisibilityPass(device: device, frameSlotCount: Self.maxFramesInFlight)
         self.offscreenImageRenderer = MetalOffscreenImageRenderer(device: device, queue: commandQueue)
         self.realisticPreviewCoordinator = MetalRealisticPreviewCoordinator(
             device: device,
@@ -331,6 +333,7 @@ public final class MetalRenderer: @MainActor Renderer {
         try spotShadowPass.configure(library: lib)
         try environmentIBLPass.configure(library: lib)
         try hiZPyramidPass.configure(library: lib)
+        try hiZVisibilityPass.configure(library: lib)
         try realisticPreviewCoordinator.configure(library: lib)
         shadowPass.updateMapSize(shadowSettings.mapSize, cascadeCount: shadowSettings.cascadeCount)
         return lib
@@ -864,6 +867,27 @@ public final class MetalRenderer: @MainActor Renderer {
                     frameStats.hizPyramidWidth = hiZPyramidPass.width
                     frameStats.hizPyramidHeight = hiZPyramidPass.height
                     frameStats.hizPyramidMipCount = hiZPyramidPass.mipCount
+                }
+
+                // Stage 1: classify each frustum-visible render item against the pyramid (visible /
+                // occluded / unknown) on the GPU. Diagnostics only — no draw is skipped. Ordered after
+                // hizBuild (reads the pyramid); imported output so the compiler keeps it.
+                let hizVisibilityResource = graph.importResource("hizVisibility")
+                graph.addPass("hizVisibility", reads: [hizPyramidResource], writes: [hizVisibilityResource]) { [self] in
+                    guard pipelineFailure == nil, let pyramid = hiZPyramidPass.pyramidTexture else { return }
+                    let projector = ScreenSpaceProjector(
+                        viewProjectionMatrix: viewProjectionMatrix,
+                        width: hiZPyramidPass.width, height: hiZPyramidPass.height)
+                    let candidates = MetalHiZVisibilityPass.makeCandidates(
+                        renderItems: submission.renderItems, projector: projector,
+                        width: hiZPyramidPass.width, height: hiZPyramidPass.height)
+                    hiZVisibilityPass.classify(
+                        candidates: candidates, pyramid: pyramid,
+                        mip0Width: hiZPyramidPass.width, mip0Height: hiZPyramidPass.height,
+                        mipCount: hiZPyramidPass.mipCount, frameSlot: frameSlot, commandBuffer: cmd)
+                    frameStats.hizVisibleCount = Int(hiZVisibilityPass.lastCounts.visible)
+                    frameStats.hizOccludedCount = Int(hiZVisibilityPass.lastCounts.occluded)
+                    frameStats.hizUnknownCount = Int(hiZVisibilityPass.lastCounts.unknown)
                 }
             }
 
