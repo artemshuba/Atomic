@@ -704,7 +704,12 @@ public enum TextureAssetPixelFormat: String, Sendable, Hashable, Codable {
 /// `revision`; this lets the renderer replace stale GPU/atlas resources without hashing the full
 /// pixel payload.
 public struct TextureAsset: Sendable {
+    /// Stable logical texture identity. Keep this unchanged when regenerating the same texture.
     public var id: UUID
+    /// Content version used by renderer caches.
+    ///
+    /// - Important: Bump this value whenever `bytes` changes for the same `id`; generated texture
+    ///   equality intentionally does not hash the full pixel payload.
     public var revision: UInt64
     public var width: Int
     public var height: Int
@@ -792,7 +797,9 @@ public struct TextureAsset: Sendable {
 /// renderer does not apply hardware sRGB decoding to non-color data.
 public struct TextureReference: Hashable, Sendable {
     public enum Source: Sendable {
+        /// Texture loaded from an image file URL.
         case file(URL)
+        /// Texture supplied as in-memory pixels by a host app or procedural generator.
         case generated(TextureAsset)
     }
 
@@ -838,6 +845,12 @@ public struct TextureReference: Hashable, Sendable {
         TextureReference(url: url, colorEncoding: colorEncoding)
     }
 
+    /// Creates a reference to an in-memory generated texture.
+    ///
+    /// - Important: Renderer caches identify generated textures by ``TextureAsset/id`` plus
+    ///   ``TextureAsset/revision`` and metadata, not by hashing `bytes`. Keep `id` stable for the
+    ///   same logical texture and bump `revision` whenever regenerated pixels should replace cached
+    ///   GPU, atlas, or CPU sampler resources.
     public static func generated(_ asset: TextureAsset, colorEncoding: ColorEncoding = .sRGB) -> TextureReference {
         TextureReference(source: .generated(asset), colorEncoding: colorEncoding)
     }
