@@ -14,6 +14,9 @@ import simd
 final class SceneRenderIndex {
     struct Entry {
         let node: Node
+        /// The live component, so the collector can drive the existing `collectMesh` from the index
+        /// (reading current transforms/bounds) instead of re-finding it via `getComponent`.
+        let meshComponent: MeshComponent
         let mesh: Mesh
         let material: (any Material)?
         let worldMatrix: Matrix4x4
@@ -71,6 +74,7 @@ final class SceneRenderIndex {
                 let index = entries.count
                 entries.append(Entry(
                     node: node,
+                    meshComponent: component,
                     mesh: component.mesh,
                     material: component.material,
                     worldMatrix: node.worldMatrix,

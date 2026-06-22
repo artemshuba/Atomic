@@ -226,12 +226,18 @@ public final class SceneRenderCollector {
     /// dropped during collection (they cannot affect any visible pixel). Directional lights are kept.
     /// This also removes their downstream shadow-map work. Default off.
     public var cullsLightsOutsideFrustum = false
+    /// When true, `collect` drives per-frame work from a persistent ``SceneRenderIndex`` (rebuilt only
+    /// when scene content changes) instead of walking the scene graph every frame. Output is identical
+    /// to the graph walk (it reuses `collectMesh`/`collectLight` over the same nodes in the same
+    /// order); only `visitedNodeCount` differs. Default off.
+    public var useSpatialIndex = false
     /// Ambient term used when the scene's environment doesn't specify one.
     public var defaultAmbientLight: Vector3
     /// How ``renderItems`` are ordered (see ``RenderItemSortMode``).
     public var renderItemSortMode: RenderItemSortMode
     private var reusableSubmission: SceneRenderSubmission
     private var traversalStack: [Node]
+    private let sceneRenderIndex = SceneRenderIndex()
     /// Per-collect dedup of materials by instance identity, so material texture references are gathered
     /// once per unique material instead of once per mesh (many meshes typically share a material).
     private var collectedMaterialIDs = Set<ObjectIdentifier>()
@@ -273,21 +279,34 @@ public final class SceneRenderCollector {
         nextMaterialSortSlot = 1
         nextMeshSortSlot = 0
 
-        while let node = traversalStack.popLast() {
-            reusableSubmission.visitedNodeCount += 1
-            guard node.isVisible else {
-                continue
+        if useSpatialIndex {
+            // Persistent-index path: reuse the same per-item logic over the cached nodes (same DFS
+            // order as the walk below), so the submission is identical bar `visitedNodeCount`.
+            sceneRenderIndex.rebuildIfNeeded(scene: scene, contentRevision: Node.contentRevision)
+            for entry in sceneRenderIndex.entries {
+                collectMesh(from: entry.meshComponent, node: entry.node, frustum: frustum, submission: &reusableSubmission)
             }
-
-            if let meshComponent = node.getComponent(MeshComponent.self) {
-                collectMesh(from: meshComponent, node: node, frustum: frustum, submission: &reusableSubmission)
+            for light in sceneRenderIndex.lightComponents {
+                collectLight(from: light.component, node: light.node, frustum: frustum, submission: &reusableSubmission)
             }
+            reusableSubmission.visitedNodeCount = sceneRenderIndex.entries.count + sceneRenderIndex.lightComponents.count
+        } else {
+            while let node = traversalStack.popLast() {
+                reusableSubmission.visitedNodeCount += 1
+                guard node.isVisible else {
+                    continue
+                }
 
-            if let lightComponent = node.getComponent(LightComponent.self) {
-                collectLight(from: lightComponent, node: node, frustum: frustum, submission: &reusableSubmission)
+                if let meshComponent = node.getComponent(MeshComponent.self) {
+                    collectMesh(from: meshComponent, node: node, frustum: frustum, submission: &reusableSubmission)
+                }
+
+                if let lightComponent = node.getComponent(LightComponent.self) {
+                    collectLight(from: lightComponent, node: node, frustum: frustum, submission: &reusableSubmission)
+                }
+
+                traversalStack.append(contentsOf: node.children)
             }
-
-            traversalStack.append(contentsOf: node.children)
         }
 
         // Gather texture references once per unique material (deduped during traversal) instead of once
