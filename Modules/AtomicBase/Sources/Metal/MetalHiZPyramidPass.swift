@@ -56,15 +56,21 @@ final class MetalHiZPyramidPass {
     /// Builds the pyramid from `source` (a depth texture — single-sample or MSAA — or a single-channel
     /// color texture) into `commandBuffer`. Reallocates the pyramid if the source size changed.
     func build(source: MTLTexture, commandBuffer: MTLCommandBuffer) {
+        let isMultisample = source.textureType == .type2DMultisample
+        let isDepth = Self.isDepthFormat(source.pixelFormat)
+        // A multisample source must be a depth texture: the MS init kernel binds `depth2d_ms`, so a
+        // multisample color texture would trip Metal validation. (The renderer only ever feeds depth.)
+        guard !(isMultisample && !isDepth) else {
+            assertionFailure("Hi-Z multisample source must be a depth texture; got \(source.pixelFormat)")
+            return
+        }
         ensurePyramid(width: source.width, height: source.height)
         guard let pyramid = pyramidTexture, let reducePipeline,
-              !mipViews.isEmpty,
+              mipViews.count == pyramid.mipmapLevelCount,
               let encoder = commandBuffer.makeComputeCommandEncoder() else { return }
         encoder.label = "HiZ Pyramid Build"
 
         // mip 0: copy source depth into r32Float (MSAA → max over samples).
-        let isMultisample = source.textureType == .type2DMultisample
-        let isDepth = Self.isDepthFormat(source.pixelFormat)
         let initPipeline = isMultisample
             ? initDepthMSPipeline
             : (isDepth ? initDepthPipeline : initColorPipeline)
@@ -103,12 +109,20 @@ final class MetalHiZPyramidPass {
             return
         }
         pyramid.label = "HiZ Pyramid"
-        pyramidTexture = pyramid
-        mipViews = (0 ..< pyramid.mipmapLevelCount).compactMap { level in
+        let views = (0 ..< pyramid.mipmapLevelCount).compactMap { level in
             pyramid.makeTextureView(
                 pixelFormat: .r32Float, textureType: .type2D,
                 levels: level ..< (level + 1), slices: 0 ..< 1)
         }
+        // Every level must have a view — `build` indexes `mipViews[level]`. If any view failed, drop
+        // the pyramid so `build` no-ops rather than indexing out of range.
+        guard views.count == pyramid.mipmapLevelCount else {
+            pyramidTexture = nil
+            mipViews = []
+            return
+        }
+        pyramidTexture = pyramid
+        mipViews = views
     }
 
     private func dispatch(_ encoder: MTLComputeCommandEncoder,
