@@ -123,9 +123,11 @@ public final class MetalRenderer: @MainActor Renderer {
     /// Applies in the graph backend's forward pass.
     public var useGPULightTiling = true
     /// Frustum-cull point/spot lights whose influence range can't reach the camera frustum (skips
-    /// their shading and downstream shadow work). Default off pending validation; directional lights
-    /// are never culled. A light fully outside the frustum cannot affect any visible pixel.
-    public var cullsLightsOutsideFrustum = false
+    /// their shading and downstream shadow work) — the default. Set false to disable. Directional
+    /// lights are never culled. Culls by influence reach (range box vs frustum), not source
+    /// visibility, so a light behind the camera that still lights the view is kept; only lights whose
+    /// reach is entirely outside the frustum are dropped (they cannot affect any visible pixel).
+    public var cullsLightsOutsideFrustum = true
     public var hasPendingRenderResources: Bool {
         renderMode == .realisticPreview && realisticPreviewCoordinator.hasPendingRenderResources
     }
