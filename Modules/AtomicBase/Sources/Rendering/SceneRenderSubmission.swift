@@ -159,6 +159,9 @@ public struct RenderLight: Sendable, Equatable {
     /// Spot cone half-angles in radians (only meaningful for `.spot`).
     public var innerConeAngle: Float
     public var outerConeAngle: Float
+    /// Stable identity of the light's source node, used as a key for per-light shadow-map caching.
+    /// `nil` for lights with no backing node (such lights are never shadow-cached).
+    public var nodeID: ObjectIdentifier?
 
     public init(
         type: LightType,
@@ -171,7 +174,8 @@ public struct RenderLight: Sendable, Equatable {
         castsShadows: Bool = false,
         participatesInVolumetrics: Bool = true,
         innerConeAngle: Float = LightComponent.defaultInnerConeAngle,
-        outerConeAngle: Float = LightComponent.defaultOuterConeAngle
+        outerConeAngle: Float = LightComponent.defaultOuterConeAngle,
+        nodeID: ObjectIdentifier? = nil
     ) {
         self.type = type
         self.position = position
@@ -184,6 +188,7 @@ public struct RenderLight: Sendable, Equatable {
         self.participatesInVolumetrics = participatesInVolumetrics
         self.innerConeAngle = innerConeAngle
         self.outerConeAngle = outerConeAngle
+        self.nodeID = nodeID
     }
 }
 
@@ -456,7 +461,8 @@ public final class SceneRenderCollector {
                 castsShadows: lightComponent.castsShadows,
                 participatesInVolumetrics: lightComponent.participatesInVolumetrics,
                 innerConeAngle: lightComponent.innerConeAngle,
-                outerConeAngle: lightComponent.outerConeAngle
+                outerConeAngle: lightComponent.outerConeAngle,
+                nodeID: ObjectIdentifier(node)
             ))
         }
     }

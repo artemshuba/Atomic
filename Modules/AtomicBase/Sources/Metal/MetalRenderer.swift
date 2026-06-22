@@ -128,6 +128,10 @@ public final class MetalRenderer: @MainActor Renderer {
     /// visibility, so a light behind the camera that still lights the view is kept; only lights whose
     /// reach is entirely outside the frustum are dropped (they cannot affect any visible pixel).
     public var cullsLightsOutsideFrustum = true
+    /// Reuse a point light's cube shadow map across frames while the light and the shadow casters are
+    /// unchanged (static-shadow caching), instead of re-rendering it every frame. Default off pending
+    /// validation. Correct for static content; a moved light or caster invalidates and re-renders.
+    public var cacheStaticShadows = false
     public var hasPendingRenderResources: Bool {
         renderMode == .realisticPreview && realisticPreviewCoordinator.hasPendingRenderResources
     }
@@ -1103,11 +1107,29 @@ public final class MetalRenderer: @MainActor Renderer {
 
         // Point-light cube shadows (also sets pointShadowSlices for the forward pass).
         let pointShadowLights = resolvePointShadowLights(from: submission)
+        pointShadowPass.cacheStaticShadows = cacheStaticShadows
         pointShadowPass.render(submission: submission, lights: pointShadowLights,
+                               casterGeneration: shadowCasterGeneration(submission),
                                commandBuffer: commandBuffer, resourceCache: resourceCache, stats: &stats)
 
         updateShadowDiagnostics(submission: submission, shadowFrame: shadowFrame,
                                 pointLights: pointShadowLights, spotLights: spotShadowLights)
+    }
+
+    /// Order-independent digest of the shadow casters (count + per-caster node identity and world
+    /// transform). The static-shadow cache re-renders a light's shadow only when this changes (a caster
+    /// moved, appeared, or disappeared) or the light itself changed. The per-process hash seed is fine:
+    /// the value is only compared within one run, frame to frame.
+    private func shadowCasterGeneration(_ submission: SceneRenderSubmission) -> UInt64 {
+        var generation = UInt64(submission.shadowItems.count)
+        for item in submission.shadowItems {
+            var hasher = Hasher()
+            hasher.combine(ObjectIdentifier(item.node))
+            let matrix = item.worldMatrix
+            for index in 0..<16 { hasher.combine(matrix[index]) }
+            generation = generation &+ UInt64(bitPattern: Int64(hasher.finalize()))
+        }
+        return generation
     }
 
     /// Editor-chrome composition stage: selection outline + selection wireframe + viewport overlays
@@ -1493,9 +1515,13 @@ public final class MetalRenderer: @MainActor Renderer {
                 )
             }
 
-            // Point-light cube shadows (also sets pointShadowSlices for the forward pass).
+            // Point-light cube shadows (also sets pointShadowSlices for the forward pass). This
+            // offscreen path renders shadows fresh (no caching) so an exported still never reuses the
+            // live viewport's cached shadow slices.
             let pointShadowLights = resolvePointShadowLights(from: submission)
+            pointShadowPass.cacheStaticShadows = false
             pointShadowPass.render(submission: submission, lights: pointShadowLights,
+                                   casterGeneration: shadowCasterGeneration(submission),
                                    commandBuffer: commandBuffer, resourceCache: resourceCache, stats: &stats)
 
             updateShadowDiagnostics(submission: submission, shadowFrame: shadowFrame,
@@ -1711,7 +1737,7 @@ public final class MetalRenderer: @MainActor Renderer {
         return casterIndices.enumerated().map { slice, index in
             pointShadowSlices[index] = slice
             let light = submission.lights[index]
-            return MetalPointShadowPass.Light(position: light.position, range: light.range, slice: slice)
+            return MetalPointShadowPass.Light(position: light.position, range: light.range, slice: slice, id: light.nodeID)
         }
     }
 

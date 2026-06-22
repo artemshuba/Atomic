@@ -1053,6 +1053,9 @@ public protocol Renderer: AnyObject {
     /// Frustum-cull point/spot lights whose influence range can't reach the camera frustum (drops
     /// their shading + shadow work). A default (off, no-op) is provided.
     var cullsLightsOutsideFrustum: Bool { get set }
+    /// Reuse a light's shadow map across frames while it and the shadow casters are unchanged
+    /// (static-shadow caching). A default (off, no-op) is provided.
+    var cacheStaticShadows: Bool { get set }
 
     /// Binds the renderer to a Metal view and creates view-dependent resources.
     func attachTo(view: MTKView) throws
@@ -1100,6 +1103,12 @@ public extension Renderer {
 
     /// Default: no light frustum culling. Backends that support it override this with a stored property.
     var cullsLightsOutsideFrustum: Bool {
+        get { false }
+        set { }
+    }
+
+    /// Default: no static-shadow caching. Backends that support it override this with a stored property.
+    var cacheStaticShadows: Bool {
         get { false }
         set { }
     }

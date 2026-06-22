@@ -7,15 +7,30 @@ import simd
 /// forward pass samples it along the fragment→light direction (see `sample_point_shadow`).
 @MainActor
 final class MetalPointShadowPass {
-    /// A resolved shadow-casting point light: where it is and which cube-array slice it owns.
+    /// A resolved shadow-casting point light: where it is, which cube-array slice it owns, and a stable
+    /// identity (its source node) used to detect when a slice still holds the same light's shadow.
     struct Light {
         var position: Vector3
         var range: Float
         var slice: Int
+        var id: ObjectIdentifier?
     }
 
     /// Maximum simultaneous point-light shadows (one cube-array slice each).
     static let maxLights = 4
+
+    /// When true, a light's 6 cube faces are re-rendered only when its identity, position, range, or the
+    /// shadow-caster set changed since the slice was last drawn (static lights then cost nothing).
+    var cacheStaticShadows = false
+    private var sliceContent = [SliceContent?](repeating: nil, count: maxLights)
+
+    /// What a cube-array slice currently holds, for the static-shadow cache.
+    private struct SliceContent: Equatable {
+        var id: ObjectIdentifier?
+        var position: Vector3
+        var range: Float
+        var generation: UInt64
+    }
 
     private let device: MTLDevice
     private let cubeSize: Int
@@ -62,6 +77,7 @@ final class MetalPointShadowPass {
     func render(
         submission: SceneRenderSubmission,
         lights: [Light],
+        casterGeneration: UInt64,
         commandBuffer: MTLCommandBuffer,
         resourceCache: MetalResourceCache,
         stats: inout RendererStats
@@ -71,6 +87,19 @@ final class MetalPointShadowPass {
         guard let cubeArray, let depthTexture else { return }
 
         for light in lights where light.slice >= 0 && light.slice < Self.maxLights {
+            // Static-shadow cache: skip a light's 6 faces if its slice already holds the same light
+            // (by node id), at the same position/range, with the same shadow-caster generation. The
+            // private cube texture retains the previous content, so the forward pass samples it as-is.
+            let content = SliceContent(
+                id: light.id,
+                position: light.position,
+                range: light.range,
+                generation: casterGeneration
+            )
+            if cacheStaticShadows, light.id != nil, sliceContent[light.slice] == content {
+                continue
+            }
+            sliceContent[light.slice] = content
             let faceViewProjections = faceViewProjections(lightPosition: light.position, range: light.range)
             for face in 0..<6 {
                 let descriptor = MTLRenderPassDescriptor()
