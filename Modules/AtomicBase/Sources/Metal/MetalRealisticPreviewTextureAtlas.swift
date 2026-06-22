@@ -410,7 +410,20 @@ final class MetalRealisticPreviewTextureAtlas {
     }
 
     private nonisolated static func loadImage(reference: TextureReference, sourceIndex: Int) -> SourceImage? {
-        guard let source = CGImageSourceCreateWithURL(reference.url as CFURL, nil),
+        switch reference.source {
+        case .file(let url):
+            return loadImage(url: url, colorEncoding: reference.colorEncoding, sourceIndex: sourceIndex)
+        case .generated(let asset):
+            return loadImage(asset: asset, colorEncoding: reference.colorEncoding, sourceIndex: sourceIndex)
+        }
+    }
+
+    private nonisolated static func loadImage(
+        url: URL,
+        colorEncoding: ColorEncoding,
+        sourceIndex: Int
+    ) -> SourceImage? {
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
               let cgImage = CGImageSourceCreateImageAtIndex(source, 0, nil),
               cgImage.width > 0,
               cgImage.height > 0,
@@ -442,6 +455,43 @@ final class MetalRealisticPreviewTextureAtlas {
         }
         guard drew else { return nil }
 
+        return makeSourceImage(
+            sourcePixels: sourcePixels,
+            width: width,
+            height: height,
+            colorEncoding: colorEncoding,
+            sourceIndex: sourceIndex
+        )
+    }
+
+    private nonisolated static func loadImage(
+        asset: TextureAsset,
+        colorEncoding: ColorEncoding,
+        sourceIndex: Int
+    ) -> SourceImage? {
+        guard asset.pixelFormat == .rgba8Unorm,
+              let sourcePixels = asset.makeTightlyPackedBytes() else {
+            return nil
+        }
+        return makeSourceImage(
+            sourcePixels: sourcePixels,
+            width: asset.width,
+            height: asset.height,
+            colorEncoding: colorEncoding,
+            sourceIndex: sourceIndex
+        )
+    }
+
+    private nonisolated static func makeSourceImage(
+        sourcePixels: [UInt8],
+        width: Int,
+        height: Int,
+        colorEncoding: ColorEncoding,
+        sourceIndex: Int
+    ) -> SourceImage? {
+        guard width > 0, height > 0, sourcePixels.count >= width * height * 4 else {
+            return nil
+        }
         var pixels = [Float16](repeating: 0, count: width * height * 4)
         for pixelIndex in 0..<(width * height) {
             let byteIndex = pixelIndex * 4
@@ -450,7 +500,7 @@ final class MetalRealisticPreviewTextureAtlas {
                 Float(sourcePixels[byteIndex + 1]) / 255,
                 Float(sourcePixels[byteIndex + 2]) / 255
             )
-            let linear = reference.colorEncoding.decodeToLinear(encoded)
+            let linear = colorEncoding.decodeToLinear(encoded)
             let outputIndex = pixelIndex * 4
             pixels[outputIndex] = Float16(clampedFinite(linear.x))
             pixels[outputIndex + 1] = Float16(clampedFinite(linear.y))

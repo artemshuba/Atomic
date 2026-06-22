@@ -219,6 +219,59 @@ final class MaterialTests: XCTestCase {
         XCTAssertEqual(linear.colorEncoding, .linear)
     }
 
+    func testGeneratedTextureReferenceUsesAssetRevisionIdentity() {
+        let id = UUID()
+        let first = TextureAsset.rgba8Unorm(
+            id: id,
+            revision: 0,
+            width: 1,
+            height: 1,
+            bytes: [255, 0, 0, 255]
+        )
+        let sameRevisionDifferentBytes = TextureAsset.rgba8Unorm(
+            id: id,
+            revision: 0,
+            width: 1,
+            height: 1,
+            bytes: [0, 255, 0, 255]
+        )
+        let nextRevision = TextureAsset.rgba8Unorm(
+            id: id,
+            revision: 1,
+            width: 1,
+            height: 1,
+            bytes: [0, 255, 0, 255]
+        )
+
+        let firstReference = TextureReference.generated(first, colorEncoding: .linear)
+        let sameRevisionReference = TextureReference.generated(sameRevisionDifferentBytes, colorEncoding: .linear)
+        let nextRevisionReference = TextureReference.generated(nextRevision, colorEncoding: .linear)
+
+        XCTAssertEqual(firstReference, sameRevisionReference)
+        XCTAssertNotEqual(firstReference, nextRevisionReference)
+        XCTAssertNil(firstReference.fileURL)
+        XCTAssertEqual(firstReference.textureAsset?.id, id)
+        XCTAssertEqual(firstReference.url.scheme, "atomic-generated-texture")
+    }
+
+    func testTextureAssetCompactsPaddedRows() {
+        let asset = TextureAsset.rgba8Unorm(
+            width: 2,
+            height: 2,
+            bytes: [
+                1, 2, 3, 4, 5, 6, 7, 8, 99, 99,
+                9, 10, 11, 12, 13, 14, 15, 16, 88, 88
+            ],
+            bytesPerRow: 10
+        )
+
+        XCTAssertTrue(asset.hasValidStorage)
+        XCTAssertEqual(asset.makeTightlyPackedBytes(), [
+            1, 2, 3, 4, 5, 6, 7, 8,
+            9, 10, 11, 12, 13, 14, 15, 16
+        ])
+    }
+
     func testMaterialsDefaultToBackfaceCulling() {
         XCTAssertEqual(BasicMaterial().cullMode, .back)
         XCTAssertEqual(TextureMaterial().cullMode, .back)

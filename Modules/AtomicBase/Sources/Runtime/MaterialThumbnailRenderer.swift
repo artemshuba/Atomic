@@ -186,7 +186,15 @@ public final class MaterialThumbnailRenderer {
 
     private static func tex(_ reference: TextureReference?) -> String {
         guard let reference else { return "-" }
-        return "\(reference.url.path):\(reference.colorEncoding)"
+        switch reference.source {
+        case .file(let url):
+            return "file:\(url.path):\(reference.colorEncoding)"
+        case .generated(let asset):
+            return [
+                "generated", asset.id.uuidString, "\(asset.revision)",
+                "\(asset.width)x\(asset.height)", "\(asset.pixelFormat)", "\(reference.colorEncoding)"
+            ].joined(separator: ":")
+        }
     }
 
     private static func cgImage(from image: RenderedImage) -> CGImage? {
