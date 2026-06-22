@@ -106,6 +106,22 @@ struct GPUViewportIconVertex {
     var color: SIMD4<Float>
 }
 
+/// One vertex of an instanced viewport-icon glyph template, in icon-local pixels. `base` scales with
+/// the per-instance size; `normal` is the constant-thickness offset (so line width stays fixed while
+/// the glyph scales). Final screen position = `base * instance.size + normal + instance.center`.
+struct GPUViewportIconTemplateVertex {
+    var base: SIMD2<Float>
+    var normal: SIMD2<Float>
+}
+
+/// Per-instance data for an instanced viewport icon (one per light/camera gizmo).
+struct GPUViewportIconInstance {
+    var center: SIMD2<Float>
+    var size: Float
+    var pad: Float
+    var color: SIMD4<Float>
+}
+
 struct GPUSelectionOutlineUniforms {
     var color: SIMD4<Float>
     var options: SIMD4<Float> // x=texel width, y=texel height, z=thickness pixels

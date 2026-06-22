@@ -19,7 +19,16 @@ final class MetalViewportOverlayPass {
     private let device: MTLDevice
     private var linePipeline: MTLRenderPipelineState?
     private var iconPipeline: MTLRenderPipelineState?
+    private var instancedIconPipeline: MTLRenderPipelineState?
     private var iconVertexBuffers: [MTLBuffer?]
+    private let frameSlotCount: Int
+
+    // Instanced icon rendering: each glyph's geometry is built once into a local template
+    // (`iconTemplateBuffers`) and drawn once per gizmo via per-instance center/size/colour
+    // (`iconInstanceBuffers`), instead of regenerating every icon's circle/line geometry on the CPU
+    // every frame (which dominated editor-chrome cost with many light gizmos).
+    private var iconTemplateBuffers: [RendererOverlayIconGlyph: (buffer: MTLBuffer, vertexCount: Int)] = [:]
+    private var iconInstanceBuffers: [RendererOverlayIconGlyph: [MTLBuffer?]] = [:]
 
     // World-line geometry cache. lines3D is world-space (projected in the vertex shader), so the built
     // vertex buffer is camera-independent and only changes when the lines do (the host bumps
@@ -32,7 +41,11 @@ final class MetalViewportOverlayPass {
 
     init(device: MTLDevice, frameSlotCount: Int) {
         self.device = device
+        self.frameSlotCount = frameSlotCount
         self.iconVertexBuffers = Array(repeating: nil, count: frameSlotCount)
+        for glyph in RendererOverlayIconGlyph.allCases {
+            iconInstanceBuffers[glyph] = Array(repeating: nil, count: frameSlotCount)
+        }
     }
 
     func configure(library: MTLLibrary, view: MTKView) throws {
@@ -44,6 +57,11 @@ final class MetalViewportOverlayPass {
             sampleCount: 1
         )
         iconPipeline = try MetalPipelineFactory.makeViewportIconPipelineState(
+            device: device,
+            library: library,
+            view: view
+        )
+        instancedIconPipeline = try MetalPipelineFactory.makeViewportIconInstancedPipelineState(
             device: device,
             library: library,
             view: view
@@ -184,33 +202,63 @@ final class MetalViewportOverlayPass {
         guard (!settings.icons.isEmpty || !settings.screenLines.isEmpty || !settings.projectedLines.isEmpty),
               drawableSize.width > 0,
               drawableSize.height > 0,
-              let iconPipeline else {
+              let iconPipeline,
+              let instancedIconPipeline else {
             return
         }
 
-        let vertices = makeOverlayVertices(
+        let geometry = collectOverlayGeometry(
             settings: settings,
             viewProjectionMatrix: viewProjectionMatrix,
             drawableSize: drawableSize
         )
-        guard !vertices.isEmpty else { return }
 
-        let byteCount = vertices.count * MemoryLayout<GPUViewportIconVertex>.stride
-        guard let buffer = overlayVertexBuffer(in: &iconVertexBuffers, slot: frameSlot, byteCount: byteCount) else {
-            return
-        }
-
-        vertices.withUnsafeBytes { bytes in
-            guard let source = bytes.baseAddress else { return }
-            memcpy(buffer.contents(), source, byteCount)
-        }
-
-        encoder.setRenderPipelineState(iconPipeline)
         encoder.setDepthStencilState(depthAlwaysReadOnlyState)
         encoder.setCullMode(.none)
         encoder.setTriangleFillMode(.fill)
-        encoder.setVertexBuffer(buffer, offset: 0, index: 0)
-        encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: vertices.count)
+
+        // CPU-built geometry: screen/projected lines + the (rare) highlighted icons.
+        if !geometry.lineVertices.isEmpty {
+            let byteCount = geometry.lineVertices.count * MemoryLayout<GPUViewportIconVertex>.stride
+            if let buffer = overlayVertexBuffer(in: &iconVertexBuffers, slot: frameSlot, byteCount: byteCount) {
+                geometry.lineVertices.withUnsafeBytes { bytes in
+                    if let source = bytes.baseAddress {
+                        memcpy(buffer.contents(), source, byteCount)
+                    }
+                }
+                encoder.setRenderPipelineState(iconPipeline)
+                encoder.setVertexBuffer(buffer, offset: 0, index: 0)
+                encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: geometry.lineVertices.count)
+            }
+        }
+
+        // Instanced icons: one draw per glyph, shared template geometry, per-instance center/size/colour.
+        if !geometry.instances.isEmpty {
+            var drawableSizeF = SIMD2<Float>(Float(drawableSize.width), Float(drawableSize.height))
+            encoder.setRenderPipelineState(instancedIconPipeline)
+            encoder.setVertexBytes(&drawableSizeF, length: MemoryLayout<SIMD2<Float>>.stride, index: 2)
+            for (glyph, glyphInstances) in geometry.instances where !glyphInstances.isEmpty {
+                guard let template = iconTemplate(for: glyph) else { continue }
+                let instanceByteCount = glyphInstances.count * MemoryLayout<GPUViewportIconInstance>.stride
+                guard var slotBuffers = iconInstanceBuffers[glyph] else { continue }
+                let instanceBuffer = overlayVertexBuffer(in: &slotBuffers, slot: frameSlot, byteCount: instanceByteCount)
+                iconInstanceBuffers[glyph] = slotBuffers
+                guard let instanceBuffer else { continue }
+                glyphInstances.withUnsafeBytes { bytes in
+                    if let source = bytes.baseAddress {
+                        memcpy(instanceBuffer.contents(), source, instanceByteCount)
+                    }
+                }
+                encoder.setVertexBuffer(template.buffer, offset: 0, index: 0)
+                encoder.setVertexBuffer(instanceBuffer, offset: 0, index: 1)
+                encoder.drawPrimitives(
+                    type: .triangle,
+                    vertexStart: 0,
+                    vertexCount: template.vertexCount,
+                    instanceCount: glyphInstances.count
+                )
+            }
+        }
     }
 
     private func overlayVertexBuffer(
@@ -229,13 +277,14 @@ final class MetalViewportOverlayPass {
         return buffer
     }
 
-    private func makeOverlayVertices(
+    private func collectOverlayGeometry(
         settings: RendererViewportOverlaySettings,
         viewProjectionMatrix: Matrix4x4,
         drawableSize: CGSize
-    ) -> [GPUViewportIconVertex] {
+    ) -> (lineVertices: [GPUViewportIconVertex], instances: [RendererOverlayIconGlyph: [GPUViewportIconInstance]]) {
         var vertices: [GPUViewportIconVertex] = []
-        vertices.reserveCapacity(settings.icons.count * 64 + settings.screenLines.count * 6 + settings.projectedLines.count * 18)
+        vertices.reserveCapacity(settings.screenLines.count * 6 + settings.projectedLines.count * 18 + 64)
+        var instances: [RendererOverlayIconGlyph: [GPUViewportIconInstance]] = [:]
 
         for icon in settings.icons {
             guard let screenPosition = project(
@@ -246,12 +295,21 @@ final class MetalViewportOverlayPass {
                 continue
             }
 
-            appendViewportIcon(
-                icon,
-                at: screenPosition,
-                drawableSize: drawableSize,
-                vertices: &vertices
-            )
+            // Highlighted icons add a per-icon ring (variable geometry) and are rare, so keep them on
+            // the CPU path; plain light/camera gizmos go through instancing.
+            if icon.isHighlighted {
+                appendViewportIcon(
+                    icon,
+                    at: screenPosition,
+                    drawableSize: drawableSize,
+                    vertices: &vertices
+                )
+            } else {
+                let color = SIMD4<Float>(icon.color.x, icon.color.y, icon.color.z, 0.95)
+                instances[icon.glyph, default: []].append(
+                    GPUViewportIconInstance(center: screenPosition, size: icon.sizeInPixels, pad: 0, color: color)
+                )
+            }
         }
 
         for line in settings.screenLines {
@@ -297,7 +355,137 @@ final class MetalViewportOverlayPass {
             }
         }
 
+        return (vertices, instances)
+    }
+
+    /// Returns (building once, then caching) the GPU vertex buffer for a glyph's local-space template.
+    private func iconTemplate(for glyph: RendererOverlayIconGlyph) -> (buffer: MTLBuffer, vertexCount: Int)? {
+        if let cached = iconTemplateBuffers[glyph] {
+            return cached
+        }
+        let vertices = iconTemplateVertices(for: glyph)
+        guard !vertices.isEmpty else { return nil }
+        let byteCount = vertices.count * MemoryLayout<GPUViewportIconTemplateVertex>.stride
+        guard let buffer = device.makeBuffer(bytes: vertices, length: byteCount, options: []) else { return nil }
+        let template = (buffer: buffer, vertexCount: vertices.count)
+        iconTemplateBuffers[glyph] = template
+        return template
+    }
+
+    /// Builds a glyph's geometry once in icon-local pixels at unit size (`size = 1`, `center = 0`). The
+    /// instanced vertex shader scales `base` by the per-instance size and adds the constant-thickness
+    /// `normal`, reproducing exactly what the CPU path emitted per icon per frame.
+    private func iconTemplateVertices(for glyph: RendererOverlayIconGlyph) -> [GPUViewportIconTemplateVertex] {
+        var vertices: [GPUViewportIconTemplateVertex] = []
+        switch glyph {
+        case .lightbulb:
+            appendLightbulbTemplate(into: &vertices)
+        case .camera:
+            appendCameraTemplate(into: &vertices)
+        }
         return vertices
+    }
+
+    private func appendTemplateLine(
+        from start: SIMD2<Float>,
+        to end: SIMD2<Float>,
+        thicknessInPixels: Float = 2.3,
+        into vertices: inout [GPUViewportIconTemplateVertex]
+    ) {
+        let delta = end - start
+        let length = simd_length(delta)
+        guard length > 0.0001 else { return }
+        let normal = SIMD2<Float>(-delta.y, delta.x) / length
+        let offset = normal * max(0.5, thicknessInPixels * 0.5)
+        vertices.append(GPUViewportIconTemplateVertex(base: start, normal: -offset))
+        vertices.append(GPUViewportIconTemplateVertex(base: start, normal: offset))
+        vertices.append(GPUViewportIconTemplateVertex(base: end, normal: offset))
+        vertices.append(GPUViewportIconTemplateVertex(base: start, normal: -offset))
+        vertices.append(GPUViewportIconTemplateVertex(base: end, normal: offset))
+        vertices.append(GPUViewportIconTemplateVertex(base: end, normal: -offset))
+    }
+
+    private func appendTemplateCircle(
+        center: SIMD2<Float>,
+        radius: Float,
+        segments: Int,
+        into vertices: inout [GPUViewportIconTemplateVertex]
+    ) {
+        guard segments >= 3 else { return }
+        for index in 0..<segments {
+            let a0 = Float(index) / Float(segments) * Float.pi * 2
+            let a1 = Float(index + 1) / Float(segments) * Float.pi * 2
+            appendTemplateLine(
+                from: center + SIMD2<Float>(cos(a0), sin(a0)) * radius,
+                to: center + SIMD2<Float>(cos(a1), sin(a1)) * radius,
+                into: &vertices
+            )
+        }
+    }
+
+    private func appendTemplatePolyline(
+        _ points: [SIMD2<Float>],
+        into vertices: inout [GPUViewportIconTemplateVertex]
+    ) {
+        guard points.count >= 2 else { return }
+        for index in 0..<(points.count - 1) {
+            appendTemplateLine(from: points[index], to: points[index + 1], into: &vertices)
+        }
+    }
+
+    private func appendLightbulbTemplate(into vertices: inout [GPUViewportIconTemplateVertex]) {
+        let center = SIMD2<Float>(0, 0)
+        let half: Float = 0.5 // unit size
+        appendTemplateCircle(
+            center: center + SIMD2<Float>(0, -half * 0.12),
+            radius: half * 0.42,
+            segments: 22,
+            into: &vertices
+        )
+        appendTemplatePolyline(
+            [
+                center + SIMD2<Float>(-half * 0.22, half * 0.28),
+                center + SIMD2<Float>(half * 0.22, half * 0.28),
+                center + SIMD2<Float>(half * 0.16, half * 0.56),
+                center + SIMD2<Float>(-half * 0.16, half * 0.56),
+                center + SIMD2<Float>(-half * 0.22, half * 0.28)
+            ],
+            into: &vertices
+        )
+        let rayInner = half * 0.62
+        let rayOuter = half * 0.86
+        for angle in stride(from: Float.pi * 0.05, through: Float.pi * 0.95, by: Float.pi / 5) {
+            let direction = SIMD2<Float>(cos(angle), -sin(angle))
+            appendTemplateLine(
+                from: center + direction * rayInner,
+                to: center + direction * rayOuter,
+                into: &vertices
+            )
+        }
+    }
+
+    private func appendCameraTemplate(into vertices: inout [GPUViewportIconTemplateVertex]) {
+        let center = SIMD2<Float>(0, 0)
+        let half: Float = 0.5 // unit size
+        let left = center.x - half * 0.65
+        let right = center.x + half * 0.28
+        let top = center.y - half * 0.35
+        let bottom = center.y + half * 0.35
+        let lensTip = center + SIMD2<Float>(half * 0.78, 0)
+        appendTemplatePolyline(
+            [
+                SIMD2<Float>(left, top),
+                SIMD2<Float>(right, top),
+                SIMD2<Float>(right, bottom),
+                SIMD2<Float>(left, bottom),
+                SIMD2<Float>(left, top)
+            ],
+            into: &vertices
+        )
+        appendTemplateLine(from: SIMD2<Float>(right, top), to: lensTip, into: &vertices)
+        appendTemplateLine(from: lensTip, to: SIMD2<Float>(right, bottom), into: &vertices)
+        appendTemplateLine(from: center + SIMD2<Float>(-half * 0.35, -half * 0.35), to: center + SIMD2<Float>(-half * 0.15, -half * 0.65), into: &vertices)
+        appendTemplateLine(from: center + SIMD2<Float>(-half * 0.05, -half * 0.35), to: center + SIMD2<Float>(half * 0.15, -half * 0.65), into: &vertices)
     }
 
     private func projectedLineSegment(

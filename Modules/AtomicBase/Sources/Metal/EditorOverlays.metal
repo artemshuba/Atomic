@@ -115,6 +115,37 @@ fragment float4 f_viewport_icon(ViewportIconOut in [[stage_in]]) {
     return in.color;
 }
 
+struct ViewportIconTemplateVertex {
+    float2 base;
+    float2 normal;
+};
+
+struct ViewportIconInstance {
+    float2 center;
+    float size;
+    float pad;
+    float4 color;
+};
+
+// Instanced viewport icons: one glyph template (shared geometry) drawn once per gizmo. The template
+// is in icon-local pixels; `base` scales with the instance size while `normal` (constant-thickness
+// offset) does not, so line width stays fixed as the glyph scales.
+vertex ViewportIconOut v_viewport_icon_instanced(uint vertexID [[vertex_id]],
+                                                 uint instanceID [[instance_id]],
+                                                 const device ViewportIconTemplateVertex* templateVertices [[buffer(0)]],
+                                                 const device ViewportIconInstance* instances [[buffer(1)]],
+                                                 constant float2& drawableSize [[buffer(2)]]) {
+    ViewportIconTemplateVertex tv = templateVertices[vertexID];
+    ViewportIconInstance inst = instances[instanceID];
+    float2 screenPx = tv.base * inst.size + tv.normal + inst.center;
+    float2 ndc = float2(screenPx.x / max(drawableSize.x, 1.0) * 2.0 - 1.0,
+                        1.0 - screenPx.y / max(drawableSize.y, 1.0) * 2.0);
+    ViewportIconOut out;
+    out.position = float4(ndc, 0.0, 1.0);
+    out.color = inst.color;
+    return out;
+}
+
 vertex float4 v_selection_outline_mask(VSIn in [[stage_in]],
                                        constant FrameUniforms& F [[buffer(1)]],
                                        constant DrawUniforms& D [[buffer(2)]]) {

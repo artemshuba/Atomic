@@ -204,6 +204,26 @@ enum MetalPipelineFactory {
         return try device.makeRenderPipelineState(descriptor: descriptor)
     }
 
+    static func makeViewportIconInstancedPipelineState(
+        device: MTLDevice,
+        library: MTLLibrary,
+        view: MTKView
+    ) throws -> MTLRenderPipelineState {
+        let descriptor = MTLRenderPipelineDescriptor()
+        descriptor.vertexFunction = library.makeFunction(name: "v_viewport_icon_instanced")
+        descriptor.fragmentFunction = library.makeFunction(name: "f_viewport_icon")
+        descriptor.colorAttachments[0].pixelFormat = view.colorPixelFormat
+        descriptor.colorAttachments[0].isBlendingEnabled = true
+        descriptor.colorAttachments[0].rgbBlendOperation = .add
+        descriptor.colorAttachments[0].alphaBlendOperation = .add
+        descriptor.colorAttachments[0].sourceRGBBlendFactor = .sourceAlpha
+        descriptor.colorAttachments[0].sourceAlphaBlendFactor = .sourceAlpha
+        descriptor.colorAttachments[0].destinationRGBBlendFactor = .oneMinusSourceAlpha
+        descriptor.colorAttachments[0].destinationAlphaBlendFactor = .oneMinusSourceAlpha
+        descriptor.depthAttachmentPixelFormat = view.depthStencilPixelFormat
+        return try device.makeRenderPipelineState(descriptor: descriptor)
+    }
+
     static func makeSelectionOutlineMaskPipelineState(
         device: MTLDevice,
         library: MTLLibrary,
