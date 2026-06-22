@@ -8,7 +8,7 @@ import XCTest
 
 @MainActor
 final class SceneRenderIndexTests: XCTestCase {
-    func testReusedAcrossCameraMoveButRebuiltOnContentOrMeshMove() {
+    func testReusedAcrossTransformsButRebuiltOnContentChange() {
         let scene = Scene()
         let cameraNode = scene.addCamera(position: Vector3(0, 0, 10), lookAt: .zero, fov: 90, far: 100)
         let meshA = scene.addMesh(name: "A", mesh: Primitives.cube(), material: BasicMaterial(), position: .zero)
@@ -20,17 +20,13 @@ final class SceneRenderIndexTests: XCTestCase {
         XCTAssertFalse(index.bvh.isEmpty)
         XCTAssertTrue(index.isValid(contentRevision: Node.contentRevision))
 
-        // Camera movement must NOT invalidate (camera isn't indexed; transforms don't bump content).
+        // Transforms must NOT invalidate (the collector reads them live): camera and meshes can move
+        // without forcing a rebuild.
         cameraNode.position = Vector3(3, 4, 20)
-        XCTAssertTrue(index.isValid(contentRevision: Node.contentRevision))
-
-        // Moving an indexed mesh invalidates (its transform version changes).
         meshA.position = Vector3(0, 2, 0)
-        XCTAssertFalse(index.isValid(contentRevision: Node.contentRevision))
-
-        // After a rebuild it is valid again; a content change (new node) then invalidates.
-        index.rebuild(scene: scene, contentRevision: Node.contentRevision)
         XCTAssertTrue(index.isValid(contentRevision: Node.contentRevision))
+
+        // A content change (new node) bumps contentRevision and invalidates.
         _ = scene.addMesh(name: "C", mesh: Primitives.cube(), position: Vector3(-5, 0, 0))
         XCTAssertFalse(index.isValid(contentRevision: Node.contentRevision))
     }

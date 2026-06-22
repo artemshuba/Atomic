@@ -42,14 +42,11 @@ final class SceneRenderIndex {
     private var builtContentRevision: UInt64 = 0
     private var hasBuilt = false
 
-    /// Whether the cached index still matches the scene: same content revision and no indexed node
-    /// has moved. O(entries) of cheap version reads — no graph walk, no `getComponent`.
+    /// Whether the cached node lists still match the scene. Only structure / visibility / component
+    /// changes matter — they bump `contentRevision`. Transforms deliberately do not: the collector
+    /// reads them live from the cached nodes, so a moved mesh (or camera) needs no rebuild. O(1).
     func isValid(contentRevision: UInt64) -> Bool {
-        guard hasBuilt, builtContentRevision == contentRevision else { return false }
-        for entry in entries where entry.node.worldTransformVersion != entry.transformVersion {
-            return false
-        }
-        return true
+        hasBuilt && builtContentRevision == contentRevision
     }
 
     /// Rebuilds the snapshot + BVH only if the cache is stale.
