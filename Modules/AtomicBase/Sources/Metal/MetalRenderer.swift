@@ -797,7 +797,10 @@ public final class MetalRenderer: @MainActor Renderer {
             // is the sample0-resolved depth (not conservative / not visibility-usable); Stage 1 needs a
             // single-sample or shader-readable MSAA-max source before it consumes the pyramid.
             if buildsHiZPyramid, let hizDepth = postForwardDepth {
-                let hizPyramidResource = graph.declareTransient("hizPyramid")
+                // Imported (not transient): the pyramid is a pass-owned persistent target, and importing
+                // it marks hizBuild as a graph output so the compiler never culls it as a dead pass
+                // (nothing reads the pyramid yet in Stage 0).
+                let hizPyramidResource = graph.importResource("hizPyramid")
                 graph.addPass("hizBuild", reads: [forwardTarget], writes: [hizPyramidResource]) { [self] in
                     guard pipelineFailure == nil else { return }
                     hiZPyramidPass.build(source: hizDepth, commandBuffer: cmd)
