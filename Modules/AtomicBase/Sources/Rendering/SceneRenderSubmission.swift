@@ -9,92 +9,45 @@ public enum RenderItemSortMode: Sendable, Equatable {
     case byRenderState
 }
 
-struct MeshRenderSortKey: Equatable, Comparable {
-    var high: UInt64
-    var low: UInt64
-
-    static let zero = MeshRenderSortKey(high: 0, low: 0)
-
-    init(high: UInt64, low: UInt64) {
-        self.high = high
-        self.low = low
-    }
-
-    init(uuid: UUID) {
-        let bytes = uuid.uuid
-        self.high =
-            UInt64(bytes.0) << 56 |
-            UInt64(bytes.1) << 48 |
-            UInt64(bytes.2) << 40 |
-            UInt64(bytes.3) << 32 |
-            UInt64(bytes.4) << 24 |
-            UInt64(bytes.5) << 16 |
-            UInt64(bytes.6) << 8 |
-            UInt64(bytes.7)
-        self.low =
-            UInt64(bytes.8) << 56 |
-            UInt64(bytes.9) << 48 |
-            UInt64(bytes.10) << 40 |
-            UInt64(bytes.11) << 32 |
-            UInt64(bytes.12) << 24 |
-            UInt64(bytes.13) << 16 |
-            UInt64(bytes.14) << 8 |
-            UInt64(bytes.15)
-    }
-
-    static func < (lhs: MeshRenderSortKey, rhs: MeshRenderSortKey) -> Bool {
-        if lhs.high != rhs.high {
-            return lhs.high < rhs.high
-        }
-        return lhs.low < rhs.low
-    }
-}
-
+/// Packed render-state sort key: a 128-bit value compared as `(hi, lo)`, so each comparison during
+/// sorting is two integer compares instead of walking six fields (one an `ObjectIdentifier`, one a
+/// 128-bit mesh id). Field priority, high to low: render layer, cull mode, material kind, material,
+/// mesh, traversal index. Material and mesh are dense per-frame slots assigned by the collector,
+/// which preserves batching (same material/mesh adjacent) without storing identities in the key.
 struct RenderItemSortKey: Equatable, Comparable {
-    var renderLayerRank: Int
-    var cullRank: Int
-    var materialKindRank: Int
-    var materialIdentity: ObjectIdentifier?
-    var meshIdentity: MeshRenderSortKey
-    var traversalIndex: Int
+    /// `renderLayer(16) | cullRank(8) | materialKindRank(8) | materialSlot(32)`
+    var hi: UInt64
+    /// `meshSlot(32) | traversalIndex(32)`
+    var lo: UInt64
+
+    static let zero = RenderItemSortKey(hi: 0, lo: 0)
 
     static func < (lhs: RenderItemSortKey, rhs: RenderItemSortKey) -> Bool {
-        if lhs.renderLayerRank != rhs.renderLayerRank {
-            return lhs.renderLayerRank < rhs.renderLayerRank
+        if lhs.hi != rhs.hi {
+            return lhs.hi < rhs.hi
         }
-        if lhs.cullRank != rhs.cullRank {
-            return lhs.cullRank < rhs.cullRank
-        }
-        if lhs.materialKindRank != rhs.materialKindRank {
-            return lhs.materialKindRank < rhs.materialKindRank
-        }
-        if lhs.materialIdentity != rhs.materialIdentity {
-            switch (lhs.materialIdentity, rhs.materialIdentity) {
-            case (nil, .some):
-                return true
-            case (.some, nil):
-                return false
-            case let (.some(lhsIdentity), .some(rhsIdentity)):
-                return lhsIdentity < rhsIdentity
-            case (nil, nil):
-                break
-            }
-        }
-        if lhs.meshIdentity != rhs.meshIdentity {
-            return lhs.meshIdentity < rhs.meshIdentity
-        }
-        return lhs.traversalIndex < rhs.traversalIndex
+        return lhs.lo < rhs.lo
+    }
+
+    static func packed(
+        renderLayerRank: Int,
+        cullRank: Int,
+        materialKindRank: Int,
+        materialSlot: UInt32,
+        meshSlot: UInt32,
+        traversalIndex: Int
+    ) -> RenderItemSortKey {
+        let hi = (UInt64(UInt16(truncatingIfNeeded: renderLayerRank)) << 48)
+            | (UInt64(UInt8(truncatingIfNeeded: cullRank)) << 40)
+            | (UInt64(UInt8(truncatingIfNeeded: materialKindRank)) << 32)
+            | UInt64(materialSlot)
+        let lo = (UInt64(meshSlot) << 32) | UInt64(UInt32(truncatingIfNeeded: traversalIndex))
+        return RenderItemSortKey(hi: hi, lo: lo)
     }
 
     static func traversal(renderLayer: MeshRenderLayer, traversalIndex: Int) -> RenderItemSortKey {
-        RenderItemSortKey(
-            renderLayerRank: renderLayer.rawValue,
-            cullRank: 0,
-            materialKindRank: 0,
-            materialIdentity: nil,
-            meshIdentity: .zero,
-            traversalIndex: traversalIndex
-        )
+        packed(renderLayerRank: renderLayer.rawValue, cullRank: 0, materialKindRank: 0,
+               materialSlot: 0, meshSlot: 0, traversalIndex: traversalIndex)
     }
 }
 
@@ -283,6 +236,13 @@ public final class SceneRenderCollector {
     /// once per unique material instead of once per mesh (many meshes typically share a material).
     private var collectedMaterialIDs = Set<ObjectIdentifier>()
     private var collectedMaterials: [any Material] = []
+    /// Dense per-collect slots that pack into the render-state sort key (see ``RenderItemSortKey``),
+    /// so same-material / same-mesh items still batch together without storing identities in the key.
+    /// Slot 0 of `materialSortSlots` is reserved for "no material".
+    private var materialSortSlots = [ObjectIdentifier: UInt32]()
+    private var meshSortSlots = [UUID: UInt32]()
+    private var nextMaterialSortSlot: UInt32 = 1
+    private var nextMeshSortSlot: UInt32 = 0
 
     public init(
         maxLights: Int = 8,
@@ -308,6 +268,10 @@ public final class SceneRenderCollector {
         traversalStack.append(scene.root)
         collectedMaterialIDs.removeAll(keepingCapacity: true)
         collectedMaterials.removeAll(keepingCapacity: true)
+        materialSortSlots.removeAll(keepingCapacity: true)
+        meshSortSlots.removeAll(keepingCapacity: true)
+        nextMaterialSortSlot = 1
+        nextMeshSortSlot = 0
 
         while let node = traversalStack.popLast() {
             reusableSubmission.visitedNodeCount += 1
@@ -526,14 +490,33 @@ public final class SceneRenderCollector {
         traversalIndex: Int
     ) -> RenderItemSortKey {
         let materialKey = materialSortKey(for: material)
-        return RenderItemSortKey(
+        return RenderItemSortKey.packed(
             renderLayerRank: renderLayer.rawValue,
             cullRank: cullRank(for: material?.cullMode ?? .back),
             materialKindRank: materialKey.kindRank,
-            materialIdentity: materialKey.identity,
-            meshIdentity: MeshRenderSortKey(uuid: mesh.id),
+            materialSlot: materialSortSlot(for: materialKey.identity),
+            meshSlot: meshSortSlot(for: mesh.id),
             traversalIndex: traversalIndex
         )
+    }
+
+    /// Dense slot for a material instance (0 = no material), so identical materials share a slot and
+    /// batch together in the packed sort key. Assigned first-seen within the current collect.
+    private func materialSortSlot(for identity: ObjectIdentifier?) -> UInt32 {
+        guard let identity else { return 0 }
+        if let slot = materialSortSlots[identity] { return slot }
+        let slot = nextMaterialSortSlot
+        nextMaterialSortSlot &+= 1
+        materialSortSlots[identity] = slot
+        return slot
+    }
+
+    private func meshSortSlot(for id: UUID) -> UInt32 {
+        if let slot = meshSortSlots[id] { return slot }
+        let slot = nextMeshSortSlot
+        nextMeshSortSlot &+= 1
+        meshSortSlots[id] = slot
+        return slot
     }
 
     private func materialSortKey(for material: (any Material)?) -> (kindRank: Int, identity: ObjectIdentifier?) {

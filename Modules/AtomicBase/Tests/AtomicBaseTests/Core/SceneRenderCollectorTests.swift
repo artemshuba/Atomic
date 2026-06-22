@@ -265,11 +265,14 @@ final class SceneRenderCollectorTests: XCTestCase {
         let collector = SceneRenderCollector(renderItemSortMode: .byRenderState)
         let first = collector.collect(scene: scene, camera: camera)
         let second = collector.collect(scene: scene, camera: camera)
+        // Same-material items batch by mesh, but the mesh order within a material is now a dense
+        // first-seen slot (traversal is LIFO over children, so "Mesh High" is seen before "Mesh Low")
+        // rather than the mesh UUID. Either order batches identically; only stability matters.
         let expectedOrder = [
             "Background",
             "No Material",
-            "Mesh Low",
             "Mesh High",
+            "Mesh Low",
             "Texture",
             "Front",
             "Cull None"
