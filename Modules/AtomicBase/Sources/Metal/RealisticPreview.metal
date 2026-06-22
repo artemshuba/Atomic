@@ -570,6 +570,53 @@ static PreviewHit preview_intersect_scene_metal_rt(float3 origin,
     return hit;
 }
 
+// --- Scene query abstraction -------------------------------------------------------------------
+// One query type per backend, exposing the same two operations so the shading functions can be
+// authored once and parameterized by the query. `closestHit` is the ray/geometry intersection;
+// `visibility` is the derived shadow/occlusion test. `BVHSceneQuery` walks the uploaded software
+// BVH; `RTSceneQuery` uses the hardware instance acceleration structure. The intersector is still
+// constructed locally inside the intersect helpers — only the acceleration-structure handle and
+// the geometry buffers are stored here.
+
+struct BVHSceneQuery {
+    constant RealisticPreviewTriangle* triangles;
+    uint triangleCount;
+    constant RealisticPreviewBVHNode* nodes;
+    uint nodeCount;
+    uint rootNodeIndex;
+
+    PreviewHit closestHit(float3 origin, float3 direction, float maxDistance) const {
+        return preview_intersect_scene(
+            origin, direction, triangles, triangleCount, nodes, nodeCount, rootNodeIndex, maxDistance);
+    }
+
+    float visibility(float3 position, float3 normal, float3 lightDirection, float maxDistance) const {
+        float3 origin = position + lightDirection * 0.001;
+        PreviewHit blocker = closestHit(origin, lightDirection, max(maxDistance, 0.001));
+        return blocker.didHit ? 0.0 : 1.0;
+    }
+};
+
+struct RTSceneQuery {
+    constant RealisticPreviewTriangle* triangles;
+    uint triangleCount;
+    constant uint* instancePrimitiveOffsets;
+    constant uint* primitiveTriangleIndices;
+    instance_acceleration_structure accelerationStructure;
+
+    PreviewHit closestHit(float3 origin, float3 direction, float maxDistance) const {
+        return preview_intersect_scene_metal_rt(
+            origin, direction, triangles, triangleCount,
+            instancePrimitiveOffsets, primitiveTriangleIndices, accelerationStructure, maxDistance);
+    }
+
+    float visibility(float3 position, float3 normal, float3 lightDirection, float maxDistance) const {
+        float3 origin = position + lightDirection * 0.001;
+        PreviewHit blocker = closestHit(origin, lightDirection, max(maxDistance, 0.001));
+        return blocker.didHit ? 0.0 : 1.0;
+    }
+};
+
 struct PreviewMaterialSample {
     float3 baseColor;
     float roughness;
@@ -936,52 +983,7 @@ static PreviewMaterialSample preview_material_sample(PreviewHit hit,
     return material;
 }
 
-static float preview_shadow_visibility(float3 position,
-                                       float3 normal,
-                                       float3 lightDirection,
-                                       float maxDistance,
-                                       constant RealisticPreviewTriangle* triangles,
-                                       uint triangleCount,
-                                       constant RealisticPreviewBVHNode* nodes,
-                                       uint nodeCount,
-                                       uint rootNodeIndex) {
-    float3 origin = position + lightDirection * 0.001;
-    PreviewHit blocker = preview_intersect_scene(
-        origin,
-        lightDirection,
-        triangles,
-        triangleCount,
-        nodes,
-        nodeCount,
-        rootNodeIndex,
-        max(maxDistance, 0.001)
-    );
-    return blocker.didHit ? 0.0 : 1.0;
-}
-
-static float preview_shadow_visibility_metal_rt(float3 position,
-                                                float3 normal,
-                                                float3 lightDirection,
-                                                float maxDistance,
-                                                constant RealisticPreviewTriangle* triangles,
-                                                uint triangleCount,
-                                                constant uint* instancePrimitiveOffsets,
-                                                constant uint* primitiveTriangleIndices,
-                                                instance_acceleration_structure accelerationStructure) {
-    float3 origin = position + lightDirection * 0.001;
-    PreviewHit blocker = preview_intersect_scene_metal_rt(
-        origin,
-        lightDirection,
-        triangles,
-        triangleCount,
-        instancePrimitiveOffsets,
-        primitiveTriangleIndices,
-        accelerationStructure,
-        max(maxDistance, 0.001)
-    );
-    return blocker.didHit ? 0.0 : 1.0;
-}
-
+template<typename Scene>
 static float3 preview_direct_lighting(PreviewHit hit,
                                       float3 baseColor,
                                       float roughness,
@@ -997,8 +999,7 @@ static float3 preview_direct_lighting(PreviewHit hit,
                                       float3 surfaceNormal,
                                       float3 viewDirection,
                                       bool includeSpecular,
-                                      constant RealisticPreviewTriangle* triangles,
-                                      constant RealisticPreviewBVHNode* nodes,
+                                      thread const Scene& scene,
                                       constant RealisticPreviewLight* lights,
                                       constant RealisticPreviewUniforms& uniforms,
                                       texture2d<float> materialTextureAtlas,
@@ -1021,9 +1022,6 @@ static float3 preview_direct_lighting(PreviewHit hit,
     }
     float3 color = float3(0.0);
     uint lightCount = min((uint)round(uniforms.principalPointAndCounts.w), 8u);
-    uint triangleCount = (uint)round(uniforms.principalPointAndCounts.z);
-    uint nodeCount = uniforms.acceleration.x;
-    uint rootNodeIndex = uniforms.acceleration.y;
 
     for (uint i = 0; i < lightCount; ++i) {
         RealisticPreviewLight light = lights[i];
@@ -1083,17 +1081,7 @@ static float3 preview_direct_lighting(PreviewHit hit,
         }
 
         float visibility = light.shadowData.x > 0.5
-            ? preview_shadow_visibility(
-                hit.position,
-                normal,
-                L,
-                shadowMaxDistance,
-                triangles,
-                triangleCount,
-                nodes,
-                nodeCount,
-                rootNodeIndex
-            )
+            ? scene.visibility(hit.position, normal, L, shadowMaxDistance)
             : 1.0;
         float3 radiance = light.colorAndIntensity.rgb * light.colorAndIntensity.w * attenuation * visibility;
         float3 H = normalize(L + V);
@@ -1141,169 +1129,10 @@ static float3 preview_direct_lighting(PreviewHit hit,
     return color;
 }
 
-static float3 preview_direct_lighting_metal_rt(PreviewHit hit,
-                                               float3 baseColor,
-                                               float roughness,
-                                               float metallic,
-                                               float specularStrength,
-                                               float clearcoat,
-                                               float clearcoatRoughness,
-                                               float sheen,
-                                               float3 sheenTint,
-                                               float sheenRoughness,
-                                               float anisotropy,
-                                               float anisotropyRotation,
-                                               float3 surfaceNormal,
-                                               float3 viewDirection,
-                                               bool includeSpecular,
-                                               constant RealisticPreviewTriangle* triangles,
-                                               constant uint* instancePrimitiveOffsets,
-                                               constant uint* primitiveTriangleIndices,
-                                               instance_acceleration_structure accelerationStructure,
-                                               constant RealisticPreviewLight* lights,
-                                               constant RealisticPreviewUniforms& uniforms,
-                                               texture2d<float> materialTextureAtlas,
-                                               constant RealisticPreviewTextureRegion* materialTextureRegions,
-                                               uint materialTextureRegionCount,
-                                               sampler materialSampler,
-                                               uint sampleIndex,
-                                               uint pixelSeed) {
-    float3 normal = normalize(surfaceNormal);
-    float3 V = normalize(viewDirection);
-    float NdotV = max(dot(normal, V), 0.0001);
-    float3 F0 = mix(float3(0.08 * specularStrength), baseColor, metallic);
-    float clearcoatAmount = saturate(clearcoat);
-    float resolvedClearcoatRoughness = clamp(clearcoatRoughness, 0.04, 1.0);
-    float anisotropyAmount = saturate(anisotropy);
-    float3 anisotropicTangent = float3(1.0, 0.0, 0.0);
-    float3 anisotropicBitangent = float3(0.0, 1.0, 0.0);
-    if (anisotropyAmount > 0.0) {
-        preview_rotated_anisotropy_frame(hit, normal, anisotropyRotation, anisotropicTangent, anisotropicBitangent);
-    }
-    float3 color = float3(0.0);
-    uint lightCount = min((uint)round(uniforms.principalPointAndCounts.w), 8u);
-    uint triangleCount = (uint)round(uniforms.principalPointAndCounts.z);
-
-    for (uint i = 0; i < lightCount; ++i) {
-        RealisticPreviewLight light = lights[i];
-        float lightType = light.positionAndType.w;
-        bool isDirectional = lightType > 0.5 && lightType < 1.5;
-        bool isSpot = lightType > 1.5 && lightType < 2.5;
-        if (lightType > 2.5) {
-            continue;
-        }
-
-        float3 L;
-        float attenuation = 1.0;
-        float shadowMaxDistance = 1.0e6;
-        if (isDirectional) {
-            L = preview_sampled_directional_light_direction(-light.directionAndRange.xyz, sampleIndex, pixelSeed + i * 131u);
-        } else {
-            float3 centerToLight = light.positionAndType.xyz - hit.position;
-            float centerDistance = length(centerToLight);
-            float3 centerDirection = centerDistance > 0.0001 ? centerToLight / centerDistance : float3(0.0, 1.0, 0.0);
-            float3 sampledPosition = preview_sampled_local_light_position(
-                light.positionAndType.xyz,
-                centerDirection,
-                max(light.shadowData.y, 0.0),
-                sampleIndex,
-                pixelSeed + i * 193u
-            );
-            float3 toLight = sampledPosition - hit.position;
-            float distanceToLight = length(toLight);
-            L = distanceToLight > 0.0001 ? toLight / distanceToLight : centerDirection;
-            shadowMaxDistance = max(distanceToLight - 0.002, 0.001);
-            float range = max(light.directionAndRange.w, 0.0001);
-            float normalizedDistance = saturate(distanceToLight / range);
-            attenuation = (1.0 - normalizedDistance) * (1.0 - normalizedDistance);
-            if (isSpot) {
-                float3 spotAxis = normalize(light.directionAndRange.xyz);
-                float cosAngle = dot(spotAxis, -L);
-                attenuation *= smoothstep(light.shadowData.w, light.shadowData.z, cosAngle);
-            }
-        }
-
-        // Approximate subsurface translucency, evaluated before the front-facing early-out so a
-        // back light still bleeds through. Uses unshadowed radiance so thin objects transmit light.
-        float sssAmount = saturate(hit.triangle.attenuationAndSubsurface.w);
-        if (includeSpecular && sssAmount > 0.0) {
-            float signedNdotL = dot(normal, L);
-            float wrappedFront = max((signedNdotL + 0.5) / 1.5, 0.0);
-            float backFacing = max(-signedNdotL, 0.0);
-            float scatter = (wrappedFront * 0.25 + backFacing * 0.5) * sssAmount * (1.0 - metallic);
-            float3 sssColor = max(hit.triangle.subsurfaceColorAndRadius.rgb, float3(0.0));
-            float3 unshadowedRadiance = light.colorAndIntensity.rgb * light.colorAndIntensity.w * attenuation;
-            color += sssColor * unshadowedRadiance * scatter;
-        }
-
-        float NdotL = max(dot(normal, L), 0.0);
-        if (NdotL <= 0.0 || attenuation <= 0.0) {
-            continue;
-        }
-
-        float visibility = light.shadowData.x > 0.5
-            ? preview_shadow_visibility_metal_rt(
-                hit.position,
-                normal,
-                L,
-                shadowMaxDistance,
-                triangles,
-                triangleCount,
-                instancePrimitiveOffsets,
-                primitiveTriangleIndices,
-                accelerationStructure
-            )
-            : 1.0;
-        float3 radiance = light.colorAndIntensity.rgb * light.colorAndIntensity.w * attenuation * visibility;
-        float3 H = normalize(L + V);
-        float HdotV = max(dot(H, V), 0.0);
-        float3 F = includeSpecular
-            ? fresnel_schlick(HdotV, F0)
-            : float3(0.0);
-        float3 kD = includeSpecular
-            ? (1.0 - F) * (1.0 - metallic)
-            : float3(1.0 - metallic);
-        float3 diffuseBRDF = kD * baseColor / pi;
-        color += diffuseBRDF * radiance * NdotL;
-
-        if (includeSpecular && (specularStrength > 0.0 || metallic > 0.0)) {
-            float NdotH = max(dot(normal, H), 0.0);
-            float D = anisotropyAmount > 0.0
-                ? preview_distribution_ggx_anisotropic(
-                    normal,
-                    H,
-                    anisotropicTangent,
-                    anisotropicBitangent,
-                    roughness,
-                    anisotropyAmount
-                )
-                : distribution_ggx(NdotH, roughness);
-            float G = geometry_smith(NdotV, NdotL, roughness);
-            float3 specularBRDF = (D * G * F) / max(4.0 * NdotV * NdotL, 0.0001);
-            color += specularBRDF * radiance * NdotL;
-        }
-
-        if (includeSpecular && clearcoatAmount > 0.0) {
-            float NdotH = max(dot(normal, H), 0.0);
-            float Dcc = distribution_ggx(NdotH, resolvedClearcoatRoughness);
-            float Gcc = geometry_smith(NdotV, NdotL, resolvedClearcoatRoughness);
-            float3 Fcc = fresnel_schlick(HdotV, float3(0.04));
-            float3 clearcoatBRDF = (Dcc * Gcc * Fcc) / max(4.0 * NdotV * NdotL, 0.0001);
-            color += clearcoatBRDF * radiance * NdotL * clearcoatAmount;
-        }
-
-        if (includeSpecular && sheen > 0.0) {
-            color += preview_sheen_brdf(sheen, sheenTint, sheenRoughness, HdotV, metallic) * radiance * NdotL;
-        }
-    }
-
-    return color;
-}
-
+template<typename Scene>
 static float3 preview_secondary_surface_radiance(PreviewHit hit,
                                                  float3 viewDirection,
-                                                 constant RealisticPreviewTriangle* triangles,
-                                                 constant RealisticPreviewBVHNode* nodes,
+                                                 thread const Scene& scene,
                                                  constant RealisticPreviewLight* lights,
                                                  constant RealisticPreviewUniforms& uniforms,
                                                  texture2d<float> materialTextureAtlas,
@@ -1336,62 +1165,7 @@ static float3 preview_secondary_surface_radiance(PreviewHit hit,
         material.normal,
         viewDirection,
         false,
-        triangles,
-        nodes,
-        lights,
-        uniforms,
-        materialTextureAtlas,
-        materialTextureRegions,
-        materialTextureRegionCount,
-        materialSampler,
-        sampleIndex,
-        pixelSeed
-    );
-    return color + material.emission;
-}
-
-static float3 preview_secondary_surface_radiance_metal_rt(PreviewHit hit,
-                                                          float3 viewDirection,
-                                                          constant RealisticPreviewTriangle* triangles,
-                                                          constant uint* instancePrimitiveOffsets,
-                                                          constant uint* primitiveTriangleIndices,
-                                                          instance_acceleration_structure accelerationStructure,
-                                                          constant RealisticPreviewLight* lights,
-                                                          constant RealisticPreviewUniforms& uniforms,
-                                                          texture2d<float> materialTextureAtlas,
-                                                          constant RealisticPreviewTextureRegion* materialTextureRegions,
-                                                          uint materialTextureRegionCount,
-                                                          sampler materialSampler,
-                                                          uint sampleIndex,
-                                                          uint pixelSeed) {
-    bool isEmissive = hit.triangle.material.z > 0.5;
-    bool lightingEnabled = hit.triangle.normalAndLighting.w > 0.5;
-    if (isEmissive || !lightingEnabled) {
-        return preview_unlit_surface_radiance(hit, materialTextureAtlas, materialTextureRegions, materialTextureRegionCount, materialSampler);
-    }
-
-    PreviewMaterialSample material = preview_material_sample(hit, materialTextureAtlas, materialTextureRegions, materialTextureRegionCount, materialSampler);
-    float3 color = material.baseColor * max(uniforms.ambient.rgb, float3(0.0)) * material.ambientOcclusion;
-    color += preview_direct_lighting_metal_rt(
-        hit,
-        material.baseColor,
-        material.roughness,
-        material.metallic,
-        material.specularStrength,
-        material.clearcoat,
-        material.clearcoatRoughness,
-        material.sheen,
-        material.sheenTint,
-        material.sheenRoughness,
-        material.anisotropy,
-        material.anisotropyRotation,
-        material.normal,
-        viewDirection,
-        false,
-        triangles,
-        instancePrimitiveOffsets,
-        primitiveTriangleIndices,
-        accelerationStructure,
+        scene,
         lights,
         uniforms,
         materialTextureAtlas,
@@ -1429,6 +1203,7 @@ static float3 preview_sampled_reflection_direction(float3 mirrorDirection,
     return dot(candidate, normalize(normal)) > 0.0001 ? candidate : mirror;
 }
 
+template<typename Scene>
 static float3 preview_reflected_specular(PreviewHit hit,
                                          float3 baseColor,
                                          float roughness,
@@ -1439,8 +1214,7 @@ static float3 preview_reflected_specular(PreviewHit hit,
                                          float ambientOcclusion,
                                          float3 surfaceNormal,
                                          float3 viewDirection,
-                                         constant RealisticPreviewTriangle* triangles,
-                                         constant RealisticPreviewBVHNode* nodes,
+                                         thread const Scene& scene,
                                          constant RealisticPreviewLight* lights,
                                          constant RealisticPreviewUniforms& uniforms,
                                          texture2d<float> materialTextureAtlas,
@@ -1494,25 +1268,16 @@ static float3 preview_reflected_specular(PreviewHit hit,
         return float3(0.0);
     }
 
-    uint triangleCount = (uint)round(uniforms.principalPointAndCounts.z);
-    uint nodeCount = uniforms.acceleration.x;
-    uint rootNodeIndex = uniforms.acceleration.y;
-    PreviewHit reflectionHit = preview_intersect_scene(
+    PreviewHit reflectionHit = scene.closestHit(
         hit.position + reflectionDirection * 0.001,
         reflectionDirection,
-        triangles,
-        triangleCount,
-        nodes,
-        nodeCount,
-        rootNodeIndex,
         INFINITY
     );
     float3 reflectedRadiance = reflectionHit.didHit
         ? preview_secondary_surface_radiance(
             reflectionHit,
             -reflectionDirection,
-            triangles,
-            nodes,
+            scene,
             lights,
             uniforms,
             materialTextureAtlas,
@@ -1526,112 +1291,13 @@ static float3 preview_reflected_specular(PreviewHit hit,
     return reflectedRadiance * reflectionFactor;
 }
 
-static float3 preview_reflected_specular_metal_rt(PreviewHit hit,
-                                                  float3 baseColor,
-                                                  float roughness,
-                                                  float metallic,
-                                                  float specularStrength,
-                                                  float clearcoat,
-                                                  float clearcoatRoughness,
-                                                  float ambientOcclusion,
-                                                  float3 surfaceNormal,
-                                                  float3 viewDirection,
-                                                  constant RealisticPreviewTriangle* triangles,
-                                                  constant uint* instancePrimitiveOffsets,
-                                                  constant uint* primitiveTriangleIndices,
-                                                  instance_acceleration_structure accelerationStructure,
-                                                  constant RealisticPreviewLight* lights,
-                                                  constant RealisticPreviewUniforms& uniforms,
-                                                  texture2d<float> materialTextureAtlas,
-                                                  constant RealisticPreviewTextureRegion* materialTextureRegions,
-                                                  uint materialTextureRegionCount,
-                                                  sampler materialSampler,
-                                                  uint sampleIndex,
-                                                  uint pixelSeed) {
-    float clearcoatAmount = saturate(clearcoat);
-    float resolvedClearcoatRoughness = clamp(clearcoatRoughness, 0.04, 1.0);
-    bool hasBaseReflection = roughness < 0.98 && (specularStrength > 0.0 || metallic > 0.0);
-    bool hasClearcoatReflection = clearcoatAmount > 0.0 && resolvedClearcoatRoughness < 0.98;
-    if (!hasBaseReflection && !hasClearcoatReflection) {
-        return float3(0.0);
-    }
-
-    float3 normal = normalize(surfaceNormal);
-    float3 V = normalize(viewDirection);
-    float NdotV = max(dot(normal, V), 0.0);
-    if (NdotV <= 0.0) {
-        return float3(0.0);
-    }
-
-    float resolvedRoughness = hasBaseReflection
-        ? clamp(roughness, 0.04, 1.0)
-        : resolvedClearcoatRoughness;
-    if (hasBaseReflection && hasClearcoatReflection) {
-        resolvedRoughness = min(resolvedRoughness, resolvedClearcoatRoughness);
-    }
-    float3 mirrorDirection = normalize(reflect(-V, normal));
-    float3 reflectionDirection = preview_sampled_reflection_direction(
-        mirrorDirection,
-        normal,
-        resolvedRoughness,
-        sampleIndex,
-        pixelSeed
-    );
-    if (dot(reflectionDirection, normal) <= 0.0001) {
-        return float3(0.0);
-    }
-
-    float smoothness = max(1.0 - resolvedRoughness, 0.0);
-    float3 F0 = mix(float3(0.08 * specularStrength), baseColor, metallic);
-    float3 baseFresnel = hasBaseReflection ? fresnel_schlick(NdotV, F0) : float3(0.0);
-    float baseWeight = hasBaseReflection ? smoothness * smoothness : 0.0;
-    float clearcoatSmoothness = max(1.0 - resolvedClearcoatRoughness, 0.0);
-    float3 clearcoatFresnel = hasClearcoatReflection ? fresnel_schlick(NdotV, float3(0.04)) : float3(0.0);
-    float clearcoatWeight = hasClearcoatReflection ? clearcoatSmoothness * clearcoatSmoothness * clearcoatAmount : 0.0;
-    float3 reflectionFactor = (baseFresnel * baseWeight + clearcoatFresnel * clearcoatWeight) * ambientOcclusion;
-    if (max(max(reflectionFactor.x, reflectionFactor.y), reflectionFactor.z) <= 0.0001) {
-        return float3(0.0);
-    }
-
-    uint triangleCount = (uint)round(uniforms.principalPointAndCounts.z);
-    PreviewHit reflectionHit = preview_intersect_scene_metal_rt(
-        hit.position + reflectionDirection * 0.001,
-        reflectionDirection,
-        triangles,
-        triangleCount,
-        instancePrimitiveOffsets,
-        primitiveTriangleIndices,
-        accelerationStructure,
-        INFINITY
-    );
-    float3 reflectedRadiance = reflectionHit.didHit
-        ? preview_secondary_surface_radiance_metal_rt(
-            reflectionHit,
-            -reflectionDirection,
-            triangles,
-            instancePrimitiveOffsets,
-            primitiveTriangleIndices,
-            accelerationStructure,
-            lights,
-            uniforms,
-            materialTextureAtlas,
-            materialTextureRegions,
-            materialTextureRegionCount,
-            materialSampler,
-            sampleIndex,
-            pixelSeed * 73u + 29u
-        )
-        : preview_background(reflectionDirection, uniforms);
-    return reflectedRadiance * reflectionFactor;
-}
-
+template<typename Scene>
 static float3 preview_indirect_diffuse(PreviewHit hit,
                                        float3 baseColor,
                                        float metallic,
                                        float ambientOcclusion,
                                        float3 surfaceNormal,
-                                       constant RealisticPreviewTriangle* triangles,
-                                       constant RealisticPreviewBVHNode* nodes,
+                                       thread const Scene& scene,
                                        constant RealisticPreviewLight* lights,
                                        constant RealisticPreviewUniforms& uniforms,
                                        texture2d<float> materialTextureAtlas,
@@ -1644,17 +1310,9 @@ static float3 preview_indirect_diffuse(PreviewHit hit,
     float3 normal = normalize(surfaceNormal);
     float3 bounceDirection = preview_cosine_weighted_hemisphere_direction(normal, sampleIndex, pixelSeed);
     float3 bounceOrigin = hit.position + normal * 0.001;
-    uint triangleCount = (uint)round(uniforms.principalPointAndCounts.z);
-    uint nodeCount = uniforms.acceleration.x;
-    uint rootNodeIndex = uniforms.acceleration.y;
-    PreviewHit bounceHit = preview_intersect_scene(
+    PreviewHit bounceHit = scene.closestHit(
         bounceOrigin,
         bounceDirection,
-        triangles,
-        triangleCount,
-        nodes,
-        nodeCount,
-        rootNodeIndex,
         INFINITY
     );
     if (!bounceHit.didHit) {
@@ -1682,82 +1340,7 @@ static float3 preview_indirect_diffuse(PreviewHit hit,
             bounceMaterial.normal,
             -bounceDirection,
             false,
-            triangles,
-            nodes,
-            lights,
-            uniforms,
-            materialTextureAtlas,
-            materialTextureRegions,
-            materialTextureRegionCount,
-            materialSampler,
-            sampleIndex,
-            pixelSeed * 31u + 17u
-        );
-    float3 diffuseBaseColor = baseColor * (1.0 - metallic);
-    return diffuseBaseColor * bounceDirect * indirectDiffuseBounceIntensity * ambientOcclusion;
-}
-
-static float3 preview_indirect_diffuse_metal_rt(PreviewHit hit,
-                                                float3 baseColor,
-                                                float metallic,
-                                                float ambientOcclusion,
-                                                float3 surfaceNormal,
-                                                constant RealisticPreviewTriangle* triangles,
-                                                constant uint* instancePrimitiveOffsets,
-                                                constant uint* primitiveTriangleIndices,
-                                                instance_acceleration_structure accelerationStructure,
-                                                constant RealisticPreviewLight* lights,
-                                                constant RealisticPreviewUniforms& uniforms,
-                                                texture2d<float> materialTextureAtlas,
-                                                constant RealisticPreviewTextureRegion* materialTextureRegions,
-                                                uint materialTextureRegionCount,
-                                                sampler materialSampler,
-                                                uint sampleIndex,
-                                                uint pixelSeed) {
-    constexpr float indirectDiffuseBounceIntensity = 0.35;
-    float3 normal = normalize(surfaceNormal);
-    float3 bounceDirection = preview_cosine_weighted_hemisphere_direction(normal, sampleIndex, pixelSeed);
-    float3 bounceOrigin = hit.position + normal * 0.001;
-    uint triangleCount = (uint)round(uniforms.principalPointAndCounts.z);
-    PreviewHit bounceHit = preview_intersect_scene_metal_rt(
-        bounceOrigin,
-        bounceDirection,
-        triangles,
-        triangleCount,
-        instancePrimitiveOffsets,
-        primitiveTriangleIndices,
-        accelerationStructure,
-        INFINITY
-    );
-    if (!bounceHit.didHit) {
-        return float3(0.0);
-    }
-
-    PreviewMaterialSample bounceMaterial = preview_material_sample(bounceHit, materialTextureAtlas, materialTextureRegions, materialTextureRegionCount, materialSampler);
-    bool bounceIsEmissive = bounceHit.triangle.material.z > 0.5;
-    bool bounceLightingEnabled = bounceHit.triangle.normalAndLighting.w > 0.5;
-    float3 bounceDirect = bounceIsEmissive || !bounceLightingEnabled
-        ? bounceMaterial.baseColor
-        : preview_direct_lighting_metal_rt(
-            bounceHit,
-            bounceMaterial.baseColor,
-            bounceMaterial.roughness,
-            bounceMaterial.metallic,
-            bounceMaterial.specularStrength,
-            bounceMaterial.clearcoat,
-            bounceMaterial.clearcoatRoughness,
-            bounceMaterial.sheen,
-            bounceMaterial.sheenTint,
-            bounceMaterial.sheenRoughness,
-            bounceMaterial.anisotropy,
-            bounceMaterial.anisotropyRotation,
-            bounceMaterial.normal,
-            -bounceDirection,
-            false,
-            triangles,
-            instancePrimitiveOffsets,
-            primitiveTriangleIndices,
-            accelerationStructure,
+            scene,
             lights,
             uniforms,
             materialTextureAtlas,
@@ -1784,11 +1367,11 @@ static float3 preview_beer_lambert(float3 color, float distance, float traveled)
 // One refracted secondary ray for transparent (glass) materials: Snell refraction through the
 // front interface, Beer-Lambert attenuation over the traversed segment, and Fresnel transmittance
 // weighting. The Fresnel-reflected lobe is added by preview_reflected_specular.
+template<typename Scene>
 static float3 preview_transmitted_refraction(PreviewHit hit,
                                              float3 surfaceNormal,
                                              float3 viewDirection,
-                                             constant RealisticPreviewTriangle* triangles,
-                                             constant RealisticPreviewBVHNode* nodes,
+                                             thread const Scene& scene,
                                              constant RealisticPreviewLight* lights,
                                              constant RealisticPreviewUniforms& uniforms,
                                              texture2d<float> materialTextureAtlas,
@@ -1811,17 +1394,9 @@ static float3 preview_transmitted_refraction(PreviewHit hit,
     }
     refractDir = normalize(refractDir);
 
-    uint triangleCount = (uint)round(uniforms.principalPointAndCounts.z);
-    uint nodeCount = uniforms.acceleration.x;
-    uint rootNodeIndex = uniforms.acceleration.y;
-    PreviewHit refractionHit = preview_intersect_scene(
+    PreviewHit refractionHit = scene.closestHit(
         hit.position - normal * 0.001,
         refractDir,
-        triangles,
-        triangleCount,
-        nodes,
-        nodeCount,
-        rootNodeIndex,
         INFINITY
     );
     float3 transmitted;
@@ -1830,8 +1405,7 @@ static float3 preview_transmitted_refraction(PreviewHit hit,
         transmitted = preview_secondary_surface_radiance(
             refractionHit,
             -refractDir,
-            triangles,
-            nodes,
+            scene,
             lights,
             uniforms,
             materialTextureAtlas,
@@ -1854,83 +1428,11 @@ static float3 preview_transmitted_refraction(PreviewHit hit,
     return transmitted * attenuation * transmitWeight;
 }
 
-static float3 preview_transmitted_refraction_metal_rt(PreviewHit hit,
-                                                      float3 surfaceNormal,
-                                                      float3 viewDirection,
-                                                      constant RealisticPreviewTriangle* triangles,
-                                                      constant uint* instancePrimitiveOffsets,
-                                                      constant uint* primitiveTriangleIndices,
-                                                      instance_acceleration_structure accelerationStructure,
-                                                      constant RealisticPreviewLight* lights,
-                                                      constant RealisticPreviewUniforms& uniforms,
-                                                      texture2d<float> materialTextureAtlas,
-                                                      constant RealisticPreviewTextureRegion* materialTextureRegions,
-                                                      uint materialTextureRegionCount,
-                                                      sampler materialSampler,
-                                                      uint sampleIndex,
-                                                      uint pixelSeed) {
-    float3 normal = normalize(surfaceNormal);
-    float3 V = normalize(viewDirection);
-    float NdotV = max(dot(normal, V), 0.0);
-    float ior = max(hit.triangle.transmission.y, 1.0001);
-    float r0 = (ior - 1.0) / (ior + 1.0);
-    r0 = r0 * r0;
-    float3 transmitWeight = max(float3(1.0) - fresnel_schlick(NdotV, float3(r0)), float3(0.0));
-
-    float3 refractDir = refract(-V, normal, 1.0 / ior);
-    if (dot(refractDir, refractDir) < 1e-6) {
-        refractDir = -V;
-    }
-    refractDir = normalize(refractDir);
-
-    uint triangleCount = (uint)round(uniforms.principalPointAndCounts.z);
-    PreviewHit refractionHit = preview_intersect_scene_metal_rt(
-        hit.position - normal * 0.001,
-        refractDir,
-        triangles,
-        triangleCount,
-        instancePrimitiveOffsets,
-        primitiveTriangleIndices,
-        accelerationStructure,
-        INFINITY
-    );
-    float3 transmitted;
-    float traveled;
-    if (refractionHit.didHit) {
-        transmitted = preview_secondary_surface_radiance_metal_rt(
-            refractionHit,
-            -refractDir,
-            triangles,
-            instancePrimitiveOffsets,
-            primitiveTriangleIndices,
-            accelerationStructure,
-            lights,
-            uniforms,
-            materialTextureAtlas,
-            materialTextureRegions,
-            materialTextureRegionCount,
-            materialSampler,
-            sampleIndex,
-            pixelSeed * 97u + 41u
-        );
-        traveled = refractionHit.distance;
-    } else {
-        transmitted = preview_background(refractDir, uniforms);
-        traveled = max(hit.triangle.transmission.z, 0.0);
-    }
-    float3 attenuation = preview_beer_lambert(
-        max(hit.triangle.attenuationAndSubsurface.rgb, float3(0.0)),
-        hit.triangle.transmission.w,
-        traveled
-    );
-    return transmitted * attenuation * transmitWeight;
-}
-
+template<typename Scene>
 static float3 preview_shade(PreviewHit hit,
                             PreviewMaterialSample material,
                             float3 viewDirection,
-                            constant RealisticPreviewTriangle* triangles,
-                            constant RealisticPreviewBVHNode* nodes,
+                            thread const Scene& scene,
                             constant RealisticPreviewLight* lights,
                             constant RealisticPreviewUniforms& uniforms,
                             texture2d<float> materialTextureAtlas,
@@ -1966,8 +1468,7 @@ static float3 preview_shade(PreviewHit hit,
         material.normal,
         viewDirection,
         true,
-        triangles,
-        nodes,
+        scene,
         lights,
         uniforms,
         materialTextureAtlas,
@@ -1983,8 +1484,7 @@ static float3 preview_shade(PreviewHit hit,
         metallic,
         material.ambientOcclusion,
         material.normal,
-        triangles,
-        nodes,
+        scene,
         lights,
         uniforms,
         materialTextureAtlas,
@@ -2002,8 +1502,7 @@ static float3 preview_shade(PreviewHit hit,
             hit,
             material.normal,
             viewDirection,
-            triangles,
-            nodes,
+            scene,
             lights,
             uniforms,
             materialTextureAtlas,
@@ -2026,133 +1525,7 @@ static float3 preview_shade(PreviewHit hit,
         material.ambientOcclusion,
         material.normal,
         viewDirection,
-        triangles,
-        nodes,
-        lights,
-        uniforms,
-        materialTextureAtlas,
-        materialTextureRegions,
-        materialTextureRegionCount,
-        materialSampler,
-        sampleIndex,
-        pixelSeed
-    );
-    return color + material.emission;
-}
-
-static float3 preview_shade_metal_rt(PreviewHit hit,
-                                     PreviewMaterialSample material,
-                                     float3 viewDirection,
-                                     constant RealisticPreviewTriangle* triangles,
-                                     constant RealisticPreviewBVHNode* nodes,
-                                     constant uint* instancePrimitiveOffsets,
-                                     constant uint* primitiveTriangleIndices,
-                                     instance_acceleration_structure accelerationStructure,
-                                     constant RealisticPreviewLight* lights,
-                                     constant RealisticPreviewUniforms& uniforms,
-                                     texture2d<float> materialTextureAtlas,
-                                     constant RealisticPreviewTextureRegion* materialTextureRegions,
-                                     uint materialTextureRegionCount,
-                                     sampler materialSampler,
-                                     uint sampleIndex,
-                                     uint pixelSeed) {
-    float3 baseColor = material.baseColor;
-    float roughness = material.roughness;
-    float metallic = material.metallic;
-    float specularStrength = material.specularStrength;
-    bool isEmissive = hit.triangle.material.z > 0.5;
-    bool lightingEnabled = hit.triangle.normalAndLighting.w > 0.5;
-    if (isEmissive || !lightingEnabled) {
-        return baseColor + material.emission;
-    }
-
-    float3 opaque = baseColor * max(uniforms.ambient.rgb, float3(0.0)) * material.ambientOcclusion;
-    opaque += preview_direct_lighting_metal_rt(
-        hit,
-        baseColor,
-        roughness,
-        metallic,
-        specularStrength,
-        material.clearcoat,
-        material.clearcoatRoughness,
-        material.sheen,
-        material.sheenTint,
-        material.sheenRoughness,
-        material.anisotropy,
-        material.anisotropyRotation,
-        material.normal,
-        viewDirection,
-        true,
-        triangles,
-        instancePrimitiveOffsets,
-        primitiveTriangleIndices,
-        accelerationStructure,
-        lights,
-        uniforms,
-        materialTextureAtlas,
-        materialTextureRegions,
-        materialTextureRegionCount,
-        materialSampler,
-        sampleIndex,
-        pixelSeed
-    );
-    opaque += preview_indirect_diffuse_metal_rt(
-        hit,
-        baseColor,
-        metallic,
-        material.ambientOcclusion,
-        material.normal,
-        triangles,
-        instancePrimitiveOffsets,
-        primitiveTriangleIndices,
-        accelerationStructure,
-        lights,
-        uniforms,
-        materialTextureAtlas,
-        materialTextureRegions,
-        materialTextureRegionCount,
-        materialSampler,
-        sampleIndex,
-        pixelSeed
-    );
-
-    float transmission = saturate(hit.triangle.transmission.x);
-    float3 color = opaque;
-    if (transmission > 0.0) {
-        float3 transmitted = preview_transmitted_refraction_metal_rt(
-            hit,
-            material.normal,
-            viewDirection,
-            triangles,
-            instancePrimitiveOffsets,
-            primitiveTriangleIndices,
-            accelerationStructure,
-            lights,
-            uniforms,
-            materialTextureAtlas,
-            materialTextureRegions,
-            materialTextureRegionCount,
-            materialSampler,
-            sampleIndex,
-            pixelSeed
-        );
-        color = mix(opaque, transmitted, transmission);
-    }
-    color += preview_reflected_specular_metal_rt(
-        hit,
-        baseColor,
-        roughness,
-        metallic,
-        specularStrength,
-        material.clearcoat,
-        material.clearcoatRoughness,
-        material.ambientOcclusion,
-        material.normal,
-        viewDirection,
-        triangles,
-        instancePrimitiveOffsets,
-        primitiveTriangleIndices,
-        accelerationStructure,
+        scene,
         lights,
         uniforms,
         materialTextureAtlas,
@@ -2333,26 +1706,23 @@ fragment RealisticPreviewDepthFragmentOut f_realistic_preview_depth(
     return out;
 }
 
-// One progressive sample pass. Each dispatch computes primary visibility, direct lighting, hard or
-// jittered shadow rays, one diffuse bounce, and writes the next accumulation texture; the render
-// thread later resolves the fully-written texture to avoid presenting partial sample data.
-kernel void realistic_preview_first_hit(texture2d<float, access::read> previousAccumulation [[texture(0)]],
-                                        texture2d<float, access::write> nextAccumulation [[texture(1)]],
-                                        texture2d<float, access::write> attributes [[texture(2)]],
-                                        constant RealisticPreviewTriangle* triangles [[buffer(0)]],
-                                        constant RealisticPreviewLight* lights [[buffer(1)]],
-                                        constant RealisticPreviewUniforms& uniforms [[buffer(2)]],
-                                        constant RealisticPreviewBVHNode* nodes [[buffer(3)]],
-                                        texture2d<float> materialTextureAtlas [[texture(3)]],
-                                        constant RealisticPreviewTextureRegion* materialTextureRegions [[buffer(7)]],
-                                        sampler materialSampler [[sampler(0)]],
-                                        uint2 tid [[thread_position_in_grid]]) {
-    uint width = nextAccumulation.get_width();
-    uint height = nextAccumulation.get_height();
-    if (tid.x >= width || tid.y >= height) {
-        return;
-    }
-
+// One progressive sample pass, shared by both backends. Computes primary visibility, direct
+// lighting, hard or jittered shadow rays, one diffuse bounce, and writes the next accumulation
+// texture; the render thread later resolves the fully-written texture to avoid presenting partial
+// sample data. The only per-backend difference is the `Scene` query the kernel hands in.
+template<typename Scene>
+static void preview_accumulate_pixel(thread const Scene& scene,
+                                     constant RealisticPreviewLight* lights,
+                                     constant RealisticPreviewUniforms& uniforms,
+                                     texture2d<float> materialTextureAtlas,
+                                     constant RealisticPreviewTextureRegion* materialTextureRegions,
+                                     sampler materialSampler,
+                                     texture2d<float, access::read> previousAccumulation,
+                                     texture2d<float, access::write> nextAccumulation,
+                                     texture2d<float, access::write> attributes,
+                                     uint2 tid,
+                                     uint width,
+                                     uint height) {
     uint sampleIndex = uniforms.accumulation.x;
     float2 pixel = float2(tid) + 0.5 + preview_pixel_jitter(sampleIndex);
     float2 ndc = float2(pixel.x / uniforms.viewport.x, pixel.y / uniforms.viewport.y) * 2.0 - 1.0;
@@ -2362,8 +1732,6 @@ kernel void realistic_preview_first_hit(texture2d<float, access::read> previousA
     float3 origin = uniforms.cameraPosition.xyz;
     float3 direction = normalize(uniforms.cameraForward.xyz + uniforms.cameraRight.xyz * viewX + uniforms.cameraUp.xyz * viewY);
     uint triangleCount = (uint)round(uniforms.principalPointAndCounts.z);
-    uint nodeCount = uniforms.acceleration.x;
-    uint rootNodeIndex = uniforms.acceleration.y;
     uint materialTextureRegionCount = uniforms.accumulation.y;
 
     float3 color;
@@ -2372,16 +1740,7 @@ kernel void realistic_preview_first_hit(texture2d<float, access::read> previousA
     if (triangleCount == 0) {
         color = preview_background(direction, uniforms);
     } else {
-        PreviewHit hit = preview_intersect_scene(
-            origin,
-            direction,
-            triangles,
-            triangleCount,
-            nodes,
-            nodeCount,
-            rootNodeIndex,
-            INFINITY
-        );
+        PreviewHit hit = scene.closestHit(origin, direction, INFINITY);
         if (hit.didHit) {
             bool isEmissive = hit.triangle.material.z > 0.5;
             bool lightingEnabled = hit.triangle.normalAndLighting.w > 0.5;
@@ -2394,8 +1753,7 @@ kernel void realistic_preview_first_hit(texture2d<float, access::read> previousA
                     hit,
                     material,
                     -direction,
-                    triangles,
-                    nodes,
+                    scene,
                     lights,
                     uniforms,
                     materialTextureAtlas,
@@ -2427,6 +1785,33 @@ kernel void realistic_preview_first_hit(texture2d<float, access::read> previousA
     attributes.write(float4(hitNormal, hitDistance), tid);
 }
 
+// Software-BVH progressive sample pass: builds a BVHSceneQuery and accumulates one jittered sample.
+kernel void realistic_preview_first_hit(texture2d<float, access::read> previousAccumulation [[texture(0)]],
+                                        texture2d<float, access::write> nextAccumulation [[texture(1)]],
+                                        texture2d<float, access::write> attributes [[texture(2)]],
+                                        constant RealisticPreviewTriangle* triangles [[buffer(0)]],
+                                        constant RealisticPreviewLight* lights [[buffer(1)]],
+                                        constant RealisticPreviewUniforms& uniforms [[buffer(2)]],
+                                        constant RealisticPreviewBVHNode* nodes [[buffer(3)]],
+                                        texture2d<float> materialTextureAtlas [[texture(3)]],
+                                        constant RealisticPreviewTextureRegion* materialTextureRegions [[buffer(7)]],
+                                        sampler materialSampler [[sampler(0)]],
+                                        uint2 tid [[thread_position_in_grid]]) {
+    uint width = nextAccumulation.get_width();
+    uint height = nextAccumulation.get_height();
+    if (tid.x >= width || tid.y >= height) {
+        return;
+    }
+
+    uint triangleCount = (uint)round(uniforms.principalPointAndCounts.z);
+    uint nodeCount = uniforms.acceleration.x;
+    uint rootNodeIndex = uniforms.acceleration.y;
+    BVHSceneQuery scene{triangles, triangleCount, nodes, nodeCount, rootNodeIndex};
+    preview_accumulate_pixel(scene, lights, uniforms, materialTextureAtlas, materialTextureRegions,
+                             materialSampler, previousAccumulation, nextAccumulation, attributes,
+                             tid, width, height);
+}
+
 // Metal RT traversal path. It resolves camera hits, direct-light visibility, reflected specular
 // rays, and the one diffuse bounce through the TLAS.
 kernel void realistic_preview_metal_rt_first_hit(texture2d<float, access::read> previousAccumulation [[texture(0)]],
@@ -2449,77 +1834,9 @@ kernel void realistic_preview_metal_rt_first_hit(texture2d<float, access::read> 
         return;
     }
 
-    uint sampleIndex = uniforms.accumulation.x;
-    float2 pixel = float2(tid) + 0.5 + preview_pixel_jitter(sampleIndex);
-    float2 ndc = float2(pixel.x / uniforms.viewport.x, pixel.y / uniforms.viewport.y) * 2.0 - 1.0;
-    ndc.y = -ndc.y;
-    float viewX = (ndc.x + uniforms.principalPointAndCounts.x) * uniforms.viewport.z * uniforms.viewport.w;
-    float viewY = (ndc.y + uniforms.principalPointAndCounts.y) * uniforms.viewport.z;
-    float3 origin = uniforms.cameraPosition.xyz;
-    float3 direction = normalize(uniforms.cameraForward.xyz + uniforms.cameraRight.xyz * viewX + uniforms.cameraUp.xyz * viewY);
     uint triangleCount = (uint)round(uniforms.principalPointAndCounts.z);
-    uint materialTextureRegionCount = uniforms.accumulation.y;
-
-    float3 color;
-    float3 hitNormal = float3(0.0);
-    float hitDistance = -1.0;
-    if (triangleCount == 0) {
-        color = preview_background(direction, uniforms);
-    } else {
-        PreviewHit hit = preview_intersect_scene_metal_rt(
-            origin,
-            direction,
-            triangles,
-            triangleCount,
-            instancePrimitiveOffsets,
-            primitiveTriangleIndices,
-            accelerationStructure,
-            INFINITY
-        );
-        if (hit.didHit) {
-            bool isEmissive = hit.triangle.material.z > 0.5;
-            bool lightingEnabled = hit.triangle.normalAndLighting.w > 0.5;
-            if (isEmissive || !lightingEnabled) {
-                color = preview_unlit_surface_radiance(hit, materialTextureAtlas, materialTextureRegions, materialTextureRegionCount, materialSampler);
-                hitNormal = normalize(hit.normal);
-            } else {
-                PreviewMaterialSample material = preview_material_sample(hit, materialTextureAtlas, materialTextureRegions, materialTextureRegionCount, materialSampler);
-                color = preview_shade_metal_rt(
-                    hit,
-                    material,
-                    -direction,
-                    triangles,
-                    nodes,
-                    instancePrimitiveOffsets,
-                    primitiveTriangleIndices,
-                    accelerationStructure,
-                    lights,
-                    uniforms,
-                    materialTextureAtlas,
-                    materialTextureRegions,
-                    materialTextureRegionCount,
-                    materialSampler,
-                    sampleIndex,
-                    tid.x + tid.y * width
-                );
-                hitNormal = normalize(material.normal);
-            }
-            hitDistance = hit.distance;
-        } else {
-            color = preview_background(direction, uniforms);
-        }
-    }
-
-    color = preview_apply_volumetric_medium(color, origin, direction, hitDistance, lights, uniforms);
-    color = preview_firefly_clamp(color);
-
-    float3 accumulatedColor = color;
-    if (sampleIndex > 0u) {
-        float previousWeight = float(sampleIndex);
-        float3 previousColor = max(previousAccumulation.read(tid).rgb, float3(0.0));
-        accumulatedColor = (previousColor * previousWeight + color) / (previousWeight + 1.0);
-    }
-
-    nextAccumulation.write(float4(accumulatedColor, 1.0), tid);
-    attributes.write(float4(hitNormal, hitDistance), tid);
+    RTSceneQuery scene{triangles, triangleCount, instancePrimitiveOffsets, primitiveTriangleIndices, accelerationStructure};
+    preview_accumulate_pixel(scene, lights, uniforms, materialTextureAtlas, materialTextureRegions,
+                             materialSampler, previousAccumulation, nextAccumulation, attributes,
+                             tid, width, height);
 }

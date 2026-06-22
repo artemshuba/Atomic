@@ -881,7 +881,9 @@ final class MetalRealisticPreviewPassTests: XCTestCase {
         let source = try String(contentsOf: sourceURL, encoding: .utf8)
 
         XCTAssertTrue(source.contains("preview_firefly_clamp"))
-        XCTAssertEqual(source.components(separatedBy: "color = preview_firefly_clamp(color);").count - 1, 2)
+        // Both backends accumulate through the shared `preview_accumulate_pixel`, so the sample-path
+        // firefly clamp appears once (it was duplicated per-kernel before the SceneQuery consolidation).
+        XCTAssertEqual(source.components(separatedBy: "color = preview_firefly_clamp(color);").count - 1, 1)
         XCTAssertTrue(source.contains("preview_bloom_extract"))
         XCTAssertTrue(source.contains("resolvedColor += bloomColor"))
     }
