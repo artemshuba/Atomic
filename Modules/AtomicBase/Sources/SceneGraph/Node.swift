@@ -16,7 +16,7 @@ public final class Node {
     /// Human-readable name, used for lookup, serialization, and the editor hierarchy.
     public var name: String
     /// Whether this node and its descendants participate in rendering and picking.
-    public var isVisible: Bool = true
+    public var isVisible: Bool = true { didSet { if isVisible != oldValue { Node.bumpContentRevision() } } }
     /// Whether viewport picking and editor tools may select this node. Hierarchy selection can
     /// still inspect a non-selectable node so tools can re-enable it.
     public var isSelectable: Bool = true
@@ -37,7 +37,18 @@ public final class Node {
     /// Monotonic counter bumped whenever the world transform changes. Consumers cache derived
     /// data (e.g. world bounds) keyed on this to detect staleness cheaply.
     public private(set) var worldTransformVersion: UInt64 = 0
-    
+
+    /// Monotonic counter bumped when scene *content* changes in a way a render index must react to —
+    /// structure (add/remove/reparent), component attach/detach, and visibility — but NOT node/camera
+    /// transforms (those are tracked per node via ``worldTransformVersion``). Lets a cached spatial
+    /// index detect that it must rebuild in O(1) without re-walking the graph, and crucially without
+    /// invalidating every frame just because the camera moved.
+    public private(set) static var contentRevision: UInt64 = 0
+
+    static func bumpContentRevision() {
+        contentRevision &+= 1
+    }
+
     private var isLocalTransformDirty = true
     private var isWorldTransformDirty = true
     private var cachedModelMatrix: Matrix4x4 = .identity()
@@ -133,6 +144,7 @@ public final class Node {
         children.insert(node, at: insertionIndex)
         node.parent = self
         node.markWorldTransformDirty()
+        Node.bumpContentRevision()
     }
 
     /// Whether `node` can become a child without creating a cycle (not self, not an ancestor).
@@ -158,6 +170,7 @@ public final class Node {
             children.remove(at: index)
             node.parent = nil
             node.markWorldTransformDirty()
+            Node.bumpContentRevision()
         }
     }
 
@@ -178,6 +191,7 @@ public final class Node {
         component.node?.removeComponent(component)
         component.node = self
         components.append(component)
+        Node.bumpContentRevision()
 
         if let attachable = component as? ComponentAttachable {
             attachable.onAttach()
@@ -197,6 +211,7 @@ public final class Node {
                 detachable.onDetach()
             }
             component.node = nil
+            Node.bumpContentRevision()
         }
     }
     
