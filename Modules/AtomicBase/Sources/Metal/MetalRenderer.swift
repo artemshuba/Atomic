@@ -129,9 +129,10 @@ public final class MetalRenderer: @MainActor Renderer {
     /// reach is entirely outside the frustum are dropped (they cannot affect any visible pixel).
     public var cullsLightsOutsideFrustum = true
     /// Reuse a point light's cube shadow map across frames while the light and the shadow casters are
-    /// unchanged (static-shadow caching), instead of re-rendering it every frame. Default off pending
-    /// validation. Correct for static content; a moved light or caster invalidates and re-renders.
-    public var cacheStaticShadows = false
+    /// unchanged (static-shadow caching) — the default — instead of re-rendering it every frame; set
+    /// false to disable. Validated visually identical with a large CPU saving on static many-light
+    /// scenes. A moved light or caster invalidates the affected map and re-renders it.
+    public var cacheStaticShadows = true
     public var hasPendingRenderResources: Bool {
         renderMode == .realisticPreview && realisticPreviewCoordinator.hasPendingRenderResources
     }
