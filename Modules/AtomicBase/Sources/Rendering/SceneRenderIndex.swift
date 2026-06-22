@@ -26,6 +26,10 @@ final class SceneRenderIndex {
     }
 
     private(set) var entries: [Entry] = []
+    /// Visible light nodes, gathered alongside meshes so the per-frame collect never walks the graph.
+    /// Kept as `(node, component)` pairs read live each frame (position/intensity), so light *movement*
+    /// needs no index rebuild — only light add/remove/visibility (which bumps `contentRevision`) does.
+    private(set) var lightComponents: [(node: Node, component: LightComponent)] = []
     private(set) var bvh = BoundingVolumeHierarchy(bounds: [])
     /// `bvh` payload → `entries` index (only entries that have world bounds are in the BVH).
     private(set) var boundedEntryIndices: [Int] = []
@@ -55,6 +59,7 @@ final class SceneRenderIndex {
     /// collector's traversal).
     func rebuild(scene: Scene, contentRevision: UInt64) {
         entries.removeAll(keepingCapacity: true)
+        lightComponents.removeAll(keepingCapacity: true)
         boundedEntryIndices.removeAll(keepingCapacity: true)
         unboundedEntryIndices.removeAll(keepingCapacity: true)
 
@@ -80,6 +85,9 @@ final class SceneRenderIndex {
                 } else {
                     unboundedEntryIndices.append(index)
                 }
+            }
+            if let light = node.getComponent(LightComponent.self) {
+                lightComponents.append((node, light))
             }
             stack.append(contentsOf: node.children)
         }
