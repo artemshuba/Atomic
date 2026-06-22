@@ -279,6 +279,10 @@ public final class SceneRenderCollector {
     public var renderItemSortMode: RenderItemSortMode
     private var reusableSubmission: SceneRenderSubmission
     private var traversalStack: [Node]
+    /// Per-collect dedup of materials by instance identity, so material texture references are gathered
+    /// once per unique material instead of once per mesh (many meshes typically share a material).
+    private var collectedMaterialIDs = Set<ObjectIdentifier>()
+    private var collectedMaterials: [any Material] = []
 
     public init(
         maxLights: Int = 8,
@@ -302,6 +306,8 @@ public final class SceneRenderCollector {
         )
         traversalStack.removeAll(keepingCapacity: true)
         traversalStack.append(scene.root)
+        collectedMaterialIDs.removeAll(keepingCapacity: true)
+        collectedMaterials.removeAll(keepingCapacity: true)
 
         while let node = traversalStack.popLast() {
             reusableSubmission.visitedNodeCount += 1
@@ -318,6 +324,13 @@ public final class SceneRenderCollector {
             }
 
             traversalStack.append(contentsOf: node.children)
+        }
+
+        // Gather texture references once per unique material (deduped during traversal) instead of once
+        // per mesh. The active-texture set is identical; the cost becomes O(unique materials), not
+        // O(meshes), which matters as mesh count grows for any material count.
+        for material in collectedMaterials {
+            collectTextureReferences(from: material, into: &reusableSubmission.activeTextureReferences)
         }
 
         sortRenderItems(&reusableSubmission.renderItems)
@@ -337,7 +350,7 @@ public final class SceneRenderCollector {
     ) {
         let mesh = meshComponent.mesh
         submission.activeMeshIDs.insert(mesh.id)
-        collectTextureReferences(from: meshComponent.material, into: &submission.activeTextureReferences)
+        noteMaterial(meshComponent.material)
         submission.sceneVertexCount += mesh.vertices.count
         submission.sceneTriangleCount += triangleCount(for: mesh)
 
@@ -380,6 +393,16 @@ public final class SceneRenderCollector {
             traversalIndex: visibleRenderItem.traversalIndex
         )
         submission.renderItems.append(visibleRenderItem)
+    }
+
+    /// Records a material once per unique instance (by reference identity) for end-of-collect
+    /// texture-reference gathering, so repeated/shared materials don't re-collect their textures.
+    private func noteMaterial(_ material: (any Material)?) {
+        guard let material else { return }
+        let id = ObjectIdentifier(material as AnyObject)
+        if collectedMaterialIDs.insert(id).inserted {
+            collectedMaterials.append(material)
+        }
     }
 
     private func collectTextureReferences(from material: (any Material)?, into references: inout Set<TextureReference>) {
