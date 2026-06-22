@@ -813,6 +813,30 @@ final class MetalRealisticPreviewPassTests: XCTestCase {
         XCTAssertEqual(atlas.rebuildCount, 1)
     }
 
+    @MainActor
+    func testTextureAtlasBuildsGeneratedTextureReferences() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            throw XCTSkip("Metal device unavailable")
+        }
+        let textureAsset = TextureAsset.rgba8Unorm(
+            width: 2,
+            height: 2,
+            bytes: [
+                255, 0, 0, 255, 0, 255, 0, 255,
+                0, 0, 255, 255, 255, 255, 255, 255
+            ]
+        )
+        let reference = TextureReference.generated(textureAsset, colorEncoding: .linear)
+        let atlas = MetalRealisticPreviewTextureAtlas(device: device)
+
+        let frame = try XCTUnwrap(atlas.frame(for: [reference], allowsSynchronousBuild: true))
+
+        XCTAssertTrue(atlas.isReady(for: [reference]))
+        XCTAssertEqual(frame.regionCount, 1)
+        XCTAssertTrue(isValidAtlasRegion(atlasRegions(in: frame)[0]))
+        XCTAssertEqual(atlas.rebuildCount, 1)
+    }
+
     func testRealisticPreviewShaderUsesTextureAtlasInsteadOfStaticTextureArray() throws {
         let sourceURL = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent()

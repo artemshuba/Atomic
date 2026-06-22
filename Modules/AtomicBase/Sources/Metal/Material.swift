@@ -684,22 +684,212 @@ public class PortalBackdropMaterial: Material {
     }
 }
 
-/// File-backed texture input with explicit color-space intent.
+/// CPU-side pixel format for a renderer-neutral ``TextureAsset``.
+public enum TextureAssetPixelFormat: String, Sendable, Hashable, Codable {
+    /// Four 8-bit channels in RGBA byte order.
+    case rgba8Unorm
+
+    public var bytesPerPixel: Int {
+        switch self {
+        case .rgba8Unorm:
+            return 4
+        }
+    }
+}
+
+/// Renderer-neutral texture pixels that can be generated in memory by host apps.
+///
+/// `id` is the stable texture identity and `revision` is the content/version component used by
+/// renderer caches. When regenerating pixels for the same logical texture, keep `id` stable and bump
+/// `revision`; this lets the renderer replace stale GPU/atlas resources without hashing the full
+/// pixel payload.
+public struct TextureAsset: Sendable {
+    public var id: UUID
+    public var revision: UInt64
+    public var width: Int
+    public var height: Int
+    public var pixelFormat: TextureAssetPixelFormat
+    public var bytesPerRow: Int
+    public var bytes: [UInt8]
+
+    public init(
+        id: UUID = UUID(),
+        revision: UInt64 = 0,
+        width: Int,
+        height: Int,
+        pixelFormat: TextureAssetPixelFormat = .rgba8Unorm,
+        bytes: [UInt8],
+        bytesPerRow: Int? = nil
+    ) {
+        self.id = id
+        self.revision = revision
+        self.width = width
+        self.height = height
+        self.pixelFormat = pixelFormat
+        self.bytesPerRow = bytesPerRow ?? max(0, width) * pixelFormat.bytesPerPixel
+        self.bytes = bytes
+    }
+
+    public static func rgba8Unorm(
+        id: UUID = UUID(),
+        revision: UInt64 = 0,
+        width: Int,
+        height: Int,
+        bytes: [UInt8],
+        bytesPerRow: Int? = nil
+    ) -> TextureAsset {
+        TextureAsset(
+            id: id,
+            revision: revision,
+            width: width,
+            height: height,
+            pixelFormat: .rgba8Unorm,
+            bytes: bytes,
+            bytesPerRow: bytesPerRow
+        )
+    }
+
+    public var minimumBytesPerRow: Int {
+        max(0, width) * pixelFormat.bytesPerPixel
+    }
+
+    public var requiredByteCount: Int {
+        guard width > 0, height > 0, bytesPerRow >= minimumBytesPerRow else { return 0 }
+        return bytesPerRow * height
+    }
+
+    public var hasValidStorage: Bool {
+        width > 0
+            && height > 0
+            && bytesPerRow >= minimumBytesPerRow
+            && bytes.count >= requiredByteCount
+    }
+
+    /// Returns a tightly packed byte buffer, copying rows only when `bytesPerRow` contains padding.
+    public func makeTightlyPackedBytes() -> [UInt8]? {
+        guard hasValidStorage else { return nil }
+        let compactBytesPerRow = minimumBytesPerRow
+        let compactByteCount = compactBytesPerRow * height
+        if bytesPerRow == compactBytesPerRow {
+            return Array(bytes.prefix(compactByteCount))
+        }
+
+        var compact = [UInt8](repeating: 0, count: compactByteCount)
+        for row in 0..<height {
+            let sourceStart = row * bytesPerRow
+            let destinationStart = row * compactBytesPerRow
+            compact[destinationStart..<(destinationStart + compactBytesPerRow)] =
+                bytes[sourceStart..<(sourceStart + compactBytesPerRow)]
+        }
+        return compact
+    }
+}
+
+/// Texture input with explicit color-space intent.
 ///
 /// Base-color/diffuse maps should normally use `.sRGB`; data maps such as normal, roughness,
 /// metallic, ambient occlusion, packed ORM, and displacement/height must use `.linear` so the
 /// renderer does not apply hardware sRGB decoding to non-color data.
 public struct TextureReference: Hashable, Sendable {
-    public var url: URL
+    public enum Source: Sendable {
+        case file(URL)
+        case generated(TextureAsset)
+    }
+
+    public var source: Source
     public var colorEncoding: ColorEncoding
 
+    /// Compatibility accessor for file-backed references. Assigning replaces the source with `.file`.
+    public var url: URL {
+        get {
+            switch source {
+            case .file(let url):
+                return url
+            case .generated(let asset):
+                return Self.generatedURL(for: asset)
+            }
+        }
+        set {
+            source = .file(newValue)
+        }
+    }
+
+    public var fileURL: URL? {
+        guard case .file(let url) = source else { return nil }
+        return url
+    }
+
+    public var textureAsset: TextureAsset? {
+        guard case .generated(let asset) = source else { return nil }
+        return asset
+    }
+
     public init(url: URL, colorEncoding: ColorEncoding = .sRGB) {
-        self.url = url
+        self.source = .file(url)
+        self.colorEncoding = colorEncoding
+    }
+
+    public init(source: Source, colorEncoding: ColorEncoding = .sRGB) {
+        self.source = source
         self.colorEncoding = colorEncoding
     }
 
     public static func file(_ url: URL, colorEncoding: ColorEncoding = .sRGB) -> TextureReference {
         TextureReference(url: url, colorEncoding: colorEncoding)
+    }
+
+    public static func generated(_ asset: TextureAsset, colorEncoding: ColorEncoding = .sRGB) -> TextureReference {
+        TextureReference(source: .generated(asset), colorEncoding: colorEncoding)
+    }
+
+    public static func == (lhs: TextureReference, rhs: TextureReference) -> Bool {
+        lhs.colorEncoding == rhs.colorEncoding && lhs.sourceIdentity == rhs.sourceIdentity
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(colorEncoding)
+        switch sourceIdentity {
+        case .file(let url):
+            hasher.combine(0)
+            hasher.combine(url)
+        case .generated(let identity):
+            hasher.combine(1)
+            hasher.combine(identity)
+        }
+    }
+
+    private enum SourceIdentity: Hashable {
+        case file(URL)
+        case generated(GeneratedTextureIdentity)
+    }
+
+    private struct GeneratedTextureIdentity: Hashable {
+        var id: UUID
+        var revision: UInt64
+        var width: Int
+        var height: Int
+        var pixelFormat: TextureAssetPixelFormat
+        var bytesPerRow: Int
+    }
+
+    private var sourceIdentity: SourceIdentity {
+        switch source {
+        case .file(let url):
+            return .file(url)
+        case .generated(let asset):
+            return .generated(GeneratedTextureIdentity(
+                id: asset.id,
+                revision: asset.revision,
+                width: asset.width,
+                height: asset.height,
+                pixelFormat: asset.pixelFormat,
+                bytesPerRow: asset.bytesPerRow
+            ))
+        }
+    }
+
+    private static func generatedURL(for asset: TextureAsset) -> URL {
+        URL(string: "atomic-generated-texture://\(asset.id.uuidString)/\(asset.revision)")!
     }
 }
 

@@ -104,7 +104,16 @@ struct CPUTextureSampler: Sendable {
     }
 
     private static func loadImage(reference: TextureReference) -> Image? {
-        guard let source = CGImageSourceCreateWithURL(reference.url as CFURL, nil),
+        switch reference.source {
+        case .file(let url):
+            return loadImage(url: url, colorEncoding: reference.colorEncoding)
+        case .generated(let asset):
+            return loadImage(asset: asset, colorEncoding: reference.colorEncoding)
+        }
+    }
+
+    private static func loadImage(url: URL, colorEncoding: ColorEncoding) -> Image? {
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
               let cgImage = CGImageSourceCreateImageAtIndex(source, 0, nil),
               cgImage.width > 0, cgImage.height > 0,
               let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) else {
@@ -135,6 +144,14 @@ struct CPUTextureSampler: Sendable {
         }
         guard drew else { return nil }
 
-        return Image(width: width, height: height, pixels: pixels, colorEncoding: reference.colorEncoding)
+        return Image(width: width, height: height, pixels: pixels, colorEncoding: colorEncoding)
+    }
+
+    private static func loadImage(asset: TextureAsset, colorEncoding: ColorEncoding) -> Image? {
+        guard asset.pixelFormat == .rgba8Unorm,
+              let pixels = asset.makeTightlyPackedBytes() else {
+            return nil
+        }
+        return Image(width: asset.width, height: asset.height, pixels: pixels, colorEncoding: colorEncoding)
     }
 }

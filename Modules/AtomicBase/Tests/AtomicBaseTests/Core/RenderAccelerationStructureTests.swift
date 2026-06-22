@@ -188,6 +188,34 @@ final class RenderAccelerationStructureTests: XCTestCase {
     }
 
     @MainActor
+    func testCPUTextureSamplerSamplesGeneratedTextureAsset() throws {
+        let textureAsset = TextureAsset.rgba8Unorm(
+            width: 2,
+            height: 1,
+            bytes: [
+                0, 0, 0, 255,
+                255, 255, 255, 255
+            ]
+        )
+        let reference = TextureReference.generated(textureAsset, colorEncoding: .linear)
+        let scene = Scene(environment: SceneEnvironment(background: .color(Vector3(0, 0, 0), colorEncoding: .linear)))
+        let cameraNode = scene.addCamera(position: Vector3(0, 3, 4), lookAt: .zero, fov: 45, far: 20)
+        _ = try XCTUnwrap(cameraNode.getComponent(CameraComponent.self))
+        scene.addMesh(
+            name: "Generated Texture Floor",
+            mesh: Primitives.plane(width: 4, depth: 4),
+            material: TextureMaterial(diffuse: reference)
+        )
+        let snapshot = SceneRenderSnapshot.make(scene: scene, camera: try XCTUnwrap(cameraNode.getComponent(CameraComponent.self)))
+        let sampler = CPUTextureSampler(snapshot: snapshot)
+        let sample = try XCTUnwrap(sampler.sample(reference: reference, uv: Vector2(0.5, 0.5)))
+
+        XCTAssertEqual(sample.x, 0.5, accuracy: 0.02)
+        XCTAssertEqual(sample.y, 0.5, accuracy: 0.02)
+        XCTAssertEqual(sample.z, 0.5, accuracy: 0.02)
+    }
+
+    @MainActor
     func testFirstHitPreviewRendererSamplesDiffuseTexture() throws {
         let textureURL = try makeSolidTexture(red: 32, green: 220, blue: 48)
         let scene = Scene(environment: SceneEnvironment(background: .color(Vector3(0, 0, 0), colorEncoding: .linear)))

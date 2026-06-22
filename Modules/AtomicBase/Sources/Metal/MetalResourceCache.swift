@@ -49,7 +49,7 @@ final class MetalResourceCache {
         }
 
         stats.textureCacheMissCount += 1
-        guard let texture = try? textureLoader.loadTexture(from: reference.url, colorEncoding: reference.colorEncoding) else {
+        guard let texture = try? textureLoader.loadTexture(reference) else {
             failedTextureReferences.insert(reference)
             return nil
         }
