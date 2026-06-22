@@ -53,20 +53,27 @@ public class MeshComponent: Component {
             cachedWorldBoundsNode = nil
             cachedWorldBoundsMeshID = nil
             cachedWorldBoundsTransformVersion = nil
+            Node.bumpContentRevision()
         }
     }
     /// Surface material; `nil` falls back to the renderer's default material.
-    public var material: Material?
+    public var material: Material? {
+        didSet { Node.bumpContentRevision() }
+    }
     /// Whether viewport picking can select this mesh.
     public var isSelectable: Bool
     /// Draw-order bucket (see ``MeshRenderLayer``).
-    public var renderLayer: MeshRenderLayer
+    public var renderLayer: MeshRenderLayer {
+        didSet { Node.bumpContentRevision() }
+    }
     /// Whether this mesh casts shadows. Receivers that never cast — large ground planes, floor
     /// slabs — should set this `false`: they still *receive* shadows (the forward pass samples the
     /// shadow map for every fragment), but excluding them from the caster set keeps the directional
     /// shadow fit tight to the real occluders, so a given bias stays small in world space instead
     /// of being stretched into peter-panning by a huge ground plane.
-    public var castsShadows: Bool
+    public var castsShadows: Bool {
+        didSet { Node.bumpContentRevision() }
+    }
 
     private var cachedWorldBounds: AxisAlignedBoundingBox?
     private weak var cachedWorldBoundsNode: Node?
