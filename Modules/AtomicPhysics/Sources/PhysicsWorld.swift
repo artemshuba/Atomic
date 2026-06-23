@@ -6,14 +6,10 @@ import AtomicBase
 public struct PhysicsWorldSettings: Sendable, Equatable {
     /// Contact normal speed below which a resting contact is clamped instead of bouncing forever.
     public var restingVelocityThreshold: Float
-    /// Number of constraint solver passes after velocity integration.
+    /// Number of accumulated-impulse velocity passes (and positional-correction passes) per step.
+    /// Impulses persist across these passes, so more passes converge coupled stacks better — which is
+    /// what removes the slow resting creep — at higher cost.
     public var solverIterations: Int
-    /// Relaxation passes used inside a single contact manifold solve. This runs *per*
-    /// ``solverIterations`` pass, so the total manifold passes per contact per step is
-    /// `solverIterations * contactManifoldIterations` — keep that product in mind for editor preview
-    /// cost. A clamped multi-point normal solve needs several passes to spread the impulse across the
-    /// face before friction is applied.
-    public var contactManifoldIterations: Int
     /// Allowed overlap before positional correction starts.
     public var penetrationSlop: Float
     /// Maximum positional correction applied by one contact in one solver pass.
@@ -40,8 +36,7 @@ public struct PhysicsWorldSettings: Sendable, Equatable {
 
     public init(
         restingVelocityThreshold: Float = 0.5,
-        solverIterations: Int = 4,
-        contactManifoldIterations: Int = 8,
+        solverIterations: Int = 8,
         penetrationSlop: Float = 0,
         maximumPositionCorrection: Float = 0.25,
         maximumLinearSpeed: Float = 80,
@@ -56,7 +51,6 @@ public struct PhysicsWorldSettings: Sendable, Equatable {
     ) {
         self.restingVelocityThreshold = max(0, restingVelocityThreshold)
         self.solverIterations = max(1, solverIterations)
-        self.contactManifoldIterations = max(1, contactManifoldIterations)
         self.penetrationSlop = max(0, penetrationSlop)
         self.maximumPositionCorrection = max(0, maximumPositionCorrection)
         self.maximumLinearSpeed = max(0, maximumLinearSpeed)
@@ -134,26 +128,27 @@ public final class PhysicsWorld {
             integrate(entry, deltaTime: context.deltaTime)
         }
 
-        for iteration in 0..<settings.solverIterations {
-            let recordsContacts = iteration == 0
+        // Detect every contact once, then drive an accumulated-impulse velocity solve. Carrying the
+        // impulses across iterations (warm-starting within the step) is what lets a coupled stack
+        // converge each frame, which removes the residual velocity that otherwise leaks out as creep.
+        var constraints = buildConstraints(
+            dynamicBodies: dynamicBodies,
+            staticColliders: staticColliders,
+            contactedBodies: &contactedBodies,
+            stableRestingBodies: &stableRestingBodies
+        )
 
-            for entry in dynamicBodies {
-                resolve(
-                    entry,
-                    against: staticColliders,
-                    recordsContacts: recordsContacts,
-                    contactedBodies: &contactedBodies,
-                    stableRestingBodies: &stableRestingBodies
-                )
+        for _ in 0..<settings.solverIterations {
+            for index in constraints.indices {
+                solveVelocityConstraint(&constraints[index])
             }
-
-            resolveDynamicPairs(
-                dynamicBodies,
-                recordsContacts: recordsContacts,
-                contactedBodies: &contactedBodies,
-                stableRestingBodies: &stableRestingBodies
-            )
             clampVelocities(dynamicBodies)
+        }
+
+        // Positional correction is a separate geometric projection pass that re-derives penetration
+        // from the corrected transforms, so deep overlaps resolve over several capped steps.
+        for _ in 0..<settings.solverIterations {
+            correctPositions(dynamicBodies, staticColliders)
         }
 
         updateSleepState(
@@ -161,6 +156,16 @@ public final class PhysicsWorld {
             contactedBodies: contactedBodies,
             stableRestingBodies: stableRestingBodies
         )
+
+        for constraint in constraints {
+            contactEvents.append(PhysicsContactEvent(
+                bodyNodeID: ObjectIdentifier(constraint.a.node),
+                otherNodeID: constraint.eventOtherNode.map(ObjectIdentifier.init),
+                point: constraint.eventPoint,
+                normal: constraint.normal,
+                penetrationDepth: constraint.eventPenetration
+            ))
+        }
     }
 
     private func integrate(_ entry: DynamicBodyEntry, deltaTime: Float) {
@@ -189,585 +194,388 @@ public final class PhysicsWorld {
         )
     }
 
-    private func resolve(
-        _ entry: DynamicBodyEntry,
-        against staticColliders: [StaticColliderEntry],
-        recordsContacts: Bool,
-        contactedBodies: inout Set<ObjectIdentifier>,
-        stableRestingBodies: inout Set<ObjectIdentifier>
-    ) {
-        guard entry.body.isSimulationEnabled, entry.body.bodyType == .dynamic else { return }
-        guard !entry.body.isManualTransformActive else { return }
+    private var zeroInertia: simd_float3x3 { simd_float3x3(diagonal: simd_float3(0, 0, 0)) }
 
-        for staticCollider in staticColliders where !staticCollider.collider.isTrigger {
-            switch staticCollider.collider.shape {
-            case let .plane(normal, offset):
-                resolve(
-                    entry,
-                    againstPlaneNormal: normal.normalized(),
-                    offset: offset,
-                    otherNode: staticCollider.node,
-                    recordsContacts: recordsContacts,
-                    contactedBodies: &contactedBodies,
-                    stableRestingBodies: &stableRestingBodies
-                )
-            case .box:
-                resolve(
-                    entry,
-                    againstStaticBox: staticCollider,
-                    recordsContacts: recordsContacts,
-                    contactedBodies: &contactedBodies,
-                    stableRestingBodies: &stableRestingBodies
-                )
-            case .sphere:
-                break
-            }
-        }
+    private func isSolvable(_ entry: DynamicBodyEntry) -> Bool {
+        entry.body.isSimulationEnabled
+            && entry.body.bodyType == .dynamic
+            && !entry.body.isManualTransformActive
+            && !entry.body.isSleeping
     }
 
-    private func resolve(
-        _ entry: DynamicBodyEntry,
-        againstPlaneNormal normal: Vector3,
-        offset: Float,
-        otherNode: Node,
-        recordsContacts: Bool,
+    private func buildConstraints(
+        dynamicBodies: [DynamicBodyEntry],
+        staticColliders: [StaticColliderEntry],
         contactedBodies: inout Set<ObjectIdentifier>,
         stableRestingBodies: inout Set<ObjectIdentifier>
-    ) {
-        guard normal.length() > 0 else { return }
+    ) -> [ContactConstraint] {
+        var constraints: [ContactConstraint] = []
 
-        guard let contact = planeContact(for: entry, normal: normal, offset: offset) else { return }
+        for entry in dynamicBodies where isSolvable(entry) {
+            for staticCollider in staticColliders where !staticCollider.collider.isTrigger {
+                switch staticCollider.collider.shape {
+                case let .plane(normal, offset):
+                    if let constraint = makePlaneConstraint(
+                        entry, normal: normal.normalized(), offset: offset, staticNode: staticCollider.node,
+                        contactedBodies: &contactedBodies, stableRestingBodies: &stableRestingBodies
+                    ) {
+                        constraints.append(constraint)
+                    }
+                case .box:
+                    if let constraint = makeStaticBoxConstraint(
+                        entry, staticCollider,
+                        contactedBodies: &contactedBodies, stableRestingBodies: &stableRestingBodies
+                    ) {
+                        constraints.append(constraint)
+                    }
+                case .sphere:
+                    break
+                }
+            }
+        }
+
+        guard dynamicBodies.count > 1 else { return constraints }
+        for firstIndex in 0..<dynamicBodies.count {
+            for secondIndex in (firstIndex + 1)..<dynamicBodies.count {
+                if let constraint = makeDynamicConstraint(
+                    dynamicBodies[firstIndex], dynamicBodies[secondIndex],
+                    contactedBodies: &contactedBodies, stableRestingBodies: &stableRestingBodies
+                ) {
+                    constraints.append(constraint)
+                }
+            }
+        }
+
+        return constraints
+    }
+
+    private func makePlaneConstraint(
+        _ entry: DynamicBodyEntry,
+        normal: Vector3,
+        offset: Float,
+        staticNode: Node,
+        contactedBodies: inout Set<ObjectIdentifier>,
+        stableRestingBodies: inout Set<ObjectIdentifier>
+    ) -> ContactConstraint? {
+        guard normal.length() > 0,
+              let contact = planeContact(for: entry, normal: normal, offset: offset) else { return nil }
 
         markContacted(entry.body, contactedBodies: &contactedBodies)
         if contact.isStableRestingContact {
             markStableResting(entry.body, stableRestingBodies: &stableRestingBodies)
         }
 
-        entry.node.position = entry.node.position + normal * positionalCorrectionDepth(for: contact.penetration)
-
-        solveStaticManifold(
-            entry,
-            normal: normal,
-            points: contact.points,
-            material: entry.collider.material
+        let inverseMassA = inverseMass(for: entry.body)
+        let inverseInertiaA = worldInverseInertia(entry)
+        let material = entry.collider.material
+        let points = makePointStates(
+            a: entry, b: nil, normal: normal, points: contact.points,
+            aInverseMass: inverseMassA, bInverseMass: 0,
+            aInverseInertia: inverseInertiaA, bInverseInertia: zeroInertia,
+            restitution: material.restitution
         )
-
-        if recordsContacts {
-            contactEvents.append(PhysicsContactEvent(
-                bodyNodeID: ObjectIdentifier(entry.node),
-                otherNodeID: ObjectIdentifier(otherNode),
-                point: contact.point,
-                normal: normal,
-                penetrationDepth: contact.penetration
-            ))
-        }
-    }
-
-    private func resolve(
-        _ entry: DynamicBodyEntry,
-        againstStaticBox staticCollider: StaticColliderEntry,
-        recordsContacts: Bool,
-        contactedBodies: inout Set<ObjectIdentifier>,
-        stableRestingBodies: inout Set<ObjectIdentifier>
-    ) {
-        guard case let .box(staticSize) = staticCollider.collider.shape else { return }
-
-        let dynamicCenter = colliderWorldCenter(node: entry.node, collider: entry.collider)
-        let dynamicHalf = halfExtents(for: entry.collider.shape)
-        let staticCenter = colliderWorldCenter(node: staticCollider.node, collider: staticCollider.collider)
-        let staticHalf = absVector(staticSize) * 0.5
-
-        let overlapsX = abs(dynamicCenter.x - staticCenter.x) <= dynamicHalf.x + staticHalf.x
-        let overlapsZ = abs(dynamicCenter.z - staticCenter.z) <= dynamicHalf.z + staticHalf.z
-        guard overlapsX, overlapsZ else { return }
-
-        let staticTop = staticCenter.y + staticHalf.y
-        let dynamicBottom = dynamicCenter.y - dynamicHalf.y
-        guard dynamicBottom < staticTop, dynamicCenter.y >= staticCenter.y else { return }
-
-        markContacted(entry.body, contactedBodies: &contactedBodies)
-        markStableResting(entry.body, stableRestingBodies: &stableRestingBodies)
-        let penetration = staticTop - dynamicBottom
-        entry.node.position.y += positionalCorrectionDepth(for: penetration)
-        let normal = Vector3(0, 1, 0)
-        let contactPoint = Vector3(
-            clamp(dynamicCenter.x, staticCenter.x - staticHalf.x, staticCenter.x + staticHalf.x),
-            staticTop,
-            clamp(dynamicCenter.z, staticCenter.z - staticHalf.z, staticCenter.z + staticHalf.z)
-        )
-        applyStaticImpulse(
-            to: entry,
-            normal: normal,
-            contactPoint: contactPoint,
-            material: combinedMaterial(entry.collider, staticCollider.collider)
-        )
-
-        if recordsContacts {
-            contactEvents.append(PhysicsContactEvent(
-                bodyNodeID: ObjectIdentifier(entry.node),
-                otherNodeID: ObjectIdentifier(staticCollider.node),
-                point: contactPoint,
-                normal: normal,
-                penetrationDepth: penetration
-            ))
-        }
-    }
-
-    private func resolveDynamicPairs(
-        _ entries: [DynamicBodyEntry],
-        recordsContacts: Bool,
-        contactedBodies: inout Set<ObjectIdentifier>,
-        stableRestingBodies: inout Set<ObjectIdentifier>
-    ) {
-        guard entries.count > 1 else { return }
-
-        for firstIndex in 0..<entries.count {
-            for secondIndex in (firstIndex + 1)..<entries.count {
-                resolve(
-                    entries[firstIndex],
-                    againstDynamic: entries[secondIndex],
-                    recordsContacts: recordsContacts,
-                    contactedBodies: &contactedBodies,
-                    stableRestingBodies: &stableRestingBodies
-                )
-            }
-        }
-    }
-
-    private func resolve(
-        _ first: DynamicBodyEntry,
-        againstDynamic second: DynamicBodyEntry,
-        recordsContacts: Bool,
-        contactedBodies: inout Set<ObjectIdentifier>,
-        stableRestingBodies: inout Set<ObjectIdentifier>
-    ) {
-        guard !first.collider.isTrigger, !second.collider.isTrigger else { return }
-
-        if isBox(first.collider.shape), isBox(second.collider.shape) {
-            guard let contact = boxBoxContact(
-                first: first.node,
-                firstCollider: first.collider,
-                second: second.node,
-                secondCollider: second.collider
-            ) else { return }
-
-            markContacted(first.body, contactedBodies: &contactedBodies)
-            markContacted(second.body, contactedBodies: &contactedBodies)
-            markStableDynamicRestingContacts(
-                first,
-                second,
-                contact: contact,
-                stableRestingBodies: &stableRestingBodies
-            )
-            resolveDynamicContact(
-                first,
-                second,
-                contact: contact,
-                recordsContacts: recordsContacts
-            )
-            return
-        }
-
-        let firstHalf = halfExtents(for: first.collider.shape)
-        let secondHalf = halfExtents(for: second.collider.shape)
-        guard hasVolume(firstHalf), hasVolume(secondHalf) else { return }
-
-        let firstCenter = colliderWorldCenter(node: first.node, collider: first.collider)
-        let secondCenter = colliderWorldCenter(node: second.node, collider: second.collider)
-        let delta = secondCenter - firstCenter
-        let overlap = Vector3(
-            firstHalf.x + secondHalf.x - abs(delta.x),
-            firstHalf.y + secondHalf.y - abs(delta.y),
-            firstHalf.z + secondHalf.z - abs(delta.z)
-        )
-        guard overlap.x > 0, overlap.y > 0, overlap.z > 0 else { return }
-
-        let contact = minimumPenetrationContact(delta: delta, overlap: overlap)
-        let contactPoint = contactPointBetweenAABBs(
-            firstCenter: firstCenter,
-            firstHalf: firstHalf,
-            secondCenter: secondCenter,
-            secondHalf: secondHalf,
-            normal: contact.normal
-        )
-        markContacted(first.body, contactedBodies: &contactedBodies)
-        markContacted(second.body, contactedBodies: &contactedBodies)
-        markStableDynamicRestingContacts(
-            first,
-            second,
-            contact: BoxBoxContact(
-                normal: contact.normal,
-                penetration: contact.penetration,
-                points: [contactPoint]
-            ),
-            stableRestingBodies: &stableRestingBodies
-        )
-        resolveDynamicContact(
-            first,
-            second,
-            contact: BoxBoxContact(
-                normal: contact.normal,
-                penetration: contact.penetration,
-                points: [contactPoint]
-            ),
-            recordsContacts: recordsContacts
+        return ContactConstraint(
+            a: entry, b: nil, normal: normal, friction: material.friction,
+            aInverseMass: inverseMassA, bInverseMass: 0,
+            aInverseInertia: inverseInertiaA, bInverseInertia: zeroInertia,
+            points: points, eventOtherNode: staticNode,
+            eventPoint: contact.point, eventPenetration: contact.penetration
         )
     }
 
-    private func resolveDynamicContact(
-        _ first: DynamicBodyEntry,
-        _ second: DynamicBodyEntry,
-        contact: BoxBoxContact,
-        recordsContacts: Bool
-    ) {
-        wakeSleepingBodiesForContact(first, second, contact: contact)
-
-        let firstInverseMass = inverseMass(for: first.body)
-        let secondInverseMass = inverseMass(for: second.body)
-        let inverseMassSum = firstInverseMass + secondInverseMass
-        guard inverseMassSum > 0 else { return }
-
-        let correctionDepth = positionalCorrectionDepth(for: contact.penetration)
-        if correctionDepth > 0 {
-            let correction = contact.normal * (correctionDepth / inverseMassSum)
-            if firstInverseMass > 0 {
-                first.node.position = first.node.position - correction * firstInverseMass
-            }
-            if secondInverseMass > 0 {
-                second.node.position = second.node.position + correction * secondInverseMass
-            }
-        }
-
-        let contactPoints = contact.points.isEmpty ? [contact.point] : contact.points
-        let material = combinedMaterial(first.collider, second.collider)
-        solveDynamicManifold(
-            first,
-            second,
-            normal: contact.normal,
-            points: contactPoints,
-            material: material
-        )
-
-        if recordsContacts {
-            contactEvents.append(PhysicsContactEvent(
-                bodyNodeID: ObjectIdentifier(first.node),
-                otherNodeID: ObjectIdentifier(second.node),
-                point: contact.point,
-                normal: -contact.normal,
-                penetrationDepth: contact.penetration
-            ))
-        }
-    }
-
-    private func applyStaticImpulse(
-        to entry: DynamicBodyEntry,
-        normal: Vector3,
-        contactPoint: Vector3,
-        material: PhysicsMaterial
-    ) {
-        let inverseMass = inverseMass(for: entry.body)
-        let inverseInertia = inverseInertia(for: entry.body, collider: entry.collider)
-        let bodyCenter = colliderWorldCenter(node: entry.node, collider: entry.collider)
-        let radius = contactPoint - bodyCenter
-        let denominator = effectiveMassDenominator(
-            inverseMass: inverseMass,
-            inverseInertia: inverseInertia,
-            radius: radius,
-            normal: normal
-        )
-        guard denominator > 0.000001 else { return }
-
-        let contactVelocity = entry.body.linearVelocity + Vector3.cross(entry.body.angularVelocity, radius)
-        let normalSpeed = Vector3.dot(contactVelocity, normal)
-        var normalImpulseMagnitude: Float = 0
-        if normalSpeed < 0 {
-            let restitution = abs(normalSpeed) <= settings.restingVelocityThreshold ? 0 : material.restitution
-            normalImpulseMagnitude = -((1 + restitution) * normalSpeed) / denominator
-            applyStaticImpulseVector(
-                normal * normalImpulseMagnitude,
-                to: entry,
-                radius: radius,
-                inverseMass: inverseMass,
-                inverseInertia: inverseInertia
-            )
-        }
-
-        applyStaticFrictionImpulse(
-            to: entry,
-            normal: normal,
-            radius: radius,
-            inverseMass: inverseMass,
-            inverseInertia: inverseInertia,
-            normalImpulseMagnitude: normalImpulseMagnitude,
-            material: material
-        )
-    }
-
-    private func applyStaticFrictionImpulse(
-        to entry: DynamicBodyEntry,
-        normal: Vector3,
-        radius: Vector3,
-        inverseMass: Float,
-        inverseInertia: Vector3,
-        normalImpulseMagnitude: Float,
-        material: PhysicsMaterial
-    ) {
-        guard normalImpulseMagnitude > 0, material.friction > 0 else { return }
-
-        let contactVelocity = entry.body.linearVelocity + Vector3.cross(entry.body.angularVelocity, radius)
-        let tangentVelocity = contactVelocity - normal * Vector3.dot(contactVelocity, normal)
-        let tangentSpeed = tangentVelocity.length()
-        guard tangentSpeed > 0.0001 else { return }
-
-        let tangent = tangentVelocity / tangentSpeed
-        let denominator = effectiveMassDenominator(
-            inverseMass: inverseMass,
-            inverseInertia: inverseInertia,
-            radius: radius,
-            normal: tangent
-        )
-        guard denominator > 0.000001 else { return }
-
-        let frictionMagnitude = clamp(
-            -tangentSpeed / denominator,
-            -normalImpulseMagnitude * material.friction,
-            normalImpulseMagnitude * material.friction
-        )
-        applyStaticImpulseVector(
-            tangent * frictionMagnitude,
-            to: entry,
-            radius: radius,
-            inverseMass: inverseMass,
-            inverseInertia: inverseInertia
-        )
-    }
-
-    private func applyStaticImpulseVector(
-        _ impulse: Vector3,
-        to entry: DynamicBodyEntry,
-        radius: Vector3,
-        inverseMass: Float,
-        inverseInertia: Vector3
-    ) {
-        if inverseMass > 0 {
-            entry.body.linearVelocity = entry.body.linearVelocity + impulse * inverseMass
-        }
-        entry.body.angularVelocity = entry.body.angularVelocity
-            + componentMultiply(Vector3.cross(radius, impulse), inverseInertia)
-    }
-
-    private var manifoldSolverIterations: Int { settings.contactManifoldIterations }
-
-    /// Resolves a dynamic body against a static support with an accumulated-impulse manifold solve.
-    ///
-    /// Normal impulses are accumulated and clamped non-negative per contact point, and friction is
-    /// bounded by the Coulomb cone of each point's accumulated normal impulse. Keeping every manifold
-    /// point (instead of collapsing to the centroid) lets the normal impulses shift toward the leading
-    /// edge as the body begins to tip — the counter-torque that stops a flat body from spinning up
-    /// under a tangential load.
-    private func solveStaticManifold(
-        _ entry: DynamicBodyEntry,
+    /// Precomputes the per-point solver data (radii, effective masses, friction tangent, restitution
+    /// bias) for a manifold. `normal` points toward body A (the push-A-out direction); for static
+    /// contacts `b` is nil and the second body is treated as immovable.
+    private func makePointStates(
+        a: DynamicBodyEntry,
+        b: DynamicBodyEntry?,
         normal: Vector3,
         points: [Vector3],
-        material: PhysicsMaterial
-    ) {
-        guard !points.isEmpty else { return }
-
-        let inverseMass = inverseMass(for: entry.body)
-        let inverseInertiaWorld = worldInverseInertia(entry)
-        let center = colliderWorldCenter(node: entry.node, collider: entry.collider)
-
-        var radii: [Vector3] = []
-        var normalMass: [Float] = []
-        var tangentMass: [Float] = []
-        var tangents: [Vector3] = []
-        var restitutionBias: [Float] = []
-        radii.reserveCapacity(points.count)
+        aInverseMass: Float,
+        bInverseMass: Float,
+        aInverseInertia: simd_float3x3,
+        bInverseInertia: simd_float3x3,
+        restitution: Float
+    ) -> [ContactPointState] {
+        let centerA = colliderWorldCenter(a)
+        let centerB = b.map { colliderWorldCenter($0) }
+        var states: [ContactPointState] = []
+        states.reserveCapacity(points.count)
 
         for point in points {
-            let radius = point - center
-            radii.append(radius)
-            normalMass.append(inverseMass + angularContactMass(inverseInertiaWorld, radius: radius, direction: normal))
+            let radiusA = point - centerA
+            let radiusB = centerB.map { point - $0 } ?? .zero
+            let normalMass = aInverseMass + bInverseMass
+                + angularContactMass(aInverseInertia, radius: radiusA, direction: normal)
+                + angularContactMass(bInverseInertia, radius: radiusB, direction: normal)
 
-            let velocity = contactVelocity(entry.body, radius: radius)
-            let approachSpeed = Vector3.dot(velocity, normal)
-            let restitution = -approachSpeed > settings.restingVelocityThreshold ? material.restitution : 0
-            restitutionBias.append(restitution * approachSpeed)
-
-            let tangentVelocity = velocity - normal * approachSpeed
-            let tangentSpeed = tangentVelocity.length()
-            let tangent = tangentSpeed > 1e-6 ? tangentVelocity / tangentSpeed : .zero
-            tangents.append(tangent)
-            tangentMass.append(tangent == .zero ? 0 : inverseMass + angularContactMass(inverseInertiaWorld, radius: radius, direction: tangent))
-        }
-
-        var normalImpulse = [Float](repeating: 0, count: points.count)
-        var tangentImpulse = [Float](repeating: 0, count: points.count)
-
-        for _ in 0..<manifoldSolverIterations {
-            for index in points.indices where normalMass[index] > 1e-9 {
-                let radius = radii[index]
-                let speed = Vector3.dot(contactVelocity(entry.body, radius: radius), normal)
-                var delta = -(speed + restitutionBias[index]) / normalMass[index]
-                let updated = max(0, normalImpulse[index] + delta)
-                delta = updated - normalImpulse[index]
-                normalImpulse[index] = updated
-                applyContactImpulse(entry, impulse: normal * delta, radius: radius,
-                                    inverseMass: inverseMass, inverseInertia: inverseInertiaWorld)
-            }
-
-            guard material.friction > 0 else { continue }
-
-            for index in points.indices where tangentMass[index] > 1e-9 {
-                let radius = radii[index]
-                let tangent = tangents[index]
-                let speed = Vector3.dot(contactVelocity(entry.body, radius: radius), tangent)
-                var delta = -speed / tangentMass[index]
-                let limit = material.friction * normalImpulse[index]
-                let updated = clamp(tangentImpulse[index] + delta, -limit, limit)
-                delta = updated - tangentImpulse[index]
-                tangentImpulse[index] = updated
-                applyContactImpulse(entry, impulse: tangent * delta, radius: radius,
-                                    inverseMass: inverseMass, inverseInertia: inverseInertiaWorld)
-            }
-        }
-    }
-
-    /// Resolves a pair of dynamic bodies with the same accumulated-impulse manifold solve, where the
-    /// `normal` points from `first` toward `second` (so a positive impulse separates them).
-    private func solveDynamicManifold(
-        _ first: DynamicBodyEntry,
-        _ second: DynamicBodyEntry,
-        normal: Vector3,
-        points: [Vector3],
-        material: PhysicsMaterial
-    ) {
-        guard !points.isEmpty else { return }
-
-        let firstInverseMass = inverseMass(for: first.body)
-        let secondInverseMass = inverseMass(for: second.body)
-        guard firstInverseMass + secondInverseMass > 0 else { return }
-
-        let firstInverseInertia = worldInverseInertia(first)
-        let secondInverseInertia = worldInverseInertia(second)
-        let firstCenter = colliderWorldCenter(node: first.node, collider: first.collider)
-        let secondCenter = colliderWorldCenter(node: second.node, collider: second.collider)
-
-        var firstRadii: [Vector3] = []
-        var secondRadii: [Vector3] = []
-        var normalMass: [Float] = []
-        var tangentMass: [Float] = []
-        var tangents: [Vector3] = []
-        var restitutionBias: [Float] = []
-
-        for point in points {
-            let radiusFirst = point - firstCenter
-            let radiusSecond = point - secondCenter
-            firstRadii.append(radiusFirst)
-            secondRadii.append(radiusSecond)
-
-            normalMass.append(firstInverseMass + secondInverseMass
-                + angularContactMass(firstInverseInertia, radius: radiusFirst, direction: normal)
-                + angularContactMass(secondInverseInertia, radius: radiusSecond, direction: normal))
-
-            let relative = relativeContactVelocity(first, second, firstRadius: radiusFirst, secondRadius: radiusSecond)
+            let velocityA = contactVelocity(a.body, radius: radiusA)
+            let velocityB = b.map { contactVelocity($0.body, radius: radiusB) } ?? .zero
+            let relative = velocityA - velocityB
             let approachSpeed = Vector3.dot(relative, normal)
-            let restitution = -approachSpeed > settings.restingVelocityThreshold ? material.restitution : 0
-            restitutionBias.append(restitution * approachSpeed)
+            let effectiveRestitution = -approachSpeed > settings.restingVelocityThreshold ? restitution : 0
 
             let tangentVelocity = relative - normal * approachSpeed
             let tangentSpeed = tangentVelocity.length()
             let tangent = tangentSpeed > 1e-6 ? tangentVelocity / tangentSpeed : .zero
-            tangents.append(tangent)
-            tangentMass.append(tangent == .zero ? 0 : firstInverseMass + secondInverseMass
-                + angularContactMass(firstInverseInertia, radius: radiusFirst, direction: tangent)
-                + angularContactMass(secondInverseInertia, radius: radiusSecond, direction: tangent))
+            let tangentMass = tangent == .zero ? 0 : aInverseMass + bInverseMass
+                + angularContactMass(aInverseInertia, radius: radiusA, direction: tangent)
+                + angularContactMass(bInverseInertia, radius: radiusB, direction: tangent)
+
+            states.append(ContactPointState(
+                point: point, radiusA: radiusA, radiusB: radiusB,
+                normalMass: normalMass, tangent: tangent, tangentMass: tangentMass,
+                restitutionBias: effectiveRestitution * approachSpeed
+            ))
         }
 
-        var normalImpulse = [Float](repeating: 0, count: points.count)
-        var tangentImpulse = [Float](repeating: 0, count: points.count)
+        return states
+    }
 
-        for _ in 0..<manifoldSolverIterations {
-            for index in points.indices where normalMass[index] > 1e-9 {
-                let relative = relativeContactVelocity(first, second, firstRadius: firstRadii[index], secondRadius: secondRadii[index])
-                let speed = Vector3.dot(relative, normal)
-                var delta = -(speed + restitutionBias[index]) / normalMass[index]
-                let updated = max(0, normalImpulse[index] + delta)
-                delta = updated - normalImpulse[index]
-                normalImpulse[index] = updated
-                applyDynamicContactImpulse(first, second, impulse: normal * delta,
-                                           firstRadius: firstRadii[index], secondRadius: secondRadii[index],
-                                           firstInverseMass: firstInverseMass, secondInverseMass: secondInverseMass,
-                                           firstInverseInertia: firstInverseInertia, secondInverseInertia: secondInverseInertia)
+    private func makeStaticBoxConstraint(
+        _ entry: DynamicBodyEntry,
+        _ staticCollider: StaticColliderEntry,
+        contactedBodies: inout Set<ObjectIdentifier>,
+        stableRestingBodies: inout Set<ObjectIdentifier>
+    ) -> ContactConstraint? {
+        guard let contact = staticBoxContact(entry, staticCollider) else { return nil }
+
+        markContacted(entry.body, contactedBodies: &contactedBodies)
+        markStableResting(entry.body, stableRestingBodies: &stableRestingBodies)
+
+        let inverseMassA = inverseMass(for: entry.body)
+        let inverseInertiaA = worldInverseInertia(entry)
+        let normal = Vector3(0, 1, 0)
+        let material = combinedMaterial(entry.collider, staticCollider.collider)
+        let points = makePointStates(
+            a: entry, b: nil, normal: normal, points: [contact.point],
+            aInverseMass: inverseMassA, bInverseMass: 0,
+            aInverseInertia: inverseInertiaA, bInverseInertia: zeroInertia,
+            restitution: material.restitution
+        )
+        return ContactConstraint(
+            a: entry, b: nil, normal: normal, friction: material.friction,
+            aInverseMass: inverseMassA, bInverseMass: 0,
+            aInverseInertia: inverseInertiaA, bInverseInertia: zeroInertia,
+            points: points, eventOtherNode: staticCollider.node,
+            eventPoint: contact.point, eventPenetration: contact.penetration
+        )
+    }
+
+    /// Single top-face contact of an axis-aligned dynamic box resting on a static box platform.
+    private func staticBoxContact(
+        _ entry: DynamicBodyEntry,
+        _ staticCollider: StaticColliderEntry
+    ) -> (point: Vector3, penetration: Float)? {
+        guard case let .box(staticSize) = staticCollider.collider.shape else { return nil }
+
+        let dynamicCenter = colliderWorldCenter(entry)
+        let dynamicHalf = halfExtents(for: entry.collider.shape)
+        let staticCenter = colliderWorldCenter(node: staticCollider.node, collider: staticCollider.collider)
+        let staticHalf = absVector(staticSize) * 0.5
+
+        guard abs(dynamicCenter.x - staticCenter.x) <= dynamicHalf.x + staticHalf.x,
+              abs(dynamicCenter.z - staticCenter.z) <= dynamicHalf.z + staticHalf.z else { return nil }
+
+        let staticTop = staticCenter.y + staticHalf.y
+        let dynamicBottom = dynamicCenter.y - dynamicHalf.y
+        guard dynamicBottom < staticTop, dynamicCenter.y >= staticCenter.y else { return nil }
+
+        let point = Vector3(
+            clamp(dynamicCenter.x, staticCenter.x - staticHalf.x, staticCenter.x + staticHalf.x),
+            staticTop,
+            clamp(dynamicCenter.z, staticCenter.z - staticHalf.z, staticCenter.z + staticHalf.z)
+        )
+        return (point, staticTop - dynamicBottom)
+    }
+
+    private func makeDynamicConstraint(
+        _ a: DynamicBodyEntry,
+        _ b: DynamicBodyEntry,
+        contactedBodies: inout Set<ObjectIdentifier>,
+        stableRestingBodies: inout Set<ObjectIdentifier>
+    ) -> ContactConstraint? {
+        guard !a.collider.isTrigger, !b.collider.isTrigger else { return nil }
+        guard let contact = dynamicPairContact(a, b) else { return nil }
+
+        let wakeContact = BoxBoxContact(normal: contact.normal, penetration: contact.penetration, points: contact.points)
+        wakeSleepingBodiesForContact(a, b, contact: wakeContact)
+
+        let inverseMassA = inverseMass(for: a.body)
+        let inverseMassB = inverseMass(for: b.body)
+        guard inverseMassA + inverseMassB > 0 else { return nil }
+
+        markContacted(a.body, contactedBodies: &contactedBodies)
+        markContacted(b.body, contactedBodies: &contactedBodies)
+        markStableDynamicRestingContacts(a, b, contact: wakeContact, stableRestingBodies: &stableRestingBodies)
+
+        // `contact.normal` points first(A)→second(B); the constraint normal pushes A out, away from B.
+        let normal = -contact.normal
+        let material = combinedMaterial(a.collider, b.collider)
+        let inverseInertiaA = worldInverseInertia(a)
+        let inverseInertiaB = worldInverseInertia(b)
+        let points = makePointStates(
+            a: a, b: b, normal: normal, points: contact.points,
+            aInverseMass: inverseMassA, bInverseMass: inverseMassB,
+            aInverseInertia: inverseInertiaA, bInverseInertia: inverseInertiaB,
+            restitution: material.restitution
+        )
+        return ContactConstraint(
+            a: a, b: b, normal: normal, friction: material.friction,
+            aInverseMass: inverseMassA, bInverseMass: inverseMassB,
+            aInverseInertia: inverseInertiaA, bInverseInertia: inverseInertiaB,
+            points: points, eventOtherNode: b.node,
+            eventPoint: average(contact.points), eventPenetration: contact.penetration
+        )
+    }
+
+    /// Narrow-phase for a dynamic pair: oriented SAT for box/box, AABB fallback otherwise. The
+    /// returned normal points first(A)→second(B).
+    private func dynamicPairContact(
+        _ a: DynamicBodyEntry,
+        _ b: DynamicBodyEntry
+    ) -> (normal: Vector3, penetration: Float, points: [Vector3])? {
+        if isBox(a.collider.shape), isBox(b.collider.shape) {
+            guard let contact = boxBoxContact(
+                first: a.node, firstCollider: a.collider,
+                second: b.node, secondCollider: b.collider
+            ) else { return nil }
+            return (contact.normal, contact.penetration, contact.points)
+        }
+
+        let halfA = halfExtents(for: a.collider.shape)
+        let halfB = halfExtents(for: b.collider.shape)
+        guard hasVolume(halfA), hasVolume(halfB) else { return nil }
+
+        let centerA = colliderWorldCenter(a)
+        let centerB = colliderWorldCenter(b)
+        let delta = centerB - centerA
+        let overlap = Vector3(
+            halfA.x + halfB.x - abs(delta.x),
+            halfA.y + halfB.y - abs(delta.y),
+            halfA.z + halfB.z - abs(delta.z)
+        )
+        guard overlap.x > 0, overlap.y > 0, overlap.z > 0 else { return nil }
+
+        let contact = minimumPenetrationContact(delta: delta, overlap: overlap)
+        let point = contactPointBetweenAABBs(
+            firstCenter: centerA, firstHalf: halfA,
+            secondCenter: centerB, secondHalf: halfB, normal: contact.normal
+        )
+        return (contact.normal, contact.penetration, [point])
+    }
+
+    private func colliderWorldCenter(_ entry: DynamicBodyEntry) -> Vector3 {
+        colliderWorldCenter(node: entry.node, collider: entry.collider)
+    }
+
+    /// One accumulated sequential-impulse pass over a manifold: clamp the per-point normal impulse to
+    /// stay non-negative, then bound friction by the Coulomb cone of the accumulated normal impulse.
+    private func solveVelocityConstraint(_ constraint: inout ContactConstraint) {
+        for index in constraint.points.indices where constraint.points[index].normalMass > 1e-9 {
+            let point = constraint.points[index]
+            let normalSpeed = Vector3.dot(relativeVelocity(constraint, point), constraint.normal)
+            var delta = -(normalSpeed + point.restitutionBias) / point.normalMass
+            let updated = max(0, point.normalImpulse + delta)
+            delta = updated - point.normalImpulse
+            constraint.points[index].normalImpulse = updated
+            applyConstraintImpulse(constraint, point, constraint.normal * delta)
+        }
+
+        guard constraint.friction > 0 else { return }
+
+        for index in constraint.points.indices where constraint.points[index].tangentMass > 1e-9 {
+            let point = constraint.points[index]
+            let tangentSpeed = Vector3.dot(relativeVelocity(constraint, point), point.tangent)
+            var delta = -tangentSpeed / point.tangentMass
+            let limit = constraint.friction * constraint.points[index].normalImpulse
+            let updated = clamp(point.tangentImpulse + delta, -limit, limit)
+            delta = updated - point.tangentImpulse
+            constraint.points[index].tangentImpulse = updated
+            applyConstraintImpulse(constraint, point, point.tangent * delta)
+        }
+    }
+
+    /// Contact-point velocity of A relative to B (B is at rest for static contacts).
+    private func relativeVelocity(_ constraint: ContactConstraint, _ point: ContactPointState) -> Vector3 {
+        let velocityA = contactVelocity(constraint.a.body, radius: point.radiusA)
+        guard let b = constraint.b else { return velocityA }
+        return velocityA - contactVelocity(b.body, radius: point.radiusB)
+    }
+
+    /// Applies `+impulse` to A and `-impulse` to B (when present), with their angular responses.
+    private func applyConstraintImpulse(_ constraint: ContactConstraint, _ point: ContactPointState, _ impulse: Vector3) {
+        if constraint.aInverseMass > 0 {
+            constraint.a.body.linearVelocity = constraint.a.body.linearVelocity + impulse * constraint.aInverseMass
+        }
+        constraint.a.body.angularVelocity = constraint.a.body.angularVelocity
+            + vector3(constraint.aInverseInertia * simd3(Vector3.cross(point.radiusA, impulse)))
+
+        guard let b = constraint.b else { return }
+        if constraint.bInverseMass > 0 {
+            b.body.linearVelocity = b.body.linearVelocity - impulse * constraint.bInverseMass
+        }
+        b.body.angularVelocity = b.body.angularVelocity
+            - vector3(constraint.bInverseInertia * simd3(Vector3.cross(point.radiusB, impulse)))
+    }
+
+    private func correctPositions(
+        _ dynamicBodies: [DynamicBodyEntry],
+        _ staticColliders: [StaticColliderEntry]
+    ) {
+        for entry in dynamicBodies where isSolvable(entry) {
+            for staticCollider in staticColliders where !staticCollider.collider.isTrigger {
+                switch staticCollider.collider.shape {
+                case let .plane(normal, offset):
+                    correctPlanePosition(entry, normal: normal.normalized(), offset: offset)
+                case .box:
+                    correctStaticBoxPosition(entry, staticCollider)
+                case .sphere:
+                    break
+                }
             }
+        }
 
-            guard material.friction > 0 else { continue }
-
-            for index in points.indices where tangentMass[index] > 1e-9 {
-                let tangent = tangents[index]
-                let relative = relativeContactVelocity(first, second, firstRadius: firstRadii[index], secondRadius: secondRadii[index])
-                let speed = Vector3.dot(relative, tangent)
-                var delta = -speed / tangentMass[index]
-                let limit = material.friction * normalImpulse[index]
-                let updated = clamp(tangentImpulse[index] + delta, -limit, limit)
-                delta = updated - tangentImpulse[index]
-                tangentImpulse[index] = updated
-                applyDynamicContactImpulse(first, second, impulse: tangent * delta,
-                                           firstRadius: firstRadii[index], secondRadius: secondRadii[index],
-                                           firstInverseMass: firstInverseMass, secondInverseMass: secondInverseMass,
-                                           firstInverseInertia: firstInverseInertia, secondInverseInertia: secondInverseInertia)
+        guard dynamicBodies.count > 1 else { return }
+        for firstIndex in 0..<dynamicBodies.count {
+            for secondIndex in (firstIndex + 1)..<dynamicBodies.count {
+                correctDynamicPairPosition(dynamicBodies[firstIndex], dynamicBodies[secondIndex])
             }
+        }
+    }
+
+    private func correctPlanePosition(_ entry: DynamicBodyEntry, normal: Vector3, offset: Float) {
+        guard normal.length() > 0, let contact = planeContact(for: entry, normal: normal, offset: offset) else { return }
+        entry.node.position = entry.node.position + normal * positionalCorrectionDepth(for: contact.penetration)
+    }
+
+    private func correctStaticBoxPosition(_ entry: DynamicBodyEntry, _ staticCollider: StaticColliderEntry) {
+        guard let contact = staticBoxContact(entry, staticCollider) else { return }
+        entry.node.position.y += positionalCorrectionDepth(for: contact.penetration)
+    }
+
+    private func correctDynamicPairPosition(_ a: DynamicBodyEntry, _ b: DynamicBodyEntry) {
+        guard !a.collider.isTrigger, !b.collider.isTrigger else { return }
+        let inverseMassA = inverseMass(for: a.body)
+        let inverseMassB = inverseMass(for: b.body)
+        let inverseMassSum = inverseMassA + inverseMassB
+        guard inverseMassSum > 0, let contact = dynamicPairContact(a, b) else { return }
+
+        let depth = positionalCorrectionDepth(for: contact.penetration)
+        guard depth > 0 else { return }
+
+        // contact.normal points first(A)→second(B); separate them along it, weighted by inverse mass.
+        let correction = contact.normal * (depth / inverseMassSum)
+        if inverseMassA > 0 {
+            a.node.position = a.node.position - correction * inverseMassA
+        }
+        if inverseMassB > 0 {
+            b.node.position = b.node.position + correction * inverseMassB
         }
     }
 
     private func contactVelocity(_ body: RigidBodyComponent, radius: Vector3) -> Vector3 {
         body.linearVelocity + Vector3.cross(body.angularVelocity, radius)
-    }
-
-    private func relativeContactVelocity(
-        _ first: DynamicBodyEntry,
-        _ second: DynamicBodyEntry,
-        firstRadius: Vector3,
-        secondRadius: Vector3
-    ) -> Vector3 {
-        contactVelocity(second.body, radius: secondRadius) - contactVelocity(first.body, radius: firstRadius)
-    }
-
-    private func applyContactImpulse(
-        _ entry: DynamicBodyEntry,
-        impulse: Vector3,
-        radius: Vector3,
-        inverseMass: Float,
-        inverseInertia: simd_float3x3
-    ) {
-        if inverseMass > 0 {
-            entry.body.linearVelocity = entry.body.linearVelocity + impulse * inverseMass
-        }
-        let angular = inverseInertia * simd3(Vector3.cross(radius, impulse))
-        entry.body.angularVelocity = entry.body.angularVelocity + vector3(angular)
-    }
-
-    private func applyDynamicContactImpulse(
-        _ first: DynamicBodyEntry,
-        _ second: DynamicBodyEntry,
-        impulse: Vector3,
-        firstRadius: Vector3,
-        secondRadius: Vector3,
-        firstInverseMass: Float,
-        secondInverseMass: Float,
-        firstInverseInertia: simd_float3x3,
-        secondInverseInertia: simd_float3x3
-    ) {
-        if firstInverseMass > 0 {
-            first.body.linearVelocity = first.body.linearVelocity - impulse * firstInverseMass
-        }
-        if secondInverseMass > 0 {
-            second.body.linearVelocity = second.body.linearVelocity + impulse * secondInverseMass
-        }
-        first.body.angularVelocity = first.body.angularVelocity
-            - vector3(firstInverseInertia * simd3(Vector3.cross(firstRadius, impulse)))
-        second.body.angularVelocity = second.body.angularVelocity
-            + vector3(secondInverseInertia * simd3(Vector3.cross(secondRadius, impulse)))
     }
 
     /// World-space inverse inertia tensor `R · I⁻¹_local · Rᵀ`. For the isotropic shapes used today
@@ -960,11 +768,19 @@ public final class PhysicsWorld {
         let contactPlane = midpoint(firstSupport, secondSupport)
         var points: [Vector3] = []
 
-        for vertex in first.vertices where second.contains(vertex, tolerance: 0.001) {
+        // Adaptive tolerance mirrors the box-plane path: a tight tolerance while the faces are not yet
+        // flush keeps the manifold to the deepest edge (so the body keeps settling rather than being
+        // parked tilted), and a wider tolerance once both faces are aligned gives a stable full-face
+        // manifold that does not flicker frame to frame (which would otherwise jitter a resting stack).
+        let aligned = isBoxAlignedWithSupport(frame: first, normal: normal)
+            && isBoxAlignedWithSupport(frame: second, normal: normal)
+        let tolerance = aligned ? settings.stableRestingContactTolerance : settings.activeContactTolerance
+
+        for vertex in first.vertices where second.contains(vertex, tolerance: tolerance) {
             points.append(project(vertex, ontoPlaneNormal: normal, planeOffset: contactPlane))
         }
 
-        for vertex in second.vertices where first.contains(vertex, tolerance: 0.001) {
+        for vertex in second.vertices where first.contains(vertex, tolerance: tolerance) {
             points.append(project(vertex, ontoPlaneNormal: normal, planeOffset: contactPlane))
         }
 
@@ -1176,21 +992,6 @@ public final class PhysicsWorld {
         return point
     }
 
-    private func effectiveMassDenominator(
-        inverseMass: Float,
-        inverseInertia: Vector3,
-        radius: Vector3,
-        normal: Vector3
-    ) -> Float {
-        inverseMass + angularEffectiveMass(inverseInertia: inverseInertia, radius: radius, normal: normal)
-    }
-
-    private func angularEffectiveMass(inverseInertia: Vector3, radius: Vector3, normal: Vector3) -> Float {
-        let angularAxis = Vector3.cross(radius, normal)
-        let angularVelocityChange = componentMultiply(angularAxis, inverseInertia)
-        return Vector3.dot(Vector3.cross(angularVelocityChange, radius), normal)
-    }
-
     private func minimumPenetrationContact(delta: Vector3, overlap: Vector3) -> (normal: Vector3, penetration: Float) {
         var normal = Vector3(delta.x >= 0 ? 1 : -1, 0, 0)
         var penetration = overlap.x
@@ -1241,6 +1042,39 @@ private struct DynamicBodyEntry {
 private struct StaticColliderEntry {
     let node: Node
     let collider: ColliderComponent
+}
+
+/// A persistent (within a step) contact between dynamic body `a` and either a static support
+/// (`b == nil`) or another dynamic body `b`. `normal` points toward `a` — the direction a positive
+/// impulse pushes `a` out of the contact.
+@MainActor
+private struct ContactConstraint {
+    let a: DynamicBodyEntry
+    let b: DynamicBodyEntry?
+    let normal: Vector3
+    let friction: Float
+    let aInverseMass: Float
+    let bInverseMass: Float
+    let aInverseInertia: simd_float3x3
+    let bInverseInertia: simd_float3x3
+    var points: [ContactPointState]
+    let eventOtherNode: Node?
+    let eventPoint: Vector3
+    let eventPenetration: Float
+}
+
+/// Per-contact-point solver state: cached radii/effective masses plus the accumulated impulses that
+/// carry across solver iterations.
+private struct ContactPointState {
+    let point: Vector3
+    let radiusA: Vector3
+    let radiusB: Vector3
+    let normalMass: Float
+    let tangent: Vector3
+    let tangentMass: Float
+    let restitutionBias: Float
+    var normalImpulse: Float = 0
+    var tangentImpulse: Float = 0
 }
 
 private struct BoxFrame {
@@ -1350,10 +1184,6 @@ private func clamped(_ value: Vector3, maximumLength: Float) -> Vector3 {
     let length = value.length()
     guard length > maximumLength, length > 0 else { return value }
     return value * (maximumLength / length)
-}
-
-private func componentMultiply(_ lhs: Vector3, _ rhs: Vector3) -> Vector3 {
-    Vector3(lhs.x * rhs.x, lhs.y * rhs.y, lhs.z * rhs.z)
 }
 
 private func midpoint(_ first: Float, _ second: Float) -> Float {

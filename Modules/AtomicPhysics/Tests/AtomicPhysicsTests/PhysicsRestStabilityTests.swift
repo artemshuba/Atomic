@@ -151,6 +151,49 @@ final class PhysicsRestStabilityTests: XCTestCase {
         XCTAssertGreaterThan(upperNode.position.y, lowerNode.position.y, "stack should stay stacked")
     }
 
+    /// A box placed offset, yawed, and slightly tilted on another (as when dropped onto a pile in the
+    /// editor) must settle, sleep, and then not slide. Regression for the slow box-on-box creep:
+    /// before the accumulated-impulse solver the supported body kept a small residual velocity and
+    /// crept along the contact instead of converging to rest.
+    @MainActor
+    func testPlacedBoxSettlesAndDoesNotSlide() {
+        let scene = Scene()
+        let floor = Node(name: "Floor")
+        floor.addComponent(ColliderComponent(
+            shape: .plane(),
+            material: PhysicsMaterial(friction: 0.8, restitution: 0)
+        ))
+        scene.root.addChild(floor)
+
+        func makeBox(_ name: String, position: Vector3, rotation: Vector3) -> (Node, RigidBodyComponent) {
+            let node = Node(name: name)
+            node.position = position
+            node.rotation = rotation
+            let body = RigidBodyComponent(mass: 1.2, linearDamping: 0.03, angularDamping: 0.02)
+            node.addComponent(body)
+            node.addComponent(ColliderComponent(
+                shape: .box(size: Vector3(1, 1, 1)),
+                material: PhysicsMaterial(friction: 0.7, restitution: 0)
+            ))
+            scene.root.addChild(node)
+            return (node, body)
+        }
+
+        _ = makeBox("Lower", position: Vector3(0, 0.5, 0), rotation: .zero)
+        let (upperNode, upperBody) = makeBox(
+            "Upper", position: Vector3(0.25, 1.5, 0), rotation: Vector3(0.0025, 0.035, 0.0018)
+        )
+
+        let world = PhysicsWorld()
+        step(world, scene: scene, frames: 300)
+        XCTAssertTrue(upperBody.isSleeping, "placed box should settle and sleep")
+
+        let settledPosition = upperNode.position
+        step(world, scene: scene, frames: 600)
+        let slide = (upperNode.position - settledPosition).length()
+        XCTAssertEqual(slide, 0, accuracy: 1e-4, "a settled box must not slide, but moved \(slide)")
+    }
+
     // MARK: - Helpers
 
     @MainActor
