@@ -3,7 +3,7 @@ import AtomicBase
 
 /// Tuning values for the reference physics world.
 public struct PhysicsWorldSettings: Sendable, Equatable {
-    /// Vertical speed below which a resting contact is clamped to zero instead of bouncing forever.
+    /// Contact normal speed below which a resting contact is clamped instead of bouncing forever.
     public var restingVelocityThreshold: Float
 
     public init(restingVelocityThreshold: Float = 0.08) {
@@ -86,10 +86,17 @@ public final class PhysicsWorld {
             return
         }
 
-        entry.body.integrateVelocity(gravity: gravity, deltaTime: deltaTime)
+        entry.body.integrateVelocity(
+            gravity: gravity,
+            inverseInertia: inverseInertia(for: entry.body, collider: entry.collider),
+            deltaTime: deltaTime
+        )
         let dampingFactor = max(0, 1 - entry.body.linearDamping * deltaTime)
+        let angularDampingFactor = max(0, 1 - entry.body.angularDamping * deltaTime)
         entry.body.linearVelocity = entry.body.linearVelocity * dampingFactor
+        entry.body.angularVelocity = entry.body.angularVelocity * angularDampingFactor
         entry.node.position = entry.node.position + entry.body.linearVelocity * deltaTime
+        entry.node.rotation = entry.node.rotation + entry.body.angularVelocity * deltaTime
     }
 
     private func resolve(_ entry: DynamicBodyEntry, against staticColliders: [StaticColliderEntry]) {
@@ -122,13 +129,19 @@ public final class PhysicsWorld {
         guard signedDistance < 0 else { return }
 
         let penetration = -signedDistance
+        let contactPoint = bodyCenter - normal * supportRadius
         entry.node.position = entry.node.position + normal * penetration
-        applyBounce(to: entry.body, normal: normal, material: entry.collider.material)
+        applyStaticImpulse(
+            to: entry,
+            normal: normal,
+            contactPoint: contactPoint,
+            material: entry.collider.material
+        )
 
         contactEvents.append(PhysicsContactEvent(
             bodyNodeID: ObjectIdentifier(entry.node),
             otherNodeID: ObjectIdentifier(otherNode),
-            point: bodyCenter - normal * supportRadius,
+            point: contactPoint,
             normal: normal,
             penetrationDepth: penetration
         ))
@@ -153,12 +166,22 @@ public final class PhysicsWorld {
         let penetration = staticTop - dynamicBottom
         entry.node.position.y += penetration
         let normal = Vector3(0, 1, 0)
-        applyBounce(to: entry.body, normal: normal, material: combinedMaterial(entry.collider, staticCollider.collider))
+        let contactPoint = Vector3(
+            clamp(dynamicCenter.x, staticCenter.x - staticHalf.x, staticCenter.x + staticHalf.x),
+            staticTop,
+            clamp(dynamicCenter.z, staticCenter.z - staticHalf.z, staticCenter.z + staticHalf.z)
+        )
+        applyStaticImpulse(
+            to: entry,
+            normal: normal,
+            contactPoint: contactPoint,
+            material: combinedMaterial(entry.collider, staticCollider.collider)
+        )
 
         contactEvents.append(PhysicsContactEvent(
             bodyNodeID: ObjectIdentifier(entry.node),
             otherNodeID: ObjectIdentifier(staticCollider.node),
-            point: Vector3(dynamicCenter.x, staticTop, dynamicCenter.z),
+            point: contactPoint,
             normal: normal,
             penetrationDepth: penetration
         ))
@@ -197,6 +220,13 @@ public final class PhysicsWorld {
         guard overlap.x > 0, overlap.y > 0, overlap.z > 0 else { return }
 
         let contact = minimumPenetrationContact(delta: delta, overlap: overlap)
+        let contactPoint = contactPointBetweenAABBs(
+            firstCenter: firstCenter,
+            firstHalf: firstHalf,
+            secondCenter: secondCenter,
+            secondHalf: secondHalf,
+            normal: contact.normal
+        )
         let correction = contact.normal * (contact.penetration / inverseMassSum)
         if firstInverseMass > 0 {
             first.node.position = first.node.position - correction * firstInverseMass
@@ -206,9 +236,10 @@ public final class PhysicsWorld {
         }
 
         applyImpulse(
-            first.body,
-            second.body,
+            first,
+            second,
             normal: contact.normal,
+            contactPoint: contactPoint,
             material: combinedMaterial(first.collider, second.collider),
             firstInverseMass: firstInverseMass,
             secondInverseMass: secondInverseMass
@@ -217,48 +248,84 @@ public final class PhysicsWorld {
         contactEvents.append(PhysicsContactEvent(
             bodyNodeID: ObjectIdentifier(first.node),
             otherNodeID: ObjectIdentifier(second.node),
-            point: firstCenter + contact.normal * supportRadiusAlongNormal(first.collider.shape, normal: contact.normal),
+            point: contactPoint,
             normal: -contact.normal,
             penetrationDepth: contact.penetration
         ))
     }
 
-    private func applyBounce(to body: RigidBodyComponent, normal: Vector3, material: PhysicsMaterial) {
-        let normalSpeed = Vector3.dot(body.linearVelocity, normal)
+    private func applyStaticImpulse(
+        to entry: DynamicBodyEntry,
+        normal: Vector3,
+        contactPoint: Vector3,
+        material: PhysicsMaterial
+    ) {
+        let inverseMass = inverseMass(for: entry.body)
+        let inverseInertia = inverseInertia(for: entry.body, collider: entry.collider)
+        let bodyCenter = entry.node.position + entry.collider.center
+        let radius = contactPoint - bodyCenter
+        let denominator = effectiveMassDenominator(
+            inverseMass: inverseMass,
+            inverseInertia: inverseInertia,
+            radius: radius,
+            normal: normal
+        )
+        guard denominator > 0.000001 else { return }
+
+        let contactVelocity = entry.body.linearVelocity + Vector3.cross(entry.body.angularVelocity, radius)
+        let normalSpeed = Vector3.dot(contactVelocity, normal)
         guard normalSpeed < 0 else { return }
 
-        if abs(normalSpeed) <= settings.restingVelocityThreshold {
-            body.linearVelocity = body.linearVelocity - normal * normalSpeed
-        } else {
-            body.linearVelocity = body.linearVelocity - normal * ((1 + material.restitution) * normalSpeed)
+        let restitution = abs(normalSpeed) <= settings.restingVelocityThreshold ? 0 : material.restitution
+        let impulseMagnitude = -((1 + restitution) * normalSpeed) / denominator
+        let impulse = normal * impulseMagnitude
+
+        if inverseMass > 0 {
+            entry.body.linearVelocity = entry.body.linearVelocity + impulse * inverseMass
         }
+        entry.body.angularVelocity = entry.body.angularVelocity
+            + componentMultiply(Vector3.cross(radius, impulse), inverseInertia)
     }
 
     private func applyImpulse(
-        _ first: RigidBodyComponent,
-        _ second: RigidBodyComponent,
+        _ first: DynamicBodyEntry,
+        _ second: DynamicBodyEntry,
         normal: Vector3,
+        contactPoint: Vector3,
         material: PhysicsMaterial,
         firstInverseMass: Float,
         secondInverseMass: Float
     ) {
-        let inverseMassSum = firstInverseMass + secondInverseMass
-        guard inverseMassSum > 0 else { return }
+        let firstInverseInertia = inverseInertia(for: first.body, collider: first.collider)
+        let secondInverseInertia = inverseInertia(for: second.body, collider: second.collider)
+        let firstRadius = contactPoint - (first.node.position + first.collider.center)
+        let secondRadius = contactPoint - (second.node.position + second.collider.center)
+        let denominator = firstInverseMass
+            + secondInverseMass
+            + angularEffectiveMass(inverseInertia: firstInverseInertia, radius: firstRadius, normal: normal)
+            + angularEffectiveMass(inverseInertia: secondInverseInertia, radius: secondRadius, normal: normal)
+        guard denominator > 0.000001 else { return }
 
-        let relativeVelocity = second.linearVelocity - first.linearVelocity
+        let firstContactVelocity = first.body.linearVelocity + Vector3.cross(first.body.angularVelocity, firstRadius)
+        let secondContactVelocity = second.body.linearVelocity + Vector3.cross(second.body.angularVelocity, secondRadius)
+        let relativeVelocity = secondContactVelocity - firstContactVelocity
         let normalSpeed = Vector3.dot(relativeVelocity, normal)
         guard normalSpeed < 0 else { return }
 
         let restitution = abs(normalSpeed) <= settings.restingVelocityThreshold ? 0 : material.restitution
-        let impulseMagnitude = -((1 + restitution) * normalSpeed) / inverseMassSum
+        let impulseMagnitude = -((1 + restitution) * normalSpeed) / denominator
         let impulse = normal * impulseMagnitude
 
         if firstInverseMass > 0 {
-            first.linearVelocity = first.linearVelocity - impulse * firstInverseMass
+            first.body.linearVelocity = first.body.linearVelocity - impulse * firstInverseMass
         }
         if secondInverseMass > 0 {
-            second.linearVelocity = second.linearVelocity + impulse * secondInverseMass
+            second.body.linearVelocity = second.body.linearVelocity + impulse * secondInverseMass
         }
+        first.body.angularVelocity = first.body.angularVelocity
+            - componentMultiply(Vector3.cross(firstRadius, impulse), firstInverseInertia)
+        second.body.angularVelocity = second.body.angularVelocity
+            + componentMultiply(Vector3.cross(secondRadius, impulse), secondInverseInertia)
     }
 
     private func combinedMaterial(_ first: ColliderComponent, _ second: ColliderComponent) -> PhysicsMaterial {
@@ -301,8 +368,79 @@ public final class PhysicsWorld {
         return 1 / max(body.mass, 0.0001)
     }
 
+    private func inverseInertia(for body: RigidBodyComponent, collider: ColliderComponent) -> Vector3 {
+        guard body.bodyType == .dynamic, body.isSimulationEnabled, !body.isManualTransformActive else {
+            return .zero
+        }
+
+        let mass = max(body.mass, 0.0001)
+        switch collider.shape {
+        case let .box(size):
+            let safeSize = absVector(size)
+            let xSquared = safeSize.x * safeSize.x
+            let ySquared = safeSize.y * safeSize.y
+            let zSquared = safeSize.z * safeSize.z
+            return Vector3(
+                safeInverse(mass * (ySquared + zSquared) / 12),
+                safeInverse(mass * (xSquared + zSquared) / 12),
+                safeInverse(mass * (xSquared + ySquared) / 12)
+            )
+        case let .sphere(radius):
+            let safeRadius = max(0, radius)
+            let moment = 0.4 * mass * safeRadius * safeRadius
+            let inverseMoment = safeInverse(moment)
+            return Vector3(inverseMoment, inverseMoment, inverseMoment)
+        case .plane:
+            return .zero
+        }
+    }
+
     private func hasVolume(_ halfExtents: Vector3) -> Bool {
         halfExtents.x > 0 && halfExtents.y > 0 && halfExtents.z > 0
+    }
+
+    private func contactPointBetweenAABBs(
+        firstCenter: Vector3,
+        firstHalf: Vector3,
+        secondCenter: Vector3,
+        secondHalf: Vector3,
+        normal: Vector3
+    ) -> Vector3 {
+        let firstMin = firstCenter - firstHalf
+        let firstMax = firstCenter + firstHalf
+        let secondMin = secondCenter - secondHalf
+        let secondMax = secondCenter + secondHalf
+
+        var point = Vector3(
+            midpoint(max(firstMin.x, secondMin.x), min(firstMax.x, secondMax.x)),
+            midpoint(max(firstMin.y, secondMin.y), min(firstMax.y, secondMax.y)),
+            midpoint(max(firstMin.z, secondMin.z), min(firstMax.z, secondMax.z))
+        )
+
+        if abs(normal.x) > 0 {
+            point.x = firstCenter.x + normal.x * firstHalf.x
+        } else if abs(normal.y) > 0 {
+            point.y = firstCenter.y + normal.y * firstHalf.y
+        } else if abs(normal.z) > 0 {
+            point.z = firstCenter.z + normal.z * firstHalf.z
+        }
+
+        return point
+    }
+
+    private func effectiveMassDenominator(
+        inverseMass: Float,
+        inverseInertia: Vector3,
+        radius: Vector3,
+        normal: Vector3
+    ) -> Float {
+        inverseMass + angularEffectiveMass(inverseInertia: inverseInertia, radius: radius, normal: normal)
+    }
+
+    private func angularEffectiveMass(inverseInertia: Vector3, radius: Vector3, normal: Vector3) -> Float {
+        let angularAxis = Vector3.cross(radius, normal)
+        let angularVelocityChange = componentMultiply(angularAxis, inverseInertia)
+        return Vector3.dot(Vector3.cross(angularVelocityChange, radius), normal)
     }
 
     private func minimumPenetrationContact(delta: Vector3, overlap: Vector3) -> (normal: Vector3, penetration: Float) {
@@ -359,4 +497,21 @@ private struct StaticColliderEntry {
 
 private func absVector(_ value: Vector3) -> Vector3 {
     Vector3(abs(value.x), abs(value.y), abs(value.z))
+}
+
+private func clamp(_ value: Float, _ lowerBound: Float, _ upperBound: Float) -> Float {
+    min(max(value, lowerBound), upperBound)
+}
+
+private func componentMultiply(_ lhs: Vector3, _ rhs: Vector3) -> Vector3 {
+    Vector3(lhs.x * rhs.x, lhs.y * rhs.y, lhs.z * rhs.z)
+}
+
+private func midpoint(_ first: Float, _ second: Float) -> Float {
+    (first + second) * 0.5
+}
+
+private func safeInverse(_ value: Float) -> Float {
+    guard value.isFinite, abs(value) > 0.000001 else { return 0 }
+    return 1 / value
 }

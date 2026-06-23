@@ -98,9 +98,15 @@ public final class RigidBodyComponent: Component {
     }
     /// Linear velocity in scene units per second.
     public var linearVelocity: Vector3
+    /// Angular velocity in radians per second applied to the node's Euler rotation components.
+    public var angularVelocity: Vector3
     /// Linear damping coefficient applied each fixed step.
     public var linearDamping: Float {
         didSet { linearDamping = max(0, linearDamping) }
+    }
+    /// Angular damping coefficient applied each fixed step.
+    public var angularDamping: Float {
+        didSet { angularDamping = max(0, angularDamping) }
     }
     /// Multiplier for the world's gravity.
     public var gravityScale: Float
@@ -110,20 +116,26 @@ public final class RigidBodyComponent: Component {
     public private(set) var isManualTransformActive = false
 
     private var accumulatedForce: Vector3 = .zero
+    private var accumulatedTorque: Vector3 = .zero
     private var accumulatedImpulse: Vector3 = .zero
+    private var accumulatedAngularImpulse: Vector3 = .zero
 
     public init(
         bodyType: RigidBodyType = .dynamic,
         mass: Float = 1,
         linearVelocity: Vector3 = .zero,
+        angularVelocity: Vector3 = .zero,
         linearDamping: Float = 0.02,
+        angularDamping: Float = 0.02,
         gravityScale: Float = 1,
         isSimulationEnabled: Bool = true
     ) {
         self.bodyType = bodyType
         self.mass = max(0.0001, mass)
         self.linearVelocity = linearVelocity
+        self.angularVelocity = angularVelocity
         self.linearDamping = max(0, linearDamping)
+        self.angularDamping = max(0, angularDamping)
         self.gravityScale = gravityScale
         self.isSimulationEnabled = isSimulationEnabled
     }
@@ -133,9 +145,19 @@ public final class RigidBodyComponent: Component {
         accumulatedForce = accumulatedForce + force
     }
 
+    /// Adds a continuous torque for the next fixed step.
+    public func addTorque(_ torque: Vector3) {
+        accumulatedTorque = accumulatedTorque + torque
+    }
+
     /// Adds an instantaneous impulse for the next fixed step.
     public func applyImpulse(_ impulse: Vector3) {
         accumulatedImpulse = accumulatedImpulse + impulse
+    }
+
+    /// Adds an instantaneous angular impulse for the next fixed step.
+    public func applyAngularImpulse(_ impulse: Vector3) {
+        accumulatedAngularImpulse = accumulatedAngularImpulse + impulse
     }
 
     /// Gives host/editor transform editing priority over solver integration.
@@ -166,16 +188,28 @@ public final class RigidBodyComponent: Component {
         }
     }
 
-    func integrateVelocity(gravity: Vector3, deltaTime: Float) {
+    func integrateVelocity(gravity: Vector3, inverseInertia: Vector3, deltaTime: Float) {
         let acceleration = gravity * gravityScale + accumulatedForce / mass
         linearVelocity = linearVelocity + acceleration * deltaTime + accumulatedImpulse / mass
+        angularVelocity = angularVelocity
+            + componentMultiply(accumulatedTorque, inverseInertia) * deltaTime
+            + componentMultiply(accumulatedAngularImpulse, inverseInertia)
         accumulatedForce = .zero
+        accumulatedTorque = .zero
         accumulatedImpulse = .zero
+        accumulatedAngularImpulse = .zero
     }
 
     private func resetTransientMotion() {
         linearVelocity = .zero
+        angularVelocity = .zero
         accumulatedForce = .zero
+        accumulatedTorque = .zero
         accumulatedImpulse = .zero
+        accumulatedAngularImpulse = .zero
     }
+}
+
+private func componentMultiply(_ lhs: Vector3, _ rhs: Vector3) -> Vector3 {
+    Vector3(lhs.x * rhs.x, lhs.y * rhs.y, lhs.z * rhs.z)
 }

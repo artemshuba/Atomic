@@ -20,6 +20,27 @@ final class AtomicPhysicsTests: XCTestCase {
     }
 
     @MainActor
+    func testAngularVelocityRotatesBody() {
+        let scene = Scene()
+        let node = Node(name: "Body")
+        let body = RigidBodyComponent(
+            angularVelocity: Vector3(0.25, 0.5, 1),
+            linearDamping: 0,
+            angularDamping: 0
+        )
+        node.addComponent(body)
+        node.addComponent(ColliderComponent(shape: .box(size: Vector3(1, 1, 1))))
+        scene.root.addChild(node)
+
+        let world = PhysicsWorld(gravity: .zero)
+        world.step(scene: scene, context: SceneUpdateContext(deltaTime: 0.5, simulationTime: 0, frameIndex: 0))
+
+        XCTAssertEqual(node.rotation.x, 0.125, accuracy: 0.001)
+        XCTAssertEqual(node.rotation.y, 0.25, accuracy: 0.001)
+        XCTAssertEqual(node.rotation.z, 0.5, accuracy: 0.001)
+    }
+
+    @MainActor
     func testDynamicBoxStopsOnStaticPlane() {
         let scene = Scene()
         let floor = Node(name: "Floor")
@@ -43,6 +64,38 @@ final class AtomicPhysicsTests: XCTestCase {
         XCTAssertEqual(body.linearVelocity.y, 0, accuracy: 0.001)
         XCTAssertEqual(world.contactEvents.count, 1)
         XCTAssertEqual(world.contactEvents.first?.normal, Vector3(0, 1, 0))
+    }
+
+    @MainActor
+    func testOffCenterStaticBoxContactAddsAngularVelocity() {
+        let scene = Scene()
+        let platform = Node(name: "Platform")
+        platform.addComponent(ColliderComponent(
+            shape: .box(size: Vector3(1, 1, 1)),
+            material: PhysicsMaterial(restitution: 0)
+        ))
+        scene.root.addChild(platform)
+
+        let box = Node(name: "Box")
+        box.position = Vector3(0.75, 0.8, 0)
+        let body = RigidBodyComponent(
+            linearVelocity: Vector3(0, -1, 0),
+            linearDamping: 0,
+            angularDamping: 0
+        )
+        box.addComponent(body)
+        box.addComponent(ColliderComponent(
+            shape: .box(size: Vector3(1, 1, 1)),
+            material: PhysicsMaterial(restitution: 0)
+        ))
+        scene.root.addChild(box)
+
+        let world = PhysicsWorld(gravity: .zero)
+        world.step(scene: scene, context: SceneUpdateContext(deltaTime: 0, simulationTime: 0, frameIndex: 0))
+
+        XCTAssertEqual(box.position.y, 1, accuracy: 0.001)
+        XCTAssertLessThan(body.angularVelocity.z, -0.01)
+        XCTAssertEqual(world.contactEvents.first?.point, Vector3(0.5, 0.5, 0))
     }
 
     @MainActor
