@@ -223,6 +223,58 @@ final class MetalShadowPass {
         }
     }
 
+    func render(
+        snapshot: RenderFrameSnapshot,
+        shadowFrame: MetalShadowFrame,
+        settings: RendererShadowSettings,
+        commandBuffer: MTLCommandBuffer,
+        resourceCache: MetalResourceCache,
+        stats: inout RendererStats
+    ) {
+        guard let pipeline,
+              let depthState,
+              let depthTexture
+        else { return }
+
+        // One depth-only pass per cascade, each rendering the frozen caster snapshot into its array slice.
+        for (cascade, cascadeViewProjection) in shadowFrame.cascadeViewProjections.enumerated() {
+            guard cascade < depthTexture.arrayLength else { break }
+
+            let descriptor = MTLRenderPassDescriptor()
+            descriptor.depthAttachment.texture = depthTexture
+            descriptor.depthAttachment.slice = cascade
+            descriptor.depthAttachment.loadAction = .clear
+            descriptor.depthAttachment.storeAction = .store
+            descriptor.depthAttachment.clearDepth = 1.0
+
+            guard let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: descriptor) else { continue }
+            encoder.setRenderPipelineState(pipeline)
+            encoder.setDepthStencilState(depthState)
+            encoder.setFrontFacing(.counterClockwise)
+            // Two-sided casting (no culling): thin geometry can detach shadows when only one face
+            // casts. Acne is controlled by the depth/normal bias instead, kept small so it doesn't
+            // leak light at concave joints.
+            encoder.setCullMode(.none)
+            encoder.setViewport(MTLViewport(
+                originX: 0,
+                originY: 0,
+                width: Double(settings.mapSize),
+                height: Double(settings.mapSize),
+                znear: 0,
+                zfar: 1
+            ))
+
+            var cascadeVP = cascadeViewProjection.metalSIMD
+            encoder.setVertexBytes(&cascadeVP, length: MemoryLayout<simd_float4x4>.stride, index: 1)
+
+            for item in snapshot.shadowItems where castsShadow(item) {
+                drawShadowMesh(item: item, encoder: encoder, resourceCache: resourceCache, stats: &stats)
+            }
+
+            encoder.endEncoding()
+        }
+    }
+
     private func transformPoint(_ point: Vector3, by matrix: Matrix4x4) -> Vector3 {
         let p = matrix * Vector4(point.x, point.y, point.z, 1)
         return Vector3(p.x, p.y, p.z)
@@ -250,6 +302,37 @@ final class MetalShadowPass {
         encoder.setVertexBytes(&drawUniforms, length: MemoryLayout<GPUDrawUniforms>.stride, index: 2)
 
         guard let buffers = resourceCache.buffers(for: mesh, stats: &stats) else { return }
+        encoder.setVertexBuffer(buffers.vertexBuffer, offset: 0, index: 0)
+
+        if let indexBuffer = buffers.indexBuffer {
+            encoder.drawIndexedPrimitives(
+                type: .triangle,
+                indexCount: buffers.indexCount,
+                indexType: .uint32,
+                indexBuffer: indexBuffer,
+                indexBufferOffset: 0
+            )
+        } else {
+            encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: buffers.vertexCount)
+        }
+    }
+
+    private func drawShadowMesh(
+        item: RasterRenderItemSnapshot,
+        encoder: MTLRenderCommandEncoder,
+        resourceCache: MetalResourceCache,
+        stats: inout RendererStats
+    ) {
+        guard item.vertexCount > 0 else { return }
+
+        encoder.setCullMode(.none) // Two-sided: thin walls would peter-pan under front-face culling.
+        var drawUniforms = GPUDrawUniforms(
+            model: item.worldMatrix.metalSIMD,
+            normalMatrix: item.normalMatrix
+        )
+        encoder.setVertexBytes(&drawUniforms, length: MemoryLayout<GPUDrawUniforms>.stride, index: 2)
+
+        guard let buffers = resourceCache.cachedBuffers(for: item.mesh, stats: &stats) else { return }
         encoder.setVertexBuffer(buffers.vertexBuffer, offset: 0, index: 0)
 
         if let indexBuffer = buffers.indexBuffer {

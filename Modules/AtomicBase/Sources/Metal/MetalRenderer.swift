@@ -608,6 +608,19 @@ public final class MetalRenderer: @MainActor Renderer {
         }
     }
 
+    private func prepareShadowFrameSnapshotMeshResources(
+        submission: SceneRenderSubmission,
+        snapshot: RenderFrameSnapshot,
+        stats: inout RendererStats
+    ) {
+        guard !submission.shadowItems.isEmpty, !snapshot.shadowItems.isEmpty else { return }
+
+        for (item, snapshotItem) in zip(submission.shadowItems, snapshot.shadowItems) {
+            guard !item.mesh.vertices.isEmpty, snapshotItem.vertexCount > 0 else { continue }
+            _ = resourceCache.buffers(for: item.mesh, stats: &stats)
+        }
+    }
+
     public func render(scene: Scene) {
         render(scene: scene, cameraOverride: nil)
     }
@@ -1399,8 +1412,9 @@ public final class MetalRenderer: @MainActor Renderer {
                               commandBuffer: commandBuffer, resourceCache: resourceCache, stats: &stats)
 
         if shadowFrame.isEnabled && shadowSettings.isEnabled {
+            prepareShadowFrameSnapshotMeshResources(submission: submission, snapshot: snapshot, stats: &stats)
             shadowPass.render(
-                submission: submission,
+                snapshot: snapshot,
                 shadowFrame: shadowFrame,
                 settings: shadowSettings,
                 commandBuffer: commandBuffer,
