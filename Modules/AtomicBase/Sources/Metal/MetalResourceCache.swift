@@ -113,6 +113,15 @@ final class MetalResourceCache {
         return buffers
     }
 
+    func cachedBuffers(for key: RenderMeshResourceKey, stats: inout RendererStats) -> GPUMeshBuffers? {
+        guard let cached = meshBufferCache[key.meshID], cached.contentVersion == key.contentVersion else {
+            stats.meshCacheMissCount += 1
+            return nil
+        }
+        stats.meshCacheHitCount += 1
+        return cached
+    }
+
     func pruneMeshBufferCache(retaining activeMeshIDs: Set<UUID>) {
         let staleIDs = meshBufferCacheIndex.prune(retaining: activeMeshIDs)
         for id in staleIDs {

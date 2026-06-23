@@ -28,6 +28,21 @@ final class MetalMaterialBinder {
         }
     }
 
+    func bind(_ material: RasterMaterialSnapshot, encoder: MTLRenderCommandEncoder, stats: inout RendererStats) {
+        switch material {
+        case .basic(let material):
+            bindBasicMaterial(material, encoder: encoder)
+        case .grid(let material):
+            bindGridMaterial(material, encoder: encoder)
+        case .texture(let material):
+            bindTextureMaterial(material, encoder: encoder, stats: &stats)
+        case .portalBackdrop(let material):
+            bindPortalBackdropMaterial(material, encoder: encoder, stats: &stats)
+        case .fallback:
+            bindDefaultMaterial(encoder: encoder)
+        }
+    }
+
     static func metalCullMode(for mode: MaterialCullMode) -> MTLCullMode {
         switch mode {
         case .none:
@@ -40,44 +55,51 @@ final class MetalMaterialBinder {
     }
 
     private func bindBasicMaterial(_ material: BasicMaterial, encoder: MTLRenderCommandEncoder) {
+        bindBasicMaterial(RenderBasicMaterialSnapshot(material: material), encoder: encoder)
+    }
+
+    private func bindBasicMaterial(_ material: RenderBasicMaterialSnapshot, encoder: MTLRenderCommandEncoder) {
         var uniforms = MaterialUniforms.surface(
-            color: material.color,
-            colorEncoding: material.colorEncoding,
-            roughness: material.roughness,
-            metallic: material.metallic,
+            color: material.surface.baseColor,
+            colorEncoding: material.surface.colorEncoding,
+            roughness: material.surface.roughness,
+            metallic: material.surface.metallic,
             lightingEnabled: material.lightingEnabled,
             isEmissive: material.isEmissive,
             usesVertexColor: material.usesVertexColor,
-            specularStrength: material.specularStrength,
-            shininess: material.shininess,
-            emissionColor: material.emissionColor,
-            emissionStrength: material.emissionStrength,
-            clearcoat: material.clearcoat,
-            clearcoatRoughness: material.clearcoatRoughness,
-            sheen: material.sheen,
-            sheenTint: material.sheenTint,
-            sheenRoughness: material.sheenRoughness,
-            anisotropy: material.anisotropy,
-            anisotropyRotation: material.anisotropyRotation,
-            transmission: material.transmission,
-            ior: material.ior,
-            thickness: material.thickness,
-            attenuationColor: material.attenuationColor,
-            attenuationDistance: material.attenuationDistance,
-            subsurface: material.subsurface,
-            subsurfaceColor: material.subsurfaceColor
+            specularStrength: material.surface.specularStrength,
+            emissionColor: material.surface.emissionColor,
+            emissionStrength: material.surface.emissionStrength,
+            clearcoat: material.surface.clearcoat,
+            clearcoatRoughness: material.surface.clearcoatRoughness,
+            sheen: material.surface.sheen,
+            sheenTint: material.surface.sheenTint,
+            sheenRoughness: material.surface.sheenRoughness,
+            anisotropy: material.surface.anisotropy,
+            anisotropyRotation: material.surface.anisotropyRotation,
+            transmission: material.surface.transmission,
+            ior: material.surface.ior,
+            thickness: material.surface.thickness,
+            attenuationColor: material.surface.attenuationColor,
+            attenuationDistance: material.surface.attenuationDistance,
+            subsurface: material.surface.subsurface,
+            subsurfaceColor: material.surface.subsurfaceColor
         )
         encoder.setFragmentBytes(&uniforms, length: MemoryLayout<MaterialUniforms>.stride, index: 0)
     }
 
     private func bindGridMaterial(_ material: GridMaterial, encoder: MTLRenderCommandEncoder) {
+        bindGridMaterial(RenderGridMaterialSnapshot(material: material), encoder: encoder)
+    }
+
+    private func bindGridMaterial(_ material: RenderGridMaterialSnapshot, encoder: MTLRenderCommandEncoder) {
         var uniforms = MaterialUniforms.surface(
-            color: material.color,
-            colorEncoding: material.colorEncoding,
-            roughness: material.roughness,
-            metallic: material.metallic,
+            color: material.surface.baseColor,
+            colorEncoding: material.surface.colorEncoding,
+            roughness: material.surface.roughness,
+            metallic: material.surface.metallic,
             lightingEnabled: material.lightingEnabled,
-            specularStrength: material.specularStrength,
+            specularStrength: material.surface.specularStrength,
             emissionColor: material.surface.emissionColor,
             emissionStrength: material.surface.emissionStrength,
             clearcoat: material.surface.clearcoat,
@@ -101,6 +123,14 @@ final class MetalMaterialBinder {
 
     private func bindTextureMaterial(
         _ material: TextureMaterial,
+        encoder: MTLRenderCommandEncoder,
+        stats: inout RendererStats
+    ) {
+        bindTextureMaterial(RenderTextureMaterialSnapshot(material: material), encoder: encoder, stats: &stats)
+    }
+
+    private func bindTextureMaterial(
+        _ material: RenderTextureMaterialSnapshot,
         encoder: MTLRenderCommandEncoder,
         stats: inout RendererStats
     ) {
@@ -146,10 +176,10 @@ final class MetalMaterialBinder {
         }
 
         var uniforms = MaterialUniforms.surface(
-            color: material.color,
-            colorEncoding: material.colorEncoding,
-            roughness: material.roughness,
-            metallic: material.metallic,
+            color: material.surface.baseColor,
+            colorEncoding: material.surface.colorEncoding,
+            roughness: material.surface.roughness,
+            metallic: material.surface.metallic,
             hasDiffuseTexture: diffuseTexture != nil,
             hasSpecularTexture: specularTexture != nil,
             hasNormalTexture: normalTexture != nil,
@@ -163,30 +193,41 @@ final class MetalMaterialBinder {
             textureFactors: material.textureFactors,
             lightingEnabled: material.lightingEnabled,
             usesVertexColor: material.usesVertexColor,
-            specularStrength: material.specularStrength,
-            shininess: material.shininess,
-            emissionColor: material.emissionColor,
-            emissionStrength: material.emissionStrength,
-            clearcoat: material.clearcoat,
-            clearcoatRoughness: material.clearcoatRoughness,
-            sheen: material.sheen,
-            sheenTint: material.sheenTint,
-            sheenRoughness: material.sheenRoughness,
-            anisotropy: material.anisotropy,
-            anisotropyRotation: material.anisotropyRotation,
-            transmission: material.transmission,
-            ior: material.ior,
-            thickness: material.thickness,
-            attenuationColor: material.attenuationColor,
-            attenuationDistance: material.attenuationDistance,
-            subsurface: material.subsurface,
-            subsurfaceColor: material.subsurfaceColor
+            specularStrength: material.surface.specularStrength,
+            emissionColor: material.surface.emissionColor,
+            emissionStrength: material.surface.emissionStrength,
+            clearcoat: material.surface.clearcoat,
+            clearcoatRoughness: material.surface.clearcoatRoughness,
+            sheen: material.surface.sheen,
+            sheenTint: material.surface.sheenTint,
+            sheenRoughness: material.surface.sheenRoughness,
+            anisotropy: material.surface.anisotropy,
+            anisotropyRotation: material.surface.anisotropyRotation,
+            transmission: material.surface.transmission,
+            ior: material.surface.ior,
+            thickness: material.surface.thickness,
+            attenuationColor: material.surface.attenuationColor,
+            attenuationDistance: material.surface.attenuationDistance,
+            subsurface: material.surface.subsurface,
+            subsurfaceColor: material.surface.subsurfaceColor
         )
         encoder.setFragmentBytes(&uniforms, length: MemoryLayout<MaterialUniforms>.stride, index: 0)
     }
 
     private func bindPortalBackdropMaterial(
         _ material: PortalBackdropMaterial,
+        encoder: MTLRenderCommandEncoder,
+        stats: inout RendererStats
+    ) {
+        bindPortalBackdropMaterial(
+            RasterPortalBackdropMaterialSnapshot(material: material),
+            encoder: encoder,
+            stats: &stats
+        )
+    }
+
+    private func bindPortalBackdropMaterial(
+        _ material: RasterPortalBackdropMaterialSnapshot,
         encoder: MTLRenderCommandEncoder,
         stats: inout RendererStats
     ) {

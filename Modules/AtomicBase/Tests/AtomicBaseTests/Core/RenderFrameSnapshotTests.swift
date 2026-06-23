@@ -53,6 +53,39 @@ final class RenderFrameSnapshotTests: XCTestCase {
         XCTAssertEqual(materialSnapshot.surface.baseColor, Vector3(0.1, 0.2, 0.3))
     }
 
+    @MainActor
+    func testRasterFrameSnapshotPreservesPortalBackdropMaterialForRasterWorker() throws {
+        let scene = Scene()
+        let cameraNode = scene.addCamera(position: Vector3(0, 0, 5), lookAt: Vector3(0, 0, 0), fov: 90, far: 20)
+        let camera = try XCTUnwrap(cameraNode.getComponent(CameraComponent.self))
+        let material = PortalBackdropMaterial(
+            layers: [
+                PortalBackdropLayer(
+                    texture: TextureReference.file(URL(fileURLWithPath: "/tmp/layer.png")),
+                    scrollVelocity: Vector2(0.1, 0.2),
+                    opacity: 0.7
+                )
+            ],
+            fallbackColor: Vector3(0.1, 0.2, 0.3),
+            colorEncoding: .linear,
+            cullMode: .none
+        )
+        scene.addMesh(name: "Portal", mesh: Primitives.quad(size: 2), material: material)
+
+        let snapshot = RenderFrameSnapshot.make(scene: scene, camera: camera)
+        let item = try XCTUnwrap(snapshot.visibleItems.first)
+
+        guard case .portalBackdrop(let materialSnapshot) = item.material else {
+            return XCTFail("Expected a raster portal backdrop snapshot")
+        }
+        XCTAssertEqual(materialSnapshot.layers.count, 1)
+        XCTAssertEqual(materialSnapshot.layers[0].scrollVelocity, Vector2(0.1, 0.2))
+        XCTAssertEqual(materialSnapshot.layers[0].opacity, 0.7, accuracy: 0.000_001)
+        XCTAssertEqual(materialSnapshot.fallbackColor, Vector3(0.1, 0.2, 0.3))
+        XCTAssertEqual(materialSnapshot.colorEncoding, .linear)
+        XCTAssertEqual(materialSnapshot.cullMode, .none)
+    }
+
     func testRasterFrameSnapshotSourceDoesNotStoreLiveSceneObjectsOrGeometryArrays() throws {
         let source = try String(contentsOf: renderFrameSnapshotSourceURL(), encoding: .utf8)
 

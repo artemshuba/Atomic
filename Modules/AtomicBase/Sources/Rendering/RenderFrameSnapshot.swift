@@ -30,7 +30,7 @@ public struct RasterRenderItemSnapshot: Sendable {
     public let normalMatrix: simd_float3x3
     public let traversalIndex: Int
     public let renderLayer: MeshRenderLayer
-    public let material: RenderMaterialSnapshot
+    public let material: RasterMaterialSnapshot
 
     @MainActor
     public init(item: RenderItem) {
@@ -43,7 +43,100 @@ public struct RasterRenderItemSnapshot: Sendable {
         self.normalMatrix = item.normalMatrix
         self.traversalIndex = item.traversalIndex
         self.renderLayer = item.renderLayer
-        self.material = RenderMaterialSnapshot(material: item.material)
+        self.material = RasterMaterialSnapshot(material: item.material)
+    }
+}
+
+/// `Sendable`, value-type snapshot of a material for live raster rendering.
+///
+/// Raster snapshots preserve material features that the realtime shader supports, including portal
+/// backdrop layers. This is intentionally separate from ``RenderMaterialSnapshot``, which is tuned
+/// for non-raster preview/RT paths and can use simpler fallbacks.
+public enum RasterMaterialSnapshot: Sendable, Equatable {
+    case basic(RenderBasicMaterialSnapshot)
+    case grid(RenderGridMaterialSnapshot)
+    case texture(RenderTextureMaterialSnapshot)
+    case portalBackdrop(RasterPortalBackdropMaterialSnapshot)
+    case fallback(cullMode: MaterialCullMode)
+
+    public var cullMode: MaterialCullMode {
+        switch self {
+        case .basic(let material):
+            return material.cullMode
+        case .grid(let material):
+            return material.cullMode
+        case .texture(let material):
+            return material.cullMode
+        case .portalBackdrop(let material):
+            return material.cullMode
+        case .fallback(let cullMode):
+            return cullMode
+        }
+    }
+
+    public var rasterTransmission: Float {
+        switch self {
+        case .basic(let material):
+            return material.surface.transmission
+        case .grid(let material):
+            return material.surface.transmission
+        case .texture(let material):
+            return material.surface.transmission
+        case .portalBackdrop, .fallback:
+            return 0
+        }
+    }
+
+    public init(material: (any Material)?) {
+        switch material {
+        case let material as BasicMaterial:
+            self = .basic(RenderBasicMaterialSnapshot(material: material))
+        case let material as GridMaterial:
+            self = .grid(RenderGridMaterialSnapshot(material: material))
+        case let material as TextureMaterial:
+            self = .texture(RenderTextureMaterialSnapshot(material: material))
+        case let material as PortalBackdropMaterial:
+            self = .portalBackdrop(RasterPortalBackdropMaterialSnapshot(material: material))
+        case .some(let material):
+            self = .fallback(cullMode: material.cullMode)
+        case nil:
+            self = .fallback(cullMode: .back)
+        }
+    }
+}
+
+/// Realtime raster value snapshot of ``PortalBackdropMaterial``.
+public struct RasterPortalBackdropMaterialSnapshot: Sendable, Equatable {
+    public let layers: [PortalBackdropLayer]
+    public let projection: PortalBackdropProjection
+    public let depthBehavior: PortalBackdropDepthBehavior
+    public let fallbackColor: Vector3
+    public let colorEncoding: ColorEncoding
+    public let cullMode: MaterialCullMode
+
+    public init(material: PortalBackdropMaterial) {
+        self.layers = Array(material.layers.prefix(PortalBackdropMaterial.maximumLayerCount))
+        self.projection = material.projection
+        self.depthBehavior = material.depthBehavior
+        self.fallbackColor = material.fallbackColor
+        self.colorEncoding = material.colorEncoding
+        self.cullMode = material.cullMode
+    }
+
+    public init(
+        layers: [PortalBackdropLayer] = [],
+        projection: PortalBackdropProjection = .cameraDirection,
+        depthBehavior: PortalBackdropDepthBehavior = .portal,
+        fallbackColor: Vector3 = Vector3(0.07, 0.08, 0.11),
+        colorEncoding: ColorEncoding = .sRGB,
+        cullMode: MaterialCullMode = .none
+    ) {
+        self.layers = Array(layers.prefix(PortalBackdropMaterial.maximumLayerCount))
+        self.projection = projection
+        self.depthBehavior = depthBehavior
+        self.fallbackColor = fallbackColor
+        self.colorEncoding = colorEncoding
+        self.cullMode = cullMode
     }
 }
 
