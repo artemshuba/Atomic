@@ -1,8 +1,12 @@
 import Foundation
 import Metal
 
-@MainActor
-final class MetalResourceCache {
+/// Renderer-owned GPU resource cache.
+///
+/// The cache is not internally synchronized. `MetalRenderer` currently mutates it from the main
+/// actor; future off-main encoding must keep all cache access serialized through the renderer's
+/// preparation/encoding pipeline.
+final class MetalResourceCache: @unchecked Sendable {
     private let device: MTLDevice
     private let textureLoader: TextureLoader
 
