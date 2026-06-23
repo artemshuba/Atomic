@@ -72,8 +72,15 @@ final class RenderFrameSnapshotTests: XCTestCase {
             viewportGrid: RendererViewportGridSettings(isEnabled: false),
             isWireframeModeEnabled: true
         )
+        let target = RenderFrameTargetSnapshot(
+            width: 640,
+            height: 360,
+            sampleCount: 4,
+            colorPixelFormatRawValue: 80,
+            depthStencilPixelFormatRawValue: 252
+        )
 
-        let snapshot = RenderFrameSnapshot.make(scene: scene, camera: camera, settings: settings)
+        let snapshot = RenderFrameSnapshot.make(scene: scene, camera: camera, settings: settings, target: target)
 
         XCTAssertEqual(snapshot.settings.debugViewMode, .roughness)
         XCTAssertEqual(snapshot.settings.exposure, 2.5, accuracy: 0.000_001)
@@ -86,6 +93,11 @@ final class RenderFrameSnapshotTests: XCTestCase {
         XCTAssertFalse(snapshot.settings.shadowSettings.isEnabled)
         XCTAssertEqual(snapshot.settings.viewportGrid?.isEnabled, false)
         XCTAssertTrue(snapshot.settings.isWireframeModeEnabled)
+        XCTAssertEqual(snapshot.target.width, 640)
+        XCTAssertEqual(snapshot.target.height, 360)
+        XCTAssertEqual(snapshot.target.sampleCount, 4)
+        XCTAssertEqual(snapshot.target.colorPixelFormatRawValue, 80)
+        XCTAssertEqual(snapshot.target.depthStencilPixelFormatRawValue, 252)
     }
 
     @MainActor

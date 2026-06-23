@@ -549,6 +549,16 @@ public final class MetalRenderer: @MainActor Renderer {
         )
     }
 
+    private func forwardRenderTargetSnapshot(drawableSize: CGSize) -> RenderFrameTargetSnapshot {
+        RenderFrameTargetSnapshot(
+            width: max(1, Int(drawableSize.width.rounded())),
+            height: max(1, Int(drawableSize.height.rounded())),
+            sampleCount: sampleCount,
+            colorPixelFormatRawValue: configuration.colorPixelFormat.rawValue,
+            depthStencilPixelFormatRawValue: MTLPixelFormat.depth32Float.rawValue
+        )
+    }
+
     private func prepareRasterFrameSnapshotMeshResources(
         submission: SceneRenderSubmission,
         culledObjectIDs: Set<UInt64>?,
@@ -658,12 +668,6 @@ public final class MetalRenderer: @MainActor Renderer {
             return
         }
 
-        let rasterSettingsSnapshot = forwardRenderSettingsSnapshot()
-        let rasterFrameSnapshot = RenderFrameSnapshot(
-            submission: submission,
-            camera: camera,
-            settings: rasterSettingsSnapshot
-        )
         let shadowFrame = shadowPass.makeFrame(from: submission, camera: camera)
 
         let drawableWaitStart = CACurrentMediaTime()
@@ -689,6 +693,12 @@ public final class MetalRenderer: @MainActor Renderer {
         }
 
         let drawableSize = view?.drawableSize ?? .zero
+        let rasterFrameSnapshot = RenderFrameSnapshot(
+            submission: submission,
+            camera: camera,
+            settings: forwardRenderSettingsSnapshot(),
+            target: forwardRenderTargetSnapshot(drawableSize: drawableSize)
+        )
         let usesHiZCullingThisFrame = usesHiZVisibilityCulling && useRenderGraph
         let hiZCullingSignature: MetalHiZVisibilityCullingSignature?
         let hiZCulledObjectIDs: Set<UInt64>?
@@ -839,8 +849,8 @@ public final class MetalRenderer: @MainActor Renderer {
 
             let graph = RenderGraph()
             let drawableResource = graph.importResource("drawable")
-            let graphWidth = max(1, Int(drawableSize.width.rounded()))
-            let graphHeight = max(1, Int(drawableSize.height.rounded()))
+            let graphWidth = rasterFrameSnapshot.target.width
+            let graphHeight = rasterFrameSnapshot.target.height
             func transientDescriptor(_ format: MTLPixelFormat, _ usage: MTLTextureUsage) -> RenderGraph.RenderGraphTextureDescriptor {
                 RenderGraph.RenderGraphTextureDescriptor(
                     width: graphWidth,

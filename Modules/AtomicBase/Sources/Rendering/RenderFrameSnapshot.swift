@@ -190,6 +190,33 @@ public struct RenderFrameSettingsSnapshot: Sendable, Equatable {
     }
 }
 
+/// Render target descriptor captured with a live raster frame.
+///
+/// This is intentionally texture-free: drawable acquisition stays on the main actor, while the
+/// worker-facing frame input records only stable values needed for sizing transient resources and
+/// selecting pipelines.
+public struct RenderFrameTargetSnapshot: Sendable, Equatable {
+    public var width: Int
+    public var height: Int
+    public var sampleCount: Int
+    public var colorPixelFormatRawValue: UInt
+    public var depthStencilPixelFormatRawValue: UInt?
+
+    public init(
+        width: Int = 1,
+        height: Int = 1,
+        sampleCount: Int = 1,
+        colorPixelFormatRawValue: UInt = 0,
+        depthStencilPixelFormatRawValue: UInt? = nil
+    ) {
+        self.width = max(1, width)
+        self.height = max(1, height)
+        self.sampleCount = max(1, sampleCount)
+        self.colorPixelFormatRawValue = colorPixelFormatRawValue
+        self.depthStencilPixelFormatRawValue = depthStencilPixelFormatRawValue
+    }
+}
+
 /// Immutable frame input for future off-main live raster command encoding.
 ///
 /// The main actor still owns scene traversal and snapshot creation. Render workers should consume
@@ -197,6 +224,7 @@ public struct RenderFrameSettingsSnapshot: Sendable, Equatable {
 public struct RenderFrameSnapshot: Sendable {
     public let camera: RenderCameraSnapshot
     public let settings: RenderFrameSettingsSnapshot
+    public let target: RenderFrameTargetSnapshot
     public let visibleItems: [RasterRenderItemSnapshot]
     public let shadowItems: [RasterRenderItemSnapshot]
     public let lights: [RenderLight]
@@ -213,10 +241,12 @@ public struct RenderFrameSnapshot: Sendable {
         submission: SceneRenderSubmission,
         camera: CameraComponent,
         volumetric: RendererVolumetricSettings = RendererVolumetricSettings(),
-        settings: RenderFrameSettingsSnapshot? = nil
+        settings: RenderFrameSettingsSnapshot? = nil,
+        target: RenderFrameTargetSnapshot = RenderFrameTargetSnapshot()
     ) {
         self.camera = RenderCameraSnapshot(camera: camera)
         self.settings = settings ?? RenderFrameSettingsSnapshot(volumetric: volumetric)
+        self.target = target
         self.visibleItems = submission.renderItems.map(RasterRenderItemSnapshot.init(item:))
         self.shadowItems = submission.shadowItems.map(RasterRenderItemSnapshot.init(item:))
         self.lights = submission.lights
@@ -235,13 +265,15 @@ public struct RenderFrameSnapshot: Sendable {
         camera: CameraComponent,
         collector: SceneRenderCollector = SceneRenderCollector(),
         volumetric: RendererVolumetricSettings = RendererVolumetricSettings(),
-        settings: RenderFrameSettingsSnapshot? = nil
+        settings: RenderFrameSettingsSnapshot? = nil,
+        target: RenderFrameTargetSnapshot = RenderFrameTargetSnapshot()
     ) -> RenderFrameSnapshot {
         RenderFrameSnapshot(
             submission: collector.collect(scene: scene, camera: camera),
             camera: camera,
             volumetric: volumetric,
-            settings: settings
+            settings: settings,
+            target: target
         )
     }
 }
