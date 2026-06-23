@@ -41,6 +41,29 @@ final class AtomicPhysicsTests: XCTestCase {
     }
 
     @MainActor
+    func testAngularVelocityIsClampedByWorldSettings() {
+        let scene = Scene()
+        let node = Node(name: "Body")
+        let body = RigidBodyComponent(
+            angularVelocity: Vector3(0, 40, 0),
+            linearDamping: 0,
+            angularDamping: 0
+        )
+        node.addComponent(body)
+        node.addComponent(ColliderComponent(shape: .box(size: Vector3(1, 1, 1))))
+        scene.root.addChild(node)
+
+        let world = PhysicsWorld(
+            gravity: .zero,
+            settings: PhysicsWorldSettings(maximumAngularSpeed: 3)
+        )
+        world.step(scene: scene, context: SceneUpdateContext(deltaTime: 0.1, simulationTime: 0, frameIndex: 0))
+
+        XCTAssertEqual(body.angularVelocity.length(), 3, accuracy: 0.001)
+        XCTAssertEqual(node.rotation.y, 0.3, accuracy: 0.001)
+    }
+
+    @MainActor
     func testDynamicBoxStopsOnStaticPlane() {
         let scene = Scene()
         let floor = Node(name: "Floor")
@@ -64,6 +87,60 @@ final class AtomicPhysicsTests: XCTestCase {
         XCTAssertEqual(body.linearVelocity.y, 0, accuracy: 0.001)
         XCTAssertEqual(world.contactEvents.count, 1)
         XCTAssertEqual(world.contactEvents.first?.normal, Vector3(0, 1, 0))
+    }
+
+    @MainActor
+    func testPlaneContactPointIsProjectedOntoPlane() {
+        let scene = Scene()
+        let floor = Node(name: "Floor")
+        floor.addComponent(ColliderComponent(shape: .plane(), material: PhysicsMaterial(restitution: 0)))
+        scene.root.addChild(floor)
+
+        let box = Node(name: "Box")
+        box.position = Vector3(0, -0.2, 0)
+        box.addComponent(RigidBodyComponent(linearVelocity: Vector3(0, -1, 0), linearDamping: 0))
+        box.addComponent(ColliderComponent(shape: .box(size: Vector3(1, 1, 1))))
+        scene.root.addChild(box)
+
+        let world = PhysicsWorld(gravity: .zero)
+        world.step(scene: scene, context: SceneUpdateContext(deltaTime: 0, simulationTime: 0, frameIndex: 0))
+
+        guard let contact = world.contactEvents.first else {
+            XCTFail("Expected a plane contact")
+            return
+        }
+        XCTAssertEqual(contact.point.y, 0, accuracy: 0.001)
+    }
+
+    @MainActor
+    func testStaticContactFrictionReducesTangentialVelocity() {
+        let scene = Scene()
+        let floor = Node(name: "Floor")
+        floor.addComponent(ColliderComponent(
+            shape: .plane(),
+            material: PhysicsMaterial(friction: 1, restitution: 0)
+        ))
+        scene.root.addChild(floor)
+
+        let box = Node(name: "Box")
+        box.position = Vector3(0, 0.49, 0)
+        let body = RigidBodyComponent(
+            linearVelocity: Vector3(3, -1, 0),
+            linearDamping: 0,
+            angularDamping: 0
+        )
+        box.addComponent(body)
+        box.addComponent(ColliderComponent(
+            shape: .box(size: Vector3(1, 1, 1)),
+            material: PhysicsMaterial(friction: 1, restitution: 0)
+        ))
+        scene.root.addChild(box)
+
+        let world = PhysicsWorld(gravity: .zero)
+        world.step(scene: scene, context: SceneUpdateContext(deltaTime: 0, simulationTime: 0, frameIndex: 0))
+
+        XCTAssertLessThan(body.linearVelocity.x, 3)
+        XCTAssertGreaterThan(body.linearVelocity.x, 0)
     }
 
     @MainActor
