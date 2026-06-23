@@ -255,6 +255,26 @@ public final class PhysicsWorld {
         let inverseMassSum = firstInverseMass + secondInverseMass
         guard inverseMassSum > 0 else { return }
 
+        if isBox(first.collider.shape), isBox(second.collider.shape) {
+            guard let contact = boxBoxContact(
+                first: first.node,
+                firstCollider: first.collider,
+                second: second.node,
+                secondCollider: second.collider
+            ) else { return }
+
+            resolveDynamicContact(
+                first,
+                second,
+                contact: contact,
+                firstInverseMass: firstInverseMass,
+                secondInverseMass: secondInverseMass,
+                inverseMassSum: inverseMassSum,
+                recordsContacts: recordsContacts
+            )
+            return
+        }
+
         let firstHalf = halfExtents(for: first.collider.shape)
         let secondHalf = halfExtents(for: second.collider.shape)
         guard hasVolume(firstHalf), hasVolume(secondHalf) else { return }
@@ -270,13 +290,36 @@ public final class PhysicsWorld {
         guard overlap.x > 0, overlap.y > 0, overlap.z > 0 else { return }
 
         let contact = minimumPenetrationContact(delta: delta, overlap: overlap)
-        let contactPoint = contactPointBetweenAABBs(
-            firstCenter: firstCenter,
-            firstHalf: firstHalf,
-            secondCenter: secondCenter,
-            secondHalf: secondHalf,
-            normal: contact.normal
+        resolveDynamicContact(
+            first,
+            second,
+            contact: BoxBoxContact(
+                normal: contact.normal,
+                penetration: contact.penetration,
+                point: contactPointBetweenAABBs(
+                    firstCenter: firstCenter,
+                    firstHalf: firstHalf,
+                    secondCenter: secondCenter,
+                    secondHalf: secondHalf,
+                    normal: contact.normal
+                )
+            ),
+            firstInverseMass: firstInverseMass,
+            secondInverseMass: secondInverseMass,
+            inverseMassSum: inverseMassSum,
+            recordsContacts: recordsContacts
         )
+    }
+
+    private func resolveDynamicContact(
+        _ first: DynamicBodyEntry,
+        _ second: DynamicBodyEntry,
+        contact: BoxBoxContact,
+        firstInverseMass: Float,
+        secondInverseMass: Float,
+        inverseMassSum: Float,
+        recordsContacts: Bool
+    ) {
         let correctionDepth = positionalCorrectionDepth(for: contact.penetration)
         if correctionDepth > 0 {
             let correction = contact.normal * (correctionDepth / inverseMassSum)
@@ -292,7 +335,7 @@ public final class PhysicsWorld {
             first,
             second,
             normal: contact.normal,
-            contactPoint: contactPoint,
+            contactPoint: contact.point,
             material: combinedMaterial(first.collider, second.collider),
             firstInverseMass: firstInverseMass,
             secondInverseMass: secondInverseMass
@@ -302,7 +345,7 @@ public final class PhysicsWorld {
             contactEvents.append(PhysicsContactEvent(
                 bodyNodeID: ObjectIdentifier(first.node),
                 otherNodeID: ObjectIdentifier(second.node),
-                point: contactPoint,
+                point: contact.point,
                 normal: -contact.normal,
                 penetrationDepth: contact.penetration
             ))
@@ -591,12 +634,87 @@ public final class PhysicsWorld {
         )
     }
 
+    private func boxBoxContact(
+        first: Node,
+        firstCollider: ColliderComponent,
+        second: Node,
+        secondCollider: ColliderComponent
+    ) -> BoxBoxContact? {
+        guard let firstFrame = boxFrame(node: first, collider: firstCollider),
+              let secondFrame = boxFrame(node: second, collider: secondCollider) else {
+            return nil
+        }
+
+        var bestNormal = Vector3.zero
+        var bestPenetration = Float.greatestFiniteMagnitude
+        let axes = boxBoxAxes(first: firstFrame, second: secondFrame)
+
+        for axis in axes {
+            guard let overlap = boxOverlap(first: firstFrame, second: secondFrame, rawAxis: axis) else {
+                return nil
+            }
+
+            if overlap.penetration < bestPenetration {
+                bestNormal = overlap.normal
+                bestPenetration = overlap.penetration
+            }
+        }
+
+        guard bestPenetration.isFinite, bestNormal.length() > 0 else { return nil }
+
+        return BoxBoxContact(
+            normal: bestNormal,
+            penetration: bestPenetration,
+            point: (firstFrame.supportPoint(along: bestNormal) + secondFrame.supportPoint(along: -bestNormal)) * 0.5
+        )
+    }
+
+    private func boxBoxAxes(first: BoxFrame, second: BoxFrame) -> [Vector3] {
+        var axes = first.axes + second.axes
+
+        for firstAxis in first.axes {
+            for secondAxis in second.axes {
+                let crossAxis = Vector3.cross(firstAxis, secondAxis)
+                if crossAxis.length() > 0.0001 {
+                    axes.append(crossAxis)
+                }
+            }
+        }
+
+        return axes
+    }
+
+    private func boxOverlap(
+        first: BoxFrame,
+        second: BoxFrame,
+        rawAxis: Vector3
+    ) -> (normal: Vector3, penetration: Float)? {
+        let axisLength = rawAxis.length()
+        guard axisLength > 0.0001 else {
+            return (Vector3.zero, Float.greatestFiniteMagnitude)
+        }
+
+        let axis = rawAxis / axisLength
+        let centerDistance = Vector3.dot(second.center - first.center, axis)
+        let penetration = first.projectedRadius(along: axis) + second.projectedRadius(along: axis) - abs(centerDistance)
+        guard penetration > 0 else { return nil }
+
+        return (centerDistance >= 0 ? axis : -axis, penetration)
+    }
+
     private func boxAxes(for node: Node) -> (x: Vector3, y: Vector3, z: Vector3) {
         (
             x: nonZeroDirection(node.worldDirection(local: Vector3(1, 0, 0)), fallback: Vector3(1, 0, 0)),
             y: nonZeroDirection(node.worldDirection(local: Vector3(0, 1, 0)), fallback: Vector3(0, 1, 0)),
             z: nonZeroDirection(node.worldDirection(local: Vector3(0, 0, 1)), fallback: Vector3(0, 0, 1))
         )
+    }
+
+    private func isBox(_ shape: CollisionShape) -> Bool {
+        if case .box = shape {
+            return true
+        }
+        return false
     }
 
     private func positionalCorrectionDepth(for penetration: Float) -> Float {
@@ -758,6 +876,10 @@ private struct BoxFrame {
     let yAxis: Vector3
     let zAxis: Vector3
 
+    var axes: [Vector3] {
+        [xAxis, yAxis, zAxis]
+    }
+
     func supportPoint(along direction: Vector3) -> Vector3 {
         center
             + supportOffset(axis: xAxis, halfExtent: halfExtents.x, direction: direction)
@@ -765,11 +887,23 @@ private struct BoxFrame {
             + supportOffset(axis: zAxis, halfExtent: halfExtents.z, direction: direction)
     }
 
+    func projectedRadius(along axis: Vector3) -> Float {
+        abs(Vector3.dot(axis, xAxis)) * halfExtents.x
+            + abs(Vector3.dot(axis, yAxis)) * halfExtents.y
+            + abs(Vector3.dot(axis, zAxis)) * halfExtents.z
+    }
+
     private func supportOffset(axis: Vector3, halfExtent: Float, direction: Vector3) -> Vector3 {
         let projection = Vector3.dot(axis, direction)
         guard abs(projection) > 0.000001 else { return .zero }
         return axis * (projection > 0 ? halfExtent : -halfExtent)
     }
+}
+
+private struct BoxBoxContact {
+    let normal: Vector3
+    let penetration: Float
+    let point: Vector3
 }
 
 private func absVector(_ value: Vector3) -> Vector3 {

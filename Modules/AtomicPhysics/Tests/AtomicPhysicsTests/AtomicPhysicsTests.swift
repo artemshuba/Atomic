@@ -248,6 +248,43 @@ final class AtomicPhysicsTests: XCTestCase {
     }
 
     @MainActor
+    func testRotatedDynamicBoxesDoNotCollideByAABBAlone() {
+        let scene = Scene()
+        let first = makeDynamicBox(name: "First", position: Vector3(0, 0, 0))
+        let second = makeDynamicBox(name: "Second", position: Vector3(0.9, 0, 0.9))
+        first.node.rotation = Vector3(0, .pi / 4, 0)
+        second.node.rotation = Vector3(0, .pi / 4, 0)
+        scene.root.addChild(first.node)
+        scene.root.addChild(second.node)
+
+        let world = PhysicsWorld(gravity: .zero)
+        world.step(scene: scene, context: SceneUpdateContext(deltaTime: 0, simulationTime: 0, frameIndex: 0))
+
+        XCTAssertTrue(world.contactEvents.isEmpty)
+        XCTAssertEqual(first.node.position, Vector3(0, 0, 0))
+        XCTAssertEqual(second.node.position, Vector3(0.9, 0, 0.9))
+    }
+
+    @MainActor
+    func testRotatedDynamicBoxesSeparateAlongOrientedAxis() {
+        let scene = Scene()
+        let first = makeDynamicBox(name: "First", position: Vector3(0, 0, 0))
+        first.node.rotation = Vector3(0, .pi / 4, 0)
+        let separationAxis = first.node.worldDirection(local: Vector3(1, 0, 0))
+        let second = makeDynamicBox(name: "Second", position: separationAxis * 0.8)
+        second.node.rotation = first.node.rotation
+        scene.root.addChild(first.node)
+        scene.root.addChild(second.node)
+
+        let world = PhysicsWorld(gravity: .zero)
+        world.step(scene: scene, context: SceneUpdateContext(deltaTime: 0, simulationTime: 0, frameIndex: 0))
+
+        let separatedDelta = second.node.position - first.node.position
+        XCTAssertEqual(Vector3.dot(separatedDelta, separationAxis), 1, accuracy: 0.001)
+        XCTAssertEqual(world.contactEvents.first?.normal, -separationAxis)
+    }
+
+    @MainActor
     func testDynamicPairAppliesCollisionImpulse() {
         let scene = Scene()
         let material = PhysicsMaterial(restitution: 1)
