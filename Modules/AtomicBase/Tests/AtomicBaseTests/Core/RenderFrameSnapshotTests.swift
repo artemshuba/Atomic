@@ -1,0 +1,81 @@
+import XCTest
+@testable import AtomicBase
+
+final class RenderFrameSnapshotTests: XCTestCase {
+    @MainActor
+    func testRasterFrameSnapshotCapturesResourceKeysWithoutGeometryCopies() throws {
+        let scene = Scene()
+        let cameraNode = scene.addCamera(position: Vector3(0, 0, 5), lookAt: Vector3(0, 0, 0), fov: 90, far: 20)
+        let camera = try XCTUnwrap(cameraNode.getComponent(CameraComponent.self))
+        let mesh = Primitives.cube()
+        let material = BasicMaterial(color: Vector3(0.2, 0.4, 0.6), roughness: 0.7)
+        scene.addMesh(name: "Raster Item", mesh: mesh, material: material)
+
+        let snapshot = RenderFrameSnapshot.make(scene: scene, camera: camera)
+
+        assertSendable(snapshot)
+        XCTAssertEqual(snapshot.visibleItems.count, 1)
+        let item = try XCTUnwrap(snapshot.visibleItems.first)
+        XCTAssertEqual(item.nodeName, "Raster Item")
+        XCTAssertEqual(item.mesh.meshID, mesh.id)
+        XCTAssertEqual(item.mesh.contentVersion, mesh.contentVersion)
+        XCTAssertEqual(snapshot.sceneVertexCount, mesh.vertices.count)
+        XCTAssertEqual(snapshot.sceneTriangleCount, mesh.indices.count / 3)
+
+        guard case .basic(let materialSnapshot) = item.material else {
+            return XCTFail("Expected a basic material snapshot")
+        }
+        XCTAssertEqual(materialSnapshot.surface.baseColor, Vector3(0.2, 0.4, 0.6))
+        XCTAssertEqual(materialSnapshot.surface.roughness, 0.7, accuracy: 0.000_001)
+    }
+
+    @MainActor
+    func testRasterFrameSnapshotFreezesMaterialValuesButOnlyReferencesMeshVersion() throws {
+        let scene = Scene()
+        let cameraNode = scene.addCamera(position: Vector3(0, 0, 5), lookAt: Vector3(0, 0, 0), fov: 90, far: 20)
+        let camera = try XCTUnwrap(cameraNode.getComponent(CameraComponent.self))
+        let material = BasicMaterial(color: Vector3(0.1, 0.2, 0.3))
+        let node = scene.addMesh(name: "Mutable", mesh: Primitives.cube(), material: material)
+        let meshComponent = try XCTUnwrap(node.getComponent(MeshComponent.self))
+
+        let snapshot = RenderFrameSnapshot.make(scene: scene, camera: camera)
+        let item = try XCTUnwrap(snapshot.visibleItems.first)
+
+        material.color = Vector3(1, 0, 0)
+        var mesh = meshComponent.mesh
+        mesh.vertices[0].position = Vector3(9, 9, 9)
+        meshComponent.mesh = mesh
+
+        XCTAssertEqual(item.mesh.contentVersion, 0)
+        guard case .basic(let materialSnapshot) = item.material else {
+            return XCTFail("Expected a basic material snapshot")
+        }
+        XCTAssertEqual(materialSnapshot.surface.baseColor, Vector3(0.1, 0.2, 0.3))
+    }
+
+    func testRasterFrameSnapshotSourceDoesNotStoreLiveSceneObjectsOrGeometryArrays() throws {
+        let source = try String(contentsOf: renderFrameSnapshotSourceURL(), encoding: .utf8)
+
+        XCTAssertFalse(source.contains("let node:"))
+        XCTAssertFalse(source.contains("var node:"))
+        XCTAssertFalse(source.contains("let material: (any Material)"))
+        XCTAssertFalse(source.contains("var material: (any Material)"))
+        XCTAssertFalse(source.contains("vertices: [Vertex]"))
+        XCTAssertFalse(source.contains("indices: [UInt32]"))
+    }
+
+    private func assertSendable<T: Sendable>(_ value: T) {
+        _ = value
+    }
+
+    private func renderFrameSnapshotSourceURL() -> URL {
+        var directory = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+        while directory.lastPathComponent != "AtomicBase" {
+            directory.deleteLastPathComponent()
+        }
+        return directory
+            .appendingPathComponent("Sources")
+            .appendingPathComponent("Rendering")
+            .appendingPathComponent("RenderFrameSnapshot.swift")
+    }
+}
