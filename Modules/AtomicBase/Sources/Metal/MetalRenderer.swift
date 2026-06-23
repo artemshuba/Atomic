@@ -605,6 +605,9 @@ public final class MetalRenderer: @MainActor Renderer {
         let cameraPosition = cameraNode.worldPosition
         sceneRenderCollector.cullsLightsOutsideFrustum = cullsLightsOutsideFrustum
         sceneRenderCollector.useSpatialIndex = useSpatialIndex
+        // Only the realistic-preview path consumes `sceneItems`; the realtime raster path draws from
+        // `renderItems`, so skip building the full pre-cull set otherwise (big per-frame ARC saving).
+        sceneRenderCollector.collectsSceneItems = renderMode == .realisticPreview
         let submission = sceneRenderCollector.collect(scene: scene, camera: camera)
         frameStats.visitedNodeCount = submission.visitedNodeCount
         frameStats.culledMeshCount = submission.culledMeshCount
@@ -1671,6 +1674,7 @@ public final class MetalRenderer: @MainActor Renderer {
             var stats = RendererStats()
             sceneRenderCollector.cullsLightsOutsideFrustum = cullsLightsOutsideFrustum
             sceneRenderCollector.useSpatialIndex = useSpatialIndex
+            sceneRenderCollector.collectsSceneItems = true
         let submission = sceneRenderCollector.collect(scene: scene, camera: camera)
             let shadowFrame = shadowPass.makeFrame(from: submission, camera: camera)
             // Rebuild or restore the IBL maps if the HDR environment changed (cheap no-op otherwise).

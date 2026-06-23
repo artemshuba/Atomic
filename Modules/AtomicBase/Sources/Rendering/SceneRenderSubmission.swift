@@ -234,6 +234,14 @@ public final class SceneRenderCollector {
     /// to the graph walk (it reuses `collectMesh`/`collectLight` over the same nodes in the same
     /// order); only `visitedNodeCount` differs. Default off.
     public var useSpatialIndex = false
+    /// When false, skip building `sceneItems` (the full pre-cull scene set). Only the realistic-preview
+    /// / ray-tracing snapshot consumes `sceneItems`; the realtime raster path draws from `renderItems`,
+    /// so building ~all meshes into `sceneItems` every realtime frame is pure ARC/alloc waste. Default
+    /// true to preserve behavior; the renderer sets it false for the realtime raster path.
+    public var collectsSceneItems = true
+    /// Monotonic per-collect mesh index used as the stable base `traversalIndex` (decoupled from the
+    /// `sceneItems` array so it stays consistent whether or not `sceneItems` is built).
+    private var meshCollectionIndex = 0
     /// Ambient term used when the scene's environment doesn't specify one.
     public var defaultAmbientLight: Vector3
     /// How ``renderItems`` are ordered (see ``RenderItemSortMode``).
@@ -289,6 +297,7 @@ public final class SceneRenderCollector {
         nextMaterialSortSlot = 1
         nextMeshSortSlot = 0
         collectedLightCandidates.removeAll(keepingCapacity: true)
+        meshCollectionIndex = 0
 
         if useSpatialIndex {
             // Persistent-index path: reuse the same per-item logic over the cached nodes (same DFS
@@ -417,6 +426,8 @@ public final class SceneRenderCollector {
         submission.sceneVertexCount += mesh.vertices.count
         submission.sceneTriangleCount += triangleCount(for: mesh)
 
+        let traversalIndex = meshCollectionIndex
+        meshCollectionIndex += 1
         var renderItem = RenderItem(
             node: node,
             mesh: mesh,
@@ -424,7 +435,7 @@ public final class SceneRenderCollector {
             worldMatrix: worldMatrix,
             normalMatrix: normalMatrix,
             worldBounds: worldBounds,
-            traversalIndex: submission.sceneItems.count,
+            traversalIndex: traversalIndex,
             renderLayer: renderLayer
         )
         renderItem.renderSortKey = makeRenderSortKey(
@@ -433,7 +444,11 @@ public final class SceneRenderCollector {
             renderLayer: renderLayer,
             traversalIndex: renderItem.traversalIndex
         )
-        submission.sceneItems.append(renderItem)
+        // `sceneItems` (full pre-cull set) is only consumed by the RT/preview snapshot; skip it on the
+        // realtime raster path (saves ~all-mesh RenderItem allocs + ARC every frame).
+        if collectsSceneItems {
+            submission.sceneItems.append(renderItem)
+        }
         // Only shadow casters go in shadowItems — receivers (ground planes, floor slabs) and
         // portal backdrop masks are excluded so they don't stretch the directional shadow fit /
         // depth range. They still draw via the forward pass.
