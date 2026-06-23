@@ -433,6 +433,19 @@ final class RendererStatsTests: XCTestCase {
     }
 
     @MainActor
+    func testMetalRendererPerformanceFeaturesDefaultToSafeProductionPath() throws {
+        guard MTLCreateSystemDefaultDevice() != nil else {
+            throw XCTSkip("Metal device unavailable")
+        }
+
+        let renderer = try MetalRenderer()
+
+        XCTAssertTrue(renderer.useSpatialIndex)
+        XCTAssertTrue(renderer.buildsHiZPyramid)
+        XCTAssertFalse(renderer.usesHiZVisibilityCulling)
+    }
+
+    @MainActor
     func testMetalRendererQualityPresetSetterAppliesFullPresetSettings() throws {
         guard MTLCreateSystemDefaultDevice() != nil else {
             throw XCTSkip("Metal device unavailable")

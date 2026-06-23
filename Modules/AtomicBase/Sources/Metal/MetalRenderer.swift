@@ -130,12 +130,13 @@ public final class MetalRenderer: @MainActor Renderer {
     public var cullsLightsOutsideFrustum = true
     /// Drive per-frame scene collection from a persistent spatial index (rebuilt only when scene
     /// content changes) instead of walking the scene graph every frame. Identical output to the graph
-    /// walk; default off (A/B).
-    public var useSpatialIndex = false
+    /// walk; enabled by default for realtime renderer collection.
+    public var useSpatialIndex = true
     /// Build the GPU Hi-Z depth pyramid each frame.
     /// Diagnostics only: it produces the pyramid + size stats but changes no draws or pixels. Requires
-    /// the render-graph backend. Default off (A/B).
-    public var buildsHiZPyramid = false
+    /// the render-graph backend. Enabled by default; draw filtering remains opt-in via
+    /// ``usesHiZVisibilityCulling``.
+    public var buildsHiZPyramid = true
     /// Previous-frame GPU Hi-Z visibility culling experiment. Default off: when enabled, the renderer
     /// may skip opaque main-layer draws only if the conservative Stage 2 safety gate proves the view,
     /// scene content, transforms, mesh revisions, and material depth policy are unchanged.
