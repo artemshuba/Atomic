@@ -81,8 +81,20 @@ final class MetalHiZVisibilityPass {
     static func makeCandidates(renderItems: [RenderItem],
                                projector: ScreenSpaceProjector,
                                width: Int, height: Int) -> [GPUVisibilityCandidate] {
-        let widthF = Float(width), heightF = Float(height)
         var candidates: [GPUVisibilityCandidate] = []
+        fillCandidates(renderItems: renderItems, projector: projector, width: width, height: height, into: &candidates)
+        return candidates
+    }
+
+    /// Reusable-buffer variant for the live renderer path. Keeps the same 1:1 candidate contract as
+    /// ``makeCandidates(renderItems:projector:width:height:)`` without allocating a fresh array every
+    /// frame.
+    static func fillCandidates(renderItems: [RenderItem],
+                               projector: ScreenSpaceProjector,
+                               width: Int, height: Int,
+                               into candidates: inout [GPUVisibilityCandidate]) {
+        let widthF = Float(width), heightF = Float(height)
+        candidates.removeAll(keepingCapacity: true)
         candidates.reserveCapacity(renderItems.count)
         for (index, item) in renderItems.enumerated() {
             var candidate = GPUVisibilityCandidate()
@@ -107,7 +119,6 @@ final class MetalHiZVisibilityPass {
             }
             candidates.append(candidate)
         }
-        return candidates
     }
 
     /// Conservative default policy hook (an assistant-owned for Stage 2+): a surface we don't trust to have
@@ -197,14 +208,42 @@ final class MetalHiZVisibilityPass {
         guard candidateCount > 0,
               let candidateBuffer = candidateBuffers[slot],
               let resultBuffer = resultBuffers[slot] else { return [] }
+        var ids: [UInt64] = []
+        forEachOccludedObjectID(
+            candidateCount: candidateCount,
+            candidateBuffer: candidateBuffer,
+            resultBuffer: resultBuffer
+        ) { ids.append($0) }
+        return ids
+    }
+
+    /// Reusable-set variant for the live renderer path; avoids the intermediate `[UInt64]` allocation
+    /// before Stage 2 maps previous-frame occluded ids back onto this frame's render items.
+    func fillOccludedObjectIDs(frameSlot: Int, candidateCount: Int, into ids: inout Set<UInt64>) {
+        let slot = ((frameSlot % frameSlotCount) + frameSlotCount) % frameSlotCount
+        ids.removeAll(keepingCapacity: true)
+        guard candidateCount > 0,
+              let candidateBuffer = candidateBuffers[slot],
+              let resultBuffer = resultBuffers[slot] else { return }
+        forEachOccludedObjectID(
+            candidateCount: candidateCount,
+            candidateBuffer: candidateBuffer,
+            resultBuffer: resultBuffer
+        ) { ids.insert($0) }
+    }
+
+    private func forEachOccludedObjectID(
+        candidateCount: Int,
+        candidateBuffer: MTLBuffer,
+        resultBuffer: MTLBuffer,
+        _ body: (UInt64) -> Void
+    ) {
         let candidates = candidateBuffer.contents().bindMemory(to: GPUVisibilityCandidate.self, capacity: candidateCount)
         let results = resultBuffer.contents().bindMemory(to: GPUVisibilityResult.self, capacity: candidateCount)
-        var ids: [UInt64] = []
         for i in 0 ..< candidateCount where results[i].state == GPUVisibilityResult.stateOccluded {
             let candidate = candidates[i]
-            ids.append((UInt64(candidate.objectIDHigh) << 32) | UInt64(candidate.objectIDLow))
+            body((UInt64(candidate.objectIDHigh) << 32) | UInt64(candidate.objectIDLow))
         }
-        return ids
     }
 
     // MARK: - Test accessors (read back after command-buffer completion)

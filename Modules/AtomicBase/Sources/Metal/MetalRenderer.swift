@@ -217,6 +217,8 @@ public final class MetalRenderer: @MainActor Renderer {
     private var hiZCandidateCountsBySlot = Array(repeating: 0, count: MetalRenderer.maxFramesInFlight)
     private var hiZCullingSignaturesBySlot: [MetalHiZVisibilityCullingSignature?] =
         Array(repeating: nil, count: MetalRenderer.maxFramesInFlight)
+    private var hiZVisibilityCandidates: [GPUVisibilityCandidate] = []
+    private var hiZCulledObjectIDScratch = Set<UInt64>()
     private let offscreenImageRenderer: MetalOffscreenImageRenderer
     private var environmentSourceURL: URL?
     private var environmentSourceTextureIdentifier: ObjectIdentifier?
@@ -645,28 +647,43 @@ public final class MetalRenderer: @MainActor Renderer {
         }
 
         let drawableSize = view?.drawableSize ?? .zero
-        let hiZCullingSignature = MetalHiZVisibilityCullingGate.makeSignature(
-            submission: submission,
-            viewProjectionMatrix: viewProjectionMatrix,
-            drawableSize: drawableSize
-        )
-        let previousHiZCandidateCount = hiZCandidateCountsBySlot.indices.contains(frameSlot)
-            ? hiZCandidateCountsBySlot[frameSlot]
-            : 0
-        let previousHiZSignature = hiZCullingSignaturesBySlot.indices.contains(frameSlot)
-            ? hiZCullingSignaturesBySlot[frameSlot]
-            : nil
-        let canConsumeHiZCulling = MetalHiZVisibilityCullingGate.canConsumePreviousFrame(
-            isEnabled: usesHiZVisibilityCulling && useRenderGraph,
-            previousSignature: previousHiZSignature,
-            currentSignature: hiZCullingSignature
-        )
-        let hiZCulledObjectIDs: Set<UInt64>? = canConsumeHiZCulling && previousHiZCandidateCount > 0
-            ? Set(hiZVisibilityPass.occludedObjectIDs(
-                frameSlot: frameSlot,
-                candidateCount: previousHiZCandidateCount
-            ))
-            : nil
+        let usesHiZCullingThisFrame = usesHiZVisibilityCulling && useRenderGraph
+        let hiZCullingSignature: MetalHiZVisibilityCullingSignature?
+        let hiZCulledObjectIDs: Set<UInt64>?
+        if usesHiZCullingThisFrame {
+            let currentHiZSignature = MetalHiZVisibilityCullingGate.makeSignature(
+                submission: submission,
+                viewProjectionMatrix: viewProjectionMatrix,
+                drawableSize: drawableSize
+            )
+            hiZCullingSignature = currentHiZSignature
+            let previousHiZCandidateCount = hiZCandidateCountsBySlot.indices.contains(frameSlot)
+                ? hiZCandidateCountsBySlot[frameSlot]
+                : 0
+            let previousHiZSignature = hiZCullingSignaturesBySlot.indices.contains(frameSlot)
+                ? hiZCullingSignaturesBySlot[frameSlot]
+                : nil
+            let canConsumeHiZCulling = MetalHiZVisibilityCullingGate.canConsumePreviousFrame(
+                isEnabled: true,
+                previousSignature: previousHiZSignature,
+                currentSignature: currentHiZSignature
+            )
+            if canConsumeHiZCulling && previousHiZCandidateCount > 0 {
+                hiZVisibilityPass.fillOccludedObjectIDs(
+                    frameSlot: frameSlot,
+                    candidateCount: previousHiZCandidateCount,
+                    into: &hiZCulledObjectIDScratch
+                )
+                hiZCulledObjectIDs = hiZCulledObjectIDScratch.isEmpty ? nil : hiZCulledObjectIDScratch
+            } else {
+                hiZCulledObjectIDScratch.removeAll(keepingCapacity: true)
+                hiZCulledObjectIDs = nil
+            }
+        } else {
+            hiZCullingSignature = nil
+            hiZCulledObjectIDScratch.removeAll(keepingCapacity: true)
+            hiZCulledObjectIDs = nil
+        }
         if hiZCandidateCountsBySlot.indices.contains(frameSlot) {
             hiZCandidateCountsBySlot[frameSlot] = 0
             hiZCullingSignaturesBySlot[frameSlot] = nil
@@ -706,8 +723,9 @@ public final class MetalRenderer: @MainActor Renderer {
         // against a matching texture. Raster bloom resolves scene colour to an intermediate
         // texture first, then composites into the drawable before editor chrome.
         let useMSAA = sampleCount > 1 && forwardPass.hasMultisamplePipeline && resolvedDepthTexture != nil
-        let runsHiZVisibility = (buildsHiZPyramid || usesHiZVisibilityCulling) && useRenderGraph
-        let needsHiZDepthSource = runsHiZVisibility
+        let runsHiZPyramid = (buildsHiZPyramid || usesHiZVisibilityCulling) && useRenderGraph
+        let runsHiZVisibility = usesHiZVisibilityCulling && useRenderGraph
+        let needsHiZDepthSource = runsHiZPyramid
         let hiZDepthSource: MTLTexture?
         if needsHiZDepthSource {
             let hiZForwardDepth = updateHiZForwardDepthTexture(
@@ -900,7 +918,7 @@ public final class MetalRenderer: @MainActor Renderer {
             // nothing reads the pyramid yet, so this changes no draws or pixels. The logical
             // `hizPyramid` resource only carries ordering intent. Under MSAA this uses the renderer-owned
             // shader-readable depth target above, preserving all samples for a conservative max resolve.
-            if runsHiZVisibility, let hizDepth = hiZDepthSource {
+            if runsHiZPyramid, let hizDepth = hiZDepthSource {
                 // Imported (not transient): the pyramid is a pass-owned persistent target, and importing
                 // it marks hizBuild as a graph output so the compiler never culls it as a dead pass
                 // (nothing reads the pyramid yet in Stage 0).
@@ -913,29 +931,33 @@ public final class MetalRenderer: @MainActor Renderer {
                     frameStats.hizPyramidMipCount = hiZPyramidPass.mipCount
                 }
 
-                // Stage 1: classify each frustum-visible render item against the pyramid (visible /
-                // occluded / unknown) on the GPU. Diagnostics only — no draw is skipped. Ordered after
-                // hizBuild (reads the pyramid); imported output so the compiler keeps it.
-                let hizVisibilityResource = graph.importResource("hizVisibility")
-                graph.addPass("hizVisibility", reads: [hizPyramidResource], writes: [hizVisibilityResource]) { [self] in
-                    guard pipelineFailure == nil, let pyramid = hiZPyramidPass.pyramidTexture else { return }
-                    let projector = ScreenSpaceProjector(
-                        viewProjectionMatrix: viewProjectionMatrix,
-                        width: hiZPyramidPass.width, height: hiZPyramidPass.height)
-                    let candidates = MetalHiZVisibilityPass.makeCandidates(
-                        renderItems: submission.renderItems, projector: projector,
-                        width: hiZPyramidPass.width, height: hiZPyramidPass.height)
-                    hiZVisibilityPass.classify(
-                        candidates: candidates, pyramid: pyramid,
-                        mip0Width: hiZPyramidPass.width, mip0Height: hiZPyramidPass.height,
-                        mipCount: hiZPyramidPass.mipCount, frameSlot: frameSlot, commandBuffer: cmd)
-                    if hiZCandidateCountsBySlot.indices.contains(frameSlot) {
-                        hiZCandidateCountsBySlot[frameSlot] = candidates.count
-                        hiZCullingSignaturesBySlot[frameSlot] = hiZCullingSignature
+                if runsHiZVisibility {
+                    // Stage 1: classify each frustum-visible render item against the pyramid (visible /
+                    // occluded / unknown) on the GPU. Ordered after hizBuild (reads the pyramid);
+                    // imported output so the compiler keeps it. This only runs when Stage 2 culling is
+                    // enabled; Stage 0 pyramid builds stay cheap diagnostics otherwise.
+                    let hizVisibilityResource = graph.importResource("hizVisibility")
+                    graph.addPass("hizVisibility", reads: [hizPyramidResource], writes: [hizVisibilityResource]) { [self] in
+                        guard pipelineFailure == nil, let pyramid = hiZPyramidPass.pyramidTexture else { return }
+                        let projector = ScreenSpaceProjector(
+                            viewProjectionMatrix: viewProjectionMatrix,
+                            width: hiZPyramidPass.width, height: hiZPyramidPass.height)
+                        MetalHiZVisibilityPass.fillCandidates(
+                            renderItems: submission.renderItems, projector: projector,
+                            width: hiZPyramidPass.width, height: hiZPyramidPass.height,
+                            into: &hiZVisibilityCandidates)
+                        hiZVisibilityPass.classify(
+                            candidates: hiZVisibilityCandidates, pyramid: pyramid,
+                            mip0Width: hiZPyramidPass.width, mip0Height: hiZPyramidPass.height,
+                            mipCount: hiZPyramidPass.mipCount, frameSlot: frameSlot, commandBuffer: cmd)
+                        if hiZCandidateCountsBySlot.indices.contains(frameSlot) {
+                            hiZCandidateCountsBySlot[frameSlot] = hiZVisibilityCandidates.count
+                            hiZCullingSignaturesBySlot[frameSlot] = hiZCullingSignature
+                        }
+                        frameStats.hizVisibleCount = Int(hiZVisibilityPass.lastCounts.visible)
+                        frameStats.hizOccludedCount = Int(hiZVisibilityPass.lastCounts.occluded)
+                        frameStats.hizUnknownCount = Int(hiZVisibilityPass.lastCounts.unknown)
                     }
-                    frameStats.hizVisibleCount = Int(hiZVisibilityPass.lastCounts.visible)
-                    frameStats.hizOccludedCount = Int(hiZVisibilityPass.lastCounts.occluded)
-                    frameStats.hizUnknownCount = Int(hiZVisibilityPass.lastCounts.unknown)
                 }
             }
 
