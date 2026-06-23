@@ -54,6 +54,27 @@ final class SceneRuntimeAssetLoadingTests: XCTestCase {
         XCTAssertEqual(scene.root.children.filter { $0.getComponent(LightComponent.self) != nil }.count, 1)
     }
 
+    func testRuntimeCanLoadSceneBuildProductBeforeCommittingLiveScene() async throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let sceneURL = directory.appendingPathComponent("product.ascene")
+        try Data(Self.sceneJSON.utf8).write(to: sceneURL)
+
+        let renderer = try XCTUnwrap(RuntimeAssetLoadingStubRenderer())
+        let resources = AssetRegistry(loaders: [AtomicSceneAssetLoader()])
+        let runtime = try SceneRuntime(renderer: renderer, resources: resources)
+
+        let product = try await runtime.loadSceneBuildProduct(at: sceneURL)
+        assertSendable(product)
+        let scene = try runtime.makeScene(from: product)
+
+        XCTAssertEqual(product.sourceURL, sceneURL)
+        XCTAssertEqual(product.sceneAsset.meshes.count, 1)
+        XCTAssertNotNil(scene.activeCamera)
+        XCTAssertEqual(scene.root.children.filter { $0.getComponent(MeshComponent.self) != nil }.count, 1)
+    }
+
     private static let sceneJSON = """
     {
       "version": 1,
@@ -80,6 +101,10 @@ final class SceneRuntimeAssetLoadingTests: XCTestCase {
       ]
     }
     """
+
+    private func assertSendable<T: Sendable>(_ value: T) {
+        _ = value
+    }
 }
 
 @MainActor

@@ -44,16 +44,40 @@ public extension SceneRuntime {
         return scene
     }
 
+    /// Loads a scene as an immutable build product, without creating live ``Scene``/``Node`` state.
+    ///
+    /// This is the value boundary for future off-main scene building. The current implementation
+    /// reuses the existing asset registry path; callers should still commit the returned product on
+    /// the main actor with ``Scene/commitSceneBuildProduct(_:parent:)`` or ``makeScene(from:configure:)``.
+    func loadSceneBuildProduct(
+        at url: URL,
+        cachePolicy: AssetCachePolicy = .useCached
+    ) async throws -> SceneBuildProduct {
+        let sceneAsset = try await loadSceneAsset(at: url, cachePolicy: cachePolicy)
+        return SceneBuildProduct(sceneAsset: sceneAsset, sourceURL: url)
+    }
+
+    /// Creates a live scene from a previously loaded build product.
+    ///
+    /// The product can be produced by a background loader/generator, but the live scene graph is
+    /// materialized here on the main actor.
+    func makeScene(
+        from product: SceneBuildProduct,
+        configure: LoadedSceneConfigurator? = nil
+    ) throws -> Scene {
+        let scene = Scene()
+        scene.commitSceneBuildProduct(product)
+        try configure?(scene, product.sceneAsset)
+        return scene
+    }
+
     func loadScene(
         at url: URL,
         cachePolicy: AssetCachePolicy = .useCached,
         configure: LoadedSceneConfigurator? = nil
     ) async throws -> Scene {
-        let sceneAsset = try await loadSceneAsset(at: url, cachePolicy: cachePolicy)
-        let scene = Scene()
-        scene.addSceneAsset(sceneAsset)
-        try configure?(scene, sceneAsset)
-        return scene
+        let product = try await loadSceneBuildProduct(at: url, cachePolicy: cachePolicy)
+        return try makeScene(from: product, configure: configure)
     }
 
     @discardableResult
