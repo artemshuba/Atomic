@@ -517,7 +517,7 @@ final class RendererStatsTests: XCTestCase {
         XCTAssertTrue(shadowStage.contains("let shadowSettings = snapshot.settings.shadowSettings"))
         XCTAssertTrue(shadowStage.contains("resolveSpotShadowLights(from: snapshot, settings: shadowSettings)"))
         XCTAssertTrue(shadowStage.contains("resolvePointShadowLights(from: snapshot, settings: shadowSettings)"))
-        XCTAssertTrue(shadowStage.contains("prepareShadowFrameSnapshotMeshResources(submission: submission, snapshot: snapshot"))
+        XCTAssertTrue(shadowStage.contains("frameResourcePreparer.prepareShadowMeshes(submission: submission, snapshot: snapshot"))
         XCTAssertTrue(shadowStage.contains("spotShadowPass.render(snapshot: snapshot"))
         XCTAssertTrue(shadowStage.contains("shadowPass.render(\n                snapshot: snapshot"))
         XCTAssertTrue(shadowStage.contains("pointShadowPass.render(snapshot: snapshot"))
@@ -547,7 +547,7 @@ final class RendererStatsTests: XCTestCase {
 
         let chromeStage = source[chromeStart.lowerBound..<previewStart.lowerBound]
         XCTAssertTrue(chromeStage.contains("selectionOutlinePass.render(\n            settings: snapshot.settings.objectOutlines,\n            snapshot: snapshot,"))
-        XCTAssertTrue(chromeStage.contains("prepareSelectionWireSnapshotResources(\n            settings: snapshot.settings.objectOutlines,"))
+        XCTAssertTrue(chromeStage.contains("frameResourcePreparer.prepareSelectionWireResources(\n            settings: snapshot.settings.objectOutlines,"))
         XCTAssertTrue(chromeStage.contains("selectionWirePass.render(\n            settings: snapshot.settings.objectOutlines,\n            snapshot: snapshot,"))
         XCTAssertTrue(chromeStage.contains("settings: snapshot.settings.objectOutlines"))
         XCTAssertTrue(chromeStage.contains("settings: snapshot.settings.viewportOverlays"))
@@ -578,12 +578,14 @@ final class RendererStatsTests: XCTestCase {
         let source = try String(contentsOf: sourceURL, encoding: .utf8)
 
         XCTAssertTrue(source.contains("private let renderWorker: MetalRenderWorker"))
+        XCTAssertTrue(source.contains("private let frameResourcePreparer: MetalFrameResourcePreparer"))
         XCTAssertTrue(source.contains("let capturedRasterFrameSnapshot = RenderFrameSnapshot("))
         XCTAssertTrue(source.contains("let workerFrame = renderWorker.beginFrame(MetalRenderWorker.FrameInput("))
         XCTAssertTrue(source.contains("snapshot: capturedRasterFrameSnapshot"))
         XCTAssertTrue(source.contains("buildsHiZPyramid: buildsHiZPyramid"))
         XCTAssertTrue(source.contains("usesHiZVisibilityCulling: usesHiZCullingThisFrame"))
         XCTAssertTrue(source.contains("let rasterFrameSnapshot = workerFrame.input.snapshot"))
+        XCTAssertTrue(source.contains("frameResourcePreparer.prepareVisibleMeshes("))
         XCTAssertTrue(source.contains("let framePlan = renderWorker.makeFramePlan("))
         XCTAssertTrue(source.contains("capabilities: MetalRenderWorker.FrameCapabilities("))
     }

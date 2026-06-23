@@ -229,6 +229,7 @@ public final class MetalRenderer: @MainActor Renderer {
     /// across frames. Unused by the classic path. See `useRenderGraph`.
     private let graphTransientPool: MetalTransientTexturePool
     private let renderWorker: MetalRenderWorker
+    private let frameResourcePreparer: MetalFrameResourcePreparer
     
     public init(configuration: RenderConfiguration = RenderConfiguration()) throws {
         guard let device = MTLCreateSystemDefaultDevice(),
@@ -276,6 +277,10 @@ public final class MetalRenderer: @MainActor Renderer {
         self.environmentIBLPass = MetalEnvironmentIBLPass(device: device)
         self.hiZPyramidPass = MetalHiZPyramidPass(device: device)
         self.hiZVisibilityPass = MetalHiZVisibilityPass(device: device, frameSlotCount: Self.maxFramesInFlight)
+        self.frameResourcePreparer = MetalFrameResourcePreparer(
+            resourceCache: resourceCache,
+            selectionWirePass: selectionWirePass
+        )
         self.offscreenImageRenderer = MetalOffscreenImageRenderer(device: device, queue: commandQueue)
         self.realisticPreviewCoordinator = MetalRealisticPreviewCoordinator(
             device: device,
@@ -563,64 +568,6 @@ public final class MetalRenderer: @MainActor Renderer {
         )
     }
 
-    private func prepareRasterFrameSnapshotMeshResources(
-        submission: SceneRenderSubmission,
-        snapshot: RenderFrameSnapshot,
-        culledObjectIDs: Set<UInt64>?,
-        targetIDs: Set<RendererObjectID>? = nil,
-        stats: inout RendererStats
-    ) {
-        guard !submission.renderItems.isEmpty, !snapshot.visibleItems.isEmpty else { return }
-
-        for (item, snapshotItem) in zip(submission.renderItems, snapshot.visibleItems) {
-            guard !item.mesh.vertices.isEmpty else { continue }
-            if let targetIDs, !targetIDs.contains(snapshotItem.objectID) {
-                continue
-            }
-            if let culledObjectIDs,
-               snapshotItem.renderLayer == .main,
-               snapshotItem.material.rasterTransmission <= 0.001,
-               culledObjectIDs.contains(snapshotItem.visibilityObjectID) {
-                continue
-            }
-            _ = resourceCache.buffers(for: item.mesh, stats: &stats)
-        }
-    }
-
-    private func prepareSelectionWireSnapshotResources(
-        settings: RendererObjectOutlineSettings?,
-        submission: SceneRenderSubmission,
-        snapshot: RenderFrameSnapshot
-    ) {
-        guard let settings,
-              settings.isEnabled,
-              !settings.targetIDs.isEmpty,
-              let edgeStyle = settings.edgeStyle,
-              edgeStyle.isEnabled,
-              !submission.renderItems.isEmpty,
-              !snapshot.visibleItems.isEmpty else {
-            return
-        }
-
-        for (item, snapshotItem) in zip(submission.renderItems, snapshot.visibleItems) {
-            guard settings.targetIDs.contains(snapshotItem.objectID) else { continue }
-            selectionWirePass.prepareBuffers(for: item.mesh, edgeStyle: edgeStyle)
-        }
-    }
-
-    private func prepareShadowFrameSnapshotMeshResources(
-        submission: SceneRenderSubmission,
-        snapshot: RenderFrameSnapshot,
-        stats: inout RendererStats
-    ) {
-        guard !submission.shadowItems.isEmpty, !snapshot.shadowItems.isEmpty else { return }
-
-        for (item, snapshotItem) in zip(submission.shadowItems, snapshot.shadowItems) {
-            guard !item.mesh.vertices.isEmpty, snapshotItem.vertexCount > 0 else { continue }
-            _ = resourceCache.buffers(for: item.mesh, stats: &stats)
-        }
-    }
-
     public func render(scene: Scene) {
         render(scene: scene, cameraOverride: nil)
     }
@@ -790,7 +737,7 @@ public final class MetalRenderer: @MainActor Renderer {
             hiZCandidateCountsBySlot[frameSlot] = 0
             hiZCullingSignaturesBySlot[frameSlot] = nil
         }
-        prepareRasterFrameSnapshotMeshResources(
+        frameResourcePreparer.prepareVisibleMeshes(
             submission: submission,
             snapshot: rasterFrameSnapshot,
             culledObjectIDs: hiZCulledObjectIDs,
@@ -1412,7 +1359,7 @@ public final class MetalRenderer: @MainActor Renderer {
 
         if shadowSettings.isEnabled &&
             (shadowFrame.isEnabled || !spotShadowLights.isEmpty || !pointShadowLights.isEmpty) {
-            prepareShadowFrameSnapshotMeshResources(submission: submission, snapshot: snapshot, stats: &stats)
+            frameResourcePreparer.prepareShadowMeshes(submission: submission, snapshot: snapshot, stats: &stats)
         }
 
         spotShadowPass.render(snapshot: snapshot, lights: spotShadowLights,
@@ -1525,7 +1472,7 @@ public final class MetalRenderer: @MainActor Renderer {
             stats: &stats
         )
 
-        prepareSelectionWireSnapshotResources(
+        frameResourcePreparer.prepareSelectionWireResources(
             settings: snapshot.settings.objectOutlines,
             submission: submission,
             snapshot: snapshot
@@ -1762,7 +1709,7 @@ public final class MetalRenderer: @MainActor Renderer {
         }
 
         if let targetIDs = objectOutlines?.targetIDs, !targetIDs.isEmpty {
-            prepareRasterFrameSnapshotMeshResources(
+            frameResourcePreparer.prepareVisibleMeshes(
                 submission: submission,
                 snapshot: rasterChromeSnapshot,
                 culledObjectIDs: nil,
@@ -1770,7 +1717,7 @@ public final class MetalRenderer: @MainActor Renderer {
                 stats: &stats
             )
         }
-        prepareSelectionWireSnapshotResources(
+        frameResourcePreparer.prepareSelectionWireResources(
             settings: objectOutlines,
             submission: submission,
             snapshot: rasterChromeSnapshot
@@ -1912,7 +1859,7 @@ public final class MetalRenderer: @MainActor Renderer {
             let activeShadowSettings = rasterFrameSnapshot.settings.shadowSettings
             let spotShadowLights = resolveSpotShadowLights(from: rasterFrameSnapshot, settings: activeShadowSettings)
             let pointShadowLights = resolvePointShadowLights(from: rasterFrameSnapshot, settings: activeShadowSettings)
-            prepareRasterFrameSnapshotMeshResources(
+            frameResourcePreparer.prepareVisibleMeshes(
                 submission: submission,
                 snapshot: rasterFrameSnapshot,
                 culledObjectIDs: nil,
@@ -1920,7 +1867,11 @@ public final class MetalRenderer: @MainActor Renderer {
             )
             if activeShadowSettings.isEnabled &&
                 (shadowFrame.isEnabled || !spotShadowLights.isEmpty || !pointShadowLights.isEmpty) {
-                prepareShadowFrameSnapshotMeshResources(submission: submission, snapshot: rasterFrameSnapshot, stats: &stats)
+                frameResourcePreparer.prepareShadowMeshes(
+                    submission: submission,
+                    snapshot: rasterFrameSnapshot,
+                    stats: &stats
+                )
             }
             spotShadowPass.render(snapshot: rasterFrameSnapshot, lights: spotShadowLights,
                                   commandBuffer: commandBuffer, resourceCache: resourceCache, stats: &stats)
