@@ -108,7 +108,10 @@ public actor SceneBuildProductLoaderRegistry {
 public extension SceneBuildProductLoaderRegistry {
     /// Creates a registry with the engine-provided background-safe scene loaders.
     static func engineDefaults() -> SceneBuildProductLoaderRegistry {
-        SceneBuildProductLoaderRegistry(loaders: [AtomicSceneBuildProductLoader()])
+        SceneBuildProductLoaderRegistry(loaders: [
+            AtomicSceneBuildProductLoader(),
+            ModelIOSceneBuildProductLoader()
+        ])
     }
 }
 

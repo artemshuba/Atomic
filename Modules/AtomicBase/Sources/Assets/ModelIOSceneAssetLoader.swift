@@ -49,7 +49,7 @@ public enum ModelIOSceneAssetLoaderError: Error, Equatable, LocalizedError, Send
 public final class ModelIOSceneAssetLoader: AssetLoader {
     public let supportedFileExtensions: Set<String>
 
-    public init(
+    nonisolated public init(
         supportedFileExtensions: Set<String> = ["usdz", "usd", "usda", "usdc", "obj", "abc", "ply", "stl"]
     ) {
         self.supportedFileExtensions = supportedFileExtensions
@@ -59,7 +59,7 @@ public final class ModelIOSceneAssetLoader: AssetLoader {
         try .scene(loadSceneAsset(at: request.url))
     }
 
-    func loadSceneAsset(at url: URL) throws -> SceneAsset {
+    nonisolated func loadSceneAsset(at url: URL) throws -> SceneAsset {
         let asset = try makeModelIOAsset(for: url)
         guard asset.count > 0 else {
             throw ModelIOSceneAssetLoaderError.emptyAsset(url)
@@ -68,7 +68,7 @@ public final class ModelIOSceneAssetLoader: AssetLoader {
         return try makeSceneAsset(from: asset, sourceURL: url)
     }
 
-    func makeSceneAsset(from asset: MDLAsset, sourceURL: URL) throws -> SceneAsset {
+    nonisolated func makeSceneAsset(from asset: MDLAsset, sourceURL: URL) throws -> SceneAsset {
         let rootContext = ModelIOSceneImportContext(sourceURL: sourceURL.standardizedFileURL)
         var nodes: [SceneNodeAsset] = []
         nodes.reserveCapacity(asset.count)
@@ -92,7 +92,7 @@ public final class ModelIOSceneAssetLoader: AssetLoader {
         return SceneAsset(nodes: nodes)
     }
 
-    private func makeModelIOAsset(for url: URL) throws -> MDLAsset {
+    nonisolated private func makeModelIOAsset(for url: URL) throws -> MDLAsset {
         let fileExtension = url.pathExtension.lowercased()
         guard MDLAsset.canImportFileExtension(fileExtension) else {
             throw ModelIOSceneAssetLoaderError.unsupportedFileExtension(url, extension: fileExtension)
@@ -113,7 +113,7 @@ public final class ModelIOSceneAssetLoader: AssetLoader {
         return asset
     }
 
-    private static func modelIOErrorReason(_ error: NSError) -> String {
+    nonisolated private static func modelIOErrorReason(_ error: NSError) -> String {
         if let mdlReason = error.userInfo["MDLErrorKey"] {
             return String(describing: mdlReason)
         }
@@ -121,7 +121,7 @@ public final class ModelIOSceneAssetLoader: AssetLoader {
         return description == "(null)" ? "unknown ModelIO error" : description
     }
 
-    private func makeSceneNode(
+    nonisolated private func makeSceneNode(
         from object: MDLObject,
         path: String,
         fallbackName: String,
@@ -181,7 +181,7 @@ public final class ModelIOSceneAssetLoader: AssetLoader {
         )
     }
 
-    private func makeMeshEntries(
+    nonisolated private func makeMeshEntries(
         from mesh: MDLMesh,
         path: String,
         name: String,
@@ -222,7 +222,7 @@ public final class ModelIOSceneAssetLoader: AssetLoader {
         return entries
     }
 
-    private func makeVertices(from mesh: MDLMesh, path: String, meshName: String) throws -> [Vertex] {
+    nonisolated private func makeVertices(from mesh: MDLMesh, path: String, meshName: String) throws -> [Vertex] {
         guard let positionReader = try ModelIOVertexAttributeReader(
             mesh: mesh,
             meshName: meshName,
@@ -261,7 +261,7 @@ public final class ModelIOSceneAssetLoader: AssetLoader {
         return vertices
     }
 
-    private func makeIndices(from submesh: MDLSubmesh, path: String, meshName: String) throws -> [UInt32] {
+    nonisolated private func makeIndices(from submesh: MDLSubmesh, path: String, meshName: String) throws -> [UInt32] {
         guard submesh.indexCount > 0 else {
             return []
         }
@@ -304,7 +304,7 @@ public final class ModelIOSceneAssetLoader: AssetLoader {
         return indices
     }
 
-    private func makeMaterialAsset(from material: MDLMaterial?, baseURL: URL) -> MaterialAsset? {
+    nonisolated private func makeMaterialAsset(from material: MDLMaterial?, baseURL: URL) -> MaterialAsset? {
         guard let material else {
             return nil
         }
@@ -398,7 +398,7 @@ public final class ModelIOSceneAssetLoader: AssetLoader {
         ))
     }
 
-    private func materialScalar(_ material: MDLMaterial, semantics: [MDLMaterialSemantic]) -> Float? {
+    nonisolated private func materialScalar(_ material: MDLMaterial, semantics: [MDLMaterialSemantic]) -> Float? {
         for semantic in semantics {
             guard let property = material.property(with: semantic) else {
                 continue
@@ -416,11 +416,11 @@ public final class ModelIOSceneAssetLoader: AssetLoader {
         return nil
     }
 
-    private func mix(_ a: Vector3, _ b: Vector3, _ t: Float) -> Vector3 {
+    nonisolated private func mix(_ a: Vector3, _ b: Vector3, _ t: Float) -> Vector3 {
         a * (1 - t) + b * t
     }
 
-    private func materialColor(_ material: MDLMaterial, semantic: MDLMaterialSemantic) -> Vector3? {
+    nonisolated private func materialColor(_ material: MDLMaterial, semantic: MDLMaterialSemantic) -> Vector3? {
         guard let property = material.property(with: semantic), property.type == .color else {
             return nil
         }
@@ -428,7 +428,7 @@ public final class ModelIOSceneAssetLoader: AssetLoader {
         return materialColor(property)
     }
 
-    private func materialColor(_ property: MDLMaterialProperty) -> Vector3? {
+    nonisolated private func materialColor(_ property: MDLMaterialProperty) -> Vector3? {
         guard let color = property.color else {
             return nil
         }
@@ -449,7 +449,7 @@ public final class ModelIOSceneAssetLoader: AssetLoader {
         }
     }
 
-    private func materialTexture(
+    nonisolated private func materialTexture(
         _ material: MDLMaterial,
         semantic: MDLMaterialSemantic,
         baseURL: URL,
@@ -476,6 +476,54 @@ public final class ModelIOSceneAssetLoader: AssetLoader {
         }
 
         return TextureReference.file(url.standardizedFileURL, colorEncoding: colorEncoding)
+    }
+}
+
+/// Background-safe ModelIO scene importer for URL-backed model formats.
+///
+/// This is the value-first counterpart to ``ModelIOSceneAssetLoader``. It imports ModelIO-supported
+/// model files into immutable ``SceneBuildProduct`` data without touching renderer/editor state.
+public final class ModelIOSceneBuildProductLoader: SceneBuildProductLoader, @unchecked Sendable {
+    public let supportedFileExtensions: Set<String>
+
+    public init(
+        supportedFileExtensions: Set<String> = ["usdz", "usd", "usda", "usdc", "obj", "abc", "ply", "stl"]
+    ) {
+        self.supportedFileExtensions = supportedFileExtensions
+    }
+
+    public func loadSceneBuildProduct(
+        _ request: SceneBuildProductLoadRequest,
+        reporter: SceneBuildProgressReporter
+    ) async throws -> SceneBuildProduct {
+        reporter.report(SceneBuildProgress(phase: .reading, message: request.url.lastPathComponent))
+        reporter.report(SceneBuildProgress(phase: .importingAssets, message: "Importing ModelIO scene"))
+        let sceneAsset = try ModelIOSceneAssetLoader(
+            supportedFileExtensions: supportedFileExtensions
+        ).loadSceneAsset(at: request.url)
+        let totalUnits = sceneAsset.modelIOBuildUnitCount
+        reporter.report(SceneBuildProgress(
+            phase: .readyToCommit,
+            completedUnitCount: totalUnits,
+            totalUnitCount: totalUnits,
+            message: "ModelIO scene build product ready"
+        ))
+        return SceneBuildProduct(sceneAsset: sceneAsset, sourceURL: request.url)
+    }
+}
+
+private extension SceneAsset {
+    var modelIOBuildUnitCount: Int {
+        nodes.reduce(0) { $0 + $1.modelIOCountIncludingDescendants }
+            + meshes.count
+            + lights.count
+            + cameras.count
+    }
+}
+
+private extension SceneNodeAsset {
+    var modelIOCountIncludingDescendants: Int {
+        1 + children.reduce(0) { $0 + $1.modelIOCountIncludingDescendants }
     }
 }
 
