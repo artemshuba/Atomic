@@ -160,7 +160,8 @@ public struct SceneRenderSubmission {
     public var renderItems: [RenderItem]
     /// Shadow-casting subset of ``sceneItems`` (excludes meshes with `castsShadows == false`).
     public var shadowItems: [RenderItem]
-    /// Direct lights (point/directional/spot), capped at the collector's `maxLights`.
+    /// Direct lights (point/directional/spot), capped at the collector's `maxLights` after
+    /// camera-relative importance selection.
     public var lights: [RenderLight]
     public var environment: SceneEnvironment
     public var ambientLight: Vector3
@@ -220,7 +221,9 @@ public struct SceneRenderSubmission {
 /// render-state sorting. Reuses its buffers across frames — see ``SceneRenderSubmission``.
 @MainActor
 public final class SceneRenderCollector {
-    /// Maximum number of direct lights captured per frame; extras are dropped.
+    /// Maximum number of direct lights captured per frame; when more finite/directional lights are
+    /// visible, the collector keeps the most camera-relevant candidates instead of the first traversal
+    /// entries.
     public var maxLights: Int
     /// When true, point/spot lights whose influence range does not intersect the camera frustum are
     /// dropped during collection (they cannot affect any visible pixel). Directional lights are kept.
@@ -249,6 +252,12 @@ public final class SceneRenderCollector {
     private var meshSortSlots = [UUID: UInt32]()
     private var nextMaterialSortSlot: UInt32 = 1
     private var nextMeshSortSlot: UInt32 = 0
+    private struct LightCandidate {
+        var light: RenderLight
+        var priority: Float
+        var traversalIndex: Int
+    }
+    private var collectedLightCandidates: [LightCandidate] = []
 
     public init(
         maxLights: Int = 8,
@@ -266,6 +275,7 @@ public final class SceneRenderCollector {
     /// ``SceneRenderSubmission`` for the buffer-reuse/copy-on-write contract.
     public func collect(scene: Scene, camera: CameraComponent) -> SceneRenderSubmission {
         let frustum = Frustum(viewProjectionMatrix: camera.projectionMatrix * camera.viewMatrix)
+        let cameraPosition = camera.node?.worldPosition ?? Vector3(0, 0, 0)
         reusableSubmission.reset(
             environment: scene.environment,
             ambientLight: scene.environment.ambientLight ?? defaultAmbientLight
@@ -278,6 +288,7 @@ public final class SceneRenderCollector {
         meshSortSlots.removeAll(keepingCapacity: true)
         nextMaterialSortSlot = 1
         nextMeshSortSlot = 0
+        collectedLightCandidates.removeAll(keepingCapacity: true)
 
         if useSpatialIndex {
             // Persistent-index path: reuse the same per-item logic over the cached nodes (same DFS
@@ -287,7 +298,13 @@ public final class SceneRenderCollector {
                 collectMesh(from: entry.meshComponent, node: entry.node, frustum: frustum, submission: &reusableSubmission)
             }
             for light in sceneRenderIndex.lightComponents {
-                collectLight(from: light.component, node: light.node, frustum: frustum, submission: &reusableSubmission)
+                collectLight(
+                    from: light.component,
+                    node: light.node,
+                    frustum: frustum,
+                    cameraPosition: cameraPosition,
+                    submission: &reusableSubmission
+                )
             }
             reusableSubmission.visitedNodeCount = sceneRenderIndex.entries.count + sceneRenderIndex.lightComponents.count
         } else {
@@ -302,12 +319,20 @@ public final class SceneRenderCollector {
                 }
 
                 if let lightComponent = node.getComponent(LightComponent.self) {
-                    collectLight(from: lightComponent, node: node, frustum: frustum, submission: &reusableSubmission)
+                    collectLight(
+                        from: lightComponent,
+                        node: node,
+                        frustum: frustum,
+                        cameraPosition: cameraPosition,
+                        submission: &reusableSubmission
+                    )
                 }
 
                 traversalStack.append(contentsOf: node.children)
             }
         }
+
+        selectCollectedLights(into: &reusableSubmission)
 
         // Gather texture references once per unique material (deduped during traversal) instead of once
         // per mesh. The active-texture set is identical; the cost becomes O(unique materials), not
@@ -438,12 +463,17 @@ public final class SceneRenderCollector {
         return true
     }
 
-    private func collectLight(from lightComponent: LightComponent, node: Node, frustum: Frustum, submission: inout SceneRenderSubmission) {
+    private func collectLight(
+        from lightComponent: LightComponent,
+        node: Node,
+        frustum: Frustum,
+        cameraPosition: Vector3,
+        submission: inout SceneRenderSubmission
+    ) {
         switch lightComponent.type {
         case .ambient:
             submission.ambientLight = submission.ambientLight + lightComponent.color * lightComponent.intensity
         case .point, .directional, .spot:
-            guard submission.lights.count < maxLights else { return }
             let position = node.worldPosition
             // Frustum-cull finite (point/spot) lights by their influence range: a light whose range
             // box does not intersect the camera frustum cannot affect any visible pixel, so skip it.
@@ -456,7 +486,7 @@ public final class SceneRenderCollector {
                 )
                 guard frustum.intersects(bounds) else { return }
             }
-            submission.lights.append(RenderLight(
+            let light = RenderLight(
                 type: lightComponent.type,
                 position: position,
                 direction: node.forward,
@@ -469,8 +499,46 @@ public final class SceneRenderCollector {
                 innerConeAngle: lightComponent.innerConeAngle,
                 outerConeAngle: lightComponent.outerConeAngle,
                 nodeID: ObjectIdentifier(node)
+            )
+            collectedLightCandidates.append(LightCandidate(
+                light: light,
+                priority: lightPriority(light, cameraPosition: cameraPosition),
+                traversalIndex: collectedLightCandidates.count
             ))
         }
+    }
+
+    private func selectCollectedLights(into submission: inout SceneRenderSubmission) {
+        guard maxLights > 0 else { return }
+        if collectedLightCandidates.count <= maxLights {
+            for candidate in collectedLightCandidates {
+                submission.lights.append(candidate.light)
+            }
+            return
+        }
+
+        collectedLightCandidates.sort { lhs, rhs in
+            if lhs.priority != rhs.priority {
+                return lhs.priority > rhs.priority
+            }
+            return lhs.traversalIndex < rhs.traversalIndex
+        }
+        for candidate in collectedLightCandidates.prefix(maxLights) {
+            submission.lights.append(candidate.light)
+        }
+    }
+
+    private func lightPriority(_ light: RenderLight, cameraPosition: Vector3) -> Float {
+        let channelPower = max(0.001, max(light.color.x, max(light.color.y, light.color.z)))
+        let power = max(0, light.intensity) * channelPower * (light.castsShadows ? 1.25 : 1)
+        guard light.type != .directional else {
+            return 1_000_000 + power
+        }
+
+        let toLight = light.position - cameraPosition
+        let distanceSquared = max(0.01, toLight.x * toLight.x + toLight.y * toLight.y + toLight.z * toLight.z)
+        let range = max(0.001, light.range)
+        return power * range * range / distanceSquared
     }
 
     private func triangleCount(for mesh: Mesh) -> Int {

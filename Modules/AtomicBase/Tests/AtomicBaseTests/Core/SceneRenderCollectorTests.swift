@@ -105,10 +105,30 @@ final class SceneRenderCollectorTests: XCTestCase {
 
         XCTAssertEqual(submission.lights.count, 2)
         XCTAssertEqual(submission.ambientLight, Vector3(1, 0.58, 0.08))
-        XCTAssertEqual(submission.lights[0].position, Vector3(7, 8, 9))
-        XCTAssertEqual(submission.lights[0].intensity, 3)
+        XCTAssertEqual(submission.lights[0].position, Vector3(1, 2, 3))
+        XCTAssertEqual(submission.lights[0].intensity, 1)
         XCTAssertEqual(submission.lights[1].position, Vector3(4, 5, 6))
         XCTAssertEqual(submission.lights[1].intensity, 2)
+    }
+
+    @MainActor
+    func testDirectLightLimitPrioritizesCameraRelevantLightsOverTraversalOrder() throws {
+        let scene = Scene()
+        let cameraNode = scene.addCamera(position: Vector3(0, 0, 5), lookAt: Vector3(0, 0, 0))
+        let camera = try XCTUnwrap(cameraNode.getComponent(CameraComponent.self))
+
+        let closeLightPosition = Vector3(0, 0, 4)
+        scene.addLight(name: "Close", type: .point, intensity: 1, range: 6, position: closeLightPosition)
+        scene.addLight(name: "Far A", type: .point, intensity: 1, range: 6, position: Vector3(80, 0, 0))
+        scene.addLight(name: "Far B", type: .point, intensity: 1, range: 6, position: Vector3(-80, 0, 0))
+
+        let submission = SceneRenderCollector(maxLights: 2).collect(scene: scene, camera: camera)
+
+        XCTAssertEqual(submission.lights.count, 2)
+        XCTAssertTrue(
+            submission.lights.contains { $0.position == closeLightPosition },
+            "The light closest to the camera must survive the maxLights cap even when traversal sees it last."
+        )
     }
 
     @MainActor
