@@ -32,7 +32,7 @@ public struct PhysicsMaterial: Sendable, Equatable {
 public enum CollisionShape: Sendable, Equatable {
     /// A sphere centered on the owning node plus ``ColliderComponent/center``.
     case sphere(radius: Float)
-    /// An axis-aligned box centered on the owning node plus ``ColliderComponent/center``.
+    /// A local-space box centered on the owning node plus ``ColliderComponent/center``.
     case box(size: Vector3)
     /// An infinite plane with equation `dot(normal, point) = offset`.
     case plane(normal: Vector3 = Vector3(0, 1, 0), offset: Float = 0)

@@ -162,13 +162,12 @@ public final class PhysicsWorld {
     ) {
         guard normal.length() > 0 else { return }
 
-        let bodyCenter = entry.node.position + entry.collider.center
-        let supportRadius = supportRadiusAlongNormal(entry.collider.shape, normal: normal)
-        let signedDistance = Vector3.dot(normal, bodyCenter) - offset - supportRadius
+        let supportPoint = supportPoint(for: entry, against: -normal)
+        let signedDistance = Vector3.dot(normal, supportPoint) - offset
         guard signedDistance < 0 else { return }
 
         let penetration = -signedDistance
-        let contactPoint = bodyCenter - normal * (supportRadius + signedDistance)
+        let contactPoint = supportPoint - normal * signedDistance
         entry.node.position = entry.node.position + normal * positionalCorrectionDepth(for: penetration)
         applyStaticImpulse(
             to: entry,
@@ -195,9 +194,9 @@ public final class PhysicsWorld {
     ) {
         guard case let .box(staticSize) = staticCollider.collider.shape else { return }
 
-        let dynamicCenter = entry.node.position + entry.collider.center
+        let dynamicCenter = colliderWorldCenter(node: entry.node, collider: entry.collider)
         let dynamicHalf = halfExtents(for: entry.collider.shape)
-        let staticCenter = staticCollider.node.position + staticCollider.collider.center
+        let staticCenter = colliderWorldCenter(node: staticCollider.node, collider: staticCollider.collider)
         let staticHalf = absVector(staticSize) * 0.5
 
         let overlapsX = abs(dynamicCenter.x - staticCenter.x) <= dynamicHalf.x + staticHalf.x
@@ -260,8 +259,8 @@ public final class PhysicsWorld {
         let secondHalf = halfExtents(for: second.collider.shape)
         guard hasVolume(firstHalf), hasVolume(secondHalf) else { return }
 
-        let firstCenter = first.node.position + first.collider.center
-        let secondCenter = second.node.position + second.collider.center
+        let firstCenter = colliderWorldCenter(node: first.node, collider: first.collider)
+        let secondCenter = colliderWorldCenter(node: second.node, collider: second.collider)
         let delta = secondCenter - firstCenter
         let overlap = Vector3(
             firstHalf.x + secondHalf.x - abs(delta.x),
@@ -318,7 +317,7 @@ public final class PhysicsWorld {
     ) {
         let inverseMass = inverseMass(for: entry.body)
         let inverseInertia = inverseInertia(for: entry.body, collider: entry.collider)
-        let bodyCenter = entry.node.position + entry.collider.center
+        let bodyCenter = colliderWorldCenter(node: entry.node, collider: entry.collider)
         let radius = contactPoint - bodyCenter
         let denominator = effectiveMassDenominator(
             inverseMass: inverseMass,
@@ -365,8 +364,8 @@ public final class PhysicsWorld {
     ) {
         let firstInverseInertia = inverseInertia(for: first.body, collider: first.collider)
         let secondInverseInertia = inverseInertia(for: second.body, collider: second.collider)
-        let firstRadius = contactPoint - (first.node.position + first.collider.center)
-        let secondRadius = contactPoint - (second.node.position + second.collider.center)
+        let firstRadius = contactPoint - colliderWorldCenter(node: first.node, collider: first.collider)
+        let secondRadius = contactPoint - colliderWorldCenter(node: second.node, collider: second.collider)
         let denominator = firstInverseMass
             + secondInverseMass
             + angularEffectiveMass(inverseInertia: firstInverseInertia, radius: firstRadius, normal: normal)
@@ -540,15 +539,20 @@ public final class PhysicsWorld {
         )
     }
 
-    private func supportRadiusAlongNormal(_ shape: CollisionShape, normal: Vector3) -> Float {
-        switch shape {
+    private func supportPoint(for entry: DynamicBodyEntry, against direction: Vector3) -> Vector3 {
+        let center = colliderWorldCenter(node: entry.node, collider: entry.collider)
+        guard direction.length() > 0 else { return center }
+
+        switch entry.collider.shape {
         case let .sphere(radius):
-            return max(0, radius)
-        case let .box(size):
-            let half = absVector(size) * 0.5
-            return abs(normal.x) * half.x + abs(normal.y) * half.y + abs(normal.z) * half.z
+            return center + direction.normalized() * max(0, radius)
+        case .box:
+            guard let frame = boxFrame(node: entry.node, collider: entry.collider) else {
+                return center
+            }
+            return frame.supportPoint(along: direction)
         case .plane:
-            return 0
+            return center
         }
     }
 
@@ -562,6 +566,37 @@ public final class PhysicsWorld {
         case .plane:
             return .zero
         }
+    }
+
+    private func colliderWorldCenter(node: Node, collider: ColliderComponent) -> Vector3 {
+        node.position + rotatedLocalOffset(collider.center, node: node)
+    }
+
+    private func rotatedLocalOffset(_ offset: Vector3, node: Node) -> Vector3 {
+        guard offset != .zero else { return .zero }
+        let axes = boxAxes(for: node)
+        return axes.x * offset.x + axes.y * offset.y + axes.z * offset.z
+    }
+
+    private func boxFrame(node: Node, collider: ColliderComponent) -> BoxFrame? {
+        guard case let .box(size) = collider.shape else { return nil }
+
+        let axes = boxAxes(for: node)
+        return BoxFrame(
+            center: colliderWorldCenter(node: node, collider: collider),
+            halfExtents: absVector(size) * 0.5,
+            xAxis: axes.x,
+            yAxis: axes.y,
+            zAxis: axes.z
+        )
+    }
+
+    private func boxAxes(for node: Node) -> (x: Vector3, y: Vector3, z: Vector3) {
+        (
+            x: nonZeroDirection(node.worldDirection(local: Vector3(1, 0, 0)), fallback: Vector3(1, 0, 0)),
+            y: nonZeroDirection(node.worldDirection(local: Vector3(0, 1, 0)), fallback: Vector3(0, 1, 0)),
+            z: nonZeroDirection(node.worldDirection(local: Vector3(0, 0, 1)), fallback: Vector3(0, 0, 1))
+        )
     }
 
     private func positionalCorrectionDepth(for penetration: Float) -> Float {
@@ -716,6 +751,27 @@ private struct StaticColliderEntry {
     let collider: ColliderComponent
 }
 
+private struct BoxFrame {
+    let center: Vector3
+    let halfExtents: Vector3
+    let xAxis: Vector3
+    let yAxis: Vector3
+    let zAxis: Vector3
+
+    func supportPoint(along direction: Vector3) -> Vector3 {
+        center
+            + supportOffset(axis: xAxis, halfExtent: halfExtents.x, direction: direction)
+            + supportOffset(axis: yAxis, halfExtent: halfExtents.y, direction: direction)
+            + supportOffset(axis: zAxis, halfExtent: halfExtents.z, direction: direction)
+    }
+
+    private func supportOffset(axis: Vector3, halfExtent: Float, direction: Vector3) -> Vector3 {
+        let projection = Vector3.dot(axis, direction)
+        guard abs(projection) > 0.000001 else { return .zero }
+        return axis * (projection > 0 ? halfExtent : -halfExtent)
+    }
+}
+
 private func absVector(_ value: Vector3) -> Vector3 {
     Vector3(abs(value.x), abs(value.y), abs(value.z))
 }
@@ -737,6 +793,10 @@ private func componentMultiply(_ lhs: Vector3, _ rhs: Vector3) -> Vector3 {
 
 private func midpoint(_ first: Float, _ second: Float) -> Float {
     (first + second) * 0.5
+}
+
+private func nonZeroDirection(_ direction: Vector3, fallback: Vector3) -> Vector3 {
+    direction.length() > 0 ? direction.normalized() : fallback
 }
 
 private func safeInverse(_ value: Float) -> Float {

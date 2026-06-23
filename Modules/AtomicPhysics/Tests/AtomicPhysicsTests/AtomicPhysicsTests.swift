@@ -90,6 +90,35 @@ final class AtomicPhysicsTests: XCTestCase {
     }
 
     @MainActor
+    func testRotatedBoxUsesOrientedSupportAgainstPlane() {
+        let scene = Scene()
+        let floor = Node(name: "Floor")
+        floor.addComponent(ColliderComponent(shape: .plane(), material: PhysicsMaterial(restitution: 0)))
+        scene.root.addChild(floor)
+
+        let box = Node(name: "Box")
+        box.position = Vector3(0, 0.4, 0)
+        box.rotation = Vector3(0, 0, .pi / 4)
+        box.addComponent(RigidBodyComponent(linearDamping: 0, angularDamping: 0))
+        box.addComponent(ColliderComponent(
+            shape: .box(size: Vector3(1, 1, 1)),
+            material: PhysicsMaterial(restitution: 0)
+        ))
+        scene.root.addChild(box)
+
+        let world = PhysicsWorld(gravity: .zero)
+        world.step(scene: scene, context: SceneUpdateContext(deltaTime: 0, simulationTime: 0, frameIndex: 0))
+
+        let expectedSupportHeight = Float(2).squareRoot() * 0.5
+        XCTAssertEqual(box.position.y, expectedSupportHeight, accuracy: 0.001)
+        guard let contact = world.contactEvents.first else {
+            XCTFail("Expected a plane contact")
+            return
+        }
+        XCTAssertEqual(contact.point.y, 0, accuracy: 0.001)
+    }
+
+    @MainActor
     func testPlaneContactPointIsProjectedOntoPlane() {
         let scene = Scene()
         let floor = Node(name: "Floor")
