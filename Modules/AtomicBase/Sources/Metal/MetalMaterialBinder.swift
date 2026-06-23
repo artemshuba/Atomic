@@ -1,13 +1,18 @@
 import Metal
 
-@MainActor
-final class MetalMaterialBinder {
+/// Encodes raster material bindings for either live `Material` instances or frame snapshots.
+///
+/// The live-material overload is `@MainActor` because it reads mutable engine objects. The
+/// `RasterMaterialSnapshot` overload is intentionally nonisolated so a render worker can bind
+/// already-captured frame data without touching scene/material state.
+final class MetalMaterialBinder: @unchecked Sendable {
     private let resourceCache: MetalResourceCache
 
     init(resourceCache: MetalResourceCache) {
         self.resourceCache = resourceCache
     }
 
+    @MainActor
     func bind(_ material: (any Material)?, encoder: MTLRenderCommandEncoder, stats: inout RendererStats) {
         guard let material else {
             bindDefaultMaterial(encoder: encoder)
@@ -54,6 +59,7 @@ final class MetalMaterialBinder {
         }
     }
 
+    @MainActor
     private func bindBasicMaterial(_ material: BasicMaterial, encoder: MTLRenderCommandEncoder) {
         bindBasicMaterial(RenderBasicMaterialSnapshot(material: material), encoder: encoder)
     }
@@ -88,6 +94,7 @@ final class MetalMaterialBinder {
         encoder.setFragmentBytes(&uniforms, length: MemoryLayout<MaterialUniforms>.stride, index: 0)
     }
 
+    @MainActor
     private func bindGridMaterial(_ material: GridMaterial, encoder: MTLRenderCommandEncoder) {
         bindGridMaterial(RenderGridMaterialSnapshot(material: material), encoder: encoder)
     }
@@ -121,6 +128,7 @@ final class MetalMaterialBinder {
         encoder.setFragmentBytes(&uniforms, length: MemoryLayout<MaterialUniforms>.stride, index: 0)
     }
 
+    @MainActor
     private func bindTextureMaterial(
         _ material: TextureMaterial,
         encoder: MTLRenderCommandEncoder,
@@ -214,6 +222,7 @@ final class MetalMaterialBinder {
         encoder.setFragmentBytes(&uniforms, length: MemoryLayout<MaterialUniforms>.stride, index: 0)
     }
 
+    @MainActor
     private func bindPortalBackdropMaterial(
         _ material: PortalBackdropMaterial,
         encoder: MTLRenderCommandEncoder,
