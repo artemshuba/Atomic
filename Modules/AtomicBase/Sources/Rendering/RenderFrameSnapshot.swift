@@ -148,12 +148,48 @@ public struct RasterPortalBackdropMaterialSnapshot: Sendable, Equatable {
     }
 }
 
+/// Renderer settings captured with a live raster frame.
+///
+/// Off-main render workers must consume this value instead of reading mutable renderer properties
+/// such as exposure, tone mapping, fog, shadow settings, or viewport grid state while encoding.
+public struct RenderFrameSettingsSnapshot: Sendable, Equatable {
+    public var debugViewMode: RendererDebugViewMode
+    public var exposure: Float
+    public var toneMappingMode: RendererToneMappingMode
+    public var fog: RendererFogSettings
+    public var volumetric: RendererVolumetricSettings
+    public var shadowSettings: RendererShadowSettings
+    public var viewportGrid: RendererViewportGridSettings?
+    public var isWireframeModeEnabled: Bool
+
+    public init(
+        debugViewMode: RendererDebugViewMode = .shaded,
+        exposure: Float = 1,
+        toneMappingMode: RendererToneMappingMode = .acesApproximation,
+        fog: RendererFogSettings = RendererFogSettings(),
+        volumetric: RendererVolumetricSettings = RendererVolumetricSettings(),
+        shadowSettings: RendererShadowSettings = RendererShadowSettings(),
+        viewportGrid: RendererViewportGridSettings? = nil,
+        isWireframeModeEnabled: Bool = false
+    ) {
+        self.debugViewMode = debugViewMode
+        self.exposure = exposure.isFinite ? max(0, exposure) : 1
+        self.toneMappingMode = toneMappingMode
+        self.fog = fog.sanitized()
+        self.volumetric = volumetric.sanitized()
+        self.shadowSettings = shadowSettings
+        self.viewportGrid = viewportGrid
+        self.isWireframeModeEnabled = isWireframeModeEnabled
+    }
+}
+
 /// Immutable frame input for future off-main live raster command encoding.
 ///
 /// The main actor still owns scene traversal and snapshot creation. Render workers should consume
 /// this value instead of reading live scene graph, component, material, or editor objects directly.
 public struct RenderFrameSnapshot: Sendable {
     public let camera: RenderCameraSnapshot
+    public let settings: RenderFrameSettingsSnapshot
     public let visibleItems: [RasterRenderItemSnapshot]
     public let shadowItems: [RasterRenderItemSnapshot]
     public let lights: [RenderLight]
@@ -169,15 +205,17 @@ public struct RenderFrameSnapshot: Sendable {
     public init(
         submission: SceneRenderSubmission,
         camera: CameraComponent,
-        volumetric: RendererVolumetricSettings = RendererVolumetricSettings()
+        volumetric: RendererVolumetricSettings = RendererVolumetricSettings(),
+        settings: RenderFrameSettingsSnapshot? = nil
     ) {
         self.camera = RenderCameraSnapshot(camera: camera)
+        self.settings = settings ?? RenderFrameSettingsSnapshot(volumetric: volumetric)
         self.visibleItems = submission.renderItems.map(RasterRenderItemSnapshot.init(item:))
         self.shadowItems = submission.shadowItems.map(RasterRenderItemSnapshot.init(item:))
         self.lights = submission.lights
         self.environment = submission.environment
         self.ambientLight = submission.ambientLight
-        self.volumetric = volumetric.sanitized()
+        self.volumetric = self.settings.volumetric
         self.visitedNodeCount = submission.visitedNodeCount
         self.culledMeshCount = submission.culledMeshCount
         self.sceneVertexCount = submission.sceneVertexCount
@@ -189,12 +227,14 @@ public struct RenderFrameSnapshot: Sendable {
         scene: Scene,
         camera: CameraComponent,
         collector: SceneRenderCollector = SceneRenderCollector(),
-        volumetric: RendererVolumetricSettings = RendererVolumetricSettings()
+        volumetric: RendererVolumetricSettings = RendererVolumetricSettings(),
+        settings: RenderFrameSettingsSnapshot? = nil
     ) -> RenderFrameSnapshot {
         RenderFrameSnapshot(
             submission: collector.collect(scene: scene, camera: camera),
             camera: camera,
-            volumetric: volumetric
+            volumetric: volumetric,
+            settings: settings
         )
     }
 }

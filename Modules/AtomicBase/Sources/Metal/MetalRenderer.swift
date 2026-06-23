@@ -518,7 +518,24 @@ public final class MetalRenderer: @MainActor Renderer {
     }
 
     private func forwardRenderOptions() -> MetalForwardRenderPass.RenderOptions {
+        forwardRenderOptions(from: forwardRenderSettingsSnapshot())
+    }
+
+    private func forwardRenderOptions(from settings: RenderFrameSettingsSnapshot) -> MetalForwardRenderPass.RenderOptions {
         MetalForwardRenderPass.RenderOptions(
+            debugViewMode: settings.debugViewMode,
+            exposure: settings.exposure,
+            toneMappingMode: settings.toneMappingMode,
+            fog: settings.fog,
+            volumetric: settings.volumetric,
+            shadowSettings: settings.shadowSettings,
+            viewportGrid: settings.viewportGrid,
+            isWireframeModeEnabled: settings.isWireframeModeEnabled
+        )
+    }
+
+    private func forwardRenderSettingsSnapshot() -> RenderFrameSettingsSnapshot {
+        RenderFrameSettingsSnapshot(
             debugViewMode: debugViewMode,
             exposure: exposure,
             toneMappingMode: toneMappingMode,
@@ -639,7 +656,12 @@ public final class MetalRenderer: @MainActor Renderer {
             return
         }
 
-        let rasterFrameSnapshot = RenderFrameSnapshot(submission: submission, camera: camera, volumetric: volumetric)
+        let rasterSettingsSnapshot = forwardRenderSettingsSnapshot()
+        let rasterFrameSnapshot = RenderFrameSnapshot(
+            submission: submission,
+            camera: camera,
+            settings: rasterSettingsSnapshot
+        )
         let shadowFrame = shadowPass.makeFrame(from: submission, camera: camera)
 
         let drawableWaitStart = CACurrentMediaTime()
@@ -865,7 +887,7 @@ public final class MetalRenderer: @MainActor Renderer {
                 encodeShadows(submission: submission, shadowFrame: shadowFrame, commandBuffer: cmd, stats: &frameStats)
                 forwardEnvironment = forwardEnvironmentBindings()
                 forwardShadows = forwardShadowBindings()
-                forwardOptions = forwardRenderOptions()
+                forwardOptions = forwardRenderOptions(from: rasterFrameSnapshot.settings)
                 frameU = forwardPass.makeFrameUniforms(
                     snapshot: rasterFrameSnapshot, viewProjection: vp, cameraPosition: cameraPosition, time: time,
                     shadowFrame: shadowFrame, environment: forwardEnvironment, shadows: forwardShadows, options: forwardOptions
@@ -1143,7 +1165,7 @@ public final class MetalRenderer: @MainActor Renderer {
         encodeShadows(submission: submission, shadowFrame: shadowFrame, commandBuffer: cmd, stats: &frameStats)
         let forwardEnvironment = forwardEnvironmentBindings()
         let forwardShadows = forwardShadowBindings()
-        let forwardOptions = forwardRenderOptions()
+        let forwardOptions = forwardRenderOptions(from: rasterFrameSnapshot.settings)
         var frameU = forwardPass.makeFrameUniforms(
             snapshot: rasterFrameSnapshot,
             viewProjection: vp,

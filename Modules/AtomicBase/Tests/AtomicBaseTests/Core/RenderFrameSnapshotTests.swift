@@ -56,6 +56,33 @@ final class RenderFrameSnapshotTests: XCTestCase {
     }
 
     @MainActor
+    func testRasterFrameSnapshotCapturesRendererSettingsForWorkerBoundary() throws {
+        let scene = Scene()
+        let cameraNode = scene.addCamera(position: Vector3(0, 0, 5), lookAt: Vector3(0, 0, 0), fov: 90, far: 20)
+        let camera = try XCTUnwrap(cameraNode.getComponent(CameraComponent.self))
+        scene.addMesh(name: "Cube", mesh: Primitives.cube(), material: BasicMaterial())
+        let settings = RenderFrameSettingsSnapshot(
+            debugViewMode: .roughness,
+            exposure: 2.5,
+            toneMappingMode: .reinhard,
+            fog: RendererFogSettings(isEnabled: true, color: Vector3(0.1, 0.2, 0.3), density: 0.05),
+            shadowSettings: RendererShadowSettings(isEnabled: false),
+            viewportGrid: RendererViewportGridSettings(isEnabled: false),
+            isWireframeModeEnabled: true
+        )
+
+        let snapshot = RenderFrameSnapshot.make(scene: scene, camera: camera, settings: settings)
+
+        XCTAssertEqual(snapshot.settings.debugViewMode, .roughness)
+        XCTAssertEqual(snapshot.settings.exposure, 2.5, accuracy: 0.000_001)
+        XCTAssertEqual(snapshot.settings.toneMappingMode, .reinhard)
+        XCTAssertTrue(snapshot.settings.fog.isEnabled)
+        XCTAssertFalse(snapshot.settings.shadowSettings.isEnabled)
+        XCTAssertEqual(snapshot.settings.viewportGrid?.isEnabled, false)
+        XCTAssertTrue(snapshot.settings.isWireframeModeEnabled)
+    }
+
+    @MainActor
     func testRasterFrameSnapshotPreservesPortalBackdropMaterialForRasterWorker() throws {
         let scene = Scene()
         let cameraNode = scene.addCamera(position: Vector3(0, 0, 5), lookAt: Vector3(0, 0, 0), fov: 90, far: 20)
