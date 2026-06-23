@@ -173,6 +173,169 @@ final class AtomicPhysicsTests: XCTestCase {
     }
 
     @MainActor
+    func testRestingBodyGoesToSleepAfterStablePlaneContacts() {
+        let scene = Scene()
+        let floor = Node(name: "Floor")
+        floor.addComponent(ColliderComponent(shape: .plane(), material: PhysicsMaterial(restitution: 0)))
+        scene.root.addChild(floor)
+
+        let box = Node(name: "Box")
+        box.position = Vector3(0, 0.5, 0)
+        let body = RigidBodyComponent(linearDamping: 0, angularDamping: 0)
+        box.addComponent(body)
+        box.addComponent(ColliderComponent(
+            shape: .box(size: Vector3(1, 1, 1)),
+            material: PhysicsMaterial(restitution: 0)
+        ))
+        scene.root.addChild(box)
+
+        let world = PhysicsWorld(settings: PhysicsWorldSettings(sleepDelayFrames: 2))
+        for frameIndex in 0..<3 {
+            world.step(
+                scene: scene,
+                context: SceneUpdateContext(
+                    deltaTime: 1.0 / 60.0,
+                    simulationTime: Float(frameIndex) / 60.0,
+                    frameIndex: UInt64(frameIndex)
+                )
+            )
+        }
+
+        XCTAssertTrue(body.isSleeping)
+        XCTAssertEqual(body.linearVelocity, .zero)
+        XCTAssertEqual(body.angularVelocity, .zero)
+
+        let sleepingPosition = box.position
+        world.step(scene: scene, context: SceneUpdateContext(deltaTime: 1, simulationTime: 1, frameIndex: 4))
+        XCTAssertEqual(box.position, sleepingPosition)
+        XCTAssertEqual(body.linearVelocity, .zero)
+    }
+
+    @MainActor
+    func testSleepingBodyWakesWhenImpulseIsApplied() {
+        let scene = Scene()
+        let floor = Node(name: "Floor")
+        floor.addComponent(ColliderComponent(shape: .plane(), material: PhysicsMaterial(restitution: 0)))
+        scene.root.addChild(floor)
+
+        let box = Node(name: "Box")
+        box.position = Vector3(0, 0.5, 0)
+        let body = RigidBodyComponent(linearDamping: 0, angularDamping: 0)
+        box.addComponent(body)
+        box.addComponent(ColliderComponent(
+            shape: .box(size: Vector3(1, 1, 1)),
+            material: PhysicsMaterial(restitution: 0)
+        ))
+        scene.root.addChild(box)
+
+        let world = PhysicsWorld(settings: PhysicsWorldSettings(sleepDelayFrames: 2))
+        for frameIndex in 0..<3 {
+            world.step(
+                scene: scene,
+                context: SceneUpdateContext(
+                    deltaTime: 1.0 / 60.0,
+                    simulationTime: Float(frameIndex) / 60.0,
+                    frameIndex: UInt64(frameIndex)
+                )
+            )
+        }
+        XCTAssertTrue(body.isSleeping)
+
+        body.applyImpulse(Vector3(0, 1, 0))
+        XCTAssertFalse(body.isSleeping)
+
+        let positionBeforeWakeStep = box.position
+        world.gravity = .zero
+        world.step(scene: scene, context: SceneUpdateContext(deltaTime: 1.0 / 60.0, simulationTime: 1, frameIndex: 4))
+        XCTAssertGreaterThan(box.position.y, positionBeforeWakeStep.y)
+    }
+
+    @MainActor
+    func testFastDynamicContactWakesSleepingBody() {
+        let scene = Scene()
+        let sleeper = makeDynamicBox(name: "Sleeper", position: Vector3(0, 0, 0))
+        let mover = makeDynamicBox(
+            name: "Mover",
+            position: Vector3(0.9, 0, 0),
+            velocity: Vector3(-1, 0, 0),
+            material: PhysicsMaterial(restitution: 0)
+        )
+        scene.root.addChild(sleeper.node)
+        scene.root.addChild(mover.node)
+
+        sleeper.body.sleep()
+
+        let world = PhysicsWorld(gravity: .zero)
+        world.step(scene: scene, context: SceneUpdateContext(deltaTime: 0, simulationTime: 0, frameIndex: 0))
+
+        XCTAssertFalse(sleeper.body.isSleeping)
+        XCTAssertLessThan(sleeper.node.position.x, 0)
+    }
+
+    @MainActor
+    func testSlowDynamicContactLeavesSleepingBodyParked() {
+        let scene = Scene()
+        let sleeper = makeDynamicBox(name: "Sleeper", position: Vector3(0, 0, 0))
+        let mover = makeDynamicBox(
+            name: "Mover",
+            position: Vector3(0.9, 0, 0),
+            velocity: Vector3(-0.1, 0, 0),
+            material: PhysicsMaterial(restitution: 0)
+        )
+        scene.root.addChild(sleeper.node)
+        scene.root.addChild(mover.node)
+
+        sleeper.body.sleep()
+
+        let world = PhysicsWorld(gravity: .zero)
+        world.step(scene: scene, context: SceneUpdateContext(deltaTime: 0, simulationTime: 0, frameIndex: 0))
+
+        XCTAssertTrue(sleeper.body.isSleeping)
+        XCTAssertEqual(sleeper.node.position.x, 0, accuracy: 0.001)
+    }
+
+    @MainActor
+    func testRestingSphereStopsLowAngularDriftWhenSleeping() {
+        let scene = Scene()
+        let floor = Node(name: "Floor")
+        floor.addComponent(ColliderComponent(shape: .plane(), material: PhysicsMaterial(restitution: 0)))
+        scene.root.addChild(floor)
+
+        let sphere = Node(name: "Sphere")
+        sphere.position = Vector3(0, 0.5, 0)
+        let body = RigidBodyComponent(
+            angularVelocity: Vector3(0.04, 0.03, 0),
+            linearDamping: 0,
+            angularDamping: 0
+        )
+        sphere.addComponent(body)
+        sphere.addComponent(ColliderComponent(
+            shape: .sphere(radius: 0.5),
+            material: PhysicsMaterial(restitution: 0)
+        ))
+        scene.root.addChild(sphere)
+
+        let world = PhysicsWorld(settings: PhysicsWorldSettings(sleepDelayFrames: 2))
+        for frameIndex in 0..<3 {
+            world.step(
+                scene: scene,
+                context: SceneUpdateContext(
+                    deltaTime: 1.0 / 60.0,
+                    simulationTime: Float(frameIndex) / 60.0,
+                    frameIndex: UInt64(frameIndex)
+                )
+            )
+        }
+
+        XCTAssertTrue(body.isSleeping)
+        XCTAssertEqual(body.angularVelocity, .zero)
+
+        let sleepingRotation = sphere.rotation
+        world.step(scene: scene, context: SceneUpdateContext(deltaTime: 1, simulationTime: 1, frameIndex: 4))
+        XCTAssertEqual(sphere.rotation, sleepingRotation)
+    }
+
+    @MainActor
     func testOffCenterStaticBoxContactAddsAngularVelocity() {
         let scene = Scene()
         let platform = Node(name: "Platform")

@@ -13,8 +13,7 @@ public enum RigidBodyType: Sendable, Equatable {
 
 /// Simple material properties used by the reference rigid-body solver.
 public struct PhysicsMaterial: Sendable, Equatable {
-    /// Tangential friction coefficient. Preserved for the first API slice; the reference solver does
-    /// not solve tangential impulses yet.
+    /// Tangential friction coefficient used by the reference solver's contact impulses.
     public var friction: Float
     /// Bounce coefficient in `0...1`.
     public var restitution: Float
@@ -114,11 +113,14 @@ public final class RigidBodyComponent: Component {
     public var isSimulationEnabled: Bool
     /// Whether host/editor transform editing temporarily owns this body's pose.
     public private(set) var isManualTransformActive = false
+    /// Whether this dynamic body is currently parked by the solver because it is resting in contact.
+    public private(set) var isSleeping = false
 
     private var accumulatedForce: Vector3 = .zero
     private var accumulatedTorque: Vector3 = .zero
     private var accumulatedImpulse: Vector3 = .zero
     private var accumulatedAngularImpulse: Vector3 = .zero
+    private var sleepCandidateFrameCount = 0
 
     public init(
         bodyType: RigidBodyType = .dynamic,
@@ -142,22 +144,39 @@ public final class RigidBodyComponent: Component {
 
     /// Adds a continuous force for the next fixed step.
     public func addForce(_ force: Vector3) {
+        wakeUpIfNeeded(for: force)
         accumulatedForce = accumulatedForce + force
     }
 
     /// Adds a continuous torque for the next fixed step.
     public func addTorque(_ torque: Vector3) {
+        wakeUpIfNeeded(for: torque)
         accumulatedTorque = accumulatedTorque + torque
     }
 
     /// Adds an instantaneous impulse for the next fixed step.
     public func applyImpulse(_ impulse: Vector3) {
+        wakeUpIfNeeded(for: impulse)
         accumulatedImpulse = accumulatedImpulse + impulse
     }
 
     /// Adds an instantaneous angular impulse for the next fixed step.
     public func applyAngularImpulse(_ impulse: Vector3) {
+        wakeUpIfNeeded(for: impulse)
         accumulatedAngularImpulse = accumulatedAngularImpulse + impulse
+    }
+
+    /// Returns a sleeping body to active simulation.
+    public func wakeUp() {
+        isSleeping = false
+        sleepCandidateFrameCount = 0
+    }
+
+    /// Parks the body until a future impulse, force, or editor transform wakes it.
+    public func sleep() {
+        resetTransientMotion()
+        isSleeping = true
+        sleepCandidateFrameCount = 0
     }
 
     /// Gives host/editor transform editing priority over solver integration.
@@ -165,6 +184,7 @@ public final class RigidBodyComponent: Component {
     /// While active, ``PhysicsWorld`` leaves this body's node transform untouched. This lets gizmos or
     /// future play-mode tools move dynamic bodies without fighting the fixed-step solver.
     public func beginManualTransform(resetVelocity: Bool = true) {
+        wakeUp()
         isManualTransformActive = true
         if resetVelocity {
             resetTransientMotion()
@@ -182,9 +202,38 @@ public final class RigidBodyComponent: Component {
     /// Returns this body to solver ownership after a host/editor transform edit.
     public func endManualTransform(resetVelocity: Bool = true) {
         guard isManualTransformActive else { return }
+        wakeUp()
         isManualTransformActive = false
         if resetVelocity {
             resetTransientMotion()
+        }
+    }
+
+    func updateSleepState(
+        wasContacted: Bool,
+        linearVelocityThreshold: Float,
+        angularVelocityThreshold: Float,
+        delayFrames: Int
+    ) {
+        guard bodyType == .dynamic, isSimulationEnabled, !isManualTransformActive else {
+            wakeUp()
+            return
+        }
+
+        if isSleeping {
+            return
+        }
+
+        guard wasContacted,
+              linearVelocity.length() <= linearVelocityThreshold,
+              angularVelocity.length() <= angularVelocityThreshold else {
+            sleepCandidateFrameCount = 0
+            return
+        }
+
+        sleepCandidateFrameCount += 1
+        if sleepCandidateFrameCount >= max(1, delayFrames) {
+            sleep()
         }
     }
 
@@ -207,6 +256,12 @@ public final class RigidBodyComponent: Component {
         accumulatedTorque = .zero
         accumulatedImpulse = .zero
         accumulatedAngularImpulse = .zero
+    }
+
+    private func wakeUpIfNeeded(for vector: Vector3) {
+        if vector.length() > 0.000001 {
+            wakeUp()
+        }
     }
 }
 

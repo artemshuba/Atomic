@@ -15,6 +15,14 @@ public struct PhysicsWorldSettings: Sendable, Equatable {
     public var maximumLinearSpeed: Float
     /// Maximum angular speed used as a guardrail for the experimental solver.
     public var maximumAngularSpeed: Float
+    /// Linear speed below which a contacted dynamic body can become sleeping.
+    public var sleepLinearVelocityThreshold: Float
+    /// Angular speed below which a contacted dynamic body can become sleeping.
+    public var sleepAngularVelocityThreshold: Float
+    /// Number of contacted solver frames a slow body must spend before sleeping.
+    public var sleepDelayFrames: Int
+    /// Contact normal speed required to wake a sleeping dynamic body through another body.
+    public var sleepWakeVelocityThreshold: Float
 
     public init(
         restingVelocityThreshold: Float = 0.08,
@@ -22,7 +30,11 @@ public struct PhysicsWorldSettings: Sendable, Equatable {
         penetrationSlop: Float = 0,
         maximumPositionCorrection: Float = 0.25,
         maximumLinearSpeed: Float = 80,
-        maximumAngularSpeed: Float = 8
+        maximumAngularSpeed: Float = 8,
+        sleepLinearVelocityThreshold: Float = 0.03,
+        sleepAngularVelocityThreshold: Float = 0.08,
+        sleepDelayFrames: Int = 20,
+        sleepWakeVelocityThreshold: Float = 0.25
     ) {
         self.restingVelocityThreshold = max(0, restingVelocityThreshold)
         self.solverIterations = max(1, solverIterations)
@@ -30,6 +42,10 @@ public struct PhysicsWorldSettings: Sendable, Equatable {
         self.maximumPositionCorrection = max(0, maximumPositionCorrection)
         self.maximumLinearSpeed = max(0, maximumLinearSpeed)
         self.maximumAngularSpeed = max(0, maximumAngularSpeed)
+        self.sleepLinearVelocityThreshold = max(0, sleepLinearVelocityThreshold)
+        self.sleepAngularVelocityThreshold = max(0, sleepAngularVelocityThreshold)
+        self.sleepDelayFrames = max(1, sleepDelayFrames)
+        self.sleepWakeVelocityThreshold = max(0, sleepWakeVelocityThreshold)
     }
 }
 
@@ -88,6 +104,7 @@ public final class PhysicsWorld {
 
         var dynamicBodies: [DynamicBodyEntry] = []
         var staticColliders: [StaticColliderEntry] = []
+        var contactedBodies = Set<ObjectIdentifier>()
         collect(from: scene.root, dynamicBodies: &dynamicBodies, staticColliders: &staticColliders)
 
         for entry in dynamicBodies {
@@ -98,12 +115,23 @@ public final class PhysicsWorld {
             let recordsContacts = iteration == 0
 
             for entry in dynamicBodies {
-                resolve(entry, against: staticColliders, recordsContacts: recordsContacts)
+                resolve(
+                    entry,
+                    against: staticColliders,
+                    recordsContacts: recordsContacts,
+                    contactedBodies: &contactedBodies
+                )
             }
 
-            resolveDynamicPairs(dynamicBodies, recordsContacts: recordsContacts)
+            resolveDynamicPairs(
+                dynamicBodies,
+                recordsContacts: recordsContacts,
+                contactedBodies: &contactedBodies
+            )
             clampVelocities(dynamicBodies)
         }
+
+        updateSleepState(dynamicBodies, contactedBodies: contactedBodies)
     }
 
     private func integrate(_ entry: DynamicBodyEntry, deltaTime: Float) {
@@ -112,6 +140,7 @@ public final class PhysicsWorld {
             entry.body.updateManualTransform()
             return
         }
+        guard !entry.body.isSleeping else { return }
 
         entry.body.integrateVelocity(
             gravity: gravity,
@@ -130,7 +159,8 @@ public final class PhysicsWorld {
     private func resolve(
         _ entry: DynamicBodyEntry,
         against staticColliders: [StaticColliderEntry],
-        recordsContacts: Bool
+        recordsContacts: Bool,
+        contactedBodies: inout Set<ObjectIdentifier>
     ) {
         guard entry.body.isSimulationEnabled, entry.body.bodyType == .dynamic else { return }
         guard !entry.body.isManualTransformActive else { return }
@@ -143,10 +173,16 @@ public final class PhysicsWorld {
                     againstPlaneNormal: normal.normalized(),
                     offset: offset,
                     otherNode: staticCollider.node,
-                    recordsContacts: recordsContacts
+                    recordsContacts: recordsContacts,
+                    contactedBodies: &contactedBodies
                 )
             case .box:
-                resolve(entry, againstStaticBox: staticCollider, recordsContacts: recordsContacts)
+                resolve(
+                    entry,
+                    againstStaticBox: staticCollider,
+                    recordsContacts: recordsContacts,
+                    contactedBodies: &contactedBodies
+                )
             case .sphere:
                 break
             }
@@ -158,7 +194,8 @@ public final class PhysicsWorld {
         againstPlaneNormal normal: Vector3,
         offset: Float,
         otherNode: Node,
-        recordsContacts: Bool
+        recordsContacts: Bool,
+        contactedBodies: inout Set<ObjectIdentifier>
     ) {
         guard normal.length() > 0 else { return }
 
@@ -166,6 +203,7 @@ public final class PhysicsWorld {
         let signedDistance = Vector3.dot(normal, supportPoint) - offset
         guard signedDistance < 0 else { return }
 
+        markContacted(entry.body, contactedBodies: &contactedBodies)
         let penetration = -signedDistance
         let contactPoint = supportPoint - normal * signedDistance
         entry.node.position = entry.node.position + normal * positionalCorrectionDepth(for: penetration)
@@ -190,7 +228,8 @@ public final class PhysicsWorld {
     private func resolve(
         _ entry: DynamicBodyEntry,
         againstStaticBox staticCollider: StaticColliderEntry,
-        recordsContacts: Bool
+        recordsContacts: Bool,
+        contactedBodies: inout Set<ObjectIdentifier>
     ) {
         guard case let .box(staticSize) = staticCollider.collider.shape else { return }
 
@@ -207,6 +246,7 @@ public final class PhysicsWorld {
         let dynamicBottom = dynamicCenter.y - dynamicHalf.y
         guard dynamicBottom < staticTop, dynamicCenter.y >= staticCenter.y else { return }
 
+        markContacted(entry.body, contactedBodies: &contactedBodies)
         let penetration = staticTop - dynamicBottom
         entry.node.position.y += positionalCorrectionDepth(for: penetration)
         let normal = Vector3(0, 1, 0)
@@ -233,12 +273,21 @@ public final class PhysicsWorld {
         }
     }
 
-    private func resolveDynamicPairs(_ entries: [DynamicBodyEntry], recordsContacts: Bool) {
+    private func resolveDynamicPairs(
+        _ entries: [DynamicBodyEntry],
+        recordsContacts: Bool,
+        contactedBodies: inout Set<ObjectIdentifier>
+    ) {
         guard entries.count > 1 else { return }
 
         for firstIndex in 0..<entries.count {
             for secondIndex in (firstIndex + 1)..<entries.count {
-                resolve(entries[firstIndex], againstDynamic: entries[secondIndex], recordsContacts: recordsContacts)
+                resolve(
+                    entries[firstIndex],
+                    againstDynamic: entries[secondIndex],
+                    recordsContacts: recordsContacts,
+                    contactedBodies: &contactedBodies
+                )
             }
         }
     }
@@ -246,14 +295,10 @@ public final class PhysicsWorld {
     private func resolve(
         _ first: DynamicBodyEntry,
         againstDynamic second: DynamicBodyEntry,
-        recordsContacts: Bool
+        recordsContacts: Bool,
+        contactedBodies: inout Set<ObjectIdentifier>
     ) {
         guard !first.collider.isTrigger, !second.collider.isTrigger else { return }
-
-        let firstInverseMass = inverseMass(for: first.body)
-        let secondInverseMass = inverseMass(for: second.body)
-        let inverseMassSum = firstInverseMass + secondInverseMass
-        guard inverseMassSum > 0 else { return }
 
         if isBox(first.collider.shape), isBox(second.collider.shape) {
             guard let contact = boxBoxContact(
@@ -263,13 +308,12 @@ public final class PhysicsWorld {
                 secondCollider: second.collider
             ) else { return }
 
+            markContacted(first.body, contactedBodies: &contactedBodies)
+            markContacted(second.body, contactedBodies: &contactedBodies)
             resolveDynamicContact(
                 first,
                 second,
                 contact: contact,
-                firstInverseMass: firstInverseMass,
-                secondInverseMass: secondInverseMass,
-                inverseMassSum: inverseMassSum,
                 recordsContacts: recordsContacts
             )
             return
@@ -297,6 +341,8 @@ public final class PhysicsWorld {
             secondHalf: secondHalf,
             normal: contact.normal
         )
+        markContacted(first.body, contactedBodies: &contactedBodies)
+        markContacted(second.body, contactedBodies: &contactedBodies)
         resolveDynamicContact(
             first,
             second,
@@ -305,9 +351,6 @@ public final class PhysicsWorld {
                 penetration: contact.penetration,
                 points: [contactPoint]
             ),
-            firstInverseMass: firstInverseMass,
-            secondInverseMass: secondInverseMass,
-            inverseMassSum: inverseMassSum,
             recordsContacts: recordsContacts
         )
     }
@@ -316,11 +359,15 @@ public final class PhysicsWorld {
         _ first: DynamicBodyEntry,
         _ second: DynamicBodyEntry,
         contact: BoxBoxContact,
-        firstInverseMass: Float,
-        secondInverseMass: Float,
-        inverseMassSum: Float,
         recordsContacts: Bool
     ) {
+        wakeSleepingBodiesForContact(first, second, contact: contact)
+
+        let firstInverseMass = inverseMass(for: first.body)
+        let secondInverseMass = inverseMass(for: second.body)
+        let inverseMassSum = firstInverseMass + secondInverseMass
+        guard inverseMassSum > 0 else { return }
+
         let correctionDepth = positionalCorrectionDepth(for: contact.penetration)
         if correctionDepth > 0 {
             let correction = contact.normal * (correctionDepth / inverseMassSum)
@@ -764,8 +811,51 @@ public final class PhysicsWorld {
         body.angularVelocity = clamped(body.angularVelocity, maximumLength: settings.maximumAngularSpeed)
     }
 
+    private func updateSleepState(
+        _ entries: [DynamicBodyEntry],
+        contactedBodies: Set<ObjectIdentifier>
+    ) {
+        for entry in entries {
+            entry.body.updateSleepState(
+                wasContacted: contactedBodies.contains(ObjectIdentifier(entry.body)),
+                linearVelocityThreshold: settings.sleepLinearVelocityThreshold,
+                angularVelocityThreshold: settings.sleepAngularVelocityThreshold,
+                delayFrames: settings.sleepDelayFrames
+            )
+        }
+    }
+
+    private func markContacted(
+        _ body: RigidBodyComponent,
+        contactedBodies: inout Set<ObjectIdentifier>
+    ) {
+        contactedBodies.insert(ObjectIdentifier(body))
+    }
+
+    private func wakeSleepingBodiesForContact(
+        _ first: DynamicBodyEntry,
+        _ second: DynamicBodyEntry,
+        contact: BoxBoxContact
+    ) {
+        guard first.body.isSleeping || second.body.isSleeping else { return }
+
+        let relativeVelocity = second.body.linearVelocity - first.body.linearVelocity
+        let normalSpeed = abs(Vector3.dot(relativeVelocity, contact.normal))
+        guard normalSpeed >= settings.sleepWakeVelocityThreshold else { return }
+
+        if first.body.isSleeping {
+            first.body.wakeUp()
+        }
+        if second.body.isSleeping {
+            second.body.wakeUp()
+        }
+    }
+
     private func inverseMass(for body: RigidBodyComponent) -> Float {
-        guard body.bodyType == .dynamic, body.isSimulationEnabled, !body.isManualTransformActive else {
+        guard body.bodyType == .dynamic,
+              body.isSimulationEnabled,
+              !body.isManualTransformActive,
+              !body.isSleeping else {
             return 0
         }
 
@@ -773,7 +863,10 @@ public final class PhysicsWorld {
     }
 
     private func inverseInertia(for body: RigidBodyComponent, collider: ColliderComponent) -> Vector3 {
-        guard body.bodyType == .dynamic, body.isSimulationEnabled, !body.isManualTransformActive else {
+        guard body.bodyType == .dynamic,
+              body.isSimulationEnabled,
+              !body.isManualTransformActive,
+              !body.isSleeping else {
             return .zero
         }
 
