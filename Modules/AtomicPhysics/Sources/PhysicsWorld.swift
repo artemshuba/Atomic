@@ -106,6 +106,10 @@ public final class PhysicsWorld {
     /// Contacts produced by the most recent step.
     public private(set) var contactEvents: [PhysicsContactEvent] = []
 
+    /// Accumulated contact impulses from the previous step, keyed by contact pair. Re-applied as the
+    /// initial guess each step (warm-starting) so resting contacts converge almost immediately.
+    private var warmStartCache: [ContactKey: [StoredImpulse]] = [:]
+
     public init(
         gravity: Vector3 = Vector3(0, -9.81, 0),
         settings: PhysicsWorldSettings = PhysicsWorldSettings()
@@ -138,12 +142,21 @@ public final class PhysicsWorld {
             stableRestingBodies: &stableRestingBodies
         )
 
+        // Seed each contact with last step's accumulated impulse and apply it up front, so a resting
+        // contact starts already supporting the load and the iterations only refine it.
+        for index in constraints.indices {
+            seedWarmStart(&constraints[index])
+            warmStart(constraints[index])
+        }
+
         for _ in 0..<settings.solverIterations {
             for index in constraints.indices {
                 solveVelocityConstraint(&constraints[index])
             }
             clampVelocities(dynamicBodies)
         }
+
+        storeWarmStart(constraints)
 
         // Positional correction is a separate geometric projection pass that re-derives penetration
         // from the corrected transforms, so deep overlaps resolve over several capped steps.
@@ -275,7 +288,9 @@ public final class PhysicsWorld {
             restitution: material.restitution
         )
         return ContactConstraint(
-            a: entry, b: nil, normal: normal, friction: material.friction,
+            a: entry, b: nil,
+            key: ContactKey(a: ObjectIdentifier(entry.body), b: ObjectIdentifier(staticNode)),
+            normal: normal, friction: material.friction,
             aInverseMass: inverseMassA, bInverseMass: 0,
             aInverseInertia: inverseInertiaA, bInverseInertia: zeroInertia,
             points: points, eventOtherNode: staticNode,
@@ -354,7 +369,9 @@ public final class PhysicsWorld {
             restitution: material.restitution
         )
         return ContactConstraint(
-            a: entry, b: nil, normal: normal, friction: material.friction,
+            a: entry, b: nil,
+            key: ContactKey(a: ObjectIdentifier(entry.body), b: ObjectIdentifier(staticCollider.node)),
+            normal: normal, friction: material.friction,
             aInverseMass: inverseMassA, bInverseMass: 0,
             aInverseInertia: inverseInertiaA, bInverseInertia: zeroInertia,
             points: points, eventOtherNode: staticCollider.node,
@@ -421,7 +438,9 @@ public final class PhysicsWorld {
             restitution: material.restitution
         )
         return ContactConstraint(
-            a: a, b: b, normal: normal, friction: material.friction,
+            a: a, b: b,
+            key: ContactKey(a: ObjectIdentifier(a.body), b: ObjectIdentifier(b.body)),
+            normal: normal, friction: material.friction,
             aInverseMass: inverseMassA, bInverseMass: inverseMassB,
             aInverseInertia: inverseInertiaA, bInverseInertia: inverseInertiaB,
             points: points, eventOtherNode: b.node,
@@ -517,6 +536,50 @@ public final class PhysicsWorld {
         }
         b.body.angularVelocity = b.body.angularVelocity
             - vector3(constraint.bInverseInertia * simd3(Vector3.cross(point.radiusB, impulse)))
+    }
+
+    /// Seeds each contact point's accumulated normal impulse from the nearest point cached last step
+    /// (matched by proximity). Only the normal impulse is warm-started: the friction tangent here is
+    /// derived from the contact's instantaneous velocity, so it has no stable cross-frame direction to
+    /// carry an impulse along. Unmatched points start cold at zero.
+    private func seedWarmStart(_ constraint: inout ContactConstraint) {
+        guard let stored = warmStartCache[constraint.key], !stored.isEmpty else { return }
+        let matchDistanceSquared: Float = 0.0025 // (0.05 m)^2
+        for index in constraint.points.indices {
+            let point = constraint.points[index].point
+            var bestDistance = matchDistanceSquared
+            var match: StoredImpulse?
+            for candidate in stored {
+                let offset = candidate.point - point
+                let distance = Vector3.dot(offset, offset)
+                if distance < bestDistance {
+                    bestDistance = distance
+                    match = candidate
+                }
+            }
+            if let match {
+                constraint.points[index].normalImpulse = match.normalImpulse
+            }
+        }
+    }
+
+    /// Applies a constraint's seeded normal impulses to the bodies before the iteration loop.
+    private func warmStart(_ constraint: ContactConstraint) {
+        for point in constraint.points where point.normalImpulse != 0 {
+            applyConstraintImpulse(constraint, point, constraint.normal * point.normalImpulse)
+        }
+    }
+
+    /// Caches this step's solved normal impulses for next step's warm start, dropping contacts that ended.
+    private func storeWarmStart(_ constraints: [ContactConstraint]) {
+        var cache: [ContactKey: [StoredImpulse]] = [:]
+        cache.reserveCapacity(constraints.count)
+        for constraint in constraints {
+            cache[constraint.key] = constraint.points.map {
+                StoredImpulse(point: $0.point, normalImpulse: $0.normalImpulse, tangentImpulse: 0)
+            }
+        }
+        warmStartCache = cache
     }
 
     private func correctPositions(
@@ -1051,6 +1114,7 @@ private struct StaticColliderEntry {
 private struct ContactConstraint {
     let a: DynamicBodyEntry
     let b: DynamicBodyEntry?
+    let key: ContactKey
     let normal: Vector3
     let friction: Float
     let aInverseMass: Float
@@ -1061,6 +1125,20 @@ private struct ContactConstraint {
     let eventOtherNode: Node?
     let eventPoint: Vector3
     let eventPenetration: Float
+}
+
+/// Identifies a contact pair across frames for warm-starting: the dynamic body and either a static
+/// collider node or the other dynamic body.
+private struct ContactKey: Hashable {
+    let a: ObjectIdentifier
+    let b: ObjectIdentifier
+}
+
+/// A contact point's accumulated impulses carried to the next frame, matched by proximity.
+private struct StoredImpulse {
+    let point: Vector3
+    let normalImpulse: Float
+    let tangentImpulse: Float
 }
 
 /// Per-contact-point solver state: cached radii/effective masses plus the accumulated impulses that
