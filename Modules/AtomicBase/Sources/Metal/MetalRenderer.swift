@@ -1889,21 +1889,47 @@ public final class MetalRenderer: @MainActor Renderer {
             sceneRenderCollector.cullsLightsOutsideFrustum = cullsLightsOutsideFrustum
             sceneRenderCollector.useSpatialIndex = useSpatialIndex
             sceneRenderCollector.collectsSceneItems = true
-        let submission = sceneRenderCollector.collect(scene: scene, camera: camera)
-            let shadowFrame = shadowPass.makeFrame(from: submission, camera: camera)
+            let submission = sceneRenderCollector.collect(scene: scene, camera: camera)
+            let frameSettings = forwardRenderSettingsSnapshot()
+            let rasterFrameSnapshot = RenderFrameSnapshot(
+                submission: submission,
+                camera: camera,
+                settings: frameSettings,
+                target: RenderFrameTargetSnapshot(
+                    width: target.renderWidth,
+                    height: target.renderHeight,
+                    sampleCount: 1,
+                    colorPixelFormatRawValue: colorFormat.rawValue,
+                    depthStencilPixelFormatRawValue: MTLPixelFormat.depth32Float.rawValue
+                ),
+                time: time
+            )
+            let shadowFrame = shadowPass.makeFrame(from: rasterFrameSnapshot)
             // Rebuild or restore the IBL maps if the HDR environment changed (cheap no-op otherwise).
             prepareEnvironmentIBLIfNeeded()
 
             // Spot-light shadows before the frame uniforms (their view-projections feed FrameUniforms).
-            let spotShadowLights = resolveSpotShadowLights(from: submission)
-            spotShadowPass.render(submission: submission, lights: spotShadowLights,
+            let activeShadowSettings = rasterFrameSnapshot.settings.shadowSettings
+            let spotShadowLights = resolveSpotShadowLights(from: rasterFrameSnapshot, settings: activeShadowSettings)
+            let pointShadowLights = resolvePointShadowLights(from: rasterFrameSnapshot, settings: activeShadowSettings)
+            prepareRasterFrameSnapshotMeshResources(
+                submission: submission,
+                snapshot: rasterFrameSnapshot,
+                culledObjectIDs: nil,
+                stats: &stats
+            )
+            if activeShadowSettings.isEnabled &&
+                (shadowFrame.isEnabled || !spotShadowLights.isEmpty || !pointShadowLights.isEmpty) {
+                prepareShadowFrameSnapshotMeshResources(submission: submission, snapshot: rasterFrameSnapshot, stats: &stats)
+            }
+            spotShadowPass.render(snapshot: rasterFrameSnapshot, lights: spotShadowLights,
                                   commandBuffer: commandBuffer, resourceCache: resourceCache, stats: &stats)
 
-            if shadowFrame.isEnabled && shadowSettings.isEnabled {
+            if shadowFrame.isEnabled && activeShadowSettings.isEnabled {
                 shadowPass.render(
-                    submission: submission,
+                    snapshot: rasterFrameSnapshot,
                     shadowFrame: shadowFrame,
-                    settings: shadowSettings,
+                    settings: activeShadowSettings,
                     commandBuffer: commandBuffer,
                     resourceCache: resourceCache,
                     stats: &stats
@@ -1913,22 +1939,28 @@ public final class MetalRenderer: @MainActor Renderer {
             // Point-light cube shadows (also sets pointShadowSlices for the forward pass). This
             // offscreen path renders shadows fresh (no caching) so an exported still never reuses the
             // live viewport's cached shadow slices.
-            let pointShadowLights = resolvePointShadowLights(from: submission)
+            let savedPointShadowCache = pointShadowPass.cacheStaticShadows
             pointShadowPass.cacheStaticShadows = false
-            pointShadowPass.render(submission: submission, lights: pointShadowLights,
-                                   casterGeneration: shadowCasterGeneration(submission),
+            defer { pointShadowPass.cacheStaticShadows = savedPointShadowCache }
+            pointShadowPass.render(snapshot: rasterFrameSnapshot, lights: pointShadowLights,
+                                   casterGeneration: shadowCasterGeneration(rasterFrameSnapshot),
                                    commandBuffer: commandBuffer, resourceCache: resourceCache, stats: &stats)
 
-            updateShadowDiagnostics(submission: submission, shadowFrame: shadowFrame,
-                                    pointLights: pointShadowLights, spotLights: spotShadowLights)
+            updateShadowDiagnostics(
+                snapshot: rasterFrameSnapshot,
+                shadowFrame: shadowFrame,
+                pointLights: pointShadowLights,
+                spotLights: spotShadowLights,
+                shadowSettings: activeShadowSettings
+            )
             let forwardEnvironment = forwardEnvironmentBindings()
             let forwardShadows = forwardShadowBindings()
-            let forwardOptions = forwardRenderOptions()
+            let forwardOptions = forwardRenderOptions(from: rasterFrameSnapshot.settings)
             var frameU = forwardPass.makeFrameUniforms(
-                submission: submission,
+                snapshot: rasterFrameSnapshot,
                 viewProjection: viewProjectionMatrix.metalSIMD,
                 cameraPosition: cameraPosition,
-                time: time,
+                time: rasterFrameSnapshot.time,
                 shadowFrame: shadowFrame,
                 environment: forwardEnvironment,
                 shadows: forwardShadows,
@@ -1940,7 +1972,7 @@ public final class MetalRenderer: @MainActor Renderer {
             forwardDescriptor.colorAttachments[0].texture = target.colorTexture
             forwardDescriptor.colorAttachments[0].loadAction = .clear
             forwardDescriptor.colorAttachments[0].storeAction = .store
-            forwardDescriptor.colorAttachments[0].clearColor = clearColor(for: submission.environment.background)
+            forwardDescriptor.colorAttachments[0].clearColor = clearColor(for: rasterFrameSnapshot.environment.background)
             forwardDescriptor.depthAttachment.texture = target.depthTexture
             forwardDescriptor.depthAttachment.loadAction = .clear
             forwardDescriptor.depthAttachment.clearDepth = 1.0
@@ -1950,7 +1982,7 @@ public final class MetalRenderer: @MainActor Renderer {
                 return false
             }
             forwardPass.encodeForwardPass(
-                submission: submission,
+                snapshot: rasterFrameSnapshot,
                 frameUniforms: &frameU,
                 pipeline: pipeline,
                 transparentPipeline: forwardPass.transparentPipelineForRenderPass(useMSAA: false),
