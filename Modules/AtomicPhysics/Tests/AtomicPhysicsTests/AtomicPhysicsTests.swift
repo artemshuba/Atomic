@@ -180,6 +180,44 @@ final class AtomicPhysicsTests: XCTestCase {
     }
 
     @MainActor
+    func testTiltedBoxPlaneContactDoesNotBecomeStableRestingContact() {
+        let scene = Scene()
+        let floor = Node(name: "Floor")
+        floor.addComponent(ColliderComponent(shape: .plane(), material: PhysicsMaterial(restitution: 0)))
+        scene.root.addChild(floor)
+
+        let box = Node(name: "Box")
+        box.position = Vector3(0, 0.53, 0)
+        box.rotation = Vector3(0, 0, 0.08)
+        let body = RigidBodyComponent(
+            angularVelocity: Vector3(0, 0, 0.02),
+            linearDamping: 0,
+            angularDamping: 0
+        )
+        box.addComponent(body)
+        box.addComponent(ColliderComponent(
+            shape: .box(size: Vector3(1, 1, 1)),
+            material: PhysicsMaterial(restitution: 0)
+        ))
+        scene.root.addChild(box)
+
+        let world = PhysicsWorld(settings: PhysicsWorldSettings(sleepDelayFrames: 1))
+        for frameIndex in 0..<3 {
+            world.step(
+                scene: scene,
+                context: SceneUpdateContext(
+                    deltaTime: 1.0 / 60.0,
+                    simulationTime: Float(frameIndex) / 60.0,
+                    frameIndex: UInt64(frameIndex)
+                )
+            )
+        }
+
+        XCTAssertFalse(body.isSleeping)
+        XCTAssertGreaterThan(abs(body.angularVelocity.z), 0.001)
+    }
+
+    @MainActor
     func testUnstableBoxPlaneContactDoesNotSleepOrZeroAngularVelocity() {
         let scene = Scene()
         let floor = Node(name: "Floor")

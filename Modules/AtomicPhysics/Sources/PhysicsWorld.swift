@@ -23,6 +23,8 @@ public struct PhysicsWorldSettings: Sendable, Equatable {
     public var sleepDelayFrames: Int
     /// Contact normal speed required to wake a sleeping dynamic body through another body.
     public var sleepWakeVelocityThreshold: Float
+    /// Minimum box-axis alignment with a support normal before a contact can be considered stable.
+    public var stableRestingAxisAlignment: Float
 
     public init(
         restingVelocityThreshold: Float = 0.5,
@@ -34,7 +36,8 @@ public struct PhysicsWorldSettings: Sendable, Equatable {
         sleepLinearVelocityThreshold: Float = 0.08,
         sleepAngularVelocityThreshold: Float = 0.25,
         sleepDelayFrames: Int = 12,
-        sleepWakeVelocityThreshold: Float = 0.25
+        sleepWakeVelocityThreshold: Float = 0.25,
+        stableRestingAxisAlignment: Float = 0.999
     ) {
         self.restingVelocityThreshold = max(0, restingVelocityThreshold)
         self.solverIterations = max(1, solverIterations)
@@ -46,6 +49,7 @@ public struct PhysicsWorldSettings: Sendable, Equatable {
         self.sleepAngularVelocityThreshold = max(0, sleepAngularVelocityThreshold)
         self.sleepDelayFrames = max(1, sleepDelayFrames)
         self.sleepWakeVelocityThreshold = max(0, sleepWakeVelocityThreshold)
+        self.stableRestingAxisAlignment = clamp(stableRestingAxisAlignment, 0, 1)
     }
 }
 
@@ -700,7 +704,7 @@ public final class PhysicsWorld {
             return PlaneContact(
                 penetration: -minimumDistance,
                 points: points,
-                isStableRestingContact: normal.y > 0.5 && points.count >= 3
+                isStableRestingContact: isStableBoxPlaneRest(frame: frame, normal: normal, contactPointCount: points.count)
             )
 
         case .sphere:
@@ -732,6 +736,13 @@ public final class PhysicsWorld {
             return frame.supportPoint(along: direction)
         case .plane:
             return center
+        }
+    }
+
+    private func isStableBoxPlaneRest(frame: BoxFrame, normal: Vector3, contactPointCount: Int) -> Bool {
+        guard normal.y > 0.5, contactPointCount >= 3 else { return false }
+        return frame.axes.contains { axis in
+            abs(Vector3.dot(axis, normal)) >= settings.stableRestingAxisAlignment
         }
     }
 
