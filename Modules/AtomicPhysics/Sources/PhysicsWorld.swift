@@ -105,6 +105,7 @@ public final class PhysicsWorld {
         var dynamicBodies: [DynamicBodyEntry] = []
         var staticColliders: [StaticColliderEntry] = []
         var contactedBodies = Set<ObjectIdentifier>()
+        var stableRestingBodies = Set<ObjectIdentifier>()
         collect(from: scene.root, dynamicBodies: &dynamicBodies, staticColliders: &staticColliders)
 
         for entry in dynamicBodies {
@@ -119,19 +120,25 @@ public final class PhysicsWorld {
                     entry,
                     against: staticColliders,
                     recordsContacts: recordsContacts,
-                    contactedBodies: &contactedBodies
+                    contactedBodies: &contactedBodies,
+                    stableRestingBodies: &stableRestingBodies
                 )
             }
 
             resolveDynamicPairs(
                 dynamicBodies,
                 recordsContacts: recordsContacts,
-                contactedBodies: &contactedBodies
+                contactedBodies: &contactedBodies,
+                stableRestingBodies: &stableRestingBodies
             )
             clampVelocities(dynamicBodies)
         }
 
-        updateSleepState(dynamicBodies, contactedBodies: contactedBodies)
+        updateSleepState(
+            dynamicBodies,
+            contactedBodies: contactedBodies,
+            stableRestingBodies: stableRestingBodies
+        )
     }
 
     private func integrate(_ entry: DynamicBodyEntry, deltaTime: Float) {
@@ -160,7 +167,8 @@ public final class PhysicsWorld {
         _ entry: DynamicBodyEntry,
         against staticColliders: [StaticColliderEntry],
         recordsContacts: Bool,
-        contactedBodies: inout Set<ObjectIdentifier>
+        contactedBodies: inout Set<ObjectIdentifier>,
+        stableRestingBodies: inout Set<ObjectIdentifier>
     ) {
         guard entry.body.isSimulationEnabled, entry.body.bodyType == .dynamic else { return }
         guard !entry.body.isManualTransformActive else { return }
@@ -174,14 +182,16 @@ public final class PhysicsWorld {
                     offset: offset,
                     otherNode: staticCollider.node,
                     recordsContacts: recordsContacts,
-                    contactedBodies: &contactedBodies
+                    contactedBodies: &contactedBodies,
+                    stableRestingBodies: &stableRestingBodies
                 )
             case .box:
                 resolve(
                     entry,
                     againstStaticBox: staticCollider,
                     recordsContacts: recordsContacts,
-                    contactedBodies: &contactedBodies
+                    contactedBodies: &contactedBodies,
+                    stableRestingBodies: &stableRestingBodies
                 )
             case .sphere:
                 break
@@ -195,32 +205,37 @@ public final class PhysicsWorld {
         offset: Float,
         otherNode: Node,
         recordsContacts: Bool,
-        contactedBodies: inout Set<ObjectIdentifier>
+        contactedBodies: inout Set<ObjectIdentifier>,
+        stableRestingBodies: inout Set<ObjectIdentifier>
     ) {
         guard normal.length() > 0 else { return }
 
-        let supportPoint = supportPoint(for: entry, against: -normal)
-        let signedDistance = Vector3.dot(normal, supportPoint) - offset
-        guard signedDistance < 0 else { return }
+        guard let contact = planeContact(for: entry, normal: normal, offset: offset) else { return }
 
         markContacted(entry.body, contactedBodies: &contactedBodies)
-        let penetration = -signedDistance
-        let contactPoint = supportPoint - normal * signedDistance
-        entry.node.position = entry.node.position + normal * positionalCorrectionDepth(for: penetration)
-        applyStaticImpulse(
-            to: entry,
-            normal: normal,
-            contactPoint: contactPoint,
-            material: entry.collider.material
-        )
+        if contact.isStableRestingContact {
+            markStableResting(entry.body, stableRestingBodies: &stableRestingBodies)
+        }
+
+        entry.node.position = entry.node.position + normal * positionalCorrectionDepth(for: contact.penetration)
+
+        let impulsePoints = contact.isStableRestingContact ? [contact.point] : contact.points
+        for contactPoint in impulsePoints {
+            applyStaticImpulse(
+                to: entry,
+                normal: normal,
+                contactPoint: contactPoint,
+                material: entry.collider.material
+            )
+        }
 
         if recordsContacts {
             contactEvents.append(PhysicsContactEvent(
                 bodyNodeID: ObjectIdentifier(entry.node),
                 otherNodeID: ObjectIdentifier(otherNode),
-                point: contactPoint,
+                point: contact.point,
                 normal: normal,
-                penetrationDepth: penetration
+                penetrationDepth: contact.penetration
             ))
         }
     }
@@ -229,7 +244,8 @@ public final class PhysicsWorld {
         _ entry: DynamicBodyEntry,
         againstStaticBox staticCollider: StaticColliderEntry,
         recordsContacts: Bool,
-        contactedBodies: inout Set<ObjectIdentifier>
+        contactedBodies: inout Set<ObjectIdentifier>,
+        stableRestingBodies: inout Set<ObjectIdentifier>
     ) {
         guard case let .box(staticSize) = staticCollider.collider.shape else { return }
 
@@ -247,6 +263,7 @@ public final class PhysicsWorld {
         guard dynamicBottom < staticTop, dynamicCenter.y >= staticCenter.y else { return }
 
         markContacted(entry.body, contactedBodies: &contactedBodies)
+        markStableResting(entry.body, stableRestingBodies: &stableRestingBodies)
         let penetration = staticTop - dynamicBottom
         entry.node.position.y += positionalCorrectionDepth(for: penetration)
         let normal = Vector3(0, 1, 0)
@@ -276,7 +293,8 @@ public final class PhysicsWorld {
     private func resolveDynamicPairs(
         _ entries: [DynamicBodyEntry],
         recordsContacts: Bool,
-        contactedBodies: inout Set<ObjectIdentifier>
+        contactedBodies: inout Set<ObjectIdentifier>,
+        stableRestingBodies: inout Set<ObjectIdentifier>
     ) {
         guard entries.count > 1 else { return }
 
@@ -286,7 +304,8 @@ public final class PhysicsWorld {
                     entries[firstIndex],
                     againstDynamic: entries[secondIndex],
                     recordsContacts: recordsContacts,
-                    contactedBodies: &contactedBodies
+                    contactedBodies: &contactedBodies,
+                    stableRestingBodies: &stableRestingBodies
                 )
             }
         }
@@ -296,7 +315,8 @@ public final class PhysicsWorld {
         _ first: DynamicBodyEntry,
         againstDynamic second: DynamicBodyEntry,
         recordsContacts: Bool,
-        contactedBodies: inout Set<ObjectIdentifier>
+        contactedBodies: inout Set<ObjectIdentifier>,
+        stableRestingBodies: inout Set<ObjectIdentifier>
     ) {
         guard !first.collider.isTrigger, !second.collider.isTrigger else { return }
 
@@ -310,6 +330,12 @@ public final class PhysicsWorld {
 
             markContacted(first.body, contactedBodies: &contactedBodies)
             markContacted(second.body, contactedBodies: &contactedBodies)
+            markStableDynamicRestingContacts(
+                first,
+                second,
+                contact: contact,
+                stableRestingBodies: &stableRestingBodies
+            )
             resolveDynamicContact(
                 first,
                 second,
@@ -343,6 +369,16 @@ public final class PhysicsWorld {
         )
         markContacted(first.body, contactedBodies: &contactedBodies)
         markContacted(second.body, contactedBodies: &contactedBodies)
+        markStableDynamicRestingContacts(
+            first,
+            second,
+            contact: BoxBoxContact(
+                normal: contact.normal,
+                penetration: contact.penetration,
+                points: [contactPoint]
+            ),
+            stableRestingBodies: &stableRestingBodies
+        )
         resolveDynamicContact(
             first,
             second,
@@ -637,6 +673,51 @@ public final class PhysicsWorld {
         )
     }
 
+    private func planeContact(
+        for entry: DynamicBodyEntry,
+        normal: Vector3,
+        offset: Float
+    ) -> PlaneContact? {
+        switch entry.collider.shape {
+        case .box:
+            guard let frame = boxFrame(node: entry.node, collider: entry.collider) else { return nil }
+            let vertexDistances = frame.vertices.map { vertex in
+                (vertex: vertex, distance: Vector3.dot(normal, vertex) - offset)
+            }
+            guard let minimumDistance = vertexDistances.map(\.distance).min(),
+                  minimumDistance < 0 else {
+                return nil
+            }
+
+            let contactTolerance: Float = 0.04
+            let contactPoints = uniqueContactPoints(vertexDistances
+                .filter { $0.distance <= minimumDistance + contactTolerance }
+                .map { project($0.vertex, ontoPlaneNormal: normal, planeOffset: offset) })
+            let points = contactPoints.isEmpty
+                ? [project(supportPoint(for: entry, against: -normal), ontoPlaneNormal: normal, planeOffset: offset)]
+                : reduceContactPoints(contactPoints, maximumCount: 4)
+
+            return PlaneContact(
+                penetration: -minimumDistance,
+                points: points,
+                isStableRestingContact: normal.y > 0.5 && points.count >= 3
+            )
+
+        case .sphere:
+            let supportPoint = supportPoint(for: entry, against: -normal)
+            let signedDistance = Vector3.dot(normal, supportPoint) - offset
+            guard signedDistance < 0 else { return nil }
+            return PlaneContact(
+                penetration: -signedDistance,
+                points: [supportPoint - normal * signedDistance],
+                isStableRestingContact: normal.y > 0.5
+            )
+
+        case .plane:
+            return nil
+        }
+    }
+
     private func supportPoint(for entry: DynamicBodyEntry, against direction: Vector3) -> Vector3 {
         let center = colliderWorldCenter(node: entry.node, collider: entry.collider)
         guard direction.length() > 0 else { return center }
@@ -813,11 +894,13 @@ public final class PhysicsWorld {
 
     private func updateSleepState(
         _ entries: [DynamicBodyEntry],
-        contactedBodies: Set<ObjectIdentifier>
+        contactedBodies: Set<ObjectIdentifier>,
+        stableRestingBodies: Set<ObjectIdentifier>
     ) {
         for entry in entries {
             entry.body.updateSleepState(
                 wasContacted: contactedBodies.contains(ObjectIdentifier(entry.body)),
+                hadStableRestingContact: stableRestingBodies.contains(ObjectIdentifier(entry.body)),
                 linearVelocityThreshold: settings.sleepLinearVelocityThreshold,
                 angularVelocityThreshold: settings.sleepAngularVelocityThreshold,
                 delayFrames: settings.sleepDelayFrames
@@ -830,6 +913,28 @@ public final class PhysicsWorld {
         contactedBodies: inout Set<ObjectIdentifier>
     ) {
         contactedBodies.insert(ObjectIdentifier(body))
+    }
+
+    private func markStableResting(
+        _ body: RigidBodyComponent,
+        stableRestingBodies: inout Set<ObjectIdentifier>
+    ) {
+        stableRestingBodies.insert(ObjectIdentifier(body))
+    }
+
+    private func markStableDynamicRestingContacts(
+        _ first: DynamicBodyEntry,
+        _ second: DynamicBodyEntry,
+        contact: BoxBoxContact,
+        stableRestingBodies: inout Set<ObjectIdentifier>
+    ) {
+        guard contact.points.count >= 3 else { return }
+
+        if contact.normal.y > 0.5 {
+            markStableResting(second.body, stableRestingBodies: &stableRestingBodies)
+        } else if contact.normal.y < -0.5 {
+            markStableResting(first.body, stableRestingBodies: &stableRestingBodies)
+        }
     }
 
     private func wakeSleepingBodiesForContact(
@@ -1054,6 +1159,16 @@ private struct BoxBoxContact {
     let normal: Vector3
     let penetration: Float
     let points: [Vector3]
+
+    var point: Vector3 {
+        average(points)
+    }
+}
+
+private struct PlaneContact {
+    let penetration: Float
+    let points: [Vector3]
+    let isStableRestingContact: Bool
 
     var point: Vector3 {
         average(points)

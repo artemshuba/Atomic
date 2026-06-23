@@ -143,6 +143,83 @@ final class AtomicPhysicsTests: XCTestCase {
     }
 
     @MainActor
+    func testNearlyFlatBoxPlaneContactDoesNotInjectAngularJitter() {
+        let scene = Scene()
+        let floor = Node(name: "Floor")
+        floor.addComponent(ColliderComponent(
+            shape: .plane(),
+            material: PhysicsMaterial(friction: 0.8, restitution: 0.2)
+        ))
+        scene.root.addChild(floor)
+
+        let box = Node(name: "Box")
+        box.position = Vector3(0, 0.5, 0)
+        box.rotation = Vector3(0.005, 0, 0.004)
+        let body = RigidBodyComponent(linearDamping: 0, angularDamping: 0)
+        box.addComponent(body)
+        box.addComponent(ColliderComponent(
+            shape: .box(size: Vector3(1, 1, 1)),
+            material: PhysicsMaterial(friction: 0.8, restitution: 0.2)
+        ))
+        scene.root.addChild(box)
+
+        let world = PhysicsWorld()
+        for frameIndex in 0..<4 {
+            world.step(
+                scene: scene,
+                context: SceneUpdateContext(
+                    deltaTime: 1.0 / 60.0,
+                    simulationTime: Float(frameIndex) / 60.0,
+                    frameIndex: UInt64(frameIndex)
+                )
+            )
+        }
+
+        XCTAssertEqual(body.linearVelocity, .zero)
+        XCTAssertEqual(body.angularVelocity, .zero)
+    }
+
+    @MainActor
+    func testUnstableBoxPlaneContactDoesNotSleepOrZeroAngularVelocity() {
+        let scene = Scene()
+        let floor = Node(name: "Floor")
+        floor.addComponent(ColliderComponent(shape: .plane(), material: PhysicsMaterial(restitution: 0)))
+        scene.root.addChild(floor)
+
+        let box = Node(name: "Box")
+        box.position = Vector3(0, Float(2).squareRoot() * 0.5, 0)
+        box.rotation = Vector3(0, 0, .pi / 4)
+        let body = RigidBodyComponent(
+            angularVelocity: Vector3(0, 0, 0.02),
+            linearDamping: 0,
+            angularDamping: 0
+        )
+        box.addComponent(body)
+        box.addComponent(ColliderComponent(
+            shape: .box(size: Vector3(1, 1, 1)),
+            material: PhysicsMaterial(restitution: 0)
+        ))
+        scene.root.addChild(box)
+
+        let initialRotation = box.rotation.z
+        let world = PhysicsWorld()
+        for frameIndex in 0..<4 {
+            world.step(
+                scene: scene,
+                context: SceneUpdateContext(
+                    deltaTime: 1.0 / 60.0,
+                    simulationTime: Float(frameIndex) / 60.0,
+                    frameIndex: UInt64(frameIndex)
+                )
+            )
+        }
+
+        XCTAssertFalse(body.isSleeping)
+        XCTAssertGreaterThan(abs(body.angularVelocity.z), 0.001)
+        XCTAssertNotEqual(box.rotation.z, initialRotation, accuracy: 0.0001)
+    }
+
+    @MainActor
     func testRotatedBoxUsesOrientedSupportAgainstPlane() {
         let scene = Scene()
         let floor = Node(name: "Floor")

@@ -211,6 +211,7 @@ public final class RigidBodyComponent: Component {
 
     func updateSleepState(
         wasContacted: Bool,
+        hadStableRestingContact: Bool,
         linearVelocityThreshold: Float,
         angularVelocityThreshold: Float,
         delayFrames: Int
@@ -225,6 +226,7 @@ public final class RigidBodyComponent: Component {
         }
 
         guard wasContacted,
+              hadStableRestingContact,
               linearVelocity.length() <= linearVelocityThreshold,
               angularVelocity.length() <= angularVelocityThreshold else {
             sleepCandidateFrameCount = 0
