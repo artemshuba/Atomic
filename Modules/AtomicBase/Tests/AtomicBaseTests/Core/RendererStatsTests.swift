@@ -441,8 +441,8 @@ final class RendererStatsTests: XCTestCase {
             .appendingPathComponent("Sources/Metal/MetalRenderer.swift")
         let source = try String(contentsOf: sourceURL, encoding: .utf8)
 
-        XCTAssertTrue(source.contains("let runsHiZPyramid = (buildsHiZPyramid || usesHiZVisibilityCulling) && useRenderGraph"))
-        XCTAssertTrue(source.contains("let runsHiZVisibility = usesHiZVisibilityCulling && useRenderGraph"))
+        XCTAssertTrue(source.contains("let runsHiZPyramid = framePlan.runsHiZPyramid"))
+        XCTAssertTrue(source.contains("let runsHiZVisibility = framePlan.runsHiZVisibility"))
 
         guard let pyramidStart = source.range(of: "if runsHiZPyramid, let hizDepth = hiZDepthSource"),
               let transparentStart = source.range(
@@ -574,8 +574,11 @@ final class RendererStatsTests: XCTestCase {
         XCTAssertTrue(source.contains("let capturedRasterFrameSnapshot = RenderFrameSnapshot("))
         XCTAssertTrue(source.contains("let workerFrame = renderWorker.beginFrame(MetalRenderWorker.FrameInput("))
         XCTAssertTrue(source.contains("snapshot: capturedRasterFrameSnapshot"))
+        XCTAssertTrue(source.contains("buildsHiZPyramid: buildsHiZPyramid"))
         XCTAssertTrue(source.contains("usesHiZVisibilityCulling: usesHiZCullingThisFrame"))
         XCTAssertTrue(source.contains("let rasterFrameSnapshot = workerFrame.input.snapshot"))
+        XCTAssertTrue(source.contains("let framePlan = renderWorker.makeFramePlan("))
+        XCTAssertTrue(source.contains("capabilities: MetalRenderWorker.FrameCapabilities("))
     }
 
     @MainActor

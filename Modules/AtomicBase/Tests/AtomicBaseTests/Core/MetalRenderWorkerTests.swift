@@ -16,12 +16,14 @@ final class MetalRenderWorkerTests: XCTestCase {
             snapshot: snapshot,
             frameSlot: 2,
             usesRenderGraph: true,
+            buildsHiZPyramid: true,
             usesHiZVisibilityCulling: true
         ))
         let second = worker.beginFrame(MetalRenderWorker.FrameInput(
             snapshot: snapshot,
             frameSlot: -5,
             usesRenderGraph: false,
+            buildsHiZPyramid: true,
             usesHiZVisibilityCulling: false
         ))
 
@@ -31,6 +33,7 @@ final class MetalRenderWorkerTests: XCTestCase {
         XCTAssertEqual(first.input.frameSlot, 2)
         XCTAssertEqual(second.input.frameSlot, 0)
         XCTAssertTrue(first.input.usesRenderGraph)
+        XCTAssertTrue(first.input.buildsHiZPyramid)
         XCTAssertTrue(first.input.usesHiZVisibilityCulling)
         XCTAssertFalse(second.input.usesRenderGraph)
         XCTAssertFalse(second.input.usesHiZVisibilityCulling)
@@ -38,6 +41,75 @@ final class MetalRenderWorkerTests: XCTestCase {
         XCTAssertEqual(first.input.snapshot.target.height, 720)
         XCTAssertEqual(first.input.snapshot.time, 1.5, accuracy: 0.000_001)
         XCTAssertEqual(first.input.snapshot.visibleItems.first?.nodeName, "Worker Cube")
+    }
+
+    @MainActor
+    func testFramePlanFreezesGraphAndHiZDecisions() throws {
+        let scene = Scene()
+        let cameraNode = scene.addCamera(position: Vector3(0, 0, 5), lookAt: Vector3(0, 0, 0), fov: 90, far: 20)
+        let camera = try XCTUnwrap(cameraNode.getComponent(CameraComponent.self))
+        scene.addMesh(
+            name: "Glass",
+            mesh: Primitives.cube(),
+            material: BasicMaterial(color: Vector3(0.6, 0.8, 1.0), transmission: 0.5)
+        )
+        let snapshot = RenderFrameSnapshot.make(scene: scene, camera: camera)
+        let worker = MetalRenderWorker(maxFramesInFlight: 3)
+        let frame = worker.beginFrame(MetalRenderWorker.FrameInput(
+            snapshot: snapshot,
+            frameSlot: 1,
+            usesRenderGraph: true,
+            buildsHiZPyramid: true,
+            usesHiZVisibilityCulling: true
+        ))
+
+        let graphPlan = worker.makeFramePlan(
+            for: frame,
+            capabilities: MetalRenderWorker.FrameCapabilities(
+                postProcessReady: true,
+                hasRasterTransparentMainItems: true,
+                hasWeightedOITPipeline: true,
+                usesMSAA: true
+            )
+        )
+
+        assertSendable(graphPlan)
+        XCTAssertTrue(graphPlan.usesRenderGraph)
+        XCTAssertTrue(graphPlan.usesMSAA)
+        XCTAssertTrue(graphPlan.sceneColorActive)
+        XCTAssertTrue(graphPlan.wantsRefractionSplit)
+        XCTAssertTrue(graphPlan.wantsWeightedOIT)
+        XCTAssertFalse(graphPlan.allocatesClassicSceneColorTarget)
+        XCTAssertFalse(graphPlan.allocatesClassicRefractionSourceTarget)
+        XCTAssertFalse(graphPlan.allocatesClassicWeightedOITTargets)
+        XCTAssertTrue(graphPlan.runsHiZPyramid)
+        XCTAssertTrue(graphPlan.runsHiZVisibility)
+        XCTAssertTrue(graphPlan.needsHiZDepthSource)
+
+        let classicFrame = worker.beginFrame(MetalRenderWorker.FrameInput(
+            snapshot: snapshot,
+            frameSlot: 2,
+            usesRenderGraph: false,
+            buildsHiZPyramid: true,
+            usesHiZVisibilityCulling: true
+        ))
+        let classicPlan = worker.makeFramePlan(
+            for: classicFrame,
+            capabilities: MetalRenderWorker.FrameCapabilities(
+                postProcessReady: true,
+                hasRasterTransparentMainItems: true,
+                hasWeightedOITPipeline: true,
+                usesMSAA: false
+            )
+        )
+
+        XCTAssertFalse(classicPlan.usesRenderGraph)
+        XCTAssertTrue(classicPlan.allocatesClassicSceneColorTarget)
+        XCTAssertTrue(classicPlan.allocatesClassicRefractionSourceTarget)
+        XCTAssertTrue(classicPlan.allocatesClassicWeightedOITTargets)
+        XCTAssertFalse(classicPlan.runsHiZPyramid)
+        XCTAssertFalse(classicPlan.runsHiZVisibility)
+        XCTAssertFalse(classicPlan.needsHiZDepthSource)
     }
 
     func testWorkerSourceAvoidsUIAndLiveSceneContracts() throws {

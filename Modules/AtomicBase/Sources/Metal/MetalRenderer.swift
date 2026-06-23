@@ -708,6 +708,7 @@ public final class MetalRenderer: @MainActor Renderer {
             snapshot: capturedRasterFrameSnapshot,
             frameSlot: frameSlot,
             usesRenderGraph: useRenderGraph,
+            buildsHiZPyramid: buildsHiZPyramid,
             usesHiZVisibilityCulling: usesHiZCullingThisFrame
         ))
         let rasterFrameSnapshot = workerFrame.input.snapshot
@@ -759,26 +760,36 @@ public final class MetalRenderer: @MainActor Renderer {
         )
         let hasRasterTransparentMainItems = forwardPass.hasRasterTransparentMainItems(in: rasterFrameSnapshot)
         let postProcessReady = rasterPostProcessPass.isReady
+        let hasWeightedOITPipeline = forwardPass.transparentWeightedOITPipelineForRenderPass() != nil
+        let useMSAA = sampleCount > 1 && forwardPass.hasMultisamplePipeline && resolvedDepthTexture != nil
+        let framePlan = renderWorker.makeFramePlan(
+            for: workerFrame,
+            capabilities: MetalRenderWorker.FrameCapabilities(
+                postProcessReady: postProcessReady,
+                hasRasterTransparentMainItems: hasRasterTransparentMainItems,
+                hasWeightedOITPipeline: hasWeightedOITPipeline,
+                usesMSAA: useMSAA
+            )
+        )
         // The raster post pass's own intermediate targets back the classic path only. The graph path
         // owns its intermediates in the transient pool, so it does not allocate these here — that
         // avoids a transitional double-allocation in graph mode.
-        let rasterSceneColorTexture = (postProcessReady && !useRenderGraph)
+        let rasterSceneColorTexture = framePlan.allocatesClassicSceneColorTarget
             ? rasterPostProcessPass.sceneColorTarget(to: drawableSize, pixelFormat: configuration.colorPixelFormat)
             : nil
-        let refractionSourceTexture = (hasRasterTransparentMainItems && !useRenderGraph)
+        let refractionSourceTexture = framePlan.allocatesClassicRefractionSourceTarget
             ? rasterPostProcessPass.refractionSourceTarget(to: drawableSize, pixelFormat: configuration.colorPixelFormat)
             : nil
-        let weightedOITTargets = (hasRasterTransparentMainItems && !useRenderGraph)
+        let weightedOITTargets = framePlan.allocatesClassicWeightedOITTargets
             ? rasterPostProcessPass.weightedOITTargets(to: drawableSize)
             : nil
         // Effect decisions: the classic path keys off whether its textures actually allocated; the
         // graph path keys off availability (its textures are realised from the pool after compile).
-        let hasWeightedOITPipeline = forwardPass.transparentWeightedOITPipelineForRenderPass() != nil
         let usesRefractionSplit: Bool
         let usesWeightedOIT: Bool
-        if useRenderGraph {
-            usesRefractionSplit = postProcessReady && hasRasterTransparentMainItems
-            usesWeightedOIT = usesRefractionSplit && hasWeightedOITPipeline
+        if framePlan.usesRenderGraph {
+            usesRefractionSplit = framePlan.wantsRefractionSplit
+            usesWeightedOIT = framePlan.wantsWeightedOIT
         } else {
             usesRefractionSplit = rasterSceneColorTexture != nil && refractionSourceTexture != nil
             usesWeightedOIT = usesRefractionSplit && weightedOITTargets != nil && hasWeightedOITPipeline
@@ -791,10 +802,9 @@ public final class MetalRenderer: @MainActor Renderer {
         // post-resolve passes (raster bloom, selection mask/outline, wire, overlays) depth-test
         // against a matching texture. Raster bloom resolves scene colour to an intermediate
         // texture first, then composites into the drawable before editor chrome.
-        let useMSAA = sampleCount > 1 && forwardPass.hasMultisamplePipeline && resolvedDepthTexture != nil
-        let runsHiZPyramid = (buildsHiZPyramid || usesHiZVisibilityCulling) && useRenderGraph
-        let runsHiZVisibility = usesHiZVisibilityCulling && useRenderGraph
-        let needsHiZDepthSource = runsHiZPyramid
+        let runsHiZPyramid = framePlan.runsHiZPyramid
+        let runsHiZVisibility = framePlan.runsHiZVisibility
+        let needsHiZDepthSource = framePlan.needsHiZDepthSource
         let hiZDepthSource: MTLTexture?
         if needsHiZDepthSource {
             let hiZForwardDepth = updateHiZForwardDepthTexture(
@@ -839,7 +849,7 @@ public final class MetalRenderer: @MainActor Renderer {
         // Shadows + frame uniforms are built per backend below: the classic path runs them inline
         // before its forward pass, the graph path runs them in a dedicated "shadows" node (they must
         // precede the colour passes because spot view-projections are uploaded into FrameUniforms).
-        if useRenderGraph {
+        if framePlan.usesRenderGraph {
             // Render-graph orchestration of the realtime raster colour pipeline (forward + sky ->
             // transparent/refraction OIT -> raster post -> editor chrome). Built inline so the pass
             // nodes capture the locals prepared above; the graph orders them by their declared
@@ -851,7 +861,7 @@ public final class MetalRenderer: @MainActor Renderer {
             // and the textures are bound before the pass closures run. In graph mode prep does not
             // allocate the raster post pass's own copies, so there is no double-allocation.
             var pipelineFailure: RendererFrameStatus?
-            let sceneColorActive = postProcessReady
+            let sceneColorActive = framePlan.sceneColorActive
             var graphSceneColor: MTLTexture?
             var graphRefraction: MTLTexture?
             // GPU-built per-tile light lists (when useGPULightTiling); computed once in the forward

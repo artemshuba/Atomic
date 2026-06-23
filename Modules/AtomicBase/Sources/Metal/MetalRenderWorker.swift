@@ -12,17 +12,20 @@ final class MetalRenderWorker: @unchecked Sendable {
         let snapshot: RenderFrameSnapshot
         let frameSlot: Int
         let usesRenderGraph: Bool
+        let buildsHiZPyramid: Bool
         let usesHiZVisibilityCulling: Bool
 
         init(
             snapshot: RenderFrameSnapshot,
             frameSlot: Int,
             usesRenderGraph: Bool,
+            buildsHiZPyramid: Bool,
             usesHiZVisibilityCulling: Bool
         ) {
             self.snapshot = snapshot
             self.frameSlot = max(0, frameSlot)
             self.usesRenderGraph = usesRenderGraph
+            self.buildsHiZPyramid = buildsHiZPyramid
             self.usesHiZVisibilityCulling = usesHiZVisibilityCulling
         }
     }
@@ -30,6 +33,40 @@ final class MetalRenderWorker: @unchecked Sendable {
     struct FrameRecord: Sendable {
         let input: FrameInput
         let workerFrameIndex: UInt64
+    }
+
+    struct FrameCapabilities: Sendable {
+        let postProcessReady: Bool
+        let hasRasterTransparentMainItems: Bool
+        let hasWeightedOITPipeline: Bool
+        let usesMSAA: Bool
+
+        init(
+            postProcessReady: Bool,
+            hasRasterTransparentMainItems: Bool,
+            hasWeightedOITPipeline: Bool,
+            usesMSAA: Bool
+        ) {
+            self.postProcessReady = postProcessReady
+            self.hasRasterTransparentMainItems = hasRasterTransparentMainItems
+            self.hasWeightedOITPipeline = hasWeightedOITPipeline
+            self.usesMSAA = usesMSAA
+        }
+    }
+
+    struct FramePlan: Sendable {
+        let frame: FrameRecord
+        let usesRenderGraph: Bool
+        let usesMSAA: Bool
+        let sceneColorActive: Bool
+        let wantsRefractionSplit: Bool
+        let wantsWeightedOIT: Bool
+        let allocatesClassicSceneColorTarget: Bool
+        let allocatesClassicRefractionSourceTarget: Bool
+        let allocatesClassicWeightedOITTargets: Bool
+        let runsHiZPyramid: Bool
+        let runsHiZVisibility: Bool
+        let needsHiZDepthSource: Bool
     }
 
     let maxFramesInFlight: Int
@@ -55,5 +92,35 @@ final class MetalRenderWorker: @unchecked Sendable {
         let frameIndex = nextFrameIndex
         nextFrameIndex &+= 1
         return FrameRecord(input: input, workerFrameIndex: frameIndex)
+    }
+
+    /// Freezes per-frame raster orchestration decisions behind the worker boundary.
+    ///
+    /// The caller still owns concrete Metal resources and pass objects. This plan intentionally stores
+    /// only booleans and immutable frame input, so it can later be produced on the worker before graph
+    /// encoding without touching public renderer state.
+    func makeFramePlan(for frame: FrameRecord, capabilities: FrameCapabilities) -> FramePlan {
+        let usesRenderGraph = frame.input.usesRenderGraph
+        let sceneColorActive = capabilities.postProcessReady
+        let wantsRefractionSplit = capabilities.postProcessReady && capabilities.hasRasterTransparentMainItems
+        let wantsWeightedOIT = wantsRefractionSplit && capabilities.hasWeightedOITPipeline
+        let runsHiZPyramid = (frame.input.buildsHiZPyramid || frame.input.usesHiZVisibilityCulling)
+            && usesRenderGraph
+        let runsHiZVisibility = frame.input.usesHiZVisibilityCulling && usesRenderGraph
+
+        return FramePlan(
+            frame: frame,
+            usesRenderGraph: usesRenderGraph,
+            usesMSAA: capabilities.usesMSAA,
+            sceneColorActive: sceneColorActive,
+            wantsRefractionSplit: wantsRefractionSplit,
+            wantsWeightedOIT: wantsWeightedOIT,
+            allocatesClassicSceneColorTarget: capabilities.postProcessReady && !usesRenderGraph,
+            allocatesClassicRefractionSourceTarget: capabilities.hasRasterTransparentMainItems && !usesRenderGraph,
+            allocatesClassicWeightedOITTargets: capabilities.hasRasterTransparentMainItems && !usesRenderGraph,
+            runsHiZPyramid: runsHiZPyramid,
+            runsHiZVisibility: runsHiZVisibility,
+            needsHiZDepthSource: runsHiZPyramid
+        )
     }
 }
