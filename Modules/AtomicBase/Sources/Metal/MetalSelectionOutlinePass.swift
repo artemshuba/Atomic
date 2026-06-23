@@ -54,7 +54,7 @@ final class MetalSelectionOutlinePass {
 
     func render(
         settings: RendererObjectOutlineSettings?,
-        submission: SceneRenderSubmission,
+        snapshot: RenderFrameSnapshot,
         frameUniforms: GPUFrameUniforms,
         drawableTexture: MTLTexture,
         depthTexture: MTLTexture?,
@@ -77,8 +77,8 @@ final class MetalSelectionOutlinePass {
         updateDrawableSize(to: drawableSize)
         guard let maskTexture else { return }
 
-        let outlineItems = submission.renderItems.filter { item in
-            settings.targetIDs.contains(RendererObjectID(node: item.node))
+        let outlineItems = snapshot.visibleItems.filter { item in
+            settings.targetIDs.contains(item.objectID)
         }
         guard !outlineItems.isEmpty else { return }
 
@@ -122,7 +122,7 @@ final class MetalSelectionOutlinePass {
     }
 
     private func renderMask(
-        items: [RenderItem],
+        items: [RasterRenderItemSnapshot],
         maskTexture: MTLTexture,
         depthTexture: MTLTexture,
         pipeline: MTLRenderPipelineState,
@@ -166,22 +166,21 @@ final class MetalSelectionOutlinePass {
     }
 
     private func drawMaskMesh(
-        item: RenderItem,
+        item: RasterRenderItemSnapshot,
         encoder: MTLRenderCommandEncoder,
         resourceCache: MetalResourceCache,
         stats: inout RendererStats
     ) {
-        let mesh = item.mesh
-        guard !mesh.vertices.isEmpty else { return }
+        guard item.vertexCount > 0 else { return }
 
-        encoder.setCullMode(MetalMaterialBinder.metalCullMode(for: item.material?.cullMode ?? .back))
+        encoder.setCullMode(MetalMaterialBinder.metalCullMode(for: item.material.cullMode))
         var drawUniforms = GPUDrawUniforms(
             model: item.worldMatrix.metalSIMD,
             normalMatrix: item.normalMatrix
         )
         encoder.setVertexBytes(&drawUniforms, length: MemoryLayout<GPUDrawUniforms>.stride, index: 2)
 
-        guard let buffers = resourceCache.buffers(for: mesh, stats: &stats) else { return }
+        guard let buffers = resourceCache.cachedBuffers(for: item.mesh, stats: &stats) else { return }
         encoder.setVertexBuffer(buffers.vertexBuffer, offset: 0, index: 0)
 
         if let indexBuffer = buffers.indexBuffer {

@@ -567,12 +567,16 @@ public final class MetalRenderer: @MainActor Renderer {
         submission: SceneRenderSubmission,
         snapshot: RenderFrameSnapshot,
         culledObjectIDs: Set<UInt64>?,
+        targetIDs: Set<RendererObjectID>? = nil,
         stats: inout RendererStats
     ) {
         guard !submission.renderItems.isEmpty, !snapshot.visibleItems.isEmpty else { return }
 
         for (item, snapshotItem) in zip(submission.renderItems, snapshot.visibleItems) {
             guard !item.mesh.vertices.isEmpty else { continue }
+            if let targetIDs, !targetIDs.contains(snapshotItem.objectID) {
+                continue
+            }
             if let culledObjectIDs,
                snapshotItem.renderLayer == .main,
                snapshotItem.material.rasterTransmission <= 0.001,
@@ -1471,7 +1475,7 @@ public final class MetalRenderer: @MainActor Renderer {
     ) {
         selectionOutlinePass.render(
             settings: snapshot.settings.objectOutlines,
-            submission: submission,
+            snapshot: snapshot,
             frameUniforms: frameUniforms,
             drawableTexture: drawableTexture,
             depthTexture: depthTexture,
@@ -1679,8 +1683,16 @@ public final class MetalRenderer: @MainActor Renderer {
         }
 
         let chromeEnvironment = forwardEnvironmentBindings()
-        let chromeFrameUniforms = forwardPass.makeFrameUniforms(
+        let rasterChromeSnapshot = RenderFrameSnapshot(
             submission: submission,
+            camera: camera,
+            volumetric: volumetric,
+            settings: forwardRenderSettingsSnapshot(),
+            target: forwardRenderTargetSnapshot(drawableSize: drawableSize),
+            time: time
+        )
+        let chromeFrameUniforms = forwardPass.makeFrameUniforms(
+            snapshot: rasterChromeSnapshot,
             viewProjection: snapshot.camera.viewProjectionMatrix.metalSIMD,
             cameraPosition: snapshot.camera.position,
             time: time,
@@ -1704,9 +1716,18 @@ public final class MetalRenderer: @MainActor Renderer {
             gridEncoder.endEncoding()
         }
 
+        if let targetIDs = objectOutlines?.targetIDs, !targetIDs.isEmpty {
+            prepareRasterFrameSnapshotMeshResources(
+                submission: submission,
+                snapshot: rasterChromeSnapshot,
+                culledObjectIDs: nil,
+                targetIDs: targetIDs,
+                stats: &stats
+            )
+        }
         selectionOutlinePass.render(
             settings: objectOutlines,
-            submission: submission,
+            snapshot: rasterChromeSnapshot,
             frameUniforms: chromeFrameUniforms,
             drawableTexture: drawable.texture,
             depthTexture: previewDepthTexture,
