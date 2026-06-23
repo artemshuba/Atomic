@@ -49,6 +49,17 @@ public final class Node {
         contentRevision &+= 1
     }
 
+    /// Monotonic counter bumped when a *renderable* node (one carrying a mesh/light component) changes
+    /// its world transform. A spatial index that caches per-node world matrices/bounds keys on this to
+    /// rebuild in O(1) when an occluder/occludee moves — without invalidating on camera movement (the
+    /// camera carries no mesh/light component, so moving it does not bump this).
+    public private(set) static var renderTransformRevision: UInt64 = 0
+
+    /// Whether this node carries a component a render index tracks (mesh/light). Maintained on
+    /// component add/remove so ``markWorldTransformDirty()`` can bump ``renderTransformRevision`` only
+    /// for nodes that matter, in O(1).
+    private var participatesInRenderIndex = false
+
     private var isLocalTransformDirty = true
     private var isWorldTransformDirty = true
     private var cachedModelMatrix: Matrix4x4 = .identity()
@@ -191,6 +202,9 @@ public final class Node {
         component.node?.removeComponent(component)
         component.node = self
         components.append(component)
+        if component is MeshComponent || component is LightComponent {
+            participatesInRenderIndex = true
+        }
         Node.bumpContentRevision()
 
         if let attachable = component as? ComponentAttachable {
@@ -207,6 +221,7 @@ public final class Node {
     public func removeComponent(_ component: Component) {
         if let index = components.firstIndex(where: { $0 === component }) {
             components.remove(at: index)
+            participatesInRenderIndex = components.contains { $0 is MeshComponent || $0 is LightComponent }
             if let detachable = component as? ComponentDetachable {
                 detachable.onDetach()
             }
@@ -253,6 +268,9 @@ public final class Node {
     private func markWorldTransformDirty() {
         worldTransformVersion &+= 1
         isWorldTransformDirty = true
+        if participatesInRenderIndex {
+            Node.renderTransformRevision &+= 1
+        }
 
         for child in children {
             child.markWorldTransformDirty()

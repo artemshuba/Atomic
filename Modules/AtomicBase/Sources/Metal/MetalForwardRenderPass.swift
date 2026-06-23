@@ -316,7 +316,8 @@ final class MetalForwardRenderPass {
         stats: inout RendererStats,
         layerMode: LayerMode = .all,
         refractionTexture: MTLTexture? = nil,
-        precomputedTileBindings: ForwardLightTileBindings? = nil
+        precomputedTileBindings: ForwardLightTileBindings? = nil,
+        hiZCulledObjectIDs: Set<UInt64>? = nil
     ) {
         encoder.setRenderPipelineState(pipeline)
         encoder.setFrontFacing(.counterClockwise)
@@ -410,7 +411,7 @@ final class MetalForwardRenderPass {
             encoder.setDepthStencilState(depthState)
             splitMainItems(mainItems, cameraPosition: frameUniforms.cameraPositionAndTime)
             if drawsOpaqueLayers {
-                drawRenderItems(opaqueMainItems, encoder: encoder, stats: &stats)
+                drawOpaqueMainItems(opaqueMainItems, culledObjectIDs: hiZCulledObjectIDs, encoder: encoder, stats: &stats)
             }
 
             if drawsTransparentLayer,
@@ -440,7 +441,7 @@ final class MetalForwardRenderPass {
     ///   per-frame CPU cost of tiled-light binning at typical viewport tile counts.
     private func resetTileArray<T>(_ array: inout [T], to value: T, count: Int) {
         if array.count == count {
-            array.withUnsafeMutableBufferPointer { _ = $0.update(repeating: value) }
+            array.withUnsafeMutableBufferPointer { $0.update(repeating: value) }
         } else {
             array = [T](repeating: value, count: count)
         }
@@ -803,6 +804,23 @@ final class MetalForwardRenderPass {
                                  encoder: MTLRenderCommandEncoder,
                                  stats: inout RendererStats) {
         for item in items {
+            drawMesh(item: item, encoder: encoder, stats: &stats)
+        }
+    }
+
+    private func drawOpaqueMainItems(_ items: [RenderItem],
+                                     culledObjectIDs: Set<UInt64>?,
+                                     encoder: MTLRenderCommandEncoder,
+                                     stats: inout RendererStats) {
+        guard let culledObjectIDs, !culledObjectIDs.isEmpty else {
+            drawRenderItems(items, encoder: encoder, stats: &stats)
+            return
+        }
+        for item in items {
+            if culledObjectIDs.contains(MetalHiZVisibilityPass.objectID(for: item.node)) {
+                stats.hizCulledDrawCount += 1
+                continue
+            }
             drawMesh(item: item, encoder: encoder, stats: &stats)
         }
     }

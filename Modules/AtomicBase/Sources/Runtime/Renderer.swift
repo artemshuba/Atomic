@@ -831,6 +831,18 @@ public struct RendererStats: Equatable, Sendable {
     public var drawnTriangleCount: Int
     public var sceneVertexCount: Int
     public var sceneTriangleCount: Int
+    /// GPU Hi-Z depth-pyramid dimensions / mip count built this frame (`Renderer.buildsHiZPyramid`
+    /// or `Renderer.usesHiZVisibilityCulling`); `0` when the pyramid was not built.
+    public var hizPyramidWidth = 0
+    public var hizPyramidHeight = 0
+    public var hizPyramidMipCount = 0
+    /// GPU visibility classification counts (one cycle late). `0` when the visibility pass did not run.
+    public var hizVisibleCount = 0
+    public var hizOccludedCount = 0
+    public var hizUnknownCount = 0
+    /// Previous-frame Hi-Z draws skipped this frame. `0` when the culling gate is disabled, reset, or
+    /// no previous occluded set is safe to consume.
+    public var hizCulledDrawCount = 0
     public var meshCacheHitCount: Int
     public var meshCacheMissCount: Int
     public var meshUploadCount: Int
@@ -894,6 +906,7 @@ public struct RendererStats: Equatable, Sendable {
         drawnTriangleCount: Int = 0,
         sceneVertexCount: Int = 0,
         sceneTriangleCount: Int = 0,
+        hizCulledDrawCount: Int = 0,
         meshCacheHitCount: Int = 0,
         meshCacheMissCount: Int = 0,
         meshUploadCount: Int = 0,
@@ -940,6 +953,7 @@ public struct RendererStats: Equatable, Sendable {
         self.drawnTriangleCount = drawnTriangleCount
         self.sceneVertexCount = sceneVertexCount
         self.sceneTriangleCount = sceneTriangleCount
+        self.hizCulledDrawCount = hizCulledDrawCount
         self.meshCacheHitCount = meshCacheHitCount
         self.meshCacheMissCount = meshCacheMissCount
         self.meshUploadCount = meshUploadCount
@@ -1047,8 +1061,8 @@ public protocol Renderer: AnyObject {
     /// backend instead of the classic inline sequence. A default (off, no-op) is provided, so only
     /// backends that implement a graph path need to override it.
     var useRenderGraph: Bool { get set }
-    /// Experimental A/B toggle: build per-tile forward light lists on the GPU (compute) instead of on
-    /// the CPU. A default (off, no-op) is provided, so only backends with a GPU path need to override.
+    /// Build per-tile forward light lists on the GPU (compute) instead of on the CPU. A default
+    /// (off, no-op) is provided, so only backends with a GPU path need to override.
     var useGPULightTiling: Bool { get set }
     /// Frustum-cull point/spot lights whose influence range can't reach the camera frustum (drops
     /// their shading + shadow work). A default (off, no-op) is provided.
@@ -1056,6 +1070,12 @@ public protocol Renderer: AnyObject {
     /// Collect the scene from a persistent spatial index instead of walking the graph every frame.
     /// A default (off, no-op) is provided.
     var useSpatialIndex: Bool { get set }
+    /// Build the GPU Hi-Z depth pyramid each frame for visibility classification.
+    /// A default (off, no-op) is provided.
+    var buildsHiZPyramid: Bool { get set }
+    /// Previous-frame GPU Hi-Z culling. Backends that support it must keep it gated by conservative
+    /// reset rules and must not cull editor chrome, transparent surfaces, or shadow-caster lists.
+    var usesHiZVisibilityCulling: Bool { get set }
     /// Reuse a light's shadow map across frames while it and the shadow casters are unchanged
     /// (static-shadow caching). A default (off, no-op) is provided.
     var cacheStaticShadows: Bool { get set }
@@ -1112,6 +1132,18 @@ public extension Renderer {
 
     /// Default: no spatial index. Backends that support it override this with a stored property.
     var useSpatialIndex: Bool {
+        get { false }
+        set { }
+    }
+
+    /// Default: no Hi-Z pyramid. Backends that support it override this with a stored property.
+    var buildsHiZPyramid: Bool {
+        get { false }
+        set { }
+    }
+
+    /// Default: no Hi-Z culling. Backends that support it override this with a stored property.
+    var usesHiZVisibilityCulling: Bool {
         get { false }
         set { }
     }

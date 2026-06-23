@@ -432,6 +432,78 @@ final class RendererStatsTests: XCTestCase {
         XCTAssertFalse(methodSource.contains("encoder.setFragmentBytes(baseAddress, length: bytes.count, index: 2)"))
     }
 
+    func testHiZPyramidDefaultDoesNotRunVisibilityClassificationSourceGuard() throws {
+        let sourceURL = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent("Sources/Metal/MetalRenderer.swift")
+        let source = try String(contentsOf: sourceURL, encoding: .utf8)
+
+        XCTAssertTrue(source.contains("let runsHiZPyramid = (buildsHiZPyramid || usesHiZVisibilityCulling) && useRenderGraph"))
+        XCTAssertTrue(source.contains("let runsHiZVisibility = usesHiZVisibilityCulling && useRenderGraph"))
+
+        guard let pyramidStart = source.range(of: "if runsHiZPyramid, let hizDepth = hiZDepthSource"),
+              let transparentStart = source.range(
+                of: "if usesRefractionSplit,",
+                range: pyramidStart.upperBound..<source.endIndex
+              ) else {
+            XCTFail("MetalRenderer Hi-Z graph block must stay visible to the source guard")
+            return
+        }
+
+        let pyramidBlock = source[pyramidStart.lowerBound..<transparentStart.lowerBound]
+        XCTAssertTrue(pyramidBlock.contains("hiZPyramidPass.build(source: hizDepth, commandBuffer: cmd)"))
+        XCTAssertTrue(pyramidBlock.contains("if runsHiZVisibility {"))
+        XCTAssertTrue(pyramidBlock.contains("MetalHiZVisibilityPass.fillCandidates("))
+        XCTAssertTrue(pyramidBlock.contains("into: &hiZVisibilityCandidates"))
+        XCTAssertTrue(pyramidBlock.contains("hiZVisibilityPass.classify("))
+    }
+
+    func testHiZCullingSignatureIsGatedByStage2EnableSourceGuard() throws {
+        let sourceURL = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent("Sources/Metal/MetalRenderer.swift")
+        let source = try String(contentsOf: sourceURL, encoding: .utf8)
+
+        guard let drawableStart = source.range(of: "let drawableSize = view?.drawableSize ?? .zero"),
+              let gateStart = source.range(
+                of: "if usesHiZCullingThisFrame {",
+                range: drawableStart.upperBound..<source.endIndex
+              ),
+              let resetStart = source.range(
+                of: "if hiZCandidateCountsBySlot.indices.contains(frameSlot)",
+                range: gateStart.upperBound..<source.endIndex
+              ) else {
+            XCTFail("MetalRenderer Hi-Z culling signature block must stay visible to the source guard")
+            return
+        }
+
+        let beforeGate = source[drawableStart.lowerBound..<gateStart.lowerBound]
+        let gatedSource = source[gateStart.lowerBound..<resetStart.lowerBound]
+        XCTAssertFalse(beforeGate.contains("MetalHiZVisibilityCullingGate.makeSignature("))
+        XCTAssertTrue(gatedSource.contains("MetalHiZVisibilityCullingGate.makeSignature("))
+        XCTAssertTrue(gatedSource.contains("hiZVisibilityPass.fillOccludedObjectIDs("))
+        XCTAssertTrue(gatedSource.contains("into: &hiZCulledObjectIDScratch"))
+    }
+
+    @MainActor
+    func testMetalRendererPerformanceFeaturesDefaultToSafeProductionPath() throws {
+        guard MTLCreateSystemDefaultDevice() != nil else {
+            throw XCTSkip("Metal device unavailable")
+        }
+
+        let renderer = try MetalRenderer()
+
+        XCTAssertTrue(renderer.useSpatialIndex)
+        XCTAssertTrue(renderer.buildsHiZPyramid)
+        XCTAssertTrue(renderer.usesHiZVisibilityCulling)
+    }
+
     @MainActor
     func testMetalRendererQualityPresetSetterAppliesFullPresetSettings() throws {
         guard MTLCreateSystemDefaultDevice() != nil else {

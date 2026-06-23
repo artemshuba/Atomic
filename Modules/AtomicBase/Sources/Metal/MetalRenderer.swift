@@ -130,8 +130,15 @@ public final class MetalRenderer: @MainActor Renderer {
     public var cullsLightsOutsideFrustum = true
     /// Drive per-frame scene collection from a persistent spatial index (rebuilt only when scene
     /// content changes) instead of walking the scene graph every frame. Identical output to the graph
-    /// walk; default off (A/B).
-    public var useSpatialIndex = false
+    /// walk; enabled by default for realtime renderer collection.
+    public var useSpatialIndex = true
+    /// Build the GPU Hi-Z depth pyramid each frame. Requires the render-graph backend and supports
+    /// conservative previous-frame visibility culling.
+    public var buildsHiZPyramid = true
+    /// Previous-frame GPU Hi-Z visibility culling. Enabled by default: the renderer skips opaque
+    /// main-layer draws only when the conservative safety gate proves the view, scene content,
+    /// transforms, mesh revisions, and material depth policy are unchanged.
+    public var usesHiZVisibilityCulling = true
     /// Reuse a point light's cube shadow map across frames while the light and the shadow casters are
     /// unchanged (static-shadow caching) — the default — instead of re-rendering it every frame; set
     /// false to disable. Validated visually identical with a large CPU saving on static many-light
@@ -171,6 +178,9 @@ public final class MetalRenderer: @MainActor Renderer {
     /// Single-sample depth resolved from the MSAA forward pass, so the post-resolve passes
     /// (selection mask/outline, wire, overlays) keep their single-sample pipelines and depth.
     private var resolvedDepthTexture: MTLTexture?
+    /// Shader-readable forward depth target used as the conservative Hi-Z source. Under MSAA this keeps
+    /// all samples so `MetalHiZPyramidPass` can max-resolve them instead of relying on sample0 depth.
+    private var hiZForwardDepthTexture: MTLTexture?
     private static let maxFramesInFlight = 3
     private let framesInFlight = MetalFramesInFlight(maxFramesInFlight: MetalRenderer.maxFramesInFlight)
 
@@ -200,6 +210,13 @@ public final class MetalRenderer: @MainActor Renderer {
     private let viewportOverlayPass: MetalViewportOverlayPass
     private let rasterPostProcessPass: MetalRasterPostProcessPass
     private let environmentIBLPass: MetalEnvironmentIBLPass
+    private let hiZPyramidPass: MetalHiZPyramidPass
+    private let hiZVisibilityPass: MetalHiZVisibilityPass
+    private var hiZCandidateCountsBySlot = Array(repeating: 0, count: MetalRenderer.maxFramesInFlight)
+    private var hiZCullingSignaturesBySlot: [MetalHiZVisibilityCullingSignature?] =
+        Array(repeating: nil, count: MetalRenderer.maxFramesInFlight)
+    private var hiZVisibilityCandidates: [GPUVisibilityCandidate] = []
+    private var hiZCulledObjectIDScratch = Set<UInt64>()
     private let offscreenImageRenderer: MetalOffscreenImageRenderer
     private var environmentSourceURL: URL?
     private var environmentSourceTextureIdentifier: ObjectIdentifier?
@@ -255,6 +272,8 @@ public final class MetalRenderer: @MainActor Renderer {
         self.viewportOverlayPass = MetalViewportOverlayPass(device: device, frameSlotCount: Self.maxFramesInFlight)
         self.rasterPostProcessPass = MetalRasterPostProcessPass(device: device)
         self.environmentIBLPass = MetalEnvironmentIBLPass(device: device)
+        self.hiZPyramidPass = MetalHiZPyramidPass(device: device)
+        self.hiZVisibilityPass = MetalHiZVisibilityPass(device: device, frameSlotCount: Self.maxFramesInFlight)
         self.offscreenImageRenderer = MetalOffscreenImageRenderer(device: device, queue: commandQueue)
         self.realisticPreviewCoordinator = MetalRealisticPreviewCoordinator(
             device: device,
@@ -321,6 +340,8 @@ public final class MetalRenderer: @MainActor Renderer {
         try pointShadowPass.configure(library: lib)
         try spotShadowPass.configure(library: lib)
         try environmentIBLPass.configure(library: lib)
+        try hiZPyramidPass.configure(library: lib)
+        try hiZVisibilityPass.configure(library: lib)
         try realisticPreviewCoordinator.configure(library: lib)
         shadowPass.updateMapSize(shadowSettings.mapSize, cascadeCount: shadowSettings.cascadeCount)
         return lib
@@ -337,6 +358,7 @@ public final class MetalRenderer: @MainActor Renderer {
     public func updateDrawableSize(to size: CGSize) {
         selectionOutlinePass.updateDrawableSize(to: size)
         updateResolvedDepthTexture(to: size)
+        hiZForwardDepthTexture = nil
     }
 
     @discardableResult
@@ -392,6 +414,45 @@ public final class MetalRenderer: @MainActor Renderer {
         descriptor.storageMode = .private
         descriptor.usage = [.renderTarget, .shaderRead]
         resolvedDepthTexture = device.makeTexture(descriptor: descriptor)
+    }
+
+    /// Allocates a depth target that the forward pass can render into and the Hi-Z builder can read.
+    /// This is separate from `resolvedDepthTexture`: post/chrome still consume the sample0-resolved
+    /// single-sample depth, while Hi-Z consumes this conservative source (MSAA max over samples).
+    private func updateHiZForwardDepthTexture(matching source: MTLTexture?, sampleCount depthSampleCount: Int) -> MTLTexture? {
+        guard let source, source.width > 0, source.height > 0 else {
+            hiZForwardDepthTexture = nil
+            return nil
+        }
+
+        let depthSampleCount = max(1, depthSampleCount)
+        let textureType: MTLTextureType = depthSampleCount > 1 ? .type2DMultisample : .type2D
+        if let texture = hiZForwardDepthTexture,
+           texture.width == source.width,
+           texture.height == source.height,
+           texture.pixelFormat == source.pixelFormat,
+           texture.sampleCount == depthSampleCount,
+           texture.textureType == textureType {
+            return texture
+        }
+
+        let descriptor = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: source.pixelFormat,
+            width: source.width,
+            height: source.height,
+            mipmapped: false
+        )
+        descriptor.textureType = textureType
+        descriptor.sampleCount = depthSampleCount
+        descriptor.storageMode = .private
+        descriptor.usage = [.renderTarget, .shaderRead]
+        guard let texture = device.makeTexture(descriptor: descriptor) else {
+            hiZForwardDepthTexture = nil
+            return nil
+        }
+        texture.label = depthSampleCount > 1 ? "Hi-Z Forward MSAA Depth" : "Hi-Z Forward Depth"
+        hiZForwardDepthTexture = texture
+        return texture
     }
 
     public func clearResourceCache() {
@@ -544,6 +605,9 @@ public final class MetalRenderer: @MainActor Renderer {
         let cameraPosition = cameraNode.worldPosition
         sceneRenderCollector.cullsLightsOutsideFrustum = cullsLightsOutsideFrustum
         sceneRenderCollector.useSpatialIndex = useSpatialIndex
+        // Only the realistic-preview path consumes `sceneItems`; the realtime raster path draws from
+        // `renderItems`, so skip building the full pre-cull set otherwise (big per-frame ARC saving).
+        sceneRenderCollector.collectsSceneItems = renderMode == .realisticPreview
         let submission = sceneRenderCollector.collect(scene: scene, camera: camera)
         frameStats.visitedNodeCount = submission.visitedNodeCount
         frameStats.culledMeshCount = submission.culledMeshCount
@@ -581,6 +645,47 @@ public final class MetalRenderer: @MainActor Renderer {
         }
 
         let drawableSize = view?.drawableSize ?? .zero
+        let usesHiZCullingThisFrame = usesHiZVisibilityCulling && useRenderGraph
+        let hiZCullingSignature: MetalHiZVisibilityCullingSignature?
+        let hiZCulledObjectIDs: Set<UInt64>?
+        if usesHiZCullingThisFrame {
+            let currentHiZSignature = MetalHiZVisibilityCullingGate.makeSignature(
+                submission: submission,
+                viewProjectionMatrix: viewProjectionMatrix,
+                drawableSize: drawableSize
+            )
+            hiZCullingSignature = currentHiZSignature
+            let previousHiZCandidateCount = hiZCandidateCountsBySlot.indices.contains(frameSlot)
+                ? hiZCandidateCountsBySlot[frameSlot]
+                : 0
+            let previousHiZSignature = hiZCullingSignaturesBySlot.indices.contains(frameSlot)
+                ? hiZCullingSignaturesBySlot[frameSlot]
+                : nil
+            let canConsumeHiZCulling = MetalHiZVisibilityCullingGate.canConsumePreviousFrame(
+                isEnabled: true,
+                previousSignature: previousHiZSignature,
+                currentSignature: currentHiZSignature
+            )
+            if canConsumeHiZCulling && previousHiZCandidateCount > 0 {
+                hiZVisibilityPass.fillOccludedObjectIDs(
+                    frameSlot: frameSlot,
+                    candidateCount: previousHiZCandidateCount,
+                    into: &hiZCulledObjectIDScratch
+                )
+                hiZCulledObjectIDs = hiZCulledObjectIDScratch.isEmpty ? nil : hiZCulledObjectIDScratch
+            } else {
+                hiZCulledObjectIDScratch.removeAll(keepingCapacity: true)
+                hiZCulledObjectIDs = nil
+            }
+        } else {
+            hiZCullingSignature = nil
+            hiZCulledObjectIDScratch.removeAll(keepingCapacity: true)
+            hiZCulledObjectIDs = nil
+        }
+        if hiZCandidateCountsBySlot.indices.contains(frameSlot) {
+            hiZCandidateCountsBySlot[frameSlot] = 0
+            hiZCullingSignaturesBySlot[frameSlot] = nil
+        }
         let hasRasterTransparentMainItems = forwardPass.hasRasterTransparentMainItems(in: submission)
         let postProcessReady = rasterPostProcessPass.isReady
         // The raster post pass's own intermediate targets back the classic path only. The graph path
@@ -616,6 +721,23 @@ public final class MetalRenderer: @MainActor Renderer {
         // against a matching texture. Raster bloom resolves scene colour to an intermediate
         // texture first, then composites into the drawable before editor chrome.
         let useMSAA = sampleCount > 1 && forwardPass.hasMultisamplePipeline && resolvedDepthTexture != nil
+        let runsHiZPyramid = (buildsHiZPyramid || usesHiZVisibilityCulling) && useRenderGraph
+        let runsHiZVisibility = usesHiZVisibilityCulling && useRenderGraph
+        let needsHiZDepthSource = runsHiZPyramid
+        let hiZDepthSource: MTLTexture?
+        if needsHiZDepthSource {
+            let hiZForwardDepth = updateHiZForwardDepthTexture(
+                matching: rpd.depthAttachment.texture,
+                sampleCount: useMSAA ? sampleCount : 1
+            )
+            if let hiZForwardDepth {
+                rpd.depthAttachment.texture = hiZForwardDepth
+            }
+            hiZDepthSource = hiZForwardDepth
+        } else {
+            hiZForwardDepthTexture = nil
+            hiZDepthSource = nil
+        }
         if let rasterSceneColorTexture {
             if useMSAA {
                 rpd.colorAttachments[0].storeAction = .multisampleResolve
@@ -698,6 +820,11 @@ public final class MetalRenderer: @MainActor Renderer {
             // "reads" them, so the graph orders shadows first. (Shadow maps are persistent pass-owned
             // caches, not pooled transients, so this resource carries no descriptor.)
             let shadowMapsResource = graph.declareTransient("shadowMaps")
+            // Abstract dependency marker for the forward depth attachment. The depth texture itself is
+            // persistent/renderer-owned (or MTKView-owned), but Hi-Z must be ordered immediately after the
+            // forward pass instead of depending on the colour target, which transparent/post/chrome also
+            // mutate later in the graph.
+            let forwardDepthResource = graph.declareTransient("forwardDepth")
 
             // Frame uniforms depend on shadow output (spot view-projections), so the shadows node
             // builds the bindings + uniforms after rendering shadows. Declared uninitialised here only
@@ -720,7 +847,7 @@ public final class MetalRenderer: @MainActor Renderer {
                 )
             }
 
-            graph.addPass("forward", reads: [shadowMapsResource], writes: [forwardTarget]) { [self] in
+            graph.addPass("forward", reads: [shadowMapsResource], writes: [forwardTarget, forwardDepthResource]) { [self] in
                 guard pipelineFailure == nil else { return }
                 // GPU light tiling (opt-in): build the per-tile light lists via a compute pass on cmd
                 // before the forward render encoder; the transparent node reuses the same bindings.
@@ -777,10 +904,58 @@ public final class MetalRenderer: @MainActor Renderer {
                     encoder: enc,
                     stats: &frameStats,
                     layerMode: usesRefractionSplit ? .opaqueOnly : .all,
-                    precomputedTileBindings: graphLightTiles
+                    precomputedTileBindings: graphLightTiles,
+                    hiZCulledObjectIDs: hiZCulledObjectIDs
                 )
                 frameU = forwardFrameU
                 enc.endEncoding()
+            }
+
+            // Hi-Z: build the max-depth pyramid from the opaque scene depth after the forward pass and
+            // before post/chrome. The logical `hizPyramid`
+            // resource carries ordering intent. Under MSAA this uses the renderer-owned
+            // shader-readable depth target above, preserving all samples for a conservative max resolve.
+            if runsHiZPyramid, let hizDepth = hiZDepthSource {
+                // Imported (not transient): the pyramid is a pass-owned persistent target, and importing
+                // it marks hizBuild as a graph output so the compiler never culls it as a dead pass when
+                // the pyramid is built without classification.
+                let hizPyramidResource = graph.importResource("hizPyramid")
+                graph.addPass("hizBuild", reads: [forwardDepthResource], writes: [hizPyramidResource]) { [self] in
+                    guard pipelineFailure == nil else { return }
+                    hiZPyramidPass.build(source: hizDepth, commandBuffer: cmd)
+                    frameStats.hizPyramidWidth = hiZPyramidPass.width
+                    frameStats.hizPyramidHeight = hiZPyramidPass.height
+                    frameStats.hizPyramidMipCount = hiZPyramidPass.mipCount
+                }
+
+                if runsHiZVisibility {
+                    // Classify each frustum-visible render item against the pyramid (visible /
+                    // occluded / unknown) on the GPU. Ordered after hizBuild (reads the pyramid);
+                    // imported output so the compiler keeps it. This only runs when culling consumes
+                    // previous-frame visibility; standalone pyramid builds stay cheap otherwise.
+                    let hizVisibilityResource = graph.importResource("hizVisibility")
+                    graph.addPass("hizVisibility", reads: [hizPyramidResource], writes: [hizVisibilityResource]) { [self] in
+                        guard pipelineFailure == nil, let pyramid = hiZPyramidPass.pyramidTexture else { return }
+                        let projector = ScreenSpaceProjector(
+                            viewProjectionMatrix: viewProjectionMatrix,
+                            width: hiZPyramidPass.width, height: hiZPyramidPass.height)
+                        MetalHiZVisibilityPass.fillCandidates(
+                            renderItems: submission.renderItems, projector: projector,
+                            width: hiZPyramidPass.width, height: hiZPyramidPass.height,
+                            into: &hiZVisibilityCandidates)
+                        hiZVisibilityPass.classify(
+                            candidates: hiZVisibilityCandidates, pyramid: pyramid,
+                            mip0Width: hiZPyramidPass.width, mip0Height: hiZPyramidPass.height,
+                            mipCount: hiZPyramidPass.mipCount, frameSlot: frameSlot, commandBuffer: cmd)
+                        if hiZCandidateCountsBySlot.indices.contains(frameSlot) {
+                            hiZCandidateCountsBySlot[frameSlot] = hiZVisibilityCandidates.count
+                            hiZCullingSignaturesBySlot[frameSlot] = hiZCullingSignature
+                        }
+                        frameStats.hizVisibleCount = Int(hiZVisibilityPass.lastCounts.visible)
+                        frameStats.hizOccludedCount = Int(hiZVisibilityPass.lastCounts.occluded)
+                        frameStats.hizUnknownCount = Int(hiZVisibilityPass.lastCounts.unknown)
+                    }
+                }
             }
 
             if usesRefractionSplit,
@@ -1518,6 +1693,7 @@ public final class MetalRenderer: @MainActor Renderer {
             var stats = RendererStats()
             sceneRenderCollector.cullsLightsOutsideFrustum = cullsLightsOutsideFrustum
             sceneRenderCollector.useSpatialIndex = useSpatialIndex
+            sceneRenderCollector.collectsSceneItems = true
         let submission = sceneRenderCollector.collect(scene: scene, camera: camera)
             let shadowFrame = shadowPass.makeFrame(from: submission, camera: camera)
             // Rebuild or restore the IBL maps if the HDR environment changed (cheap no-op otherwise).
