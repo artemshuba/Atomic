@@ -30,6 +30,8 @@ final class MetalRenderWorkerTests: XCTestCase {
         assertSendable(first)
         XCTAssertEqual(first.workerFrameIndex, 0)
         XCTAssertEqual(second.workerFrameIndex, 1)
+        XCTAssertTrue(first.preparedOnWorkerQueue)
+        XCTAssertTrue(second.preparedOnWorkerQueue)
         XCTAssertEqual(first.input.frameSlot, 2)
         XCTAssertEqual(second.input.frameSlot, 0)
         XCTAssertTrue(first.input.usesRenderGraph)
@@ -85,6 +87,7 @@ final class MetalRenderWorkerTests: XCTestCase {
         XCTAssertTrue(graphPlan.runsHiZPyramid)
         XCTAssertTrue(graphPlan.runsHiZVisibility)
         XCTAssertTrue(graphPlan.needsHiZDepthSource)
+        XCTAssertTrue(graphPlan.preparedOnWorkerQueue)
 
         let classicFrame = worker.beginFrame(MetalRenderWorker.FrameInput(
             snapshot: snapshot,
@@ -110,6 +113,7 @@ final class MetalRenderWorkerTests: XCTestCase {
         XCTAssertFalse(classicPlan.runsHiZPyramid)
         XCTAssertFalse(classicPlan.runsHiZVisibility)
         XCTAssertFalse(classicPlan.needsHiZDepthSource)
+        XCTAssertTrue(classicPlan.preparedOnWorkerQueue)
     }
 
     func testWorkerSourceAvoidsUIAndLiveSceneContracts() throws {
@@ -123,6 +127,7 @@ final class MetalRenderWorkerTests: XCTestCase {
         XCTAssertFalse(source.contains("any Material"))
         XCTAssertTrue(source.contains("RenderFrameSnapshot"))
         XCTAssertTrue(source.contains("DispatchQueue(label: label"))
+        XCTAssertTrue(source.contains("serialQueue.sync(execute: body)"))
     }
 
     private func assertSendable<T: Sendable>(_ value: T) {
