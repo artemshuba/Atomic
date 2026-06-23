@@ -151,13 +151,16 @@ public struct RasterPortalBackdropMaterialSnapshot: Sendable, Equatable {
 /// Renderer settings captured with a live raster frame.
 ///
 /// Off-main render workers must consume this value instead of reading mutable renderer properties
-/// such as exposure, tone mapping, fog, shadow settings, or viewport grid state while encoding.
+/// such as exposure, tone mapping, fog, shadow settings, post settings, or viewport grid state while
+/// encoding.
 public struct RenderFrameSettingsSnapshot: Sendable, Equatable {
     public var debugViewMode: RendererDebugViewMode
     public var exposure: Float
     public var toneMappingMode: RendererToneMappingMode
     public var fog: RendererFogSettings
     public var volumetric: RendererVolumetricSettings
+    public var colorGrading: RendererColorGradeSettings
+    public var ambientOcclusion: RendererAmbientOcclusionSettings
     public var shadowSettings: RendererShadowSettings
     public var viewportGrid: RendererViewportGridSettings?
     public var isWireframeModeEnabled: Bool
@@ -168,6 +171,8 @@ public struct RenderFrameSettingsSnapshot: Sendable, Equatable {
         toneMappingMode: RendererToneMappingMode = .acesApproximation,
         fog: RendererFogSettings = RendererFogSettings(),
         volumetric: RendererVolumetricSettings = RendererVolumetricSettings(),
+        colorGrading: RendererColorGradeSettings = RendererColorGradeSettings(),
+        ambientOcclusion: RendererAmbientOcclusionSettings = RendererAmbientOcclusionSettings(),
         shadowSettings: RendererShadowSettings = RendererShadowSettings(),
         viewportGrid: RendererViewportGridSettings? = nil,
         isWireframeModeEnabled: Bool = false
@@ -177,6 +182,8 @@ public struct RenderFrameSettingsSnapshot: Sendable, Equatable {
         self.toneMappingMode = toneMappingMode
         self.fog = fog.sanitized()
         self.volumetric = volumetric.sanitized()
+        self.colorGrading = colorGrading.sanitized()
+        self.ambientOcclusion = ambientOcclusion.sanitized()
         self.shadowSettings = shadowSettings
         self.viewportGrid = viewportGrid
         self.isWireframeModeEnabled = isWireframeModeEnabled

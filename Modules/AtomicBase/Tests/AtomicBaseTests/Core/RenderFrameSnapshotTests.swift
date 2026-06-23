@@ -66,6 +66,8 @@ final class RenderFrameSnapshotTests: XCTestCase {
             exposure: 2.5,
             toneMappingMode: .reinhard,
             fog: RendererFogSettings(isEnabled: true, color: Vector3(0.1, 0.2, 0.3), density: 0.05),
+            colorGrading: RendererColorGradeSettings(isEnabled: true, saturation: 0.65, contrast: 1.2),
+            ambientOcclusion: RendererAmbientOcclusionSettings(isEnabled: true, intensity: 0.7, radius: 3),
             shadowSettings: RendererShadowSettings(isEnabled: false),
             viewportGrid: RendererViewportGridSettings(isEnabled: false),
             isWireframeModeEnabled: true
@@ -77,6 +79,10 @@ final class RenderFrameSnapshotTests: XCTestCase {
         XCTAssertEqual(snapshot.settings.exposure, 2.5, accuracy: 0.000_001)
         XCTAssertEqual(snapshot.settings.toneMappingMode, .reinhard)
         XCTAssertTrue(snapshot.settings.fog.isEnabled)
+        XCTAssertTrue(snapshot.settings.colorGrading.isEnabled)
+        XCTAssertEqual(snapshot.settings.colorGrading.saturation, 0.65, accuracy: 0.000_001)
+        XCTAssertTrue(snapshot.settings.ambientOcclusion.isEnabled)
+        XCTAssertEqual(snapshot.settings.ambientOcclusion.radius, 3, accuracy: 0.000_001)
         XCTAssertFalse(snapshot.settings.shadowSettings.isEnabled)
         XCTAssertEqual(snapshot.settings.viewportGrid?.isEnabled, false)
         XCTAssertTrue(snapshot.settings.isWireframeModeEnabled)

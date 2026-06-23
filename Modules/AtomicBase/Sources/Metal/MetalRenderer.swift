@@ -541,6 +541,8 @@ public final class MetalRenderer: @MainActor Renderer {
             toneMappingMode: toneMappingMode,
             fog: fog,
             volumetric: volumetric,
+            colorGrading: colorGrading,
+            ambientOcclusion: ambientOcclusion,
             shadowSettings: shadowSettings,
             viewportGrid: viewportGrid,
             isWireframeModeEnabled: isWireframeModeEnabled
@@ -1085,9 +1087,9 @@ public final class MetalRenderer: @MainActor Renderer {
                         weightedOITTargets: usesWeightedOIT ? graphOITTargets : nil,
                         depthTexture: rasterPostDepthTexture,
                         postUniforms: GPURasterPostUniforms(
-                            tintAndSaturation: colorGrading.gpuTintAndSaturation,
-                            gradeParams: colorGrading.gpuParams,
-                            aoParams: ambientOcclusion.gpuParams
+                            tintAndSaturation: rasterFrameSnapshot.settings.colorGrading.gpuTintAndSaturation,
+                            gradeParams: rasterFrameSnapshot.settings.colorGrading.gpuParams,
+                            aoParams: rasterFrameSnapshot.settings.ambientOcclusion.gpuParams
                         ),
                         commandBuffer: cmd
                     ) {
@@ -1274,9 +1276,9 @@ public final class MetalRenderer: @MainActor Renderer {
             weightedOITTargets: usesWeightedOIT ? weightedOITTargets : nil,
             depthTexture: rasterPostDepthTexture,
             postUniforms: GPURasterPostUniforms(
-                tintAndSaturation: colorGrading.gpuTintAndSaturation,
-                gradeParams: colorGrading.gpuParams,
-                aoParams: ambientOcclusion.gpuParams
+                tintAndSaturation: rasterFrameSnapshot.settings.colorGrading.gpuTintAndSaturation,
+                gradeParams: rasterFrameSnapshot.settings.colorGrading.gpuParams,
+                aoParams: rasterFrameSnapshot.settings.ambientOcclusion.gpuParams
             ),
             commandBuffer: cmd
            ) {
