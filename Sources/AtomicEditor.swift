@@ -11,25 +11,18 @@ import SwiftUI
 struct AtomicEditor: App {
     @State private var appState = AtomicEditorAppState()
 
-    /// `appState.init` restored the launch project synchronously; if one is active, open the workspace
-    /// at launch and suppress the welcome window (no welcome flash, no second window). Otherwise the
-    /// welcome window opens.
-    private var opensWorkspaceAtLaunch: Bool {
-        appState.projectSession != nil
-    }
-
     var body: some SwiftUI.Scene {
         Window("Welcome", id: AtomicEditorWindowID.welcome) {
             AtomicEditorRootView(appState: appState)
         }
         .windowStyle(.hiddenTitleBar)
         .windowResizability(.contentSize)
-        .defaultLaunchBehavior(opensWorkspaceAtLaunch ? .suppressed : .presented)
+        .defaultLaunchBehavior(.presented)
 
         WindowGroup("AtomicEditor", id: AtomicEditorWindowID.workspace) {
             AtomicEditorWorkspaceWindow(appState: appState)
         }
-        .defaultLaunchBehavior(opensWorkspaceAtLaunch ? .presented : .suppressed)
+        .defaultLaunchBehavior(.suppressed)
         .commands {
             AtomicEditorCommands(appState: appState)
         }
