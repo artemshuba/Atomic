@@ -42,13 +42,14 @@ public final class SceneRuntime {
     /// - Parameters:
     ///   - renderer: The renderer to use; a default ``MetalRenderer`` is created when `nil`.
     ///   - resources: The asset registry for loading meshes/materials/textures.
-    ///   - sceneBuildProducts: The registry for background-safe scene build product loaders.
+    ///   - sceneBuildProducts: The registry for background-safe scene build product loaders. By
+    ///     default this contains the engine's self-contained `.ascene` / `.hscene` loader.
     ///   - sceneBuilder: Optional builder invoked immediately to produce the initial scene.
     /// - Throws: Rethrows failures from creating the default renderer or running the builder.
     public init(
         renderer: (any Renderer)? = nil,
         resources: AssetRegistry = AssetRegistry(),
-        sceneBuildProducts: SceneBuildProductLoaderRegistry = SceneBuildProductLoaderRegistry(),
+        sceneBuildProducts: SceneBuildProductLoaderRegistry = .engineDefaults(),
         sceneBuilder: SceneRuntimeBuilder? = nil
     ) throws {
         let renderer = try renderer ?? MetalRenderer()

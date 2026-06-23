@@ -105,6 +105,13 @@ public actor SceneBuildProductLoaderRegistry {
     }
 }
 
+public extension SceneBuildProductLoaderRegistry {
+    /// Creates a registry with the engine-provided background-safe scene loaders.
+    static func engineDefaults() -> SceneBuildProductLoaderRegistry {
+        SceneBuildProductLoaderRegistry(loaders: [AtomicSceneBuildProductLoader()])
+    }
+}
+
 private struct SceneBuildProductCacheKey: Hashable {
     var url: URL
 

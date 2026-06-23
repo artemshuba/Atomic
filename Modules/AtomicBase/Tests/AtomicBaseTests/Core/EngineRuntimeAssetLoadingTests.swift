@@ -141,6 +141,29 @@ final class SceneRuntimeAssetLoadingTests: XCTestCase {
         XCTAssertEqual(loadCount, 1)
     }
 
+    func testRuntimeBuildAndSetSceneAtURLUsesDefaultAtomicSceneBuildProductLoader() async throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let sceneURL = directory.appendingPathComponent("default-loader.ascene")
+        try Data(Self.sceneJSON.utf8).write(to: sceneURL)
+
+        let renderer = try XCTUnwrap(RuntimeAssetLoadingStubRenderer())
+        let runtime = try SceneRuntime(renderer: renderer)
+        var progress: [SceneBuildProgress] = []
+
+        let scene = try await runtime.buildAndSetScene(at: sceneURL, progress: { update in
+            XCTAssertTrue(Thread.isMainThread)
+            progress.append(update)
+        })
+
+        XCTAssertTrue(runtime.renderLoop.scene === scene)
+        XCTAssertNotNil(scene.activeCamera)
+        XCTAssertEqual(scene.root.children.filter { $0.getComponent(MeshComponent.self) != nil }.count, 1)
+        XCTAssertEqual(scene.root.children.filter { $0.getComponent(LightComponent.self) != nil }.count, 1)
+        XCTAssertEqual(progress.map(\.phase), [.reading, .decoding, .readyToCommit, .committing, .completed])
+    }
+
     func testSceneBuildProductLoadingReportsProgressPhases() async throws {
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent(UUID().uuidString, isDirectory: true)
