@@ -530,6 +530,25 @@ public final class MetalRenderer: @MainActor Renderer {
         )
     }
 
+    private func prepareRasterFrameSnapshotMeshResources(
+        submission: SceneRenderSubmission,
+        culledObjectIDs: Set<UInt64>?,
+        stats: inout RendererStats
+    ) {
+        guard !submission.renderItems.isEmpty else { return }
+
+        for item in submission.renderItems {
+            guard !item.mesh.vertices.isEmpty else { continue }
+            if let culledObjectIDs,
+               item.renderLayer == .main,
+               (item.material?.rasterTransmission ?? 0) <= 0.001,
+               culledObjectIDs.contains(MetalHiZVisibilityPass.objectID(for: item.node)) {
+                continue
+            }
+            _ = resourceCache.buffers(for: item.mesh, stats: &stats)
+        }
+    }
+
     public func render(scene: Scene) {
         render(scene: scene, cameraOverride: nil)
     }
@@ -620,6 +639,7 @@ public final class MetalRenderer: @MainActor Renderer {
             return
         }
 
+        let rasterFrameSnapshot = RenderFrameSnapshot(submission: submission, camera: camera, volumetric: volumetric)
         let shadowFrame = shadowPass.makeFrame(from: submission, camera: camera)
 
         let drawableWaitStart = CACurrentMediaTime()
@@ -686,7 +706,12 @@ public final class MetalRenderer: @MainActor Renderer {
             hiZCandidateCountsBySlot[frameSlot] = 0
             hiZCullingSignaturesBySlot[frameSlot] = nil
         }
-        let hasRasterTransparentMainItems = forwardPass.hasRasterTransparentMainItems(in: submission)
+        prepareRasterFrameSnapshotMeshResources(
+            submission: submission,
+            culledObjectIDs: hiZCulledObjectIDs,
+            stats: &frameStats
+        )
+        let hasRasterTransparentMainItems = forwardPass.hasRasterTransparentMainItems(in: rasterFrameSnapshot)
         let postProcessReady = rasterPostProcessPass.isReady
         // The raster post pass's own intermediate targets back the classic path only. The graph path
         // owns its intermediates in the transient pool, so it does not allocate these here — that
@@ -842,7 +867,7 @@ public final class MetalRenderer: @MainActor Renderer {
                 forwardShadows = forwardShadowBindings()
                 forwardOptions = forwardRenderOptions()
                 frameU = forwardPass.makeFrameUniforms(
-                    submission: submission, viewProjection: vp, cameraPosition: cameraPosition, time: time,
+                    snapshot: rasterFrameSnapshot, viewProjection: vp, cameraPosition: cameraPosition, time: time,
                     shadowFrame: shadowFrame, environment: forwardEnvironment, shadows: forwardShadows, options: forwardOptions
                 )
             }
@@ -853,7 +878,7 @@ public final class MetalRenderer: @MainActor Renderer {
                 // before the forward render encoder; the transparent node reuses the same bindings.
                 if useGPULightTiling, graphLightTiles == nil {
                     graphLightTiles = forwardPass.computeForwardLightTilesGPU(
-                        submission: submission,
+                        snapshot: rasterFrameSnapshot,
                         viewProjection: vp,
                         viewportSize: drawableSize,
                         commandBuffer: cmd
@@ -892,7 +917,7 @@ public final class MetalRenderer: @MainActor Renderer {
                 // inout call, then write it back so the transparent node sees this pass's mutations.
                 var forwardFrameU = frameU!
                 forwardPass.encodeForwardPass(
-                    submission: submission,
+                    snapshot: rasterFrameSnapshot,
                     frameUniforms: &forwardFrameU,
                     pipeline: forwardPipeline,
                     transparentPipeline: forwardPass.transparentPipelineForRenderPass(useMSAA: useMSAA),
@@ -1000,7 +1025,7 @@ public final class MetalRenderer: @MainActor Renderer {
 
                     var transparentFrameU = frameU!
                     forwardPass.encodeForwardPass(
-                        submission: submission,
+                        snapshot: rasterFrameSnapshot,
                         frameUniforms: &transparentFrameU,
                         pipeline: usesWeightedOIT ? transparentPipeline : singleSamplePipeline,
                         transparentPipeline: transparentPipeline,
@@ -1120,7 +1145,7 @@ public final class MetalRenderer: @MainActor Renderer {
         let forwardShadows = forwardShadowBindings()
         let forwardOptions = forwardRenderOptions()
         var frameU = forwardPass.makeFrameUniforms(
-            submission: submission,
+            snapshot: rasterFrameSnapshot,
             viewProjection: vp,
             cameraPosition: cameraPosition,
             time: time,
@@ -1148,7 +1173,7 @@ public final class MetalRenderer: @MainActor Renderer {
         )
 
         forwardPass.encodeForwardPass(
-            submission: submission,
+            snapshot: rasterFrameSnapshot,
             frameUniforms: &frameU,
             pipeline: forwardPipeline,
             transparentPipeline: forwardPass.transparentPipelineForRenderPass(useMSAA: useMSAA),
@@ -1200,7 +1225,7 @@ public final class MetalRenderer: @MainActor Renderer {
             }
 
             forwardPass.encodeForwardPass(
-                submission: submission,
+                snapshot: rasterFrameSnapshot,
                 frameUniforms: &frameU,
                 pipeline: usesWeightedOIT ? transparentPipeline : singleSamplePipeline,
                 transparentPipeline: transparentPipeline,

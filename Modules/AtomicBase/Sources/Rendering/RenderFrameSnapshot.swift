@@ -22,8 +22,11 @@ public struct RenderMeshResourceKey: Sendable, Hashable, Equatable {
 /// vertices/indices every frame.
 public struct RasterRenderItemSnapshot: Sendable {
     public let objectID: RendererObjectID
+    let visibilityObjectID: UInt64
     public let nodeName: String
     public let mesh: RenderMeshResourceKey
+    public let vertexCount: Int
+    public let triangleCount: Int
     public let localBounds: AxisAlignedBoundingBox?
     public let worldBounds: AxisAlignedBoundingBox?
     public let worldMatrix: Matrix4x4
@@ -35,8 +38,13 @@ public struct RasterRenderItemSnapshot: Sendable {
     @MainActor
     public init(item: RenderItem) {
         self.objectID = RendererObjectID(node: item.node)
+        self.visibilityObjectID = UInt64(UInt(bitPattern: Unmanaged.passUnretained(item.node).toOpaque()))
         self.nodeName = item.node.name
         self.mesh = RenderMeshResourceKey(meshID: item.mesh.id, contentVersion: item.mesh.contentVersion)
+        self.vertexCount = item.mesh.vertices.count
+        self.triangleCount = item.mesh.indices.isEmpty
+            ? item.mesh.vertices.count / 3
+            : item.mesh.indices.count / 3
         self.localBounds = item.mesh.bounds
         self.worldBounds = item.worldBounds
         self.worldMatrix = item.worldMatrix

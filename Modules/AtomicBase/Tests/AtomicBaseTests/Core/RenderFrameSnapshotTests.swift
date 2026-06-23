@@ -19,6 +19,8 @@ final class RenderFrameSnapshotTests: XCTestCase {
         XCTAssertEqual(item.nodeName, "Raster Item")
         XCTAssertEqual(item.mesh.meshID, mesh.id)
         XCTAssertEqual(item.mesh.contentVersion, mesh.contentVersion)
+        XCTAssertEqual(item.vertexCount, mesh.vertices.count)
+        XCTAssertEqual(item.triangleCount, mesh.indices.count / 3)
         XCTAssertEqual(snapshot.sceneVertexCount, mesh.vertices.count)
         XCTAssertEqual(snapshot.sceneTriangleCount, mesh.indices.count / 3)
 
