@@ -218,6 +218,55 @@ final class AtomicPhysicsTests: XCTestCase {
     }
 
     @MainActor
+    func testTiltedBoxesSettleFlushOnPlaneAcrossInitialAngles() {
+        let initialRotations = [
+            Vector3(0, 0, 0.08),
+            Vector3(0, 0, -0.12),
+            Vector3(0.09, 0, 0),
+            Vector3(0.06, 0.02, 0.07)
+        ]
+
+        for initialRotation in initialRotations {
+            let scene = Scene()
+            let floor = Node(name: "Floor")
+            floor.addComponent(ColliderComponent(
+                shape: .plane(),
+                material: PhysicsMaterial(friction: 0.8, restitution: 0)
+            ))
+            scene.root.addChild(floor)
+
+            let box = Node(name: "Box")
+            box.position = Vector3(0, 0.5, 0)
+            box.rotation = initialRotation
+            let body = RigidBodyComponent(
+                linearDamping: 0.03,
+                angularDamping: 0.02
+            )
+            box.addComponent(body)
+            box.addComponent(ColliderComponent(
+                shape: .box(size: Vector3(1, 1, 1)),
+                material: PhysicsMaterial(friction: 0.8, restitution: 0)
+            ))
+            scene.root.addChild(box)
+
+            let world = PhysicsWorld(settings: PhysicsWorldSettings(sleepDelayFrames: 4))
+            step(world, scene: scene, frames: 360)
+
+            XCTAssertGreaterThan(
+                verticalAxisAlignment(for: box),
+                0.9999,
+                "Box settled with a visible tilt from initial rotation \(initialRotation)"
+            )
+            XCTAssertEqual(
+                minimumWorldY(forBox: box, size: Vector3(1, 1, 1)),
+                0,
+                accuracy: 0.005
+            )
+            XCTAssertTrue(body.isSleeping)
+        }
+    }
+
+    @MainActor
     func testUnstableBoxPlaneContactDoesNotSleepOrZeroAngularVelocity() {
         let scene = Scene()
         let floor = Node(name: "Floor")
@@ -765,5 +814,47 @@ final class AtomicPhysicsTests: XCTestCase {
         node.addComponent(body)
         node.addComponent(ColliderComponent(shape: .box(size: Vector3(1, 1, 1)), material: material))
         return (node, body)
+    }
+
+    @MainActor
+    private func step(_ world: PhysicsWorld, scene: Scene, frames: Int, deltaTime: Float = 1.0 / 60.0) {
+        for frameIndex in 0..<frames {
+            world.step(
+                scene: scene,
+                context: SceneUpdateContext(
+                    deltaTime: deltaTime,
+                    simulationTime: Float(frameIndex) * deltaTime,
+                    frameIndex: UInt64(frameIndex)
+                )
+            )
+        }
+    }
+
+    @MainActor
+    private func verticalAxisAlignment(for node: Node) -> Float {
+        let worldUp = Vector3(0, 1, 0)
+        return [
+            abs(Vector3.dot(node.worldDirection(local: Vector3(1, 0, 0)), worldUp)),
+            abs(Vector3.dot(node.worldDirection(local: Vector3(0, 1, 0)), worldUp)),
+            abs(Vector3.dot(node.worldDirection(local: Vector3(0, 0, 1)), worldUp))
+        ].max() ?? 0
+    }
+
+    @MainActor
+    private func minimumWorldY(forBox node: Node, size: Vector3) -> Float {
+        let half = Vector3(abs(size.x), abs(size.y), abs(size.z)) * 0.5
+        var minimumY = Float.greatestFiniteMagnitude
+
+        for xSign in [-1.0 as Float, 1.0 as Float] {
+            for ySign in [-1.0 as Float, 1.0 as Float] {
+                for zSign in [-1.0 as Float, 1.0 as Float] {
+                    let local = Vector3(half.x * xSign, half.y * ySign, half.z * zSign)
+                    let world = node.worldMatrix * Vector4(local.x, local.y, local.z, 1)
+                    minimumY = min(minimumY, world.y)
+                }
+            }
+        }
+
+        return minimumY
     }
 }

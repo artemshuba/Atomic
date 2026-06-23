@@ -25,6 +25,10 @@ public struct PhysicsWorldSettings: Sendable, Equatable {
     public var sleepWakeVelocityThreshold: Float
     /// Minimum box-axis alignment with a support normal before a contact can be considered stable.
     public var stableRestingAxisAlignment: Float
+    /// Plane-contact tolerance used only after a box is close enough to a stable face rest.
+    public var stableRestingContactTolerance: Float
+    /// Plane-contact tolerance used while a box is still tipping or settling.
+    public var activeContactTolerance: Float
 
     public init(
         restingVelocityThreshold: Float = 0.5,
@@ -37,7 +41,9 @@ public struct PhysicsWorldSettings: Sendable, Equatable {
         sleepAngularVelocityThreshold: Float = 0.25,
         sleepDelayFrames: Int = 12,
         sleepWakeVelocityThreshold: Float = 0.25,
-        stableRestingAxisAlignment: Float = 0.999
+        stableRestingAxisAlignment: Float = 0.9999,
+        stableRestingContactTolerance: Float = 0.04,
+        activeContactTolerance: Float = 0.001
     ) {
         self.restingVelocityThreshold = max(0, restingVelocityThreshold)
         self.solverIterations = max(1, solverIterations)
@@ -50,6 +56,8 @@ public struct PhysicsWorldSettings: Sendable, Equatable {
         self.sleepDelayFrames = max(1, sleepDelayFrames)
         self.sleepWakeVelocityThreshold = max(0, sleepWakeVelocityThreshold)
         self.stableRestingAxisAlignment = clamp(stableRestingAxisAlignment, 0, 1)
+        self.stableRestingContactTolerance = max(0, stableRestingContactTolerance)
+        self.activeContactTolerance = max(0, activeContactTolerance)
     }
 }
 
@@ -693,7 +701,10 @@ public final class PhysicsWorld {
                 return nil
             }
 
-            let contactTolerance: Float = 0.04
+            let isAlignedWithSupport = isBoxAlignedWithSupport(frame: frame, normal: normal)
+            let contactTolerance = isAlignedWithSupport
+                ? settings.stableRestingContactTolerance
+                : settings.activeContactTolerance
             let contactPoints = uniqueContactPoints(vertexDistances
                 .filter { $0.distance <= minimumDistance + contactTolerance }
                 .map { project($0.vertex, ontoPlaneNormal: normal, planeOffset: offset) })
@@ -704,7 +715,11 @@ public final class PhysicsWorld {
             return PlaneContact(
                 penetration: -minimumDistance,
                 points: points,
-                isStableRestingContact: isStableBoxPlaneRest(frame: frame, normal: normal, contactPointCount: points.count)
+                isStableRestingContact: isStableBoxPlaneRest(
+                    normal: normal,
+                    isAlignedWithSupport: isAlignedWithSupport,
+                    contactPointCount: points.count
+                )
             )
 
         case .sphere:
@@ -739,8 +754,15 @@ public final class PhysicsWorld {
         }
     }
 
-    private func isStableBoxPlaneRest(frame: BoxFrame, normal: Vector3, contactPointCount: Int) -> Bool {
-        guard normal.y > 0.5, contactPointCount >= 3 else { return false }
+    private func isStableBoxPlaneRest(
+        normal: Vector3,
+        isAlignedWithSupport: Bool,
+        contactPointCount: Int
+    ) -> Bool {
+        normal.y > 0.5 && isAlignedWithSupport && contactPointCount >= 3
+    }
+
+    private func isBoxAlignedWithSupport(frame: BoxFrame, normal: Vector3) -> Bool {
         return frame.axes.contains { axis in
             abs(Vector3.dot(axis, normal)) >= settings.stableRestingAxisAlignment
         }
