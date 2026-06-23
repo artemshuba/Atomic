@@ -131,6 +131,35 @@ final class MetalHiZPerfTests: XCTestCase {
         XCTAssertEqual(result.state, GPUVisibilityResult.stateOccluded)   // behind the near wall, clamped read
     }
 
+    // MARK: - Stage 2 plumbing
+
+    func testOccludedObjectIDsReportsOnlyOccludedCandidates() throws {
+        let rig = try makeRig()
+        let width = 256, height = 256
+        let source = try makeColorSource(rig.device, width: width, height: height, fill: 0.2)   // near wall
+
+        func candidate(id: UInt32, nearest: Float) -> GPUVisibilityCandidate {
+            var c = GPUVisibilityCandidate()
+            c.minX = 50; c.minY = 50; c.maxX = 90; c.maxY = 90
+            c.nearestDepth = nearest
+            c.objectIDLow = id
+            return c
+        }
+        let candidates = [candidate(id: 42, nearest: 0.8),   // behind the wall → occluded
+                          candidate(id: 7, nearest: 0.1)]    // in front → visible
+
+        let cmd = try XCTUnwrap(rig.queue.makeCommandBuffer())
+        rig.pyramid.build(source: source, commandBuffer: cmd)
+        let pyramidTexture = try XCTUnwrap(rig.pyramid.pyramidTexture)
+        rig.visibility.classify(candidates: candidates, pyramid: pyramidTexture,
+                                mip0Width: width, mip0Height: height, mipCount: rig.pyramid.mipCount,
+                                frameSlot: 0, commandBuffer: cmd)
+        cmd.commit()
+        cmd.waitUntilCompleted()
+
+        XCTAssertEqual(rig.visibility.occludedObjectIDs(frameSlot: 0, candidateCount: 2), [42])
+    }
+
     private func makeAtomicBaseLibrary(device: MTLDevice) throws -> MTLLibrary {
         let testBundle = Bundle(for: MetalHiZPerfTests.self)
         for bundle in [testBundle, Bundle.main] {

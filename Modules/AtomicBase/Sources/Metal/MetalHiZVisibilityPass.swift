@@ -180,6 +180,29 @@ final class MetalHiZVisibilityPass {
         return buffer
     }
 
+    // MARK: - Stage 2 plumbing (no draw filtering here)
+
+    /// Stable object ids classified `occludedCandidate` for a completed frame slot. Read **only** after
+    /// that slot's command buffer has completed (e.g. in its completion handler, or at the next reuse of
+    /// the slot). This is the producer side of Stage 2 previous-frame culling:
+    /// the consumer maps these ids onto a later frame's
+    /// render items and decides whether to skip them under the conservative reset rules. This pass never
+    /// skips a draw itself.
+    func occludedObjectIDs(frameSlot: Int, candidateCount: Int) -> [UInt64] {
+        let slot = ((frameSlot % frameSlotCount) + frameSlotCount) % frameSlotCount
+        guard candidateCount > 0,
+              let candidateBuffer = candidateBuffers[slot],
+              let resultBuffer = resultBuffers[slot] else { return [] }
+        let candidates = candidateBuffer.contents().bindMemory(to: GPUVisibilityCandidate.self, capacity: candidateCount)
+        let results = resultBuffer.contents().bindMemory(to: GPUVisibilityResult.self, capacity: candidateCount)
+        var ids: [UInt64] = []
+        for i in 0 ..< candidateCount where results[i].state == GPUVisibilityResult.stateOccluded {
+            let candidate = candidates[i]
+            ids.append((UInt64(candidate.objectIDHigh) << 32) | UInt64(candidate.objectIDLow))
+        }
+        return ids
+    }
+
     // MARK: - Test accessors (read back after command-buffer completion)
 
     #if DEBUG
