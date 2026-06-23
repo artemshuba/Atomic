@@ -2,8 +2,11 @@ import CoreGraphics
 import Metal
 import MetalKit
 
-@MainActor
-final class MetalSelectionOutlinePass {
+/// Snapshot-backed selection outline compositing pass.
+///
+/// Rendering is nonisolated for the render worker migration. The pass owns a reusable mask texture,
+/// so renderer code must serialize access and resize calls with rendering.
+final class MetalSelectionOutlinePass: @unchecked Sendable {
     private let device: MTLDevice
     private var maskPipeline: MTLRenderPipelineState?
     private var outlinePipeline: MTLRenderPipelineState?
@@ -20,6 +23,7 @@ final class MetalSelectionOutlinePass {
         maskTexture?.allocatedSize ?? 0
     }
 
+    @MainActor
     func configure(library: MTLLibrary, view: MTKView) throws {
         maskPipeline = try MetalPipelineFactory.makeSelectionOutlineMaskPipelineState(
             device: device,

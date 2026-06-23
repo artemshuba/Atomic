@@ -2,8 +2,11 @@ import CoreGraphics
 import Metal
 import MetalKit
 
-@MainActor
-final class MetalSelectionWirePass {
+/// Snapshot-backed selection feature-edge wire pass.
+///
+/// Feature-edge buffers are prepared from live meshes on the main actor before rendering. The
+/// render path only consumes cached buffers by mesh/version key and can run on the render worker.
+final class MetalSelectionWirePass: @unchecked Sendable {
     private struct EdgePositionKey: Hashable, Comparable {
         var x: Int64
         var y: Int64
@@ -68,6 +71,7 @@ final class MetalSelectionWirePass {
         bufferCache.values.reduce(0) { $0 + $1.memoryByteCount }
     }
 
+    @MainActor
     func configure(library: MTLLibrary, view: MTKView) throws {
         pipeline = try MetalPipelineFactory.makeSelectionWirePipelineState(
             device: device,
@@ -87,6 +91,7 @@ final class MetalSelectionWirePass {
         bufferCache = bufferCache.filter { activeMeshIDs.contains($0.key.meshID) }
     }
 
+    @MainActor
     func prepareBuffers(for mesh: Mesh, edgeStyle: RendererObjectEdgeStyle) {
         _ = featureEdgeBuffers(for: mesh, edgeStyle: edgeStyle)
     }
@@ -202,6 +207,7 @@ final class MetalSelectionWirePass {
         return cached
     }
 
+    @MainActor
     private func featureEdgeBuffers(
         for mesh: Mesh,
         edgeStyle: RendererObjectEdgeStyle
@@ -229,6 +235,7 @@ final class MetalSelectionWirePass {
         return buffers
     }
 
+    @MainActor
     private func makeFeatureEdgeVertices(
         for mesh: Mesh,
         featureAngleDegrees: Float
