@@ -836,6 +836,11 @@ public struct RendererStats: Equatable, Sendable {
     public var hizPyramidWidth = 0
     public var hizPyramidHeight = 0
     public var hizPyramidMipCount = 0
+    /// Stage 1 GPU visibility diagnostics counts (one cycle late). Diagnostics only — no draw is
+    /// skipped. `0` when the visibility pass did not run.
+    public var hizVisibleCount = 0
+    public var hizOccludedCount = 0
+    public var hizUnknownCount = 0
     public var meshCacheHitCount: Int
     public var meshCacheMissCount: Int
     public var meshUploadCount: Int
