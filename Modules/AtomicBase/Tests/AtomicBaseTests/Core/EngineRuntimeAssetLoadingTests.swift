@@ -164,6 +164,39 @@ final class SceneRuntimeAssetLoadingTests: XCTestCase {
         XCTAssertEqual(progress.map(\.phase), [.reading, .decoding, .readyToCommit, .committing, .completed])
     }
 
+    func testRuntimeLoadSceneBuildProductFallsBackForExternalMaterialReferences() async throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let sceneURL = directory.appendingPathComponent("external-material.ascene")
+        let materialURL = directory.appendingPathComponent("Shared.amaterial")
+        let materialDocument = AtomicMaterialAssetDocument(color: [0.25, 0.5, 0.75], roughness: 0.2)
+        try JSONEncoder().encode(materialDocument).write(to: materialURL)
+        try Data(Self.externalMaterialSceneJSON.utf8).write(to: sceneURL)
+
+        let renderer = try XCTUnwrap(RuntimeAssetLoadingStubRenderer())
+        let runtime = try SceneRuntime(
+            renderer: renderer,
+            resources: AssetRegistry(loaders: [
+                AtomicMaterialAssetLoader(),
+                AtomicSceneAssetLoader()
+            ])
+        )
+        var progress: [SceneBuildProgress] = []
+
+        let product = try await runtime.loadSceneBuildProduct(at: sceneURL, progress: { update in
+            progress.append(update)
+        })
+
+        XCTAssertTrue(product.issues.isEmpty)
+        XCTAssertTrue(progress.map(\.phase).contains(.importingAssets))
+        guard case .basic(let descriptor) = try XCTUnwrap(product.sceneAsset.meshes.first?.material) else {
+            return XCTFail("Expected resolved external material")
+        }
+        XCTAssertEqual(descriptor.color, Vector3(0.25, 0.5, 0.75))
+        XCTAssertEqual(descriptor.roughness, 0.2, accuracy: 0.001)
+    }
+
     func testSceneBuildProductLoadingReportsProgressPhases() async throws {
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent(UUID().uuidString, isDirectory: true)
@@ -180,7 +213,7 @@ final class SceneRuntimeAssetLoadingTests: XCTestCase {
             progress.append(update)
         })
 
-        XCTAssertEqual(progress.map(\.phase), [.queued, .reading, .readyToCommit, .committing, .completed])
+        XCTAssertEqual(progress.map(\.phase), [.queued, .reading, .decoding, .readyToCommit, .committing, .completed])
         let ready = try XCTUnwrap(progress.first { $0.phase == .readyToCommit })
         XCTAssertEqual(ready.fractionCompleted, 1)
         XCTAssertEqual(ready.completedUnitCount, 3)
@@ -209,6 +242,19 @@ final class SceneRuntimeAssetLoadingTests: XCTestCase {
         {
           "name": "Generated Cube",
           "procedural": { "type": "cube" }
+        }
+      ]
+    }
+    """
+
+    private static let externalMaterialSceneJSON = """
+    {
+      "version": 1,
+      "meshes": [
+        {
+          "name": "External Material Cube",
+          "procedural": { "type": "cube" },
+          "material": { "asset": "Shared.amaterial" }
         }
       ]
     }

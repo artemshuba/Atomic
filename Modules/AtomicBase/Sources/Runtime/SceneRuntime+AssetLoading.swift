@@ -47,15 +47,56 @@ public extension SceneRuntime {
 
     /// Loads a scene as an immutable build product, without creating live ``Scene``/``Node`` state.
     ///
-    /// This is the value boundary for future off-main scene building. The current implementation
-    /// reuses the existing asset registry path; callers should still commit the returned product on
-    /// the main actor with ``Scene/commitSceneBuildProduct(_:parent:)`` or ``makeScene(from:configure:)``.
+    /// This uses a background-safe ``SceneBuildProductLoader`` when one is registered for `url`.
+    /// If that value-first path reports external asset references that still need the legacy
+    /// registry, the method falls back to ``AssetRegistry`` loading before returning. Callers should
+    /// commit the returned product on the main actor with ``Scene/commitSceneBuildProduct(_:parent:)``
+    /// or ``makeScene(from:configure:)``.
     func loadSceneBuildProduct(
         at url: URL,
         cachePolicy: AssetCachePolicy = .useCached,
         progress: SceneBuildProgressHandler? = nil
     ) async throws -> SceneBuildProduct {
         progress?(SceneBuildProgress(phase: .queued, message: "Queued scene load"))
+
+        let request = SceneBuildProductLoadRequest(url: url, cachePolicy: cachePolicy)
+        if await sceneBuildProducts.loader(for: request) != nil {
+            let job = buildSceneProduct(at: url, cachePolicy: cachePolicy)
+            let progressTask = Task { @MainActor in
+                for await update in job.progress {
+                    progress?(update)
+                }
+            }
+
+            do {
+                let product = try await job.value()
+                await progressTask.value
+                if !product.requiresAssetRegistryFallback {
+                    return product
+                }
+                progress?(SceneBuildProgress(
+                    phase: .importingAssets,
+                    message: "Resolving external scene asset references"
+                ))
+            } catch {
+                job.cancel()
+                await progressTask.value
+                throw error
+            }
+        }
+
+        return try await loadSceneBuildProductThroughAssetRegistry(
+            at: url,
+            cachePolicy: cachePolicy,
+            progress: progress
+        )
+    }
+
+    private func loadSceneBuildProductThroughAssetRegistry(
+        at url: URL,
+        cachePolicy: AssetCachePolicy,
+        progress: SceneBuildProgressHandler?
+    ) async throws -> SceneBuildProduct {
         progress?(SceneBuildProgress(phase: .reading, message: url.lastPathComponent))
         let sceneAsset = try await loadSceneAsset(at: url, cachePolicy: cachePolicy)
         let totalUnits = sceneAsset.nodeCountIncludingDescendants
@@ -227,6 +268,17 @@ private extension SceneAsset {
     var materialReferenceCount: Int {
         meshes.reduce(0) { $0 + ($1.material == nil ? 0 : 1) }
             + nodes.reduce(0) { $0 + $1.materialReferenceCountIncludingDescendants }
+    }
+}
+
+private extension SceneBuildProduct {
+    var requiresAssetRegistryFallback: Bool {
+        sceneAsset.issues.contains { issue in
+            switch issue.kind {
+            case .missingMaterialAsset, .missingMeshFile:
+                return true
+            }
+        }
     }
 }
 
