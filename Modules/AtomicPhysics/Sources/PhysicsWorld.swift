@@ -1,4 +1,5 @@
 import Foundation
+import simd
 import AtomicBase
 
 /// Tuning values for the reference physics world.
@@ -172,7 +173,11 @@ public final class PhysicsWorld {
         entry.body.angularVelocity = entry.body.angularVelocity * angularDampingFactor
         clampVelocities(entry.body)
         entry.node.position = entry.node.position + entry.body.linearVelocity * deltaTime
-        entry.node.rotation = entry.node.rotation + entry.body.angularVelocity * deltaTime
+        entry.node.rotation = integrateOrientation(
+            euler: entry.node.rotation,
+            angularVelocity: entry.body.angularVelocity,
+            deltaTime: deltaTime
+        )
     }
 
     private func resolve(
@@ -231,15 +236,12 @@ public final class PhysicsWorld {
 
         entry.node.position = entry.node.position + normal * positionalCorrectionDepth(for: contact.penetration)
 
-        let impulsePoints = contact.isStableRestingContact ? [contact.point] : contact.points
-        for contactPoint in impulsePoints {
-            applyStaticImpulse(
-                to: entry,
-                normal: normal,
-                contactPoint: contactPoint,
-                material: entry.collider.material
-            )
-        }
+        solveStaticManifold(
+            entry,
+            normal: normal,
+            points: contact.points,
+            material: entry.collider.material
+        )
 
         if recordsContacts {
             contactEvents.append(PhysicsContactEvent(
@@ -429,20 +431,13 @@ public final class PhysicsWorld {
 
         let contactPoints = contact.points.isEmpty ? [contact.point] : contact.points
         let material = combinedMaterial(first.collider, second.collider)
-        // Until impulses are accumulated per contact point, solve the normal response at the
-        // manifold centroid to avoid sequential corner impulses injecting artificial torque.
-        let impulsePoints = contactPoints.count > 1 ? [contact.point] : contactPoints
-        for contactPoint in impulsePoints {
-            applyImpulse(
-                first,
-                second,
-                normal: contact.normal,
-                contactPoint: contactPoint,
-                material: material,
-                firstInverseMass: firstInverseMass,
-                secondInverseMass: secondInverseMass
-            )
-        }
+        solveDynamicManifold(
+            first,
+            second,
+            normal: contact.normal,
+            points: contactPoints,
+            material: material
+        )
 
         if recordsContacts {
             contactEvents.append(PhysicsContactEvent(
@@ -499,61 +494,6 @@ public final class PhysicsWorld {
         )
     }
 
-    private func applyImpulse(
-        _ first: DynamicBodyEntry,
-        _ second: DynamicBodyEntry,
-        normal: Vector3,
-        contactPoint: Vector3,
-        material: PhysicsMaterial,
-        firstInverseMass: Float,
-        secondInverseMass: Float
-    ) {
-        let firstInverseInertia = inverseInertia(for: first.body, collider: first.collider)
-        let secondInverseInertia = inverseInertia(for: second.body, collider: second.collider)
-        let firstRadius = contactPoint - colliderWorldCenter(node: first.node, collider: first.collider)
-        let secondRadius = contactPoint - colliderWorldCenter(node: second.node, collider: second.collider)
-        let denominator = firstInverseMass
-            + secondInverseMass
-            + angularEffectiveMass(inverseInertia: firstInverseInertia, radius: firstRadius, normal: normal)
-            + angularEffectiveMass(inverseInertia: secondInverseInertia, radius: secondRadius, normal: normal)
-        guard denominator > 0.000001 else { return }
-
-        let firstContactVelocity = first.body.linearVelocity + Vector3.cross(first.body.angularVelocity, firstRadius)
-        let secondContactVelocity = second.body.linearVelocity + Vector3.cross(second.body.angularVelocity, secondRadius)
-        let relativeVelocity = secondContactVelocity - firstContactVelocity
-        let normalSpeed = Vector3.dot(relativeVelocity, normal)
-        var normalImpulseMagnitude: Float = 0
-        if normalSpeed < 0 {
-            let restitution = abs(normalSpeed) <= settings.restingVelocityThreshold ? 0 : material.restitution
-            normalImpulseMagnitude = -((1 + restitution) * normalSpeed) / denominator
-            applyDynamicImpulseVector(
-                normal * normalImpulseMagnitude,
-                first: first,
-                second: second,
-                firstRadius: firstRadius,
-                secondRadius: secondRadius,
-                firstInverseMass: firstInverseMass,
-                secondInverseMass: secondInverseMass,
-                firstInverseInertia: firstInverseInertia,
-                secondInverseInertia: secondInverseInertia
-            )
-        }
-
-        applyDynamicFrictionImpulse(
-            first: first,
-            second: second,
-            normal: normal,
-            firstRadius: firstRadius,
-            secondRadius: secondRadius,
-            firstInverseMass: firstInverseMass,
-            secondInverseMass: secondInverseMass,
-            firstInverseInertia: firstInverseInertia,
-            secondInverseInertia: secondInverseInertia,
-            normalImpulseMagnitude: normalImpulseMagnitude,
-            material: material
-        )
-    }
-
     private func applyStaticFrictionImpulse(
         to entry: DynamicBodyEntry,
         normal: Vector3,
@@ -593,53 +533,6 @@ public final class PhysicsWorld {
         )
     }
 
-    private func applyDynamicFrictionImpulse(
-        first: DynamicBodyEntry,
-        second: DynamicBodyEntry,
-        normal: Vector3,
-        firstRadius: Vector3,
-        secondRadius: Vector3,
-        firstInverseMass: Float,
-        secondInverseMass: Float,
-        firstInverseInertia: Vector3,
-        secondInverseInertia: Vector3,
-        normalImpulseMagnitude: Float,
-        material: PhysicsMaterial
-    ) {
-        guard normalImpulseMagnitude > 0, material.friction > 0 else { return }
-
-        let firstContactVelocity = first.body.linearVelocity + Vector3.cross(first.body.angularVelocity, firstRadius)
-        let secondContactVelocity = second.body.linearVelocity + Vector3.cross(second.body.angularVelocity, secondRadius)
-        let relativeVelocity = secondContactVelocity - firstContactVelocity
-        let tangentVelocity = relativeVelocity - normal * Vector3.dot(relativeVelocity, normal)
-        let tangentSpeed = tangentVelocity.length()
-        guard tangentSpeed > 0.0001 else { return }
-
-        let tangent = tangentVelocity / tangentSpeed
-        let denominator = firstInverseMass
-            + secondInverseMass
-            + angularEffectiveMass(inverseInertia: firstInverseInertia, radius: firstRadius, normal: tangent)
-            + angularEffectiveMass(inverseInertia: secondInverseInertia, radius: secondRadius, normal: tangent)
-        guard denominator > 0.000001 else { return }
-
-        let frictionMagnitude = clamp(
-            -tangentSpeed / denominator,
-            -normalImpulseMagnitude * material.friction,
-            normalImpulseMagnitude * material.friction
-        )
-        applyDynamicImpulseVector(
-            tangent * frictionMagnitude,
-            first: first,
-            second: second,
-            firstRadius: firstRadius,
-            secondRadius: secondRadius,
-            firstInverseMass: firstInverseMass,
-            secondInverseMass: secondInverseMass,
-            firstInverseInertia: firstInverseInertia,
-            secondInverseInertia: secondInverseInertia
-        )
-    }
-
     private func applyStaticImpulseVector(
         _ impulse: Vector3,
         to entry: DynamicBodyEntry,
@@ -654,16 +547,210 @@ public final class PhysicsWorld {
             + componentMultiply(Vector3.cross(radius, impulse), inverseInertia)
     }
 
-    private func applyDynamicImpulseVector(
-        _ impulse: Vector3,
-        first: DynamicBodyEntry,
-        second: DynamicBodyEntry,
+    /// Inner relaxation passes for a single contact manifold. More than the public solver-iteration
+    /// count because a clamped multi-point normal solve needs a few passes to redistribute the
+    /// impulse across the face before friction is applied.
+    private var manifoldSolverIterations: Int { max(settings.solverIterations, 8) }
+
+    /// Resolves a dynamic body against a static support with an accumulated-impulse manifold solve.
+    ///
+    /// Normal impulses are accumulated and clamped non-negative per contact point, and friction is
+    /// bounded by the Coulomb cone of each point's accumulated normal impulse. Keeping every manifold
+    /// point (instead of collapsing to the centroid) lets the normal impulses shift toward the leading
+    /// edge as the body begins to tip — the counter-torque that stops a flat body from spinning up
+    /// under a tangential load.
+    private func solveStaticManifold(
+        _ entry: DynamicBodyEntry,
+        normal: Vector3,
+        points: [Vector3],
+        material: PhysicsMaterial
+    ) {
+        guard !points.isEmpty else { return }
+
+        let inverseMass = inverseMass(for: entry.body)
+        let inverseInertiaWorld = worldInverseInertia(entry)
+        let center = colliderWorldCenter(node: entry.node, collider: entry.collider)
+
+        var radii: [Vector3] = []
+        var normalMass: [Float] = []
+        var tangentMass: [Float] = []
+        var tangents: [Vector3] = []
+        var restitutionBias: [Float] = []
+        radii.reserveCapacity(points.count)
+
+        for point in points {
+            let radius = point - center
+            radii.append(radius)
+            normalMass.append(inverseMass + angularContactMass(inverseInertiaWorld, radius: radius, direction: normal))
+
+            let velocity = contactVelocity(entry.body, radius: radius)
+            let approachSpeed = Vector3.dot(velocity, normal)
+            let restitution = -approachSpeed > settings.restingVelocityThreshold ? material.restitution : 0
+            restitutionBias.append(restitution * approachSpeed)
+
+            let tangentVelocity = velocity - normal * approachSpeed
+            let tangentSpeed = tangentVelocity.length()
+            let tangent = tangentSpeed > 1e-6 ? tangentVelocity / tangentSpeed : .zero
+            tangents.append(tangent)
+            tangentMass.append(tangent == .zero ? 0 : inverseMass + angularContactMass(inverseInertiaWorld, radius: radius, direction: tangent))
+        }
+
+        var normalImpulse = [Float](repeating: 0, count: points.count)
+        var tangentImpulse = [Float](repeating: 0, count: points.count)
+
+        for _ in 0..<manifoldSolverIterations {
+            for index in points.indices where normalMass[index] > 1e-9 {
+                let radius = radii[index]
+                let speed = Vector3.dot(contactVelocity(entry.body, radius: radius), normal)
+                var delta = -(speed + restitutionBias[index]) / normalMass[index]
+                let updated = max(0, normalImpulse[index] + delta)
+                delta = updated - normalImpulse[index]
+                normalImpulse[index] = updated
+                applyContactImpulse(entry, impulse: normal * delta, radius: radius,
+                                    inverseMass: inverseMass, inverseInertia: inverseInertiaWorld)
+            }
+
+            guard material.friction > 0 else { continue }
+
+            for index in points.indices where tangentMass[index] > 1e-9 {
+                let radius = radii[index]
+                let tangent = tangents[index]
+                let speed = Vector3.dot(contactVelocity(entry.body, radius: radius), tangent)
+                var delta = -speed / tangentMass[index]
+                let limit = material.friction * normalImpulse[index]
+                let updated = clamp(tangentImpulse[index] + delta, -limit, limit)
+                delta = updated - tangentImpulse[index]
+                tangentImpulse[index] = updated
+                applyContactImpulse(entry, impulse: tangent * delta, radius: radius,
+                                    inverseMass: inverseMass, inverseInertia: inverseInertiaWorld)
+            }
+        }
+    }
+
+    /// Resolves a pair of dynamic bodies with the same accumulated-impulse manifold solve, where the
+    /// `normal` points from `first` toward `second` (so a positive impulse separates them).
+    private func solveDynamicManifold(
+        _ first: DynamicBodyEntry,
+        _ second: DynamicBodyEntry,
+        normal: Vector3,
+        points: [Vector3],
+        material: PhysicsMaterial
+    ) {
+        guard !points.isEmpty else { return }
+
+        let firstInverseMass = inverseMass(for: first.body)
+        let secondInverseMass = inverseMass(for: second.body)
+        guard firstInverseMass + secondInverseMass > 0 else { return }
+
+        let firstInverseInertia = worldInverseInertia(first)
+        let secondInverseInertia = worldInverseInertia(second)
+        let firstCenter = colliderWorldCenter(node: first.node, collider: first.collider)
+        let secondCenter = colliderWorldCenter(node: second.node, collider: second.collider)
+
+        var firstRadii: [Vector3] = []
+        var secondRadii: [Vector3] = []
+        var normalMass: [Float] = []
+        var tangentMass: [Float] = []
+        var tangents: [Vector3] = []
+        var restitutionBias: [Float] = []
+
+        for point in points {
+            let radiusFirst = point - firstCenter
+            let radiusSecond = point - secondCenter
+            firstRadii.append(radiusFirst)
+            secondRadii.append(radiusSecond)
+
+            normalMass.append(firstInverseMass + secondInverseMass
+                + angularContactMass(firstInverseInertia, radius: radiusFirst, direction: normal)
+                + angularContactMass(secondInverseInertia, radius: radiusSecond, direction: normal))
+
+            let relative = relativeContactVelocity(first, second, firstRadius: radiusFirst, secondRadius: radiusSecond)
+            let approachSpeed = Vector3.dot(relative, normal)
+            let restitution = -approachSpeed > settings.restingVelocityThreshold ? material.restitution : 0
+            restitutionBias.append(restitution * approachSpeed)
+
+            let tangentVelocity = relative - normal * approachSpeed
+            let tangentSpeed = tangentVelocity.length()
+            let tangent = tangentSpeed > 1e-6 ? tangentVelocity / tangentSpeed : .zero
+            tangents.append(tangent)
+            tangentMass.append(tangent == .zero ? 0 : firstInverseMass + secondInverseMass
+                + angularContactMass(firstInverseInertia, radius: radiusFirst, direction: tangent)
+                + angularContactMass(secondInverseInertia, radius: radiusSecond, direction: tangent))
+        }
+
+        var normalImpulse = [Float](repeating: 0, count: points.count)
+        var tangentImpulse = [Float](repeating: 0, count: points.count)
+
+        for _ in 0..<manifoldSolverIterations {
+            for index in points.indices where normalMass[index] > 1e-9 {
+                let relative = relativeContactVelocity(first, second, firstRadius: firstRadii[index], secondRadius: secondRadii[index])
+                let speed = Vector3.dot(relative, normal)
+                var delta = -(speed + restitutionBias[index]) / normalMass[index]
+                let updated = max(0, normalImpulse[index] + delta)
+                delta = updated - normalImpulse[index]
+                normalImpulse[index] = updated
+                applyDynamicContactImpulse(first, second, impulse: normal * delta,
+                                           firstRadius: firstRadii[index], secondRadius: secondRadii[index],
+                                           firstInverseMass: firstInverseMass, secondInverseMass: secondInverseMass,
+                                           firstInverseInertia: firstInverseInertia, secondInverseInertia: secondInverseInertia)
+            }
+
+            guard material.friction > 0 else { continue }
+
+            for index in points.indices where tangentMass[index] > 1e-9 {
+                let tangent = tangents[index]
+                let relative = relativeContactVelocity(first, second, firstRadius: firstRadii[index], secondRadius: secondRadii[index])
+                let speed = Vector3.dot(relative, tangent)
+                var delta = -speed / tangentMass[index]
+                let limit = material.friction * normalImpulse[index]
+                let updated = clamp(tangentImpulse[index] + delta, -limit, limit)
+                delta = updated - tangentImpulse[index]
+                tangentImpulse[index] = updated
+                applyDynamicContactImpulse(first, second, impulse: tangent * delta,
+                                           firstRadius: firstRadii[index], secondRadius: secondRadii[index],
+                                           firstInverseMass: firstInverseMass, secondInverseMass: secondInverseMass,
+                                           firstInverseInertia: firstInverseInertia, secondInverseInertia: secondInverseInertia)
+            }
+        }
+    }
+
+    private func contactVelocity(_ body: RigidBodyComponent, radius: Vector3) -> Vector3 {
+        body.linearVelocity + Vector3.cross(body.angularVelocity, radius)
+    }
+
+    private func relativeContactVelocity(
+        _ first: DynamicBodyEntry,
+        _ second: DynamicBodyEntry,
+        firstRadius: Vector3,
+        secondRadius: Vector3
+    ) -> Vector3 {
+        contactVelocity(second.body, radius: secondRadius) - contactVelocity(first.body, radius: firstRadius)
+    }
+
+    private func applyContactImpulse(
+        _ entry: DynamicBodyEntry,
+        impulse: Vector3,
+        radius: Vector3,
+        inverseMass: Float,
+        inverseInertia: simd_float3x3
+    ) {
+        if inverseMass > 0 {
+            entry.body.linearVelocity = entry.body.linearVelocity + impulse * inverseMass
+        }
+        let angular = inverseInertia * simd3(Vector3.cross(radius, impulse))
+        entry.body.angularVelocity = entry.body.angularVelocity + vector3(angular)
+    }
+
+    private func applyDynamicContactImpulse(
+        _ first: DynamicBodyEntry,
+        _ second: DynamicBodyEntry,
+        impulse: Vector3,
         firstRadius: Vector3,
         secondRadius: Vector3,
         firstInverseMass: Float,
         secondInverseMass: Float,
-        firstInverseInertia: Vector3,
-        secondInverseInertia: Vector3
+        firstInverseInertia: simd_float3x3,
+        secondInverseInertia: simd_float3x3
     ) {
         if firstInverseMass > 0 {
             first.body.linearVelocity = first.body.linearVelocity - impulse * firstInverseMass
@@ -672,9 +759,29 @@ public final class PhysicsWorld {
             second.body.linearVelocity = second.body.linearVelocity + impulse * secondInverseMass
         }
         first.body.angularVelocity = first.body.angularVelocity
-            - componentMultiply(Vector3.cross(firstRadius, impulse), firstInverseInertia)
+            - vector3(firstInverseInertia * simd3(Vector3.cross(firstRadius, impulse)))
         second.body.angularVelocity = second.body.angularVelocity
-            + componentMultiply(Vector3.cross(secondRadius, impulse), secondInverseInertia)
+            + vector3(secondInverseInertia * simd3(Vector3.cross(secondRadius, impulse)))
+    }
+
+    /// World-space inverse inertia tensor `R · I⁻¹_local · Rᵀ`. For the isotropic shapes used today
+    /// (cubes, spheres) this equals the local diagonal, but it is required for any non-cubic box once
+    /// the body is rotated.
+    private func worldInverseInertia(_ entry: DynamicBodyEntry) -> simd_float3x3 {
+        let diagonal = inverseInertia(for: entry.body, collider: entry.collider)
+        guard diagonal != .zero else { return simd_float3x3(diagonal: simd_float3(0, 0, 0)) }
+        let rotation = simd_float3x3(quaternionFromEulerZYX(entry.node.rotation))
+        let inverseLocal = simd_float3x3(diagonal: simd_float3(diagonal.x, diagonal.y, diagonal.z))
+        return rotation * inverseLocal * rotation.transpose
+    }
+
+    /// The contact constraint's angular contribution to the effective mass along `direction`:
+    /// `direction · ((I⁻¹ (r × direction)) × r)`.
+    private func angularContactMass(_ inverseInertia: simd_float3x3, radius: Vector3, direction: Vector3) -> Float {
+        let angularAxis = simd3(Vector3.cross(radius, direction))
+        let response = inverseInertia * angularAxis
+        let back = simd_cross(response, simd3(radius))
+        return simd_dot(back, simd3(direction))
     }
 
     private func combinedMaterial(_ first: ColliderComponent, _ second: ColliderComponent) -> PhysicsMaterial {
@@ -1212,6 +1319,14 @@ private func absVector(_ value: Vector3) -> Vector3 {
     Vector3(abs(value.x), abs(value.y), abs(value.z))
 }
 
+private func simd3(_ value: Vector3) -> simd_float3 {
+    simd_float3(value.x, value.y, value.z)
+}
+
+private func vector3(_ value: simd_float3) -> Vector3 {
+    Vector3(value.x, value.y, value.z)
+}
+
 private func average(_ points: [Vector3]) -> Vector3 {
     guard !points.isEmpty else { return .zero }
     let sum = points.reduce(Vector3.zero) { partial, point in
@@ -1241,6 +1356,57 @@ private func midpoint(_ first: Float, _ second: Float) -> Float {
 
 private func nonZeroDirection(_ direction: Vector3, fallback: Vector3) -> Vector3 {
     direction.length() > 0 ? direction.normalized() : fallback
+}
+
+// MARK: - Orientation integration
+
+/// Integrates an Euler (Z·Y·X) orientation by a world-frame angular velocity over `deltaTime`.
+///
+/// The rotation is composed as a quaternion so the body actually rotates about the world axis its
+/// angular-velocity vector names, instead of the rate being added straight into Euler components
+/// (which couples the axes and is only ~valid for infinitesimal rotations).
+private func integrateOrientation(euler: Vector3, angularVelocity: Vector3, deltaTime: Float) -> Vector3 {
+    let speed = angularVelocity.length()
+    let angle = speed * deltaTime
+    guard angle > 1e-7 else { return euler }
+
+    let axis = simd_float3(angularVelocity.x, angularVelocity.y, angularVelocity.z) / speed
+    let delta = simd_quatf(angle: angle, axis: axis)
+    let updated = simd_normalize(delta * quaternionFromEulerZYX(euler)) // world-frame rotation on the left
+    return eulerZYXFromQuaternion(updated)
+}
+
+/// Builds the orientation quaternion for an Euler (Z·Y·X) rotation, matching `Node.modelMatrix`'s
+/// `Rz · Ry · Rx` composition.
+private func quaternionFromEulerZYX(_ euler: Vector3) -> simd_quatf {
+    let qx = simd_quatf(angle: euler.x, axis: simd_float3(1, 0, 0))
+    let qy = simd_quatf(angle: euler.y, axis: simd_float3(0, 1, 0))
+    let qz = simd_quatf(angle: euler.z, axis: simd_float3(0, 0, 1))
+    return qz * qy * qx
+}
+
+/// Extracts Euler (Z·Y·X) angles from a quaternion so the result round-trips through
+/// `Node.modelMatrix`'s `Rz · Ry · Rx` composition.
+private func eulerZYXFromQuaternion(_ quaternion: simd_quatf) -> Vector3 {
+    let m = simd_float3x3(quaternion)
+    // simd matrices are column-major, so the math-row/col element R[row][col] is m[col][row].
+    let r00 = m[0][0]
+    let r10 = m[0][1]
+    let r20 = m[0][2]
+    let r21 = m[1][2]
+    let r22 = m[2][2]
+
+    let sinBeta = clamp(-r20, -1, 1)
+    let beta = asin(sinBeta)
+    let cosBeta = sqrt(max(0, 1 - sinBeta * sinBeta))
+    if cosBeta > 1e-5 {
+        return Vector3(atan2(r21, r22), beta, atan2(r10, r00))
+    }
+
+    // Gimbal lock (|pitch| ≈ 90°): X and Z rotate about the same world axis, so fold them onto X.
+    let r01 = m[1][0]
+    let r02 = m[2][0]
+    return Vector3(atan2(sinBeta * r01, sinBeta * r02), beta, 0)
 }
 
 private func project(_ point: Vector3, ontoPlaneNormal normal: Vector3, planeOffset: Float) -> Vector3 {

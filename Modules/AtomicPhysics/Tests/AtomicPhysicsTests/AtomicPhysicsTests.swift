@@ -42,11 +42,14 @@ final class AtomicPhysicsTests: XCTestCase {
     }
 
     @MainActor
-    func testAngularVelocityRotatesBody() {
+    func testAngularVelocityRotatesBodyAboutWorldAxis() {
+        // A world-frame angular velocity must rotate the body about that world axis: spinning about
+        // +Y carries the local +X axis through the XZ plane by the integrated angle, rather than the
+        // rate leaking into unrelated Euler components.
         let scene = Scene()
         let node = Node(name: "Body")
         let body = RigidBodyComponent(
-            angularVelocity: Vector3(0.25, 0.5, 1),
+            angularVelocity: Vector3(0, 1, 0),
             linearDamping: 0,
             angularDamping: 0
         )
@@ -57,9 +60,12 @@ final class AtomicPhysicsTests: XCTestCase {
         let world = PhysicsWorld(gravity: .zero)
         world.step(scene: scene, context: SceneUpdateContext(deltaTime: 0.5, simulationTime: 0, frameIndex: 0))
 
-        XCTAssertEqual(node.rotation.x, 0.125, accuracy: 0.001)
-        XCTAssertEqual(node.rotation.y, 0.25, accuracy: 0.001)
-        XCTAssertEqual(node.rotation.z, 0.5, accuracy: 0.001)
+        let angle: Float = 0.5 // |angularVelocity| * deltaTime
+        let localX = node.worldDirection(local: Vector3(1, 0, 0))
+        XCTAssertEqual(localX.x, cos(angle), accuracy: 0.0001)
+        XCTAssertEqual(localX.y, 0, accuracy: 0.0001)
+        XCTAssertEqual(localX.z, -sin(angle), accuracy: 0.0001)
+        XCTAssertEqual(body.angularVelocity.length(), 1, accuracy: 0.0001) // torque-free: speed preserved
     }
 
     @MainActor
