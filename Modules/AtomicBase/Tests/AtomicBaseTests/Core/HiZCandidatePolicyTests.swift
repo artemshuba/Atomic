@@ -14,13 +14,16 @@ import XCTest
 @MainActor
 final class HiZCandidatePolicyTests: XCTestCase {
     private func keptFlags(forNodeNamed name: String, in scene: Scene, camera: CameraComponent) -> UInt32? {
-        let collector = SceneRenderCollector()
-        let submission = collector.collect(scene: scene, camera: camera)
+        let snapshot = RenderFrameSnapshot.make(
+            scene: scene,
+            camera: camera,
+            target: RenderFrameTargetSnapshot(width: 256, height: 256)
+        )
         let projector = ScreenSpaceProjector(
             viewProjectionMatrix: camera.projectionMatrix * camera.viewMatrix, width: 256, height: 256)
         let candidates = MetalHiZVisibilityPass.makeCandidates(
-            renderItems: submission.renderItems, projector: projector, width: 256, height: 256)
-        guard let index = submission.renderItems.firstIndex(where: { $0.node.name == name }) else { return nil }
+            snapshot: snapshot, projector: projector, width: 256, height: 256)
+        guard let index = snapshot.visibleItems.firstIndex(where: { $0.nodeName == name }) else { return nil }
         return candidates[index].flags
     }
 

@@ -73,6 +73,10 @@ final class MetalHiZVisibilityPass {
         UInt64(UInt(bitPattern: Unmanaged.passUnretained(node).toOpaque()))
     }
 
+    static func objectID(for item: RasterRenderItemSnapshot) -> UInt64 {
+        item.visibilityObjectID
+    }
+
     // MARK: - Candidate fill (CPU, pure)
 
     /// Projects each render item's world AABB into the pyramid's mip-0 pixel space, flagging as
@@ -121,6 +125,47 @@ final class MetalHiZVisibilityPass {
         }
     }
 
+    /// Snapshot-backed candidate fill for future off-main render workers. Output is 1:1 with
+    /// `snapshot.visibleItems` by index and does not read live scene graph or material objects.
+    static func makeCandidates(snapshot: RenderFrameSnapshot,
+                               projector: ScreenSpaceProjector,
+                               width: Int, height: Int) -> [GPUVisibilityCandidate] {
+        var candidates: [GPUVisibilityCandidate] = []
+        fillCandidates(snapshot: snapshot, projector: projector, width: width, height: height, into: &candidates)
+        return candidates
+    }
+
+    /// Reusable-buffer variant for snapshot-backed live rendering.
+    static func fillCandidates(snapshot: RenderFrameSnapshot,
+                               projector: ScreenSpaceProjector,
+                               width: Int, height: Int,
+                               into candidates: inout [GPUVisibilityCandidate]) {
+        let widthF = Float(width), heightF = Float(height)
+        candidates.removeAll(keepingCapacity: true)
+        candidates.reserveCapacity(snapshot.visibleItems.count)
+        for (index, item) in snapshot.visibleItems.enumerated() {
+            var candidate = GPUVisibilityCandidate()
+            candidate.renderItemIndex = UInt32(index)
+            let objectID = objectID(for: item)
+            candidate.objectIDLow = UInt32(truncatingIfNeeded: objectID)
+            candidate.objectIDHigh = UInt32(truncatingIfNeeded: objectID >> 32)
+            candidate.flags = GPUVisibilityCandidate.keepFlag
+            if let bounds = item.worldBounds,
+               !isNonDepthWriting(item),
+               let rect = projector.projectBounds(bounds),
+               rect.minX >= 0, rect.minY >= 0, rect.maxX <= widthF, rect.maxY <= heightF,
+               rect.nearestDepth >= 0, rect.nearestDepth <= 1 {
+                candidate.minX = rect.minX
+                candidate.minY = rect.minY
+                candidate.maxX = rect.maxX
+                candidate.maxY = rect.maxY
+                candidate.nearestDepth = rect.nearestDepth
+                candidate.flags = 0
+            }
+            candidates.append(candidate)
+        }
+    }
+
     /// Conservative default policy hook: a surface we don't trust to have
     /// written the opaque depth a candidate would rely on. Transparent/transmissive, portal/backdrop,
     /// and background surfaces are kept rather than classified.
@@ -128,6 +173,13 @@ final class MetalHiZVisibilityPass {
         if item.renderLayer == .background { return true }
         if item.material is PortalBackdropMaterial { return true }
         if let material = item.material, material.rasterTransmission > 0.001 { return true }
+        return false
+    }
+
+    private static func isNonDepthWriting(_ item: RasterRenderItemSnapshot) -> Bool {
+        if item.renderLayer == .background { return true }
+        if case .portalBackdrop = item.material { return true }
+        if item.material.rasterTransmission > 0.001 { return true }
         return false
     }
 

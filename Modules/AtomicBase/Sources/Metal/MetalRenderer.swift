@@ -561,17 +561,18 @@ public final class MetalRenderer: @MainActor Renderer {
 
     private func prepareRasterFrameSnapshotMeshResources(
         submission: SceneRenderSubmission,
+        snapshot: RenderFrameSnapshot,
         culledObjectIDs: Set<UInt64>?,
         stats: inout RendererStats
     ) {
-        guard !submission.renderItems.isEmpty else { return }
+        guard !submission.renderItems.isEmpty, !snapshot.visibleItems.isEmpty else { return }
 
-        for item in submission.renderItems {
+        for (item, snapshotItem) in zip(submission.renderItems, snapshot.visibleItems) {
             guard !item.mesh.vertices.isEmpty else { continue }
             if let culledObjectIDs,
-               item.renderLayer == .main,
-               (item.material?.rasterTransmission ?? 0) <= 0.001,
-               culledObjectIDs.contains(MetalHiZVisibilityPass.objectID(for: item.node)) {
+               snapshotItem.renderLayer == .main,
+               snapshotItem.material.rasterTransmission <= 0.001,
+               culledObjectIDs.contains(snapshotItem.visibilityObjectID) {
                 continue
             }
             _ = resourceCache.buffers(for: item.mesh, stats: &stats)
@@ -704,9 +705,8 @@ public final class MetalRenderer: @MainActor Renderer {
         let hiZCulledObjectIDs: Set<UInt64>?
         if usesHiZCullingThisFrame {
             let currentHiZSignature = MetalHiZVisibilityCullingGate.makeSignature(
-                submission: submission,
-                viewProjectionMatrix: viewProjectionMatrix,
-                drawableSize: drawableSize
+                snapshot: rasterFrameSnapshot,
+                viewProjectionMatrix: viewProjectionMatrix
             )
             hiZCullingSignature = currentHiZSignature
             let previousHiZCandidateCount = hiZCandidateCountsBySlot.indices.contains(frameSlot)
@@ -742,6 +742,7 @@ public final class MetalRenderer: @MainActor Renderer {
         }
         prepareRasterFrameSnapshotMeshResources(
             submission: submission,
+            snapshot: rasterFrameSnapshot,
             culledObjectIDs: hiZCulledObjectIDs,
             stats: &frameStats
         )
@@ -999,7 +1000,7 @@ public final class MetalRenderer: @MainActor Renderer {
                             viewProjectionMatrix: viewProjectionMatrix,
                             width: hiZPyramidPass.width, height: hiZPyramidPass.height)
                         MetalHiZVisibilityPass.fillCandidates(
-                            renderItems: submission.renderItems, projector: projector,
+                            snapshot: rasterFrameSnapshot, projector: projector,
                             width: hiZPyramidPass.width, height: hiZPyramidPass.height,
                             into: &hiZVisibilityCandidates)
                         hiZVisibilityPass.classify(
