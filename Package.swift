@@ -12,6 +12,10 @@ let package = Package(
         .library(
             name: "AtomicBase",
             targets: ["AtomicBase"]
+        ),
+        .library(
+            name: "AtomicPhysics",
+            targets: ["AtomicPhysics"]
         )
     ],
     targets: [
@@ -28,6 +32,11 @@ let package = Package(
                 .process("Metal/PostProcess.metal")
             ]
         ),
+        .target(
+            name: "AtomicPhysics",
+            dependencies: ["AtomicBase"],
+            path: "Modules/AtomicPhysics/Sources"
+        ),
         .testTarget(
             name: "AtomicBaseTests",
             dependencies: ["AtomicBase"],
@@ -35,6 +44,11 @@ let package = Package(
             resources: [
                 .process("Resources")
             ]
+        ),
+        .testTarget(
+            name: "AtomicPhysicsTests",
+            dependencies: ["AtomicPhysics"],
+            path: "Modules/AtomicPhysics/Tests/AtomicPhysicsTests"
         )
     ]
 )

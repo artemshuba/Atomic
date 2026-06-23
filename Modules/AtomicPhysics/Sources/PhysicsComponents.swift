@@ -1,0 +1,181 @@
+import Foundation
+import AtomicBase
+
+/// How a rigid body participates in simulation.
+public enum RigidBodyType: Sendable, Equatable {
+    /// Immovable collision geometry. The node transform is authoritative.
+    case `static`
+    /// Simulated by the physics world. The body writes its node transform each fixed step.
+    case dynamic
+    /// Moved by host code through transforms or future kinematic target APIs.
+    case kinematic
+}
+
+/// Simple material properties used by the reference rigid-body solver.
+public struct PhysicsMaterial: Sendable, Equatable {
+    /// Tangential friction coefficient. Preserved for the first API slice; the reference solver does
+    /// not solve tangential impulses yet.
+    public var friction: Float
+    /// Bounce coefficient in `0...1`.
+    public var restitution: Float
+    /// Density used by future mass-from-shape helpers.
+    public var density: Float
+
+    public init(friction: Float = 0.6, restitution: Float = 0.1, density: Float = 1) {
+        self.friction = max(0, friction)
+        self.restitution = max(0, min(1, restitution))
+        self.density = max(0, density)
+    }
+}
+
+/// Collision geometry for the first rigid-body slice.
+public enum CollisionShape: Sendable, Equatable {
+    /// A sphere centered on the owning node plus ``ColliderComponent/center``.
+    case sphere(radius: Float)
+    /// An axis-aligned box centered on the owning node plus ``ColliderComponent/center``.
+    case box(size: Vector3)
+    /// An infinite plane with equation `dot(normal, point) = offset`.
+    case plane(normal: Vector3 = Vector3(0, 1, 0), offset: Float = 0)
+}
+
+/// Attaches collision geometry to a scene node.
+///
+/// A collider is deliberately separate from ``MeshComponent``. Render meshes are visual geometry;
+/// physics shapes should be simple, explicit approximations selected by the host/editor.
+@MainActor
+public final class ColliderComponent: Component {
+    public weak var node: Node?
+    /// Local-space center offset for sphere and box shapes.
+    public var center: Vector3
+    /// Shape used by the physics world.
+    public var shape: CollisionShape
+    /// Material used by simple contact response.
+    public var material: PhysicsMaterial
+    /// Trigger/sensor flag reserved for overlap-only colliders. The first reference solver ignores
+    /// triggers for contact response.
+    public var isTrigger: Bool
+
+    public init(
+        shape: CollisionShape,
+        center: Vector3 = .zero,
+        material: PhysicsMaterial = PhysicsMaterial(),
+        isTrigger: Bool = false
+    ) {
+        self.shape = shape
+        self.center = center
+        self.material = material
+        self.isTrigger = isTrigger
+    }
+
+    /// Creates a box collider from a mesh's local bounds.
+    ///
+    /// This is a convenience for demos and editor tooling; it still keeps collider authoring
+    /// explicit instead of making every render mesh collide automatically.
+    public static func boxFromMeshBounds(
+        _ mesh: Mesh,
+        material: PhysicsMaterial = PhysicsMaterial(),
+        isTrigger: Bool = false
+    ) -> ColliderComponent {
+        guard let bounds = mesh.bounds else {
+            return ColliderComponent(shape: .box(size: Vector3(0, 0, 0)), material: material, isTrigger: isTrigger)
+        }
+
+        let size = bounds.max - bounds.min
+        let center = (bounds.min + bounds.max) * 0.5
+        return ColliderComponent(shape: .box(size: size), center: center, material: material, isTrigger: isTrigger)
+    }
+}
+
+/// A rigid body driven by ``PhysicsSystem``.
+@MainActor
+public final class RigidBodyComponent: Component {
+    public weak var node: Node?
+    /// Body participation mode.
+    public var bodyType: RigidBodyType
+    /// Body mass in kilograms. Dynamic bodies clamp this to a small positive value.
+    public var mass: Float {
+        didSet { mass = max(0.0001, mass) }
+    }
+    /// Linear velocity in scene units per second.
+    public var linearVelocity: Vector3
+    /// Linear damping coefficient applied each fixed step.
+    public var linearDamping: Float {
+        didSet { linearDamping = max(0, linearDamping) }
+    }
+    /// Multiplier for the world's gravity.
+    public var gravityScale: Float
+    /// Enables/disables simulation without removing the body.
+    public var isSimulationEnabled: Bool
+    /// Whether host/editor transform editing temporarily owns this body's pose.
+    public private(set) var isManualTransformActive = false
+
+    private var accumulatedForce: Vector3 = .zero
+    private var accumulatedImpulse: Vector3 = .zero
+
+    public init(
+        bodyType: RigidBodyType = .dynamic,
+        mass: Float = 1,
+        linearVelocity: Vector3 = .zero,
+        linearDamping: Float = 0.02,
+        gravityScale: Float = 1,
+        isSimulationEnabled: Bool = true
+    ) {
+        self.bodyType = bodyType
+        self.mass = max(0.0001, mass)
+        self.linearVelocity = linearVelocity
+        self.linearDamping = max(0, linearDamping)
+        self.gravityScale = gravityScale
+        self.isSimulationEnabled = isSimulationEnabled
+    }
+
+    /// Adds a continuous force for the next fixed step.
+    public func addForce(_ force: Vector3) {
+        accumulatedForce = accumulatedForce + force
+    }
+
+    /// Adds an instantaneous impulse for the next fixed step.
+    public func applyImpulse(_ impulse: Vector3) {
+        accumulatedImpulse = accumulatedImpulse + impulse
+    }
+
+    /// Gives host/editor transform editing priority over solver integration.
+    ///
+    /// While active, ``PhysicsWorld`` leaves this body's node transform untouched. This lets gizmos or
+    /// future play-mode tools move dynamic bodies without fighting the fixed-step solver.
+    public func beginManualTransform(resetVelocity: Bool = true) {
+        isManualTransformActive = true
+        if resetVelocity {
+            resetTransientMotion()
+        }
+    }
+
+    /// Keeps a manual transform edit authoritative for the current fixed step.
+    public func updateManualTransform(resetVelocity: Bool = true) {
+        guard isManualTransformActive else { return }
+        if resetVelocity {
+            resetTransientMotion()
+        }
+    }
+
+    /// Returns this body to solver ownership after a host/editor transform edit.
+    public func endManualTransform(resetVelocity: Bool = true) {
+        guard isManualTransformActive else { return }
+        isManualTransformActive = false
+        if resetVelocity {
+            resetTransientMotion()
+        }
+    }
+
+    func integrateVelocity(gravity: Vector3, deltaTime: Float) {
+        let acceleration = gravity * gravityScale + accumulatedForce / mass
+        linearVelocity = linearVelocity + acceleration * deltaTime + accumulatedImpulse / mass
+        accumulatedForce = .zero
+        accumulatedImpulse = .zero
+    }
+
+    private func resetTransientMotion() {
+        linearVelocity = .zero
+        accumulatedForce = .zero
+        accumulatedImpulse = .zero
+    }
+}

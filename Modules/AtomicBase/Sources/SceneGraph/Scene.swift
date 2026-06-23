@@ -20,6 +20,11 @@ public class Scene {
     public var activeCamera: Node?
     /// Background and image-based/ambient lighting configuration for the scene.
     public var environment: SceneEnvironment
+    /// Scene-wide fixed-step systems, run by phase before node components update.
+    public private(set) var systems: [any SceneSystem] = []
+
+    private var simulationTime: Float = 0
+    private var simulationFrameIndex: UInt64 = 0
 
     /// Creates a scene with an empty root and the given environment.
     public init(
@@ -30,8 +35,32 @@ public class Scene {
         self.environment = environment
     }
 
+    /// Adds a scene-wide fixed-step system if it is not already registered.
+    public func addSystem(_ system: any SceneSystem) {
+        guard !systems.contains(where: { $0 === system }) else { return }
+        systems.append(system)
+    }
+
+    /// Removes a previously registered scene-wide fixed-step system.
+    public func removeSystem(_ system: any SceneSystem) {
+        systems.removeAll { $0 === system }
+    }
+
     /// Advances every node's components by `deltaTime` (called by the ``RenderLoop``).
     func update(_ deltaTime: Float) {
+        let context = SceneUpdateContext(
+            deltaTime: deltaTime,
+            simulationTime: simulationTime,
+            frameIndex: simulationFrameIndex
+        )
+        for phase in SceneSystemPhase.allCases {
+            for system in systems where system.phase == phase {
+                system.update(scene: self, context: context)
+            }
+        }
+        simulationTime += deltaTime
+        simulationFrameIndex &+= 1
+
         root.update(deltaTime: deltaTime)
     }
 }
