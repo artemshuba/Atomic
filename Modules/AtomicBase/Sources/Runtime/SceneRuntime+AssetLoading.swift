@@ -97,6 +97,52 @@ public extension SceneRuntime {
         return try makeScene(from: product, configure: configure)
     }
 
+    /// Starts a background scene-build job that produces a value ``SceneBuildProduct``.
+    ///
+    /// This is intended for procedural generators and import adapters that can do expensive work
+    /// without touching live ``Scene``/``Node`` state. Existing registry-backed loading remains on
+    /// the runtime actor until individual loaders are ported to value-first background pipelines.
+    func buildSceneProduct(
+        priority: TaskPriority? = .userInitiated,
+        operation: @escaping SceneBuildOperation
+    ) -> SceneBuildJob {
+        SceneBuildWorker().build(priority: priority, operation: operation)
+    }
+
+    /// Runs a background scene-build operation, commits the product, and installs the resulting scene.
+    ///
+    /// Progress emitted by the background operation is delivered on the main actor before the final
+    /// `.committing` and `.completed` updates. The heavy operation must produce value data only; live
+    /// scene graph creation still happens during the main-actor commit.
+    @discardableResult
+    func buildAndSetScene(
+        priority: TaskPriority? = .userInitiated,
+        configure: LoadedSceneConfigurator? = nil,
+        progress: SceneBuildProgressHandler? = nil,
+        operation: @escaping SceneBuildOperation
+    ) async throws -> Scene {
+        let job = buildSceneProduct(priority: priority, operation: operation)
+        let progressTask = Task { @MainActor in
+            for await update in job.progress {
+                progress?(update)
+            }
+        }
+
+        do {
+            let product = try await job.value()
+            await progressTask.value
+            progress?(SceneBuildProgress(phase: .committing, message: "Committing scene"))
+            let scene = try makeScene(from: product, configure: configure)
+            setScene(scene)
+            progress?(SceneBuildProgress(phase: .completed, message: "Scene loaded"))
+            return scene
+        } catch {
+            job.cancel()
+            await progressTask.value
+            throw error
+        }
+    }
+
     @discardableResult
     func loadAndSetScene(
         at url: URL,

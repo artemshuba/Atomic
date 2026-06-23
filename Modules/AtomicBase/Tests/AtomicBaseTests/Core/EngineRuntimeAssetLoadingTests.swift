@@ -1,3 +1,4 @@
+import Darwin
 import MetalKit
 import XCTest
 @testable import AtomicBase
@@ -73,6 +74,50 @@ final class SceneRuntimeAssetLoadingTests: XCTestCase {
         XCTAssertEqual(product.sceneAsset.meshes.count, 1)
         XCTAssertNotNil(scene.activeCamera)
         XCTAssertEqual(scene.root.children.filter { $0.getComponent(MeshComponent.self) != nil }.count, 1)
+    }
+
+    func testRuntimeBuildAndSetSceneRunsBuildOffMainThenCommitsOnMainActor() async throws {
+        let renderer = try XCTUnwrap(RuntimeAssetLoadingStubRenderer())
+        let runtime = try SceneRuntime(renderer: renderer)
+        var progress: [SceneBuildProgress] = []
+        var didConfigureScene = false
+
+        let scene = try await runtime.buildAndSetScene(
+            configure: { scene, asset in
+                XCTAssertTrue(Thread.isMainThread)
+                XCTAssertEqual(asset.meshes.count, 1)
+                XCTAssertNotNil(scene.root.children.first?.getComponent(MeshComponent.self))
+                didConfigureScene = true
+            },
+            progress: { update in
+                XCTAssertTrue(Thread.isMainThread)
+                progress.append(update)
+            },
+            operation: { reporter in
+                reporter.report(SceneBuildProgress(
+                    phase: .generatingGeometry,
+                    completedUnitCount: 1,
+                    totalUnitCount: 1,
+                    message: pthread_main_np() == 1 ? "main" : "background"
+                ))
+                return SceneBuildProduct(
+                    sceneAsset: SceneAsset(
+                        meshes: [
+                            SceneMeshAsset(
+                                name: "Worker Cube",
+                                mesh: MeshAsset(mesh: Primitives.cube()),
+                                material: .basic(BasicMaterialDescriptor(color: Vector3(0.3, 0.4, 0.8)))
+                            )
+                        ]
+                    )
+                )
+            }
+        )
+
+        XCTAssertTrue(runtime.renderLoop.scene === scene)
+        XCTAssertTrue(didConfigureScene)
+        XCTAssertEqual(progress.map(\.phase), [.generatingGeometry, .committing, .completed])
+        XCTAssertEqual(progress.first?.message, "background")
     }
 
     func testSceneBuildProductLoadingReportsProgressPhases() async throws {

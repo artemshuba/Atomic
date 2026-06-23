@@ -1,5 +1,11 @@
 import Foundation
 
+/// Async scene-build operation run by ``SceneBuildWorker``.
+///
+/// Implementations must produce value data only. Live ``Scene``/``Node``/``Component`` creation is a
+/// separate main-actor commit phase.
+public typealias SceneBuildOperation = @Sendable (SceneBuildProgressReporter) async throws -> SceneBuildProduct
+
 /// Reports value-type progress from a background scene-build operation.
 ///
 /// The reporter is safe to pass into detached tasks. It emits ``SceneBuildProgress`` values only;
@@ -51,7 +57,7 @@ public final class SceneBuildWorker: @unchecked Sendable {
 
     public func build(
         priority: TaskPriority? = .userInitiated,
-        operation: @escaping @Sendable (SceneBuildProgressReporter) async throws -> SceneBuildProduct
+        operation: @escaping SceneBuildOperation
     ) -> SceneBuildJob {
         let stream = AsyncStream<SceneBuildProgress>.makeStream()
         let reporter = SceneBuildProgressReporter(continuation: stream.continuation)
