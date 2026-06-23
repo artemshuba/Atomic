@@ -228,6 +228,7 @@ public final class MetalRenderer: @MainActor Renderer {
     /// declares transients with descriptors; this pool realises them as `MTLTexture`s and reuses them
     /// across frames. Unused by the classic path. See `useRenderGraph`.
     private let graphTransientPool: MetalTransientTexturePool
+    private let renderWorker: MetalRenderWorker
     
     public init(configuration: RenderConfiguration = RenderConfiguration()) throws {
         guard let device = MTLCreateSystemDefaultDevice(),
@@ -258,6 +259,7 @@ public final class MetalRenderer: @MainActor Renderer {
         self.sceneRenderCollector = SceneRenderCollector(maxLights: Self.maxLights)
         self.resourceCache = MetalResourceCache(device: device)
         self.graphTransientPool = MetalTransientTexturePool(device: device)
+        self.renderWorker = MetalRenderWorker(maxFramesInFlight: Self.maxFramesInFlight)
         self.materialBinder = MetalMaterialBinder(resourceCache: resourceCache)
         self.forwardPass = MetalForwardRenderPass(
             device: device,
@@ -694,15 +696,22 @@ public final class MetalRenderer: @MainActor Renderer {
         }
 
         let drawableSize = view?.drawableSize ?? .zero
-        let rasterFrameSnapshot = RenderFrameSnapshot(
+        let capturedRasterFrameSnapshot = RenderFrameSnapshot(
             submission: submission,
             camera: camera,
             settings: forwardRenderSettingsSnapshot(),
             target: forwardRenderTargetSnapshot(drawableSize: drawableSize),
             time: time
         )
-        let shadowFrame = shadowPass.makeFrame(from: rasterFrameSnapshot)
         let usesHiZCullingThisFrame = usesHiZVisibilityCulling && useRenderGraph
+        let workerFrame = renderWorker.beginFrame(MetalRenderWorker.FrameInput(
+            snapshot: capturedRasterFrameSnapshot,
+            frameSlot: frameSlot,
+            usesRenderGraph: useRenderGraph,
+            usesHiZVisibilityCulling: usesHiZCullingThisFrame
+        ))
+        let rasterFrameSnapshot = workerFrame.input.snapshot
+        let shadowFrame = shadowPass.makeFrame(from: rasterFrameSnapshot)
         let hiZCullingSignature: MetalHiZVisibilityCullingSignature?
         let hiZCulledObjectIDs: Set<UInt64>?
         if usesHiZCullingThisFrame {

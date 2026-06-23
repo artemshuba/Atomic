@@ -561,6 +561,23 @@ final class RendererStatsTests: XCTestCase {
         XCTAssertTrue(source.contains("time: rasterFrameSnapshot.time"))
     }
 
+    func testLiveRasterFrameSnapshotPassesThroughRenderWorkerSourceGuard() throws {
+        let sourceURL = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent("Sources/Metal/MetalRenderer.swift")
+        let source = try String(contentsOf: sourceURL, encoding: .utf8)
+
+        XCTAssertTrue(source.contains("private let renderWorker: MetalRenderWorker"))
+        XCTAssertTrue(source.contains("let capturedRasterFrameSnapshot = RenderFrameSnapshot("))
+        XCTAssertTrue(source.contains("let workerFrame = renderWorker.beginFrame(MetalRenderWorker.FrameInput("))
+        XCTAssertTrue(source.contains("snapshot: capturedRasterFrameSnapshot"))
+        XCTAssertTrue(source.contains("usesHiZVisibilityCulling: usesHiZCullingThisFrame"))
+        XCTAssertTrue(source.contains("let rasterFrameSnapshot = workerFrame.input.snapshot"))
+    }
+
     @MainActor
     func testMetalRendererPerformanceFeaturesDefaultToSafeProductionPath() throws {
         guard MTLCreateSystemDefaultDevice() != nil else {
