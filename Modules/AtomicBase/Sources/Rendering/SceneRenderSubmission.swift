@@ -293,9 +293,12 @@ public final class SceneRenderCollector {
         if useSpatialIndex {
             // Persistent-index path: reuse the same per-item logic over the cached nodes (same DFS
             // order as the walk below), so the submission is identical bar `visitedNodeCount`.
-            sceneRenderIndex.rebuildIfNeeded(scene: scene, contentRevision: Node.contentRevision)
+            sceneRenderIndex.rebuildIfNeeded(
+                scene: scene,
+                contentRevision: Node.contentRevision,
+                renderTransformRevision: Node.renderTransformRevision)
             for entry in sceneRenderIndex.entries {
-                collectMesh(from: entry.meshComponent, node: entry.node, frustum: frustum, submission: &reusableSubmission)
+                collectMesh(from: entry, frustum: frustum, submission: &reusableSubmission)
             }
             for light in sceneRenderIndex.lightComponents {
                 collectLight(
@@ -350,40 +353,91 @@ public final class SceneRenderCollector {
         return reusableSubmission
     }
 
+    /// Live path (graph walk): reads geometry data from the component/node getters.
     private func collectMesh(
         from meshComponent: MeshComponent,
         node: Node,
         frustum: Frustum,
         submission: inout SceneRenderSubmission
     ) {
-        let mesh = meshComponent.mesh
-        submission.activeMeshIDs.insert(mesh.id)
-        noteMaterial(meshComponent.material)
-        submission.sceneVertexCount += mesh.vertices.count
-        submission.sceneTriangleCount += triangleCount(for: mesh)
-
-        let worldBounds = meshComponent.worldBounds
-        var renderItem = RenderItem(
+        collectMeshItem(
             node: node,
-            mesh: mesh,
+            mesh: meshComponent.mesh,
             material: meshComponent.material,
             worldMatrix: node.worldMatrix,
             normalMatrix: node.worldNormalMatrix,
+            worldBounds: meshComponent.worldBounds,
+            castsShadows: meshComponent.castsShadows,
+            renderLayer: meshComponent.renderLayer,
+            frustum: frustum,
+            submission: &submission
+        )
+    }
+
+    /// Index path: reads geometry data from the cached ``SceneRenderIndex/Entry`` snapshot, avoiding
+    /// the per-mesh live `MeshComponent.worldBounds` / `node.worldMatrix` getters (weak-ref load + ARC
+    /// churn that dominated `collect` on large scenes). The snapshot is kept correct by
+    /// `renderTransformRevision` invalidation: a moved renderable rebuilds the index.
+    private func collectMesh(
+        from entry: SceneRenderIndex.Entry,
+        frustum: Frustum,
+        submission: inout SceneRenderSubmission
+    ) {
+        collectMeshItem(
+            node: entry.node,
+            mesh: entry.mesh,
+            material: entry.material,
+            worldMatrix: entry.worldMatrix,
+            normalMatrix: entry.normalMatrix,
+            worldBounds: entry.worldBounds,
+            castsShadows: entry.castsShadows,
+            renderLayer: entry.renderLayer,
+            frustum: frustum,
+            submission: &submission
+        )
+    }
+
+    /// Shared per-mesh collection: appends to `sceneItems` (and `shadowItems` for casters), then to
+    /// `renderItems` when inside the frustum. Geometry inputs come from either the live getters or the
+    /// cached index snapshot.
+    private func collectMeshItem(
+        node: Node,
+        mesh: Mesh,
+        material: (any Material)?,
+        worldMatrix: Matrix4x4,
+        normalMatrix: simd_float3x3,
+        worldBounds: AxisAlignedBoundingBox?,
+        castsShadows: Bool,
+        renderLayer: MeshRenderLayer,
+        frustum: Frustum,
+        submission: inout SceneRenderSubmission
+    ) {
+        submission.activeMeshIDs.insert(mesh.id)
+        noteMaterial(material)
+        submission.sceneVertexCount += mesh.vertices.count
+        submission.sceneTriangleCount += triangleCount(for: mesh)
+
+        var renderItem = RenderItem(
+            node: node,
+            mesh: mesh,
+            material: material,
+            worldMatrix: worldMatrix,
+            normalMatrix: normalMatrix,
             worldBounds: worldBounds,
             traversalIndex: submission.sceneItems.count,
-            renderLayer: meshComponent.renderLayer
+            renderLayer: renderLayer
         )
         renderItem.renderSortKey = makeRenderSortKey(
             mesh: mesh,
-            material: meshComponent.material,
-            renderLayer: meshComponent.renderLayer,
+            material: material,
+            renderLayer: renderLayer,
             traversalIndex: renderItem.traversalIndex
         )
         submission.sceneItems.append(renderItem)
         // Only shadow casters go in shadowItems — receivers (ground planes, floor slabs) and
         // portal backdrop masks are excluded so they don't stretch the directional shadow fit /
         // depth range. They still draw via the forward pass.
-        if meshComponent.castsShadows && materialCanCastShadows(meshComponent.material) {
+        if castsShadows && materialCanCastShadows(material) {
             submission.shadowItems.append(renderItem)
         }
 
@@ -396,8 +450,8 @@ public final class SceneRenderCollector {
         visibleRenderItem.traversalIndex = submission.renderItems.count
         visibleRenderItem.renderSortKey = makeRenderSortKey(
             mesh: mesh,
-            material: meshComponent.material,
-            renderLayer: meshComponent.renderLayer,
+            material: material,
+            renderLayer: renderLayer,
             traversalIndex: visibleRenderItem.traversalIndex
         )
         submission.renderItems.append(visibleRenderItem)

@@ -40,24 +40,30 @@ final class SceneRenderIndex {
     private(set) var unboundedEntryIndices: [Int] = []
 
     private var builtContentRevision: UInt64 = 0
+    private var builtRenderTransformRevision: UInt64 = 0
     private var hasBuilt = false
 
-    /// Whether the cached node lists still match the scene. Only structure / visibility / component
-    /// changes matter — they bump `contentRevision`. Transforms deliberately do not: the collector
-    /// reads them live from the cached nodes, so a moved mesh (or camera) needs no rebuild. O(1).
-    func isValid(contentRevision: UInt64) -> Bool {
-        hasBuilt && builtContentRevision == contentRevision
+    /// Whether the cached snapshot still matches the scene. Two O(1) signals must both match:
+    /// `contentRevision` (structure / visibility / components) and `renderTransformRevision` (a
+    /// renderable node moved). The collector now builds render items from the cached per-entry
+    /// matrices/bounds, so a moved occluder/occludee *does* require a rebuild — but camera movement
+    /// (no mesh/light component) bumps neither signal, so a static scene viewed by a moving camera
+    /// still reuses the snapshot every frame.
+    func isValid(contentRevision: UInt64, renderTransformRevision: UInt64) -> Bool {
+        hasBuilt
+            && builtContentRevision == contentRevision
+            && builtRenderTransformRevision == renderTransformRevision
     }
 
     /// Rebuilds the snapshot + BVH only if the cache is stale.
-    func rebuildIfNeeded(scene: Scene, contentRevision: UInt64) {
-        guard !isValid(contentRevision: contentRevision) else { return }
-        rebuild(scene: scene, contentRevision: contentRevision)
+    func rebuildIfNeeded(scene: Scene, contentRevision: UInt64, renderTransformRevision: UInt64) {
+        guard !isValid(contentRevision: contentRevision, renderTransformRevision: renderTransformRevision) else { return }
+        rebuild(scene: scene, contentRevision: contentRevision, renderTransformRevision: renderTransformRevision)
     }
 
     /// Rebuilds the snapshot + BVH by traversing `scene`, pruning invisible subtrees (matching the
     /// collector's traversal).
-    func rebuild(scene: Scene, contentRevision: UInt64) {
+    func rebuild(scene: Scene, contentRevision: UInt64, renderTransformRevision: UInt64) {
         entries.removeAll(keepingCapacity: true)
         lightComponents.removeAll(keepingCapacity: true)
         boundedEntryIndices.removeAll(keepingCapacity: true)
@@ -96,6 +102,7 @@ final class SceneRenderIndex {
         let bounds = boundedEntryIndices.map { entries[$0].worldBounds! }
         bvh = BoundingVolumeHierarchy(bounds: bounds)
         builtContentRevision = contentRevision
+        builtRenderTransformRevision = renderTransformRevision
         hasBuilt = true
     }
 

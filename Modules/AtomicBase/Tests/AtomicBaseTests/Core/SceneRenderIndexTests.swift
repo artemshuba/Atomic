@@ -8,27 +8,37 @@ import XCTest
 
 @MainActor
 final class SceneRenderIndexTests: XCTestCase {
-    func testReusedAcrossTransformsButRebuiltOnContentChange() {
+    private func valid(_ index: SceneRenderIndex) -> Bool {
+        index.isValid(contentRevision: Node.contentRevision, renderTransformRevision: Node.renderTransformRevision)
+    }
+
+    func testReusedAcrossCameraMovesButRebuiltOnMeshMoveOrContentChange() {
         let scene = Scene()
         let cameraNode = scene.addCamera(position: Vector3(0, 0, 10), lookAt: .zero, fov: 90, far: 100)
         let meshA = scene.addMesh(name: "A", mesh: Primitives.cube(), material: BasicMaterial(), position: .zero)
         _ = scene.addMesh(name: "B", mesh: Primitives.cube(), material: BasicMaterial(), position: Vector3(5, 0, 0))
 
         let index = SceneRenderIndex()
-        index.rebuild(scene: scene, contentRevision: Node.contentRevision)
+        index.rebuild(scene: scene, contentRevision: Node.contentRevision, renderTransformRevision: Node.renderTransformRevision)
         XCTAssertEqual(index.entries.count, 2)
         XCTAssertFalse(index.bvh.isEmpty)
-        XCTAssertTrue(index.isValid(contentRevision: Node.contentRevision))
+        XCTAssertTrue(valid(index))
 
-        // Transforms must NOT invalidate (the collector reads them live): camera and meshes can move
-        // without forcing a rebuild.
+        // Camera movement must NOT invalidate: the camera carries no mesh/light component, so it does
+        // not bump renderTransformRevision. A static scene viewed by a moving camera reuses the index.
         cameraNode.position = Vector3(3, 4, 20)
-        meshA.position = Vector3(0, 2, 0)
-        XCTAssertTrue(index.isValid(contentRevision: Node.contentRevision))
+        XCTAssertTrue(valid(index))
 
-        // A content change (new node) bumps contentRevision and invalidates.
+        // Moving a renderable mesh DOES invalidate now: the collector builds render items from the
+        // cached per-entry matrices/bounds, so a moved occluder/occludee needs a rebuild.
+        meshA.position = Vector3(0, 2, 0)
+        XCTAssertFalse(valid(index))
+
+        // Rebuild, then a content change (new node) invalidates via contentRevision.
+        index.rebuild(scene: scene, contentRevision: Node.contentRevision, renderTransformRevision: Node.renderTransformRevision)
+        XCTAssertTrue(valid(index))
         _ = scene.addMesh(name: "C", mesh: Primitives.cube(), position: Vector3(-5, 0, 0))
-        XCTAssertFalse(index.isValid(contentRevision: Node.contentRevision))
+        XCTAssertFalse(valid(index))
     }
 
     func testTraverseVisibleVisitsEveryEntryWhenFrustumCoversScene() throws {
@@ -40,7 +50,7 @@ final class SceneRenderIndexTests: XCTestCase {
         }
 
         let index = SceneRenderIndex()
-        index.rebuild(scene: scene, contentRevision: Node.contentRevision)
+        index.rebuild(scene: scene, contentRevision: Node.contentRevision, renderTransformRevision: Node.renderTransformRevision)
         let frustum = Frustum(viewProjectionMatrix: camera.projectionMatrix * camera.viewMatrix)
 
         var visited = Set<Int>()
