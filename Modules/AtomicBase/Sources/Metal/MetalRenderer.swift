@@ -698,7 +698,8 @@ public final class MetalRenderer: @MainActor Renderer {
             submission: submission,
             camera: camera,
             settings: forwardRenderSettingsSnapshot(),
-            target: forwardRenderTargetSnapshot(drawableSize: drawableSize)
+            target: forwardRenderTargetSnapshot(drawableSize: drawableSize),
+            time: time
         )
         let shadowFrame = shadowPass.makeFrame(from: rasterFrameSnapshot)
         let usesHiZCullingThisFrame = usesHiZVisibilityCulling && useRenderGraph
@@ -909,7 +910,8 @@ public final class MetalRenderer: @MainActor Renderer {
                 forwardShadows = forwardShadowBindings()
                 forwardOptions = forwardRenderOptions(from: rasterFrameSnapshot.settings)
                 frameU = forwardPass.makeFrameUniforms(
-                    snapshot: rasterFrameSnapshot, viewProjection: vp, cameraPosition: cameraPosition, time: time,
+                    snapshot: rasterFrameSnapshot, viewProjection: vp, cameraPosition: cameraPosition,
+                    time: rasterFrameSnapshot.time,
                     shadowFrame: shadowFrame, environment: forwardEnvironment, shadows: forwardShadows, options: forwardOptions
                 )
             }
@@ -1197,7 +1199,7 @@ public final class MetalRenderer: @MainActor Renderer {
             snapshot: rasterFrameSnapshot,
             viewProjection: vp,
             cameraPosition: cameraPosition,
-            time: time,
+            time: rasterFrameSnapshot.time,
             shadowFrame: shadowFrame,
             environment: forwardEnvironment,
             shadows: forwardShadows,

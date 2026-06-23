@@ -231,6 +231,7 @@ public struct RenderFrameSnapshot: Sendable {
     public let camera: RenderCameraSnapshot
     public let settings: RenderFrameSettingsSnapshot
     public let target: RenderFrameTargetSnapshot
+    public let time: Float
     public let visibleItems: [RasterRenderItemSnapshot]
     public let shadowItems: [RasterRenderItemSnapshot]
     public let lights: [RenderLight]
@@ -248,11 +249,13 @@ public struct RenderFrameSnapshot: Sendable {
         camera: CameraComponent,
         volumetric: RendererVolumetricSettings = RendererVolumetricSettings(),
         settings: RenderFrameSettingsSnapshot? = nil,
-        target: RenderFrameTargetSnapshot = RenderFrameTargetSnapshot()
+        target: RenderFrameTargetSnapshot = RenderFrameTargetSnapshot(),
+        time: Float = 0
     ) {
         self.camera = RenderCameraSnapshot(camera: camera)
         self.settings = settings ?? RenderFrameSettingsSnapshot(volumetric: volumetric)
         self.target = target
+        self.time = time.isFinite ? max(0, time) : 0
         self.visibleItems = submission.renderItems.map(RasterRenderItemSnapshot.init(item:))
         self.shadowItems = submission.shadowItems.map(RasterRenderItemSnapshot.init(item:))
         self.lights = submission.lights
@@ -272,14 +275,16 @@ public struct RenderFrameSnapshot: Sendable {
         collector: SceneRenderCollector = SceneRenderCollector(),
         volumetric: RendererVolumetricSettings = RendererVolumetricSettings(),
         settings: RenderFrameSettingsSnapshot? = nil,
-        target: RenderFrameTargetSnapshot = RenderFrameTargetSnapshot()
+        target: RenderFrameTargetSnapshot = RenderFrameTargetSnapshot(),
+        time: Float = 0
     ) -> RenderFrameSnapshot {
         RenderFrameSnapshot(
             submission: collector.collect(scene: scene, camera: camera),
             camera: camera,
             volumetric: volumetric,
             settings: settings,
-            target: target
+            target: target,
+            time: time
         )
     }
 }

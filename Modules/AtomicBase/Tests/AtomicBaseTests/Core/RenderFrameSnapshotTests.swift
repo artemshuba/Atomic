@@ -90,7 +90,7 @@ final class RenderFrameSnapshotTests: XCTestCase {
             depthStencilPixelFormatRawValue: 252
         )
 
-        let snapshot = RenderFrameSnapshot.make(scene: scene, camera: camera, settings: settings, target: target)
+        let snapshot = RenderFrameSnapshot.make(scene: scene, camera: camera, settings: settings, target: target, time: 3.25)
 
         XCTAssertEqual(snapshot.settings.debugViewMode, .roughness)
         XCTAssertEqual(snapshot.settings.exposure, 2.5, accuracy: 0.000_001)
@@ -112,6 +112,7 @@ final class RenderFrameSnapshotTests: XCTestCase {
         XCTAssertEqual(snapshot.target.sampleCount, 4)
         XCTAssertEqual(snapshot.target.colorPixelFormatRawValue, 80)
         XCTAssertEqual(snapshot.target.depthStencilPixelFormatRawValue, 252)
+        XCTAssertEqual(snapshot.time, 3.25, accuracy: 0.000_001)
     }
 
     @MainActor

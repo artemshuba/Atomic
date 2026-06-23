@@ -548,6 +548,19 @@ final class RendererStatsTests: XCTestCase {
         XCTAssertFalse(chromeStage.contains("settings: viewportOverlays"))
     }
 
+    func testLiveRasterFrameUniformsUseSnapshotTimeSourceGuard() throws {
+        let sourceURL = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent("Sources/Metal/MetalRenderer.swift")
+        let source = try String(contentsOf: sourceURL, encoding: .utf8)
+
+        XCTAssertTrue(source.contains("target: forwardRenderTargetSnapshot(drawableSize: drawableSize),\n            time: time"))
+        XCTAssertTrue(source.contains("time: rasterFrameSnapshot.time"))
+    }
+
     @MainActor
     func testMetalRendererPerformanceFeaturesDefaultToSafeProductionPath() throws {
         guard MTLCreateSystemDefaultDevice() != nil else {
