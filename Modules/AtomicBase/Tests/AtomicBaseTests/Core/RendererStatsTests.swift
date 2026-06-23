@@ -521,6 +521,33 @@ final class RendererStatsTests: XCTestCase {
         XCTAssertTrue(shadowStage.contains("updateShadowDiagnostics(snapshot: snapshot"))
     }
 
+    func testLiveEditorChromeConsumesFrameSnapshotSettingsSourceGuard() throws {
+        let sourceURL = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent("Sources/Metal/MetalRenderer.swift")
+        let source = try String(contentsOf: sourceURL, encoding: .utf8)
+
+        guard let chromeStart = source.range(
+            of: "private func encodeEditorChrome(\n        submission: SceneRenderSubmission,\n        snapshot: RenderFrameSnapshot,"
+        ),
+              let previewStart = source.range(
+                of: "private func renderFirstHitPreview(",
+                range: chromeStart.upperBound..<source.endIndex
+              ) else {
+            XCTFail("MetalRenderer editor chrome helper must keep its snapshot-taking helper visible to this guard")
+            return
+        }
+
+        let chromeStage = source[chromeStart.lowerBound..<previewStart.lowerBound]
+        XCTAssertTrue(chromeStage.contains("settings: snapshot.settings.objectOutlines"))
+        XCTAssertTrue(chromeStage.contains("settings: snapshot.settings.viewportOverlays"))
+        XCTAssertFalse(chromeStage.contains("settings: objectOutlines"))
+        XCTAssertFalse(chromeStage.contains("settings: viewportOverlays"))
+    }
+
     @MainActor
     func testMetalRendererPerformanceFeaturesDefaultToSafeProductionPath() throws {
         guard MTLCreateSystemDefaultDevice() != nil else {

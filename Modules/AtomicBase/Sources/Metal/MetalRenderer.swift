@@ -545,6 +545,8 @@ public final class MetalRenderer: @MainActor Renderer {
             ambientOcclusion: ambientOcclusion,
             shadowSettings: shadowSettings,
             viewportGrid: viewportGrid,
+            viewportOverlays: viewportOverlays,
+            objectOutlines: objectOutlines,
             isWireframeModeEnabled: isWireframeModeEnabled
         )
     }
@@ -1118,6 +1120,7 @@ public final class MetalRenderer: @MainActor Renderer {
                 guard pipelineFailure == nil else { return }
                 encodeEditorChrome(
                     submission: submission,
+                    snapshot: rasterFrameSnapshot,
                     frameUniforms: frameU,
                     viewProjectionMatrix: viewProjectionMatrix,
                     drawableTexture: drawable.texture,
@@ -1311,6 +1314,7 @@ public final class MetalRenderer: @MainActor Renderer {
 
         encodeEditorChrome(
             submission: submission,
+            snapshot: rasterFrameSnapshot,
             frameUniforms: frameU,
             viewProjectionMatrix: viewProjectionMatrix,
             drawableTexture: drawable.texture,
@@ -1434,6 +1438,7 @@ public final class MetalRenderer: @MainActor Renderer {
     /// and the render-graph path can drive it as one unit.
     private func encodeEditorChrome(
         submission: SceneRenderSubmission,
+        snapshot: RenderFrameSnapshot,
         frameUniforms: GPUFrameUniforms,
         viewProjectionMatrix: Matrix4x4,
         drawableTexture: MTLTexture,
@@ -1444,7 +1449,7 @@ public final class MetalRenderer: @MainActor Renderer {
         stats: inout RendererStats
     ) {
         selectionOutlinePass.render(
-            settings: objectOutlines,
+            settings: snapshot.settings.objectOutlines,
             submission: submission,
             frameUniforms: frameUniforms,
             drawableTexture: drawableTexture,
@@ -1456,7 +1461,7 @@ public final class MetalRenderer: @MainActor Renderer {
         )
 
         selectionWirePass.render(
-            settings: objectOutlines,
+            settings: snapshot.settings.objectOutlines,
             submission: submission,
             frameUniforms: frameUniforms,
             drawableTexture: drawableTexture,
@@ -1471,7 +1476,7 @@ public final class MetalRenderer: @MainActor Renderer {
             commandBuffer: commandBuffer
         ) {
             viewportOverlayPass.render(
-                settings: viewportOverlays,
+                settings: snapshot.settings.viewportOverlays,
                 frameUniforms: frameUniforms,
                 viewProjectionMatrix: viewProjectionMatrix,
                 drawableSize: drawableSize,

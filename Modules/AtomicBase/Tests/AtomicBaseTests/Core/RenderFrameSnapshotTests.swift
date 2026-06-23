@@ -70,6 +70,16 @@ final class RenderFrameSnapshotTests: XCTestCase {
             ambientOcclusion: RendererAmbientOcclusionSettings(isEnabled: true, intensity: 0.7, radius: 3),
             shadowSettings: RendererShadowSettings(isEnabled: false),
             viewportGrid: RendererViewportGridSettings(isEnabled: false),
+            viewportOverlays: RendererViewportOverlaySettings(
+                icons: [
+                    RendererOverlayIcon(id: 42, glyph: .camera, worldPosition: Vector3(1, 2, 3), color: Vector3(1, 0, 0))
+                ],
+                lines3DRevision: 7
+            ),
+            objectOutlines: RendererObjectOutlineSettings(
+                targetIDs: [RendererObjectID(node: scene.root)],
+                color: Vector3(1, 0.5, 0.25)
+            ),
             isWireframeModeEnabled: true
         )
         let target = RenderFrameTargetSnapshot(
@@ -92,6 +102,10 @@ final class RenderFrameSnapshotTests: XCTestCase {
         XCTAssertEqual(snapshot.settings.ambientOcclusion.radius, 3, accuracy: 0.000_001)
         XCTAssertFalse(snapshot.settings.shadowSettings.isEnabled)
         XCTAssertEqual(snapshot.settings.viewportGrid?.isEnabled, false)
+        XCTAssertEqual(snapshot.settings.viewportOverlays?.icons.first?.id, 42)
+        XCTAssertEqual(snapshot.settings.viewportOverlays?.lines3DRevision, 7)
+        XCTAssertEqual(snapshot.settings.objectOutlines?.targetIDs, Set([RendererObjectID(node: scene.root)]))
+        XCTAssertEqual(snapshot.settings.objectOutlines?.color, Vector3(1, 0.5, 0.25))
         XCTAssertTrue(snapshot.settings.isWireframeModeEnabled)
         XCTAssertEqual(snapshot.target.width, 640)
         XCTAssertEqual(snapshot.target.height, 360)

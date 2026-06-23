@@ -163,6 +163,8 @@ public struct RenderFrameSettingsSnapshot: Sendable, Equatable {
     public var ambientOcclusion: RendererAmbientOcclusionSettings
     public var shadowSettings: RendererShadowSettings
     public var viewportGrid: RendererViewportGridSettings?
+    public var viewportOverlays: RendererViewportOverlaySettings?
+    public var objectOutlines: RendererObjectOutlineSettings?
     public var isWireframeModeEnabled: Bool
 
     public init(
@@ -175,6 +177,8 @@ public struct RenderFrameSettingsSnapshot: Sendable, Equatable {
         ambientOcclusion: RendererAmbientOcclusionSettings = RendererAmbientOcclusionSettings(),
         shadowSettings: RendererShadowSettings = RendererShadowSettings(),
         viewportGrid: RendererViewportGridSettings? = nil,
+        viewportOverlays: RendererViewportOverlaySettings? = nil,
+        objectOutlines: RendererObjectOutlineSettings? = nil,
         isWireframeModeEnabled: Bool = false
     ) {
         self.debugViewMode = debugViewMode
@@ -186,6 +190,8 @@ public struct RenderFrameSettingsSnapshot: Sendable, Equatable {
         self.ambientOcclusion = ambientOcclusion.sanitized()
         self.shadowSettings = shadowSettings
         self.viewportGrid = viewportGrid
+        self.viewportOverlays = viewportOverlays
+        self.objectOutlines = objectOutlines
         self.isWireframeModeEnabled = isWireframeModeEnabled
     }
 }
