@@ -136,6 +136,10 @@ public final class MetalRenderer: @MainActor Renderer {
     /// Diagnostics only: it produces the pyramid + size stats but changes no draws or pixels. Requires
     /// the render-graph backend. Default off (A/B).
     public var buildsHiZPyramid = false
+    /// Previous-frame GPU Hi-Z visibility culling experiment. Default off: when enabled, the renderer
+    /// may skip opaque main-layer draws only if the conservative Stage 2 safety gate proves the view,
+    /// scene content, transforms, mesh revisions, and material depth policy are unchanged.
+    public var usesHiZVisibilityCulling = false
     /// Reuse a point light's cube shadow map across frames while the light and the shadow casters are
     /// unchanged (static-shadow caching) — the default — instead of re-rendering it every frame; set
     /// false to disable. Validated visually identical with a large CPU saving on static many-light
@@ -209,6 +213,9 @@ public final class MetalRenderer: @MainActor Renderer {
     private let environmentIBLPass: MetalEnvironmentIBLPass
     private let hiZPyramidPass: MetalHiZPyramidPass
     private let hiZVisibilityPass: MetalHiZVisibilityPass
+    private var hiZCandidateCountsBySlot = Array(repeating: 0, count: MetalRenderer.maxFramesInFlight)
+    private var hiZCullingSignaturesBySlot: [MetalHiZVisibilityCullingSignature?] =
+        Array(repeating: nil, count: MetalRenderer.maxFramesInFlight)
     private let offscreenImageRenderer: MetalOffscreenImageRenderer
     private var environmentSourceURL: URL?
     private var environmentSourceTextureIdentifier: ObjectIdentifier?
@@ -634,6 +641,30 @@ public final class MetalRenderer: @MainActor Renderer {
         }
 
         let drawableSize = view?.drawableSize ?? .zero
+        let hiZCullingSignature = MetalHiZVisibilityCullingGate.makeSignature(
+            submission: submission,
+            viewProjectionMatrix: viewProjectionMatrix,
+            drawableSize: drawableSize
+        )
+        let previousHiZCandidateCount = hiZCandidateCountsBySlot.indices.contains(frameSlot)
+            ? hiZCandidateCountsBySlot[frameSlot]
+            : 0
+        let previousHiZSignature = hiZCullingSignaturesBySlot.indices.contains(frameSlot)
+            ? hiZCullingSignaturesBySlot[frameSlot]
+            : nil
+        let hiZCulledObjectIDs = MetalHiZVisibilityCullingGate.culledObjectIDsForCurrentFrame(
+            isEnabled: usesHiZVisibilityCulling && useRenderGraph,
+            previousOccludedIDs: hiZVisibilityPass.occludedObjectIDs(
+                frameSlot: frameSlot,
+                candidateCount: previousHiZCandidateCount
+            ),
+            previousSignature: previousHiZSignature,
+            currentSignature: hiZCullingSignature
+        )
+        if hiZCandidateCountsBySlot.indices.contains(frameSlot) {
+            hiZCandidateCountsBySlot[frameSlot] = 0
+            hiZCullingSignaturesBySlot[frameSlot] = nil
+        }
         let hasRasterTransparentMainItems = forwardPass.hasRasterTransparentMainItems(in: submission)
         let postProcessReady = rasterPostProcessPass.isReady
         // The raster post pass's own intermediate targets back the classic path only. The graph path
@@ -669,7 +700,8 @@ public final class MetalRenderer: @MainActor Renderer {
         // against a matching texture. Raster bloom resolves scene colour to an intermediate
         // texture first, then composites into the drawable before editor chrome.
         let useMSAA = sampleCount > 1 && forwardPass.hasMultisamplePipeline && resolvedDepthTexture != nil
-        let needsHiZDepthSource = buildsHiZPyramid && useRenderGraph
+        let runsHiZVisibility = (buildsHiZPyramid || usesHiZVisibilityCulling) && useRenderGraph
+        let needsHiZDepthSource = runsHiZVisibility
         let hiZDepthSource: MTLTexture?
         if needsHiZDepthSource {
             let hiZForwardDepth = updateHiZForwardDepthTexture(
@@ -850,7 +882,8 @@ public final class MetalRenderer: @MainActor Renderer {
                     encoder: enc,
                     stats: &frameStats,
                     layerMode: usesRefractionSplit ? .opaqueOnly : .all,
-                    precomputedTileBindings: graphLightTiles
+                    precomputedTileBindings: graphLightTiles,
+                    hiZCulledObjectIDs: hiZCulledObjectIDs
                 )
                 frameU = forwardFrameU
                 enc.endEncoding()
@@ -861,7 +894,7 @@ public final class MetalRenderer: @MainActor Renderer {
             // nothing reads the pyramid yet, so this changes no draws or pixels. The logical
             // `hizPyramid` resource only carries ordering intent. Under MSAA this uses the renderer-owned
             // shader-readable depth target above, preserving all samples for a conservative max resolve.
-            if buildsHiZPyramid, let hizDepth = hiZDepthSource {
+            if runsHiZVisibility, let hizDepth = hiZDepthSource {
                 // Imported (not transient): the pyramid is a pass-owned persistent target, and importing
                 // it marks hizBuild as a graph output so the compiler never culls it as a dead pass
                 // (nothing reads the pyramid yet in Stage 0).
@@ -890,6 +923,10 @@ public final class MetalRenderer: @MainActor Renderer {
                         candidates: candidates, pyramid: pyramid,
                         mip0Width: hiZPyramidPass.width, mip0Height: hiZPyramidPass.height,
                         mipCount: hiZPyramidPass.mipCount, frameSlot: frameSlot, commandBuffer: cmd)
+                    if hiZCandidateCountsBySlot.indices.contains(frameSlot) {
+                        hiZCandidateCountsBySlot[frameSlot] = candidates.count
+                        hiZCullingSignaturesBySlot[frameSlot] = hiZCullingSignature
+                    }
                     frameStats.hizVisibleCount = Int(hiZVisibilityPass.lastCounts.visible)
                     frameStats.hizOccludedCount = Int(hiZVisibilityPass.lastCounts.occluded)
                     frameStats.hizUnknownCount = Int(hiZVisibilityPass.lastCounts.unknown)

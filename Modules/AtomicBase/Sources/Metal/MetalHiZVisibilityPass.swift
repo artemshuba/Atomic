@@ -69,6 +69,10 @@ final class MetalHiZVisibilityPass {
             device: device, library: library, function: "hiz_visibility")
     }
 
+    static func objectID(for node: Node) -> UInt64 {
+        UInt64(UInt(bitPattern: Unmanaged.passUnretained(node).toOpaque()))
+    }
+
     // MARK: - Candidate fill (CPU, pure)
 
     /// Projects each render item's world AABB into the pyramid's mip-0 pixel space, flagging as
@@ -85,7 +89,7 @@ final class MetalHiZVisibilityPass {
             candidate.renderItemIndex = UInt32(index)
             // Stable per-node id (this session): Stage 2 maps frame N-1 results onto frame N's render
             // items by object id, not by index (the render-item array is rebuilt each frame).
-            let objectID = UInt(bitPattern: Unmanaged.passUnretained(item.node).toOpaque())
+            let objectID = objectID(for: item.node)
             candidate.objectIDLow = UInt32(truncatingIfNeeded: objectID)
             candidate.objectIDHigh = UInt32(truncatingIfNeeded: objectID >> 32)
             candidate.flags = GPUVisibilityCandidate.keepFlag
@@ -178,6 +182,29 @@ final class MetalHiZVisibilityPass {
         let buffer = device.makeBuffer(length: length, options: .storageModeShared)
         buffers[slot] = buffer
         return buffer
+    }
+
+    // MARK: - Stage 2 plumbing (no draw filtering here)
+
+    /// Stable object ids classified `occludedCandidate` for a completed frame slot. Read **only** after
+    /// that slot's command buffer has completed (e.g. in its completion handler, or at the next reuse of
+    /// the slot). This is the producer side of Stage 2 previous-frame culling:
+    /// the consumer maps these ids onto a later frame's
+    /// render items and decides whether to skip them under the conservative reset rules. This pass never
+    /// skips a draw itself.
+    func occludedObjectIDs(frameSlot: Int, candidateCount: Int) -> [UInt64] {
+        let slot = ((frameSlot % frameSlotCount) + frameSlotCount) % frameSlotCount
+        guard candidateCount > 0,
+              let candidateBuffer = candidateBuffers[slot],
+              let resultBuffer = resultBuffers[slot] else { return [] }
+        let candidates = candidateBuffer.contents().bindMemory(to: GPUVisibilityCandidate.self, capacity: candidateCount)
+        let results = resultBuffer.contents().bindMemory(to: GPUVisibilityResult.self, capacity: candidateCount)
+        var ids: [UInt64] = []
+        for i in 0 ..< candidateCount where results[i].state == GPUVisibilityResult.stateOccluded {
+            let candidate = candidates[i]
+            ids.append((UInt64(candidate.objectIDHigh) << 32) | UInt64(candidate.objectIDLow))
+        }
+        return ids
     }
 
     // MARK: - Test accessors (read back after command-buffer completion)

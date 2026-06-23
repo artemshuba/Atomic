@@ -183,6 +183,79 @@ final class MetalHiZVisibilityPassTests: XCTestCase {
         XCTAssertEqual(harness.visibilityPass.lastCounts.unknown, 0)
     }
 
+    // MARK: - Stage 2 culling gate
+
+    func testCullingGateRequiresEnabledMatchingSignatureAndOccludedIDs() {
+        let signature = MetalHiZVisibilityCullingSignature(
+            contentRevision: 1,
+            drawableWidth: 640,
+            drawableHeight: 480,
+            viewProjectionHash: 11,
+            renderItemPolicyHash: 22
+        )
+        let changedSignature = MetalHiZVisibilityCullingSignature(
+            contentRevision: 2,
+            drawableWidth: 640,
+            drawableHeight: 480,
+            viewProjectionHash: 11,
+            renderItemPolicyHash: 22
+        )
+
+        XCTAssertEqual(
+            MetalHiZVisibilityCullingGate.culledObjectIDsForCurrentFrame(
+                isEnabled: true,
+                previousOccludedIDs: [7, 9],
+                previousSignature: signature,
+                currentSignature: signature
+            ),
+            Set([7, 9])
+        )
+        XCTAssertNil(MetalHiZVisibilityCullingGate.culledObjectIDsForCurrentFrame(
+            isEnabled: false,
+            previousOccludedIDs: [7],
+            previousSignature: signature,
+            currentSignature: signature
+        ))
+        XCTAssertNil(MetalHiZVisibilityCullingGate.culledObjectIDsForCurrentFrame(
+            isEnabled: true,
+            previousOccludedIDs: [7],
+            previousSignature: signature,
+            currentSignature: changedSignature
+        ))
+        XCTAssertNil(MetalHiZVisibilityCullingGate.culledObjectIDsForCurrentFrame(
+            isEnabled: true,
+            previousOccludedIDs: [],
+            previousSignature: signature,
+            currentSignature: signature
+        ))
+    }
+
+    func testCullingSignatureChangesWithCameraAndObjectTransform() throws {
+        let scene = Scene()
+        let cameraNode = scene.addCamera(position: Vector3(0, 0, 10), lookAt: .zero, fov: 60, far: 100)
+        let camera = try XCTUnwrap(cameraNode.getComponent(CameraComponent.self))
+        let node = scene.addMesh(name: "Cube", mesh: Primitives.cube(), material: BasicMaterial(), position: .zero)
+        let collector = SceneRenderCollector()
+
+        func signature() -> MetalHiZVisibilityCullingSignature {
+            let submission = collector.collect(scene: scene, camera: camera)
+            return MetalHiZVisibilityCullingGate.makeSignature(
+                submission: submission,
+                viewProjectionMatrix: camera.projectionMatrix * camera.viewMatrix,
+                drawableSize: CGSize(width: 640, height: 480)
+            )
+        }
+
+        let original = signature()
+        node.position = Vector3(1, 0, 0)
+        XCTAssertNotEqual(signature(), original)
+
+        node.position = .zero
+        let resetObject = signature()
+        cameraNode.position = Vector3(0, 0, 9)
+        XCTAssertNotEqual(signature(), resetObject)
+    }
+
     // MARK: - Helpers
 
     private func makeColorSource(_ device: MTLDevice, width: Int, height: Int, values: [Float]) throws -> MTLTexture {
