@@ -23,6 +23,10 @@ struct AtomicEditor: App {
             AtomicEditorWorkspaceWindow(appState: appState)
         }
         .defaultLaunchBehavior(.suppressed)
+        // The app restores the last project itself (welcome → openWindow(workspace)); without this,
+        // macOS *also* restores the previous session's workspace window at launch, producing two
+        // windows of the same project (one stale, without a running renderer).
+        .restorationBehavior(.disabled)
         .commands {
             AtomicEditorCommands(appState: appState)
         }
