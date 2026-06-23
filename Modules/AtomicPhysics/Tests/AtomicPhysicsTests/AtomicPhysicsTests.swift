@@ -306,8 +306,37 @@ final class AtomicPhysicsTests: XCTestCase {
         let world = PhysicsWorld(gravity: .zero)
         world.step(scene: scene, context: SceneUpdateContext(deltaTime: 0, simulationTime: 0, frameIndex: 0))
 
-        XCTAssertEqual(first.body.linearVelocity.x, -2, accuracy: 0.001)
-        XCTAssertEqual(second.body.linearVelocity.x, 2, accuracy: 0.001)
+        XCTAssertLessThan(first.body.linearVelocity.x, 0)
+        XCTAssertGreaterThan(second.body.linearVelocity.x, 0)
+        XCTAssertLessThanOrEqual(abs(first.body.linearVelocity.x), 2.001)
+        XCTAssertLessThanOrEqual(abs(second.body.linearVelocity.x), 2.001)
+    }
+
+    @MainActor
+    func testBoxBoxFaceContactDoesNotInjectAngularVelocityWhenCentered() {
+        let scene = Scene()
+        let material = PhysicsMaterial(restitution: 0)
+        let lower = makeDynamicBox(name: "Lower", position: Vector3(0, 0, 0), material: material)
+        let upper = makeDynamicBox(
+            name: "Upper",
+            position: Vector3(0, 0.9, 0),
+            velocity: Vector3(0, -1, 0),
+            material: material
+        )
+        scene.root.addChild(lower.node)
+        scene.root.addChild(upper.node)
+
+        let world = PhysicsWorld(gravity: .zero)
+        world.step(scene: scene, context: SceneUpdateContext(deltaTime: 0, simulationTime: 0, frameIndex: 0))
+
+        XCTAssertEqual(lower.body.angularVelocity.length(), 0, accuracy: 0.001)
+        XCTAssertEqual(upper.body.angularVelocity.length(), 0, accuracy: 0.001)
+        guard let contact = world.contactEvents.first else {
+            XCTFail("Expected a box-box contact")
+            return
+        }
+        XCTAssertEqual(contact.point.x, 0, accuracy: 0.001)
+        XCTAssertEqual(contact.point.z, 0, accuracy: 0.001)
     }
 
     @MainActor

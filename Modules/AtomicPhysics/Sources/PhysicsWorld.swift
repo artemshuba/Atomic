@@ -290,19 +290,20 @@ public final class PhysicsWorld {
         guard overlap.x > 0, overlap.y > 0, overlap.z > 0 else { return }
 
         let contact = minimumPenetrationContact(delta: delta, overlap: overlap)
+        let contactPoint = contactPointBetweenAABBs(
+            firstCenter: firstCenter,
+            firstHalf: firstHalf,
+            secondCenter: secondCenter,
+            secondHalf: secondHalf,
+            normal: contact.normal
+        )
         resolveDynamicContact(
             first,
             second,
             contact: BoxBoxContact(
                 normal: contact.normal,
                 penetration: contact.penetration,
-                point: contactPointBetweenAABBs(
-                    firstCenter: firstCenter,
-                    firstHalf: firstHalf,
-                    secondCenter: secondCenter,
-                    secondHalf: secondHalf,
-                    normal: contact.normal
-                )
+                points: [contactPoint]
             ),
             firstInverseMass: firstInverseMass,
             secondInverseMass: secondInverseMass,
@@ -331,15 +332,22 @@ public final class PhysicsWorld {
             }
         }
 
-        applyImpulse(
-            first,
-            second,
-            normal: contact.normal,
-            contactPoint: contact.point,
-            material: combinedMaterial(first.collider, second.collider),
-            firstInverseMass: firstInverseMass,
-            secondInverseMass: secondInverseMass
-        )
+        let contactPoints = contact.points.isEmpty ? [contact.point] : contact.points
+        let material = combinedMaterial(first.collider, second.collider)
+        // Until impulses are accumulated per contact point, solve the normal response at the
+        // manifold centroid to avoid sequential corner impulses injecting artificial torque.
+        let impulsePoints = contactPoints.count > 1 ? [contact.point] : contactPoints
+        for contactPoint in impulsePoints {
+            applyImpulse(
+                first,
+                second,
+                normal: contact.normal,
+                contactPoint: contactPoint,
+                material: material,
+                firstInverseMass: firstInverseMass,
+                secondInverseMass: secondInverseMass
+            )
+        }
 
         if recordsContacts {
             contactEvents.append(PhysicsContactEvent(
@@ -665,8 +673,30 @@ public final class PhysicsWorld {
         return BoxBoxContact(
             normal: bestNormal,
             penetration: bestPenetration,
-            point: (firstFrame.supportPoint(along: bestNormal) + secondFrame.supportPoint(along: -bestNormal)) * 0.5
+            points: boxBoxContactPoints(first: firstFrame, second: secondFrame, normal: bestNormal)
         )
+    }
+
+    private func boxBoxContactPoints(first: BoxFrame, second: BoxFrame, normal: Vector3) -> [Vector3] {
+        let fallback = (first.supportPoint(along: normal) + second.supportPoint(along: -normal)) * 0.5
+        guard normal.length() > 0 else { return [fallback] }
+
+        let firstSupport = Vector3.dot(first.supportPoint(along: normal), normal)
+        let secondSupport = Vector3.dot(second.supportPoint(along: -normal), normal)
+        let contactPlane = midpoint(firstSupport, secondSupport)
+        var points: [Vector3] = []
+
+        for vertex in first.vertices where second.contains(vertex, tolerance: 0.001) {
+            points.append(project(vertex, ontoPlaneNormal: normal, planeOffset: contactPlane))
+        }
+
+        for vertex in second.vertices where first.contains(vertex, tolerance: 0.001) {
+            points.append(project(vertex, ontoPlaneNormal: normal, planeOffset: contactPlane))
+        }
+
+        let uniquePoints = uniqueContactPoints(points)
+        guard !uniquePoints.isEmpty else { return [fallback] }
+        return reduceContactPoints(uniquePoints, maximumCount: 4)
     }
 
     private func boxBoxAxes(first: BoxFrame, second: BoxFrame) -> [Vector3] {
@@ -880,6 +910,26 @@ private struct BoxFrame {
         [xAxis, yAxis, zAxis]
     }
 
+    var vertices: [Vector3] {
+        var result: [Vector3] = []
+        result.reserveCapacity(8)
+
+        for xSign in [-1.0 as Float, 1.0 as Float] {
+            for ySign in [-1.0 as Float, 1.0 as Float] {
+                for zSign in [-1.0 as Float, 1.0 as Float] {
+                    result.append(
+                        center
+                            + xAxis * (halfExtents.x * xSign)
+                            + yAxis * (halfExtents.y * ySign)
+                            + zAxis * (halfExtents.z * zSign)
+                    )
+                }
+            }
+        }
+
+        return result
+    }
+
     func supportPoint(along direction: Vector3) -> Vector3 {
         center
             + supportOffset(axis: xAxis, halfExtent: halfExtents.x, direction: direction)
@@ -893,6 +943,13 @@ private struct BoxFrame {
             + abs(Vector3.dot(axis, zAxis)) * halfExtents.z
     }
 
+    func contains(_ point: Vector3, tolerance: Float) -> Bool {
+        let local = point - center
+        return abs(Vector3.dot(local, xAxis)) <= halfExtents.x + tolerance
+            && abs(Vector3.dot(local, yAxis)) <= halfExtents.y + tolerance
+            && abs(Vector3.dot(local, zAxis)) <= halfExtents.z + tolerance
+    }
+
     private func supportOffset(axis: Vector3, halfExtent: Float, direction: Vector3) -> Vector3 {
         let projection = Vector3.dot(axis, direction)
         guard abs(projection) > 0.000001 else { return .zero }
@@ -903,11 +960,23 @@ private struct BoxFrame {
 private struct BoxBoxContact {
     let normal: Vector3
     let penetration: Float
-    let point: Vector3
+    let points: [Vector3]
+
+    var point: Vector3 {
+        average(points)
+    }
 }
 
 private func absVector(_ value: Vector3) -> Vector3 {
     Vector3(abs(value.x), abs(value.y), abs(value.z))
+}
+
+private func average(_ points: [Vector3]) -> Vector3 {
+    guard !points.isEmpty else { return .zero }
+    let sum = points.reduce(Vector3.zero) { partial, point in
+        partial + point
+    }
+    return sum / Float(points.count)
 }
 
 private func clamp(_ value: Float, _ lowerBound: Float, _ upperBound: Float) -> Float {
@@ -933,7 +1002,37 @@ private func nonZeroDirection(_ direction: Vector3, fallback: Vector3) -> Vector
     direction.length() > 0 ? direction.normalized() : fallback
 }
 
+private func project(_ point: Vector3, ontoPlaneNormal normal: Vector3, planeOffset: Float) -> Vector3 {
+    point + normal * (planeOffset - Vector3.dot(point, normal))
+}
+
+private func reduceContactPoints(_ points: [Vector3], maximumCount: Int) -> [Vector3] {
+    guard points.count > maximumCount else { return points }
+
+    let centroid = average(points)
+    return Array(points
+        .sorted { first, second in
+            (first - centroid).length() > (second - centroid).length()
+        }
+        .prefix(maximumCount))
+}
+
 private func safeInverse(_ value: Float) -> Float {
     guard value.isFinite, abs(value) > 0.000001 else { return 0 }
     return 1 / value
+}
+
+private func uniqueContactPoints(_ points: [Vector3]) -> [Vector3] {
+    var result: [Vector3] = []
+
+    for point in points {
+        let isDuplicate = result.contains { existing in
+            (existing - point).length() < 0.001
+        }
+        if !isDuplicate {
+            result.append(point)
+        }
+    }
+
+    return result
 }
