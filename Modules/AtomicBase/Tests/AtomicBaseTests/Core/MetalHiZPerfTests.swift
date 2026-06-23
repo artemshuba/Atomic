@@ -131,6 +131,31 @@ final class MetalHiZPerfTests: XCTestCase {
         XCTAssertEqual(result.state, GPUVisibilityResult.stateOccluded)   // behind the near wall, clamped read
     }
 
+    // MARK: - Debug capture
+
+    func testCaptureMipReadsBackPyramidLevels() throws {
+        let rig = try makeRig()   // pyramid is .private — capture must blit into a shared staging buffer
+        let width = 128, height = 128
+        let source = try makeColorSource(rig.device, width: width, height: height, fill: 0.4)
+        let cmd = try XCTUnwrap(rig.queue.makeCommandBuffer())
+        rig.pyramid.build(source: source, commandBuffer: cmd)
+        cmd.commit()
+        cmd.waitUntilCompleted()
+
+        let mip0 = try XCTUnwrap(rig.pyramid.captureMip(level: 0, commandQueue: rig.queue))
+        XCTAssertEqual(mip0.width, 128)
+        XCTAssertEqual(mip0.height, 128)
+        XCTAssertEqual(mip0.depths.count, 128 * 128)
+        for value in mip0.depths { XCTAssertEqual(value, 0.4, accuracy: 1e-6) }
+
+        let top = try XCTUnwrap(rig.pyramid.captureMip(level: rig.pyramid.mipCount - 1, commandQueue: rig.queue))
+        XCTAssertEqual(top.width, 1)
+        XCTAssertEqual(top.height, 1)
+        XCTAssertEqual(top.depths[0], 0.4, accuracy: 1e-6)
+
+        XCTAssertNil(rig.pyramid.captureMip(level: 999, commandQueue: rig.queue))   // out of range
+    }
+
     // MARK: - Stage 2 plumbing
 
     func testOccludedObjectIDsReportsOnlyOccludedCandidates() throws {

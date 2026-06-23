@@ -93,6 +93,39 @@ final class MetalHiZPyramidPass {
         encoder.endEncoding()
     }
 
+    /// Pixel data of one pyramid mip, for debug visualization / capture.
+    public struct MipCapture {
+        public let width: Int
+        public let height: Int
+        /// Row-major occluder depths (`.infinity`-free `r32Float`; `1.0` where nothing was rasterized).
+        public let depths: [Float]
+    }
+
+    /// Reads one mip of the pyramid back to the CPU for inspection (debug overlay / capture tooling).
+    /// **Synchronous and off the frame path** — it commits its own blit and waits, so never call it
+    /// per frame on the render thread. Works regardless of the pyramid's storage mode (it blits into a
+    /// shared staging buffer). Returns `nil` if the pyramid is not built or `level` is out of range.
+    public func captureMip(level: Int, commandQueue: MTLCommandQueue) -> MipCapture? {
+        guard let pyramid = pyramidTexture, level >= 0, level < pyramid.mipmapLevelCount else { return nil }
+        let width = Swift.max(1, pyramid.width >> level)
+        let height = Swift.max(1, pyramid.height >> level)
+        let bytesPerRow = width * MemoryLayout<Float>.stride
+        guard let staging = device.makeBuffer(length: bytesPerRow * height, options: .storageModeShared),
+              let commandBuffer = commandQueue.makeCommandBuffer(),
+              let blit = commandBuffer.makeBlitCommandEncoder() else { return nil }
+        blit.copy(from: pyramid, sourceSlice: 0, sourceLevel: level,
+                  sourceOrigin: MTLOrigin(x: 0, y: 0, z: 0),
+                  sourceSize: MTLSize(width: width, height: height, depth: 1),
+                  to: staging, destinationOffset: 0,
+                  destinationBytesPerRow: bytesPerRow, destinationBytesPerImage: bytesPerRow * height)
+        blit.endEncoding()
+        commandBuffer.commit()
+        commandBuffer.waitUntilCompleted()
+        let pointer = staging.contents().bindMemory(to: Float.self, capacity: width * height)
+        return MipCapture(width: width, height: height,
+                          depths: Array(UnsafeBufferPointer(start: pointer, count: width * height)))
+    }
+
     private func ensurePyramid(width: Int, height: Int) {
         let width = Swift.max(1, width)
         let height = Swift.max(1, height)
