@@ -1,8 +1,12 @@
 import MetalKit
 import simd
 
-@MainActor
-final class MetalForwardRenderPass {
+/// Encodes the realtime forward raster pass.
+///
+/// Snapshot-backed methods are intentionally nonisolated so the command encoding path can move to a
+/// render worker. Live `SceneRenderSubmission`/`RenderItem` overloads remain `@MainActor` because
+/// they can touch `Node`, `Mesh`, and `Material` instances directly.
+final class MetalForwardRenderPass: @unchecked Sendable {
     struct EnvironmentBindings {
         var equirectTexture: MTLTexture?
         var intensity: Float
@@ -106,6 +110,7 @@ final class MetalForwardRenderPass {
         transparentWeightedOITPipeline
     }
 
+    @MainActor
     func hasRasterTransparentMainItems(in submission: SceneRenderSubmission) -> Bool {
         let firstMainIndex = submission.renderItems.firstIndex { $0.renderLayer == .main }
             ?? submission.renderItems.endIndex
@@ -128,6 +133,7 @@ final class MetalForwardRenderPass {
         return false
     }
 
+    @MainActor
     func configureCore(library: MTLLibrary, configuration: RenderConfiguration) throws {
         pipeline = try MetalPipelineFactory.makeForwardPipelineState(
             device: device,
@@ -157,6 +163,7 @@ final class MetalForwardRenderPass {
         }
     }
 
+    @MainActor
     func configureView(library: MTLLibrary, view: MTKView, sampleCount: Int) throws {
         multisamplePipeline = sampleCount > 1
             ? try MetalPipelineFactory.makeForwardPipelineState(device: device, library: library, view: view)
@@ -185,6 +192,7 @@ final class MetalForwardRenderPass {
         skyboxPipeline = try MetalPipelineFactory.makeSkyboxPipelineState(device: device, library: library, view: view)
     }
 
+    @MainActor
     func makeFrameUniforms(
         submission: SceneRenderSubmission,
         viewProjection: matrix_float4x4,
@@ -401,6 +409,7 @@ final class MetalForwardRenderPass {
     }
 
     /// Shared scene forward pass used by both the live view path and the offscreen still render.
+    @MainActor
     func encodeForwardPass(
         submission: SceneRenderSubmission,
         frameUniforms: inout GPUFrameUniforms,
@@ -677,6 +686,7 @@ final class MetalForwardRenderPass {
         }
     }
 
+    @MainActor
     private func updateForwardLightTiles(
         submission: SceneRenderSubmission,
         viewProjection: simd_float4x4,
@@ -798,6 +808,7 @@ final class MetalForwardRenderPass {
     /// `commandBuffer` and must run before the forward render encoder; the caller passes the returned
     /// bindings to `encodeForwardPass(precomputedTileBindings:)`. Returns `nil` if the pipeline or
     /// buffers are unavailable (caller falls back to CPU tiling).
+    @MainActor
     func computeForwardLightTilesGPU(
         submission: SceneRenderSubmission,
         viewProjection: simd_float4x4,
@@ -1058,6 +1069,7 @@ final class MetalForwardRenderPass {
         return buffer
     }
 
+    @MainActor
     private func drawRenderItems(_ items: ArraySlice<RenderItem>,
                                  encoder: MTLRenderCommandEncoder,
                                  stats: inout RendererStats) {
@@ -1066,6 +1078,7 @@ final class MetalForwardRenderPass {
         }
     }
 
+    @MainActor
     private func drawRenderItems(_ items: [RenderItem],
                                  encoder: MTLRenderCommandEncoder,
                                  stats: inout RendererStats) {
@@ -1090,6 +1103,7 @@ final class MetalForwardRenderPass {
         }
     }
 
+    @MainActor
     private func drawOpaqueMainItems(_ items: [RenderItem],
                                      culledObjectIDs: Set<UInt64>?,
                                      encoder: MTLRenderCommandEncoder,
@@ -1124,6 +1138,7 @@ final class MetalForwardRenderPass {
         }
     }
 
+    @MainActor
     private func splitMainItems(_ items: ArraySlice<RenderItem>, cameraPosition: SIMD4<Float>) {
         opaqueMainItems.removeAll(keepingCapacity: true)
         transparentMainItems.removeAll(keepingCapacity: true)
@@ -1172,6 +1187,7 @@ final class MetalForwardRenderPass {
         }
     }
 
+    @MainActor
     private func isRasterTransparent(_ item: RenderItem) -> Bool {
         (item.material?.rasterTransmission ?? 0) > 0.001
     }
@@ -1180,6 +1196,7 @@ final class MetalForwardRenderPass {
         item.material.rasterTransmission > 0.001
     }
 
+    @MainActor
     private func distanceSquared(from camera: Vector3, to item: RenderItem) -> Float {
         let center = item.worldBounds?.center ?? transformPoint(Vector3(0, 0, 0), by: item.worldMatrix)
         let delta = center - camera
@@ -1197,6 +1214,7 @@ final class MetalForwardRenderPass {
         return Vector3(transformed.x, transformed.y, transformed.z)
     }
 
+    @MainActor
     private func drawMesh(item: RenderItem, encoder: MTLRenderCommandEncoder, stats: inout RendererStats) {
         let mesh = item.mesh
         guard !mesh.vertices.isEmpty else { return }
