@@ -1,4 +1,5 @@
 import Darwin
+import Foundation
 import XCTest
 @testable import AtomicBase
 
@@ -74,6 +75,37 @@ final class SceneBuildProductTests: XCTestCase {
         XCTAssertFalse(source.contains("@MainActor"))
     }
 
+    func testSceneBuildProductLoaderRegistryLoadsOffMainAndCachesProducts() async throws {
+        let loader = SceneBuildProductLoaderTestDouble()
+        let registry = SceneBuildProductLoaderRegistry(loaders: [loader])
+        let request = SceneBuildProductLoadRequest(
+            url: URL(fileURLWithPath: "/tmp/generated.testscene")
+        )
+        let worker = SceneBuildWorker()
+
+        let firstJob = worker.build { reporter in
+            try await registry.load(request, reporter: reporter)
+        }
+        let firstProduct = try await firstJob.value()
+        let firstProgress = await collectProgress(from: firstJob)
+
+        let secondJob = worker.build { reporter in
+            try await registry.load(request, reporter: reporter)
+        }
+        let secondProduct = try await secondJob.value()
+        let secondProgress = await collectProgress(from: secondJob)
+
+        XCTAssertEqual(firstProduct.sourceURL, request.url)
+        XCTAssertEqual(secondProduct.sourceURL, request.url)
+        XCTAssertEqual(firstProgress.map(\.phase), [.decoding])
+        XCTAssertEqual(firstProgress.first?.message, "background")
+        XCTAssertEqual(secondProgress.map(\.phase), [.readyToCommit])
+        let loadCount = await loader.loadCount()
+        let cachedProductCount = await registry.cachedProductCount
+        XCTAssertEqual(loadCount, 1)
+        XCTAssertEqual(cachedProductCount, 1)
+    }
+
     @MainActor
     func testBuildProductCommitsSceneAssetOnMainActor() throws {
         let scene = Scene()
@@ -106,5 +138,56 @@ final class SceneBuildProductTests: XCTestCase {
 
     private func assertSendable<T: Sendable>(_ value: T) {
         _ = value
+    }
+
+    private func collectProgress(from job: SceneBuildJob) async -> [SceneBuildProgress] {
+        var updates: [SceneBuildProgress] = []
+        for await update in job.progress {
+            updates.append(update)
+        }
+        return updates
+    }
+}
+
+final class SceneBuildProductLoaderTestDouble: SceneBuildProductLoader, @unchecked Sendable {
+    let supportedFileExtensions: Set<String> = ["testscene"]
+
+    private let counter = SceneBuildProductLoaderTestCounter()
+
+    func loadCount() async -> Int {
+        await counter.count
+    }
+
+    func loadSceneBuildProduct(
+        _ request: SceneBuildProductLoadRequest,
+        reporter: SceneBuildProgressReporter
+    ) async throws -> SceneBuildProduct {
+        await counter.increment()
+
+        reporter.report(SceneBuildProgress(
+            phase: .decoding,
+            completedUnitCount: 1,
+            totalUnitCount: 1,
+            message: pthread_main_np() == 1 ? "main" : "background"
+        ))
+        return SceneBuildProduct(
+            sceneAsset: SceneAsset(
+                meshes: [
+                    SceneMeshAsset(
+                        name: "Loaded \(request.url.lastPathComponent)",
+                        mesh: MeshAsset(mesh: Primitives.cube()),
+                        material: .basic(BasicMaterialDescriptor(color: Vector3(0.2, 0.6, 0.4)))
+                    )
+                ]
+            )
+        )
+    }
+}
+
+private actor SceneBuildProductLoaderTestCounter {
+    private(set) var count = 0
+
+    func increment() {
+        count += 1
     }
 }

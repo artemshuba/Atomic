@@ -35,21 +35,26 @@ public final class SceneRuntime {
     public let renderer: any Renderer
     /// The registry used to load assets into scenes.
     public let resources: AssetRegistry
+    /// Background-safe registry for URL-backed scene build products.
+    public let sceneBuildProducts: SceneBuildProductLoaderRegistry
 
     /// Creates a runtime.
     /// - Parameters:
     ///   - renderer: The renderer to use; a default ``MetalRenderer`` is created when `nil`.
     ///   - resources: The asset registry for loading meshes/materials/textures.
+    ///   - sceneBuildProducts: The registry for background-safe scene build product loaders.
     ///   - sceneBuilder: Optional builder invoked immediately to produce the initial scene.
     /// - Throws: Rethrows failures from creating the default renderer or running the builder.
     public init(
         renderer: (any Renderer)? = nil,
         resources: AssetRegistry = AssetRegistry(),
+        sceneBuildProducts: SceneBuildProductLoaderRegistry = SceneBuildProductLoaderRegistry(),
         sceneBuilder: SceneRuntimeBuilder? = nil
     ) throws {
         let renderer = try renderer ?? MetalRenderer()
         self.renderer = renderer
         self.resources = resources
+        self.sceneBuildProducts = sceneBuildProducts
         self.renderLoop = RenderLoop(renderer: renderer)
 
         if let sceneBuilder {

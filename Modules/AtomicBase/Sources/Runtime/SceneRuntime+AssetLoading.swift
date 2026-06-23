@@ -109,6 +109,23 @@ public extension SceneRuntime {
         SceneBuildWorker().build(priority: priority, operation: operation)
     }
 
+    /// Starts a background URL-backed scene-build product load.
+    ///
+    /// This uses ``sceneBuildProducts`` rather than the main-actor ``resources`` registry. Register
+    /// loaders that conform to ``SceneBuildProductLoader`` for formats that are safe to decode/import
+    /// away from the main actor.
+    func buildSceneProduct(
+        at url: URL,
+        cachePolicy: AssetCachePolicy = .useCached,
+        priority: TaskPriority? = .userInitiated
+    ) -> SceneBuildJob {
+        let registry = sceneBuildProducts
+        let request = SceneBuildProductLoadRequest(url: url, cachePolicy: cachePolicy)
+        return buildSceneProduct(priority: priority) { reporter in
+            try await registry.load(request, reporter: reporter)
+        }
+    }
+
     /// Runs a background scene-build operation, commits the product, and installs the resulting scene.
     ///
     /// Progress emitted by the background operation is delivered on the main actor before the final
@@ -140,6 +157,29 @@ public extension SceneRuntime {
             job.cancel()
             await progressTask.value
             throw error
+        }
+    }
+
+    /// Loads a URL-backed scene-build product in the background, commits it, and installs the scene.
+    ///
+    /// This is the off-main-safe counterpart to ``loadAndSetScene(at:cachePolicy:configure:progress:)``
+    /// for formats that have been ported to ``SceneBuildProductLoader``.
+    @discardableResult
+    func buildAndSetScene(
+        at url: URL,
+        cachePolicy: AssetCachePolicy = .useCached,
+        priority: TaskPriority? = .userInitiated,
+        configure: LoadedSceneConfigurator? = nil,
+        progress: SceneBuildProgressHandler? = nil
+    ) async throws -> Scene {
+        let registry = sceneBuildProducts
+        let request = SceneBuildProductLoadRequest(url: url, cachePolicy: cachePolicy)
+        return try await buildAndSetScene(
+            priority: priority,
+            configure: configure,
+            progress: progress
+        ) { reporter in
+            try await registry.load(request, reporter: reporter)
         }
     }
 

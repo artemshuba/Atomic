@@ -1,0 +1,114 @@
+import Foundation
+
+/// A request to load an immutable scene-build product from a URL.
+public struct SceneBuildProductLoadRequest: Sendable, Hashable {
+    public var url: URL
+    public var cachePolicy: AssetCachePolicy
+
+    public init(
+        url: URL,
+        cachePolicy: AssetCachePolicy = .useCached
+    ) {
+        self.url = url
+        self.cachePolicy = cachePolicy
+    }
+
+    /// The lowercased file extension, used by loaders to decide whether they can handle the request.
+    public var fileExtension: String {
+        url.pathExtension.lowercased()
+    }
+}
+
+/// Loads URL-backed scene data directly into a ``SceneBuildProduct`` without touching live scene
+/// graph state.
+///
+/// This is the background-safe counterpart to ``AssetLoader`` for scene construction. Implementations
+/// must be thread-safe and must produce value data only. Use the existing main-actor ``AssetLoader``
+/// path for legacy registry-backed loading until a format has an explicit value-first loader.
+public protocol SceneBuildProductLoader: Sendable {
+    /// Lowercased file extensions this loader handles.
+    var supportedFileExtensions: Set<String> { get }
+    /// Whether this loader can handle `request`. Defaults to an extension match.
+    func canLoad(_ request: SceneBuildProductLoadRequest) -> Bool
+    /// Loads one immutable scene product, reporting progress through `reporter`.
+    func loadSceneBuildProduct(
+        _ request: SceneBuildProductLoadRequest,
+        reporter: SceneBuildProgressReporter
+    ) async throws -> SceneBuildProduct
+}
+
+public extension SceneBuildProductLoader {
+    func canLoad(_ request: SceneBuildProductLoadRequest) -> Bool {
+        supportedFileExtensions.contains(request.fileExtension)
+    }
+}
+
+public enum SceneBuildProductLoaderRegistryError: Error, Equatable, Sendable {
+    case noLoader(URL)
+}
+
+/// Actor-isolated registry for background-safe scene-build product loaders.
+///
+/// The registry can be used from ``SceneBuildWorker`` operations because it is independent from the
+/// main-actor ``AssetRegistry`` and stores only value products.
+public actor SceneBuildProductLoaderRegistry {
+    private var loaders: [any SceneBuildProductLoader]
+    private var cachedProducts: [SceneBuildProductCacheKey: SceneBuildProduct] = [:]
+
+    public init(loaders: [any SceneBuildProductLoader] = []) {
+        self.loaders = loaders
+    }
+
+    public var loaderCount: Int {
+        loaders.count
+    }
+
+    public var cachedProductCount: Int {
+        cachedProducts.count
+    }
+
+    public func register(_ loader: any SceneBuildProductLoader) {
+        loaders.append(loader)
+    }
+
+    public func clearCache() {
+        cachedProducts.removeAll()
+    }
+
+    public func loader(for request: SceneBuildProductLoadRequest) -> (any SceneBuildProductLoader)? {
+        loaders.first { $0.canLoad(request) }
+    }
+
+    public func load(
+        _ request: SceneBuildProductLoadRequest,
+        reporter: SceneBuildProgressReporter
+    ) async throws -> SceneBuildProduct {
+        let cacheKey = SceneBuildProductCacheKey(request: request)
+        if request.cachePolicy == .useCached, let cachedProduct = cachedProducts[cacheKey] {
+            reporter.report(SceneBuildProgress(
+                phase: .readyToCommit,
+                message: "Scene build product cache hit"
+            ))
+            return cachedProduct
+        }
+
+        guard let loader = loader(for: request) else {
+            throw SceneBuildProductLoaderRegistryError.noLoader(request.url)
+        }
+
+        var product = try await loader.loadSceneBuildProduct(request, reporter: reporter)
+        if product.sourceURL == nil {
+            product.sourceURL = request.url
+        }
+        cachedProducts[cacheKey] = product
+        return product
+    }
+}
+
+private struct SceneBuildProductCacheKey: Hashable {
+    var url: URL
+
+    init(request: SceneBuildProductLoadRequest) {
+        self.url = request.url.standardizedFileURL
+    }
+}

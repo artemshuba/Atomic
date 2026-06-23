@@ -120,6 +120,27 @@ final class SceneRuntimeAssetLoadingTests: XCTestCase {
         XCTAssertEqual(progress.first?.message, "background")
     }
 
+    func testRuntimeBuildAndSetSceneAtURLUsesBackgroundProductRegistry() async throws {
+        let renderer = try XCTUnwrap(RuntimeAssetLoadingStubRenderer())
+        let loader = SceneBuildProductLoaderTestDouble()
+        let sceneBuildProducts = SceneBuildProductLoaderRegistry(loaders: [loader])
+        let runtime = try SceneRuntime(renderer: renderer, sceneBuildProducts: sceneBuildProducts)
+        let sceneURL = URL(fileURLWithPath: "/tmp/runtime-build.testscene")
+        var progress: [SceneBuildProgress] = []
+
+        let scene = try await runtime.buildAndSetScene(at: sceneURL, progress: { update in
+            XCTAssertTrue(Thread.isMainThread)
+            progress.append(update)
+        })
+
+        XCTAssertTrue(runtime.renderLoop.scene === scene)
+        XCTAssertEqual(scene.root.children.filter { $0.getComponent(MeshComponent.self) != nil }.count, 1)
+        XCTAssertEqual(progress.map(\.phase), [.decoding, .committing, .completed])
+        XCTAssertEqual(progress.first?.message, "background")
+        let loadCount = await loader.loadCount()
+        XCTAssertEqual(loadCount, 1)
+    }
+
     func testSceneBuildProductLoadingReportsProgressPhases() async throws {
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent(UUID().uuidString, isDirectory: true)
