@@ -8,6 +8,12 @@ public struct PhysicsWorldSettings: Sendable, Equatable {
     public var restingVelocityThreshold: Float
     /// Number of constraint solver passes after velocity integration.
     public var solverIterations: Int
+    /// Relaxation passes used inside a single contact manifold solve. This runs *per*
+    /// ``solverIterations`` pass, so the total manifold passes per contact per step is
+    /// `solverIterations * contactManifoldIterations` — keep that product in mind for editor preview
+    /// cost. A clamped multi-point normal solve needs several passes to spread the impulse across the
+    /// face before friction is applied.
+    public var contactManifoldIterations: Int
     /// Allowed overlap before positional correction starts.
     public var penetrationSlop: Float
     /// Maximum positional correction applied by one contact in one solver pass.
@@ -24,7 +30,8 @@ public struct PhysicsWorldSettings: Sendable, Equatable {
     public var sleepDelayFrames: Int
     /// Contact normal speed required to wake a sleeping dynamic body through another body.
     public var sleepWakeVelocityThreshold: Float
-    /// Minimum box-axis alignment with a support normal before a contact can be considered stable.
+    /// Minimum box-axis alignment with a support normal before a contact can be parked as a stable
+    /// rest. This effectively bounds how tilted a body may be when it sleeps: `0.99999 ≈ 0.26°`.
     public var stableRestingAxisAlignment: Float
     /// Plane-contact tolerance used only after a box is close enough to a stable face rest.
     public var stableRestingContactTolerance: Float
@@ -34,6 +41,7 @@ public struct PhysicsWorldSettings: Sendable, Equatable {
     public init(
         restingVelocityThreshold: Float = 0.5,
         solverIterations: Int = 4,
+        contactManifoldIterations: Int = 8,
         penetrationSlop: Float = 0,
         maximumPositionCorrection: Float = 0.25,
         maximumLinearSpeed: Float = 80,
@@ -42,12 +50,13 @@ public struct PhysicsWorldSettings: Sendable, Equatable {
         sleepAngularVelocityThreshold: Float = 0.25,
         sleepDelayFrames: Int = 12,
         sleepWakeVelocityThreshold: Float = 0.25,
-        stableRestingAxisAlignment: Float = 0.9999,
+        stableRestingAxisAlignment: Float = 0.99999,
         stableRestingContactTolerance: Float = 0.04,
         activeContactTolerance: Float = 0.001
     ) {
         self.restingVelocityThreshold = max(0, restingVelocityThreshold)
         self.solverIterations = max(1, solverIterations)
+        self.contactManifoldIterations = max(1, contactManifoldIterations)
         self.penetrationSlop = max(0, penetrationSlop)
         self.maximumPositionCorrection = max(0, maximumPositionCorrection)
         self.maximumLinearSpeed = max(0, maximumLinearSpeed)
@@ -547,10 +556,7 @@ public final class PhysicsWorld {
             + componentMultiply(Vector3.cross(radius, impulse), inverseInertia)
     }
 
-    /// Inner relaxation passes for a single contact manifold. More than the public solver-iteration
-    /// count because a clamped multi-point normal solve needs a few passes to redistribute the
-    /// impulse across the face before friction is applied.
-    private var manifoldSolverIterations: Int { max(settings.solverIterations, 8) }
+    private var manifoldSolverIterations: Int { settings.contactManifoldIterations }
 
     /// Resolves a dynamic body against a static support with an accumulated-impulse manifold solve.
     ///

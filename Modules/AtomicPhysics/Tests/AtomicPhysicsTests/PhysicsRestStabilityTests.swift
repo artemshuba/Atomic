@@ -104,6 +104,53 @@ final class PhysicsRestStabilityTests: XCTestCase {
         )
     }
 
+    /// A stack of two dynamic boxes (upper dropped tilted) must settle flush and both sleep, rather
+    /// than freezing at a small tilt. Regression for box-box rest: the supported body used to be
+    /// parked while still slightly tilted, so `updateSleepState` zeroed the angular velocity that
+    /// would have settled it flat. The settled tilt is bounded by `stableRestingAxisAlignment`.
+    @MainActor
+    func testDynamicBoxStackSettlesFlatAndSleeps() {
+        let scene = Scene()
+        let floor = Node(name: "Floor")
+        floor.addComponent(ColliderComponent(
+            shape: .plane(),
+            material: PhysicsMaterial(friction: 0.8, restitution: 0)
+        ))
+        scene.root.addChild(floor)
+
+        func makeBox(_ name: String, y: Float, tilt: Float) -> (Node, RigidBodyComponent) {
+            let node = Node(name: name)
+            node.position = Vector3(0, y, 0)
+            node.rotation = Vector3(0, 0, tilt)
+            let body = RigidBodyComponent(mass: 1, linearDamping: 0.03, angularDamping: 0.02)
+            node.addComponent(body)
+            node.addComponent(ColliderComponent(
+                shape: .box(size: Vector3(1, 1, 1)),
+                material: PhysicsMaterial(friction: 0.8, restitution: 0)
+            ))
+            scene.root.addChild(node)
+            return (node, body)
+        }
+
+        let (lowerNode, lowerBody) = makeBox("Lower", y: 0.5, tilt: 0)
+        let (upperNode, upperBody) = makeBox("Upper", y: 1.5, tilt: 0.08)
+
+        let world = PhysicsWorld()
+        step(world, scene: scene, frames: 600)
+
+        XCTAssertTrue(lowerBody.isSleeping, "lower box should settle and sleep")
+        XCTAssertTrue(upperBody.isSleeping, "upper box should settle and sleep")
+        XCTAssertGreaterThan(
+            verticalAxisAlignment(for: lowerNode), 0.99995,
+            "lower box should rest flat (alignment \(verticalAxisAlignment(for: lowerNode)))"
+        )
+        XCTAssertGreaterThan(
+            verticalAxisAlignment(for: upperNode), 0.99995,
+            "upper box should rest flat, not freeze at a tilt (alignment \(verticalAxisAlignment(for: upperNode)))"
+        )
+        XCTAssertGreaterThan(upperNode.position.y, lowerNode.position.y, "stack should stay stacked")
+    }
+
     // MARK: - Helpers
 
     @MainActor
