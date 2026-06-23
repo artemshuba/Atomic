@@ -10,8 +10,7 @@ import Metal
 /// so the reduction kernel makes the last child texel absorb any dangling odd row/column — no far
 /// texel is dropped, keeping the pyramid conservative for the occlusion predicate
 /// (`maxDepthInRect < candidateNearestDepth - bias`). No CPU readback occurs in the frame path.
-@MainActor
-final class MetalHiZPyramidPass {
+final class MetalHiZPyramidPass: @unchecked Sendable {
     private let device: MTLDevice
     private let storageMode: MTLStorageMode
 
@@ -35,6 +34,7 @@ final class MetalHiZPyramidPass {
         self.storageMode = storageMode
     }
 
+    @MainActor
     func configure(library: MTLLibrary) throws {
         initDepthPipeline = try MetalPipelineFactory.makeComputePipelineState(
             device: device, library: library, function: "hiz_init_depth")

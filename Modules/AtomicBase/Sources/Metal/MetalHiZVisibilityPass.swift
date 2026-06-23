@@ -42,8 +42,7 @@ private struct GPUVisibilityUniforms {
 /// unknown) on the GPU. This pass is the producer: it never
 /// skips a draw directly. Per-slot buffers (one set per frame in flight) avoid CPU/GPU races, and the
 /// aggregate counters are read back one cycle late for the overlay, so there is no frame-path stall.
-@MainActor
-final class MetalHiZVisibilityPass {
+final class MetalHiZVisibilityPass: @unchecked Sendable {
     private let device: MTLDevice
     private let frameSlotCount: Int
     private var pipeline: MTLComputePipelineState?
@@ -64,11 +63,13 @@ final class MetalHiZVisibilityPass {
         self.counterBuffers = Array(repeating: nil, count: self.frameSlotCount)
     }
 
+    @MainActor
     func configure(library: MTLLibrary) throws {
         pipeline = try MetalPipelineFactory.makeComputePipelineState(
             device: device, library: library, function: "hiz_visibility")
     }
 
+    @MainActor
     static func objectID(for node: Node) -> UInt64 {
         UInt64(UInt(bitPattern: Unmanaged.passUnretained(node).toOpaque()))
     }
@@ -82,6 +83,7 @@ final class MetalHiZVisibilityPass {
     /// Projects each render item's world AABB into the pyramid's mip-0 pixel space, flagging as
     /// keep/unknown the ones we cannot conservatively classify (no bounds, near-plane crossing,
     /// off-screen, or a non-depth-writing material/layer). Output is 1:1 with `renderItems` by index.
+    @MainActor
     static func makeCandidates(renderItems: [RenderItem],
                                projector: ScreenSpaceProjector,
                                width: Int, height: Int) -> [GPUVisibilityCandidate] {
@@ -93,6 +95,7 @@ final class MetalHiZVisibilityPass {
     /// Reusable-buffer variant for the live renderer path. Keeps the same 1:1 candidate contract as
     /// ``makeCandidates(renderItems:projector:width:height:)`` without allocating a fresh array every
     /// frame.
+    @MainActor
     static func fillCandidates(renderItems: [RenderItem],
                                projector: ScreenSpaceProjector,
                                width: Int, height: Int,
@@ -169,6 +172,7 @@ final class MetalHiZVisibilityPass {
     /// Conservative default policy hook: a surface we don't trust to have
     /// written the opaque depth a candidate would rely on. Transparent/transmissive, portal/backdrop,
     /// and background surfaces are kept rather than classified.
+    @MainActor
     private static func isNonDepthWriting(_ item: RenderItem) -> Bool {
         if item.renderLayer == .background { return true }
         if item.material is PortalBackdropMaterial { return true }
