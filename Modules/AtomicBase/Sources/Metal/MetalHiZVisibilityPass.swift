@@ -38,9 +38,9 @@ private struct GPUVisibilityUniforms {
     var candidateCount: UInt32
 }
 
-/// Classifies each frustum-visible render
-/// item against the Hi-Z pyramid (visible / occluded / unknown) on the GPU. **Diagnostics only** —
-/// it never skips a draw. Per-slot buffers (one set per frame in flight) avoid CPU/GPU races, and the
+/// Classifies each frustum-visible render item against the Hi-Z pyramid (visible / occluded /
+/// unknown) on the GPU. This pass is the producer: it never
+/// skips a draw directly. Per-slot buffers (one set per frame in flight) avoid CPU/GPU races, and the
 /// aggregate counters are read back one cycle late for the overlay, so there is no frame-path stall.
 @MainActor
 final class MetalHiZVisibilityPass {
@@ -99,8 +99,8 @@ final class MetalHiZVisibilityPass {
         for (index, item) in renderItems.enumerated() {
             var candidate = GPUVisibilityCandidate()
             candidate.renderItemIndex = UInt32(index)
-            // Stable per-node id (this session): Stage 2 maps frame N-1 results onto frame N's render
-            // items by object id, not by index (the render-item array is rebuilt each frame).
+            // Stable per-node id (this session): previous-frame results map onto the next frame's
+            // render items by object id, not by index (the render-item array is rebuilt each frame).
             let objectID = objectID(for: item.node)
             candidate.objectIDLow = UInt32(truncatingIfNeeded: objectID)
             candidate.objectIDHigh = UInt32(truncatingIfNeeded: objectID >> 32)
@@ -121,7 +121,7 @@ final class MetalHiZVisibilityPass {
         }
     }
 
-    /// Conservative default policy hook (an assistant-owned for Stage 2+): a surface we don't trust to have
+    /// Conservative default policy hook: a surface we don't trust to have
     /// written the opaque depth a candidate would rely on. Transparent/transmissive, portal/backdrop,
     /// and background surfaces are kept rather than classified.
     private static func isNonDepthWriting(_ item: RenderItem) -> Bool {
@@ -195,14 +195,14 @@ final class MetalHiZVisibilityPass {
         return buffer
     }
 
-    // MARK: - Stage 2 plumbing (no draw filtering here)
+    // MARK: - Previous-frame culling plumbing (no draw filtering here)
 
     /// Stable object ids classified `occludedCandidate` for a completed frame slot. Read **only** after
     /// that slot's command buffer has completed (e.g. in its completion handler, or at the next reuse of
-    /// the slot). This is the producer side of Stage 2 previous-frame culling:
-    /// the consumer maps these ids onto a later frame's
-    /// render items and decides whether to skip them under the conservative reset rules. This pass never
-    /// skips a draw itself.
+    /// the slot). This is the producer side of previous-frame culling:
+    /// the consumer maps these ids onto a later frame's render
+    /// items and decides whether to skip them under the conservative reset rules. This pass never skips
+    /// a draw itself.
     func occludedObjectIDs(frameSlot: Int, candidateCount: Int) -> [UInt64] {
         let slot = ((frameSlot % frameSlotCount) + frameSlotCount) % frameSlotCount
         guard candidateCount > 0,
@@ -218,7 +218,7 @@ final class MetalHiZVisibilityPass {
     }
 
     /// Reusable-set variant for the live renderer path; avoids the intermediate `[UInt64]` allocation
-    /// before Stage 2 maps previous-frame occluded ids back onto this frame's render items.
+    /// before previous-frame occluded ids are mapped back onto this frame's render items.
     func fillOccludedObjectIDs(frameSlot: Int, candidateCount: Int, into ids: inout Set<UInt64>) {
         let slot = ((frameSlot % frameSlotCount) + frameSlotCount) % frameSlotCount
         ids.removeAll(keepingCapacity: true)

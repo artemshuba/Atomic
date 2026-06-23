@@ -156,7 +156,7 @@ final class MetalHiZPerfTests: XCTestCase {
         XCTAssertNil(rig.pyramid.captureMip(level: 999, commandQueue: rig.queue))   // out of range
     }
 
-    // MARK: - Stage 2 plumbing
+    // MARK: - Previous-frame culling plumbing
 
     func testOccludedObjectIDsReportsOnlyOccludedCandidates() throws {
         let rig = try makeRig()

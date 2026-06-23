@@ -132,15 +132,13 @@ public final class MetalRenderer: @MainActor Renderer {
     /// content changes) instead of walking the scene graph every frame. Identical output to the graph
     /// walk; enabled by default for realtime renderer collection.
     public var useSpatialIndex = true
-    /// Build the GPU Hi-Z depth pyramid each frame.
-    /// Diagnostics only: it produces the pyramid + size stats but changes no draws or pixels. Requires
-    /// the render-graph backend. Enabled by default; draw filtering remains opt-in via
-    /// ``usesHiZVisibilityCulling``.
+    /// Build the GPU Hi-Z depth pyramid each frame. Requires the render-graph backend and supports
+    /// conservative previous-frame visibility culling.
     public var buildsHiZPyramid = true
-    /// Previous-frame GPU Hi-Z visibility culling experiment. Default off: when enabled, the renderer
-    /// may skip opaque main-layer draws only if the conservative Stage 2 safety gate proves the view,
-    /// scene content, transforms, mesh revisions, and material depth policy are unchanged.
-    public var usesHiZVisibilityCulling = false
+    /// Previous-frame GPU Hi-Z visibility culling. Enabled by default: the renderer skips opaque
+    /// main-layer draws only when the conservative safety gate proves the view, scene content,
+    /// transforms, mesh revisions, and material depth policy are unchanged.
+    public var usesHiZVisibilityCulling = true
     /// Reuse a point light's cube shadow map across frames while the light and the shadow casters are
     /// unchanged (static-shadow caching) — the default — instead of re-rendering it every frame; set
     /// false to disable. Validated visually identical with a large CPU saving on static many-light
@@ -913,15 +911,14 @@ public final class MetalRenderer: @MainActor Renderer {
                 enc.endEncoding()
             }
 
-            // Stage 0 Hi-Z: build the max-depth pyramid from the opaque scene depth after the forward
-            // pass and before post/chrome. Diagnostics only —
-            // nothing reads the pyramid yet, so this changes no draws or pixels. The logical
-            // `hizPyramid` resource only carries ordering intent. Under MSAA this uses the renderer-owned
+            // Hi-Z: build the max-depth pyramid from the opaque scene depth after the forward pass and
+            // before post/chrome. The logical `hizPyramid`
+            // resource carries ordering intent. Under MSAA this uses the renderer-owned
             // shader-readable depth target above, preserving all samples for a conservative max resolve.
             if runsHiZPyramid, let hizDepth = hiZDepthSource {
                 // Imported (not transient): the pyramid is a pass-owned persistent target, and importing
-                // it marks hizBuild as a graph output so the compiler never culls it as a dead pass
-                // (nothing reads the pyramid yet in Stage 0).
+                // it marks hizBuild as a graph output so the compiler never culls it as a dead pass when
+                // the pyramid is built without classification.
                 let hizPyramidResource = graph.importResource("hizPyramid")
                 graph.addPass("hizBuild", reads: [forwardDepthResource], writes: [hizPyramidResource]) { [self] in
                     guard pipelineFailure == nil else { return }
@@ -932,10 +929,10 @@ public final class MetalRenderer: @MainActor Renderer {
                 }
 
                 if runsHiZVisibility {
-                    // Stage 1: classify each frustum-visible render item against the pyramid (visible /
+                    // Classify each frustum-visible render item against the pyramid (visible /
                     // occluded / unknown) on the GPU. Ordered after hizBuild (reads the pyramid);
-                    // imported output so the compiler keeps it. This only runs when Stage 2 culling is
-                    // enabled; Stage 0 pyramid builds stay cheap diagnostics otherwise.
+                    // imported output so the compiler keeps it. This only runs when culling consumes
+                    // previous-frame visibility; standalone pyramid builds stay cheap otherwise.
                     let hizVisibilityResource = graph.importResource("hizVisibility")
                     graph.addPass("hizVisibility", reads: [hizPyramidResource], writes: [hizVisibilityResource]) { [self] in
                         guard pipelineFailure == nil, let pyramid = hiZPyramidPass.pyramidTexture else { return }

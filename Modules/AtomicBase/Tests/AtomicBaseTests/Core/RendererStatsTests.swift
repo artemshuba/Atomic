@@ -501,7 +501,7 @@ final class RendererStatsTests: XCTestCase {
 
         XCTAssertTrue(renderer.useSpatialIndex)
         XCTAssertTrue(renderer.buildsHiZPyramid)
-        XCTAssertFalse(renderer.usesHiZVisibilityCulling)
+        XCTAssertTrue(renderer.usesHiZVisibilityCulling)
     }
 
     @MainActor

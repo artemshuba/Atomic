@@ -142,7 +142,7 @@ final class MetalHiZPyramidPassTests: XCTestCase {
     // NOTE: this only proves the MSAA init path reads the multisample depth and writes mip 0 (all
     // samples equal here). It does NOT prove `max(sample0…sampleN)` over *differing* samples — that
     // needs a fixture that writes distinct per-sample depths, which lands with the renderer-owned
-    // conservative MSAA-max depth source before Stage 1 consumes the pyramid.
+    // conservative MSAA-max depth source before visibility classification consumes the pyramid.
     func testMSAAResolveReadsMultisampleDepth() throws {
         let (device, queue, pass) = try makeDeviceAndPass()
         guard device.supportsTextureSampleCount(4) else { throw XCTSkip("4x MSAA unavailable") }

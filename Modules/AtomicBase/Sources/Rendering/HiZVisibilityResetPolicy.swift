@@ -1,14 +1,14 @@
 import Foundation
 import simd
 
-/// Conservative gate for Stage 2 previous-frame Hi-Z visibility reuse.
+/// Conservative gate for previous-frame Hi-Z visibility reuse.
 /// Previous-frame "occluded" ids may be reused to skip
 /// draws **only** when the view and scene are unchanged enough that last frame's classification still
 /// holds; otherwise the consumer must reset (draw everything this frame and re-measure).
 ///
-/// This is a **pure decision** — it never skips a draw. Stage 2 (an assistant-owned) owns the actual draw
-/// filtering and feeds this gate the per-frame signature; a `false` result means "do not cull this
-/// frame", which is the safe direction (a stale reuse could hide a now-visible object).
+/// This is a **pure decision** — it never skips a draw. The renderer owns the actual draw filtering
+/// and feeds this gate the per-frame signature; a `false` result means "do not cull this frame",
+/// which is the safe direction (a stale reuse could hide a now-visible object).
 public struct HiZVisibilityResetPolicy {
     /// A per-frame fingerprint of everything that can invalidate previous-frame visibility.
     public struct Signature: Equatable {

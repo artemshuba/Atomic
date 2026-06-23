@@ -1,10 +1,9 @@
 import Foundation
 import Metal
 
-/// Builds a GPU Hi-Z (hierarchical-Z) max-depth pyramid from the opaque scene depth — Stage 0 of
-/// the design notes. Diagnostics-only: it produces a pyramid texture and size
-/// stats but does not change any draw calls or pixels. Later stages consume the pyramid to classify
-/// visibility.
+/// Builds a GPU Hi-Z (hierarchical-Z) max-depth pyramid from the opaque scene depth.
+/// The pyramid feeds conservative GPU visibility
+/// classification; building it alone does not change draw calls or pixels.
 ///
 /// The pyramid is `r32Float`, mip 0 matching the source depth dimensions, each parent reduced to its
 /// half-size child by taking the **maximum** (farthest) depth. Metal mip dimensions are `floor(size/2)`,

@@ -2,7 +2,7 @@
 //  HiZVisibilityResetPolicyTests.swift
 //  AtomicBaseTests
 //
-//  Stage 2 correctness fixtures for the previous-frame reuse gate (no draw filtering here): camera
+//  Correctness fixtures for the previous-frame reuse gate (no draw filtering here): camera
 //  moves → reset (no cull), occluder moves / scene changes → reset.
 //
 

@@ -1,7 +1,7 @@
 #include <metal_stdlib>
 using namespace metal;
 
-// GPU Hi-Z visibility diagnostics.
+// GPU Hi-Z visibility classification.
 //
 // One thread per candidate classifies it against the Hi-Z max-depth pyramid as visible / occluded /
 // unknown. DIAGNOSTICS ONLY — nothing here skips a draw. Conservative by construction: it reads a

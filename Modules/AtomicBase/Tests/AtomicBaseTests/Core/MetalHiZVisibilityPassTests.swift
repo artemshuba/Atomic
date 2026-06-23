@@ -155,7 +155,7 @@ final class MetalHiZVisibilityPassTests: XCTestCase {
         XCTAssertNotEqual(try flags(for: glassNode) & GPUVisibilityCandidate.keepFlag, 0, "transparent kept")
         XCTAssertNotEqual(try flags(for: portalNode) & GPUVisibilityCandidate.keepFlag, 0, "portal kept")
 
-        // Object id (for Stage 2 frame-to-frame mapping) is populated.
+        // Object id (for frame-to-frame mapping) is populated.
         let opaqueIndex = try XCTUnwrap(submission.renderItems.firstIndex { $0.node === opaqueNode })
         XCTAssertNotEqual(candidates[opaqueIndex].objectIDLow | candidates[opaqueIndex].objectIDHigh, 0)
     }
@@ -183,7 +183,7 @@ final class MetalHiZVisibilityPassTests: XCTestCase {
         XCTAssertEqual(harness.visibilityPass.lastCounts.unknown, 0)
     }
 
-    // MARK: - Stage 2 culling gate
+    // MARK: - Previous-frame culling gate
 
     func testCullingGateRequiresEnabledMatchingSignatureAndOccludedIDs() {
         let signature = MetalHiZVisibilityCullingSignature(

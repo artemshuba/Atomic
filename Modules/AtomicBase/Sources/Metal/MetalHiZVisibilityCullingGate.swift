@@ -1,7 +1,7 @@
 import CoreGraphics
 import Foundation
 
-/// Conservative CPU-side gate for Stage 2 previous-frame Hi-Z culling.
+/// Conservative CPU-side gate for previous-frame Hi-Z culling.
 ///
 /// The gate deliberately prefers disabling culling over risking a stale visibility decision. A
 /// previous-frame occluded set is consumed only when the current frame's render inputs match the

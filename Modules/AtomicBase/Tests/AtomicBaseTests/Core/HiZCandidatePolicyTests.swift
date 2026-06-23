@@ -2,8 +2,8 @@
 //  HiZCandidatePolicyTests.swift
 //  AtomicBaseTests
 //
-//  Stage 2 "never culled" correctness fixtures at the candidate-fill level: transparent, portal, and
-//  background-layer surfaces are flagged keep (never classified occluded, so Stage 2 can never cull
+//  "Never culled" correctness fixtures at the candidate-fill level: transparent, portal, and
+//  background-layer surfaces are flagged keep (never classified occluded, so Hi-Z can never cull
 //  them). Editor helper/gizmo/overlay meshes are not in `renderItems` at all (separate chrome passes),
 //  so they are never candidates — covered structurally rather than by a flag.
 //
