@@ -71,6 +71,67 @@ final class AtomicPhysicsTests: XCTestCase {
     }
 
     @MainActor
+    func testDynamicBoxesSeparateInsteadOfPassingThroughEachOther() {
+        let scene = Scene()
+        let first = makeDynamicBox(name: "First", position: Vector3(0, 0, 0))
+        let second = makeDynamicBox(name: "Second", position: Vector3(0.75, 0, 0))
+        scene.root.addChild(first.node)
+        scene.root.addChild(second.node)
+
+        let world = PhysicsWorld(gravity: .zero)
+        world.step(scene: scene, context: SceneUpdateContext(deltaTime: 0, simulationTime: 0, frameIndex: 0))
+
+        XCTAssertEqual(abs(second.node.position.x - first.node.position.x), 1, accuracy: 0.001)
+        XCTAssertLessThan(first.node.position.x, 0)
+        XCTAssertGreaterThan(second.node.position.x, 0.75)
+        XCTAssertEqual(world.contactEvents.count, 1)
+        XCTAssertEqual(world.contactEvents.first?.normal, Vector3(-1, 0, 0))
+    }
+
+    @MainActor
+    func testDynamicPairAppliesCollisionImpulse() {
+        let scene = Scene()
+        let material = PhysicsMaterial(restitution: 1)
+        let first = makeDynamicBox(
+            name: "First",
+            position: Vector3(-0.45, 0, 0),
+            velocity: Vector3(2, 0, 0),
+            material: material
+        )
+        let second = makeDynamicBox(
+            name: "Second",
+            position: Vector3(0.45, 0, 0),
+            velocity: Vector3(-2, 0, 0),
+            material: material
+        )
+        scene.root.addChild(first.node)
+        scene.root.addChild(second.node)
+
+        let world = PhysicsWorld(gravity: .zero)
+        world.step(scene: scene, context: SceneUpdateContext(deltaTime: 0, simulationTime: 0, frameIndex: 0))
+
+        XCTAssertEqual(first.body.linearVelocity.x, -2, accuracy: 0.001)
+        XCTAssertEqual(second.body.linearVelocity.x, 2, accuracy: 0.001)
+    }
+
+    @MainActor
+    func testManualTransformBodyActsAsImmovableDynamicObstacle() {
+        let scene = Scene()
+        let edited = makeDynamicBox(name: "Edited", position: Vector3(0, 0, 0))
+        let simulated = makeDynamicBox(name: "Simulated", position: Vector3(0.75, 0, 0))
+        scene.root.addChild(edited.node)
+        scene.root.addChild(simulated.node)
+
+        edited.body.beginManualTransform()
+
+        let world = PhysicsWorld(gravity: .zero)
+        world.step(scene: scene, context: SceneUpdateContext(deltaTime: 0, simulationTime: 0, frameIndex: 0))
+
+        XCTAssertEqual(edited.node.position.x, 0, accuracy: 0.001)
+        XCTAssertEqual(simulated.node.position.x, 1, accuracy: 0.001)
+    }
+
+    @MainActor
     func testRenderMeshWithoutColliderDoesNotCollide() {
         let scene = Scene()
         let floor = scene.addMesh(name: "Visual Floor", mesh: Primitives.plane(width: 4, depth: 4))
@@ -105,5 +166,20 @@ final class AtomicPhysicsTests: XCTestCase {
         return node.children.reduce(selfCount) { total, child in
             total + countComponents(type, in: child)
         }
+    }
+
+    @MainActor
+    private func makeDynamicBox(
+        name: String,
+        position: Vector3,
+        velocity: Vector3 = .zero,
+        material: PhysicsMaterial = PhysicsMaterial()
+    ) -> (node: Node, body: RigidBodyComponent) {
+        let node = Node(name: name)
+        node.position = position
+        let body = RigidBodyComponent(linearVelocity: velocity, linearDamping: 0)
+        node.addComponent(body)
+        node.addComponent(ColliderComponent(shape: .box(size: Vector3(1, 1, 1)), material: material))
+        return (node, body)
     }
 }

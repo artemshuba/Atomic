@@ -13,13 +13,13 @@ public struct PhysicsWorldSettings: Sendable, Equatable {
 
 /// A contact emitted by ``PhysicsWorld`` after a fixed simulation step.
 public struct PhysicsContactEvent: Equatable {
-    /// Identity of the dynamic node that was moved by the solver.
+    /// Identity of the primary body node involved in the contact.
     public let bodyNodeID: ObjectIdentifier
-    /// Identity of the static collider node, when available.
+    /// Identity of the other collider node, when available.
     public let otherNodeID: ObjectIdentifier?
     /// Approximate world-space contact point.
     public let point: Vector3
-    /// Contact normal pointing out of the surface hit by the body.
+    /// Contact normal pointing toward the primary body.
     public let normal: Vector3
     /// Depth corrected by the solver.
     public let penetrationDepth: Float
@@ -42,7 +42,7 @@ public struct PhysicsContactEvent: Equatable {
 /// A small reference rigid-body world used by the experimental ``AtomicPhysics`` module.
 ///
 /// This is intentionally not a production solver. It establishes the public world/system/component
-/// shape and supports enough dynamic sphere/box vs static plane/box response for editor sandboxing.
+/// shape and supports enough primitive rigid-body response for editor sandboxing.
 @MainActor
 public final class PhysicsWorld {
     /// Gravity acceleration applied to dynamic bodies.
@@ -70,8 +70,13 @@ public final class PhysicsWorld {
 
         for entry in dynamicBodies {
             integrate(entry, deltaTime: context.deltaTime)
+        }
+
+        for entry in dynamicBodies {
             resolve(entry, against: staticColliders)
         }
+
+        resolveDynamicPairs(dynamicBodies)
     }
 
     private func integrate(_ entry: DynamicBodyEntry, deltaTime: Float) {
@@ -159,6 +164,65 @@ public final class PhysicsWorld {
         ))
     }
 
+    private func resolveDynamicPairs(_ entries: [DynamicBodyEntry]) {
+        guard entries.count > 1 else { return }
+
+        for firstIndex in 0..<entries.count {
+            for secondIndex in (firstIndex + 1)..<entries.count {
+                resolve(entries[firstIndex], againstDynamic: entries[secondIndex])
+            }
+        }
+    }
+
+    private func resolve(_ first: DynamicBodyEntry, againstDynamic second: DynamicBodyEntry) {
+        guard !first.collider.isTrigger, !second.collider.isTrigger else { return }
+
+        let firstInverseMass = inverseMass(for: first.body)
+        let secondInverseMass = inverseMass(for: second.body)
+        let inverseMassSum = firstInverseMass + secondInverseMass
+        guard inverseMassSum > 0 else { return }
+
+        let firstHalf = halfExtents(for: first.collider.shape)
+        let secondHalf = halfExtents(for: second.collider.shape)
+        guard hasVolume(firstHalf), hasVolume(secondHalf) else { return }
+
+        let firstCenter = first.node.position + first.collider.center
+        let secondCenter = second.node.position + second.collider.center
+        let delta = secondCenter - firstCenter
+        let overlap = Vector3(
+            firstHalf.x + secondHalf.x - abs(delta.x),
+            firstHalf.y + secondHalf.y - abs(delta.y),
+            firstHalf.z + secondHalf.z - abs(delta.z)
+        )
+        guard overlap.x > 0, overlap.y > 0, overlap.z > 0 else { return }
+
+        let contact = minimumPenetrationContact(delta: delta, overlap: overlap)
+        let correction = contact.normal * (contact.penetration / inverseMassSum)
+        if firstInverseMass > 0 {
+            first.node.position = first.node.position - correction * firstInverseMass
+        }
+        if secondInverseMass > 0 {
+            second.node.position = second.node.position + correction * secondInverseMass
+        }
+
+        applyImpulse(
+            first.body,
+            second.body,
+            normal: contact.normal,
+            material: combinedMaterial(first.collider, second.collider),
+            firstInverseMass: firstInverseMass,
+            secondInverseMass: secondInverseMass
+        )
+
+        contactEvents.append(PhysicsContactEvent(
+            bodyNodeID: ObjectIdentifier(first.node),
+            otherNodeID: ObjectIdentifier(second.node),
+            point: firstCenter + contact.normal * supportRadiusAlongNormal(first.collider.shape, normal: contact.normal),
+            normal: -contact.normal,
+            penetrationDepth: contact.penetration
+        ))
+    }
+
     private func applyBounce(to body: RigidBodyComponent, normal: Vector3, material: PhysicsMaterial) {
         let normalSpeed = Vector3.dot(body.linearVelocity, normal)
         guard normalSpeed < 0 else { return }
@@ -167,6 +231,33 @@ public final class PhysicsWorld {
             body.linearVelocity = body.linearVelocity - normal * normalSpeed
         } else {
             body.linearVelocity = body.linearVelocity - normal * ((1 + material.restitution) * normalSpeed)
+        }
+    }
+
+    private func applyImpulse(
+        _ first: RigidBodyComponent,
+        _ second: RigidBodyComponent,
+        normal: Vector3,
+        material: PhysicsMaterial,
+        firstInverseMass: Float,
+        secondInverseMass: Float
+    ) {
+        let inverseMassSum = firstInverseMass + secondInverseMass
+        guard inverseMassSum > 0 else { return }
+
+        let relativeVelocity = second.linearVelocity - first.linearVelocity
+        let normalSpeed = Vector3.dot(relativeVelocity, normal)
+        guard normalSpeed < 0 else { return }
+
+        let restitution = abs(normalSpeed) <= settings.restingVelocityThreshold ? 0 : material.restitution
+        let impulseMagnitude = -((1 + restitution) * normalSpeed) / inverseMassSum
+        let impulse = normal * impulseMagnitude
+
+        if firstInverseMass > 0 {
+            first.linearVelocity = first.linearVelocity - impulse * firstInverseMass
+        }
+        if secondInverseMass > 0 {
+            second.linearVelocity = second.linearVelocity + impulse * secondInverseMass
         }
     }
 
@@ -200,6 +291,35 @@ public final class PhysicsWorld {
         case .plane:
             return .zero
         }
+    }
+
+    private func inverseMass(for body: RigidBodyComponent) -> Float {
+        guard body.bodyType == .dynamic, body.isSimulationEnabled, !body.isManualTransformActive else {
+            return 0
+        }
+
+        return 1 / max(body.mass, 0.0001)
+    }
+
+    private func hasVolume(_ halfExtents: Vector3) -> Bool {
+        halfExtents.x > 0 && halfExtents.y > 0 && halfExtents.z > 0
+    }
+
+    private func minimumPenetrationContact(delta: Vector3, overlap: Vector3) -> (normal: Vector3, penetration: Float) {
+        var normal = Vector3(delta.x >= 0 ? 1 : -1, 0, 0)
+        var penetration = overlap.x
+
+        if overlap.y < penetration {
+            normal = Vector3(0, delta.y >= 0 ? 1 : -1, 0)
+            penetration = overlap.y
+        }
+
+        if overlap.z < penetration {
+            normal = Vector3(0, 0, delta.z >= 0 ? 1 : -1)
+            penetration = overlap.z
+        }
+
+        return (normal, penetration)
     }
 
     private func collect(
