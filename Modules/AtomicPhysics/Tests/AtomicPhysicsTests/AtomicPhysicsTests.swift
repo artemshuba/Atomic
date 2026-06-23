@@ -20,6 +20,28 @@ final class AtomicPhysicsTests: XCTestCase {
     }
 
     @MainActor
+    func testMassDoesNotChangeGravityAcceleration() {
+        let scene = Scene()
+        let light = Node(name: "Light Body")
+        let lightBody = RigidBodyComponent(mass: 1, linearDamping: 0)
+        light.addComponent(lightBody)
+        light.addComponent(ColliderComponent(shape: .sphere(radius: 0.5)))
+        scene.root.addChild(light)
+
+        let heavy = Node(name: "Heavy Body")
+        let heavyBody = RigidBodyComponent(mass: 10, linearDamping: 0)
+        heavy.addComponent(heavyBody)
+        heavy.addComponent(ColliderComponent(shape: .sphere(radius: 0.5)))
+        scene.root.addChild(heavy)
+
+        let world = PhysicsWorld()
+        world.step(scene: scene, context: SceneUpdateContext(deltaTime: 1, simulationTime: 0, frameIndex: 0))
+
+        XCTAssertEqual(lightBody.linearVelocity.y, heavyBody.linearVelocity.y, accuracy: 0.001)
+        XCTAssertEqual(light.position.y, heavy.position.y, accuracy: 0.001)
+    }
+
+    @MainActor
     func testAngularVelocityRotatesBody() {
         let scene = Scene()
         let node = Node(name: "Body")
@@ -87,6 +109,37 @@ final class AtomicPhysicsTests: XCTestCase {
         XCTAssertEqual(body.linearVelocity.y, 0, accuracy: 0.001)
         XCTAssertEqual(world.contactEvents.count, 1)
         XCTAssertEqual(world.contactEvents.first?.normal, Vector3(0, 1, 0))
+    }
+
+    @MainActor
+    func testDefaultRestingThresholdSuppressesGravityStepBounce() {
+        let scene = Scene()
+        let floor = Node(name: "Floor")
+        floor.addComponent(ColliderComponent(
+            shape: .plane(),
+            material: PhysicsMaterial(restitution: 0.2)
+        ))
+        scene.root.addChild(floor)
+
+        let box = Node(name: "Box")
+        box.position = Vector3(0, 0.5, 0)
+        let body = RigidBodyComponent(linearDamping: 0, angularDamping: 0)
+        box.addComponent(body)
+        box.addComponent(ColliderComponent(
+            shape: .box(size: Vector3(1, 1, 1)),
+            material: PhysicsMaterial(restitution: 0.2)
+        ))
+        scene.root.addChild(box)
+
+        let world = PhysicsWorld()
+        world.step(
+            scene: scene,
+            context: SceneUpdateContext(deltaTime: 1.0 / 60.0, simulationTime: 0, frameIndex: 0)
+        )
+
+        XCTAssertEqual(box.position.y, 0.5, accuracy: 0.001)
+        XCTAssertEqual(body.linearVelocity, .zero)
+        XCTAssertEqual(body.angularVelocity, .zero)
     }
 
     @MainActor
@@ -476,6 +529,33 @@ final class AtomicPhysicsTests: XCTestCase {
     }
 
     @MainActor
+    func testMassChangesDynamicCollisionResponse() {
+        let scene = Scene()
+        let material = PhysicsMaterial(restitution: 0)
+        let heavy = makeDynamicBox(
+            name: "Heavy",
+            position: Vector3(0, 0, 0),
+            mass: 10,
+            material: material
+        )
+        let light = makeDynamicBox(
+            name: "Light",
+            position: Vector3(0.9, 0, 0),
+            velocity: Vector3(-2, 0, 0),
+            mass: 1,
+            material: material
+        )
+        scene.root.addChild(heavy.node)
+        scene.root.addChild(light.node)
+
+        let world = PhysicsWorld(gravity: .zero)
+        world.step(scene: scene, context: SceneUpdateContext(deltaTime: 0, simulationTime: 0, frameIndex: 0))
+
+        XCTAssertLessThan(abs(heavy.body.linearVelocity.x), 0.3)
+        XCTAssertGreaterThan(light.body.linearVelocity.x, -0.5)
+    }
+
+    @MainActor
     func testBoxBoxFaceContactDoesNotInjectAngularVelocityWhenCentered() {
         let scene = Scene()
         let material = PhysicsMaterial(restitution: 0)
@@ -561,11 +641,12 @@ final class AtomicPhysicsTests: XCTestCase {
         name: String,
         position: Vector3,
         velocity: Vector3 = .zero,
+        mass: Float = 1,
         material: PhysicsMaterial = PhysicsMaterial()
     ) -> (node: Node, body: RigidBodyComponent) {
         let node = Node(name: name)
         node.position = position
-        let body = RigidBodyComponent(linearVelocity: velocity, linearDamping: 0)
+        let body = RigidBodyComponent(mass: mass, linearVelocity: velocity, linearDamping: 0)
         node.addComponent(body)
         node.addComponent(ColliderComponent(shape: .box(size: Vector3(1, 1, 1)), material: material))
         return (node, body)

@@ -25,15 +25,15 @@ public struct PhysicsWorldSettings: Sendable, Equatable {
     public var sleepWakeVelocityThreshold: Float
 
     public init(
-        restingVelocityThreshold: Float = 0.08,
+        restingVelocityThreshold: Float = 0.5,
         solverIterations: Int = 4,
         penetrationSlop: Float = 0,
         maximumPositionCorrection: Float = 0.25,
         maximumLinearSpeed: Float = 80,
         maximumAngularSpeed: Float = 8,
-        sleepLinearVelocityThreshold: Float = 0.03,
-        sleepAngularVelocityThreshold: Float = 0.08,
-        sleepDelayFrames: Int = 20,
+        sleepLinearVelocityThreshold: Float = 0.08,
+        sleepAngularVelocityThreshold: Float = 0.25,
+        sleepDelayFrames: Int = 12,
         sleepWakeVelocityThreshold: Float = 0.25
     ) {
         self.restingVelocityThreshold = max(0, restingVelocityThreshold)

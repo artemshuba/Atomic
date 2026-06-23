@@ -231,6 +231,8 @@ public final class RigidBodyComponent: Component {
             return
         }
 
+        linearVelocity = .zero
+        angularVelocity = .zero
         sleepCandidateFrameCount += 1
         if sleepCandidateFrameCount >= max(1, delayFrames) {
             sleep()
