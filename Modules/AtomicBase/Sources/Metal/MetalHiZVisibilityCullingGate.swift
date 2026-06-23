@@ -51,18 +51,12 @@ enum MetalHiZVisibilityCullingGate {
         )
     }
 
-    static func culledObjectIDsForCurrentFrame(
+    static func canConsumePreviousFrame(
         isEnabled: Bool,
-        previousOccludedIDs: [UInt64],
         previousSignature: MetalHiZVisibilityCullingSignature?,
         currentSignature: MetalHiZVisibilityCullingSignature
-    ) -> Set<UInt64>? {
-        guard isEnabled,
-              let previousSignature,
-              previousSignature == currentSignature,
-              !previousOccludedIDs.isEmpty else {
-            return nil
-        }
-        return Set(previousOccludedIDs)
+    ) -> Bool {
+        guard isEnabled, let previousSignature else { return false }
+        return previousSignature == currentSignature
     }
 }

@@ -652,15 +652,17 @@ public final class MetalRenderer: @MainActor Renderer {
         let previousHiZSignature = hiZCullingSignaturesBySlot.indices.contains(frameSlot)
             ? hiZCullingSignaturesBySlot[frameSlot]
             : nil
-        let hiZCulledObjectIDs = MetalHiZVisibilityCullingGate.culledObjectIDsForCurrentFrame(
+        let canConsumeHiZCulling = MetalHiZVisibilityCullingGate.canConsumePreviousFrame(
             isEnabled: usesHiZVisibilityCulling && useRenderGraph,
-            previousOccludedIDs: hiZVisibilityPass.occludedObjectIDs(
-                frameSlot: frameSlot,
-                candidateCount: previousHiZCandidateCount
-            ),
             previousSignature: previousHiZSignature,
             currentSignature: hiZCullingSignature
         )
+        let hiZCulledObjectIDs: Set<UInt64>? = canConsumeHiZCulling && previousHiZCandidateCount > 0
+            ? Set(hiZVisibilityPass.occludedObjectIDs(
+                frameSlot: frameSlot,
+                candidateCount: previousHiZCandidateCount
+            ))
+            : nil
         if hiZCandidateCountsBySlot.indices.contains(frameSlot) {
             hiZCandidateCountsBySlot[frameSlot] = 0
             hiZCullingSignaturesBySlot[frameSlot] = nil

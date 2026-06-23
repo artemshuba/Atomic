@@ -201,31 +201,24 @@ final class MetalHiZVisibilityPassTests: XCTestCase {
             renderItemPolicyHash: 22
         )
 
-        XCTAssertEqual(
-            MetalHiZVisibilityCullingGate.culledObjectIDsForCurrentFrame(
-                isEnabled: true,
-                previousOccludedIDs: [7, 9],
-                previousSignature: signature,
-                currentSignature: signature
-            ),
-            Set([7, 9])
-        )
-        XCTAssertNil(MetalHiZVisibilityCullingGate.culledObjectIDsForCurrentFrame(
-            isEnabled: false,
-            previousOccludedIDs: [7],
+        XCTAssertTrue(MetalHiZVisibilityCullingGate.canConsumePreviousFrame(
+            isEnabled: true,
             previousSignature: signature,
             currentSignature: signature
         ))
-        XCTAssertNil(MetalHiZVisibilityCullingGate.culledObjectIDsForCurrentFrame(
+        XCTAssertFalse(MetalHiZVisibilityCullingGate.canConsumePreviousFrame(
+            isEnabled: false,
+            previousSignature: signature,
+            currentSignature: signature
+        ))
+        XCTAssertFalse(MetalHiZVisibilityCullingGate.canConsumePreviousFrame(
             isEnabled: true,
-            previousOccludedIDs: [7],
             previousSignature: signature,
             currentSignature: changedSignature
         ))
-        XCTAssertNil(MetalHiZVisibilityCullingGate.culledObjectIDsForCurrentFrame(
+        XCTAssertFalse(MetalHiZVisibilityCullingGate.canConsumePreviousFrame(
             isEnabled: true,
-            previousOccludedIDs: [],
-            previousSignature: signature,
+            previousSignature: nil,
             currentSignature: signature
         ))
     }
