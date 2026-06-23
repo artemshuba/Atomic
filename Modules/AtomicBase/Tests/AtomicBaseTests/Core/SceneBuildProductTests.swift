@@ -1,3 +1,4 @@
+import Darwin
 import XCTest
 @testable import AtomicBase
 
@@ -19,6 +20,58 @@ final class SceneBuildProductTests: XCTestCase {
         let progress = SceneBuildProgress(phase: .decoding, completedUnitCount: 3)
 
         XCTAssertNil(progress.fractionCompleted)
+    }
+
+    func testSceneBuildWorkerRunsOperationOffMainAndStreamsProgress() async throws {
+        let worker = SceneBuildWorker()
+        let job = worker.build { reporter in
+            reporter.report(
+                SceneBuildProgress(
+                    phase: .generatingGeometry,
+                    completedUnitCount: 1,
+                    totalUnitCount: 2,
+                    message: pthread_main_np() == 1 ? "main" : "background"
+                )
+            )
+            return SceneBuildProduct(
+                sceneAsset: SceneAsset(
+                    meshes: [
+                        SceneMeshAsset(
+                            name: "Generated",
+                            mesh: MeshAsset(mesh: Primitives.cube()),
+                            material: .basic(BasicMaterialDescriptor(color: Vector3(0.2, 0.3, 0.4)))
+                        )
+                    ]
+                )
+            )
+        }
+
+        let product = try await job.value()
+        var updates: [SceneBuildProgress] = []
+        for await update in job.progress {
+            updates.append(update)
+        }
+
+        assertSendable(product)
+        XCTAssertEqual(product.sceneAsset.meshes.count, 1)
+        XCTAssertEqual(updates.map(\.phase), [.generatingGeometry])
+        XCTAssertEqual(updates.first?.fractionCompleted, 0.5)
+        XCTAssertEqual(updates.first?.message, "background")
+    }
+
+    func testSceneBuildWorkerSourceKeepsWorkerProductValueOriented() throws {
+        let source = try String(
+            contentsOfFile: "Modules/AtomicBase/Sources/Assets/SceneBuildWorker.swift",
+            encoding: .utf8
+        )
+
+        XCTAssertTrue(source.contains("Task.detached"))
+        XCTAssertTrue(source.contains("SceneBuildProduct"))
+        XCTAssertFalse(source.contains("Scene()"))
+        XCTAssertFalse(source.contains("Node("))
+        XCTAssertFalse(source.contains("addMesh("))
+        XCTAssertFalse(source.contains("addLight("))
+        XCTAssertFalse(source.contains("@MainActor"))
     }
 
     @MainActor
