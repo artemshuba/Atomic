@@ -1408,11 +1408,17 @@ public final class MetalRenderer: @MainActor Renderer {
     ) {
         let shadowSettings = snapshot.settings.shadowSettings
         let spotShadowLights = resolveSpotShadowLights(from: snapshot, settings: shadowSettings)
-        spotShadowPass.render(submission: submission, lights: spotShadowLights,
+        let pointShadowLights = resolvePointShadowLights(from: snapshot, settings: shadowSettings)
+
+        if shadowSettings.isEnabled &&
+            (shadowFrame.isEnabled || !spotShadowLights.isEmpty || !pointShadowLights.isEmpty) {
+            prepareShadowFrameSnapshotMeshResources(submission: submission, snapshot: snapshot, stats: &stats)
+        }
+
+        spotShadowPass.render(snapshot: snapshot, lights: spotShadowLights,
                               commandBuffer: commandBuffer, resourceCache: resourceCache, stats: &stats)
 
         if shadowFrame.isEnabled && shadowSettings.isEnabled {
-            prepareShadowFrameSnapshotMeshResources(submission: submission, snapshot: snapshot, stats: &stats)
             shadowPass.render(
                 snapshot: snapshot,
                 shadowFrame: shadowFrame,
@@ -1424,9 +1430,8 @@ public final class MetalRenderer: @MainActor Renderer {
         }
 
         // Point-light cube shadows (also sets pointShadowSlices for the forward pass).
-        let pointShadowLights = resolvePointShadowLights(from: snapshot, settings: shadowSettings)
         pointShadowPass.cacheStaticShadows = cacheStaticShadows
-        pointShadowPass.render(submission: submission, lights: pointShadowLights,
+        pointShadowPass.render(snapshot: snapshot, lights: pointShadowLights,
                                casterGeneration: shadowCasterGeneration(snapshot),
                                commandBuffer: commandBuffer, resourceCache: resourceCache, stats: &stats)
 

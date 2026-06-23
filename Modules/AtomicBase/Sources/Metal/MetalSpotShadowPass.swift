@@ -121,6 +121,54 @@ final class MetalSpotShadowPass {
         sliceViewProjections = viewProjections
     }
 
+    func render(
+        snapshot: RenderFrameSnapshot,
+        lights: [Light],
+        commandBuffer: MTLCommandBuffer,
+        resourceCache: MetalResourceCache,
+        stats: inout RendererStats
+    ) {
+        guard let pipeline, let depthState, !lights.isEmpty else {
+            sliceViewProjections = []
+            return
+        }
+        ensureTextures()
+        guard let depthArray else { sliceViewProjections = []; return }
+
+        var viewProjections = [Matrix4x4](repeating: .identity(), count: Self.maxLights)
+
+        for light in lights where light.slice >= 0 && light.slice < Self.maxLights {
+            let viewProjection = viewProjection(for: light)
+            viewProjections[light.slice] = viewProjection
+
+            let descriptor = MTLRenderPassDescriptor()
+            descriptor.depthAttachment.texture = depthArray
+            descriptor.depthAttachment.slice = light.slice
+            descriptor.depthAttachment.loadAction = .clear
+            descriptor.depthAttachment.storeAction = .store
+            descriptor.depthAttachment.clearDepth = 1.0
+
+            guard let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: descriptor) else { continue }
+            encoder.setRenderPipelineState(pipeline)
+            encoder.setDepthStencilState(depthState)
+            encoder.setFrontFacing(.counterClockwise)
+            encoder.setCullMode(.none) // Two-sided: thin walls would peter-pan under front-face culling.
+            encoder.setViewport(MTLViewport(
+                originX: 0, originY: 0, width: Double(mapSize), height: Double(mapSize), znear: 0, zfar: 1
+            ))
+
+            var lightViewProjection = viewProjection.metalSIMD
+            encoder.setVertexBytes(&lightViewProjection, length: MemoryLayout<simd_float4x4>.stride, index: 1)
+
+            for item in snapshot.shadowItems where castsShadow(item) {
+                drawMesh(item: item, encoder: encoder, resourceCache: resourceCache, stats: &stats)
+            }
+            encoder.endEncoding()
+        }
+
+        sliceViewProjections = viewProjections
+    }
+
     /// A standard perspective view-projection looking from the spot along its axis. Rendering and
     /// sampling both use this exact matrix, so any orthonormal cone basis is fine.
     private func viewProjection(for light: Light) -> Matrix4x4 {
@@ -183,6 +231,24 @@ final class MetalSpotShadowPass {
         }
     }
 
+    private func castsShadow(_ item: RasterRenderItemSnapshot) -> Bool {
+        if item.material.rasterTransmission > 0.001 {
+            return false
+        }
+        switch item.material {
+        case .basic(let material):
+            return material.lightingEnabled && !material.isEmissive
+        case .texture(let material):
+            return material.lightingEnabled
+        case .grid(let material):
+            return material.lightingEnabled
+        case .portalBackdrop:
+            return false
+        case .fallback:
+            return true
+        }
+    }
+
     private func drawMesh(
         item: RenderItem,
         encoder: MTLRenderCommandEncoder,
@@ -196,6 +262,29 @@ final class MetalSpotShadowPass {
         encoder.setVertexBytes(&drawUniforms, length: MemoryLayout<GPUDrawUniforms>.stride, index: 2)
 
         guard let buffers = resourceCache.buffers(for: mesh, stats: &stats) else { return }
+        encoder.setVertexBuffer(buffers.vertexBuffer, offset: 0, index: 0)
+        if let indexBuffer = buffers.indexBuffer {
+            encoder.drawIndexedPrimitives(
+                type: .triangle, indexCount: buffers.indexCount, indexType: .uint32,
+                indexBuffer: indexBuffer, indexBufferOffset: 0
+            )
+        } else {
+            encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: buffers.vertexCount)
+        }
+    }
+
+    private func drawMesh(
+        item: RasterRenderItemSnapshot,
+        encoder: MTLRenderCommandEncoder,
+        resourceCache: MetalResourceCache,
+        stats: inout RendererStats
+    ) {
+        guard item.vertexCount > 0 else { return }
+
+        var drawUniforms = GPUDrawUniforms(model: item.worldMatrix.metalSIMD, normalMatrix: item.normalMatrix)
+        encoder.setVertexBytes(&drawUniforms, length: MemoryLayout<GPUDrawUniforms>.stride, index: 2)
+
+        guard let buffers = resourceCache.cachedBuffers(for: item.mesh, stats: &stats) else { return }
         encoder.setVertexBuffer(buffers.vertexBuffer, offset: 0, index: 0)
         if let indexBuffer = buffers.indexBuffer {
             encoder.drawIndexedPrimitives(

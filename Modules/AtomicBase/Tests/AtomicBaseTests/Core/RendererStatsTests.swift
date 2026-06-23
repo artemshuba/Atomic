@@ -517,6 +517,10 @@ final class RendererStatsTests: XCTestCase {
         XCTAssertTrue(shadowStage.contains("let shadowSettings = snapshot.settings.shadowSettings"))
         XCTAssertTrue(shadowStage.contains("resolveSpotShadowLights(from: snapshot, settings: shadowSettings)"))
         XCTAssertTrue(shadowStage.contains("resolvePointShadowLights(from: snapshot, settings: shadowSettings)"))
+        XCTAssertTrue(shadowStage.contains("prepareShadowFrameSnapshotMeshResources(submission: submission, snapshot: snapshot"))
+        XCTAssertTrue(shadowStage.contains("spotShadowPass.render(snapshot: snapshot"))
+        XCTAssertTrue(shadowStage.contains("shadowPass.render(\n                snapshot: snapshot"))
+        XCTAssertTrue(shadowStage.contains("pointShadowPass.render(snapshot: snapshot"))
         XCTAssertTrue(shadowStage.contains("casterGeneration: shadowCasterGeneration(snapshot)"))
         XCTAssertTrue(shadowStage.contains("updateShadowDiagnostics(snapshot: snapshot"))
     }
