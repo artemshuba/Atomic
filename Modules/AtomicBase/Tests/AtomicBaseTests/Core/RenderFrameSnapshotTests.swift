@@ -133,6 +133,33 @@ final class RenderFrameSnapshotTests: XCTestCase {
         XCTAssertEqual(materialSnapshot.cullMode, .none)
     }
 
+    @MainActor
+    func testRasterFrameSnapshotCapturesShadowItemsAndLightsForWorkerBoundary() throws {
+        let scene = Scene()
+        let cameraNode = scene.addCamera(position: Vector3(0, 0, 5), lookAt: Vector3(0, 0, 0), fov: 90, far: 20)
+        let camera = try XCTUnwrap(cameraNode.getComponent(CameraComponent.self))
+        let mesh = Primitives.cube()
+        let material = BasicMaterial(color: Vector3(0.2, 0.3, 0.4), roughness: 0.45)
+        let caster = scene.addMesh(name: "Shadow Caster", mesh: mesh, material: material, castsShadows: true)
+        let light = scene.addLight(name: "Shadow Spot", type: .spot, range: 12, castsShadows: true)
+
+        let snapshot = RenderFrameSnapshot.make(scene: scene, camera: camera)
+
+        let shadowItem = try XCTUnwrap(snapshot.shadowItems.first)
+        XCTAssertEqual(shadowItem.objectID, RendererObjectID(node: caster))
+        XCTAssertEqual(shadowItem.mesh.meshID, mesh.id)
+        guard case .basic(let materialSnapshot) = shadowItem.material else {
+            return XCTFail("Expected a basic material snapshot")
+        }
+        XCTAssertEqual(materialSnapshot.surface.baseColor, Vector3(0.2, 0.3, 0.4))
+        XCTAssertEqual(materialSnapshot.surface.roughness, 0.45, accuracy: 0.000_001)
+
+        let renderLight = try XCTUnwrap(snapshot.lights.first)
+        XCTAssertEqual(renderLight.type, .spot)
+        XCTAssertTrue(renderLight.castsShadows)
+        XCTAssertEqual(renderLight.nodeID, ObjectIdentifier(light))
+    }
+
     func testRasterFrameSnapshotSourceDoesNotStoreLiveSceneObjectsOrGeometryArrays() throws {
         let source = try String(contentsOf: renderFrameSnapshotSourceURL(), encoding: .utf8)
 

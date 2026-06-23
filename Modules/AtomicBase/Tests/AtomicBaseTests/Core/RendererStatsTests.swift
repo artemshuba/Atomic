@@ -491,6 +491,36 @@ final class RendererStatsTests: XCTestCase {
         XCTAssertTrue(gatedSource.contains("into: &hiZCulledObjectIDScratch"))
     }
 
+    func testLiveShadowStageConsumesFrameSnapshotSourceGuard() throws {
+        let sourceURL = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent("Sources/Metal/MetalRenderer.swift")
+        let source = try String(contentsOf: sourceURL, encoding: .utf8)
+
+        XCTAssertTrue(source.contains("let shadowFrame = shadowPass.makeFrame(from: rasterFrameSnapshot)"))
+
+        guard let shadowStart = source.range(
+            of: "private func encodeShadows(\n        submission: SceneRenderSubmission,\n        snapshot: RenderFrameSnapshot,"
+        ),
+              let chromeStart = source.range(
+                of: "/// Editor-chrome composition stage",
+                range: shadowStart.upperBound..<source.endIndex
+              ) else {
+            XCTFail("MetalRenderer shadow stage must keep its snapshot-taking helper visible to this guard")
+            return
+        }
+
+        let shadowStage = source[shadowStart.lowerBound..<chromeStart.lowerBound]
+        XCTAssertTrue(shadowStage.contains("let shadowSettings = snapshot.settings.shadowSettings"))
+        XCTAssertTrue(shadowStage.contains("resolveSpotShadowLights(from: snapshot, settings: shadowSettings)"))
+        XCTAssertTrue(shadowStage.contains("resolvePointShadowLights(from: snapshot, settings: shadowSettings)"))
+        XCTAssertTrue(shadowStage.contains("casterGeneration: shadowCasterGeneration(snapshot)"))
+        XCTAssertTrue(shadowStage.contains("updateShadowDiagnostics(snapshot: snapshot"))
+    }
+
     @MainActor
     func testMetalRendererPerformanceFeaturesDefaultToSafeProductionPath() throws {
         guard MTLCreateSystemDefaultDevice() != nil else {

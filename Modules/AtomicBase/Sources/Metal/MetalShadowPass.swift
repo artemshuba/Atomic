@@ -113,6 +113,64 @@ final class MetalShadowPass {
         )
     }
 
+    func makeFrame(from snapshot: RenderFrameSnapshot) -> MetalShadowFrame {
+        guard let lightIndex = Self.directionalShadowCasterIndex(in: snapshot.lights),
+              let sceneBounds = shadowSceneBounds(from: snapshot.shadowItems)
+        else {
+            return .disabled
+        }
+        let lightDirection = snapshot.lights[lightIndex].direction
+
+        let camera = snapshot.camera
+        let inverseViewProjection = camera.viewProjectionMatrix.inverse
+        let cameraPosition = camera.position
+        let cameraForward = camera.forward.normalized()
+
+        let cameraNear = max(camera.nearClip, 0.001)
+        let cameraFar = max(camera.farClip, cameraNear + 1)
+
+        var sceneFar = cameraNear
+        for corner in sceneBounds.corners {
+            sceneFar = max(sceneFar, Vector3.dot(corner - cameraPosition, cameraForward))
+        }
+        let shadowFar = min(cameraFar, max(sceneFar + 0.5, cameraNear + 1))
+
+        let count = max(1, min(RendererShadowSettings.maxCascades, cascadeCount))
+        let splits = DirectionalShadowFitting.cascadeSplitDistances(
+            near: cameraNear, far: shadowFar, count: count, lambda: Self.splitLambda
+        )
+        let frustumCorners = DirectionalShadowFitting.frustumCornersWorld(inverseViewProjection: inverseViewProjection)
+
+        var cascadeViewProjections: [Matrix4x4] = []
+        var cascadeSplitDepths: [Float] = []
+        var cascadeTexelWorldSizes: [Float] = []
+        var sliceNear = cameraNear
+        for index in 0..<count {
+            let sliceFar = splits[index]
+            let sliceCorners = DirectionalShadowFitting.frustumSliceCorners(
+                frustumCorners: frustumCorners, near: cameraNear, far: cameraFar,
+                sliceNear: sliceNear, sliceFar: sliceFar
+            )
+            let fit = DirectionalShadowFitting.fitStableCascade(
+                sliceCorners: sliceCorners, casterBounds: sceneBounds,
+                lightDirection: lightDirection, mapSize: mapSize
+            )
+            cascadeViewProjections.append(fit?.viewProjection ?? .identity())
+            cascadeTexelWorldSizes.append(fit?.worldUnitsPerTexel ?? 1)
+            cascadeSplitDepths.append(sliceFar)
+            sliceNear = sliceFar
+        }
+
+        return MetalShadowFrame(
+            cascadeViewProjections: cascadeViewProjections,
+            cascadeSplitDepths: cascadeSplitDepths,
+            cascadeTexelWorldSizes: cascadeTexelWorldSizes,
+            cameraForward: cameraForward,
+            isEnabled: true,
+            lightIndex: lightIndex
+        )
+    }
+
     func render(
         submission: SceneRenderSubmission,
         shadowFrame: MetalShadowFrame,
@@ -215,6 +273,14 @@ final class MetalShadowPass {
         return AxisAlignedBoundingBox.enclosing(points: points)
     }
 
+    private func shadowSceneBounds(from items: [RasterRenderItemSnapshot]) -> AxisAlignedBoundingBox? {
+        let points = items
+            .filter(castsShadow)
+            .compactMap(\.worldBounds)
+            .flatMap(\.corners)
+        return AxisAlignedBoundingBox.enclosing(points: points)
+    }
+
     private func castsShadow(_ item: RenderItem) -> Bool {
         if (item.material?.rasterTransmission ?? 0) > 0.001 {
             return false
@@ -231,6 +297,24 @@ final class MetalShadowPass {
         case nil:
             return true
         default:
+            return true
+        }
+    }
+
+    private func castsShadow(_ item: RasterRenderItemSnapshot) -> Bool {
+        if item.material.rasterTransmission > 0.001 {
+            return false
+        }
+        switch item.material {
+        case .basic(let material):
+            return material.lightingEnabled && !material.isEmissive
+        case .texture(let material):
+            return material.lightingEnabled
+        case .grid(let material):
+            return material.lightingEnabled
+        case .portalBackdrop:
+            return false
+        case .fallback:
             return true
         }
     }
