@@ -6,8 +6,10 @@ import simd
 /// from its own perspective frustum (FOV = 2×outer cone) into one slice of a `depth2d_array`; the
 /// forward pass projects fragments with the same view-projection and PCF-compares depth (see
 /// `sample_spot_shadow`). This reuses the directional shadow's depth-only pipeline (`v_shadow`).
-@MainActor
-final class MetalSpotShadowPass {
+///
+/// Snapshot-backed rendering is nonisolated for the render worker migration. The pass mutates its
+/// depth array and latest slice matrices, so renderer code must serialize access.
+final class MetalSpotShadowPass: @unchecked Sendable {
     /// A resolved shadow-casting spot light: where it is, where it points, and which slice it owns.
     struct Light {
         var position: Vector3
@@ -42,6 +44,7 @@ final class MetalSpotShadowPass {
         self.mapSize = mapSize
     }
 
+    @MainActor
     func configure(library: MTLLibrary) throws {
         // The spot map is depth-only from a single perspective frustum — the directional shadow's
         // depth pipeline (`v_shadow`, depth32Float, no fragment shader) is exactly what it needs.
@@ -73,6 +76,7 @@ final class MetalSpotShadowPass {
         depthArray = device.makeTexture(descriptor: descriptor)
     }
 
+    @MainActor
     func render(
         submission: SceneRenderSubmission,
         lights: [Light],
@@ -213,6 +217,7 @@ final class MetalSpotShadowPass {
         ])
     }
 
+    @MainActor
     private func castsShadow(_ item: RenderItem) -> Bool {
         if (item.material?.rasterTransmission ?? 0) > 0.001 {
             return false
@@ -249,6 +254,7 @@ final class MetalSpotShadowPass {
         }
     }
 
+    @MainActor
     private func drawMesh(
         item: RenderItem,
         encoder: MTLRenderCommandEncoder,

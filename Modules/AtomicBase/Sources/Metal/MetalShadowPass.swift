@@ -1,8 +1,11 @@
 import Metal
 import simd
 
-@MainActor
-final class MetalShadowPass {
+/// Directional shadow pass with live and snapshot-backed entry points.
+///
+/// Snapshot-backed frame construction and rendering are nonisolated so shadow command encoding can
+/// run on the render worker after frame capture. Live submission entry points remain `@MainActor`.
+final class MetalShadowPass: @unchecked Sendable {
     private let device: MTLDevice
     private var pipeline: MTLRenderPipelineState?
     private var depthState: MTLDepthStencilState?
@@ -20,6 +23,7 @@ final class MetalShadowPass {
         self.device = device
     }
 
+    @MainActor
     func configure(library: MTLLibrary) throws {
         pipeline = try MetalPipelineFactory.makeShadowPipelineState(device: device, library: library)
         depthState = MetalPipelineFactory.makeDepthState(device: device)
@@ -52,6 +56,7 @@ final class MetalShadowPass {
             ?? lights.firstIndex(where: { $0.type == .directional })
     }
 
+    @MainActor
     func makeFrame(from submission: SceneRenderSubmission, camera: CameraComponent) -> MetalShadowFrame {
         guard let lightIndex = Self.directionalShadowCasterIndex(in: submission.lights),
               let sceneBounds = shadowSceneBounds(from: submission.shadowItems)
@@ -171,6 +176,7 @@ final class MetalShadowPass {
         )
     }
 
+    @MainActor
     func render(
         submission: SceneRenderSubmission,
         shadowFrame: MetalShadowFrame,
@@ -285,6 +291,7 @@ final class MetalShadowPass {
         return Vector3(d.x, d.y, d.z)
     }
 
+    @MainActor
     private func drawShadowMesh(
         item: RenderItem,
         encoder: MTLRenderCommandEncoder,
@@ -348,6 +355,7 @@ final class MetalShadowPass {
         }
     }
 
+    @MainActor
     private func shadowSceneBounds(from items: [RenderItem]) -> AxisAlignedBoundingBox? {
         let points = items
             .filter(castsShadow)
@@ -364,6 +372,7 @@ final class MetalShadowPass {
         return AxisAlignedBoundingBox.enclosing(points: points)
     }
 
+    @MainActor
     private func castsShadow(_ item: RenderItem) -> Bool {
         if (item.material?.rasterTransmission ?? 0) > 0.001 {
             return false

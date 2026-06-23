@@ -5,8 +5,11 @@ import simd
 /// Cube shadow maps for shadow-casting point lights. For each light, the scene's normalized
 /// distance-from-light is rasterized into the 6 faces of one slice of an r32Float cube array; the
 /// forward pass samples it along the fragment→light direction (see `sample_point_shadow`).
-@MainActor
-final class MetalPointShadowPass {
+///
+/// Snapshot-backed rendering is nonisolated for the render worker migration. The pass mutates
+/// Metal resources and static-shadow cache state, so callers must serialize access through the
+/// renderer's render pipeline.
+final class MetalPointShadowPass: @unchecked Sendable {
     /// A resolved shadow-casting point light: where it is, which cube-array slice it owns, and a stable
     /// identity (its source node) used to detect when a slice still holds the same light's shadow.
     struct Light {
@@ -46,6 +49,7 @@ final class MetalPointShadowPass {
         self.cubeSize = cubeSize
     }
 
+    @MainActor
     func configure(library: MTLLibrary) throws {
         pipeline = try MetalPipelineFactory.makePointShadowPipelineState(device: device, library: library)
         depthState = MetalPipelineFactory.makeDepthState(device: device)
@@ -74,6 +78,7 @@ final class MetalPointShadowPass {
         depthTexture = device.makeTexture(descriptor: depth)
     }
 
+    @MainActor
     func render(
         submission: SceneRenderSubmission,
         lights: [Light],
@@ -255,6 +260,7 @@ final class MetalPointShadowPass {
         ])
     }
 
+    @MainActor
     private func castsShadow(_ item: RenderItem) -> Bool {
         if (item.material?.rasterTransmission ?? 0) > 0.001 {
             return false
@@ -291,6 +297,7 @@ final class MetalPointShadowPass {
         }
     }
 
+    @MainActor
     private func drawMesh(
         item: RenderItem,
         encoder: MTLRenderCommandEncoder,
