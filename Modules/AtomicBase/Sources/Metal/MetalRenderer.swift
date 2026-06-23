@@ -587,6 +587,27 @@ public final class MetalRenderer: @MainActor Renderer {
         }
     }
 
+    private func prepareSelectionWireSnapshotResources(
+        settings: RendererObjectOutlineSettings?,
+        submission: SceneRenderSubmission,
+        snapshot: RenderFrameSnapshot
+    ) {
+        guard let settings,
+              settings.isEnabled,
+              !settings.targetIDs.isEmpty,
+              let edgeStyle = settings.edgeStyle,
+              edgeStyle.isEnabled,
+              !submission.renderItems.isEmpty,
+              !snapshot.visibleItems.isEmpty else {
+            return
+        }
+
+        for (item, snapshotItem) in zip(submission.renderItems, snapshot.visibleItems) {
+            guard settings.targetIDs.contains(snapshotItem.objectID) else { continue }
+            selectionWirePass.prepareBuffers(for: item.mesh, edgeStyle: edgeStyle)
+        }
+    }
+
     public func render(scene: Scene) {
         render(scene: scene, cameraOverride: nil)
     }
@@ -1485,9 +1506,14 @@ public final class MetalRenderer: @MainActor Renderer {
             stats: &stats
         )
 
-        selectionWirePass.render(
+        prepareSelectionWireSnapshotResources(
             settings: snapshot.settings.objectOutlines,
             submission: submission,
+            snapshot: snapshot
+        )
+        selectionWirePass.render(
+            settings: snapshot.settings.objectOutlines,
+            snapshot: snapshot,
             frameUniforms: frameUniforms,
             drawableTexture: drawableTexture,
             depthTexture: depthTexture,
@@ -1725,6 +1751,11 @@ public final class MetalRenderer: @MainActor Renderer {
                 stats: &stats
             )
         }
+        prepareSelectionWireSnapshotResources(
+            settings: objectOutlines,
+            submission: submission,
+            snapshot: rasterChromeSnapshot
+        )
         selectionOutlinePass.render(
             settings: objectOutlines,
             snapshot: rasterChromeSnapshot,
@@ -1739,7 +1770,7 @@ public final class MetalRenderer: @MainActor Renderer {
 
         selectionWirePass.render(
             settings: objectOutlines,
-            submission: submission,
+            snapshot: rasterChromeSnapshot,
             frameUniforms: chromeFrameUniforms,
             drawableTexture: drawable.texture,
             depthTexture: previewDepthTexture,

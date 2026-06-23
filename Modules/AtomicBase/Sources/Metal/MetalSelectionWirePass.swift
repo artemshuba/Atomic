@@ -87,9 +87,13 @@ final class MetalSelectionWirePass {
         bufferCache = bufferCache.filter { activeMeshIDs.contains($0.key.meshID) }
     }
 
+    func prepareBuffers(for mesh: Mesh, edgeStyle: RendererObjectEdgeStyle) {
+        _ = featureEdgeBuffers(for: mesh, edgeStyle: edgeStyle)
+    }
+
     func render(
         settings: RendererObjectOutlineSettings?,
-        submission: SceneRenderSubmission,
+        snapshot: RenderFrameSnapshot,
         frameUniforms: GPUFrameUniforms,
         drawableTexture: MTLTexture,
         depthTexture: MTLTexture?,
@@ -108,8 +112,8 @@ final class MetalSelectionWirePass {
             return
         }
 
-        let wireItems = submission.renderItems.filter { item in
-            settings.targetIDs.contains(RendererObjectID(node: item.node))
+        let wireItems = snapshot.visibleItems.filter { item in
+            settings.targetIDs.contains(item.objectID)
         }
         guard !wireItems.isEmpty else { return }
 
@@ -172,11 +176,11 @@ final class MetalSelectionWirePass {
     }
 
     private func drawWireMesh(
-        item: RenderItem,
+        item: RasterRenderItemSnapshot,
         edgeStyle: RendererObjectEdgeStyle,
         encoder: MTLRenderCommandEncoder
     ) {
-        guard let buffers = featureEdgeBuffers(for: item.mesh, edgeStyle: edgeStyle) else { return }
+        guard let buffers = cachedFeatureEdgeBuffers(for: item.mesh, edgeStyle: edgeStyle) else { return }
 
         var drawUniforms = GPUDrawUniforms(
             model: item.worldMatrix.metalSIMD,
@@ -185,6 +189,17 @@ final class MetalSelectionWirePass {
         encoder.setVertexBuffer(buffers.vertexBuffer, offset: 0, index: 0)
         encoder.setVertexBytes(&drawUniforms, length: MemoryLayout<GPUDrawUniforms>.stride, index: 2)
         encoder.drawPrimitives(type: .line, vertexStart: 0, vertexCount: buffers.vertexCount)
+    }
+
+    private func cachedFeatureEdgeBuffers(
+        for key: RenderMeshResourceKey,
+        edgeStyle: RendererObjectEdgeStyle
+    ) -> WireBuffers? {
+        let cacheKey = WireCacheKey(meshID: key.meshID, featureAngleDegrees: edgeStyle.featureAngleDegrees)
+        guard let cached = bufferCache[cacheKey], cached.contentVersion == key.contentVersion else {
+            return nil
+        }
+        return cached
     }
 
     private func featureEdgeBuffers(

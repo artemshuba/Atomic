@@ -543,7 +543,8 @@ final class RendererStatsTests: XCTestCase {
 
         let chromeStage = source[chromeStart.lowerBound..<previewStart.lowerBound]
         XCTAssertTrue(chromeStage.contains("selectionOutlinePass.render(\n            settings: snapshot.settings.objectOutlines,\n            snapshot: snapshot,"))
-        XCTAssertTrue(chromeStage.contains("selectionWirePass.render(\n            settings: snapshot.settings.objectOutlines,\n            submission: submission,"))
+        XCTAssertTrue(chromeStage.contains("prepareSelectionWireSnapshotResources(\n            settings: snapshot.settings.objectOutlines,"))
+        XCTAssertTrue(chromeStage.contains("selectionWirePass.render(\n            settings: snapshot.settings.objectOutlines,\n            snapshot: snapshot,"))
         XCTAssertTrue(chromeStage.contains("settings: snapshot.settings.objectOutlines"))
         XCTAssertTrue(chromeStage.contains("settings: snapshot.settings.viewportOverlays"))
         XCTAssertFalse(chromeStage.contains("settings: objectOutlines"))
