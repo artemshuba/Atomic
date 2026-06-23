@@ -75,6 +75,29 @@ final class SceneRuntimeAssetLoadingTests: XCTestCase {
         XCTAssertEqual(scene.root.children.filter { $0.getComponent(MeshComponent.self) != nil }.count, 1)
     }
 
+    func testSceneBuildProductLoadingReportsProgressPhases() async throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let sceneURL = directory.appendingPathComponent("progress.ascene")
+        try Data(Self.sceneJSON.utf8).write(to: sceneURL)
+
+        let renderer = try XCTUnwrap(RuntimeAssetLoadingStubRenderer())
+        let resources = AssetRegistry(loaders: [AtomicSceneAssetLoader()])
+        let runtime = try SceneRuntime(renderer: renderer, resources: resources)
+        var progress: [SceneBuildProgress] = []
+
+        _ = try await runtime.loadAndSetScene(at: sceneURL, progress: { update in
+            progress.append(update)
+        })
+
+        XCTAssertEqual(progress.map(\.phase), [.queued, .reading, .readyToCommit, .committing, .completed])
+        let ready = try XCTUnwrap(progress.first { $0.phase == .readyToCommit })
+        XCTAssertEqual(ready.fractionCompleted, 1)
+        XCTAssertEqual(ready.completedUnitCount, 3)
+        XCTAssertEqual(ready.totalUnitCount, 3)
+    }
+
     private static let sceneJSON = """
     {
       "version": 1,

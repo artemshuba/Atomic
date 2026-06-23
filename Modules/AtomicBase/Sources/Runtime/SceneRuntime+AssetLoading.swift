@@ -1,6 +1,7 @@
 import Foundation
 
 public typealias LoadedSceneConfigurator = @MainActor (_ scene: Scene, _ asset: SceneAsset) throws -> Void
+public typealias SceneBuildProgressHandler = @MainActor (_ progress: SceneBuildProgress) -> Void
 
 public extension SceneRuntime {
     func loadAsset(_ request: AssetLoadRequest) async throws -> LoadedAsset {
@@ -51,9 +52,23 @@ public extension SceneRuntime {
     /// the main actor with ``Scene/commitSceneBuildProduct(_:parent:)`` or ``makeScene(from:configure:)``.
     func loadSceneBuildProduct(
         at url: URL,
-        cachePolicy: AssetCachePolicy = .useCached
+        cachePolicy: AssetCachePolicy = .useCached,
+        progress: SceneBuildProgressHandler? = nil
     ) async throws -> SceneBuildProduct {
+        progress?(SceneBuildProgress(phase: .queued, message: "Queued scene load"))
+        progress?(SceneBuildProgress(phase: .reading, message: url.lastPathComponent))
         let sceneAsset = try await loadSceneAsset(at: url, cachePolicy: cachePolicy)
+        let totalUnits = sceneAsset.nodeCountIncludingDescendants
+            + sceneAsset.meshes.count
+            + sceneAsset.materialReferenceCount
+            + sceneAsset.lights.count
+            + sceneAsset.cameras.count
+        progress?(SceneBuildProgress(
+            phase: .readyToCommit,
+            completedUnitCount: totalUnits,
+            totalUnitCount: totalUnits,
+            message: "Scene build product ready"
+        ))
         return SceneBuildProduct(sceneAsset: sceneAsset, sourceURL: url)
     }
 
@@ -74,9 +89,11 @@ public extension SceneRuntime {
     func loadScene(
         at url: URL,
         cachePolicy: AssetCachePolicy = .useCached,
-        configure: LoadedSceneConfigurator? = nil
+        configure: LoadedSceneConfigurator? = nil,
+        progress: SceneBuildProgressHandler? = nil
     ) async throws -> Scene {
-        let product = try await loadSceneBuildProduct(at: url, cachePolicy: cachePolicy)
+        let product = try await loadSceneBuildProduct(at: url, cachePolicy: cachePolicy, progress: progress)
+        progress?(SceneBuildProgress(phase: .committing, message: "Committing scene"))
         return try makeScene(from: product, configure: configure)
     }
 
@@ -84,10 +101,12 @@ public extension SceneRuntime {
     func loadAndSetScene(
         at url: URL,
         cachePolicy: AssetCachePolicy = .useCached,
-        configure: LoadedSceneConfigurator? = nil
+        configure: LoadedSceneConfigurator? = nil,
+        progress: SceneBuildProgressHandler? = nil
     ) async throws -> Scene {
-        let scene = try await loadScene(at: url, cachePolicy: cachePolicy, configure: configure)
+        let scene = try await loadScene(at: url, cachePolicy: cachePolicy, configure: configure, progress: progress)
         setScene(scene)
+        progress?(SceneBuildProgress(phase: .completed, message: "Scene loaded"))
         return scene
     }
 
@@ -111,5 +130,27 @@ public extension SceneRuntime {
             throw AssetRegistryError.loadedUnexpectedKind(expected: .texture, actual: asset.kind)
         }
         return reference
+    }
+}
+
+private extension SceneAsset {
+    var nodeCountIncludingDescendants: Int {
+        nodes.reduce(0) { $0 + $1.countIncludingDescendants }
+    }
+
+    var materialReferenceCount: Int {
+        meshes.reduce(0) { $0 + ($1.material == nil ? 0 : 1) }
+            + nodes.reduce(0) { $0 + $1.materialReferenceCountIncludingDescendants }
+    }
+}
+
+private extension SceneNodeAsset {
+    var countIncludingDescendants: Int {
+        1 + children.reduce(0) { $0 + $1.countIncludingDescendants }
+    }
+
+    var materialReferenceCountIncludingDescendants: Int {
+        (material == nil ? 0 : 1)
+            + children.reduce(0) { $0 + $1.materialReferenceCountIncludingDescendants }
     }
 }
