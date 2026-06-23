@@ -85,6 +85,40 @@ public final class AtomicSceneAssetLoader: AssetLoader {
     }
 }
 
+/// Background-safe loader for self-contained `.ascene` / `.hscene` scene documents.
+///
+/// This loader is intentionally value-first: it decodes inline scene descriptors and built-in
+/// procedural primitive meshes into ``SceneBuildProduct`` without touching ``AssetRegistry``,
+/// ``Renderer``, or live scene graph state. Scene files that depend on external mesh/material assets
+/// should continue using ``AtomicSceneAssetLoader`` until those dependencies have value-first loaders.
+public final class AtomicSceneBuildProductLoader: SceneBuildProductLoader, @unchecked Sendable {
+    public let supportedFileExtensions: Set<String>
+
+    public init(supportedFileExtensions: Set<String> = ["ascene", "hscene"]) {
+        self.supportedFileExtensions = supportedFileExtensions
+    }
+
+    public func loadSceneBuildProduct(
+        _ request: SceneBuildProductLoadRequest,
+        reporter: SceneBuildProgressReporter
+    ) async throws -> SceneBuildProduct {
+        reporter.report(SceneBuildProgress(phase: .reading, message: request.url.lastPathComponent))
+        let data = try Data(contentsOf: request.url)
+        reporter.report(SceneBuildProgress(phase: .decoding, message: request.url.lastPathComponent))
+        let file = try JSONDecoder().decode(SceneAssetFile.self, from: data)
+        try file.validateVersion()
+        let baseURL = request.url.deletingLastPathComponent()
+        let sceneAsset = try file.makeSelfContainedSceneAsset(baseURL: baseURL)
+        reporter.report(SceneBuildProgress(
+            phase: .readyToCommit,
+            completedUnitCount: sceneAsset.buildUnitCount,
+            totalUnitCount: sceneAsset.buildUnitCount,
+            message: "Scene build product ready"
+        ))
+        return SceneBuildProduct(sceneAsset: sceneAsset, sourceURL: request.url)
+    }
+}
+
 /// Reference-type accumulator so nested async builders can record non-fatal
 /// load issues without threading `inout` state across `await` boundaries.
 @MainActor
@@ -129,6 +163,52 @@ private struct SceneAssetFile: Decodable {
         guard version == Self.currentVersion else {
             throw AtomicSceneAssetLoaderError.unsupportedSceneVersion(path: "version", version: version)
         }
+    }
+
+    func makeSelfContainedSceneAsset(baseURL: URL) throws -> SceneAsset {
+        let environment = try environment.makeEnvironment(path: "environment")
+        let cameras = try cameras.enumerated().map { index, camera in
+            try camera.makeCamera(path: "cameras[\(index)]")
+        }
+        let lights = try lights.enumerated().map { index, light in
+            try light.makeLight(path: "lights[\(index)]")
+        }
+        var issues: [SceneAssetIssue] = []
+        var proceduralCache: [ProceduralMeshSource: MeshAsset] = [:]
+
+        var sceneMeshes: [SceneMeshAsset] = []
+        sceneMeshes.reserveCapacity(meshes.count)
+        for (index, entry) in meshes.enumerated() {
+            if let mesh = try entry.makeSelfContainedMesh(
+                path: "meshes[\(index)]",
+                baseURL: baseURL,
+                proceduralCache: &proceduralCache,
+                issues: &issues
+            ) {
+                sceneMeshes.append(mesh)
+            }
+        }
+
+        var sceneNodes: [SceneNodeAsset] = []
+        sceneNodes.reserveCapacity(nodes.count)
+        for (index, entry) in nodes.enumerated() {
+            let node = try entry.makeSelfContainedNode(
+                path: "nodes[\(index)]",
+                baseURL: baseURL,
+                proceduralCache: &proceduralCache,
+                issues: &issues
+            )
+            sceneNodes.append(node)
+        }
+
+        return SceneAsset(
+            environment: environment,
+            cameras: cameras,
+            lights: lights,
+            meshes: sceneMeshes,
+            nodes: sceneNodes,
+            issues: issues
+        )
     }
 }
 
@@ -449,6 +529,76 @@ private struct SceneMeshFile: Decodable {
             throw AtomicSceneAssetLoaderError.invalidMeshSource(path: path, name: name)
         }
     }
+
+    func makeSelfContainedMesh(
+        path: String,
+        baseURL: URL,
+        proceduralCache: inout [ProceduralMeshSource: MeshAsset],
+        issues: inout [SceneAssetIssue]
+    ) throws -> SceneMeshAsset? {
+        guard let meshAsset = try makeSelfContainedMeshAsset(
+            path: path,
+            proceduralCache: &proceduralCache,
+            issues: &issues
+        ) else {
+            return nil
+        }
+        let materialAsset = try material?.makeInlineMaterial(
+            baseURL: baseURL,
+            path: "\(path).material",
+            ownerName: name,
+            issues: &issues
+        )
+
+        return try SceneMeshAsset(
+            name: name ?? defaultName,
+            mesh: meshAsset,
+            material: materialAsset,
+            position: position?.makeVector(path: "\(path).position") ?? .zero,
+            rotation: rotation?.makeVector(path: "\(path).rotation") ?? .zero,
+            scale: scale?.makeVector(path: "\(path).scale") ?? Vector3(1, 1, 1)
+        )
+    }
+
+    private func makeSelfContainedMeshAsset(
+        path: String,
+        proceduralCache: inout [ProceduralMeshSource: MeshAsset],
+        issues: inout [SceneAssetIssue]
+    ) throws -> MeshAsset? {
+        guard primitive == nil || procedural == nil else {
+            throw AtomicSceneAssetLoaderError.invalidMeshSource(path: path, name: name)
+        }
+
+        switch (mesh, proceduralSource) {
+        case (.some(let mesh), .none):
+            issues.append(SceneAssetIssue(
+                kind: .missingMeshFile,
+                path: "\(path).mesh",
+                ownerName: name,
+                referencedPath: mesh,
+                underlyingErrorDescription: "External mesh references require AssetRegistry-backed loading"
+            ))
+            return nil
+        case (.none, .some(let procedural)):
+            let source = procedural.source
+            if let cached = proceduralCache[source] {
+                return cached
+            }
+            do {
+                let meshAsset = try makeBuiltInSelfContainedMeshAsset(from: source)
+                proceduralCache[source] = meshAsset
+                return meshAsset
+            } catch ProceduralMeshGeneratorError.unsupportedType(let type) {
+                throw AtomicSceneAssetLoaderError.unsupportedProceduralType(
+                    path: "\(path).\(procedural.field).type",
+                    type: type,
+                    name: name
+                )
+            }
+        case (.some, .some), (.none, .none):
+            throw AtomicSceneAssetLoaderError.invalidMeshSource(path: path, name: name)
+        }
+    }
 }
 
 private struct SceneNodeFile: Decodable {
@@ -610,6 +760,92 @@ private struct SceneNodeFile: Decodable {
             return nil
         }
     }
+
+    func makeSelfContainedNode(
+        path: String,
+        baseURL: URL,
+        proceduralCache: inout [ProceduralMeshSource: MeshAsset],
+        issues: inout [SceneAssetIssue]
+    ) throws -> SceneNodeAsset {
+        let meshAsset = try makeSelfContainedOptionalMeshAsset(
+            path: path,
+            proceduralCache: &proceduralCache,
+            issues: &issues
+        )
+
+        var childNodes: [SceneNodeAsset] = []
+        childNodes.reserveCapacity(children?.count ?? 0)
+        for (index, child) in (children ?? []).enumerated() {
+            childNodes.append(try child.makeSelfContainedNode(
+                path: "\(path).children[\(index)]",
+                baseURL: baseURL,
+                proceduralCache: &proceduralCache,
+                issues: &issues
+            ))
+        }
+        let materialAsset = try meshAsset == nil ? nil : material?.makeInlineMaterial(
+            baseURL: baseURL,
+            path: "\(path).material",
+            ownerName: name,
+            issues: &issues
+        )
+
+        return try SceneNodeAsset(
+            name: name ?? defaultName,
+            isVisible: visible ?? true,
+            isSelectable: selectable ?? true,
+            position: position?.makeVector(path: "\(path).position") ?? .zero,
+            rotation: rotation?.makeVector(path: "\(path).rotation") ?? .zero,
+            scale: scale?.makeVector(path: "\(path).scale") ?? Vector3(1, 1, 1),
+            mesh: meshAsset,
+            material: materialAsset,
+            camera: camera?.makeCamera(path: "\(path).camera"),
+            light: light?.makeLight(path: "\(path).light", name: name),
+            children: childNodes
+        )
+    }
+
+    private func makeSelfContainedOptionalMeshAsset(
+        path: String,
+        proceduralCache: inout [ProceduralMeshSource: MeshAsset],
+        issues: inout [SceneAssetIssue]
+    ) throws -> MeshAsset? {
+        guard primitive == nil || procedural == nil else {
+            throw AtomicSceneAssetLoaderError.invalidMeshSource(path: path, name: name)
+        }
+
+        switch (mesh, proceduralSource) {
+        case (.some(let mesh), .none):
+            issues.append(SceneAssetIssue(
+                kind: .missingMeshFile,
+                path: "\(path).mesh",
+                ownerName: name,
+                referencedPath: mesh,
+                underlyingErrorDescription: "External mesh references require AssetRegistry-backed loading"
+            ))
+            return nil
+        case (.none, .some(let procedural)):
+            let source = procedural.source
+            if let cached = proceduralCache[source] {
+                return cached
+            }
+            do {
+                let meshAsset = try makeBuiltInSelfContainedMeshAsset(from: source)
+                proceduralCache[source] = meshAsset
+                return meshAsset
+            } catch ProceduralMeshGeneratorError.unsupportedType(let type) {
+                throw AtomicSceneAssetLoaderError.unsupportedProceduralType(
+                    path: "\(path).\(procedural.field).type",
+                    type: type,
+                    name: name
+                )
+            }
+        case (.some, .some):
+            throw AtomicSceneAssetLoaderError.invalidMeshSource(path: path, name: name)
+        case (.none, .none):
+            return nil
+        }
+    }
 }
 
 private struct SceneNodeCameraFile: Decodable {
@@ -752,6 +988,46 @@ private struct SceneMaterialFile: Decodable {
             }
         }
 
+        return try makeInlineMaterial(
+            baseURL: baseURL,
+            path: path,
+            ownerName: ownerName
+        )
+    }
+
+    func makeInlineMaterial(
+        baseURL: URL,
+        path: String,
+        ownerName: String?,
+        issues: inout [SceneAssetIssue]
+    ) throws -> MaterialAsset {
+        if let asset {
+            issues.append(SceneAssetIssue(
+                kind: .missingMaterialAsset,
+                path: "\(path).asset",
+                ownerName: ownerName,
+                referencedPath: asset,
+                underlyingErrorDescription: "External material references require AssetRegistry-backed loading"
+            ))
+            return .basic(BasicMaterialDescriptor(
+                color: Vector3(1, 0, 1),
+                colorEncoding: .linear,
+                roughness: 0.9
+            ))
+        }
+
+        return try makeInlineMaterial(
+            baseURL: baseURL,
+            path: path,
+            ownerName: ownerName
+        )
+    }
+
+    private func makeInlineMaterial(
+        baseURL: URL,
+        path: String,
+        ownerName: String?
+    ) throws -> MaterialAsset {
         let materialCullMode = try makeCullMode(path: "\(path).cullMode", ownerName: ownerName)
 
         switch type ?? "basic" {
@@ -859,6 +1135,55 @@ private struct SceneMaterialFile: Decodable {
             colorEncoding: colorEncoding
         )
     }
+}
+
+private extension SceneAsset {
+    var buildUnitCount: Int {
+        nodeCountIncludingDescendants
+            + meshes.count
+            + lights.count
+            + cameras.count
+    }
+
+    var nodeCountIncludingDescendants: Int {
+        nodes.reduce(0) { $0 + $1.countIncludingDescendants }
+    }
+}
+
+private extension SceneNodeAsset {
+    var countIncludingDescendants: Int {
+        1 + children.reduce(0) { $0 + $1.countIncludingDescendants }
+    }
+}
+
+private func makeBuiltInSelfContainedMeshAsset(from source: ProceduralMeshSource) throws -> MeshAsset {
+    let parameters = try source.decodeParameters(as: SelfContainedPrimitiveParameters.self)
+
+    switch source.type {
+    case "cube":
+        return MeshAsset(mesh: Primitives.cube(size: parameters.size ?? 1))
+    case "quad":
+        return MeshAsset(mesh: Primitives.quad(size: parameters.size ?? 1))
+    case "plane":
+        return MeshAsset(
+            mesh: Primitives.plane(
+                width: parameters.width ?? parameters.size ?? 1,
+                depth: parameters.depth ?? parameters.size ?? 1,
+                segmentsX: parameters.segmentsX ?? 1,
+                segmentsZ: parameters.segmentsZ ?? 1
+            )
+        )
+    default:
+        throw ProceduralMeshGeneratorError.unsupportedType(source.type)
+    }
+}
+
+private struct SelfContainedPrimitiveParameters: Decodable {
+    var size: Float?
+    var width: Float?
+    var depth: Float?
+    var segmentsX: Int?
+    var segmentsZ: Int?
 }
 
 private struct SceneMaterialTextureFactorsFile: Decodable {
