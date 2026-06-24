@@ -604,7 +604,8 @@ final class RendererStatsTests: XCTestCase {
 
         XCTAssertTrue(source.contains("allowsAsyncWorkerSubmission: true"))
         XCTAssertTrue(source.contains("if renderWorker.hasAsyncFrameInFlight"))
-        XCTAssertTrue(source.contains("guard !allowsAsyncWorkerSubmission || !renderWorker.hasAsyncFrameInFlight else"))
+        XCTAssertTrue(source.contains("let usesAsyncWorkerSubmission = allowsAsyncWorkerSubmission && usesAsyncRenderWorker"))
+        XCTAssertTrue(source.contains("guard !usesAsyncWorkerSubmission || !renderWorker.hasAsyncFrameInFlight else"))
         XCTAssertTrue(source.contains("renderWorker.submitFrameIfIdle("))
         XCTAssertTrue(source.contains("finishesAsynchronously = true"))
         XCTAssertTrue(source.contains("finalizeFrameStats(&frameStats, previousStats: previousStats, frameStart: frameStart)"))
@@ -618,6 +619,7 @@ final class RendererStatsTests: XCTestCase {
 
         let renderer = try MetalRenderer()
 
+        XCTAssertTrue(renderer.usesAsyncRenderWorker)
         XCTAssertTrue(renderer.useSpatialIndex)
         XCTAssertTrue(renderer.buildsHiZPyramid)
         XCTAssertTrue(renderer.usesHiZVisibilityCulling)

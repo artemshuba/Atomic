@@ -1061,6 +1061,9 @@ public protocol Renderer: AnyObject {
     /// backend instead of the classic inline sequence. A default (off, no-op) is provided, so only
     /// backends that implement a graph path need to override it.
     var useRenderGraph: Bool { get set }
+    /// Encode live raster frames through an off-main worker when the host uses the completion-based
+    /// render entry point. A default (off, no-op) is provided, so synchronous renderers ignore it.
+    var usesAsyncRenderWorker: Bool { get set }
     /// Build per-tile forward light lists on the GPU (compute) instead of on the CPU. A default
     /// (off, no-op) is provided, so only backends with a GPU path need to override.
     var useGPULightTiling: Bool { get set }
@@ -1125,6 +1128,12 @@ public extension Renderer {
     /// Default: no graph backend. Backends that implement one (e.g. `MetalRenderer`) override this
     /// with a stored property.
     var useRenderGraph: Bool {
+        get { false }
+        set { }
+    }
+
+    /// Default: no async render worker.
+    var usesAsyncRenderWorker: Bool {
         get { false }
         set { }
     }

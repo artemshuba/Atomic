@@ -117,6 +117,11 @@ public final class MetalRenderer: @MainActor Renderer {
     /// of each other (validated by A/B profiling); the classic path is retained as an escape hatch and
     /// is slated for removal after a soak release. Realistic-preview is unaffected by this flag.
     public var useRenderGraph = true
+    /// Encode live raster frames on the render worker when the host uses the completion-based render
+    /// entry point (e.g. `SceneRuntime`/`RenderLoop`). Direct `render(scene:)` calls remain
+    /// synchronous for source-compatible host behavior. Enabled by default; disable as an escape hatch
+    /// while validating off-main rendering on a host app.
+    public var usesAsyncRenderWorker = true
     /// Build the forward per-tile light lists on the GPU (compute) — the default — instead of on the
     /// CPU; set false to fall back to CPU tiling. Validated visually identical to the CPU path with a
     /// large CPU saving on many-light scenes (e.g. ~21 ms → ~8 ms CPU, 40 → 60 fps at 59 lights).
@@ -652,6 +657,7 @@ public final class MetalRenderer: @MainActor Renderer {
         allowsAsyncWorkerSubmission: Bool,
         completion: @MainActor @escaping () -> Void
     ) {
+        let usesAsyncWorkerSubmission = allowsAsyncWorkerSubmission && usesAsyncRenderWorker
         let frameStart = CACurrentMediaTime()
         let previousStats = stats
         let framesPerSecond = frameTiming.measuredFramesPerSecond(
@@ -683,7 +689,7 @@ public final class MetalRenderer: @MainActor Renderer {
             return
         }
 
-        guard !allowsAsyncWorkerSubmission || !renderWorker.hasAsyncFrameInFlight else {
+        guard !usesAsyncWorkerSubmission || !renderWorker.hasAsyncFrameInFlight else {
             frameStats.frameStatus = .skippedRendererNotReady
             return
         }
@@ -1252,7 +1258,7 @@ public final class MetalRenderer: @MainActor Renderer {
                     cmd.commit()
                 }
 
-                if allowsAsyncWorkerSubmission {
+                if usesAsyncWorkerSubmission {
                     let didSchedule = renderWorker.submitFrameIfIdle(
                         for: framePlan,
                         {
@@ -1454,7 +1460,7 @@ public final class MetalRenderer: @MainActor Renderer {
             cmd.commit()
         }
 
-        if allowsAsyncWorkerSubmission {
+        if usesAsyncWorkerSubmission {
             let didSchedule = renderWorker.submitFrameIfIdle(
                 for: framePlan,
                 {
