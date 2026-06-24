@@ -505,8 +505,16 @@ final class RendererStatsTests: XCTestCase {
         XCTAssertTrue(source.contains("updateShadowDiagnostics(\n            snapshot: rasterFrameSnapshot"))
         XCTAssertTrue(source.contains("if shadowStage.needsShadowMeshes {\n            frameResourcePreparer.prepareShadowMeshes("))
 
+        XCTAssertFalse(source.contains("private var pointShadowSlices"))
+        XCTAssertFalse(source.contains("private var spotShadowSlices"))
+        XCTAssertFalse(source.contains("private var spotShadowNormalOffset"))
+        XCTAssertFalse(source.contains("resolvePointShadowLights("))
+        XCTAssertFalse(source.contains("resolveSpotShadowLights("))
+        XCTAssertFalse(source.contains("updateShadowDiagnostics(submission:"))
+        XCTAssertFalse(source.contains("shadowCasterGeneration(_ submission"))
+
         guard let shadowStart = source.range(
-            of: "private func encodeShadows(\n        submission: SceneRenderSubmission,\n        snapshot: RenderFrameSnapshot,"
+            of: "private func encodeShadows(\n        snapshot: RenderFrameSnapshot,"
         ),
               let chromeStart = source.range(
                 of: "/// Editor-chrome composition stage",
@@ -539,7 +547,7 @@ final class RendererStatsTests: XCTestCase {
         let source = try String(contentsOf: sourceURL, encoding: .utf8)
 
         guard let chromeStart = source.range(
-            of: "private func encodeEditorChrome(\n        submission: SceneRenderSubmission,\n        snapshot: RenderFrameSnapshot,"
+            of: "private func encodeEditorChrome(\n        snapshot: RenderFrameSnapshot,"
         ),
               let previewStart = source.range(
                 of: "private func renderFirstHitPreview(",

@@ -214,14 +214,6 @@ public final class MetalRenderer: @MainActor Renderer {
     private let shadowPass: MetalShadowPass
     private let pointShadowPass: MetalPointShadowPass
     private let spotShadowPass: MetalSpotShadowPass
-    /// Point-light shadow cube-array slice per submitted light (-1 = none); set each frame before
-    /// the forward pass so `gpuLight` can stamp the slice into the light's shadowData.
-    private var pointShadowSlices: [Int] = []
-    /// Spot-light shadow map slice per submitted light (-1 = none); same role as `pointShadowSlices`.
-    private var spotShadowSlices: [Int] = []
-    /// World-space normal offset for the spot shadow lookup (acne control), sized from the active
-    /// spots' resolution each frame and uploaded in `spotShadowParams.z`.
-    private var spotShadowNormalOffset: Float = 0
     /// Snapshot of the active shadow configuration, refreshed each rendered frame for host diagnostics.
     public private(set) var shadowDiagnostics = ShadowDiagnostics()
     private let selectionOutlinePass: MetalSelectionOutlinePass
@@ -578,7 +570,11 @@ public final class MetalRenderer: @MainActor Renderer {
         )
     }
 
-    private func forwardShadowBindings() -> MetalForwardRenderPass.ShadowBindings {
+    private func forwardShadowBindings(
+        pointShadowSlices: [Int] = [],
+        spotShadowSlices: [Int] = [],
+        spotShadowNormalOffset: Float = 0
+    ) -> MetalForwardRenderPass.ShadowBindings {
         MetalForwardRenderPass.ShadowBindings(
             directionalDepthTexture: shadowPass.depthTexture,
             pointShadowCubeArray: pointShadowPass.cubeArray,
@@ -592,14 +588,9 @@ public final class MetalRenderer: @MainActor Renderer {
     }
 
     private func forwardShadowBindings(for shadowStage: ShadowStagePlan) -> MetalForwardRenderPass.ShadowBindings {
-        MetalForwardRenderPass.ShadowBindings(
-            directionalDepthTexture: shadowPass.depthTexture,
-            pointShadowCubeArray: pointShadowPass.cubeArray,
+        forwardShadowBindings(
             pointShadowSlices: shadowStage.pointShadowSlices,
-            spotShadowDepthArray: spotShadowPass.depthArray,
             spotShadowSlices: shadowStage.spotShadowSlices,
-            spotShadowViewProjections: spotShadowPass.sliceViewProjections,
-            spotShadowTexelSize: spotShadowPass.texelSize,
             spotShadowNormalOffset: shadowStage.spotShadowNormalOffset
         )
     }
@@ -1000,7 +991,6 @@ public final class MetalRenderer: @MainActor Renderer {
             graph.addPass("shadows", writes: [shadowMapsResource]) { [self] in
                 guard pipelineFailure == nil else { return }
                 encodeShadows(
-                    submission: submission,
                     snapshot: rasterFrameSnapshot,
                     shadowFrame: shadowFrame,
                     shadowStage: shadowStage,
@@ -1222,7 +1212,6 @@ public final class MetalRenderer: @MainActor Renderer {
             graph.addPass("editorChrome", reads: [drawableResource], writes: [drawableResource]) { [self] in
                 guard pipelineFailure == nil else { return }
                 encodeEditorChrome(
-                    submission: submission,
                     snapshot: rasterFrameSnapshot,
                     frameUniforms: frameU,
                     viewProjectionMatrix: viewProjectionMatrix,
@@ -1325,7 +1314,6 @@ public final class MetalRenderer: @MainActor Renderer {
         var classicFailure: RendererFrameStatus?
         func encodeClassicFrame() {
             encodeShadows(
-                submission: submission,
                 snapshot: rasterFrameSnapshot,
                 shadowFrame: shadowFrame,
                 shadowStage: shadowStage,
@@ -1451,7 +1439,6 @@ public final class MetalRenderer: @MainActor Renderer {
             }
 
             encodeEditorChrome(
-                submission: submission,
                 snapshot: rasterFrameSnapshot,
                 frameUniforms: frameU,
                 viewProjectionMatrix: viewProjectionMatrix,
@@ -1580,7 +1567,6 @@ public final class MetalRenderer: @MainActor Renderer {
     /// reads. Writes the shadow-map textures owned by the shadow passes. Extracted as a discrete
     /// stage so both the classic orchestration and the render-graph path drive it as one unit.
     private func encodeShadows(
-        submission: SceneRenderSubmission,
         snapshot: RenderFrameSnapshot,
         shadowFrame: MetalShadowFrame,
         shadowStage: ShadowStagePlan,
@@ -1602,7 +1588,7 @@ public final class MetalRenderer: @MainActor Renderer {
             )
         }
 
-        // Point-light cube shadows (also sets pointShadowSlices for the forward pass).
+        // Point-light cube shadows. Slice bindings are carried by ShadowStagePlan, not renderer state.
         pointShadowPass.cacheStaticShadows = shadowStage.cacheStaticShadows
         pointShadowPass.render(snapshot: snapshot, lights: shadowStage.pointLights,
                                casterGeneration: shadowCasterGeneration(snapshot),
@@ -1617,34 +1603,10 @@ public final class MetalRenderer: @MainActor Renderer {
     /// Uses a cheap per-item FNV-1a fold of raw bit patterns rather than `Hasher` (whose per-`combine`
     /// SipHash cost over every caster's 16 matrix elements dominated the frame); the per-item hashes are
     /// summed so the result is independent of caster order. Comparison is within one run only.
-    private func shadowCasterGeneration(_ submission: SceneRenderSubmission) -> UInt64 {
+    private func shadowCasterGeneration(_ snapshot: RenderFrameSnapshot) -> UInt64 {
         let prime: UInt64 = 1099511628211
         // Fold a 4-component column straight from the SIMD storage. The Matrix4x4 subscript bounds-checks
         // and does index math per element, which dominated this loop over every caster's 16 elements.
-        func fold(_ hash: UInt64, _ column: SIMD4<Float>) -> UInt64 {
-            var value = hash
-            value = (value ^ UInt64(column.x.bitPattern)) &* prime
-            value = (value ^ UInt64(column.y.bitPattern)) &* prime
-            value = (value ^ UInt64(column.z.bitPattern)) &* prime
-            value = (value ^ UInt64(column.w.bitPattern)) &* prime
-            return value
-        }
-        var generation = UInt64(submission.shadowItems.count)
-        for item in submission.shadowItems {
-            var hash: UInt64 = 14695981039346656037
-            hash = (hash ^ UInt64(UInt(bitPattern: ObjectIdentifier(item.node).hashValue))) &* prime
-            let columns = item.worldMatrix.simdMatrix.columns
-            hash = fold(hash, columns.0)
-            hash = fold(hash, columns.1)
-            hash = fold(hash, columns.2)
-            hash = fold(hash, columns.3)
-            generation = generation &+ hash
-        }
-        return generation
-    }
-
-    private func shadowCasterGeneration(_ snapshot: RenderFrameSnapshot) -> UInt64 {
-        let prime: UInt64 = 1099511628211
         func fold(_ hash: UInt64, _ column: SIMD4<Float>) -> UInt64 {
             var value = hash
             value = (value ^ UInt64(column.x.bitPattern)) &* prime
@@ -1672,7 +1634,6 @@ public final class MetalRenderer: @MainActor Renderer {
     /// depth, writes the drawable. Extracted as a discrete stage so both the classic orchestration
     /// and the render-graph path can drive it as one unit.
     private func encodeEditorChrome(
-        submission: SceneRenderSubmission,
         snapshot: RenderFrameSnapshot,
         frameUniforms: GPUFrameUniforms,
         viewProjectionMatrix: Matrix4x4,
@@ -2073,57 +2034,43 @@ public final class MetalRenderer: @MainActor Renderer {
             // Rebuild or restore the IBL maps if the HDR environment changed (cheap no-op otherwise).
             prepareEnvironmentIBLIfNeeded()
 
-            // Spot-light shadows before the frame uniforms (their view-projections feed FrameUniforms).
-            let activeShadowSettings = rasterFrameSnapshot.settings.shadowSettings
-            let spotShadowLights = resolveSpotShadowLights(from: rasterFrameSnapshot, settings: activeShadowSettings)
-            let pointShadowLights = resolvePointShadowLights(from: rasterFrameSnapshot, settings: activeShadowSettings)
+            // Offscreen stills use the same snapshot shadow stage as the live path, but render point
+            // shadows fresh so exports never reuse the live viewport's cached shadow slices.
+            var shadowStage = makeShadowStagePlan(from: rasterFrameSnapshot, shadowFrame: shadowFrame)
+            shadowStage.cacheStaticShadows = false
             frameResourcePreparer.prepareVisibleMeshes(
                 submission: submission,
                 snapshot: rasterFrameSnapshot,
                 culledObjectIDs: nil,
                 stats: &stats
             )
-            if activeShadowSettings.isEnabled &&
-                (shadowFrame.isEnabled || !spotShadowLights.isEmpty || !pointShadowLights.isEmpty) {
+            if shadowStage.needsShadowMeshes {
                 frameResourcePreparer.prepareShadowMeshes(
                     submission: submission,
                     snapshot: rasterFrameSnapshot,
                     stats: &stats
                 )
             }
-            spotShadowPass.render(snapshot: rasterFrameSnapshot, lights: spotShadowLights,
-                                  commandBuffer: commandBuffer, resourceCache: resourceCache, stats: &stats)
 
-            if shadowFrame.isEnabled && activeShadowSettings.isEnabled {
-                shadowPass.render(
-                    snapshot: rasterFrameSnapshot,
-                    shadowFrame: shadowFrame,
-                    settings: activeShadowSettings,
-                    commandBuffer: commandBuffer,
-                    resourceCache: resourceCache,
-                    stats: &stats
-                )
-            }
-
-            // Point-light cube shadows (also sets pointShadowSlices for the forward pass). This
-            // offscreen path renders shadows fresh (no caching) so an exported still never reuses the
-            // live viewport's cached shadow slices.
             let savedPointShadowCache = pointShadowPass.cacheStaticShadows
-            pointShadowPass.cacheStaticShadows = false
             defer { pointShadowPass.cacheStaticShadows = savedPointShadowCache }
-            pointShadowPass.render(snapshot: rasterFrameSnapshot, lights: pointShadowLights,
-                                   casterGeneration: shadowCasterGeneration(rasterFrameSnapshot),
-                                   commandBuffer: commandBuffer, resourceCache: resourceCache, stats: &stats)
+            encodeShadows(
+                snapshot: rasterFrameSnapshot,
+                shadowFrame: shadowFrame,
+                shadowStage: shadowStage,
+                commandBuffer: commandBuffer,
+                stats: &stats
+            )
 
             updateShadowDiagnostics(
                 snapshot: rasterFrameSnapshot,
                 shadowFrame: shadowFrame,
-                pointLights: pointShadowLights,
-                spotLights: spotShadowLights,
-                shadowSettings: activeShadowSettings
+                pointLights: shadowStage.pointLights,
+                spotLights: shadowStage.spotLights,
+                shadowSettings: shadowStage.settings
             )
             let forwardEnvironment = forwardEnvironmentBindings()
-            let forwardShadows = forwardShadowBindings()
+            let forwardShadows = forwardShadowBindings(for: shadowStage)
             let forwardOptions = forwardRenderOptions(from: rasterFrameSnapshot.settings)
             var frameU = forwardPass.makeFrameUniforms(
                 snapshot: rasterFrameSnapshot,
@@ -2310,9 +2257,6 @@ public final class MetalRenderer: @MainActor Renderer {
         }
     }
 
-    /// Picks the shadow-casting point lights (capped at `MetalPointShadowPass.maxLights`), assigns
-    /// each a cube-array slice, and records the per-submitted-light slice map in `pointShadowSlices`
-    /// (-1 = no point shadow) so `gpuLight` can stamp it. Returns the lights for the cube pass.
     /// Submission indices of the lights of `type` that opt into shadows (`castsShadows`), capped at
     /// `limit` in submission order — the shared budget/eligibility rule for point and spot shadows.
     static func shadowCasterIndices(ofType type: LightType, in lights: [RenderLight], limit: Int) -> [Int] {
@@ -2322,103 +2266,6 @@ public final class MetalRenderer: @MainActor Renderer {
             indices.append(index)
         }
         return indices
-    }
-
-    private func resolvePointShadowLights(from submission: SceneRenderSubmission) -> [MetalPointShadowPass.Light] {
-        pointShadowSlices = [Int](repeating: -1, count: submission.lights.count)
-        guard shadowSettings.isEnabled else { return [] }
-
-        let casterIndices = Self.shadowCasterIndices(ofType: .point, in: submission.lights,
-                                                     limit: MetalPointShadowPass.maxLights)
-        return casterIndices.enumerated().map { slice, index in
-            pointShadowSlices[index] = slice
-            let light = submission.lights[index]
-            return MetalPointShadowPass.Light(position: light.position, range: light.range, slice: slice, id: light.nodeID)
-        }
-    }
-
-    private func resolvePointShadowLights(
-        from snapshot: RenderFrameSnapshot,
-        settings: RendererShadowSettings
-    ) -> [MetalPointShadowPass.Light] {
-        pointShadowSlices = [Int](repeating: -1, count: snapshot.lights.count)
-        guard settings.isEnabled else { return [] }
-
-        let casterIndices = Self.shadowCasterIndices(ofType: .point, in: snapshot.lights,
-                                                     limit: MetalPointShadowPass.maxLights)
-        return casterIndices.enumerated().map { slice, index in
-            pointShadowSlices[index] = slice
-            let light = snapshot.lights[index]
-            return MetalPointShadowPass.Light(position: light.position, range: light.range, slice: slice, id: light.nodeID)
-        }
-    }
-
-    /// Picks the shadow-casting spot lights (capped at `MetalSpotShadowPass.maxLights`), assigns each
-    /// a map slice, records the per-submitted-light slice map in `spotShadowSlices` (-1 = none) so
-    /// `gpuLight` can stamp it, and sizes the normal-offset bias from the active spots' resolution.
-    private func resolveSpotShadowLights(from submission: SceneRenderSubmission) -> [MetalSpotShadowPass.Light] {
-        spotShadowSlices = [Int](repeating: -1, count: submission.lights.count)
-        spotShadowNormalOffset = 0
-        guard shadowSettings.isEnabled else { return [] }
-
-        let casterIndices = Self.shadowCasterIndices(ofType: .spot, in: submission.lights,
-                                                     limit: MetalSpotShadowPass.maxLights)
-        var maxWorldPerTexel: Float = 0
-        let lights: [MetalSpotShadowPass.Light] = casterIndices.enumerated().map { slice, index in
-            spotShadowSlices[index] = slice
-            let light = submission.lights[index]
-            // World size of one shadow texel near the cone's far edge, for a resolution-aware normal offset.
-            let coneTangent = tan(min(max(light.outerConeAngle, 0.05), 1.39))
-            maxWorldPerTexel = max(maxWorldPerTexel, 2 * max(light.range, 0.001) * coneTangent * spotShadowPass.texelSize)
-            return MetalSpotShadowPass.Light(position: light.position, direction: light.direction,
-                                             range: light.range, outerConeAngle: light.outerConeAngle, slice: slice)
-        }
-        spotShadowNormalOffset = shadowSettings.normalBias * maxWorldPerTexel
-        return lights
-    }
-
-    private func resolveSpotShadowLights(
-        from snapshot: RenderFrameSnapshot,
-        settings: RendererShadowSettings
-    ) -> [MetalSpotShadowPass.Light] {
-        spotShadowSlices = [Int](repeating: -1, count: snapshot.lights.count)
-        spotShadowNormalOffset = 0
-        guard settings.isEnabled else { return [] }
-
-        let casterIndices = Self.shadowCasterIndices(ofType: .spot, in: snapshot.lights,
-                                                     limit: MetalSpotShadowPass.maxLights)
-        var maxWorldPerTexel: Float = 0
-        let lights: [MetalSpotShadowPass.Light] = casterIndices.enumerated().map { slice, index in
-            spotShadowSlices[index] = slice
-            let light = snapshot.lights[index]
-            let coneTangent = tan(min(max(light.outerConeAngle, 0.05), 1.39))
-            maxWorldPerTexel = max(maxWorldPerTexel, 2 * max(light.range, 0.001) * coneTangent * spotShadowPass.texelSize)
-            return MetalSpotShadowPass.Light(position: light.position, direction: light.direction,
-                                             range: light.range, outerConeAngle: light.outerConeAngle, slice: slice)
-        }
-        spotShadowNormalOffset = settings.normalBias * maxWorldPerTexel
-        return lights
-    }
-
-    private func updateShadowDiagnostics(submission: SceneRenderSubmission,
-                                         shadowFrame: MetalShadowFrame,
-                                         pointLights: [MetalPointShadowPass.Light],
-                                         spotLights: [MetalSpotShadowPass.Light]) {
-        let pointRequested = submission.lights.reduce(0) { $0 + ($1.type == .point && $1.castsShadows ? 1 : 0) }
-        let spotRequested = submission.lights.reduce(0) { $0 + ($1.type == .spot && $1.castsShadows ? 1 : 0) }
-        shadowDiagnostics = ShadowDiagnostics(
-            isEnabled: shadowSettings.isEnabled,
-            directionalShadowActive: shadowFrame.isEnabled && shadowSettings.isEnabled,
-            directionalCascadeCount: shadowSettings.cascadeCount,
-            directionalMapSize: shadowSettings.mapSize,
-            pointShadowActiveCount: pointLights.count,
-            pointShadowRequestedCount: pointRequested,
-            pointShadowCubeSize: pointShadowPass.cubeResolution,
-            spotShadowActiveCount: spotLights.count,
-            spotShadowRequestedCount: spotRequested,
-            spotShadowMapSize: spotShadowPass.mapResolution,
-            shadowCasterMeshCount: submission.shadowItems.count
-        )
     }
 
     private func updateShadowDiagnostics(
