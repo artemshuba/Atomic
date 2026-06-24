@@ -92,6 +92,33 @@ public struct RendererOverlayProjectedLine: Sendable, Equatable {
     }
 }
 
+/// A world-space quadrilateral projected onto the viewport and filled in screen space — used for
+/// planar gizmo handles that should stay visible over scene geometry.
+public struct RendererOverlayProjectedQuad: Sendable, Equatable {
+    public var p0: Vector3
+    public var p1: Vector3
+    public var p2: Vector3
+    public var p3: Vector3
+    public var color: Vector3
+    public var alpha: Float
+
+    public init(
+        p0: Vector3,
+        p1: Vector3,
+        p2: Vector3,
+        p3: Vector3,
+        color: Vector3,
+        alpha: Float = 1
+    ) {
+        self.p0 = p0
+        self.p1 = p1
+        self.p2 = p2
+        self.p3 = p3
+        self.color = color
+        self.alpha = max(0, min(alpha, 1))
+    }
+}
+
 /// A line between two world-space points, drawn in 3D (depth-tested or always-on-top per
 /// ``depthMode``) — used for world-space gizmos like light direction rays.
 public struct RendererOverlayLine3D: Sendable, Equatable {
@@ -117,12 +144,13 @@ public struct RendererOverlayLine3D: Sendable, Equatable {
 }
 
 /// The set of editor-helper overlays the renderer draws over the scene each frame: world lines,
-/// billboarded icons, screen-space lines, and projected (gizmo) lines. Hosts rebuild this per frame.
+/// billboarded icons, screen-space lines, and projected gizmo primitives. Hosts rebuild this per frame.
 public struct RendererViewportOverlaySettings: Sendable, Equatable {
     public var isEnabled: Bool
     public var lines3D: [RendererOverlayLine3D]
     public var icons: [RendererOverlayIcon]
     public var screenLines: [RendererOverlayScreenLine]
+    public var projectedQuads: [RendererOverlayProjectedQuad]
     public var projectedLines: [RendererOverlayProjectedLine]
     /// Monotonic revision the host bumps whenever `lines3D` changes, so the renderer can cache the
     /// built world-line geometry and reuse it without a per-frame content scan. `0` means "unknown /
@@ -134,6 +162,7 @@ public struct RendererViewportOverlaySettings: Sendable, Equatable {
         lines3D: [RendererOverlayLine3D] = [],
         icons: [RendererOverlayIcon] = [],
         screenLines: [RendererOverlayScreenLine] = [],
+        projectedQuads: [RendererOverlayProjectedQuad] = [],
         projectedLines: [RendererOverlayProjectedLine] = [],
         lines3DRevision: Int = 0
     ) {
@@ -141,6 +170,7 @@ public struct RendererViewportOverlaySettings: Sendable, Equatable {
         self.lines3D = lines3D
         self.icons = icons
         self.screenLines = screenLines
+        self.projectedQuads = projectedQuads
         self.projectedLines = projectedLines
         self.lines3DRevision = lines3DRevision
     }

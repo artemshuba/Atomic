@@ -51,7 +51,10 @@ public extension SceneRuntime {
     ) async throws -> Scene {
         let sceneAsset = try await loadSceneAsset(at: url, cachePolicy: cachePolicy)
         let scene = Scene()
-        scene.addSceneAsset(sceneAsset)
+        // Build incrementally with cooperative yields so a large scene doesn't freeze the main thread
+        // (Node/Scene are @MainActor, so the build stays on the main actor; yielding keeps the UI/
+        // loading spinner responsive). The asset decode above already ran off the main actor.
+        await scene.addSceneAssetYielding(sceneAsset)
         try configure?(scene, sceneAsset)
         return scene
     }

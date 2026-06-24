@@ -9,22 +9,25 @@ import SwiftUI
 
 @main
 struct AtomicEditor: App {
-    @State private var appState = AtomicEditorAppState()
-
     var body: some SwiftUI.Scene {
         Window("Welcome", id: AtomicEditorWindowID.welcome) {
-            AtomicEditorRootView(appState: appState)
+            AtomicEditorDocumentStartupWindow()
         }
         .windowStyle(.hiddenTitleBar)
         .windowResizability(.contentSize)
         .defaultLaunchBehavior(.presented)
+        .restorationBehavior(.disabled)
 
-        WindowGroup("AtomicEditor", id: AtomicEditorWindowID.workspace) {
-            AtomicEditorWorkspaceWindow(appState: appState)
+        DocumentGroup(allowCreating: true) { document in
+            AtomicProjectDocumentWorkspace(document: document)
+        } makeDocument: { configuration, context in
+            try await AtomicProjectDocument(
+                configuration: configuration,
+                context: context
+            )
         }
-        .defaultLaunchBehavior(.suppressed)
         .commands {
-            AtomicEditorCommands(appState: appState)
+            AtomicEditorDocumentCommands()
         }
     }
 }

@@ -86,6 +86,52 @@ public extension Scene {
         return nodes
     }
 
+    /// Same as ``addSceneAsset(_:parent:)`` but cooperatively yields to the main run loop every
+    /// `yieldEvery` top-level nodes. `Node`/`Scene` are `@MainActor`, so a large scene must still be
+    /// built on the main actor — yielding keeps the UI responsive (events + a loading spinner keep
+    /// running) instead of freezing while ~thousands of nodes are created. Output is identical.
+    @discardableResult
+    func addSceneAssetYielding(_ asset: SceneAsset, parent: Node? = nil, yieldEvery: Int = 64) async -> [Node] {
+        environment = asset.environment
+
+        let cameraNodes = asset.cameras.map { camera in
+            addCamera(
+                name: camera.name, position: camera.position, lookAt: camera.lookAt,
+                rotation: camera.rotation, fov: camera.fov, near: camera.near, far: camera.far)
+        }
+        if let activeIndex = asset.cameras.firstIndex(where: { $0.isActive }) {
+            activeCamera = cameraNodes[activeIndex]
+        } else if activeCamera == nil {
+            activeCamera = cameraNodes.first
+        }
+
+        for light in asset.lights {
+            addLight(
+                name: light.name, type: light.type, color: light.color, intensity: light.intensity,
+                range: light.range, sourceRadius: light.sourceRadius, castsShadows: light.castsShadows,
+                innerConeAngle: light.innerConeAngle, outerConeAngle: light.outerConeAngle,
+                position: light.position, rotation: light.rotation, parent: parent)
+        }
+
+        let step = max(1, yieldEvery)
+        var nodes: [Node] = []
+        nodes.reserveCapacity(asset.meshes.count + asset.nodes.count)
+        var built = 0
+        for entry in asset.meshes {
+            nodes.append(addMesh(
+                name: entry.name, meshAsset: entry.mesh, material: entry.material,
+                position: entry.position, rotation: entry.rotation, scale: entry.scale, parent: parent))
+            built += 1
+            if built % step == 0 { await Task.yield() }
+        }
+        for entry in asset.nodes {
+            nodes.append(addSceneNode(entry, parent: parent))
+            built += 1
+            if built % step == 0 { await Task.yield() }
+        }
+        return nodes
+    }
+
     @discardableResult
     private func addSceneNode(_ asset: SceneNodeAsset, parent: Node?) -> Node {
         let node = addNode(
