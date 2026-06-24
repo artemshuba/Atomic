@@ -22,6 +22,11 @@ public class Scene {
     public var environment: SceneEnvironment
     /// Scene-wide fixed-step systems, run by phase before node components update.
     public private(set) var systems: [any SceneSystem] = []
+    /// Contacts published by simulation systems during the current fixed step. Cleared at the start of
+    /// each ``update(_:)`` so a system in a later phase (e.g. destructibility in
+    /// ``SceneSystemPhase/postSimulation``) can consume what an earlier phase produced, without the
+    /// producer and consumer referencing each other.
+    public private(set) var contactEvents: [ContactEvent] = []
 
     private var simulationTime: Float = 0
     private var simulationFrameIndex: UInt64 = 0
@@ -46,8 +51,14 @@ public class Scene {
         systems.removeAll { $0 === system }
     }
 
+    /// Publishes a contact to this step's ``contactEvents`` channel for later phases to consume.
+    public func publishContact(_ event: ContactEvent) {
+        contactEvents.append(event)
+    }
+
     /// Advances every node's components by `deltaTime` (called by the ``RenderLoop``).
     func update(_ deltaTime: Float) {
+        contactEvents.removeAll(keepingCapacity: true)
         let context = SceneUpdateContext(
             deltaTime: deltaTime,
             simulationTime: simulationTime,

@@ -194,6 +194,35 @@ final class PhysicsRestStabilityTests: XCTestCase {
         XCTAssertEqual(slide, 0, accuracy: 1e-4, "a settled box must not slide, but moved \(slide)")
     }
 
+    /// Physics must publish contacts to the scene's decoupled contact bus, carrying impact strength
+    /// and the participating nodes, so a destructibility system can react without touching physics.
+    @MainActor
+    func testPhysicsPublishesContactsToSceneBus() {
+        let scene = Scene()
+        let floor = Node(name: "Floor")
+        floor.addComponent(ColliderComponent(shape: .plane(), material: PhysicsMaterial(restitution: 0)))
+        scene.root.addChild(floor)
+
+        let box = Node(name: "Box")
+        box.position = Vector3(0, 0.4, 0)
+        let body = RigidBodyComponent(linearVelocity: Vector3(0, -2, 0), linearDamping: 0)
+        box.addComponent(body)
+        box.addComponent(ColliderComponent(shape: .box(size: Vector3(1, 1, 1)), material: PhysicsMaterial(restitution: 0)))
+        scene.root.addChild(box)
+
+        let world = PhysicsWorld(gravity: .zero)
+        world.step(scene: scene, context: SceneUpdateContext(deltaTime: 1.0 / 60.0, simulationTime: 0, frameIndex: 0))
+
+        guard let contact = scene.contactEvents.first else {
+            XCTFail("expected a published contact event")
+            return
+        }
+        XCTAssertGreaterThan(contact.impulse, 0, "impact strength should be the accumulated normal impulse")
+        XCTAssertEqual(contact.normal, Vector3(0, 1, 0))
+        XCTAssertTrue(contact.nodeA === box)
+        XCTAssertTrue(contact.nodeB === floor)
+    }
+
     // MARK: - Helpers
 
     @MainActor

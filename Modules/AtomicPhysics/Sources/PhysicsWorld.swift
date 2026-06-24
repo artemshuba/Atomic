@@ -178,6 +178,18 @@ public final class PhysicsWorld {
                 normal: constraint.normal,
                 penetrationDepth: constraint.eventPenetration
             ))
+
+            // Publish to the scene's contact channel so decoupled consumers (e.g. destructibility)
+            // can react without depending on the physics module.
+            let impulse = constraint.points.reduce(Float(0)) { $0 + $1.normalImpulse }
+            scene.publishContact(ContactEvent(
+                nodeA: constraint.a.node,
+                nodeB: constraint.b?.node ?? constraint.eventOtherNode,
+                point: constraint.eventPoint,
+                normal: constraint.normal,
+                penetration: constraint.eventPenetration,
+                impulse: impulse
+            ))
         }
     }
 
