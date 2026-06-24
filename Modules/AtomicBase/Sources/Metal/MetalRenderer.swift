@@ -153,6 +153,9 @@ public final class MetalRenderer: @MainActor Renderer {
     static let realisticPreviewConvergenceSampleTarget = 256
 
     public var wantsContinuousRendering: Bool {
+        if renderWorker.hasAsyncFrameInFlight {
+            return true
+        }
         guard renderMode == .realisticPreview else { return false }
         // Keep driving frames while the progressive preview is still accumulating toward its sample
         // target (covers denoise/upscale passes too). A reported sample count of 0 means no preview
@@ -636,6 +639,19 @@ public final class MetalRenderer: @MainActor Renderer {
     }
 
     public func render(scene: Scene, cameraOverride: Node?) {
+        renderFrame(scene: scene, cameraOverride: cameraOverride, allowsAsyncWorkerSubmission: false) {}
+    }
+
+    public func render(scene: Scene, cameraOverride: Node?, completion: @MainActor @escaping () -> Void) {
+        renderFrame(scene: scene, cameraOverride: cameraOverride, allowsAsyncWorkerSubmission: true, completion: completion)
+    }
+
+    private func renderFrame(
+        scene: Scene,
+        cameraOverride: Node?,
+        allowsAsyncWorkerSubmission: Bool,
+        completion: @MainActor @escaping () -> Void
+    ) {
         let frameStart = CACurrentMediaTime()
         let previousStats = stats
         let framesPerSecond = frameTiming.measuredFramesPerSecond(
@@ -643,8 +659,12 @@ public final class MetalRenderer: @MainActor Renderer {
             previousFPS: previousStats.framesPerSecond
         )
         var frameStats = RendererStats(frameIndex: stats.frameIndex + 1, framesPerSecond: framesPerSecond)
+        var finishesAsynchronously = false
         defer {
-            finalizeFrameStats(&frameStats, previousStats: previousStats, frameStart: frameStart)
+            if !finishesAsynchronously {
+                finalizeFrameStats(&frameStats, previousStats: previousStats, frameStart: frameStart)
+                completion()
+            }
         }
 
         guard let cameraNode = cameraOverride ?? scene.activeCamera,
@@ -659,6 +679,11 @@ public final class MetalRenderer: @MainActor Renderer {
         }
 
         guard forwardPass.isReady else {
+            frameStats.frameStatus = .skippedRendererNotReady
+            return
+        }
+
+        guard !allowsAsyncWorkerSubmission || !renderWorker.hasAsyncFrameInFlight else {
             frameStats.frameStatus = .skippedRendererNotReady
             return
         }
@@ -1209,9 +1234,54 @@ public final class MetalRenderer: @MainActor Renderer {
                         revealageTexture: revealage
                     )
                 }
+                func finishGraphFrame() {
+                    if let pipelineFailure {
+                        frameStats.frameStatus = pipelineFailure
+                        cmd.commit()
+                        return
+                    }
+
+                    resourceCache.pruneMeshBufferCache(retaining: submission.activeMeshIDs)
+                    resourceCache.pruneTextureResourceCache(retaining: submission.activeTextureReferences, stats: &frameStats)
+                    selectionWirePass.pruneBufferCache(retaining: submission.activeMeshIDs)
+
+                    frameStats.usedRenderGraph = true
+                    frameStats.didRenderFrame = true
+                    frameStats.frameStatus = .rendered
+                    cmd.present(drawable)
+                    cmd.commit()
+                }
+
+                if allowsAsyncWorkerSubmission {
+                    let didSchedule = renderWorker.submitFrameIfIdle(
+                        for: framePlan,
+                        {
+                            graph.execute(plan)
+                        },
+                        completion: { [self] in
+                            finishGraphFrame()
+                            self.finalizeFrameStats(
+                                &frameStats,
+                                previousStats: previousStats,
+                                frameStart: frameStart
+                            )
+                            completion()
+                        }
+                    )
+                    guard didSchedule else {
+                        frameStats.frameStatus = .skippedRendererNotReady
+                        cmd.commit()
+                        return
+                    }
+                    finishesAsynchronously = true
+                    return
+                }
+
                 renderWorker.encodeFrame(for: framePlan) {
                     graph.execute(plan)
                 }
+                finishGraphFrame()
+                return
             } catch {
                 pipelineFailure = .skippedDrawableUnavailable
             }
@@ -1219,25 +1289,14 @@ public final class MetalRenderer: @MainActor Renderer {
             if let pipelineFailure {
                 frameStats.frameStatus = pipelineFailure
                 cmd.commit()
-                return
             }
-
-            resourceCache.pruneMeshBufferCache(retaining: submission.activeMeshIDs)
-            resourceCache.pruneTextureResourceCache(retaining: submission.activeTextureReferences, stats: &frameStats)
-            selectionWirePass.pruneBufferCache(retaining: submission.activeMeshIDs)
-
-            frameStats.usedRenderGraph = true
-            frameStats.didRenderFrame = true
-            frameStats.frameStatus = .rendered
-            cmd.present(drawable)
-            cmd.commit()
             return
         }
 
         // Classic path: spot-light perspective shadows must be resolved before the frame uniforms are
         // built (each spot's view-projection is uploaded in FrameUniforms.spotShadowViewProj).
         var classicFailure: RendererFrameStatus?
-        renderWorker.encodeFrame(for: framePlan) { [self] in
+        func encodeClassicFrame() {
             encodeShadows(
                 submission: submission,
                 snapshot: rasterFrameSnapshot,
@@ -1378,20 +1437,48 @@ public final class MetalRenderer: @MainActor Renderer {
             )
         }
 
-        if let classicFailure {
-            frameStats.frameStatus = classicFailure
+        func finishClassicFrame() {
+            if let classicFailure {
+                frameStats.frameStatus = classicFailure
+                cmd.commit()
+                return
+            }
+
+            resourceCache.pruneMeshBufferCache(retaining: submission.activeMeshIDs)
+            resourceCache.pruneTextureResourceCache(retaining: submission.activeTextureReferences, stats: &frameStats)
+            selectionWirePass.pruneBufferCache(retaining: submission.activeMeshIDs)
+
+            frameStats.didRenderFrame = true
+            frameStats.frameStatus = .rendered
+            cmd.present(drawable)
             cmd.commit()
+        }
+
+        if allowsAsyncWorkerSubmission {
+            let didSchedule = renderWorker.submitFrameIfIdle(
+                for: framePlan,
+                {
+                    encodeClassicFrame()
+                },
+                completion: { [self] in
+                    finishClassicFrame()
+                    self.finalizeFrameStats(&frameStats, previousStats: previousStats, frameStart: frameStart)
+                    completion()
+                }
+            )
+            guard didSchedule else {
+                frameStats.frameStatus = .skippedRendererNotReady
+                cmd.commit()
+                return
+            }
+            finishesAsynchronously = true
             return
         }
 
-        resourceCache.pruneMeshBufferCache(retaining: submission.activeMeshIDs)
-        resourceCache.pruneTextureResourceCache(retaining: submission.activeTextureReferences, stats: &frameStats)
-        selectionWirePass.pruneBufferCache(retaining: submission.activeMeshIDs)
-
-        frameStats.didRenderFrame = true
-        frameStats.frameStatus = .rendered
-        cmd.present(drawable)
-        cmd.commit()
+        renderWorker.encodeFrame(for: framePlan) {
+            encodeClassicFrame()
+        }
+        finishClassicFrame()
     }
 
     private func makeShadowStagePlan(

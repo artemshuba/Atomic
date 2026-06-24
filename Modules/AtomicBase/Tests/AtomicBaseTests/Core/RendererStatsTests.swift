@@ -593,6 +593,23 @@ final class RendererStatsTests: XCTestCase {
         XCTAssertTrue(source.contains("renderWorker.encodeFrame(for: framePlan)"))
     }
 
+    func testLiveRasterRenderLoopPathSubmitsWorkerFramesAsynchronouslySourceGuard() throws {
+        let sourceURL = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent("Sources/Metal/MetalRenderer.swift")
+        let source = try String(contentsOf: sourceURL, encoding: .utf8)
+
+        XCTAssertTrue(source.contains("allowsAsyncWorkerSubmission: true"))
+        XCTAssertTrue(source.contains("if renderWorker.hasAsyncFrameInFlight"))
+        XCTAssertTrue(source.contains("guard !allowsAsyncWorkerSubmission || !renderWorker.hasAsyncFrameInFlight else"))
+        XCTAssertTrue(source.contains("renderWorker.submitFrameIfIdle("))
+        XCTAssertTrue(source.contains("finishesAsynchronously = true"))
+        XCTAssertTrue(source.contains("finalizeFrameStats(&frameStats, previousStats: previousStats, frameStart: frameStart)"))
+    }
+
     @MainActor
     func testMetalRendererPerformanceFeaturesDefaultToSafeProductionPath() throws {
         guard MTLCreateSystemDefaultDevice() != nil else {
