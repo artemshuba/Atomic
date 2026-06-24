@@ -441,8 +441,8 @@ final class RendererStatsTests: XCTestCase {
             .appendingPathComponent("Sources/Metal/MetalRenderer.swift")
         let source = try String(contentsOf: sourceURL, encoding: .utf8)
 
-        XCTAssertTrue(source.contains("let runsHiZPyramid = (buildsHiZPyramid || usesHiZVisibilityCulling) && useRenderGraph"))
-        XCTAssertTrue(source.contains("let runsHiZVisibility = usesHiZVisibilityCulling && useRenderGraph"))
+        XCTAssertTrue(source.contains("let runsHiZPyramid = framePlan.runsHiZPyramid"))
+        XCTAssertTrue(source.contains("let runsHiZVisibility = framePlan.runsHiZVisibility"))
 
         guard let pyramidStart = source.range(of: "if runsHiZPyramid, let hizDepth = hiZDepthSource"),
               let transparentStart = source.range(
@@ -491,6 +491,160 @@ final class RendererStatsTests: XCTestCase {
         XCTAssertTrue(gatedSource.contains("into: &hiZCulledObjectIDScratch"))
     }
 
+    func testLiveShadowStageConsumesPreparedFrameSnapshotSourceGuard() throws {
+        let sourceURL = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent("Sources/Metal/MetalRenderer.swift")
+        let source = try String(contentsOf: sourceURL, encoding: .utf8)
+
+        XCTAssertTrue(source.contains("let shadowFrame = shadowPass.makeFrame(from: rasterFrameSnapshot)"))
+        XCTAssertTrue(source.contains("let shadowStage = makeShadowStagePlan(from: rasterFrameSnapshot, shadowFrame: shadowFrame)"))
+        XCTAssertTrue(source.contains("updateShadowDiagnostics(\n            snapshot: rasterFrameSnapshot"))
+        XCTAssertTrue(source.contains("if shadowStage.needsShadowMeshes {\n            meshUploadRequests.append(contentsOf: frameResourcePreparer.prepareShadowMeshes("))
+
+        XCTAssertFalse(source.contains("private var pointShadowSlices"))
+        XCTAssertFalse(source.contains("private var spotShadowSlices"))
+        XCTAssertFalse(source.contains("private var spotShadowNormalOffset"))
+        XCTAssertFalse(source.contains("resolvePointShadowLights("))
+        XCTAssertFalse(source.contains("resolveSpotShadowLights("))
+        XCTAssertFalse(source.contains("updateShadowDiagnostics(submission:"))
+        XCTAssertFalse(source.contains("shadowCasterGeneration(_ submission"))
+
+        guard let shadowStart = source.range(
+            of: "private func encodeShadows(\n        snapshot: RenderFrameSnapshot,"
+        ),
+              let chromeStart = source.range(
+                of: "/// Editor-chrome composition stage",
+                range: shadowStart.upperBound..<source.endIndex
+              ) else {
+            XCTFail("MetalRenderer shadow stage must keep its snapshot-taking helper visible to this guard")
+            return
+        }
+
+        let shadowStage = source[shadowStart.lowerBound..<chromeStart.lowerBound]
+        XCTAssertTrue(shadowStage.contains("shadowStage: ShadowStagePlan"))
+        XCTAssertTrue(shadowStage.contains("let shadowSettings = shadowStage.settings"))
+        XCTAssertFalse(shadowStage.contains("frameResourcePreparer.prepareShadowMeshes("))
+        XCTAssertTrue(shadowStage.contains("spotShadowPass.render(snapshot: snapshot, lights: shadowStage.spotLights"))
+        XCTAssertTrue(shadowStage.contains("shadowPass.render(\n                snapshot: snapshot"))
+        XCTAssertTrue(shadowStage.contains("pointShadowPass.cacheStaticShadows = shadowStage.cacheStaticShadows"))
+        XCTAssertFalse(shadowStage.contains("pointShadowPass.cacheStaticShadows = cacheStaticShadows"))
+        XCTAssertTrue(shadowStage.contains("pointShadowPass.render(snapshot: snapshot, lights: shadowStage.pointLights"))
+        XCTAssertTrue(shadowStage.contains("casterGeneration: shadowCasterGeneration(snapshot)"))
+        XCTAssertFalse(shadowStage.contains("updateShadowDiagnostics(snapshot: snapshot"))
+    }
+
+    func testLiveEditorChromeConsumesFrameSnapshotSettingsSourceGuard() throws {
+        let sourceURL = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent("Sources/Metal/MetalRenderer.swift")
+        let source = try String(contentsOf: sourceURL, encoding: .utf8)
+
+        guard let chromeStart = source.range(
+            of: "private func encodeEditorChrome(\n        snapshot: RenderFrameSnapshot,"
+        ),
+              let previewStart = source.range(
+                of: "private func renderFirstHitPreview(",
+                range: chromeStart.upperBound..<source.endIndex
+              ) else {
+            XCTFail("MetalRenderer editor chrome helper must keep its snapshot-taking helper visible to this guard")
+            return
+        }
+
+        let chromeStage = source[chromeStart.lowerBound..<previewStart.lowerBound]
+        XCTAssertTrue(source.contains("frameResourcePreparer.prepareSelectionWireResources(\n            settings: rasterFrameSnapshot.settings.objectOutlines,"))
+        XCTAssertTrue(chromeStage.contains("selectionOutlinePass.render(\n            settings: snapshot.settings.objectOutlines,\n            snapshot: snapshot,"))
+        XCTAssertFalse(chromeStage.contains("frameResourcePreparer.prepareSelectionWireResources("))
+        XCTAssertTrue(chromeStage.contains("selectionWirePass.render(\n            settings: snapshot.settings.objectOutlines,\n            snapshot: snapshot,"))
+        XCTAssertTrue(chromeStage.contains("settings: snapshot.settings.objectOutlines"))
+        XCTAssertTrue(chromeStage.contains("settings: snapshot.settings.viewportOverlays"))
+        XCTAssertFalse(chromeStage.contains("settings: objectOutlines"))
+        XCTAssertFalse(chromeStage.contains("settings: viewportOverlays"))
+    }
+
+    func testLiveRasterFrameUniformsUseSnapshotTimeSourceGuard() throws {
+        let sourceURL = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent("Sources/Metal/MetalRenderer.swift")
+        let source = try String(contentsOf: sourceURL, encoding: .utf8)
+
+        XCTAssertTrue(source.contains("target: forwardRenderTargetSnapshot(drawableSize: drawableSize),\n            time: time"))
+        XCTAssertTrue(source.contains("time: rasterFrameSnapshot.time"))
+    }
+
+    func testLiveRasterFrameSnapshotPassesThroughRenderWorkerSourceGuard() throws {
+        let sourceURL = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent("Sources/Metal/MetalRenderer.swift")
+        let source = try String(contentsOf: sourceURL, encoding: .utf8)
+
+        XCTAssertTrue(source.contains("private let renderWorker: MetalRenderWorker"))
+        XCTAssertTrue(source.contains("private let frameResourcePreparer: MetalFrameResourcePreparer"))
+        XCTAssertTrue(source.contains("let capturedRasterFrameSnapshot = RenderFrameSnapshot("))
+        XCTAssertTrue(source.contains("let workerFrame = renderWorker.beginFrame(MetalRenderWorker.FrameInput("))
+        XCTAssertTrue(source.contains("snapshot: capturedRasterFrameSnapshot"))
+        XCTAssertTrue(source.contains("buildsHiZPyramid: buildsHiZPyramid"))
+        XCTAssertTrue(source.contains("usesHiZVisibilityCulling: usesHiZCullingThisFrame"))
+        XCTAssertTrue(source.contains("let rasterFrameSnapshot = workerFrame.input.snapshot"))
+        XCTAssertTrue(source.contains("var meshUploadRequests = frameResourcePreparer.prepareVisibleMeshes("))
+        XCTAssertTrue(source.contains("requestedKeys: &meshUploadRequestKeys"))
+        XCTAssertTrue(source.contains("self.resourceCache.uploadBuffers(for: meshUploadRequests, stats: &frameStats)\n                            graph.execute(plan)"))
+        XCTAssertTrue(source.contains("self.resourceCache.uploadBuffers(for: meshUploadRequests, stats: &frameStats)\n                    encodeClassicFrame()"))
+        XCTAssertTrue(source.contains("let framePlan = renderWorker.makeFramePlan("))
+        XCTAssertTrue(source.contains("capabilities: MetalRenderWorker.FrameCapabilities("))
+        XCTAssertTrue(source.contains("renderWorker.encodeFrame(for: framePlan)"))
+    }
+
+    func testFrameResourcePreparerBuildsWorkerUploadRequestsSourceGuard() throws {
+        let sourceURL = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent("Sources/Metal/MetalFrameResourcePreparer.swift")
+        let source = try String(contentsOf: sourceURL, encoding: .utf8)
+
+        XCTAssertTrue(source.contains(") -> [MetalMeshBufferUploadRequest]"))
+        XCTAssertTrue(source.contains("appendUploadRequestIfNeeded("))
+        XCTAssertTrue(source.contains("resourceCache.hasValidBuffers(for: key)"))
+        XCTAssertTrue(source.contains("requests.append(MetalMeshBufferUploadRequest(mesh: mesh))"))
+        XCTAssertFalse(source.contains("resourceCache.buffers(for:"))
+    }
+
+    func testLiveRasterRenderLoopPathSubmitsWorkerFramesAsynchronouslySourceGuard() throws {
+        let sourceURL = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent("Sources/Metal/MetalRenderer.swift")
+        let source = try String(contentsOf: sourceURL, encoding: .utf8)
+
+        XCTAssertTrue(source.contains("allowsAsyncWorkerSubmission: true"))
+        XCTAssertTrue(source.contains("if renderWorker.hasAsyncFrameInFlight"))
+        XCTAssertTrue(source.contains("let usesAsyncWorkerSubmission = allowsAsyncWorkerSubmission && usesAsyncRenderWorker"))
+        XCTAssertTrue(source.contains("framesPerSecond: previousStats.framesPerSecond"))
+        XCTAssertTrue(source.contains("if frameStats.didRenderFrame {\n            frameStats.framesPerSecond = frameTiming.measuredFramesPerSecond("))
+        XCTAssertTrue(source.contains("guard !usesAsyncWorkerSubmission || !renderWorker.hasAsyncFrameInFlight else"))
+        XCTAssertTrue(source.contains("var publishesFrameStats = true"))
+        XCTAssertTrue(source.contains("publishesFrameStats = false\n            return"))
+        XCTAssertTrue(source.contains("renderWorker.submitFrameIfIdle("))
+        XCTAssertTrue(source.contains("finishesAsynchronously = true"))
+        XCTAssertTrue(source.contains("if publishesFrameStats {\n                    finalizeFrameStats(&frameStats"))
+    }
+
     @MainActor
     func testMetalRendererPerformanceFeaturesDefaultToSafeProductionPath() throws {
         guard MTLCreateSystemDefaultDevice() != nil else {
@@ -499,6 +653,7 @@ final class RendererStatsTests: XCTestCase {
 
         let renderer = try MetalRenderer()
 
+        XCTAssertTrue(renderer.usesAsyncRenderWorker)
         XCTAssertTrue(renderer.useSpatialIndex)
         XCTAssertTrue(renderer.buildsHiZPyramid)
         XCTAssertTrue(renderer.usesHiZVisibilityCulling)

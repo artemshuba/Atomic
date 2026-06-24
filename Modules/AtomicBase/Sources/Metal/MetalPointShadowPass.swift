@@ -5,8 +5,11 @@ import simd
 /// Cube shadow maps for shadow-casting point lights. For each light, the scene's normalized
 /// distance-from-light is rasterized into the 6 faces of one slice of an r32Float cube array; the
 /// forward pass samples it along the fragment→light direction (see `sample_point_shadow`).
-@MainActor
-final class MetalPointShadowPass {
+///
+/// Snapshot-backed rendering is nonisolated for the render worker migration. The pass mutates
+/// Metal resources and static-shadow cache state, so callers must serialize access through the
+/// renderer's render pipeline.
+final class MetalPointShadowPass: @unchecked Sendable {
     /// A resolved shadow-casting point light: where it is, which cube-array slice it owns, and a stable
     /// identity (its source node) used to detect when a slice still holds the same light's shadow.
     struct Light {
@@ -46,6 +49,7 @@ final class MetalPointShadowPass {
         self.cubeSize = cubeSize
     }
 
+    @MainActor
     func configure(library: MTLLibrary) throws {
         pipeline = try MetalPipelineFactory.makePointShadowPipelineState(device: device, library: library)
         depthState = MetalPipelineFactory.makeDepthState(device: device)
@@ -74,6 +78,7 @@ final class MetalPointShadowPass {
         depthTexture = device.makeTexture(descriptor: depth)
     }
 
+    @MainActor
     func render(
         submission: SceneRenderSubmission,
         lights: [Light],
@@ -140,6 +145,72 @@ final class MetalPointShadowPass {
         }
     }
 
+    func render(
+        snapshot: RenderFrameSnapshot,
+        lights: [Light],
+        casterGeneration: UInt64,
+        commandBuffer: MTLCommandBuffer,
+        resourceCache: MetalResourceCache,
+        stats: inout RendererStats
+    ) {
+        guard let pipeline, let depthState, !lights.isEmpty else { return }
+        ensureTextures()
+        guard let cubeArray, let depthTexture else { return }
+
+        for light in lights where light.slice >= 0 && light.slice < Self.maxLights {
+            // Static-shadow cache: skip a light's 6 faces if its slice already holds the same light
+            // (by node id), at the same position/range, with the same shadow-caster generation. The
+            // private cube texture retains the previous content, so the forward pass samples it as-is.
+            let content = SliceContent(
+                id: light.id,
+                position: light.position,
+                range: light.range,
+                generation: casterGeneration
+            )
+            if cacheStaticShadows, light.id != nil, sliceContent[light.slice] == content {
+                continue
+            }
+            sliceContent[light.slice] = content
+            let faceViewProjections = faceViewProjections(lightPosition: light.position, range: light.range)
+            for face in 0..<6 {
+                let descriptor = MTLRenderPassDescriptor()
+                descriptor.colorAttachments[0].texture = cubeArray
+                descriptor.colorAttachments[0].slice = light.slice * 6 + face
+                descriptor.colorAttachments[0].loadAction = .clear
+                descriptor.colorAttachments[0].storeAction = .store
+                descriptor.colorAttachments[0].clearColor = MTLClearColor(red: 1, green: 0, blue: 0, alpha: 1)
+                descriptor.depthAttachment.texture = depthTexture
+                descriptor.depthAttachment.loadAction = .clear
+                descriptor.depthAttachment.storeAction = .dontCare
+                descriptor.depthAttachment.clearDepth = 1.0
+
+                guard let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: descriptor) else { continue }
+                encoder.setRenderPipelineState(pipeline)
+                encoder.setDepthStencilState(depthState)
+                encoder.setFrontFacing(.counterClockwise)
+                // Two-sided (no culling): front-face culling peter-pans thin walls; for an interior
+                // point light it would also detach shadows by the wall thickness. Bias controls acne.
+                encoder.setCullMode(.none)
+                encoder.setViewport(MTLViewport(
+                    originX: 0, originY: 0, width: Double(cubeSize), height: Double(cubeSize), znear: 0, zfar: 1
+                ))
+
+                var faceUniforms = GPUPointShadowFaceUniforms(
+                    viewProjection: faceViewProjections[face].metalSIMD,
+                    lightPositionAndRange: SIMD4<Float>(light.position.x, light.position.y, light.position.z,
+                                                        max(light.range, 0.0001))
+                )
+                encoder.setVertexBytes(&faceUniforms, length: MemoryLayout<GPUPointShadowFaceUniforms>.stride, index: 1)
+                encoder.setFragmentBytes(&faceUniforms, length: MemoryLayout<GPUPointShadowFaceUniforms>.stride, index: 1)
+
+                for item in snapshot.shadowItems where castsShadow(item) {
+                    drawMesh(item: item, encoder: encoder, resourceCache: resourceCache, stats: &stats)
+                }
+                encoder.endEncoding()
+            }
+        }
+    }
+
     /// The 6 cube-face view-projections (90° perspective from the light).
     ///
     /// Each face's basis (forward, right, up) is derived to satisfy: a fragment that rasterizes to
@@ -189,6 +260,7 @@ final class MetalPointShadowPass {
         ])
     }
 
+    @MainActor
     private func castsShadow(_ item: RenderItem) -> Bool {
         if (item.material?.rasterTransmission ?? 0) > 0.001 {
             return false
@@ -207,6 +279,25 @@ final class MetalPointShadowPass {
         }
     }
 
+    private func castsShadow(_ item: RasterRenderItemSnapshot) -> Bool {
+        if item.material.rasterTransmission > 0.001 {
+            return false
+        }
+        switch item.material {
+        case .basic(let material):
+            return material.lightingEnabled && !material.isEmissive
+        case .texture(let material):
+            return material.lightingEnabled
+        case .grid(let material):
+            return material.lightingEnabled
+        case .portalBackdrop:
+            return false
+        case .fallback:
+            return true
+        }
+    }
+
+    @MainActor
     private func drawMesh(
         item: RenderItem,
         encoder: MTLRenderCommandEncoder,
@@ -220,6 +311,29 @@ final class MetalPointShadowPass {
         encoder.setVertexBytes(&drawUniforms, length: MemoryLayout<GPUDrawUniforms>.stride, index: 2)
 
         guard let buffers = resourceCache.buffers(for: mesh, stats: &stats) else { return }
+        encoder.setVertexBuffer(buffers.vertexBuffer, offset: 0, index: 0)
+        if let indexBuffer = buffers.indexBuffer {
+            encoder.drawIndexedPrimitives(
+                type: .triangle, indexCount: buffers.indexCount, indexType: .uint32,
+                indexBuffer: indexBuffer, indexBufferOffset: 0
+            )
+        } else {
+            encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: buffers.vertexCount)
+        }
+    }
+
+    private func drawMesh(
+        item: RasterRenderItemSnapshot,
+        encoder: MTLRenderCommandEncoder,
+        resourceCache: MetalResourceCache,
+        stats: inout RendererStats
+    ) {
+        guard item.vertexCount > 0 else { return }
+
+        var drawUniforms = GPUDrawUniforms(model: item.worldMatrix.metalSIMD, normalMatrix: item.normalMatrix)
+        encoder.setVertexBytes(&drawUniforms, length: MemoryLayout<GPUDrawUniforms>.stride, index: 2)
+
+        guard let buffers = resourceCache.cachedBuffers(for: item.mesh, stats: &stats) else { return }
         encoder.setVertexBuffer(buffers.vertexBuffer, offset: 0, index: 0)
         if let indexBuffer = buffers.indexBuffer {
             encoder.drawIndexedPrimitives(

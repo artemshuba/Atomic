@@ -1,0 +1,251 @@
+import Foundation
+
+/// Queue-backed handoff point for moving Metal frame encoding off the main actor.
+///
+/// The worker never talks to `MTKView`, SwiftUI/AppKit, live scene nodes, or mutable materials.
+/// Callers acquire drawables, build immutable snapshots, and preload live GPU resources before
+/// entering this queue; command encoding can then run from snapshot state on the worker.
+final class MetalRenderWorker: @unchecked Sendable {
+    struct FrameInput: Sendable {
+        let snapshot: RenderFrameSnapshot
+        let frameSlot: Int
+        let usesRenderGraph: Bool
+        let buildsHiZPyramid: Bool
+        let usesHiZVisibilityCulling: Bool
+
+        init(
+            snapshot: RenderFrameSnapshot,
+            frameSlot: Int,
+            usesRenderGraph: Bool,
+            buildsHiZPyramid: Bool,
+            usesHiZVisibilityCulling: Bool
+        ) {
+            self.snapshot = snapshot
+            self.frameSlot = max(0, frameSlot)
+            self.usesRenderGraph = usesRenderGraph
+            self.buildsHiZPyramid = buildsHiZPyramid
+            self.usesHiZVisibilityCulling = usesHiZVisibilityCulling
+        }
+    }
+
+    struct FrameRecord: Sendable {
+        let input: FrameInput
+        let workerFrameIndex: UInt64
+        let preparedOnWorkerQueue: Bool
+    }
+
+    struct FrameCapabilities: Sendable {
+        let postProcessReady: Bool
+        let hasRasterTransparentMainItems: Bool
+        let hasWeightedOITPipeline: Bool
+        let usesMSAA: Bool
+
+        init(
+            postProcessReady: Bool,
+            hasRasterTransparentMainItems: Bool,
+            hasWeightedOITPipeline: Bool,
+            usesMSAA: Bool
+        ) {
+            self.postProcessReady = postProcessReady
+            self.hasRasterTransparentMainItems = hasRasterTransparentMainItems
+            self.hasWeightedOITPipeline = hasWeightedOITPipeline
+            self.usesMSAA = usesMSAA
+        }
+    }
+
+    struct FramePlan: Sendable {
+        let frame: FrameRecord
+        let usesRenderGraph: Bool
+        let usesMSAA: Bool
+        let sceneColorActive: Bool
+        let wantsRefractionSplit: Bool
+        let wantsWeightedOIT: Bool
+        let allocatesClassicSceneColorTarget: Bool
+        let allocatesClassicRefractionSourceTarget: Bool
+        let allocatesClassicWeightedOITTargets: Bool
+        let runsHiZPyramid: Bool
+        let runsHiZVisibility: Bool
+        let needsHiZDepthSource: Bool
+        let preparedOnWorkerQueue: Bool
+    }
+
+    let maxFramesInFlight: Int
+
+    private let serialQueue: DispatchQueue
+    private let queueSpecificKey = DispatchSpecificKey<Bool>()
+    private let asyncStateLock = NSLock()
+    private var nextFrameIndex: UInt64 = 0
+    private var asyncFrameInFlight = false
+
+    private final class WorkerJob<T>: @unchecked Sendable {
+        private let body: () -> T
+        private let semaphore = DispatchSemaphore(value: 0)
+        private let lock = NSLock()
+        private var result: T?
+
+        init(_ body: @escaping () -> T) {
+            self.body = body
+        }
+
+        func perform() {
+            let value = body()
+            lock.lock()
+            result = value
+            lock.unlock()
+            semaphore.signal()
+        }
+
+        func wait() -> T {
+            semaphore.wait()
+            lock.lock()
+            defer { lock.unlock() }
+            return result!
+        }
+    }
+
+    private final class AsyncWorkerJob: @unchecked Sendable {
+        private let body: () -> Void
+        private let completion: () -> Void
+        private let didFinishOnMain: () -> Void
+
+        init(
+            body: @escaping () -> Void,
+            completion: @escaping () -> Void,
+            didFinishOnMain: @escaping () -> Void
+        ) {
+            self.body = body
+            self.completion = completion
+            self.didFinishOnMain = didFinishOnMain
+        }
+
+        func perform() {
+            body()
+            DispatchQueue.main.async { [completion, didFinishOnMain] in
+                defer { didFinishOnMain() }
+                completion()
+            }
+        }
+    }
+
+    init(maxFramesInFlight: Int, label: String = "Atomic.MetalRenderWorker") {
+        self.maxFramesInFlight = max(1, maxFramesInFlight)
+        self.serialQueue = DispatchQueue(label: label, qos: .userInteractive)
+        serialQueue.setSpecific(key: queueSpecificKey, value: true)
+    }
+
+    /// Records a frame handoff on the worker queue without scheduling encoding yet.
+    ///
+    /// Keeping this synchronous lets the current live renderer preserve command-buffer ordering while
+    /// tests and source guards verify that the worker boundary is snapshot-only. The mutable frame
+    /// counter is already worker-owned; graph/pass encoding moves to the same queue in a later step.
+    func beginFrame(_ input: FrameInput) -> FrameRecord {
+        runOnWorkerQueue { [self] in
+            let frameIndex = self.nextFrameIndex
+            self.nextFrameIndex &+= 1
+            return FrameRecord(
+                input: input,
+                workerFrameIndex: frameIndex,
+                preparedOnWorkerQueue: self.isOnWorkerQueue
+            )
+        }
+    }
+
+    private var isOnWorkerQueue: Bool {
+        DispatchQueue.getSpecific(key: queueSpecificKey) == true
+    }
+
+    var hasAsyncFrameInFlight: Bool {
+        asyncStateLock.lock()
+        defer { asyncStateLock.unlock() }
+        return asyncFrameInFlight
+    }
+
+    private func runOnWorkerQueue<T>(_ body: @escaping () -> T) -> T {
+        if isOnWorkerQueue {
+            return body()
+        }
+        let job = WorkerJob(body)
+        serialQueue.async {
+            job.perform()
+        }
+        return job.wait()
+    }
+
+    /// Freezes per-frame raster orchestration decisions behind the worker boundary.
+    ///
+    /// The caller still owns concrete Metal resources and pass objects. This plan intentionally stores
+    /// only booleans and immutable frame input, so it can later be produced on the worker before graph
+    /// encoding without touching public renderer state.
+    func makeFramePlan(for frame: FrameRecord, capabilities: FrameCapabilities) -> FramePlan {
+        runOnWorkerQueue { [self] in
+            let usesRenderGraph = frame.input.usesRenderGraph
+            let sceneColorActive = capabilities.postProcessReady
+            let wantsRefractionSplit = capabilities.postProcessReady && capabilities.hasRasterTransparentMainItems
+            let wantsWeightedOIT = wantsRefractionSplit && capabilities.hasWeightedOITPipeline
+            let runsHiZPyramid = (frame.input.buildsHiZPyramid || frame.input.usesHiZVisibilityCulling)
+                && usesRenderGraph
+            let runsHiZVisibility = frame.input.usesHiZVisibilityCulling && usesRenderGraph
+
+            return FramePlan(
+                frame: frame,
+                usesRenderGraph: usesRenderGraph,
+                usesMSAA: capabilities.usesMSAA,
+                sceneColorActive: sceneColorActive,
+                wantsRefractionSplit: wantsRefractionSplit,
+                wantsWeightedOIT: wantsWeightedOIT,
+                allocatesClassicSceneColorTarget: capabilities.postProcessReady && !usesRenderGraph,
+                allocatesClassicRefractionSourceTarget: capabilities.hasRasterTransparentMainItems && !usesRenderGraph,
+                allocatesClassicWeightedOITTargets: capabilities.hasRasterTransparentMainItems && !usesRenderGraph,
+                runsHiZPyramid: runsHiZPyramid,
+                runsHiZVisibility: runsHiZVisibility,
+                needsHiZDepthSource: runsHiZPyramid,
+                preparedOnWorkerQueue: self.isOnWorkerQueue
+            )
+        }
+    }
+
+    /// Executes snapshot-backed Metal command encoding on the worker queue.
+    ///
+    /// This remains synchronous while the renderer migrates: it preserves command-buffer lifetime,
+    /// drawable presentation order, and the existing public `Renderer.render` contract, but removes the
+    /// actual pass/graph encoding work from the caller thread once all live resource preparation has
+    /// completed.
+    func encodeFrame<T>(for plan: FramePlan, _ body: @escaping () -> T) -> T {
+        runOnWorkerQueue(body)
+    }
+
+    /// Schedules snapshot-backed encoding asynchronously when the worker is idle.
+    ///
+    /// Future render-loop integration uses this to keep at most one encoded-but-not-yet-finished frame
+    /// in flight through this worker. If the previous worker frame is still encoding, the caller should
+    /// skip/coalesce the new request instead of starting a second pass over the same renderer-owned
+    /// caches and pass objects.
+    @discardableResult
+    func submitFrameIfIdle(
+        for plan: FramePlan,
+        _ body: @escaping () -> Void,
+        completion: @escaping () -> Void
+    ) -> Bool {
+        asyncStateLock.lock()
+        guard !asyncFrameInFlight else {
+            asyncStateLock.unlock()
+            return false
+        }
+        asyncFrameInFlight = true
+        asyncStateLock.unlock()
+
+        let job = AsyncWorkerJob(
+            body: body,
+            completion: completion,
+            didFinishOnMain: { [self] in
+                asyncStateLock.lock()
+                asyncFrameInFlight = false
+                asyncStateLock.unlock()
+            }
+        )
+        serialQueue.async {
+            job.perform()
+        }
+        return true
+    }
+}

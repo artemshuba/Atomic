@@ -1167,6 +1167,19 @@ struct MaterialUniforms {
         hasLayer0Texture: Bool,
         hasLayer1Texture: Bool
     ) -> MaterialUniforms {
+        let snapshot = RasterPortalBackdropMaterialSnapshot(material: material)
+        return portalBackdrop(
+            material: snapshot,
+            hasLayer0Texture: hasLayer0Texture,
+            hasLayer1Texture: hasLayer1Texture
+        )
+    }
+
+    static func portalBackdrop(
+        material: RasterPortalBackdropMaterialSnapshot,
+        hasLayer0Texture: Bool,
+        hasLayer1Texture: Bool
+    ) -> MaterialUniforms {
         let linearColor = material.colorEncoding.decodeToLinear(material.fallbackColor)
         let layer0 = material.layers.indices.contains(0) ? material.layers[0] : nil
         let layer1 = material.layers.indices.contains(1) ? material.layers[1] : nil

@@ -1,10 +1,30 @@
 import Foundation
 import Metal
 
-@MainActor
-final class MetalResourceCache {
+/// Value payload for creating renderer-owned mesh buffers away from the main actor.
+///
+/// The main actor may read live ``Mesh`` values to produce this request, but Metal buffer creation can
+/// happen later on the render worker without touching live scene state.
+struct MetalMeshBufferUploadRequest: Sendable {
+    let key: RenderMeshResourceKey
+    let vertices: [Vertex]
+    let indices: [UInt32]
+
+    init(mesh: Mesh) {
+        self.key = RenderMeshResourceKey(meshID: mesh.id, contentVersion: mesh.contentVersion)
+        self.vertices = mesh.vertices
+        self.indices = mesh.indices
+    }
+}
+
+/// Renderer-owned GPU resource cache.
+///
+/// The renderer still keeps one off-main frame in flight, but the cache also serializes its
+/// dictionaries internally so async encoding cannot race with main-side cleanup.
+final class MetalResourceCache: @unchecked Sendable {
     private let device: MTLDevice
     private let textureLoader: TextureLoader
+    private let lock = NSLock()
 
     private var meshBufferCache: [UUID: GPUMeshBuffers] = [:]
     private var meshBufferCacheIndex = MeshBufferCacheIndex()
@@ -17,22 +37,32 @@ final class MetalResourceCache {
     }
 
     var meshBufferCacheCount: Int {
-        meshBufferCacheIndex.count
+        lock.lock()
+        defer { lock.unlock() }
+        return meshBufferCacheIndex.count
     }
 
     var meshBufferMemoryByteCount: Int {
-        meshBufferCacheIndex.memoryByteCount
+        lock.lock()
+        defer { lock.unlock() }
+        return meshBufferCacheIndex.memoryByteCount
     }
 
     var textureResourceCacheCount: Int {
-        textureResourceCache.count
+        lock.lock()
+        defer { lock.unlock() }
+        return textureResourceCache.count
     }
 
     func textureResourceMemoryByteCount(additionalByteCount: Int = 0) -> Int {
-        textureResourceCache.values.reduce(additionalByteCount) { $0 + $1.allocatedSize }
+        lock.lock()
+        defer { lock.unlock() }
+        return textureResourceCache.values.reduce(additionalByteCount) { $0 + $1.allocatedSize }
     }
 
     func clear() {
+        lock.lock()
+        defer { lock.unlock() }
         meshBufferCache.removeAll()
         meshBufferCacheIndex.removeAll()
         textureResourceCache.removeAll()
@@ -41,6 +71,8 @@ final class MetalResourceCache {
 
     func resolveTexture(_ reference: TextureReference?, stats: inout RendererStats) -> MTLTexture? {
         guard let reference else { return nil }
+        lock.lock()
+        defer { lock.unlock() }
         guard !failedTextureReferences.contains(reference) else { return nil }
 
         if let cached = textureResourceCache[reference] {
@@ -60,6 +92,8 @@ final class MetalResourceCache {
     }
 
     func pruneTextureResourceCache(retaining activeTextureReferences: Set<TextureReference>, stats: inout RendererStats) {
+        lock.lock()
+        defer { lock.unlock() }
         let staleReferences = textureResourceCache.keys.filter { !activeTextureReferences.contains($0) }
         guard !staleReferences.isEmpty else {
             failedTextureReferences = failedTextureReferences.filter { activeTextureReferences.contains($0) }
@@ -74,6 +108,8 @@ final class MetalResourceCache {
     }
 
     func buffers(for mesh: Mesh, stats: inout RendererStats) -> GPUMeshBuffers? {
+        lock.lock()
+        defer { lock.unlock() }
         if let cached = meshBufferCache[mesh.id], cached.contentVersion == mesh.contentVersion {
             stats.meshCacheHitCount += 1
             return cached
@@ -113,7 +149,93 @@ final class MetalResourceCache {
         return buffers
     }
 
+    func hasValidBuffers(for key: RenderMeshResourceKey) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let cached = meshBufferCache[key.meshID] else { return false }
+        return cached.contentVersion == key.contentVersion
+    }
+
+    func uploadBuffers(for requests: [MetalMeshBufferUploadRequest], stats: inout RendererStats) {
+        for request in requests {
+            _ = uploadBuffers(for: request, stats: &stats)
+        }
+    }
+
+    func uploadBuffers(for request: MetalMeshBufferUploadRequest, stats: inout RendererStats) -> GPUMeshBuffers? {
+        lock.lock()
+        if let cached = meshBufferCache[request.key.meshID],
+           cached.contentVersion == request.key.contentVersion {
+            lock.unlock()
+            return cached
+        }
+        lock.unlock()
+
+        guard let vertexBuffer = device.makeBuffer(
+            bytes: request.vertices,
+            length: request.vertices.count * MemoryLayout<Vertex>.stride,
+            options: .storageModeShared
+        ) else {
+            return nil
+        }
+
+        let indexBuffer: MTLBuffer?
+        if request.indices.isEmpty {
+            indexBuffer = nil
+        } else {
+            indexBuffer = device.makeBuffer(
+                bytes: request.indices,
+                length: request.indices.count * MemoryLayout<UInt32>.stride,
+                options: .storageModeShared
+            )
+        }
+
+        let buffers = GPUMeshBuffers(
+            vertexBuffer: vertexBuffer,
+            indexBuffer: indexBuffer,
+            vertexCount: request.vertices.count,
+            indexCount: request.indices.count,
+            memoryByteCount: vertexBuffer.length + (indexBuffer?.length ?? 0),
+            contentVersion: request.key.contentVersion
+        )
+
+        lock.lock()
+        if let cached = meshBufferCache[request.key.meshID],
+           cached.contentVersion == request.key.contentVersion {
+            lock.unlock()
+            return cached
+        }
+        meshBufferCache[request.key.meshID] = buffers
+        meshBufferCacheIndex.insert(request.key.meshID, memoryByteCount: buffers.memoryByteCount)
+        lock.unlock()
+
+        stats.meshUploadCount += 1
+        return buffers
+    }
+
+    func cachedBuffers(for key: RenderMeshResourceKey, stats: inout RendererStats) -> GPUMeshBuffers? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let cached = meshBufferCache[key.meshID], cached.contentVersion == key.contentVersion else {
+            stats.meshCacheMissCount += 1
+            return nil
+        }
+        stats.meshCacheHitCount += 1
+        return cached
+    }
+
+    func cachedBuffers(for key: RenderMeshResourceKey) -> GPUMeshBuffers? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let cached = meshBufferCache[key.meshID], cached.contentVersion == key.contentVersion else {
+            return nil
+        }
+        return cached
+    }
+
     func pruneMeshBufferCache(retaining activeMeshIDs: Set<UUID>) {
+        lock.lock()
+        defer { lock.unlock() }
         let staleIDs = meshBufferCacheIndex.prune(retaining: activeMeshIDs)
         for id in staleIDs {
             meshBufferCache.removeValue(forKey: id)

@@ -1,8 +1,12 @@
 import MetalKit
 import simd
 
-@MainActor
-final class MetalForwardRenderPass {
+/// Encodes the realtime forward raster pass.
+///
+/// Snapshot-backed methods are intentionally nonisolated so the command encoding path can move to a
+/// render worker. Live `SceneRenderSubmission`/`RenderItem` overloads remain `@MainActor` because
+/// they can touch `Node`, `Mesh`, and `Material` instances directly.
+final class MetalForwardRenderPass: @unchecked Sendable {
     struct EnvironmentBindings {
         var equirectTexture: MTLTexture?
         var intensity: Float
@@ -71,6 +75,8 @@ final class MetalForwardRenderPass {
     private var dummySpotShadowArray: MTLTexture?
     private var opaqueMainItems: [RenderItem] = []
     private var transparentMainItems: [RenderItem] = []
+    private var opaqueMainItemSnapshots: [RasterRenderItemSnapshot] = []
+    private var transparentMainItemSnapshots: [RasterRenderItemSnapshot] = []
     private var forwardLightTileHeaders: [SIMD4<UInt32>] = []
     private var forwardLightTileIndices: [UInt32] = []
     private var forwardLightTileWriteCounts: [UInt32] = []
@@ -104,6 +110,7 @@ final class MetalForwardRenderPass {
         transparentWeightedOITPipeline
     }
 
+    @MainActor
     func hasRasterTransparentMainItems(in submission: SceneRenderSubmission) -> Bool {
         let firstMainIndex = submission.renderItems.firstIndex { $0.renderLayer == .main }
             ?? submission.renderItems.endIndex
@@ -115,6 +122,18 @@ final class MetalForwardRenderPass {
         return false
     }
 
+    func hasRasterTransparentMainItems(in snapshot: RenderFrameSnapshot) -> Bool {
+        let firstMainIndex = snapshot.visibleItems.firstIndex { $0.renderLayer == .main }
+            ?? snapshot.visibleItems.endIndex
+        guard firstMainIndex < snapshot.visibleItems.endIndex else { return false }
+
+        for item in snapshot.visibleItems[firstMainIndex...] where isRasterTransparent(item) {
+            return true
+        }
+        return false
+    }
+
+    @MainActor
     func configureCore(library: MTLLibrary, configuration: RenderConfiguration) throws {
         pipeline = try MetalPipelineFactory.makeForwardPipelineState(
             device: device,
@@ -144,6 +163,7 @@ final class MetalForwardRenderPass {
         }
     }
 
+    @MainActor
     func configureView(library: MTLLibrary, view: MTKView, sampleCount: Int) throws {
         multisamplePipeline = sampleCount > 1
             ? try MetalPipelineFactory.makeForwardPipelineState(device: device, library: library, view: view)
@@ -172,6 +192,7 @@ final class MetalForwardRenderPass {
         skyboxPipeline = try MetalPipelineFactory.makeSkyboxPipelineState(device: device, library: library, view: view)
     }
 
+    @MainActor
     func makeFrameUniforms(
         submission: SceneRenderSubmission,
         viewProjection: matrix_float4x4,
@@ -205,6 +226,92 @@ final class MetalForwardRenderPass {
                 submission.ambientLight.y,
                 submission.ambientLight.z,
                 Float(submission.lights.count)
+            ),
+            rendererOptions: SIMD4<Float>(
+                Float(options.debugViewMode.rawValue),
+                options.exposure,
+                Float(options.toneMappingMode.rawValue),
+                Float(shadowFrame.lightIndex)
+            ),
+            environmentLighting: environmentUniforms.diffuse,
+            environmentSpecularLighting: environmentUniforms.specular,
+            shadowCascade0: cascadeMatrix(0),
+            shadowCascade1: cascadeMatrix(1),
+            shadowCascade2: cascadeMatrix(2),
+            shadowCascade3: cascadeMatrix(3),
+            shadowCascadeSplits: SIMD4<Float>(cascadeSplit(0), cascadeSplit(1), cascadeSplit(2), cascadeSplit(3)),
+            shadowCascadeTexelSizes: SIMD4<Float>(cascadeTexel(0), cascadeTexel(1), cascadeTexel(2), cascadeTexel(3)),
+            shadowOptions: SIMD4<Float>(
+                shadowFrame.isEnabled && shadowSettings.isEnabled ? 1.0 : 0.0,
+                1.0 / Float(shadowSettings.mapSize),
+                shadowSettings.bias,
+                shadowSettings.slopeBias
+            ),
+            shadowParameters: SIMD4<Float>(
+                shadowSettings.strength,
+                shadowSettings.softness,
+                Float(cascades.count),
+                shadowSettings.normalBias
+            ),
+            cameraForward: SIMD4<Float>(forward.x, forward.y, forward.z, 0),
+            iblParameters: SIMD4<Float>(
+                environment.hasDiffuseIBL ? 1.0 : 0.0,
+                environment.hasSpecularIBL ? 1.0 : 0.0,
+                environment.maxSpecularMip,
+                environment.intensity
+            ),
+            spotShadowViewProj0: spotMatrix(0),
+            spotShadowViewProj1: spotMatrix(1),
+            spotShadowViewProj2: spotMatrix(2),
+            spotShadowViewProj3: spotMatrix(3),
+            spotShadowParams: SIMD4<Float>(
+                shadows.spotShadowTexelSize,
+                Float(spotShadowCount),
+                shadows.spotShadowNormalOffset,
+                0
+            ),
+            forwardTileOptions: .zero,
+            fogColorAndDensity: options.fog.gpuColorAndDensity,
+            fogParams: options.fog.gpuParams,
+            volumetricParams: options.volumetric.gpuParams,
+            volumetricAmbient: options.volumetric.gpuAmbient,
+            volumetricOptions: options.volumetric.gpuOptions
+        )
+    }
+
+    func makeFrameUniforms(
+        snapshot: RenderFrameSnapshot,
+        viewProjection: matrix_float4x4,
+        cameraPosition: Vector3,
+        time: Float,
+        shadowFrame: MetalShadowFrame,
+        environment: EnvironmentBindings,
+        shadows: ShadowBindings,
+        options: RenderOptions
+    ) -> GPUFrameUniforms {
+        let environmentUniforms = environmentLightingUniforms(from: snapshot.environment)
+        let cascades = shadowFrame.cascadeViewProjections
+        let identityMatrix = Matrix4x4.identity().metalSIMD
+        let cascadeMatrix: (Int) -> simd_float4x4 = { $0 < cascades.count ? cascades[$0].metalSIMD : identityMatrix }
+        let splits = shadowFrame.cascadeSplitDepths
+        let cascadeSplit: (Int) -> Float = { $0 < splits.count ? splits[$0] : .greatestFiniteMagnitude }
+        let texelSizes = shadowFrame.cascadeTexelWorldSizes
+        let cascadeTexel: (Int) -> Float = { $0 < texelSizes.count ? texelSizes[$0] : 1 }
+        let forward = shadowFrame.cameraForward
+        let spotMatrix: (Int) -> simd_float4x4 = {
+            $0 < shadows.spotShadowViewProjections.count ? shadows.spotShadowViewProjections[$0].metalSIMD : identityMatrix
+        }
+        let spotShadowCount = shadows.spotShadowSlices.reduce(0) { $0 + ($1 >= 0 ? 1 : 0) }
+        let shadowSettings = options.shadowSettings
+
+        return GPUFrameUniforms(
+            viewProj: viewProjection,
+            cameraPositionAndTime: SIMD4<Float>(cameraPosition.x, cameraPosition.y, cameraPosition.z, time),
+            ambientColorAndLightCount: SIMD4<Float>(
+                snapshot.ambientLight.x,
+                snapshot.ambientLight.y,
+                snapshot.ambientLight.z,
+                Float(snapshot.lights.count)
             ),
             rendererOptions: SIMD4<Float>(
                 Float(options.debugViewMode.rawValue),
@@ -302,6 +409,7 @@ final class MetalForwardRenderPass {
     }
 
     /// Shared scene forward pass used by both the live view path and the offscreen still render.
+    @MainActor
     func encodeForwardPass(
         submission: SceneRenderSubmission,
         frameUniforms: inout GPUFrameUniforms,
@@ -427,6 +535,137 @@ final class MetalForwardRenderPass {
         }
     }
 
+    /// Snapshot-backed forward pass used as the migration boundary for future off-main encoding.
+    func encodeForwardPass(
+        snapshot: RenderFrameSnapshot,
+        frameUniforms: inout GPUFrameUniforms,
+        pipeline: MTLRenderPipelineState,
+        transparentPipeline: MTLRenderPipelineState?,
+        viewportSize: CGSize,
+        drawsViewportGrid: Bool,
+        environment: EnvironmentBindings,
+        shadows: ShadowBindings,
+        options: RenderOptions,
+        encoder: MTLRenderCommandEncoder,
+        stats: inout RendererStats,
+        layerMode: LayerMode = .all,
+        refractionTexture: MTLTexture? = nil,
+        precomputedTileBindings: ForwardLightTileBindings? = nil,
+        hiZCulledObjectIDs: Set<UInt64>? = nil
+    ) {
+        encoder.setRenderPipelineState(pipeline)
+        encoder.setFrontFacing(.counterClockwise)
+        encoder.setCullMode(.back)
+
+        if let sampler = defaultSamplerState {
+            encoder.setFragmentSamplerState(sampler, index: 0)
+        }
+        if let shadowSamplerState {
+            encoder.setFragmentSamplerState(shadowSamplerState, index: 1)
+        }
+        if let shadowDepthTexture = shadows.directionalDepthTexture {
+            encoder.setFragmentTexture(shadowDepthTexture, index: 3)
+        }
+
+        encoder.setFragmentTexture(environment.irradianceTexture ?? placeholderEnvironmentCubeTexture(), index: 8)
+        encoder.setFragmentTexture(environment.prefilteredTexture ?? placeholderEnvironmentCubeTexture(), index: 9)
+        encoder.setFragmentTexture(environment.brdfLUTTexture ?? placeholderEnvironmentTexture(), index: 10)
+        encoder.setFragmentTexture(shadows.pointShadowCubeArray ?? placeholderPointShadowCubeArray(), index: 11)
+        encoder.setFragmentTexture(shadows.spotShadowDepthArray ?? placeholderSpotShadowArray(), index: 12)
+        encoder.setFragmentTexture(placeholderEnvironmentTexture(), index: 14)
+        encoder.setFragmentTexture(placeholderEnvironmentTexture(), index: 15)
+        encoder.setFragmentTexture(refractionTexture ?? placeholderEnvironmentTexture(), index: 16)
+
+        encoder.setViewport(MTLViewport(
+            originX: 0,
+            originY: 0,
+            width: Double(viewportSize.width),
+            height: Double(viewportSize.height),
+            znear: 0,
+            zfar: 1
+        ))
+        encoder.setTriangleFillMode(options.isWireframeModeEnabled ? .lines : .fill)
+
+        if let tileBindings = precomputedTileBindings ?? updateForwardLightTiles(
+            lights: snapshot.lights,
+            viewProjection: frameUniforms.viewProj,
+            viewportSize: viewportSize
+        ) {
+            frameUniforms.forwardTileOptions = tileBindings.options
+            encoder.setFragmentBuffer(tileBindings.headerBuffer, offset: 0, index: 3)
+            encoder.setFragmentBuffer(tileBindings.indexBuffer, offset: 0, index: 4)
+        } else {
+            frameUniforms.forwardTileOptions = .zero
+        }
+
+        encoder.setVertexBytes(&frameUniforms, length: MemoryLayout<GPUFrameUniforms>.stride, index: 1)
+        encoder.setFragmentBytes(&frameUniforms, length: MemoryLayout<GPUFrameUniforms>.stride, index: 1)
+
+        let shaderLights = snapshot.lights.prefix(MetalRenderer.maxRasterForwardLights)
+        let gpuLights = shaderLights.isEmpty
+            ? [GPULight.empty]
+            : shaderLights.enumerated().map { index, light in
+                gpuLight(
+                    from: light,
+                    pointShadowSlice: shadows.pointShadowSlices.indices.contains(index) ? shadows.pointShadowSlices[index] : -1,
+                    spotShadowSlice: shadows.spotShadowSlices.indices.contains(index) ? shadows.spotShadowSlices[index] : -1
+                )
+            }
+        if let lightBuffer = uploadForwardLights(gpuLights) {
+            encoder.setFragmentBuffer(lightBuffer, offset: 0, index: 2)
+        }
+
+        let firstMainIndex = snapshot.visibleItems.firstIndex { $0.renderLayer == .main }
+            ?? snapshot.visibleItems.endIndex
+        let backgroundItems = snapshot.visibleItems[..<firstMainIndex]
+        let mainItems = snapshot.visibleItems[firstMainIndex...]
+        let drawsOpaqueLayers = layerMode != .transparentOnly
+        let drawsTransparentLayer = layerMode != .opaqueOnly
+
+        if drawsOpaqueLayers && !backgroundItems.isEmpty {
+            encoder.setDepthStencilState(depthState)
+            drawRenderItemSnapshots(backgroundItems, encoder: encoder, stats: &stats)
+        }
+
+        if drawsOpaqueLayers && drawsViewportGrid {
+            drawViewportGridIfNeeded(
+                settings: options.viewportGrid,
+                frameUniforms: frameUniforms,
+                pipeline: viewportGridPlanePipeline,
+                depthState: depthAlwaysReadOnlyState,
+                encoder: encoder
+            )
+        }
+
+        if !mainItems.isEmpty {
+            encoder.setRenderPipelineState(pipeline)
+            encoder.setTriangleFillMode(options.isWireframeModeEnabled ? .lines : .fill)
+            encoder.setVertexBytes(&frameUniforms, length: MemoryLayout<GPUFrameUniforms>.stride, index: 1)
+            encoder.setFragmentBytes(&frameUniforms, length: MemoryLayout<GPUFrameUniforms>.stride, index: 1)
+            encoder.setDepthStencilState(depthState)
+            splitMainItemSnapshots(mainItems, cameraPosition: frameUniforms.cameraPositionAndTime)
+            if drawsOpaqueLayers {
+                drawOpaqueMainItemSnapshots(
+                    opaqueMainItemSnapshots,
+                    culledObjectIDs: hiZCulledObjectIDs,
+                    encoder: encoder,
+                    stats: &stats
+                )
+            }
+
+            if drawsTransparentLayer,
+               !transparentMainItemSnapshots.isEmpty,
+               let transparentPipeline,
+               let depthReadOnlyState {
+                encoder.setRenderPipelineState(transparentPipeline)
+                encoder.setVertexBytes(&frameUniforms, length: MemoryLayout<GPUFrameUniforms>.stride, index: 1)
+                encoder.setFragmentBytes(&frameUniforms, length: MemoryLayout<GPUFrameUniforms>.stride, index: 1)
+                encoder.setDepthStencilState(depthReadOnlyState)
+                drawRenderItemSnapshots(transparentMainItemSnapshots, encoder: encoder, stats: &stats)
+            }
+        }
+    }
+
     struct ForwardLightTileBindings {
         var headerBuffer: MTLBuffer
         var indexBuffer: MTLBuffer
@@ -447,14 +686,23 @@ final class MetalForwardRenderPass {
         }
     }
 
+    @MainActor
     private func updateForwardLightTiles(
         submission: SceneRenderSubmission,
         viewProjection: simd_float4x4,
         viewportSize: CGSize
     ) -> ForwardLightTileBindings? {
+        updateForwardLightTiles(lights: submission.lights, viewProjection: viewProjection, viewportSize: viewportSize)
+    }
+
+    private func updateForwardLightTiles(
+        lights: [RenderLight],
+        viewProjection: simd_float4x4,
+        viewportSize: CGSize
+    ) -> ForwardLightTileBindings? {
         let tileSize = Self.forwardTileSizePixels
         let maxLightsPerTile = Self.maxForwardLightsPerTile
-        let lightCount = min(submission.lights.count, MetalRenderer.maxRasterForwardLights)
+        let lightCount = min(lights.count, MetalRenderer.maxRasterForwardLights)
         let width = max(Int(ceil(Double(viewportSize.width))), 1)
         let height = max(Int(ceil(Double(viewportSize.height))), 1)
         let columns = max(1, (width + tileSize - 1) / tileSize)
@@ -478,7 +726,7 @@ final class MetalForwardRenderPass {
         resetTileArray(&forwardLightTileHeaders, to: .zero, count: tileCount)
 
         for lightIndex in 0..<lightCount {
-            let light = submission.lights[lightIndex]
+            let light = lights[lightIndex]
             guard light.intensity > 0 else { continue }
             guard let bounds = tileBounds(
                 for: light,
@@ -514,7 +762,7 @@ final class MetalForwardRenderPass {
         resetTileArray(&forwardLightTileWriteCounts, to: 0, count: tileCount)
 
         for lightIndex in 0..<lightCount {
-            let light = submission.lights[lightIndex]
+            let light = lights[lightIndex]
             guard light.intensity > 0 else { continue }
             guard let bounds = tileBounds(
                 for: light,
@@ -560,8 +808,37 @@ final class MetalForwardRenderPass {
     /// `commandBuffer` and must run before the forward render encoder; the caller passes the returned
     /// bindings to `encodeForwardPass(precomputedTileBindings:)`. Returns `nil` if the pipeline or
     /// buffers are unavailable (caller falls back to CPU tiling).
+    @MainActor
     func computeForwardLightTilesGPU(
         submission: SceneRenderSubmission,
+        viewProjection: simd_float4x4,
+        viewportSize: CGSize,
+        commandBuffer: MTLCommandBuffer
+    ) -> ForwardLightTileBindings? {
+        computeForwardLightTilesGPU(
+            lights: submission.lights,
+            viewProjection: viewProjection,
+            viewportSize: viewportSize,
+            commandBuffer: commandBuffer
+        )
+    }
+
+    func computeForwardLightTilesGPU(
+        snapshot: RenderFrameSnapshot,
+        viewProjection: simd_float4x4,
+        viewportSize: CGSize,
+        commandBuffer: MTLCommandBuffer
+    ) -> ForwardLightTileBindings? {
+        computeForwardLightTilesGPU(
+            lights: snapshot.lights,
+            viewProjection: viewProjection,
+            viewportSize: viewportSize,
+            commandBuffer: commandBuffer
+        )
+    }
+
+    private func computeForwardLightTilesGPU(
+        lights: [RenderLight],
         viewProjection: simd_float4x4,
         viewportSize: CGSize,
         commandBuffer: MTLCommandBuffer
@@ -570,7 +847,7 @@ final class MetalForwardRenderPass {
 
         let tileSize = Self.forwardTileSizePixels
         let maxLightsPerTile = Self.maxForwardLightsPerTile
-        let lightCount = min(submission.lights.count, MetalRenderer.maxRasterForwardLights)
+        let lightCount = min(lights.count, MetalRenderer.maxRasterForwardLights)
         let width = max(Int(ceil(Double(viewportSize.width))), 1)
         let height = max(Int(ceil(Double(viewportSize.height))), 1)
         let columns = max(1, (width + tileSize - 1) / tileSize)
@@ -591,7 +868,7 @@ final class MetalForwardRenderPass {
         // light (zero intensity or fully off-screen) so the kernel's range test never matches it.
         var bounds = [SIMD4<UInt32>](repeating: SIMD4<UInt32>(.max, 0, 0, 0), count: lightCount)
         for lightIndex in 0..<lightCount {
-            let light = submission.lights[lightIndex]
+            let light = lights[lightIndex]
             guard light.intensity > 0,
                   let tile = tileBounds(
                     for: light,
@@ -792,6 +1069,7 @@ final class MetalForwardRenderPass {
         return buffer
     }
 
+    @MainActor
     private func drawRenderItems(_ items: ArraySlice<RenderItem>,
                                  encoder: MTLRenderCommandEncoder,
                                  stats: inout RendererStats) {
@@ -800,6 +1078,7 @@ final class MetalForwardRenderPass {
         }
     }
 
+    @MainActor
     private func drawRenderItems(_ items: [RenderItem],
                                  encoder: MTLRenderCommandEncoder,
                                  stats: inout RendererStats) {
@@ -808,6 +1087,23 @@ final class MetalForwardRenderPass {
         }
     }
 
+    private func drawRenderItemSnapshots(_ items: ArraySlice<RasterRenderItemSnapshot>,
+                                         encoder: MTLRenderCommandEncoder,
+                                         stats: inout RendererStats) {
+        for item in items {
+            drawMesh(item: item, encoder: encoder, stats: &stats)
+        }
+    }
+
+    private func drawRenderItemSnapshots(_ items: [RasterRenderItemSnapshot],
+                                         encoder: MTLRenderCommandEncoder,
+                                         stats: inout RendererStats) {
+        for item in items {
+            drawMesh(item: item, encoder: encoder, stats: &stats)
+        }
+    }
+
+    @MainActor
     private func drawOpaqueMainItems(_ items: [RenderItem],
                                      culledObjectIDs: Set<UInt64>?,
                                      encoder: MTLRenderCommandEncoder,
@@ -825,6 +1121,24 @@ final class MetalForwardRenderPass {
         }
     }
 
+    private func drawOpaqueMainItemSnapshots(_ items: [RasterRenderItemSnapshot],
+                                             culledObjectIDs: Set<UInt64>?,
+                                             encoder: MTLRenderCommandEncoder,
+                                             stats: inout RendererStats) {
+        guard let culledObjectIDs, !culledObjectIDs.isEmpty else {
+            drawRenderItemSnapshots(items, encoder: encoder, stats: &stats)
+            return
+        }
+        for item in items {
+            if culledObjectIDs.contains(item.visibilityObjectID) {
+                stats.hizCulledDrawCount += 1
+                continue
+            }
+            drawMesh(item: item, encoder: encoder, stats: &stats)
+        }
+    }
+
+    @MainActor
     private func splitMainItems(_ items: ArraySlice<RenderItem>, cameraPosition: SIMD4<Float>) {
         opaqueMainItems.removeAll(keepingCapacity: true)
         transparentMainItems.removeAll(keepingCapacity: true)
@@ -849,11 +1163,47 @@ final class MetalForwardRenderPass {
         }
     }
 
+    private func splitMainItemSnapshots(_ items: ArraySlice<RasterRenderItemSnapshot>, cameraPosition: SIMD4<Float>) {
+        opaqueMainItemSnapshots.removeAll(keepingCapacity: true)
+        transparentMainItemSnapshots.removeAll(keepingCapacity: true)
+
+        for item in items {
+            if isRasterTransparent(item) {
+                transparentMainItemSnapshots.append(item)
+            } else {
+                opaqueMainItemSnapshots.append(item)
+            }
+        }
+
+        guard transparentMainItemSnapshots.count > 1 else { return }
+        let camera = Vector3(cameraPosition.x, cameraPosition.y, cameraPosition.z)
+        transparentMainItemSnapshots.sort { lhs, rhs in
+            let lhsDistance = distanceSquared(from: camera, to: lhs)
+            let rhsDistance = distanceSquared(from: camera, to: rhs)
+            if lhsDistance != rhsDistance {
+                return lhsDistance > rhsDistance
+            }
+            return lhs.traversalIndex < rhs.traversalIndex
+        }
+    }
+
+    @MainActor
     private func isRasterTransparent(_ item: RenderItem) -> Bool {
         (item.material?.rasterTransmission ?? 0) > 0.001
     }
 
+    private func isRasterTransparent(_ item: RasterRenderItemSnapshot) -> Bool {
+        item.material.rasterTransmission > 0.001
+    }
+
+    @MainActor
     private func distanceSquared(from camera: Vector3, to item: RenderItem) -> Float {
+        let center = item.worldBounds?.center ?? transformPoint(Vector3(0, 0, 0), by: item.worldMatrix)
+        let delta = center - camera
+        return Vector3.dot(delta, delta)
+    }
+
+    private func distanceSquared(from camera: Vector3, to item: RasterRenderItemSnapshot) -> Float {
         let center = item.worldBounds?.center ?? transformPoint(Vector3(0, 0, 0), by: item.worldMatrix)
         let delta = center - camera
         return Vector3.dot(delta, delta)
@@ -864,6 +1214,7 @@ final class MetalForwardRenderPass {
         return Vector3(transformed.x, transformed.y, transformed.z)
     }
 
+    @MainActor
     private func drawMesh(item: RenderItem, encoder: MTLRenderCommandEncoder, stats: inout RendererStats) {
         let mesh = item.mesh
         guard !mesh.vertices.isEmpty else { return }
@@ -894,6 +1245,41 @@ final class MetalForwardRenderPass {
         stats.drawCallCount += 1
         stats.drawnVertexCount += mesh.vertices.count
         stats.drawnTriangleCount += triangleCount(for: mesh)
+    }
+
+    private func drawMesh(
+        item: RasterRenderItemSnapshot,
+        encoder: MTLRenderCommandEncoder,
+        stats: inout RendererStats
+    ) {
+        guard item.vertexCount > 0 else { return }
+
+        encoder.setCullMode(MetalMaterialBinder.metalCullMode(for: item.material.cullMode))
+        materialBinder.bind(item.material, encoder: encoder, stats: &stats)
+
+        var drawUniforms = GPUDrawUniforms(
+            model: item.worldMatrix.metalSIMD,
+            normalMatrix: item.normalMatrix
+        )
+        encoder.setVertexBytes(&drawUniforms, length: MemoryLayout<GPUDrawUniforms>.stride, index: 2)
+
+        guard let buffers = resourceCache.cachedBuffers(for: item.mesh) else { return }
+        encoder.setVertexBuffer(buffers.vertexBuffer, offset: 0, index: 0)
+
+        if let indexBuffer = buffers.indexBuffer {
+            encoder.drawIndexedPrimitives(
+                type: .triangle,
+                indexCount: buffers.indexCount,
+                indexType: .uint32,
+                indexBuffer: indexBuffer,
+                indexBufferOffset: 0
+            )
+        } else {
+            encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: buffers.vertexCount)
+        }
+        stats.drawCallCount += 1
+        stats.drawnVertexCount += item.vertexCount
+        stats.drawnTriangleCount += item.triangleCount
     }
 
     private func triangleCount(for mesh: Mesh) -> Int {

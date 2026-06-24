@@ -1,7 +1,10 @@
 import MetalKit
 
-@MainActor
-final class MetalRasterPostProcessPass {
+/// Raster post-processing and intermediate target manager.
+///
+/// Rendering/target allocation are nonisolated so the render worker can own post orchestration.
+/// Callers must serialize access because the pass caches reusable textures.
+final class MetalRasterPostProcessPass: @unchecked Sendable {
     struct WeightedOITTargets {
         var accumulationTexture: MTLTexture
         var revealageTexture: MTLTexture
@@ -23,6 +26,7 @@ final class MetalRasterPostProcessPass {
 
     var isReady: Bool { bloomCompositePipeline != nil }
 
+    @MainActor
     func configure(library: MTLLibrary, colorPixelFormat: MTLPixelFormat) throws {
         bloomCompositePipeline = try MetalPipelineFactory.makeRasterBloomCompositePipelineState(
             device: device,

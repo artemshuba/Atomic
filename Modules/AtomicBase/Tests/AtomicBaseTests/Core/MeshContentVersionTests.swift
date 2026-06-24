@@ -66,6 +66,27 @@ final class MetalResourceCacheContentVersionTests: XCTestCase {
         XCTAssertEqual(cache.meshBufferCacheCount, 1)
     }
 
+    func testCachedBuffersCanBeReadByRenderMeshResourceKey() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            throw XCTSkip("No Metal device available")
+        }
+
+        let cache = MetalResourceCache(device: device)
+        var stats = RendererStats()
+        let mesh = Primitives.cube(size: 1)
+        let key = RenderMeshResourceKey(meshID: mesh.id, contentVersion: mesh.contentVersion)
+
+        XCTAssertNil(cache.cachedBuffers(for: key, stats: &stats))
+        XCTAssertEqual(stats.meshCacheMissCount, 1)
+
+        let uploaded = try XCTUnwrap(cache.buffers(for: mesh, stats: &stats))
+        let cached = try XCTUnwrap(cache.cachedBuffers(for: key, stats: &stats))
+
+        XCTAssertTrue(cached.vertexBuffer === uploaded.vertexBuffer)
+        XCTAssertEqual(cached.contentVersion, key.contentVersion)
+        XCTAssertEqual(stats.meshCacheHitCount, 1)
+    }
+
     func testGeneratedTextureRevisionInvalidatesCachedTexture() throws {
         guard let device = MTLCreateSystemDefaultDevice() else {
             throw XCTSkip("No Metal device available")

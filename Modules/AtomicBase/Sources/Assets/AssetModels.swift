@@ -521,6 +521,25 @@ public struct SceneAsset: Sendable {
     }
 }
 
+public extension SceneAsset {
+    /// Number of live scene objects that will be materialized when committing this asset.
+    ///
+    /// This is intentionally coarse-grained: it counts top-level cameras, lights, meshes, and
+    /// hierarchy nodes including descendants. Use it for progress reporting, not exact work
+    /// estimation, because individual mesh/material conversion costs can differ significantly.
+    var buildUnitCount: Int {
+        nodeCountIncludingDescendants
+            + meshes.count
+            + lights.count
+            + cameras.count
+    }
+
+    /// Number of hierarchy nodes in ``nodes``, including nested descendants.
+    var nodeCountIncludingDescendants: Int {
+        nodes.reduce(0) { $0 + $1.countIncludingDescendants }
+    }
+}
+
 /// A top-level camera parsed from a scene file.
 public struct SceneCameraAsset: Sendable {
     public var name: String
@@ -714,5 +733,12 @@ public struct SceneNodeAsset: Sendable {
         self.camera = camera
         self.light = light
         self.children = children
+    }
+}
+
+public extension SceneNodeAsset {
+    /// Number of this hierarchy node plus all descendants.
+    var countIncludingDescendants: Int {
+        1 + children.reduce(0) { $0 + $1.countIncludingDescendants }
     }
 }
