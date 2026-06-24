@@ -503,7 +503,7 @@ final class RendererStatsTests: XCTestCase {
         XCTAssertTrue(source.contains("let shadowFrame = shadowPass.makeFrame(from: rasterFrameSnapshot)"))
         XCTAssertTrue(source.contains("let shadowStage = makeShadowStagePlan(from: rasterFrameSnapshot, shadowFrame: shadowFrame)"))
         XCTAssertTrue(source.contains("updateShadowDiagnostics(\n            snapshot: rasterFrameSnapshot"))
-        XCTAssertTrue(source.contains("if shadowStage.needsShadowMeshes {\n            frameResourcePreparer.prepareShadowMeshes("))
+        XCTAssertTrue(source.contains("if shadowStage.needsShadowMeshes {\n            meshUploadRequests.append(contentsOf: frameResourcePreparer.prepareShadowMeshes("))
 
         XCTAssertFalse(source.contains("private var pointShadowSlices"))
         XCTAssertFalse(source.contains("private var spotShadowSlices"))
@@ -598,10 +598,29 @@ final class RendererStatsTests: XCTestCase {
         XCTAssertTrue(source.contains("buildsHiZPyramid: buildsHiZPyramid"))
         XCTAssertTrue(source.contains("usesHiZVisibilityCulling: usesHiZCullingThisFrame"))
         XCTAssertTrue(source.contains("let rasterFrameSnapshot = workerFrame.input.snapshot"))
-        XCTAssertTrue(source.contains("frameResourcePreparer.prepareVisibleMeshes("))
+        XCTAssertTrue(source.contains("var meshUploadRequests = frameResourcePreparer.prepareVisibleMeshes("))
+        XCTAssertTrue(source.contains("requestedKeys: &meshUploadRequestKeys"))
+        XCTAssertTrue(source.contains("self.resourceCache.uploadBuffers(for: meshUploadRequests, stats: &frameStats)\n                            graph.execute(plan)"))
+        XCTAssertTrue(source.contains("self.resourceCache.uploadBuffers(for: meshUploadRequests, stats: &frameStats)\n                    encodeClassicFrame()"))
         XCTAssertTrue(source.contains("let framePlan = renderWorker.makeFramePlan("))
         XCTAssertTrue(source.contains("capabilities: MetalRenderWorker.FrameCapabilities("))
         XCTAssertTrue(source.contains("renderWorker.encodeFrame(for: framePlan)"))
+    }
+
+    func testFrameResourcePreparerBuildsWorkerUploadRequestsSourceGuard() throws {
+        let sourceURL = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent("Sources/Metal/MetalFrameResourcePreparer.swift")
+        let source = try String(contentsOf: sourceURL, encoding: .utf8)
+
+        XCTAssertTrue(source.contains(") -> [MetalMeshBufferUploadRequest]"))
+        XCTAssertTrue(source.contains("appendUploadRequestIfNeeded("))
+        XCTAssertTrue(source.contains("resourceCache.hasValidBuffers(for: key)"))
+        XCTAssertTrue(source.contains("requests.append(MetalMeshBufferUploadRequest(mesh: mesh))"))
+        XCTAssertFalse(source.contains("resourceCache.buffers(for:"))
     }
 
     func testLiveRasterRenderLoopPathSubmitsWorkerFramesAsynchronouslySourceGuard() throws {

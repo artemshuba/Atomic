@@ -812,18 +812,21 @@ public final class MetalRenderer: @MainActor Renderer {
             hiZCandidateCountsBySlot[frameSlot] = 0
             hiZCullingSignaturesBySlot[frameSlot] = nil
         }
-        frameResourcePreparer.prepareVisibleMeshes(
+        var meshUploadRequestKeys = Set<RenderMeshResourceKey>()
+        var meshUploadRequests = frameResourcePreparer.prepareVisibleMeshes(
             submission: submission,
             snapshot: rasterFrameSnapshot,
             culledObjectIDs: hiZCulledObjectIDs,
+            requestedKeys: &meshUploadRequestKeys,
             stats: &frameStats
         )
         if shadowStage.needsShadowMeshes {
-            frameResourcePreparer.prepareShadowMeshes(
+            meshUploadRequests.append(contentsOf: frameResourcePreparer.prepareShadowMeshes(
                 submission: submission,
                 snapshot: rasterFrameSnapshot,
+                requestedKeys: &meshUploadRequestKeys,
                 stats: &frameStats
-            )
+            ))
         }
         frameResourcePreparer.prepareSelectionWireResources(
             settings: rasterFrameSnapshot.settings.objectOutlines,
@@ -1272,6 +1275,7 @@ public final class MetalRenderer: @MainActor Renderer {
                     let didSchedule = renderWorker.submitFrameIfIdle(
                         for: framePlan,
                         {
+                            self.resourceCache.uploadBuffers(for: meshUploadRequests, stats: &frameStats)
                             graph.execute(plan)
                         },
                         completion: { [self] in
@@ -1294,6 +1298,7 @@ public final class MetalRenderer: @MainActor Renderer {
                 }
 
                 renderWorker.encodeFrame(for: framePlan) {
+                    self.resourceCache.uploadBuffers(for: meshUploadRequests, stats: &frameStats)
                     graph.execute(plan)
                 }
                 finishGraphFrame()
@@ -1472,6 +1477,7 @@ public final class MetalRenderer: @MainActor Renderer {
             let didSchedule = renderWorker.submitFrameIfIdle(
                 for: framePlan,
                 {
+                    self.resourceCache.uploadBuffers(for: meshUploadRequests, stats: &frameStats)
                     encodeClassicFrame()
                 },
                 completion: { [self] in
@@ -1490,6 +1496,7 @@ public final class MetalRenderer: @MainActor Renderer {
         }
 
         renderWorker.encodeFrame(for: framePlan) {
+            self.resourceCache.uploadBuffers(for: meshUploadRequests, stats: &frameStats)
             encodeClassicFrame()
         }
         finishClassicFrame()
@@ -1888,13 +1895,16 @@ public final class MetalRenderer: @MainActor Renderer {
         }
 
         if let targetIDs = objectOutlines?.targetIDs, !targetIDs.isEmpty {
-            frameResourcePreparer.prepareVisibleMeshes(
+            var chromeUploadRequestKeys = Set<RenderMeshResourceKey>()
+            let chromeUploadRequests = frameResourcePreparer.prepareVisibleMeshes(
                 submission: submission,
                 snapshot: rasterChromeSnapshot,
                 culledObjectIDs: nil,
                 targetIDs: targetIDs,
+                requestedKeys: &chromeUploadRequestKeys,
                 stats: &stats
             )
+            resourceCache.uploadBuffers(for: chromeUploadRequests, stats: &stats)
         }
         frameResourcePreparer.prepareSelectionWireResources(
             settings: objectOutlines,
@@ -2038,19 +2048,23 @@ public final class MetalRenderer: @MainActor Renderer {
             // shadows fresh so exports never reuse the live viewport's cached shadow slices.
             var shadowStage = makeShadowStagePlan(from: rasterFrameSnapshot, shadowFrame: shadowFrame)
             shadowStage.cacheStaticShadows = false
-            frameResourcePreparer.prepareVisibleMeshes(
+            var meshUploadRequestKeys = Set<RenderMeshResourceKey>()
+            var meshUploadRequests = frameResourcePreparer.prepareVisibleMeshes(
                 submission: submission,
                 snapshot: rasterFrameSnapshot,
                 culledObjectIDs: nil,
+                requestedKeys: &meshUploadRequestKeys,
                 stats: &stats
             )
             if shadowStage.needsShadowMeshes {
-                frameResourcePreparer.prepareShadowMeshes(
+                meshUploadRequests.append(contentsOf: frameResourcePreparer.prepareShadowMeshes(
                     submission: submission,
                     snapshot: rasterFrameSnapshot,
+                    requestedKeys: &meshUploadRequestKeys,
                     stats: &stats
-                )
+                ))
             }
+            resourceCache.uploadBuffers(for: meshUploadRequests, stats: &stats)
 
             let savedPointShadowCache = pointShadowPass.cacheStaticShadows
             defer { pointShadowPass.cacheStaticShadows = savedPointShadowCache }

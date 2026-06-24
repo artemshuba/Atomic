@@ -1,10 +1,11 @@
 import Foundation
 
-/// Main-actor resource preload boundary for snapshot-driven Metal frame encoding.
+/// Main-actor resource request boundary for snapshot-driven Metal frame encoding.
 ///
-/// Future off-main encoding should happen after this preparer has uploaded any live ``Mesh`` data
-/// required by the frame. Passes that consume ``RenderFrameSnapshot`` can then resolve GPU buffers by
-/// ``RenderMeshResourceKey`` without reading live scene objects on the worker queue.
+/// The preparer may read live ``Mesh`` values, but it only builds value upload requests for cache
+/// misses. The render worker performs the actual Metal buffer creation before pass encoding, so
+/// passes that consume ``RenderFrameSnapshot`` can resolve GPU buffers by ``RenderMeshResourceKey``
+/// without reading live scene objects on the worker queue.
 @MainActor
 final class MetalFrameResourcePreparer {
     private let resourceCache: MetalResourceCache
@@ -20,10 +21,12 @@ final class MetalFrameResourcePreparer {
         snapshot: RenderFrameSnapshot,
         culledObjectIDs: Set<UInt64>?,
         targetIDs: Set<RendererObjectID>? = nil,
+        requestedKeys: inout Set<RenderMeshResourceKey>,
         stats: inout RendererStats
-    ) {
-        guard !submission.renderItems.isEmpty, !snapshot.visibleItems.isEmpty else { return }
+    ) -> [MetalMeshBufferUploadRequest] {
+        guard !submission.renderItems.isEmpty, !snapshot.visibleItems.isEmpty else { return [] }
 
+        var requests: [MetalMeshBufferUploadRequest] = []
         for (item, snapshotItem) in zip(submission.renderItems, snapshot.visibleItems) {
             guard !item.mesh.vertices.isEmpty else { continue }
             if let targetIDs, !targetIDs.contains(snapshotItem.objectID) {
@@ -35,8 +38,14 @@ final class MetalFrameResourcePreparer {
                culledObjectIDs.contains(snapshotItem.visibilityObjectID) {
                 continue
             }
-            _ = resourceCache.buffers(for: item.mesh, stats: &stats)
+            appendUploadRequestIfNeeded(
+                for: item.mesh,
+                requestedKeys: &requestedKeys,
+                requests: &requests,
+                stats: &stats
+            )
         }
+        return requests
     }
 
     func prepareSelectionWireResources(
@@ -63,13 +72,38 @@ final class MetalFrameResourcePreparer {
     func prepareShadowMeshes(
         submission: SceneRenderSubmission,
         snapshot: RenderFrameSnapshot,
+        requestedKeys: inout Set<RenderMeshResourceKey>,
         stats: inout RendererStats
-    ) {
-        guard !submission.shadowItems.isEmpty, !snapshot.shadowItems.isEmpty else { return }
+    ) -> [MetalMeshBufferUploadRequest] {
+        guard !submission.shadowItems.isEmpty, !snapshot.shadowItems.isEmpty else { return [] }
 
+        var requests: [MetalMeshBufferUploadRequest] = []
         for (item, snapshotItem) in zip(submission.shadowItems, snapshot.shadowItems) {
             guard !item.mesh.vertices.isEmpty, snapshotItem.vertexCount > 0 else { continue }
-            _ = resourceCache.buffers(for: item.mesh, stats: &stats)
+            appendUploadRequestIfNeeded(
+                for: item.mesh,
+                requestedKeys: &requestedKeys,
+                requests: &requests,
+                stats: &stats
+            )
         }
+        return requests
+    }
+
+    private func appendUploadRequestIfNeeded(
+        for mesh: Mesh,
+        requestedKeys: inout Set<RenderMeshResourceKey>,
+        requests: inout [MetalMeshBufferUploadRequest],
+        stats: inout RendererStats
+    ) {
+        let key = RenderMeshResourceKey(meshID: mesh.id, contentVersion: mesh.contentVersion)
+        if resourceCache.hasValidBuffers(for: key) {
+            stats.meshCacheHitCount += 1
+            return
+        }
+
+        stats.meshCacheMissCount += 1
+        guard requestedKeys.insert(key).inserted else { return }
+        requests.append(MetalMeshBufferUploadRequest(mesh: mesh))
     }
 }

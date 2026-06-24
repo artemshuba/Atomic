@@ -1,6 +1,22 @@
 import Foundation
 import Metal
 
+/// Value payload for creating renderer-owned mesh buffers away from the main actor.
+///
+/// The main actor may read live ``Mesh`` values to produce this request, but Metal buffer creation can
+/// happen later on the render worker without touching live scene state.
+struct MetalMeshBufferUploadRequest: Sendable {
+    let key: RenderMeshResourceKey
+    let vertices: [Vertex]
+    let indices: [UInt32]
+
+    init(mesh: Mesh) {
+        self.key = RenderMeshResourceKey(meshID: mesh.id, contentVersion: mesh.contentVersion)
+        self.vertices = mesh.vertices
+        self.indices = mesh.indices
+    }
+}
+
 /// Renderer-owned GPU resource cache.
 ///
 /// The renderer still keeps one off-main frame in flight, but the cache also serializes its
@@ -129,6 +145,70 @@ final class MetalResourceCache: @unchecked Sendable {
         )
         meshBufferCache[mesh.id] = buffers
         meshBufferCacheIndex.insert(mesh.id, memoryByteCount: buffers.memoryByteCount)
+        stats.meshUploadCount += 1
+        return buffers
+    }
+
+    func hasValidBuffers(for key: RenderMeshResourceKey) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let cached = meshBufferCache[key.meshID] else { return false }
+        return cached.contentVersion == key.contentVersion
+    }
+
+    func uploadBuffers(for requests: [MetalMeshBufferUploadRequest], stats: inout RendererStats) {
+        for request in requests {
+            _ = uploadBuffers(for: request, stats: &stats)
+        }
+    }
+
+    func uploadBuffers(for request: MetalMeshBufferUploadRequest, stats: inout RendererStats) -> GPUMeshBuffers? {
+        lock.lock()
+        if let cached = meshBufferCache[request.key.meshID],
+           cached.contentVersion == request.key.contentVersion {
+            lock.unlock()
+            return cached
+        }
+        lock.unlock()
+
+        guard let vertexBuffer = device.makeBuffer(
+            bytes: request.vertices,
+            length: request.vertices.count * MemoryLayout<Vertex>.stride,
+            options: .storageModeShared
+        ) else {
+            return nil
+        }
+
+        let indexBuffer: MTLBuffer?
+        if request.indices.isEmpty {
+            indexBuffer = nil
+        } else {
+            indexBuffer = device.makeBuffer(
+                bytes: request.indices,
+                length: request.indices.count * MemoryLayout<UInt32>.stride,
+                options: .storageModeShared
+            )
+        }
+
+        let buffers = GPUMeshBuffers(
+            vertexBuffer: vertexBuffer,
+            indexBuffer: indexBuffer,
+            vertexCount: request.vertices.count,
+            indexCount: request.indices.count,
+            memoryByteCount: vertexBuffer.length + (indexBuffer?.length ?? 0),
+            contentVersion: request.key.contentVersion
+        )
+
+        lock.lock()
+        if let cached = meshBufferCache[request.key.meshID],
+           cached.contentVersion == request.key.contentVersion {
+            lock.unlock()
+            return cached
+        }
+        meshBufferCache[request.key.meshID] = buffers
+        meshBufferCacheIndex.insert(request.key.meshID, memoryByteCount: buffers.memoryByteCount)
+        lock.unlock()
+
         stats.meshUploadCount += 1
         return buffers
     }
