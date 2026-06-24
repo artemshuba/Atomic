@@ -116,6 +116,37 @@ final class MetalRenderWorkerTests: XCTestCase {
         XCTAssertTrue(classicPlan.preparedOnWorkerQueue)
     }
 
+    @MainActor
+    func testEncodeFrameRunsBodyOffMainThread() throws {
+        let scene = Scene()
+        let cameraNode = scene.addCamera(position: Vector3(0, 0, 5), lookAt: Vector3(0, 0, 0), fov: 90, far: 20)
+        let camera = try XCTUnwrap(cameraNode.getComponent(CameraComponent.self))
+        let snapshot = RenderFrameSnapshot.make(scene: scene, camera: camera)
+        let worker = MetalRenderWorker(maxFramesInFlight: 3)
+        let frame = worker.beginFrame(MetalRenderWorker.FrameInput(
+            snapshot: snapshot,
+            frameSlot: 0,
+            usesRenderGraph: true,
+            buildsHiZPyramid: false,
+            usesHiZVisibilityCulling: false
+        ))
+        let plan = worker.makeFramePlan(
+            for: frame,
+            capabilities: MetalRenderWorker.FrameCapabilities(
+                postProcessReady: false,
+                hasRasterTransparentMainItems: false,
+                hasWeightedOITPipeline: false,
+                usesMSAA: false
+            )
+        )
+
+        let encodedOnMainThread = worker.encodeFrame(for: plan) {
+            Thread.isMainThread
+        }
+
+        XCTAssertFalse(encodedOnMainThread)
+    }
+
     func testWorkerSourceAvoidsUIAndLiveSceneContracts() throws {
         let source = try String(contentsOf: metalRenderWorkerSourceURL(), encoding: .utf8)
 
@@ -127,7 +158,10 @@ final class MetalRenderWorkerTests: XCTestCase {
         XCTAssertFalse(source.contains("any Material"))
         XCTAssertTrue(source.contains("RenderFrameSnapshot"))
         XCTAssertTrue(source.contains("DispatchQueue(label: label"))
-        XCTAssertTrue(source.contains("serialQueue.sync(execute: body)"))
+        XCTAssertTrue(source.contains("serialQueue.async"))
+        XCTAssertTrue(source.contains("semaphore.wait()"))
+        XCTAssertTrue(source.contains("func encodeFrame<T>(for plan: FramePlan"))
+        XCTAssertTrue(source.contains("runOnWorkerQueue(body)"))
     }
 
     private func assertSendable<T: Sendable>(_ value: T) {

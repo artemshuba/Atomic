@@ -491,7 +491,7 @@ final class RendererStatsTests: XCTestCase {
         XCTAssertTrue(gatedSource.contains("into: &hiZCulledObjectIDScratch"))
     }
 
-    func testLiveShadowStageConsumesFrameSnapshotSourceGuard() throws {
+    func testLiveShadowStageConsumesPreparedFrameSnapshotSourceGuard() throws {
         let sourceURL = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent()
             .deletingLastPathComponent()
@@ -501,6 +501,8 @@ final class RendererStatsTests: XCTestCase {
         let source = try String(contentsOf: sourceURL, encoding: .utf8)
 
         XCTAssertTrue(source.contains("let shadowFrame = shadowPass.makeFrame(from: rasterFrameSnapshot)"))
+        XCTAssertTrue(source.contains("let shadowStage = makeShadowStagePlan(from: rasterFrameSnapshot, shadowFrame: shadowFrame)"))
+        XCTAssertTrue(source.contains("if shadowStage.needsShadowMeshes {\n            frameResourcePreparer.prepareShadowMeshes("))
 
         guard let shadowStart = source.range(
             of: "private func encodeShadows(\n        submission: SceneRenderSubmission,\n        snapshot: RenderFrameSnapshot,"
@@ -514,13 +516,12 @@ final class RendererStatsTests: XCTestCase {
         }
 
         let shadowStage = source[shadowStart.lowerBound..<chromeStart.lowerBound]
-        XCTAssertTrue(shadowStage.contains("let shadowSettings = snapshot.settings.shadowSettings"))
-        XCTAssertTrue(shadowStage.contains("resolveSpotShadowLights(from: snapshot, settings: shadowSettings)"))
-        XCTAssertTrue(shadowStage.contains("resolvePointShadowLights(from: snapshot, settings: shadowSettings)"))
-        XCTAssertTrue(shadowStage.contains("frameResourcePreparer.prepareShadowMeshes(submission: submission, snapshot: snapshot"))
-        XCTAssertTrue(shadowStage.contains("spotShadowPass.render(snapshot: snapshot"))
+        XCTAssertTrue(shadowStage.contains("shadowStage: ShadowStagePlan"))
+        XCTAssertTrue(shadowStage.contains("let shadowSettings = shadowStage.settings"))
+        XCTAssertFalse(shadowStage.contains("frameResourcePreparer.prepareShadowMeshes("))
+        XCTAssertTrue(shadowStage.contains("spotShadowPass.render(snapshot: snapshot, lights: shadowStage.spotLights"))
         XCTAssertTrue(shadowStage.contains("shadowPass.render(\n                snapshot: snapshot"))
-        XCTAssertTrue(shadowStage.contains("pointShadowPass.render(snapshot: snapshot"))
+        XCTAssertTrue(shadowStage.contains("pointShadowPass.render(snapshot: snapshot, lights: shadowStage.pointLights"))
         XCTAssertTrue(shadowStage.contains("casterGeneration: shadowCasterGeneration(snapshot)"))
         XCTAssertTrue(shadowStage.contains("updateShadowDiagnostics(snapshot: snapshot"))
     }
@@ -546,8 +547,9 @@ final class RendererStatsTests: XCTestCase {
         }
 
         let chromeStage = source[chromeStart.lowerBound..<previewStart.lowerBound]
+        XCTAssertTrue(source.contains("frameResourcePreparer.prepareSelectionWireResources(\n            settings: rasterFrameSnapshot.settings.objectOutlines,"))
         XCTAssertTrue(chromeStage.contains("selectionOutlinePass.render(\n            settings: snapshot.settings.objectOutlines,\n            snapshot: snapshot,"))
-        XCTAssertTrue(chromeStage.contains("frameResourcePreparer.prepareSelectionWireResources(\n            settings: snapshot.settings.objectOutlines,"))
+        XCTAssertFalse(chromeStage.contains("frameResourcePreparer.prepareSelectionWireResources("))
         XCTAssertTrue(chromeStage.contains("selectionWirePass.render(\n            settings: snapshot.settings.objectOutlines,\n            snapshot: snapshot,"))
         XCTAssertTrue(chromeStage.contains("settings: snapshot.settings.objectOutlines"))
         XCTAssertTrue(chromeStage.contains("settings: snapshot.settings.viewportOverlays"))
@@ -588,6 +590,7 @@ final class RendererStatsTests: XCTestCase {
         XCTAssertTrue(source.contains("frameResourcePreparer.prepareVisibleMeshes("))
         XCTAssertTrue(source.contains("let framePlan = renderWorker.makeFramePlan("))
         XCTAssertTrue(source.contains("capabilities: MetalRenderWorker.FrameCapabilities("))
+        XCTAssertTrue(source.contains("renderWorker.encodeFrame(for: framePlan)"))
     }
 
     @MainActor

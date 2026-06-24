@@ -2,11 +2,11 @@ import Foundation
 
 /// Queue-backed handoff point for moving Metal frame encoding off the main actor.
 ///
-/// The first step is intentionally behavior-preserving: `MetalRenderer` still encodes commands on
-/// the caller, but each raster frame is represented by a `FrameInput` made only from immutable
-/// snapshots and per-frame options. Future steps can move graph/pass execution behind this boundary
-/// without teaching the worker about `MTKView`, SwiftUI/AppKit, live scene nodes, or mutable
-/// materials.
+/// Queue-backed handoff point for moving Metal frame encoding off the main actor.
+///
+/// The worker never talks to `MTKView`, SwiftUI/AppKit, live scene nodes, or mutable materials.
+/// Callers acquire drawables, build immutable snapshots, and preload live GPU resources before
+/// entering this queue; command encoding can then run from snapshot state on the worker.
 final class MetalRenderWorker: @unchecked Sendable {
     struct FrameInput: Sendable {
         let snapshot: RenderFrameSnapshot
@@ -77,6 +77,32 @@ final class MetalRenderWorker: @unchecked Sendable {
     private let queueSpecificKey = DispatchSpecificKey<Bool>()
     private var nextFrameIndex: UInt64 = 0
 
+    private final class WorkerJob<T>: @unchecked Sendable {
+        private let body: () -> T
+        private let semaphore = DispatchSemaphore(value: 0)
+        private let lock = NSLock()
+        private var result: T?
+
+        init(_ body: @escaping () -> T) {
+            self.body = body
+        }
+
+        func perform() {
+            let value = body()
+            lock.lock()
+            result = value
+            lock.unlock()
+            semaphore.signal()
+        }
+
+        func wait() -> T {
+            semaphore.wait()
+            lock.lock()
+            defer { lock.unlock() }
+            return result!
+        }
+    }
+
     init(maxFramesInFlight: Int, label: String = "Atomic.MetalRenderWorker") {
         self.maxFramesInFlight = max(1, maxFramesInFlight)
         self.serialQueue = DispatchQueue(label: label, qos: .userInteractive)
@@ -89,13 +115,13 @@ final class MetalRenderWorker: @unchecked Sendable {
     /// tests and source guards verify that the worker boundary is snapshot-only. The mutable frame
     /// counter is already worker-owned; graph/pass encoding moves to the same queue in a later step.
     func beginFrame(_ input: FrameInput) -> FrameRecord {
-        runOnWorkerQueue {
-            let frameIndex = nextFrameIndex
-            nextFrameIndex &+= 1
+        runOnWorkerQueue { [self] in
+            let frameIndex = self.nextFrameIndex
+            self.nextFrameIndex &+= 1
             return FrameRecord(
                 input: input,
                 workerFrameIndex: frameIndex,
-                preparedOnWorkerQueue: isOnWorkerQueue
+                preparedOnWorkerQueue: self.isOnWorkerQueue
             )
         }
     }
@@ -104,11 +130,15 @@ final class MetalRenderWorker: @unchecked Sendable {
         DispatchQueue.getSpecific(key: queueSpecificKey) == true
     }
 
-    private func runOnWorkerQueue<T>(_ body: () throws -> T) rethrows -> T {
+    private func runOnWorkerQueue<T>(_ body: @escaping () -> T) -> T {
         if isOnWorkerQueue {
-            return try body()
+            return body()
         }
-        return try serialQueue.sync(execute: body)
+        let job = WorkerJob(body)
+        serialQueue.async {
+            job.perform()
+        }
+        return job.wait()
     }
 
     /// Freezes per-frame raster orchestration decisions behind the worker boundary.
@@ -117,7 +147,7 @@ final class MetalRenderWorker: @unchecked Sendable {
     /// only booleans and immutable frame input, so it can later be produced on the worker before graph
     /// encoding without touching public renderer state.
     func makeFramePlan(for frame: FrameRecord, capabilities: FrameCapabilities) -> FramePlan {
-        runOnWorkerQueue {
+        runOnWorkerQueue { [self] in
             let usesRenderGraph = frame.input.usesRenderGraph
             let sceneColorActive = capabilities.postProcessReady
             let wantsRefractionSplit = capabilities.postProcessReady && capabilities.hasRasterTransparentMainItems
@@ -139,8 +169,18 @@ final class MetalRenderWorker: @unchecked Sendable {
                 runsHiZPyramid: runsHiZPyramid,
                 runsHiZVisibility: runsHiZVisibility,
                 needsHiZDepthSource: runsHiZPyramid,
-                preparedOnWorkerQueue: isOnWorkerQueue
+                preparedOnWorkerQueue: self.isOnWorkerQueue
             )
         }
+    }
+
+    /// Executes snapshot-backed Metal command encoding on the worker queue.
+    ///
+    /// This remains synchronous while the renderer migrates: it preserves command-buffer lifetime,
+    /// drawable presentation order, and the existing public `Renderer.render` contract, but removes the
+    /// actual pass/graph encoding work from the caller thread once all live resource preparation has
+    /// completed.
+    func encodeFrame<T>(for plan: FramePlan, _ body: @escaping () -> T) -> T {
+        runOnWorkerQueue(body)
     }
 }
