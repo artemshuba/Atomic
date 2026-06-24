@@ -667,9 +667,12 @@ public final class MetalRenderer: @MainActor Renderer {
         )
         var frameStats = RendererStats(frameIndex: stats.frameIndex + 1, framesPerSecond: framesPerSecond)
         var finishesAsynchronously = false
+        var publishesFrameStats = true
         defer {
             if !finishesAsynchronously {
-                finalizeFrameStats(&frameStats, previousStats: previousStats, frameStart: frameStart)
+                if publishesFrameStats {
+                    finalizeFrameStats(&frameStats, previousStats: previousStats, frameStart: frameStart)
+                }
                 completion()
             }
         }
@@ -691,7 +694,10 @@ public final class MetalRenderer: @MainActor Renderer {
         }
 
         guard !usesAsyncWorkerSubmission || !renderWorker.hasAsyncFrameInFlight else {
-            frameStats.frameStatus = .skippedRendererNotReady
+            // The render loop may tick again while the previous async frame is still encoding.
+            // Coalesce that request without publishing a synthetic "not ready" frame: replacing the
+            // last real stats row makes diagnostics flicker and can cause SwiftUI overlay churn.
+            publishesFrameStats = false
             return
         }
 

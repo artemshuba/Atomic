@@ -609,9 +609,11 @@ final class RendererStatsTests: XCTestCase {
         XCTAssertTrue(source.contains("if renderWorker.hasAsyncFrameInFlight"))
         XCTAssertTrue(source.contains("let usesAsyncWorkerSubmission = allowsAsyncWorkerSubmission && usesAsyncRenderWorker"))
         XCTAssertTrue(source.contains("guard !usesAsyncWorkerSubmission || !renderWorker.hasAsyncFrameInFlight else"))
+        XCTAssertTrue(source.contains("var publishesFrameStats = true"))
+        XCTAssertTrue(source.contains("publishesFrameStats = false\n            return"))
         XCTAssertTrue(source.contains("renderWorker.submitFrameIfIdle("))
         XCTAssertTrue(source.contains("finishesAsynchronously = true"))
-        XCTAssertTrue(source.contains("finalizeFrameStats(&frameStats, previousStats: previousStats, frameStart: frameStart)"))
+        XCTAssertTrue(source.contains("if publishesFrameStats {\n                    finalizeFrameStats(&frameStats"))
     }
 
     @MainActor
