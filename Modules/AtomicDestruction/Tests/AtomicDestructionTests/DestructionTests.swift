@@ -55,6 +55,27 @@ final class DestructionTests: XCTestCase {
         XCTAssertTrue(convexShards(in: scene).isEmpty)
     }
 
+    /// Shattering more cubes than the shard budget allows must recycle the oldest debris so the live
+    /// shard count stays capped.
+    @MainActor
+    func testShardBudgetRecyclesOldestDebris() {
+        let scene = Scene()
+        scene.addSystem(PhysicsSystem())
+        scene.addSystem(DestructionSystem(maxLiveShards: 10))
+        let floor = Node(name: "Floor")
+        floor.addComponent(ColliderComponent(shape: .plane(), material: PhysicsMaterial(friction: 0.8, restitution: 0)))
+        scene.root.addChild(floor)
+
+        scene.root.addChild(makeGlassCube(position: Vector3(-1, 1, 0), velocity: Vector3(0, -8, 0)))
+        scene.root.addChild(makeGlassCube(position: Vector3(1, 1, 0), velocity: Vector3(0, -8, 0)))
+
+        for _ in 0..<180 { scene.update(1.0 / 60.0) }
+
+        let shards = convexShards(in: scene)
+        XCTAssertGreaterThan(shards.count, 0, "the cubes should have shattered")
+        XCTAssertLessThanOrEqual(shards.count, 10, "live shards must stay within the budget")
+    }
+
     // MARK: - Helpers
 
     @MainActor

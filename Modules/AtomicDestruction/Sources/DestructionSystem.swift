@@ -13,9 +13,20 @@ public final class DestructionSystem: SceneSystem {
     public let phase: SceneSystemPhase = .postSimulation
     /// Lets a host pause destruction without removing the system.
     public var isEnabled: Bool
+    /// Maximum live shards across the scene. Once exceeded, the oldest are despawned so a scene that
+    /// keeps shattering can't accumulate unbounded bodies (and cost). Zero disables persistence.
+    public var maxLiveShards: Int
 
-    public init(isEnabled: Bool = true) {
+    private final class WeakShard {
+        weak var node: Node?
+        init(_ node: Node) { self.node = node }
+    }
+    /// Spawned shards in creation order (oldest first), for budget recycling.
+    private var liveShards: [WeakShard] = []
+
+    public init(isEnabled: Bool = true, maxLiveShards: Int = 200) {
         self.isEnabled = isEnabled
+        self.maxLiveShards = max(0, maxLiveShards)
     }
 
     public func update(scene: Scene, context: SceneUpdateContext) {
@@ -103,6 +114,18 @@ public final class DestructionSystem: SceneSystem {
             shard.addComponent(ColliderComponent(shape: .convexHull(chunk.hull), material: physicsMaterial))
 
             parent.addChild(shard)
+            liveShards.append(WeakShard(shard))
+        }
+
+        enforceShardBudget()
+    }
+
+    /// Drops dead references and despawns the oldest shards beyond ``maxLiveShards``.
+    private func enforceShardBudget() {
+        liveShards.removeAll { $0.node == nil }
+        while liveShards.count > maxLiveShards {
+            let oldest = liveShards.removeFirst()
+            oldest.node?.removeFromParent()
         }
     }
 
