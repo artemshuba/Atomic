@@ -110,6 +110,13 @@ public final class PhysicsWorld {
     /// initial guess each step (warm-starting) so resting contacts converge almost immediately.
     private var warmStartCache: [ContactKey: [StoredImpulse]] = [:]
 
+    /// Per-step memo of each node's world rotation basis. Rotation only changes in `integrate` (before
+    /// detection and positional correction), so this is valid for the whole step.
+    private var axesCache: [ObjectIdentifier: (x: Vector3, y: Vector3, z: Vector3)] = [:]
+    /// Per-step memo of convex/box SAT frames, valid only while positions are stable (during
+    /// `buildConstraints`); cleared before positional correction moves bodies.
+    private var polyhedronFrameCache: [ObjectIdentifier: PolyhedronFrame] = [:]
+
     public init(
         gravity: Vector3 = Vector3(0, -9.81, 0),
         settings: PhysicsWorldSettings = PhysicsWorldSettings()
@@ -121,6 +128,8 @@ public final class PhysicsWorld {
     /// Advances all supported rigid bodies in `scene` by one fixed step.
     public func step(scene: Scene, context: SceneUpdateContext) {
         contactEvents.removeAll(keepingCapacity: true)
+        axesCache.removeAll(keepingCapacity: true)
+        polyhedronFrameCache.removeAll(keepingCapacity: true)
 
         var dynamicBodies: [DynamicBodyEntry] = []
         var staticColliders: [StaticColliderEntry] = []
@@ -1020,11 +1029,15 @@ public final class PhysicsWorld {
     }
 
     private func boxAxes(for node: Node) -> (x: Vector3, y: Vector3, z: Vector3) {
-        (
+        let id = ObjectIdentifier(node)
+        if let cached = axesCache[id] { return cached }
+        let axes = (
             x: nonZeroDirection(node.worldDirection(local: Vector3(1, 0, 0)), fallback: Vector3(1, 0, 0)),
             y: nonZeroDirection(node.worldDirection(local: Vector3(0, 1, 0)), fallback: Vector3(0, 1, 0)),
             z: nonZeroDirection(node.worldDirection(local: Vector3(0, 0, 1)), fallback: Vector3(0, 0, 1))
         )
+        axesCache[id] = axes
+        return axes
     }
 
     private func isBox(_ shape: CollisionShape) -> Bool {
@@ -1041,9 +1054,17 @@ public final class PhysicsWorld {
         }
     }
 
-    /// Builds a world-space polyhedron frame (vertices, face planes, edge directions) for a box or
-    /// convex-hull collider, for general convex-vs-convex SAT.
+    /// World-space polyhedron frame (vertices, face planes, edge directions) for a box or convex-hull
+    /// collider, for general convex-vs-convex SAT. Memoized per node for the detection pass.
     private func polyhedronFrame(node: Node, collider: ColliderComponent) -> PolyhedronFrame? {
+        let id = ObjectIdentifier(node)
+        if let cached = polyhedronFrameCache[id] { return cached }
+        guard let frame = buildPolyhedronFrame(node: node, collider: collider) else { return nil }
+        polyhedronFrameCache[id] = frame
+        return frame
+    }
+
+    private func buildPolyhedronFrame(node: Node, collider: ColliderComponent) -> PolyhedronFrame? {
         let center = colliderWorldCenter(node: node, collider: collider)
         let axes = boxAxes(for: node)
         switch collider.shape {
