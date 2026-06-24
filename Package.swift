@@ -20,6 +20,10 @@ let package = Package(
         .library(
             name: "AtomicDestruction",
             targets: ["AtomicDestruction"]
+        ),
+        .library(
+            name: "AtomicCloth",
+            targets: ["AtomicCloth"]
         )
     ],
     targets: [
@@ -46,6 +50,11 @@ let package = Package(
             dependencies: ["AtomicBase", "AtomicGravity"],
             path: "Modules/AtomicDestruction/Sources"
         ),
+        .target(
+            name: "AtomicCloth",
+            dependencies: ["AtomicBase"],
+            path: "Modules/AtomicCloth/Sources"
+        ),
         .testTarget(
             name: "AtomicBaseTests",
             dependencies: ["AtomicBase"],
@@ -63,6 +72,11 @@ let package = Package(
             name: "AtomicDestructionTests",
             dependencies: ["AtomicDestruction"],
             path: "Modules/AtomicDestruction/Tests/AtomicDestructionTests"
+        ),
+        .testTarget(
+            name: "AtomicClothTests",
+            dependencies: ["AtomicCloth"],
+            path: "Modules/AtomicCloth/Tests/AtomicClothTests"
         )
     ]
 )
