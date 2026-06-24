@@ -374,7 +374,12 @@ public enum RendererUpscalerMode: String, Codable, CaseIterable, Sendable, Equat
 public struct RendererPathTracerSettings: Equatable, Sendable {
     /// Maximum number of material texture bindings accepted by the preview atlas.
     public static let maximumMaterialTextureBindings = 4096
+    /// Upper bound for the path tracer's per-path vertex/bounce count.
+    public static let maximumBounces = 32
 
+    /// Maximum number of path vertices traced per sample (primary hit plus bounces). Higher values
+    /// capture more indirect light at higher cost. Clamped to `1...maximumBounces`.
+    public var maxBounces: Int
     /// Blend amount for the normal/depth-aware resolve filter. `0` disables it, `1` keeps full filtering.
     public var denoiseStrength: Float
     /// Upper bound for material textures packed into the realistic-preview atlas.
@@ -384,10 +389,12 @@ public struct RendererPathTracerSettings: Equatable, Sendable {
 
     /// Creates sanitized realistic-preview quality settings.
     public init(
+        maxBounces: Int = 4,
         denoiseStrength: Float = 1,
         materialTextureBindingLimit: Int = RendererPathTracerSettings.maximumMaterialTextureBindings,
         upscalerMode: RendererUpscalerMode = .native
     ) {
+        self.maxBounces = min(max(maxBounces, 1), RendererPathTracerSettings.maximumBounces)
         self.denoiseStrength = min(max(denoiseStrength, 0), 1)
         self.materialTextureBindingLimit = min(
             max(materialTextureBindingLimit, 1),
@@ -399,6 +406,7 @@ public struct RendererPathTracerSettings: Equatable, Sendable {
     /// Returns a sanitized copy of these settings.
     public func sanitized() -> RendererPathTracerSettings {
         RendererPathTracerSettings(
+            maxBounces: maxBounces,
             denoiseStrength: denoiseStrength,
             materialTextureBindingLimit: materialTextureBindingLimit,
             upscalerMode: upscalerMode
