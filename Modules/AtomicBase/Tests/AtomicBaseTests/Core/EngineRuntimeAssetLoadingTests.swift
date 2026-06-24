@@ -120,6 +120,35 @@ final class SceneRuntimeAssetLoadingTests: XCTestCase {
         XCTAssertEqual(progress.first?.message, "background")
     }
 
+    func testRuntimeBuildAndSetScenePropagatesResponsiveCommitOptions() async throws {
+        let renderer = try XCTUnwrap(RuntimeAssetLoadingStubRenderer())
+        let runtime = try SceneRuntime(renderer: renderer)
+        var progress: [SceneBuildProgress] = []
+
+        _ = try await runtime.buildAndSetScene(
+            commitOptions: SceneBuildCommitOptions(batchSize: 1),
+            progress: { update in
+                progress.append(update)
+            },
+            operation: { _ in
+                SceneBuildProduct(
+                    sceneAsset: SceneAsset(
+                        meshes: [
+                            SceneMeshAsset(name: "A", mesh: MeshAsset(mesh: Primitives.triangle())),
+                            SceneMeshAsset(name: "B", mesh: MeshAsset(mesh: Primitives.quad())),
+                            SceneMeshAsset(name: "C", mesh: MeshAsset(mesh: Primitives.cube()))
+                        ]
+                    )
+                )
+            }
+        )
+
+        let commitProgress = progress.filter { $0.phase == .committing }
+        XCTAssertEqual(commitProgress.map(\.completedUnitCount), [1, 2, 3])
+        XCTAssertEqual(commitProgress.map(\.totalUnitCount), [3, 3, 3])
+        XCTAssertEqual(runtime.renderLoop.scene?.root.children.count, 3)
+    }
+
     func testRuntimeBuildAndSetSceneAtURLUsesBackgroundProductRegistry() async throws {
         let renderer = try XCTUnwrap(RuntimeAssetLoadingStubRenderer())
         let loader = SceneBuildProductLoaderTestDouble()

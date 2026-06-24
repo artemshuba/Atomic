@@ -147,13 +147,14 @@ public extension SceneRuntime {
     func loadScene(
         at url: URL,
         cachePolicy: AssetCachePolicy = .useCached,
+        commitOptions: SceneBuildCommitOptions = .responsive,
         configure: LoadedSceneConfigurator? = nil,
         progress: SceneBuildProgressHandler? = nil
     ) async throws -> Scene {
         let product = try await loadSceneBuildProduct(at: url, cachePolicy: cachePolicy, progress: progress)
         return try await makeScene(
             from: product,
-            commitOptions: .responsive,
+            commitOptions: commitOptions,
             configure: configure,
             progress: progress
         )
@@ -196,6 +197,7 @@ public extension SceneRuntime {
     @discardableResult
     func buildAndSetScene(
         priority: TaskPriority? = .userInitiated,
+        commitOptions: SceneBuildCommitOptions = .responsive,
         configure: LoadedSceneConfigurator? = nil,
         progress: SceneBuildProgressHandler? = nil,
         operation: @escaping SceneBuildOperation
@@ -212,7 +214,7 @@ public extension SceneRuntime {
             await progressTask.value
             let scene = try await makeScene(
                 from: product,
-                commitOptions: .responsive,
+                commitOptions: commitOptions,
                 configure: configure,
                 progress: progress
             )
@@ -235,6 +237,7 @@ public extension SceneRuntime {
         at url: URL,
         cachePolicy: AssetCachePolicy = .useCached,
         priority: TaskPriority? = .userInitiated,
+        commitOptions: SceneBuildCommitOptions = .responsive,
         configure: LoadedSceneConfigurator? = nil,
         progress: SceneBuildProgressHandler? = nil
     ) async throws -> Scene {
@@ -242,6 +245,7 @@ public extension SceneRuntime {
         let request = SceneBuildProductLoadRequest(url: url, cachePolicy: cachePolicy)
         return try await buildAndSetScene(
             priority: priority,
+            commitOptions: commitOptions,
             configure: configure,
             progress: progress
         ) { reporter in
@@ -253,10 +257,17 @@ public extension SceneRuntime {
     func loadAndSetScene(
         at url: URL,
         cachePolicy: AssetCachePolicy = .useCached,
+        commitOptions: SceneBuildCommitOptions = .responsive,
         configure: LoadedSceneConfigurator? = nil,
         progress: SceneBuildProgressHandler? = nil
     ) async throws -> Scene {
-        let scene = try await loadScene(at: url, cachePolicy: cachePolicy, configure: configure, progress: progress)
+        let scene = try await loadScene(
+            at: url,
+            cachePolicy: cachePolicy,
+            commitOptions: commitOptions,
+            configure: configure,
+            progress: progress
+        )
         setScene(scene)
         progress?(SceneBuildProgress(phase: .completed, message: "Scene loaded"))
         return scene
