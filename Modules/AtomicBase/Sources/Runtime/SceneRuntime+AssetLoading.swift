@@ -1,8 +1,6 @@
 import Foundation
 
 public typealias LoadedSceneConfigurator = @MainActor (_ scene: Scene, _ asset: SceneAsset) throws -> Void
-public typealias SceneBuildProgressHandler = @MainActor (_ progress: SceneBuildProgress) -> Void
-
 public extension SceneRuntime {
     func loadAsset(_ request: AssetLoadRequest) async throws -> LoadedAsset {
         let loadingContext = AssetLoadingContext(renderer: renderer, registry: resources)
@@ -127,6 +125,25 @@ public extension SceneRuntime {
         return scene
     }
 
+    /// Creates a live scene from a previously loaded build product using a responsive main-actor
+    /// commit. Prefer this async overload for editor/runtime scene loads where host UI should keep
+    /// updating while large products are materialized into live nodes/components.
+    func makeScene(
+        from product: SceneBuildProduct,
+        commitOptions: SceneBuildCommitOptions,
+        configure: LoadedSceneConfigurator? = nil,
+        progress: SceneBuildProgressHandler? = nil
+    ) async throws -> Scene {
+        let scene = Scene()
+        await scene.commitSceneBuildProduct(
+            product,
+            options: commitOptions,
+            progress: progress
+        )
+        try configure?(scene, product.sceneAsset)
+        return scene
+    }
+
     func loadScene(
         at url: URL,
         cachePolicy: AssetCachePolicy = .useCached,
@@ -134,8 +151,12 @@ public extension SceneRuntime {
         progress: SceneBuildProgressHandler? = nil
     ) async throws -> Scene {
         let product = try await loadSceneBuildProduct(at: url, cachePolicy: cachePolicy, progress: progress)
-        progress?(SceneBuildProgress(phase: .committing, message: "Committing scene"))
-        return try makeScene(from: product, configure: configure)
+        return try await makeScene(
+            from: product,
+            commitOptions: .responsive,
+            configure: configure,
+            progress: progress
+        )
     }
 
     /// Starts a background scene-build job that produces a value ``SceneBuildProduct``.
@@ -189,8 +210,12 @@ public extension SceneRuntime {
         do {
             let product = try await job.value()
             await progressTask.value
-            progress?(SceneBuildProgress(phase: .committing, message: "Committing scene"))
-            let scene = try makeScene(from: product, configure: configure)
+            let scene = try await makeScene(
+                from: product,
+                commitOptions: .responsive,
+                configure: configure,
+                progress: progress
+            )
             setScene(scene)
             progress?(SceneBuildProgress(phase: .completed, message: "Scene loaded"))
             return scene
@@ -261,10 +286,6 @@ public extension SceneRuntime {
 }
 
 private extension SceneAsset {
-    var nodeCountIncludingDescendants: Int {
-        nodes.reduce(0) { $0 + $1.countIncludingDescendants }
-    }
-
     var materialReferenceCount: Int {
         meshes.reduce(0) { $0 + ($1.material == nil ? 0 : 1) }
             + nodes.reduce(0) { $0 + $1.materialReferenceCountIncludingDescendants }
@@ -283,10 +304,6 @@ private extension SceneBuildProduct {
 }
 
 private extension SceneNodeAsset {
-    var countIncludingDescendants: Int {
-        1 + children.reduce(0) { $0 + $1.countIncludingDescendants }
-    }
-
     var materialReferenceCountIncludingDescendants: Int {
         (material == nil ? 0 : 1)
             + children.reduce(0) { $0 + $1.materialReferenceCountIncludingDescendants }

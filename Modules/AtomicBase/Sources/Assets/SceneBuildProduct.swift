@@ -45,6 +45,28 @@ public struct SceneBuildProgress: Sendable, Equatable {
     }
 }
 
+public typealias SceneBuildProgressHandler = @MainActor (_ progress: SceneBuildProgress) -> Void
+
+/// Main-actor materialization policy for a ``SceneBuildProduct``.
+///
+/// Loading/importing should produce immutable value data off-main first. The final live
+/// ``Scene``/``Node`` commit still runs on the main actor, but responsive commits yield between
+/// batches so host UI can keep repainting while a large scene is installed.
+public struct SceneBuildCommitOptions: Sendable, Equatable {
+    /// Number of live objects to materialize before yielding to the main runloop.
+    public var batchSize: Int
+
+    public init(batchSize: Int = 64) {
+        self.batchSize = max(1, batchSize)
+    }
+
+    /// One synchronous commit. Useful for tests and tiny generated scenes.
+    public static let immediate = SceneBuildCommitOptions(batchSize: Int.max)
+
+    /// Default UI-friendly commit policy for editor/runtime scene loads.
+    public static let responsive = SceneBuildCommitOptions()
+}
+
 /// Immutable value product produced off the main actor before becoming live ``Scene``/``Node``
 /// state.
 ///
@@ -74,5 +96,21 @@ public extension Scene {
     @discardableResult
     func commitSceneBuildProduct(_ product: SceneBuildProduct, parent: Node? = nil) -> [Node] {
         addSceneAsset(product.sceneAsset, parent: parent)
+    }
+
+    /// Materializes a background-built scene product into the live scene graph in batches.
+    ///
+    /// This is still a `@MainActor` operation because live scene graph objects are main-actor
+    /// isolated. The difference from ``commitSceneBuildProduct(_:parent:)`` is that the commit
+    /// periodically yields after `options.batchSize` materialized objects and reports `.committing`
+    /// progress, so large scene loads do not monopolize the UI runloop until completion.
+    @discardableResult
+    func commitSceneBuildProduct(
+        _ product: SceneBuildProduct,
+        parent: Node? = nil,
+        options: SceneBuildCommitOptions,
+        progress: SceneBuildProgressHandler? = nil
+    ) async -> [Node] {
+        await addSceneAsset(product.sceneAsset, parent: parent, commitOptions: options, progress: progress)
     }
 }

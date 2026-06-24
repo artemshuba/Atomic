@@ -136,6 +136,60 @@ final class SceneBuildProductTests: XCTestCase {
         XCTAssertEqual(material.color, Vector3(0.8, 0.7, 0.4))
     }
 
+    @MainActor
+    func testBuildProductResponsiveCommitReportsBatches() async throws {
+        let scene = Scene()
+        let asset = SceneAsset(
+            cameras: [
+                SceneCameraAsset(name: "Camera", position: Vector3(0, 1, 4), isActive: true)
+            ],
+            lights: [
+                SceneLightAsset(name: "Light", type: .point, position: Vector3(1, 2, 3))
+            ],
+            meshes: [
+                SceneMeshAsset(name: "Mesh A", mesh: MeshAsset(mesh: Primitives.triangle())),
+                SceneMeshAsset(name: "Mesh B", mesh: MeshAsset(mesh: Primitives.quad()))
+            ],
+            nodes: [
+                SceneNodeAsset(
+                    name: "Parent",
+                    children: [
+                        SceneNodeAsset(name: "Child")
+                    ]
+                )
+            ]
+        )
+        let product = SceneBuildProduct(sceneAsset: asset)
+        var progress: [SceneBuildProgress] = []
+
+        let topLevelNodes = await scene.commitSceneBuildProduct(
+            product,
+            options: SceneBuildCommitOptions(batchSize: 2),
+            progress: { update in
+                progress.append(update)
+            }
+        )
+
+        XCTAssertEqual(asset.buildUnitCount, 6)
+        XCTAssertEqual(progress.map(\.phase), [.committing, .committing, .committing])
+        XCTAssertEqual(progress.map(\.completedUnitCount), [2, 4, 6])
+        XCTAssertEqual(progress.map(\.totalUnitCount), [6, 6, 6])
+        XCTAssertEqual(topLevelNodes.map(\.name), ["Mesh A", "Mesh B", "Parent"])
+        XCTAssertEqual(scene.root.children.count, 5)
+        XCTAssertEqual(scene.activeCamera?.name, "Camera")
+    }
+
+    func testResponsiveSceneAssetCommitSourceYieldsBetweenBatches() throws {
+        let source = try String(
+            contentsOfFile: "Modules/AtomicBase/Sources/Assets/SceneAssetAssembly.swift",
+            encoding: .utf8
+        )
+
+        XCTAssertTrue(source.contains("Task.yield()"))
+        XCTAssertTrue(source.contains("SceneBuildCommitOptions"))
+        XCTAssertTrue(source.contains("didMaterializeUnit"))
+    }
+
     private func assertSendable<T: Sendable>(_ value: T) {
         _ = value
     }

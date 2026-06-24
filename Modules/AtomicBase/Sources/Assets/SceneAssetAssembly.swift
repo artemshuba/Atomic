@@ -86,6 +86,89 @@ public extension Scene {
         return nodes
     }
 
+    /// Async variant of ``addSceneAsset(_:parent:)`` that materializes live scene objects in
+    /// batches. It preserves the same final scene state as the synchronous overload, but yields to
+    /// the main runloop after each batch so large commits do not freeze host UI.
+    @discardableResult
+    func addSceneAsset(
+        _ asset: SceneAsset,
+        parent: Node? = nil,
+        commitOptions: SceneBuildCommitOptions,
+        progress: SceneBuildProgressHandler? = nil
+    ) async -> [Node] {
+        environment = asset.environment
+        let commitState = SceneAssetCommitState(
+            options: commitOptions,
+            totalUnitCount: asset.buildUnitCount,
+            progress: progress
+        )
+
+        var cameraNodes: [Node] = []
+        cameraNodes.reserveCapacity(asset.cameras.count)
+        for camera in asset.cameras {
+            cameraNodes.append(addCamera(
+                name: camera.name,
+                position: camera.position,
+                lookAt: camera.lookAt,
+                rotation: camera.rotation,
+                fov: camera.fov,
+                near: camera.near,
+                far: camera.far
+            ))
+            await commitState.didMaterializeUnit(message: "Committing cameras")
+        }
+
+        if let activeIndex = asset.cameras.firstIndex(where: { $0.isActive }) {
+            activeCamera = cameraNodes[activeIndex]
+        } else if activeCamera == nil {
+            activeCamera = cameraNodes.first
+        }
+
+        for light in asset.lights {
+            addLight(
+                name: light.name,
+                type: light.type,
+                color: light.color,
+                intensity: light.intensity,
+                range: light.range,
+                sourceRadius: light.sourceRadius,
+                castsShadows: light.castsShadows,
+                innerConeAngle: light.innerConeAngle,
+                outerConeAngle: light.outerConeAngle,
+                position: light.position,
+                rotation: light.rotation,
+                parent: parent
+            )
+            await commitState.didMaterializeUnit(message: "Committing lights")
+        }
+
+        var nodes: [Node] = []
+        nodes.reserveCapacity(asset.meshes.count + asset.nodes.count)
+        for entry in asset.meshes {
+            nodes.append(addMesh(
+                name: entry.name,
+                meshAsset: entry.mesh,
+                material: entry.material,
+                position: entry.position,
+                rotation: entry.rotation,
+                scale: entry.scale,
+                parent: parent
+            ))
+            await commitState.didMaterializeUnit(message: "Committing meshes")
+        }
+
+        for entry in asset.nodes {
+            nodes.append(await addSceneNode(
+                entry,
+                parent: parent,
+                commitState: commitState
+            ))
+        }
+
+        await commitState.finishIfNeeded()
+        return nodes
+    }
+
     @discardableResult
     private func addSceneNode(_ asset: SceneNodeAsset, parent: Node?) -> Node {
         let node = addNode(
@@ -131,5 +214,107 @@ public extension Scene {
         }
 
         return node
+    }
+
+    @discardableResult
+    private func addSceneNode(
+        _ asset: SceneNodeAsset,
+        parent: Node?,
+        commitState: SceneAssetCommitState
+    ) async -> Node {
+        let node = addNode(
+            name: asset.name,
+            position: asset.position,
+            rotation: asset.rotation,
+            scale: asset.scale,
+            parent: parent
+        )
+        node.isVisible = asset.isVisible
+        node.isSelectable = asset.isSelectable
+
+        if let mesh = asset.mesh {
+            node.addComponent(MeshComponent(mesh: mesh.makeMesh(), material: asset.material?.makeMaterial()))
+        }
+
+        if let camera = asset.camera {
+            node.addComponent(CameraComponent(
+                fov: camera.fov,
+                near: camera.near,
+                far: camera.far
+            ))
+            if camera.isActive || activeCamera == nil {
+                activeCamera = node
+            }
+        }
+
+        if let light = asset.light {
+            node.addComponent(LightComponent(
+                type: light.type,
+                color: light.color,
+                intensity: light.intensity,
+                range: light.range,
+                sourceRadius: light.sourceRadius,
+                castsShadows: light.castsShadows,
+                innerConeAngle: light.innerConeAngle,
+                outerConeAngle: light.outerConeAngle
+            ))
+        }
+
+        await commitState.didMaterializeUnit(message: "Committing hierarchy")
+
+        for child in asset.children {
+            await addSceneNode(child, parent: node, commitState: commitState)
+        }
+
+        return node
+    }
+}
+
+@MainActor
+private final class SceneAssetCommitState {
+    private let options: SceneBuildCommitOptions
+    private let totalUnitCount: Int
+    private let progress: SceneBuildProgressHandler?
+    private var completedUnitCount = 0
+    private var unitsSinceYield = 0
+    private var lastReportedUnitCount = 0
+
+    init(
+        options: SceneBuildCommitOptions,
+        totalUnitCount: Int,
+        progress: SceneBuildProgressHandler?
+    ) {
+        self.options = options
+        self.totalUnitCount = totalUnitCount
+        self.progress = progress
+    }
+
+    func didMaterializeUnit(message: String) async {
+        completedUnitCount += 1
+        unitsSinceYield += 1
+        let shouldYield = unitsSinceYield >= options.batchSize
+        if shouldYield || completedUnitCount == totalUnitCount {
+            report(message: message)
+            unitsSinceYield = 0
+            if shouldYield {
+                await Task.yield()
+            }
+        }
+    }
+
+    func finishIfNeeded() async {
+        guard completedUnitCount == 0 || lastReportedUnitCount < completedUnitCount else { return }
+        report(message: "Committing scene")
+        await Task.yield()
+    }
+
+    private func report(message: String) {
+        lastReportedUnitCount = completedUnitCount
+        progress?(SceneBuildProgress(
+            phase: .committing,
+            completedUnitCount: completedUnitCount,
+            totalUnitCount: totalUnitCount,
+            message: message
+        ))
     }
 }

@@ -1137,25 +1137,6 @@ private struct SceneMaterialFile: Decodable {
     }
 }
 
-private extension SceneAsset {
-    var buildUnitCount: Int {
-        nodeCountIncludingDescendants
-            + meshes.count
-            + lights.count
-            + cameras.count
-    }
-
-    var nodeCountIncludingDescendants: Int {
-        nodes.reduce(0) { $0 + $1.countIncludingDescendants }
-    }
-}
-
-private extension SceneNodeAsset {
-    var countIncludingDescendants: Int {
-        1 + children.reduce(0) { $0 + $1.countIncludingDescendants }
-    }
-}
-
 private func makeBuiltInSelfContainedMeshAsset(from source: ProceduralMeshSource) throws -> MeshAsset {
     let parameters = try source.decodeParameters(as: SelfContainedPrimitiveParameters.self)
 
