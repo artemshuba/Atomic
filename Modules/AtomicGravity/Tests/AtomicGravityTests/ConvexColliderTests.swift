@@ -62,7 +62,60 @@ final class ConvexColliderTests: XCTestCase {
         XCTAssertEqual(world.contactEvents.first?.normal, Vector3(0, 1, 0))
     }
 
+    /// Two convex cubes stacked must settle one on top of the other (convex-vs-convex SAT), not sink
+    /// through each other, and both sleep.
+    @MainActor
+    func testTwoConvexCubesStackWithoutSinking() {
+        let scene = Scene()
+        let floor = Node(name: "Floor")
+        floor.addComponent(ColliderComponent(shape: .plane(), material: PhysicsMaterial(friction: 0.8, restitution: 0)))
+        scene.root.addChild(floor)
+
+        let (lower, lowerBody) = convexCube("Lower", at: Vector3(0, 0.5, 0))
+        let (upper, upperBody) = convexCube("Upper", at: Vector3(0, 1.55, 0))
+        scene.root.addChild(lower)
+        scene.root.addChild(upper)
+
+        let world = PhysicsWorld(settings: PhysicsWorldSettings(sleepDelayFrames: 6))
+        step(world, scene: scene, frames: 360)
+
+        XCTAssertEqual(lower.position.y, 0.5, accuracy: 0.03, "lower rests on the floor")
+        XCTAssertEqual(upper.position.y, 1.5, accuracy: 0.06, "upper rests on lower, not sinking through")
+        XCTAssertGreaterThan(verticalAxisAlignment(for: upper), 0.999)
+        XCTAssertTrue(lowerBody.isSleeping && upperBody.isSleeping)
+    }
+
+    /// Two overlapping convex cubes must be separated along the minimum-penetration axis.
+    @MainActor
+    func testConvexCubesSeparateAlongAxis() {
+        let scene = Scene()
+        let (first, _) = convexCube("First", at: Vector3(0, 0, 0))
+        let (second, _) = convexCube("Second", at: Vector3(0.75, 0, 0))
+        scene.root.addChild(first)
+        scene.root.addChild(second)
+
+        let world = PhysicsWorld(gravity: .zero)
+        world.step(scene: scene, context: SceneUpdateContext(deltaTime: 0, simulationTime: 0, frameIndex: 0))
+
+        XCTAssertEqual(abs(second.position.x - first.position.x), 1, accuracy: 0.05)
+        XCTAssertLessThan(first.position.x, 0)
+        XCTAssertGreaterThan(second.position.x, 0.75)
+    }
+
     // MARK: - Helpers
+
+    @MainActor
+    private func convexCube(_ name: String, at position: Vector3) -> (Node, RigidBodyComponent) {
+        let node = Node(name: name)
+        node.position = position
+        let body = RigidBodyComponent(mass: 1, linearDamping: 0.03, angularDamping: 0.02)
+        node.addComponent(body)
+        node.addComponent(ColliderComponent(
+            shape: .convexHull(Self.unitCubeHull()),
+            material: PhysicsMaterial(friction: 0.6, restitution: 0)
+        ))
+        return (node, body)
+    }
 
     /// A 1×1×1 convex hull centered at the origin, with outward face normals.
     static func unitCubeHull() -> ConvexHull {

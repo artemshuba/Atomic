@@ -474,6 +474,13 @@ public final class PhysicsWorld {
             return (contact.normal, contact.penetration, contact.points)
         }
 
+        // Any other polyhedron pair (convex-vs-convex, convex-vs-box) uses general SAT.
+        if isPolyhedron(a.collider.shape), isPolyhedron(b.collider.shape),
+           let frameA = polyhedronFrame(node: a.node, collider: a.collider),
+           let frameB = polyhedronFrame(node: b.node, collider: b.collider) {
+            return convexConvexContact(frameA, frameB)
+        }
+
         let halfA = halfExtents(for: a.collider.shape)
         let halfB = halfExtents(for: b.collider.shape)
         guard hasVolume(halfA), hasVolume(halfB) else { return nil }
@@ -976,6 +983,127 @@ public final class PhysicsWorld {
         return false
     }
 
+    private func isPolyhedron(_ shape: CollisionShape) -> Bool {
+        switch shape {
+        case .box, .convexHull: return true
+        case .sphere, .plane: return false
+        }
+    }
+
+    /// Builds a world-space polyhedron frame (vertices, face planes, edge directions) for a box or
+    /// convex-hull collider, for general convex-vs-convex SAT.
+    private func polyhedronFrame(node: Node, collider: ColliderComponent) -> PolyhedronFrame? {
+        let center = colliderWorldCenter(node: node, collider: collider)
+        let axes = boxAxes(for: node)
+        switch collider.shape {
+        case let .box(size):
+            let half = absVector(size) * 0.5
+            let frame = BoxFrame(center: center, halfExtents: half, xAxis: axes.x, yAxis: axes.y, zAxis: axes.z)
+            return PolyhedronFrame(
+                center: center,
+                vertices: frame.vertices,
+                faceNormals: [axes.x, -axes.x, axes.y, -axes.y, axes.z, -axes.z],
+                facePoints: [
+                    center + axes.x * half.x, center - axes.x * half.x,
+                    center + axes.y * half.y, center - axes.y * half.y,
+                    center + axes.z * half.z, center - axes.z * half.z
+                ],
+                edges: [axes.x, axes.y, axes.z]
+            )
+        case let .convexHull(hull):
+            let vertices = hull.vertices.map { center + axes.x * $0.x + axes.y * $0.y + axes.z * $0.z }
+            var faceNormals: [Vector3] = []
+            var facePoints: [Vector3] = []
+            var edges: [Vector3] = []
+            for face in hull.faces {
+                faceNormals.append(nonZeroDirection(
+                    axes.x * face.normal.x + axes.y * face.normal.y + axes.z * face.normal.z,
+                    fallback: Vector3(0, 1, 0)
+                ))
+                if let first = face.indices.first, first < vertices.count { facePoints.append(vertices[first]) }
+                for index in face.indices.indices {
+                    let start = face.indices[index]
+                    let end = face.indices[(index + 1) % face.indices.count]
+                    if start < vertices.count, end < vertices.count {
+                        let edge = vertices[end] - vertices[start]
+                        if edge.length() > 1e-5 { edges.append(edge) }
+                    }
+                }
+            }
+            guard faceNormals.count == facePoints.count, !vertices.isEmpty else { return nil }
+            return PolyhedronFrame(
+                center: center, vertices: vertices, faceNormals: faceNormals,
+                facePoints: facePoints, edges: dedupedDirections(edges)
+            )
+        case .sphere, .plane:
+            return nil
+        }
+    }
+
+    /// Separating-axis test between two convex polyhedra. The returned normal points from `a` to `b`
+    /// (matching the first→second convention), with the manifold built by clipping each hull's
+    /// vertices that lie inside the other onto the contact plane.
+    private func convexConvexContact(
+        _ a: PolyhedronFrame,
+        _ b: PolyhedronFrame
+    ) -> (normal: Vector3, penetration: Float, points: [Vector3])? {
+        var bestNormal = Vector3.zero
+        var bestOverlap = Float.greatestFiniteMagnitude
+        let centerDelta = b.center - a.center
+
+        func separates(_ rawAxis: Vector3) -> Bool {
+            let length = rawAxis.length()
+            guard length > 1e-6 else { return false }
+            let axis = rawAxis / length
+            let supportA = a.support(along: axis)
+            let supportB = b.support(along: axis)
+            if supportA.max < supportB.min || supportB.max < supportA.min { return true }
+            let overlap = min(supportA.max, supportB.max) - max(supportA.min, supportB.min)
+            if overlap < bestOverlap {
+                bestOverlap = overlap
+                bestNormal = Vector3.dot(centerDelta, axis) >= 0 ? axis : -axis
+            }
+            return false
+        }
+
+        for normal in a.faceNormals where separates(normal) { return nil }
+        for normal in b.faceNormals where separates(normal) { return nil }
+        for edgeA in a.edges {
+            for edgeB in b.edges where separates(Vector3.cross(edgeA, edgeB)) { return nil }
+        }
+
+        guard bestNormal.length() > 0, bestOverlap.isFinite else { return nil }
+        return (bestNormal, bestOverlap, convexManifold(a, b, normal: bestNormal))
+    }
+
+    private func convexManifold(_ a: PolyhedronFrame, _ b: PolyhedronFrame, normal: Vector3) -> [Vector3] {
+        let contactPlane = midpoint(a.support(along: normal).max, b.support(along: -normal).max * -1)
+        let tolerance: Float = 0.01
+        var points: [Vector3] = []
+        for vertex in a.vertices where b.contains(vertex, tolerance: tolerance) {
+            points.append(project(vertex, ontoPlaneNormal: normal, planeOffset: contactPlane))
+        }
+        for vertex in b.vertices where a.contains(vertex, tolerance: tolerance) {
+            points.append(project(vertex, ontoPlaneNormal: normal, planeOffset: contactPlane))
+        }
+        let unique = uniqueContactPoints(points)
+        guard !unique.isEmpty else {
+            return [(a.support(along: normal).point + b.support(along: -normal).point) * 0.5]
+        }
+        return reduceContactPoints(unique, maximumCount: 4)
+    }
+
+    /// Collapses near-parallel direction vectors so SAT does not test redundant edge axes.
+    private func dedupedDirections(_ directions: [Vector3]) -> [Vector3] {
+        var result: [Vector3] = []
+        for direction in directions {
+            let normalized = direction.normalized()
+            let isDuplicate = result.contains { Vector3.cross($0, normalized).length() < 1e-4 }
+            if !isDuplicate { result.append(normalized) }
+        }
+        return result
+    }
+
     private func positionalCorrectionDepth(for penetration: Float) -> Float {
         let correctedDepth = max(0, penetration - settings.penetrationSlop)
         guard settings.maximumPositionCorrection > 0 else { return correctedDepth }
@@ -1316,6 +1444,36 @@ private struct ConvexFrame {
             }
         }
         return best
+    }
+}
+
+/// World-space convex polyhedron used for general SAT collision.
+private struct PolyhedronFrame {
+    let center: Vector3
+    let vertices: [Vector3]
+    let faceNormals: [Vector3]
+    let facePoints: [Vector3]
+    let edges: [Vector3]
+
+    /// Projection interval onto `axis`, plus the supporting vertex in the `+axis` direction.
+    func support(along axis: Vector3) -> (min: Float, max: Float, point: Vector3) {
+        var minimum = Float.greatestFiniteMagnitude
+        var maximum = -Float.greatestFiniteMagnitude
+        var maximumPoint = vertices.first ?? center
+        for vertex in vertices {
+            let distance = Vector3.dot(vertex, axis)
+            if distance < minimum { minimum = distance }
+            if distance > maximum { maximum = distance; maximumPoint = vertex }
+        }
+        return (minimum, maximum, maximumPoint)
+    }
+
+    /// Whether `point` is inside (or within `tolerance` of) every face half-space.
+    func contains(_ point: Vector3, tolerance: Float) -> Bool {
+        for index in faceNormals.indices {
+            if Vector3.dot(point - facePoints[index], faceNormals[index]) > tolerance { return false }
+        }
+        return true
     }
 }
 
