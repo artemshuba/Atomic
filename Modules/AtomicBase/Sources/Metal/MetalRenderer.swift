@@ -506,6 +506,14 @@ public final class MetalRenderer: @MainActor Renderer {
     ) {
         let frameEnd = CACurrentMediaTime()
         frameStats.cpuFrameTimeSeconds = frameEnd - frameStart
+        if frameStats.didRenderFrame {
+            frameStats.framesPerSecond = frameTiming.measuredFramesPerSecond(
+                at: frameEnd,
+                previousFPS: previousStats.framesPerSecond
+            )
+        } else {
+            frameStats.framesPerSecond = previousStats.framesPerSecond
+        }
         frameTiming.updateCPUFrameTimeAggregate(for: &frameStats, previousStats: previousStats, at: frameEnd)
         frameStats.gpuFrameTimeSeconds = gpuFrameTime.lastFrameSeconds
         frameStats.meshBufferCacheCount = resourceCache.meshBufferCacheCount
@@ -661,11 +669,10 @@ public final class MetalRenderer: @MainActor Renderer {
         let usesAsyncWorkerSubmission = allowsAsyncWorkerSubmission && usesAsyncRenderWorker
         let frameStart = CACurrentMediaTime()
         let previousStats = stats
-        let framesPerSecond = frameTiming.measuredFramesPerSecond(
-            at: frameStart,
-            previousFPS: previousStats.framesPerSecond
+        var frameStats = RendererStats(
+            frameIndex: stats.frameIndex + 1,
+            framesPerSecond: previousStats.framesPerSecond
         )
-        var frameStats = RendererStats(frameIndex: stats.frameIndex + 1, framesPerSecond: framesPerSecond)
         var finishesAsynchronously = false
         var publishesFrameStats = true
         defer {
