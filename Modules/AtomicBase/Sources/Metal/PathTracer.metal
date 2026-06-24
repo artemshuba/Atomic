@@ -1772,7 +1772,9 @@ static float3 pt_trace_path(float3 origin,
         float3 normal = normalize(material.normal);
         float3 viewDir = -rayDir;
         float transmission = saturate(hit.triangle.transmission.x);
-        uint vertexSeed = pixelSeed * 9781u + bounce * 6151u + 17u;
+        // Seed must vary per sample, otherwise the lobe choice and Russian roulette below are frozen
+        // per pixel across samples and that Monte Carlo dimension never converges.
+        uint vertexSeed = pixelSeed * 9781u + sampleIndex * 26699u + bounce * 6151u + 17u;
 
         // Surface self-emission, then analytic direct lighting (with shadow rays). The transmissive
         // fraction passes through instead of reflecting, so scale reflected direct light by
