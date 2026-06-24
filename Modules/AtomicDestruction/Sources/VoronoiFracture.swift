@@ -21,13 +21,17 @@ public struct FractureChunk {
 /// deterministic for a given `seed`.
 public enum VoronoiFracture {
     /// Fractures an axis-aligned cube of edge `size`, centered at the origin, into convex chunks.
+    ///
+    /// `anisotropy` > 1 stretches space along a random axis before the Voronoi diagram is computed, so
+    /// the cells come out thin along that axis once mapped back — sharp glassy slivers instead of
+    /// equiaxed (ceramic-looking) chunks. `anisotropy == 1` gives chunky isotropic pieces.
     public static func fractureCube(
         size: Float,
         chunkCount: Int,
         color: Vector3,
-        seed: UInt64 = 0x9E3779B9
+        seed: UInt64 = 0x9E3779B9,
+        anisotropy: Float = 1
     ) -> [FractureChunk] {
-        let extents = Vector3(size, size, size)
         var rng = SplitMix64(seed: seed)
         let seeds = (0..<max(1, chunkCount)).map { _ in
             Vector3(
@@ -36,13 +40,34 @@ public enum VoronoiFracture {
                 (rng.nextUnit() - 0.5) * size
             )
         }
-        return voronoiCells(size: extents, seeds: seeds).compactMap { makeChunk(faces: $0, color: color) }
+
+        // Warp space along a random axis (stretch by `factor`); the inverse maps cells back into the
+        // original cube, now sliced thin along that axis.
+        let factor = max(1, anisotropy)
+        let axis = randomUnitVector(&rng)
+        func warp(_ point: Vector3, by scale: Float) -> Vector3 {
+            point + axis * (Vector3.dot(point, axis) * (scale - 1))
+        }
+
+        let box = boxPolyhedron(size: Vector3(size, size, size)).map { face in face.map { warp($0, by: factor) } }
+        let warpedSeeds = seeds.map { warp($0, by: factor) }
+        let inverse = 1 / factor
+
+        return voronoiCells(box: box, seeds: warpedSeeds).compactMap { cell in
+            makeChunk(faces: cell.map { face in face.map { warp($0, by: inverse) } }, color: color)
+        }
+    }
+
+    private static func randomUnitVector(_ rng: inout SplitMix64) -> Vector3 {
+        let z = rng.nextUnit() * 2 - 1
+        let theta = rng.nextUnit() * 2 * .pi
+        let radius = (max(0, 1 - z * z)).squareRoot()
+        return Vector3(radius * cos(theta), radius * sin(theta), z)
     }
 
     // MARK: - Voronoi cells
 
-    private static func voronoiCells(size: Vector3, seeds: [Vector3]) -> [[[Vector3]]] {
-        let box = boxPolyhedron(size: size)
+    private static func voronoiCells(box: [[Vector3]], seeds: [Vector3]) -> [[[Vector3]]] {
         var cells: [[[Vector3]]] = []
         for (index, seed) in seeds.enumerated() {
             var cell: [[Vector3]]? = box

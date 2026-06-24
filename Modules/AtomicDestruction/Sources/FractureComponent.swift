@@ -16,6 +16,9 @@ public struct FractureProfile: Sendable {
     public var chunkRestitution: Float
     /// Outward burst speed (m/s) applied to shards away from the impact point.
     public var explodeSpeed: Float
+    /// Stretch factor (>1) applied along a random axis before fracturing, so cells come out as thin
+    /// slivers (glass) instead of equiaxed chunks (`1` = chunky/ceramic).
+    public var seedAnisotropy: Float
 
     public init(
         impactThreshold: Float,
@@ -24,7 +27,8 @@ public struct FractureProfile: Sendable {
         chunkDensity: Float,
         chunkFriction: Float,
         chunkRestitution: Float,
-        explodeSpeed: Float
+        explodeSpeed: Float,
+        seedAnisotropy: Float = 1
     ) {
         self.impactThreshold = impactThreshold
         self.chunkCount = chunkCount
@@ -33,17 +37,19 @@ public struct FractureProfile: Sendable {
         self.chunkFriction = chunkFriction
         self.chunkRestitution = chunkRestitution
         self.explodeSpeed = explodeSpeed
+        self.seedAnisotropy = seedAnisotropy
     }
 
-    /// Brittle glass: breaks on a light impact into many low-bounce shards.
+    /// Brittle glass: breaks on a light impact into many thin, low-bounce slivers.
     public static let glass = FractureProfile(
         impactThreshold: 1.2,
-        chunkCount: 24,
+        chunkCount: 32,
         chunkColor: Vector3(0.62, 0.81, 0.95),
         chunkDensity: 1.0,
         chunkFriction: 0.35,
         chunkRestitution: 0.05,
-        explodeSpeed: 0.7
+        explodeSpeed: 0.7,
+        seedAnisotropy: 2.6
     )
 }
 
@@ -77,7 +83,8 @@ public final class FractureComponent: Component {
             size: size,
             chunkCount: profile.chunkCount,
             color: profile.chunkColor,
-            seed: seed
+            seed: seed,
+            anisotropy: profile.seedAnisotropy
         )
         return FractureComponent(profile: profile, chunks: chunks)
     }
