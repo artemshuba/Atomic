@@ -4,7 +4,7 @@ import ImageIO
 import Metal
 
 @MainActor
-struct MetalRealisticPreviewTextureAtlasFrame {
+struct MetalPathTracerTextureAtlasFrame {
     var texture: MTLTexture
     var regionsBuffer: MTLBuffer
     var regionCount: Int
@@ -12,7 +12,7 @@ struct MetalRealisticPreviewTextureAtlasFrame {
 }
 
 @MainActor
-final class MetalRealisticPreviewTextureAtlas {
+final class MetalPathTracerTextureAtlas {
     private struct SourceImage: Sendable {
         var sourceIndex: Int
         var width: Int
@@ -32,21 +32,21 @@ final class MetalRealisticPreviewTextureAtlas {
         var width: Int
         var height: Int
         var pixels: [Float16]
-        var regions: [GPURealisticPreviewTextureRegion]
+        var regions: [GPUPathTracerTextureRegion]
     }
 
     private nonisolated static let borderPixels = 1
     private nonisolated static let maxAtlasDimension = 16_384
 
     private let device: MTLDevice
-    private let buildQueue = DispatchQueue(label: "Atomic.MetalRealisticPreviewTextureAtlas", qos: .userInitiated)
+    private let buildQueue = DispatchQueue(label: "Atomic.MetalPathTracerTextureAtlas", qos: .userInitiated)
     private var requestedReferencesKey: [TextureReference] = []
     private var pendingReferencesKey: [TextureReference]?
     private var buildGeneration: UInt64 = 0
     private var referencesKey: [TextureReference]?
     private var texture: MTLTexture?
     private var regionsBuffer: MTLBuffer?
-    private var regions: [GPURealisticPreviewTextureRegion] = []
+    private var regions: [GPUPathTracerTextureRegion] = []
     private var regionCount = 0
     private var contentRevision: UInt64 = 0
     private var fallbackTexture: MTLTexture?
@@ -99,12 +99,12 @@ final class MetalRealisticPreviewTextureAtlas {
     func frame(
         for references: [TextureReference],
         allowsSynchronousBuild: Bool = false
-    ) -> MetalRealisticPreviewTextureAtlasFrame? {
+    ) -> MetalPathTracerTextureAtlasFrame? {
         requestedReferencesKey = references
         if referencesKey == references,
            let texture,
            let regionsBuffer {
-            return MetalRealisticPreviewTextureAtlasFrame(
+            return MetalPathTracerTextureAtlasFrame(
                 texture: texture,
                 regionsBuffer: regionsBuffer,
                 regionCount: regionCount,
@@ -127,7 +127,7 @@ final class MetalRealisticPreviewTextureAtlas {
             if referencesKey == references,
                let texture,
                let regionsBuffer {
-                return MetalRealisticPreviewTextureAtlasFrame(
+                return MetalPathTracerTextureAtlasFrame(
                     texture: texture,
                     regionsBuffer: regionsBuffer,
                     regionCount: regionCount,
@@ -144,7 +144,7 @@ final class MetalRealisticPreviewTextureAtlas {
         return fallbackFrame(referenceCount: references.count)
     }
 
-    private func partiallyReusableFrame(for references: [TextureReference]) -> MetalRealisticPreviewTextureAtlasFrame? {
+    private func partiallyReusableFrame(for references: [TextureReference]) -> MetalPathTracerTextureAtlasFrame? {
         guard let referencesKey,
               let texture,
               !regions.isEmpty else {
@@ -153,7 +153,7 @@ final class MetalRealisticPreviewTextureAtlas {
 
         if partialRegionsKey == references,
            let partialRegionsBuffer {
-            return MetalRealisticPreviewTextureAtlasFrame(
+            return MetalPathTracerTextureAtlasFrame(
                 texture: texture,
                 regionsBuffer: partialRegionsBuffer,
                 regionCount: references.count,
@@ -161,7 +161,7 @@ final class MetalRealisticPreviewTextureAtlas {
             )
         }
 
-        var regionsByReference: [TextureReference: GPURealisticPreviewTextureRegion] = [:]
+        var regionsByReference: [TextureReference: GPUPathTracerTextureRegion] = [:]
         regionsByReference.reserveCapacity(min(referencesKey.count, regions.count))
         for (index, reference) in referencesKey.enumerated() where regions.indices.contains(index) {
             let region = regions[index]
@@ -187,7 +187,7 @@ final class MetalRealisticPreviewTextureAtlas {
 
         partialRegionsKey = references
         partialRegionsBuffer = partialBuffer
-        return MetalRealisticPreviewTextureAtlasFrame(
+        return MetalPathTracerTextureAtlasFrame(
             texture: texture,
             regionsBuffer: partialBuffer,
             regionCount: references.count,
@@ -224,7 +224,7 @@ final class MetalRealisticPreviewTextureAtlas {
         rebuildCount += 1
         let buildQueue = buildQueue
         buildQueue.async { [references, generation, weak self] in
-            let atlas = MetalRealisticPreviewTextureAtlas.makePackedAtlas(references: references)
+            let atlas = MetalPathTracerTextureAtlas.makePackedAtlas(references: references)
             DispatchQueue.main.async {
                 self?.completeBuild(atlas, references: references, generation: generation)
             }
@@ -262,7 +262,7 @@ final class MetalRealisticPreviewTextureAtlas {
         partialRegionsBuffer = nil
     }
 
-    private func fallbackFrame(referenceCount: Int) -> MetalRealisticPreviewTextureAtlasFrame? {
+    private func fallbackFrame(referenceCount: Int) -> MetalPathTracerTextureAtlasFrame? {
         if fallbackTexture == nil {
             fallbackTexture = makeFallbackTexture()
         }
@@ -274,7 +274,7 @@ final class MetalRealisticPreviewTextureAtlas {
             fallbackRegionCount = resolvedRegionCount
         }
         guard let fallbackTexture, let fallbackRegionsBuffer else { return nil }
-        return MetalRealisticPreviewTextureAtlasFrame(
+        return MetalPathTracerTextureAtlasFrame(
             texture: fallbackTexture,
             regionsBuffer: fallbackRegionsBuffer,
             regionCount: referenceCount,
@@ -361,7 +361,7 @@ final class MetalRealisticPreviewTextureAtlas {
                 1,
                 0
             )
-            regions[placement.sourceIndex] = GPURealisticPreviewTextureRegion(
+            regions[placement.sourceIndex] = GPUPathTracerTextureRegion(
                 originAndScale: originAndScale,
                 texelSizeAndFlags: texelSizeAndFlags
             )
@@ -391,21 +391,21 @@ final class MetalRealisticPreviewTextureAtlas {
         return texture
     }
 
-    private func makeRegionsBuffer(regions: [GPURealisticPreviewTextureRegion]) -> MTLBuffer? {
+    private func makeRegionsBuffer(regions: [GPUPathTracerTextureRegion]) -> MTLBuffer? {
         regions.withUnsafeBytes { bytes in
             guard let baseAddress = bytes.baseAddress else { return nil }
             return device.makeBuffer(bytes: baseAddress, length: bytes.count, options: .storageModeShared)
         }
     }
 
-    private nonisolated static var invalidRegion: GPURealisticPreviewTextureRegion {
-        GPURealisticPreviewTextureRegion(
+    private nonisolated static var invalidRegion: GPUPathTracerTextureRegion {
+        GPUPathTracerTextureRegion(
             originAndScale: SIMD4<Float>(0, 0, 0, 0),
             texelSizeAndFlags: SIMD4<Float>(0, 0, 0, 0)
         )
     }
 
-    private nonisolated static func isValid(_ region: GPURealisticPreviewTextureRegion) -> Bool {
+    private nonisolated static func isValid(_ region: GPUPathTracerTextureRegion) -> Bool {
         region.originAndScale.z > 0 && region.originAndScale.w > 0
     }
 

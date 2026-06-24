@@ -316,7 +316,7 @@ public enum RendererUpscalerMode: String, Codable, CaseIterable, Sendable, Equat
 }
 
 /// Quality knobs for the realistic (path-traced) preview path. Values are clamped on init.
-public struct RendererRealisticPreviewSettings: Equatable, Sendable {
+public struct RendererPathTracerSettings: Equatable, Sendable {
     public static let maximumMaterialTextureBindings = 4096
 
     /// Blend amount for the normal/depth-aware resolve filter. `0` disables it, `1` keeps full filtering.
@@ -328,19 +328,19 @@ public struct RendererRealisticPreviewSettings: Equatable, Sendable {
 
     public init(
         denoiseStrength: Float = 1,
-        materialTextureBindingLimit: Int = RendererRealisticPreviewSettings.maximumMaterialTextureBindings,
+        materialTextureBindingLimit: Int = RendererPathTracerSettings.maximumMaterialTextureBindings,
         upscalerMode: RendererUpscalerMode = .native
     ) {
         self.denoiseStrength = min(max(denoiseStrength, 0), 1)
         self.materialTextureBindingLimit = min(
             max(materialTextureBindingLimit, 1),
-            RendererRealisticPreviewSettings.maximumMaterialTextureBindings
+            RendererPathTracerSettings.maximumMaterialTextureBindings
         )
         self.upscalerMode = upscalerMode
     }
 
-    public func sanitized() -> RendererRealisticPreviewSettings {
-        RendererRealisticPreviewSettings(
+    public func sanitized() -> RendererPathTracerSettings {
+        RendererPathTracerSettings(
             denoiseStrength: denoiseStrength,
             materialTextureBindingLimit: materialTextureBindingLimit,
             upscalerMode: upscalerMode
@@ -351,14 +351,14 @@ public struct RendererRealisticPreviewSettings: Equatable, Sendable {
 /// A bundle of the quality-related settings selected by a ``RendererQualityPreset``.
 public struct RendererQualitySettings: Equatable, Sendable {
     public var shadowSettings: RendererShadowSettings
-    public var realisticPreviewSettings: RendererRealisticPreviewSettings
+    public var pathTracerSettings: RendererPathTracerSettings
 
     public init(
         shadowSettings: RendererShadowSettings,
-        realisticPreviewSettings: RendererRealisticPreviewSettings = RendererRealisticPreviewSettings()
+        pathTracerSettings: RendererPathTracerSettings = RendererPathTracerSettings()
     ) {
         self.shadowSettings = shadowSettings.sanitized()
-        self.realisticPreviewSettings = realisticPreviewSettings.sanitized()
+        self.pathTracerSettings = pathTracerSettings.sanitized()
     }
 }
 
@@ -383,7 +383,7 @@ public enum RendererQualityPreset: String, CaseIterable, Sendable, Equatable {
                     cascadeCount: 2,
                     spotShadowMapSize: 512
                 ),
-                realisticPreviewSettings: RendererRealisticPreviewSettings(
+                pathTracerSettings: RendererPathTracerSettings(
                     denoiseStrength: 1,
                     materialTextureBindingLimit: 32
                 )
@@ -391,7 +391,7 @@ public enum RendererQualityPreset: String, CaseIterable, Sendable, Equatable {
         case .balanced:
             return RendererQualitySettings(
                 shadowSettings: RendererShadowSettings(),
-                realisticPreviewSettings: RendererRealisticPreviewSettings(
+                pathTracerSettings: RendererPathTracerSettings(
                     denoiseStrength: 0.85,
                     materialTextureBindingLimit: 64
                 )
@@ -407,9 +407,9 @@ public enum RendererQualityPreset: String, CaseIterable, Sendable, Equatable {
                     softness: 8,
                     spotShadowMapSize: 2048
                 ),
-                realisticPreviewSettings: RendererRealisticPreviewSettings(
+                pathTracerSettings: RendererPathTracerSettings(
                     denoiseStrength: 0.55,
-                    materialTextureBindingLimit: RendererRealisticPreviewSettings.maximumMaterialTextureBindings
+                    materialTextureBindingLimit: RendererPathTracerSettings.maximumMaterialTextureBindings
                 )
             )
         }
@@ -647,11 +647,11 @@ public struct RenderConfiguration {
     public var clearColor: MTLClearColor
     public var colorPixelFormat: MTLPixelFormat
     public var renderMode: RendererMode
-    public var realisticPreviewBackend: RayTracingBackend
+    public var pathTracerBackend: RayTracingBackend
     /// Longest-side cap for the interactive realistic preview. Hosts can raise it
     /// for sharper inspection without changing the final render contract.
-    public var realisticPreviewMaximumDimension: Int
-    public var realisticPreviewSettings: RendererRealisticPreviewSettings
+    public var pathTracerMaximumDimension: Int
+    public var pathTracerSettings: RendererPathTracerSettings
     public var debugViewMode: RendererDebugViewMode
     public var qualityPreset: RendererQualityPreset?
     public var exposure: Float
@@ -671,9 +671,9 @@ public struct RenderConfiguration {
         clearColorEncoding: ColorEncoding = .sRGB,
         colorPixelFormat: MTLPixelFormat = .bgra8Unorm_srgb,
         renderMode: RendererMode = .realtime,
-        realisticPreviewBackend: RayTracingBackend = .automatic,
-        realisticPreviewMaximumDimension: Int = 720,
-        realisticPreviewSettings: RendererRealisticPreviewSettings = RendererRealisticPreviewSettings(),
+        pathTracerBackend: RayTracingBackend = .automatic,
+        pathTracerMaximumDimension: Int = 720,
+        pathTracerSettings: RendererPathTracerSettings = RendererPathTracerSettings(),
         debugViewMode: RendererDebugViewMode = .shaded,
         qualityPreset: RendererQualityPreset? = nil,
         exposure: Float = 0,
@@ -687,10 +687,10 @@ public struct RenderConfiguration {
         self.clearColor = clearColorEncoding.decodeToLinear(clearColor)
         self.colorPixelFormat = colorPixelFormat
         self.renderMode = renderMode
-        self.realisticPreviewBackend = realisticPreviewBackend
-        self.realisticPreviewMaximumDimension = max(32, realisticPreviewMaximumDimension)
-        self.realisticPreviewSettings = qualityPreset?.settings.realisticPreviewSettings
-            ?? realisticPreviewSettings.sanitized()
+        self.pathTracerBackend = pathTracerBackend
+        self.pathTracerMaximumDimension = max(32, pathTracerMaximumDimension)
+        self.pathTracerSettings = qualityPreset?.settings.pathTracerSettings
+            ?? pathTracerSettings.sanitized()
         self.debugViewMode = debugViewMode
         self.qualityPreset = qualityPreset
         self.exposure = exposure
@@ -737,63 +737,63 @@ public struct RendererTransientMemoryStats: Equatable, Sendable {
     /// Selection mask/outline intermediate targets retained for reuse across frames.
     public var selectionByteCount: Int
     /// Texture ring used to upload CPU realistic-preview frames to the drawable pass.
-    public var cpuRealisticPreviewTextureByteCount: Int
+    public var cpuPathTracerTextureByteCount: Int
     /// GPU realistic-preview output textures.
-    public var realisticPreviewOutputTextureByteCount: Int
+    public var pathTracerOutputTextureByteCount: Int
     /// GPU realistic-preview depth/normal/albedo attribute texture.
-    public var realisticPreviewAttributeTextureByteCount: Int
+    public var pathTracerAttributeTextureByteCount: Int
     /// GPU realistic-preview HDR accumulation ping-pong textures.
-    public var realisticPreviewAccumulationTextureByteCount: Int
+    public var pathTracerAccumulationTextureByteCount: Int
     /// GPU realistic-preview linear BVH triangle/node buffers.
-    public var realisticPreviewAccelerationBufferByteCount: Int
+    public var pathTracerAccelerationBufferByteCount: Int
     /// Metal RT acceleration structures and their retained build buffers.
-    public var realisticPreviewMetalRTAccelerationStructureByteCount: Int
+    public var pathTracerMetalRTAccelerationStructureByteCount: Int
     /// GPU realistic-preview light-list buffer.
-    public var realisticPreviewLightBufferByteCount: Int
+    public var pathTracerLightBufferByteCount: Int
     /// Fallback material texture used when a sampled material map is unavailable.
-    public var realisticPreviewFallbackTextureByteCount: Int
+    public var pathTracerFallbackTextureByteCount: Int
 
     /// Total memory owned by the GPU realistic-preview pass.
-    public var realisticPreviewByteCount: Int {
-        realisticPreviewOutputTextureByteCount
-            + realisticPreviewAttributeTextureByteCount
-            + realisticPreviewAccumulationTextureByteCount
-            + realisticPreviewAccelerationBufferByteCount
-            + realisticPreviewMetalRTAccelerationStructureByteCount
-            + realisticPreviewLightBufferByteCount
-            + realisticPreviewFallbackTextureByteCount
+    public var pathTracerByteCount: Int {
+        pathTracerOutputTextureByteCount
+            + pathTracerAttributeTextureByteCount
+            + pathTracerAccumulationTextureByteCount
+            + pathTracerAccelerationBufferByteCount
+            + pathTracerMetalRTAccelerationStructureByteCount
+            + pathTracerLightBufferByteCount
+            + pathTracerFallbackTextureByteCount
     }
 
     /// Total transient renderer memory represented by this breakdown.
     public var totalByteCount: Int {
         shadowByteCount
             + selectionByteCount
-            + cpuRealisticPreviewTextureByteCount
-            + realisticPreviewByteCount
+            + cpuPathTracerTextureByteCount
+            + pathTracerByteCount
     }
 
     public init(
         shadowByteCount: Int = 0,
         selectionByteCount: Int = 0,
-        cpuRealisticPreviewTextureByteCount: Int = 0,
-        realisticPreviewOutputTextureByteCount: Int = 0,
-        realisticPreviewAttributeTextureByteCount: Int = 0,
-        realisticPreviewAccumulationTextureByteCount: Int = 0,
-        realisticPreviewAccelerationBufferByteCount: Int = 0,
-        realisticPreviewMetalRTAccelerationStructureByteCount: Int = 0,
-        realisticPreviewLightBufferByteCount: Int = 0,
-        realisticPreviewFallbackTextureByteCount: Int = 0
+        cpuPathTracerTextureByteCount: Int = 0,
+        pathTracerOutputTextureByteCount: Int = 0,
+        pathTracerAttributeTextureByteCount: Int = 0,
+        pathTracerAccumulationTextureByteCount: Int = 0,
+        pathTracerAccelerationBufferByteCount: Int = 0,
+        pathTracerMetalRTAccelerationStructureByteCount: Int = 0,
+        pathTracerLightBufferByteCount: Int = 0,
+        pathTracerFallbackTextureByteCount: Int = 0
     ) {
         self.shadowByteCount = shadowByteCount
         self.selectionByteCount = selectionByteCount
-        self.cpuRealisticPreviewTextureByteCount = cpuRealisticPreviewTextureByteCount
-        self.realisticPreviewOutputTextureByteCount = realisticPreviewOutputTextureByteCount
-        self.realisticPreviewAttributeTextureByteCount = realisticPreviewAttributeTextureByteCount
-        self.realisticPreviewAccumulationTextureByteCount = realisticPreviewAccumulationTextureByteCount
-        self.realisticPreviewAccelerationBufferByteCount = realisticPreviewAccelerationBufferByteCount
-        self.realisticPreviewMetalRTAccelerationStructureByteCount = realisticPreviewMetalRTAccelerationStructureByteCount
-        self.realisticPreviewLightBufferByteCount = realisticPreviewLightBufferByteCount
-        self.realisticPreviewFallbackTextureByteCount = realisticPreviewFallbackTextureByteCount
+        self.cpuPathTracerTextureByteCount = cpuPathTracerTextureByteCount
+        self.pathTracerOutputTextureByteCount = pathTracerOutputTextureByteCount
+        self.pathTracerAttributeTextureByteCount = pathTracerAttributeTextureByteCount
+        self.pathTracerAccumulationTextureByteCount = pathTracerAccumulationTextureByteCount
+        self.pathTracerAccelerationBufferByteCount = pathTracerAccelerationBufferByteCount
+        self.pathTracerMetalRTAccelerationStructureByteCount = pathTracerMetalRTAccelerationStructureByteCount
+        self.pathTracerLightBufferByteCount = pathTracerLightBufferByteCount
+        self.pathTracerFallbackTextureByteCount = pathTracerFallbackTextureByteCount
     }
 }
 
@@ -860,26 +860,26 @@ public struct RendererStats: Equatable, Sendable {
     public var transientRenderMemoryByteCount: Int
     /// Actual backend that produced the current realistic-preview frame.
     /// `.automatic` means no concrete preview backend produced a frame this tick.
-    public var realisticPreviewResolvedBackend: RayTracingBackend
-    public var realisticPreviewWidth: Int
-    public var realisticPreviewHeight: Int
-    public var realisticPreviewSampleCount: Int
+    public var pathTracerResolvedBackend: RayTracingBackend
+    public var pathTracerWidth: Int
+    public var pathTracerHeight: Int
+    public var pathTracerSampleCount: Int
     /// Upscaler requested by the host for realistic-preview presentation.
-    public var realisticPreviewRequestedUpscaler: RendererUpscalerMode
+    public var pathTracerRequestedUpscaler: RendererUpscalerMode
     /// Upscaler that was actually applied this frame; `.native` means no upscaling pass ran.
-    public var realisticPreviewAppliedUpscaler: RendererUpscalerMode
+    public var pathTracerAppliedUpscaler: RendererUpscalerMode
     /// Width presented to the drawable after optional upscaling.
-    public var realisticPreviewPresentationWidth: Int
+    public var pathTracerPresentationWidth: Int
     /// Height presented to the drawable after optional upscaling.
-    public var realisticPreviewPresentationHeight: Int
+    public var pathTracerPresentationHeight: Int
     /// CPU time spent preparing realistic-preview acceleration data for this frame.
-    public var realisticPreviewAccelerationBuildTimeSeconds: Double
+    public var pathTracerAccelerationBuildTimeSeconds: Double
     /// True when the acceleration data came from the cached geometry key instead of a rebuild.
-    public var realisticPreviewAccelerationDidReuse: Bool
+    public var pathTracerAccelerationDidReuse: Bool
     /// Primitive count represented by the realistic-preview acceleration data.
-    public var realisticPreviewAccelerationPrimitiveCount: Int
+    public var pathTracerAccelerationPrimitiveCount: Int
     /// Instance/geometry count represented by the realistic-preview acceleration data.
-    public var realisticPreviewAccelerationInstanceCount: Int
+    public var pathTracerAccelerationInstanceCount: Int
     public var lightCount: Int
 
     public var totalResourceMemoryByteCount: Int {
@@ -920,18 +920,18 @@ public struct RendererStats: Equatable, Sendable {
         textureResourceMemoryByteCount: Int = 0,
         transientRenderMemory: RendererTransientMemoryStats = RendererTransientMemoryStats(),
         transientRenderMemoryByteCount: Int = 0,
-        realisticPreviewResolvedBackend: RayTracingBackend = .automatic,
-        realisticPreviewWidth: Int = 0,
-        realisticPreviewHeight: Int = 0,
-        realisticPreviewSampleCount: Int = 0,
-        realisticPreviewRequestedUpscaler: RendererUpscalerMode = .native,
-        realisticPreviewAppliedUpscaler: RendererUpscalerMode = .native,
-        realisticPreviewPresentationWidth: Int = 0,
-        realisticPreviewPresentationHeight: Int = 0,
-        realisticPreviewAccelerationBuildTimeSeconds: Double = 0,
-        realisticPreviewAccelerationDidReuse: Bool = false,
-        realisticPreviewAccelerationPrimitiveCount: Int = 0,
-        realisticPreviewAccelerationInstanceCount: Int = 0,
+        pathTracerResolvedBackend: RayTracingBackend = .automatic,
+        pathTracerWidth: Int = 0,
+        pathTracerHeight: Int = 0,
+        pathTracerSampleCount: Int = 0,
+        pathTracerRequestedUpscaler: RendererUpscalerMode = .native,
+        pathTracerAppliedUpscaler: RendererUpscalerMode = .native,
+        pathTracerPresentationWidth: Int = 0,
+        pathTracerPresentationHeight: Int = 0,
+        pathTracerAccelerationBuildTimeSeconds: Double = 0,
+        pathTracerAccelerationDidReuse: Bool = false,
+        pathTracerAccelerationPrimitiveCount: Int = 0,
+        pathTracerAccelerationInstanceCount: Int = 0,
         lightCount: Int = 0
     ) {
         self.frameIndex = frameIndex
@@ -967,18 +967,18 @@ public struct RendererStats: Equatable, Sendable {
         self.textureResourceMemoryByteCount = textureResourceMemoryByteCount
         self.transientRenderMemory = transientRenderMemory
         self.transientRenderMemoryByteCount = transientRenderMemoryByteCount
-        self.realisticPreviewResolvedBackend = realisticPreviewResolvedBackend
-        self.realisticPreviewWidth = realisticPreviewWidth
-        self.realisticPreviewHeight = realisticPreviewHeight
-        self.realisticPreviewSampleCount = realisticPreviewSampleCount
-        self.realisticPreviewRequestedUpscaler = realisticPreviewRequestedUpscaler
-        self.realisticPreviewAppliedUpscaler = realisticPreviewAppliedUpscaler
-        self.realisticPreviewPresentationWidth = realisticPreviewPresentationWidth
-        self.realisticPreviewPresentationHeight = realisticPreviewPresentationHeight
-        self.realisticPreviewAccelerationBuildTimeSeconds = realisticPreviewAccelerationBuildTimeSeconds
-        self.realisticPreviewAccelerationDidReuse = realisticPreviewAccelerationDidReuse
-        self.realisticPreviewAccelerationPrimitiveCount = realisticPreviewAccelerationPrimitiveCount
-        self.realisticPreviewAccelerationInstanceCount = realisticPreviewAccelerationInstanceCount
+        self.pathTracerResolvedBackend = pathTracerResolvedBackend
+        self.pathTracerWidth = pathTracerWidth
+        self.pathTracerHeight = pathTracerHeight
+        self.pathTracerSampleCount = pathTracerSampleCount
+        self.pathTracerRequestedUpscaler = pathTracerRequestedUpscaler
+        self.pathTracerAppliedUpscaler = pathTracerAppliedUpscaler
+        self.pathTracerPresentationWidth = pathTracerPresentationWidth
+        self.pathTracerPresentationHeight = pathTracerPresentationHeight
+        self.pathTracerAccelerationBuildTimeSeconds = pathTracerAccelerationBuildTimeSeconds
+        self.pathTracerAccelerationDidReuse = pathTracerAccelerationDidReuse
+        self.pathTracerAccelerationPrimitiveCount = pathTracerAccelerationPrimitiveCount
+        self.pathTracerAccelerationInstanceCount = pathTracerAccelerationInstanceCount
         self.lightCount = lightCount
     }
 }
@@ -1021,9 +1021,9 @@ public protocol Renderer: AnyObject {
     var device: MTLDevice { get }
     var isWireframeModeEnabled: Bool { get set }
     var renderMode: RendererMode { get set }
-    var realisticPreviewBackend: RayTracingBackend { get set }
-    var realisticPreviewMaximumDimension: Int { get set }
-    var realisticPreviewSettings: RendererRealisticPreviewSettings { get set }
+    var pathTracerBackend: RayTracingBackend { get set }
+    var pathTracerMaximumDimension: Int { get set }
+    var pathTracerSettings: RendererPathTracerSettings { get set }
     var debugViewMode: RendererDebugViewMode { get set }
     /// The selected quality tier, or `nil` for custom settings. Concrete renderers should apply
     /// the preset's complete ``RendererQualitySettings`` when this is assigned.
@@ -1181,18 +1181,18 @@ public extension Renderer {
         set {}
     }
 
-    var realisticPreviewBackend: RayTracingBackend {
+    var pathTracerBackend: RayTracingBackend {
         get { .automatic }
         set {}
     }
 
-    var realisticPreviewMaximumDimension: Int {
+    var pathTracerMaximumDimension: Int {
         get { 720 }
         set {}
     }
 
-    var realisticPreviewSettings: RendererRealisticPreviewSettings {
-        get { RendererRealisticPreviewSettings() }
+    var pathTracerSettings: RendererPathTracerSettings {
+        get { RendererPathTracerSettings() }
         set {}
     }
 

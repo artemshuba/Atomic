@@ -84,10 +84,10 @@ final class OffscreenRenderTests: XCTestCase {
         XCTAssertGreaterThan(topRight, bottomLeft)
     }
 
-    func testRealisticPreviewModeRendersStillImageThroughPreviewPath() throws {
+    func testPathTracerModeRendersStillImageThroughPreviewPath() throws {
         let renderer = try makeRenderer()
         renderer.renderMode = .pathTracer
-        renderer.realisticPreviewBackend = .cpu
+        renderer.pathTracerBackend = .cpu
 
         let scene = Scene(environment: SceneEnvironment(
             background: .color(Vector3(0, 0, 0), colorEncoding: .linear)

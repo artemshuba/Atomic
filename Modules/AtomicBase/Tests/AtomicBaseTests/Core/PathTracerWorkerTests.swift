@@ -1,10 +1,10 @@
 import XCTest
 @testable import AtomicBase
 
-final class RealisticPreviewWorkerTests: XCTestCase {
+final class PathTracerWorkerTests: XCTestCase {
     @MainActor
     func testWorkerPublishesCompletedFrameFromBackgroundRequest() throws {
-        let worker = RealisticPreviewWorker(renderer: testRenderer())
+        let worker = PathTracerWorker(renderer: testRenderer())
         let snapshot = try previewSnapshot(color: Vector3(0.8, 0.8, 0.8))
 
         let key = worker.request(snapshot: snapshot, requestedWidth: 128, requestedHeight: 128)
@@ -20,7 +20,7 @@ final class RealisticPreviewWorkerTests: XCTestCase {
 
     @MainActor
     func testWorkerAccumulatesAnotherSampleForRepeatedMatchingRequest() throws {
-        let worker = RealisticPreviewWorker(renderer: testRenderer())
+        let worker = PathTracerWorker(renderer: testRenderer())
         let snapshot = try previewSnapshot(color: Vector3(0.8, 0.8, 0.8))
 
         let key = worker.request(snapshot: snapshot, requestedWidth: 128, requestedHeight: 128)
@@ -34,7 +34,7 @@ final class RealisticPreviewWorkerTests: XCTestCase {
 
     @MainActor
     func testWorkerPublishesOnlyLatestRequestedFrame() throws {
-        let worker = RealisticPreviewWorker(renderer: testRenderer())
+        let worker = PathTracerWorker(renderer: testRenderer())
         let firstSnapshot = try previewSnapshot(color: Vector3(1, 0, 0))
         let latestSnapshot = try previewSnapshot(color: Vector3(0, 1, 0))
 
@@ -48,7 +48,7 @@ final class RealisticPreviewWorkerTests: XCTestCase {
 
     @MainActor
     func testWorkerRequestKeyTracksViewTransform() throws {
-        let worker = RealisticPreviewWorker(renderer: testRenderer())
+        let worker = PathTracerWorker(renderer: testRenderer())
         let snapshot = try previewSnapshot(color: Vector3(0.8, 0.8, 0.8))
 
         let baseKey = worker.request(
@@ -79,7 +79,7 @@ final class RealisticPreviewWorkerTests: XCTestCase {
 
     @MainActor
     func testWorkerResetDropsCompletedFrame() throws {
-        let worker = RealisticPreviewWorker(renderer: testRenderer())
+        let worker = PathTracerWorker(renderer: testRenderer())
         let snapshot = try previewSnapshot(color: Vector3(0.8, 0.8, 0.8))
 
         let key = worker.request(snapshot: snapshot, requestedWidth: 128, requestedHeight: 128)
@@ -121,13 +121,13 @@ final class RealisticPreviewWorkerTests: XCTestCase {
     }
 
     private func waitForFrame(
-        worker: RealisticPreviewWorker,
-        key: RealisticPreviewRequestKey,
+        worker: PathTracerWorker,
+        key: PathTracerRequestKey,
         minimumSampleCount: Int = 1,
         timeout: TimeInterval = 3,
         file: StaticString = #filePath,
         line: UInt = #line
-    ) throws -> RealisticPreviewWorker.CompletedFrame {
+    ) throws -> PathTracerWorker.CompletedFrame {
         let deadline = Date().addingTimeInterval(timeout)
         while Date() < deadline {
             if let frame = worker.completedFrame(for: key), frame.sampleCount >= minimumSampleCount {
@@ -136,6 +136,6 @@ final class RealisticPreviewWorkerTests: XCTestCase {
             Thread.sleep(forTimeInterval: 0.01)
         }
         XCTFail("Timed out waiting for realistic preview frame", file: file, line: line)
-        throw NSError(domain: "RealisticPreviewWorkerTests", code: 1)
+        throw NSError(domain: "PathTracerWorkerTests", code: 1)
     }
 }

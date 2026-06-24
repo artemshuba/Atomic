@@ -6,12 +6,12 @@ import simd
 import XCTest
 @testable import AtomicBase
 
-final class MetalRealisticPreviewPassTests: XCTestCase {
+final class MetalPathTracerPassTests: XCTestCase {
     @MainActor
     func testPackTrianglesUsesWorldSpaceGeometryAndMaterialProperties() throws {
         let snapshot = try makeSnapshot()
 
-        let triangles = MetalRealisticPreviewPass.packTriangles(from: snapshot)
+        let triangles = MetalPathTracerPass.packTriangles(from: snapshot)
 
         XCTAssertEqual(triangles.count, 1)
         let triangle = try XCTUnwrap(triangles.first)
@@ -37,7 +37,7 @@ final class MetalRealisticPreviewPassTests: XCTestCase {
     func testPackAccelerationStructureBuildsBVHNodesAndOrderedTriangles() throws {
         let snapshot = try makeMultiTriangleSnapshot()
 
-        let acceleration = MetalRealisticPreviewPass.packAccelerationStructure(
+        let acceleration = MetalPathTracerPass.packAccelerationStructure(
             from: snapshot,
             leafTriangleLimit: 1
         )
@@ -82,7 +82,7 @@ final class MetalRealisticPreviewPassTests: XCTestCase {
             )
         )
 
-        let acceleration = MetalRealisticPreviewPass.packAccelerationStructure(
+        let acceleration = MetalPathTracerPass.packAccelerationStructure(
             from: SceneRenderSnapshot.make(scene: scene, camera: camera)
         )
 
@@ -125,7 +125,7 @@ final class MetalRealisticPreviewPassTests: XCTestCase {
             )
         }
 
-        let acceleration = MetalRealisticPreviewPass.packAccelerationStructure(
+        let acceleration = MetalPathTracerPass.packAccelerationStructure(
             from: SceneRenderSnapshot.make(scene: scene, camera: camera)
         )
 
@@ -161,7 +161,7 @@ final class MetalRealisticPreviewPassTests: XCTestCase {
             )
         }
 
-        let acceleration = MetalRealisticPreviewPass.packAccelerationStructure(
+        let acceleration = MetalPathTracerPass.packAccelerationStructure(
             from: SceneRenderSnapshot.make(scene: scene, camera: camera),
             materialTextureBindingLimit: textureCount
         )
@@ -199,7 +199,7 @@ final class MetalRealisticPreviewPassTests: XCTestCase {
             )
         }
 
-        let acceleration = MetalRealisticPreviewPass.packAccelerationStructure(
+        let acceleration = MetalPathTracerPass.packAccelerationStructure(
             from: SceneRenderSnapshot.make(scene: scene, camera: camera),
             materialTextureBindingLimit: textureLimit
         )
@@ -251,7 +251,7 @@ final class MetalRealisticPreviewPassTests: XCTestCase {
             )
         )
 
-        let acceleration = MetalRealisticPreviewPass.packAccelerationStructure(
+        let acceleration = MetalPathTracerPass.packAccelerationStructure(
             from: SceneRenderSnapshot.make(scene: scene, camera: camera)
         )
 
@@ -282,7 +282,7 @@ final class MetalRealisticPreviewPassTests: XCTestCase {
         let cameraNode = scene.addCamera(position: Vector3(0, 0, 8), lookAt: Vector3(0, 0, 0), fov: 45, far: 20)
         let camera = try XCTUnwrap(cameraNode.getComponent(CameraComponent.self))
 
-        let acceleration = MetalRealisticPreviewPass.packAccelerationStructure(
+        let acceleration = MetalPathTracerPass.packAccelerationStructure(
             from: SceneRenderSnapshot.make(scene: scene, camera: camera)
         )
 
@@ -305,7 +305,7 @@ final class MetalRealisticPreviewPassTests: XCTestCase {
             RenderLight(type: .spot, position: Vector3(9, 9, 9), direction: Vector3(1, 0, 0), color: Vector3(1, 1, 1), intensity: 9, range: 9)
         ]
 
-        let packed = MetalRealisticPreviewPass.packLights(lights)
+        let packed = MetalPathTracerPass.packLights(lights)
 
         XCTAssertEqual(packed.count, MetalRenderer.maxShaderLights)
         XCTAssertEqual(packed[0].positionAndType.w, 1)
@@ -328,7 +328,7 @@ final class MetalRealisticPreviewPassTests: XCTestCase {
             throw XCTSkip("Metal device unavailable")
         }
 
-        let pass = MetalRealisticPreviewPass(device: device, maximumDimension: 720, frameSlotCount: 2)
+        let pass = MetalPathTracerPass(device: device, maximumDimension: 720, frameSlotCount: 2)
 
         XCTAssertEqual(pass.configuredMaximumDimension, 720)
         pass.setMaximumDimension(1440)
@@ -354,7 +354,7 @@ final class MetalRealisticPreviewPassTests: XCTestCase {
             supersampleFactor: 2,
             exposure: 0,
             toneMappingMode: .none,
-            qualitySettings: RendererRealisticPreviewSettings(),
+            qualitySettings: RendererPathTracerSettings(),
             library: library,
             resourceCache: MetalResourceCache(device: device)
         ))
@@ -401,7 +401,7 @@ final class MetalRealisticPreviewPassTests: XCTestCase {
             supersampleFactor: 1,
             exposure: 0,
             toneMappingMode: .none,
-            qualitySettings: RendererRealisticPreviewSettings(),
+            qualitySettings: RendererPathTracerSettings(),
             library: library,
             resourceCache: MetalResourceCache(device: device)
         ))
@@ -413,7 +413,7 @@ final class MetalRealisticPreviewPassTests: XCTestCase {
     }
 
     @MainActor
-    func testGPURealisticPreviewSamplesMaterialTextureAtlas() throws {
+    func testGPUPathTracerSamplesMaterialTextureAtlas() throws {
         guard let device = MTLCreateSystemDefaultDevice() else {
             throw XCTSkip("Metal device unavailable")
         }
@@ -452,7 +452,7 @@ final class MetalRealisticPreviewPassTests: XCTestCase {
     }
 
     @MainActor
-    func testGPURealisticPreviewSamplesEmissionTextureAtlas() throws {
+    func testGPUPathTracerSamplesEmissionTextureAtlas() throws {
         guard let device = MTLCreateSystemDefaultDevice() else {
             throw XCTSkip("Metal device unavailable")
         }
@@ -528,7 +528,7 @@ final class MetalRealisticPreviewPassTests: XCTestCase {
     }
 
     @MainActor
-    func testMaterialScalarChangesReuseRealisticPreviewTextureAtlas() throws {
+    func testMaterialScalarChangesReusePathTracerTextureAtlas() throws {
         guard let device = MTLCreateSystemDefaultDevice() else {
             throw XCTSkip("Metal device unavailable")
         }
@@ -561,7 +561,7 @@ final class MetalRealisticPreviewPassTests: XCTestCase {
         ])
         scene.addMesh(name: "Textured", mesh: mesh, material: material)
 
-        let pass = MetalRealisticPreviewPass(device: device, maximumDimension: 16, frameSlotCount: 1)
+        let pass = MetalPathTracerPass(device: device, maximumDimension: 16, frameSlotCount: 1)
         try pass.configure(library: library)
         let resourceCache = MetalResourceCache(device: device)
         let firstSnapshot = SceneRenderSnapshot.make(scene: scene, camera: camera)
@@ -583,11 +583,11 @@ final class MetalRealisticPreviewPassTests: XCTestCase {
         material.roughness = 0.85
         let secondSnapshot = SceneRenderSnapshot.make(scene: scene, camera: camera)
         XCTAssertNotEqual(
-            RealisticPreviewAccelerationKey(snapshot: firstSnapshot),
-            RealisticPreviewAccelerationKey(snapshot: secondSnapshot)
+            PathTracerAccelerationKey(snapshot: firstSnapshot),
+            PathTracerAccelerationKey(snapshot: secondSnapshot)
         )
         XCTAssertEqual(
-            MetalRealisticPreviewPass.packAccelerationStructure(from: secondSnapshot).textureReferences,
+            MetalPathTracerPass.packAccelerationStructure(from: secondSnapshot).textureReferences,
             [textureReference]
         )
 
@@ -632,7 +632,7 @@ final class MetalRealisticPreviewPassTests: XCTestCase {
 
         let firstReference = TextureReference.file(firstURL, colorEncoding: .linear)
         let secondReference = TextureReference.file(secondURL, colorEncoding: .linear)
-        let atlas = MetalRealisticPreviewTextureAtlas(device: device)
+        let atlas = MetalPathTracerTextureAtlas(device: device)
         XCTAssertNotNil(atlas.frame(for: [secondReference], allowsSynchronousBuild: true))
         XCTAssertTrue(atlas.isReady(for: [secondReference]))
 
@@ -683,7 +683,7 @@ final class MetalRealisticPreviewPassTests: XCTestCase {
 
         let firstReference = TextureReference.file(firstURL, colorEncoding: .linear)
         let secondReference = TextureReference.file(secondURL, colorEncoding: .linear)
-        let atlas = MetalRealisticPreviewTextureAtlas(device: device)
+        let atlas = MetalPathTracerTextureAtlas(device: device)
         let firstFrame = try XCTUnwrap(atlas.frame(for: [firstReference], allowsSynchronousBuild: true))
         XCTAssertTrue(atlas.isReady(for: [firstReference]))
 
@@ -746,7 +746,7 @@ final class MetalRealisticPreviewPassTests: XCTestCase {
         let firstReference = TextureReference.file(firstURL, colorEncoding: .linear)
         let secondReference = TextureReference.file(secondURL, colorEncoding: .linear)
         let thirdReference = TextureReference.file(thirdURL, colorEncoding: .linear)
-        let atlas = MetalRealisticPreviewTextureAtlas(device: device)
+        let atlas = MetalPathTracerTextureAtlas(device: device)
         let readyFrame = try XCTUnwrap(atlas.frame(
             for: [firstReference, secondReference],
             allowsSynchronousBuild: true
@@ -804,7 +804,7 @@ final class MetalRealisticPreviewPassTests: XCTestCase {
             references.append(TextureReference.file(url, colorEncoding: .linear))
         }
 
-        let atlas = MetalRealisticPreviewTextureAtlas(device: device)
+        let atlas = MetalPathTracerTextureAtlas(device: device)
         let frame = try XCTUnwrap(atlas.frame(for: references, allowsSynchronousBuild: true))
 
         XCTAssertTrue(atlas.isReady(for: references))
@@ -827,7 +827,7 @@ final class MetalRealisticPreviewPassTests: XCTestCase {
             ]
         )
         let reference = TextureReference.generated(textureAsset, colorEncoding: .linear)
-        let atlas = MetalRealisticPreviewTextureAtlas(device: device)
+        let atlas = MetalPathTracerTextureAtlas(device: device)
 
         let frame = try XCTUnwrap(atlas.frame(for: [reference], allowsSynchronousBuild: true))
 
@@ -837,16 +837,16 @@ final class MetalRealisticPreviewPassTests: XCTestCase {
         XCTAssertEqual(atlas.rebuildCount, 1)
     }
 
-    func testRealisticPreviewShaderUsesTextureAtlasInsteadOfStaticTextureArray() throws {
+    func testPathTracerShaderUsesTextureAtlasInsteadOfStaticTextureArray() throws {
         let sourceURL = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent()
             .deletingLastPathComponent()
             .deletingLastPathComponent()
             .deletingLastPathComponent()
-            .appendingPathComponent("Sources/Metal/RealisticPreview.metal")
+            .appendingPathComponent("Sources/Metal/PathTracer.metal")
         let source = try String(contentsOf: sourceURL, encoding: .utf8)
 
-        XCTAssertTrue(source.contains("RealisticPreviewTextureRegion"))
+        XCTAssertTrue(source.contains("PathTracerTextureRegion"))
         XCTAssertFalse(source.contains("array<texture2d<float>"))
         XCTAssertFalse(source.contains("previewMaxMaterialTextures"))
     }
@@ -862,22 +862,22 @@ final class MetalRealisticPreviewPassTests: XCTestCase {
             contentsOf: metalSourcesURL.appendingPathComponent("MetalPipelineFactory.swift"),
             encoding: .utf8
         )
-        let realisticPreviewSource = try String(
-            contentsOf: metalSourcesURL.appendingPathComponent("MetalRealisticPreviewPass.swift"),
+        let pathTracerSource = try String(
+            contentsOf: metalSourcesURL.appendingPathComponent("MetalPathTracerPass.swift"),
             encoding: .utf8
         )
 
         XCTAssertTrue(pipelineSource.contains("descriptor.maxAnisotropy = 8"))
-        XCTAssertTrue(realisticPreviewSource.contains("descriptor.maxAnisotropy = 8"))
+        XCTAssertTrue(pathTracerSource.contains("descriptor.maxAnisotropy = 8"))
     }
 
-    func testRealisticPreviewShaderClampsFirefliesAndAddsSmallBloom() throws {
+    func testPathTracerShaderClampsFirefliesAndAddsSmallBloom() throws {
         let sourceURL = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent()
             .deletingLastPathComponent()
             .deletingLastPathComponent()
             .deletingLastPathComponent()
-            .appendingPathComponent("Sources/Metal/RealisticPreview.metal")
+            .appendingPathComponent("Sources/Metal/PathTracer.metal")
         let source = try String(contentsOf: sourceURL, encoding: .utf8)
 
         XCTAssertTrue(source.contains("preview_firefly_clamp"))
@@ -889,13 +889,13 @@ final class MetalRealisticPreviewPassTests: XCTestCase {
     }
 
     @MainActor
-    func testRealisticPreviewDepthPipelineCanEncodeDepthTexture() throws {
+    func testPathTracerDepthPipelineCanEncodeDepthTexture() throws {
         guard let device = MTLCreateSystemDefaultDevice() else {
             throw XCTSkip("Metal device unavailable")
         }
         let queue = try XCTUnwrap(device.makeCommandQueue())
         let library = try makeAtomicBaseLibrary(device: device)
-        let pipeline = try MetalPipelineFactory.makeRealisticPreviewDepthPipelineState(
+        let pipeline = try MetalPipelineFactory.makePathTracerDepthPipelineState(
             device: device,
             library: library,
             depthPixelFormat: .depth32Float
@@ -931,7 +931,7 @@ final class MetalRealisticPreviewPassTests: XCTestCase {
         depthDescriptor.usage = [.renderTarget]
         let depth = try XCTUnwrap(device.makeTexture(descriptor: depthDescriptor))
 
-        var uniforms = GPURealisticPreviewUniforms(
+        var uniforms = GPUPathTracerUniforms(
             cameraPosition: SIMD4<Float>(0, 0, 0, 0),
             cameraForward: SIMD4<Float>(0, 0, -1, 0),
             cameraRight: SIMD4<Float>(1, 0, 0, 0),
@@ -962,7 +962,7 @@ final class MetalRealisticPreviewPassTests: XCTestCase {
         encoder.setRenderPipelineState(pipeline)
         encoder.setDepthStencilState(depthState)
         encoder.setFragmentTexture(attributes, index: 0)
-        encoder.setFragmentBytes(&uniforms, length: MemoryLayout<GPURealisticPreviewUniforms>.stride, index: 0)
+        encoder.setFragmentBytes(&uniforms, length: MemoryLayout<GPUPathTracerUniforms>.stride, index: 0)
         encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
         encoder.endEncoding()
         commandBuffer.commit()
@@ -981,7 +981,7 @@ final class MetalRealisticPreviewPassTests: XCTestCase {
             .appendingPathComponent("Sources/Metal/MetalRenderer.swift")
         let source = try String(contentsOf: sourceURL, encoding: .utf8)
 
-        guard let methodRange = source.range(of: "private func renderRealisticPreviewImage"),
+        guard let methodRange = source.range(of: "private func renderPathTracerImage"),
               let fallbackRange = source.range(
                 of: "let previewRenderer = FirstHitPreviewRenderer",
                 range: methodRange.upperBound..<source.endIndex
@@ -993,7 +993,7 @@ final class MetalRealisticPreviewPassTests: XCTestCase {
 
         let gpuAttemptRange = methodRange.upperBound..<fallbackRange.lowerBound
         XCTAssertNotNil(source.range(of: "MetalRealisticStillImageRenderer", range: gpuAttemptRange))
-        XCTAssertNotNil(source.range(of: "realisticPreviewBackend", range: gpuAttemptRange))
+        XCTAssertNotNil(source.range(of: "pathTracerBackend", range: gpuAttemptRange))
     }
 
     @MainActor
@@ -1144,12 +1144,12 @@ final class MetalRealisticPreviewPassTests: XCTestCase {
         let secondSnapshot = SceneRenderSnapshot.make(scene: scene, camera: camera)
 
         XCTAssertEqual(
-            RealisticPreviewGeometryKey(snapshot: firstSnapshot),
-            RealisticPreviewGeometryKey(snapshot: secondSnapshot)
+            PathTracerGeometryKey(snapshot: firstSnapshot),
+            PathTracerGeometryKey(snapshot: secondSnapshot)
         )
         XCTAssertNotEqual(
-            RealisticPreviewAccelerationKey(snapshot: firstSnapshot),
-            RealisticPreviewAccelerationKey(snapshot: secondSnapshot)
+            PathTracerAccelerationKey(snapshot: firstSnapshot),
+            PathTracerAccelerationKey(snapshot: secondSnapshot)
         )
     }
 
@@ -1267,7 +1267,7 @@ final class MetalRealisticPreviewPassTests: XCTestCase {
         waitForMaterialTextureAtlas: Bool = false
     ) throws -> [SIMD4<Float>] {
         let queue = try XCTUnwrap(device.makeCommandQueue())
-        let pass = MetalRealisticPreviewPass(device: device, maximumDimension: max(width, height), frameSlotCount: 1)
+        let pass = MetalPathTracerPass(device: device, maximumDimension: max(width, height), frameSlotCount: 1)
         try pass.configure(library: library)
         let resourceCache = MetalResourceCache(device: device)
         let builder = MetalRTAccelerationStructureBuilder(device: device)
@@ -1278,7 +1278,7 @@ final class MetalRealisticPreviewPassTests: XCTestCase {
             let wasAtlasReadyBeforeRender = pass.isMaterialTextureAtlasReady
             let commandBuffer = try XCTUnwrap(queue.makeCommandBuffer())
             var stats = RendererStats()
-            let frame: MetalRealisticPreviewFrame?
+            let frame: MetalPathTracerFrame?
             switch backend {
             case .compute:
                 frame = pass.render(
@@ -1340,7 +1340,7 @@ final class MetalRealisticPreviewPassTests: XCTestCase {
 
     @MainActor
     private func renderPreviewFrame(
-        pass: MetalRealisticPreviewPass,
+        pass: MetalPathTracerPass,
         snapshot: SceneRenderSnapshot,
         queue: MTLCommandQueue,
         resourceCache: MetalResourceCache,
@@ -1369,7 +1369,7 @@ final class MetalRealisticPreviewPassTests: XCTestCase {
 
     @MainActor
     private func waitForMaterialTextureAtlas(
-        pass: MetalRealisticPreviewPass,
+        pass: MetalPathTracerPass,
         snapshot: SceneRenderSnapshot,
         queue: MTLCommandQueue,
         resourceCache: MetalResourceCache,
@@ -1393,7 +1393,7 @@ final class MetalRealisticPreviewPassTests: XCTestCase {
 
     @MainActor
     private func waitForTextureAtlasScheduledBuildToDrain(
-        _ atlas: MetalRealisticPreviewTextureAtlas,
+        _ atlas: MetalPathTracerTextureAtlas,
         file: StaticString = #filePath,
         line: UInt = #line
     ) throws {
@@ -1408,7 +1408,7 @@ final class MetalRealisticPreviewPassTests: XCTestCase {
 
     @MainActor
     private func waitForTextureAtlasReady(
-        _ atlas: MetalRealisticPreviewTextureAtlas,
+        _ atlas: MetalPathTracerTextureAtlas,
         references: [TextureReference],
         file: StaticString = #filePath,
         line: UInt = #line
@@ -1424,7 +1424,7 @@ final class MetalRealisticPreviewPassTests: XCTestCase {
     }
 
     private func makeAtomicBaseLibrary(device: MTLDevice) throws -> MTLLibrary {
-        let testBundle = Bundle(for: MetalRealisticPreviewPassTests.self)
+        let testBundle = Bundle(for: MetalPathTracerPassTests.self)
         let candidateBundles = [testBundle, Bundle.main]
         for bundle in candidateBundles {
             if let resourceURL = bundle.url(forResource: "Atomic_AtomicBase", withExtension: "bundle"),
@@ -1511,15 +1511,15 @@ final class MetalRealisticPreviewPassTests: XCTestCase {
     }
 
     @MainActor
-    private func atlasRegions(in frame: MetalRealisticPreviewTextureAtlasFrame) -> [GPURealisticPreviewTextureRegion] {
+    private func atlasRegions(in frame: MetalPathTracerTextureAtlasFrame) -> [GPUPathTracerTextureRegion] {
         let regions = frame.regionsBuffer.contents().bindMemory(
-            to: GPURealisticPreviewTextureRegion.self,
+            to: GPUPathTracerTextureRegion.self,
             capacity: max(frame.regionCount, 1)
         )
         return Array(UnsafeBufferPointer(start: regions, count: max(frame.regionCount, 1)))
     }
 
-    private func isValidAtlasRegion(_ region: GPURealisticPreviewTextureRegion) -> Bool {
+    private func isValidAtlasRegion(_ region: GPUPathTracerTextureRegion) -> Bool {
         region.originAndScale.z > 0 && region.originAndScale.w > 0
     }
 

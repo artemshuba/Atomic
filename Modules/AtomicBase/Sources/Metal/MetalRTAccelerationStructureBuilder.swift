@@ -39,7 +39,7 @@ final class MetalRTAccelerationStructureBuilder {
     }
 
     private let device: MTLDevice
-    private var cachedGeometryKey: RealisticPreviewGeometryKey?
+    private var cachedGeometryKey: PathTracerGeometryKey?
     private var cachedFrame: MetalRTAccelerationStructureFrame?
     private var retainedResources: RetainedFrameResources?
 
@@ -90,7 +90,7 @@ final class MetalRTAccelerationStructureBuilder {
             return result(frame: nil)
         }
 
-        let geometryKey = RealisticPreviewGeometryKey(snapshot: snapshot)
+        let geometryKey = PathTracerGeometryKey(snapshot: snapshot)
         if cachedGeometryKey == geometryKey, let cachedFrame {
             return result(frame: cachedFrame, didReuseCachedFrame: true)
         }

@@ -1,6 +1,6 @@
 import Foundation
 
-struct RealisticPreviewAccelerationKey: Equatable, Sendable {
+struct PathTracerAccelerationKey: Equatable, Sendable {
     struct Item: Equatable, Sendable {
         var meshID: UUID
         var meshContentVersion: UInt64
@@ -22,7 +22,7 @@ struct RealisticPreviewAccelerationKey: Equatable, Sendable {
     }
 }
 
-struct RealisticPreviewGeometryKey: Equatable, Sendable {
+struct PathTracerGeometryKey: Equatable, Sendable {
     struct Item: Equatable, Sendable {
         var meshID: UUID
         var meshContentVersion: UInt64
@@ -42,7 +42,7 @@ struct RealisticPreviewGeometryKey: Equatable, Sendable {
     }
 }
 
-struct RealisticPreviewFrameKey: Equatable, Sendable {
+struct PathTracerFrameKey: Equatable, Sendable {
     struct Camera: Equatable, Sendable {
         var position: Vector3
         var forward: Vector3
@@ -55,7 +55,7 @@ struct RealisticPreviewFrameKey: Equatable, Sendable {
         var principalPointOffset: SIMD2<Float>
     }
 
-    var accelerationKey: RealisticPreviewAccelerationKey
+    var accelerationKey: PathTracerAccelerationKey
     var camera: Camera
     var lights: [RenderLight]
     var environment: SceneEnvironment
@@ -64,7 +64,7 @@ struct RealisticPreviewFrameKey: Equatable, Sendable {
     var toneMappingMode: RendererToneMappingMode
 
     init(snapshot: SceneRenderSnapshot, exposure: Float = 0, toneMappingMode: RendererToneMappingMode = .none) {
-        self.accelerationKey = RealisticPreviewAccelerationKey(snapshot: snapshot)
+        self.accelerationKey = PathTracerAccelerationKey(snapshot: snapshot)
         self.camera = Camera(
             position: snapshot.camera.position,
             forward: snapshot.camera.forward,
@@ -84,8 +84,8 @@ struct RealisticPreviewFrameKey: Equatable, Sendable {
     }
 }
 
-struct RealisticPreviewRequestKey: Equatable, Sendable {
-    var frameKey: RealisticPreviewFrameKey
+struct PathTracerRequestKey: Equatable, Sendable {
+    var frameKey: PathTracerFrameKey
     var width: Int
     var height: Int
 
@@ -98,7 +98,7 @@ struct RealisticPreviewRequestKey: Equatable, Sendable {
         toneMappingMode: RendererToneMappingMode = .none
     ) {
         let size = renderer.renderSize(requestedWidth: requestedWidth, requestedHeight: requestedHeight)
-        self.frameKey = RealisticPreviewFrameKey(
+        self.frameKey = PathTracerFrameKey(
             snapshot: snapshot,
             exposure: exposure,
             toneMappingMode: toneMappingMode
@@ -113,9 +113,9 @@ struct RealisticPreviewRequestKey: Equatable, Sendable {
 /// The worker renders at most one progressive sample per request. That keeps viewport input
 /// responsive while still allowing the preview to converge as the host render loop keeps asking
 /// for the current snapshot.
-final class RealisticPreviewWorker: @unchecked Sendable {
+final class PathTracerWorker: @unchecked Sendable {
     struct CompletedFrame: Sendable {
-        var key: RealisticPreviewRequestKey
+        var key: PathTracerRequestKey
         var image: RenderedImage
         var attributes: [FirstHitPreviewPixelAttributes]
         var sampleCount: Int
@@ -123,7 +123,7 @@ final class RealisticPreviewWorker: @unchecked Sendable {
 
     private struct Request: Sendable {
         var snapshot: SceneRenderSnapshot
-        var key: RealisticPreviewRequestKey
+        var key: PathTracerRequestKey
         var generation: UInt64
     }
 
@@ -137,14 +137,14 @@ final class RealisticPreviewWorker: @unchecked Sendable {
     private var generation: UInt64 = 0
 
     // Access only from `queue`.
-    private var queuedRequestKey: RealisticPreviewRequestKey?
-    private var queuedAccelerationKey: RealisticPreviewAccelerationKey?
+    private var queuedRequestKey: PathTracerRequestKey?
+    private var queuedAccelerationKey: PathTracerAccelerationKey?
     private var queuedAccelerationStructure: RenderAccelerationStructure?
     private var queuedAccumulator = FirstHitPreviewAccumulator()
 
     init(
         renderer: FirstHitPreviewRenderer = FirstHitPreviewRenderer(),
-        label: String = "AtomicBase.RealisticPreviewWorker"
+        label: String = "AtomicBase.PathTracerWorker"
     ) {
         self.renderer = renderer
         self.queue = DispatchQueue(label: label, qos: .userInitiated)
@@ -157,9 +157,9 @@ final class RealisticPreviewWorker: @unchecked Sendable {
         requestedHeight: Int,
         exposure: Float = 0,
         toneMappingMode: RendererToneMappingMode = .none
-    ) -> RealisticPreviewRequestKey {
+    ) -> PathTracerRequestKey {
         lock.lock()
-        let key = RealisticPreviewRequestKey(
+        let key = PathTracerRequestKey(
             snapshot: snapshot,
             renderer: renderer,
             requestedWidth: requestedWidth,
@@ -185,7 +185,7 @@ final class RealisticPreviewWorker: @unchecked Sendable {
         return key
     }
 
-    func completedFrame(for key: RealisticPreviewRequestKey) -> CompletedFrame? {
+    func completedFrame(for key: PathTracerRequestKey) -> CompletedFrame? {
         lock.lock()
         defer { lock.unlock() }
         guard completedFrame?.key == key else { return nil }

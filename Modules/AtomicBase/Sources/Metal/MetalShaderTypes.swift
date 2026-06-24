@@ -149,7 +149,7 @@ struct GPUDownsampleUniforms {
 }
 
 
-struct GPURealisticPreviewTriangle {
+struct GPUPathTracerTriangle {
     var v0: SIMD4<Float>
     var v1: SIMD4<Float>
     var v2: SIMD4<Float>
@@ -187,7 +187,7 @@ struct GPURealisticPreviewTriangle {
     var subsurfaceColorAndRadius: SIMD4<Float>
 }
 
-struct GPURealisticPreviewBVHNode {
+struct GPUPathTracerBVHNode {
     /// xyz = bounds minimum, w = reserved.
     var boundsMin: SIMD4<Float>
     /// xyz = bounds maximum, w = reserved.
@@ -197,14 +197,14 @@ struct GPURealisticPreviewBVHNode {
     var data: SIMD4<UInt32>
 }
 
-struct GPURealisticPreviewTextureRegion {
+struct GPUPathTracerTextureRegion {
     /// xy = atlas origin, zw = atlas scale for local wrapped UVs.
     var originAndScale: SIMD4<Float>
     /// xy = local texel size for finite-difference normal fallback, zw = reserved.
     var texelSizeAndFlags: SIMD4<Float>
 }
 
-struct GPURealisticPreviewUniforms {
+struct GPUPathTracerUniforms {
     var cameraPosition: SIMD4<Float>
     var cameraForward: SIMD4<Float>
     var cameraRight: SIMD4<Float>

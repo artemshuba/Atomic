@@ -12,7 +12,7 @@ constant uint previewToneMappingACESApproximation = 2;
 // Packed triangle record uploaded from `SceneRenderSnapshot`. Fields are float4-aligned to keep
 // Swift/Metal layout predictable and to make future Metal RT / compute backends share one source
 // snapshot format.
-struct RealisticPreviewTriangle {
+struct PathTracerTriangle {
     float4 v0;
     float4 v1;
     float4 v2;
@@ -37,13 +37,13 @@ struct RealisticPreviewTriangle {
     float4 subsurfaceColorAndRadius;
 };
 
-struct RealisticPreviewBVHNode {
+struct PathTracerBVHNode {
     float4 boundsMin;
     float4 boundsMax;
     uint4 data;
 };
 
-struct RealisticPreviewLight {
+struct PathTracerLight {
     float4 positionAndType;
     float4 directionAndRange;
     float4 colorAndIntensity;
@@ -51,12 +51,12 @@ struct RealisticPreviewLight {
     float4 volumetricData;
 };
 
-struct RealisticPreviewTextureRegion {
+struct PathTracerTextureRegion {
     float4 originAndScale;
     float4 texelSizeAndFlags;
 };
 
-struct RealisticPreviewUniforms {
+struct PathTracerUniforms {
     float4 cameraPosition;
     float4 cameraForward;
     float4 cameraRight;
@@ -81,7 +81,7 @@ struct PreviewHit {
     float3 position;
     float3 normal;
     float2 uv;
-    RealisticPreviewTriangle triangle;
+    PathTracerTriangle triangle;
     bool didHit;
 };
 
@@ -94,7 +94,7 @@ static float3 preview_aces(float3 color) {
     return saturate((color * (a * color + b)) / (color * (c * color + d) + e));
 }
 
-static float3 preview_apply_view_transform(float3 linearColor, constant RealisticPreviewUniforms& uniforms) {
+static float3 preview_apply_view_transform(float3 linearColor, constant PathTracerUniforms& uniforms) {
     uint toneMappingMode = (uint)round(uniforms.viewOptions.y);
     float exposureMultiplier = exp2(clamp(uniforms.viewOptions.x, -10.0, 10.0));
     float3 exposedColor = max(linearColor, float3(0.0)) * exposureMultiplier;
@@ -107,7 +107,7 @@ static float3 preview_apply_view_transform(float3 linearColor, constant Realisti
     return exposedColor;
 }
 
-static float3 preview_background(float3 direction, constant RealisticPreviewUniforms& uniforms) {
+static float3 preview_background(float3 direction, constant PathTracerUniforms& uniforms) {
     if (uniforms.backgroundZenith.w < 0.5) {
         return uniforms.backgroundZenith.rgb;
     }
@@ -119,7 +119,7 @@ static float3 preview_background(float3 direction, constant RealisticPreviewUnif
     return mix(uniforms.backgroundHorizon.rgb, uniforms.backgroundGround.rgb, t);
 }
 
-static float preview_volumetric_density_at(float3 worldPos, constant RealisticPreviewUniforms& uniforms) {
+static float preview_volumetric_density_at(float3 worldPos, constant PathTracerUniforms& uniforms) {
     float heightFalloff = max(uniforms.volumetricOptions.z, 0.0);
     if (heightFalloff <= 0.0) {
         return 1.0;
@@ -137,8 +137,8 @@ static float preview_volumetric_hg_phase(float cosTheta, float anisotropy) {
 
 static float3 preview_volumetric_light_radiance(float3 samplePosition,
                                                 float3 viewRayDirection,
-                                                RealisticPreviewLight light,
-                                                constant RealisticPreviewUniforms& uniforms) {
+                                                PathTracerLight light,
+                                                constant PathTracerUniforms& uniforms) {
     if (light.volumetricData.x <= 0.5 || light.colorAndIntensity.w <= 0.0) {
         return float3(0.0);
     }
@@ -186,8 +186,8 @@ static float3 preview_apply_volumetric_medium(float3 linearColor,
                                               float3 origin,
                                               float3 direction,
                                               float hitDistance,
-                                              constant RealisticPreviewLight* lights,
-                                              constant RealisticPreviewUniforms& uniforms) {
+                                              constant PathTracerLight* lights,
+                                              constant PathTracerUniforms& uniforms) {
     if (uniforms.volumetricParams.x < 0.5) {
         return linearColor;
     }
@@ -335,7 +335,7 @@ static float3 preview_sampled_local_light_position(float3 lightPosition,
 
 static bool preview_intersect_triangle(float3 origin,
                                        float3 direction,
-                                       RealisticPreviewTriangle triangle,
+                                       PathTracerTriangle triangle,
                                        thread float& distance,
                                        thread float2& barycentricUV) {
     float3 v0 = triangle.v0.xyz;
@@ -398,7 +398,7 @@ static bool preview_intersect_aabb_axis(float origin,
 
 static bool preview_intersect_aabb(float3 origin,
                                    float3 direction,
-                                   RealisticPreviewBVHNode node,
+                                   PathTracerBVHNode node,
                                    float closestDistance) {
     float tMin = 0.0;
     float tMax = closestDistance;
@@ -419,7 +419,7 @@ static void preview_accept_triangle_hit(thread PreviewHit& hit,
                                         float3 direction,
                                         float distance,
                                         float2 barycentricUV,
-                                        RealisticPreviewTriangle triangle) {
+                                        PathTracerTriangle triangle) {
     float3 normal = normalize(triangle.normalAndLighting.xyz);
     if (dot(normal, direction) > 0.0) {
         normal = -normal;
@@ -438,7 +438,7 @@ static void preview_accept_triangle_hit(thread PreviewHit& hit,
 
 static PreviewHit preview_intersect_scene_bruteforce(float3 origin,
                                                      float3 direction,
-                                                     constant RealisticPreviewTriangle* triangles,
+                                                     constant PathTracerTriangle* triangles,
                                                      uint triangleCount,
                                                      float maxDistance) {
     PreviewHit hit;
@@ -452,7 +452,7 @@ static PreviewHit preview_intersect_scene_bruteforce(float3 origin,
     for (uint i = 0; i < triangleCount; ++i) {
         float candidateDistance = hit.distance;
         float2 barycentricUV = float2(0.0);
-        RealisticPreviewTriangle triangle = triangles[i];
+        PathTracerTriangle triangle = triangles[i];
         if (preview_intersect_triangle(origin, direction, triangle, candidateDistance, barycentricUV)) {
             preview_accept_triangle_hit(hit, origin, direction, candidateDistance, barycentricUV, triangle);
         }
@@ -463,9 +463,9 @@ static PreviewHit preview_intersect_scene_bruteforce(float3 origin,
 
 static PreviewHit preview_intersect_scene(float3 origin,
                                           float3 direction,
-                                          constant RealisticPreviewTriangle* triangles,
+                                          constant PathTracerTriangle* triangles,
                                           uint triangleCount,
-                                          constant RealisticPreviewBVHNode* nodes,
+                                          constant PathTracerBVHNode* nodes,
                                           uint nodeCount,
                                           uint rootNodeIndex,
                                           float maxDistance) {
@@ -491,7 +491,7 @@ static PreviewHit preview_intersect_scene(float3 origin,
             continue;
         }
 
-        RealisticPreviewBVHNode node = nodes[nodeIndex];
+        PathTracerBVHNode node = nodes[nodeIndex];
         if (!preview_intersect_aabb(origin, direction, node, hit.distance)) {
             continue;
         }
@@ -503,7 +503,7 @@ static PreviewHit preview_intersect_scene(float3 origin,
             for (uint triangleIndex = triangleStart; triangleIndex < triangleEnd; ++triangleIndex) {
                 float candidateDistance = hit.distance;
                 float2 barycentricUV = float2(0.0);
-                RealisticPreviewTriangle triangle = triangles[triangleIndex];
+                PathTracerTriangle triangle = triangles[triangleIndex];
                 if (preview_intersect_triangle(origin, direction, triangle, candidateDistance, barycentricUV)) {
                     preview_accept_triangle_hit(hit, origin, direction, candidateDistance, barycentricUV, triangle);
                 }
@@ -526,7 +526,7 @@ static PreviewHit preview_intersect_scene(float3 origin,
 
 static PreviewHit preview_intersect_scene_metal_rt(float3 origin,
                                                    float3 direction,
-                                                   constant RealisticPreviewTriangle* triangles,
+                                                   constant PathTracerTriangle* triangles,
                                                    uint triangleCount,
                                                    constant uint* instancePrimitiveOffsets,
                                                    constant uint* primitiveTriangleIndices,
@@ -579,9 +579,9 @@ static PreviewHit preview_intersect_scene_metal_rt(float3 origin,
 // the geometry buffers are stored here.
 
 struct BVHSceneQuery {
-    constant RealisticPreviewTriangle* triangles;
+    constant PathTracerTriangle* triangles;
     uint triangleCount;
-    constant RealisticPreviewBVHNode* nodes;
+    constant PathTracerBVHNode* nodes;
     uint nodeCount;
     uint rootNodeIndex;
 
@@ -598,7 +598,7 @@ struct BVHSceneQuery {
 };
 
 struct RTSceneQuery {
-    constant RealisticPreviewTriangle* triangles;
+    constant PathTracerTriangle* triangles;
     uint triangleCount;
     constant uint* instancePrimitiveOffsets;
     constant uint* primitiveTriangleIndices;
@@ -640,7 +640,7 @@ static bool preview_valid_texture_slot(float slot, uint textureRegionCount) {
 }
 
 static float3 preview_sample_texture(texture2d<float> materialTextureAtlas,
-                                     constant RealisticPreviewTextureRegion* materialTextureRegions,
+                                     constant PathTracerTextureRegion* materialTextureRegions,
                                      uint materialTextureRegionCount,
                                      sampler materialSampler,
                                      float slot,
@@ -651,7 +651,7 @@ static float3 preview_sample_texture(texture2d<float> materialTextureAtlas,
         return fallback;
     }
 
-    RealisticPreviewTextureRegion region = materialTextureRegions[textureIndex];
+    PathTracerTextureRegion region = materialTextureRegions[textureIndex];
     if (region.originAndScale.z <= 0.0 || region.originAndScale.w <= 0.0) {
         return fallback;
     }
@@ -668,7 +668,7 @@ struct PreviewTangentFrame {
 
 static float3 preview_base_color(PreviewHit hit,
                                  texture2d<float> materialTextureAtlas,
-                                 constant RealisticPreviewTextureRegion* materialTextureRegions,
+                                 constant PathTracerTextureRegion* materialTextureRegions,
                                  uint materialTextureRegionCount,
                                  sampler materialSampler) {
     float3 baseColor = max(hit.triangle.baseColorAndRoughness.rgb, float3(0.0));
@@ -684,13 +684,13 @@ static float3 preview_base_color(PreviewHit hit,
     return baseColor;
 }
 
-static float3 preview_explicit_emission(RealisticPreviewTriangle triangle) {
+static float3 preview_explicit_emission(PathTracerTriangle triangle) {
     return max(triangle.emissionColorAndStrength.rgb, float3(0.0)) * max(triangle.emissionColorAndStrength.w, 0.0);
 }
 
 static float3 preview_emission(PreviewHit hit,
                                texture2d<float> materialTextureAtlas,
-                               constant RealisticPreviewTextureRegion* materialTextureRegions,
+                               constant PathTracerTextureRegion* materialTextureRegions,
                                uint materialTextureRegionCount,
                                sampler materialSampler) {
     float3 emission = preview_explicit_emission(hit.triangle);
@@ -710,7 +710,7 @@ static float3 preview_emission(PreviewHit hit,
 
 static float3 preview_unlit_surface_radiance(PreviewHit hit,
                                              texture2d<float> materialTextureAtlas,
-                                             constant RealisticPreviewTextureRegion* materialTextureRegions,
+                                             constant PathTracerTextureRegion* materialTextureRegions,
                                              uint materialTextureRegionCount,
                                              sampler materialSampler) {
     return preview_base_color(hit, materialTextureAtlas, materialTextureRegions, materialTextureRegionCount, materialSampler)
@@ -815,7 +815,7 @@ static float3 preview_sheen_brdf(float sheenAmount,
 }
 
 static float preview_sample_height(texture2d<float> materialTextureAtlas,
-                                   constant RealisticPreviewTextureRegion* materialTextureRegions,
+                                   constant PathTracerTextureRegion* materialTextureRegions,
                                    uint materialTextureRegionCount,
                                    sampler materialSampler,
                                    float slot,
@@ -833,7 +833,7 @@ static float preview_sample_height(texture2d<float> materialTextureAtlas,
 
 static float3 preview_shading_normal(PreviewHit hit,
                                      texture2d<float> materialTextureAtlas,
-                                     constant RealisticPreviewTextureRegion* materialTextureRegions,
+                                     constant PathTracerTextureRegion* materialTextureRegions,
                                      uint materialTextureRegionCount,
                                      sampler materialSampler) {
     float3 surfaceNormal = normalize(hit.normal);
@@ -858,7 +858,7 @@ static float3 preview_shading_normal(PreviewHit hit,
     }
 
     int textureIndex = int(round(hit.triangle.textureSlots2.w));
-    RealisticPreviewTextureRegion displacementRegion = materialTextureRegions[textureIndex];
+    PathTracerTextureRegion displacementRegion = materialTextureRegions[textureIndex];
     float2 texel = displacementRegion.texelSizeAndFlags.xy;
     if (texel.x <= 0.0 || texel.y <= 0.0) {
         return surfaceNormal;
@@ -877,7 +877,7 @@ static float3 preview_shading_normal(PreviewHit hit,
 
 static PreviewMaterialSample preview_material_sample(PreviewHit hit,
                                                      texture2d<float> materialTextureAtlas,
-                                                     constant RealisticPreviewTextureRegion* materialTextureRegions,
+                                                     constant PathTracerTextureRegion* materialTextureRegions,
                                                      uint materialTextureRegionCount,
                                                      sampler materialSampler) {
     PreviewMaterialSample material;
@@ -1000,10 +1000,10 @@ static float3 preview_direct_lighting(PreviewHit hit,
                                       float3 viewDirection,
                                       bool includeSpecular,
                                       thread const Scene& scene,
-                                      constant RealisticPreviewLight* lights,
-                                      constant RealisticPreviewUniforms& uniforms,
+                                      constant PathTracerLight* lights,
+                                      constant PathTracerUniforms& uniforms,
                                       texture2d<float> materialTextureAtlas,
-                                      constant RealisticPreviewTextureRegion* materialTextureRegions,
+                                      constant PathTracerTextureRegion* materialTextureRegions,
                                       uint materialTextureRegionCount,
                                       sampler materialSampler,
                                       uint sampleIndex,
@@ -1024,7 +1024,7 @@ static float3 preview_direct_lighting(PreviewHit hit,
     uint lightCount = min((uint)round(uniforms.principalPointAndCounts.w), 8u);
 
     for (uint i = 0; i < lightCount; ++i) {
-        RealisticPreviewLight light = lights[i];
+        PathTracerLight light = lights[i];
         float lightType = light.positionAndType.w;
         bool isDirectional = lightType > 0.5 && lightType < 1.5;
         bool isSpot = lightType > 1.5 && lightType < 2.5;
@@ -1133,10 +1133,10 @@ template<typename Scene>
 static float3 preview_secondary_surface_radiance(PreviewHit hit,
                                                  float3 viewDirection,
                                                  thread const Scene& scene,
-                                                 constant RealisticPreviewLight* lights,
-                                                 constant RealisticPreviewUniforms& uniforms,
+                                                 constant PathTracerLight* lights,
+                                                 constant PathTracerUniforms& uniforms,
                                                  texture2d<float> materialTextureAtlas,
-                                                 constant RealisticPreviewTextureRegion* materialTextureRegions,
+                                                 constant PathTracerTextureRegion* materialTextureRegions,
                                                  uint materialTextureRegionCount,
                                                  sampler materialSampler,
                                                  uint sampleIndex,
@@ -1215,10 +1215,10 @@ static float3 preview_reflected_specular(PreviewHit hit,
                                          float3 surfaceNormal,
                                          float3 viewDirection,
                                          thread const Scene& scene,
-                                         constant RealisticPreviewLight* lights,
-                                         constant RealisticPreviewUniforms& uniforms,
+                                         constant PathTracerLight* lights,
+                                         constant PathTracerUniforms& uniforms,
                                          texture2d<float> materialTextureAtlas,
-                                         constant RealisticPreviewTextureRegion* materialTextureRegions,
+                                         constant PathTracerTextureRegion* materialTextureRegions,
                                          uint materialTextureRegionCount,
                                          sampler materialSampler,
                                          uint sampleIndex,
@@ -1298,10 +1298,10 @@ static float3 preview_indirect_diffuse(PreviewHit hit,
                                        float ambientOcclusion,
                                        float3 surfaceNormal,
                                        thread const Scene& scene,
-                                       constant RealisticPreviewLight* lights,
-                                       constant RealisticPreviewUniforms& uniforms,
+                                       constant PathTracerLight* lights,
+                                       constant PathTracerUniforms& uniforms,
                                        texture2d<float> materialTextureAtlas,
-                                       constant RealisticPreviewTextureRegion* materialTextureRegions,
+                                       constant PathTracerTextureRegion* materialTextureRegions,
                                        uint materialTextureRegionCount,
                                        sampler materialSampler,
                                        uint sampleIndex,
@@ -1372,10 +1372,10 @@ static float3 preview_transmitted_refraction(PreviewHit hit,
                                              float3 surfaceNormal,
                                              float3 viewDirection,
                                              thread const Scene& scene,
-                                             constant RealisticPreviewLight* lights,
-                                             constant RealisticPreviewUniforms& uniforms,
+                                             constant PathTracerLight* lights,
+                                             constant PathTracerUniforms& uniforms,
                                              texture2d<float> materialTextureAtlas,
-                                             constant RealisticPreviewTextureRegion* materialTextureRegions,
+                                             constant PathTracerTextureRegion* materialTextureRegions,
                                              uint materialTextureRegionCount,
                                              sampler materialSampler,
                                              uint sampleIndex,
@@ -1433,10 +1433,10 @@ static float3 preview_shade(PreviewHit hit,
                             PreviewMaterialSample material,
                             float3 viewDirection,
                             thread const Scene& scene,
-                            constant RealisticPreviewLight* lights,
-                            constant RealisticPreviewUniforms& uniforms,
+                            constant PathTracerLight* lights,
+                            constant PathTracerUniforms& uniforms,
                             texture2d<float> materialTextureAtlas,
-                            constant RealisticPreviewTextureRegion* materialTextureRegions,
+                            constant PathTracerTextureRegion* materialTextureRegions,
                             uint materialTextureRegionCount,
                             sampler materialSampler,
                             uint sampleIndex,
@@ -1567,10 +1567,10 @@ static uint2 preview_clamped_coord(uint2 coord, int2 offset, uint width, uint he
 
 // Resolve one accumulated HDR sample buffer into display output. The filter keeps edges stable by
 // rejecting neighbours whose packed normal/depth attributes do not match the center pixel closely.
-kernel void realistic_preview_resolve(texture2d<float, access::write> output [[texture(0)]],
+kernel void path_tracer_resolve(texture2d<float, access::write> output [[texture(0)]],
                                       texture2d<float, access::read> accumulation [[texture(1)]],
                                       texture2d<float, access::read> attributes [[texture(2)]],
-                                      constant RealisticPreviewUniforms& uniforms [[buffer(0)]],
+                                      constant PathTracerUniforms& uniforms [[buffer(0)]],
                                       uint2 tid [[thread_position_in_grid]]) {
     uint width = output.get_width();
     uint height = output.get_height();
@@ -1642,16 +1642,16 @@ kernel void realistic_preview_resolve(texture2d<float, access::write> output [[t
     output.write(float4(preview_apply_view_transform(resolvedColor, uniforms), 1.0), tid);
 }
 
-struct RealisticPreviewDepthOut {
+struct PathTracerDepthOut {
     float4 position [[position]];
     float2 uv;
 };
 
-struct RealisticPreviewDepthFragmentOut {
+struct PathTracerDepthFragmentOut {
     float depth [[depth(any)]];
 };
 
-vertex RealisticPreviewDepthOut v_realistic_preview_depth_fullscreen(uint vertexID [[vertex_id]]) {
+vertex PathTracerDepthOut v_path_tracer_depth_fullscreen(uint vertexID [[vertex_id]]) {
     float2 positions[3] = {
         float2(-1.0, -1.0),
         float2( 3.0, -1.0),
@@ -1663,18 +1663,18 @@ vertex RealisticPreviewDepthOut v_realistic_preview_depth_fullscreen(uint vertex
         float2(0.0, -1.0)
     };
 
-    RealisticPreviewDepthOut out;
+    PathTracerDepthOut out;
     out.position = float4(positions[vertexID], 0.0, 1.0);
     out.uv = uvs[vertexID];
     return out;
 }
 
-fragment RealisticPreviewDepthFragmentOut f_realistic_preview_depth(
-    RealisticPreviewDepthOut in [[stage_in]],
+fragment PathTracerDepthFragmentOut f_path_tracer_depth(
+    PathTracerDepthOut in [[stage_in]],
     texture2d<float, access::read> attributes [[texture(0)]],
-    constant RealisticPreviewUniforms& uniforms [[buffer(0)]]
+    constant PathTracerUniforms& uniforms [[buffer(0)]]
 ) {
-    RealisticPreviewDepthFragmentOut out;
+    PathTracerDepthFragmentOut out;
     float2 sourceSize = max(uniforms.viewport.xy, float2(1.0));
     float2 uv = clamp(in.uv, float2(0.0), float2(1.0));
     float2 sourcePixel = min(floor(uv * sourceSize), sourceSize - 1.0);
@@ -1712,10 +1712,10 @@ fragment RealisticPreviewDepthFragmentOut f_realistic_preview_depth(
 // sample data. The only per-backend difference is the `Scene` query the kernel hands in.
 template<typename Scene>
 static void preview_accumulate_pixel(thread const Scene& scene,
-                                     constant RealisticPreviewLight* lights,
-                                     constant RealisticPreviewUniforms& uniforms,
+                                     constant PathTracerLight* lights,
+                                     constant PathTracerUniforms& uniforms,
                                      texture2d<float> materialTextureAtlas,
-                                     constant RealisticPreviewTextureRegion* materialTextureRegions,
+                                     constant PathTracerTextureRegion* materialTextureRegions,
                                      sampler materialSampler,
                                      texture2d<float, access::read> previousAccumulation,
                                      texture2d<float, access::write> nextAccumulation,
@@ -1786,15 +1786,15 @@ static void preview_accumulate_pixel(thread const Scene& scene,
 }
 
 // Software-BVH progressive sample pass: builds a BVHSceneQuery and accumulates one jittered sample.
-kernel void realistic_preview_first_hit(texture2d<float, access::read> previousAccumulation [[texture(0)]],
+kernel void path_tracer_first_hit(texture2d<float, access::read> previousAccumulation [[texture(0)]],
                                         texture2d<float, access::write> nextAccumulation [[texture(1)]],
                                         texture2d<float, access::write> attributes [[texture(2)]],
-                                        constant RealisticPreviewTriangle* triangles [[buffer(0)]],
-                                        constant RealisticPreviewLight* lights [[buffer(1)]],
-                                        constant RealisticPreviewUniforms& uniforms [[buffer(2)]],
-                                        constant RealisticPreviewBVHNode* nodes [[buffer(3)]],
+                                        constant PathTracerTriangle* triangles [[buffer(0)]],
+                                        constant PathTracerLight* lights [[buffer(1)]],
+                                        constant PathTracerUniforms& uniforms [[buffer(2)]],
+                                        constant PathTracerBVHNode* nodes [[buffer(3)]],
                                         texture2d<float> materialTextureAtlas [[texture(3)]],
-                                        constant RealisticPreviewTextureRegion* materialTextureRegions [[buffer(7)]],
+                                        constant PathTracerTextureRegion* materialTextureRegions [[buffer(7)]],
                                         sampler materialSampler [[sampler(0)]],
                                         uint2 tid [[thread_position_in_grid]]) {
     uint width = nextAccumulation.get_width();
@@ -1814,18 +1814,18 @@ kernel void realistic_preview_first_hit(texture2d<float, access::read> previousA
 
 // Metal RT traversal path. It resolves camera hits, direct-light visibility, reflected specular
 // rays, and the one diffuse bounce through the TLAS.
-kernel void realistic_preview_metal_rt_first_hit(texture2d<float, access::read> previousAccumulation [[texture(0)]],
+kernel void path_tracer_metal_rt_first_hit(texture2d<float, access::read> previousAccumulation [[texture(0)]],
                                                  texture2d<float, access::write> nextAccumulation [[texture(1)]],
                                                  texture2d<float, access::write> attributes [[texture(2)]],
-                                                 constant RealisticPreviewTriangle* triangles [[buffer(0)]],
-                                                 constant RealisticPreviewLight* lights [[buffer(1)]],
-                                                 constant RealisticPreviewUniforms& uniforms [[buffer(2)]],
-                                                 constant RealisticPreviewBVHNode* nodes [[buffer(3)]],
+                                                 constant PathTracerTriangle* triangles [[buffer(0)]],
+                                                 constant PathTracerLight* lights [[buffer(1)]],
+                                                 constant PathTracerUniforms& uniforms [[buffer(2)]],
+                                                 constant PathTracerBVHNode* nodes [[buffer(3)]],
                                                  constant uint* instancePrimitiveOffsets [[buffer(4)]],
                                                  constant uint* primitiveTriangleIndices [[buffer(5)]],
                                                  instance_acceleration_structure accelerationStructure [[buffer(6)]],
                                                  texture2d<float> materialTextureAtlas [[texture(3)]],
-                                                 constant RealisticPreviewTextureRegion* materialTextureRegions [[buffer(7)]],
+                                                 constant PathTracerTextureRegion* materialTextureRegions [[buffer(7)]],
                                                  sampler materialSampler [[sampler(0)]],
                                                  uint2 tid [[thread_position_in_grid]]) {
     uint width = nextAccumulation.get_width();

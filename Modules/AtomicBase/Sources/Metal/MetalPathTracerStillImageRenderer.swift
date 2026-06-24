@@ -19,7 +19,7 @@ final class MetalRealisticStillImageRenderer {
         supersampleFactor: Int,
         exposure: Float,
         toneMappingMode: RendererToneMappingMode,
-        qualitySettings: RendererRealisticPreviewSettings,
+        qualitySettings: RendererPathTracerSettings,
         library: MTLLibrary,
         resourceCache: MetalResourceCache
     ) -> RenderedImage? {
@@ -34,7 +34,7 @@ final class MetalRealisticStillImageRenderer {
             return nil
         }
 
-        let pass = MetalRealisticPreviewPass(
+        let pass = MetalPathTracerPass(
             device: device,
             maximumDimension: max(renderWidth, renderHeight),
             frameSlotCount: 1,
@@ -48,7 +48,7 @@ final class MetalRealisticStillImageRenderer {
         }
 
         var stats = RendererStats()
-        let frame: MetalRealisticPreviewFrame?
+        let frame: MetalPathTracerFrame?
         switch backend {
         case .compute:
             frame = pass.render(

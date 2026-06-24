@@ -8,8 +8,8 @@ final class RendererStatsTests: XCTestCase {
 
         XCTAssertEqual(configuration.colorPixelFormat, .bgra8Unorm_srgb)
         XCTAssertEqual(configuration.renderMode, .realtime)
-        XCTAssertEqual(configuration.realisticPreviewBackend, .automatic)
-        XCTAssertEqual(configuration.realisticPreviewSettings.upscalerMode, .native)
+        XCTAssertEqual(configuration.pathTracerBackend, .automatic)
+        XCTAssertEqual(configuration.pathTracerSettings.upscalerMode, .native)
         XCTAssertEqual(configuration.debugViewMode, .shaded)
         XCTAssertNil(configuration.qualityPreset)
         XCTAssertEqual(configuration.exposure, 0)
@@ -31,7 +31,7 @@ final class RendererStatsTests: XCTestCase {
             clearColorEncoding: .linear,
             colorPixelFormat: .bgra8Unorm,
             renderMode: .pathTracer,
-            realisticPreviewBackend: .cpu,
+            pathTracerBackend: .cpu,
             debugViewMode: .normals,
             qualityPreset: nil,
             exposure: 0.75,
@@ -47,7 +47,7 @@ final class RendererStatsTests: XCTestCase {
 
         XCTAssertEqual(configuration.colorPixelFormat, .bgra8Unorm)
         XCTAssertEqual(configuration.renderMode, .pathTracer)
-        XCTAssertEqual(configuration.realisticPreviewBackend, .cpu)
+        XCTAssertEqual(configuration.pathTracerBackend, .cpu)
         XCTAssertEqual(configuration.debugViewMode, .normals)
         XCTAssertNil(configuration.qualityPreset)
         XCTAssertEqual(configuration.exposure, 0.75)
@@ -156,20 +156,20 @@ final class RendererStatsTests: XCTestCase {
         XCTAssertEqual(configuration.shadowSettings.bias, 0.001, accuracy: 0.000001)
         XCTAssertEqual(configuration.shadowSettings.slopeBias, 0.0015, accuracy: 0.000001)
         XCTAssertEqual(configuration.shadowSettings.strength, 0.85, accuracy: 0.000001)
-        XCTAssertEqual(configuration.realisticPreviewSettings.denoiseStrength, 0.55, accuracy: 0.000001)
+        XCTAssertEqual(configuration.pathTracerSettings.denoiseStrength, 0.55, accuracy: 0.000001)
         XCTAssertEqual(
-            configuration.realisticPreviewSettings.materialTextureBindingLimit,
-            RendererRealisticPreviewSettings.maximumMaterialTextureBindings
+            configuration.pathTracerSettings.materialTextureBindingLimit,
+            RendererPathTracerSettings.maximumMaterialTextureBindings
         )
     }
 
-    func testRealisticPreviewSettingsSanitizeValues() {
-        let low = RendererRealisticPreviewSettings(
+    func testPathTracerSettingsSanitizeValues() {
+        let low = RendererPathTracerSettings(
             denoiseStrength: -1,
             materialTextureBindingLimit: 0,
             upscalerMode: .spatial
         )
-        let high = RendererRealisticPreviewSettings(
+        let high = RendererPathTracerSettings(
             denoiseStrength: 2,
             materialTextureBindingLimit: 10_000
         )
@@ -178,7 +178,7 @@ final class RendererStatsTests: XCTestCase {
         XCTAssertEqual(low.materialTextureBindingLimit, 1)
         XCTAssertEqual(low.upscalerMode, .spatial)
         XCTAssertEqual(high.denoiseStrength, 1)
-        XCTAssertEqual(high.materialTextureBindingLimit, RendererRealisticPreviewSettings.maximumMaterialTextureBindings)
+        XCTAssertEqual(high.materialTextureBindingLimit, RendererPathTracerSettings.maximumMaterialTextureBindings)
         XCTAssertEqual(high.upscalerMode, .native)
     }
 
@@ -198,27 +198,27 @@ final class RendererStatsTests: XCTestCase {
         XCTAssertGreaterThan(balanced.shadowSettings.slopeBias, quality.shadowSettings.slopeBias)
 
         XCTAssertLessThan(
-            performance.realisticPreviewSettings.materialTextureBindingLimit,
-            balanced.realisticPreviewSettings.materialTextureBindingLimit
+            performance.pathTracerSettings.materialTextureBindingLimit,
+            balanced.pathTracerSettings.materialTextureBindingLimit
         )
         XCTAssertLessThan(
-            balanced.realisticPreviewSettings.materialTextureBindingLimit,
-            quality.realisticPreviewSettings.materialTextureBindingLimit
+            balanced.pathTracerSettings.materialTextureBindingLimit,
+            quality.pathTracerSettings.materialTextureBindingLimit
         )
         XCTAssertGreaterThan(
-            performance.realisticPreviewSettings.denoiseStrength,
-            balanced.realisticPreviewSettings.denoiseStrength
+            performance.pathTracerSettings.denoiseStrength,
+            balanced.pathTracerSettings.denoiseStrength
         )
         XCTAssertGreaterThan(
-            balanced.realisticPreviewSettings.denoiseStrength,
-            quality.realisticPreviewSettings.denoiseStrength
+            balanced.pathTracerSettings.denoiseStrength,
+            quality.pathTracerSettings.denoiseStrength
         )
 
         // Contract anchors: the top tier spends the full texture-binding budget, and shadow
         // strength is intentionally constant across tiers (a look choice, not a quality dial).
         XCTAssertEqual(
-            quality.realisticPreviewSettings.materialTextureBindingLimit,
-            RendererRealisticPreviewSettings.maximumMaterialTextureBindings
+            quality.pathTracerSettings.materialTextureBindingLimit,
+            RendererPathTracerSettings.maximumMaterialTextureBindings
         )
         XCTAssertEqual(performance.shadowSettings.strength, balanced.shadowSettings.strength)
         XCTAssertEqual(balanced.shadowSettings.strength, quality.shadowSettings.strength)
@@ -286,18 +286,18 @@ final class RendererStatsTests: XCTestCase {
         XCTAssertEqual(stats.textureResourceMemoryByteCount, 0)
         XCTAssertEqual(stats.transientRenderMemory, RendererTransientMemoryStats())
         XCTAssertEqual(stats.transientRenderMemoryByteCount, 0)
-        XCTAssertEqual(stats.realisticPreviewResolvedBackend, .automatic)
-        XCTAssertEqual(stats.realisticPreviewWidth, 0)
-        XCTAssertEqual(stats.realisticPreviewHeight, 0)
-        XCTAssertEqual(stats.realisticPreviewSampleCount, 0)
-        XCTAssertEqual(stats.realisticPreviewRequestedUpscaler, .native)
-        XCTAssertEqual(stats.realisticPreviewAppliedUpscaler, .native)
-        XCTAssertEqual(stats.realisticPreviewPresentationWidth, 0)
-        XCTAssertEqual(stats.realisticPreviewPresentationHeight, 0)
-        XCTAssertEqual(stats.realisticPreviewAccelerationBuildTimeSeconds, 0)
-        XCTAssertFalse(stats.realisticPreviewAccelerationDidReuse)
-        XCTAssertEqual(stats.realisticPreviewAccelerationPrimitiveCount, 0)
-        XCTAssertEqual(stats.realisticPreviewAccelerationInstanceCount, 0)
+        XCTAssertEqual(stats.pathTracerResolvedBackend, .automatic)
+        XCTAssertEqual(stats.pathTracerWidth, 0)
+        XCTAssertEqual(stats.pathTracerHeight, 0)
+        XCTAssertEqual(stats.pathTracerSampleCount, 0)
+        XCTAssertEqual(stats.pathTracerRequestedUpscaler, .native)
+        XCTAssertEqual(stats.pathTracerAppliedUpscaler, .native)
+        XCTAssertEqual(stats.pathTracerPresentationWidth, 0)
+        XCTAssertEqual(stats.pathTracerPresentationHeight, 0)
+        XCTAssertEqual(stats.pathTracerAccelerationBuildTimeSeconds, 0)
+        XCTAssertFalse(stats.pathTracerAccelerationDidReuse)
+        XCTAssertEqual(stats.pathTracerAccelerationPrimitiveCount, 0)
+        XCTAssertEqual(stats.pathTracerAccelerationInstanceCount, 0)
         XCTAssertEqual(stats.totalResourceMemoryByteCount, 0)
     }
 
@@ -333,9 +333,9 @@ final class RendererStatsTests: XCTestCase {
 
         let guardedSource = source[guardRange.lowerBound..<encodeRange.lowerBound]
         XCTAssertTrue(guardedSource.contains("resourceCache.textureResourceMemoryByteCount()"))
-        XCTAssertTrue(guardedSource.contains("realisticPreviewCoordinator.transientMemory"))
+        XCTAssertTrue(guardedSource.contains("pathTracerCoordinator.transientMemory"))
         XCTAssertTrue(guardedSource.contains("selectionWirePass.memoryByteCount"))
-        XCTAssertTrue(guardedSource.contains("realisticPreviewCoordinator.metalRTAccelerationMemoryByteCount"))
+        XCTAssertTrue(guardedSource.contains("pathTracerCoordinator.metalRTAccelerationMemoryByteCount"))
     }
 
     func testMetalRendererQualityPresetSetterAppliesShadowSettingsSourceGuard() throws {
@@ -349,7 +349,7 @@ final class RendererStatsTests: XCTestCase {
 
         guard let setterStart = source.range(of: "public var qualityPreset: RendererQualityPreset?"),
               let setterEnd = source.range(
-                  of: "public var realisticPreviewSettings: RendererRealisticPreviewSettings",
+                  of: "public var pathTracerSettings: RendererPathTracerSettings",
                   range: setterStart.upperBound..<source.endIndex
               )
         else {
@@ -358,11 +358,11 @@ final class RendererStatsTests: XCTestCase {
         }
 
         let setterSource = source[setterStart.lowerBound..<setterEnd.lowerBound]
-        XCTAssertTrue(setterSource.contains("realisticPreviewSettings = settings.realisticPreviewSettings"))
+        XCTAssertTrue(setterSource.contains("pathTracerSettings = settings.pathTracerSettings"))
         XCTAssertTrue(setterSource.contains("shadowSettings = settings.shadowSettings"))
     }
 
-    func testRealisticPreviewCompositesEditorChromeAfterSceneImage() throws {
+    func testPathTracerCompositesEditorChromeAfterSceneImage() throws {
         let sourceURL = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent()
             .deletingLastPathComponent()
@@ -381,17 +381,17 @@ final class RendererStatsTests: XCTestCase {
         }
 
         let methodSource = source[methodStart.lowerBound..<methodEnd.lowerBound]
-        XCTAssertTrue(methodSource.contains("encodeRealisticPreviewDepth("))
+        XCTAssertTrue(methodSource.contains("encodePathTracerDepth("))
         XCTAssertTrue(methodSource.contains("displayFrame(for: cpuPreviewFrame, snapshot: snapshot)"))
         XCTAssertTrue(methodSource.contains("depthFrame = cpuFrame"))
-        XCTAssertTrue(methodSource.contains("stats.realisticPreviewSampleCount = cpuPreviewFrame.sampleCount"))
+        XCTAssertTrue(methodSource.contains("stats.pathTracerSampleCount = cpuPreviewFrame.sampleCount"))
         XCTAssertTrue(methodSource.contains("drawViewportGridOverlayIfNeeded"))
         XCTAssertTrue(methodSource.contains("selectionOutlinePass.render"))
         XCTAssertTrue(methodSource.contains("selectionWirePass.render"))
         XCTAssertTrue(methodSource.contains("viewportOverlayPass.render"))
     }
 
-    func testRealisticPreviewGridOverlayUsesSingleSampleDepthTestedPipeline() throws {
+    func testPathTracerGridOverlayUsesSingleSampleDepthTestedPipeline() throws {
         let sourceURL = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent()
             .deletingLastPathComponent()
@@ -675,7 +675,7 @@ final class RendererStatsTests: XCTestCase {
                 strength: 0.25
             )
         ))
-        renderer.realisticPreviewSettings = RendererRealisticPreviewSettings(
+        renderer.pathTracerSettings = RendererPathTracerSettings(
             denoiseStrength: 0,
             materialTextureBindingLimit: 1,
             upscalerMode: .spatial
@@ -684,12 +684,12 @@ final class RendererStatsTests: XCTestCase {
         renderer.qualityPreset = .quality
 
         XCTAssertEqual(renderer.qualityPreset, .quality)
-        XCTAssertEqual(renderer.realisticPreviewSettings.denoiseStrength, 0.55, accuracy: 0.000001)
+        XCTAssertEqual(renderer.pathTracerSettings.denoiseStrength, 0.55, accuracy: 0.000001)
         XCTAssertEqual(
-            renderer.realisticPreviewSettings.materialTextureBindingLimit,
-            RendererRealisticPreviewSettings.maximumMaterialTextureBindings
+            renderer.pathTracerSettings.materialTextureBindingLimit,
+            RendererPathTracerSettings.maximumMaterialTextureBindings
         )
-        XCTAssertEqual(renderer.realisticPreviewSettings.upscalerMode, .native)
+        XCTAssertEqual(renderer.pathTracerSettings.upscalerMode, .native)
         XCTAssertTrue(renderer.shadowSettings.isEnabled)
         XCTAssertEqual(renderer.shadowSettings.mapSize, 4096)
         XCTAssertEqual(renderer.shadowSettings.bias, 0.001, accuracy: 0.000001)
@@ -710,14 +710,14 @@ final class RendererStatsTests: XCTestCase {
         let transientMemory = RendererTransientMemoryStats(
             shadowByteCount: 128,
             selectionByteCount: 64,
-            cpuRealisticPreviewTextureByteCount: 32,
-            realisticPreviewOutputTextureByteCount: 64,
-            realisticPreviewAttributeTextureByteCount: 64,
-            realisticPreviewAccumulationTextureByteCount: 96,
-            realisticPreviewAccelerationBufferByteCount: 32,
-            realisticPreviewMetalRTAccelerationStructureByteCount: 48,
-            realisticPreviewLightBufferByteCount: 16,
-            realisticPreviewFallbackTextureByteCount: 16
+            cpuPathTracerTextureByteCount: 32,
+            pathTracerOutputTextureByteCount: 64,
+            pathTracerAttributeTextureByteCount: 64,
+            pathTracerAccumulationTextureByteCount: 96,
+            pathTracerAccelerationBufferByteCount: 32,
+            pathTracerMetalRTAccelerationStructureByteCount: 48,
+            pathTracerLightBufferByteCount: 16,
+            pathTracerFallbackTextureByteCount: 16
         )
         renderer.publishedStats = RendererStats(
             frameIndex: 7,
@@ -752,18 +752,18 @@ final class RendererStatsTests: XCTestCase {
             textureResourceMemoryByteCount: 2048,
             transientRenderMemory: transientMemory,
             transientRenderMemoryByteCount: transientMemory.totalByteCount,
-            realisticPreviewResolvedBackend: .hardware,
-            realisticPreviewWidth: 320,
-            realisticPreviewHeight: 180,
-            realisticPreviewSampleCount: 4,
-            realisticPreviewRequestedUpscaler: .spatial,
-            realisticPreviewAppliedUpscaler: .spatial,
-            realisticPreviewPresentationWidth: 640,
-            realisticPreviewPresentationHeight: 360,
-            realisticPreviewAccelerationBuildTimeSeconds: 0.0007,
-            realisticPreviewAccelerationDidReuse: true,
-            realisticPreviewAccelerationPrimitiveCount: 42,
-            realisticPreviewAccelerationInstanceCount: 3,
+            pathTracerResolvedBackend: .hardware,
+            pathTracerWidth: 320,
+            pathTracerHeight: 180,
+            pathTracerSampleCount: 4,
+            pathTracerRequestedUpscaler: .spatial,
+            pathTracerAppliedUpscaler: .spatial,
+            pathTracerPresentationWidth: 640,
+            pathTracerPresentationHeight: 360,
+            pathTracerAccelerationBuildTimeSeconds: 0.0007,
+            pathTracerAccelerationDidReuse: true,
+            pathTracerAccelerationPrimitiveCount: 42,
+            pathTracerAccelerationInstanceCount: 3,
             lightCount: 1
         )
 
@@ -803,18 +803,18 @@ final class RendererStatsTests: XCTestCase {
         XCTAssertEqual(erased.stats.textureResourceMemoryByteCount, 2048)
         XCTAssertEqual(erased.stats.transientRenderMemory, transientMemory)
         XCTAssertEqual(erased.stats.transientRenderMemoryByteCount, 560)
-        XCTAssertEqual(erased.stats.realisticPreviewResolvedBackend, .hardware)
-        XCTAssertEqual(erased.stats.realisticPreviewWidth, 320)
-        XCTAssertEqual(erased.stats.realisticPreviewHeight, 180)
-        XCTAssertEqual(erased.stats.realisticPreviewSampleCount, 4)
-        XCTAssertEqual(erased.stats.realisticPreviewRequestedUpscaler, .spatial)
-        XCTAssertEqual(erased.stats.realisticPreviewAppliedUpscaler, .spatial)
-        XCTAssertEqual(erased.stats.realisticPreviewPresentationWidth, 640)
-        XCTAssertEqual(erased.stats.realisticPreviewPresentationHeight, 360)
-        XCTAssertEqual(erased.stats.realisticPreviewAccelerationBuildTimeSeconds, 0.0007)
-        XCTAssertTrue(erased.stats.realisticPreviewAccelerationDidReuse)
-        XCTAssertEqual(erased.stats.realisticPreviewAccelerationPrimitiveCount, 42)
-        XCTAssertEqual(erased.stats.realisticPreviewAccelerationInstanceCount, 3)
+        XCTAssertEqual(erased.stats.pathTracerResolvedBackend, .hardware)
+        XCTAssertEqual(erased.stats.pathTracerWidth, 320)
+        XCTAssertEqual(erased.stats.pathTracerHeight, 180)
+        XCTAssertEqual(erased.stats.pathTracerSampleCount, 4)
+        XCTAssertEqual(erased.stats.pathTracerRequestedUpscaler, .spatial)
+        XCTAssertEqual(erased.stats.pathTracerAppliedUpscaler, .spatial)
+        XCTAssertEqual(erased.stats.pathTracerPresentationWidth, 640)
+        XCTAssertEqual(erased.stats.pathTracerPresentationHeight, 360)
+        XCTAssertEqual(erased.stats.pathTracerAccelerationBuildTimeSeconds, 0.0007)
+        XCTAssertTrue(erased.stats.pathTracerAccelerationDidReuse)
+        XCTAssertEqual(erased.stats.pathTracerAccelerationPrimitiveCount, 42)
+        XCTAssertEqual(erased.stats.pathTracerAccelerationInstanceCount, 3)
         XCTAssertEqual(erased.stats.totalResourceMemoryByteCount, 3632)
     }
 }
