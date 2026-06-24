@@ -27,6 +27,34 @@ public struct PhysicsMaterial: Sendable, Equatable {
     }
 }
 
+/// A convex polyhedron collision shape, in collider-local space (relative to ``ColliderComponent/center``).
+///
+/// Vertices define the shape; faces (outward unit normal + CCW vertex indices) are used for stable
+/// resting detection and convex-vs-convex SAT. Fracture chunks produce these directly.
+public struct ConvexHull: Sendable, Equatable {
+    public struct Face: Sendable, Equatable {
+        /// Outward unit normal in collider-local space.
+        public var normal: Vector3
+        /// Indices into ``ConvexHull/vertices``, counter-clockwise when viewed from outside.
+        public var indices: [Int]
+
+        public init(normal: Vector3, indices: [Int]) {
+            self.normal = normal
+            self.indices = indices
+        }
+    }
+
+    /// Hull vertices in collider-local space.
+    public var vertices: [Vector3]
+    /// Hull faces.
+    public var faces: [Face]
+
+    public init(vertices: [Vector3], faces: [Face]) {
+        self.vertices = vertices
+        self.faces = faces
+    }
+}
+
 /// Collision geometry for the first rigid-body slice.
 public enum CollisionShape: Sendable, Equatable {
     /// A sphere centered on the owning node plus ``ColliderComponent/center``.
@@ -35,6 +63,8 @@ public enum CollisionShape: Sendable, Equatable {
     case box(size: Vector3)
     /// An infinite plane with equation `dot(normal, point) = offset`.
     case plane(normal: Vector3 = Vector3(0, 1, 0), offset: Float = 0)
+    /// A convex polyhedron centered on the owning node plus ``ColliderComponent/center``.
+    case convexHull(ConvexHull)
 }
 
 /// Attaches collision geometry to a scene node.

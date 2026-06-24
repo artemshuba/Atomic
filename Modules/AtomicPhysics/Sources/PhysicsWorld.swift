@@ -253,7 +253,7 @@ public final class PhysicsWorld {
                     ) {
                         constraints.append(constraint)
                     }
-                case .sphere:
+                case .sphere, .convexHull:
                     break
                 }
             }
@@ -605,7 +605,7 @@ public final class PhysicsWorld {
                     correctPlanePosition(entry, normal: normal.normalized(), offset: offset)
                 case .box:
                     correctStaticBoxPosition(entry, staticCollider)
-                case .sphere:
+                case .sphere, .convexHull:
                     break
                 }
             }
@@ -728,6 +728,39 @@ public final class PhysicsWorld {
                 isStableRestingContact: normal.y > 0.5
             )
 
+        case let .convexHull(hull):
+            let frame = convexFrame(node: entry.node, collider: entry.collider, hull: hull)
+            let vertexDistances = frame.vertices.map { vertex in
+                (vertex: vertex, distance: Vector3.dot(normal, vertex) - offset)
+            }
+            guard let minimumDistance = vertexDistances.map(\.distance).min(),
+                  minimumDistance < 0 else {
+                return nil
+            }
+
+            let isAlignedWithSupport = frame.faceNormals.contains { faceNormal in
+                abs(Vector3.dot(faceNormal, normal)) >= settings.stableRestingAxisAlignment
+            }
+            let contactTolerance = isAlignedWithSupport
+                ? settings.stableRestingContactTolerance
+                : settings.activeContactTolerance
+            let contactPoints = uniqueContactPoints(vertexDistances
+                .filter { $0.distance <= minimumDistance + contactTolerance }
+                .map { project($0.vertex, ontoPlaneNormal: normal, planeOffset: offset) })
+            let points = contactPoints.isEmpty
+                ? [project(frame.supportPoint(along: -normal), ontoPlaneNormal: normal, planeOffset: offset)]
+                : reduceContactPoints(contactPoints, maximumCount: 4)
+
+            return PlaneContact(
+                penetration: -minimumDistance,
+                points: points,
+                isStableRestingContact: isStableBoxPlaneRest(
+                    normal: normal,
+                    isAlignedWithSupport: isAlignedWithSupport,
+                    contactPointCount: points.count
+                )
+            )
+
         case .plane:
             return nil
         }
@@ -745,6 +778,8 @@ public final class PhysicsWorld {
                 return center
             }
             return frame.supportPoint(along: direction)
+        case let .convexHull(hull):
+            return convexFrame(node: entry.node, collider: entry.collider, hull: hull).supportPoint(along: direction)
         case .plane:
             return center
         }
@@ -771,9 +806,38 @@ public final class PhysicsWorld {
             return Vector3(safeRadius, safeRadius, safeRadius)
         case let .box(size):
             return absVector(size) * 0.5
+        case let .convexHull(hull):
+            return convexLocalHalfExtents(hull)
         case .plane:
             return .zero
         }
+    }
+
+    /// World-space hull frame (rotated vertices and face normals) for the node's current transform.
+    private func convexFrame(node: Node, collider: ColliderComponent, hull: ConvexHull) -> ConvexFrame {
+        let center = colliderWorldCenter(node: node, collider: collider)
+        let axes = boxAxes(for: node)
+        let vertices = hull.vertices.map { vertex in
+            center + axes.x * vertex.x + axes.y * vertex.y + axes.z * vertex.z
+        }
+        let faceNormals = hull.faces.map { face in
+            nonZeroDirection(
+                axes.x * face.normal.x + axes.y * face.normal.y + axes.z * face.normal.z,
+                fallback: Vector3(0, 1, 0)
+            )
+        }
+        return ConvexFrame(vertices: vertices, faceNormals: faceNormals)
+    }
+
+    /// Local-space AABB half-extents of a convex hull.
+    private func convexLocalHalfExtents(_ hull: ConvexHull) -> Vector3 {
+        guard var lo = hull.vertices.first else { return .zero }
+        var hi = lo
+        for vertex in hull.vertices {
+            lo = Vector3(min(lo.x, vertex.x), min(lo.y, vertex.y), min(lo.z, vertex.z))
+            hi = Vector3(max(hi.x, vertex.x), max(hi.y, vertex.y), max(hi.z, vertex.z))
+        }
+        return (hi - lo) * 0.5
     }
 
     private func colliderWorldCenter(node: Node, collider: ColliderComponent) -> Vector3 {
@@ -1029,6 +1093,18 @@ public final class PhysicsWorld {
             let moment = 0.4 * mass * safeRadius * safeRadius
             let inverseMoment = safeInverse(moment)
             return Vector3(inverseMoment, inverseMoment, inverseMoment)
+        case let .convexHull(hull):
+            // v0: approximate the chunk's inertia with its local AABB box. The collision is the real
+            // convex hull; only the rotational mass is approximated. TODO: full polyhedron tensor.
+            let safeSize = convexLocalHalfExtents(hull) * 2
+            let xSquared = safeSize.x * safeSize.x
+            let ySquared = safeSize.y * safeSize.y
+            let zSquared = safeSize.z * safeSize.z
+            return Vector3(
+                safeInverse(mass * (ySquared + zSquared) / 12),
+                safeInverse(mass * (xSquared + zSquared) / 12),
+                safeInverse(mass * (xSquared + ySquared) / 12)
+            )
         case .plane:
             return .zero
         }
@@ -1222,6 +1298,24 @@ private struct BoxFrame {
         let projection = Vector3.dot(axis, direction)
         guard abs(projection) > 0.000001 else { return .zero }
         return axis * (projection > 0 ? halfExtent : -halfExtent)
+    }
+}
+
+private struct ConvexFrame {
+    let vertices: [Vector3]
+    let faceNormals: [Vector3]
+
+    func supportPoint(along direction: Vector3) -> Vector3 {
+        guard var best = vertices.first else { return .zero }
+        var bestDot = Vector3.dot(best, direction)
+        for vertex in vertices.dropFirst() {
+            let dot = Vector3.dot(vertex, direction)
+            if dot > bestDot {
+                bestDot = dot
+                best = vertex
+            }
+        }
+        return best
     }
 }
 
