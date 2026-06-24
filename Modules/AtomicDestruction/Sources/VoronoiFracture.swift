@@ -123,11 +123,16 @@ public enum VoronoiFracture {
         var volume: Float = 0
 
         for face in faces {
-            let loop = dedupLoop(face)
-            guard loop.count >= 3 else { continue }
+            let raw = dedupLoop(face)
+            guard raw.count >= 3 else { continue }
 
-            var normal = newellNormal(loop)
-            if Vector3.dot(normal, average(loop) - centroid) < 0 { normal = -normal }
+            var normal = newellNormal(raw)
+            if Vector3.dot(normal, average(raw) - centroid) < 0 { normal = -normal }
+
+            // Order the loop CCW about its outward normal so the fan triangles wind consistently
+            // (right-hand normal outward = front-facing in the renderer); otherwise half the faces
+            // get back-face culled.
+            let loop = orderConvexPolygon(raw, normal: normal)
 
             hullFaces.append(ConvexHull.Face(normal: normal, indices: loop.map { nearestIndex(of: $0, in: vertices) }))
 
