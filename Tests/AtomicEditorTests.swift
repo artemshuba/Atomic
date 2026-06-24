@@ -122,7 +122,11 @@ struct AtomicEditorTests {
         #expect(overlays.projectedLines.filter { $0.arrowHeadLengthInPixels == 0 && $0.thicknessInPixels == 2 }.count == 12)
         #expect(renderer.objectOutlines?.targetIDs == Set([RendererObjectID(node: cube)]))
         #expect(renderer.objectOutlines?.occlusionMode == .visibleThroughScene)
+        #expect(renderer.objectOutlines?.color == Vector3(1.0, 0.56, 0.16))
+        #expect(renderer.objectOutlines?.thicknessInPixels == 3)
         #expect(renderer.objectOutlines?.edgeStyle?.isEnabled == true)
+        #expect(renderer.objectOutlines?.edgeStyle?.color == Vector3(1.0, 0.78, 0.35))
+        #expect(renderer.objectOutlines?.edgeStyle?.alpha == 0.55)
         #expect(!scene.root.children.contains { $0.name == "Selection Bounds" })
     }
 
@@ -273,6 +277,11 @@ struct AtomicEditorTests {
             viewProjectionMatrix: viewProjection,
             viewportSize: viewportSize
         ))
+        let farEnd = try #require(EditorViewportGizmoComponent.project(
+            worldPosition: cube.worldPosition + EditorTranslationAxis.x.direction * 1.6,
+            viewProjectionMatrix: viewProjection,
+            viewportSize: viewportSize
+        ))
 
         #expect(controls.gizmos.pickTranslationAxis(
             at: PointerClick(position: start, viewportSize: viewportSize),
@@ -286,6 +295,33 @@ struct AtomicEditorTests {
             with: PointerDrag(position: end, viewportSize: viewportSize, delta: end - start, phase: .changed),
             cameraNode: controls.cameraNode
         ))
+        let dragPresentation = try #require(controls.gizmos.activeDragOverlayPresentation)
+        #expect(dragPresentation.text.contains("X"))
+        #expect(dragPresentation.text.contains("Y"))
+        #expect(dragPresentation.text.contains("Z"))
+        #expect(dragPresentation.text.contains("+"))
+        #expect(dragPresentation.entries.count == 3)
+        #expect(dragPresentation.entries.first { $0.axisLabel == "X" }?.isMuted == false)
+        #expect(dragPresentation.entries.first { $0.axisLabel == "Y" }?.isMuted == true)
+        #expect(dragPresentation.entries.first { $0.axisLabel == "Z" }?.isMuted == true)
+        #expect(dragPresentation.entries.first { $0.axisLabel == "Y" }?.value == "0.00")
+        #expect(dragPresentation.entries.first { $0.axisLabel == "Z" }?.value == "0.00")
+        let dragOverlays = try #require(renderer.viewportOverlays)
+        #expect(dragOverlays.projectedLines.contains {
+            $0.thicknessInPixels == 6 && $0.alpha == 0.9 && $0.arrowHeadLengthInPixels == 0
+        })
+        let guideLineCount = dragOverlays.projectedLines.filter {
+            $0.thicknessInPixels == 6 && $0.alpha == 0.9 && $0.arrowHeadLengthInPixels == 0
+        }.count
+        #expect(controls.gizmos.updateTranslationDrag(
+            with: PointerDrag(position: farEnd, viewportSize: viewportSize, delta: farEnd - start, phase: .changed),
+            cameraNode: controls.cameraNode
+        ))
+        let farDragOverlays = try #require(renderer.viewportOverlays)
+        let farGuideLineCount = farDragOverlays.projectedLines.filter {
+            $0.thicknessInPixels == 6 && $0.alpha == 0.9 && $0.arrowHeadLengthInPixels == 0
+        }.count
+        #expect(farGuideLineCount > guideLineCount)
         let change = try #require(controls.gizmos.endTranslationDrag())
 
         #expect(change.node === cube)
@@ -476,6 +512,12 @@ struct AtomicEditorTests {
         #expect(controls.gizmos.updateRotationDrag(
             with: PointerDrag(position: end, viewportSize: viewportSize, delta: end - start, phase: .changed)
         ))
+        let dragPresentation = try #require(controls.gizmos.activeDragOverlayPresentation)
+        #expect(dragPresentation.text.contains("°"))
+        let dragOverlays = try #require(renderer.viewportOverlays)
+        #expect(dragOverlays.projectedLines.contains {
+            $0.thicknessInPixels == 6 && $0.alpha == 0.9
+        })
         let change = try #require(controls.gizmos.endRotationDrag())
 
         let rotationMagnitude = abs(cube.rotation.x) + abs(cube.rotation.y) + abs(cube.rotation.z)
@@ -483,6 +525,116 @@ struct AtomicEditorTests {
         #expect(change.before.rotation == .zero)
         #expect(change.after.rotation == cube.rotation)
         #expect(rotationMagnitude > 0.1)
+    }
+
+    @MainActor
+    @Test("Editor rotation gizmo Y ring follows counter-clockwise drag direction")
+    func editorRotationGizmoYRingFollowsCounterClockwiseDragDirection() throws {
+        let scene = Scene()
+        let cube = scene.addMesh(name: "Cube", mesh: Primitives.cube(size: 1))
+        let renderer = try #require(CapturingEditorRenderer())
+        let controls = try #require(EditorViewportSceneSupport.addViewportControls(to: scene, renderer: renderer))
+        let camera = try #require(controls.cameraNode.getComponent(CameraComponent.self))
+        let viewportSize = Vector2(800, 800)
+        controls.gizmos.transformMode = .rotate
+        controls.selection.select(node: cube, focusCamera: false)
+
+        let viewProjection = camera.projectionMatrix * camera.viewMatrix
+        let center = try #require(EditorViewportGizmoComponent.project(
+            worldPosition: cube.worldPosition,
+            viewProjectionMatrix: viewProjection,
+            viewportSize: viewportSize
+        ))
+        let start = try #require(EditorViewportGizmoComponent.project(
+            worldPosition: cube.worldPosition + Vector3(0.74, 0, 0.74),
+            viewProjectionMatrix: viewProjection,
+            viewportSize: viewportSize
+        ))
+        #expect(controls.gizmos.pickRotationAxes(
+            at: PointerClick(position: start, viewportSize: viewportSize),
+            cameraNode: controls.cameraNode
+        ) == EditorTransformAxisSet.y)
+
+        let startVector = start - center
+        let counterClockwiseTurn: Float = -0.3
+        let end = center + Vector2(
+            startVector.x * cos(counterClockwiseTurn) - startVector.y * sin(counterClockwiseTurn),
+            startVector.x * sin(counterClockwiseTurn) + startVector.y * cos(counterClockwiseTurn)
+        )
+
+        #expect(controls.gizmos.beginRotationDrag(
+            at: PointerClick(position: start, viewportSize: viewportSize),
+            cameraNode: controls.cameraNode
+        ))
+        #expect(controls.gizmos.updateRotationDrag(
+            with: PointerDrag(position: end, viewportSize: viewportSize, delta: end - start, phase: .changed)
+        ))
+        let dragPresentation = try #require(controls.gizmos.activeDragOverlayPresentation)
+        #expect(dragPresentation.text.contains("Y"))
+        let dragOverlays = try #require(renderer.viewportOverlays)
+        let guideLine = try #require(dragOverlays.projectedLines.last {
+            $0.color == EditorTranslationAxis.y.color && $0.thicknessInPixels == 6
+        })
+        let guideEnd = try #require(EditorViewportGizmoComponent.project(
+            worldPosition: guideLine.end,
+            viewProjectionMatrix: viewProjection,
+            viewportSize: viewportSize
+        ))
+        let pointerAngleDelta = normalizedTestAngleDelta(
+            atan2(end.y - center.y, end.x - center.x) - atan2(start.y - center.y, start.x - center.x)
+        )
+        let guideAngleDelta = normalizedTestAngleDelta(
+            atan2(guideEnd.y - center.y, guideEnd.x - center.x) - atan2(start.y - center.y, start.x - center.x)
+        )
+        #expect(pointerAngleDelta * guideAngleDelta > 0)
+        let change = try #require(controls.gizmos.endRotationDrag())
+
+        #expect(change.node === cube)
+        #expect(abs(cube.rotation.y) > 0.05)
+    }
+
+    @MainActor
+    @Test("Editor rotation gizmo Y ring follows positive right-handed Y direction")
+    func editorRotationGizmoYRingFollowsPositiveRightHandedYDirection() throws {
+        let scene = Scene()
+        let cube = scene.addMesh(name: "Cube", mesh: Primitives.cube(size: 1))
+        let renderer = try #require(CapturingEditorRenderer())
+        let controls = try #require(EditorViewportSceneSupport.addViewportControls(to: scene, renderer: renderer))
+        let camera = try #require(controls.cameraNode.getComponent(CameraComponent.self))
+        let viewportSize = Vector2(800, 800)
+        controls.gizmos.transformMode = .rotate
+        controls.selection.select(node: cube, focusCamera: false)
+
+        let viewProjection = camera.projectionMatrix * camera.viewMatrix
+        let ringRadius: Float = 1.05
+        let startAngle: Float = 0.55
+        let endAngle: Float = startAngle + 0.28
+        let start = try #require(EditorViewportGizmoComponent.project(
+            worldPosition: rightHandedYRingPoint(center: cube.worldPosition, radius: ringRadius, angle: startAngle),
+            viewProjectionMatrix: viewProjection,
+            viewportSize: viewportSize
+        ))
+        let end = try #require(EditorViewportGizmoComponent.project(
+            worldPosition: rightHandedYRingPoint(center: cube.worldPosition, radius: ringRadius, angle: endAngle),
+            viewProjectionMatrix: viewProjection,
+            viewportSize: viewportSize
+        ))
+        #expect(controls.gizmos.pickRotationAxes(
+            at: PointerClick(position: start, viewportSize: viewportSize),
+            cameraNode: controls.cameraNode
+        ) == EditorTransformAxisSet.y)
+
+        #expect(controls.gizmos.beginRotationDrag(
+            at: PointerClick(position: start, viewportSize: viewportSize),
+            cameraNode: controls.cameraNode
+        ))
+        #expect(controls.gizmos.updateRotationDrag(
+            with: PointerDrag(position: end, viewportSize: viewportSize, delta: end - start, phase: .changed)
+        ))
+        let change = try #require(controls.gizmos.endRotationDrag())
+
+        #expect(change.node === cube)
+        #expect(cube.rotation.y > 0.05)
     }
 
     @MainActor
@@ -511,6 +663,9 @@ struct AtomicEditorTests {
         #expect(controls.gizmos.updateRotationDrag(
             with: PointerDrag(position: end, viewportSize: viewportSize, delta: end - start, phase: .changed)
         ))
+        let dragPresentation = try #require(controls.gizmos.activeDragOverlayPresentation)
+        #expect(dragPresentation.entries.count == 1)
+        #expect(dragPresentation.text.contains("°"))
         let change = try #require(controls.gizmos.endRotationDrag())
 
         #expect(change.node === cube)
@@ -792,6 +947,12 @@ struct AtomicEditorTests {
             with: PointerDrag(position: end, viewportSize: viewportSize, delta: end - start, phase: .changed),
             cameraNode: controls.cameraNode
         ))
+        let dragPresentation = try #require(controls.gizmos.activeDragOverlayPresentation)
+        #expect(dragPresentation.text.contains("X"))
+        #expect(!dragPresentation.text.contains("+"))
+        #expect(dragPresentation.entries.count == 1)
+        #expect(dragPresentation.entries.first?.axisLabel == "X")
+        #expect(dragPresentation.entries.first?.isMuted == false)
         let change = try #require(controls.gizmos.endScaleDrag())
 
         #expect(change.node === cube)
@@ -800,6 +961,45 @@ struct AtomicEditorTests {
         #expect(cube.scale.x > 1.1)
         #expect(abs(cube.scale.y - 1) < 0.001)
         #expect(abs(cube.scale.z - 1) < 0.001)
+    }
+
+    @MainActor
+    @Test("Editor scale gizmo center drag reports uniform scale factor")
+    func editorScaleGizmoCenterDragReportsUniformScaleFactor() throws {
+        let scene = Scene()
+        let cube = scene.addMesh(name: "Cube", mesh: Primitives.cube(size: 1))
+        let renderer = try #require(CapturingEditorRenderer())
+        let controls = try #require(EditorViewportSceneSupport.addViewportControls(to: scene, renderer: renderer))
+        let camera = try #require(controls.cameraNode.getComponent(CameraComponent.self))
+        let viewportSize = Vector2(800, 800)
+        controls.gizmos.transformMode = .scale
+        controls.selection.select(node: cube, focusCamera: false)
+
+        let center = try #require(EditorViewportGizmoComponent.project(
+            worldPosition: cube.worldPosition,
+            viewProjectionMatrix: camera.projectionMatrix * camera.viewMatrix,
+            viewportSize: viewportSize
+        ))
+        let dragDelta = Vector2(48, -48)
+
+        #expect(controls.gizmos.beginScaleDrag(
+            at: PointerClick(position: center, viewportSize: viewportSize),
+            cameraNode: controls.cameraNode
+        ))
+        #expect(controls.gizmos.updateScaleDrag(
+            with: PointerDrag(position: center + dragDelta, viewportSize: viewportSize, delta: dragDelta, phase: .changed),
+            cameraNode: controls.cameraNode
+        ))
+        let dragPresentation = try #require(controls.gizmos.activeDragOverlayPresentation)
+        #expect(dragPresentation.text.contains("x"))
+        #expect(dragPresentation.entries.count == 1)
+        #expect(dragPresentation.entries.first?.axisLabel.isEmpty == true)
+        let change = try #require(controls.gizmos.endScaleDrag())
+
+        #expect(change.node === cube)
+        #expect(cube.scale.x > 1)
+        #expect(abs(cube.scale.x - cube.scale.y) < 0.001)
+        #expect(abs(cube.scale.y - cube.scale.z) < 0.001)
     }
 
     @MainActor
@@ -842,6 +1042,21 @@ struct AtomicEditorTests {
         #expect(abs(cube.scale.z - 1) < 0.001)
     }
 
+}
+
+private func normalizedTestAngleDelta(_ angle: Float) -> Float {
+    var normalized = angle
+    while normalized > Float.pi {
+        normalized -= Float.pi * 2
+    }
+    while normalized < -Float.pi {
+        normalized += Float.pi * 2
+    }
+    return normalized
+}
+
+private func rightHandedYRingPoint(center: Vector3, radius: Float, angle: Float) -> Vector3 {
+    center + Vector3(cos(angle) * radius, 0, -sin(angle) * radius)
 }
 
 @MainActor
