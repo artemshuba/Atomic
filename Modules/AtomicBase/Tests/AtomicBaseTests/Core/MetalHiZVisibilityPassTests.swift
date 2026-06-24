@@ -228,14 +228,16 @@ final class MetalHiZVisibilityPassTests: XCTestCase {
         let cameraNode = scene.addCamera(position: Vector3(0, 0, 10), lookAt: .zero, fov: 60, far: 100)
         let camera = try XCTUnwrap(cameraNode.getComponent(CameraComponent.self))
         let node = scene.addMesh(name: "Cube", mesh: Primitives.cube(), material: BasicMaterial(), position: .zero)
-        let collector = SceneRenderCollector()
 
         func signature() -> MetalHiZVisibilityCullingSignature {
-            let submission = collector.collect(scene: scene, camera: camera)
+            let snapshot = RenderFrameSnapshot.make(
+                scene: scene,
+                camera: camera,
+                target: RenderFrameTargetSnapshot(width: 640, height: 480)
+            )
             return MetalHiZVisibilityCullingGate.makeSignature(
-                submission: submission,
-                viewProjectionMatrix: camera.projectionMatrix * camera.viewMatrix,
-                drawableSize: CGSize(width: 640, height: 480)
+                snapshot: snapshot,
+                viewProjectionMatrix: camera.projectionMatrix * camera.viewMatrix
             )
         }
 
@@ -247,6 +249,30 @@ final class MetalHiZVisibilityPassTests: XCTestCase {
         let resetObject = signature()
         cameraNode.position = Vector3(0, 0, 9)
         XCTAssertNotEqual(signature(), resetObject)
+    }
+
+    func testSnapshotCullingSignatureChangesWithDepthPolicyMaterialEdits() throws {
+        let scene = Scene()
+        let cameraNode = scene.addCamera(position: Vector3(0, 0, 10), lookAt: .zero, fov: 60, far: 100)
+        let camera = try XCTUnwrap(cameraNode.getComponent(CameraComponent.self))
+        let material = BasicMaterial()
+        scene.addMesh(name: "Cube", mesh: Primitives.cube(), material: material, position: .zero)
+
+        func signature() -> MetalHiZVisibilityCullingSignature {
+            let snapshot = RenderFrameSnapshot.make(
+                scene: scene,
+                camera: camera,
+                target: RenderFrameTargetSnapshot(width: 640, height: 480)
+            )
+            return MetalHiZVisibilityCullingGate.makeSignature(
+                snapshot: snapshot,
+                viewProjectionMatrix: camera.projectionMatrix * camera.viewMatrix
+            )
+        }
+
+        let opaque = signature()
+        material.surface.transmission = 1
+        XCTAssertNotEqual(signature(), opaque)
     }
 
     // MARK: - Helpers

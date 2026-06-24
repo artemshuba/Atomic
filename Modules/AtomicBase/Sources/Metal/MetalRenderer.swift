@@ -117,6 +117,11 @@ public final class MetalRenderer: @MainActor Renderer {
     /// of each other (validated by A/B profiling); the classic path is retained as an escape hatch and
     /// is slated for removal after a soak release. Realistic-preview is unaffected by this flag.
     public var useRenderGraph = true
+    /// Encode live raster frames on the render worker when the host uses the completion-based render
+    /// entry point (e.g. `SceneRuntime`/`RenderLoop`). Direct `render(scene:)` calls remain
+    /// synchronous for source-compatible host behavior. Enabled by default; disable as an escape hatch
+    /// while validating off-main rendering on a host app.
+    public var usesAsyncRenderWorker = true
     /// Build the forward per-tile light lists on the GPU (compute) — the default — instead of on the
     /// CPU; set false to fall back to CPU tiling. Validated visually identical to the CPU path with a
     /// large CPU saving on many-light scenes (e.g. ~21 ms → ~8 ms CPU, 40 → 60 fps at 59 lights).
@@ -153,6 +158,9 @@ public final class MetalRenderer: @MainActor Renderer {
     static let realisticPreviewConvergenceSampleTarget = 256
 
     public var wantsContinuousRendering: Bool {
+        if renderWorker.hasAsyncFrameInFlight {
+            return true
+        }
         guard renderMode == .realisticPreview else { return false }
         // Keep driving frames while the progressive preview is still accumulating toward its sample
         // target (covers denoise/upscale passes too). A reported sample count of 0 means no preview
@@ -163,6 +171,17 @@ public final class MetalRenderer: @MainActor Renderer {
     nonisolated static let maxShaderLights = 8
     nonisolated static let maxRasterForwardLights = 64
     private static let maxLights = maxRasterForwardLights
+
+    private struct ShadowStagePlan {
+        var settings: RendererShadowSettings
+        var pointLights: [MetalPointShadowPass.Light]
+        var spotLights: [MetalSpotShadowPass.Light]
+        var pointShadowSlices: [Int]
+        var spotShadowSlices: [Int]
+        var spotShadowNormalOffset: Float
+        var needsShadowMeshes: Bool
+        var cacheStaticShadows: Bool
+    }
 
     public let device: MTLDevice
     private let queue:  MTLCommandQueue
@@ -195,14 +214,6 @@ public final class MetalRenderer: @MainActor Renderer {
     private let shadowPass: MetalShadowPass
     private let pointShadowPass: MetalPointShadowPass
     private let spotShadowPass: MetalSpotShadowPass
-    /// Point-light shadow cube-array slice per submitted light (-1 = none); set each frame before
-    /// the forward pass so `gpuLight` can stamp the slice into the light's shadowData.
-    private var pointShadowSlices: [Int] = []
-    /// Spot-light shadow map slice per submitted light (-1 = none); same role as `pointShadowSlices`.
-    private var spotShadowSlices: [Int] = []
-    /// World-space normal offset for the spot shadow lookup (acne control), sized from the active
-    /// spots' resolution each frame and uploaded in `spotShadowParams.z`.
-    private var spotShadowNormalOffset: Float = 0
     /// Snapshot of the active shadow configuration, refreshed each rendered frame for host diagnostics.
     public private(set) var shadowDiagnostics = ShadowDiagnostics()
     private let selectionOutlinePass: MetalSelectionOutlinePass
@@ -228,6 +239,8 @@ public final class MetalRenderer: @MainActor Renderer {
     /// declares transients with descriptors; this pool realises them as `MTLTexture`s and reuses them
     /// across frames. Unused by the classic path. See `useRenderGraph`.
     private let graphTransientPool: MetalTransientTexturePool
+    private let renderWorker: MetalRenderWorker
+    private let frameResourcePreparer: MetalFrameResourcePreparer
     
     public init(configuration: RenderConfiguration = RenderConfiguration()) throws {
         guard let device = MTLCreateSystemDefaultDevice(),
@@ -258,6 +271,7 @@ public final class MetalRenderer: @MainActor Renderer {
         self.sceneRenderCollector = SceneRenderCollector(maxLights: Self.maxLights)
         self.resourceCache = MetalResourceCache(device: device)
         self.graphTransientPool = MetalTransientTexturePool(device: device)
+        self.renderWorker = MetalRenderWorker(maxFramesInFlight: Self.maxFramesInFlight)
         self.materialBinder = MetalMaterialBinder(resourceCache: resourceCache)
         self.forwardPass = MetalForwardRenderPass(
             device: device,
@@ -274,6 +288,10 @@ public final class MetalRenderer: @MainActor Renderer {
         self.environmentIBLPass = MetalEnvironmentIBLPass(device: device)
         self.hiZPyramidPass = MetalHiZPyramidPass(device: device)
         self.hiZVisibilityPass = MetalHiZVisibilityPass(device: device, frameSlotCount: Self.maxFramesInFlight)
+        self.frameResourcePreparer = MetalFrameResourcePreparer(
+            resourceCache: resourceCache,
+            selectionWirePass: selectionWirePass
+        )
         self.offscreenImageRenderer = MetalOffscreenImageRenderer(device: device, queue: commandQueue)
         self.realisticPreviewCoordinator = MetalRealisticPreviewCoordinator(
             device: device,
@@ -473,6 +491,54 @@ public final class MetalRenderer: @MainActor Renderer {
         stats.realisticPreviewSampleCount = 0
     }
 
+    private func finalizeFrameStats(
+        _ frameStats: inout RendererStats,
+        previousStats: RendererStats,
+        frameStart: CFTimeInterval
+    ) {
+        let frameEnd = CACurrentMediaTime()
+        frameStats.cpuFrameTimeSeconds = frameEnd - frameStart
+        if frameStats.didRenderFrame {
+            frameStats.framesPerSecond = frameTiming.measuredFramesPerSecond(
+                at: frameEnd,
+                previousFPS: previousStats.framesPerSecond
+            )
+        } else {
+            frameStats.framesPerSecond = previousStats.framesPerSecond
+        }
+        frameTiming.updateCPUFrameTimeAggregate(for: &frameStats, previousStats: previousStats, at: frameEnd)
+        frameStats.gpuFrameTimeSeconds = gpuFrameTime.lastFrameSeconds
+        frameStats.meshBufferCacheCount = resourceCache.meshBufferCacheCount
+        frameStats.textureResourceCacheCount = resourceCache.textureResourceCacheCount
+        if collectsDetailedStats {
+            frameStats.meshBufferMemoryByteCount = resourceCache.meshBufferMemoryByteCount
+                + selectionWirePass.memoryByteCount
+            frameStats.textureResourceMemoryByteCount = resourceCache.textureResourceMemoryByteCount()
+            let realisticPreviewMemory = realisticPreviewCoordinator.transientMemory
+            let transientMemory = RendererTransientMemoryStats(
+                shadowByteCount: shadowPass.depthTexture?.allocatedSize ?? 0,
+                selectionByteCount: selectionOutlinePass.memoryByteCount,
+                cpuRealisticPreviewTextureByteCount: realisticPreviewCoordinator.cpuTextureMemoryByteCount,
+                realisticPreviewOutputTextureByteCount: realisticPreviewMemory.realisticPreviewOutputTextureByteCount,
+                realisticPreviewAttributeTextureByteCount: realisticPreviewMemory.realisticPreviewAttributeTextureByteCount,
+                realisticPreviewAccumulationTextureByteCount: realisticPreviewMemory.realisticPreviewAccumulationTextureByteCount,
+                realisticPreviewAccelerationBufferByteCount: realisticPreviewMemory.realisticPreviewAccelerationBufferByteCount,
+                realisticPreviewMetalRTAccelerationStructureByteCount: realisticPreviewCoordinator.metalRTAccelerationMemoryByteCount,
+                realisticPreviewLightBufferByteCount: realisticPreviewMemory.realisticPreviewLightBufferByteCount,
+                realisticPreviewFallbackTextureByteCount: realisticPreviewMemory.realisticPreviewFallbackTextureByteCount
+            )
+            frameStats.transientRenderMemory = transientMemory
+            frameStats.transientRenderMemoryByteCount = transientMemory.totalByteCount
+        }
+        frameStats.cpuEncodeTimeSeconds = max(
+            0,
+            frameStats.cpuFrameTimeSeconds
+                - frameStats.cpuDrawableWaitTimeSeconds
+                - frameStats.cpuFrameThrottleTimeSeconds
+        )
+        stats = frameStats
+    }
+
     private func prepareEnvironmentIBLIfNeeded() {
         let sourceURL: URL?
         if let environmentTexture,
@@ -504,7 +570,11 @@ public final class MetalRenderer: @MainActor Renderer {
         )
     }
 
-    private func forwardShadowBindings() -> MetalForwardRenderPass.ShadowBindings {
+    private func forwardShadowBindings(
+        pointShadowSlices: [Int] = [],
+        spotShadowSlices: [Int] = [],
+        spotShadowNormalOffset: Float = 0
+    ) -> MetalForwardRenderPass.ShadowBindings {
         MetalForwardRenderPass.ShadowBindings(
             directionalDepthTexture: shadowPass.depthTexture,
             pointShadowCubeArray: pointShadowPass.cubeArray,
@@ -517,16 +587,55 @@ public final class MetalRenderer: @MainActor Renderer {
         )
     }
 
+    private func forwardShadowBindings(for shadowStage: ShadowStagePlan) -> MetalForwardRenderPass.ShadowBindings {
+        forwardShadowBindings(
+            pointShadowSlices: shadowStage.pointShadowSlices,
+            spotShadowSlices: shadowStage.spotShadowSlices,
+            spotShadowNormalOffset: shadowStage.spotShadowNormalOffset
+        )
+    }
+
     private func forwardRenderOptions() -> MetalForwardRenderPass.RenderOptions {
+        forwardRenderOptions(from: forwardRenderSettingsSnapshot())
+    }
+
+    private func forwardRenderOptions(from settings: RenderFrameSettingsSnapshot) -> MetalForwardRenderPass.RenderOptions {
         MetalForwardRenderPass.RenderOptions(
+            debugViewMode: settings.debugViewMode,
+            exposure: settings.exposure,
+            toneMappingMode: settings.toneMappingMode,
+            fog: settings.fog,
+            volumetric: settings.volumetric,
+            shadowSettings: settings.shadowSettings,
+            viewportGrid: settings.viewportGrid,
+            isWireframeModeEnabled: settings.isWireframeModeEnabled
+        )
+    }
+
+    private func forwardRenderSettingsSnapshot() -> RenderFrameSettingsSnapshot {
+        RenderFrameSettingsSnapshot(
             debugViewMode: debugViewMode,
             exposure: exposure,
             toneMappingMode: toneMappingMode,
             fog: fog,
             volumetric: volumetric,
+            colorGrading: colorGrading,
+            ambientOcclusion: ambientOcclusion,
             shadowSettings: shadowSettings,
             viewportGrid: viewportGrid,
+            viewportOverlays: viewportOverlays,
+            objectOutlines: objectOutlines,
             isWireframeModeEnabled: isWireframeModeEnabled
+        )
+    }
+
+    private func forwardRenderTargetSnapshot(drawableSize: CGSize) -> RenderFrameTargetSnapshot {
+        RenderFrameTargetSnapshot(
+            width: max(1, Int(drawableSize.width.rounded())),
+            height: max(1, Int(drawableSize.height.rounded())),
+            sampleCount: sampleCount,
+            colorPixelFormatRawValue: configuration.colorPixelFormat.rawValue,
+            depthStencilPixelFormatRawValue: MTLPixelFormat.depth32Float.rawValue
         )
     }
 
@@ -535,47 +644,35 @@ public final class MetalRenderer: @MainActor Renderer {
     }
 
     public func render(scene: Scene, cameraOverride: Node?) {
+        renderFrame(scene: scene, cameraOverride: cameraOverride, allowsAsyncWorkerSubmission: false) {}
+    }
+
+    public func render(scene: Scene, cameraOverride: Node?, completion: @MainActor @escaping () -> Void) {
+        renderFrame(scene: scene, cameraOverride: cameraOverride, allowsAsyncWorkerSubmission: true, completion: completion)
+    }
+
+    private func renderFrame(
+        scene: Scene,
+        cameraOverride: Node?,
+        allowsAsyncWorkerSubmission: Bool,
+        completion: @MainActor @escaping () -> Void
+    ) {
+        let usesAsyncWorkerSubmission = allowsAsyncWorkerSubmission && usesAsyncRenderWorker
         let frameStart = CACurrentMediaTime()
         let previousStats = stats
-        let framesPerSecond = frameTiming.measuredFramesPerSecond(
-            at: frameStart,
-            previousFPS: previousStats.framesPerSecond
+        var frameStats = RendererStats(
+            frameIndex: stats.frameIndex + 1,
+            framesPerSecond: previousStats.framesPerSecond
         )
-        var frameStats = RendererStats(frameIndex: stats.frameIndex + 1, framesPerSecond: framesPerSecond)
+        var finishesAsynchronously = false
+        var publishesFrameStats = true
         defer {
-            let frameEnd = CACurrentMediaTime()
-            frameStats.cpuFrameTimeSeconds = frameEnd - frameStart
-            frameTiming.updateCPUFrameTimeAggregate(for: &frameStats, previousStats: previousStats, at: frameEnd)
-            frameStats.gpuFrameTimeSeconds = gpuFrameTime.lastFrameSeconds
-            frameStats.meshBufferCacheCount = resourceCache.meshBufferCacheCount
-            frameStats.textureResourceCacheCount = resourceCache.textureResourceCacheCount
-            if collectsDetailedStats {
-                frameStats.meshBufferMemoryByteCount = resourceCache.meshBufferMemoryByteCount
-                    + selectionWirePass.memoryByteCount
-                frameStats.textureResourceMemoryByteCount = resourceCache.textureResourceMemoryByteCount()
-                let realisticPreviewMemory = realisticPreviewCoordinator.transientMemory
-                let transientMemory = RendererTransientMemoryStats(
-                    shadowByteCount: shadowPass.depthTexture?.allocatedSize ?? 0,
-                    selectionByteCount: selectionOutlinePass.memoryByteCount,
-                    cpuRealisticPreviewTextureByteCount: realisticPreviewCoordinator.cpuTextureMemoryByteCount,
-                    realisticPreviewOutputTextureByteCount: realisticPreviewMemory.realisticPreviewOutputTextureByteCount,
-                    realisticPreviewAttributeTextureByteCount: realisticPreviewMemory.realisticPreviewAttributeTextureByteCount,
-                    realisticPreviewAccumulationTextureByteCount: realisticPreviewMemory.realisticPreviewAccumulationTextureByteCount,
-                    realisticPreviewAccelerationBufferByteCount: realisticPreviewMemory.realisticPreviewAccelerationBufferByteCount,
-                    realisticPreviewMetalRTAccelerationStructureByteCount: realisticPreviewCoordinator.metalRTAccelerationMemoryByteCount,
-                    realisticPreviewLightBufferByteCount: realisticPreviewMemory.realisticPreviewLightBufferByteCount,
-                    realisticPreviewFallbackTextureByteCount: realisticPreviewMemory.realisticPreviewFallbackTextureByteCount
-                )
-                frameStats.transientRenderMemory = transientMemory
-                frameStats.transientRenderMemoryByteCount = transientMemory.totalByteCount
+            if !finishesAsynchronously {
+                if publishesFrameStats {
+                    finalizeFrameStats(&frameStats, previousStats: previousStats, frameStart: frameStart)
+                }
+                completion()
             }
-            frameStats.cpuEncodeTimeSeconds = max(
-                0,
-                frameStats.cpuFrameTimeSeconds
-                    - frameStats.cpuDrawableWaitTimeSeconds
-                    - frameStats.cpuFrameThrottleTimeSeconds
-            )
-            stats = frameStats
         }
 
         guard let cameraNode = cameraOverride ?? scene.activeCamera,
@@ -591,6 +688,14 @@ public final class MetalRenderer: @MainActor Renderer {
 
         guard forwardPass.isReady else {
             frameStats.frameStatus = .skippedRendererNotReady
+            return
+        }
+
+        guard !usesAsyncWorkerSubmission || !renderWorker.hasAsyncFrameInFlight else {
+            // The render loop may tick again while the previous async frame is still encoding.
+            // Coalesce that request without publishing a synthetic "not ready" frame: replacing the
+            // last real stats row makes diagnostics flicker and can cause SwiftUI overlay churn.
+            publishesFrameStats = false
             return
         }
 
@@ -620,8 +725,6 @@ public final class MetalRenderer: @MainActor Renderer {
             return
         }
 
-        let shadowFrame = shadowPass.makeFrame(from: submission, camera: camera)
-
         let drawableWaitStart = CACurrentMediaTime()
         guard let drawable = view?.currentDrawable,
               let rpd = view?.currentRenderPassDescriptor,
@@ -645,14 +748,37 @@ public final class MetalRenderer: @MainActor Renderer {
         }
 
         let drawableSize = view?.drawableSize ?? .zero
+        let capturedRasterFrameSnapshot = RenderFrameSnapshot(
+            submission: submission,
+            camera: camera,
+            settings: forwardRenderSettingsSnapshot(),
+            target: forwardRenderTargetSnapshot(drawableSize: drawableSize),
+            time: time
+        )
         let usesHiZCullingThisFrame = usesHiZVisibilityCulling && useRenderGraph
+        let workerFrame = renderWorker.beginFrame(MetalRenderWorker.FrameInput(
+            snapshot: capturedRasterFrameSnapshot,
+            frameSlot: frameSlot,
+            usesRenderGraph: useRenderGraph,
+            buildsHiZPyramid: buildsHiZPyramid,
+            usesHiZVisibilityCulling: usesHiZCullingThisFrame
+        ))
+        let rasterFrameSnapshot = workerFrame.input.snapshot
+        let shadowFrame = shadowPass.makeFrame(from: rasterFrameSnapshot)
+        let shadowStage = makeShadowStagePlan(from: rasterFrameSnapshot, shadowFrame: shadowFrame)
+        updateShadowDiagnostics(
+            snapshot: rasterFrameSnapshot,
+            shadowFrame: shadowFrame,
+            pointLights: shadowStage.pointLights,
+            spotLights: shadowStage.spotLights,
+            shadowSettings: shadowStage.settings
+        )
         let hiZCullingSignature: MetalHiZVisibilityCullingSignature?
         let hiZCulledObjectIDs: Set<UInt64>?
         if usesHiZCullingThisFrame {
             let currentHiZSignature = MetalHiZVisibilityCullingGate.makeSignature(
-                submission: submission,
-                viewProjectionMatrix: viewProjectionMatrix,
-                drawableSize: drawableSize
+                snapshot: rasterFrameSnapshot,
+                viewProjectionMatrix: viewProjectionMatrix
             )
             hiZCullingSignature = currentHiZSignature
             let previousHiZCandidateCount = hiZCandidateCountsBySlot.indices.contains(frameSlot)
@@ -686,28 +812,59 @@ public final class MetalRenderer: @MainActor Renderer {
             hiZCandidateCountsBySlot[frameSlot] = 0
             hiZCullingSignaturesBySlot[frameSlot] = nil
         }
-        let hasRasterTransparentMainItems = forwardPass.hasRasterTransparentMainItems(in: submission)
+        var meshUploadRequestKeys = Set<RenderMeshResourceKey>()
+        var meshUploadRequests = frameResourcePreparer.prepareVisibleMeshes(
+            submission: submission,
+            snapshot: rasterFrameSnapshot,
+            culledObjectIDs: hiZCulledObjectIDs,
+            requestedKeys: &meshUploadRequestKeys,
+            stats: &frameStats
+        )
+        if shadowStage.needsShadowMeshes {
+            meshUploadRequests.append(contentsOf: frameResourcePreparer.prepareShadowMeshes(
+                submission: submission,
+                snapshot: rasterFrameSnapshot,
+                requestedKeys: &meshUploadRequestKeys,
+                stats: &frameStats
+            ))
+        }
+        frameResourcePreparer.prepareSelectionWireResources(
+            settings: rasterFrameSnapshot.settings.objectOutlines,
+            submission: submission,
+            snapshot: rasterFrameSnapshot
+        )
+        let hasRasterTransparentMainItems = forwardPass.hasRasterTransparentMainItems(in: rasterFrameSnapshot)
         let postProcessReady = rasterPostProcessPass.isReady
+        let hasWeightedOITPipeline = forwardPass.transparentWeightedOITPipelineForRenderPass() != nil
+        let useMSAA = sampleCount > 1 && forwardPass.hasMultisamplePipeline && resolvedDepthTexture != nil
+        let framePlan = renderWorker.makeFramePlan(
+            for: workerFrame,
+            capabilities: MetalRenderWorker.FrameCapabilities(
+                postProcessReady: postProcessReady,
+                hasRasterTransparentMainItems: hasRasterTransparentMainItems,
+                hasWeightedOITPipeline: hasWeightedOITPipeline,
+                usesMSAA: useMSAA
+            )
+        )
         // The raster post pass's own intermediate targets back the classic path only. The graph path
         // owns its intermediates in the transient pool, so it does not allocate these here — that
         // avoids a transitional double-allocation in graph mode.
-        let rasterSceneColorTexture = (postProcessReady && !useRenderGraph)
+        let rasterSceneColorTexture = framePlan.allocatesClassicSceneColorTarget
             ? rasterPostProcessPass.sceneColorTarget(to: drawableSize, pixelFormat: configuration.colorPixelFormat)
             : nil
-        let refractionSourceTexture = (hasRasterTransparentMainItems && !useRenderGraph)
+        let refractionSourceTexture = framePlan.allocatesClassicRefractionSourceTarget
             ? rasterPostProcessPass.refractionSourceTarget(to: drawableSize, pixelFormat: configuration.colorPixelFormat)
             : nil
-        let weightedOITTargets = (hasRasterTransparentMainItems && !useRenderGraph)
+        let weightedOITTargets = framePlan.allocatesClassicWeightedOITTargets
             ? rasterPostProcessPass.weightedOITTargets(to: drawableSize)
             : nil
         // Effect decisions: the classic path keys off whether its textures actually allocated; the
         // graph path keys off availability (its textures are realised from the pool after compile).
-        let hasWeightedOITPipeline = forwardPass.transparentWeightedOITPipelineForRenderPass() != nil
         let usesRefractionSplit: Bool
         let usesWeightedOIT: Bool
-        if useRenderGraph {
-            usesRefractionSplit = postProcessReady && hasRasterTransparentMainItems
-            usesWeightedOIT = usesRefractionSplit && hasWeightedOITPipeline
+        if framePlan.usesRenderGraph {
+            usesRefractionSplit = framePlan.wantsRefractionSplit
+            usesWeightedOIT = framePlan.wantsWeightedOIT
         } else {
             usesRefractionSplit = rasterSceneColorTexture != nil && refractionSourceTexture != nil
             usesWeightedOIT = usesRefractionSplit && weightedOITTargets != nil && hasWeightedOITPipeline
@@ -720,10 +877,9 @@ public final class MetalRenderer: @MainActor Renderer {
         // post-resolve passes (raster bloom, selection mask/outline, wire, overlays) depth-test
         // against a matching texture. Raster bloom resolves scene colour to an intermediate
         // texture first, then composites into the drawable before editor chrome.
-        let useMSAA = sampleCount > 1 && forwardPass.hasMultisamplePipeline && resolvedDepthTexture != nil
-        let runsHiZPyramid = (buildsHiZPyramid || usesHiZVisibilityCulling) && useRenderGraph
-        let runsHiZVisibility = usesHiZVisibilityCulling && useRenderGraph
-        let needsHiZDepthSource = runsHiZPyramid
+        let runsHiZPyramid = framePlan.runsHiZPyramid
+        let runsHiZVisibility = framePlan.runsHiZVisibility
+        let needsHiZDepthSource = framePlan.needsHiZDepthSource
         let hiZDepthSource: MTLTexture?
         if needsHiZDepthSource {
             let hiZForwardDepth = updateHiZForwardDepthTexture(
@@ -768,7 +924,7 @@ public final class MetalRenderer: @MainActor Renderer {
         // Shadows + frame uniforms are built per backend below: the classic path runs them inline
         // before its forward pass, the graph path runs them in a dedicated "shadows" node (they must
         // precede the colour passes because spot view-projections are uploaded into FrameUniforms).
-        if useRenderGraph {
+        if framePlan.usesRenderGraph {
             // Render-graph orchestration of the realtime raster colour pipeline (forward + sky ->
             // transparent/refraction OIT -> raster post -> editor chrome). Built inline so the pass
             // nodes capture the locals prepared above; the graph orders them by their declared
@@ -780,7 +936,7 @@ public final class MetalRenderer: @MainActor Renderer {
             // and the textures are bound before the pass closures run. In graph mode prep does not
             // allocate the raster post pass's own copies, so there is no double-allocation.
             var pipelineFailure: RendererFrameStatus?
-            let sceneColorActive = postProcessReady
+            let sceneColorActive = framePlan.sceneColorActive
             var graphSceneColor: MTLTexture?
             var graphRefraction: MTLTexture?
             // GPU-built per-tile light lists (when useGPULightTiling); computed once in the forward
@@ -790,8 +946,8 @@ public final class MetalRenderer: @MainActor Renderer {
 
             let graph = RenderGraph()
             let drawableResource = graph.importResource("drawable")
-            let graphWidth = max(1, Int(drawableSize.width.rounded()))
-            let graphHeight = max(1, Int(drawableSize.height.rounded()))
+            let graphWidth = rasterFrameSnapshot.target.width
+            let graphHeight = rasterFrameSnapshot.target.height
             func transientDescriptor(_ format: MTLPixelFormat, _ usage: MTLTextureUsage) -> RenderGraph.RenderGraphTextureDescriptor {
                 RenderGraph.RenderGraphTextureDescriptor(
                     width: graphWidth,
@@ -837,12 +993,19 @@ public final class MetalRenderer: @MainActor Renderer {
 
             graph.addPass("shadows", writes: [shadowMapsResource]) { [self] in
                 guard pipelineFailure == nil else { return }
-                encodeShadows(submission: submission, shadowFrame: shadowFrame, commandBuffer: cmd, stats: &frameStats)
+                encodeShadows(
+                    snapshot: rasterFrameSnapshot,
+                    shadowFrame: shadowFrame,
+                    shadowStage: shadowStage,
+                    commandBuffer: cmd,
+                    stats: &frameStats
+                )
                 forwardEnvironment = forwardEnvironmentBindings()
-                forwardShadows = forwardShadowBindings()
-                forwardOptions = forwardRenderOptions()
+                forwardShadows = forwardShadowBindings(for: shadowStage)
+                forwardOptions = forwardRenderOptions(from: rasterFrameSnapshot.settings)
                 frameU = forwardPass.makeFrameUniforms(
-                    submission: submission, viewProjection: vp, cameraPosition: cameraPosition, time: time,
+                    snapshot: rasterFrameSnapshot, viewProjection: vp, cameraPosition: cameraPosition,
+                    time: rasterFrameSnapshot.time,
                     shadowFrame: shadowFrame, environment: forwardEnvironment, shadows: forwardShadows, options: forwardOptions
                 )
             }
@@ -853,7 +1016,7 @@ public final class MetalRenderer: @MainActor Renderer {
                 // before the forward render encoder; the transparent node reuses the same bindings.
                 if useGPULightTiling, graphLightTiles == nil {
                     graphLightTiles = forwardPass.computeForwardLightTilesGPU(
-                        submission: submission,
+                        snapshot: rasterFrameSnapshot,
                         viewProjection: vp,
                         viewportSize: drawableSize,
                         commandBuffer: cmd
@@ -892,7 +1055,7 @@ public final class MetalRenderer: @MainActor Renderer {
                 // inout call, then write it back so the transparent node sees this pass's mutations.
                 var forwardFrameU = frameU!
                 forwardPass.encodeForwardPass(
-                    submission: submission,
+                    snapshot: rasterFrameSnapshot,
                     frameUniforms: &forwardFrameU,
                     pipeline: forwardPipeline,
                     transparentPipeline: forwardPass.transparentPipelineForRenderPass(useMSAA: useMSAA),
@@ -940,7 +1103,7 @@ public final class MetalRenderer: @MainActor Renderer {
                             viewProjectionMatrix: viewProjectionMatrix,
                             width: hiZPyramidPass.width, height: hiZPyramidPass.height)
                         MetalHiZVisibilityPass.fillCandidates(
-                            renderItems: submission.renderItems, projector: projector,
+                            snapshot: rasterFrameSnapshot, projector: projector,
                             width: hiZPyramidPass.width, height: hiZPyramidPass.height,
                             into: &hiZVisibilityCandidates)
                         hiZVisibilityPass.classify(
@@ -1000,7 +1163,7 @@ public final class MetalRenderer: @MainActor Renderer {
 
                     var transparentFrameU = frameU!
                     forwardPass.encodeForwardPass(
-                        submission: submission,
+                        snapshot: rasterFrameSnapshot,
                         frameUniforms: &transparentFrameU,
                         pipeline: usesWeightedOIT ? transparentPipeline : singleSamplePipeline,
                         transparentPipeline: transparentPipeline,
@@ -1038,9 +1201,9 @@ public final class MetalRenderer: @MainActor Renderer {
                         weightedOITTargets: usesWeightedOIT ? graphOITTargets : nil,
                         depthTexture: rasterPostDepthTexture,
                         postUniforms: GPURasterPostUniforms(
-                            tintAndSaturation: colorGrading.gpuTintAndSaturation,
-                            gradeParams: colorGrading.gpuParams,
-                            aoParams: ambientOcclusion.gpuParams
+                            tintAndSaturation: rasterFrameSnapshot.settings.colorGrading.gpuTintAndSaturation,
+                            gradeParams: rasterFrameSnapshot.settings.colorGrading.gpuParams,
+                            aoParams: rasterFrameSnapshot.settings.ambientOcclusion.gpuParams
                         ),
                         commandBuffer: cmd
                     ) {
@@ -1052,7 +1215,7 @@ public final class MetalRenderer: @MainActor Renderer {
             graph.addPass("editorChrome", reads: [drawableResource], writes: [drawableResource]) { [self] in
                 guard pipelineFailure == nil else { return }
                 encodeEditorChrome(
-                    submission: submission,
+                    snapshot: rasterFrameSnapshot,
                     frameUniforms: frameU,
                     viewProjectionMatrix: viewProjectionMatrix,
                     drawableTexture: drawable.texture,
@@ -1090,13 +1253,212 @@ public final class MetalRenderer: @MainActor Renderer {
                         revealageTexture: revealage
                     )
                 }
-                graph.execute(plan)
+                func finishGraphFrame() {
+                    if let pipelineFailure {
+                        frameStats.frameStatus = pipelineFailure
+                        cmd.commit()
+                        return
+                    }
+
+                    resourceCache.pruneMeshBufferCache(retaining: submission.activeMeshIDs)
+                    resourceCache.pruneTextureResourceCache(retaining: submission.activeTextureReferences, stats: &frameStats)
+                    selectionWirePass.pruneBufferCache(retaining: submission.activeMeshIDs)
+
+                    frameStats.usedRenderGraph = true
+                    frameStats.didRenderFrame = true
+                    frameStats.frameStatus = .rendered
+                    cmd.present(drawable)
+                    cmd.commit()
+                }
+
+                if usesAsyncWorkerSubmission {
+                    let didSchedule = renderWorker.submitFrameIfIdle(
+                        for: framePlan,
+                        {
+                            self.resourceCache.uploadBuffers(for: meshUploadRequests, stats: &frameStats)
+                            graph.execute(plan)
+                        },
+                        completion: { [self] in
+                            finishGraphFrame()
+                            self.finalizeFrameStats(
+                                &frameStats,
+                                previousStats: previousStats,
+                                frameStart: frameStart
+                            )
+                            completion()
+                        }
+                    )
+                    guard didSchedule else {
+                        frameStats.frameStatus = .skippedRendererNotReady
+                        cmd.commit()
+                        return
+                    }
+                    finishesAsynchronously = true
+                    return
+                }
+
+                renderWorker.encodeFrame(for: framePlan) {
+                    self.resourceCache.uploadBuffers(for: meshUploadRequests, stats: &frameStats)
+                    graph.execute(plan)
+                }
+                finishGraphFrame()
+                return
             } catch {
                 pipelineFailure = .skippedDrawableUnavailable
             }
 
             if let pipelineFailure {
                 frameStats.frameStatus = pipelineFailure
+                cmd.commit()
+            }
+            return
+        }
+
+        // Classic path: spot-light perspective shadows must be resolved before the frame uniforms are
+        // built (each spot's view-projection is uploaded in FrameUniforms.spotShadowViewProj).
+        var classicFailure: RendererFrameStatus?
+        func encodeClassicFrame() {
+            encodeShadows(
+                snapshot: rasterFrameSnapshot,
+                shadowFrame: shadowFrame,
+                shadowStage: shadowStage,
+                commandBuffer: cmd,
+                stats: &frameStats
+            )
+            let forwardEnvironment = forwardEnvironmentBindings()
+            let forwardShadows = forwardShadowBindings(for: shadowStage)
+            let forwardOptions = forwardRenderOptions(from: rasterFrameSnapshot.settings)
+            var frameU = forwardPass.makeFrameUniforms(
+                snapshot: rasterFrameSnapshot,
+                viewProjection: vp,
+                cameraPosition: cameraPosition,
+                time: rasterFrameSnapshot.time,
+                shadowFrame: shadowFrame,
+                environment: forwardEnvironment,
+                shadows: forwardShadows,
+                options: forwardOptions
+            )
+
+            guard let enc = cmd.makeRenderCommandEncoder(descriptor: rpd) else {
+                classicFailure = .skippedDrawableUnavailable
+                return
+            }
+
+            // The procedural sky fills the background before geometry (depth writes off), so the
+            // scene draws over it where it exists and the sky shows through everywhere else.
+            forwardPass.drawSkyIfNeeded(
+                sceneEnvironment: submission.environment,
+                environment: forwardEnvironment,
+                frameUniforms: frameU,
+                viewProjection: viewProjectionMatrix,
+                cameraPosition: cameraPosition,
+                encoder: enc
+            )
+
+            forwardPass.encodeForwardPass(
+                snapshot: rasterFrameSnapshot,
+                frameUniforms: &frameU,
+                pipeline: forwardPipeline,
+                transparentPipeline: forwardPass.transparentPipelineForRenderPass(useMSAA: useMSAA),
+                viewportSize: drawableSize,
+                drawsViewportGrid: true,
+                environment: forwardEnvironment,
+                shadows: forwardShadows,
+                options: forwardOptions,
+                encoder: enc,
+                stats: &frameStats,
+                layerMode: usesRefractionSplit ? .opaqueOnly : .all
+            )
+            enc.endEncoding()
+
+            if usesRefractionSplit,
+               let rasterSceneColorTexture,
+               let refractionSourceTexture {
+                guard rasterPostProcessPass.copySceneColorToRefractionSource(
+                    sceneColorTexture: rasterSceneColorTexture,
+                    refractionSourceTexture: refractionSourceTexture,
+                    commandBuffer: cmd
+                ),
+                let singleSamplePipeline = forwardPass.singleSamplePipeline,
+                let postForwardDepth,
+                let transparentPipeline = usesWeightedOIT
+                    ? forwardPass.transparentWeightedOITPipelineForRenderPass()
+                    : forwardPass.transparentPipelineForRenderPass(useMSAA: false) else {
+                    classicFailure = .skippedDrawableUnavailable
+                    return
+                }
+
+                let transparentDescriptor: MTLRenderPassDescriptor
+                if usesWeightedOIT, let weightedOITTargets {
+                    transparentDescriptor = rasterPostProcessPass.makeWeightedOITRenderPassDescriptor(
+                        targets: weightedOITTargets,
+                        depthTexture: postForwardDepth
+                    )
+                } else {
+                    transparentDescriptor = makeDrawableLoadRenderPassDescriptor(
+                        drawableTexture: rasterSceneColorTexture,
+                        depthTexture: postForwardDepth
+                    )
+                }
+                guard let transparentEncoder = cmd.makeRenderCommandEncoder(descriptor: transparentDescriptor) else {
+                    classicFailure = .skippedDrawableUnavailable
+                    return
+                }
+
+                forwardPass.encodeForwardPass(
+                    snapshot: rasterFrameSnapshot,
+                    frameUniforms: &frameU,
+                    pipeline: usesWeightedOIT ? transparentPipeline : singleSamplePipeline,
+                    transparentPipeline: transparentPipeline,
+                    viewportSize: drawableSize,
+                    drawsViewportGrid: false,
+                    environment: forwardEnvironment,
+                    shadows: forwardShadows,
+                    options: forwardOptions,
+                    encoder: transparentEncoder,
+                    stats: &frameStats,
+                    layerMode: .transparentOnly,
+                    refractionTexture: refractionSourceTexture
+                )
+                transparentEncoder.endEncoding()
+            }
+
+            let rasterPostDepthTexture = postForwardDepth?.usage.contains(.shaderRead) == true
+                ? postForwardDepth
+                : nil
+            if let rasterSceneColorTexture,
+               !rasterPostProcessPass.render(
+                sceneColorTexture: rasterSceneColorTexture,
+                drawableTexture: drawable.texture,
+                weightedOITTargets: usesWeightedOIT ? weightedOITTargets : nil,
+                depthTexture: rasterPostDepthTexture,
+                postUniforms: GPURasterPostUniforms(
+                    tintAndSaturation: rasterFrameSnapshot.settings.colorGrading.gpuTintAndSaturation,
+                    gradeParams: rasterFrameSnapshot.settings.colorGrading.gpuParams,
+                    aoParams: rasterFrameSnapshot.settings.ambientOcclusion.gpuParams
+                ),
+                commandBuffer: cmd
+               ) {
+                classicFailure = .skippedDrawableUnavailable
+                return
+            }
+
+            encodeEditorChrome(
+                snapshot: rasterFrameSnapshot,
+                frameUniforms: frameU,
+                viewProjectionMatrix: viewProjectionMatrix,
+                drawableTexture: drawable.texture,
+                depthTexture: postForwardDepth,
+                drawableSize: drawableSize,
+                frameSlot: frameSlot,
+                commandBuffer: cmd,
+                stats: &frameStats
+            )
+        }
+
+        func finishClassicFrame() {
+            if let classicFailure {
+                frameStats.frameStatus = classicFailure
                 cmd.commit()
                 return
             }
@@ -1105,159 +1467,105 @@ public final class MetalRenderer: @MainActor Renderer {
             resourceCache.pruneTextureResourceCache(retaining: submission.activeTextureReferences, stats: &frameStats)
             selectionWirePass.pruneBufferCache(retaining: submission.activeMeshIDs)
 
-            frameStats.usedRenderGraph = true
             frameStats.didRenderFrame = true
             frameStats.frameStatus = .rendered
             cmd.present(drawable)
             cmd.commit()
-            return
         }
 
-        // Classic path: spot-light perspective shadows must be resolved before the frame uniforms are
-        // built (each spot's view-projection is uploaded in FrameUniforms.spotShadowViewProj).
-        encodeShadows(submission: submission, shadowFrame: shadowFrame, commandBuffer: cmd, stats: &frameStats)
-        let forwardEnvironment = forwardEnvironmentBindings()
-        let forwardShadows = forwardShadowBindings()
-        let forwardOptions = forwardRenderOptions()
-        var frameU = forwardPass.makeFrameUniforms(
-            submission: submission,
-            viewProjection: vp,
-            cameraPosition: cameraPosition,
-            time: time,
-            shadowFrame: shadowFrame,
-            environment: forwardEnvironment,
-            shadows: forwardShadows,
-            options: forwardOptions
-        )
-
-        guard let enc = cmd.makeRenderCommandEncoder(descriptor: rpd) else {
-            frameStats.frameStatus = .skippedDrawableUnavailable
-            cmd.commit()
-            return
-        }
-
-        // The procedural sky fills the background before geometry (depth writes off), so the
-        // scene draws over it where it exists and the sky shows through everywhere else.
-        forwardPass.drawSkyIfNeeded(
-            sceneEnvironment: submission.environment,
-            environment: forwardEnvironment,
-            frameUniforms: frameU,
-            viewProjection: viewProjectionMatrix,
-            cameraPosition: cameraPosition,
-            encoder: enc
-        )
-
-        forwardPass.encodeForwardPass(
-            submission: submission,
-            frameUniforms: &frameU,
-            pipeline: forwardPipeline,
-            transparentPipeline: forwardPass.transparentPipelineForRenderPass(useMSAA: useMSAA),
-            viewportSize: drawableSize,
-            drawsViewportGrid: true,
-            environment: forwardEnvironment,
-            shadows: forwardShadows,
-            options: forwardOptions,
-            encoder: enc,
-            stats: &frameStats,
-            layerMode: usesRefractionSplit ? .opaqueOnly : .all
-        )
-        enc.endEncoding()
-
-        if usesRefractionSplit,
-           let rasterSceneColorTexture,
-           let refractionSourceTexture {
-            guard rasterPostProcessPass.copySceneColorToRefractionSource(
-                sceneColorTexture: rasterSceneColorTexture,
-                refractionSourceTexture: refractionSourceTexture,
-                commandBuffer: cmd
-            ),
-            let singleSamplePipeline = forwardPass.singleSamplePipeline,
-            let postForwardDepth,
-            let transparentPipeline = usesWeightedOIT
-                ? forwardPass.transparentWeightedOITPipelineForRenderPass()
-                : forwardPass.transparentPipelineForRenderPass(useMSAA: false) else {
-                frameStats.frameStatus = .skippedDrawableUnavailable
-                cmd.commit()
-                return
-            }
-
-            let transparentDescriptor: MTLRenderPassDescriptor
-            if usesWeightedOIT, let weightedOITTargets {
-                transparentDescriptor = rasterPostProcessPass.makeWeightedOITRenderPassDescriptor(
-                    targets: weightedOITTargets,
-                    depthTexture: postForwardDepth
-                )
-            } else {
-                transparentDescriptor = makeDrawableLoadRenderPassDescriptor(
-                    drawableTexture: rasterSceneColorTexture,
-                    depthTexture: postForwardDepth
-                )
-            }
-            guard let transparentEncoder = cmd.makeRenderCommandEncoder(descriptor: transparentDescriptor) else {
-                frameStats.frameStatus = .skippedDrawableUnavailable
-                cmd.commit()
-                return
-            }
-
-            forwardPass.encodeForwardPass(
-                submission: submission,
-                frameUniforms: &frameU,
-                pipeline: usesWeightedOIT ? transparentPipeline : singleSamplePipeline,
-                transparentPipeline: transparentPipeline,
-                viewportSize: drawableSize,
-                drawsViewportGrid: false,
-                environment: forwardEnvironment,
-                shadows: forwardShadows,
-                options: forwardOptions,
-                encoder: transparentEncoder,
-                stats: &frameStats,
-                layerMode: .transparentOnly,
-                refractionTexture: refractionSourceTexture
+        if usesAsyncWorkerSubmission {
+            let didSchedule = renderWorker.submitFrameIfIdle(
+                for: framePlan,
+                {
+                    self.resourceCache.uploadBuffers(for: meshUploadRequests, stats: &frameStats)
+                    encodeClassicFrame()
+                },
+                completion: { [self] in
+                    finishClassicFrame()
+                    self.finalizeFrameStats(&frameStats, previousStats: previousStats, frameStart: frameStart)
+                    completion()
+                }
             )
-            transparentEncoder.endEncoding()
-        }
-
-        let rasterPostDepthTexture = postForwardDepth?.usage.contains(.shaderRead) == true
-            ? postForwardDepth
-            : nil
-        if let rasterSceneColorTexture,
-           !rasterPostProcessPass.render(
-            sceneColorTexture: rasterSceneColorTexture,
-            drawableTexture: drawable.texture,
-            weightedOITTargets: usesWeightedOIT ? weightedOITTargets : nil,
-            depthTexture: rasterPostDepthTexture,
-            postUniforms: GPURasterPostUniforms(
-                tintAndSaturation: colorGrading.gpuTintAndSaturation,
-                gradeParams: colorGrading.gpuParams,
-                aoParams: ambientOcclusion.gpuParams
-            ),
-            commandBuffer: cmd
-           ) {
-            frameStats.frameStatus = .skippedDrawableUnavailable
-            cmd.commit()
+            guard didSchedule else {
+                frameStats.frameStatus = .skippedRendererNotReady
+                cmd.commit()
+                return
+            }
+            finishesAsynchronously = true
             return
         }
 
-        encodeEditorChrome(
-            submission: submission,
-            frameUniforms: frameU,
-            viewProjectionMatrix: viewProjectionMatrix,
-            drawableTexture: drawable.texture,
-            depthTexture: postForwardDepth,
-            drawableSize: drawableSize,
-            frameSlot: frameSlot,
-            commandBuffer: cmd,
-            stats: &frameStats
+        renderWorker.encodeFrame(for: framePlan) {
+            self.resourceCache.uploadBuffers(for: meshUploadRequests, stats: &frameStats)
+            encodeClassicFrame()
+        }
+        finishClassicFrame()
+    }
+
+    private func makeShadowStagePlan(
+        from snapshot: RenderFrameSnapshot,
+        shadowFrame: MetalShadowFrame
+    ) -> ShadowStagePlan {
+        let settings = snapshot.settings.shadowSettings
+        var pointShadowSlices = [Int](repeating: -1, count: snapshot.lights.count)
+        var spotShadowSlices = [Int](repeating: -1, count: snapshot.lights.count)
+        var spotShadowNormalOffset: Float = 0
+        var pointLights: [MetalPointShadowPass.Light] = []
+        var spotLights: [MetalSpotShadowPass.Light] = []
+
+        if settings.isEnabled {
+            let pointCasterIndices = Self.shadowCasterIndices(
+                ofType: .point,
+                in: snapshot.lights,
+                limit: MetalPointShadowPass.maxLights
+            )
+            pointLights = pointCasterIndices.enumerated().map { slice, index in
+                pointShadowSlices[index] = slice
+                let light = snapshot.lights[index]
+                return MetalPointShadowPass.Light(
+                    position: light.position,
+                    range: light.range,
+                    slice: slice,
+                    id: light.nodeID
+                )
+            }
+
+            let spotCasterIndices = Self.shadowCasterIndices(
+                ofType: .spot,
+                in: snapshot.lights,
+                limit: MetalSpotShadowPass.maxLights
+            )
+            var maxWorldPerTexel: Float = 0
+            spotLights = spotCasterIndices.enumerated().map { slice, index in
+                spotShadowSlices[index] = slice
+                let light = snapshot.lights[index]
+                let coneTangent = tan(min(max(light.outerConeAngle, 0.05), 1.39))
+                maxWorldPerTexel = max(
+                    maxWorldPerTexel,
+                    2 * max(light.range, 0.001) * coneTangent * spotShadowPass.texelSize
+                )
+                return MetalSpotShadowPass.Light(
+                    position: light.position,
+                    direction: light.direction,
+                    range: light.range,
+                    outerConeAngle: light.outerConeAngle,
+                    slice: slice
+                )
+            }
+            spotShadowNormalOffset = settings.normalBias * maxWorldPerTexel
+        }
+
+        return ShadowStagePlan(
+            settings: settings,
+            pointLights: pointLights,
+            spotLights: spotLights,
+            pointShadowSlices: pointShadowSlices,
+            spotShadowSlices: spotShadowSlices,
+            spotShadowNormalOffset: spotShadowNormalOffset,
+            needsShadowMeshes: settings.isEnabled
+                && (shadowFrame.isEnabled || !spotLights.isEmpty || !pointLights.isEmpty),
+            cacheStaticShadows: cacheStaticShadows
         )
-
-        resourceCache.pruneMeshBufferCache(retaining: submission.activeMeshIDs)
-        resourceCache.pruneTextureResourceCache(retaining: submission.activeTextureReferences, stats: &frameStats)
-        selectionWirePass.pruneBufferCache(retaining: submission.activeMeshIDs)
-
-        frameStats.didRenderFrame = true
-        frameStats.frameStatus = .rendered
-        cmd.present(drawable)
-        cmd.commit()
     }
 
     /// Shadow stage: spot (perspective), directional cascade, and point (cube) shadow maps. Must run
@@ -1266,18 +1574,19 @@ public final class MetalRenderer: @MainActor Renderer {
     /// reads. Writes the shadow-map textures owned by the shadow passes. Extracted as a discrete
     /// stage so both the classic orchestration and the render-graph path drive it as one unit.
     private func encodeShadows(
-        submission: SceneRenderSubmission,
+        snapshot: RenderFrameSnapshot,
         shadowFrame: MetalShadowFrame,
+        shadowStage: ShadowStagePlan,
         commandBuffer: MTLCommandBuffer,
         stats: inout RendererStats
     ) {
-        let spotShadowLights = resolveSpotShadowLights(from: submission)
-        spotShadowPass.render(submission: submission, lights: spotShadowLights,
+        let shadowSettings = shadowStage.settings
+        spotShadowPass.render(snapshot: snapshot, lights: shadowStage.spotLights,
                               commandBuffer: commandBuffer, resourceCache: resourceCache, stats: &stats)
 
         if shadowFrame.isEnabled && shadowSettings.isEnabled {
             shadowPass.render(
-                submission: submission,
+                snapshot: snapshot,
                 shadowFrame: shadowFrame,
                 settings: shadowSettings,
                 commandBuffer: commandBuffer,
@@ -1286,15 +1595,12 @@ public final class MetalRenderer: @MainActor Renderer {
             )
         }
 
-        // Point-light cube shadows (also sets pointShadowSlices for the forward pass).
-        let pointShadowLights = resolvePointShadowLights(from: submission)
-        pointShadowPass.cacheStaticShadows = cacheStaticShadows
-        pointShadowPass.render(submission: submission, lights: pointShadowLights,
-                               casterGeneration: shadowCasterGeneration(submission),
+        // Point-light cube shadows. Slice bindings are carried by ShadowStagePlan, not renderer state.
+        pointShadowPass.cacheStaticShadows = shadowStage.cacheStaticShadows
+        pointShadowPass.render(snapshot: snapshot, lights: shadowStage.pointLights,
+                               casterGeneration: shadowCasterGeneration(snapshot),
                                commandBuffer: commandBuffer, resourceCache: resourceCache, stats: &stats)
 
-        updateShadowDiagnostics(submission: submission, shadowFrame: shadowFrame,
-                                pointLights: pointShadowLights, spotLights: spotShadowLights)
     }
 
     /// Order-independent digest of the shadow casters (count + per-caster node identity and world
@@ -1304,7 +1610,7 @@ public final class MetalRenderer: @MainActor Renderer {
     /// Uses a cheap per-item FNV-1a fold of raw bit patterns rather than `Hasher` (whose per-`combine`
     /// SipHash cost over every caster's 16 matrix elements dominated the frame); the per-item hashes are
     /// summed so the result is independent of caster order. Comparison is within one run only.
-    private func shadowCasterGeneration(_ submission: SceneRenderSubmission) -> UInt64 {
+    private func shadowCasterGeneration(_ snapshot: RenderFrameSnapshot) -> UInt64 {
         let prime: UInt64 = 1099511628211
         // Fold a 4-component column straight from the SIMD storage. The Matrix4x4 subscript bounds-checks
         // and does index math per element, which dominated this loop over every caster's 16 elements.
@@ -1316,10 +1622,10 @@ public final class MetalRenderer: @MainActor Renderer {
             value = (value ^ UInt64(column.w.bitPattern)) &* prime
             return value
         }
-        var generation = UInt64(submission.shadowItems.count)
-        for item in submission.shadowItems {
+        var generation = UInt64(snapshot.shadowItems.count)
+        for item in snapshot.shadowItems {
             var hash: UInt64 = 14695981039346656037
-            hash = (hash ^ UInt64(UInt(bitPattern: ObjectIdentifier(item.node).hashValue))) &* prime
+            hash = (hash ^ item.visibilityObjectID) &* prime
             let columns = item.worldMatrix.simdMatrix.columns
             hash = fold(hash, columns.0)
             hash = fold(hash, columns.1)
@@ -1335,7 +1641,7 @@ public final class MetalRenderer: @MainActor Renderer {
     /// depth, writes the drawable. Extracted as a discrete stage so both the classic orchestration
     /// and the render-graph path can drive it as one unit.
     private func encodeEditorChrome(
-        submission: SceneRenderSubmission,
+        snapshot: RenderFrameSnapshot,
         frameUniforms: GPUFrameUniforms,
         viewProjectionMatrix: Matrix4x4,
         drawableTexture: MTLTexture,
@@ -1346,8 +1652,8 @@ public final class MetalRenderer: @MainActor Renderer {
         stats: inout RendererStats
     ) {
         selectionOutlinePass.render(
-            settings: objectOutlines,
-            submission: submission,
+            settings: snapshot.settings.objectOutlines,
+            snapshot: snapshot,
             frameUniforms: frameUniforms,
             drawableTexture: drawableTexture,
             depthTexture: depthTexture,
@@ -1358,8 +1664,8 @@ public final class MetalRenderer: @MainActor Renderer {
         )
 
         selectionWirePass.render(
-            settings: objectOutlines,
-            submission: submission,
+            settings: snapshot.settings.objectOutlines,
+            snapshot: snapshot,
             frameUniforms: frameUniforms,
             drawableTexture: drawableTexture,
             depthTexture: depthTexture,
@@ -1373,7 +1679,7 @@ public final class MetalRenderer: @MainActor Renderer {
             commandBuffer: commandBuffer
         ) {
             viewportOverlayPass.render(
-                settings: viewportOverlays,
+                settings: snapshot.settings.viewportOverlays,
                 frameUniforms: frameUniforms,
                 viewProjectionMatrix: viewProjectionMatrix,
                 drawableSize: drawableSize,
@@ -1555,8 +1861,16 @@ public final class MetalRenderer: @MainActor Renderer {
         }
 
         let chromeEnvironment = forwardEnvironmentBindings()
-        let chromeFrameUniforms = forwardPass.makeFrameUniforms(
+        let rasterChromeSnapshot = RenderFrameSnapshot(
             submission: submission,
+            camera: camera,
+            volumetric: volumetric,
+            settings: forwardRenderSettingsSnapshot(),
+            target: forwardRenderTargetSnapshot(drawableSize: drawableSize),
+            time: time
+        )
+        let chromeFrameUniforms = forwardPass.makeFrameUniforms(
+            snapshot: rasterChromeSnapshot,
             viewProjection: snapshot.camera.viewProjectionMatrix.metalSIMD,
             cameraPosition: snapshot.camera.position,
             time: time,
@@ -1580,9 +1894,26 @@ public final class MetalRenderer: @MainActor Renderer {
             gridEncoder.endEncoding()
         }
 
-        selectionOutlinePass.render(
+        if let targetIDs = objectOutlines?.targetIDs, !targetIDs.isEmpty {
+            var chromeUploadRequestKeys = Set<RenderMeshResourceKey>()
+            let chromeUploadRequests = frameResourcePreparer.prepareVisibleMeshes(
+                submission: submission,
+                snapshot: rasterChromeSnapshot,
+                culledObjectIDs: nil,
+                targetIDs: targetIDs,
+                requestedKeys: &chromeUploadRequestKeys,
+                stats: &stats
+            )
+            resourceCache.uploadBuffers(for: chromeUploadRequests, stats: &stats)
+        }
+        frameResourcePreparer.prepareSelectionWireResources(
             settings: objectOutlines,
             submission: submission,
+            snapshot: rasterChromeSnapshot
+        )
+        selectionOutlinePass.render(
+            settings: objectOutlines,
+            snapshot: rasterChromeSnapshot,
             frameUniforms: chromeFrameUniforms,
             drawableTexture: drawable.texture,
             depthTexture: previewDepthTexture,
@@ -1594,7 +1925,7 @@ public final class MetalRenderer: @MainActor Renderer {
 
         selectionWirePass.render(
             settings: objectOutlines,
-            submission: submission,
+            snapshot: rasterChromeSnapshot,
             frameUniforms: chromeFrameUniforms,
             drawableTexture: drawable.texture,
             depthTexture: previewDepthTexture,
@@ -1694,46 +2025,72 @@ public final class MetalRenderer: @MainActor Renderer {
             sceneRenderCollector.cullsLightsOutsideFrustum = cullsLightsOutsideFrustum
             sceneRenderCollector.useSpatialIndex = useSpatialIndex
             sceneRenderCollector.collectsSceneItems = true
-        let submission = sceneRenderCollector.collect(scene: scene, camera: camera)
-            let shadowFrame = shadowPass.makeFrame(from: submission, camera: camera)
+            let submission = sceneRenderCollector.collect(scene: scene, camera: camera)
+            let frameSettings = forwardRenderSettingsSnapshot()
+            let rasterFrameSnapshot = RenderFrameSnapshot(
+                submission: submission,
+                camera: camera,
+                settings: frameSettings,
+                target: RenderFrameTargetSnapshot(
+                    width: target.renderWidth,
+                    height: target.renderHeight,
+                    sampleCount: 1,
+                    colorPixelFormatRawValue: colorFormat.rawValue,
+                    depthStencilPixelFormatRawValue: MTLPixelFormat.depth32Float.rawValue
+                ),
+                time: time
+            )
+            let shadowFrame = shadowPass.makeFrame(from: rasterFrameSnapshot)
             // Rebuild or restore the IBL maps if the HDR environment changed (cheap no-op otherwise).
             prepareEnvironmentIBLIfNeeded()
 
-            // Spot-light shadows before the frame uniforms (their view-projections feed FrameUniforms).
-            let spotShadowLights = resolveSpotShadowLights(from: submission)
-            spotShadowPass.render(submission: submission, lights: spotShadowLights,
-                                  commandBuffer: commandBuffer, resourceCache: resourceCache, stats: &stats)
-
-            if shadowFrame.isEnabled && shadowSettings.isEnabled {
-                shadowPass.render(
-                    submission: submission,
-                    shadowFrame: shadowFrame,
-                    settings: shadowSettings,
-                    commandBuffer: commandBuffer,
-                    resourceCache: resourceCache,
-                    stats: &stats
-                )
-            }
-
-            // Point-light cube shadows (also sets pointShadowSlices for the forward pass). This
-            // offscreen path renders shadows fresh (no caching) so an exported still never reuses the
-            // live viewport's cached shadow slices.
-            let pointShadowLights = resolvePointShadowLights(from: submission)
-            pointShadowPass.cacheStaticShadows = false
-            pointShadowPass.render(submission: submission, lights: pointShadowLights,
-                                   casterGeneration: shadowCasterGeneration(submission),
-                                   commandBuffer: commandBuffer, resourceCache: resourceCache, stats: &stats)
-
-            updateShadowDiagnostics(submission: submission, shadowFrame: shadowFrame,
-                                    pointLights: pointShadowLights, spotLights: spotShadowLights)
-            let forwardEnvironment = forwardEnvironmentBindings()
-            let forwardShadows = forwardShadowBindings()
-            let forwardOptions = forwardRenderOptions()
-            var frameU = forwardPass.makeFrameUniforms(
+            // Offscreen stills use the same snapshot shadow stage as the live path, but render point
+            // shadows fresh so exports never reuse the live viewport's cached shadow slices.
+            var shadowStage = makeShadowStagePlan(from: rasterFrameSnapshot, shadowFrame: shadowFrame)
+            shadowStage.cacheStaticShadows = false
+            var meshUploadRequestKeys = Set<RenderMeshResourceKey>()
+            var meshUploadRequests = frameResourcePreparer.prepareVisibleMeshes(
                 submission: submission,
+                snapshot: rasterFrameSnapshot,
+                culledObjectIDs: nil,
+                requestedKeys: &meshUploadRequestKeys,
+                stats: &stats
+            )
+            if shadowStage.needsShadowMeshes {
+                meshUploadRequests.append(contentsOf: frameResourcePreparer.prepareShadowMeshes(
+                    submission: submission,
+                    snapshot: rasterFrameSnapshot,
+                    requestedKeys: &meshUploadRequestKeys,
+                    stats: &stats
+                ))
+            }
+            resourceCache.uploadBuffers(for: meshUploadRequests, stats: &stats)
+
+            let savedPointShadowCache = pointShadowPass.cacheStaticShadows
+            defer { pointShadowPass.cacheStaticShadows = savedPointShadowCache }
+            encodeShadows(
+                snapshot: rasterFrameSnapshot,
+                shadowFrame: shadowFrame,
+                shadowStage: shadowStage,
+                commandBuffer: commandBuffer,
+                stats: &stats
+            )
+
+            updateShadowDiagnostics(
+                snapshot: rasterFrameSnapshot,
+                shadowFrame: shadowFrame,
+                pointLights: shadowStage.pointLights,
+                spotLights: shadowStage.spotLights,
+                shadowSettings: shadowStage.settings
+            )
+            let forwardEnvironment = forwardEnvironmentBindings()
+            let forwardShadows = forwardShadowBindings(for: shadowStage)
+            let forwardOptions = forwardRenderOptions(from: rasterFrameSnapshot.settings)
+            var frameU = forwardPass.makeFrameUniforms(
+                snapshot: rasterFrameSnapshot,
                 viewProjection: viewProjectionMatrix.metalSIMD,
                 cameraPosition: cameraPosition,
-                time: time,
+                time: rasterFrameSnapshot.time,
                 shadowFrame: shadowFrame,
                 environment: forwardEnvironment,
                 shadows: forwardShadows,
@@ -1745,7 +2102,7 @@ public final class MetalRenderer: @MainActor Renderer {
             forwardDescriptor.colorAttachments[0].texture = target.colorTexture
             forwardDescriptor.colorAttachments[0].loadAction = .clear
             forwardDescriptor.colorAttachments[0].storeAction = .store
-            forwardDescriptor.colorAttachments[0].clearColor = clearColor(for: submission.environment.background)
+            forwardDescriptor.colorAttachments[0].clearColor = clearColor(for: rasterFrameSnapshot.environment.background)
             forwardDescriptor.depthAttachment.texture = target.depthTexture
             forwardDescriptor.depthAttachment.loadAction = .clear
             forwardDescriptor.depthAttachment.clearDepth = 1.0
@@ -1755,7 +2112,7 @@ public final class MetalRenderer: @MainActor Renderer {
                 return false
             }
             forwardPass.encodeForwardPass(
-                submission: submission,
+                snapshot: rasterFrameSnapshot,
                 frameUniforms: &frameU,
                 pipeline: pipeline,
                 transparentPipeline: forwardPass.transparentPipelineForRenderPass(useMSAA: false),
@@ -1914,9 +2271,6 @@ public final class MetalRenderer: @MainActor Renderer {
         }
     }
 
-    /// Picks the shadow-casting point lights (capped at `MetalPointShadowPass.maxLights`), assigns
-    /// each a cube-array slice, and records the per-submitted-light slice map in `pointShadowSlices`
-    /// (-1 = no point shadow) so `gpuLight` can stamp it. Returns the lights for the cube pass.
     /// Submission indices of the lights of `type` that opt into shadows (`castsShadows`), capped at
     /// `limit` in submission order — the shared budget/eligibility rule for point and spot shadows.
     static func shadowCasterIndices(ofType type: LightType, in lights: [RenderLight], limit: Int) -> [Int] {
@@ -1928,49 +2282,15 @@ public final class MetalRenderer: @MainActor Renderer {
         return indices
     }
 
-    private func resolvePointShadowLights(from submission: SceneRenderSubmission) -> [MetalPointShadowPass.Light] {
-        pointShadowSlices = [Int](repeating: -1, count: submission.lights.count)
-        guard shadowSettings.isEnabled else { return [] }
-
-        let casterIndices = Self.shadowCasterIndices(ofType: .point, in: submission.lights,
-                                                     limit: MetalPointShadowPass.maxLights)
-        return casterIndices.enumerated().map { slice, index in
-            pointShadowSlices[index] = slice
-            let light = submission.lights[index]
-            return MetalPointShadowPass.Light(position: light.position, range: light.range, slice: slice, id: light.nodeID)
-        }
-    }
-
-    /// Picks the shadow-casting spot lights (capped at `MetalSpotShadowPass.maxLights`), assigns each
-    /// a map slice, records the per-submitted-light slice map in `spotShadowSlices` (-1 = none) so
-    /// `gpuLight` can stamp it, and sizes the normal-offset bias from the active spots' resolution.
-    private func resolveSpotShadowLights(from submission: SceneRenderSubmission) -> [MetalSpotShadowPass.Light] {
-        spotShadowSlices = [Int](repeating: -1, count: submission.lights.count)
-        spotShadowNormalOffset = 0
-        guard shadowSettings.isEnabled else { return [] }
-
-        let casterIndices = Self.shadowCasterIndices(ofType: .spot, in: submission.lights,
-                                                     limit: MetalSpotShadowPass.maxLights)
-        var maxWorldPerTexel: Float = 0
-        let lights: [MetalSpotShadowPass.Light] = casterIndices.enumerated().map { slice, index in
-            spotShadowSlices[index] = slice
-            let light = submission.lights[index]
-            // World size of one shadow texel near the cone's far edge, for a resolution-aware normal offset.
-            let coneTangent = tan(min(max(light.outerConeAngle, 0.05), 1.39))
-            maxWorldPerTexel = max(maxWorldPerTexel, 2 * max(light.range, 0.001) * coneTangent * spotShadowPass.texelSize)
-            return MetalSpotShadowPass.Light(position: light.position, direction: light.direction,
-                                             range: light.range, outerConeAngle: light.outerConeAngle, slice: slice)
-        }
-        spotShadowNormalOffset = shadowSettings.normalBias * maxWorldPerTexel
-        return lights
-    }
-
-    private func updateShadowDiagnostics(submission: SceneRenderSubmission,
-                                         shadowFrame: MetalShadowFrame,
-                                         pointLights: [MetalPointShadowPass.Light],
-                                         spotLights: [MetalSpotShadowPass.Light]) {
-        let pointRequested = submission.lights.reduce(0) { $0 + ($1.type == .point && $1.castsShadows ? 1 : 0) }
-        let spotRequested = submission.lights.reduce(0) { $0 + ($1.type == .spot && $1.castsShadows ? 1 : 0) }
+    private func updateShadowDiagnostics(
+        snapshot: RenderFrameSnapshot,
+        shadowFrame: MetalShadowFrame,
+        pointLights: [MetalPointShadowPass.Light],
+        spotLights: [MetalSpotShadowPass.Light],
+        shadowSettings: RendererShadowSettings
+    ) {
+        let pointRequested = snapshot.lights.reduce(0) { $0 + ($1.type == .point && $1.castsShadows ? 1 : 0) }
+        let spotRequested = snapshot.lights.reduce(0) { $0 + ($1.type == .spot && $1.castsShadows ? 1 : 0) }
         shadowDiagnostics = ShadowDiagnostics(
             isEnabled: shadowSettings.isEnabled,
             directionalShadowActive: shadowFrame.isEnabled && shadowSettings.isEnabled,
@@ -1982,7 +2302,7 @@ public final class MetalRenderer: @MainActor Renderer {
             spotShadowActiveCount: spotLights.count,
             spotShadowRequestedCount: spotRequested,
             spotShadowMapSize: spotShadowPass.mapResolution,
-            shadowCasterMeshCount: submission.shadowItems.count
+            shadowCasterMeshCount: snapshot.shadowItems.count
         )
     }
 

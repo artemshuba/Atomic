@@ -14,8 +14,11 @@ private struct ProjectedOverlayLineSegment {
     var endWasClipped: Bool
 }
 
-@MainActor
-final class MetalViewportOverlayPass {
+/// Draws viewport editor overlay lines and icons from value-type overlay settings.
+///
+/// The pass mutates per-frame and cached Metal buffers, so renderer code must serialize access.
+/// Rendering itself is nonisolated to allow editor chrome encoding on the render worker.
+final class MetalViewportOverlayPass: @unchecked Sendable {
     private let device: MTLDevice
     private var linePipeline: MTLRenderPipelineState?
     private var iconPipeline: MTLRenderPipelineState?
@@ -48,6 +51,7 @@ final class MetalViewportOverlayPass {
         }
     }
 
+    @MainActor
     func configure(library: MTLLibrary, view: MTKView) throws {
         // Overlay lines render into the resolved single-sample drawable, not the MSAA pass.
         linePipeline = try MetalPipelineFactory.makeViewportGridPipelineState(

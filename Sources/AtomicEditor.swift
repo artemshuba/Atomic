@@ -6,12 +6,14 @@
 //
 
 import SwiftUI
+import OSLog
 
 @main
 struct AtomicEditor: App {
     var body: some SwiftUI.Scene {
         Window("Welcome", id: AtomicEditorWindowID.welcome) {
             AtomicEditorDocumentStartupWindow()
+                .background(AtomicEditorLaunchProjectOpener())
         }
         .windowStyle(.hiddenTitleBar)
         .windowResizability(.contentSize)
@@ -35,4 +37,48 @@ struct AtomicEditor: App {
 enum AtomicEditorWindowID {
     static let welcome = "welcome"
     static let workspace = "workspace"
+}
+
+private struct AtomicEditorLaunchProjectOpener: View {
+    @Environment(\.dismissWindow) private var dismissWindow
+    @Environment(\.openDocument) private var openDocument
+    @State private var didHandleLaunchProject = false
+
+    var body: some View {
+        Color.clear
+            .frame(width: 0, height: 0)
+            .task {
+                await openLaunchProjectIfNeeded()
+            }
+    }
+
+    @MainActor
+    private func openLaunchProjectIfNeeded() async {
+        guard !didHandleLaunchProject,
+              let projectURL = Self.launchProjectURL() else {
+            return
+        }
+
+        didHandleLaunchProject = true
+        do {
+            try await openDocument(at: projectURL)
+            dismissWindow(id: AtomicEditorWindowID.welcome)
+        } catch {
+            AtomicEditorLog.logger("Launch").error("Failed to open launch project: \(String(describing: error), privacy: .public)")
+        }
+    }
+
+    private static func launchProjectURL() -> URL? {
+        let arguments = ProcessInfo.processInfo.arguments
+        guard let argumentIndex = arguments.firstIndex(of: "--open-project") else {
+            return nil
+        }
+
+        let valueIndex = arguments.index(after: argumentIndex)
+        guard arguments.indices.contains(valueIndex) else {
+            return nil
+        }
+
+        return URL(fileURLWithPath: arguments[valueIndex])
+    }
 }

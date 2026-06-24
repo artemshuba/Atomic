@@ -29,6 +29,32 @@ final class ModelIOSceneAssetLoaderTests: XCTestCase {
         XCTAssertTrue(registry.loader(for: request) === loader)
     }
 
+    func testBuildProductLoaderImportsOBJSceneProduct() async throws {
+        let directory = try makeTemporaryDirectory()
+        let objURL = directory.appendingPathComponent("triangle.obj")
+        try Data(Self.triangleOBJ.utf8).write(to: objURL)
+        let loader = ModelIOSceneBuildProductLoader(supportedFileExtensions: ["obj"])
+        let stream = AsyncStream<SceneBuildProgress>.makeStream()
+        let reporter = SceneBuildProgressReporter(continuation: stream.continuation)
+
+        let product = try await loader.loadSceneBuildProduct(
+            SceneBuildProductLoadRequest(url: objURL),
+            reporter: reporter
+        )
+        stream.continuation.finish()
+        var progress: [SceneBuildProgress] = []
+        for await update in stream.stream {
+            progress.append(update)
+        }
+
+        XCTAssertEqual(product.sourceURL, objURL)
+        XCTAssertTrue(product.issues.isEmpty)
+        XCTAssertTrue(progress.map(\.phase).contains(.importingAssets))
+        let scene = Scene()
+        scene.commitSceneBuildProduct(product)
+        XCTAssertEqual(scene.root.children.filter { $0.getComponent(MeshComponent.self) != nil }.count, 1)
+    }
+
     func testLoadsUSDSceneAssetAndCanAddToScene() throws {
         let loader = ModelIOSceneAssetLoader()
         let asset = makeInMemoryModelIOAsset()
@@ -148,4 +174,16 @@ final class ModelIOSceneAssetLoaderTests: XCTestCase {
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         return directory
     }
+
+    private static let triangleOBJ = """
+    o Triangle
+    v 0 0 0
+    v 1 0 0
+    v 0 1 0
+    vt 0 0
+    vt 1 0
+    vt 0 1
+    vn 0 0 1
+    f 1/1/1 2/2/1 3/3/1
+    """
 }

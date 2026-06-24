@@ -150,6 +150,34 @@ final class RenderLoopTests: XCTestCase {
     }
 
     @MainActor
+    func testTickPublishesFrameRenderedAfterRendererCompletion() throws {
+        let renderer = try RenderLoopSpyRenderer()
+        renderer.defersRenderCompletion = true
+        renderer.hasPendingRenderResources = true
+        let renderLoop = RenderLoop(renderer: renderer)
+        renderLoop.setScene(Scene())
+        var frameRenderedCount = 0
+        let subscription = renderLoop.frameRendered.addObserver { _ in frameRenderedCount += 1 }
+        var requestedDurations: [TimeInterval] = []
+        renderLoop.continuousRenderingRequestHandler = { duration in
+            requestedDurations.append(duration)
+        }
+
+        renderLoop.tick(1.0 / 60.0)
+
+        XCTAssertEqual(renderer.renderCallCount, 1)
+        XCTAssertEqual(renderer.pendingRenderCompletionCount, 1)
+        XCTAssertEqual(frameRenderedCount, 0)
+        XCTAssertTrue(requestedDurations.isEmpty)
+
+        renderer.completePendingRender()
+
+        XCTAssertEqual(frameRenderedCount, 1)
+        XCTAssertEqual(requestedDurations, [RenderLoop.defaultContinuousRenderDuration])
+        withExtendedLifetime(subscription) {}
+    }
+
+    @MainActor
     func testRenderCameraOverrideRendersAndUpdatesOutsideSceneGraph() throws {
         let renderer = try RenderLoopSpyRenderer()
         let renderLoop = RenderLoop(renderer: renderer)
@@ -205,12 +233,18 @@ private final class RenderLoopSpyRenderer: Renderer {
     var isWireframeModeEnabled = false
     var hasPendingRenderResources = false
     var wantsContinuousRendering = false
+    var defersRenderCompletion = false
     private(set) var clearResourceCacheCallCount = 0
     private(set) var renderedScenes: [Scene] = []
     private(set) var renderedCameraOverrides: [Node?] = []
+    private var pendingRenderCompletions: [@MainActor () -> Void] = []
 
     var renderCallCount: Int {
         renderedScenes.count
+    }
+
+    var pendingRenderCompletionCount: Int {
+        pendingRenderCompletions.count
     }
 
     init() throws {
@@ -233,6 +267,21 @@ private final class RenderLoopSpyRenderer: Renderer {
     func render(scene: Scene, cameraOverride: Node?) {
         renderedScenes.append(scene)
         renderedCameraOverrides.append(cameraOverride)
+    }
+
+    func render(scene: Scene, cameraOverride: Node?, completion: @MainActor @escaping () -> Void) {
+        render(scene: scene, cameraOverride: cameraOverride)
+        if defersRenderCompletion {
+            pendingRenderCompletions.append(completion)
+        } else {
+            completion()
+        }
+    }
+
+    func completePendingRender() {
+        precondition(!pendingRenderCompletions.isEmpty)
+        let completion = pendingRenderCompletions.removeFirst()
+        completion()
     }
 }
 

@@ -1061,6 +1061,9 @@ public protocol Renderer: AnyObject {
     /// backend instead of the classic inline sequence. A default (off, no-op) is provided, so only
     /// backends that implement a graph path need to override it.
     var useRenderGraph: Bool { get set }
+    /// Encode live raster frames through an off-main worker when the host uses the completion-based
+    /// render entry point. A default (off, no-op) is provided, so synchronous renderers ignore it.
+    var usesAsyncRenderWorker: Bool { get set }
     /// Build per-tile forward light lists on the GPU (compute) instead of on the CPU. A default
     /// (off, no-op) is provided, so only backends with a GPU path need to override.
     var useGPULightTiling: Bool { get set }
@@ -1094,6 +1097,12 @@ public protocol Renderer: AnyObject {
     func render(scene: Scene)
     /// Renders `scene`, overriding the camera with `cameraOverride` (e.g. the editor viewport camera).
     func render(scene: Scene, cameraOverride: Node?)
+    /// Renders `scene` and invokes `completion` after the frame's renderer stats are ready.
+    ///
+    /// Synchronous renderers call `completion` before returning. Off-main renderers may return
+    /// immediately and call `completion` later on the main actor once their worker has submitted the
+    /// frame and published `stats`.
+    func render(scene: Scene, cameraOverride: Node?, completion: @MainActor @escaping () -> Void)
 
     /// Renders `scene` from `camera` to an offscreen RGBA8 image at `size`,
     /// supersampled by `supersampleFactor` and box-downsampled, with no editor
@@ -1107,6 +1116,11 @@ public protocol Renderer: AnyObject {
 }
 
 public extension Renderer {
+    func render(scene: Scene, cameraOverride: Node?, completion: @MainActor @escaping () -> Void) {
+        render(scene: scene, cameraOverride: cameraOverride)
+        completion()
+    }
+
     func renderImage(scene: Scene, camera: Node, size: CGSize, supersampleFactor: Int) -> RenderedImage? {
         nil
     }
@@ -1114,6 +1128,12 @@ public extension Renderer {
     /// Default: no graph backend. Backends that implement one (e.g. `MetalRenderer`) override this
     /// with a stored property.
     var useRenderGraph: Bool {
+        get { false }
+        set { }
+    }
+
+    /// Default: no async render worker.
+    var usesAsyncRenderWorker: Bool {
         get { false }
         set { }
     }

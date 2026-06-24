@@ -6,8 +6,10 @@ import simd
 /// from its own perspective frustum (FOV = 2×outer cone) into one slice of a `depth2d_array`; the
 /// forward pass projects fragments with the same view-projection and PCF-compares depth (see
 /// `sample_spot_shadow`). This reuses the directional shadow's depth-only pipeline (`v_shadow`).
-@MainActor
-final class MetalSpotShadowPass {
+///
+/// Snapshot-backed rendering is nonisolated for the render worker migration. The pass mutates its
+/// depth array and latest slice matrices, so renderer code must serialize access.
+final class MetalSpotShadowPass: @unchecked Sendable {
     /// A resolved shadow-casting spot light: where it is, where it points, and which slice it owns.
     struct Light {
         var position: Vector3
@@ -42,6 +44,7 @@ final class MetalSpotShadowPass {
         self.mapSize = mapSize
     }
 
+    @MainActor
     func configure(library: MTLLibrary) throws {
         // The spot map is depth-only from a single perspective frustum — the directional shadow's
         // depth pipeline (`v_shadow`, depth32Float, no fragment shader) is exactly what it needs.
@@ -73,6 +76,7 @@ final class MetalSpotShadowPass {
         depthArray = device.makeTexture(descriptor: descriptor)
     }
 
+    @MainActor
     func render(
         submission: SceneRenderSubmission,
         lights: [Light],
@@ -113,6 +117,54 @@ final class MetalSpotShadowPass {
             encoder.setVertexBytes(&lightViewProjection, length: MemoryLayout<simd_float4x4>.stride, index: 1)
 
             for item in submission.shadowItems where castsShadow(item) {
+                drawMesh(item: item, encoder: encoder, resourceCache: resourceCache, stats: &stats)
+            }
+            encoder.endEncoding()
+        }
+
+        sliceViewProjections = viewProjections
+    }
+
+    func render(
+        snapshot: RenderFrameSnapshot,
+        lights: [Light],
+        commandBuffer: MTLCommandBuffer,
+        resourceCache: MetalResourceCache,
+        stats: inout RendererStats
+    ) {
+        guard let pipeline, let depthState, !lights.isEmpty else {
+            sliceViewProjections = []
+            return
+        }
+        ensureTextures()
+        guard let depthArray else { sliceViewProjections = []; return }
+
+        var viewProjections = [Matrix4x4](repeating: .identity(), count: Self.maxLights)
+
+        for light in lights where light.slice >= 0 && light.slice < Self.maxLights {
+            let viewProjection = viewProjection(for: light)
+            viewProjections[light.slice] = viewProjection
+
+            let descriptor = MTLRenderPassDescriptor()
+            descriptor.depthAttachment.texture = depthArray
+            descriptor.depthAttachment.slice = light.slice
+            descriptor.depthAttachment.loadAction = .clear
+            descriptor.depthAttachment.storeAction = .store
+            descriptor.depthAttachment.clearDepth = 1.0
+
+            guard let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: descriptor) else { continue }
+            encoder.setRenderPipelineState(pipeline)
+            encoder.setDepthStencilState(depthState)
+            encoder.setFrontFacing(.counterClockwise)
+            encoder.setCullMode(.none) // Two-sided: thin walls would peter-pan under front-face culling.
+            encoder.setViewport(MTLViewport(
+                originX: 0, originY: 0, width: Double(mapSize), height: Double(mapSize), znear: 0, zfar: 1
+            ))
+
+            var lightViewProjection = viewProjection.metalSIMD
+            encoder.setVertexBytes(&lightViewProjection, length: MemoryLayout<simd_float4x4>.stride, index: 1)
+
+            for item in snapshot.shadowItems where castsShadow(item) {
                 drawMesh(item: item, encoder: encoder, resourceCache: resourceCache, stats: &stats)
             }
             encoder.endEncoding()
@@ -165,6 +217,7 @@ final class MetalSpotShadowPass {
         ])
     }
 
+    @MainActor
     private func castsShadow(_ item: RenderItem) -> Bool {
         if (item.material?.rasterTransmission ?? 0) > 0.001 {
             return false
@@ -183,6 +236,25 @@ final class MetalSpotShadowPass {
         }
     }
 
+    private func castsShadow(_ item: RasterRenderItemSnapshot) -> Bool {
+        if item.material.rasterTransmission > 0.001 {
+            return false
+        }
+        switch item.material {
+        case .basic(let material):
+            return material.lightingEnabled && !material.isEmissive
+        case .texture(let material):
+            return material.lightingEnabled
+        case .grid(let material):
+            return material.lightingEnabled
+        case .portalBackdrop:
+            return false
+        case .fallback:
+            return true
+        }
+    }
+
+    @MainActor
     private func drawMesh(
         item: RenderItem,
         encoder: MTLRenderCommandEncoder,
@@ -196,6 +268,29 @@ final class MetalSpotShadowPass {
         encoder.setVertexBytes(&drawUniforms, length: MemoryLayout<GPUDrawUniforms>.stride, index: 2)
 
         guard let buffers = resourceCache.buffers(for: mesh, stats: &stats) else { return }
+        encoder.setVertexBuffer(buffers.vertexBuffer, offset: 0, index: 0)
+        if let indexBuffer = buffers.indexBuffer {
+            encoder.drawIndexedPrimitives(
+                type: .triangle, indexCount: buffers.indexCount, indexType: .uint32,
+                indexBuffer: indexBuffer, indexBufferOffset: 0
+            )
+        } else {
+            encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: buffers.vertexCount)
+        }
+    }
+
+    private func drawMesh(
+        item: RasterRenderItemSnapshot,
+        encoder: MTLRenderCommandEncoder,
+        resourceCache: MetalResourceCache,
+        stats: inout RendererStats
+    ) {
+        guard item.vertexCount > 0 else { return }
+
+        var drawUniforms = GPUDrawUniforms(model: item.worldMatrix.metalSIMD, normalMatrix: item.normalMatrix)
+        encoder.setVertexBytes(&drawUniforms, length: MemoryLayout<GPUDrawUniforms>.stride, index: 2)
+
+        guard let buffers = resourceCache.cachedBuffers(for: item.mesh, stats: &stats) else { return }
         encoder.setVertexBuffer(buffers.vertexBuffer, offset: 0, index: 0)
         if let indexBuffer = buffers.indexBuffer {
             encoder.drawIndexedPrimitives(
