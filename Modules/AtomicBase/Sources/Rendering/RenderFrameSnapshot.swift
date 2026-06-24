@@ -6,9 +6,12 @@ import simd
 /// Unlike ``RenderGeometrySnapshot``, this key does not copy vertex or index data. A raster worker
 /// can use it to look up or lazily upload the existing GPU resource for the current mesh version.
 public struct RenderMeshResourceKey: Sendable, Hashable, Equatable {
+    /// Stable mesh identity owned by the live ``Mesh``.
     public var meshID: UUID
+    /// Mesh content version that must match the cached GPU resource.
     public var contentVersion: UInt64
 
+    /// Creates a resource key for one mesh content version.
     public init(meshID: UUID, contentVersion: UInt64) {
         self.meshID = meshID
         self.contentVersion = contentVersion
@@ -21,20 +24,33 @@ public struct RenderMeshResourceKey: Sendable, Hashable, Equatable {
 /// does not retain live ``Node``, ``Mesh``, or ``Material`` objects and does not copy mesh
 /// vertices/indices every frame.
 public struct RasterRenderItemSnapshot: Sendable {
+    /// Stable renderer object identity used by overlays, outlines, and visibility systems.
     public let objectID: RendererObjectID
     let visibilityObjectID: UInt64
+    /// Node name captured for diagnostics and debug overlays.
     public let nodeName: String
+    /// GPU resource cache key for the mesh used by this item.
     public let mesh: RenderMeshResourceKey
+    /// Number of mesh vertices at snapshot time.
     public let vertexCount: Int
+    /// Number of mesh triangles at snapshot time.
     public let triangleCount: Int
+    /// Local-space mesh bounds when available.
     public let localBounds: AxisAlignedBoundingBox?
+    /// World-space mesh bounds when available.
     public let worldBounds: AxisAlignedBoundingBox?
+    /// Object-to-world transform matrix.
     public let worldMatrix: Matrix4x4
+    /// Normal transform matrix derived from ``worldMatrix``.
     public let normalMatrix: simd_float3x3
+    /// Stable traversal order for deterministic sorting and tie-breaking.
     public let traversalIndex: Int
+    /// Render layer this item belongs to.
     public let renderLayer: MeshRenderLayer
+    /// Value-type material snapshot consumed by the raster path.
     public let material: RasterMaterialSnapshot
 
+    /// Captures one live ``RenderItem`` into a worker-safe value.
     @MainActor
     public init(item: RenderItem) {
         self.objectID = RendererObjectID(node: item.node)
@@ -61,12 +77,18 @@ public struct RasterRenderItemSnapshot: Sendable {
 /// backdrop layers. This is intentionally separate from ``RenderMaterialSnapshot``, which is tuned
 /// for non-raster preview/RT paths and can use simpler fallbacks.
 public enum RasterMaterialSnapshot: Sendable, Equatable {
+    /// Snapshot of a ``BasicMaterial``.
     case basic(RenderBasicMaterialSnapshot)
+    /// Snapshot of a ``GridMaterial``.
     case grid(RenderGridMaterialSnapshot)
+    /// Snapshot of a ``TextureMaterial``.
     case texture(RenderTextureMaterialSnapshot)
+    /// Snapshot of a ``PortalBackdropMaterial``.
     case portalBackdrop(RasterPortalBackdropMaterialSnapshot)
+    /// Conservative fallback for unsupported or missing material types.
     case fallback(cullMode: MaterialCullMode)
 
+    /// Cull mode the raster pipeline should use for this material.
     public var cullMode: MaterialCullMode {
         switch self {
         case .basic(let material):
@@ -82,6 +104,7 @@ public enum RasterMaterialSnapshot: Sendable, Equatable {
         }
     }
 
+    /// Transmission value used by realtime transparent sorting and raster shading.
     public var rasterTransmission: Float {
         switch self {
         case .basic(let material):
@@ -95,6 +118,7 @@ public enum RasterMaterialSnapshot: Sendable, Equatable {
         }
     }
 
+    /// Captures supported runtime material types into raster-safe value data.
     public init(material: (any Material)?) {
         switch material {
         case let material as BasicMaterial:
@@ -115,13 +139,20 @@ public enum RasterMaterialSnapshot: Sendable, Equatable {
 
 /// Realtime raster value snapshot of ``PortalBackdropMaterial``.
 public struct RasterPortalBackdropMaterialSnapshot: Sendable, Equatable {
+    /// Ordered portal backdrop layers, capped to ``PortalBackdropMaterial/maximumLayerCount``.
     public let layers: [PortalBackdropLayer]
+    /// Projection mode used by backdrop sampling.
     public let projection: PortalBackdropProjection
+    /// Depth policy used when rendering the portal backdrop.
     public let depthBehavior: PortalBackdropDepthBehavior
+    /// Fallback colour used when no layer samples.
     public let fallbackColor: Vector3
+    /// Encoding of ``fallbackColor`` and layer colour interpretation.
     public let colorEncoding: ColorEncoding
+    /// Cull mode used for the portal surface.
     public let cullMode: MaterialCullMode
 
+    /// Captures a live portal backdrop material.
     public init(material: PortalBackdropMaterial) {
         self.layers = Array(material.layers.prefix(PortalBackdropMaterial.maximumLayerCount))
         self.projection = material.projection
@@ -131,6 +162,7 @@ public struct RasterPortalBackdropMaterialSnapshot: Sendable, Equatable {
         self.cullMode = material.cullMode
     }
 
+    /// Creates a portal backdrop snapshot directly from value data.
     public init(
         layers: [PortalBackdropLayer] = [],
         projection: PortalBackdropProjection = .cameraDirection,
@@ -154,19 +186,32 @@ public struct RasterPortalBackdropMaterialSnapshot: Sendable, Equatable {
 /// such as exposure, tone mapping, fog, shadow settings, post settings, or viewport grid state while
 /// encoding.
 public struct RenderFrameSettingsSnapshot: Sendable, Equatable {
+    /// Debug view mode to encode for this frame.
     public var debugViewMode: RendererDebugViewMode
+    /// Exposure multiplier applied during tone mapping.
     public var exposure: Float
+    /// Tone mapper selected for this frame.
     public var toneMappingMode: RendererToneMappingMode
+    /// Fog settings captured for this frame.
     public var fog: RendererFogSettings
+    /// Volumetric settings captured for this frame.
     public var volumetric: RendererVolumetricSettings
+    /// Colour grading settings captured for this frame.
     public var colorGrading: RendererColorGradeSettings
+    /// Ambient occlusion settings captured for this frame.
     public var ambientOcclusion: RendererAmbientOcclusionSettings
+    /// Shadow settings captured for this frame.
     public var shadowSettings: RendererShadowSettings
+    /// Optional viewport grid settings for editor/diagnostic rendering.
     public var viewportGrid: RendererViewportGridSettings?
+    /// Optional viewport overlay settings for editor chrome rendering.
     public var viewportOverlays: RendererViewportOverlaySettings?
+    /// Optional object outline settings for selection rendering.
     public var objectOutlines: RendererObjectOutlineSettings?
+    /// Whether the raster path should force wireframe rendering.
     public var isWireframeModeEnabled: Bool
 
+    /// Creates a sanitized settings snapshot for one frame.
     public init(
         debugViewMode: RendererDebugViewMode = .shaded,
         exposure: Float = 1,
@@ -202,12 +247,18 @@ public struct RenderFrameSettingsSnapshot: Sendable, Equatable {
 /// worker-facing frame input records only stable values needed for sizing transient resources and
 /// selecting pipelines.
 public struct RenderFrameTargetSnapshot: Sendable, Equatable {
+    /// Drawable width in pixels, clamped to at least one.
     public var width: Int
+    /// Drawable height in pixels, clamped to at least one.
     public var height: Int
+    /// MSAA sample count, clamped to at least one.
     public var sampleCount: Int
+    /// Raw ``MTLPixelFormat`` value for the colour target.
     public var colorPixelFormatRawValue: UInt
+    /// Raw ``MTLPixelFormat`` value for the depth/stencil target, when present.
     public var depthStencilPixelFormatRawValue: UInt?
 
+    /// Creates a render target snapshot from value-only target metadata.
     public init(
         width: Int = 1,
         height: Int = 1,
@@ -228,21 +279,36 @@ public struct RenderFrameTargetSnapshot: Sendable, Equatable {
 /// The main actor still owns scene traversal and snapshot creation. Render workers should consume
 /// this value instead of reading live scene graph, component, material, or editor objects directly.
 public struct RenderFrameSnapshot: Sendable {
+    /// Camera matrices and projection data captured for this frame.
     public let camera: RenderCameraSnapshot
+    /// Renderer settings captured for this frame.
     public let settings: RenderFrameSettingsSnapshot
+    /// Render target metadata captured for this frame.
     public let target: RenderFrameTargetSnapshot
+    /// Scene time value captured for this frame.
     public let time: Float
+    /// Visible main-pass items to render.
     public let visibleItems: [RasterRenderItemSnapshot]
+    /// Items that may cast shadows for this frame.
     public let shadowItems: [RasterRenderItemSnapshot]
+    /// Lights visible to the renderer for this frame.
     public let lights: [RenderLight]
+    /// Scene environment captured for this frame.
     public let environment: SceneEnvironment
+    /// Ambient light fallback captured for this frame.
     public let ambientLight: Vector3
+    /// Sanitized volumetric settings captured for this frame.
     public let volumetric: RendererVolumetricSettings
+    /// Number of scene nodes visited while collecting this frame.
     public let visitedNodeCount: Int
+    /// Number of meshes culled before snapshot creation.
     public let culledMeshCount: Int
+    /// Total scene vertex count reported by collection.
     public let sceneVertexCount: Int
+    /// Total scene triangle count reported by collection.
     public let sceneTriangleCount: Int
 
+    /// Captures one render submission into a worker-safe frame snapshot.
     @MainActor
     public init(
         submission: SceneRenderSubmission,
@@ -268,6 +334,7 @@ public struct RenderFrameSnapshot: Sendable {
         self.sceneTriangleCount = submission.sceneTriangleCount
     }
 
+    /// Collects a scene and captures the resulting worker-safe frame snapshot.
     @MainActor
     public static func make(
         scene: Scene,

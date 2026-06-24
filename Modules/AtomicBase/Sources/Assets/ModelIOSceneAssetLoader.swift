@@ -16,6 +16,7 @@ public enum ModelIOSceneAssetLoaderError: Error, Equatable, LocalizedError, Send
     case unsupportedGeometryType(path: String, meshName: String, geometryType: Int)
     case unsupportedIndexBitDepth(path: String, meshName: String, bitDepth: UInt)
 
+    /// Human-readable importer failure reason.
     public var errorDescription: String? {
         switch self {
         case .emptyAsset(let url):
@@ -47,14 +48,17 @@ public enum ModelIOSceneAssetLoaderError: Error, Equatable, LocalizedError, Send
 /// Coordinates are imported in the units returned by ModelIO; no implicit unit conversion is
 /// applied.
 public final class ModelIOSceneAssetLoader: AssetLoader {
+    /// Lowercased model file extensions accepted by this loader.
     public let supportedFileExtensions: Set<String>
 
+    /// Creates a ModelIO-backed scene asset loader.
     nonisolated public init(
         supportedFileExtensions: Set<String> = ["usdz", "usd", "usda", "usdc", "obj", "abc", "ply", "stl"]
     ) {
         self.supportedFileExtensions = supportedFileExtensions
     }
 
+    /// Loads a ModelIO-supported model file into immutable scene asset data.
     public func load(_ request: AssetLoadRequest, context: AssetLoadingContext) async throws -> LoadedAsset {
         try .scene(loadSceneAsset(at: request.url))
     }
@@ -484,14 +488,17 @@ public final class ModelIOSceneAssetLoader: AssetLoader {
 /// This is the value-first counterpart to ``ModelIOSceneAssetLoader``. It imports ModelIO-supported
 /// model files into immutable ``SceneBuildProduct`` data without touching renderer/editor state.
 public final class ModelIOSceneBuildProductLoader: SceneBuildProductLoader, @unchecked Sendable {
+    /// Lowercased model file extensions accepted by this loader.
     public let supportedFileExtensions: Set<String>
 
+    /// Creates a value-first ModelIO importer.
     public init(
         supportedFileExtensions: Set<String> = ["usdz", "usd", "usda", "usdc", "obj", "abc", "ply", "stl"]
     ) {
         self.supportedFileExtensions = supportedFileExtensions
     }
 
+    /// Imports one URL-backed ModelIO scene into a background-safe scene-build product.
     public func loadSceneBuildProduct(
         _ request: SceneBuildProductLoadRequest,
         reporter: SceneBuildProgressReporter

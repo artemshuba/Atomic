@@ -2,9 +2,12 @@ import Foundation
 
 /// A request to load an immutable scene-build product from a URL.
 public struct SceneBuildProductLoadRequest: Sendable, Hashable {
+    /// URL of the scene/model document to load.
     public var url: URL
+    /// Cache behavior for registry-backed loads.
     public var cachePolicy: AssetCachePolicy
 
+    /// Creates a load request for one URL-backed scene-build product.
     public init(
         url: URL,
         cachePolicy: AssetCachePolicy = .useCached
@@ -38,12 +41,15 @@ public protocol SceneBuildProductLoader: Sendable {
 }
 
 public extension SceneBuildProductLoader {
+    /// Default loader match policy: accepts a request when its extension is supported.
     func canLoad(_ request: SceneBuildProductLoadRequest) -> Bool {
         supportedFileExtensions.contains(request.fileExtension)
     }
 }
 
+/// Errors thrown by ``SceneBuildProductLoaderRegistry``.
 public enum SceneBuildProductLoaderRegistryError: Error, Equatable, Sendable {
+    /// No registered loader accepted the requested URL.
     case noLoader(URL)
 }
 
@@ -55,30 +61,37 @@ public actor SceneBuildProductLoaderRegistry {
     private var loaders: [any SceneBuildProductLoader]
     private var cachedProducts: [SceneBuildProductCacheKey: SceneBuildProduct] = [:]
 
+    /// Creates a registry with an optional ordered loader list.
     public init(loaders: [any SceneBuildProductLoader] = []) {
         self.loaders = loaders
     }
 
+    /// Number of loaders currently registered.
     public var loaderCount: Int {
         loaders.count
     }
 
+    /// Number of cached scene-build products currently retained by the registry.
     public var cachedProductCount: Int {
         cachedProducts.count
     }
 
+    /// Appends a loader to the registry's lookup order.
     public func register(_ loader: any SceneBuildProductLoader) {
         loaders.append(loader)
     }
 
+    /// Removes all cached scene-build products while preserving registered loaders.
     public func clearCache() {
         cachedProducts.removeAll()
     }
 
+    /// Returns the first registered loader that can handle `request`.
     public func loader(for request: SceneBuildProductLoadRequest) -> (any SceneBuildProductLoader)? {
         loaders.first { $0.canLoad(request) }
     }
 
+    /// Loads one product through the matching loader, returning a cached product when allowed.
     public func load(
         _ request: SceneBuildProductLoadRequest,
         reporter: SceneBuildProgressReporter
