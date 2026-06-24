@@ -56,8 +56,9 @@ public class Scene {
         contactEvents.append(event)
     }
 
-    /// Advances every node's components by `deltaTime` (called by the ``RenderLoop``).
-    func update(_ deltaTime: Float) {
+    /// Advances every node's components by `deltaTime` (called by the ``RenderLoop``). Public so hosts
+    /// and tests can drive a single fixed step headlessly.
+    public func update(_ deltaTime: Float) {
         contactEvents.removeAll(keepingCapacity: true)
         let context = SceneUpdateContext(
             deltaTime: deltaTime,
