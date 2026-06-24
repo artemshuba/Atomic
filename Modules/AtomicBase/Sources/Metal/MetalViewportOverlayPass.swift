@@ -203,7 +203,10 @@ final class MetalViewportOverlayPass: @unchecked Sendable {
         depthAlwaysReadOnlyState: MTLDepthStencilState?,
         encoder: MTLRenderCommandEncoder
     ) {
-        guard (!settings.icons.isEmpty || !settings.screenLines.isEmpty || !settings.projectedLines.isEmpty),
+        guard (!settings.icons.isEmpty
+            || !settings.screenLines.isEmpty
+            || !settings.projectedQuads.isEmpty
+            || !settings.projectedLines.isEmpty),
               drawableSize.width > 0,
               drawableSize.height > 0,
               let iconPipeline,
@@ -287,7 +290,12 @@ final class MetalViewportOverlayPass: @unchecked Sendable {
         drawableSize: CGSize
     ) -> (lineVertices: [GPUViewportIconVertex], instances: [RendererOverlayIconGlyph: [GPUViewportIconInstance]]) {
         var vertices: [GPUViewportIconVertex] = []
-        vertices.reserveCapacity(settings.screenLines.count * 6 + settings.projectedLines.count * 18 + 64)
+        vertices.reserveCapacity(
+            settings.projectedQuads.count * 6
+                + settings.screenLines.count * 6
+                + settings.projectedLines.count * 18
+                + 64
+        )
         var instances: [RendererOverlayIconGlyph: [GPUViewportIconInstance]] = [:]
 
         for icon in settings.icons {
@@ -322,6 +330,15 @@ final class MetalViewportOverlayPass: @unchecked Sendable {
                 to: SIMD2<Float>(line.end.x, line.end.y),
                 color: SIMD4<Float>(line.color.x, line.color.y, line.color.z, line.alpha),
                 thicknessInPixels: line.thicknessInPixels,
+                drawableSize: drawableSize,
+                vertices: &vertices
+            )
+        }
+
+        for quad in settings.projectedQuads {
+            appendProjectedQuad(
+                quad,
+                viewProjectionMatrix: viewProjectionMatrix,
                 drawableSize: drawableSize,
                 vertices: &vertices
             )
@@ -513,6 +530,46 @@ final class MetalViewportOverlayPass: @unchecked Sendable {
             start: start,
             end: end,
             endWasClipped: clipped.endWasClipped
+        )
+    }
+
+    private func appendProjectedQuad(
+        _ quad: RendererOverlayProjectedQuad,
+        viewProjectionMatrix: Matrix4x4,
+        drawableSize: CGSize,
+        vertices: inout [GPUViewportIconVertex]
+    ) {
+        guard let p0 = project(
+            worldPosition: quad.p0,
+            viewProjectionMatrix: viewProjectionMatrix,
+            drawableSize: drawableSize
+        ),
+        let p1 = project(
+            worldPosition: quad.p1,
+            viewProjectionMatrix: viewProjectionMatrix,
+            drawableSize: drawableSize
+        ),
+        let p2 = project(
+            worldPosition: quad.p2,
+            viewProjectionMatrix: viewProjectionMatrix,
+            drawableSize: drawableSize
+        ),
+        let p3 = project(
+            worldPosition: quad.p3,
+            viewProjectionMatrix: viewProjectionMatrix,
+            drawableSize: drawableSize
+        ) else {
+            return
+        }
+
+        appendQuad(
+            p0,
+            p1,
+            p2,
+            p3,
+            color: SIMD4<Float>(quad.color.x, quad.color.y, quad.color.z, quad.alpha),
+            drawableSize: drawableSize,
+            vertices: &vertices
         )
     }
 

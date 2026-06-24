@@ -586,15 +586,23 @@ public final class SceneRenderCollector {
             return
         }
 
-        collectedLightCandidates.sort { lhs, rhs in
-            if lhs.priority != rhs.priority {
-                return lhs.priority > rhs.priority
-            }
-            return lhs.traversalIndex < rhs.traversalIndex
-        }
+        // `nonisolated` comparator: a closure defined here would inherit this method's @MainActor
+        // isolation, and `Array.sort(by:)` (nonisolated, generic) would then run a Swift-concurrency
+        // executor check on *every* comparison — which dominated the sort over many lights. A reference
+        // to a nonisolated static function carries no isolation, so there is no per-comparison check.
+        collectedLightCandidates.sort(by: Self.lightCandidateHasHigherPriority)
         for candidate in collectedLightCandidates.prefix(maxLights) {
             submission.lights.append(candidate.light)
         }
+    }
+
+    /// Ordering for light selection: higher priority first, then earlier traversal index. `nonisolated`
+    /// so the sort comparator triggers no per-comparison actor-isolation check (see `selectCollectedLights`).
+    private nonisolated static func lightCandidateHasHigherPriority(_ lhs: LightCandidate, _ rhs: LightCandidate) -> Bool {
+        if lhs.priority != rhs.priority {
+            return lhs.priority > rhs.priority
+        }
+        return lhs.traversalIndex < rhs.traversalIndex
     }
 
     private func lightPriority(_ light: RenderLight, cameraPosition: Vector3) -> Float {

@@ -169,6 +169,16 @@ public extension Scene {
         return nodes
     }
 
+    /// Compatibility wrapper for callers that only need cooperative main-actor yielding.
+    @discardableResult
+    func addSceneAssetYielding(_ asset: SceneAsset, parent: Node? = nil, yieldEvery: Int = 64) async -> [Node] {
+        await addSceneAsset(
+            asset,
+            parent: parent,
+            commitOptions: SceneBuildCommitOptions(batchSize: yieldEvery)
+        )
+    }
+
     @discardableResult
     private func addSceneNode(_ asset: SceneNodeAsset, parent: Node?) -> Node {
         let node = addNode(
