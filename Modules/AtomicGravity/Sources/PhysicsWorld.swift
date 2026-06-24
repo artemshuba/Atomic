@@ -158,10 +158,13 @@ public final class PhysicsWorld {
 
         storeWarmStart(constraints)
 
-        // Positional correction is a separate geometric projection pass that re-derives penetration
-        // from the corrected transforms, so deep overlaps resolve over several capped steps.
+        // Positional correction reuses the contacts found above (pairing + normal fixed for the step)
+        // and only recomputes the current penetration from the corrected transforms — no re-detection
+        // — so deep overlaps still resolve over several capped passes, cheaply.
         for _ in 0..<settings.solverIterations {
-            correctPositions(dynamicBodies, staticColliders)
+            for constraint in constraints {
+                correctPosition(constraint)
+            }
         }
 
         updateSleepState(
@@ -260,8 +263,11 @@ public final class PhysicsWorld {
         }
 
         guard dynamicBodies.count > 1 else { return constraints }
+        // Broadphase: world AABBs computed once per body, so only overlapping pairs reach narrowphase.
+        let bounds = dynamicBodies.map { worldBounds($0) }
         for firstIndex in 0..<dynamicBodies.count {
             for secondIndex in (firstIndex + 1)..<dynamicBodies.count {
+                guard boundsOverlap(bounds[firstIndex], bounds[secondIndex]) else { continue }
                 if let constraint = makeDynamicConstraint(
                     dynamicBodies[firstIndex], dynamicBodies[secondIndex],
                     contactedBodies: &contactedBodies, stableRestingBodies: &stableRestingBodies
@@ -272,6 +278,34 @@ public final class PhysicsWorld {
         }
 
         return constraints
+    }
+
+    /// World-space axis-aligned bounds of a collider, for broadphase culling.
+    private func worldBounds(_ entry: DynamicBodyEntry) -> (min: Vector3, max: Vector3) {
+        let center = colliderWorldCenter(entry)
+        switch entry.collider.shape {
+        case let .sphere(radius):
+            let r = max(0, radius)
+            return (center - Vector3(r, r, r), center + Vector3(r, r, r))
+        case .box, .convexHull:
+            var minimum = center
+            var maximum = center
+            var seeded = false
+            for vertex in worldVertices(entry) {
+                if !seeded { minimum = vertex; maximum = vertex; seeded = true; continue }
+                minimum = Vector3(min(minimum.x, vertex.x), min(minimum.y, vertex.y), min(minimum.z, vertex.z))
+                maximum = Vector3(max(maximum.x, vertex.x), max(maximum.y, vertex.y), max(maximum.z, vertex.z))
+            }
+            return (minimum, maximum)
+        case .plane:
+            return (center, center)
+        }
+    }
+
+    private func boundsOverlap(_ a: (min: Vector3, max: Vector3), _ b: (min: Vector3, max: Vector3)) -> Bool {
+        a.min.x <= b.max.x && a.max.x >= b.min.x
+            && a.min.y <= b.max.y && a.max.y >= b.min.y
+            && a.min.z <= b.max.z && a.max.z >= b.min.z
     }
 
     private func makePlaneConstraint(
@@ -305,7 +339,7 @@ public final class PhysicsWorld {
             normal: normal, friction: material.friction,
             aInverseMass: inverseMassA, bInverseMass: 0,
             aInverseInertia: inverseInertiaA, bInverseInertia: zeroInertia,
-            points: points, eventOtherNode: staticNode,
+            points: points, separation: .plane(offset: offset), eventOtherNode: staticNode,
             eventPoint: contact.point, eventPenetration: contact.penetration
         )
     }
@@ -386,7 +420,7 @@ public final class PhysicsWorld {
             normal: normal, friction: material.friction,
             aInverseMass: inverseMassA, bInverseMass: 0,
             aInverseInertia: inverseInertiaA, bInverseInertia: zeroInertia,
-            points: points, eventOtherNode: staticCollider.node,
+            points: points, separation: .staticBoxTop(top: contact.point.y), eventOtherNode: staticCollider.node,
             eventPoint: contact.point, eventPenetration: contact.penetration
         )
     }
@@ -455,7 +489,7 @@ public final class PhysicsWorld {
             normal: normal, friction: material.friction,
             aInverseMass: inverseMassA, bInverseMass: inverseMassB,
             aInverseInertia: inverseInertiaA, bInverseInertia: inverseInertiaB,
-            points: points, eventOtherNode: b.node,
+            points: points, separation: .dynamicPair, eventOtherNode: b.node,
             eventPoint: average(contact.points), eventPenetration: contact.penetration
         )
     }
@@ -601,58 +635,75 @@ public final class PhysicsWorld {
         warmStartCache = cache
     }
 
-    private func correctPositions(
-        _ dynamicBodies: [DynamicBodyEntry],
-        _ staticColliders: [StaticColliderEntry]
-    ) {
-        for entry in dynamicBodies where isSolvable(entry) {
-            for staticCollider in staticColliders where !staticCollider.collider.isTrigger {
-                switch staticCollider.collider.shape {
-                case let .plane(normal, offset):
-                    correctPlanePosition(entry, normal: normal.normalized(), offset: offset)
-                case .box:
-                    correctStaticBoxPosition(entry, staticCollider)
-                case .sphere, .convexHull:
-                    break
-                }
-            }
-        }
+    /// One positional-correction pass for a single contact: recompute the current penetration along
+    /// the fixed normal and push the bodies apart, capped, weighted by inverse mass.
+    private func correctPosition(_ constraint: ContactConstraint) {
+        let inverseMassSum = constraint.aInverseMass + constraint.bInverseMass
+        guard inverseMassSum > 0 else { return }
 
-        guard dynamicBodies.count > 1 else { return }
-        for firstIndex in 0..<dynamicBodies.count {
-            for secondIndex in (firstIndex + 1)..<dynamicBodies.count {
-                correctDynamicPairPosition(dynamicBodies[firstIndex], dynamicBodies[secondIndex])
-            }
-        }
-    }
-
-    private func correctPlanePosition(_ entry: DynamicBodyEntry, normal: Vector3, offset: Float) {
-        guard normal.length() > 0, let contact = planeContact(for: entry, normal: normal, offset: offset) else { return }
-        entry.node.position = entry.node.position + normal * positionalCorrectionDepth(for: contact.penetration)
-    }
-
-    private func correctStaticBoxPosition(_ entry: DynamicBodyEntry, _ staticCollider: StaticColliderEntry) {
-        guard let contact = staticBoxContact(entry, staticCollider) else { return }
-        entry.node.position.y += positionalCorrectionDepth(for: contact.penetration)
-    }
-
-    private func correctDynamicPairPosition(_ a: DynamicBodyEntry, _ b: DynamicBodyEntry) {
-        guard !a.collider.isTrigger, !b.collider.isTrigger else { return }
-        let inverseMassA = inverseMass(for: a.body)
-        let inverseMassB = inverseMass(for: b.body)
-        let inverseMassSum = inverseMassA + inverseMassB
-        guard inverseMassSum > 0, let contact = dynamicPairContact(a, b) else { return }
-
-        let depth = positionalCorrectionDepth(for: contact.penetration)
+        let depth = positionalCorrectionDepth(for: currentPenetration(constraint))
         guard depth > 0 else { return }
 
-        // contact.normal points first(A)→second(B); separate them along it, weighted by inverse mass.
-        let correction = contact.normal * (depth / inverseMassSum)
-        if inverseMassA > 0 {
-            a.node.position = a.node.position - correction * inverseMassA
+        // `normal` points toward A (push-A-out): move A along it, B against it.
+        let correction = constraint.normal * (depth / inverseMassSum)
+        if constraint.aInverseMass > 0 {
+            constraint.a.node.position = constraint.a.node.position + correction * constraint.aInverseMass
         }
-        if inverseMassB > 0 {
-            b.node.position = b.node.position + correction * inverseMassB
+        if let b = constraint.b, constraint.bInverseMass > 0 {
+            b.node.position = b.node.position - correction * constraint.bInverseMass
+        }
+    }
+
+    /// Current penetration of a contact from the live transforms, without re-running detection.
+    private func currentPenetration(_ constraint: ContactConstraint) -> Float {
+        switch constraint.separation {
+        case let .plane(offset):
+            // Deepest vertex below the plane: penetration = offset − min(dot(vertex, normal)).
+            return offset - projectionInterval(constraint.a, along: constraint.normal).min
+        case let .staticBoxTop(top):
+            let bottom = colliderWorldCenter(constraint.a).y - halfExtents(for: constraint.a.collider.shape).y
+            return top - bottom
+        case .dynamicPair:
+            guard let b = constraint.b else { return 0 }
+            let firstToSecond = -constraint.normal
+            let aMax = projectionInterval(constraint.a, along: firstToSecond).max
+            let bMin = projectionInterval(b, along: firstToSecond).min
+            return aMax - bMin
+        }
+    }
+
+    /// Projection interval `[min, max]` of a collider onto `axis` from its live transform.
+    private func projectionInterval(_ entry: DynamicBodyEntry, along axis: Vector3) -> (min: Float, max: Float) {
+        let center = colliderWorldCenter(entry)
+        switch entry.collider.shape {
+        case let .sphere(radius):
+            let centerDistance = Vector3.dot(center, axis)
+            let safeRadius = max(0, radius)
+            return (centerDistance - safeRadius, centerDistance + safeRadius)
+        case .plane:
+            let centerDistance = Vector3.dot(center, axis)
+            return (centerDistance, centerDistance)
+        case .box, .convexHull:
+            var minimum = Float.greatestFiniteMagnitude
+            var maximum = -Float.greatestFiniteMagnitude
+            for vertex in worldVertices(entry) {
+                let distance = Vector3.dot(vertex, axis)
+                minimum = min(minimum, distance)
+                maximum = max(maximum, distance)
+            }
+            return minimum <= maximum ? (minimum, maximum) : (Vector3.dot(center, axis), Vector3.dot(center, axis))
+        }
+    }
+
+    /// World-space vertices of a box or convex-hull collider (empty for other shapes).
+    private func worldVertices(_ entry: DynamicBodyEntry) -> [Vector3] {
+        switch entry.collider.shape {
+        case .box:
+            return boxFrame(node: entry.node, collider: entry.collider)?.vertices ?? []
+        case let .convexHull(hull):
+            return convexFrame(node: entry.node, collider: entry.collider, hull: hull).vertices
+        case .sphere, .plane:
+            return []
         }
     }
 
@@ -1328,6 +1379,14 @@ private struct StaticColliderEntry {
 /// impulse pushes `a` out of the contact.
 @MainActor
 private struct ContactConstraint {
+    /// How to recompute the current penetration during positional correction, without re-running
+    /// collision detection — the contact pairing and normal are fixed for the step.
+    enum Separation {
+        case plane(offset: Float)
+        case staticBoxTop(top: Float)
+        case dynamicPair
+    }
+
     let a: DynamicBodyEntry
     let b: DynamicBodyEntry?
     let key: ContactKey
@@ -1338,6 +1397,7 @@ private struct ContactConstraint {
     let aInverseInertia: simd_float3x3
     let bInverseInertia: simd_float3x3
     var points: [ContactPointState]
+    let separation: Separation
     let eventOtherNode: Node?
     let eventPoint: Vector3
     let eventPenetration: Float
