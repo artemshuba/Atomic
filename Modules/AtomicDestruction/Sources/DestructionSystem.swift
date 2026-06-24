@@ -111,13 +111,28 @@ public final class DestructionSystem: SceneSystem {
             let direction = outward.length() > 1e-4 ? outward.normalized() : Vector3(0, 1, 0)
             body.applyImpulse(direction * (component.profile.explodeSpeed * mass))
             shard.addComponent(body)
-            shard.addComponent(ColliderComponent(shape: .convexHull(chunk.hull), material: physicsMaterial))
+            shard.addComponent(shardCollider(for: chunk, material: physicsMaterial, usesBox: component.profile.usesBoxColliders))
 
             parent.addChild(shard)
             liveShards.append(WeakShard(shard))
         }
 
         enforceShardBudget()
+    }
+
+    /// A shard's collider: its bounding box (cheap, stable for a debris pile) or, if requested, the
+    /// exact convex hull. The render mesh is always the detailed convex sliver either way.
+    private func shardCollider(for chunk: FractureChunk, material: PhysicsMaterial, usesBox: Bool) -> ColliderComponent {
+        guard usesBox, let first = chunk.hull.vertices.first else {
+            return ColliderComponent(shape: .convexHull(chunk.hull), material: material)
+        }
+        var low = first
+        var high = first
+        for vertex in chunk.hull.vertices {
+            low = Vector3(min(low.x, vertex.x), min(low.y, vertex.y), min(low.z, vertex.z))
+            high = Vector3(max(high.x, vertex.x), max(high.y, vertex.y), max(high.z, vertex.z))
+        }
+        return ColliderComponent(shape: .box(size: high - low), center: (high + low) * 0.5, material: material)
     }
 
     /// Drops dead references and despawns the oldest shards beyond ``maxLiveShards``.

@@ -105,9 +105,6 @@ final class DestructionTests: XCTestCase {
 
     @MainActor
     private func convexShards(in scene: Scene) -> [Node] {
-        scene.root.children.filter { node in
-            if case .convexHull = node.getComponent(ColliderComponent.self)?.shape { return true }
-            return false
-        }
+        scene.root.children.filter { $0.name.contains("Shard") }
     }
 }

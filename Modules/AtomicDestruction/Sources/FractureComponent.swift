@@ -19,6 +19,10 @@ public struct FractureProfile: Sendable {
     /// Stretch factor (>1) applied along a random axis before fracturing, so cells come out as thin
     /// slivers (glass) instead of equiaxed chunks (`1` = chunky/ceramic).
     public var seedAnisotropy: Float
+    /// Collision level-of-detail: when true, shards collide as their bounding box (cheap, stable) while
+    /// still rendering the detailed convex mesh. Convex-hull collision per shard is far costlier for a
+    /// debris pile, so this defaults on; set false only if exact shard collision shape matters.
+    public var usesBoxColliders: Bool
 
     public init(
         impactThreshold: Float,
@@ -28,7 +32,8 @@ public struct FractureProfile: Sendable {
         chunkFriction: Float,
         chunkRestitution: Float,
         explodeSpeed: Float,
-        seedAnisotropy: Float = 1
+        seedAnisotropy: Float = 1,
+        usesBoxColliders: Bool = true
     ) {
         self.impactThreshold = impactThreshold
         self.chunkCount = chunkCount
@@ -38,6 +43,7 @@ public struct FractureProfile: Sendable {
         self.chunkRestitution = chunkRestitution
         self.explodeSpeed = explodeSpeed
         self.seedAnisotropy = seedAnisotropy
+        self.usesBoxColliders = usesBoxColliders
     }
 
     /// Brittle glass: breaks on a light impact into many thin, low-bounce slivers.
