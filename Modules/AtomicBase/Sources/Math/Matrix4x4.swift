@@ -39,6 +39,7 @@ public struct Matrix4x4: Sendable {
         storage
     }
     
+    /// Creates a matrix from 16 row-major values.
     public init(_ m: [Float]) {
         precondition(m.count == 16)
         self.storage = simd_float4x4(rows: [
@@ -53,6 +54,7 @@ public struct Matrix4x4: Sendable {
         self.storage = storage
     }
 
+    /// Accesses a row-major element by flat index in `0..<16`.
     public subscript(index: Int) -> Float {
         get {
             precondition((0..<16).contains(index))
@@ -64,6 +66,7 @@ public struct Matrix4x4: Sendable {
         }
     }
 
+    /// Accesses a matrix element by row and column.
     public subscript(row: Int, column: Int) -> Float {
         get {
             precondition((0..<4).contains(row))
@@ -77,6 +80,7 @@ public struct Matrix4x4: Sendable {
         }
     }
     
+    /// Returns the identity matrix.
     public static func identity() -> Matrix4x4 {
         Matrix4x4([
             1,0,0,0,
@@ -86,6 +90,7 @@ public struct Matrix4x4: Sendable {
         ])
     }
     
+    /// Returns a translation matrix.
     public static func translation(_ t: Vector3) -> Matrix4x4 {
         var r = identity()
         r[3] = t.x
@@ -94,6 +99,7 @@ public struct Matrix4x4: Sendable {
         return r
     }
     
+    /// Returns a non-uniform scale matrix.
     public static func scale(_ s: Vector3) -> Matrix4x4 {
         Matrix4x4([
             s.x,0,0,0,
@@ -103,6 +109,7 @@ public struct Matrix4x4: Sendable {
         ])
     }
     
+    /// Returns a rotation matrix around the X axis.
     public static func rotationX(_ angle: Float) -> Matrix4x4 {
         let c = cos(angle)
         let s = sin(angle)
@@ -114,6 +121,7 @@ public struct Matrix4x4: Sendable {
         ])
     }
     
+    /// Returns a rotation matrix around the Y axis.
     public static func rotationY(_ angle: Float) -> Matrix4x4 {
         let c = cos(angle)
         let s = sin(angle)
@@ -125,6 +133,7 @@ public struct Matrix4x4: Sendable {
         ])
     }
     
+    /// Returns a rotation matrix around the Z axis.
     public static func rotationZ(_ angle: Float) -> Matrix4x4 {
         let c = cos(angle)
         let s = sin(angle)
@@ -136,6 +145,7 @@ public struct Matrix4x4: Sendable {
         ])
     }
     
+    /// Returns a right-handed perspective projection matrix.
     public static func perspective(fovY: Float, aspect: Float, near: Float, far: Float) -> Matrix4x4 {
         let f = 1 / tan(fovY * 0.5)
         return Matrix4x4([
@@ -146,6 +156,7 @@ public struct Matrix4x4: Sendable {
         ])
     }
     
+    /// Returns a view matrix looking from `eye` toward `target`.
     public static func lookAt(eye: Vector3, target: Vector3, up: Vector3) -> Matrix4x4 {
         let f = (target - eye).normalized()
         let s = Vector3.cross(f, up.normalized()).normalized()
@@ -158,15 +169,18 @@ public struct Matrix4x4: Sendable {
         ])
     }
     
+    /// Multiplies two matrices.
     public static func *(lhs: Matrix4x4, rhs: Matrix4x4) -> Matrix4x4 {
         Matrix4x4(storage: lhs.storage * rhs.storage)
     }
 
+    /// Transforms a column vector by a matrix.
     public static func *(lhs: Matrix4x4, rhs: Vector4) -> Vector4 {
         let result = lhs.storage * SIMD4<Float>(rhs.x, rhs.y, rhs.z, rhs.w)
         return Vector4(result.x, result.y, result.z, result.w)
     }
 
+    /// Matrix inverse.
     public var inverse: Matrix4x4 {
         Matrix4x4(storage: storage.inverse)
     }

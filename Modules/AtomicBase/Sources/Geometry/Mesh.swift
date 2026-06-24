@@ -31,6 +31,7 @@ public struct Mesh {
     /// `contentVersion` changes whenever vertices or indices are mutated in place.
     public private(set) var contentVersion: UInt64 = 0
 
+    /// Creates a mesh from vertices and optional `UInt32` indices.
     public init(id: UUID = UUID(), vertices: [Vertex], indices: [UInt32] = []) {
         self.id = id
         self.vertices = vertices

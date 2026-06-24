@@ -94,7 +94,9 @@ final class MetalHiZPyramidPass: @unchecked Sendable {
 
     /// Pixel data of one pyramid mip, for debug visualization / capture.
     public struct MipCapture {
+        /// Mip width in pixels.
         public let width: Int
+        /// Mip height in pixels.
         public let height: Int
         /// Row-major occluder depths (`.infinity`-free `r32Float`; `1.0` where nothing was rasterized).
         public let depths: [Float]

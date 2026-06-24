@@ -2,7 +2,9 @@ import Foundation
 
 /// A ray with an origin and a normalized direction, used for picking and ray/bounds tests.
 public struct Ray: Sendable {
+    /// Ray origin in world space.
     public var origin: Vector3
+    /// Normalized ray direction.
     public var direction: Vector3
 
     /// Creates a ray; `direction` is normalized on init.
@@ -14,9 +16,12 @@ public struct Ray: Sendable {
 
 /// An axis-aligned bounding box (AABB) defined by its `min` and `max` corners.
 public struct AxisAlignedBoundingBox: Sendable, Equatable {
+    /// Minimum corner.
     public var min: Vector3
+    /// Maximum corner.
     public var max: Vector3
 
+    /// Creates an axis-aligned bounding box from two corners.
     public init(min: Vector3, max: Vector3) {
         self.min = min
         self.max = max

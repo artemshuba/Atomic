@@ -5,19 +5,32 @@ import simd
 /// Unlike `SceneRenderSubmission`, it stores value snapshots instead of live `Node`/`Material`
 /// references, so progressive renderers can accumulate against a stable frame input.
 public struct SceneRenderSnapshot: Sendable {
+    /// Camera state captured for this snapshot.
     public let camera: RenderCameraSnapshot
+    /// All scene geometry items captured for diagnostics or full-scene acceleration structures.
     public let items: [RenderGeometrySnapshot]
+    /// Visible main-pass geometry items.
     public let visibleItems: [RenderGeometrySnapshot]
+    /// Geometry items eligible to cast shadows.
     public let shadowItems: [RenderGeometrySnapshot]
+    /// Lights captured for this snapshot.
     public let lights: [RenderLight]
+    /// Scene environment captured for this snapshot.
     public let environment: SceneEnvironment
+    /// Ambient light fallback captured for this snapshot.
     public let ambientLight: Vector3
+    /// Volumetric settings captured for this snapshot.
     public let volumetric: RendererVolumetricSettings
+    /// Number of nodes visited while collecting this snapshot.
     public let visitedNodeCount: Int
+    /// Number of meshes culled before snapshot creation.
     public let culledMeshCount: Int
+    /// Total scene vertex count.
     public let sceneVertexCount: Int
+    /// Total scene triangle count.
     public let sceneTriangleCount: Int
 
+    /// Captures one live render submission into non-raster value data.
     @MainActor
     public init(
         submission: SceneRenderSubmission,
@@ -38,6 +51,7 @@ public struct SceneRenderSnapshot: Sendable {
         self.sceneTriangleCount = submission.sceneTriangleCount
     }
 
+    /// Collects a scene and captures the resulting non-raster scene snapshot.
     @MainActor
     public static func make(
         scene: Scene,
@@ -56,19 +70,32 @@ public struct SceneRenderSnapshot: Sendable {
 /// A `Sendable` capture of the camera basis and matrices at snapshot time, so non-raster paths can
 /// generate rays without touching the live ``CameraComponent``/``Node``.
 public struct RenderCameraSnapshot: Sendable {
+    /// World-space camera position.
     public let position: Vector3
+    /// World-space forward basis vector.
     public let forward: Vector3
+    /// World-space right basis vector.
     public let right: Vector3
+    /// World-space up basis vector.
     public let up: Vector3
+    /// View matrix captured from the camera.
     public let viewMatrix: Matrix4x4
+    /// Projection matrix captured from the camera.
     public let projectionMatrix: Matrix4x4
+    /// Projection-view matrix captured for this camera.
     public let viewProjectionMatrix: Matrix4x4
+    /// Vertical field of view in radians.
     public let fieldOfViewYRadians: Float
+    /// Projection aspect ratio.
     public let aspectRatio: Float
+    /// Near clip distance.
     public let nearClip: Float
+    /// Far clip distance.
     public let farClip: Float
+    /// Principal point offset used by the projection.
     public let principalPointOffset: SIMD2<Float>
 
+    /// Captures one live camera component into value data.
     @MainActor
     public init(camera: CameraComponent) {
         let node = camera.node
@@ -90,20 +117,34 @@ public struct RenderCameraSnapshot: Sendable {
 /// A `Sendable` per-object capture (geometry, transforms, bounds, material) used to build
 /// acceleration structures and shade hits off the main actor.
 public struct RenderGeometrySnapshot: Sendable {
+    /// Stable renderer object identity.
     public let objectID: RendererObjectID
+    /// Node name captured for diagnostics.
     public let nodeName: String
+    /// Mesh identity.
     public let meshID: UUID
+    /// Mesh content version captured with the geometry.
     public let meshContentVersion: UInt64
+    /// Vertex data copied for non-raster acceleration/shading.
     public let vertices: [Vertex]
+    /// UInt32 triangle index data copied for non-raster acceleration/shading.
     public let indices: [UInt32]
+    /// Local-space mesh bounds when available.
     public let localBounds: AxisAlignedBoundingBox?
+    /// World-space mesh bounds when available.
     public let worldBounds: AxisAlignedBoundingBox?
+    /// Object-to-world transform matrix.
     public let worldMatrix: Matrix4x4
+    /// Normal transform matrix.
     public let normalMatrix: simd_float3x3
+    /// Stable traversal order for deterministic tie-breaking.
     public let traversalIndex: Int
+    /// Render layer this geometry belongs to.
     public let renderLayer: MeshRenderLayer
+    /// Value-type material snapshot for non-raster shading.
     public let material: RenderMaterialSnapshot
 
+    /// Captures one live render item, copying mesh geometry for non-raster use.
     @MainActor
     public init(item: RenderItem) {
         self.objectID = RendererObjectID(node: item.node)
@@ -130,11 +171,16 @@ public struct RenderGeometrySnapshot: Sendable {
 /// A `Sendable`, value-type snapshot of a material for non-raster paths — one case per concrete
 /// material kind, plus a ``fallback`` carrying just the cull mode for unknown materials.
 public enum RenderMaterialSnapshot: Sendable, Equatable {
+    /// Snapshot of a ``BasicMaterial``.
     case basic(RenderBasicMaterialSnapshot)
+    /// Snapshot of a ``GridMaterial``.
     case grid(RenderGridMaterialSnapshot)
+    /// Snapshot of a ``TextureMaterial``.
     case texture(RenderTextureMaterialSnapshot)
+    /// Conservative fallback for unsupported or missing material types.
     case fallback(cullMode: MaterialCullMode)
 
+    /// Cull mode the non-raster path should respect for this material.
     public var cullMode: MaterialCullMode {
         switch self {
         case .basic(let material):
@@ -148,6 +194,7 @@ public enum RenderMaterialSnapshot: Sendable, Equatable {
         }
     }
 
+    /// Captures supported runtime material types into non-raster value data.
     public init(material: (any Material)?) {
         switch material {
         case let material as BasicMaterial:
@@ -168,12 +215,18 @@ public enum RenderMaterialSnapshot: Sendable, Equatable {
 
 /// `Sendable` snapshot of a ``BasicMaterial`` (see that type for field meanings).
 public struct RenderBasicMaterialSnapshot: Sendable, Equatable {
+    /// Complete scalar surface parameter set.
     public let surface: SurfaceProperties
+    /// Whether the material emits and ignores lighting.
     public let isEmissive: Bool
+    /// Whether scene lights affect the material.
     public let lightingEnabled: Bool
+    /// Whether vertex colours modulate the material.
     public let usesVertexColor: Bool
+    /// Face culling mode.
     public let cullMode: MaterialCullMode
 
+    /// Captures a live basic material.
     public init(material: BasicMaterial) {
         self.init(
             surface: material.surface,
@@ -200,6 +253,7 @@ public struct RenderBasicMaterialSnapshot: Sendable, Equatable {
         )
     }
 
+    /// Creates a basic material snapshot directly from value data.
     public init(
         surface: SurfaceProperties,
         isEmissive: Bool = false,
@@ -217,11 +271,16 @@ public struct RenderBasicMaterialSnapshot: Sendable, Equatable {
 
 /// `Sendable` snapshot of a ``GridMaterial`` (see that type for field meanings).
 public struct RenderGridMaterialSnapshot: Sendable, Equatable {
+    /// Base surface parameters beneath the grid.
     public let surface: SurfaceProperties
+    /// Procedural grid settings.
     public let grid: MaterialGridSettings
+    /// Whether scene lights affect the material.
     public let lightingEnabled: Bool
+    /// Face culling mode.
     public let cullMode: MaterialCullMode
 
+    /// Captures a live grid material.
     public init(material: GridMaterial) {
         self.surface = material.surface
         self.grid = material.grid
@@ -232,22 +291,38 @@ public struct RenderGridMaterialSnapshot: Sendable, Equatable {
 
 /// `Sendable` snapshot of a ``TextureMaterial`` (see that type for field meanings).
 public struct RenderTextureMaterialSnapshot: Sendable, Equatable {
+    /// Complete scalar surface parameter set.
     public let surface: SurfaceProperties
+    /// Base-colour texture.
     public let diffuseTexture: TextureReference?
+    /// Specular texture.
     public let specularTexture: TextureReference?
+    /// Tangent-space normal texture.
     public let normalTexture: TextureReference?
+    /// Roughness texture.
     public let roughnessTexture: TextureReference?
+    /// Metallic texture.
     public let metallicTexture: TextureReference?
+    /// Ambient occlusion texture.
     public let ambientOcclusionTexture: TextureReference?
+    /// Packed occlusion/roughness/metallic texture.
     public let occlusionRoughnessMetallicTexture: TextureReference?
+    /// Emission texture.
     public let emissionTexture: TextureReference?
+    /// Height/displacement texture.
     public let displacementTexture: TextureReference?
+    /// UV transform applied to texture lookups.
     public let uvTransform: MaterialUVTransform
+    /// Scalar texture factors.
     public let textureFactors: MaterialTextureFactors
+    /// Whether scene lights affect the material.
     public let lightingEnabled: Bool
+    /// Whether vertex colours modulate the material.
     public let usesVertexColor: Bool
+    /// Face culling mode.
     public let cullMode: MaterialCullMode
 
+    /// Captures a live texture material.
     public init(material: TextureMaterial) {
         self.surface = material.surface
         self.diffuseTexture = material.diffuseTexture

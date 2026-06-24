@@ -133,6 +133,7 @@ public struct FirstHitPreviewRenderer: Sendable {
     /// progressive sample, and future material-PDF work should replace the approximation.
     public var reflectedSpecularIntensity: Float
 
+    /// Creates a first-hit preview renderer.
     public init(
         maximumDimension: Int = 320,
         directionalLightAngularRadiusRadians: Float = 0.035,

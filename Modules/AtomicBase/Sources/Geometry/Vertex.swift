@@ -9,13 +9,16 @@ import Foundation
 
 /// A single mesh vertex: object-space position, vertex color, normal, and texture coordinates.
 public struct Vertex: Sendable {
+    /// Object-space vertex position.
     public var position: Vector3
     /// Per-vertex color, used when a material enables vertex coloring.
     public var color: Vector3
+    /// Object-space vertex normal.
     public var normal: Vector3
     /// Texture coordinates.
     public var uv: Vector2
     
+    /// Creates a mesh vertex.
     public init(position: Vector3, color: Vector3, normal: Vector3 = Vector3(0, 1, 0), uv: Vector2 = Vector2(0, 0)) {
         self.position = position
         self.color = color

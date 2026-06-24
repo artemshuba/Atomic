@@ -55,6 +55,7 @@ public struct RendererFogSettings: Equatable, Sendable {
     /// fully dissolving into ``color``.
     public var maxOpacity: Float
 
+    /// Creates sanitized distance-fog settings.
     public init(
         isEnabled: Bool = false,
         color: Vector3 = Vector3(0.6, 0.62, 0.65),
@@ -69,6 +70,7 @@ public struct RendererFogSettings: Equatable, Sendable {
         self.maxOpacity = max(0, min(1, maxOpacity))
     }
 
+    /// Returns a sanitized copy of these settings.
     public func sanitized() -> RendererFogSettings {
         RendererFogSettings(
             isEnabled: isEnabled,
@@ -122,6 +124,7 @@ public struct RendererVolumetricSettings: Equatable, Sendable {
     /// Reference world-space height for ``heightFalloff``.
     public var height: Float
 
+    /// Creates sanitized volumetric media settings.
     public init(
         isEnabled: Bool = false,
         scattering: Float = 0.03,
@@ -146,6 +149,7 @@ public struct RendererVolumetricSettings: Equatable, Sendable {
         self.height = height
     }
 
+    /// Returns a sanitized copy of these settings.
     public func sanitized() -> RendererVolumetricSettings {
         RendererVolumetricSettings(
             isEnabled: isEnabled,
@@ -195,6 +199,7 @@ public struct RendererColorGradeSettings: Equatable, Sendable {
     /// Lift added to all channels after grading, raising the black floor. Clamped to `-1...1`.
     public var lift: Float
 
+    /// Creates sanitized colour-grading settings.
     public init(
         isEnabled: Bool = false,
         tint: Vector3 = Vector3(1, 1, 1),
@@ -209,6 +214,7 @@ public struct RendererColorGradeSettings: Equatable, Sendable {
         self.lift = max(-1, min(1, lift))
     }
 
+    /// Returns a sanitized copy of these settings.
     public func sanitized() -> RendererColorGradeSettings {
         RendererColorGradeSettings(
             isEnabled: isEnabled,
@@ -235,6 +241,7 @@ public struct RendererAmbientOcclusionSettings: Equatable, Sendable {
     /// non-negative; larger values reduce halos and false contact shadows.
     public var bias: Float
 
+    /// Creates sanitized ambient-occlusion settings.
     public init(
         isEnabled: Bool = false,
         intensity: Float = 0.35,
@@ -247,6 +254,7 @@ public struct RendererAmbientOcclusionSettings: Equatable, Sendable {
         self.bias = max(0, bias)
     }
 
+    /// Returns a sanitized copy of these settings.
     public func sanitized() -> RendererAmbientOcclusionSettings {
         RendererAmbientOcclusionSettings(
             isEnabled: isEnabled,
@@ -317,6 +325,7 @@ public enum RendererUpscalerMode: String, Codable, CaseIterable, Sendable, Equat
 
 /// Quality knobs for the realistic (path-traced) preview path. Values are clamped on init.
 public struct RendererPathTracerSettings: Equatable, Sendable {
+    /// Maximum number of material texture bindings accepted by the preview atlas.
     public static let maximumMaterialTextureBindings = 4096
 
     /// Blend amount for the normal/depth-aware resolve filter. `0` disables it, `1` keeps full filtering.
@@ -326,6 +335,7 @@ public struct RendererPathTracerSettings: Equatable, Sendable {
     /// Presentation upscaler for the realistic-preview result.
     public var upscalerMode: RendererUpscalerMode
 
+    /// Creates sanitized realistic-preview quality settings.
     public init(
         denoiseStrength: Float = 1,
         materialTextureBindingLimit: Int = RendererPathTracerSettings.maximumMaterialTextureBindings,
@@ -339,6 +349,7 @@ public struct RendererPathTracerSettings: Equatable, Sendable {
         self.upscalerMode = upscalerMode
     }
 
+    /// Returns a sanitized copy of these settings.
     public func sanitized() -> RendererPathTracerSettings {
         RendererPathTracerSettings(
             denoiseStrength: denoiseStrength,
@@ -350,9 +361,12 @@ public struct RendererPathTracerSettings: Equatable, Sendable {
 
 /// A bundle of the quality-related settings selected by a ``RendererQualityPreset``.
 public struct RendererQualitySettings: Equatable, Sendable {
+    /// Shadow settings supplied by the preset.
     public var shadowSettings: RendererShadowSettings
+    /// Realistic-preview/path-tracer settings supplied by the preset.
     public var pathTracerSettings: RendererPathTracerSettings
 
+    /// Creates a sanitized quality settings bundle.
     public init(
         shadowSettings: RendererShadowSettings,
         pathTracerSettings: RendererPathTracerSettings = RendererPathTracerSettings()
@@ -419,11 +433,15 @@ public enum RendererQualityPreset: String, CaseIterable, Sendable, Equatable {
 /// Shadow-mapping configuration shared by the directional (cascaded), spot, and point shadow
 /// passes. All values are clamped to safe ranges on init.
 public struct RendererShadowSettings: Equatable, Sendable {
+    /// Whether shadow mapping is enabled.
     public var isEnabled: Bool
     /// Directional cascade shadow-map resolution (per cascade slice).
     public var mapSize: Int
+    /// Constant depth bias used for shadow-map comparisons.
     public var bias: Float
+    /// Slope-scaled depth bias used for shadow-map rendering.
     public var slopeBias: Float
+    /// Shadow darkness multiplier in `0...1`.
     public var strength: Float
     /// PCF kernel radius in shadow-map texels — the softness of the penumbra. 0 is a hard
     /// edge; larger values spread the soft falloff. Sampled as a fixed-tap Poisson disk, so
@@ -445,6 +463,7 @@ public struct RendererShadowSettings: Equatable, Sendable {
     /// Hard cap on cascades — must match the array size in the shader's `FrameUniforms`.
     public static let maxCascades = 4
 
+    /// Creates sanitized shadow settings.
     public init(
         isEnabled: Bool = true,
         mapSize: Int = 2048,
@@ -467,6 +486,7 @@ public struct RendererShadowSettings: Equatable, Sendable {
         self.spotShadowMapSize = Self.clampedSpotMapSize(spotShadowMapSize)
     }
 
+    /// Returns a sanitized copy of these settings.
     public func sanitized() -> RendererShadowSettings {
         RendererShadowSettings(
             isEnabled: isEnabled,
@@ -512,24 +532,30 @@ public struct RendererShadowSettings: Equatable, Sendable {
 /// host surface what is actually casting shadows (type, resolution, caster count) and flag when more
 /// shadow-casting local lights were requested than the renderer's budget allows.
 public struct ShadowDiagnostics: Equatable, Sendable {
+    /// Whether shadow diagnostics are active for the current frame.
     public var isEnabled: Bool
     /// The directional sun has a shadow caster this frame (a directional light, shadows enabled).
     public var directionalShadowActive: Bool
+    /// Number of active directional cascades.
     public var directionalCascadeCount: Int
+    /// Directional cascade shadow-map resolution.
     public var directionalMapSize: Int
     /// Point lights actually given a cube-map slice this frame (≤ the renderer's point budget).
     public var pointShadowActiveCount: Int
     /// Point lights that asked to cast (`castsShadows`), before clamping to the budget.
     public var pointShadowRequestedCount: Int
+    /// Point light cube-map face resolution.
     public var pointShadowCubeSize: Int
     /// Spot lights actually given a map slice this frame (≤ the renderer's spot budget).
     public var spotShadowActiveCount: Int
     /// Spot lights that asked to cast (`castsShadows`), before clamping to the budget.
     public var spotShadowRequestedCount: Int
+    /// Spot light shadow-map resolution.
     public var spotShadowMapSize: Int
     /// Mesh items eligible to cast shadows (lit, non-emissive) submitted this frame.
     public var shadowCasterMeshCount: Int
 
+    /// Creates a shadow diagnostics snapshot.
     public init(isEnabled: Bool = false,
                 directionalShadowActive: Bool = false,
                 directionalCascadeCount: Int = 0,
@@ -571,26 +597,44 @@ public enum RendererViewportGridVisibility: Sendable, Equatable {
 /// Appearance of the renderer's editor ground/reference grid (lines, axes, fade, line widths).
 /// Values are sanitized on init. This is the renderer overlay grid, distinct from ``GridMaterial``.
 public struct RendererViewportGridSettings: Equatable, Sendable {
+    /// Whether the viewport grid is drawn.
     public var isEnabled: Bool
+    /// Visibility rule for cameras above/below the grid plane.
     public var visibility: RendererViewportGridVisibility
     /// World-space Y height of the grid plane.
     public var elevation: Float
+    /// Half-extent of the grid in world units.
     public var extent: Float
+    /// World-space distance between minor grid lines.
     public var spacing: Float
+    /// Number of minor intervals between major grid lines.
     public var majorLineEvery: Int
+    /// Minor grid line colour.
     public var minorColor: Vector3
+    /// Minor grid line alpha in `0...1`.
     public var minorAlpha: Float
+    /// Major grid line colour.
     public var majorColor: Vector3
+    /// Major grid line alpha in `0...1`.
     public var majorAlpha: Float
+    /// X-axis line colour.
     public var xAxisColor: Vector3
+    /// Z-axis line colour.
     public var zAxisColor: Vector3
+    /// Axis line alpha in `0...1`.
     public var axisAlpha: Float
+    /// Minor line width in pixels.
     public var minorLineWidthPixels: Float
+    /// Major line width in pixels.
     public var majorLineWidthPixels: Float
+    /// Axis line width in pixels.
     public var axisLineWidthPixels: Float
+    /// Fade start distance; zero disables fading unless ``fadeEndDistance`` is larger.
     public var fadeStartDistance: Float
+    /// Fade end distance; must be greater than ``fadeStartDistance`` to enable fading.
     public var fadeEndDistance: Float
 
+    /// Creates sanitized viewport grid settings.
     public init(
         isEnabled: Bool = true,
         visibility: RendererViewportGridVisibility = .twoSided,
@@ -645,17 +689,26 @@ public struct RendererViewportGridSettings: Equatable, Sendable {
 public struct RenderConfiguration {
     /// Background clear color, stored linear (decoded from `clearColorEncoding` on init).
     public var clearColor: MTLClearColor
+    /// Drawable colour pixel format.
     public var colorPixelFormat: MTLPixelFormat
+    /// Initial renderer mode.
     public var renderMode: RendererMode
+    /// Initial backend preference for path-traced/realistic preview output.
     public var pathTracerBackend: RayTracingBackend
     /// Longest-side cap for the interactive realistic preview. Hosts can raise it
     /// for sharper inspection without changing the final render contract.
     public var pathTracerMaximumDimension: Int
+    /// Initial realistic-preview/path-tracer quality settings.
     public var pathTracerSettings: RendererPathTracerSettings
+    /// Initial debug view mode.
     public var debugViewMode: RendererDebugViewMode
+    /// Optional initial quality preset.
     public var qualityPreset: RendererQualityPreset?
+    /// Initial exposure value.
     public var exposure: Float
+    /// Initial tone-mapping mode.
     public var toneMappingMode: RendererToneMappingMode
+    /// Initial shadow settings.
     public var shadowSettings: RendererShadowSettings
     /// Atmospheric distance fog applied in the forward pass. Default disabled.
     public var fog: RendererFogSettings
@@ -666,6 +719,7 @@ public struct RenderConfiguration {
     /// Live raster screen-space ambient occlusion. Default disabled.
     public var ambientOcclusion: RendererAmbientOcclusionSettings
 
+    /// Creates renderer configuration, decoding clear colour and applying preset overrides.
     public init(
         clearColor: MTLClearColor = MTLClearColor(red: 0.07, green: 0.07, blue: 0.09, alpha: 1),
         clearColorEncoding: ColorEncoding = .sRGB,
@@ -709,6 +763,7 @@ public struct RenderConfiguration {
 }
 
 public extension ColorEncoding {
+    /// Decodes an ``MTLClearColor`` from this encoding into linear colour space.
     func decodeToLinear(_ color: MTLClearColor) -> MTLClearColor {
         MTLClearColor(
             red: Double(decodeToLinear(Float(color.red))),
@@ -772,6 +827,7 @@ public struct RendererTransientMemoryStats: Equatable, Sendable {
             + pathTracerByteCount
     }
 
+    /// Creates a transient-memory breakdown.
     public init(
         shadowByteCount: Int = 0,
         selectionByteCount: Int = 0,
@@ -800,8 +856,11 @@ public struct RendererTransientMemoryStats: Equatable, Sendable {
 /// Per-frame renderer diagnostics: timing (CPU/GPU), scene/draw counts, cache hit/miss/memory, and
 /// realistic-preview state. Some memory fields are only populated when `collectsDetailedStats` is on.
 public struct RendererStats: Equatable, Sendable {
+    /// Monotonic renderer frame index.
     public var frameIndex: UInt64
+    /// Outcome of the most recent render tick.
     public var frameStatus: RendererFrameStatus
+    /// Whether the most recent tick produced and submitted a frame.
     public var didRenderFrame: Bool
     /// True when this frame's colour pipeline was orchestrated through the experimental render-graph
     /// backend (`Renderer.useRenderGraph`); false for the classic inline path. Diagnostics only.
@@ -809,10 +868,15 @@ public struct RendererStats: Equatable, Sendable {
     /// True when this frame built its forward per-tile light lists on the GPU
     /// (`Renderer.useGPULightTiling`); false for the CPU path. Diagnostics only.
     public var usedGPULightTiling = false
+    /// Completed-frame rate reported by the renderer.
     public var framesPerSecond: Double
+    /// CPU wall time for the current frame.
     public var cpuFrameTimeSeconds: Double
+    /// Rolling average CPU frame time.
     public var cpuAverageFrameTimeSeconds: Double
+    /// Rolling minimum CPU frame time.
     public var cpuMinimumFrameTimeSeconds: Double
+    /// Rolling maximum CPU frame time.
     public var cpuMaximumFrameTimeSeconds: Double
     /// CPU time spent waiting for the drawable and command-buffer setup in the current frame.
     public var cpuDrawableWaitTimeSeconds: Double
@@ -824,35 +888,57 @@ public struct RendererStats: Equatable, Sendable {
     /// Reported one frame late because completion is asynchronous; `0` until the
     /// first frame completes or when the backend cannot measure GPU time.
     public var gpuFrameTimeSeconds: Double
+    /// Number of scene nodes visited during scene collection.
     public var visitedNodeCount: Int
+    /// Number of draw calls submitted for the frame.
     public var drawCallCount: Int
+    /// Number of meshes culled before drawing.
     public var culledMeshCount: Int
+    /// Number of vertices submitted for drawing.
     public var drawnVertexCount: Int
+    /// Number of triangles submitted for drawing.
     public var drawnTriangleCount: Int
+    /// Total vertex count in the collected scene.
     public var sceneVertexCount: Int
+    /// Total triangle count in the collected scene.
     public var sceneTriangleCount: Int
     /// GPU Hi-Z depth-pyramid dimensions / mip count built this frame (`Renderer.buildsHiZPyramid`
     /// or `Renderer.usesHiZVisibilityCulling`); `0` when the pyramid was not built.
     public var hizPyramidWidth = 0
+    /// GPU Hi-Z depth-pyramid height built this frame.
     public var hizPyramidHeight = 0
+    /// GPU Hi-Z depth-pyramid mip count built this frame.
     public var hizPyramidMipCount = 0
     /// GPU visibility classification counts (one cycle late). `0` when the visibility pass did not run.
     public var hizVisibleCount = 0
+    /// GPU visibility occluded count from the previous completed classification.
     public var hizOccludedCount = 0
+    /// GPU visibility unknown/conservative-keep count from the previous completed classification.
     public var hizUnknownCount = 0
     /// Previous-frame Hi-Z draws skipped this frame. `0` when the culling gate is disabled, reset, or
     /// no previous occluded set is safe to consume.
     public var hizCulledDrawCount = 0
+    /// Mesh resource cache hits this frame.
     public var meshCacheHitCount: Int
+    /// Mesh resource cache misses this frame.
     public var meshCacheMissCount: Int
+    /// Mesh buffer uploads this frame.
     public var meshUploadCount: Int
+    /// Number of mesh buffers retained by the renderer cache.
     public var meshBufferCacheCount: Int
+    /// Bytes retained by mesh buffer cache.
     public var meshBufferMemoryByteCount: Int
+    /// Texture resource cache hits this frame.
     public var textureCacheHitCount: Int
+    /// Texture resource cache misses this frame.
     public var textureCacheMissCount: Int
+    /// Texture uploads this frame.
     public var textureUploadCount: Int
+    /// Texture resources pruned this frame.
     public var texturePruneCount: Int
+    /// Number of texture resources retained by renderer caches.
     public var textureResourceCacheCount: Int
+    /// Bytes retained by texture resource caches.
     public var textureResourceMemoryByteCount: Int
     /// Detailed transient render memory for the current frame.
     public var transientRenderMemory: RendererTransientMemoryStats
@@ -861,8 +947,11 @@ public struct RendererStats: Equatable, Sendable {
     /// Actual backend that produced the current realistic-preview frame.
     /// `.automatic` means no concrete preview backend produced a frame this tick.
     public var pathTracerResolvedBackend: RayTracingBackend
+    /// Width of the internal realistic-preview render target.
     public var pathTracerWidth: Int
+    /// Height of the internal realistic-preview render target.
     public var pathTracerHeight: Int
+    /// Accumulated realistic-preview sample count.
     public var pathTracerSampleCount: Int
     /// Upscaler requested by the host for realistic-preview presentation.
     public var pathTracerRequestedUpscaler: RendererUpscalerMode
@@ -880,12 +969,15 @@ public struct RendererStats: Equatable, Sendable {
     public var pathTracerAccelerationPrimitiveCount: Int
     /// Instance/geometry count represented by the realistic-preview acceleration data.
     public var pathTracerAccelerationInstanceCount: Int
+    /// Number of lights submitted to the renderer this frame.
     public var lightCount: Int
 
+    /// Total durable + transient resource memory represented by this stats snapshot.
     public var totalResourceMemoryByteCount: Int {
         meshBufferMemoryByteCount + textureResourceMemoryByteCount + transientRenderMemoryByteCount
     }
 
+    /// Creates a renderer stats snapshot.
     public init(
         frameIndex: UInt64 = 0,
         frameStatus: RendererFrameStatus = .idle,
@@ -986,10 +1078,14 @@ public struct RendererStats: Equatable, Sendable {
 /// Backend-neutral result of an offscreen still render. Pixels are tightly
 /// packed RGBA8, row-major, top row first; hosts encode their own image format.
 public struct RenderedImage: Sendable {
+    /// Image width in pixels.
     public let width: Int
+    /// Image height in pixels.
     public let height: Int
+    /// Tightly packed RGBA8 pixels, row-major, top row first.
     public let rgba8Pixels: [UInt8]
 
+    /// Creates a rendered-image value from tightly packed RGBA8 pixels.
     public init(width: Int, height: Int, rgba8Pixels: [UInt8]) {
         self.width = width
         self.height = height
@@ -1019,25 +1115,42 @@ public enum RendererEnvironmentIBLPreparationState: Sendable, Equatable {
 public protocol Renderer: AnyObject {
     /// The Metal device backing this renderer.
     var device: MTLDevice { get }
+    /// Whether realtime raster rendering should draw meshes in wireframe.
     var isWireframeModeEnabled: Bool { get set }
+    /// Current high-level renderer mode.
     var renderMode: RendererMode { get set }
+    /// Backend preference for path-traced/realistic preview output.
     var pathTracerBackend: RayTracingBackend { get set }
+    /// Longest-side cap for interactive path-traced/realistic preview output.
     var pathTracerMaximumDimension: Int { get set }
+    /// Quality settings for path-traced/realistic preview output.
     var pathTracerSettings: RendererPathTracerSettings { get set }
+    /// Current debug visualization mode.
     var debugViewMode: RendererDebugViewMode { get set }
     /// The selected quality tier, or `nil` for custom settings. Concrete renderers should apply
     /// the preset's complete ``RendererQualitySettings`` when this is assigned.
     var qualityPreset: RendererQualityPreset? { get set }
+    /// Exposure value used by post processing/tone mapping.
     var exposure: Float { get set }
+    /// Tone-mapping operator.
     var toneMappingMode: RendererToneMappingMode { get set }
+    /// Shadow-map settings.
     var shadowSettings: RendererShadowSettings { get set }
+    /// Volumetric media settings.
     var volumetric: RendererVolumetricSettings { get set }
+    /// Optional viewport grid overlay settings.
     var viewportGrid: RendererViewportGridSettings? { get set }
+    /// Optional viewport overlay/chrome settings.
     var viewportOverlays: RendererViewportOverlaySettings? { get set }
+    /// Optional object outline settings.
     var objectOutlines: RendererObjectOutlineSettings? { get set }
+    /// Active HDR environment texture.
     var environmentTexture: MTLTexture? { get set }
+    /// Cache directory for prepared environment IBL resources.
     var environmentCacheDirectory: URL? { get set }
+    /// Preparation state for environment IBL resources.
     var environmentIBLPreparationState: RendererEnvironmentIBLPreparationState { get }
+    /// Environment lighting intensity multiplier.
     var environmentIntensity: Float { get set }
     /// `true` while the renderer is preparing background resources whose completion should be
     /// picked up by another frame, even in on-demand hosts.
@@ -1116,11 +1229,13 @@ public protocol Renderer: AnyObject {
 }
 
 public extension Renderer {
+    /// Default completion render path for synchronous renderers.
     func render(scene: Scene, cameraOverride: Node?, completion: @MainActor @escaping () -> Void) {
         render(scene: scene, cameraOverride: cameraOverride)
         completion()
     }
 
+    /// Default offscreen image rendering is unsupported.
     func renderImage(scene: Scene, camera: Node, size: CGSize, supersampleFactor: Int) -> RenderedImage? {
         nil
     }
@@ -1176,107 +1291,131 @@ public extension Renderer {
 }
 
 public extension Renderer {
+    /// Default renderer mode for simple/stub renderers.
     var renderMode: RendererMode {
         get { .realtime }
         set {}
     }
 
+    /// Default path-tracing backend preference for simple/stub renderers.
     var pathTracerBackend: RayTracingBackend {
         get { .automatic }
         set {}
     }
 
+    /// Default realistic-preview size cap for simple/stub renderers.
     var pathTracerMaximumDimension: Int {
         get { 720 }
         set {}
     }
 
+    /// Default realistic-preview settings for simple/stub renderers.
     var pathTracerSettings: RendererPathTracerSettings {
         get { RendererPathTracerSettings() }
         set {}
     }
 
+    /// Default debug view for simple/stub renderers.
     var debugViewMode: RendererDebugViewMode {
         get { .shaded }
         set {}
     }
 
+    /// Default quality preset for simple/stub renderers.
     var qualityPreset: RendererQualityPreset? {
         get { nil }
         set {}
     }
 
+    /// Default exposure for simple/stub renderers.
     var exposure: Float {
         get { 0 }
         set {}
     }
 
+    /// Default tone mapper for simple/stub renderers.
     var toneMappingMode: RendererToneMappingMode {
         get { .none }
         set {}
     }
 
+    /// Default disabled shadow settings for simple/stub renderers.
     var shadowSettings: RendererShadowSettings {
         get { RendererShadowSettings(isEnabled: false) }
         set {}
     }
 
+    /// Default disabled volumetric settings for simple/stub renderers.
     var volumetric: RendererVolumetricSettings {
         get { RendererVolumetricSettings() }
         set {}
     }
 
+    /// Default viewport grid settings for simple/stub renderers.
     var viewportGrid: RendererViewportGridSettings? {
         get { nil }
         set {}
     }
 
+    /// Default viewport overlay settings for simple/stub renderers.
     var viewportOverlays: RendererViewportOverlaySettings? {
         get { nil }
         set {}
     }
 
+    /// Default object outline settings for simple/stub renderers.
     var objectOutlines: RendererObjectOutlineSettings? {
         get { nil }
         set {}
     }
 
+    /// Default environment texture storage for simple/stub renderers.
     var environmentTexture: MTLTexture? {
         get { nil }
         set {}
     }
 
+    /// Default environment cache directory storage for simple/stub renderers.
     var environmentCacheDirectory: URL? {
         get { nil }
         set {}
     }
 
+    /// Default environment IBL preparation state for simple/stub renderers.
     var environmentIBLPreparationState: RendererEnvironmentIBLPreparationState {
         environmentTexture == nil ? .none : .ready
     }
 
+    /// Default environment lighting intensity for simple/stub renderers.
     var environmentIntensity: Float {
         get { 1 }
         set {}
     }
 
+    /// Default pending-resource state for simple/stub renderers.
     var hasPendingRenderResources: Bool { false }
 
+    /// Default continuous-rendering keepalive state for simple/stub renderers.
     var wantsContinuousRendering: Bool { false }
 
+    /// Default detailed-stats toggle for simple/stub renderers.
     var collectsDetailedStats: Bool {
         get { false }
         set {}
     }
 
+    /// Default stats snapshot for simple/stub renderers.
     var stats: RendererStats { RendererStats() }
 
+    /// Default resource cache clear is a no-op.
     func clearResourceCache() {}
 
+    /// Default environment texture setter stores nothing for simple/stub renderers.
     func setEnvironmentTexture(_ texture: MTLTexture?, sourceURL: URL?) {
         environmentTexture = texture
     }
 
+    /// Default file-backed environment texture loader.
     func setEnvironmentTexture(from url: URL, cacheDirectory: URL? = nil) throws {
         if let cacheDirectory {
             environmentCacheDirectory = cacheDirectory
@@ -1285,6 +1424,7 @@ public extension Renderer {
         setEnvironmentTexture(texture, sourceURL: url)
     }
 
+    /// Default camera-override render path falls back to the scene's active camera.
     func render(scene: Scene, cameraOverride: Node?) {
         render(scene: scene)
     }

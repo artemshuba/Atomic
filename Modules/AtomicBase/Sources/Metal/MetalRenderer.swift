@@ -10,19 +10,29 @@ import MetalKit
 import OSLog
 import QuartzCore
 
+/// Errors thrown while creating or configuring the Metal renderer.
 public enum MetalRendererError: Error {
     case deviceInitFailed
     case functionNotFound(String)
 }
 
+/// Metal-backed implementation of ``Renderer``.
+///
+/// `MetalRenderer` owns the GPU device, render passes, resource caches, and realtime/still render
+/// entry points. Live view calls are main-actor isolated for AppKit/MetalKit compatibility; the
+/// completion-based realtime path may encode supported work on the render worker.
 @MainActor
 public final class MetalRenderer: @MainActor Renderer {
     private static let logger = AtomicLog.logger("MetalRenderer")
 
+    /// Whether main scene geometry should be rendered as wireframe.
     public var isWireframeModeEnabled = false
+    /// Active renderer mode for live frames.
     public var renderMode: RendererMode
+    /// Backend used by realistic/path-traced preview rendering.
     public var pathTracerBackend: RayTracingBackend
     private var pathTracerMaximumDimensionStorage: Int
+    /// Maximum output dimension used by progressive path-traced preview rendering.
     public var pathTracerMaximumDimension: Int {
         get { pathTracerMaximumDimensionStorage }
         set {
@@ -32,7 +42,9 @@ public final class MetalRenderer: @MainActor Renderer {
             pathTracerCoordinator.setMaximumDimension(sanitizedDimension)
         }
     }
+    /// Active debug visualization mode.
     public var debugViewMode: RendererDebugViewMode
+    /// Optional quality preset applied to path-tracer and shadow settings when assigned.
     public var qualityPreset: RendererQualityPreset? {
         didSet {
             guard let qualityPreset else { return }
@@ -41,13 +53,16 @@ public final class MetalRenderer: @MainActor Renderer {
             shadowSettings = settings.shadowSettings
         }
     }
+    /// Quality settings used by progressive path-traced preview rendering.
     public var pathTracerSettings: RendererPathTracerSettings {
         didSet {
             pathTracerSettings = pathTracerSettings.sanitized()
             pathTracerCoordinator.setQualitySettings(pathTracerSettings)
         }
     }
+    /// Exposure multiplier applied during tone mapping.
     public var exposure: Float
+    /// Tone mapping operator applied to rendered color.
     public var toneMappingMode: RendererToneMappingMode
     /// Atmospheric distance fog applied in the forward pass (also affects raster stills). Sanitized
     /// on assignment; default disabled.
@@ -67,8 +82,11 @@ public final class MetalRenderer: @MainActor Renderer {
     public var ambientOcclusion: RendererAmbientOcclusionSettings {
         didSet { ambientOcclusion = ambientOcclusion.sanitized() }
     }
+    /// Optional shader-generated viewport grid settings.
     public var viewportGrid: RendererViewportGridSettings?
+    /// Optional editor/helper overlay settings composited over the scene.
     public var viewportOverlays: RendererViewportOverlaySettings?
+    /// Optional selected-object outline settings.
     public var objectOutlines: RendererObjectOutlineSettings?
     /// Optional equirectangular HDR environment. When set, it replaces the procedural sky
     /// as the background (load via `TextureLoader.loadEquirectangularEnvironment`).
@@ -87,6 +105,7 @@ public final class MetalRenderer: @MainActor Renderer {
             environmentIBLPass.invalidatePreparedEnvironment()
         }
     }
+    /// Directory used to cache generated IBL textures for the current environment.
     public var environmentCacheDirectory: URL? {
         didSet {
             guard oldValue != environmentCacheDirectory, environmentTexture != nil else { return }
@@ -95,7 +114,9 @@ public final class MetalRenderer: @MainActor Renderer {
         }
     }
     public private(set) var environmentIBLPreparationState: RendererEnvironmentIBLPreparationState = .none
+    /// Intensity multiplier for environment lighting and background contribution.
     public var environmentIntensity: Float = 1.0
+    /// Shadow-map quality and enablement settings.
     public var shadowSettings: RendererShadowSettings {
         didSet {
             let previousMapSize = oldValue.mapSize
@@ -109,6 +130,7 @@ public final class MetalRenderer: @MainActor Renderer {
             }
         }
     }
+    /// Whether expensive per-frame memory/cache diagnostics are collected.
     public var collectsDetailedStats = false
     public private(set) var stats = RendererStats()
     /// Selects the realtime raster colour-pipeline backend (forward → transparent → post → editor
@@ -149,6 +171,7 @@ public final class MetalRenderer: @MainActor Renderer {
     /// false to disable. Validated visually identical with a large CPU saving on static many-light
     /// scenes. A moved light or caster invalidates the affected map and re-renders it.
     public var cacheStaticShadows = true
+    /// Whether asynchronous render resources are still being prepared.
     public var hasPendingRenderResources: Bool {
         renderMode == .pathTracer && pathTracerCoordinator.hasPendingRenderResources
     }
@@ -157,6 +180,7 @@ public final class MetalRenderer: @MainActor Renderer {
     /// after which on-demand hosts let the GPU idle on the converged image.
     static let pathTracerConvergenceSampleTarget = 256
 
+    /// Whether the renderer needs another frame even if the scene is otherwise unchanged.
     public var wantsContinuousRendering: Bool {
         if renderWorker.hasAsyncFrameInFlight {
             return true
@@ -183,6 +207,7 @@ public final class MetalRenderer: @MainActor Renderer {
         var cacheStaticShadows: Bool
     }
 
+    /// Metal device used by all renderer resources.
     public let device: MTLDevice
     private let queue:  MTLCommandQueue
     private let configuration: RenderConfiguration
@@ -242,6 +267,7 @@ public final class MetalRenderer: @MainActor Renderer {
     private let renderWorker: MetalRenderWorker
     private let frameResourcePreparer: MetalFrameResourcePreparer
     
+    /// Creates and configures a Metal renderer.
     public init(configuration: RenderConfiguration = RenderConfiguration()) throws {
         guard let device = MTLCreateSystemDefaultDevice(),
               let commandQueue = device.makeCommandQueue() else { throw MetalRendererError.deviceInitFailed }
@@ -302,6 +328,7 @@ public final class MetalRenderer: @MainActor Renderer {
         self.spatialUpscaler = MetalSpatialUpscaler(device: device)
     }
 
+    /// Sets the HDR/environment texture and optional source URL used for IBL cache identity.
     public func setEnvironmentTexture(_ texture: MTLTexture?, sourceURL: URL?) {
         let previousSourceURL = environmentSourceURL
         let previousSourceTextureIdentifier = environmentSourceTextureIdentifier
@@ -319,6 +346,7 @@ public final class MetalRenderer: @MainActor Renderer {
         }
     }
 
+    /// Attaches the renderer to an `MTKView` and configures view-dependent pipelines.
     public func attachTo(view: MTKView) throws {
         self.view = view
 
@@ -373,6 +401,7 @@ public final class MetalRenderer: @MainActor Renderer {
         view.clearColor = configuration.clearColor
     }
 
+    /// Notifies the renderer that the drawable size changed.
     public func updateDrawableSize(to size: CGSize) {
         selectionOutlinePass.updateDrawableSize(to: size)
         updateResolvedDepthTexture(to: size)
@@ -473,6 +502,7 @@ public final class MetalRenderer: @MainActor Renderer {
         return texture
     }
 
+    /// Clears cached GPU resources and resets transient render state.
     public func clearResourceCache() {
         resourceCache.clear()
         pathTracerCoordinator.reset()
@@ -639,14 +669,17 @@ public final class MetalRenderer: @MainActor Renderer {
         )
     }
 
+    /// Renders one synchronous live frame for `scene` using its active camera, if any.
     public func render(scene: Scene) {
         render(scene: scene, cameraOverride: nil)
     }
 
+    /// Renders one synchronous live frame for `scene` using an optional camera override.
     public func render(scene: Scene, cameraOverride: Node?) {
         renderFrame(scene: scene, cameraOverride: cameraOverride, allowsAsyncWorkerSubmission: false) {}
     }
 
+    /// Renders one live frame and calls `completion` after presentation work is queued.
     public func render(scene: Scene, cameraOverride: Node?, completion: @MainActor @escaping () -> Void) {
         renderFrame(scene: scene, cameraOverride: cameraOverride, allowsAsyncWorkerSubmission: true, completion: completion)
     }
@@ -1988,6 +2021,7 @@ public final class MetalRenderer: @MainActor Renderer {
         encoder.endEncoding()
     }
 
+    /// Renders a still image from `scene` using `cameraNode`.
     public func renderImage(scene: Scene, camera cameraNode: Node, size: CGSize, supersampleFactor: Int) -> RenderedImage? {
         if renderMode == .pathTracer {
             return renderPathTracerImage(

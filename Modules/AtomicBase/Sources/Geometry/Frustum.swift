@@ -3,6 +3,7 @@ import simd
 
 /// A view frustum derived from a view-projection matrix, used for culling axis-aligned bounds.
 public struct Frustum: Sendable {
+    /// View-projection matrix used to derive the frustum planes/tests.
     public var viewProjectionMatrix: Matrix4x4 {
         didSet { clipMatrix = viewProjectionMatrix.simdMatrix }
     }
@@ -13,6 +14,7 @@ public struct Frustum: Sendable {
     /// nested subscript) on every call. Kept in sync if `viewProjectionMatrix` is reassigned.
     private var clipMatrix: simd_float4x4
 
+    /// Creates a frustum from a view-projection matrix.
     public init(viewProjectionMatrix: Matrix4x4) {
         self.viewProjectionMatrix = viewProjectionMatrix
         self.clipMatrix = viewProjectionMatrix.simdMatrix

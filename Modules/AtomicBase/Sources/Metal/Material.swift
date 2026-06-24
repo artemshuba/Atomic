@@ -45,65 +45,90 @@ public enum ColorEncoding: String, Sendable, Hashable, Codable {
 public struct SurfaceProperties: Sendable, Equatable {
     /// Lower bound for roughness; avoids an infinitely sharp (and aliasing) specular highlight.
     public static let minimumRoughness: Float = 0.04
+    /// Upper bound used when converting legacy shininess values to roughness.
     public static let maximumShininess: Float = 512
 
+    /// Base albedo colour before texture modulation.
     public var baseColor: Vector3
+    /// Encoding of authored colour-like values stored in this surface.
     public var colorEncoding: ColorEncoding
+    /// Microfacet roughness in `minimumRoughness...1`.
     public var roughness: Float {
         didSet { roughness = Self.sanitizeRoughness(roughness) }
     }
+    /// Metallic factor in `0...1`.
     public var metallic: Float {
         didSet { metallic = Self.saturate(metallic) }
     }
+    /// Non-negative specular strength multiplier.
     public var specularStrength: Float {
         didSet { specularStrength = max(0, specularStrength) }
     }
+    /// Authored emission colour.
     public var emissionColor: Vector3
+    /// Non-negative emission intensity multiplier.
     public var emissionStrength: Float {
         didSet { emissionStrength = Self.nonNegative(emissionStrength) }
     }
+    /// Clearcoat layer amount in `0...1`.
     public var clearcoat: Float {
         didSet { clearcoat = Self.saturate(clearcoat) }
     }
+    /// Clearcoat roughness in `minimumRoughness...1`.
     public var clearcoatRoughness: Float {
         didSet { clearcoatRoughness = Self.sanitizeRoughness(clearcoatRoughness) }
     }
+    /// Sheen lobe amount in `0...1`.
     public var sheen: Float {
         didSet { sheen = Self.saturate(sheen) }
     }
+    /// Tint colour used by the sheen lobe.
     public var sheenTint: Vector3
+    /// Sheen roughness in `minimumRoughness...1`.
     public var sheenRoughness: Float {
         didSet { sheenRoughness = Self.sanitizeRoughness(sheenRoughness) }
     }
+    /// Anisotropy amount in `0...1`.
     public var anisotropy: Float {
         didSet { anisotropy = Self.saturate(anisotropy) }
     }
+    /// Anisotropy orientation in radians.
     public var anisotropyRotation: Float
+    /// Transmission amount in `0...1`.
     public var transmission: Float {
         didSet { transmission = Self.saturate(transmission) }
     }
+    /// Index of refraction, clamped to at least `1`.
     public var ior: Float {
         didSet { ior = max(1, ior) }
     }
+    /// Non-negative transmission thickness.
     public var thickness: Float {
         didSet { thickness = Self.nonNegative(thickness) }
     }
+    /// Beer-Lambert attenuation colour for transmitted light.
     public var attenuationColor: Vector3
+    /// Non-negative attenuation distance; `.infinity` disables distance falloff.
     public var attenuationDistance: Float {
         didSet { attenuationDistance = Self.nonNegative(attenuationDistance) }
     }
+    /// Subsurface scattering amount in `0...1`.
     public var subsurface: Float {
         didSet { subsurface = Self.saturate(subsurface) }
     }
+    /// Subsurface scattering colour.
     public var subsurfaceColor: Vector3
+    /// Non-negative approximate subsurface radius.
     public var subsurfaceRadius: Float {
         didSet { subsurfaceRadius = Self.nonNegative(subsurfaceRadius) }
     }
 
+    /// Legacy shininess view derived from ``roughness``.
     public var shininess: Float {
         Self.shininess(fromRoughness: roughness)
     }
 
+    /// Creates a surface from modern roughness-first material parameters.
     public init(
         baseColor: Vector3 = Vector3(1, 1, 1),
         colorEncoding: ColorEncoding = .sRGB,
@@ -152,6 +177,7 @@ public struct SurfaceProperties: Sendable, Equatable {
         self.subsurfaceRadius = Self.nonNegative(subsurfaceRadius)
     }
 
+    /// Creates a surface from legacy shininess-first material parameters.
     public init(
         color: Vector3 = Vector3(1, 1, 1),
         colorEncoding: ColorEncoding = .sRGB,
@@ -203,11 +229,13 @@ public struct SurfaceProperties: Sendable, Equatable {
         )
     }
 
+    /// Converts a legacy shininess value into roughness.
     public static func roughness(fromShininess shininess: Float) -> Float {
         let safeShininess = max(1, min(maximumShininess, shininess))
         return sanitizeRoughness(sqrt(2 / (safeShininess + 2)))
     }
 
+    /// Converts roughness into the legacy shininess scale.
     public static func shininess(fromRoughness roughness: Float) -> Float {
         let safeRoughness = sanitizeRoughness(roughness)
         return max(1, min(maximumShininess, (2 / (safeRoughness * safeRoughness)) - 2))
@@ -245,6 +273,7 @@ public protocol Material {
 }
 
 public extension Material {
+    /// Default material culling mode.
     var cullMode: MaterialCullMode { .back }
 }
 
@@ -266,6 +295,7 @@ extension Material {
 /// An untextured material: a solid base color shaded with the ``surface`` PBR parameters. The
 /// color/roughness/metallic/etc. accessors are conveniences that forward to ``surface``.
 public class BasicMaterial: Material {
+    /// Complete surface parameter set used by this material.
     public var surface: SurfaceProperties
     /// When `true`, the surface emits its own color and ignores scene lighting.
     public var isEmissive: Bool
@@ -273,123 +303,148 @@ public class BasicMaterial: Material {
     public var lightingEnabled: Bool
     /// When `true`, multiplies in the mesh's per-vertex colors.
     public var usesVertexColor: Bool
+    /// Face culling mode for this material.
     public var cullMode: MaterialCullMode
 
+    /// Convenience access to ``SurfaceProperties/baseColor``.
     public var color: Vector3 {
         get { surface.baseColor }
         set { surface.baseColor = newValue }
     }
 
+    /// Convenience access to ``SurfaceProperties/colorEncoding``.
     public var colorEncoding: ColorEncoding {
         get { surface.colorEncoding }
         set { surface.colorEncoding = newValue }
     }
 
+    /// Convenience access to ``SurfaceProperties/roughness``.
     public var roughness: Float {
         get { surface.roughness }
         set { surface.roughness = newValue }
     }
 
+    /// Convenience access to ``SurfaceProperties/metallic``.
     public var metallic: Float {
         get { surface.metallic }
         set { surface.metallic = newValue }
     }
 
+    /// Convenience access to ``SurfaceProperties/specularStrength``.
     public var specularStrength: Float {
         get { surface.specularStrength }
         set { surface.specularStrength = newValue }
     }
 
+    /// Convenience access to ``SurfaceProperties/emissionColor``.
     public var emissionColor: Vector3 {
         get { surface.emissionColor }
         set { surface.emissionColor = newValue }
     }
 
+    /// Convenience access to ``SurfaceProperties/emissionStrength``.
     public var emissionStrength: Float {
         get { surface.emissionStrength }
         set { surface.emissionStrength = newValue }
     }
 
+    /// Convenience access to ``SurfaceProperties/clearcoat``.
     public var clearcoat: Float {
         get { surface.clearcoat }
         set { surface.clearcoat = newValue }
     }
 
+    /// Convenience access to ``SurfaceProperties/clearcoatRoughness``.
     public var clearcoatRoughness: Float {
         get { surface.clearcoatRoughness }
         set { surface.clearcoatRoughness = newValue }
     }
 
+    /// Convenience access to ``SurfaceProperties/sheen``.
     public var sheen: Float {
         get { surface.sheen }
         set { surface.sheen = newValue }
     }
 
+    /// Convenience access to ``SurfaceProperties/sheenTint``.
     public var sheenTint: Vector3 {
         get { surface.sheenTint }
         set { surface.sheenTint = newValue }
     }
 
+    /// Convenience access to ``SurfaceProperties/sheenRoughness``.
     public var sheenRoughness: Float {
         get { surface.sheenRoughness }
         set { surface.sheenRoughness = newValue }
     }
 
+    /// Convenience access to ``SurfaceProperties/anisotropy``.
     public var anisotropy: Float {
         get { surface.anisotropy }
         set { surface.anisotropy = newValue }
     }
 
+    /// Convenience access to ``SurfaceProperties/anisotropyRotation``.
     public var anisotropyRotation: Float {
         get { surface.anisotropyRotation }
         set { surface.anisotropyRotation = newValue }
     }
 
+    /// Convenience access to ``SurfaceProperties/transmission``.
     public var transmission: Float {
         get { surface.transmission }
         set { surface.transmission = newValue }
     }
 
+    /// Convenience access to ``SurfaceProperties/ior``.
     public var ior: Float {
         get { surface.ior }
         set { surface.ior = newValue }
     }
 
+    /// Convenience access to ``SurfaceProperties/thickness``.
     public var thickness: Float {
         get { surface.thickness }
         set { surface.thickness = newValue }
     }
 
+    /// Convenience access to ``SurfaceProperties/attenuationColor``.
     public var attenuationColor: Vector3 {
         get { surface.attenuationColor }
         set { surface.attenuationColor = newValue }
     }
 
+    /// Convenience access to ``SurfaceProperties/attenuationDistance``.
     public var attenuationDistance: Float {
         get { surface.attenuationDistance }
         set { surface.attenuationDistance = newValue }
     }
 
+    /// Convenience access to ``SurfaceProperties/subsurface``.
     public var subsurface: Float {
         get { surface.subsurface }
         set { surface.subsurface = newValue }
     }
 
+    /// Convenience access to ``SurfaceProperties/subsurfaceColor``.
     public var subsurfaceColor: Vector3 {
         get { surface.subsurfaceColor }
         set { surface.subsurfaceColor = newValue }
     }
 
+    /// Convenience access to ``SurfaceProperties/subsurfaceRadius``.
     public var subsurfaceRadius: Float {
         get { surface.subsurfaceRadius }
         set { surface.subsurfaceRadius = newValue }
     }
 
+    /// Legacy shininess view that writes through to ``SurfaceProperties/roughness``.
     public var shininess: Float {
         get { surface.shininess }
         set { surface.roughness = SurfaceProperties.roughness(fromShininess: newValue) }
     }
 
+    /// Creates an untextured material from either scalar parameters or a complete surface override.
     public init(
         color: Vector3 = Vector3(1, 1, 1),
         colorEncoding: ColorEncoding = .sRGB,
@@ -458,23 +513,40 @@ public class BasicMaterial: Material {
 /// shader and writes the same depth as the base surface. Use it when the grid must be physically
 /// occluded by scene geometry and must not z-fight with a separate coplanar line mesh.
 public struct MaterialGridSettings: Sendable, Equatable {
+    /// Whether the grid overlay is evaluated by the material shader.
     public var isEnabled: Bool
+    /// World-space distance between minor grid lines.
     public var spacing: Float
+    /// Number of minor intervals between major grid lines.
     public var majorLineEvery: Int
+    /// Minor grid line colour.
     public var minorColor: Vector3
+    /// Minor grid line alpha in `0...1`.
     public var minorAlpha: Float
+    /// Major grid line colour.
     public var majorColor: Vector3
+    /// Major grid line alpha in `0...1`.
     public var majorAlpha: Float
+    /// X-axis line colour.
     public var xAxisColor: Vector3
+    /// Z-axis line colour.
     public var zAxisColor: Vector3
+    /// Axis line alpha in `0...1`.
     public var axisAlpha: Float
+    /// Minor line width in screen pixels.
     public var minorLineWidthPixels: Float
+    /// Major line width in screen pixels.
     public var majorLineWidthPixels: Float
+    /// Axis line width in screen pixels.
     public var axisLineWidthPixels: Float
+    /// Distance where grid fading starts; zero disables fading unless ``fadeEndDistance`` is larger.
     public var fadeStartDistance: Float
+    /// Distance where grid fading ends; must be greater than ``fadeStartDistance`` to enable fading.
     public var fadeEndDistance: Float
+    /// Encoding used by authored grid colours.
     public var colorEncoding: ColorEncoding
 
+    /// Creates sanitized material grid settings.
     public init(
         isEnabled: Bool = true,
         spacing: Float = 1,
@@ -525,36 +597,46 @@ public struct MaterialGridSettings: Sendable, Equatable {
 /// This is intended for editor/planner ground planes and other real scene surfaces that should
 /// own depth. Pure helper grids that should hover independently belong in renderer overlays.
 public class GridMaterial: Material {
+    /// Base surface parameters beneath the procedural grid.
     public var surface: SurfaceProperties
+    /// Procedural grid settings evaluated by the shader.
     public var grid: MaterialGridSettings
+    /// Whether scene lights affect the base surface.
     public var lightingEnabled: Bool
+    /// Face culling mode for this material.
     public var cullMode: MaterialCullMode
 
+    /// Convenience access to ``SurfaceProperties/baseColor``.
     public var color: Vector3 {
         get { surface.baseColor }
         set { surface.baseColor = newValue }
     }
 
+    /// Convenience access to ``SurfaceProperties/colorEncoding``.
     public var colorEncoding: ColorEncoding {
         get { surface.colorEncoding }
         set { surface.colorEncoding = newValue }
     }
 
+    /// Convenience access to ``SurfaceProperties/roughness``.
     public var roughness: Float {
         get { surface.roughness }
         set { surface.roughness = newValue }
     }
 
+    /// Convenience access to ``SurfaceProperties/metallic``.
     public var metallic: Float {
         get { surface.metallic }
         set { surface.metallic = newValue }
     }
 
+    /// Convenience access to ``SurfaceProperties/specularStrength``.
     public var specularStrength: Float {
         get { surface.specularStrength }
         set { surface.specularStrength = newValue }
     }
 
+    /// Creates a lit procedural grid material.
     public init(
         color: Vector3 = Vector3(1, 1, 1),
         colorEncoding: ColorEncoding = .sRGB,
@@ -622,6 +704,7 @@ public struct PortalBackdropLayer: Sendable, Equatable {
     /// Layer tiling and offset applied before animation.
     public var uvTransform: MaterialUVTransform
 
+    /// Creates one animated backdrop layer.
     public init(
         texture: TextureReference? = nil,
         scrollVelocity: Vector2 = .zero,
@@ -653,16 +736,20 @@ public class PortalBackdropMaterial: Material {
     public var layers: [PortalBackdropLayer] {
         didSet { layers = Self.sanitizeLayers(layers) }
     }
+    /// Projection mode used to derive backdrop coordinates.
     public var projection: PortalBackdropProjection
+    /// Depth behavior used by the portal surface.
     public var depthBehavior: PortalBackdropDepthBehavior
     /// Solid color used when a layer is missing and by preview backends without portal backdrop
     /// sampling. Authored in ``colorEncoding``.
     public var fallbackColor: Vector3
+    /// Encoding of ``fallbackColor``.
     public var colorEncoding: ColorEncoding
     /// Portal backdrops are two-sided by default because hosts often submit portal boundary faces whose
     /// winding is inherited from source geometry.
     public var cullMode: MaterialCullMode
 
+    /// Creates a portal backdrop material.
     public init(
         layers: [PortalBackdropLayer] = [],
         projection: PortalBackdropProjection = .cameraDirection,
@@ -689,6 +776,7 @@ public enum TextureAssetPixelFormat: String, Sendable, Hashable, Codable {
     /// Four 8-bit channels in RGBA byte order.
     case rgba8Unorm
 
+    /// Number of bytes required by one pixel in this CPU-side format.
     public var bytesPerPixel: Int {
         switch self {
         case .rgba8Unorm:
@@ -711,12 +799,18 @@ public struct TextureAsset: Sendable {
     /// - Important: Bump this value whenever `bytes` changes for the same `id`; generated texture
     ///   equality intentionally does not hash the full pixel payload.
     public var revision: UInt64
+    /// Texture width in pixels.
     public var width: Int
+    /// Texture height in pixels.
     public var height: Int
+    /// CPU-side pixel format.
     public var pixelFormat: TextureAssetPixelFormat
+    /// Number of source bytes per row.
     public var bytesPerRow: Int
+    /// Source pixel bytes.
     public var bytes: [UInt8]
 
+    /// Creates an in-memory texture asset.
     public init(
         id: UUID = UUID(),
         revision: UInt64 = 0,
@@ -735,6 +829,7 @@ public struct TextureAsset: Sendable {
         self.bytes = bytes
     }
 
+    /// Creates an RGBA8 texture asset.
     public static func rgba8Unorm(
         id: UUID = UUID(),
         revision: UInt64 = 0,
@@ -754,15 +849,18 @@ public struct TextureAsset: Sendable {
         )
     }
 
+    /// Minimum tightly packed row stride for the texture dimensions and format.
     public var minimumBytesPerRow: Int {
         max(0, width) * pixelFormat.bytesPerPixel
     }
 
+    /// Minimum byte count required by the current dimensions and row stride.
     public var requiredByteCount: Int {
         guard width > 0, height > 0, bytesPerRow >= minimumBytesPerRow else { return 0 }
         return bytesPerRow * height
     }
 
+    /// Whether the dimensions, stride, and byte buffer are internally consistent.
     public var hasValidStorage: Bool {
         width > 0
             && height > 0
@@ -796,6 +894,7 @@ public struct TextureAsset: Sendable {
 /// metallic, ambient occlusion, packed ORM, and displacement/height must use `.linear` so the
 /// renderer does not apply hardware sRGB decoding to non-color data.
 public struct TextureReference: Hashable, Sendable {
+    /// Underlying texture source kind.
     public enum Source: Sendable {
         /// Texture loaded from an image file URL.
         case file(URL)
@@ -803,9 +902,11 @@ public struct TextureReference: Hashable, Sendable {
         case generated(TextureAsset)
     }
 
+    /// Current source used to resolve texture data.
     public var source: Source {
         didSet { updateIdentity() }
     }
+    /// Encoding intent for this texture reference.
     public var colorEncoding: ColorEncoding {
         didSet { updateIdentity() }
     }
@@ -832,28 +933,33 @@ public struct TextureReference: Hashable, Sendable {
         }
     }
 
+    /// File URL when this reference is file-backed.
     public var fileURL: URL? {
         guard case .file(let url) = source else { return nil }
         return url
     }
 
+    /// Texture asset when this reference is generated in memory.
     public var textureAsset: TextureAsset? {
         guard case .generated(let asset) = source else { return nil }
         return asset
     }
 
+    /// Creates a file-backed texture reference.
     public init(url: URL, colorEncoding: ColorEncoding = .sRGB) {
         self.source = .file(url)
         self.colorEncoding = colorEncoding
         updateIdentity()
     }
 
+    /// Creates a texture reference from an explicit source.
     public init(source: Source, colorEncoding: ColorEncoding = .sRGB) {
         self.source = source
         self.colorEncoding = colorEncoding
         updateIdentity()
     }
 
+    /// Creates a file-backed texture reference.
     public static func file(_ url: URL, colorEncoding: ColorEncoding = .sRGB) -> TextureReference {
         TextureReference(url: url, colorEncoding: colorEncoding)
     }
@@ -868,12 +974,14 @@ public struct TextureReference: Hashable, Sendable {
         TextureReference(source: .generated(asset), colorEncoding: colorEncoding)
     }
 
+    /// Compares references by their precomputed source identity and encoding.
     public static func == (lhs: TextureReference, rhs: TextureReference) -> Bool {
         lhs.cachedHash == rhs.cachedHash
             && lhs.colorEncoding == rhs.colorEncoding
             && lhs.comparisonKey == rhs.comparisonKey
     }
 
+    /// Hashes the precomputed source identity.
     public func hash(into hasher: inout Hasher) {
         hasher.combine(cachedHash)
     }
@@ -901,9 +1009,12 @@ public struct TextureReference: Hashable, Sendable {
 
 /// A per-material UV remap applied to texture lookups: `uv * scale + offset` (tiling and offset).
 public struct MaterialUVTransform: Sendable, Equatable {
+    /// UV offset applied after scale.
     public var offset: Vector2
+    /// UV scale/tiling factor.
     public var scale: Vector2
 
+    /// Creates a UV transform.
     public init(
         offset: Vector2 = .zero,
         scale: Vector2 = Vector2(1, 1)
@@ -916,12 +1027,15 @@ public struct MaterialUVTransform: Sendable, Equatable {
 /// Scalar multipliers applied on top of a ``TextureMaterial``'s sampled data maps (roughness,
 /// metallic, AO), plus the shader-only displacement height scale.
 public struct MaterialTextureFactors: Sendable, Equatable {
+    /// Scalar multiplier for sampled or authored roughness.
     public var roughness: Float {
         didSet { roughness = max(0, roughness) }
     }
+    /// Scalar multiplier for sampled or authored metallic.
     public var metallic: Float {
         didSet { metallic = max(0, metallic) }
     }
+    /// Scalar multiplier for ambient occlusion contribution.
     public var ambientOcclusionStrength: Float {
         didSet { ambientOcclusionStrength = max(0, min(1, ambientOcclusionStrength)) }
     }
@@ -933,6 +1047,7 @@ public struct MaterialTextureFactors: Sendable, Equatable {
         didSet { displacementScale = max(0, displacementScale) }
     }
 
+    /// Creates sanitized texture-factor settings.
     public init(
         roughness: Float = 1,
         metallic: Float = 1,
@@ -1246,12 +1361,19 @@ struct MaterialUniforms {
 /// corresponding ``surface``/``textureFactors`` scalar. Each map's ``TextureReference`` carries
 /// its color-space intent (sRGB for diffuse, linear for data/emission maps).
 public class TextureMaterial: Material {
+    /// Complete scalar surface parameter set used by this material.
     public var surface: SurfaceProperties
+    /// Base-colour texture, normally sRGB encoded.
     public var diffuseTexture: TextureReference?
+    /// Specular texture, normally linear encoded.
     public var specularTexture: TextureReference?
+    /// Tangent-space normal map, linear encoded.
     public var normalTexture: TextureReference?
+    /// Roughness map, linear encoded.
     public var roughnessTexture: TextureReference?
+    /// Metallic map, linear encoded.
     public var metallicTexture: TextureReference?
+    /// Ambient occlusion map, linear encoded.
     public var ambientOcclusionTexture: TextureReference?
     /// Packed occlusion/roughness/metallic map (R=AO, G=roughness, B=metallic).
     public var occlusionRoughnessMetallicTexture: TextureReference?
@@ -1259,130 +1381,158 @@ public class TextureMaterial: Material {
     /// `emissionTexture.rgb * surface.emissionColor * surface.emissionStrength`; when nil, the
     /// multiplier is white and existing uniform emission behavior is preserved.
     public var emissionTexture: TextureReference?
+    /// Height/displacement map used by shader-only parallax/bump effects.
     public var displacementTexture: TextureReference?
     /// Tiling/offset applied to all texture lookups.
     public var uvTransform: MaterialUVTransform
     /// Scalar multipliers over the sampled data maps (and displacement height).
     public var textureFactors: MaterialTextureFactors
+    /// Whether scene lights affect this material.
     public var lightingEnabled: Bool
+    /// Whether vertex colours modulate the material.
     public var usesVertexColor: Bool
+    /// Face culling mode for this material.
     public var cullMode: MaterialCullMode
 
+    /// Convenience access to ``SurfaceProperties/baseColor``.
     public var color: Vector3 {
         get { surface.baseColor }
         set { surface.baseColor = newValue }
     }
 
+    /// Convenience access to ``SurfaceProperties/colorEncoding``.
     public var colorEncoding: ColorEncoding {
         get { surface.colorEncoding }
         set { surface.colorEncoding = newValue }
     }
 
+    /// Convenience access to ``SurfaceProperties/roughness``.
     public var roughness: Float {
         get { surface.roughness }
         set { surface.roughness = newValue }
     }
 
+    /// Convenience access to ``SurfaceProperties/metallic``.
     public var metallic: Float {
         get { surface.metallic }
         set { surface.metallic = newValue }
     }
 
+    /// Convenience access to ``SurfaceProperties/specularStrength``.
     public var specularStrength: Float {
         get { surface.specularStrength }
         set { surface.specularStrength = newValue }
     }
 
+    /// Convenience access to ``SurfaceProperties/emissionColor``.
     public var emissionColor: Vector3 {
         get { surface.emissionColor }
         set { surface.emissionColor = newValue }
     }
 
+    /// Convenience access to ``SurfaceProperties/emissionStrength``.
     public var emissionStrength: Float {
         get { surface.emissionStrength }
         set { surface.emissionStrength = newValue }
     }
 
+    /// Convenience access to ``SurfaceProperties/clearcoat``.
     public var clearcoat: Float {
         get { surface.clearcoat }
         set { surface.clearcoat = newValue }
     }
 
+    /// Convenience access to ``SurfaceProperties/clearcoatRoughness``.
     public var clearcoatRoughness: Float {
         get { surface.clearcoatRoughness }
         set { surface.clearcoatRoughness = newValue }
     }
 
+    /// Convenience access to ``SurfaceProperties/sheen``.
     public var sheen: Float {
         get { surface.sheen }
         set { surface.sheen = newValue }
     }
 
+    /// Convenience access to ``SurfaceProperties/sheenTint``.
     public var sheenTint: Vector3 {
         get { surface.sheenTint }
         set { surface.sheenTint = newValue }
     }
 
+    /// Convenience access to ``SurfaceProperties/sheenRoughness``.
     public var sheenRoughness: Float {
         get { surface.sheenRoughness }
         set { surface.sheenRoughness = newValue }
     }
 
+    /// Convenience access to ``SurfaceProperties/anisotropy``.
     public var anisotropy: Float {
         get { surface.anisotropy }
         set { surface.anisotropy = newValue }
     }
 
+    /// Convenience access to ``SurfaceProperties/anisotropyRotation``.
     public var anisotropyRotation: Float {
         get { surface.anisotropyRotation }
         set { surface.anisotropyRotation = newValue }
     }
 
+    /// Convenience access to ``SurfaceProperties/transmission``.
     public var transmission: Float {
         get { surface.transmission }
         set { surface.transmission = newValue }
     }
 
+    /// Convenience access to ``SurfaceProperties/ior``.
     public var ior: Float {
         get { surface.ior }
         set { surface.ior = newValue }
     }
 
+    /// Convenience access to ``SurfaceProperties/thickness``.
     public var thickness: Float {
         get { surface.thickness }
         set { surface.thickness = newValue }
     }
 
+    /// Convenience access to ``SurfaceProperties/attenuationColor``.
     public var attenuationColor: Vector3 {
         get { surface.attenuationColor }
         set { surface.attenuationColor = newValue }
     }
 
+    /// Convenience access to ``SurfaceProperties/attenuationDistance``.
     public var attenuationDistance: Float {
         get { surface.attenuationDistance }
         set { surface.attenuationDistance = newValue }
     }
 
+    /// Convenience access to ``SurfaceProperties/subsurface``.
     public var subsurface: Float {
         get { surface.subsurface }
         set { surface.subsurface = newValue }
     }
 
+    /// Convenience access to ``SurfaceProperties/subsurfaceColor``.
     public var subsurfaceColor: Vector3 {
         get { surface.subsurfaceColor }
         set { surface.subsurfaceColor = newValue }
     }
 
+    /// Convenience access to ``SurfaceProperties/subsurfaceRadius``.
     public var subsurfaceRadius: Float {
         get { surface.subsurfaceRadius }
         set { surface.subsurfaceRadius = newValue }
     }
 
+    /// Legacy shininess view that writes through to ``SurfaceProperties/roughness``.
     public var shininess: Float {
         get { surface.shininess }
         set { surface.roughness = SurfaceProperties.roughness(fromShininess: newValue) }
     }
 
+    /// Creates a textured material from texture references and scalar PBR parameters.
     public init(
         color: Vector3 = Vector3(1, 1, 1),
         colorEncoding: ColorEncoding = .sRGB,

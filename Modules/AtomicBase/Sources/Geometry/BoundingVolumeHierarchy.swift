@@ -21,7 +21,9 @@ public struct BoundingVolumeHierarchy {
     /// Caller entry indices, reordered so each leaf owns a contiguous range.
     public private(set) var orderedEntries: [Int] = []
 
+    /// Whether the hierarchy contains no nodes.
     public var isEmpty: Bool { nodes.isEmpty }
+    /// Number of flattened nodes in the hierarchy.
     public var nodeCount: Int { nodes.count }
 
     private struct BuildEntry {

@@ -31,6 +31,7 @@ public protocol ComponentDetachable: Component {
 }
 
 extension Component {
+    /// Default no-op fixed-step update.
     public func update(deltaTime: Float) {}
 }
 
@@ -45,6 +46,7 @@ public enum MeshRenderLayer: Int, Sendable, Equatable {
 
 /// Makes a node renderable: it pairs a ``Mesh`` with an optional ``Material`` and drawing options.
 public class MeshComponent: Component {
+    /// Node this component is attached to.
     public weak var node: Node?
     /// Geometry to render. Assigning a new mesh invalidates the cached world bounds.
     public var mesh: Mesh {
@@ -123,36 +125,43 @@ public class MeshComponent: Component {
 /// Makes a node a camera. The owning node's transform provides the view; ``projection`` provides
 /// the lens (FOV, clip planes, aspect, optical-center offset).
 public class CameraComponent: Component {
+    /// Node this component is attached to.
     public weak var node: Node?
 
     /// The projection (lens) parameters and resulting projection matrix.
     public var projection = CameraProjection()
 
+    /// Vertical field of view in degrees.
     public var fieldOfViewYDegrees: Float {
         get { projection.fieldOfViewYDegrees }
         set { projection.fieldOfViewYDegrees = newValue }
     }
 
+    /// Vertical field of view in radians.
     public var fieldOfViewYRadians: Float {
         get { projection.fieldOfViewYRadians }
         set { projection.fieldOfViewYRadians = newValue }
     }
 
+    /// Backward-compatible degree-based field-of-view alias.
     public var fov: Float {
         get { fieldOfViewYDegrees }
         set { fieldOfViewYDegrees = newValue }
     }
 
+    /// Near clipping plane distance.
     public var near: Float {
         get { projection.nearClip }
         set { projection.nearClip = newValue }
     }
 
+    /// Far clipping plane distance.
     public var far: Float {
         get { projection.farClip }
         set { projection.farClip = newValue }
     }
 
+    /// Projection aspect ratio (`width / height`).
     public var aspect: Float {
         get { projection.aspectRatio }
         set { projection.aspectRatio = newValue }
@@ -176,6 +185,7 @@ public class CameraComponent: Component {
         return node.worldMatrix.inverse
     }
     
+    /// Creates a camera component with perspective projection settings.
     public init(
         fieldOfViewYDegrees: Float = CameraProjection.defaultFieldOfViewYDegrees,
         near: Float = CameraProjection.defaultNearClip,
@@ -190,6 +200,7 @@ public class CameraComponent: Component {
         )
     }
 
+    /// Creates a camera component using the legacy `fov` parameter name.
     public convenience init(
         fov: Float,
         near: Float = CameraProjection.defaultNearClip,

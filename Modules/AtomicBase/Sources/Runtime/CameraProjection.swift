@@ -3,23 +3,31 @@ import Foundation
 /// Perspective projection parameters (vertical FOV, aspect, near/far clip, optical-center offset)
 /// and the ``matrix`` they produce. All inputs are sanitized to stay finite and valid.
 public struct CameraProjection: Equatable {
+    /// Default vertical field of view in degrees.
     public static let defaultFieldOfViewYDegrees: Float = 65.0
+    /// Default near clipping plane distance.
     public static let defaultNearClip: Float = 0.1
+    /// Default far clipping plane distance.
     public static let defaultFarClip: Float = 1000.0
+    /// Default projection aspect ratio.
     public static let defaultAspectRatio: Float = 1.0
 
+    /// Vertical field of view in radians.
     public var fieldOfViewYRadians: Float {
         didSet { sanitize() }
     }
 
+    /// Projection aspect ratio (`width / height`).
     public var aspectRatio: Float {
         didSet { sanitize() }
     }
 
+    /// Near clipping plane distance.
     public var nearClip: Float {
         didSet { sanitize() }
     }
 
+    /// Far clipping plane distance.
     public var farClip: Float {
         didSet { sanitize() }
     }
@@ -33,11 +41,13 @@ public struct CameraProjection: Equatable {
         didSet { sanitize() }
     }
 
+    /// Vertical field of view in degrees.
     public var fieldOfViewYDegrees: Float {
         get { fieldOfViewYRadians * 180.0 / .pi }
         set { fieldOfViewYRadians = newValue * .pi / 180.0 }
     }
 
+    /// Projection matrix derived from the sanitized projection parameters.
     public var matrix: Matrix4x4 {
         var result = Matrix4x4.perspective(
             fovY: fieldOfViewYRadians,
@@ -53,6 +63,7 @@ public struct CameraProjection: Equatable {
         return result
     }
 
+    /// Creates a projection from a vertical field of view in degrees.
     public init(
         fieldOfViewYDegrees: Float = Self.defaultFieldOfViewYDegrees,
         aspectRatio: Float = Self.defaultAspectRatio,
@@ -66,6 +77,7 @@ public struct CameraProjection: Equatable {
         sanitize()
     }
 
+    /// Creates a projection from a vertical field of view in radians.
     public init(
         fieldOfViewYRadians: Float,
         aspectRatio: Float = Self.defaultAspectRatio,

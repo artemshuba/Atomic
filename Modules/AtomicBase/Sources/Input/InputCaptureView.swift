@@ -48,6 +48,7 @@ public struct InputCaptureView: View {
         self.onKeyDown = onKeyDown
     }
 
+    /// SwiftUI body that installs the platform input-capture view.
     public var body: some View {
         PlatformInputCaptureView(
             onInputEvent: onInputEvent,

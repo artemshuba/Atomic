@@ -12,12 +12,14 @@ public enum ProceduralMeshGeneratorError: Error, Equatable, Sendable {
 public protocol ProceduralMeshGenerator: AnyObject {
     /// The `type` string this generator handles.
     var type: String { get }
+    /// Builds a mesh asset from the procedural source parameters.
     func makeMeshAsset(from source: ProceduralMeshSource) throws -> MeshAsset
 }
 
 /// A request for a procedural mesh: a `type` tag plus free-form ``parameters`` (decoded on demand).
 /// Decodes from either `{ "type": …, "data": {…} }` or a flat object with sibling keys.
 public struct ProceduralMeshSource: Decodable, Hashable, Sendable {
+    /// Generator type key.
     public var type: String
     /// Generator-specific parameters; decode into a concrete type via ``decodeParameters(as:using:)``.
     public var parameters: JSONValue
@@ -27,11 +29,14 @@ public struct ProceduralMeshSource: Decodable, Hashable, Sendable {
         case data
     }
 
+    /// Creates a procedural mesh source.
     public init(type: String, parameters: JSONValue = .object([:])) {
         self.type = type
         self.parameters = parameters
     }
 
+    /// Decodes a procedural mesh source.
+    /// Decodes a JSON value.
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         type = try container.decode(String.self, forKey: .type)
@@ -71,6 +76,7 @@ public enum JSONValue: Codable, Hashable, Sendable {
     case bool(Bool)
     case null
 
+    /// Decodes a JSON value.
     public init(from decoder: Decoder) throws {
         let container = try decoder.singleValueContainer()
 
@@ -89,6 +95,7 @@ public enum JSONValue: Codable, Hashable, Sendable {
         }
     }
 
+    /// Encodes this JSON value.
     public func encode(to encoder: Encoder) throws {
         var container = encoder.singleValueContainer()
 
@@ -115,6 +122,7 @@ public enum JSONValue: Codable, Hashable, Sendable {
 public final class ProceduralMeshGeneratorRegistry {
     private var generators: [String: any ProceduralMeshGenerator] = [:]
 
+    /// Creates a registry with optional initial generators.
     public init(generators: [any ProceduralMeshGenerator] = []) {
         for generator in generators {
             register(generator)
@@ -130,14 +138,17 @@ public final class ProceduralMeshGeneratorRegistry {
         ])
     }
 
+    /// Registers or replaces a generator for its type.
     public func register(_ generator: any ProceduralMeshGenerator) {
         generators[generator.type] = generator
     }
 
+    /// Unregisters the generator for `type`.
     public func unregister(type: String) {
         generators.removeValue(forKey: type)
     }
 
+    /// Returns the generator registered for `type`, if any.
     public func generator(for type: String) -> (any ProceduralMeshGenerator)? {
         generators[type]
     }

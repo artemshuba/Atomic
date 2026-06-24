@@ -27,6 +27,7 @@ public struct Transform {
         return t * (rZ * rY * rX) * s
     }
     
+    /// Creates a local transform.
     public init(position: Vector3 = Vector3(0, 0, 0), rotation: Vector3 = Vector3(0, 0, 0), scale: Vector3 = Vector3(1, 1, 1)) {
         self.position = position
         self.rotation = rotation

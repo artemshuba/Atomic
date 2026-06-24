@@ -13,13 +13,19 @@ import OSLog
 /// optical center so content frames within the *visible* region while still rendering
 /// edge-to-edge under that UI. Default `.zero` means the whole drawable is visible.
 public struct ViewportSafeAreaInsets: Equatable, Sendable {
+    /// Top covered inset in pixels.
     public var top: Float
+    /// Left covered inset in pixels.
     public var left: Float
+    /// Bottom covered inset in pixels.
     public var bottom: Float
+    /// Right covered inset in pixels.
     public var right: Float
 
+    /// Insets with no covered viewport edges.
     public static let zero = ViewportSafeAreaInsets()
 
+    /// Creates viewport safe-area insets.
     public init(top: Float = 0, left: Float = 0, bottom: Float = 0, right: Float = 0) {
         self.top = top
         self.left = left
@@ -28,9 +34,11 @@ public struct ViewportSafeAreaInsets: Equatable, Sendable {
     }
 }
 
+/// Coordinates fixed-step scene updates and renderer frame submission for a ``SceneView``.
 @MainActor
 public final class RenderLoop {
     private static let logger = AtomicLog.logger("RenderLoop")
+    /// Default temporary continuous rendering window for interaction/easing.
     public static let defaultContinuousRenderDuration: TimeInterval = 0.5
 
     private let renderer: Renderer
@@ -39,7 +47,9 @@ public final class RenderLoop {
     private var deltaAccumulator: Float = 0
     private var maxFrameDelta: Float = 1.0 / 10.0
     
+    /// Scene currently driven by this loop.
     public private(set) var scene: Scene?
+    /// Optional camera node used instead of the scene's active camera.
     public var renderCameraOverride: Node? {
         didSet {
             Self.logger.info(
@@ -77,16 +87,19 @@ public final class RenderLoop {
         currentDrawableSize
     }
 
+    /// Creates a render loop for a renderer.
     public init(renderer: Renderer) {
         self.renderer = renderer
     }
 
+    /// Updates the current drawable size in pixels and requests a redraw.
     public func updateDrawableSize(to size: CGSize) {
         currentDrawableSize = size
         applyProjectionLayoutToCameras()
         requestRender()
     }
     
+    /// Sets the scene driven by this loop and clears renderer resource caches.
     public func setScene(_ scene: Scene) {
         self.scene = scene
         renderer.clearResourceCache()
@@ -108,6 +121,7 @@ public final class RenderLoop {
         continuousRenderingRequestHandler?(max(0, duration))
     }
 
+    /// Advances simulation and submits one render frame.
     public func tick(_ deltaTime: Float) {
         guard let scene = scene else { return }
 

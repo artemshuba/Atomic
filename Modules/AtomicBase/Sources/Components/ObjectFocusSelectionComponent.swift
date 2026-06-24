@@ -14,6 +14,7 @@ public final class ObjectFocusSelectionComponent: Component {
         case replaceWithColor(Vector3)
     }
 
+    /// Node this component is attached to.
     public weak var node: Node?
     /// Root searched when ray-picking.
     public weak var sceneRoot: Node?
@@ -22,11 +23,17 @@ public final class ObjectFocusSelectionComponent: Component {
 
     /// The currently selected node, or `nil`.
     public private(set) weak var selectedNode: Node?
+    /// Bounds of the current selection, if any.
     public private(set) var selectedWorldBounds: AxisAlignedBoundingBox?
+    /// Focus point derived from the current selection, if any.
     public private(set) var selectedFocusPoint: Vector3?
+    /// Highlight color used by material and bounds highlighting.
     public var highlightColor: Vector3
+    /// Material highlight mode used on selection.
     public var materialHighlightMode: MaterialHighlightMode
+    /// Whether a bounds highlight mesh is shown around the selection.
     public var showsBoundsHighlight: Bool
+    /// Line width used by the bounds highlight mesh.
     public var boundsHighlightLineWidth: Float
     /// Whether selecting eases the camera to the object instead of snapping.
     public var focusesCameraAnimated: Bool
@@ -42,6 +49,7 @@ public final class ObjectFocusSelectionComponent: Component {
     private weak var boundsHighlightNode: Node?
     private var boundsHighlightMeshSize: Vector3?
 
+    /// Creates a click-to-select focus component.
     public init(
         sceneRoot: Node,
         cameraController: OrbitCameraControllerComponent,
