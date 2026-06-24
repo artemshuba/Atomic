@@ -75,7 +75,9 @@ final class MetalRenderWorker: @unchecked Sendable {
 
     private let serialQueue: DispatchQueue
     private let queueSpecificKey = DispatchSpecificKey<Bool>()
+    private let asyncStateLock = NSLock()
     private var nextFrameIndex: UInt64 = 0
+    private var asyncFrameInFlight = false
 
     private final class WorkerJob<T>: @unchecked Sendable {
         private let body: () -> T
@@ -100,6 +102,30 @@ final class MetalRenderWorker: @unchecked Sendable {
             lock.lock()
             defer { lock.unlock() }
             return result!
+        }
+    }
+
+    private final class AsyncWorkerJob: @unchecked Sendable {
+        private let body: () -> Void
+        private let completion: () -> Void
+        private let didFinishOnWorker: () -> Void
+
+        init(
+            body: @escaping () -> Void,
+            completion: @escaping () -> Void,
+            didFinishOnWorker: @escaping () -> Void
+        ) {
+            self.body = body
+            self.completion = completion
+            self.didFinishOnWorker = didFinishOnWorker
+        }
+
+        func perform() {
+            body()
+            didFinishOnWorker()
+            DispatchQueue.main.async { [completion] in
+                completion()
+            }
         }
     }
 
@@ -128,6 +154,12 @@ final class MetalRenderWorker: @unchecked Sendable {
 
     private var isOnWorkerQueue: Bool {
         DispatchQueue.getSpecific(key: queueSpecificKey) == true
+    }
+
+    var hasAsyncFrameInFlight: Bool {
+        asyncStateLock.lock()
+        defer { asyncStateLock.unlock() }
+        return asyncFrameInFlight
     }
 
     private func runOnWorkerQueue<T>(_ body: @escaping () -> T) -> T {
@@ -182,5 +214,40 @@ final class MetalRenderWorker: @unchecked Sendable {
     /// completed.
     func encodeFrame<T>(for plan: FramePlan, _ body: @escaping () -> T) -> T {
         runOnWorkerQueue(body)
+    }
+
+    /// Schedules snapshot-backed encoding asynchronously when the worker is idle.
+    ///
+    /// Future render-loop integration uses this to keep at most one encoded-but-not-yet-finished frame
+    /// in flight through this worker. If the previous worker frame is still encoding, the caller should
+    /// skip/coalesce the new request instead of starting a second pass over the same renderer-owned
+    /// caches and pass objects.
+    @discardableResult
+    func submitFrameIfIdle(
+        for plan: FramePlan,
+        _ body: @escaping () -> Void,
+        completion: @escaping () -> Void
+    ) -> Bool {
+        asyncStateLock.lock()
+        guard !asyncFrameInFlight else {
+            asyncStateLock.unlock()
+            return false
+        }
+        asyncFrameInFlight = true
+        asyncStateLock.unlock()
+
+        let job = AsyncWorkerJob(
+            body: body,
+            completion: completion,
+            didFinishOnWorker: { [self] in
+                asyncStateLock.lock()
+                asyncFrameInFlight = false
+                asyncStateLock.unlock()
+            }
+        )
+        serialQueue.async {
+            job.perform()
+        }
+        return true
     }
 }
