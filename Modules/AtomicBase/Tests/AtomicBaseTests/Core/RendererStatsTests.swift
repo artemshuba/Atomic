@@ -522,6 +522,8 @@ final class RendererStatsTests: XCTestCase {
         XCTAssertFalse(shadowStage.contains("frameResourcePreparer.prepareShadowMeshes("))
         XCTAssertTrue(shadowStage.contains("spotShadowPass.render(snapshot: snapshot, lights: shadowStage.spotLights"))
         XCTAssertTrue(shadowStage.contains("shadowPass.render(\n                snapshot: snapshot"))
+        XCTAssertTrue(shadowStage.contains("pointShadowPass.cacheStaticShadows = shadowStage.cacheStaticShadows"))
+        XCTAssertFalse(shadowStage.contains("pointShadowPass.cacheStaticShadows = cacheStaticShadows"))
         XCTAssertTrue(shadowStage.contains("pointShadowPass.render(snapshot: snapshot, lights: shadowStage.pointLights"))
         XCTAssertTrue(shadowStage.contains("casterGeneration: shadowCasterGeneration(snapshot)"))
         XCTAssertFalse(shadowStage.contains("updateShadowDiagnostics(snapshot: snapshot"))

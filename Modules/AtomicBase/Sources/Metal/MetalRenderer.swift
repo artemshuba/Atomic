@@ -180,6 +180,7 @@ public final class MetalRenderer: @MainActor Renderer {
         var spotShadowSlices: [Int]
         var spotShadowNormalOffset: Float
         var needsShadowMeshes: Bool
+        var cacheStaticShadows: Bool
     }
 
     public let device: MTLDevice
@@ -1555,7 +1556,8 @@ public final class MetalRenderer: @MainActor Renderer {
             spotShadowSlices: spotShadowSlices,
             spotShadowNormalOffset: spotShadowNormalOffset,
             needsShadowMeshes: settings.isEnabled
-                && (shadowFrame.isEnabled || !spotLights.isEmpty || !pointLights.isEmpty)
+                && (shadowFrame.isEnabled || !spotLights.isEmpty || !pointLights.isEmpty),
+            cacheStaticShadows: cacheStaticShadows
         )
     }
 
@@ -1588,7 +1590,7 @@ public final class MetalRenderer: @MainActor Renderer {
         }
 
         // Point-light cube shadows (also sets pointShadowSlices for the forward pass).
-        pointShadowPass.cacheStaticShadows = cacheStaticShadows
+        pointShadowPass.cacheStaticShadows = shadowStage.cacheStaticShadows
         pointShadowPass.render(snapshot: snapshot, lights: shadowStage.pointLights,
                                casterGeneration: shadowCasterGeneration(snapshot),
                                commandBuffer: commandBuffer, resourceCache: resourceCache, stats: &stats)
