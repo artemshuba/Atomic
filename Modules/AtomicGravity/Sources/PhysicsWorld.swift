@@ -468,6 +468,10 @@ public final class PhysicsWorld {
         stableRestingBodies: inout Set<ObjectIdentifier>
     ) -> ContactConstraint? {
         guard !a.collider.isTrigger, !b.collider.isTrigger else { return nil }
+        // Cheap pre-cull before the expensive narrowphase: two resting (sleeping/immovable) bodies can
+        // neither move nor wake each other, so skip them entirely. A moving body vs a sleeper still
+        // runs, so impacts continue to wake sleepers. This keeps a settled debris pile near-free.
+        guard isSolvable(a) || isSolvable(b) else { return nil }
         guard let contact = dynamicPairContact(a, b) else { return nil }
 
         let wakeContact = BoxBoxContact(normal: contact.normal, penetration: contact.penetration, points: contact.points)
