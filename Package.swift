@@ -14,8 +14,8 @@ let package = Package(
             targets: ["AtomicBase"]
         ),
         .library(
-            name: "AtomicPhysics",
-            targets: ["AtomicPhysics"]
+            name: "AtomicGravity",
+            targets: ["AtomicGravity"]
         ),
         .library(
             name: "AtomicDestruction",
@@ -37,13 +37,13 @@ let package = Package(
             ]
         ),
         .target(
-            name: "AtomicPhysics",
+            name: "AtomicGravity",
             dependencies: ["AtomicBase"],
-            path: "Modules/AtomicPhysics/Sources"
+            path: "Modules/AtomicGravity/Sources"
         ),
         .target(
             name: "AtomicDestruction",
-            dependencies: ["AtomicBase", "AtomicPhysics"],
+            dependencies: ["AtomicBase", "AtomicGravity"],
             path: "Modules/AtomicDestruction/Sources"
         ),
         .testTarget(
@@ -55,9 +55,9 @@ let package = Package(
             ]
         ),
         .testTarget(
-            name: "AtomicPhysicsTests",
-            dependencies: ["AtomicPhysics"],
-            path: "Modules/AtomicPhysics/Tests/AtomicPhysicsTests"
+            name: "AtomicGravityTests",
+            dependencies: ["AtomicGravity"],
+            path: "Modules/AtomicGravity/Tests/AtomicGravityTests"
         ),
         .testTarget(
             name: "AtomicDestructionTests",

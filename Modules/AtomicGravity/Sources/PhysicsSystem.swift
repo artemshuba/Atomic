@@ -1,7 +1,7 @@
 import Foundation
 import AtomicBase
 
-/// Scene system that advances an ``AtomicPhysics`` rigid-body world.
+/// Scene system that advances an ``AtomicGravity`` rigid-body world.
 @MainActor
 public final class PhysicsSystem: SceneSystem {
     /// Physics systems run in the solver phase.

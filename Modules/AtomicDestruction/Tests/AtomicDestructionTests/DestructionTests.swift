@@ -1,6 +1,6 @@
 import XCTest
 import AtomicBase
-import AtomicPhysics
+import AtomicGravity
 @testable import AtomicDestruction
 
 final class DestructionTests: XCTestCase {

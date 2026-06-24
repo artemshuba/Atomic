@@ -1,6 +1,6 @@
 import Foundation
 import AtomicBase
-import AtomicPhysics
+import AtomicGravity
 
 /// One baked fracture piece: render mesh + convex collider + where it sits in the source's local space.
 public struct FractureChunk {

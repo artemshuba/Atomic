@@ -1,8 +1,8 @@
 import XCTest
 import AtomicBase
-@testable import AtomicPhysics
+@testable import AtomicGravity
 
-final class AtomicPhysicsTests: XCTestCase {
+final class AtomicGravityTests: XCTestCase {
     @MainActor
     func testDynamicBodyIntegratesGravity() {
         let scene = Scene()

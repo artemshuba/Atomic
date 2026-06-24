@@ -93,7 +93,7 @@ public struct PhysicsContactEvent: Equatable {
     }
 }
 
-/// A small reference rigid-body world used by the experimental ``AtomicPhysics`` module.
+/// A small reference rigid-body world used by the experimental ``AtomicGravity`` module.
 ///
 /// This is intentionally not a production solver. It establishes the public world/system/component
 /// shape and supports enough primitive rigid-body response for editor sandboxing.

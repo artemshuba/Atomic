@@ -1,6 +1,6 @@
 import XCTest
 import AtomicBase
-@testable import AtomicPhysics
+@testable import AtomicGravity
 
 /// Guards two formerly *architectural* limitations of the reference solver, now fixed:
 ///

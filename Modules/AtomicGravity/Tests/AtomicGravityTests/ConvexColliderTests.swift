@@ -1,6 +1,6 @@
 import XCTest
 import AtomicBase
-@testable import AtomicPhysics
+@testable import AtomicGravity
 
 final class ConvexColliderTests: XCTestCase {
 

@@ -1,5 +1,5 @@
 import AtomicBase
-import AtomicPhysics
+import AtomicGravity
 
 /// Reacts to contacts and shatters fracturable bodies, fully decoupled from the physics solver.
 ///
