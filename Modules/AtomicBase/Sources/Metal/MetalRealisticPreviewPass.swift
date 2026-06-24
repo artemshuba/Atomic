@@ -25,9 +25,9 @@ private struct MetalRealisticPreviewAccumulationKey: Equatable {
     var frameKey: RealisticPreviewFrameKey
     var width: Int
     var height: Int
-    var backend: RealisticPreviewBackendKind
+    var backend: RayTracingBackend
 
-    init(snapshot: SceneRenderSnapshot, width: Int, height: Int, backend: RealisticPreviewBackendKind) {
+    init(snapshot: SceneRenderSnapshot, width: Int, height: Int, backend: RayTracingBackend) {
         self.frameKey = RealisticPreviewFrameKey(snapshot: snapshot)
         self.width = width
         self.height = height
@@ -191,7 +191,7 @@ final class MetalRealisticPreviewPass {
         guard let pipeline else { return nil }
         return renderUsingPipeline(
             pipeline,
-            backend: .gpuCompute,
+            backend: .compute,
             metalRTAccelerationFrame: nil,
             snapshot: snapshot,
             requestedWidth: requestedWidth,
@@ -220,7 +220,7 @@ final class MetalRealisticPreviewPass {
         guard let metalRTPipeline else { return nil }
         return renderUsingPipeline(
             metalRTPipeline,
-            backend: .metalRT,
+            backend: .hardware,
             metalRTAccelerationFrame: accelerationFrame,
             snapshot: snapshot,
             requestedWidth: requestedWidth,
@@ -236,7 +236,7 @@ final class MetalRealisticPreviewPass {
 
     private func renderUsingPipeline(
         _ firstHitPipeline: MTLComputePipelineState,
-        backend: RealisticPreviewBackendKind,
+        backend: RayTracingBackend,
         metalRTAccelerationFrame: MetalRTAccelerationStructureFrame?,
         snapshot: SceneRenderSnapshot,
         requestedWidth: Int,

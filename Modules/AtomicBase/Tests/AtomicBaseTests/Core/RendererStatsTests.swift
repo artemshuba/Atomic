@@ -30,8 +30,8 @@ final class RendererStatsTests: XCTestCase {
             clearColor: MTLClearColor(red: 0.2, green: 0.3, blue: 0.4, alpha: 1),
             clearColorEncoding: .linear,
             colorPixelFormat: .bgra8Unorm,
-            renderMode: .realisticPreview,
-            realisticPreviewBackend: .cpuBVH,
+            renderMode: .pathTracer,
+            realisticPreviewBackend: .cpu,
             debugViewMode: .normals,
             qualityPreset: nil,
             exposure: 0.75,
@@ -46,8 +46,8 @@ final class RendererStatsTests: XCTestCase {
         )
 
         XCTAssertEqual(configuration.colorPixelFormat, .bgra8Unorm)
-        XCTAssertEqual(configuration.renderMode, .realisticPreview)
-        XCTAssertEqual(configuration.realisticPreviewBackend, .cpuBVH)
+        XCTAssertEqual(configuration.renderMode, .pathTracer)
+        XCTAssertEqual(configuration.realisticPreviewBackend, .cpu)
         XCTAssertEqual(configuration.debugViewMode, .normals)
         XCTAssertNil(configuration.qualityPreset)
         XCTAssertEqual(configuration.exposure, 0.75)
@@ -226,14 +226,14 @@ final class RendererStatsTests: XCTestCase {
 
     func testRendererModeKeepsStableRawValues() {
         XCTAssertEqual(RendererMode.realtime.rawValue, "realtime")
-        XCTAssertEqual(RendererMode.realisticPreview.rawValue, "realisticPreview")
+        XCTAssertEqual(RendererMode.pathTracer.rawValue, "pathTracer")
     }
 
-    func testRealisticPreviewBackendKindKeepsStableRawValues() {
-        XCTAssertEqual(RealisticPreviewBackendKind.automatic.rawValue, "auto")
-        XCTAssertEqual(RealisticPreviewBackendKind.cpuBVH.rawValue, "cpuBVH")
-        XCTAssertEqual(RealisticPreviewBackendKind.gpuCompute.rawValue, "gpuCompute")
-        XCTAssertEqual(RealisticPreviewBackendKind.metalRT.rawValue, "metalRT")
+    func testRayTracingBackendKeepsStableRawValues() {
+        XCTAssertEqual(RayTracingBackend.automatic.rawValue, "auto")
+        XCTAssertEqual(RayTracingBackend.cpu.rawValue, "cpu")
+        XCTAssertEqual(RayTracingBackend.compute.rawValue, "compute")
+        XCTAssertEqual(RayTracingBackend.hardware.rawValue, "hardware")
     }
 
     func testRendererUpscalerModeKeepsStableRawValues() {
@@ -702,7 +702,7 @@ final class RendererStatsTests: XCTestCase {
         let renderer = StatsPublishingRenderer()
         let erased: any Renderer = renderer
 
-        erased.renderMode = .realisticPreview
+        erased.renderMode = .pathTracer
         erased.debugViewMode = .uv
         erased.exposure = -0.5
         erased.toneMappingMode = .acesApproximation
@@ -752,7 +752,7 @@ final class RendererStatsTests: XCTestCase {
             textureResourceMemoryByteCount: 2048,
             transientRenderMemory: transientMemory,
             transientRenderMemoryByteCount: transientMemory.totalByteCount,
-            realisticPreviewResolvedBackend: .metalRT,
+            realisticPreviewResolvedBackend: .hardware,
             realisticPreviewWidth: 320,
             realisticPreviewHeight: 180,
             realisticPreviewSampleCount: 4,
@@ -767,7 +767,7 @@ final class RendererStatsTests: XCTestCase {
             lightCount: 1
         )
 
-        XCTAssertEqual(erased.renderMode, .realisticPreview)
+        XCTAssertEqual(erased.renderMode, .pathTracer)
         XCTAssertEqual(erased.debugViewMode, .uv)
         XCTAssertEqual(erased.qualityPreset, .performance)
         XCTAssertEqual(erased.exposure, -0.5)
@@ -803,7 +803,7 @@ final class RendererStatsTests: XCTestCase {
         XCTAssertEqual(erased.stats.textureResourceMemoryByteCount, 2048)
         XCTAssertEqual(erased.stats.transientRenderMemory, transientMemory)
         XCTAssertEqual(erased.stats.transientRenderMemoryByteCount, 560)
-        XCTAssertEqual(erased.stats.realisticPreviewResolvedBackend, .metalRT)
+        XCTAssertEqual(erased.stats.realisticPreviewResolvedBackend, .hardware)
         XCTAssertEqual(erased.stats.realisticPreviewWidth, 320)
         XCTAssertEqual(erased.stats.realisticPreviewHeight, 180)
         XCTAssertEqual(erased.stats.realisticPreviewSampleCount, 4)

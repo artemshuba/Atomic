@@ -6,18 +6,18 @@ import XCTest
 final class MetalRealisticPreviewCoordinatorTests: XCTestCase {
     func testBackendPolicyKeepsExistingFallbackBehavior() {
         XCTAssertTrue(MetalRealisticPreviewCoordinator.shouldUseGPUBackend(.automatic))
-        XCTAssertTrue(MetalRealisticPreviewCoordinator.shouldUseGPUBackend(.gpuCompute))
-        XCTAssertFalse(MetalRealisticPreviewCoordinator.shouldUseGPUBackend(.cpuBVH))
-        XCTAssertFalse(MetalRealisticPreviewCoordinator.shouldUseGPUBackend(.metalRT))
+        XCTAssertTrue(MetalRealisticPreviewCoordinator.shouldUseGPUBackend(.compute))
+        XCTAssertFalse(MetalRealisticPreviewCoordinator.shouldUseGPUBackend(.cpu))
+        XCTAssertFalse(MetalRealisticPreviewCoordinator.shouldUseGPUBackend(.hardware))
 
         XCTAssertFalse(MetalRealisticPreviewCoordinator.shouldUseCPUBackend(.automatic, gpuFrameAvailable: true))
         XCTAssertTrue(MetalRealisticPreviewCoordinator.shouldUseCPUBackend(.automatic, gpuFrameAvailable: false))
-        XCTAssertFalse(MetalRealisticPreviewCoordinator.shouldUseCPUBackend(.gpuCompute, gpuFrameAvailable: true))
-        XCTAssertTrue(MetalRealisticPreviewCoordinator.shouldUseCPUBackend(.gpuCompute, gpuFrameAvailable: false))
-        XCTAssertTrue(MetalRealisticPreviewCoordinator.shouldUseCPUBackend(.cpuBVH, gpuFrameAvailable: true))
-        XCTAssertTrue(MetalRealisticPreviewCoordinator.shouldUseCPUBackend(.cpuBVH, gpuFrameAvailable: false))
-        XCTAssertFalse(MetalRealisticPreviewCoordinator.shouldUseCPUBackend(.metalRT, gpuFrameAvailable: true))
-        XCTAssertTrue(MetalRealisticPreviewCoordinator.shouldUseCPUBackend(.metalRT, gpuFrameAvailable: false))
+        XCTAssertFalse(MetalRealisticPreviewCoordinator.shouldUseCPUBackend(.compute, gpuFrameAvailable: true))
+        XCTAssertTrue(MetalRealisticPreviewCoordinator.shouldUseCPUBackend(.compute, gpuFrameAvailable: false))
+        XCTAssertTrue(MetalRealisticPreviewCoordinator.shouldUseCPUBackend(.cpu, gpuFrameAvailable: true))
+        XCTAssertTrue(MetalRealisticPreviewCoordinator.shouldUseCPUBackend(.cpu, gpuFrameAvailable: false))
+        XCTAssertFalse(MetalRealisticPreviewCoordinator.shouldUseCPUBackend(.hardware, gpuFrameAvailable: true))
+        XCTAssertTrue(MetalRealisticPreviewCoordinator.shouldUseCPUBackend(.hardware, gpuFrameAvailable: false))
     }
 
     func testMaximumDimensionIsForwardedAndClamped() throws {

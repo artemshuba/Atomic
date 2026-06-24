@@ -21,7 +21,7 @@ public final class MetalRenderer: @MainActor Renderer {
 
     public var isWireframeModeEnabled = false
     public var renderMode: RendererMode
-    public var realisticPreviewBackend: RealisticPreviewBackendKind
+    public var realisticPreviewBackend: RayTracingBackend
     private var realisticPreviewMaximumDimensionStorage: Int
     public var realisticPreviewMaximumDimension: Int {
         get { realisticPreviewMaximumDimensionStorage }
@@ -150,7 +150,7 @@ public final class MetalRenderer: @MainActor Renderer {
     /// scenes. A moved light or caster invalidates the affected map and re-renders it.
     public var cacheStaticShadows = true
     public var hasPendingRenderResources: Bool {
-        renderMode == .realisticPreview && realisticPreviewCoordinator.hasPendingRenderResources
+        renderMode == .pathTracer && realisticPreviewCoordinator.hasPendingRenderResources
     }
 
     /// Realistic-preview accumulation keeps requesting frames until it reaches this many samples,
@@ -161,7 +161,7 @@ public final class MetalRenderer: @MainActor Renderer {
         if renderWorker.hasAsyncFrameInFlight {
             return true
         }
-        guard renderMode == .realisticPreview else { return false }
+        guard renderMode == .pathTracer else { return false }
         // Keep driving frames while the progressive preview is still accumulating toward its sample
         // target (covers denoise/upscale passes too). A reported sample count of 0 means no preview
         // frame was produced yet, so there is nothing to converge.
@@ -712,7 +712,7 @@ public final class MetalRenderer: @MainActor Renderer {
         sceneRenderCollector.useSpatialIndex = useSpatialIndex
         // Only the realistic-preview path consumes `sceneItems`; the realtime raster path draws from
         // `renderItems`, so skip building the full pre-cull set otherwise (big per-frame ARC saving).
-        sceneRenderCollector.collectsSceneItems = renderMode == .realisticPreview
+        sceneRenderCollector.collectsSceneItems = renderMode == .pathTracer
         let submission = sceneRenderCollector.collect(scene: scene, camera: camera)
         frameStats.visitedNodeCount = submission.visitedNodeCount
         frameStats.culledMeshCount = submission.culledMeshCount
@@ -720,7 +720,7 @@ public final class MetalRenderer: @MainActor Renderer {
         frameStats.sceneTriangleCount = submission.sceneTriangleCount
         frameStats.lightCount = submission.lights.count
 
-        if renderMode == .realisticPreview {
+        if renderMode == .pathTracer {
             renderFirstHitPreview(submission: submission, camera: camera, stats: &frameStats)
             return
         }
@@ -1736,7 +1736,7 @@ public final class MetalRenderer: @MainActor Renderer {
             stats: &stats
         )
         let gpuPreviewFrame: MetalRealisticPreviewFrame?
-        if backend == .metalRT, let metalRTAccelerationFrame {
+        if backend == .hardware, let metalRTAccelerationFrame {
             gpuPreviewFrame = realisticPreviewCoordinator.renderMetalRTFrame(
                 snapshot: snapshot,
                 requestedWidth: requestedWidth,
@@ -1750,7 +1750,7 @@ public final class MetalRenderer: @MainActor Renderer {
                 stats: &stats
             )
             if gpuPreviewFrame != nil {
-                stats.realisticPreviewResolvedBackend = .metalRT
+                stats.realisticPreviewResolvedBackend = .hardware
             }
         } else if realisticPreviewCoordinator.shouldUseGPU(for: backend) {
             gpuPreviewFrame = realisticPreviewCoordinator.renderGPUFrame(
@@ -1765,7 +1765,7 @@ public final class MetalRenderer: @MainActor Renderer {
                 stats: &stats
             )
             if gpuPreviewFrame != nil {
-                stats.realisticPreviewResolvedBackend = .gpuCompute
+                stats.realisticPreviewResolvedBackend = .compute
             }
         } else {
             gpuPreviewFrame = nil
@@ -1801,7 +1801,7 @@ public final class MetalRenderer: @MainActor Renderer {
             stats.realisticPreviewWidth = cpuPreviewFrame.image.width
             stats.realisticPreviewHeight = cpuPreviewFrame.image.height
             stats.realisticPreviewSampleCount = cpuPreviewFrame.sampleCount
-            stats.realisticPreviewResolvedBackend = .cpuBVH
+            stats.realisticPreviewResolvedBackend = .cpu
         } else {
             sourceTexture = nil
             sourceWidth = 1
@@ -1989,7 +1989,7 @@ public final class MetalRenderer: @MainActor Renderer {
     }
 
     public func renderImage(scene: Scene, camera cameraNode: Node, size: CGSize, supersampleFactor: Int) -> RenderedImage? {
-        if renderMode == .realisticPreview {
+        if renderMode == .pathTracer {
             return renderRealisticPreviewImage(
                 scene: scene,
                 camera: cameraNode,

@@ -282,26 +282,26 @@ extension RendererAmbientOcclusionSettings {
     }
 }
 
-/// High-level renderer path requested by a host. `realisticPreview` is the public contract
+/// High-level renderer path requested by a host. `pathTracer` is the public contract
 /// for a future progressive path-traced mode; renderers that do not support it must fall
 /// back to the realtime path without changing scene semantics.
 public enum RendererMode: String, Codable, CaseIterable, Sendable, Equatable {
     case realtime
-    case realisticPreview
+    case pathTracer
 }
 
-/// Implementation preference for `RendererMode.realisticPreview`. This is intentionally
+/// Implementation preference for `RendererMode.pathTracer`. This is intentionally
 /// separate from the public render mode so experimental backends can be added/removed without
 /// changing the product-level mode contract.
-public enum RealisticPreviewBackendKind: String, Codable, CaseIterable, Sendable, Equatable {
+public enum RayTracingBackend: String, Codable, CaseIterable, Sendable, Equatable {
     /// Prefer the fastest available backend on the current device.
     case automatic = "auto"
     /// CPU reference path backed by `RenderAccelerationStructure`.
-    case cpuBVH
+    case cpu
     /// Portable Metal compute path backed by renderer-owned GPU buffers.
-    case gpuCompute
+    case compute
     /// Experimental backend built on Metal acceleration structures.
-    case metalRT
+    case hardware
 }
 
 /// Presentation scaler requested for realistic-preview output.
@@ -647,7 +647,7 @@ public struct RenderConfiguration {
     public var clearColor: MTLClearColor
     public var colorPixelFormat: MTLPixelFormat
     public var renderMode: RendererMode
-    public var realisticPreviewBackend: RealisticPreviewBackendKind
+    public var realisticPreviewBackend: RayTracingBackend
     /// Longest-side cap for the interactive realistic preview. Hosts can raise it
     /// for sharper inspection without changing the final render contract.
     public var realisticPreviewMaximumDimension: Int
@@ -671,7 +671,7 @@ public struct RenderConfiguration {
         clearColorEncoding: ColorEncoding = .sRGB,
         colorPixelFormat: MTLPixelFormat = .bgra8Unorm_srgb,
         renderMode: RendererMode = .realtime,
-        realisticPreviewBackend: RealisticPreviewBackendKind = .automatic,
+        realisticPreviewBackend: RayTracingBackend = .automatic,
         realisticPreviewMaximumDimension: Int = 720,
         realisticPreviewSettings: RendererRealisticPreviewSettings = RendererRealisticPreviewSettings(),
         debugViewMode: RendererDebugViewMode = .shaded,
@@ -860,7 +860,7 @@ public struct RendererStats: Equatable, Sendable {
     public var transientRenderMemoryByteCount: Int
     /// Actual backend that produced the current realistic-preview frame.
     /// `.automatic` means no concrete preview backend produced a frame this tick.
-    public var realisticPreviewResolvedBackend: RealisticPreviewBackendKind
+    public var realisticPreviewResolvedBackend: RayTracingBackend
     public var realisticPreviewWidth: Int
     public var realisticPreviewHeight: Int
     public var realisticPreviewSampleCount: Int
@@ -920,7 +920,7 @@ public struct RendererStats: Equatable, Sendable {
         textureResourceMemoryByteCount: Int = 0,
         transientRenderMemory: RendererTransientMemoryStats = RendererTransientMemoryStats(),
         transientRenderMemoryByteCount: Int = 0,
-        realisticPreviewResolvedBackend: RealisticPreviewBackendKind = .automatic,
+        realisticPreviewResolvedBackend: RayTracingBackend = .automatic,
         realisticPreviewWidth: Int = 0,
         realisticPreviewHeight: Int = 0,
         realisticPreviewSampleCount: Int = 0,
@@ -1021,7 +1021,7 @@ public protocol Renderer: AnyObject {
     var device: MTLDevice { get }
     var isWireframeModeEnabled: Bool { get set }
     var renderMode: RendererMode { get set }
-    var realisticPreviewBackend: RealisticPreviewBackendKind { get set }
+    var realisticPreviewBackend: RayTracingBackend { get set }
     var realisticPreviewMaximumDimension: Int { get set }
     var realisticPreviewSettings: RendererRealisticPreviewSettings { get set }
     var debugViewMode: RendererDebugViewMode { get set }
@@ -1181,7 +1181,7 @@ public extension Renderer {
         set {}
     }
 
-    var realisticPreviewBackend: RealisticPreviewBackendKind {
+    var realisticPreviewBackend: RayTracingBackend {
         get { .automatic }
         set {}
     }

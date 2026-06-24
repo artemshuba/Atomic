@@ -84,12 +84,12 @@ final class MetalRealisticPreviewCoordinator {
         cpuUploadedAttributeFrameKey = nil
     }
 
-    func shouldUseGPU(for backend: RealisticPreviewBackendKind) -> Bool {
+    func shouldUseGPU(for backend: RayTracingBackend) -> Bool {
         Self.shouldUseGPUBackend(backend)
     }
 
     func shouldUseCPU(
-        for backend: RealisticPreviewBackendKind,
+        for backend: RayTracingBackend,
         gpuFrame: MetalRealisticPreviewFrame?
     ) -> Bool {
         Self.shouldUseCPUBackend(backend, gpuFrameAvailable: gpuFrame != nil)
@@ -147,12 +147,12 @@ final class MetalRealisticPreviewCoordinator {
 
     @discardableResult
     func prepareMetalRTAccelerationIfNeeded(
-        for backend: RealisticPreviewBackendKind,
+        for backend: RayTracingBackend,
         snapshot: SceneRenderSnapshot,
         commandBuffer: MTLCommandBuffer,
         stats: inout RendererStats
     ) -> MetalRTAccelerationStructureFrame? {
-        guard backend == .metalRT else { return nil }
+        guard backend == .hardware else { return nil }
         let result = metalRTBuilder.makeFrameResult(snapshot: snapshot, commandBuffer: commandBuffer)
         stats.realisticPreviewAccelerationBuildTimeSeconds = result.buildTimeSeconds
         stats.realisticPreviewAccelerationDidReuse = result.didReuseCachedFrame
@@ -322,23 +322,23 @@ final class MetalRealisticPreviewCoordinator {
         )
     }
 
-    static func shouldUseGPUBackend(_ backend: RealisticPreviewBackendKind) -> Bool {
+    static func shouldUseGPUBackend(_ backend: RayTracingBackend) -> Bool {
         switch backend {
-        case .automatic, .gpuCompute:
+        case .automatic, .compute:
             return true
-        case .cpuBVH, .metalRT:
+        case .cpu, .hardware:
             return false
         }
     }
 
     static func shouldUseCPUBackend(
-        _ backend: RealisticPreviewBackendKind,
+        _ backend: RayTracingBackend,
         gpuFrameAvailable: Bool
     ) -> Bool {
         switch backend {
-        case .cpuBVH:
+        case .cpu:
             return true
-        case .automatic, .gpuCompute, .metalRT:
+        case .automatic, .compute, .hardware:
             return !gpuFrameAvailable
         }
     }

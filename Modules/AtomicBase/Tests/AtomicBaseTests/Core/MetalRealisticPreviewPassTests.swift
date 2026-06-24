@@ -348,7 +348,7 @@ final class MetalRealisticPreviewPassTests: XCTestCase {
         let renderer = MetalRealisticStillImageRenderer(device: device, queue: queue)
         let image = try XCTUnwrap(renderer.renderImage(
             snapshot: snapshot,
-            backend: .gpuCompute,
+            backend: .compute,
             targetWidth: 12,
             targetHeight: 8,
             supersampleFactor: 2,
@@ -395,7 +395,7 @@ final class MetalRealisticPreviewPassTests: XCTestCase {
         let renderer = MetalRealisticStillImageRenderer(device: device, queue: queue)
         let image = try XCTUnwrap(renderer.renderImage(
             snapshot: snapshot,
-            backend: .gpuCompute,
+            backend: .compute,
             targetWidth: 16,
             targetHeight: 16,
             supersampleFactor: 1,
@@ -436,7 +436,7 @@ final class MetalRealisticPreviewPassTests: XCTestCase {
         let textureReference = TextureReference.file(textureURL, colorEncoding: .linear)
         let snapshot = try makeUnlitTexturedSnapshot(textureReference: textureReference)
         let pixels = try renderPreviewPixels(
-            backend: .gpuCompute,
+            backend: .compute,
             snapshot: snapshot,
             width: 16,
             height: 16,
@@ -475,7 +475,7 @@ final class MetalRealisticPreviewPassTests: XCTestCase {
         let textureReference = TextureReference.file(textureURL, colorEncoding: .linear)
         let snapshot = try makeEmissionTexturedSnapshot(textureReference: textureReference)
         let pixels = try renderPreviewPixels(
-            backend: .gpuCompute,
+            backend: .compute,
             snapshot: snapshot,
             width: 16,
             height: 16,
@@ -511,7 +511,7 @@ final class MetalRealisticPreviewPassTests: XCTestCase {
         let snapshot = SceneRenderSnapshot.make(scene: scene, camera: camera)
 
         let pixels = try renderPreviewPixels(
-            backend: .gpuCompute,
+            backend: .compute,
             snapshot: snapshot,
             width: 16,
             height: 16,
@@ -1154,8 +1154,8 @@ final class MetalRealisticPreviewPassTests: XCTestCase {
     }
 
     private enum PreviewParityBackend {
-        case gpuCompute
-        case metalRT
+        case compute
+        case hardware
     }
 
     @MainActor
@@ -1174,7 +1174,7 @@ final class MetalRealisticPreviewPassTests: XCTestCase {
 
         let library = try makeAtomicBaseLibrary(device: device)
         let gpuPixels = try renderPreviewPixels(
-            backend: .gpuCompute,
+            backend: .compute,
             snapshot: snapshot,
             width: size,
             height: size,
@@ -1182,7 +1182,7 @@ final class MetalRealisticPreviewPassTests: XCTestCase {
             library: library
         )
         let metalRTPixels = try renderPreviewPixels(
-            backend: .metalRT,
+            backend: .hardware,
             snapshot: snapshot,
             width: size,
             height: size,
@@ -1222,7 +1222,7 @@ final class MetalRealisticPreviewPassTests: XCTestCase {
         }
 
         let gpuPixels = try renderPreviewPixels(
-            backend: .gpuCompute,
+            backend: .compute,
             snapshot: snapshot,
             width: size,
             height: size,
@@ -1280,7 +1280,7 @@ final class MetalRealisticPreviewPassTests: XCTestCase {
             var stats = RendererStats()
             let frame: MetalRealisticPreviewFrame?
             switch backend {
-            case .gpuCompute:
+            case .compute:
                 frame = pass.render(
                     snapshot: snapshot,
                     requestedWidth: width,
@@ -1292,7 +1292,7 @@ final class MetalRealisticPreviewPassTests: XCTestCase {
                     resourceCache: resourceCache,
                     stats: &stats
                 )
-            case .metalRT:
+            case .hardware:
                 let accelerationFrame = try XCTUnwrap(
                     builder.makeFrame(snapshot: snapshot, commandBuffer: commandBuffer),
                     "Metal RT acceleration frame should build for the parity scene"
