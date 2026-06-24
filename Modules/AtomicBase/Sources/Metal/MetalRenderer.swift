@@ -490,6 +490,46 @@ public final class MetalRenderer: @MainActor Renderer {
         stats.realisticPreviewSampleCount = 0
     }
 
+    private func finalizeFrameStats(
+        _ frameStats: inout RendererStats,
+        previousStats: RendererStats,
+        frameStart: CFTimeInterval
+    ) {
+        let frameEnd = CACurrentMediaTime()
+        frameStats.cpuFrameTimeSeconds = frameEnd - frameStart
+        frameTiming.updateCPUFrameTimeAggregate(for: &frameStats, previousStats: previousStats, at: frameEnd)
+        frameStats.gpuFrameTimeSeconds = gpuFrameTime.lastFrameSeconds
+        frameStats.meshBufferCacheCount = resourceCache.meshBufferCacheCount
+        frameStats.textureResourceCacheCount = resourceCache.textureResourceCacheCount
+        if collectsDetailedStats {
+            frameStats.meshBufferMemoryByteCount = resourceCache.meshBufferMemoryByteCount
+                + selectionWirePass.memoryByteCount
+            frameStats.textureResourceMemoryByteCount = resourceCache.textureResourceMemoryByteCount()
+            let realisticPreviewMemory = realisticPreviewCoordinator.transientMemory
+            let transientMemory = RendererTransientMemoryStats(
+                shadowByteCount: shadowPass.depthTexture?.allocatedSize ?? 0,
+                selectionByteCount: selectionOutlinePass.memoryByteCount,
+                cpuRealisticPreviewTextureByteCount: realisticPreviewCoordinator.cpuTextureMemoryByteCount,
+                realisticPreviewOutputTextureByteCount: realisticPreviewMemory.realisticPreviewOutputTextureByteCount,
+                realisticPreviewAttributeTextureByteCount: realisticPreviewMemory.realisticPreviewAttributeTextureByteCount,
+                realisticPreviewAccumulationTextureByteCount: realisticPreviewMemory.realisticPreviewAccumulationTextureByteCount,
+                realisticPreviewAccelerationBufferByteCount: realisticPreviewMemory.realisticPreviewAccelerationBufferByteCount,
+                realisticPreviewMetalRTAccelerationStructureByteCount: realisticPreviewCoordinator.metalRTAccelerationMemoryByteCount,
+                realisticPreviewLightBufferByteCount: realisticPreviewMemory.realisticPreviewLightBufferByteCount,
+                realisticPreviewFallbackTextureByteCount: realisticPreviewMemory.realisticPreviewFallbackTextureByteCount
+            )
+            frameStats.transientRenderMemory = transientMemory
+            frameStats.transientRenderMemoryByteCount = transientMemory.totalByteCount
+        }
+        frameStats.cpuEncodeTimeSeconds = max(
+            0,
+            frameStats.cpuFrameTimeSeconds
+                - frameStats.cpuDrawableWaitTimeSeconds
+                - frameStats.cpuFrameThrottleTimeSeconds
+        )
+        stats = frameStats
+    }
+
     private func prepareEnvironmentIBLIfNeeded() {
         let sourceURL: URL?
         if let environmentTexture,
@@ -604,39 +644,7 @@ public final class MetalRenderer: @MainActor Renderer {
         )
         var frameStats = RendererStats(frameIndex: stats.frameIndex + 1, framesPerSecond: framesPerSecond)
         defer {
-            let frameEnd = CACurrentMediaTime()
-            frameStats.cpuFrameTimeSeconds = frameEnd - frameStart
-            frameTiming.updateCPUFrameTimeAggregate(for: &frameStats, previousStats: previousStats, at: frameEnd)
-            frameStats.gpuFrameTimeSeconds = gpuFrameTime.lastFrameSeconds
-            frameStats.meshBufferCacheCount = resourceCache.meshBufferCacheCount
-            frameStats.textureResourceCacheCount = resourceCache.textureResourceCacheCount
-            if collectsDetailedStats {
-                frameStats.meshBufferMemoryByteCount = resourceCache.meshBufferMemoryByteCount
-                    + selectionWirePass.memoryByteCount
-                frameStats.textureResourceMemoryByteCount = resourceCache.textureResourceMemoryByteCount()
-                let realisticPreviewMemory = realisticPreviewCoordinator.transientMemory
-                let transientMemory = RendererTransientMemoryStats(
-                    shadowByteCount: shadowPass.depthTexture?.allocatedSize ?? 0,
-                    selectionByteCount: selectionOutlinePass.memoryByteCount,
-                    cpuRealisticPreviewTextureByteCount: realisticPreviewCoordinator.cpuTextureMemoryByteCount,
-                    realisticPreviewOutputTextureByteCount: realisticPreviewMemory.realisticPreviewOutputTextureByteCount,
-                    realisticPreviewAttributeTextureByteCount: realisticPreviewMemory.realisticPreviewAttributeTextureByteCount,
-                    realisticPreviewAccumulationTextureByteCount: realisticPreviewMemory.realisticPreviewAccumulationTextureByteCount,
-                    realisticPreviewAccelerationBufferByteCount: realisticPreviewMemory.realisticPreviewAccelerationBufferByteCount,
-                    realisticPreviewMetalRTAccelerationStructureByteCount: realisticPreviewCoordinator.metalRTAccelerationMemoryByteCount,
-                    realisticPreviewLightBufferByteCount: realisticPreviewMemory.realisticPreviewLightBufferByteCount,
-                    realisticPreviewFallbackTextureByteCount: realisticPreviewMemory.realisticPreviewFallbackTextureByteCount
-                )
-                frameStats.transientRenderMemory = transientMemory
-                frameStats.transientRenderMemoryByteCount = transientMemory.totalByteCount
-            }
-            frameStats.cpuEncodeTimeSeconds = max(
-                0,
-                frameStats.cpuFrameTimeSeconds
-                    - frameStats.cpuDrawableWaitTimeSeconds
-                    - frameStats.cpuFrameThrottleTimeSeconds
-            )
-            stats = frameStats
+            finalizeFrameStats(&frameStats, previousStats: previousStats, frameStart: frameStart)
         }
 
         guard let cameraNode = cameraOverride ?? scene.activeCamera,
