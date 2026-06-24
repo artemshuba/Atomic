@@ -1094,6 +1094,12 @@ public protocol Renderer: AnyObject {
     func render(scene: Scene)
     /// Renders `scene`, overriding the camera with `cameraOverride` (e.g. the editor viewport camera).
     func render(scene: Scene, cameraOverride: Node?)
+    /// Renders `scene` and invokes `completion` after the frame's renderer stats are ready.
+    ///
+    /// Synchronous renderers call `completion` before returning. Off-main renderers may return
+    /// immediately and call `completion` later on the main actor once their worker has submitted the
+    /// frame and published `stats`.
+    func render(scene: Scene, cameraOverride: Node?, completion: @MainActor @escaping () -> Void)
 
     /// Renders `scene` from `camera` to an offscreen RGBA8 image at `size`,
     /// supersampled by `supersampleFactor` and box-downsampled, with no editor
@@ -1107,6 +1113,11 @@ public protocol Renderer: AnyObject {
 }
 
 public extension Renderer {
+    func render(scene: Scene, cameraOverride: Node?, completion: @MainActor @escaping () -> Void) {
+        render(scene: scene, cameraOverride: cameraOverride)
+        completion()
+    }
+
     func renderImage(scene: Scene, camera: Node, size: CGSize, supersampleFactor: Int) -> RenderedImage? {
         nil
     }

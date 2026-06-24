@@ -127,15 +127,17 @@ public final class RenderLoop {
             didLogMissingRenderCamera = false
         }
         
-        renderer.render(scene: scene, cameraOverride: renderCameraOverride)
-        // Keep on-demand hosts awake while the renderer is loading resources or while a progressive
-        // preview is still converging (sample accumulation, denoise, upscale). Each still-unconverged
-        // frame re-arms the window; once converged the window lapses and the view idles.
-        if renderer.hasPendingRenderResources || renderer.wantsContinuousRendering {
-            requestContinuousRendering(for: RenderLoop.defaultContinuousRenderDuration)
-        }
+        renderer.render(scene: scene, cameraOverride: renderCameraOverride) { [weak self] in
+            guard let self else { return }
+            // Keep on-demand hosts awake while the renderer is loading resources or while a progressive
+            // preview is still converging (sample accumulation, denoise, upscale). Each still-unconverged
+            // frame re-arms the window; once converged the window lapses and the view idles.
+            if renderer.hasPendingRenderResources || renderer.wantsContinuousRendering {
+                requestContinuousRendering(for: RenderLoop.defaultContinuousRenderDuration)
+            }
 
-        frameRendered.send()
+            frameRendered.send()
+        }
     }
 
     /// Re-applies aspect + safe-area framing to every camera the loop may render through.
