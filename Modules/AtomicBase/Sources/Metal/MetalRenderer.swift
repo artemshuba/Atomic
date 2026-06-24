@@ -761,6 +761,13 @@ public final class MetalRenderer: @MainActor Renderer {
         let rasterFrameSnapshot = workerFrame.input.snapshot
         let shadowFrame = shadowPass.makeFrame(from: rasterFrameSnapshot)
         let shadowStage = makeShadowStagePlan(from: rasterFrameSnapshot, shadowFrame: shadowFrame)
+        updateShadowDiagnostics(
+            snapshot: rasterFrameSnapshot,
+            shadowFrame: shadowFrame,
+            pointLights: shadowStage.pointLights,
+            spotLights: shadowStage.spotLights,
+            shadowSettings: shadowStage.settings
+        )
         let hiZCullingSignature: MetalHiZVisibilityCullingSignature?
         let hiZCulledObjectIDs: Set<UInt64>?
         if usesHiZCullingThisFrame {
@@ -1586,9 +1593,6 @@ public final class MetalRenderer: @MainActor Renderer {
                                casterGeneration: shadowCasterGeneration(snapshot),
                                commandBuffer: commandBuffer, resourceCache: resourceCache, stats: &stats)
 
-        updateShadowDiagnostics(snapshot: snapshot, shadowFrame: shadowFrame,
-                                pointLights: shadowStage.pointLights, spotLights: shadowStage.spotLights,
-                                shadowSettings: shadowSettings)
     }
 
     /// Order-independent digest of the shadow casters (count + per-caster node identity and world

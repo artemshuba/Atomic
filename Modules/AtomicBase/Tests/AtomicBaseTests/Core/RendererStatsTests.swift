@@ -502,6 +502,7 @@ final class RendererStatsTests: XCTestCase {
 
         XCTAssertTrue(source.contains("let shadowFrame = shadowPass.makeFrame(from: rasterFrameSnapshot)"))
         XCTAssertTrue(source.contains("let shadowStage = makeShadowStagePlan(from: rasterFrameSnapshot, shadowFrame: shadowFrame)"))
+        XCTAssertTrue(source.contains("updateShadowDiagnostics(\n            snapshot: rasterFrameSnapshot"))
         XCTAssertTrue(source.contains("if shadowStage.needsShadowMeshes {\n            frameResourcePreparer.prepareShadowMeshes("))
 
         guard let shadowStart = source.range(
@@ -523,7 +524,7 @@ final class RendererStatsTests: XCTestCase {
         XCTAssertTrue(shadowStage.contains("shadowPass.render(\n                snapshot: snapshot"))
         XCTAssertTrue(shadowStage.contains("pointShadowPass.render(snapshot: snapshot, lights: shadowStage.pointLights"))
         XCTAssertTrue(shadowStage.contains("casterGeneration: shadowCasterGeneration(snapshot)"))
-        XCTAssertTrue(shadowStage.contains("updateShadowDiagnostics(snapshot: snapshot"))
+        XCTAssertFalse(shadowStage.contains("updateShadowDiagnostics(snapshot: snapshot"))
     }
 
     func testLiveEditorChromeConsumesFrameSnapshotSettingsSourceGuard() throws {
