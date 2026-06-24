@@ -174,6 +174,7 @@ final class MetalRenderWorkerTests: XCTestCase {
         let lock = NSLock()
         var bodyThreadWasMain = true
         var completionThreadWasMain = false
+        var completionSawFrameInFlight = false
 
         let accepted = worker.submitFrameIfIdle(for: plan) {
             lock.lock()
@@ -183,6 +184,7 @@ final class MetalRenderWorkerTests: XCTestCase {
         } completion: {
             lock.lock()
             completionThreadWasMain = Thread.isMainThread
+            completionSawFrameInFlight = worker.hasAsyncFrameInFlight
             lock.unlock()
             finished.fulfill()
         }
@@ -200,9 +202,11 @@ final class MetalRenderWorkerTests: XCTestCase {
         lock.lock()
         let bodyThreadResult = bodyThreadWasMain
         let completionThreadResult = completionThreadWasMain
+        let completionInFlightResult = completionSawFrameInFlight
         lock.unlock()
         XCTAssertFalse(bodyThreadResult)
         XCTAssertTrue(completionThreadResult)
+        XCTAssertTrue(completionInFlightResult)
     }
 
     func testWorkerSourceAvoidsUIAndLiveSceneContracts() throws {
@@ -222,6 +226,7 @@ final class MetalRenderWorkerTests: XCTestCase {
         XCTAssertTrue(source.contains("runOnWorkerQueue(body)"))
         XCTAssertTrue(source.contains("func submitFrameIfIdle("))
         XCTAssertTrue(source.contains("guard !asyncFrameInFlight"))
+        XCTAssertTrue(source.contains("defer { didFinishOnMain() }"))
     }
 
     private func assertSendable<T: Sendable>(_ value: T) {

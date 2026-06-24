@@ -62,7 +62,7 @@ final class SceneBuildProductTests: XCTestCase {
 
     func testSceneBuildWorkerSourceKeepsWorkerProductValueOriented() throws {
         let source = try String(
-            contentsOfFile: "Modules/AtomicBase/Sources/Assets/SceneBuildWorker.swift",
+            contentsOf: atomicBaseSourceURL("Assets", "SceneBuildWorker.swift"),
             encoding: .utf8
         )
 
@@ -181,7 +181,7 @@ final class SceneBuildProductTests: XCTestCase {
 
     func testResponsiveSceneAssetCommitSourceYieldsBetweenBatches() throws {
         let source = try String(
-            contentsOfFile: "Modules/AtomicBase/Sources/Assets/SceneAssetAssembly.swift",
+            contentsOf: atomicBaseSourceURL("Assets", "SceneAssetAssembly.swift"),
             encoding: .utf8
         )
 
@@ -192,6 +192,19 @@ final class SceneBuildProductTests: XCTestCase {
 
     private func assertSendable<T: Sendable>(_ value: T) {
         _ = value
+    }
+
+    private func atomicBaseSourceURL(_ components: String...) -> URL {
+        var directory = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+        while directory.lastPathComponent != "AtomicBase" {
+            let parent = directory.deletingLastPathComponent()
+            if parent.path == directory.path { break }
+            directory = parent
+        }
+
+        return components.reduce(directory.appendingPathComponent("Sources")) { url, component in
+            url.appendingPathComponent(component)
+        }
     }
 
     private func collectProgress(from job: SceneBuildJob) async -> [SceneBuildProgress] {

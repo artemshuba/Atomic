@@ -1,4 +1,5 @@
 import CoreGraphics
+import Foundation
 import Metal
 import MetalKit
 
@@ -58,6 +59,7 @@ final class MetalSelectionWirePass: @unchecked Sendable {
     }
 
     private let device: MTLDevice
+    private let bufferCacheLock = NSLock()
     private var pipeline: MTLRenderPipelineState?
     private var depthReadOnlyState: MTLDepthStencilState?
     private var depthAlwaysReadOnlyState: MTLDepthStencilState?
@@ -68,7 +70,9 @@ final class MetalSelectionWirePass: @unchecked Sendable {
     }
 
     var memoryByteCount: Int {
-        bufferCache.values.reduce(0) { $0 + $1.memoryByteCount }
+        bufferCacheLock.lock()
+        defer { bufferCacheLock.unlock() }
+        return bufferCache.values.reduce(0) { $0 + $1.memoryByteCount }
     }
 
     @MainActor
@@ -84,10 +88,14 @@ final class MetalSelectionWirePass: @unchecked Sendable {
     }
 
     func clearCache() {
+        bufferCacheLock.lock()
+        defer { bufferCacheLock.unlock() }
         bufferCache.removeAll()
     }
 
     func pruneBufferCache(retaining activeMeshIDs: Set<UUID>) {
+        bufferCacheLock.lock()
+        defer { bufferCacheLock.unlock() }
         bufferCache = bufferCache.filter { activeMeshIDs.contains($0.key.meshID) }
     }
 
@@ -201,6 +209,8 @@ final class MetalSelectionWirePass: @unchecked Sendable {
         edgeStyle: RendererObjectEdgeStyle
     ) -> WireBuffers? {
         let cacheKey = WireCacheKey(meshID: key.meshID, featureAngleDegrees: edgeStyle.featureAngleDegrees)
+        bufferCacheLock.lock()
+        defer { bufferCacheLock.unlock() }
         guard let cached = bufferCache[cacheKey], cached.contentVersion == key.contentVersion else {
             return nil
         }
@@ -213,6 +223,8 @@ final class MetalSelectionWirePass: @unchecked Sendable {
         edgeStyle: RendererObjectEdgeStyle
     ) -> WireBuffers? {
         let cacheKey = WireCacheKey(meshID: mesh.id, featureAngleDegrees: edgeStyle.featureAngleDegrees)
+        bufferCacheLock.lock()
+        defer { bufferCacheLock.unlock() }
         if let cached = bufferCache[cacheKey], cached.contentVersion == mesh.contentVersion {
             return cached
         }

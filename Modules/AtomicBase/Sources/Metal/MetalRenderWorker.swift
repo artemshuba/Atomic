@@ -2,8 +2,6 @@ import Foundation
 
 /// Queue-backed handoff point for moving Metal frame encoding off the main actor.
 ///
-/// Queue-backed handoff point for moving Metal frame encoding off the main actor.
-///
 /// The worker never talks to `MTKView`, SwiftUI/AppKit, live scene nodes, or mutable materials.
 /// Callers acquire drawables, build immutable snapshots, and preload live GPU resources before
 /// entering this queue; command encoding can then run from snapshot state on the worker.
@@ -108,22 +106,22 @@ final class MetalRenderWorker: @unchecked Sendable {
     private final class AsyncWorkerJob: @unchecked Sendable {
         private let body: () -> Void
         private let completion: () -> Void
-        private let didFinishOnWorker: () -> Void
+        private let didFinishOnMain: () -> Void
 
         init(
             body: @escaping () -> Void,
             completion: @escaping () -> Void,
-            didFinishOnWorker: @escaping () -> Void
+            didFinishOnMain: @escaping () -> Void
         ) {
             self.body = body
             self.completion = completion
-            self.didFinishOnWorker = didFinishOnWorker
+            self.didFinishOnMain = didFinishOnMain
         }
 
         func perform() {
             body()
-            didFinishOnWorker()
-            DispatchQueue.main.async { [completion] in
+            DispatchQueue.main.async { [completion, didFinishOnMain] in
+                defer { didFinishOnMain() }
                 completion()
             }
         }
@@ -239,7 +237,7 @@ final class MetalRenderWorker: @unchecked Sendable {
         let job = AsyncWorkerJob(
             body: body,
             completion: completion,
-            didFinishOnWorker: { [self] in
+            didFinishOnMain: { [self] in
                 asyncStateLock.lock()
                 asyncFrameInFlight = false
                 asyncStateLock.unlock()

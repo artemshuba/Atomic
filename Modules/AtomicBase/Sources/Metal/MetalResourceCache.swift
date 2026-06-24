@@ -3,12 +3,12 @@ import Metal
 
 /// Renderer-owned GPU resource cache.
 ///
-/// The cache is not internally synchronized. `MetalRenderer` currently mutates it from the main
-/// actor; future off-main encoding must keep all cache access serialized through the renderer's
-/// preparation/encoding pipeline.
+/// The renderer still keeps one off-main frame in flight, but the cache also serializes its
+/// dictionaries internally so async encoding cannot race with main-side cleanup.
 final class MetalResourceCache: @unchecked Sendable {
     private let device: MTLDevice
     private let textureLoader: TextureLoader
+    private let lock = NSLock()
 
     private var meshBufferCache: [UUID: GPUMeshBuffers] = [:]
     private var meshBufferCacheIndex = MeshBufferCacheIndex()
@@ -21,22 +21,32 @@ final class MetalResourceCache: @unchecked Sendable {
     }
 
     var meshBufferCacheCount: Int {
-        meshBufferCacheIndex.count
+        lock.lock()
+        defer { lock.unlock() }
+        return meshBufferCacheIndex.count
     }
 
     var meshBufferMemoryByteCount: Int {
-        meshBufferCacheIndex.memoryByteCount
+        lock.lock()
+        defer { lock.unlock() }
+        return meshBufferCacheIndex.memoryByteCount
     }
 
     var textureResourceCacheCount: Int {
-        textureResourceCache.count
+        lock.lock()
+        defer { lock.unlock() }
+        return textureResourceCache.count
     }
 
     func textureResourceMemoryByteCount(additionalByteCount: Int = 0) -> Int {
-        textureResourceCache.values.reduce(additionalByteCount) { $0 + $1.allocatedSize }
+        lock.lock()
+        defer { lock.unlock() }
+        return textureResourceCache.values.reduce(additionalByteCount) { $0 + $1.allocatedSize }
     }
 
     func clear() {
+        lock.lock()
+        defer { lock.unlock() }
         meshBufferCache.removeAll()
         meshBufferCacheIndex.removeAll()
         textureResourceCache.removeAll()
@@ -45,6 +55,8 @@ final class MetalResourceCache: @unchecked Sendable {
 
     func resolveTexture(_ reference: TextureReference?, stats: inout RendererStats) -> MTLTexture? {
         guard let reference else { return nil }
+        lock.lock()
+        defer { lock.unlock() }
         guard !failedTextureReferences.contains(reference) else { return nil }
 
         if let cached = textureResourceCache[reference] {
@@ -64,6 +76,8 @@ final class MetalResourceCache: @unchecked Sendable {
     }
 
     func pruneTextureResourceCache(retaining activeTextureReferences: Set<TextureReference>, stats: inout RendererStats) {
+        lock.lock()
+        defer { lock.unlock() }
         let staleReferences = textureResourceCache.keys.filter { !activeTextureReferences.contains($0) }
         guard !staleReferences.isEmpty else {
             failedTextureReferences = failedTextureReferences.filter { activeTextureReferences.contains($0) }
@@ -78,6 +92,8 @@ final class MetalResourceCache: @unchecked Sendable {
     }
 
     func buffers(for mesh: Mesh, stats: inout RendererStats) -> GPUMeshBuffers? {
+        lock.lock()
+        defer { lock.unlock() }
         if let cached = meshBufferCache[mesh.id], cached.contentVersion == mesh.contentVersion {
             stats.meshCacheHitCount += 1
             return cached
@@ -118,6 +134,8 @@ final class MetalResourceCache: @unchecked Sendable {
     }
 
     func cachedBuffers(for key: RenderMeshResourceKey, stats: inout RendererStats) -> GPUMeshBuffers? {
+        lock.lock()
+        defer { lock.unlock() }
         guard let cached = meshBufferCache[key.meshID], cached.contentVersion == key.contentVersion else {
             stats.meshCacheMissCount += 1
             return nil
@@ -127,6 +145,8 @@ final class MetalResourceCache: @unchecked Sendable {
     }
 
     func cachedBuffers(for key: RenderMeshResourceKey) -> GPUMeshBuffers? {
+        lock.lock()
+        defer { lock.unlock() }
         guard let cached = meshBufferCache[key.meshID], cached.contentVersion == key.contentVersion else {
             return nil
         }
@@ -134,6 +154,8 @@ final class MetalResourceCache: @unchecked Sendable {
     }
 
     func pruneMeshBufferCache(retaining activeMeshIDs: Set<UUID>) {
+        lock.lock()
+        defer { lock.unlock() }
         let staleIDs = meshBufferCacheIndex.prune(retaining: activeMeshIDs)
         for id in staleIDs {
             meshBufferCache.removeValue(forKey: id)
