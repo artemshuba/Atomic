@@ -130,6 +130,23 @@ enum MetalPipelineFactory {
         return try device.makeRenderPipelineState(descriptor: descriptor)
     }
 
+    /// Fullscreen depth reconstruction pipeline for path-tracer attribute buffers.
+    ///
+    /// The current viewport path uses ``makeForwardDepthOnlyPipelineState`` to give editor chrome a
+    /// stable raster depth buffer. This pipeline remains available for tests and future modes that
+    /// need to write a depth attachment from path-traced hit-distance attributes.
+    static func makePathTracerDepthPipelineState(
+        device: MTLDevice,
+        library: MTLLibrary,
+        depthPixelFormat: MTLPixelFormat = .depth32Float
+    ) throws -> MTLRenderPipelineState {
+        let descriptor = MTLRenderPipelineDescriptor()
+        descriptor.vertexFunction = library.makeFunction(name: "v_raster_post_fullscreen")
+        descriptor.fragmentFunction = library.makeFunction(name: "f_path_tracer_depth")
+        descriptor.depthAttachmentPixelFormat = depthPixelFormat
+        return try device.makeRenderPipelineState(descriptor: descriptor)
+    }
+
     /// Point-light cube shadow pass: renders normalized distance-from-light into an r32Float face.
     static func makePointShadowPipelineState(device: MTLDevice, library: MTLLibrary) throws -> MTLRenderPipelineState {
         let descriptor = MTLRenderPipelineDescriptor()
@@ -325,6 +342,13 @@ enum MetalPipelineFactory {
         let descriptor = MTLDepthStencilDescriptor()
         descriptor.depthCompareFunction = .always
         descriptor.isDepthWriteEnabled = false
+        return device.makeDepthStencilState(descriptor: descriptor)
+    }
+
+    static func makeDepthAlwaysWriteState(device: MTLDevice) -> MTLDepthStencilState? {
+        let descriptor = MTLDepthStencilDescriptor()
+        descriptor.depthCompareFunction = .always
+        descriptor.isDepthWriteEnabled = true
         return device.makeDepthStencilState(descriptor: descriptor)
     }
 
