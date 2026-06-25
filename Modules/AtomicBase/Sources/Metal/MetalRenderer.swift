@@ -1947,6 +1947,13 @@ public final class MetalRenderer: @MainActor Renderer {
             depthTexture: previewDepthTexture,
             commandBuffer: cmd
         ) {
+            // The editor ground grid is coplanar with floor meshes at y=0. A separate-pass depth test
+            // cannot resolve coplanar surfaces, so apply a slope-scaled polygon offset that pushes the
+            // grid behind coplanar geometry (the standard editor-grid technique). The slope scale covers
+            // grazing angles toward the horizon, where the depth gradient — and the z-fighting — is
+            // largest. Raster avoids this entirely by drawing the grid before opaque geometry in one
+            // pass (painter's order), which the path-tracer composite cannot reuse. Bias is tunable.
+            gridEncoder.setDepthBias(8.0, slopeScale: 2.0, clamp: 0.0)
             forwardPass.drawViewportGridOverlayIfNeeded(
                 settings: viewportGrid,
                 frameUniforms: chromeFrameUniforms,
