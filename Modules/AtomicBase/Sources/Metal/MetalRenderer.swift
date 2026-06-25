@@ -220,8 +220,6 @@ public final class MetalRenderer: @MainActor Renderer {
     private let sampleCount: Int
 
     private var downsamplePipeline: MTLRenderPipelineState?
-    private var pathTracerDepthPipeline: MTLRenderPipelineState?
-    private var pathTracerDepthWriteState: MTLDepthStencilState?
     /// Depth-only raster pipeline that fills the chrome depth buffer with real scene-geometry depth in
     /// the path-tracer viewport, so editor chrome occludes against rasterized depth like the raster path.
     private var forwardDepthOnlyPipeline: MTLRenderPipelineState?
@@ -383,12 +381,6 @@ public final class MetalRenderer: @MainActor Renderer {
             library: lib,
             colorPixelFormat: configuration.colorPixelFormat
         )
-        pathTracerDepthPipeline = try MetalPipelineFactory.makePathTracerDepthPipelineState(
-            device: device,
-            library: lib,
-            depthPixelFormat: .depth32Float
-        )
-        pathTracerDepthWriteState = MetalPipelineFactory.makeDepthAlwaysWriteState(device: device)
         forwardDepthOnlyPipeline = try MetalPipelineFactory.makeForwardDepthOnlyPipelineState(
             device: device,
             library: lib
@@ -2029,31 +2021,6 @@ public final class MetalRenderer: @MainActor Renderer {
         stats.frameStatus = .rendered
         cmd.present(drawable)
         cmd.commit()
-    }
-
-    private func encodePathTracerDepth(
-        frame: MetalPathTracerFrame?,
-        depthTexture: MTLTexture,
-        commandBuffer: MTLCommandBuffer
-    ) {
-        let descriptor = MTLRenderPassDescriptor()
-        descriptor.depthAttachment.texture = depthTexture
-        descriptor.depthAttachment.loadAction = .clear
-        descriptor.depthAttachment.storeAction = .store
-        descriptor.depthAttachment.clearDepth = 1.0
-
-        guard let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: descriptor) else { return }
-        if let frame,
-           let pathTracerDepthPipeline,
-           let pathTracerDepthWriteState {
-            encoder.setRenderPipelineState(pathTracerDepthPipeline)
-            encoder.setDepthStencilState(pathTracerDepthWriteState)
-            encoder.setFragmentTexture(frame.attributesTexture, index: 0)
-            var uniforms = frame.uniforms
-            encoder.setFragmentBytes(&uniforms, length: MemoryLayout<GPUPathTracerUniforms>.stride, index: 0)
-            encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
-        }
-        encoder.endEncoding()
     }
 
     /// Renders a still image from `scene` using `cameraNode`.

@@ -189,18 +189,6 @@ enum MetalPipelineFactory {
         return try device.makeRenderPipelineState(descriptor: descriptor)
     }
 
-    static func makePathTracerDepthPipelineState(
-        device: MTLDevice,
-        library: MTLLibrary,
-        depthPixelFormat: MTLPixelFormat
-    ) throws -> MTLRenderPipelineState {
-        let descriptor = MTLRenderPipelineDescriptor()
-        descriptor.vertexFunction = library.makeFunction(name: "v_path_tracer_depth_fullscreen")
-        descriptor.fragmentFunction = library.makeFunction(name: "f_path_tracer_depth")
-        descriptor.depthAttachmentPixelFormat = depthPixelFormat
-        return try device.makeRenderPipelineState(descriptor: descriptor)
-    }
-
     static func makeViewportIconPipelineState(
         device: MTLDevice,
         library: MTLLibrary,
@@ -337,13 +325,6 @@ enum MetalPipelineFactory {
         let descriptor = MTLDepthStencilDescriptor()
         descriptor.depthCompareFunction = .always
         descriptor.isDepthWriteEnabled = false
-        return device.makeDepthStencilState(descriptor: descriptor)
-    }
-
-    static func makeDepthAlwaysWriteState(device: MTLDevice) -> MTLDepthStencilState? {
-        let descriptor = MTLDepthStencilDescriptor()
-        descriptor.depthCompareFunction = .always
-        descriptor.isDepthWriteEnabled = true
         return device.makeDepthStencilState(descriptor: descriptor)
     }
 
