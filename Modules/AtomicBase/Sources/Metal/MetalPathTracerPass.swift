@@ -592,7 +592,7 @@ final class MetalPathTracerPass {
             accumulation: SIMD4<UInt32>(
                 sampleIndex,
                 UInt32(clamping: materialTextureRegionCount),
-                0,
+                UInt32(clamping: qualitySettings.maxBounces),
                 0
             ),
             viewProjection: camera.viewProjectionMatrix.metalSIMD,

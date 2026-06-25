@@ -76,6 +76,60 @@ struct PathTracerUniforms {
     float4 volumetricOptions;
 };
 
+struct PathTracerDepthIn {
+    float4 position [[position]];
+    float2 uv;
+};
+
+struct PathTracerDepthOut {
+    float depth [[depth(any)]];
+};
+
+fragment PathTracerDepthOut f_path_tracer_depth(
+    PathTracerDepthIn in [[stage_in]],
+    texture2d<float> attributes [[texture(0)]],
+    constant PathTracerUniforms& uniforms [[buffer(0)]]
+) {
+    PathTracerDepthOut out;
+    out.depth = 1.0;
+
+    uint width = attributes.get_width();
+    uint height = attributes.get_height();
+    if (width == 0 || height == 0 ||
+        uniforms.viewport.x <= 0.0 || uniforms.viewport.y <= 0.0) {
+        return out;
+    }
+
+    float2 uv = clamp(in.uv, float2(0.0), float2(1.0));
+    uint2 coord = uint2(
+        min((uint)(uv.x * (float)width), width - 1),
+        min((uint)((1.0 - uv.y) * (float)height), height - 1)
+    );
+    float hitDistance = attributes.read(coord).w;
+    if (hitDistance < 0.0) {
+        return out;
+    }
+
+    float2 pixel = float2(coord) + 0.5;
+    float2 ndc = float2(pixel.x / uniforms.viewport.x, pixel.y / uniforms.viewport.y) * 2.0 - 1.0;
+    ndc.y = -ndc.y;
+    float viewX = (ndc.x + uniforms.principalPointAndCounts.x) * uniforms.viewport.z * uniforms.viewport.w;
+    float viewY = (ndc.y + uniforms.principalPointAndCounts.y) * uniforms.viewport.z;
+    float3 direction = normalize(
+        uniforms.cameraForward.xyz +
+        uniforms.cameraRight.xyz * viewX +
+        uniforms.cameraUp.xyz * viewY
+    );
+    float3 worldPosition = uniforms.cameraPosition.xyz + direction * hitDistance;
+    float4 clip = uniforms.viewProjection * float4(worldPosition, 1.0);
+    if (fabs(clip.w) < 1e-6) {
+        return out;
+    }
+
+    out.depth = clamp(clip.z / clip.w, 0.0, 1.0);
+    return out;
+}
+
 struct PreviewHit {
     float distance;
     float3 position;
@@ -1129,55 +1183,6 @@ static float3 preview_direct_lighting(PreviewHit hit,
     return color;
 }
 
-template<typename Scene>
-static float3 preview_secondary_surface_radiance(PreviewHit hit,
-                                                 float3 viewDirection,
-                                                 thread const Scene& scene,
-                                                 constant PathTracerLight* lights,
-                                                 constant PathTracerUniforms& uniforms,
-                                                 texture2d<float> materialTextureAtlas,
-                                                 constant PathTracerTextureRegion* materialTextureRegions,
-                                                 uint materialTextureRegionCount,
-                                                 sampler materialSampler,
-                                                 uint sampleIndex,
-                                                 uint pixelSeed) {
-    bool isEmissive = hit.triangle.material.z > 0.5;
-    bool lightingEnabled = hit.triangle.normalAndLighting.w > 0.5;
-    if (isEmissive || !lightingEnabled) {
-        return preview_unlit_surface_radiance(hit, materialTextureAtlas, materialTextureRegions, materialTextureRegionCount, materialSampler);
-    }
-
-    PreviewMaterialSample material = preview_material_sample(hit, materialTextureAtlas, materialTextureRegions, materialTextureRegionCount, materialSampler);
-    float3 color = material.baseColor * max(uniforms.ambient.rgb, float3(0.0)) * material.ambientOcclusion;
-    color += preview_direct_lighting(
-        hit,
-        material.baseColor,
-        material.roughness,
-        material.metallic,
-        material.specularStrength,
-        material.clearcoat,
-        material.clearcoatRoughness,
-        material.sheen,
-        material.sheenTint,
-        material.sheenRoughness,
-        material.anisotropy,
-        material.anisotropyRotation,
-        material.normal,
-        viewDirection,
-        false,
-        scene,
-        lights,
-        uniforms,
-        materialTextureAtlas,
-        materialTextureRegions,
-        materialTextureRegionCount,
-        materialSampler,
-        sampleIndex,
-        pixelSeed
-    );
-    return color + material.emission;
-}
-
 // Preview-only glossy reflection approximation. Sample zero remains sharp for immediate feedback;
 // later samples jitter one bounded ray around the mirror direction. This is intentionally cheaper
 // than full GGX VNDF/PDF path sampling, which is tracked separately in the roadmap.
@@ -1203,157 +1208,6 @@ static float3 preview_sampled_reflection_direction(float3 mirrorDirection,
     return dot(candidate, normalize(normal)) > 0.0001 ? candidate : mirror;
 }
 
-template<typename Scene>
-static float3 preview_reflected_specular(PreviewHit hit,
-                                         float3 baseColor,
-                                         float roughness,
-                                         float metallic,
-                                         float specularStrength,
-                                         float clearcoat,
-                                         float clearcoatRoughness,
-                                         float ambientOcclusion,
-                                         float3 surfaceNormal,
-                                         float3 viewDirection,
-                                         thread const Scene& scene,
-                                         constant PathTracerLight* lights,
-                                         constant PathTracerUniforms& uniforms,
-                                         texture2d<float> materialTextureAtlas,
-                                         constant PathTracerTextureRegion* materialTextureRegions,
-                                         uint materialTextureRegionCount,
-                                         sampler materialSampler,
-                                         uint sampleIndex,
-                                         uint pixelSeed) {
-    float clearcoatAmount = saturate(clearcoat);
-    float resolvedClearcoatRoughness = clamp(clearcoatRoughness, 0.04, 1.0);
-    bool hasBaseReflection = roughness < 0.98 && (specularStrength > 0.0 || metallic > 0.0);
-    bool hasClearcoatReflection = clearcoatAmount > 0.0 && resolvedClearcoatRoughness < 0.98;
-    if (!hasBaseReflection && !hasClearcoatReflection) {
-        return float3(0.0);
-    }
-
-    float3 normal = normalize(surfaceNormal);
-    float3 V = normalize(viewDirection);
-    float NdotV = max(dot(normal, V), 0.0);
-    if (NdotV <= 0.0) {
-        return float3(0.0);
-    }
-
-    float resolvedRoughness = hasBaseReflection
-        ? clamp(roughness, 0.04, 1.0)
-        : resolvedClearcoatRoughness;
-    if (hasBaseReflection && hasClearcoatReflection) {
-        resolvedRoughness = min(resolvedRoughness, resolvedClearcoatRoughness);
-    }
-    float3 mirrorDirection = normalize(reflect(-V, normal));
-    float3 reflectionDirection = preview_sampled_reflection_direction(
-        mirrorDirection,
-        normal,
-        resolvedRoughness,
-        sampleIndex,
-        pixelSeed
-    );
-    if (dot(reflectionDirection, normal) <= 0.0001) {
-        return float3(0.0);
-    }
-
-    float smoothness = max(1.0 - resolvedRoughness, 0.0);
-    float3 F0 = mix(float3(0.08 * specularStrength), baseColor, metallic);
-    float3 baseFresnel = hasBaseReflection ? fresnel_schlick(NdotV, F0) : float3(0.0);
-    float baseWeight = hasBaseReflection ? smoothness * smoothness : 0.0;
-    float clearcoatSmoothness = max(1.0 - resolvedClearcoatRoughness, 0.0);
-    float3 clearcoatFresnel = hasClearcoatReflection ? fresnel_schlick(NdotV, float3(0.04)) : float3(0.0);
-    float clearcoatWeight = hasClearcoatReflection ? clearcoatSmoothness * clearcoatSmoothness * clearcoatAmount : 0.0;
-    float3 reflectionFactor = (baseFresnel * baseWeight + clearcoatFresnel * clearcoatWeight) * ambientOcclusion;
-    if (max(max(reflectionFactor.x, reflectionFactor.y), reflectionFactor.z) <= 0.0001) {
-        return float3(0.0);
-    }
-
-    PreviewHit reflectionHit = scene.closestHit(
-        hit.position + reflectionDirection * 0.001,
-        reflectionDirection,
-        INFINITY
-    );
-    float3 reflectedRadiance = reflectionHit.didHit
-        ? preview_secondary_surface_radiance(
-            reflectionHit,
-            -reflectionDirection,
-            scene,
-            lights,
-            uniforms,
-            materialTextureAtlas,
-            materialTextureRegions,
-            materialTextureRegionCount,
-            materialSampler,
-            sampleIndex,
-            pixelSeed * 73u + 29u
-        )
-        : preview_background(reflectionDirection, uniforms);
-    return reflectedRadiance * reflectionFactor;
-}
-
-template<typename Scene>
-static float3 preview_indirect_diffuse(PreviewHit hit,
-                                       float3 baseColor,
-                                       float metallic,
-                                       float ambientOcclusion,
-                                       float3 surfaceNormal,
-                                       thread const Scene& scene,
-                                       constant PathTracerLight* lights,
-                                       constant PathTracerUniforms& uniforms,
-                                       texture2d<float> materialTextureAtlas,
-                                       constant PathTracerTextureRegion* materialTextureRegions,
-                                       uint materialTextureRegionCount,
-                                       sampler materialSampler,
-                                       uint sampleIndex,
-                                       uint pixelSeed) {
-    constexpr float indirectDiffuseBounceIntensity = 0.35;
-    float3 normal = normalize(surfaceNormal);
-    float3 bounceDirection = preview_cosine_weighted_hemisphere_direction(normal, sampleIndex, pixelSeed);
-    float3 bounceOrigin = hit.position + normal * 0.001;
-    PreviewHit bounceHit = scene.closestHit(
-        bounceOrigin,
-        bounceDirection,
-        INFINITY
-    );
-    if (!bounceHit.didHit) {
-        return float3(0.0);
-    }
-
-    PreviewMaterialSample bounceMaterial = preview_material_sample(bounceHit, materialTextureAtlas, materialTextureRegions, materialTextureRegionCount, materialSampler);
-    bool bounceIsEmissive = bounceHit.triangle.material.z > 0.5;
-    bool bounceLightingEnabled = bounceHit.triangle.normalAndLighting.w > 0.5;
-    float3 bounceDirect = bounceIsEmissive || !bounceLightingEnabled
-        ? bounceMaterial.baseColor
-        : preview_direct_lighting(
-            bounceHit,
-            bounceMaterial.baseColor,
-            bounceMaterial.roughness,
-            bounceMaterial.metallic,
-            bounceMaterial.specularStrength,
-            bounceMaterial.clearcoat,
-            bounceMaterial.clearcoatRoughness,
-            bounceMaterial.sheen,
-            bounceMaterial.sheenTint,
-            bounceMaterial.sheenRoughness,
-            bounceMaterial.anisotropy,
-            bounceMaterial.anisotropyRotation,
-            bounceMaterial.normal,
-            -bounceDirection,
-            false,
-            scene,
-            lights,
-            uniforms,
-            materialTextureAtlas,
-            materialTextureRegions,
-            materialTextureRegionCount,
-            materialSampler,
-            sampleIndex,
-            pixelSeed * 31u + 17u
-        );
-    float3 diffuseBaseColor = baseColor * (1.0 - metallic);
-    return diffuseBaseColor * bounceDirect * indirectDiffuseBounceIntensity * ambientOcclusion;
-}
-
 // Per-channel Beer-Lambert transmittance: at traveled == distance the result equals `color`.
 // A non-finite or non-positive distance means no volume absorption.
 static float3 preview_beer_lambert(float3 color, float distance, float traveled) {
@@ -1362,180 +1216,6 @@ static float3 preview_beer_lambert(float3 color, float distance, float traveled)
     }
     float exponent = traveled / distance;
     return pow(max(color, float3(1e-5)), float3(exponent));
-}
-
-// One refracted secondary ray for transparent (glass) materials: Snell refraction through the
-// front interface, Beer-Lambert attenuation over the traversed segment, and Fresnel transmittance
-// weighting. The Fresnel-reflected lobe is added by preview_reflected_specular.
-template<typename Scene>
-static float3 preview_transmitted_refraction(PreviewHit hit,
-                                             float3 surfaceNormal,
-                                             float3 viewDirection,
-                                             thread const Scene& scene,
-                                             constant PathTracerLight* lights,
-                                             constant PathTracerUniforms& uniforms,
-                                             texture2d<float> materialTextureAtlas,
-                                             constant PathTracerTextureRegion* materialTextureRegions,
-                                             uint materialTextureRegionCount,
-                                             sampler materialSampler,
-                                             uint sampleIndex,
-                                             uint pixelSeed) {
-    float3 normal = normalize(surfaceNormal);
-    float3 V = normalize(viewDirection);
-    float NdotV = max(dot(normal, V), 0.0);
-    float ior = max(hit.triangle.transmission.y, 1.0001);
-    float r0 = (ior - 1.0) / (ior + 1.0);
-    r0 = r0 * r0;
-    float3 transmitWeight = max(float3(1.0) - fresnel_schlick(NdotV, float3(r0)), float3(0.0));
-
-    float3 refractDir = refract(-V, normal, 1.0 / ior);
-    if (dot(refractDir, refractDir) < 1e-6) {
-        refractDir = -V; // TIR at entry is impossible for eta < 1; degrade to straight-through.
-    }
-    refractDir = normalize(refractDir);
-
-    PreviewHit refractionHit = scene.closestHit(
-        hit.position - normal * 0.001,
-        refractDir,
-        INFINITY
-    );
-    float3 transmitted;
-    float traveled;
-    if (refractionHit.didHit) {
-        transmitted = preview_secondary_surface_radiance(
-            refractionHit,
-            -refractDir,
-            scene,
-            lights,
-            uniforms,
-            materialTextureAtlas,
-            materialTextureRegions,
-            materialTextureRegionCount,
-            materialSampler,
-            sampleIndex,
-            pixelSeed * 97u + 41u
-        );
-        traveled = refractionHit.distance;
-    } else {
-        transmitted = preview_background(refractDir, uniforms);
-        traveled = max(hit.triangle.transmission.z, 0.0);
-    }
-    float3 attenuation = preview_beer_lambert(
-        max(hit.triangle.attenuationAndSubsurface.rgb, float3(0.0)),
-        hit.triangle.transmission.w,
-        traveled
-    );
-    return transmitted * attenuation * transmitWeight;
-}
-
-template<typename Scene>
-static float3 preview_shade(PreviewHit hit,
-                            PreviewMaterialSample material,
-                            float3 viewDirection,
-                            thread const Scene& scene,
-                            constant PathTracerLight* lights,
-                            constant PathTracerUniforms& uniforms,
-                            texture2d<float> materialTextureAtlas,
-                            constant PathTracerTextureRegion* materialTextureRegions,
-                            uint materialTextureRegionCount,
-                            sampler materialSampler,
-                            uint sampleIndex,
-                            uint pixelSeed) {
-    float3 baseColor = material.baseColor;
-    float roughness = material.roughness;
-    float metallic = material.metallic;
-    float specularStrength = material.specularStrength;
-    bool isEmissive = hit.triangle.material.z > 0.5;
-    bool lightingEnabled = hit.triangle.normalAndLighting.w > 0.5;
-    if (isEmissive || !lightingEnabled) {
-        return baseColor + material.emission;
-    }
-
-    float3 opaque = baseColor * max(uniforms.ambient.rgb, float3(0.0)) * material.ambientOcclusion;
-    opaque += preview_direct_lighting(
-        hit,
-        baseColor,
-        roughness,
-        metallic,
-        specularStrength,
-        material.clearcoat,
-        material.clearcoatRoughness,
-        material.sheen,
-        material.sheenTint,
-        material.sheenRoughness,
-        material.anisotropy,
-        material.anisotropyRotation,
-        material.normal,
-        viewDirection,
-        true,
-        scene,
-        lights,
-        uniforms,
-        materialTextureAtlas,
-        materialTextureRegions,
-        materialTextureRegionCount,
-        materialSampler,
-        sampleIndex,
-        pixelSeed
-    );
-    opaque += preview_indirect_diffuse(
-        hit,
-        baseColor,
-        metallic,
-        material.ambientOcclusion,
-        material.normal,
-        scene,
-        lights,
-        uniforms,
-        materialTextureAtlas,
-        materialTextureRegions,
-        materialTextureRegionCount,
-        materialSampler,
-        sampleIndex,
-        pixelSeed
-    );
-
-    float transmission = saturate(hit.triangle.transmission.x);
-    float3 color = opaque;
-    if (transmission > 0.0) {
-        float3 transmitted = preview_transmitted_refraction(
-            hit,
-            material.normal,
-            viewDirection,
-            scene,
-            lights,
-            uniforms,
-            materialTextureAtlas,
-            materialTextureRegions,
-            materialTextureRegionCount,
-            materialSampler,
-            sampleIndex,
-            pixelSeed
-        );
-        color = mix(opaque, transmitted, transmission);
-    }
-    color += preview_reflected_specular(
-        hit,
-        baseColor,
-        roughness,
-        metallic,
-        specularStrength,
-        material.clearcoat,
-        material.clearcoatRoughness,
-        material.ambientOcclusion,
-        material.normal,
-        viewDirection,
-        scene,
-        lights,
-        uniforms,
-        materialTextureAtlas,
-        materialTextureRegions,
-        materialTextureRegionCount,
-        materialSampler,
-        sampleIndex,
-        pixelSeed
-    );
-    return color + material.emission;
 }
 
 static float preview_luminance(float3 color) {
@@ -1642,74 +1322,164 @@ kernel void path_tracer_resolve(texture2d<float, access::write> output [[texture
     output.write(float4(preview_apply_view_transform(resolvedColor, uniforms), 1.0), tid);
 }
 
-struct PathTracerDepthOut {
-    float4 position [[position]];
-    float2 uv;
-};
+// P0 path-state foundation: trace one full light path for a pixel sample. A bounded loop with
+// throughput tracking and Russian roulette replaces the former fixed 1-bounce gather, so diffuse
+// interreflection becomes real multi-bounce transport instead of an artistic constant. Per vertex it
+// adds NEE-free direct lighting (the explicit point/spot/directional light loop with shadow rays)
+// plus surface emission, then continues along ONE importance-selected lobe (diffuse / specular /
+// transmission). Emissive geometry and the environment are gathered by the continuation rays, so
+// they are not double counted with the analytic lights. Proper BSDF importance sampling + PDFs (P1)
+// and next-event estimation / MIS (P2) refine the per-lobe weights and direct-light sampling later;
+// here the lobe weights are approximate. `maxBounces` comes from uniforms.accumulation.z (0 -> a
+// small default). Reports the primary hit's shading normal + distance for the resolve/denoise pass.
+template<typename Scene>
+static float3 pt_trace_path(float3 origin,
+                            float3 direction,
+                            thread const Scene& scene,
+                            constant PathTracerLight* lights,
+                            constant PathTracerUniforms& uniforms,
+                            texture2d<float> materialTextureAtlas,
+                            constant PathTracerTextureRegion* materialTextureRegions,
+                            uint materialTextureRegionCount,
+                            sampler materialSampler,
+                            uint sampleIndex,
+                            uint pixelSeed,
+                            thread float3& outPrimaryNormal,
+                            thread float& outPrimaryDistance) {
+    float3 throughput = float3(1.0);
+    float3 radiance = float3(0.0);
+    float3 rayOrigin = origin;
+    float3 rayDir = normalize(direction);
+    outPrimaryNormal = float3(0.0);
+    outPrimaryDistance = -1.0;
 
-struct PathTracerDepthFragmentOut {
-    float depth [[depth(any)]];
-};
+    uint maxBounces = uniforms.accumulation.z;
+    if (maxBounces == 0u) {
+        maxBounces = 4u;
+    }
+    const uint russianRouletteStart = 2u;
 
-vertex PathTracerDepthOut v_path_tracer_depth_fullscreen(uint vertexID [[vertex_id]]) {
-    float2 positions[3] = {
-        float2(-1.0, -1.0),
-        float2( 3.0, -1.0),
-        float2(-1.0,  3.0)
-    };
-    float2 uvs[3] = {
-        float2(0.0, 1.0),
-        float2(2.0, 1.0),
-        float2(0.0, -1.0)
-    };
+    for (uint bounce = 0u; bounce < maxBounces; ++bounce) {
+        PreviewHit hit = scene.closestHit(rayOrigin, rayDir, INFINITY);
+        if (!hit.didHit) {
+            radiance += throughput * preview_background(rayDir, uniforms);
+            break;
+        }
 
-    PathTracerDepthOut out;
-    out.position = float4(positions[vertexID], 0.0, 1.0);
-    out.uv = uvs[vertexID];
-    return out;
-}
+        bool isEmissive = hit.triangle.material.z > 0.5;
+        bool lightingEnabled = hit.triangle.normalAndLighting.w > 0.5;
+        PreviewMaterialSample material = preview_material_sample(
+            hit, materialTextureAtlas, materialTextureRegions, materialTextureRegionCount, materialSampler);
 
-fragment PathTracerDepthFragmentOut f_path_tracer_depth(
-    PathTracerDepthOut in [[stage_in]],
-    texture2d<float, access::read> attributes [[texture(0)]],
-    constant PathTracerUniforms& uniforms [[buffer(0)]]
-) {
-    PathTracerDepthFragmentOut out;
-    float2 sourceSize = max(uniforms.viewport.xy, float2(1.0));
-    float2 uv = clamp(in.uv, float2(0.0), float2(1.0));
-    float2 sourcePixel = min(floor(uv * sourceSize), sourceSize - 1.0);
-    uint2 sourceCoord = uint2(sourcePixel);
-    float hitDistance = attributes.read(sourceCoord).w;
-    if (hitDistance < 0.0) {
-        out.depth = 1.0;
-        return out;
+        if (bounce == 0u) {
+            outPrimaryDistance = hit.distance;
+            outPrimaryNormal = (isEmissive || !lightingEnabled)
+                ? normalize(hit.normal)
+                : normalize(material.normal);
+        }
+
+        // Emissive or unlit surfaces act as light sources / backdrops; terminate the path here.
+        if (isEmissive || !lightingEnabled) {
+            radiance += throughput * preview_unlit_surface_radiance(
+                hit, materialTextureAtlas, materialTextureRegions, materialTextureRegionCount, materialSampler);
+            break;
+        }
+
+        float3 normal = normalize(material.normal);
+        float3 viewDir = -rayDir;
+        float transmission = saturate(hit.triangle.transmission.x);
+        // Seed must vary per sample, otherwise the lobe choice and Russian roulette below are frozen
+        // per pixel across samples and that Monte Carlo dimension never converges.
+        uint vertexSeed = pixelSeed * 9781u + sampleIndex * 26699u + bounce * 6151u + 17u;
+
+        // Surface self-emission, then analytic direct lighting (with shadow rays). The transmissive
+        // fraction passes through instead of reflecting, so scale reflected direct light by
+        // (1 - transmission); the transmitted radiance arrives via the continuation ray below.
+        radiance += throughput * material.emission;
+        radiance += throughput * (1.0 - transmission) * preview_direct_lighting(
+            hit,
+            material.baseColor, material.roughness, material.metallic, material.specularStrength,
+            material.clearcoat, material.clearcoatRoughness,
+            material.sheen, material.sheenTint, material.sheenRoughness,
+            material.anisotropy, material.anisotropyRotation,
+            material.normal, viewDir, true,
+            scene, lights, uniforms,
+            materialTextureAtlas, materialTextureRegions, materialTextureRegionCount, materialSampler,
+            sampleIndex, vertexSeed);
+
+        // Russian roulette: unbiased termination of low-throughput paths.
+        if (bounce >= russianRouletteStart) {
+            float survive = clamp(max(throughput.x, max(throughput.y, throughput.z)), 0.05, 0.95);
+            if (preview_hash_unit(vertexSeed * 2654435761u + 1u) > survive) {
+                break;
+            }
+            throughput /= survive;
+        }
+
+        // Pick ONE continuation lobe (diffuse / specular / transmission), weighted by an approximate
+        // per-lobe importance. P1 replaces these with proper BSDF PDFs.
+        float3 diffuseAlbedo = material.baseColor * (1.0 - material.metallic);
+        float NdotV = max(dot(normal, viewDir), 1e-4);
+        float3 F0 = mix(float3(0.08 * material.specularStrength), material.baseColor, material.metallic);
+        float3 fresnel = fresnel_schlick(NdotV, F0);
+
+        float wDiffuse = preview_luminance(diffuseAlbedo) * (1.0 - transmission);
+        float wSpecular = preview_luminance(fresnel);
+        float wTransmit = transmission;
+        float wTotal = wDiffuse + wSpecular + wTransmit;
+        if (wTotal < 1e-4) {
+            break; // fully absorbed
+        }
+        float pDiffuse = wDiffuse / wTotal;
+        float pSpecular = wSpecular / wTotal;
+
+        float lobeXi = preview_hash_unit(vertexSeed * 40503u + 7u);
+        float3 nextDir;
+        float3 nextOrigin;
+        float surfaceBias = 0.001;
+
+        if (lobeXi < pDiffuse) {
+            // Cosine-weighted diffuse: the cos and 1/pi of BRDF and pdf cancel to the albedo.
+            nextDir = preview_cosine_weighted_hemisphere_direction(normal, sampleIndex, vertexSeed);
+            nextOrigin = hit.position + normal * surfaceBias;
+            throughput *= diffuseAlbedo / max(pDiffuse, 1e-4);
+        } else if (lobeXi < pDiffuse + pSpecular) {
+            // Glossy reflection around the mirror direction (approximate; P1 uses GGX VNDF + pdf).
+            float3 mirror = reflect(rayDir, normal);
+            float lobeRoughness = max(material.roughness, 0.04);
+            nextDir = preview_sampled_reflection_direction(mirror, normal, lobeRoughness, sampleIndex, vertexSeed);
+            nextOrigin = hit.position + normal * surfaceBias;
+            throughput *= fresnel / max(pSpecular, 1e-4);
+        } else {
+            // Dielectric transmission: refract through the interface (total internal reflection -> reflect).
+            float ior = max(hit.triangle.transmission.y, 1.0001);
+            float3 refracted = refract(rayDir, normal, 1.0 / ior);
+            if (dot(refracted, refracted) < 1e-6) {
+                nextDir = reflect(rayDir, normal);
+                nextOrigin = hit.position + normal * surfaceBias;
+            } else {
+                nextDir = normalize(refracted);
+                nextOrigin = hit.position - normal * surfaceBias;
+            }
+            float3 transmitColor = max(float3(1.0) - fresnel, float3(0.0)) * max(material.baseColor, float3(0.02));
+            float pTransmit = max(1.0 - pDiffuse - pSpecular, 1e-4);
+            throughput *= transmitColor / pTransmit;
+        }
+
+        if (dot(nextDir, nextDir) < 1e-6 ||
+            max(throughput.x, max(throughput.y, throughput.z)) < 1e-4) {
+            break;
+        }
+        rayOrigin = nextOrigin;
+        rayDir = normalize(nextDir);
     }
 
-    uint sampleIndex = uniforms.accumulation.x;
-    float2 pixel = sourcePixel + 0.5 + preview_pixel_jitter(sampleIndex);
-    float2 ndc = float2(pixel.x / uniforms.viewport.x, pixel.y / uniforms.viewport.y) * 2.0 - 1.0;
-    ndc.y = -ndc.y;
-    float viewX = (ndc.x + uniforms.principalPointAndCounts.x) * uniforms.viewport.z * uniforms.viewport.w;
-    float viewY = (ndc.y + uniforms.principalPointAndCounts.y) * uniforms.viewport.z;
-    float3 direction = normalize(
-        uniforms.cameraForward.xyz
-            + uniforms.cameraRight.xyz * viewX
-            + uniforms.cameraUp.xyz * viewY
-    );
-    float3 worldPosition = uniforms.cameraPosition.xyz + direction * hitDistance;
-    float4 clipPosition = uniforms.viewProjection * float4(worldPosition, 1.0);
-    if (clipPosition.w <= 0.0) {
-        out.depth = 1.0;
-        return out;
-    }
-    out.depth = saturate(clipPosition.z / clipPosition.w);
-    return out;
+    return radiance;
 }
 
-// One progressive sample pass, shared by both backends. Computes primary visibility, direct
-// lighting, hard or jittered shadow rays, one diffuse bounce, and writes the next accumulation
-// texture; the render thread later resolves the fully-written texture to avoid presenting partial
-// sample data. The only per-backend difference is the `Scene` query the kernel hands in.
+// One progressive sample pass, shared by both backends: trace one path per pixel sample via
+// `pt_trace_path` and blend it into the running accumulation. The only per-backend difference is the
+// `Scene` query the kernel hands in.
 template<typename Scene>
 static void preview_accumulate_pixel(thread const Scene& scene,
                                      constant PathTracerLight* lights,
@@ -1734,41 +1504,17 @@ static void preview_accumulate_pixel(thread const Scene& scene,
     uint triangleCount = (uint)round(uniforms.principalPointAndCounts.z);
     uint materialTextureRegionCount = uniforms.accumulation.y;
 
-    float3 color;
     float3 hitNormal = float3(0.0);
     float hitDistance = -1.0;
+    float3 color;
     if (triangleCount == 0) {
         color = preview_background(direction, uniforms);
     } else {
-        PreviewHit hit = scene.closestHit(origin, direction, INFINITY);
-        if (hit.didHit) {
-            bool isEmissive = hit.triangle.material.z > 0.5;
-            bool lightingEnabled = hit.triangle.normalAndLighting.w > 0.5;
-            if (isEmissive || !lightingEnabled) {
-                color = preview_unlit_surface_radiance(hit, materialTextureAtlas, materialTextureRegions, materialTextureRegionCount, materialSampler);
-                hitNormal = normalize(hit.normal);
-            } else {
-                PreviewMaterialSample material = preview_material_sample(hit, materialTextureAtlas, materialTextureRegions, materialTextureRegionCount, materialSampler);
-                color = preview_shade(
-                    hit,
-                    material,
-                    -direction,
-                    scene,
-                    lights,
-                    uniforms,
-                    materialTextureAtlas,
-                    materialTextureRegions,
-                    materialTextureRegionCount,
-                    materialSampler,
-                    sampleIndex,
-                    tid.x + tid.y * width
-                );
-                hitNormal = normalize(material.normal);
-            }
-            hitDistance = hit.distance;
-        } else {
-            color = preview_background(direction, uniforms);
-        }
+        color = pt_trace_path(
+            origin, direction, scene, lights, uniforms,
+            materialTextureAtlas, materialTextureRegions, materialTextureRegionCount, materialSampler,
+            sampleIndex, tid.x + tid.y * width,
+            hitNormal, hitDistance);
     }
 
     color = preview_apply_volumetric_medium(color, origin, direction, hitDistance, lights, uniforms);

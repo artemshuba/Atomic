@@ -1,13 +1,17 @@
 import Foundation
+import QuartzCore
 
-/// Thread-safe holder for the GPU time of the most recently completed frame.
+/// Thread-safe holder for timing data from the most recently completed command buffers.
 ///
 /// Command buffer completion handlers run off the main thread, so the measured
-/// duration is parked here and picked up by the next frame's stats on the main
-/// thread. The value is therefore always one frame late.
+/// GPU duration and completed-frame cadence are parked here and picked up by
+/// the next frame's stats on the main thread. The values are therefore always
+/// one frame late.
 final class MetalGPUFrameTimeStore: @unchecked Sendable {
     private let lock = NSLock()
     private var storedSeconds: Double = 0
+    private var previousCompletionTime: CFTimeInterval?
+    private var storedFramesPerSecond: Double = 0
 
     var lastFrameSeconds: Double {
         lock.lock()
@@ -15,11 +19,31 @@ final class MetalGPUFrameTimeStore: @unchecked Sendable {
         return storedSeconds
     }
 
+    var completedFramesPerSecond: Double {
+        lock.lock()
+        defer { lock.unlock() }
+        return storedFramesPerSecond
+    }
+
     func record(seconds: Double) {
+        record(seconds: seconds, completedAt: CACurrentMediaTime())
+    }
+
+    func record(seconds: Double, completedAt timestamp: CFTimeInterval) {
         lock.lock()
         defer { lock.unlock() }
         // Backends that cannot measure GPU time report zero or negative spans.
         storedSeconds = max(seconds, 0)
+        if let previousCompletionTime {
+            let frameInterval = timestamp - previousCompletionTime
+            if frameInterval > 0 {
+                let instantaneousFramesPerSecond = 1 / frameInterval
+                storedFramesPerSecond = storedFramesPerSecond > 0
+                    ? storedFramesPerSecond * 0.9 + instantaneousFramesPerSecond * 0.1
+                    : instantaneousFramesPerSecond
+            }
+        }
+        previousCompletionTime = timestamp
     }
 }
 
@@ -30,31 +54,8 @@ struct MetalFrameTiming {
         var maximum: Double
     }
 
-    private var previousFrameStartTime: CFTimeInterval?
     private var cpuFrameTimeSamples: [(timestamp: CFTimeInterval, duration: Double)] = []
     private let cpuFrameTimeSampleWindowSeconds: CFTimeInterval = 1.0
-
-    mutating func measuredFramesPerSecond(at frameStart: CFTimeInterval, previousFPS: Double) -> Double {
-        defer {
-            previousFrameStartTime = frameStart
-        }
-
-        guard let previousFrameStartTime else {
-            return 0
-        }
-
-        let frameInterval = frameStart - previousFrameStartTime
-        guard frameInterval > 0 else {
-            return previousFPS
-        }
-
-        let instantaneousFramesPerSecond = 1 / frameInterval
-        guard previousFPS > 0 else {
-            return instantaneousFramesPerSecond
-        }
-
-        return previousFPS * 0.9 + instantaneousFramesPerSecond * 0.1
-    }
 
     mutating func updateCPUFrameTimeAggregate(
         for stats: inout RendererStats,

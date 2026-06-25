@@ -113,6 +113,40 @@ enum MetalPipelineFactory {
         return try device.makeRenderPipelineState(descriptor: descriptor)
     }
 
+    /// Depth-only pre-pass pipeline: the forward vertex shader (`v_main`) with no fragment, writing
+    /// scene-geometry depth. Used by the path-tracer viewport so editor chrome depth-tests against real
+    /// rasterized depth — exactly as the raster path does — rather than a depth reconstructed from ray
+    /// hit distances (which mismatched the grid's rasterized depth and z-fought through the floor).
+    static func makeForwardDepthOnlyPipelineState(
+        device: MTLDevice,
+        library: MTLLibrary,
+        depthPixelFormat: MTLPixelFormat = .depth32Float
+    ) throws -> MTLRenderPipelineState {
+        let descriptor = MTLRenderPipelineDescriptor()
+        descriptor.vertexDescriptor = makeVertexDescriptor()
+        descriptor.vertexFunction = library.makeFunction(name: "v_main")
+        descriptor.fragmentFunction = nil
+        descriptor.depthAttachmentPixelFormat = depthPixelFormat
+        return try device.makeRenderPipelineState(descriptor: descriptor)
+    }
+
+    /// Fullscreen depth reconstruction pipeline for path-tracer attribute buffers.
+    ///
+    /// The current viewport path uses ``makeForwardDepthOnlyPipelineState`` to give editor chrome a
+    /// stable raster depth buffer. This pipeline remains available for tests and future modes that
+    /// need to write a depth attachment from path-traced hit-distance attributes.
+    static func makePathTracerDepthPipelineState(
+        device: MTLDevice,
+        library: MTLLibrary,
+        depthPixelFormat: MTLPixelFormat = .depth32Float
+    ) throws -> MTLRenderPipelineState {
+        let descriptor = MTLRenderPipelineDescriptor()
+        descriptor.vertexFunction = library.makeFunction(name: "v_raster_post_fullscreen")
+        descriptor.fragmentFunction = library.makeFunction(name: "f_path_tracer_depth")
+        descriptor.depthAttachmentPixelFormat = depthPixelFormat
+        return try device.makeRenderPipelineState(descriptor: descriptor)
+    }
+
     /// Point-light cube shadow pass: renders normalized distance-from-light into an r32Float face.
     static func makePointShadowPipelineState(device: MTLDevice, library: MTLLibrary) throws -> MTLRenderPipelineState {
         let descriptor = MTLRenderPipelineDescriptor()
@@ -169,18 +203,6 @@ enum MetalPipelineFactory {
         descriptor.colorAttachments[0].destinationRGBBlendFactor = .oneMinusSourceAlpha
         descriptor.colorAttachments[0].destinationAlphaBlendFactor = .oneMinusSourceAlpha
         descriptor.depthAttachmentPixelFormat = view.depthStencilPixelFormat
-        return try device.makeRenderPipelineState(descriptor: descriptor)
-    }
-
-    static func makePathTracerDepthPipelineState(
-        device: MTLDevice,
-        library: MTLLibrary,
-        depthPixelFormat: MTLPixelFormat
-    ) throws -> MTLRenderPipelineState {
-        let descriptor = MTLRenderPipelineDescriptor()
-        descriptor.vertexFunction = library.makeFunction(name: "v_path_tracer_depth_fullscreen")
-        descriptor.fragmentFunction = library.makeFunction(name: "f_path_tracer_depth")
-        descriptor.depthAttachmentPixelFormat = depthPixelFormat
         return try device.makeRenderPipelineState(descriptor: descriptor)
     }
 
