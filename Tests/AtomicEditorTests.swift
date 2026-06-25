@@ -11,78 +11,110 @@ struct AtomicEditorTests {
     }
 
     @MainActor
-    @Test("Runtime store canonicalizes scene load URLs")
-    func runtimeStoreCanonicalizesSceneLoadURLs() throws {
-        let fixture = try TemporaryEditorRuntimeStoreDirectory()
-        let store = EditorRuntimeStore()
-        let first = try #require(store.beginSceneLoad(for: fixture.linkSceneURL))
+    @Test("Scene document controller canonicalizes duplicate load URLs")
+    func sceneDocumentControllerCanonicalizesDuplicateLoadURLs() async throws {
+        let fixture = try TemporaryEditorSceneDocumentDirectory()
+        let controller = EditorSceneDocumentController()
+        let renderer = try #require(CapturingEditorRenderer())
+        let runtime = try SceneRuntime(
+            renderer: renderer,
+            resources: AssetRegistry(loaders: [AtomicSceneAssetLoader()])
+        )
 
-        #expect(first.canonicalURL == EditorRuntimeStore.canonicalSceneURL(fixture.realSceneURL))
-        #expect(store.beginSceneLoad(for: fixture.realSceneURL) == nil)
+        let loaded = try await withCheckedThrowingContinuation { continuation in
+            let started = controller.loadProjectScene(
+                projectSession: fixture.linkSession,
+                runtime: runtime,
+                configure: { _, _ in },
+                onWillLoad: {},
+                onDidLoad: { continuation.resume(returning: $0) },
+                onFailure: { continuation.resume(throwing: $0) }
+            )
+            #expect(started)
+
+            let duplicateStarted = controller.loadProjectScene(
+                projectSession: fixture.realSession,
+                runtime: runtime,
+                configure: { _, _ in },
+                onWillLoad: {},
+                onDidLoad: { _ in },
+                onFailure: { _ in }
+            )
+            #expect(!duplicateStarted)
+        }
+
+        #expect(loaded.sceneURL == EditorSceneDocumentController.canonicalSceneURL(fixture.realSceneURL))
     }
 
     @MainActor
-    @Test("New scene load makes older generation stale")
-    func newSceneLoadMakesOlderGenerationStale() throws {
-        let fixture = try TemporaryEditorRuntimeStoreDirectory()
-        let store = EditorRuntimeStore()
+    @Test("Scene document controller owns load edit save reload flow")
+    func sceneDocumentControllerOwnsLoadEditSaveReloadFlow() async throws {
+        let fixture = try TemporaryEditorSceneDocumentDirectory()
+        let controller = EditorSceneDocumentController()
         let renderer = try #require(CapturingEditorRenderer())
-        let runtime = try SceneRuntime(renderer: renderer)
-        store.runtime = runtime
+        let runtime = try SceneRuntime(
+            renderer: renderer,
+            resources: AssetRegistry(loaders: [
+                AtomicSceneAssetLoader()
+            ])
+        )
 
-        let first = try #require(store.beginSceneLoad(for: fixture.realSceneURL))
-        let second = try #require(store.beginSceneLoad(for: fixture.secondSceneURL))
-
-        #expect(
-            !store.isCurrentSceneLoad(
-                canonicalURL: first.canonicalURL,
-                generation: first.generation,
-                runtime: runtime
+        let loaded = try await withCheckedThrowingContinuation { continuation in
+            let started = controller.loadProjectScene(
+                projectSession: fixture.realSession,
+                runtime: runtime,
+                configure: { _, _ in },
+                onWillLoad: {},
+                onDidLoad: { continuation.resume(returning: $0) },
+                onFailure: { continuation.resume(throwing: $0) }
             )
-        )
-        #expect(
-            store.isCurrentSceneLoad(
-                canonicalURL: second.canonicalURL,
-                generation: second.generation,
-                runtime: runtime
-            )
+            #expect(started)
+        }
+        loaded.scene.addLight(name: "Controller Saved Light", type: .point, intensity: 3)
+
+        var didPrepareForSave = false
+        controller.registerSavePreparation {
+            didPrepareForSave = true
+        }
+        let maybeSceneData = try controller.makeMainSceneData()
+        let sceneData = try #require(maybeSceneData)
+        #expect(didPrepareForSave)
+
+        try fixture.store.save(
+            fixture.project,
+            at: fixture.realPackageURL,
+            mainSceneData: sceneData
         )
 
-        store.finishSceneLoad(
-            canonicalURL: second.canonicalURL,
-            generation: second.generation,
-            runtime: runtime,
-            succeeded: false
+        let reloaded = try await runtime.loadScene(
+            at: fixture.realSession.mainSceneURL,
+            cachePolicy: .reloadIgnoringCache
         )
-        #expect(store.loadedSceneURL == nil)
+        #expect(reloaded.root.children.contains { $0.name == "Controller Saved Light" })
     }
 }
 
-private struct TemporaryEditorRuntimeStoreDirectory {
+private struct TemporaryEditorSceneDocumentDirectory {
     let rootURL: URL
+    let store: AtomicEditorProjectStore
+    let project: AtomicEditorProject
+    let realPackageURL: URL
     let realSceneURL: URL
-    let linkSceneURL: URL
-    let secondSceneURL: URL
+    let realSession: EditorProjectSession
+    let linkSession: EditorProjectSession
 
     init() throws {
+        store = AtomicEditorProjectStore()
         rootURL = FileManager.default.temporaryDirectory
             .appendingPathComponent("AtomicEditorTests")
             .appendingPathComponent(UUID().uuidString)
-        let packageURL = rootURL.appendingPathComponent("Project.atomicproject")
-        let scenesURL = packageURL.appendingPathComponent("Scenes")
-        try FileManager.default.createDirectory(at: scenesURL, withIntermediateDirectories: true)
-
-        realSceneURL = scenesURL.appendingPathComponent("Main.ascene")
-        secondSceneURL = scenesURL.appendingPathComponent("Second.ascene")
-        FileManager.default.createFile(atPath: realSceneURL.path, contents: Data("{}".utf8))
-        FileManager.default.createFile(atPath: secondSceneURL.path, contents: Data("{}".utf8))
+        realPackageURL = try store.packageURL(forProjectNamed: "Project", in: rootURL)
+        project = try store.createProject(name: "Project", at: realPackageURL)
+        realSceneURL = project.layout.mainSceneURL(in: realPackageURL, metadata: project.metadata)
+        realSession = EditorProjectSession(project: project, packageURL: realPackageURL)
 
         let linkPackageURL = rootURL.appendingPathComponent("Linked.atomicproject")
-        try FileManager.default.createSymbolicLink(at: linkPackageURL, withDestinationURL: packageURL)
-        linkSceneURL = linkPackageURL
-            .appendingPathComponent("Scenes")
-            .appendingPathComponent("..")
-            .appendingPathComponent("Scenes")
-            .appendingPathComponent("Main.ascene")
+        try FileManager.default.createSymbolicLink(at: linkPackageURL, withDestinationURL: realPackageURL)
+        linkSession = EditorProjectSession(project: project, packageURL: linkPackageURL)
     }
 }
