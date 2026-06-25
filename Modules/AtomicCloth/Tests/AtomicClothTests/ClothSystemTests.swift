@@ -18,7 +18,7 @@ final class ClothSystemTests: XCTestCase {
             columnStep: Vector3(0.4, 0, 0),
             rowStep: Vector3(0, -0.4, 0),
             colliders: [],
-            isPinned: { row, column in row == 0 && (column == 0 || column == 5) }
+            isPinned: { _, _ in false }  // unpinned: the whole sheet falls, so motion is unambiguous
         )
         let node = scene.addMesh(name: "Cloth", mesh: cloth.renderMesh(), material: BasicMaterial(color: cloth.color))
         node.addComponent(cloth)
@@ -31,7 +31,7 @@ final class ClothSystemTests: XCTestCase {
         let meshIDAfter = node.getComponent(MeshComponent.self)?.mesh.id
         let minYAfter = cloth.state.positions.map(\.y).min() ?? 0
 
-        XCTAssertLessThan(minYAfter, minYBefore - 0.05, "ClothSystem should sag the cloth via scene.update")
+        XCTAssertLessThan(minYAfter, minYBefore - 0.05, "ClothSystem should advance the cloth via scene.update")
         XCTAssertNotEqual(meshIDBefore, meshIDAfter, "ClothSystem should rebuild the MeshComponent mesh each step")
     }
 }

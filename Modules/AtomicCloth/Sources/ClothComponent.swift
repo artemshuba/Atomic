@@ -63,6 +63,13 @@ public final class ClothComponent: Component {
         return ClothComponent(state: state, rows: rows, columns: columns, settings: settings, colliders: colliders, color: color)
     }
 
+    /// Wakes a sleeping cloth so the system resumes solving it. Call after perturbing it (dragging a
+    /// pin, moving a collider, applying an impulse).
+    public func wake() {
+        state.isAtRest = false
+        state.restFrameCounter = 0
+    }
+
     /// A render mesh for the current particle positions, with smooth per-particle normals. A fresh
     /// mesh id forces the renderer to re-upload the changed vertices each frame.
     public func renderMesh() -> Mesh {

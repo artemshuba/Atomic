@@ -18,7 +18,9 @@ public final class ClothSystem: SceneSystem {
     }
 
     private func step(node: Node, deltaTime: Float) {
-        if let cloth = node.getComponent(ClothComponent.self) {
+        // Skip a sleeping cloth entirely — no solve, no per-frame mesh rebuild/upload — until it is
+        // woken (e.g. by interaction). This removes the cloth's whole per-frame cost while it rests.
+        if let cloth = node.getComponent(ClothComponent.self), !cloth.state.isAtRest {
             ClothSolver.step(&cloth.state, settings: cloth.settings, colliders: cloth.colliders, deltaTime: deltaTime)
             node.getComponent(MeshComponent.self)?.mesh = cloth.renderMesh()
         }

@@ -1,8 +1,17 @@
 import Foundation
+import simd
 import AtomicBase
 
 /// Tuning for the XPBD cloth solver.
 public struct ClothSettings: Sendable, Equatable {
+    /// Default sub-steps per fixed step. XPBD stays stable for typical cloth well below the old 12;
+    /// fewer sub-steps cut solver cost almost linearly.
+    public static let defaultSubsteps = 8
+    /// Default max particle speed (m/s) under which the cloth is treated as at rest. See ``sleepThreshold``.
+    public static let defaultSleepThreshold: Float = 0.05
+    /// Default number of consecutive sub-threshold frames before the cloth sleeps.
+    public static let defaultSleepFrameCount = 30
+
     /// Gravity acceleration.
     public var gravity: Vector3
     /// Sub-steps per fixed step. XPBD converges via many small steps with one constraint pass each
@@ -16,14 +25,21 @@ public struct ClothSettings: Sendable, Equatable {
     public var damping: Float
     /// Particle thickness used for collisions against ``ClothCollider``s.
     public var collisionRadius: Float
+    /// Max particle speed (m/s) below which the cloth is considered at rest; the ``ClothSystem`` then
+    /// stops solving it until it is woken. `0` disables sleeping.
+    public var sleepThreshold: Float
+    /// Consecutive sub-threshold frames required before sleeping (debounces brief lulls).
+    public var sleepFrameCount: Int
 
     public init(
         gravity: Vector3 = Vector3(0, -9.81, 0),
-        substeps: Int = 12,
+        substeps: Int = ClothSettings.defaultSubsteps,
         stretchCompliance: Float = 0,
         bendCompliance: Float = 0.002,
         damping: Float = 0.01,
-        collisionRadius: Float = 0.02
+        collisionRadius: Float = 0.02,
+        sleepThreshold: Float = ClothSettings.defaultSleepThreshold,
+        sleepFrameCount: Int = ClothSettings.defaultSleepFrameCount
     ) {
         self.gravity = gravity
         self.substeps = max(1, substeps)
@@ -31,6 +47,8 @@ public struct ClothSettings: Sendable, Equatable {
         self.bendCompliance = max(0, bendCompliance)
         self.damping = min(max(0, damping), 1)
         self.collisionRadius = max(0, collisionRadius)
+        self.sleepThreshold = max(0, sleepThreshold)
+        self.sleepFrameCount = max(1, sleepFrameCount)
     }
 }
 
@@ -66,6 +84,11 @@ public struct ClothState: Sendable {
     public var velocities: [Vector3]
     public var inverseMass: [Float]
     public var constraints: [ClothDistanceConstraint]
+    /// Set by ``ClothSolver/step(_:settings:colliders:deltaTime:)`` once the cloth has stayed below the
+    /// sleep threshold long enough; the ``ClothSystem`` then skips solving/rebuilding it until woken.
+    public var isAtRest = false
+    /// Consecutive sub-threshold frames so far (internal to the sleep heuristic).
+    public var restFrameCounter = 0
 
     public init(positions: [Vector3], velocities: [Vector3], inverseMass: [Float], constraints: [ClothDistanceConstraint]) {
         self.positions = positions
@@ -147,75 +170,130 @@ public struct ClothState: Sendable {
 }
 
 /// Stateless XPBD cloth integrator (small-steps: substeps with one constraint pass each).
+///
+/// The hot loops run on `SIMD3<Float>` scratch buffers: the engine's `Vector3` is a scalar struct, so
+/// the per-constraint vector math (subtract, length, normalize) only vectorizes when expressed in
+/// `simd`. Positions/velocities are converted to and from `Vector3` once per step (O(n)), negligible
+/// next to the O(substeps × constraints) inner loop, which keeps the public ``ClothState`` on `Vector3`.
 public enum ClothSolver {
     public static func step(_ state: inout ClothState, settings: ClothSettings, colliders: [ClothCollider], deltaTime: Float) {
         guard deltaTime > 0, !state.positions.isEmpty else { return }
         let substeps = max(1, settings.substeps)
         let h = deltaTime / Float(substeps)
         let inverseH = 1 / h
-        let gravity = settings.gravity
+        let gravity = SIMD3<Float>(settings.gravity.x, settings.gravity.y, settings.gravity.z)
         let count = state.positions.count
         let dampingScale = max(0, 1 - settings.damping)
+        let inverseMass = state.inverseMass
 
-        var previous = state.positions
+        // SIMD scratch (converted back to `Vector3` at the end).
+        var positions = [SIMD3<Float>](repeating: .zero, count: count)
+        var velocities = [SIMD3<Float>](repeating: .zero, count: count)
+        for i in 0..<count {
+            positions[i] = SIMD3(state.positions[i].x, state.positions[i].y, state.positions[i].z)
+            velocities[i] = SIMD3(state.velocities[i].x, state.velocities[i].y, state.velocities[i].z)
+        }
+        var previous = positions
+        let simdColliders = colliders.map(SimdCollider.init)
         var lambdas = [Float](repeating: 0, count: state.constraints.count)
 
         for _ in 0..<substeps {
             // Predict
-            for i in 0..<count where state.inverseMass[i] > 0 {
-                previous[i] = state.positions[i]
-                state.velocities[i] = state.velocities[i] + gravity * h
-                state.positions[i] = state.positions[i] + state.velocities[i] * h
+            for i in 0..<count where inverseMass[i] > 0 {
+                previous[i] = positions[i]
+                velocities[i] += gravity * h
+                positions[i] += velocities[i] * h
             }
 
             // One XPBD pass over the distance constraints.
             for k in lambdas.indices { lambdas[k] = 0 }
             for k in state.constraints.indices {
                 let constraint = state.constraints[k]
-                let wa = state.inverseMass[constraint.a]
-                let wb = state.inverseMass[constraint.b]
+                let wa = inverseMass[constraint.a]
+                let wb = inverseMass[constraint.b]
                 let w = wa + wb
                 if w == 0 { continue }
-                let delta = state.positions[constraint.a] - state.positions[constraint.b]
-                let length = delta.length()
-                if length < 1e-9 { continue }
+                let delta = positions[constraint.a] - positions[constraint.b]
+                let lengthSquared = simd_length_squared(delta)
+                if lengthSquared < 1e-18 { continue }
+                let length = lengthSquared.squareRoot()
                 let direction = delta / length
                 let error = length - constraint.restLength
                 let alphaTilde = constraint.compliance * inverseH * inverseH
                 let deltaLambda = (-error - alphaTilde * lambdas[k]) / (w + alphaTilde)
                 lambdas[k] += deltaLambda
                 let correction = direction * deltaLambda
-                if wa > 0 { state.positions[constraint.a] = state.positions[constraint.a] + correction * wa }
-                if wb > 0 { state.positions[constraint.b] = state.positions[constraint.b] - correction * wb }
+                if wa > 0 { positions[constraint.a] += correction * wa }
+                if wb > 0 { positions[constraint.b] -= correction * wb }
             }
 
             // Collisions (project positions out of colliders).
-            if !colliders.isEmpty {
-                for i in 0..<count where state.inverseMass[i] > 0 {
-                    state.positions[i] = resolveCollisions(state.positions[i], colliders: colliders, radius: settings.collisionRadius)
+            if !simdColliders.isEmpty {
+                for i in 0..<count where inverseMass[i] > 0 {
+                    positions[i] = resolveCollisions(positions[i], colliders: simdColliders, radius: settings.collisionRadius)
                 }
             }
 
             // Derive velocity from the position change and damp.
-            for i in 0..<count where state.inverseMass[i] > 0 {
-                state.velocities[i] = (state.positions[i] - previous[i]) * (inverseH * dampingScale)
+            for i in 0..<count where inverseMass[i] > 0 {
+                velocities[i] = (positions[i] - previous[i]) * (inverseH * dampingScale)
+            }
+        }
+
+        // Sleep heuristic: once the fastest particle stays under the threshold for enough consecutive
+        // frames, mark the cloth at rest so ``ClothSystem`` can stop solving/rebuilding it. A `0`
+        // threshold disables sleeping (it stays awake forever).
+        if settings.sleepThreshold > 0 {
+            var maxSpeedSquared: Float = 0
+            for i in 0..<count where inverseMass[i] > 0 {
+                maxSpeedSquared = max(maxSpeedSquared, simd_length_squared(velocities[i]))
+            }
+            if maxSpeedSquared < settings.sleepThreshold * settings.sleepThreshold {
+                state.restFrameCounter += 1
+                if state.restFrameCounter >= settings.sleepFrameCount { state.isAtRest = true }
+            } else {
+                state.restFrameCounter = 0
+                state.isAtRest = false
+            }
+        }
+
+        for i in 0..<count {
+            state.positions[i] = Vector3(positions[i].x, positions[i].y, positions[i].z)
+            state.velocities[i] = Vector3(velocities[i].x, velocities[i].y, velocities[i].z)
+        }
+    }
+
+    /// Pre-converted `SIMD3` form of a ``ClothCollider`` so the per-particle collision loop doesn't
+    /// re-read scalar `Vector3` fields each iteration.
+    private struct SimdCollider {
+        enum Shape {
+            case plane(normal: SIMD3<Float>, offset: Float)
+            case sphere(center: SIMD3<Float>, radius: Float)
+        }
+        let shape: Shape
+        init(_ collider: ClothCollider) {
+            switch collider.shape {
+            case let .plane(normal, offset):
+                shape = .plane(normal: SIMD3(normal.x, normal.y, normal.z), offset: offset)
+            case let .sphere(center, radius):
+                shape = .sphere(center: SIMD3(center.x, center.y, center.z), radius: radius)
             }
         }
     }
 
-    private static func resolveCollisions(_ position: Vector3, colliders: [ClothCollider], radius: Float) -> Vector3 {
+    private static func resolveCollisions(_ position: SIMD3<Float>, colliders: [SimdCollider], radius: Float) -> SIMD3<Float> {
         var result = position
         for collider in colliders {
             switch collider.shape {
             case let .plane(normal, offset):
-                let distance = Vector3.dot(normal, result) - offset
-                if distance < radius { result = result + normal * (radius - distance) }
+                let distance = simd_dot(normal, result) - offset
+                if distance < radius { result += normal * (radius - distance) }
             case let .sphere(center, sphereRadius):
                 let delta = result - center
-                let length = delta.length()
+                let length = simd_length(delta)
                 let minimum = sphereRadius + radius
                 if length < minimum {
-                    result = length > 1e-9 ? center + delta * (minimum / length) : center + Vector3(0, minimum, 0)
+                    result = length > 1e-9 ? center + delta * (minimum / length) : center + SIMD3<Float>(0, minimum, 0)
                 }
             }
         }
