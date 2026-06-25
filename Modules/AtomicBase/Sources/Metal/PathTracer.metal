@@ -1433,6 +1433,13 @@ static float3 pt_trace_path(float3 origin,
             materialTextureAtlas, materialTextureRegions, materialTextureRegionCount, materialSampler,
             sampleIndex, vertexSeed);
 
+        // Ambient light: a uniform fill (aggregated ambient-light nodes + environment ambient, packed
+        // into uniforms.ambient by the host). Raster and the CPU path tracer both apply it as a flat
+        // diffuse term; the GPU path tracer previously dropped it, so ambient lights had no effect in RT.
+        // Diffuse albedo only — metals reflect ambient specularly, not diffusely.
+        radiance += throughput * material.baseColor * (1.0 - material.metallic)
+            * uniforms.ambient.rgb * material.ambientOcclusion;
+
         // Russian roulette: unbiased termination of low-throughput paths.
         if (bounce >= russianRouletteStart) {
             float survive = clamp(max(throughput.x, max(throughput.y, throughput.z)), 0.05, 0.95);

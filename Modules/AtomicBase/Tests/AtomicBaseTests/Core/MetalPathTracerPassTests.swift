@@ -566,6 +566,47 @@ final class MetalPathTracerPassTests: XCTestCase {
     }
 
     @MainActor
+    func testGPUPreviewAmbientLightTintsSurfaces() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            throw XCTSkip("Metal device unavailable")
+        }
+        let library = try makeAtomicBaseLibrary(device: device)
+
+        // An ambient light is a uniform diffuse fill. With no other lights and a black background, a
+        // white surface must take on the ambient's colour. Regression guard: the GPU path tracer used
+        // to drop the ambient uniform entirely (ambient lights had no effect in RT, while raster and
+        // the CPU path tracer applied them).
+        let scene = Scene(environment: SceneEnvironment(
+            background: .color(Vector3(0, 0, 0), colorEncoding: .linear),
+            ambientLight: .zero
+        ))
+        let cameraNode = scene.addCamera(position: Vector3(0, 3, 4), lookAt: .zero, fov: 45, far: 20)
+        let camera = try XCTUnwrap(cameraNode.getComponent(CameraComponent.self))
+        scene.addLight(type: .ambient, color: Vector3(0.8, 0, 0), intensity: 1, range: 1, position: .zero)
+        scene.addMesh(
+            name: "Surface",
+            mesh: Primitives.plane(width: 8, depth: 8),
+            material: BasicMaterial(color: Vector3(1, 1, 1), colorEncoding: .linear)
+        )
+        let snapshot = SceneRenderSnapshot.make(scene: scene, camera: camera)
+
+        let pixels = try renderPreviewPixels(
+            backend: .compute,
+            snapshot: snapshot,
+            width: 16,
+            height: 16,
+            device: device,
+            library: library
+        )
+
+        let center = pixels[8 + 8 * 16]
+        // Red ambient on a white surface -> red-dominant with near-zero green/blue.
+        XCTAssertGreaterThan(center.x, 0.1, "ambient light must illuminate the surface in the GPU path tracer")
+        XCTAssertGreaterThan(center.x, center.y + 0.1)
+        XCTAssertGreaterThan(center.x, center.z + 0.1)
+    }
+
+    @MainActor
     func testMaterialScalarChangesReusePathTracerTextureAtlas() throws {
         guard let device = MTLCreateSystemDefaultDevice() else {
             throw XCTSkip("Metal device unavailable")
