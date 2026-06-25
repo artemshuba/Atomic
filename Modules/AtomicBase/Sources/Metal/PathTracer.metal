@@ -1183,31 +1183,6 @@ static float3 preview_direct_lighting(PreviewHit hit,
     return color;
 }
 
-// Preview-only glossy reflection approximation. Sample zero remains sharp for immediate feedback;
-// later samples jitter one bounded ray around the mirror direction. This is intentionally cheaper
-// than full GGX VNDF/PDF path sampling, which is tracked separately in the roadmap.
-static float3 preview_sampled_reflection_direction(float3 mirrorDirection,
-                                                float3 normal,
-                                                float roughness,
-                                                uint sampleIndex,
-                                                uint pixelSeed) {
-    float3 mirror = normalize(mirrorDirection);
-    float resolvedRoughness = clamp(roughness, 0.04, 1.0);
-    if (sampleIndex == 0u || resolvedRoughness <= 0.0401) {
-        return mirror;
-    }
-
-    float3 tangent = preview_perpendicular(mirror);
-    float3 bitangent = normalize(cross(mirror, tangent));
-    float2 rotation = preview_hash2(pixelSeed * 3742761u + sampleIndex * 668265263u);
-    float u = preview_fract(preview_halton(sampleIndex + 1u, 11u) + rotation.x);
-    float v = preview_fract(preview_halton(sampleIndex + 1u, 13u) + rotation.y);
-    float radius = sqrt(u) * resolvedRoughness * resolvedRoughness;
-    float angle = 2.0 * pi * v;
-    float3 candidate = normalize(mirror + tangent * (cos(angle) * radius) + bitangent * (sin(angle) * radius));
-    return dot(candidate, normalize(normal)) > 0.0001 ? candidate : mirror;
-}
-
 // Per-channel Beer-Lambert transmittance: at traveled == distance the result equals `color`.
 // A non-finite or non-positive distance means no volume absorption.
 static float3 preview_beer_lambert(float3 color, float distance, float traveled) {
@@ -1322,6 +1297,43 @@ kernel void path_tracer_resolve(texture2d<float, access::write> output [[texture
     output.write(float4(preview_apply_view_transform(resolvedColor, uniforms), 1.0), tid);
 }
 
+// --- P1: GGX microfacet specular via VNDF importance sampling (Heitz 2018) ---------------------
+// `roughness` is the GGX alpha directly (matching distribution_ggx). The exact Smith masking-
+// shadowing is used here — not the raster Schlick-GGX approximation — so the sampling weight is
+// energy-conserving: for VNDF the BRDF*cos/pdf reduces to F * G2(V,L) / G1(V).
+
+static float pt_ggx_lambda(float NdotX, float alpha) {
+    float cosTheta = clamp(abs(NdotX), 1e-4, 1.0);
+    float cos2 = cosTheta * cosTheta;
+    float tan2 = max(1.0 - cos2, 0.0) / cos2;
+    return 0.5 * (-1.0 + sqrt(1.0 + alpha * alpha * tan2));
+}
+
+static float pt_ggx_g1(float NdotX, float alpha) {
+    return 1.0 / (1.0 + pt_ggx_lambda(NdotX, alpha));
+}
+
+// Height-correlated Smith G2.
+static float pt_ggx_g2(float NdotV, float NdotL, float alpha) {
+    return 1.0 / (1.0 + pt_ggx_lambda(NdotV, alpha) + pt_ggx_lambda(NdotL, alpha));
+}
+
+// Sample a visible microfacet normal in the tangent frame (+Z = surface normal).
+static float3 pt_sample_ggx_vndf(float3 Ve, float alpha, float u1, float u2) {
+    float3 Vh = normalize(float3(alpha * Ve.x, alpha * Ve.y, Ve.z));
+    float lensq = Vh.x * Vh.x + Vh.y * Vh.y;
+    float3 T1 = lensq > 0.0 ? float3(-Vh.y, Vh.x, 0.0) * rsqrt(lensq) : float3(1.0, 0.0, 0.0);
+    float3 T2 = cross(Vh, T1);
+    float r = sqrt(u1);
+    float phi = 2.0 * pi * u2;
+    float t1 = r * cos(phi);
+    float t2 = r * sin(phi);
+    float s = 0.5 * (1.0 + Vh.z);
+    t2 = (1.0 - s) * sqrt(max(0.0, 1.0 - t1 * t1)) + s * t2;
+    float3 Nh = t1 * T1 + t2 * T2 + sqrt(max(0.0, 1.0 - t1 * t1 - t2 * t2)) * Vh;
+    return normalize(float3(alpha * Nh.x, alpha * Nh.y, max(1e-6, Nh.z)));
+}
+
 // P0 path-state foundation: trace one full light path for a pixel sample. A bounded loop with
 // throughput tracking and Russian roulette replaces the former fixed 1-bounce gather, so diffuse
 // interreflection becomes real multi-bounce transport instead of an artistic constant. Per vertex it
@@ -1416,8 +1428,9 @@ static float3 pt_trace_path(float3 origin,
             throughput /= survive;
         }
 
-        // Pick ONE continuation lobe (diffuse / specular / transmission), weighted by an approximate
-        // per-lobe importance. P1 replaces these with proper BSDF PDFs.
+        // Pick ONE continuation lobe (diffuse / specular / transmission) by approximate per-lobe
+        // importance — the selection probability only affects variance, not bias. Specular is now
+        // GGX VNDF importance-sampled (P1); diffuse is cosine-sampled; transmission stays approximate.
         float3 diffuseAlbedo = material.baseColor * (1.0 - material.metallic);
         float NdotV = max(dot(normal, viewDir), 1e-4);
         float3 F0 = mix(float3(0.08 * material.specularStrength), material.baseColor, material.metallic);
@@ -1444,12 +1457,24 @@ static float3 pt_trace_path(float3 origin,
             nextOrigin = hit.position + normal * surfaceBias;
             throughput *= diffuseAlbedo / max(pDiffuse, 1e-4);
         } else if (lobeXi < pDiffuse + pSpecular) {
-            // Glossy reflection around the mirror direction (approximate; P1 uses GGX VNDF + pdf).
-            float3 mirror = reflect(rayDir, normal);
-            float lobeRoughness = max(material.roughness, 0.04);
-            nextDir = preview_sampled_reflection_direction(mirror, normal, lobeRoughness, sampleIndex, vertexSeed);
+            // GGX microfacet reflection via VNDF importance sampling: sample a visible half-vector,
+            // reflect the ray about it; the BRDF*cos/pdf weight reduces to F * G2(V,L) / G1(V).
+            float alpha = max(material.roughness, 0.04);
+            float3 specTangent = preview_perpendicular(normal);
+            float3 specBitangent = normalize(cross(normal, specTangent));
+            float3 Vt = float3(dot(viewDir, specTangent), dot(viewDir, specBitangent), dot(viewDir, normal));
+            float2 microXi = preview_hash2(vertexSeed * 2246822519u + 13u);
+            float3 Ht = pt_sample_ggx_vndf(Vt, alpha, microXi.x, microXi.y);
+            float3 H = normalize(Ht.x * specTangent + Ht.y * specBitangent + Ht.z * normal);
+            nextDir = reflect(rayDir, H);
+            float NdotL = dot(normal, nextDir);
+            if (NdotL <= 1e-4) {
+                break; // reflected below the surface: this path sample contributes nothing further
+            }
+            float3 microFresnel = fresnel_schlick(max(dot(H, viewDir), 1e-4), F0);
+            float specWeight = pt_ggx_g2(NdotV, NdotL, alpha) / max(pt_ggx_g1(NdotV, alpha), 1e-4);
             nextOrigin = hit.position + normal * surfaceBias;
-            throughput *= fresnel / max(pSpecular, 1e-4);
+            throughput *= microFresnel * specWeight / max(pSpecular, 1e-4);
         } else {
             // Dielectric transmission: refract through the interface (total internal reflection -> reflect).
             float ior = max(hit.triangle.transmission.y, 1.0001);
