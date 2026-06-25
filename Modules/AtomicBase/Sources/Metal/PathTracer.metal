@@ -1334,6 +1334,20 @@ static float3 pt_sample_ggx_vndf(float3 Ve, float alpha, float u1, float u2) {
     return normalize(float3(alpha * Nh.x, alpha * Nh.y, max(1e-6, Nh.z)));
 }
 
+// Unpolarized dielectric Fresnel reflectance (exact), with `etaI`/`etaT` the IORs the ray travels
+// from/into. Returns 1 at total internal reflection.
+static float pt_dielectric_fresnel(float cosThetaI, float etaI, float etaT) {
+    cosThetaI = clamp(cosThetaI, 0.0, 1.0);
+    float sinThetaT = (etaI / etaT) * sqrt(max(0.0, 1.0 - cosThetaI * cosThetaI));
+    if (sinThetaT >= 1.0) {
+        return 1.0;
+    }
+    float cosThetaT = sqrt(max(0.0, 1.0 - sinThetaT * sinThetaT));
+    float Rs = (etaT * cosThetaI - etaI * cosThetaT) / (etaT * cosThetaI + etaI * cosThetaT);
+    float Rp = (etaI * cosThetaI - etaT * cosThetaT) / (etaI * cosThetaI + etaT * cosThetaT);
+    return 0.5 * (Rs * Rs + Rp * Rp);
+}
+
 // P0 path-state foundation: trace one full light path for a pixel sample. A bounded loop with
 // throughput tracking and Russian roulette replaces the former fixed 1-bounce gather, so diffuse
 // interreflection becomes real multi-bounce transport instead of an artistic constant. Per vertex it
@@ -1437,7 +1451,9 @@ static float3 pt_trace_path(float3 origin,
         float3 fresnel = fresnel_schlick(NdotV, F0);
 
         float wDiffuse = preview_luminance(diffuseAlbedo) * (1.0 - transmission);
-        float wSpecular = preview_luminance(fresnel);
+        // Transmissive surfaces reflect through the dielectric lobe below, so keep the opaque GGX
+        // specular lobe weighted only by the non-transmissive fraction (avoids double reflection).
+        float wSpecular = preview_luminance(fresnel) * (1.0 - transmission);
         float wTransmit = transmission;
         float wTotal = wDiffuse + wSpecular + wTransmit;
         if (wTotal < 1e-4) {
@@ -1476,19 +1492,32 @@ static float3 pt_trace_path(float3 origin,
             nextOrigin = hit.position + normal * surfaceBias;
             throughput *= microFresnel * specWeight / max(pSpecular, 1e-4);
         } else {
-            // Dielectric transmission: refract through the interface (total internal reflection -> reflect).
+            // Smooth dielectric (glass): exact Fresnel picks reflection vs refraction, with the correct
+            // eta/normal for entering vs exiting the medium and total internal reflection. The smooth
+            // interaction is lossless — reflect/refract radiance cancels with the sampling probability —
+            // so only the lobe-selection prob and an approximate glass tint remain.
             float ior = max(hit.triangle.transmission.y, 1.0001);
-            float3 refracted = refract(rayDir, normal, 1.0 / ior);
-            if (dot(refracted, refracted) < 1e-6) {
-                nextDir = reflect(rayDir, normal);
-                nextOrigin = hit.position + normal * surfaceBias;
+            float cosI = dot(rayDir, normal);
+            bool entering = cosI < 0.0;
+            float3 n = entering ? normal : -normal;
+            float etaI = entering ? 1.0 : ior;
+            float etaT = entering ? ior : 1.0;
+            float reflectance = pt_dielectric_fresnel(min(abs(cosI), 1.0), etaI, etaT);
+            float3 refracted = refract(rayDir, n, etaI / etaT);
+            bool tir = dot(refracted, refracted) < 1e-6;
+            float dieXi = preview_hash_unit(vertexSeed * 2654435789u + 19u);
+            if (tir || dieXi < reflectance) {
+                nextDir = reflect(rayDir, n);
+                nextOrigin = hit.position + n * surfaceBias;
             } else {
                 nextDir = normalize(refracted);
-                nextOrigin = hit.position - normal * surfaceBias;
+                nextOrigin = hit.position - n * surfaceBias;
+                if (entering) {
+                    throughput *= max(material.baseColor, float3(0.02)); // approximate single-pass glass tint
+                }
             }
-            float3 transmitColor = max(float3(1.0) - fresnel, float3(0.0)) * max(material.baseColor, float3(0.02));
             float pTransmit = max(1.0 - pDiffuse - pSpecular, 1e-4);
-            throughput *= transmitColor / pTransmit;
+            throughput *= 1.0 / pTransmit;
         }
 
         if (dot(nextDir, nextDir) < 1e-6 ||
