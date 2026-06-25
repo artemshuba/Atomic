@@ -1450,17 +1450,25 @@ static float3 pt_trace_path(float3 origin,
         float3 F0 = mix(float3(0.08 * material.specularStrength), material.baseColor, material.metallic);
         float3 fresnel = fresnel_schlick(NdotV, F0);
 
+        // Clearcoat: a thin clear-dielectric (F0=0.04) layer on top. It reflects `ccReflect` of the
+        // incoming energy through its own GGX lobe; the remainder (`baseAtten`) reaches the base lobes.
+        float ccAmount = material.clearcoat;
+        float ccReflect = ccAmount > 0.0 ? fresnel_schlick(NdotV, float3(0.04)).x * ccAmount : 0.0;
+        float baseAtten = 1.0 - ccReflect;
+
         float wDiffuse = preview_luminance(diffuseAlbedo) * (1.0 - transmission);
         // Transmissive surfaces reflect through the dielectric lobe below, so keep the opaque GGX
         // specular lobe weighted only by the non-transmissive fraction (avoids double reflection).
         float wSpecular = preview_luminance(fresnel) * (1.0 - transmission);
         float wTransmit = transmission;
-        float wTotal = wDiffuse + wSpecular + wTransmit;
+        float wClearcoat = ccReflect;
+        float wTotal = wDiffuse + wSpecular + wTransmit + wClearcoat;
         if (wTotal < 1e-4) {
             break; // fully absorbed
         }
         float pDiffuse = wDiffuse / wTotal;
         float pSpecular = wSpecular / wTotal;
+        float pClearcoat = wClearcoat / wTotal;
 
         float lobeXi = preview_hash_unit(vertexSeed * 40503u + 7u);
         float3 nextDir;
@@ -1468,10 +1476,11 @@ static float3 pt_trace_path(float3 origin,
         float surfaceBias = 0.001;
 
         if (lobeXi < pDiffuse) {
-            // Cosine-weighted diffuse: the cos and 1/pi of BRDF and pdf cancel to the albedo.
+            // Cosine-weighted diffuse: BRDF*cos/pdf cancels to the albedo. Energy split — light reflected
+            // by the specular Fresnel and by the clearcoat doesn't reach the diffuse substrate.
             nextDir = preview_cosine_weighted_hemisphere_direction(normal, sampleIndex, vertexSeed);
             nextOrigin = hit.position + normal * surfaceBias;
-            throughput *= diffuseAlbedo / max(pDiffuse, 1e-4);
+            throughput *= diffuseAlbedo * (float3(1.0) - fresnel) * baseAtten / max(pDiffuse, 1e-4);
         } else if (lobeXi < pDiffuse + pSpecular) {
             // GGX microfacet reflection via VNDF importance sampling: sample a visible half-vector,
             // reflect the ray about it; the BRDF*cos/pdf weight reduces to F * G2(V,L) / G1(V).
@@ -1490,7 +1499,26 @@ static float3 pt_trace_path(float3 origin,
             float3 microFresnel = fresnel_schlick(max(dot(H, viewDir), 1e-4), F0);
             float specWeight = pt_ggx_g2(NdotV, NdotL, alpha) / max(pt_ggx_g1(NdotV, alpha), 1e-4);
             nextOrigin = hit.position + normal * surfaceBias;
-            throughput *= microFresnel * specWeight / max(pSpecular, 1e-4);
+            throughput *= microFresnel * specWeight * baseAtten / max(pSpecular, 1e-4);
+        } else if (lobeXi < pDiffuse + pSpecular + pClearcoat) {
+            // Clearcoat GGX lobe: the same VNDF reflection as specular, but a clear-dielectric F0=0.04 and
+            // the clearcoat roughness. It sits on top of the base, so it is not attenuated by baseAtten.
+            float ccAlpha = max(material.clearcoatRoughness, 0.04);
+            float3 ccTangent = preview_perpendicular(normal);
+            float3 ccBitangent = normalize(cross(normal, ccTangent));
+            float3 ccVt = float3(dot(viewDir, ccTangent), dot(viewDir, ccBitangent), dot(viewDir, normal));
+            float2 ccXi = preview_hash2(vertexSeed * 3266489917u + 23u);
+            float3 ccHt = pt_sample_ggx_vndf(ccVt, ccAlpha, ccXi.x, ccXi.y);
+            float3 ccH = normalize(ccHt.x * ccTangent + ccHt.y * ccBitangent + ccHt.z * normal);
+            nextDir = reflect(rayDir, ccH);
+            float ccNdotL = dot(normal, nextDir);
+            if (ccNdotL <= 1e-4) {
+                break; // reflected below the surface
+            }
+            float ccFresnelMicro = fresnel_schlick(max(dot(ccH, viewDir), 1e-4), float3(0.04)).x * ccAmount;
+            float ccWeight = pt_ggx_g2(NdotV, ccNdotL, ccAlpha) / max(pt_ggx_g1(NdotV, ccAlpha), 1e-4);
+            nextOrigin = hit.position + normal * surfaceBias;
+            throughput *= ccFresnelMicro * ccWeight / max(pClearcoat, 1e-4);
         } else {
             // Smooth dielectric (glass): exact Fresnel picks reflection vs refraction, with the correct
             // eta/normal for entering vs exiting the medium and total internal reflection. The smooth
@@ -1516,8 +1544,8 @@ static float3 pt_trace_path(float3 origin,
                     throughput *= max(material.baseColor, float3(0.02)); // approximate single-pass glass tint
                 }
             }
-            float pTransmit = max(1.0 - pDiffuse - pSpecular, 1e-4);
-            throughput *= 1.0 / pTransmit;
+            float pTransmit = max(1.0 - pDiffuse - pSpecular - pClearcoat, 1e-4);
+            throughput *= baseAtten / pTransmit;
         }
 
         if (dot(nextDir, nextDir) < 1e-6 ||
