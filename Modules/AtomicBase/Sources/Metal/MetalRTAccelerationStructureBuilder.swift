@@ -29,6 +29,9 @@ final class MetalRTAccelerationStructureBuilder {
         var primitiveStart: Int
         var triangleCount: Int
         var memoryByteCount: Int
+        // World placement of this instance. BLAS vertices are now stored in LOCAL space (so the
+        // structure is transform-independent and cacheable); the transform rides on the TLAS instance.
+        var worldMatrix: Matrix4x4
     }
 
     private struct RetainedFrameResources {
@@ -122,7 +125,7 @@ final class MetalRTAccelerationStructureBuilder {
         }
 
         let instancePrimitiveOffsets = geometryBuffers.map { UInt32(clamping: $0.primitiveStart) }
-        guard let instanceBuffer = makeInstanceBuffer(instanceCount: bottomLevelAccelerationStructures.count),
+        guard let instanceBuffer = makeInstanceBuffer(geometryBuffers: geometryBuffers),
               let instancePrimitiveOffsetBuffer = makeBuffer(from: instancePrimitiveOffsets),
               let topLevel = encodeTopLevelAccelerationStructure(
                 bottomLevelAccelerationStructures: bottomLevelAccelerationStructures,
@@ -187,9 +190,10 @@ final class MetalRTAccelerationStructureBuilder {
         let triangleCount = item.triangleCount
         guard triangleCount > 0 else { return nil }
 
+        // Local-space vertices: the world transform is applied by the TLAS instance, not baked here,
+        // so a moving object reuses its cached BLAS instead of rebuilding it every frame.
         let positions = item.vertices.map { vertex -> SIMD3<Float> in
-            let worldPosition = transform(vertex.position, by: item.worldMatrix)
-            return SIMD3<Float>(worldPosition.x, worldPosition.y, worldPosition.z)
+            SIMD3<Float>(vertex.position.x, vertex.position.y, vertex.position.z)
         }
         guard let vertexBuffer = makeBuffer(from: positions) else { return nil }
 
@@ -209,7 +213,8 @@ final class MetalRTAccelerationStructureBuilder {
             geometryIndex: geometryIndex,
             primitiveStart: primitiveStart,
             triangleCount: triangleCount,
-            memoryByteCount: vertexBuffer.length + (indexBuffer?.length ?? 0)
+            memoryByteCount: vertexBuffer.length + (indexBuffer?.length ?? 0),
+            worldMatrix: item.worldMatrix
         )
     }
 
@@ -271,14 +276,12 @@ final class MetalRTAccelerationStructureBuilder {
         return accelerationStructure
     }
 
-    private func makeInstanceBuffer(instanceCount: Int) -> MTLBuffer? {
+    private func makeInstanceBuffer(geometryBuffers: [GeometryBuffers]) -> MTLBuffer? {
         var instances: [MTLAccelerationStructureInstanceDescriptor] = []
-        instances.reserveCapacity(instanceCount)
-        for index in 0..<instanceCount {
+        instances.reserveCapacity(geometryBuffers.count)
+        for (index, buffers) in geometryBuffers.enumerated() {
             var descriptor = MTLAccelerationStructureInstanceDescriptor()
-            descriptor.transformationMatrix.columns.0.x = 1
-            descriptor.transformationMatrix.columns.1.y = 1
-            descriptor.transformationMatrix.columns.2.z = 1
+            descriptor.transformationMatrix = packedTransform(buffers.worldMatrix)
             descriptor.options = [.opaque]
             descriptor.mask = 0xFF
             descriptor.intersectionFunctionTableOffset = 0
@@ -288,6 +291,25 @@ final class MetalRTAccelerationStructureBuilder {
         return makeBuffer(from: instances)
     }
 
+    /// Pack a world matrix into the 4x3 affine transform Metal expects on a TLAS instance. The HW
+    /// applies this per ray, so moving an object only updates its instance — never its BLAS.
+    private func packedTransform(_ matrix: Matrix4x4) -> MTLPackedFloat4x3 {
+        let m = matrix.simdMatrix
+        func column(_ c: SIMD4<Float>) -> MTLPackedFloat3 {
+            var packed = MTLPackedFloat3()
+            packed.x = c.x
+            packed.y = c.y
+            packed.z = c.z
+            return packed
+        }
+        var result = MTLPackedFloat4x3()
+        result.columns.0 = column(m.columns.0)
+        result.columns.1 = column(m.columns.1)
+        result.columns.2 = column(m.columns.2)
+        result.columns.3 = column(m.columns.3)
+        return result
+    }
+
     private func makeBuffer<T>(from values: [T]) -> MTLBuffer? {
         guard !values.isEmpty else { return nil }
         return values.withUnsafeBytes { bytes in
@@ -295,9 +317,4 @@ final class MetalRTAccelerationStructureBuilder {
             return device.makeBuffer(bytes: baseAddress, length: bytes.count, options: .storageModeShared)
         }
     }
-}
-
-private func transform(_ point: Vector3, by matrix: Matrix4x4) -> Vector3 {
-    let transformed = matrix * Vector4(point.x, point.y, point.z, 1)
-    return Vector3(transformed.x, transformed.y, transformed.z)
 }
