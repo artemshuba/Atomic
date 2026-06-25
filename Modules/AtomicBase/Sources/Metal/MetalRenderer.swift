@@ -534,10 +534,10 @@ public final class MetalRenderer: @MainActor Renderer {
         let frameEnd = CACurrentMediaTime()
         frameStats.cpuFrameTimeSeconds = frameEnd - frameStart
         if frameStats.didRenderFrame {
-            frameStats.framesPerSecond = frameTiming.measuredFramesPerSecond(
-                at: frameEnd,
-                previousFPS: previousStats.framesPerSecond
-            )
+            let completedFramesPerSecond = gpuFrameTime.completedFramesPerSecond
+            frameStats.framesPerSecond = completedFramesPerSecond > 0
+                ? completedFramesPerSecond
+                : previousStats.framesPerSecond
         } else {
             frameStats.framesPerSecond = previousStats.framesPerSecond
         }
