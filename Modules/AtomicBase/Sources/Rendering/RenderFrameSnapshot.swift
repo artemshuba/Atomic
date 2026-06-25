@@ -200,6 +200,8 @@ public struct RenderFrameSettingsSnapshot: Sendable, Equatable {
     public var colorGrading: RendererColorGradeSettings
     /// Ambient occlusion settings captured for this frame.
     public var ambientOcclusion: RendererAmbientOcclusionSettings
+    /// Specular anti-aliasing settings captured for this frame.
+    public var specularAntialiasing: RendererSpecularAntialiasingSettings
     /// Shadow settings captured for this frame.
     public var shadowSettings: RendererShadowSettings
     /// Optional viewport grid settings for editor/diagnostic rendering.
@@ -220,6 +222,7 @@ public struct RenderFrameSettingsSnapshot: Sendable, Equatable {
         volumetric: RendererVolumetricSettings = RendererVolumetricSettings(),
         colorGrading: RendererColorGradeSettings = RendererColorGradeSettings(),
         ambientOcclusion: RendererAmbientOcclusionSettings = RendererAmbientOcclusionSettings(),
+        specularAntialiasing: RendererSpecularAntialiasingSettings = RendererSpecularAntialiasingSettings(),
         shadowSettings: RendererShadowSettings = RendererShadowSettings(),
         viewportGrid: RendererViewportGridSettings? = nil,
         viewportOverlays: RendererViewportOverlaySettings? = nil,
@@ -233,6 +236,7 @@ public struct RenderFrameSettingsSnapshot: Sendable, Equatable {
         self.volumetric = volumetric.sanitized()
         self.colorGrading = colorGrading.sanitized()
         self.ambientOcclusion = ambientOcclusion.sanitized()
+        self.specularAntialiasing = specularAntialiasing.sanitized()
         self.shadowSettings = shadowSettings
         self.viewportGrid = viewportGrid
         self.viewportOverlays = viewportOverlays

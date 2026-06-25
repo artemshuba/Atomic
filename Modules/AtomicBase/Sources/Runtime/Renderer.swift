@@ -265,6 +265,41 @@ public struct RendererAmbientOcclusionSettings: Equatable, Sendable {
     }
 }
 
+/// Specular anti-aliasing for the realtime raster path.
+///
+/// High-frequency normal maps can make GGX and clearcoat highlights sparkle under minification
+/// because mipmapped normals average direction, not the specular lobe. Raster specular AA estimates
+/// screen-space normal variance in the forward shader and widens the effective roughness for the
+/// base specular and clearcoat lobes. The path tracer is unaffected because it already supersamples.
+public struct RendererSpecularAntialiasingSettings: Equatable, Sendable {
+    /// Whether realtime raster specular lobes are widened from screen-space normal variance.
+    public var isEnabled: Bool
+    /// Multiplier applied to normal variance before widening roughness. Clamped to `0...4`.
+    public var strength: Float
+    /// Maximum per-pixel roughness increase. Clamped to `0...1` to preserve close-up normal detail.
+    public var maxRoughnessIncrease: Float
+
+    /// Creates sanitized specular anti-aliasing settings.
+    public init(
+        isEnabled: Bool = true,
+        strength: Float = 0.5,
+        maxRoughnessIncrease: Float = 0.25
+    ) {
+        self.isEnabled = isEnabled
+        self.strength = max(0, min(4, strength))
+        self.maxRoughnessIncrease = max(0, min(1, maxRoughnessIncrease))
+    }
+
+    /// Returns a sanitized copy of these settings.
+    public func sanitized() -> RendererSpecularAntialiasingSettings {
+        RendererSpecularAntialiasingSettings(
+            isEnabled: isEnabled,
+            strength: strength,
+            maxRoughnessIncrease: maxRoughnessIncrease
+        )
+    }
+}
+
 extension RendererColorGradeSettings {
     /// `GPURasterPostUniforms.tintAndSaturation`: rgb = tint, w = saturation.
     var gpuTintAndSaturation: SIMD4<Float> {
@@ -286,6 +321,18 @@ extension RendererAmbientOcclusionSettings {
             max(0, min(2, intensity)),
             max(1, min(24, radius)),
             max(0, bias)
+        )
+    }
+}
+
+extension RendererSpecularAntialiasingSettings {
+    /// `FrameUniforms.specularAAOptions`: x=enabled, y=strength, z=max roughness increase, w=reserved.
+    var gpuOptions: SIMD4<Float> {
+        SIMD4<Float>(
+            isEnabled ? 1 : 0,
+            max(0, min(4, strength)),
+            max(0, min(1, maxRoughnessIncrease)),
+            0
         )
     }
 }
@@ -718,6 +765,8 @@ public struct RenderConfiguration {
     public var colorGrading: RendererColorGradeSettings
     /// Live raster screen-space ambient occlusion. Default disabled.
     public var ambientOcclusion: RendererAmbientOcclusionSettings
+    /// Realtime raster specular anti-aliasing. Default enabled.
+    public var specularAntialiasing: RendererSpecularAntialiasingSettings
 
     /// Creates renderer configuration, decoding clear colour and applying preset overrides.
     public init(
@@ -736,7 +785,8 @@ public struct RenderConfiguration {
         fog: RendererFogSettings = RendererFogSettings(),
         volumetric: RendererVolumetricSettings = RendererVolumetricSettings(),
         colorGrading: RendererColorGradeSettings = RendererColorGradeSettings(),
-        ambientOcclusion: RendererAmbientOcclusionSettings = RendererAmbientOcclusionSettings()
+        ambientOcclusion: RendererAmbientOcclusionSettings = RendererAmbientOcclusionSettings(),
+        specularAntialiasing: RendererSpecularAntialiasingSettings = RendererSpecularAntialiasingSettings()
     ) {
         self.clearColor = clearColorEncoding.decodeToLinear(clearColor)
         self.colorPixelFormat = colorPixelFormat
@@ -759,6 +809,7 @@ public struct RenderConfiguration {
         self.volumetric = volumetric.sanitized()
         self.colorGrading = colorGrading.sanitized()
         self.ambientOcclusion = ambientOcclusion.sanitized()
+        self.specularAntialiasing = specularAntialiasing.sanitized()
     }
 }
 
@@ -1136,6 +1187,8 @@ public protocol Renderer: AnyObject {
     var toneMappingMode: RendererToneMappingMode { get set }
     /// Shadow-map settings.
     var shadowSettings: RendererShadowSettings { get set }
+    /// Realtime raster specular anti-aliasing. Backends that do not shade raster specular can ignore it.
+    var specularAntialiasing: RendererSpecularAntialiasingSettings { get set }
     /// Volumetric media settings.
     var volumetric: RendererVolumetricSettings { get set }
     /// Optional viewport grid overlay settings.
@@ -1342,6 +1395,12 @@ public extension Renderer {
     /// Default disabled shadow settings for simple/stub renderers.
     var shadowSettings: RendererShadowSettings {
         get { RendererShadowSettings(isEnabled: false) }
+        set {}
+    }
+
+    /// Default specular anti-aliasing settings for simple/stub renderers.
+    var specularAntialiasing: RendererSpecularAntialiasingSettings {
+        get { RendererSpecularAntialiasingSettings() }
         set {}
     }
 

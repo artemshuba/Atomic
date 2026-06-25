@@ -337,6 +337,21 @@ final class ShaderAlignmentTests: XCTestCase {
         XCTAssertTrue(source.contains("shaded = apply_fog(shaded, in.worldPos, frame)"))
     }
 
+    func testForwardShaderAppliesSpecularAntialiasingToBaseAndClearcoatLobes() throws {
+        let sourceURL = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .appendingPathComponent("../../../Sources/Metal/Shaders.metal")
+            .standardizedFileURL
+        let source = try String(contentsOf: sourceURL, encoding: .utf8)
+
+        XCTAssertTrue(source.contains("static float specular_antialias_roughness("))
+        XCTAssertTrue(source.contains("frame.specularAAOptions"))
+        XCTAssertTrue(source.contains("specularRoughness = specular_antialias_roughness(roughness, N, frame)"))
+        XCTAssertTrue(source.contains("clearcoatSpecularRoughness = specular_antialias_roughness(clearcoatRoughness, N, frame)"))
+        XCTAssertTrue(source.contains("distribution_ggx(NdotH, specularRoughness)"))
+        XCTAssertTrue(source.contains("distribution_ggx(NdotH, clearcoatSpecularRoughness)"))
+    }
+
     func testRasterPostAppliesColorGradeAfterBloomComposite() throws {
         let metalSourceURL = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent()
@@ -391,8 +406,8 @@ final class ShaderAlignmentTests: XCTestCase {
     }
 
     func testRasterFrameUniformsAlignment() {
-        XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.size, 864)
-        XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.stride, 864)
+        XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.size, 880)
+        XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.stride, 880)
         XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.alignment, 16)
 
         XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.offset(of: \.viewProj), 0)
@@ -422,6 +437,7 @@ final class ShaderAlignmentTests: XCTestCase {
         XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.offset(of: \.volumetricParams), 816)
         XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.offset(of: \.volumetricAmbient), 832)
         XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.offset(of: \.volumetricOptions), 848)
+        XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.offset(of: \.specularAAOptions), 864)
 
         // The mirror must stay byte-identical to the real GPU struct for this test to mean anything.
         XCTAssertEqual(MemoryLayout<GPUFrameUniforms>.stride, MemoryLayout<RasterFrameUniformsLayout>.stride)
@@ -533,6 +549,7 @@ private struct RasterFrameUniformsLayout {
     var volumetricParams: SIMD4<Float>
     var volumetricAmbient: SIMD4<Float>
     var volumetricOptions: SIMD4<Float>
+    var specularAAOptions: SIMD4<Float>
 }
 
 private struct RasterDrawUniformsLayout {

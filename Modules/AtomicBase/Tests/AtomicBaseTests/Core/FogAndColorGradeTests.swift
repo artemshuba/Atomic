@@ -163,6 +163,26 @@ final class FogAndColorGradeTests: XCTestCase {
         XCTAssertEqual(ambientOcclusion.gpuParams, SIMD4<Float>(1, 2, 1, 0))
     }
 
+    // MARK: - Specular AA settings + packing
+
+    func testSpecularAADefaultsAreEnabledAndPackControls() {
+        let specularAA = RendererSpecularAntialiasingSettings()
+        XCTAssertTrue(specularAA.isEnabled)
+        XCTAssertEqual(specularAA.gpuOptions, SIMD4<Float>(1, 0.5, 0.25, 0))
+    }
+
+    func testSpecularAASanitizesOutOfRangeInputs() {
+        let specularAA = RendererSpecularAntialiasingSettings(
+            isEnabled: true,
+            strength: 9,
+            maxRoughnessIncrease: -2
+        )
+
+        XCTAssertEqual(specularAA.strength, 4)
+        XCTAssertEqual(specularAA.maxRoughnessIncrease, 0)
+        XCTAssertEqual(specularAA.gpuOptions, SIMD4<Float>(1, 4, 0, 0))
+    }
+
     // MARK: - Configuration round-trip
 
     func testRenderConfigurationPropagatesFogAndGradeToRenderer() throws {
@@ -170,7 +190,12 @@ final class FogAndColorGradeTests: XCTestCase {
             fog: RendererFogSettings(isEnabled: true, color: Vector3(0.2, 0.3, 0.4), density: 0.1),
             volumetric: RendererVolumetricSettings(isEnabled: true, scattering: 0.07, sampleCount: 5),
             colorGrading: RendererColorGradeSettings(isEnabled: true, saturation: 0.5),
-            ambientOcclusion: RendererAmbientOcclusionSettings(isEnabled: true, intensity: 0.6)
+            ambientOcclusion: RendererAmbientOcclusionSettings(isEnabled: true, intensity: 0.6),
+            specularAntialiasing: RendererSpecularAntialiasingSettings(
+                isEnabled: false,
+                strength: 0.2,
+                maxRoughnessIncrease: 0.1
+            )
         )
         let renderer = try MetalRenderer(configuration: configuration)
         XCTAssertTrue(renderer.fog.isEnabled)
@@ -182,6 +207,9 @@ final class FogAndColorGradeTests: XCTestCase {
         XCTAssertEqual(renderer.colorGrading.saturation, 0.5)
         XCTAssertTrue(renderer.ambientOcclusion.isEnabled)
         XCTAssertEqual(renderer.ambientOcclusion.intensity, 0.6)
+        XCTAssertFalse(renderer.specularAntialiasing.isEnabled)
+        XCTAssertEqual(renderer.specularAntialiasing.strength, 0.2, accuracy: 0.000_001)
+        XCTAssertEqual(renderer.specularAntialiasing.maxRoughnessIncrease, 0.1, accuracy: 0.000_001)
     }
 
     // MARK: - Behavioral: fog shifts distant surfaces toward the fog color

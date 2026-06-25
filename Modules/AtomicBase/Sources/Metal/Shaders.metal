@@ -545,6 +545,22 @@ static float3 height_bump_normal(float3 surfaceNormal,
     return normalize(TBN * tangentNormal);
 }
 
+static float specular_antialias_roughness(float roughness,
+                                          float3 normal,
+                                          constant FrameUniforms& frame) {
+    if (frame.specularAAOptions.x <= 0.5 || frame.specularAAOptions.y <= 0.0) {
+        return roughness;
+    }
+
+    float3 resolvedNormal = normalize(normal);
+    float3 dndx = dfdx(resolvedNormal);
+    float3 dndy = dfdy(resolvedNormal);
+    float normalVariance = max(dot(dndx, dndx), dot(dndy, dndy));
+    float widened = sqrt(roughness * roughness + saturate(normalVariance * frame.specularAAOptions.y));
+    float maxRoughness = min(1.0, roughness + max(frame.specularAAOptions.z, 0.0));
+    return clamp(widened, roughness, maxRoughness);
+}
+
 static float3 sample_refracted_scene_color(texture2d<float> sceneColor,
                                            float4 fragmentPosition,
                                            float3 worldPosition,
@@ -739,6 +755,12 @@ static float4 shade_forward_main(VSOut in,
     float3 cameraPosition = frame.cameraPositionAndTime.xyz;
     float3 viewDir = normalize(cameraPosition - in.worldPos);
     float NdotV = max(dot(N, viewDir), 0.0001);
+    float specularRoughness = roughness;
+    float clearcoatSpecularRoughness = clearcoatRoughness;
+    if (hasNormal || (hasDisplacement && displacementScale > 0.0)) {
+        specularRoughness = specular_antialias_roughness(roughness, N, frame);
+        clearcoatSpecularRoughness = specular_antialias_roughness(clearcoatRoughness, N, frame);
+    }
 
     if (transmission > 0.0) {
         float eta = (ior - 1.0) / max(ior + 1.0, 0.0001);
@@ -840,7 +862,7 @@ static float4 shade_forward_main(VSOut in,
 
     // ---- Indirect lighting: constant ambient + scalar probe, or HDR image-based lighting. ----
     constexpr sampler iblSampler(coord::normalized, filter::linear, mip_filter::linear);
-    float3 fresnelIBL = fresnel_schlick_roughness(NdotV, F0, roughness);
+    float3 fresnelIBL = fresnel_schlick_roughness(NdotV, F0, specularRoughness);
 
     // Incoming diffuse irradiance (pre-albedo): constant ambient + scalar env, plus the HDR
     // irradiance cube sampled along N when diffuse IBL is active.
@@ -855,31 +877,31 @@ static float4 shade_forward_main(VSOut in,
     float3 specularReflectance;
     if (frame.iblParameters.y > 0.5) {
         float3 reflection = reflect(-viewDir, N);
-        float3 prefiltered = prefilteredTexture.sample(iblSampler, reflection, level(roughness * frame.iblParameters.z)).rgb * frame.iblParameters.w;
-        float2 brdf = brdfLUT.sample(iblSampler, float2(NdotV, roughness)).rg;
+        float3 prefiltered = prefilteredTexture.sample(iblSampler, reflection, level(specularRoughness * frame.iblParameters.z)).rgb * frame.iblParameters.w;
+        float2 brdf = brdfLUT.sample(iblSampler, float2(NdotV, specularRoughness)).rg;
         indirectSpecular = prefiltered * (fresnelIBL * brdf.x + brdf.y);
         specularReflectance = fresnelIBL;
 
         if (clearcoatAmount > 0.0) {
-            float3 clearcoatFresnel = fresnel_schlick_roughness(NdotV, float3(0.04), clearcoatRoughness);
+            float3 clearcoatFresnel = fresnel_schlick_roughness(NdotV, float3(0.04), clearcoatSpecularRoughness);
             float3 clearcoatPrefiltered = prefilteredTexture.sample(
                 iblSampler,
                 reflection,
-                level(clearcoatRoughness * frame.iblParameters.z)
+                level(clearcoatSpecularRoughness * frame.iblParameters.z)
             ).rgb * frame.iblParameters.w;
-            float2 clearcoatBRDF = brdfLUT.sample(iblSampler, float2(NdotV, clearcoatRoughness)).rg;
+            float2 clearcoatBRDF = brdfLUT.sample(iblSampler, float2(NdotV, clearcoatSpecularRoughness)).rg;
             indirectSpecular += clearcoatPrefiltered
                 * (clearcoatFresnel * clearcoatBRDF.x + clearcoatBRDF.y)
                 * clearcoatAmount;
             specularReflectance = min(specularReflectance + clearcoatFresnel * clearcoatAmount, float3(1.0));
         }
     } else {
-        indirectSpecular = F0 * max(frame.environmentSpecularLighting.rgb, float3(0.0)) * (1.0 - roughness * 0.75);
+        indirectSpecular = F0 * max(frame.environmentSpecularLighting.rgb, float3(0.0)) * (1.0 - specularRoughness * 0.75);
         if (clearcoatAmount > 0.0) {
-            float3 clearcoatFresnel = fresnel_schlick_roughness(NdotV, float3(0.04), clearcoatRoughness);
+            float3 clearcoatFresnel = fresnel_schlick_roughness(NdotV, float3(0.04), clearcoatSpecularRoughness);
             indirectSpecular += clearcoatFresnel
                 * max(frame.environmentSpecularLighting.rgb, float3(0.0))
-                * (1.0 - clearcoatRoughness * 0.75)
+                * (1.0 - clearcoatSpecularRoughness * 0.75)
                 * clearcoatAmount;
         }
         specularReflectance = float3(0.0); // legacy path preserves the previous diffuse look
@@ -999,11 +1021,11 @@ static float4 shade_forward_main(VSOut in,
                     halfVector,
                     anisotropicTangent,
                     anisotropicBitangent,
-                    roughness,
+                    specularRoughness,
                     anisotropyAmount
                 )
-                : distribution_ggx(NdotH, roughness);
-            float G = geometry_smith(NdotV, NdotL, roughness);
+                : distribution_ggx(NdotH, specularRoughness);
+            float G = geometry_smith(NdotV, NdotL, specularRoughness);
             float3 F = fresnel_schlick(HdotV, F0);
 
             float3 specularBRDF = (D * G * F) / max(4.0 * NdotV * NdotL, 0.0001);
@@ -1012,8 +1034,8 @@ static float4 shade_forward_main(VSOut in,
             float3 contribution = (diffuseBRDF + specularBRDF) * radiance * NdotL;
 
             if (clearcoatAmount > 0.0) {
-                float Dcc = distribution_ggx(NdotH, clearcoatRoughness);
-                float Gcc = geometry_smith(NdotV, NdotL, clearcoatRoughness);
+                float Dcc = distribution_ggx(NdotH, clearcoatSpecularRoughness);
+                float Gcc = geometry_smith(NdotV, NdotL, clearcoatSpecularRoughness);
                 float3 Fcc = fresnel_schlick(HdotV, float3(0.04));
                 float3 clearcoatBRDF = (Dcc * Gcc * Fcc) / max(4.0 * NdotV * NdotL, 0.0001);
                 contribution += clearcoatBRDF * radiance * NdotL * clearcoatAmount;

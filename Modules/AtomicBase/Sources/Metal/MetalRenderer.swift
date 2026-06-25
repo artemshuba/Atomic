@@ -82,6 +82,10 @@ public final class MetalRenderer: @MainActor Renderer {
     public var ambientOcclusion: RendererAmbientOcclusionSettings {
         didSet { ambientOcclusion = ambientOcclusion.sanitized() }
     }
+    /// Realtime raster specular anti-aliasing. Sanitized on assignment; default enabled.
+    public var specularAntialiasing: RendererSpecularAntialiasingSettings {
+        didSet { specularAntialiasing = specularAntialiasing.sanitized() }
+    }
     /// Optional shader-generated viewport grid settings.
     public var viewportGrid: RendererViewportGridSettings?
     /// Optional editor/helper overlay settings composited over the scene.
@@ -290,6 +294,7 @@ public final class MetalRenderer: @MainActor Renderer {
         self.volumetric = configuration.volumetric.sanitized()
         self.colorGrading = configuration.colorGrading.sanitized()
         self.ambientOcclusion = configuration.ambientOcclusion.sanitized()
+        self.specularAntialiasing = configuration.specularAntialiasing.sanitized()
         self.viewportGrid = nil
         self.viewportOverlays = nil
         self.objectOutlines = nil
@@ -636,6 +641,7 @@ public final class MetalRenderer: @MainActor Renderer {
             toneMappingMode: settings.toneMappingMode,
             fog: settings.fog,
             volumetric: settings.volumetric,
+            specularAntialiasing: settings.specularAntialiasing,
             shadowSettings: settings.shadowSettings,
             viewportGrid: settings.viewportGrid,
             isWireframeModeEnabled: settings.isWireframeModeEnabled
@@ -651,6 +657,7 @@ public final class MetalRenderer: @MainActor Renderer {
             volumetric: volumetric,
             colorGrading: colorGrading,
             ambientOcclusion: ambientOcclusion,
+            specularAntialiasing: specularAntialiasing,
             shadowSettings: shadowSettings,
             viewportGrid: viewportGrid,
             viewportOverlays: viewportOverlays,

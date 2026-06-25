@@ -68,6 +68,11 @@ final class RenderFrameSnapshotTests: XCTestCase {
             fog: RendererFogSettings(isEnabled: true, color: Vector3(0.1, 0.2, 0.3), density: 0.05),
             colorGrading: RendererColorGradeSettings(isEnabled: true, saturation: 0.65, contrast: 1.2),
             ambientOcclusion: RendererAmbientOcclusionSettings(isEnabled: true, intensity: 0.7, radius: 3),
+            specularAntialiasing: RendererSpecularAntialiasingSettings(
+                isEnabled: false,
+                strength: 0.25,
+                maxRoughnessIncrease: 0.1
+            ),
             shadowSettings: RendererShadowSettings(isEnabled: false),
             viewportGrid: RendererViewportGridSettings(isEnabled: false),
             viewportOverlays: RendererViewportOverlaySettings(
@@ -100,6 +105,9 @@ final class RenderFrameSnapshotTests: XCTestCase {
         XCTAssertEqual(snapshot.settings.colorGrading.saturation, 0.65, accuracy: 0.000_001)
         XCTAssertTrue(snapshot.settings.ambientOcclusion.isEnabled)
         XCTAssertEqual(snapshot.settings.ambientOcclusion.radius, 3, accuracy: 0.000_001)
+        XCTAssertFalse(snapshot.settings.specularAntialiasing.isEnabled)
+        XCTAssertEqual(snapshot.settings.specularAntialiasing.strength, 0.25, accuracy: 0.000_001)
+        XCTAssertEqual(snapshot.settings.specularAntialiasing.maxRoughnessIncrease, 0.1, accuracy: 0.000_001)
         XCTAssertFalse(snapshot.settings.shadowSettings.isEnabled)
         XCTAssertEqual(snapshot.settings.viewportGrid?.isEnabled, false)
         XCTAssertEqual(snapshot.settings.viewportOverlays?.icons.first?.id, 42)
