@@ -78,6 +78,25 @@ public final class ClothComponent: Component {
         state.restFrameCounter = 0
     }
 
+    // Last owning-node transform the cloth solved against; a change wakes it so a gizmo move/rotate
+    // (the only interaction wired so far) re-drapes the cloth even from rest.
+    private var lastNodePosition: Vector3?
+    private var lastNodeRotation: Vector3?
+    private var lastNodeScale: Vector3?
+
+    /// Wakes the cloth if the owning `node`'s transform changed since the last step, so moving or
+    /// rotating the node makes the sheet re-settle in its new pose. Particles live in the node's local
+    /// frame, so the render follows the node automatically; this just re-arms the solver.
+    public func syncToNode(_ node: Node) {
+        guard lastNodePosition != node.position
+            || lastNodeRotation != node.rotation
+            || lastNodeScale != node.scale else { return }
+        wake()
+        lastNodePosition = node.position
+        lastNodeRotation = node.rotation
+        lastNodeScale = node.scale
+    }
+
     /// Rebuilds the persistent render mesh's vertices in place. Keeping a stable ``Mesh/id`` and only
     /// bumping ``Mesh/contentVersion`` lets the renderer re-upload the *same* GPU buffer each frame
     /// instead of allocating and freeing a brand-new one (which dominated the per-frame cost), without

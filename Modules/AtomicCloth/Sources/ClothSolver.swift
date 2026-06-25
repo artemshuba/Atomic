@@ -176,15 +176,27 @@ public struct ClothState: Sendable {
 /// `simd`. Positions/velocities are converted to and from `Vector3` once per step (O(n)), negligible
 /// next to the O(substeps × constraints) inner loop, which keeps the public ``ClothState`` on `Vector3`.
 public enum ClothSolver {
-    public static func step(_ state: inout ClothState, settings: ClothSettings, colliders: [ClothCollider], deltaTime: Float) {
+    public static func step(
+        _ state: inout ClothState,
+        settings: ClothSettings,
+        colliders: [ClothCollider],
+        deltaTime: Float,
+        transform: Matrix4x4 = .identity()
+    ) {
         guard deltaTime > 0, !state.positions.isEmpty else { return }
         let substeps = max(1, settings.substeps)
         let h = deltaTime / Float(substeps)
         let inverseH = 1 / h
-        let gravity = SIMD3<Float>(settings.gravity.x, settings.gravity.y, settings.gravity.z)
         let count = state.positions.count
         let dampingScale = max(0, 1 - settings.damping)
         let inverseMass = state.inverseMass
+
+        // Particles are stored in the cloth's local (node) frame. Bring world gravity and colliders
+        // into that frame so moving or rotating the owning node makes the cloth fall and re-drape
+        // correctly in its new pose, instead of carrying its own gravity/floor around rigidly.
+        let worldToLocal = transform.inverse
+        let gravityLocal = worldToLocal * Vector4(settings.gravity.x, settings.gravity.y, settings.gravity.z, 0)
+        let gravity = SIMD3<Float>(gravityLocal.x, gravityLocal.y, gravityLocal.z)
 
         // SIMD scratch (converted back to `Vector3` at the end).
         var positions = [SIMD3<Float>](repeating: .zero, count: count)
@@ -194,7 +206,7 @@ public enum ClothSolver {
             velocities[i] = SIMD3(state.velocities[i].x, state.velocities[i].y, state.velocities[i].z)
         }
         var previous = positions
-        let simdColliders = colliders.map(SimdCollider.init)
+        let simdColliders = colliders.map { SimdCollider($0, worldToLocal: worldToLocal) }
         var lambdas = [Float](repeating: 0, count: state.constraints.count)
 
         for _ in 0..<substeps {
@@ -271,12 +283,21 @@ public enum ClothSolver {
             case sphere(center: SIMD3<Float>, radius: Float)
         }
         let shape: Shape
-        init(_ collider: ClothCollider) {
+        /// Converts the (world-space) collider into the cloth's local frame via `worldToLocal`.
+        init(_ collider: ClothCollider, worldToLocal: Matrix4x4) {
             switch collider.shape {
             case let .plane(normal, offset):
-                shape = .plane(normal: SIMD3(normal.x, normal.y, normal.z), offset: offset)
+                let normalDir = worldToLocal * Vector4(normal.x, normal.y, normal.z, 0)
+                var localNormal = SIMD3<Float>(normalDir.x, normalDir.y, normalDir.z)
+                let length = simd_length(localNormal)
+                localNormal = length > 1e-6 ? localNormal / length : SIMD3(normal.x, normal.y, normal.z)
+                // A point on the world plane, mapped to local, fixes the local offset (rigid-transform safe).
+                let pointOnPlane = worldToLocal * Vector4(normal.x * offset, normal.y * offset, normal.z * offset, 1)
+                let localOffset = simd_dot(localNormal, SIMD3<Float>(pointOnPlane.x, pointOnPlane.y, pointOnPlane.z))
+                shape = .plane(normal: localNormal, offset: localOffset)
             case let .sphere(center, radius):
-                shape = .sphere(center: SIMD3(center.x, center.y, center.z), radius: radius)
+                let localCenter = worldToLocal * Vector4(center.x, center.y, center.z, 1)
+                shape = .sphere(center: SIMD3(localCenter.x, localCenter.y, localCenter.z), radius: radius)
             }
         }
     }

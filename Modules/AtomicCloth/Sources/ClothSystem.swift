@@ -18,12 +18,21 @@ public final class ClothSystem: SceneSystem {
     }
 
     private func step(node: Node, deltaTime: Float) {
-        // Skip a sleeping cloth entirely — no solve, no per-frame mesh rebuild/upload — until it is
-        // woken (e.g. by interaction). This removes the cloth's whole per-frame cost while it rests.
-        if let cloth = node.getComponent(ClothComponent.self), !cloth.state.isAtRest {
-            ClothSolver.step(&cloth.state, settings: cloth.settings, colliders: cloth.colliders, deltaTime: deltaTime)
-            cloth.updateRenderMesh()
-            node.getComponent(MeshComponent.self)?.mesh = cloth.mesh
+        if let cloth = node.getComponent(ClothComponent.self) {
+            // Wake on a node move/rotate even while asleep, then skip the whole per-frame cost (no
+            // solve, no mesh rebuild/upload) if the cloth is still at rest.
+            cloth.syncToNode(node)
+            if !cloth.state.isAtRest {
+                ClothSolver.step(
+                    &cloth.state,
+                    settings: cloth.settings,
+                    colliders: cloth.colliders,
+                    deltaTime: deltaTime,
+                    transform: node.worldMatrix
+                )
+                cloth.updateRenderMesh()
+                node.getComponent(MeshComponent.self)?.mesh = cloth.mesh
+            }
         }
         for child in node.children {
             step(node: child, deltaTime: deltaTime)
