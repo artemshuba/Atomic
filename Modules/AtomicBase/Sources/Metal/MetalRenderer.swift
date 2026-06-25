@@ -222,6 +222,9 @@ public final class MetalRenderer: @MainActor Renderer {
     private var downsamplePipeline: MTLRenderPipelineState?
     private var pathTracerDepthPipeline: MTLRenderPipelineState?
     private var pathTracerDepthWriteState: MTLDepthStencilState?
+    /// Depth-only raster pipeline that fills the chrome depth buffer with real scene-geometry depth in
+    /// the path-tracer viewport, so editor chrome occludes against rasterized depth like the raster path.
+    private var forwardDepthOnlyPipeline: MTLRenderPipelineState?
     private var pathTracerDepthTexture: MTLTexture?
     /// Single-sample depth resolved from the MSAA forward pass, so the post-resolve passes
     /// (selection mask/outline, wire, overlays) keep their single-sample pipelines and depth.
@@ -386,6 +389,10 @@ public final class MetalRenderer: @MainActor Renderer {
             depthPixelFormat: .depth32Float
         )
         pathTracerDepthWriteState = MetalPipelineFactory.makeDepthAlwaysWriteState(device: device)
+        forwardDepthOnlyPipeline = try MetalPipelineFactory.makeForwardDepthOnlyPipelineState(
+            device: device,
+            library: lib
+        )
         try rasterPostProcessPass.configure(library: lib, colorPixelFormat: configuration.colorPixelFormat)
         try shadowPass.configure(library: lib)
         try pointShadowPass.configure(library: lib)
@@ -1827,7 +1834,6 @@ public final class MetalRenderer: @MainActor Renderer {
         var sourceTexture: MTLTexture?
         var sourceWidth: Int
         var sourceHeight: Int
-        var depthFrame = gpuPreviewFrame
         if let gpuPreviewFrame {
             sourceTexture = gpuPreviewFrame.texture
             sourceWidth = gpuPreviewFrame.width
@@ -1835,7 +1841,6 @@ public final class MetalRenderer: @MainActor Renderer {
         } else if let cpuPreviewFrame,
                   let cpuFrame = pathTracerCoordinator.displayFrame(for: cpuPreviewFrame, snapshot: snapshot) {
             sourceTexture = cpuFrame.texture
-            depthFrame = cpuFrame
             sourceWidth = cpuPreviewFrame.image.width
             sourceHeight = cpuPreviewFrame.image.height
             stats.pathTracerWidth = cpuPreviewFrame.image.width
@@ -1892,13 +1897,6 @@ public final class MetalRenderer: @MainActor Renderer {
         encoder.endEncoding()
 
         let previewDepthTexture = updatePathTracerDepthTexture(to: drawableSize)
-        if let previewDepthTexture {
-            encodePathTracerDepth(
-                frame: depthFrame,
-                depthTexture: previewDepthTexture,
-                commandBuffer: cmd
-            )
-        }
 
         let chromeEnvironment = forwardEnvironmentBindings()
         let rasterChromeSnapshot = RenderFrameSnapshot(
@@ -1909,7 +1907,7 @@ public final class MetalRenderer: @MainActor Renderer {
             target: forwardRenderTargetSnapshot(drawableSize: drawableSize),
             time: time
         )
-        let chromeFrameUniforms = forwardPass.makeFrameUniforms(
+        var chromeFrameUniforms = forwardPass.makeFrameUniforms(
             snapshot: rasterChromeSnapshot,
             viewProjection: snapshot.camera.viewProjectionMatrix.metalSIMD,
             cameraPosition: snapshot.camera.position,
@@ -1919,6 +1917,29 @@ public final class MetalRenderer: @MainActor Renderer {
             shadows: forwardShadowBindings(),
             options: forwardRenderOptions()
         )
+
+        // Fill the chrome depth buffer with a real depth-only raster pre-pass of the scene geometry, so
+        // editor chrome (grid, gizmos, selection) depth-tests against the same rasterized depth the
+        // raster path uses — instead of a depth reconstructed from ray hits, which mismatched the grid's
+        // rasterized depth (z-fighting through the floor) and wobbled per sample (flicker).
+        if let previewDepthTexture, let forwardDepthOnlyPipeline {
+            let depthDescriptor = MTLRenderPassDescriptor()
+            depthDescriptor.depthAttachment.texture = previewDepthTexture
+            depthDescriptor.depthAttachment.loadAction = .clear
+            depthDescriptor.depthAttachment.storeAction = .store
+            depthDescriptor.depthAttachment.clearDepth = 1.0
+            if let depthEncoder = cmd.makeRenderCommandEncoder(descriptor: depthDescriptor) {
+                forwardPass.encodeDepthPrepass(
+                    submission: submission,
+                    frameUniforms: &chromeFrameUniforms,
+                    pipeline: forwardDepthOnlyPipeline,
+                    viewportSize: drawableSize,
+                    encoder: depthEncoder,
+                    stats: &stats
+                )
+                depthEncoder.endEncoding()
+            }
+        }
 
         if let previewDepthTexture,
            let gridEncoder = makeDrawableLoadRenderCommandEncoder(

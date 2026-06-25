@@ -384,9 +384,11 @@ final class RendererStatsTests: XCTestCase {
         }
 
         let methodSource = source[methodStart.lowerBound..<methodEnd.lowerBound]
-        XCTAssertTrue(methodSource.contains("encodePathTracerDepth("))
+        // The chrome depth buffer is filled by a real depth-only raster pre-pass of the scene geometry
+        // (encodeDepthPrepass), so editor chrome occludes against rasterized depth like the raster path,
+        // rather than a depth reconstructed from ray hits.
+        XCTAssertTrue(methodSource.contains("encodeDepthPrepass("))
         XCTAssertTrue(methodSource.contains("displayFrame(for: cpuPreviewFrame, snapshot: snapshot)"))
-        XCTAssertTrue(methodSource.contains("depthFrame = cpuFrame"))
         XCTAssertTrue(methodSource.contains("stats.pathTracerSampleCount = cpuPreviewFrame.sampleCount"))
         XCTAssertTrue(methodSource.contains("drawViewportGridOverlayIfNeeded"))
         XCTAssertTrue(methodSource.contains("selectionOutlinePass.render"))

@@ -538,6 +538,35 @@ final class MetalForwardRenderPass: @unchecked Sendable {
         }
     }
 
+    /// Depth-only pre-pass over the scene geometry for the path-tracer viewport. Editor chrome (grid,
+    /// gizmos, selection) then depth-tests against real rasterized depth — identical to the raster
+    /// path — instead of a synthetic depth reconstructed from ray hits. `pipeline` is the forward
+    /// vertex shader with no fragment, so each mesh's depth is written with the same transform `v_main`
+    /// uses in the colour pass and matches the grid's rasterization exactly (no bias, no flicker).
+    @MainActor
+    func encodeDepthPrepass(
+        submission: SceneRenderSubmission,
+        frameUniforms: inout GPUFrameUniforms,
+        pipeline: MTLRenderPipelineState,
+        viewportSize: CGSize,
+        encoder: MTLRenderCommandEncoder,
+        stats: inout RendererStats
+    ) {
+        encoder.setRenderPipelineState(pipeline)
+        encoder.setFrontFacing(.counterClockwise)
+        encoder.setViewport(MTLViewport(
+            originX: 0,
+            originY: 0,
+            width: Double(viewportSize.width),
+            height: Double(viewportSize.height),
+            znear: 0,
+            zfar: 1
+        ))
+        encoder.setDepthStencilState(depthState)
+        encoder.setVertexBytes(&frameUniforms, length: MemoryLayout<GPUFrameUniforms>.stride, index: 1)
+        drawRenderItems(submission.renderItems, encoder: encoder, stats: &stats)
+    }
+
     /// Snapshot-backed forward pass used as the migration boundary for future off-main encoding.
     func encodeForwardPass(
         snapshot: RenderFrameSnapshot,
