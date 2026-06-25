@@ -3,10 +3,14 @@ import Foundation
 /// The hit produced by ``ScenePicker``: the picked node, the ray distance to its bounds, and those
 /// bounds (handy for framing the selection).
 public struct ScenePickResult {
+    /// Picked node.
     public var node: Node
+    /// Distance from the ray origin to the picked bounds.
     public var distance: Float
+    /// World-space bounds hit by the pick ray.
     public var worldBounds: AxisAlignedBoundingBox
 
+    /// Creates a scene pick result.
     public init(node: Node, distance: Float, worldBounds: AxisAlignedBoundingBox) {
         self.node = node
         self.distance = distance

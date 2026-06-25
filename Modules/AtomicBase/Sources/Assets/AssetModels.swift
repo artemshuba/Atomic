@@ -3,20 +3,26 @@ import Foundation
 /// A `Sendable` value snapshot of mesh geometry, convertible to/from a runtime ``Mesh``. Used by
 /// loaders so geometry can cross actor boundaries before becoming a `@MainActor` `Mesh`.
 public struct MeshAsset: Sendable {
+    /// Stable mesh identity carried into the runtime ``Mesh``.
     public var id: UUID
+    /// Vertex buffer contents in engine vertex layout.
     public var vertices: [Vertex]
+    /// Optional UInt32 triangle index buffer.
     public var indices: [UInt32]
 
+    /// Creates a mesh asset from vertex and optional index data.
     public init(id: UUID = UUID(), vertices: [Vertex], indices: [UInt32] = []) {
         self.id = id
         self.vertices = vertices
         self.indices = indices
     }
 
+    /// Captures a live runtime mesh as value data.
     public init(mesh: Mesh) {
         self.init(id: mesh.id, vertices: mesh.vertices, indices: mesh.indices)
     }
 
+    /// Materializes this asset into a live runtime mesh.
     public func makeMesh() -> Mesh {
         Mesh(id: id, vertices: vertices, indices: indices)
     }
@@ -25,9 +31,12 @@ public struct MeshAsset: Sendable {
 /// A `Sendable` material description (basic or textured), convertible to a runtime ``Material`` via
 /// `makeMaterial()`.
 public enum MaterialAsset: Sendable {
+    /// Descriptor for an untextured ``BasicMaterial``.
     case basic(BasicMaterialDescriptor)
+    /// Descriptor for a ``TextureMaterial``.
     case textured(TextureMaterialDescriptor)
 
+    /// Materializes this descriptor into a live runtime material instance.
     public func makeMaterial() -> any Material {
         switch self {
         case .basic(let descriptor):
@@ -62,127 +71,156 @@ public enum MaterialAsset: Sendable {
 
 /// `Sendable` parameters for a ``BasicMaterial`` (see that type for field meanings).
 public struct BasicMaterialDescriptor: Sendable {
+    /// Complete scalar surface parameter set.
     public var surface: SurfaceProperties
+    /// Whether the material emits light and ignores scene lighting.
     public var isEmissive: Bool
+    /// Whether scene lights affect the material.
     public var lightingEnabled: Bool
+    /// Whether vertex colours modulate the material.
     public var usesVertexColor: Bool
+    /// Face culling mode.
     public var cullMode: MaterialCullMode
 
+    /// Convenience access to ``SurfaceProperties/baseColor``.
     public var color: Vector3 {
         get { surface.baseColor }
         set { surface.baseColor = newValue }
     }
 
+    /// Convenience access to ``SurfaceProperties/colorEncoding``.
     public var colorEncoding: ColorEncoding {
         get { surface.colorEncoding }
         set { surface.colorEncoding = newValue }
     }
 
+    /// Convenience access to ``SurfaceProperties/roughness``.
     public var roughness: Float {
         get { surface.roughness }
         set { surface.roughness = newValue }
     }
 
+    /// Convenience access to ``SurfaceProperties/metallic``.
     public var metallic: Float {
         get { surface.metallic }
         set { surface.metallic = newValue }
     }
 
+    /// Convenience access to ``SurfaceProperties/specularStrength``.
     public var specularStrength: Float {
         get { surface.specularStrength }
         set { surface.specularStrength = newValue }
     }
 
+    /// Convenience access to ``SurfaceProperties/emissionColor``.
     public var emissionColor: Vector3 {
         get { surface.emissionColor }
         set { surface.emissionColor = newValue }
     }
 
+    /// Convenience access to ``SurfaceProperties/emissionStrength``.
     public var emissionStrength: Float {
         get { surface.emissionStrength }
         set { surface.emissionStrength = newValue }
     }
 
+    /// Convenience access to ``SurfaceProperties/clearcoat``.
     public var clearcoat: Float {
         get { surface.clearcoat }
         set { surface.clearcoat = newValue }
     }
 
+    /// Convenience access to ``SurfaceProperties/clearcoatRoughness``.
     public var clearcoatRoughness: Float {
         get { surface.clearcoatRoughness }
         set { surface.clearcoatRoughness = newValue }
     }
 
+    /// Convenience access to ``SurfaceProperties/sheen``.
     public var sheen: Float {
         get { surface.sheen }
         set { surface.sheen = newValue }
     }
 
+    /// Convenience access to ``SurfaceProperties/sheenTint``.
     public var sheenTint: Vector3 {
         get { surface.sheenTint }
         set { surface.sheenTint = newValue }
     }
 
+    /// Convenience access to ``SurfaceProperties/sheenRoughness``.
     public var sheenRoughness: Float {
         get { surface.sheenRoughness }
         set { surface.sheenRoughness = newValue }
     }
 
+    /// Convenience access to ``SurfaceProperties/anisotropy``.
     public var anisotropy: Float {
         get { surface.anisotropy }
         set { surface.anisotropy = newValue }
     }
 
+    /// Convenience access to ``SurfaceProperties/anisotropyRotation``.
     public var anisotropyRotation: Float {
         get { surface.anisotropyRotation }
         set { surface.anisotropyRotation = newValue }
     }
 
+    /// Convenience access to ``SurfaceProperties/transmission``.
     public var transmission: Float {
         get { surface.transmission }
         set { surface.transmission = newValue }
     }
 
+    /// Convenience access to ``SurfaceProperties/ior``.
     public var ior: Float {
         get { surface.ior }
         set { surface.ior = newValue }
     }
 
+    /// Convenience access to ``SurfaceProperties/thickness``.
     public var thickness: Float {
         get { surface.thickness }
         set { surface.thickness = newValue }
     }
 
+    /// Convenience access to ``SurfaceProperties/attenuationColor``.
     public var attenuationColor: Vector3 {
         get { surface.attenuationColor }
         set { surface.attenuationColor = newValue }
     }
 
+    /// Convenience access to ``SurfaceProperties/attenuationDistance``.
     public var attenuationDistance: Float {
         get { surface.attenuationDistance }
         set { surface.attenuationDistance = newValue }
     }
 
+    /// Convenience access to ``SurfaceProperties/subsurface``.
     public var subsurface: Float {
         get { surface.subsurface }
         set { surface.subsurface = newValue }
     }
 
+    /// Convenience access to ``SurfaceProperties/subsurfaceColor``.
     public var subsurfaceColor: Vector3 {
         get { surface.subsurfaceColor }
         set { surface.subsurfaceColor = newValue }
     }
 
+    /// Convenience access to ``SurfaceProperties/subsurfaceRadius``.
     public var subsurfaceRadius: Float {
         get { surface.subsurfaceRadius }
         set { surface.subsurfaceRadius = newValue }
     }
 
+    /// Legacy shininess view that writes through to ``SurfaceProperties/roughness``.
     public var shininess: Float {
         get { surface.shininess }
         set { surface.roughness = SurfaceProperties.roughness(fromShininess: newValue) }
     }
 
+    /// Creates a basic material descriptor from scalar parameters or a surface override.
     public init(
         color: Vector3 = Vector3(1, 1, 1),
         colorEncoding: ColorEncoding = .sRGB,
@@ -247,137 +285,176 @@ public struct BasicMaterialDescriptor: Sendable {
 
 /// `Sendable` parameters for a ``TextureMaterial`` (see that type for field meanings).
 public struct TextureMaterialDescriptor: Sendable {
+    /// Complete scalar surface parameter set.
     public var surface: SurfaceProperties
+    /// Base-colour texture, normally sRGB encoded.
     public var diffuseTexture: TextureReference?
+    /// Specular texture, normally linear encoded.
     public var specularTexture: TextureReference?
+    /// Tangent-space normal map, linear encoded.
     public var normalTexture: TextureReference?
+    /// Roughness map, linear encoded.
     public var roughnessTexture: TextureReference?
+    /// Metallic map, linear encoded.
     public var metallicTexture: TextureReference?
+    /// Ambient occlusion map, linear encoded.
     public var ambientOcclusionTexture: TextureReference?
+    /// Packed occlusion/roughness/metallic map (R=AO, G=roughness, B=metallic).
     public var occlusionRoughnessMetallicTexture: TextureReference?
+    /// Emission texture multiplier.
     public var emissionTexture: TextureReference?
+    /// Height/displacement texture for shader-only parallax/bump effects.
     public var displacementTexture: TextureReference?
+    /// Tiling/offset applied to all texture lookups.
     public var uvTransform: MaterialUVTransform
+    /// Scalar factors applied over sampled data maps.
     public var textureFactors: MaterialTextureFactors
+    /// Whether scene lights affect the material.
     public var lightingEnabled: Bool
+    /// Whether vertex colours modulate the material.
     public var usesVertexColor: Bool
+    /// Face culling mode.
     public var cullMode: MaterialCullMode
 
+    /// Convenience access to ``SurfaceProperties/baseColor``.
     public var color: Vector3 {
         get { surface.baseColor }
         set { surface.baseColor = newValue }
     }
 
+    /// Convenience access to ``SurfaceProperties/colorEncoding``.
     public var colorEncoding: ColorEncoding {
         get { surface.colorEncoding }
         set { surface.colorEncoding = newValue }
     }
 
+    /// Convenience access to ``SurfaceProperties/roughness``.
     public var roughness: Float {
         get { surface.roughness }
         set { surface.roughness = newValue }
     }
 
+    /// Convenience access to ``SurfaceProperties/metallic``.
     public var metallic: Float {
         get { surface.metallic }
         set { surface.metallic = newValue }
     }
 
+    /// Convenience access to ``SurfaceProperties/specularStrength``.
     public var specularStrength: Float {
         get { surface.specularStrength }
         set { surface.specularStrength = newValue }
     }
 
+    /// Convenience access to ``SurfaceProperties/emissionColor``.
     public var emissionColor: Vector3 {
         get { surface.emissionColor }
         set { surface.emissionColor = newValue }
     }
 
+    /// Convenience access to ``SurfaceProperties/emissionStrength``.
     public var emissionStrength: Float {
         get { surface.emissionStrength }
         set { surface.emissionStrength = newValue }
     }
 
+    /// Convenience access to ``SurfaceProperties/clearcoat``.
     public var clearcoat: Float {
         get { surface.clearcoat }
         set { surface.clearcoat = newValue }
     }
 
+    /// Convenience access to ``SurfaceProperties/clearcoatRoughness``.
     public var clearcoatRoughness: Float {
         get { surface.clearcoatRoughness }
         set { surface.clearcoatRoughness = newValue }
     }
 
+    /// Convenience access to ``SurfaceProperties/sheen``.
     public var sheen: Float {
         get { surface.sheen }
         set { surface.sheen = newValue }
     }
 
+    /// Convenience access to ``SurfaceProperties/sheenTint``.
     public var sheenTint: Vector3 {
         get { surface.sheenTint }
         set { surface.sheenTint = newValue }
     }
 
+    /// Convenience access to ``SurfaceProperties/sheenRoughness``.
     public var sheenRoughness: Float {
         get { surface.sheenRoughness }
         set { surface.sheenRoughness = newValue }
     }
 
+    /// Convenience access to ``SurfaceProperties/anisotropy``.
     public var anisotropy: Float {
         get { surface.anisotropy }
         set { surface.anisotropy = newValue }
     }
 
+    /// Convenience access to ``SurfaceProperties/anisotropyRotation``.
     public var anisotropyRotation: Float {
         get { surface.anisotropyRotation }
         set { surface.anisotropyRotation = newValue }
     }
 
+    /// Convenience access to ``SurfaceProperties/transmission``.
     public var transmission: Float {
         get { surface.transmission }
         set { surface.transmission = newValue }
     }
 
+    /// Convenience access to ``SurfaceProperties/ior``.
     public var ior: Float {
         get { surface.ior }
         set { surface.ior = newValue }
     }
 
+    /// Convenience access to ``SurfaceProperties/thickness``.
     public var thickness: Float {
         get { surface.thickness }
         set { surface.thickness = newValue }
     }
 
+    /// Convenience access to ``SurfaceProperties/attenuationColor``.
     public var attenuationColor: Vector3 {
         get { surface.attenuationColor }
         set { surface.attenuationColor = newValue }
     }
 
+    /// Convenience access to ``SurfaceProperties/attenuationDistance``.
     public var attenuationDistance: Float {
         get { surface.attenuationDistance }
         set { surface.attenuationDistance = newValue }
     }
 
+    /// Convenience access to ``SurfaceProperties/subsurface``.
     public var subsurface: Float {
         get { surface.subsurface }
         set { surface.subsurface = newValue }
     }
 
+    /// Convenience access to ``SurfaceProperties/subsurfaceColor``.
     public var subsurfaceColor: Vector3 {
         get { surface.subsurfaceColor }
         set { surface.subsurfaceColor = newValue }
     }
 
+    /// Convenience access to ``SurfaceProperties/subsurfaceRadius``.
     public var subsurfaceRadius: Float {
         get { surface.subsurfaceRadius }
         set { surface.subsurfaceRadius = newValue }
     }
 
+    /// Legacy shininess view that writes through to ``SurfaceProperties/roughness``.
     public var shininess: Float {
         get { surface.shininess }
         set { surface.roughness = SurfaceProperties.roughness(fromShininess: newValue) }
     }
 
+    /// Creates a texture material descriptor from texture references and scalar PBR parameters.
     public init(
         color: Vector3 = Vector3(1, 1, 1),
         colorEncoding: ColorEncoding = .sRGB,
@@ -464,11 +541,15 @@ public struct TextureMaterialDescriptor: Sendable {
 /// gracefully (for example with a fallback material) instead of failing the
 /// whole scene, and reports what it could not resolve here.
 public struct SceneAssetIssue: Equatable, Sendable {
+    /// Category of non-fatal asset loading issue.
     public enum Kind: Equatable, Sendable {
+        /// A referenced material asset could not be loaded.
         case missingMaterialAsset
+        /// A referenced mesh file could not be loaded.
         case missingMeshFile
     }
 
+    /// Issue category.
     public var kind: Kind
     /// JSON path of the unresolved reference, for example `nodes[2].material.asset`.
     public var path: String
@@ -476,8 +557,10 @@ public struct SceneAssetIssue: Equatable, Sendable {
     public var ownerName: String?
     /// The reference string exactly as written in the scene file.
     public var referencedPath: String
+    /// Human-readable error description supplied by the failed loader.
     public var underlyingErrorDescription: String
 
+    /// Creates a non-fatal scene asset issue.
     public init(
         kind: Kind,
         path: String,
@@ -496,14 +579,20 @@ public struct SceneAssetIssue: Equatable, Sendable {
 /// The parsed contents of a scene file: environment, top-level cameras/lights/meshes, the node
 /// hierarchy, and any non-fatal ``SceneAssetIssue``s encountered. Apply it with `Scene.addSceneAsset`.
 public struct SceneAsset: Sendable {
+    /// Environment/background information for the scene.
     public var environment: SceneEnvironment
+    /// Top-level cameras.
     public var cameras: [SceneCameraAsset]
+    /// Top-level lights.
     public var lights: [SceneLightAsset]
+    /// Top-level mesh entries.
     public var meshes: [SceneMeshAsset]
+    /// Hierarchical node tree.
     public var nodes: [SceneNodeAsset]
     /// Non-fatal problems (e.g. unresolved references) recorded during loading.
     public var issues: [SceneAssetIssue]
 
+    /// Creates a scene asset value.
     public init(
         environment: SceneEnvironment = SceneEnvironment(),
         cameras: [SceneCameraAsset] = [],
@@ -542,16 +631,24 @@ public extension SceneAsset {
 
 /// A top-level camera parsed from a scene file.
 public struct SceneCameraAsset: Sendable {
+    /// Camera node name.
     public var name: String
+    /// World-space camera position.
     public var position: Vector3
+    /// Euler rotation in radians.
     public var rotation: Vector3
     /// Optional look-at target; when set, overrides ``rotation`` to face this point.
     public var lookAt: Vector3?
+    /// Vertical field of view in degrees.
     public var fov: Float
+    /// Near clip distance.
     public var near: Float
+    /// Far clip distance.
     public var far: Float
+    /// Whether this camera should become the scene's active camera.
     public var isActive: Bool
 
+    /// Creates a top-level camera asset.
     public init(
         name: String = "Camera",
         position: Vector3,
@@ -575,19 +672,30 @@ public struct SceneCameraAsset: Sendable {
 
 /// A top-level light parsed from a scene file (see ``LightComponent`` for field meanings).
 public struct SceneLightAsset: Sendable {
+    /// Light node name.
     public var name: String
+    /// Light kind.
     public var type: LightType
+    /// Light colour.
     public var color: Vector3
+    /// Light intensity.
     public var intensity: Float
+    /// Point/spot influence range.
     public var range: Float
+    /// Approximate light source radius.
     public var sourceRadius: Float
+    /// Whether this light should cast shadows.
     public var castsShadows: Bool
     /// Spot cone half-angles in radians (only meaningful for `.spot`).
     public var innerConeAngle: Float
+    /// Spot outer cone half-angle in radians.
     public var outerConeAngle: Float
+    /// World-space light position.
     public var position: Vector3
+    /// Euler rotation in radians.
     public var rotation: Vector3
 
+    /// Creates a top-level light asset.
     public init(
         name: String = "Light",
         type: LightType = .point,
@@ -617,11 +725,16 @@ public struct SceneLightAsset: Sendable {
 
 /// Camera data attached to a node in the scene hierarchy (transform comes from the owning node).
 public struct SceneNodeCameraAsset: Sendable {
+    /// Vertical field of view in degrees.
     public var fov: Float
+    /// Near clip distance.
     public var near: Float
+    /// Far clip distance.
     public var far: Float
+    /// Whether this camera should become the scene's active camera.
     public var isActive: Bool
 
+    /// Creates camera data for a hierarchy node.
     public init(
         fov: Float = 65,
         near: Float = 0.1,
@@ -637,16 +750,24 @@ public struct SceneNodeCameraAsset: Sendable {
 
 /// Light data attached to a node in the scene hierarchy (transform comes from the owning node).
 public struct SceneNodeLightAsset: Sendable {
+    /// Light kind.
     public var type: LightType
+    /// Light colour.
     public var color: Vector3
+    /// Light intensity.
     public var intensity: Float
+    /// Point/spot influence range.
     public var range: Float
+    /// Approximate light source radius.
     public var sourceRadius: Float
+    /// Whether this light should cast shadows.
     public var castsShadows: Bool
     /// Spot cone half-angles in radians (only meaningful for `.spot`).
     public var innerConeAngle: Float
+    /// Spot outer cone half-angle in radians.
     public var outerConeAngle: Float
 
+    /// Creates light data for a hierarchy node.
     public init(
         type: LightType = .point,
         color: Vector3 = Vector3(1, 1, 1),
@@ -670,13 +791,20 @@ public struct SceneNodeLightAsset: Sendable {
 
 /// A top-level mesh entry (geometry + optional material + transform) parsed from a scene file.
 public struct SceneMeshAsset: Sendable {
+    /// Mesh node name.
     public var name: String
+    /// Mesh geometry value.
     public var mesh: MeshAsset
+    /// Optional material value.
     public var material: MaterialAsset?
+    /// World-space mesh position.
     public var position: Vector3
+    /// Euler rotation in radians.
     public var rotation: Vector3
+    /// Mesh scale.
     public var scale: Vector3
 
+    /// Creates a top-level mesh asset.
     public init(
         name: String,
         mesh: MeshAsset,
@@ -697,18 +825,30 @@ public struct SceneMeshAsset: Sendable {
 /// A node in the parsed scene hierarchy: a transform plus optional mesh/material/camera/light and
 /// nested ``children``. The recursive shape mirrors the on-disk scene node tree.
 public struct SceneNodeAsset: Sendable {
+    /// Node name.
     public var name: String
+    /// Whether this node is visible when materialized.
     public var isVisible: Bool
+    /// Whether this node can be selected/picked when materialized.
     public var isSelectable: Bool
+    /// Local position.
     public var position: Vector3
+    /// Local Euler rotation in radians.
     public var rotation: Vector3
+    /// Local scale.
     public var scale: Vector3
+    /// Optional mesh geometry attached to this node.
     public var mesh: MeshAsset?
+    /// Optional material attached to this node's mesh.
     public var material: MaterialAsset?
+    /// Optional camera attached to this node.
     public var camera: SceneNodeCameraAsset?
+    /// Optional light attached to this node.
     public var light: SceneNodeLightAsset?
+    /// Child nodes.
     public var children: [SceneNodeAsset]
 
+    /// Creates a hierarchy node asset.
     public init(
         name: String,
         isVisible: Bool = true,

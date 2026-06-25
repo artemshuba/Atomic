@@ -2,36 +2,36 @@ import Metal
 import simd
 
 @MainActor
-final class MetalRealisticPreviewCoordinator {
+final class MetalPathTracerCoordinator {
     private let device: MTLDevice
-    private let pass: MetalRealisticPreviewPass
+    private let pass: MetalPathTracerPass
     private let metalRTBuilder: MetalRTAccelerationStructureBuilder
-    private let worker: RealisticPreviewWorker
+    private let worker: PathTracerWorker
     private var cpuTextures: [MTLTexture?]
     private var cpuAttributeTextures: [MTLTexture?]
     private var cpuTextureWriteIndex = 0
     private var cpuAttributeTextureWriteIndex = 0
     private var cpuDisplayedTexture: MTLTexture?
     private var cpuDisplayedAttributeTexture: MTLTexture?
-    private var cpuUploadedFrameKey: RealisticPreviewUploadedFrameKey?
-    private var cpuUploadedAttributeFrameKey: RealisticPreviewUploadedFrameKey?
+    private var cpuUploadedFrameKey: PathTracerUploadedFrameKey?
+    private var cpuUploadedAttributeFrameKey: PathTracerUploadedFrameKey?
 
     init(
         device: MTLDevice,
         maximumDimension: Int,
         frameSlotCount: Int,
-        qualitySettings: RendererRealisticPreviewSettings = RendererRealisticPreviewSettings()
+        qualitySettings: RendererPathTracerSettings = RendererPathTracerSettings()
     ) {
         let sanitizedFrameSlotCount = max(1, frameSlotCount)
         self.device = device
-        self.pass = MetalRealisticPreviewPass(
+        self.pass = MetalPathTracerPass(
             device: device,
             maximumDimension: maximumDimension,
             frameSlotCount: sanitizedFrameSlotCount,
             qualitySettings: qualitySettings
         )
         self.metalRTBuilder = MetalRTAccelerationStructureBuilder(device: device)
-        self.worker = RealisticPreviewWorker(renderer: FirstHitPreviewRenderer(maximumDimension: maximumDimension))
+        self.worker = PathTracerWorker(renderer: FirstHitPreviewRenderer(maximumDimension: maximumDimension))
         self.cpuTextures = Array(repeating: nil, count: sanitizedFrameSlotCount)
         self.cpuAttributeTextures = Array(repeating: nil, count: sanitizedFrameSlotCount)
     }
@@ -66,7 +66,7 @@ final class MetalRealisticPreviewCoordinator {
         worker.setMaximumDimension(dimension)
     }
 
-    func setQualitySettings(_ settings: RendererRealisticPreviewSettings) {
+    func setQualitySettings(_ settings: RendererPathTracerSettings) {
         pass.setQualitySettings(settings)
     }
 
@@ -84,13 +84,13 @@ final class MetalRealisticPreviewCoordinator {
         cpuUploadedAttributeFrameKey = nil
     }
 
-    func shouldUseGPU(for backend: RealisticPreviewBackendKind) -> Bool {
+    func shouldUseGPU(for backend: RayTracingBackend) -> Bool {
         Self.shouldUseGPUBackend(backend)
     }
 
     func shouldUseCPU(
-        for backend: RealisticPreviewBackendKind,
-        gpuFrame: MetalRealisticPreviewFrame?
+        for backend: RayTracingBackend,
+        gpuFrame: MetalPathTracerFrame?
     ) -> Bool {
         Self.shouldUseCPUBackend(backend, gpuFrameAvailable: gpuFrame != nil)
     }
@@ -105,7 +105,7 @@ final class MetalRealisticPreviewCoordinator {
         commandBuffer: MTLCommandBuffer,
         resourceCache: MetalResourceCache,
         stats: inout RendererStats
-    ) -> MetalRealisticPreviewFrame? {
+    ) -> MetalPathTracerFrame? {
         pass.render(
             snapshot: snapshot,
             requestedWidth: requestedWidth,
@@ -130,7 +130,7 @@ final class MetalRealisticPreviewCoordinator {
         resourceCache: MetalResourceCache,
         accelerationFrame: MetalRTAccelerationStructureFrame,
         stats: inout RendererStats
-    ) -> MetalRealisticPreviewFrame? {
+    ) -> MetalPathTracerFrame? {
         pass.renderMetalRT(
             snapshot: snapshot,
             requestedWidth: requestedWidth,
@@ -147,18 +147,18 @@ final class MetalRealisticPreviewCoordinator {
 
     @discardableResult
     func prepareMetalRTAccelerationIfNeeded(
-        for backend: RealisticPreviewBackendKind,
+        for backend: RayTracingBackend,
         snapshot: SceneRenderSnapshot,
         commandBuffer: MTLCommandBuffer,
         stats: inout RendererStats
     ) -> MetalRTAccelerationStructureFrame? {
-        guard backend == .metalRT else { return nil }
+        guard backend == .hardware else { return nil }
         let result = metalRTBuilder.makeFrameResult(snapshot: snapshot, commandBuffer: commandBuffer)
-        stats.realisticPreviewAccelerationBuildTimeSeconds = result.buildTimeSeconds
-        stats.realisticPreviewAccelerationDidReuse = result.didReuseCachedFrame
+        stats.pathTracerAccelerationBuildTimeSeconds = result.buildTimeSeconds
+        stats.pathTracerAccelerationDidReuse = result.didReuseCachedFrame
         if let frame = result.frame {
-            stats.realisticPreviewAccelerationPrimitiveCount = frame.primitiveCount
-            stats.realisticPreviewAccelerationInstanceCount = frame.instanceCount
+            stats.pathTracerAccelerationPrimitiveCount = frame.primitiveCount
+            stats.pathTracerAccelerationInstanceCount = frame.instanceCount
         }
         return result.frame
     }
@@ -169,7 +169,7 @@ final class MetalRealisticPreviewCoordinator {
         requestedHeight: Int,
         exposure: Float,
         toneMappingMode: RendererToneMappingMode
-    ) -> RealisticPreviewWorker.CompletedFrame? {
+    ) -> PathTracerWorker.CompletedFrame? {
         let requestKey = worker.request(
             snapshot: snapshot,
             requestedWidth: requestedWidth,
@@ -180,8 +180,8 @@ final class MetalRealisticPreviewCoordinator {
         return worker.completedFrame(for: requestKey) ?? worker.latestCompletedFrame()
     }
 
-    func displayTexture(for frame: RealisticPreviewWorker.CompletedFrame) -> MTLTexture? {
-        let uploadKey = RealisticPreviewUploadedFrameKey(frame: frame)
+    func displayTexture(for frame: PathTracerWorker.CompletedFrame) -> MTLTexture? {
+        let uploadKey = PathTracerUploadedFrameKey(frame: frame)
         if uploadKey == cpuUploadedFrameKey, let cpuDisplayedTexture {
             return cpuDisplayedTexture
         }
@@ -220,15 +220,15 @@ final class MetalRealisticPreviewCoordinator {
     }
 
     func displayFrame(
-        for frame: RealisticPreviewWorker.CompletedFrame,
+        for frame: PathTracerWorker.CompletedFrame,
         snapshot: SceneRenderSnapshot
-    ) -> MetalRealisticPreviewFrame? {
+    ) -> MetalPathTracerFrame? {
         guard let texture = displayTexture(for: frame),
               let attributesTexture = displayAttributeTexture(for: frame) else {
             return nil
         }
 
-        return MetalRealisticPreviewFrame(
+        return MetalPathTracerFrame(
             texture: texture,
             attributesTexture: attributesTexture,
             uniforms: cpuDepthUniforms(for: frame, snapshot: snapshot),
@@ -237,8 +237,8 @@ final class MetalRealisticPreviewCoordinator {
         )
     }
 
-    private func displayAttributeTexture(for frame: RealisticPreviewWorker.CompletedFrame) -> MTLTexture? {
-        let uploadKey = RealisticPreviewUploadedFrameKey(frame: frame)
+    private func displayAttributeTexture(for frame: PathTracerWorker.CompletedFrame) -> MTLTexture? {
+        let uploadKey = PathTracerUploadedFrameKey(frame: frame)
         if uploadKey == cpuUploadedAttributeFrameKey, let cpuDisplayedAttributeTexture {
             return cpuDisplayedAttributeTexture
         }
@@ -286,12 +286,12 @@ final class MetalRealisticPreviewCoordinator {
     }
 
     private func cpuDepthUniforms(
-        for frame: RealisticPreviewWorker.CompletedFrame,
+        for frame: PathTracerWorker.CompletedFrame,
         snapshot: SceneRenderSnapshot
-    ) -> GPURealisticPreviewUniforms {
+    ) -> GPUPathTracerUniforms {
         let camera = snapshot.camera
         let tanHalfFOV = tan(camera.fieldOfViewYRadians * 0.5)
-        return GPURealisticPreviewUniforms(
+        return GPUPathTracerUniforms(
             cameraPosition: SIMD4<Float>(camera.position.x, camera.position.y, camera.position.z, 0),
             cameraForward: SIMD4<Float>(camera.forward.x, camera.forward.y, camera.forward.z, 0),
             cameraRight: SIMD4<Float>(camera.right.x, camera.right.y, camera.right.z, 0),
@@ -322,33 +322,33 @@ final class MetalRealisticPreviewCoordinator {
         )
     }
 
-    static func shouldUseGPUBackend(_ backend: RealisticPreviewBackendKind) -> Bool {
+    static func shouldUseGPUBackend(_ backend: RayTracingBackend) -> Bool {
         switch backend {
-        case .automatic, .gpuCompute:
+        case .automatic, .compute:
             return true
-        case .cpuBVH, .metalRT:
+        case .cpu, .hardware:
             return false
         }
     }
 
     static func shouldUseCPUBackend(
-        _ backend: RealisticPreviewBackendKind,
+        _ backend: RayTracingBackend,
         gpuFrameAvailable: Bool
     ) -> Bool {
         switch backend {
-        case .cpuBVH:
+        case .cpu:
             return true
-        case .automatic, .gpuCompute, .metalRT:
+        case .automatic, .compute, .hardware:
             return !gpuFrameAvailable
         }
     }
 }
 
-private struct RealisticPreviewUploadedFrameKey: Equatable {
-    var requestKey: RealisticPreviewRequestKey
+private struct PathTracerUploadedFrameKey: Equatable {
+    var requestKey: PathTracerRequestKey
     var sampleCount: Int
 
-    init(frame: RealisticPreviewWorker.CompletedFrame) {
+    init(frame: PathTracerWorker.CompletedFrame) {
         self.requestKey = frame.key
         self.sampleCount = frame.sampleCount
     }

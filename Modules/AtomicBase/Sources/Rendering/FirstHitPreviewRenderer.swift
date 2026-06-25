@@ -75,7 +75,7 @@ struct FirstHitPreviewFrame: Sendable {
     var sampleCount: Int
 }
 
-/// Minimal CPU first-hit preview used to make `realisticPreview` visibly distinct before the
+/// Minimal CPU first-hit preview used to make `pathTracer` visibly distinct before the
 /// full progressive/path-traced Metal backend exists. It shares the same snapshot/BVH contract.
 public struct FirstHitPreviewRenderer: Sendable {
     private struct PreviewMaterialProperties {
@@ -133,6 +133,7 @@ public struct FirstHitPreviewRenderer: Sendable {
     /// progressive sample, and future material-PDF work should replace the approximation.
     public var reflectedSpecularIntensity: Float
 
+    /// Creates a first-hit preview renderer.
     public init(
         maximumDimension: Int = 320,
         directionalLightAngularRadiusRadians: Float = 0.035,

@@ -337,6 +337,21 @@ final class ShaderAlignmentTests: XCTestCase {
         XCTAssertTrue(source.contains("shaded = apply_fog(shaded, in.worldPos, frame)"))
     }
 
+    func testForwardShaderAppliesSpecularAntialiasingToBaseAndClearcoatLobes() throws {
+        let sourceURL = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .appendingPathComponent("../../../Sources/Metal/Shaders.metal")
+            .standardizedFileURL
+        let source = try String(contentsOf: sourceURL, encoding: .utf8)
+
+        XCTAssertTrue(source.contains("static float specular_antialias_roughness("))
+        XCTAssertTrue(source.contains("frame.specularAAOptions"))
+        XCTAssertTrue(source.contains("specularRoughness = specular_antialias_roughness(roughness, N, frame)"))
+        XCTAssertTrue(source.contains("clearcoatSpecularRoughness = specular_antialias_roughness(clearcoatRoughness, N, frame)"))
+        XCTAssertTrue(source.contains("distribution_ggx(NdotH, specularRoughness)"))
+        XCTAssertTrue(source.contains("distribution_ggx(NdotH, clearcoatSpecularRoughness)"))
+    }
+
     func testRasterPostAppliesColorGradeAfterBloomComposite() throws {
         let metalSourceURL = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent()
@@ -391,8 +406,8 @@ final class ShaderAlignmentTests: XCTestCase {
     }
 
     func testRasterFrameUniformsAlignment() {
-        XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.size, 864)
-        XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.stride, 864)
+        XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.size, 880)
+        XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.stride, 880)
         XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.alignment, 16)
 
         XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.offset(of: \.viewProj), 0)
@@ -422,6 +437,7 @@ final class ShaderAlignmentTests: XCTestCase {
         XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.offset(of: \.volumetricParams), 816)
         XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.offset(of: \.volumetricAmbient), 832)
         XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.offset(of: \.volumetricOptions), 848)
+        XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.offset(of: \.specularAAOptions), 864)
 
         // The mirror must stay byte-identical to the real GPU struct for this test to mean anything.
         XCTAssertEqual(MemoryLayout<GPUFrameUniforms>.stride, MemoryLayout<RasterFrameUniformsLayout>.stride)
@@ -443,57 +459,57 @@ final class ShaderAlignmentTests: XCTestCase {
     }
 
 
-    func testRealisticPreviewShaderLayouts() {
-        XCTAssertEqual(MemoryLayout<GPURealisticPreviewTriangle>.size, 304)
-        XCTAssertEqual(MemoryLayout<GPURealisticPreviewTriangle>.stride, 304)
-        XCTAssertEqual(MemoryLayout<GPURealisticPreviewTriangle>.alignment, 16)
-        XCTAssertEqual(MemoryLayout<GPURealisticPreviewTriangle>.offset(of: \.v0), 0)
-        XCTAssertEqual(MemoryLayout<GPURealisticPreviewTriangle>.offset(of: \.v1), 16)
-        XCTAssertEqual(MemoryLayout<GPURealisticPreviewTriangle>.offset(of: \.v2), 32)
-        XCTAssertEqual(MemoryLayout<GPURealisticPreviewTriangle>.offset(of: \.normalAndLighting), 48)
-        XCTAssertEqual(MemoryLayout<GPURealisticPreviewTriangle>.offset(of: \.baseColorAndRoughness), 64)
-        XCTAssertEqual(MemoryLayout<GPURealisticPreviewTriangle>.offset(of: \.material), 80)
-        XCTAssertEqual(MemoryLayout<GPURealisticPreviewTriangle>.offset(of: \.emissionColorAndStrength), 96)
-        XCTAssertEqual(MemoryLayout<GPURealisticPreviewTriangle>.offset(of: \.clearcoat), 112)
-        XCTAssertEqual(MemoryLayout<GPURealisticPreviewTriangle>.offset(of: \.sheen), 128)
-        XCTAssertEqual(MemoryLayout<GPURealisticPreviewTriangle>.offset(of: \.anisotropy), 144)
-        XCTAssertEqual(MemoryLayout<GPURealisticPreviewTriangle>.offset(of: \.uv0uv1), 160)
-        XCTAssertEqual(MemoryLayout<GPURealisticPreviewTriangle>.offset(of: \.uv2AndTexture), 176)
-        XCTAssertEqual(MemoryLayout<GPURealisticPreviewTriangle>.offset(of: \.textureSlots), 192)
-        XCTAssertEqual(MemoryLayout<GPURealisticPreviewTriangle>.offset(of: \.textureSlots2), 208)
-        XCTAssertEqual(MemoryLayout<GPURealisticPreviewTriangle>.offset(of: \.textureSlots3), 224)
-        XCTAssertEqual(MemoryLayout<GPURealisticPreviewTriangle>.offset(of: \.textureFactors), 240)
-        XCTAssertEqual(MemoryLayout<GPURealisticPreviewTriangle>.offset(of: \.transmission), 256)
-        XCTAssertEqual(MemoryLayout<GPURealisticPreviewTriangle>.offset(of: \.attenuationAndSubsurface), 272)
-        XCTAssertEqual(MemoryLayout<GPURealisticPreviewTriangle>.offset(of: \.subsurfaceColorAndRadius), 288)
+    func testPathTracerShaderLayouts() {
+        XCTAssertEqual(MemoryLayout<GPUPathTracerTriangle>.size, 304)
+        XCTAssertEqual(MemoryLayout<GPUPathTracerTriangle>.stride, 304)
+        XCTAssertEqual(MemoryLayout<GPUPathTracerTriangle>.alignment, 16)
+        XCTAssertEqual(MemoryLayout<GPUPathTracerTriangle>.offset(of: \.v0), 0)
+        XCTAssertEqual(MemoryLayout<GPUPathTracerTriangle>.offset(of: \.v1), 16)
+        XCTAssertEqual(MemoryLayout<GPUPathTracerTriangle>.offset(of: \.v2), 32)
+        XCTAssertEqual(MemoryLayout<GPUPathTracerTriangle>.offset(of: \.normalAndLighting), 48)
+        XCTAssertEqual(MemoryLayout<GPUPathTracerTriangle>.offset(of: \.baseColorAndRoughness), 64)
+        XCTAssertEqual(MemoryLayout<GPUPathTracerTriangle>.offset(of: \.material), 80)
+        XCTAssertEqual(MemoryLayout<GPUPathTracerTriangle>.offset(of: \.emissionColorAndStrength), 96)
+        XCTAssertEqual(MemoryLayout<GPUPathTracerTriangle>.offset(of: \.clearcoat), 112)
+        XCTAssertEqual(MemoryLayout<GPUPathTracerTriangle>.offset(of: \.sheen), 128)
+        XCTAssertEqual(MemoryLayout<GPUPathTracerTriangle>.offset(of: \.anisotropy), 144)
+        XCTAssertEqual(MemoryLayout<GPUPathTracerTriangle>.offset(of: \.uv0uv1), 160)
+        XCTAssertEqual(MemoryLayout<GPUPathTracerTriangle>.offset(of: \.uv2AndTexture), 176)
+        XCTAssertEqual(MemoryLayout<GPUPathTracerTriangle>.offset(of: \.textureSlots), 192)
+        XCTAssertEqual(MemoryLayout<GPUPathTracerTriangle>.offset(of: \.textureSlots2), 208)
+        XCTAssertEqual(MemoryLayout<GPUPathTracerTriangle>.offset(of: \.textureSlots3), 224)
+        XCTAssertEqual(MemoryLayout<GPUPathTracerTriangle>.offset(of: \.textureFactors), 240)
+        XCTAssertEqual(MemoryLayout<GPUPathTracerTriangle>.offset(of: \.transmission), 256)
+        XCTAssertEqual(MemoryLayout<GPUPathTracerTriangle>.offset(of: \.attenuationAndSubsurface), 272)
+        XCTAssertEqual(MemoryLayout<GPUPathTracerTriangle>.offset(of: \.subsurfaceColorAndRadius), 288)
 
-        XCTAssertEqual(MemoryLayout<GPURealisticPreviewBVHNode>.size, 48)
-        XCTAssertEqual(MemoryLayout<GPURealisticPreviewBVHNode>.stride, 48)
-        XCTAssertEqual(MemoryLayout<GPURealisticPreviewBVHNode>.alignment, 16)
-        XCTAssertEqual(MemoryLayout<GPURealisticPreviewBVHNode>.offset(of: \.boundsMin), 0)
-        XCTAssertEqual(MemoryLayout<GPURealisticPreviewBVHNode>.offset(of: \.boundsMax), 16)
-        XCTAssertEqual(MemoryLayout<GPURealisticPreviewBVHNode>.offset(of: \.data), 32)
+        XCTAssertEqual(MemoryLayout<GPUPathTracerBVHNode>.size, 48)
+        XCTAssertEqual(MemoryLayout<GPUPathTracerBVHNode>.stride, 48)
+        XCTAssertEqual(MemoryLayout<GPUPathTracerBVHNode>.alignment, 16)
+        XCTAssertEqual(MemoryLayout<GPUPathTracerBVHNode>.offset(of: \.boundsMin), 0)
+        XCTAssertEqual(MemoryLayout<GPUPathTracerBVHNode>.offset(of: \.boundsMax), 16)
+        XCTAssertEqual(MemoryLayout<GPUPathTracerBVHNode>.offset(of: \.data), 32)
 
-        XCTAssertEqual(MemoryLayout<GPURealisticPreviewUniforms>.size, 320)
-        XCTAssertEqual(MemoryLayout<GPURealisticPreviewUniforms>.stride, 320)
-        XCTAssertEqual(MemoryLayout<GPURealisticPreviewUniforms>.alignment, 16)
-        XCTAssertEqual(MemoryLayout<GPURealisticPreviewUniforms>.offset(of: \.cameraPosition), 0)
-        XCTAssertEqual(MemoryLayout<GPURealisticPreviewUniforms>.offset(of: \.cameraForward), 16)
-        XCTAssertEqual(MemoryLayout<GPURealisticPreviewUniforms>.offset(of: \.cameraRight), 32)
-        XCTAssertEqual(MemoryLayout<GPURealisticPreviewUniforms>.offset(of: \.cameraUp), 48)
-        XCTAssertEqual(MemoryLayout<GPURealisticPreviewUniforms>.offset(of: \.viewport), 64)
-        XCTAssertEqual(MemoryLayout<GPURealisticPreviewUniforms>.offset(of: \.principalPointAndCounts), 80)
-        XCTAssertEqual(MemoryLayout<GPURealisticPreviewUniforms>.offset(of: \.ambient), 96)
-        XCTAssertEqual(MemoryLayout<GPURealisticPreviewUniforms>.offset(of: \.backgroundZenith), 112)
-        XCTAssertEqual(MemoryLayout<GPURealisticPreviewUniforms>.offset(of: \.backgroundHorizon), 128)
-        XCTAssertEqual(MemoryLayout<GPURealisticPreviewUniforms>.offset(of: \.backgroundGround), 144)
-        XCTAssertEqual(MemoryLayout<GPURealisticPreviewUniforms>.offset(of: \.viewOptions), 160)
-        XCTAssertEqual(MemoryLayout<GPURealisticPreviewUniforms>.offset(of: \.acceleration), 176)
-        XCTAssertEqual(MemoryLayout<GPURealisticPreviewUniforms>.offset(of: \.accumulation), 192)
-        XCTAssertEqual(MemoryLayout<GPURealisticPreviewUniforms>.offset(of: \.viewProjection), 208)
-        XCTAssertEqual(MemoryLayout<GPURealisticPreviewUniforms>.offset(of: \.volumetricParams), 272)
-        XCTAssertEqual(MemoryLayout<GPURealisticPreviewUniforms>.offset(of: \.volumetricAmbient), 288)
-        XCTAssertEqual(MemoryLayout<GPURealisticPreviewUniforms>.offset(of: \.volumetricOptions), 304)
+        XCTAssertEqual(MemoryLayout<GPUPathTracerUniforms>.size, 320)
+        XCTAssertEqual(MemoryLayout<GPUPathTracerUniforms>.stride, 320)
+        XCTAssertEqual(MemoryLayout<GPUPathTracerUniforms>.alignment, 16)
+        XCTAssertEqual(MemoryLayout<GPUPathTracerUniforms>.offset(of: \.cameraPosition), 0)
+        XCTAssertEqual(MemoryLayout<GPUPathTracerUniforms>.offset(of: \.cameraForward), 16)
+        XCTAssertEqual(MemoryLayout<GPUPathTracerUniforms>.offset(of: \.cameraRight), 32)
+        XCTAssertEqual(MemoryLayout<GPUPathTracerUniforms>.offset(of: \.cameraUp), 48)
+        XCTAssertEqual(MemoryLayout<GPUPathTracerUniforms>.offset(of: \.viewport), 64)
+        XCTAssertEqual(MemoryLayout<GPUPathTracerUniforms>.offset(of: \.principalPointAndCounts), 80)
+        XCTAssertEqual(MemoryLayout<GPUPathTracerUniforms>.offset(of: \.ambient), 96)
+        XCTAssertEqual(MemoryLayout<GPUPathTracerUniforms>.offset(of: \.backgroundZenith), 112)
+        XCTAssertEqual(MemoryLayout<GPUPathTracerUniforms>.offset(of: \.backgroundHorizon), 128)
+        XCTAssertEqual(MemoryLayout<GPUPathTracerUniforms>.offset(of: \.backgroundGround), 144)
+        XCTAssertEqual(MemoryLayout<GPUPathTracerUniforms>.offset(of: \.viewOptions), 160)
+        XCTAssertEqual(MemoryLayout<GPUPathTracerUniforms>.offset(of: \.acceleration), 176)
+        XCTAssertEqual(MemoryLayout<GPUPathTracerUniforms>.offset(of: \.accumulation), 192)
+        XCTAssertEqual(MemoryLayout<GPUPathTracerUniforms>.offset(of: \.viewProjection), 208)
+        XCTAssertEqual(MemoryLayout<GPUPathTracerUniforms>.offset(of: \.volumetricParams), 272)
+        XCTAssertEqual(MemoryLayout<GPUPathTracerUniforms>.offset(of: \.volumetricAmbient), 288)
+        XCTAssertEqual(MemoryLayout<GPUPathTracerUniforms>.offset(of: \.volumetricOptions), 304)
     }
 
     func testSceneLightShaderLayout() {
@@ -533,6 +549,7 @@ private struct RasterFrameUniformsLayout {
     var volumetricParams: SIMD4<Float>
     var volumetricAmbient: SIMD4<Float>
     var volumetricOptions: SIMD4<Float>
+    var specularAAOptions: SIMD4<Float>
 }
 
 private struct RasterDrawUniformsLayout {

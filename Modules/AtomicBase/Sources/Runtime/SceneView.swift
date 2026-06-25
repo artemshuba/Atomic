@@ -38,6 +38,7 @@ public struct SceneView: View {
         self.renderingMode = renderingMode
     }
 
+    /// SwiftUI body hosting the Metal scene container.
     public var body: some View {
         SceneMetalContainerView(runtime: runtime, renderingMode: renderingMode)
     }

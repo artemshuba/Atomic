@@ -15,12 +15,18 @@ public enum RendererOverlayIconGlyph: Int, CaseIterable, Sendable, Equatable {
 public struct RendererOverlayIcon: Sendable, Equatable {
     /// Caller-assigned identity (e.g. for hit-testing/highlighting).
     public var id: UInt64
+    /// Built-in glyph rendered inside the billboard.
     public var glyph: RendererOverlayIconGlyph
+    /// World-space anchor point for the icon.
     public var worldPosition: Vector3
+    /// Linear RGB icon tint.
     public var color: Vector3
+    /// Target icon size in screen pixels.
     public var sizeInPixels: Float
+    /// Whether the icon should render in its highlighted state.
     public var isHighlighted: Bool
 
+    /// Creates a billboarded viewport icon.
     public init(
         id: UInt64,
         glyph: RendererOverlayIconGlyph,
@@ -40,12 +46,18 @@ public struct RendererOverlayIcon: Sendable, Equatable {
 
 /// A 2D line in screen space (pixel coordinates) drawn over the viewport.
 public struct RendererOverlayScreenLine: Sendable, Equatable {
+    /// Start point in viewport pixel coordinates.
     public var start: Vector2
+    /// End point in viewport pixel coordinates.
     public var end: Vector2
+    /// Linear RGB line tint.
     public var color: Vector3
+    /// Line alpha in `[0, 1]`.
     public var alpha: Float
+    /// Target line thickness in screen pixels.
     public var thicknessInPixels: Float
 
+    /// Creates a screen-space overlay line.
     public init(
         start: Vector2,
         end: Vector2,
@@ -64,15 +76,22 @@ public struct RendererOverlayScreenLine: Sendable, Equatable {
 /// A line defined by two world-space endpoints but drawn at a constant pixel thickness (projected
 /// to the screen), optionally with an arrowhead — used for gizmo axes and direction indicators.
 public struct RendererOverlayProjectedLine: Sendable, Equatable {
+    /// World-space line start.
     public var start: Vector3
+    /// World-space line end.
     public var end: Vector3
+    /// Linear RGB line tint.
     public var color: Vector3
+    /// Line alpha in `[0, 1]`.
     public var alpha: Float
+    /// Target line thickness in screen pixels.
     public var thicknessInPixels: Float
     /// Arrowhead length in pixels; `0` draws a plain line.
     public var arrowHeadLengthInPixels: Float
+    /// Arrowhead width in pixels; `0` lets the renderer use a line-only shape.
     public var arrowHeadWidthInPixels: Float
 
+    /// Creates a projected world-space line overlay.
     public init(
         start: Vector3,
         end: Vector3,
@@ -95,13 +114,20 @@ public struct RendererOverlayProjectedLine: Sendable, Equatable {
 /// A world-space quadrilateral projected onto the viewport and filled in screen space — used for
 /// planar gizmo handles that should stay visible over scene geometry.
 public struct RendererOverlayProjectedQuad: Sendable, Equatable {
+    /// First world-space quad corner.
     public var p0: Vector3
+    /// Second world-space quad corner.
     public var p1: Vector3
+    /// Third world-space quad corner.
     public var p2: Vector3
+    /// Fourth world-space quad corner.
     public var p3: Vector3
+    /// Linear RGB fill tint.
     public var color: Vector3
+    /// Fill alpha in `[0, 1]`.
     public var alpha: Float
 
+    /// Creates a projected quad overlay.
     public init(
         p0: Vector3,
         p1: Vector3,
@@ -122,12 +148,18 @@ public struct RendererOverlayProjectedQuad: Sendable, Equatable {
 /// A line between two world-space points, drawn in 3D (depth-tested or always-on-top per
 /// ``depthMode``) — used for world-space gizmos like light direction rays.
 public struct RendererOverlayLine3D: Sendable, Equatable {
+    /// World-space line start.
     public var start: Vector3
+    /// World-space line end.
     public var end: Vector3
+    /// Linear RGB line tint.
     public var color: Vector3
+    /// Line alpha in `[0, 1]`.
     public var alpha: Float
+    /// Depth policy used when compositing the line over the scene.
     public var depthMode: RendererOverlayDepthMode
 
+    /// Creates a 3D world-space overlay line.
     public init(
         start: Vector3,
         end: Vector3,
@@ -146,17 +178,24 @@ public struct RendererOverlayLine3D: Sendable, Equatable {
 /// The set of editor-helper overlays the renderer draws over the scene each frame: world lines,
 /// billboarded icons, screen-space lines, and projected gizmo primitives. Hosts rebuild this per frame.
 public struct RendererViewportOverlaySettings: Sendable, Equatable {
+    /// Whether viewport overlay rendering is enabled.
     public var isEnabled: Bool
+    /// World-space 3D lines.
     public var lines3D: [RendererOverlayLine3D]
+    /// Billboarded world-space icons.
     public var icons: [RendererOverlayIcon]
+    /// Screen-space overlay lines.
     public var screenLines: [RendererOverlayScreenLine]
+    /// Projected world-space quads filled in screen space.
     public var projectedQuads: [RendererOverlayProjectedQuad]
+    /// Projected world-space lines drawn at fixed pixel thickness.
     public var projectedLines: [RendererOverlayProjectedLine]
     /// Monotonic revision the host bumps whenever `lines3D` changes, so the renderer can cache the
     /// built world-line geometry and reuse it without a per-frame content scan. `0` means "unknown /
     /// not tracked" — the renderer rebuilds every frame (no caching) for hosts that don't set it.
     public var lines3DRevision: Int
 
+    /// Creates viewport overlay settings.
     public init(
         isEnabled: Bool = true,
         lines3D: [RendererOverlayLine3D] = [],

@@ -3,17 +3,17 @@ import Metal
 import simd
 
 @MainActor
-struct MetalRealisticPreviewFrame {
+struct MetalPathTracerFrame {
     var texture: MTLTexture
     var attributesTexture: MTLTexture
-    var uniforms: GPURealisticPreviewUniforms
+    var uniforms: GPUPathTracerUniforms
     var width: Int
     var height: Int
 }
 
-struct GPURealisticPreviewAcceleration {
-    var triangles: [GPURealisticPreviewTriangle]
-    var nodes: [GPURealisticPreviewBVHNode]
+struct GPUPathTracerAcceleration {
+    var triangles: [GPUPathTracerTriangle]
+    var nodes: [GPUPathTracerBVHNode]
     var rootNodeIndex: UInt32?
     var textureReferences: [TextureReference]
 
@@ -21,14 +21,14 @@ struct GPURealisticPreviewAcceleration {
     var nodeCount: Int { nodes.count }
 }
 
-private struct MetalRealisticPreviewAccumulationKey: Equatable {
-    var frameKey: RealisticPreviewFrameKey
+private struct MetalPathTracerAccumulationKey: Equatable {
+    var frameKey: PathTracerFrameKey
     var width: Int
     var height: Int
-    var backend: RealisticPreviewBackendKind
+    var backend: RayTracingBackend
 
-    init(snapshot: SceneRenderSnapshot, width: Int, height: Int, backend: RealisticPreviewBackendKind) {
-        self.frameKey = RealisticPreviewFrameKey(snapshot: snapshot)
+    init(snapshot: SceneRenderSnapshot, width: Int, height: Int, backend: RayTracingBackend) {
+        self.frameKey = PathTracerFrameKey(snapshot: snapshot)
         self.width = width
         self.height = height
         self.backend = backend
@@ -36,12 +36,12 @@ private struct MetalRealisticPreviewAccumulationKey: Equatable {
 }
 
 private struct MetalRTPrimitiveMapKey: Equatable {
-    var geometryKey: RealisticPreviewGeometryKey
+    var geometryKey: PathTracerGeometryKey
     var instanceGeometryIndices: [Int]
 }
 
 @MainActor
-final class MetalRealisticPreviewPass {
+final class MetalPathTracerPass {
     private let device: MTLDevice
     private var maximumDimension: Int
     private var pipeline: MTLComputePipelineState?
@@ -52,10 +52,10 @@ final class MetalRealisticPreviewPass {
     private var triangleBuffer: MTLBuffer?
     private var nodeBuffer: MTLBuffer?
     private var accumulationTextures: [MTLTexture?] = Array(repeating: nil, count: 2)
-    private var accumulationKey: MetalRealisticPreviewAccumulationKey?
+    private var accumulationKey: MetalPathTracerAccumulationKey?
     private var accumulationSampleCount: UInt32 = 0
-    private var geometryBufferKey: RealisticPreviewGeometryKey?
-    private var triangleBufferKey: RealisticPreviewAccelerationKey?
+    private var geometryBufferKey: PathTracerGeometryKey?
+    private var triangleBufferKey: PathTracerAccelerationKey?
     private var cachedAccelerationStructure: RenderAccelerationStructure?
     private var metalRTPrimitiveMapBuffer: MTLBuffer?
     private var metalRTPrimitiveMapKey: MetalRTPrimitiveMapKey?
@@ -65,24 +65,24 @@ final class MetalRealisticPreviewPass {
     private var lightsBuffer: MTLBuffer?
     private var lightsBufferKey: [RenderLight]?
     private var textureReferences: [TextureReference] = []
-    private let materialTextureAtlas: MetalRealisticPreviewTextureAtlas
+    private let materialTextureAtlas: MetalPathTracerTextureAtlas
     private var materialTextureAtlasContentRevision: UInt64 = 0
     private let buildsMaterialTextureAtlasSynchronously: Bool
     private var materialSamplerState: MTLSamplerState?
-    private var qualitySettings: RendererRealisticPreviewSettings
+    private var qualitySettings: RendererPathTracerSettings
 
     init(
         device: MTLDevice,
         maximumDimension: Int = 720,
         frameSlotCount: Int = 3,
-        qualitySettings: RendererRealisticPreviewSettings = RendererRealisticPreviewSettings(),
+        qualitySettings: RendererPathTracerSettings = RendererPathTracerSettings(),
         buildsMaterialTextureAtlasSynchronously: Bool = false
     ) {
         self.device = device
         self.maximumDimension = max(32, maximumDimension)
         self.outputTextures = Array(repeating: nil, count: max(1, frameSlotCount))
         self.qualitySettings = qualitySettings.sanitized()
-        self.materialTextureAtlas = MetalRealisticPreviewTextureAtlas(device: device)
+        self.materialTextureAtlas = MetalPathTracerTextureAtlas(device: device)
         self.buildsMaterialTextureAtlasSynchronously = buildsMaterialTextureAtlasSynchronously
     }
 
@@ -95,17 +95,17 @@ final class MetalRealisticPreviewPass {
         pipeline = try MetalPipelineFactory.makeComputePipelineState(
             device: device,
             library: library,
-            function: "realistic_preview_first_hit"
+            function: "path_tracer_first_hit"
         )
         metalRTPipeline = try MetalPipelineFactory.makeComputePipelineState(
             device: device,
             library: library,
-            function: "realistic_preview_metal_rt_first_hit"
+            function: "path_tracer_metal_rt_first_hit"
         )
         resolvePipeline = try MetalPipelineFactory.makeComputePipelineState(
             device: device,
             library: library,
-            function: "realistic_preview_resolve"
+            function: "path_tracer_resolve"
         )
     }
 
@@ -117,7 +117,7 @@ final class MetalRealisticPreviewPass {
         resetSizeDependentTextures()
     }
 
-    func setQualitySettings(_ settings: RendererRealisticPreviewSettings) {
+    func setQualitySettings(_ settings: RendererPathTracerSettings) {
         let sanitizedSettings = settings.sanitized()
         guard sanitizedSettings != qualitySettings else { return }
 
@@ -166,16 +166,16 @@ final class MetalRealisticPreviewPass {
 
     var transientMemory: RendererTransientMemoryStats {
         RendererTransientMemoryStats(
-            realisticPreviewOutputTextureByteCount: outputTextures.reduce(0) { $0 + ($1?.allocatedSize ?? 0) },
-            realisticPreviewAttributeTextureByteCount: attributeTexture?.allocatedSize ?? 0,
-            realisticPreviewAccumulationTextureByteCount: accumulationTextures.reduce(0) { $0 + ($1?.allocatedSize ?? 0) },
-            realisticPreviewAccelerationBufferByteCount: (triangleBuffer?.allocatedSize ?? 0) + (nodeBuffer?.allocatedSize ?? 0),
-            realisticPreviewLightBufferByteCount: lightsBuffer?.allocatedSize ?? 0,
-            realisticPreviewFallbackTextureByteCount: materialTextureAtlas.memoryByteCount
+            pathTracerOutputTextureByteCount: outputTextures.reduce(0) { $0 + ($1?.allocatedSize ?? 0) },
+            pathTracerAttributeTextureByteCount: attributeTexture?.allocatedSize ?? 0,
+            pathTracerAccumulationTextureByteCount: accumulationTextures.reduce(0) { $0 + ($1?.allocatedSize ?? 0) },
+            pathTracerAccelerationBufferByteCount: (triangleBuffer?.allocatedSize ?? 0) + (nodeBuffer?.allocatedSize ?? 0),
+            pathTracerLightBufferByteCount: lightsBuffer?.allocatedSize ?? 0,
+            pathTracerFallbackTextureByteCount: materialTextureAtlas.memoryByteCount
         )
     }
 
-    var memoryByteCount: Int { transientMemory.realisticPreviewByteCount }
+    var memoryByteCount: Int { transientMemory.pathTracerByteCount }
 
     func render(
         snapshot: SceneRenderSnapshot,
@@ -187,11 +187,11 @@ final class MetalRealisticPreviewPass {
         commandBuffer: MTLCommandBuffer,
         resourceCache: MetalResourceCache,
         stats: inout RendererStats
-    ) -> MetalRealisticPreviewFrame? {
+    ) -> MetalPathTracerFrame? {
         guard let pipeline else { return nil }
         return renderUsingPipeline(
             pipeline,
-            backend: .gpuCompute,
+            backend: .compute,
             metalRTAccelerationFrame: nil,
             snapshot: snapshot,
             requestedWidth: requestedWidth,
@@ -216,11 +216,11 @@ final class MetalRealisticPreviewPass {
         resourceCache: MetalResourceCache,
         accelerationFrame: MetalRTAccelerationStructureFrame,
         stats: inout RendererStats
-    ) -> MetalRealisticPreviewFrame? {
+    ) -> MetalPathTracerFrame? {
         guard let metalRTPipeline else { return nil }
         return renderUsingPipeline(
             metalRTPipeline,
-            backend: .metalRT,
+            backend: .hardware,
             metalRTAccelerationFrame: accelerationFrame,
             snapshot: snapshot,
             requestedWidth: requestedWidth,
@@ -236,7 +236,7 @@ final class MetalRealisticPreviewPass {
 
     private func renderUsingPipeline(
         _ firstHitPipeline: MTLComputePipelineState,
-        backend: RealisticPreviewBackendKind,
+        backend: RayTracingBackend,
         metalRTAccelerationFrame: MetalRTAccelerationStructureFrame?,
         snapshot: SceneRenderSnapshot,
         requestedWidth: Int,
@@ -247,7 +247,7 @@ final class MetalRealisticPreviewPass {
         commandBuffer: MTLCommandBuffer,
         resourceCache: MetalResourceCache,
         stats: inout RendererStats
-    ) -> MetalRealisticPreviewFrame? {
+    ) -> MetalPathTracerFrame? {
         guard let resolvePipeline else { return nil }
 
         let size = renderSize(requestedWidth: requestedWidth, requestedHeight: requestedHeight)
@@ -256,7 +256,7 @@ final class MetalRealisticPreviewPass {
             return nil
         }
 
-        let nextAccumulationKey = MetalRealisticPreviewAccumulationKey(
+        let nextAccumulationKey = MetalPathTracerAccumulationKey(
             snapshot: snapshot,
             width: size.width,
             height: size.height,
@@ -298,9 +298,9 @@ final class MetalRealisticPreviewPass {
         }
 
         let sampleIndex = accumulationSampleCount
-        stats.realisticPreviewWidth = size.width
-        stats.realisticPreviewHeight = size.height
-        stats.realisticPreviewSampleCount = Int(sampleIndex) + 1
+        stats.pathTracerWidth = size.width
+        stats.pathTracerHeight = size.height
+        stats.pathTracerSampleCount = Int(sampleIndex) + 1
         let readIndex = sampleIndex == 0 ? 1 : Int((sampleIndex - 1) % 2)
         let writeIndex = Int(sampleIndex % 2)
         guard let previousAccumulation = accumulation[readIndex],
@@ -325,7 +325,7 @@ final class MetalRealisticPreviewPass {
         encoder.setTexture(attributes, index: 2)
         encoder.setBuffer(triangleBuffer, offset: 0, index: 0)
         encoder.setBuffer(lightsBuffer, offset: 0, index: 1)
-        encoder.setBytes(&uniforms, length: MemoryLayout<GPURealisticPreviewUniforms>.stride, index: 2)
+        encoder.setBytes(&uniforms, length: MemoryLayout<GPUPathTracerUniforms>.stride, index: 2)
         encoder.setBuffer(nodeBuffer, offset: 0, index: 3)
         if let metalRTAccelerationFrame, let primitiveMapBuffer {
             encoder.setBuffer(metalRTAccelerationFrame.instancePrimitiveOffsetBuffer, offset: 0, index: 4)
@@ -351,7 +351,7 @@ final class MetalRealisticPreviewPass {
         resolveEncoder.setTexture(output, index: 0)
         resolveEncoder.setTexture(nextAccumulation, index: 1)
         resolveEncoder.setTexture(attributes, index: 2)
-        resolveEncoder.setBytes(&uniforms, length: MemoryLayout<GPURealisticPreviewUniforms>.stride, index: 0)
+        resolveEncoder.setBytes(&uniforms, length: MemoryLayout<GPUPathTracerUniforms>.stride, index: 0)
         let resolveThreadsWide = resolvePipeline.threadExecutionWidth
         let resolveThreadsHigh = max(1, resolvePipeline.maxTotalThreadsPerThreadgroup / max(resolveThreadsWide, 1))
         resolveEncoder.dispatchThreads(
@@ -364,7 +364,7 @@ final class MetalRealisticPreviewPass {
             accumulationSampleCount += 1
         }
 
-        return MetalRealisticPreviewFrame(
+        return MetalPathTracerFrame(
             texture: output,
             attributesTexture: attributes,
             uniforms: uniforms,
@@ -388,7 +388,7 @@ final class MetalRealisticPreviewPass {
         )
     }
 
-    private func resetAccumulationIfNeeded(_ nextKey: MetalRealisticPreviewAccumulationKey) {
+    private func resetAccumulationIfNeeded(_ nextKey: MetalPathTracerAccumulationKey) {
         guard accumulationKey != nextKey else { return }
         accumulationKey = nextKey
         accumulationSampleCount = 0
@@ -461,14 +461,14 @@ final class MetalRealisticPreviewPass {
     }
 
     private func updateTrianglesIfNeeded(snapshot: SceneRenderSnapshot) {
-        let geometryKey = RealisticPreviewGeometryKey(snapshot: snapshot)
-        let triangleKey = RealisticPreviewAccelerationKey(snapshot: snapshot)
+        let geometryKey = PathTracerGeometryKey(snapshot: snapshot)
+        let triangleKey = PathTracerAccelerationKey(snapshot: snapshot)
         let acceleration: RenderAccelerationStructure
         if geometryKey != geometryBufferKey || cachedAccelerationStructure == nil || nodeBuffer == nil {
             acceleration = RenderAccelerationStructure(snapshot: snapshot)
             cachedAccelerationStructure = acceleration
             geometryBufferKey = geometryKey
-            nodeBuffer = makeBuffer(from: acceleration.nodes.isEmpty ? [GPURealisticPreviewBVHNode.empty] : acceleration.nodes.map(Self.packNode))
+            nodeBuffer = makeBuffer(from: acceleration.nodes.isEmpty ? [GPUPathTracerBVHNode.empty] : acceleration.nodes.map(Self.packNode))
             nodeCount = acceleration.nodes.count
             rootNodeIndex = acceleration.rootNodeIndex.map { UInt32(clamping: $0) } ?? UInt32.max
         } else if let cachedAccelerationStructure {
@@ -487,7 +487,7 @@ final class MetalRealisticPreviewPass {
         triangleCount = gpuAcceleration.triangleCount
         textureReferences = gpuAcceleration.textureReferences
         triangleBufferKey = triangleKey
-        triangleBuffer = makeBuffer(from: gpuAcceleration.triangles.isEmpty ? [GPURealisticPreviewTriangle.empty] : gpuAcceleration.triangles)
+        triangleBuffer = makeBuffer(from: gpuAcceleration.triangles.isEmpty ? [GPUPathTracerTriangle.empty] : gpuAcceleration.triangles)
     }
 
     private func updateMetalRTPrimitiveMapIfNeeded(
@@ -496,7 +496,7 @@ final class MetalRealisticPreviewPass {
         instanceGeometryIndices: [Int]
     ) {
         let key = MetalRTPrimitiveMapKey(
-            geometryKey: RealisticPreviewGeometryKey(snapshot: snapshot),
+            geometryKey: PathTracerGeometryKey(snapshot: snapshot),
             instanceGeometryIndices: instanceGeometryIndices
         )
         guard key != metalRTPrimitiveMapKey || metalRTPrimitiveMapBuffer == nil else { return }
@@ -558,10 +558,10 @@ final class MetalRealisticPreviewPass {
         toneMappingMode: RendererToneMappingMode,
         sampleIndex: UInt32,
         materialTextureRegionCount: Int
-    ) -> GPURealisticPreviewUniforms {
+    ) -> GPUPathTracerUniforms {
         let camera = snapshot.camera
         let background = Self.backgroundUniforms(for: snapshot.environment.background)
-        return GPURealisticPreviewUniforms(
+        return GPUPathTracerUniforms(
             cameraPosition: SIMD4<Float>(camera.position.x, camera.position.y, camera.position.z, 0),
             cameraForward: SIMD4<Float>(camera.forward.x, camera.forward.y, camera.forward.z, 0),
             cameraRight: SIMD4<Float>(camera.right.x, camera.right.y, camera.right.z, 0),
@@ -605,8 +605,8 @@ final class MetalRealisticPreviewPass {
     static func packAccelerationStructure(
         from snapshot: SceneRenderSnapshot,
         leafTriangleLimit: Int = 4,
-        materialTextureBindingLimit: Int = RendererRealisticPreviewSettings.maximumMaterialTextureBindings
-    ) -> GPURealisticPreviewAcceleration {
+        materialTextureBindingLimit: Int = RendererPathTracerSettings.maximumMaterialTextureBindings
+    ) -> GPUPathTracerAcceleration {
         let accelerationStructure = RenderAccelerationStructure(
             snapshot: snapshot,
             leafTriangleLimit: leafTriangleLimit
@@ -621,11 +621,11 @@ final class MetalRealisticPreviewPass {
     static func packAccelerationStructure(
         from snapshot: SceneRenderSnapshot,
         accelerationStructure: RenderAccelerationStructure,
-        materialTextureBindingLimit: Int = RendererRealisticPreviewSettings.maximumMaterialTextureBindings
-    ) -> GPURealisticPreviewAcceleration {
+        materialTextureBindingLimit: Int = RendererPathTracerSettings.maximumMaterialTextureBindings
+    ) -> GPUPathTracerAcceleration {
         let sanitizedTextureLimit = min(
             max(materialTextureBindingLimit, 1),
-            RendererRealisticPreviewSettings.maximumMaterialTextureBindings
+            RendererPathTracerSettings.maximumMaterialTextureBindings
         )
         let textureReferences = Self.materialTextureReferences(
             from: accelerationStructure.triangles,
@@ -633,7 +633,7 @@ final class MetalRealisticPreviewPass {
             materialTextureBindingLimit: sanitizedTextureLimit
         )
         let textureSlotsByReference = Self.textureSlotsByReference(textureReferences)
-        return GPURealisticPreviewAcceleration(
+        return GPUPathTracerAcceleration(
             triangles: accelerationStructure.triangles.map {
                 packTriangle(
                     $0,
@@ -647,8 +647,8 @@ final class MetalRealisticPreviewPass {
         )
     }
 
-    static func packTriangles(from snapshot: SceneRenderSnapshot) -> [GPURealisticPreviewTriangle] {
-        var triangles: [GPURealisticPreviewTriangle] = []
+    static func packTriangles(from snapshot: SceneRenderSnapshot) -> [GPUPathTracerTriangle] {
+        var triangles: [GPUPathTracerTriangle] = []
         triangles.reserveCapacity(snapshot.sceneTriangleCount)
         for item in snapshot.items {
             appendTriangles(from: item, to: &triangles)
@@ -656,7 +656,7 @@ final class MetalRealisticPreviewPass {
         return triangles
     }
 
-    private static func appendTriangles(from item: RenderGeometrySnapshot, to triangles: inout [GPURealisticPreviewTriangle]) {
+    private static func appendTriangles(from item: RenderGeometrySnapshot, to triangles: inout [GPUPathTracerTriangle]) {
         let vertices = item.vertices
         guard vertices.count >= 3 else { return }
 
@@ -686,7 +686,7 @@ final class MetalRealisticPreviewPass {
         _ i1: Int,
         _ i2: Int,
         from item: RenderGeometrySnapshot,
-        to triangles: inout [GPURealisticPreviewTriangle]
+        to triangles: inout [GPUPathTracerTriangle]
     ) {
         let vertices = item.vertices
         guard vertices.indices.contains(i0), vertices.indices.contains(i1), vertices.indices.contains(i2) else {
@@ -700,7 +700,7 @@ final class MetalRealisticPreviewPass {
         let uv2 = transformedUV(vertices[i2].uv, material: item.material)
         let normal = Vector3.cross(p1 - p0, p2 - p0).normalized()
         guard normal.length() > 0 else { return }
-        triangles.append(GPURealisticPreviewTriangle(
+        triangles.append(GPUPathTracerTriangle(
             v0: SIMD4<Float>(p0.x, p0.y, p0.z, 0),
             v1: SIMD4<Float>(p1.x, p1.y, p1.z, 0),
             v2: SIMD4<Float>(p2.x, p2.y, p2.z, 0),
@@ -727,11 +727,11 @@ final class MetalRealisticPreviewPass {
         _ triangle: RenderTriangle,
         material: RenderMaterialSnapshot,
         textureSlotsByReference: [TextureReference: Float] = [:]
-    ) -> GPURealisticPreviewTriangle {
+    ) -> GPUPathTracerTriangle {
         let slots = textureSlots(for: material, in: textureSlotsByReference)
         let secondarySlots = secondaryTextureSlots(for: material, in: textureSlotsByReference)
         let tertiarySlots = tertiaryTextureSlots(for: material, in: textureSlotsByReference)
-        return GPURealisticPreviewTriangle(
+        return GPUPathTracerTriangle(
             v0: SIMD4<Float>(triangle.v0.x, triangle.v0.y, triangle.v0.z, 0),
             v1: SIMD4<Float>(triangle.v1.x, triangle.v1.y, triangle.v1.z, 0),
             v2: SIMD4<Float>(triangle.v2.x, triangle.v2.y, triangle.v2.z, 0),
@@ -759,8 +759,8 @@ final class MetalRealisticPreviewPass {
         )
     }
 
-    private static func packNode(_ node: RenderAccelerationNode) -> GPURealisticPreviewBVHNode {
-        GPURealisticPreviewBVHNode(
+    private static func packNode(_ node: RenderAccelerationNode) -> GPUPathTracerBVHNode {
+        GPUPathTracerBVHNode(
             boundsMin: SIMD4<Float>(node.bounds.min.x, node.bounds.min.y, node.bounds.min.z, 0),
             boundsMax: SIMD4<Float>(node.bounds.max.x, node.bounds.max.y, node.bounds.max.z, 0),
             data: SIMD4<UInt32>(
@@ -904,11 +904,11 @@ final class MetalRealisticPreviewPass {
     private static func materialTextureReferences(
         from triangles: [RenderTriangle],
         snapshot: SceneRenderSnapshot,
-        materialTextureBindingLimit: Int = RendererRealisticPreviewSettings.maximumMaterialTextureBindings
+        materialTextureBindingLimit: Int = RendererPathTracerSettings.maximumMaterialTextureBindings
     ) -> [TextureReference] {
         let sanitizedTextureLimit = min(
             max(materialTextureBindingLimit, 1),
-            RendererRealisticPreviewSettings.maximumMaterialTextureBindings
+            RendererPathTracerSettings.maximumMaterialTextureBindings
         )
         var references: [TextureReference] = []
         var referenceSet = Set<TextureReference>()
@@ -1064,16 +1064,16 @@ final class MetalRealisticPreviewPass {
     }
 }
 
-private extension GPURealisticPreviewBVHNode {
-    static let empty = GPURealisticPreviewBVHNode(
+private extension GPUPathTracerBVHNode {
+    static let empty = GPUPathTracerBVHNode(
         boundsMin: .zero,
         boundsMax: .zero,
         data: SIMD4<UInt32>(UInt32.max, UInt32.max, 0, 0)
     )
 }
 
-private extension GPURealisticPreviewTriangle {
-    static let empty = GPURealisticPreviewTriangle(
+private extension GPUPathTracerTriangle {
+    static let empty = GPUPathTracerTriangle(
         v0: .zero,
         v1: .zero,
         v2: .zero,

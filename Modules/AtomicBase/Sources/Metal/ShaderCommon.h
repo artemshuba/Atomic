@@ -95,6 +95,7 @@ struct FrameUniforms {
     float4 volumetricParams; // x=enabled, y=scattering, z=absorption, w=anisotropy
     float4 volumetricAmbient; // rgb=ambient in-scatter, w=intensity
     float4 volumetricOptions; // x=max distance, y=sample count, z=height falloff, w=height
+    float4 specularAAOptions; // x=enabled, y=strength, z=max roughness increase, w=reserved
 };
 
 struct DrawUniforms {

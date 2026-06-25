@@ -10,16 +10,19 @@ import Foundation
 import ImageIO
 import MetalKit
 
+/// Errors produced while decoding or creating Metal textures.
 public enum TextureLoaderError: Error {
     case decodeFailed(URL)
     case textureCreationFailed
 }
 
+/// Utility for loading file-backed and generated textures into Metal textures.
 public class TextureLoader {
     private let device: MTLDevice
     private let textureLoader: MTKTextureLoader
     private let commandQueue: MTLCommandQueue?
 
+    /// Creates a texture loader for a Metal device.
     public init(device: MTLDevice) {
         self.device = device
         self.textureLoader = MTKTextureLoader(device: device)
@@ -83,6 +86,7 @@ public class TextureLoader {
         return texture
     }
     
+    /// Loads an image file into a Metal texture.
     public func loadTexture(from url: URL, colorEncoding: ColorEncoding = .sRGB) throws -> MTLTexture {
         let options: [MTKTextureLoader.Option: Any] = [
             .generateMipmaps: true,
@@ -91,6 +95,7 @@ public class TextureLoader {
         return try textureLoader.newTexture(URL: url, options: options)
     }
 
+    /// Loads the texture described by a ``TextureReference``.
     public func loadTexture(_ reference: TextureReference) throws -> MTLTexture {
         switch reference.source {
         case .file(let url):
@@ -103,6 +108,7 @@ public class TextureLoader {
         }
     }
     
+    /// Loads image data into a Metal texture.
     public func loadTexture(from data: Data, name: String? = nil, colorEncoding: ColorEncoding = .sRGB) throws -> MTLTexture {
         let options: [MTKTextureLoader.Option: Any] = [
             .generateMipmaps: true,
@@ -111,6 +117,7 @@ public class TextureLoader {
         return try textureLoader.newTexture(data: data, options: options)
     }
 
+    /// Creates a Metal texture from an in-memory texture asset.
     public func createTexture(
         from asset: TextureAsset,
         colorEncoding: ColorEncoding = .sRGB,
@@ -143,6 +150,7 @@ public class TextureLoader {
         return texture
     }
     
+    /// Creates an RGBA texture from raw tightly packed bytes.
     public func createTexture(from bytes: UnsafeRawPointer, width: Int, height: Int, pixelFormat: MTLPixelFormat = .rgba8Unorm) -> MTLTexture? {
         let descriptor = MTLTextureDescriptor.texture2DDescriptor(
             pixelFormat: pixelFormat,

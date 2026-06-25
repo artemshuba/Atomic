@@ -1,5 +1,6 @@
 import Foundation
 
+/// Callback used to customize a live scene immediately after loading a ``SceneAsset``.
 public typealias LoadedSceneConfigurator = @MainActor (_ scene: Scene, _ asset: SceneAsset) throws -> Void
 public extension SceneRuntime {
     func loadAsset(_ request: AssetLoadRequest) async throws -> LoadedAsset {

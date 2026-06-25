@@ -46,12 +46,15 @@ public class LightComponent: Component {
     /// `innerConeAngle`, smoothly fading to zero at `outerConeAngle`. The light points along the
     /// node's forward axis. `outerConeAngle` also sets the spot shadow map's field of view.
     public var innerConeAngle: Float
+    /// Outer spot cone half-angle in radians.
     public var outerConeAngle: Float
 
     /// Sensible default spot cone (≈25° inner / ≈35° outer half-angles). `nonisolated` so they can
     /// be referenced as default argument values from nonisolated initializers (`RenderLight`, etc.).
     public nonisolated static let defaultInnerConeAngle: Float = 25.0 * .pi / 180.0
+    /// Default outer spot cone half-angle in radians.
     public nonisolated static let defaultOuterConeAngle: Float = 35.0 * .pi / 180.0
+    /// Default source radius for finite lights.
     public nonisolated static let defaultSourceRadius: Float = 0.0
 
     /// Creates a light. Defaults make a white point light that does not cast shadows.

@@ -74,6 +74,7 @@ public struct RenderItem {
     /// Precomputed render-state sort key, compared during sorting to avoid per-comparison work.
     var renderSortKey: RenderItemSortKey
 
+    /// Creates a render item snapshot.
     public init(
         node: Node,
         mesh: Mesh,
@@ -99,23 +100,34 @@ public struct RenderItem {
 /// A light captured for a frame, with its world-space position and direction resolved from the
 /// owning node. A renderer-agnostic value snapshot of a ``LightComponent``.
 public struct RenderLight: Sendable, Equatable {
+    /// Light kind.
     public var type: LightType
+    /// World-space light position.
     public var position: Vector3
+    /// World-space light direction, meaningful for directional and spot lights.
     public var direction: Vector3
+    /// Linear RGB light color.
     public var color: Vector3
+    /// Light intensity in renderer units.
     public var intensity: Float
+    /// Influence range for finite lights.
     public var range: Float
+    /// Source radius used by soft-shadow and RT approximations.
     public var sourceRadius: Float
+    /// Whether this light requests shadow rendering.
     public var castsShadows: Bool
     /// Whether this light contributes to participating media when renderer volumetrics are enabled.
     public var participatesInVolumetrics: Bool
     /// Spot cone half-angles in radians (only meaningful for `.spot`).
     public var innerConeAngle: Float
+    /// Outer spot cone half-angle in radians.
     public var outerConeAngle: Float
     /// Stable identity of the light's source node, used as a key for per-light shadow-map caching.
     /// `nil` for lights with no backing node (such lights are never shadow-cached).
     public var nodeID: ObjectIdentifier?
 
+    /// Creates a renderer-facing light snapshot.
+    /// Creates a scene render collector.
     public init(
         type: LightType,
         position: Vector3,
@@ -163,15 +175,24 @@ public struct SceneRenderSubmission {
     /// Direct lights (point/directional/spot), capped at the collector's `maxLights` after
     /// camera-relative importance selection.
     public var lights: [RenderLight]
+    /// Environment captured from the scene.
     public var environment: SceneEnvironment
+    /// Ambient light captured from the scene or collector default.
     public var ambientLight: Vector3
+    /// Mesh identifiers referenced by this submission, used to prune GPU caches.
     public var activeMeshIDs: Set<UUID>
+    /// Texture references referenced by this submission, used to prune texture caches.
     public var activeTextureReferences: Set<TextureReference>
+    /// Number of nodes visited while collecting this submission.
     public var visitedNodeCount: Int
+    /// Number of mesh items rejected by camera frustum culling.
     public var culledMeshCount: Int
+    /// Total vertex count in the collected scene.
     public var sceneVertexCount: Int
+    /// Total triangle count in the collected scene.
     public var sceneTriangleCount: Int
 
+    /// Creates a render submission value.
     public init(
         sceneItems: [RenderItem] = [],
         renderItems: [RenderItem] = [],
@@ -267,6 +288,7 @@ public final class SceneRenderCollector {
     }
     private var collectedLightCandidates: [LightCandidate] = []
 
+    /// Creates a scene render collector.
     public init(
         maxLights: Int = 8,
         defaultAmbientLight: Vector3 = Vector3(0.08, 0.08, 0.08),

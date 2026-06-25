@@ -3,19 +3,32 @@ import Foundation
 /// A world-space triangle prepared for ray tracing: positions, UVs, geometric normal, owning
 /// geometry/material, and precomputed bounds + centroid (used by BVH construction).
 public struct RenderTriangle: Sendable, Equatable {
+    /// Index of the source geometry snapshot that produced this triangle.
     public let geometryIndex: Int
+    /// Triangle index within the source geometry snapshot.
     public let triangleIndex: Int
+    /// First world-space triangle vertex.
     public let v0: Vector3
+    /// Second world-space triangle vertex.
     public let v1: Vector3
+    /// Third world-space triangle vertex.
     public let v2: Vector3
+    /// UV coordinate at ``v0`` after material UV transform.
     public let uv0: Vector2
+    /// UV coordinate at ``v1`` after material UV transform.
     public let uv1: Vector2
+    /// UV coordinate at ``v2`` after material UV transform.
     public let uv2: Vector2
+    /// Geometric triangle normal in world space.
     public let normal: Vector3
+    /// Material snapshot assigned to this triangle.
     public let material: RenderMaterialSnapshot
+    /// World-space triangle bounds.
     public let bounds: AxisAlignedBoundingBox
+    /// World-space triangle centroid.
     public let centroid: Vector3
 
+    /// Creates a ray-traceable triangle.
     public init(
         geometryIndex: Int,
         triangleIndex: Int,
@@ -46,18 +59,26 @@ public struct RenderTriangle: Sendable, Equatable {
 /// The result of a ray/scene intersection: distance, world-space hit position and shading basis
 /// (normal/tangent/bitangent), interpolated UV, and the hit triangle's material and identity.
 public struct RenderRayHit: Sendable, Equatable {
+    /// Distance along the ray to the hit point.
     public let distance: Float
+    /// World-space hit position.
     public let position: Vector3
+    /// World-space shading normal.
     public let normal: Vector3
     /// World-space tangent aligned with increasing U at the hit point.
     public let tangent: Vector3
     /// World-space bitangent aligned with increasing V at the hit point.
     public let bitangent: Vector3
+    /// Interpolated material UV at the hit point.
     public let uv: Vector2
+    /// Material snapshot assigned to the hit triangle.
     public let material: RenderMaterialSnapshot
+    /// Index of the source geometry snapshot that produced the hit triangle.
     public let geometryIndex: Int
+    /// Triangle index within the source geometry snapshot.
     public let triangleIndex: Int
 
+    /// Creates a ray hit result.
     public init(
         distance: Float,
         position: Vector3,
@@ -83,11 +104,15 @@ public struct RenderRayHit: Sendable, Equatable {
 
 /// A node in the flattened BVH: its bounds, child indices (interior) or a triangle range (leaf).
 public struct RenderAccelerationNode: Sendable, Equatable {
+    /// Bounds enclosing all triangles covered by this node.
     public let bounds: AxisAlignedBoundingBox
+    /// Left child node index for interior nodes.
     public let leftChildIndex: Int?
+    /// Right child node index for interior nodes.
     public let rightChildIndex: Int?
     /// First triangle index for a leaf (into the structure's reordered triangle array).
     public let triangleStart: Int
+    /// Number of triangles in this leaf; `0` for interior nodes.
     public let triangleCount: Int
 
     /// Whether this is a leaf node (holds triangles rather than children).
@@ -95,6 +120,7 @@ public struct RenderAccelerationNode: Sendable, Equatable {
         triangleCount > 0
     }
 
+    /// Creates a BVH node.
     public init(
         bounds: AxisAlignedBoundingBox,
         leftChildIndex: Int? = nil,
@@ -118,6 +144,7 @@ public struct RenderAccelerationNode: Sendable, Equatable {
 public struct RenderAccelerationTraversalScratch: Sendable {
     fileprivate var stack: [Int]
 
+    /// Creates reusable traversal scratch with a reserved stack capacity.
     public init(reservedCapacity: Int = 64) {
         self.stack = []
         self.stack.reserveCapacity(max(1, reservedCapacity))
@@ -132,8 +159,11 @@ public struct RenderAccelerationTraversalScratch: Sendable {
 /// CPU fallback acceleration structure for ray/progressive render paths.
 /// It is intentionally backend-neutral; a future Metal RT backend can build GPU AS from the same snapshot.
 public struct RenderAccelerationStructure: Sendable, Equatable {
+    /// Triangles reordered for BVH leaf traversal.
     public let triangles: [RenderTriangle]
+    /// Flattened BVH nodes.
     public let nodes: [RenderAccelerationNode]
+    /// Root node index, or `nil` when the structure is empty.
     public let rootNodeIndex: Int?
 
     /// Builds the BVH from a scene snapshot.

@@ -172,14 +172,14 @@ enum MetalPipelineFactory {
         return try device.makeRenderPipelineState(descriptor: descriptor)
     }
 
-    static func makeRealisticPreviewDepthPipelineState(
+    static func makePathTracerDepthPipelineState(
         device: MTLDevice,
         library: MTLLibrary,
         depthPixelFormat: MTLPixelFormat
     ) throws -> MTLRenderPipelineState {
         let descriptor = MTLRenderPipelineDescriptor()
-        descriptor.vertexFunction = library.makeFunction(name: "v_realistic_preview_depth_fullscreen")
-        descriptor.fragmentFunction = library.makeFunction(name: "f_realistic_preview_depth")
+        descriptor.vertexFunction = library.makeFunction(name: "v_path_tracer_depth_fullscreen")
+        descriptor.fragmentFunction = library.makeFunction(name: "f_path_tracer_depth")
         descriptor.depthAttachmentPixelFormat = depthPixelFormat
         return try device.makeRenderPipelineState(descriptor: descriptor)
     }

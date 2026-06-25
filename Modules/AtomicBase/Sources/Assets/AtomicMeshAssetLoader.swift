@@ -8,14 +8,17 @@ public enum AtomicMeshAssetLoaderError: Error, Equatable, Sendable {
 
 /// Loads `.amesh` (and legacy `.hmesh`) geometry documents into a ``MeshAsset``.
 public final class AtomicMeshAssetLoader: AssetLoader {
+    /// File extensions handled by this loader, without leading dots.
     public let supportedFileExtensions: Set<String>
 
     // `hmesh` is the pre-rename extension; the format is identical, so load it too for
     // backward compatibility with projects authored before the .amesh rename.
+    /// Creates an Atomic mesh asset loader.
     public init(supportedFileExtensions: Set<String> = ["amesh", "hmesh"]) {
         self.supportedFileExtensions = supportedFileExtensions
     }
 
+    /// Loads an Atomic mesh document.
     public func load(_ request: AssetLoadRequest, context: AssetLoadingContext) async throws -> LoadedAsset {
         let data = try Data(contentsOf: request.url)
         let file = try JSONDecoder().decode(MeshAssetFile.self, from: data)

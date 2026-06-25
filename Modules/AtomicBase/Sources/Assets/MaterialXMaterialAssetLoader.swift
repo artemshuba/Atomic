@@ -14,8 +14,10 @@ public enum MaterialXMaterialAssetLoaderError: Error, Equatable, Sendable {
 /// displacement), resolving texture paths relative to the document; it reads the common subset,
 /// not the full spec.
 public final class MaterialXMaterialAssetLoader: AssetLoader {
+    /// File extensions handled by this loader, without leading dots.
     public let supportedFileExtensions: Set<String>
 
+    /// Creates a MaterialX material asset loader.
     public init(supportedFileExtensions: Set<String> = ["mtlx"]) {
         self.supportedFileExtensions = supportedFileExtensions
     }
@@ -35,6 +37,7 @@ public final class MaterialXMaterialAssetLoader: AssetLoader {
         return material
     }
 
+    /// Loads a MaterialX material document.
     public func load(_ request: AssetLoadRequest, context: AssetLoadingContext) async throws -> LoadedAsset {
         try .material(loadMaterialAsset(at: request.url))
     }

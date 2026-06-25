@@ -4,14 +4,23 @@ import Foundation
 /// committed. The phases are intentionally renderer/editor neutral so host apps can present a
 /// progress UI without knowing which loader produced the data.
 public enum SceneBuildPhase: String, Sendable, Equatable, CaseIterable {
+    /// Build has been scheduled but work has not started.
     case queued
+    /// Source bytes or file metadata are being read.
     case reading
+    /// Source data is being decoded into intermediate values.
     case decoding
+    /// External model/material/texture assets are being imported.
     case importingAssets
+    /// Procedural or derived geometry is being generated.
     case generatingGeometry
+    /// The value product is being validated before commit.
     case validating
+    /// The immutable product is ready for live scene graph materialization.
     case readyToCommit
+    /// The product is being committed to live main-actor scene graph objects.
     case committing
+    /// Build and commit work completed.
     case completed
 }
 
@@ -21,11 +30,16 @@ public enum SceneBuildPhase: String, Sendable, Equatable, CaseIterable {
 /// worker can report many progress updates and then hand one immutable scene payload to the main
 /// actor for commit.
 public struct SceneBuildProgress: Sendable, Equatable {
+    /// The coarse operation phase currently being performed.
     public var phase: SceneBuildPhase
+    /// Number of completed work units in the current phase.
     public var completedUnitCount: Int
+    /// Total work units for determinate progress, or `nil` for indeterminate progress.
     public var totalUnitCount: Int?
+    /// Optional human-readable status text suitable for progress UI.
     public var message: String?
 
+    /// Creates one progress update, clamping negative unit counts to zero.
     public init(
         phase: SceneBuildPhase,
         completedUnitCount: Int = 0,
@@ -45,6 +59,7 @@ public struct SceneBuildProgress: Sendable, Equatable {
     }
 }
 
+/// Main-actor callback used while committing a background-built scene product.
 public typealias SceneBuildProgressHandler = @MainActor (_ progress: SceneBuildProgress) -> Void
 
 /// Main-actor materialization policy for a ``SceneBuildProduct``.
@@ -56,6 +71,7 @@ public struct SceneBuildCommitOptions: Sendable, Equatable {
     /// Number of live objects to materialize before yielding to the main runloop.
     public var batchSize: Int
 
+    /// Creates commit options, clamping `batchSize` to at least one object per batch.
     public init(batchSize: Int = 64) {
         self.batchSize = max(1, batchSize)
     }
@@ -75,9 +91,12 @@ public struct SceneBuildCommitOptions: Sendable, Equatable {
 /// live ``Scene``, ``Node``, ``Component``, or ``Material`` instances across actor/thread
 /// boundaries.
 public struct SceneBuildProduct: Sendable {
+    /// Immutable scene data ready to be materialized into live scene graph objects.
     public var sceneAsset: SceneAsset
+    /// URL the product was loaded from, when it came from a URL-backed loader.
     public var sourceURL: URL?
 
+    /// Creates a value product from a scene asset and optional source URL.
     public init(sceneAsset: SceneAsset, sourceURL: URL? = nil) {
         self.sceneAsset = sceneAsset
         self.sourceURL = sourceURL

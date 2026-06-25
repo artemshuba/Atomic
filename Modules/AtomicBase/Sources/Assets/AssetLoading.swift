@@ -3,11 +3,14 @@ import Metal
 
 /// A request to load an asset from `url`, optionally asserting its kind and choosing a cache policy.
 public struct AssetLoadRequest: Sendable {
+    /// Source URL to load.
     public var url: URL
     /// Expected asset kind; the registry throws if the loaded kind differs. `nil` accepts any.
     public var requestedKind: LoadedAsset.Kind?
+    /// Cache behavior for this load.
     public var cachePolicy: AssetCachePolicy
 
+    /// Creates an asset load request.
     public init(
         url: URL,
         requestedKind: LoadedAsset.Kind? = nil,
@@ -42,11 +45,16 @@ public enum LoadedAsset {
         case material
     }
 
+    /// Loaded mesh asset.
     case mesh(MeshAsset)
+    /// Loaded scene asset.
     case scene(SceneAsset)
+    /// Loaded texture reference.
     case texture(TextureReference)
+    /// Loaded material asset.
     case material(MaterialAsset)
 
+    /// Kind of this loaded asset.
     public var kind: Kind {
         switch self {
         case .mesh: return .mesh
@@ -60,10 +68,14 @@ public enum LoadedAsset {
 /// Services handed to an ``AssetLoader``: the renderer (and its device) plus the registry, so a
 /// loader can resolve nested references (e.g. a scene loading its meshes and materials).
 public struct AssetLoadingContext {
+    /// Renderer requesting the load.
     public let renderer: any Renderer
+    /// Registry coordinating this load.
     public let registry: AssetRegistry
+    /// Metal device exposed by the renderer for texture/mesh resource creation.
     public let device: MTLDevice
 
+    /// Creates an asset loading context for a renderer and registry.
     @MainActor
     public init(renderer: any Renderer, registry: AssetRegistry) {
         self.renderer = renderer
@@ -90,6 +102,7 @@ public extension AssetLoader {
     }
 }
 
+/// Errors produced by ``AssetRegistry``.
 public enum AssetRegistryError: Error, Equatable {
     case noLoader(URL)
     case loadedUnexpectedKind(expected: LoadedAsset.Kind, actual: LoadedAsset.Kind)
@@ -102,27 +115,33 @@ public final class AssetRegistry {
     private var loaders: [any AssetLoader] = []
     private var cachedAssets: [AssetCacheKey: LoadedAsset] = [:]
 
+    /// Creates a registry with optional initial loaders.
     public init(loaders: [any AssetLoader] = []) {
         self.loaders = loaders
     }
 
+    /// Registers a loader, replacing an identical loader instance if already present.
     public func register(_ loader: any AssetLoader) {
         loaders.removeAll { $0 === loader }
         loaders.append(loader)
     }
 
+    /// Unregisters a loader instance.
     public func unregister(_ loader: any AssetLoader) {
         loaders.removeAll { $0 === loader }
     }
 
+    /// Number of cached loaded assets.
     public var cachedAssetCount: Int {
         cachedAssets.count
     }
 
+    /// Clears all cached loaded assets.
     public func clearCache() {
         cachedAssets.removeAll()
     }
 
+    /// Returns the first registered loader that can handle `request`.
     public func loader(for request: AssetLoadRequest) -> (any AssetLoader)? {
         loaders.first { $0.canLoad(request) }
     }

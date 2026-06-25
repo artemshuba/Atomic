@@ -10,44 +10,59 @@ import MetalKit
 import OSLog
 import QuartzCore
 
+/// Errors thrown while creating or configuring the Metal renderer.
 public enum MetalRendererError: Error {
     case deviceInitFailed
     case functionNotFound(String)
 }
 
+/// Metal-backed implementation of ``Renderer``.
+///
+/// `MetalRenderer` owns the GPU device, render passes, resource caches, and realtime/still render
+/// entry points. Live view calls are main-actor isolated for AppKit/MetalKit compatibility; the
+/// completion-based realtime path may encode supported work on the render worker.
 @MainActor
 public final class MetalRenderer: @MainActor Renderer {
     private static let logger = AtomicLog.logger("MetalRenderer")
 
+    /// Whether main scene geometry should be rendered as wireframe.
     public var isWireframeModeEnabled = false
+    /// Active renderer mode for live frames.
     public var renderMode: RendererMode
-    public var realisticPreviewBackend: RealisticPreviewBackendKind
-    private var realisticPreviewMaximumDimensionStorage: Int
-    public var realisticPreviewMaximumDimension: Int {
-        get { realisticPreviewMaximumDimensionStorage }
+    /// Backend used by realistic/path-traced preview rendering.
+    public var pathTracerBackend: RayTracingBackend
+    private var pathTracerMaximumDimensionStorage: Int
+    /// Maximum output dimension used by progressive path-traced preview rendering.
+    public var pathTracerMaximumDimension: Int {
+        get { pathTracerMaximumDimensionStorage }
         set {
             let sanitizedDimension = max(32, newValue)
-            guard sanitizedDimension != realisticPreviewMaximumDimensionStorage else { return }
-            realisticPreviewMaximumDimensionStorage = sanitizedDimension
-            realisticPreviewCoordinator.setMaximumDimension(sanitizedDimension)
+            guard sanitizedDimension != pathTracerMaximumDimensionStorage else { return }
+            pathTracerMaximumDimensionStorage = sanitizedDimension
+            pathTracerCoordinator.setMaximumDimension(sanitizedDimension)
         }
     }
+    /// Active debug visualization mode.
     public var debugViewMode: RendererDebugViewMode
+    /// Optional quality preset applied to path-tracer and shadow settings when assigned.
     public var qualityPreset: RendererQualityPreset? {
         didSet {
             guard let qualityPreset else { return }
             let settings = qualityPreset.settings
-            realisticPreviewSettings = settings.realisticPreviewSettings
+            pathTracerSettings = settings.pathTracerSettings
             shadowSettings = settings.shadowSettings
         }
     }
-    public var realisticPreviewSettings: RendererRealisticPreviewSettings {
+    /// Quality settings used by progressive path-traced preview rendering.
+    public var pathTracerSettings: RendererPathTracerSettings {
         didSet {
-            realisticPreviewSettings = realisticPreviewSettings.sanitized()
-            realisticPreviewCoordinator.setQualitySettings(realisticPreviewSettings)
+            pathTracerSettings = pathTracerSettings.sanitized()
+            pathTracerCoordinator.setQualitySettings(pathTracerSettings)
         }
     }
+    /// Exposure multiplier applied during tone mapping.
     public var exposure: Float
+    /// Tone mapping operator applied to rendered color.
     public var toneMappingMode: RendererToneMappingMode
     /// Atmospheric distance fog applied in the forward pass (also affects raster stills). Sanitized
     /// on assignment; default disabled.
@@ -67,8 +82,15 @@ public final class MetalRenderer: @MainActor Renderer {
     public var ambientOcclusion: RendererAmbientOcclusionSettings {
         didSet { ambientOcclusion = ambientOcclusion.sanitized() }
     }
+    /// Realtime raster specular anti-aliasing. Sanitized on assignment; default enabled.
+    public var specularAntialiasing: RendererSpecularAntialiasingSettings {
+        didSet { specularAntialiasing = specularAntialiasing.sanitized() }
+    }
+    /// Optional shader-generated viewport grid settings.
     public var viewportGrid: RendererViewportGridSettings?
+    /// Optional editor/helper overlay settings composited over the scene.
     public var viewportOverlays: RendererViewportOverlaySettings?
+    /// Optional selected-object outline settings.
     public var objectOutlines: RendererObjectOutlineSettings?
     /// Optional equirectangular HDR environment. When set, it replaces the procedural sky
     /// as the background (load via `TextureLoader.loadEquirectangularEnvironment`).
@@ -87,6 +109,7 @@ public final class MetalRenderer: @MainActor Renderer {
             environmentIBLPass.invalidatePreparedEnvironment()
         }
     }
+    /// Directory used to cache generated IBL textures for the current environment.
     public var environmentCacheDirectory: URL? {
         didSet {
             guard oldValue != environmentCacheDirectory, environmentTexture != nil else { return }
@@ -95,7 +118,9 @@ public final class MetalRenderer: @MainActor Renderer {
         }
     }
     public private(set) var environmentIBLPreparationState: RendererEnvironmentIBLPreparationState = .none
+    /// Intensity multiplier for environment lighting and background contribution.
     public var environmentIntensity: Float = 1.0
+    /// Shadow-map quality and enablement settings.
     public var shadowSettings: RendererShadowSettings {
         didSet {
             let previousMapSize = oldValue.mapSize
@@ -109,6 +134,7 @@ public final class MetalRenderer: @MainActor Renderer {
             }
         }
     }
+    /// Whether expensive per-frame memory/cache diagnostics are collected.
     public var collectsDetailedStats = false
     public private(set) var stats = RendererStats()
     /// Selects the realtime raster colour-pipeline backend (forward → transparent → post → editor
@@ -149,24 +175,26 @@ public final class MetalRenderer: @MainActor Renderer {
     /// false to disable. Validated visually identical with a large CPU saving on static many-light
     /// scenes. A moved light or caster invalidates the affected map and re-renders it.
     public var cacheStaticShadows = true
+    /// Whether asynchronous render resources are still being prepared.
     public var hasPendingRenderResources: Bool {
-        renderMode == .realisticPreview && realisticPreviewCoordinator.hasPendingRenderResources
+        renderMode == .pathTracer && pathTracerCoordinator.hasPendingRenderResources
     }
 
     /// Realistic-preview accumulation keeps requesting frames until it reaches this many samples,
     /// after which on-demand hosts let the GPU idle on the converged image.
-    static let realisticPreviewConvergenceSampleTarget = 256
+    static let pathTracerConvergenceSampleTarget = 256
 
+    /// Whether the renderer needs another frame even if the scene is otherwise unchanged.
     public var wantsContinuousRendering: Bool {
         if renderWorker.hasAsyncFrameInFlight {
             return true
         }
-        guard renderMode == .realisticPreview else { return false }
+        guard renderMode == .pathTracer else { return false }
         // Keep driving frames while the progressive preview is still accumulating toward its sample
         // target (covers denoise/upscale passes too). A reported sample count of 0 means no preview
         // frame was produced yet, so there is nothing to converge.
-        let samples = stats.realisticPreviewSampleCount
-        return samples >= 1 && samples < Self.realisticPreviewConvergenceSampleTarget
+        let samples = stats.pathTracerSampleCount
+        return samples >= 1 && samples < Self.pathTracerConvergenceSampleTarget
     }
     nonisolated static let maxShaderLights = 8
     nonisolated static let maxRasterForwardLights = 64
@@ -183,6 +211,7 @@ public final class MetalRenderer: @MainActor Renderer {
         var cacheStaticShadows: Bool
     }
 
+    /// Metal device used by all renderer resources.
     public let device: MTLDevice
     private let queue:  MTLCommandQueue
     private let configuration: RenderConfiguration
@@ -191,9 +220,9 @@ public final class MetalRenderer: @MainActor Renderer {
     private let sampleCount: Int
 
     private var downsamplePipeline: MTLRenderPipelineState?
-    private var realisticPreviewDepthPipeline: MTLRenderPipelineState?
-    private var realisticPreviewDepthWriteState: MTLDepthStencilState?
-    private var realisticPreviewDepthTexture: MTLTexture?
+    private var pathTracerDepthPipeline: MTLRenderPipelineState?
+    private var pathTracerDepthWriteState: MTLDepthStencilState?
+    private var pathTracerDepthTexture: MTLTexture?
     /// Single-sample depth resolved from the MSAA forward pass, so the post-resolve passes
     /// (selection mask/outline, wire, overlays) keep their single-sample pipelines and depth.
     private var resolvedDepthTexture: MTLTexture?
@@ -231,7 +260,7 @@ public final class MetalRenderer: @MainActor Renderer {
     private let offscreenImageRenderer: MetalOffscreenImageRenderer
     private var environmentSourceURL: URL?
     private var environmentSourceTextureIdentifier: ObjectIdentifier?
-    private let realisticPreviewCoordinator: MetalRealisticPreviewCoordinator
+    private let pathTracerCoordinator: MetalPathTracerCoordinator
     private let spatialUpscaler: MetalSpatialUpscaler
     private var frameTiming = MetalFrameTiming()
     private let gpuFrameTime = MetalGPUFrameTimeStore()
@@ -242,6 +271,7 @@ public final class MetalRenderer: @MainActor Renderer {
     private let renderWorker: MetalRenderWorker
     private let frameResourcePreparer: MetalFrameResourcePreparer
     
+    /// Creates and configures a Metal renderer.
     public init(configuration: RenderConfiguration = RenderConfiguration()) throws {
         guard let device = MTLCreateSystemDefaultDevice(),
               let commandQueue = device.makeCommandQueue() else { throw MetalRendererError.deviceInitFailed }
@@ -251,19 +281,20 @@ public final class MetalRenderer: @MainActor Renderer {
         self.configuration = configuration
         // 4x MSAA where supported (universal on Apple silicon); fall back to no MSAA.
         self.sampleCount = device.supportsTextureSampleCount(4) ? 4 : 1
-        let realisticPreviewMaximumDimension = max(32, configuration.realisticPreviewMaximumDimension)
+        let pathTracerMaximumDimension = max(32, configuration.pathTracerMaximumDimension)
         self.renderMode = configuration.renderMode
-        self.realisticPreviewBackend = configuration.realisticPreviewBackend
-        self.realisticPreviewMaximumDimensionStorage = realisticPreviewMaximumDimension
+        self.pathTracerBackend = configuration.pathTracerBackend
+        self.pathTracerMaximumDimensionStorage = pathTracerMaximumDimension
         self.debugViewMode = configuration.debugViewMode
         self.qualityPreset = configuration.qualityPreset
-        self.realisticPreviewSettings = configuration.realisticPreviewSettings.sanitized()
+        self.pathTracerSettings = configuration.pathTracerSettings.sanitized()
         self.exposure = configuration.exposure
         self.toneMappingMode = configuration.toneMappingMode
         self.fog = configuration.fog.sanitized()
         self.volumetric = configuration.volumetric.sanitized()
         self.colorGrading = configuration.colorGrading.sanitized()
         self.ambientOcclusion = configuration.ambientOcclusion.sanitized()
+        self.specularAntialiasing = configuration.specularAntialiasing.sanitized()
         self.viewportGrid = nil
         self.viewportOverlays = nil
         self.objectOutlines = nil
@@ -293,15 +324,16 @@ public final class MetalRenderer: @MainActor Renderer {
             selectionWirePass: selectionWirePass
         )
         self.offscreenImageRenderer = MetalOffscreenImageRenderer(device: device, queue: commandQueue)
-        self.realisticPreviewCoordinator = MetalRealisticPreviewCoordinator(
+        self.pathTracerCoordinator = MetalPathTracerCoordinator(
             device: device,
-            maximumDimension: realisticPreviewMaximumDimension,
+            maximumDimension: pathTracerMaximumDimension,
             frameSlotCount: Self.maxFramesInFlight,
-            qualitySettings: self.realisticPreviewSettings
+            qualitySettings: self.pathTracerSettings
         )
         self.spatialUpscaler = MetalSpatialUpscaler(device: device)
     }
 
+    /// Sets the HDR/environment texture and optional source URL used for IBL cache identity.
     public func setEnvironmentTexture(_ texture: MTLTexture?, sourceURL: URL?) {
         let previousSourceURL = environmentSourceURL
         let previousSourceTextureIdentifier = environmentSourceTextureIdentifier
@@ -319,6 +351,7 @@ public final class MetalRenderer: @MainActor Renderer {
         }
     }
 
+    /// Attaches the renderer to an `MTKView` and configures view-dependent pipelines.
     public func attachTo(view: MTKView) throws {
         self.view = view
 
@@ -347,12 +380,12 @@ public final class MetalRenderer: @MainActor Renderer {
             library: lib,
             colorPixelFormat: configuration.colorPixelFormat
         )
-        realisticPreviewDepthPipeline = try MetalPipelineFactory.makeRealisticPreviewDepthPipelineState(
+        pathTracerDepthPipeline = try MetalPipelineFactory.makePathTracerDepthPipelineState(
             device: device,
             library: lib,
             depthPixelFormat: .depth32Float
         )
-        realisticPreviewDepthWriteState = MetalPipelineFactory.makeDepthAlwaysWriteState(device: device)
+        pathTracerDepthWriteState = MetalPipelineFactory.makeDepthAlwaysWriteState(device: device)
         try rasterPostProcessPass.configure(library: lib, colorPixelFormat: configuration.colorPixelFormat)
         try shadowPass.configure(library: lib)
         try pointShadowPass.configure(library: lib)
@@ -360,7 +393,7 @@ public final class MetalRenderer: @MainActor Renderer {
         try environmentIBLPass.configure(library: lib)
         try hiZPyramidPass.configure(library: lib)
         try hiZVisibilityPass.configure(library: lib)
-        try realisticPreviewCoordinator.configure(library: lib)
+        try pathTracerCoordinator.configure(library: lib)
         shadowPass.updateMapSize(shadowSettings.mapSize, cascadeCount: shadowSettings.cascadeCount)
         return lib
     }
@@ -373,6 +406,7 @@ public final class MetalRenderer: @MainActor Renderer {
         view.clearColor = configuration.clearColor
     }
 
+    /// Notifies the renderer that the drawable size changed.
     public func updateDrawableSize(to size: CGSize) {
         selectionOutlinePass.updateDrawableSize(to: size)
         updateResolvedDepthTexture(to: size)
@@ -380,20 +414,20 @@ public final class MetalRenderer: @MainActor Renderer {
     }
 
     @discardableResult
-    private func updateRealisticPreviewDepthTexture(to size: CGSize) -> MTLTexture? {
+    private func updatePathTracerDepthTexture(to size: CGSize) -> MTLTexture? {
         guard size.width > 0, size.height > 0 else {
-            realisticPreviewDepthTexture = nil
+            pathTracerDepthTexture = nil
             return nil
         }
 
         let width = Int(size.width.rounded())
         let height = Int(size.height.rounded())
         guard width > 0, height > 0 else {
-            realisticPreviewDepthTexture = nil
+            pathTracerDepthTexture = nil
             return nil
         }
-        guard realisticPreviewDepthTexture?.width != width || realisticPreviewDepthTexture?.height != height else {
-            return realisticPreviewDepthTexture
+        guard pathTracerDepthTexture?.width != width || pathTracerDepthTexture?.height != height else {
+            return pathTracerDepthTexture
         }
 
         let descriptor = MTLTextureDescriptor.texture2DDescriptor(
@@ -404,8 +438,8 @@ public final class MetalRenderer: @MainActor Renderer {
         )
         descriptor.storageMode = .private
         descriptor.usage = [.renderTarget]
-        realisticPreviewDepthTexture = device.makeTexture(descriptor: descriptor)
-        return realisticPreviewDepthTexture
+        pathTracerDepthTexture = device.makeTexture(descriptor: descriptor)
+        return pathTracerDepthTexture
     }
 
     /// Allocates the single-sample depth target that the MSAA forward pass resolves into,
@@ -473,9 +507,10 @@ public final class MetalRenderer: @MainActor Renderer {
         return texture
     }
 
+    /// Clears cached GPU resources and resets transient render state.
     public func clearResourceCache() {
         resourceCache.clear()
-        realisticPreviewCoordinator.reset()
+        pathTracerCoordinator.reset()
         spatialUpscaler.reset()
         rasterPostProcessPass.reset()
         selectionWirePass.clearCache()
@@ -486,9 +521,9 @@ public final class MetalRenderer: @MainActor Renderer {
         stats.texturePruneCount = 0
         stats.transientRenderMemory = RendererTransientMemoryStats()
         stats.transientRenderMemoryByteCount = 0
-        stats.realisticPreviewWidth = 0
-        stats.realisticPreviewHeight = 0
-        stats.realisticPreviewSampleCount = 0
+        stats.pathTracerWidth = 0
+        stats.pathTracerHeight = 0
+        stats.pathTracerSampleCount = 0
     }
 
     private func finalizeFrameStats(
@@ -514,18 +549,18 @@ public final class MetalRenderer: @MainActor Renderer {
             frameStats.meshBufferMemoryByteCount = resourceCache.meshBufferMemoryByteCount
                 + selectionWirePass.memoryByteCount
             frameStats.textureResourceMemoryByteCount = resourceCache.textureResourceMemoryByteCount()
-            let realisticPreviewMemory = realisticPreviewCoordinator.transientMemory
+            let pathTracerMemory = pathTracerCoordinator.transientMemory
             let transientMemory = RendererTransientMemoryStats(
                 shadowByteCount: shadowPass.depthTexture?.allocatedSize ?? 0,
                 selectionByteCount: selectionOutlinePass.memoryByteCount,
-                cpuRealisticPreviewTextureByteCount: realisticPreviewCoordinator.cpuTextureMemoryByteCount,
-                realisticPreviewOutputTextureByteCount: realisticPreviewMemory.realisticPreviewOutputTextureByteCount,
-                realisticPreviewAttributeTextureByteCount: realisticPreviewMemory.realisticPreviewAttributeTextureByteCount,
-                realisticPreviewAccumulationTextureByteCount: realisticPreviewMemory.realisticPreviewAccumulationTextureByteCount,
-                realisticPreviewAccelerationBufferByteCount: realisticPreviewMemory.realisticPreviewAccelerationBufferByteCount,
-                realisticPreviewMetalRTAccelerationStructureByteCount: realisticPreviewCoordinator.metalRTAccelerationMemoryByteCount,
-                realisticPreviewLightBufferByteCount: realisticPreviewMemory.realisticPreviewLightBufferByteCount,
-                realisticPreviewFallbackTextureByteCount: realisticPreviewMemory.realisticPreviewFallbackTextureByteCount
+                cpuPathTracerTextureByteCount: pathTracerCoordinator.cpuTextureMemoryByteCount,
+                pathTracerOutputTextureByteCount: pathTracerMemory.pathTracerOutputTextureByteCount,
+                pathTracerAttributeTextureByteCount: pathTracerMemory.pathTracerAttributeTextureByteCount,
+                pathTracerAccumulationTextureByteCount: pathTracerMemory.pathTracerAccumulationTextureByteCount,
+                pathTracerAccelerationBufferByteCount: pathTracerMemory.pathTracerAccelerationBufferByteCount,
+                pathTracerMetalRTAccelerationStructureByteCount: pathTracerCoordinator.metalRTAccelerationMemoryByteCount,
+                pathTracerLightBufferByteCount: pathTracerMemory.pathTracerLightBufferByteCount,
+                pathTracerFallbackTextureByteCount: pathTracerMemory.pathTracerFallbackTextureByteCount
             )
             frameStats.transientRenderMemory = transientMemory
             frameStats.transientRenderMemoryByteCount = transientMemory.totalByteCount
@@ -606,6 +641,7 @@ public final class MetalRenderer: @MainActor Renderer {
             toneMappingMode: settings.toneMappingMode,
             fog: settings.fog,
             volumetric: settings.volumetric,
+            specularAntialiasing: settings.specularAntialiasing,
             shadowSettings: settings.shadowSettings,
             viewportGrid: settings.viewportGrid,
             isWireframeModeEnabled: settings.isWireframeModeEnabled
@@ -621,6 +657,7 @@ public final class MetalRenderer: @MainActor Renderer {
             volumetric: volumetric,
             colorGrading: colorGrading,
             ambientOcclusion: ambientOcclusion,
+            specularAntialiasing: specularAntialiasing,
             shadowSettings: shadowSettings,
             viewportGrid: viewportGrid,
             viewportOverlays: viewportOverlays,
@@ -639,14 +676,17 @@ public final class MetalRenderer: @MainActor Renderer {
         )
     }
 
+    /// Renders one synchronous live frame for `scene` using its active camera, if any.
     public func render(scene: Scene) {
         render(scene: scene, cameraOverride: nil)
     }
 
+    /// Renders one synchronous live frame for `scene` using an optional camera override.
     public func render(scene: Scene, cameraOverride: Node?) {
         renderFrame(scene: scene, cameraOverride: cameraOverride, allowsAsyncWorkerSubmission: false) {}
     }
 
+    /// Renders one live frame and calls `completion` after presentation work is queued.
     public func render(scene: Scene, cameraOverride: Node?, completion: @MainActor @escaping () -> Void) {
         renderFrame(scene: scene, cameraOverride: cameraOverride, allowsAsyncWorkerSubmission: true, completion: completion)
     }
@@ -712,7 +752,7 @@ public final class MetalRenderer: @MainActor Renderer {
         sceneRenderCollector.useSpatialIndex = useSpatialIndex
         // Only the realistic-preview path consumes `sceneItems`; the realtime raster path draws from
         // `renderItems`, so skip building the full pre-cull set otherwise (big per-frame ARC saving).
-        sceneRenderCollector.collectsSceneItems = renderMode == .realisticPreview
+        sceneRenderCollector.collectsSceneItems = renderMode == .pathTracer
         let submission = sceneRenderCollector.collect(scene: scene, camera: camera)
         frameStats.visitedNodeCount = submission.visitedNodeCount
         frameStats.culledMeshCount = submission.culledMeshCount
@@ -720,7 +760,7 @@ public final class MetalRenderer: @MainActor Renderer {
         frameStats.sceneTriangleCount = submission.sceneTriangleCount
         frameStats.lightCount = submission.lights.count
 
-        if renderMode == .realisticPreview {
+        if renderMode == .pathTracer {
             renderFirstHitPreview(submission: submission, camera: camera, stats: &frameStats)
             return
         }
@@ -1723,21 +1763,21 @@ public final class MetalRenderer: @MainActor Renderer {
         let drawableSize = view.drawableSize
         let requestedWidth = max(1, Int(drawableSize.width.rounded()))
         let requestedHeight = max(1, Int(drawableSize.height.rounded()))
-        stats.realisticPreviewRequestedUpscaler = realisticPreviewSettings.upscalerMode
-        stats.realisticPreviewAppliedUpscaler = .native
-        stats.realisticPreviewPresentationWidth = requestedWidth
-        stats.realisticPreviewPresentationHeight = requestedHeight
+        stats.pathTracerRequestedUpscaler = pathTracerSettings.upscalerMode
+        stats.pathTracerAppliedUpscaler = .native
+        stats.pathTracerPresentationWidth = requestedWidth
+        stats.pathTracerPresentationHeight = requestedHeight
         let snapshot = SceneRenderSnapshot(submission: submission, camera: camera, volumetric: volumetric)
-        let backend = realisticPreviewBackend
-        let metalRTAccelerationFrame = realisticPreviewCoordinator.prepareMetalRTAccelerationIfNeeded(
+        let backend = pathTracerBackend
+        let metalRTAccelerationFrame = pathTracerCoordinator.prepareMetalRTAccelerationIfNeeded(
             for: backend,
             snapshot: snapshot,
             commandBuffer: cmd,
             stats: &stats
         )
-        let gpuPreviewFrame: MetalRealisticPreviewFrame?
-        if backend == .metalRT, let metalRTAccelerationFrame {
-            gpuPreviewFrame = realisticPreviewCoordinator.renderMetalRTFrame(
+        let gpuPreviewFrame: MetalPathTracerFrame?
+        if backend == .hardware, let metalRTAccelerationFrame {
+            gpuPreviewFrame = pathTracerCoordinator.renderMetalRTFrame(
                 snapshot: snapshot,
                 requestedWidth: requestedWidth,
                 requestedHeight: requestedHeight,
@@ -1750,10 +1790,10 @@ public final class MetalRenderer: @MainActor Renderer {
                 stats: &stats
             )
             if gpuPreviewFrame != nil {
-                stats.realisticPreviewResolvedBackend = .metalRT
+                stats.pathTracerResolvedBackend = .hardware
             }
-        } else if realisticPreviewCoordinator.shouldUseGPU(for: backend) {
-            gpuPreviewFrame = realisticPreviewCoordinator.renderGPUFrame(
+        } else if pathTracerCoordinator.shouldUseGPU(for: backend) {
+            gpuPreviewFrame = pathTracerCoordinator.renderGPUFrame(
                 snapshot: snapshot,
                 requestedWidth: requestedWidth,
                 requestedHeight: requestedHeight,
@@ -1765,15 +1805,15 @@ public final class MetalRenderer: @MainActor Renderer {
                 stats: &stats
             )
             if gpuPreviewFrame != nil {
-                stats.realisticPreviewResolvedBackend = .gpuCompute
+                stats.pathTracerResolvedBackend = .compute
             }
         } else {
             gpuPreviewFrame = nil
         }
 
-        let cpuPreviewFrame: RealisticPreviewWorker.CompletedFrame?
-        if realisticPreviewCoordinator.shouldUseCPU(for: backend, gpuFrame: gpuPreviewFrame) {
-            cpuPreviewFrame = realisticPreviewCoordinator.requestCPUFrame(
+        let cpuPreviewFrame: PathTracerWorker.CompletedFrame?
+        if pathTracerCoordinator.shouldUseCPU(for: backend, gpuFrame: gpuPreviewFrame) {
+            cpuPreviewFrame = pathTracerCoordinator.requestCPUFrame(
                 snapshot: snapshot,
                 requestedWidth: requestedWidth,
                 requestedHeight: requestedHeight,
@@ -1793,15 +1833,15 @@ public final class MetalRenderer: @MainActor Renderer {
             sourceWidth = gpuPreviewFrame.width
             sourceHeight = gpuPreviewFrame.height
         } else if let cpuPreviewFrame,
-                  let cpuFrame = realisticPreviewCoordinator.displayFrame(for: cpuPreviewFrame, snapshot: snapshot) {
+                  let cpuFrame = pathTracerCoordinator.displayFrame(for: cpuPreviewFrame, snapshot: snapshot) {
             sourceTexture = cpuFrame.texture
             depthFrame = cpuFrame
             sourceWidth = cpuPreviewFrame.image.width
             sourceHeight = cpuPreviewFrame.image.height
-            stats.realisticPreviewWidth = cpuPreviewFrame.image.width
-            stats.realisticPreviewHeight = cpuPreviewFrame.image.height
-            stats.realisticPreviewSampleCount = cpuPreviewFrame.sampleCount
-            stats.realisticPreviewResolvedBackend = .cpuBVH
+            stats.pathTracerWidth = cpuPreviewFrame.image.width
+            stats.pathTracerHeight = cpuPreviewFrame.image.height
+            stats.pathTracerSampleCount = cpuPreviewFrame.sampleCount
+            stats.pathTracerResolvedBackend = .cpu
         } else {
             sourceTexture = nil
             sourceWidth = 1
@@ -1815,13 +1855,13 @@ public final class MetalRenderer: @MainActor Renderer {
                sourceHeight: sourceHeight,
                outputWidth: requestedWidth,
                outputHeight: requestedHeight,
-               mode: realisticPreviewSettings.upscalerMode,
+               mode: pathTracerSettings.upscalerMode,
                commandBuffer: cmd
         ) {
             sourceTexture = upscaledFrame.texture
             sourceWidth = upscaledFrame.width
             sourceHeight = upscaledFrame.height
-            stats.realisticPreviewAppliedUpscaler = realisticPreviewSettings.upscalerMode
+            stats.pathTracerAppliedUpscaler = pathTracerSettings.upscalerMode
         }
 
         let descriptor = MTLRenderPassDescriptor()
@@ -1851,9 +1891,9 @@ public final class MetalRenderer: @MainActor Renderer {
         }
         encoder.endEncoding()
 
-        let previewDepthTexture = updateRealisticPreviewDepthTexture(to: drawableSize)
+        let previewDepthTexture = updatePathTracerDepthTexture(to: drawableSize)
         if let previewDepthTexture {
-            encodeRealisticPreviewDepth(
+            encodePathTracerDepth(
                 frame: depthFrame,
                 depthTexture: previewDepthTexture,
                 commandBuffer: cmd
@@ -1963,8 +2003,8 @@ public final class MetalRenderer: @MainActor Renderer {
         cmd.commit()
     }
 
-    private func encodeRealisticPreviewDepth(
-        frame: MetalRealisticPreviewFrame?,
+    private func encodePathTracerDepth(
+        frame: MetalPathTracerFrame?,
         depthTexture: MTLTexture,
         commandBuffer: MTLCommandBuffer
     ) {
@@ -1976,21 +2016,22 @@ public final class MetalRenderer: @MainActor Renderer {
 
         guard let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: descriptor) else { return }
         if let frame,
-           let realisticPreviewDepthPipeline,
-           let realisticPreviewDepthWriteState {
-            encoder.setRenderPipelineState(realisticPreviewDepthPipeline)
-            encoder.setDepthStencilState(realisticPreviewDepthWriteState)
+           let pathTracerDepthPipeline,
+           let pathTracerDepthWriteState {
+            encoder.setRenderPipelineState(pathTracerDepthPipeline)
+            encoder.setDepthStencilState(pathTracerDepthWriteState)
             encoder.setFragmentTexture(frame.attributesTexture, index: 0)
             var uniforms = frame.uniforms
-            encoder.setFragmentBytes(&uniforms, length: MemoryLayout<GPURealisticPreviewUniforms>.stride, index: 0)
+            encoder.setFragmentBytes(&uniforms, length: MemoryLayout<GPUPathTracerUniforms>.stride, index: 0)
             encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
         }
         encoder.endEncoding()
     }
 
+    /// Renders a still image from `scene` using `cameraNode`.
     public func renderImage(scene: Scene, camera cameraNode: Node, size: CGSize, supersampleFactor: Int) -> RenderedImage? {
-        if renderMode == .realisticPreview {
-            return renderRealisticPreviewImage(
+        if renderMode == .pathTracer {
+            return renderPathTracerImage(
                 scene: scene,
                 camera: cameraNode,
                 size: size,
@@ -2129,7 +2170,7 @@ public final class MetalRenderer: @MainActor Renderer {
         }
     }
 
-    private func renderRealisticPreviewImage(
+    private func renderPathTracerImage(
         scene: Scene,
         camera cameraNode: Node,
         size: CGSize,
@@ -2158,13 +2199,13 @@ public final class MetalRenderer: @MainActor Renderer {
         if let library = try? loadCoreResourcesIfNeeded(),
            let gpuImage = MetalRealisticStillImageRenderer(device: device, queue: queue).renderImage(
                snapshot: snapshot,
-               backend: realisticPreviewBackend,
+               backend: pathTracerBackend,
                targetWidth: targetWidth,
                targetHeight: targetHeight,
                supersampleFactor: factor,
                exposure: exposure,
                toneMappingMode: toneMappingMode,
-               qualitySettings: realisticPreviewSettings,
+               qualitySettings: pathTracerSettings,
                library: library,
                resourceCache: resourceCache
            ) {

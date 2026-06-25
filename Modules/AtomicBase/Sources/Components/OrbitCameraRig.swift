@@ -20,14 +20,22 @@ public struct OrbitCameraRig: Sendable {
     public var yaw: Float
     /// Vertical orbit angle in radians (clamped to `minPitch...maxPitch`).
     public var pitch: Float
+    /// Minimum allowed camera distance from ``target``.
     public var minDistance: Float
+    /// Maximum allowed camera distance from ``target``.
     public var maxDistance: Float
+    /// Minimum allowed pitch in radians.
     public var minPitch: Float
+    /// Maximum allowed pitch in radians.
     public var maxPitch: Float
+    /// Pixels-to-radians scale used by ``orbit(mouseDelta:)``.
     public var orbitSensitivity: Float
+    /// Pixels-to-world scale used by ``pan(mouseDelta:mode:)``.
     public var panSensitivity: Float
+    /// Scroll-to-distance scale used by ``zoom(scrollDelta:)``.
     public var zoomSensitivity: Float
 
+    /// Creates an orbit rig from spherical orbit parameters.
     public init(
         target: Vector3 = .zero,
         distance: Float = 5,
@@ -55,6 +63,7 @@ public struct OrbitCameraRig: Sendable {
         sanitize()
     }
 
+    /// Creates an orbit rig from a camera position and target.
     public init(
         cameraPosition: Vector3,
         target: Vector3,
@@ -140,13 +149,20 @@ public struct OrbitCameraRig: Sendable {
 public struct OrbitCameraMotionSettings: Sendable, Equatable {
     /// When `false`, motion stops immediately on release (no glide).
     public var isEnabled: Bool
+    /// Exponential deceleration applied to orbit velocity.
     public var orbitDeceleration: Float
+    /// Exponential deceleration applied to pan velocity.
     public var panDeceleration: Float
+    /// Exponential deceleration applied to zoom easing.
     public var zoomDeceleration: Float
+    /// Orbit velocity threshold below which orbit momentum stops.
     public var minimumOrbitVelocity: Float
+    /// Pan velocity threshold below which pan momentum stops.
     public var minimumPanVelocity: Float
+    /// Zoom distance threshold below which zoom easing snaps to the target.
     public var minimumZoomVelocity: Float
 
+    /// Creates orbit camera motion settings.
     public init(
         isEnabled: Bool = true,
         orbitDeceleration: Float = 10,
@@ -165,7 +181,9 @@ public struct OrbitCameraMotionSettings: Sendable, Equatable {
         self.minimumZoomVelocity = minimumZoomVelocity
     }
 
+    /// Default inertial camera motion.
     public static let native = OrbitCameraMotionSettings()
+    /// Reduced-motion settings with all inertia disabled.
     public static let reduced = OrbitCameraMotionSettings(isEnabled: false)
 }
 
@@ -174,6 +192,7 @@ public struct OrbitCameraMotionSettings: Sendable, Equatable {
 /// ``motionSettings``, animates focus changes, and writes the result to the node's transform.
 @MainActor
 public final class OrbitCameraControllerComponent: Component {
+    /// Node this component is attached to.
     public weak var node: Node?
     /// The underlying orbit model this controller drives.
     public var rig: OrbitCameraRig
@@ -188,6 +207,7 @@ public final class OrbitCameraControllerComponent: Component {
     public var panRequiresRightMouse: Bool
     /// Allow Shift + left-drag as an alternate pan gesture.
     public var panCanUseShiftLeftMouse: Bool
+    /// Plane used by pointer-driven panning.
     public var panMode: OrbitCameraPanMode
     /// Default duration (seconds) for animated ``focus(on:animated:duration:)``.
     public var focusAnimationDuration: Float
@@ -197,6 +217,7 @@ public final class OrbitCameraControllerComponent: Component {
     private var zoomTargetDistance: Float?
     private var focusAnimation: OrbitCameraFocusAnimation?
 
+    /// Creates an orbit camera controller from an existing rig.
     public init(
         rig: OrbitCameraRig,
         motionSettings: OrbitCameraMotionSettings = .native,
@@ -217,6 +238,7 @@ public final class OrbitCameraControllerComponent: Component {
         self.focusAnimationDuration = focusAnimationDuration
     }
 
+    /// Creates an orbit camera controller from a camera position and target.
     public convenience init(
         cameraPosition: Vector3,
         target: Vector3,

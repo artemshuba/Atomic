@@ -1,72 +1,127 @@
 import Foundation
 
+/// Validation errors raised when decoding an Atomic material asset document.
 public enum AtomicMaterialAssetDocumentError: Error, Equatable, Sendable {
     case unsupportedVersion(Int)
     case unsupportedType(String)
     case invalidColorComponentCount(Int)
 }
 
+/// Codable representation of the `.amaterial` file format.
+///
+/// The document stores scalar material parameters and texture paths in a stable,
+/// host-editable format. Texture paths are relative to the material file's parent
+/// directory and are resolved by ``makeMaterialAsset(baseURL:)``.
 public struct AtomicMaterialAssetDocument: Codable, Equatable, Sendable {
+    /// Latest `.amaterial` schema version this loader can read and write.
     public static let currentVersion = 1
 
+    /// Schema version of this material document.
     public var version: Int
+    /// Material family identifier, currently `"basic"` or `"textured"`.
     public var type: String
+    /// Base color RGB components in the color space described by ``colorEncoding``.
     public var color: [Float]
+    /// Encoding used by ``color`` before conversion to linear rendering values.
     public var colorEncoding: ColorEncoding
+    /// Default roughness value when no roughness texture is bound.
     public var roughness: Float
+    /// Default metallic value when no metallic texture is bound.
     public var metallic: Float
+    /// Specular response multiplier.
     public var specularStrength: Float
+    /// Optional emissive RGB color in linear rendering space.
     public var emissionColor: [Float]?
+    /// Optional emissive intensity multiplier.
     public var emissionStrength: Float?
+    /// Optional clearcoat layer strength.
     public var clearcoat: Float?
+    /// Optional clearcoat roughness.
     public var clearcoatRoughness: Float?
+    /// Optional sheen layer strength.
     public var sheen: Float?
+    /// Optional sheen tint RGB value.
     public var sheenTint: [Float]?
+    /// Optional sheen roughness.
     public var sheenRoughness: Float?
+    /// Optional anisotropic specular strength.
     public var anisotropy: Float?
+    /// Optional anisotropy orientation in material tangent space.
     public var anisotropyRotation: Float?
+    /// Optional transmission amount for glass-like materials.
     public var transmission: Float?
+    /// Optional index of refraction.
     public var ior: Float?
+    /// Optional volume thickness used by transmission approximations.
     public var thickness: Float?
+    /// Optional RGB attenuation color for transmissive materials.
     public var attenuationColor: [Float]?
+    /// Optional attenuation distance; omitted values map to infinity.
     public var attenuationDistance: Float?
+    /// Optional subsurface scattering strength.
     public var subsurface: Float?
+    /// Optional subsurface scatter color.
     public var subsurfaceColor: [Float]?
+    /// Optional subsurface scatter radius.
     public var subsurfaceRadius: Float?
+    /// Whether the material should contribute emissive light/color.
     public var isEmissive: Bool
+    /// Whether renderer lighting should affect this material.
     public var lightingEnabled: Bool
+    /// Whether mesh vertex colors modulate the material base color.
     public var usesVertexColor: Bool
+    /// Face-culling mode used while rendering this material.
     public var cullMode: MaterialCullMode
     /// Texture references, stored as paths relative to this `.amaterial` file's directory
     /// (the same convention scenes use). Present only for `type == "textured"`.
     public var diffuseTexture: String?
+    /// Optional specular texture path relative to the material document.
     public var specularTexture: String?
+    /// Optional tangent-space normal texture path relative to the material document.
     public var normalTexture: String?
+    /// Optional roughness texture path relative to the material document.
     public var roughnessTexture: String?
+    /// Optional metallic texture path relative to the material document.
     public var metallicTexture: String?
+    /// Optional ambient occlusion texture path relative to the material document.
     public var ambientOcclusionTexture: String?
+    /// Optional packed occlusion/roughness/metallic texture path.
     public var occlusionRoughnessMetallicTexture: String?
+    /// Optional emissive texture path relative to the material document.
     public var emissionTexture: String?
+    /// Optional displacement/height texture path relative to the material document.
     public var displacementTexture: String?
+    /// Optional UV transform applied to all texture maps.
     public var uvTransform: TextureUVTransform?
+    /// Optional per-map scalar factors.
     public var textureFactors: TextureFactors?
 
+    /// Serializable UV transform used by `.amaterial` texture references.
     public struct TextureUVTransform: Codable, Equatable, Sendable {
+        /// Optional UV offset as `[u, v]`.
         public var offset: [Float]?
+        /// Optional UV scale as `[u, v]`.
         public var scale: [Float]?
 
+        /// Creates a serializable UV transform.
         public init(offset: [Float]? = nil, scale: [Float]? = nil) {
             self.offset = offset
             self.scale = scale
         }
     }
 
+    /// Serializable texture scalar factors used by `.amaterial`.
     public struct TextureFactors: Codable, Equatable, Sendable {
+        /// Multiplier applied to roughness texture samples.
         public var roughness: Float?
+        /// Multiplier applied to metallic texture samples.
         public var metallic: Float?
+        /// Multiplier applied to ambient occlusion texture samples.
         public var ambientOcclusionStrength: Float?
+        /// Scale applied to displacement/height texture samples.
         public var displacementScale: Float?
 
+        /// Creates serializable texture scalar factors.
         public init(
             roughness: Float? = nil,
             metallic: Float? = nil,
@@ -80,6 +135,7 @@ public struct AtomicMaterialAssetDocument: Codable, Equatable, Sendable {
         }
     }
 
+    /// Creates an Atomic material document.
     public init(
         version: Int = currentVersion,
         type: String = "basic",
@@ -162,6 +218,7 @@ public struct AtomicMaterialAssetDocument: Codable, Equatable, Sendable {
         self.textureFactors = textureFactors
     }
 
+    /// Creates a document from a runtime material, preserving supported Atomic material families.
     public init(material: any Material) {
         switch material {
         case let basic as BasicMaterial:
@@ -309,6 +366,7 @@ public struct AtomicMaterialAssetDocument: Codable, Equatable, Sendable {
         }
     }
 
+    /// Creates a runtime material from this document.
     public func makeMaterial(baseURL: URL? = nil) throws -> any Material {
         try makeMaterialAsset(baseURL: baseURL).makeMaterial()
     }
@@ -379,18 +437,23 @@ public struct AtomicMaterialAssetDocument: Codable, Equatable, Sendable {
     }
 }
 
+/// Errors produced by ``AtomicMaterialAssetLoader``.
 public enum AtomicMaterialAssetLoaderError: Error, Equatable, Sendable {
     case decodingFailed(URL)
     case invalidDocument(URL, AtomicMaterialAssetDocumentError)
 }
 
+/// Asset loader for Atomic `.amaterial` JSON documents.
 public final class AtomicMaterialAssetLoader: AssetLoader {
+    /// File extensions handled by this loader, without leading dots.
     public let supportedFileExtensions: Set<String>
 
+    /// Creates a material document loader.
     public init(supportedFileExtensions: Set<String> = ["amaterial"]) {
         self.supportedFileExtensions = supportedFileExtensions
     }
 
+    /// Loads a material asset from an `.amaterial` file.
     public func load(_ request: AssetLoadRequest, context: AssetLoadingContext) async throws -> LoadedAsset {
         do {
             let data = try Data(contentsOf: request.url)

@@ -36,7 +36,7 @@ let package = Package(
                 .process("Metal/EditorOverlays.metal"),
                 .process("Metal/Sky.metal"),
                 .process("Metal/Shadows.metal"),
-                .process("Metal/RealisticPreview.metal"),
+                .process("Metal/PathTracer.metal"),
                 .process("Metal/PostProcess.metal")
             ]
         ),

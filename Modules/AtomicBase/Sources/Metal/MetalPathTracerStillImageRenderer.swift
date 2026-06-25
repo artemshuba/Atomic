@@ -13,17 +13,17 @@ final class MetalRealisticStillImageRenderer {
 
     func renderImage(
         snapshot: SceneRenderSnapshot,
-        backend: RealisticPreviewBackendKind,
+        backend: RayTracingBackend,
         targetWidth: Int,
         targetHeight: Int,
         supersampleFactor: Int,
         exposure: Float,
         toneMappingMode: RendererToneMappingMode,
-        qualitySettings: RendererRealisticPreviewSettings,
+        qualitySettings: RendererPathTracerSettings,
         library: MTLLibrary,
         resourceCache: MetalResourceCache
     ) -> RenderedImage? {
-        guard backend == .gpuCompute || backend == .metalRT else {
+        guard backend == .compute || backend == .hardware else {
             return nil
         }
 
@@ -34,7 +34,7 @@ final class MetalRealisticStillImageRenderer {
             return nil
         }
 
-        let pass = MetalRealisticPreviewPass(
+        let pass = MetalPathTracerPass(
             device: device,
             maximumDimension: max(renderWidth, renderHeight),
             frameSlotCount: 1,
@@ -48,9 +48,9 @@ final class MetalRealisticStillImageRenderer {
         }
 
         var stats = RendererStats()
-        let frame: MetalRealisticPreviewFrame?
+        let frame: MetalPathTracerFrame?
         switch backend {
-        case .gpuCompute:
+        case .compute:
             frame = pass.render(
                 snapshot: snapshot,
                 requestedWidth: renderWidth,
@@ -62,7 +62,7 @@ final class MetalRealisticStillImageRenderer {
                 resourceCache: resourceCache,
                 stats: &stats
             )
-        case .metalRT:
+        case .hardware:
             let builder = MetalRTAccelerationStructureBuilder(device: device)
             guard let accelerationFrame = builder.makeFrame(snapshot: snapshot, commandBuffer: commandBuffer) else {
                 return nil
@@ -79,7 +79,7 @@ final class MetalRealisticStillImageRenderer {
                 accelerationFrame: accelerationFrame,
                 stats: &stats
             )
-        case .automatic, .cpuBVH:
+        case .automatic, .cpu:
             frame = nil
         }
 

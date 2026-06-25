@@ -18,11 +18,13 @@ public enum AtomicSceneAssetLoaderError: Error, Equatable, Sendable {
 /// referenced meshes/materials/textures through the registry and degrading gracefully on bad
 /// references (recording ``SceneAssetIssue``s rather than failing the whole load).
 public final class AtomicSceneAssetLoader: AssetLoader {
+    /// Lowercased scene document extensions accepted by this loader.
     public let supportedFileExtensions: Set<String>
     private let proceduralMeshes: ProceduralMeshGeneratorRegistry
 
     // `hscene` is the pre-rename extension; the format is identical, so load it too for
     // backward compatibility with projects authored before the .ascene rename.
+    /// Creates a JSON scene loader with optional extension and procedural mesh generator overrides.
     public init(
         supportedFileExtensions: Set<String> = ["ascene", "hscene"],
         proceduralMeshes: ProceduralMeshGeneratorRegistry = .builtIn()
@@ -31,6 +33,7 @@ public final class AtomicSceneAssetLoader: AssetLoader {
         self.proceduralMeshes = proceduralMeshes
     }
 
+    /// Loads one `.ascene`/`.hscene` document into immutable scene asset data.
     public func load(_ request: AssetLoadRequest, context: AssetLoadingContext) async throws -> LoadedAsset {
         let data = try Data(contentsOf: request.url)
         let file = try JSONDecoder().decode(SceneAssetFile.self, from: data)
@@ -92,12 +95,15 @@ public final class AtomicSceneAssetLoader: AssetLoader {
 /// ``Renderer``, or live scene graph state. Scene files that depend on external mesh/material assets
 /// should continue using ``AtomicSceneAssetLoader`` until those dependencies have value-first loaders.
 public final class AtomicSceneBuildProductLoader: SceneBuildProductLoader, @unchecked Sendable {
+    /// Lowercased scene document extensions accepted by this loader.
     public let supportedFileExtensions: Set<String>
 
+    /// Creates a value-first scene product loader.
     public init(supportedFileExtensions: Set<String> = ["ascene", "hscene"]) {
         self.supportedFileExtensions = supportedFileExtensions
     }
 
+    /// Loads one self-contained scene document into a background-safe scene-build product.
     public func loadSceneBuildProduct(
         _ request: SceneBuildProductLoadRequest,
         reporter: SceneBuildProgressReporter
