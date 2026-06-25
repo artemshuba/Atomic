@@ -67,6 +67,55 @@ final class MetalRTAccelerationStructureBuilderTests: XCTestCase {
         XCTAssertEqual(firstFrame.instanceCount, secondFrame.instanceCount)
     }
 
+    func testMovingObjectReusesCachedBLASRebuildingOnlyTheTopLevel() throws {
+        let device = try makeRaytracingDevice()
+        let builder = MetalRTAccelerationStructureBuilder(device: device)
+
+        let scene = Scene(environment: SceneEnvironment(background: .color(Vector3(0, 0, 0), colorEncoding: .linear)))
+        let cameraNode = scene.addCamera(position: Vector3(0, 0, 8), lookAt: Vector3(0, 0, 0), fov: 45, far: 20)
+        let camera = try XCTUnwrap(cameraNode.getComponent(CameraComponent.self))
+        scene.addMesh(
+            name: "Static",
+            mesh: Primitives.cube(size: 1),
+            material: BasicMaterial(color: Vector3(0.8, 0.8, 0.8), colorEncoding: .linear),
+            position: Vector3(-1, 0, 0)
+        )
+        let movingNode = scene.addMesh(
+            name: "Moving",
+            mesh: Primitives.cube(size: 1),
+            material: BasicMaterial(color: Vector3(0.2, 0.4, 0.6), colorEncoding: .linear),
+            position: Vector3(1, 0, 0)
+        )
+
+        let firstCommandBuffer = try makeCommandBuffer(device: device)
+        let firstFrame = try XCTUnwrap(builder.makeFrame(
+            snapshot: SceneRenderSnapshot.make(scene: scene, camera: camera),
+            commandBuffer: firstCommandBuffer
+        ))
+        firstCommandBuffer.commit()
+        firstCommandBuffer.waitUntilCompleted()
+        let blasBefore = firstFrame.bottomLevelAccelerationStructures.map(resourceIdentity)
+        let tlasBefore = resourceIdentity(firstFrame.topLevelAccelerationStructure)
+        XCTAssertEqual(blasBefore.count, 2)
+
+        // Move one object: its transform changes, but its mesh geometry (meshContentVersion) does not.
+        movingNode.position = Vector3(3, 0, 0)
+        let secondCommandBuffer = try makeCommandBuffer(device: device)
+        let secondResult = builder.makeFrameResult(
+            snapshot: SceneRenderSnapshot.make(scene: scene, camera: camera),
+            commandBuffer: secondCommandBuffer
+        )
+        let secondFrame = try XCTUnwrap(secondResult.frame)
+        secondCommandBuffer.commit()
+        secondCommandBuffer.waitUntilCompleted()
+
+        // A moved transform means the whole frame can't be reused — the (cheap) TLAS is rebuilt...
+        XCTAssertFalse(secondResult.didReuseCachedFrame)
+        XCTAssertNotEqual(tlasBefore, resourceIdentity(secondFrame.topLevelAccelerationStructure))
+        // ...but every BLAS is reused: moving an object never rebuilds bottom-level geometry.
+        XCTAssertEqual(secondFrame.bottomLevelAccelerationStructures.map(resourceIdentity), blasBefore)
+    }
+
     private func makeRaytracingDevice() throws -> MTLDevice {
         guard let device = MTLCreateSystemDefaultDevice() else {
             throw XCTSkip("Metal device unavailable")
