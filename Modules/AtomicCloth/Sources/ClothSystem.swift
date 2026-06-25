@@ -22,7 +22,8 @@ public final class ClothSystem: SceneSystem {
         // woken (e.g. by interaction). This removes the cloth's whole per-frame cost while it rests.
         if let cloth = node.getComponent(ClothComponent.self), !cloth.state.isAtRest {
             ClothSolver.step(&cloth.state, settings: cloth.settings, colliders: cloth.colliders, deltaTime: deltaTime)
-            node.getComponent(MeshComponent.self)?.mesh = cloth.renderMesh()
+            cloth.updateRenderMesh()
+            node.getComponent(MeshComponent.self)?.mesh = cloth.mesh
         }
         for child in node.children {
             step(node: child, deltaTime: deltaTime)

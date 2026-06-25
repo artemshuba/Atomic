@@ -18,6 +18,10 @@ public final class ClothComponent: Component {
     /// Triangle indices (constant). Emitted double-sided so the sheet is visible from both faces.
     private let indices: [UInt32]
 
+    /// Persistent render mesh with a stable id; ``updateRenderMesh()`` mutates its vertices in place so
+    /// the renderer re-uploads one GPU buffer instead of churning a new mesh every frame.
+    public private(set) var mesh: Mesh
+
     public init(
         state: ClothState,
         rows: Int,
@@ -33,6 +37,10 @@ public final class ClothComponent: Component {
         self.colliders = colliders
         self.color = color
         self.indices = ClothComponent.buildIndices(rows: rows, columns: columns)
+        self.mesh = Mesh(
+            vertices: ClothComponent.buildVertices(state: state, rows: rows, columns: columns, color: color),
+            indices: self.indices
+        )
     }
 
     /// Builds a rectangular cloth sheet. Particle positions are world-space, so the owning node should
@@ -70,35 +78,36 @@ public final class ClothComponent: Component {
         state.restFrameCounter = 0
     }
 
-    /// A render mesh for the current particle positions, with smooth per-particle normals. A fresh
-    /// mesh id forces the renderer to re-upload the changed vertices each frame.
-    public func renderMesh() -> Mesh {
-        var vertices: [Vertex] = []
-        vertices.reserveCapacity(state.positions.count)
-        for row in 0..<rows {
-            for column in 0..<columns {
-                let position = state.positions[index(row, column)]
-                vertices.append(Vertex(position: position, color: color, normal: normal(row: row, column: column)))
-            }
-        }
-        return Mesh(vertices: vertices, indices: indices)
+    /// Rebuilds the persistent render mesh's vertices in place. Keeping a stable ``Mesh/id`` and only
+    /// bumping ``Mesh/contentVersion`` lets the renderer re-upload the *same* GPU buffer each frame
+    /// instead of allocating and freeing a brand-new one (which dominated the per-frame cost), without
+    /// changing topology.
+    public func updateRenderMesh() {
+        mesh.vertices = ClothComponent.buildVertices(state: state, rows: rows, columns: columns, color: color)
     }
 
     // MARK: - Private
 
-    private func index(_ row: Int, _ column: Int) -> Int { row * columns + column }
-
-    /// Central-difference surface normal at a grid particle (one-sided at the edges).
-    private func normal(row: Int, column: Int) -> Vector3 {
-        let left = state.positions[index(row, max(0, column - 1))]
-        let right = state.positions[index(row, min(columns - 1, column + 1))]
-        let up = state.positions[index(max(0, row - 1), column)]
-        let down = state.positions[index(min(rows - 1, row + 1), column)]
-        let tangentU = right - left
-        let tangentV = down - up
-        let normal = Vector3.cross(tangentV, tangentU)
-        let length = normal.length()
-        return length > 1e-6 ? normal / length : Vector3(0, 0, 1)
+    /// Builds per-particle vertices (position + central-difference smooth normal) for `state`.
+    private static func buildVertices(state: ClothState, rows: Int, columns: Int, color: Vector3) -> [Vertex] {
+        func index(_ row: Int, _ column: Int) -> Int { row * columns + column }
+        func normal(_ row: Int, _ column: Int) -> Vector3 {
+            let left = state.positions[index(row, max(0, column - 1))]
+            let right = state.positions[index(row, min(columns - 1, column + 1))]
+            let up = state.positions[index(max(0, row - 1), column)]
+            let down = state.positions[index(min(rows - 1, row + 1), column)]
+            let n = Vector3.cross(down - up, right - left)
+            let length = n.length()
+            return length > 1e-6 ? n / length : Vector3(0, 0, 1)
+        }
+        var vertices: [Vertex] = []
+        vertices.reserveCapacity(state.positions.count)
+        for row in 0..<rows {
+            for column in 0..<columns {
+                vertices.append(Vertex(position: state.positions[index(row, column)], color: color, normal: normal(row, column)))
+            }
+        }
+        return vertices
     }
 
     private static func buildIndices(rows: Int, columns: Int) -> [UInt32] {

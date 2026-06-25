@@ -20,18 +20,19 @@ final class ClothSystemTests: XCTestCase {
             colliders: [],
             isPinned: { _, _ in false }  // unpinned: the whole sheet falls, so motion is unambiguous
         )
-        let node = scene.addMesh(name: "Cloth", mesh: cloth.renderMesh(), material: BasicMaterial(color: cloth.color))
+        let node = scene.addMesh(name: "Cloth", mesh: cloth.mesh, material: BasicMaterial(color: cloth.color))
         node.addComponent(cloth)
 
-        let meshIDBefore = node.getComponent(MeshComponent.self)?.mesh.id
+        let versionBefore = node.getComponent(MeshComponent.self)?.mesh.contentVersion
         let minYBefore = cloth.state.positions.map(\.y).min() ?? 0
 
         for _ in 0..<30 { scene.update(1.0 / 60.0) }
 
-        let meshIDAfter = node.getComponent(MeshComponent.self)?.mesh.id
+        let versionAfter = node.getComponent(MeshComponent.self)?.mesh.contentVersion
         let minYAfter = cloth.state.positions.map(\.y).min() ?? 0
 
         XCTAssertLessThan(minYAfter, minYBefore - 0.05, "ClothSystem should advance the cloth via scene.update")
-        XCTAssertNotEqual(meshIDBefore, meshIDAfter, "ClothSystem should rebuild the MeshComponent mesh each step")
+        XCTAssertNotEqual(versionBefore, versionAfter, "ClothSystem should update the mesh in place (bumping contentVersion) each step")
+        XCTAssertEqual(node.getComponent(MeshComponent.self)?.mesh.id, cloth.mesh.id, "the render mesh id stays stable (no per-frame churn)")
     }
 }

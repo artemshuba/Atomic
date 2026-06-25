@@ -68,7 +68,7 @@ public enum ClothSandboxSceneBuilder {
 
         let clothNode = scene.addMesh(
             name: "Cloth",
-            mesh: cloth.renderMesh(),
+            mesh: cloth.mesh,
             material: BasicMaterial(color: cloth.color, roughness: 0.8),
             castsShadows: true
         )
