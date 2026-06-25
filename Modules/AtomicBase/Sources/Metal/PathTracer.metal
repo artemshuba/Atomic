@@ -1685,8 +1685,9 @@ fragment PathTracerDepthFragmentOut f_path_tracer_depth(
         return out;
     }
 
-    uint sampleIndex = uniforms.accumulation.x;
-    float2 pixel = sourcePixel + 0.5 + preview_pixel_jitter(sampleIndex);
+    // Reconstruct from the un-jittered pixel centre: per-sample jitter here makes the synthetic depth
+    // wobble every frame, which z-fights (flickers) against editor chrome like the ground grid.
+    float2 pixel = sourcePixel + 0.5;
     float2 ndc = float2(pixel.x / uniforms.viewport.x, pixel.y / uniforms.viewport.y) * 2.0 - 1.0;
     ndc.y = -ndc.y;
     float viewX = (ndc.x + uniforms.principalPointAndCounts.x) * uniforms.viewport.z * uniforms.viewport.w;
@@ -1702,7 +1703,12 @@ fragment PathTracerDepthFragmentOut f_path_tracer_depth(
         out.depth = 1.0;
         return out;
     }
-    out.depth = saturate(clipPosition.z / clipPosition.w);
+    // Bias geometry slightly toward the camera so it reliably occludes editor chrome that is coplanar
+    // with it — chiefly the ground grid at y=0 sharing a floor plane. The synthetic depth is
+    // reconstructed from the path tracer's hit distance and does not exactly match the grid's
+    // rasterized depth, so without this margin the grid z-fights through the floor. Tunable.
+    constexpr float pathTracerDepthOcclusionBias = 0.0008;
+    out.depth = saturate(clipPosition.z / clipPosition.w - pathTracerDepthOcclusionBias);
     return out;
 }
 
