@@ -25,17 +25,23 @@ final class MetalRTAccelerationStructureBuilder {
     private struct GeometryBuffers {
         var vertexBuffer: MTLBuffer
         var indexBuffer: MTLBuffer?
-        var geometryIndex: Int
-        var primitiveStart: Int
         var triangleCount: Int
         var memoryByteCount: Int
-        // World placement of this instance. BLAS vertices are now stored in LOCAL space (so the
-        // structure is transform-independent and cacheable); the transform rides on the TLAS instance.
-        var worldMatrix: Matrix4x4
+    }
+
+    /// A bottom-level structure cached by mesh identity, keyed on `meshContentVersion`. A moving object
+    /// (transform changes, geometry unchanged) reuses it — only the cheap TLAS rebuilds; a deforming or
+    /// animated mesh (version bump) rebuilds its small BLAS. Retains the local-space buffers that back it.
+    private struct CachedBLAS {
+        var version: UInt64
+        var structure: any MTLAccelerationStructure
+        var vertexBuffer: MTLBuffer
+        var indexBuffer: MTLBuffer?
+        var triangleCount: Int
+        var memoryByteCount: Int
     }
 
     private struct RetainedFrameResources {
-        var geometryBuffers: [GeometryBuffers]
         var instanceBuffer: MTLBuffer
         var instancePrimitiveOffsetBuffer: MTLBuffer
         var scratchBuffers: [MTLBuffer]
@@ -45,6 +51,8 @@ final class MetalRTAccelerationStructureBuilder {
     private var cachedGeometryKey: PathTracerGeometryKey?
     private var cachedFrame: MetalRTAccelerationStructureFrame?
     private var retainedResources: RetainedFrameResources?
+    /// Static-BLAS cache keyed by mesh id; persists across frames so a static world is built once.
+    private var blasCache: [UUID: CachedBLAS] = [:]
 
     init(device: MTLDevice) {
         self.device = device
@@ -62,6 +70,7 @@ final class MetalRTAccelerationStructureBuilder {
         cachedGeometryKey = nil
         cachedFrame = nil
         retainedResources = nil
+        blasCache.removeAll()
     }
 
     func makeFrame(
@@ -98,34 +107,76 @@ final class MetalRTAccelerationStructureBuilder {
             return result(frame: cachedFrame, didReuseCachedFrame: true)
         }
 
-        let geometryBuffers = makeGeometryBuffers(from: snapshot)
-        guard !geometryBuffers.isEmpty,
-              let encoder = commandBuffer.makeAccelerationStructureCommandEncoder() else {
+        guard let encoder = commandBuffer.makeAccelerationStructureCommandEncoder() else {
             reset()
             return result(frame: nil)
         }
 
         var scratchBuffers: [MTLBuffer] = []
         var bottomLevelAccelerationStructures: [any MTLAccelerationStructure] = []
+        var instanceWorldMatrices: [Matrix4x4] = []
+        var instancePrimitiveOffsets: [UInt32] = []
+        var instanceGeometryIndices: [Int] = []
+        var newBLASCache: [UUID: CachedBLAS] = [:]
         var primitiveCount = 0
         var memoryByteCount = 0
-        for buffers in geometryBuffers {
-            guard let bottomLevel = encodeBottomLevelAccelerationStructure(
-                geometryBuffers: buffers,
-                encoder: encoder,
-                scratchBuffers: &scratchBuffers
-            ) else {
-                encoder.endEncoding()
-                reset()
-                return result(frame: nil)
+        var primitiveStart = 0
+
+        // One BLAS per mesh, cached by (meshID, meshContentVersion). The transform is NOT part of the
+        // key — it lives on the TLAS instance — so a moving object reuses its BLAS and only the TLAS is
+        // rebuilt. The per-frame primitive offsets are recomputed here so they always match the host's
+        // attribute buffer layout regardless of which BLASes were reused.
+        for (geometryIndex, item) in snapshot.items.enumerated() {
+            guard item.triangleCount > 0 else { continue }
+
+            let blas: any MTLAccelerationStructure
+            let blasMemory: Int
+            let triangleCount: Int
+            if let cached = blasCache[item.meshID], cached.version == item.meshContentVersion {
+                blas = cached.structure
+                blasMemory = cached.structure.allocatedSize + cached.memoryByteCount
+                triangleCount = cached.triangleCount
+                newBLASCache[item.meshID] = cached
+            } else {
+                guard let buffers = makeGeometryBuffers(from: item) else { continue }
+                guard let built = encodeBottomLevelAccelerationStructure(
+                    geometryBuffers: buffers,
+                    encoder: encoder,
+                    scratchBuffers: &scratchBuffers
+                ) else {
+                    encoder.endEncoding()
+                    reset()
+                    return result(frame: nil)
+                }
+                blas = built
+                blasMemory = built.allocatedSize + buffers.memoryByteCount
+                triangleCount = buffers.triangleCount
+                newBLASCache[item.meshID] = CachedBLAS(
+                    version: item.meshContentVersion,
+                    structure: built,
+                    vertexBuffer: buffers.vertexBuffer,
+                    indexBuffer: buffers.indexBuffer,
+                    triangleCount: buffers.triangleCount,
+                    memoryByteCount: buffers.memoryByteCount
+                )
             }
-            bottomLevelAccelerationStructures.append(bottomLevel)
-            primitiveCount += buffers.triangleCount
-            memoryByteCount += bottomLevel.allocatedSize + buffers.memoryByteCount
+
+            bottomLevelAccelerationStructures.append(blas)
+            instanceWorldMatrices.append(item.worldMatrix)
+            instancePrimitiveOffsets.append(UInt32(clamping: primitiveStart))
+            instanceGeometryIndices.append(geometryIndex)
+            primitiveCount += triangleCount
+            memoryByteCount += blasMemory
+            primitiveStart += triangleCount
         }
 
-        let instancePrimitiveOffsets = geometryBuffers.map { UInt32(clamping: $0.primitiveStart) }
-        guard let instanceBuffer = makeInstanceBuffer(geometryBuffers: geometryBuffers),
+        guard !bottomLevelAccelerationStructures.isEmpty else {
+            encoder.endEncoding()
+            reset()
+            return result(frame: nil)
+        }
+
+        guard let instanceBuffer = makeInstanceBuffer(worldMatrices: instanceWorldMatrices),
               let instancePrimitiveOffsetBuffer = makeBuffer(from: instancePrimitiveOffsets),
               let topLevel = encodeTopLevelAccelerationStructure(
                 bottomLevelAccelerationStructures: bottomLevelAccelerationStructures,
@@ -148,15 +199,15 @@ final class MetalRTAccelerationStructureBuilder {
             topLevelAccelerationStructure: topLevel,
             bottomLevelAccelerationStructures: bottomLevelAccelerationStructures,
             instancePrimitiveOffsetBuffer: instancePrimitiveOffsetBuffer,
-            instanceGeometryIndices: geometryBuffers.map(\.geometryIndex),
+            instanceGeometryIndices: instanceGeometryIndices,
             primitiveCount: primitiveCount,
             instanceCount: bottomLevelAccelerationStructures.count,
             memoryByteCount: memoryByteCount
         )
+        blasCache = newBLASCache
         cachedGeometryKey = geometryKey
         cachedFrame = frame
         retainedResources = RetainedFrameResources(
-            geometryBuffers: geometryBuffers,
             instanceBuffer: instanceBuffer,
             instancePrimitiveOffsetBuffer: instancePrimitiveOffsetBuffer,
             scratchBuffers: scratchBuffers
@@ -164,29 +215,7 @@ final class MetalRTAccelerationStructureBuilder {
         return result(frame: frame)
     }
 
-    private func makeGeometryBuffers(from snapshot: SceneRenderSnapshot) -> [GeometryBuffers] {
-        var primitiveStart = 0
-        var buffers: [GeometryBuffers] = []
-        buffers.reserveCapacity(snapshot.items.count)
-        for (geometryIndex, item) in snapshot.items.enumerated() {
-            guard let geometryBuffers = makeGeometryBuffers(
-                from: item,
-                geometryIndex: geometryIndex,
-                primitiveStart: primitiveStart
-            ) else {
-                continue
-            }
-            buffers.append(geometryBuffers)
-            primitiveStart += geometryBuffers.triangleCount
-        }
-        return buffers
-    }
-
-    private func makeGeometryBuffers(
-        from item: RenderGeometrySnapshot,
-        geometryIndex: Int,
-        primitiveStart: Int
-    ) -> GeometryBuffers? {
+    private func makeGeometryBuffers(from item: RenderGeometrySnapshot) -> GeometryBuffers? {
         let triangleCount = item.triangleCount
         guard triangleCount > 0 else { return nil }
 
@@ -210,11 +239,8 @@ final class MetalRTAccelerationStructureBuilder {
         return GeometryBuffers(
             vertexBuffer: vertexBuffer,
             indexBuffer: indexBuffer,
-            geometryIndex: geometryIndex,
-            primitiveStart: primitiveStart,
             triangleCount: triangleCount,
-            memoryByteCount: vertexBuffer.length + (indexBuffer?.length ?? 0),
-            worldMatrix: item.worldMatrix
+            memoryByteCount: vertexBuffer.length + (indexBuffer?.length ?? 0)
         )
     }
 
@@ -276,12 +302,12 @@ final class MetalRTAccelerationStructureBuilder {
         return accelerationStructure
     }
 
-    private func makeInstanceBuffer(geometryBuffers: [GeometryBuffers]) -> MTLBuffer? {
+    private func makeInstanceBuffer(worldMatrices: [Matrix4x4]) -> MTLBuffer? {
         var instances: [MTLAccelerationStructureInstanceDescriptor] = []
-        instances.reserveCapacity(geometryBuffers.count)
-        for (index, buffers) in geometryBuffers.enumerated() {
+        instances.reserveCapacity(worldMatrices.count)
+        for (index, worldMatrix) in worldMatrices.enumerated() {
             var descriptor = MTLAccelerationStructureInstanceDescriptor()
-            descriptor.transformationMatrix = packedTransform(buffers.worldMatrix)
+            descriptor.transformationMatrix = packedTransform(worldMatrix)
             descriptor.options = [.opaque]
             descriptor.mask = 0xFF
             descriptor.intersectionFunctionTableOffset = 0
