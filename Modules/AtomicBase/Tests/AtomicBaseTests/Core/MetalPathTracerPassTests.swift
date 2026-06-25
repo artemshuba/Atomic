@@ -528,6 +528,44 @@ final class MetalPathTracerPassTests: XCTestCase {
     }
 
     @MainActor
+    func testGPUPreviewSmoothMetalFurnaceConservesEnergy() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            throw XCTSkip("Metal device unavailable")
+        }
+        let library = try makeAtomicBaseLibrary(device: device)
+
+        // White-furnace test: a smooth white metal under a uniform environment must reflect that
+        // radiance back with neither energy gain nor gross loss (F = 1 for a white metal, and
+        // G2/G1 -> 1 at low roughness). Validates the P1 GGX VNDF specular weight F*G2/G1 — a bad
+        // weight would amplify the uniform field (energy gain) or darken it (energy loss).
+        let furnace: Float = 0.6
+        let scene = Scene(environment: SceneEnvironment(
+            background: .color(Vector3(furnace, furnace, furnace), colorEncoding: .linear),
+            ambientLight: .zero
+        ))
+        let cameraNode = scene.addCamera(position: Vector3(0, 3, 4), lookAt: .zero, fov: 45, far: 20)
+        let camera = try XCTUnwrap(cameraNode.getComponent(CameraComponent.self))
+        let metal = BasicMaterial(color: Vector3(1, 1, 1), colorEncoding: .linear)
+        metal.metallic = 1
+        metal.roughness = 0.04
+        scene.addMesh(name: "Metal", mesh: Primitives.plane(width: 8, depth: 8), material: metal)
+        let snapshot = SceneRenderSnapshot.make(scene: scene, camera: camera)
+
+        let pixels = try renderPreviewPixels(
+            backend: .compute,
+            snapshot: snapshot,
+            width: 16,
+            height: 16,
+            device: device,
+            library: library
+        )
+
+        let center = pixels[8 + 8 * 16]
+        XCTAssertLessThan(center.x, furnace * 1.08, "smooth white metal must not amplify the furnace radiance (energy gain)")
+        XCTAssertGreaterThan(center.x, furnace * 0.75, "smooth white metal must reflect ~all of the furnace radiance (no gross energy loss)")
+    }
+
+    @MainActor
     func testMaterialScalarChangesReusePathTracerTextureAtlas() throws {
         guard let device = MTLCreateSystemDefaultDevice() else {
             throw XCTSkip("Metal device unavailable")
