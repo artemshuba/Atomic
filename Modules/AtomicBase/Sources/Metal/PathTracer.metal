@@ -51,6 +51,15 @@ struct PathTracerLight {
     float4 volumetricData;
 };
 
+// One emissive triangle for next-event estimation (P2). World-space and self-contained so it is
+// independent of acceleration-structure triangle ordering (shared by both PT backends).
+struct PathTracerEmissiveLight {
+    float4 v0;              // xyz: world-space triangle vertex 0
+    float4 v1;              // xyz: world-space triangle vertex 1
+    float4 v2;              // xyz: world-space triangle vertex 2
+    float4 emissionAndArea; // rgb: emitted radiance (colour * strength), w: triangle area
+};
+
 struct PathTracerTextureRegion {
     float4 originAndScale;
     float4 texelSizeAndFlags;

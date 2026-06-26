@@ -656,6 +656,49 @@ final class MetalPathTracerPass {
         return triangles
     }
 
+    /// Collects the scene's emissive triangles (world-space) into a light list for path-tracer NEE.
+    /// Self-contained (positions + radiance + area), so it is independent of acceleration-structure
+    /// triangle ordering and works for both the compute and hardware backends.
+    static func packEmissiveLights(from snapshot: SceneRenderSnapshot) -> [GPUPathTracerEmissiveLight] {
+        var lights: [GPUPathTracerEmissiveLight] = []
+        for item in snapshot.items {
+            let emission = emissionColorAndStrength(for: item.material)
+            let radiance = SIMD3<Float>(emission.x, emission.y, emission.z) * emission.w
+            guard max(radiance.x, max(radiance.y, radiance.z)) > 1e-4 else { continue }
+            let vertices = item.vertices
+            guard vertices.count >= 3 else { continue }
+
+            func emit(_ i0: Int, _ i1: Int, _ i2: Int) {
+                guard vertices.indices.contains(i0),
+                      vertices.indices.contains(i1),
+                      vertices.indices.contains(i2) else { return }
+                let p0 = transform(vertices[i0].position, by: item.worldMatrix)
+                let p1 = transform(vertices[i1].position, by: item.worldMatrix)
+                let p2 = transform(vertices[i2].position, by: item.worldMatrix)
+                let area: Float = 0.5 * Vector3.cross(p1 - p0, p2 - p0).length()
+                guard area > 1e-9 else { return }
+                lights.append(GPUPathTracerEmissiveLight(
+                    v0: SIMD4<Float>(p0.x, p0.y, p0.z, 0),
+                    v1: SIMD4<Float>(p1.x, p1.y, p1.z, 0),
+                    v2: SIMD4<Float>(p2.x, p2.y, p2.z, 0),
+                    emissionAndArea: SIMD4<Float>(radiance.x, radiance.y, radiance.z, area)
+                ))
+            }
+
+            if item.indices.isEmpty {
+                var v = 0
+                while v + 2 < vertices.count { emit(v, v + 1, v + 2); v += 3 }
+            } else {
+                var i = 0
+                while i + 2 < item.indices.count {
+                    emit(Int(item.indices[i]), Int(item.indices[i + 1]), Int(item.indices[i + 2]))
+                    i += 3
+                }
+            }
+        }
+        return lights
+    }
+
     private static func appendTriangles(from item: RenderGeometrySnapshot, to triangles: inout [GPUPathTracerTriangle]) {
         let vertices = item.vertices
         guard vertices.count >= 3 else { return }
