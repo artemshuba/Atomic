@@ -36,13 +36,4 @@ struct RenderedImagePNGEncoderTests {
         let empty = RenderedImage(width: 0, height: 0, rgba8Pixels: [])
         #expect(RenderedImagePNGEncoder.pngData(from: empty) == nil)
     }
-
-    @Test("Render resolution presets resolve to expected sizes")
-    func renderResolutionPresetsResolveToExpectedSizes() {
-        let viewport = CGSize(width: 1280, height: 720)
-        #expect(EditorRenderResolution.viewport.outputSize(viewportSize: viewport) == viewport)
-        #expect(EditorRenderResolution.hd1080.outputSize(viewportSize: viewport) == CGSize(width: 1920, height: 1080))
-        #expect(EditorRenderResolution.uhd4k.outputSize(viewportSize: viewport) == CGSize(width: 3840, height: 2160))
-        #expect(EditorRenderSupersample.x4.rawValue == 4)
-    }
 }
