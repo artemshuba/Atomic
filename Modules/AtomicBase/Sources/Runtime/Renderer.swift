@@ -436,6 +436,10 @@ public enum RendererQualityPreset: String, CaseIterable, Sendable, Equatable {
     case performance
     case balanced
     case quality
+    /// Performance-tier shadows/budget plus MetalFX spatial upscaling of the realistic preview
+    /// (`upscalerMode = .spatial`): the path tracer renders below native and MetalFX upscales to the
+    /// drawable. An orthogonal "render low, upscale" mode, not a higher quality tier.
+    case upscaled
 
     /// The concrete settings for this preset.
     public var settings: RendererQualitySettings {
@@ -479,6 +483,24 @@ public enum RendererQualityPreset: String, CaseIterable, Sendable, Equatable {
                 pathTracerSettings: RendererPathTracerSettings(
                     denoiseStrength: 0.55,
                     materialTextureBindingLimit: RendererPathTracerSettings.maximumMaterialTextureBindings
+                )
+            )
+        case .upscaled:
+            return RendererQualitySettings(
+                shadowSettings: RendererShadowSettings(
+                    isEnabled: true,
+                    mapSize: 1024,
+                    bias: 0.003,
+                    slopeBias: 0.0025,
+                    strength: 0.85,
+                    softness: 3,
+                    cascadeCount: 2,
+                    spotShadowMapSize: 512
+                ),
+                pathTracerSettings: RendererPathTracerSettings(
+                    denoiseStrength: 1,
+                    materialTextureBindingLimit: 32,
+                    upscalerMode: .spatial
                 )
             )
         }

@@ -166,6 +166,15 @@ final class RendererStatsTests: XCTestCase {
         )
     }
 
+    func testMetalFXUpscaledPresetEnablesSpatialUpscaling() {
+        // The "MetalFX Upscaled" preset is the one tier that turns the realistic-preview upscaler on,
+        // so picking it in the UI engages MetalFX spatial. The other tiers stay at native.
+        XCTAssertEqual(RendererQualityPreset.upscaled.settings.pathTracerSettings.upscalerMode, .spatial)
+        XCTAssertEqual(RendererQualityPreset.performance.settings.pathTracerSettings.upscalerMode, .native)
+        XCTAssertEqual(RendererQualityPreset.balanced.settings.pathTracerSettings.upscalerMode, .native)
+        XCTAssertEqual(RendererQualityPreset.quality.settings.pathTracerSettings.upscalerMode, .native)
+    }
+
     func testPathTracerSettingsSanitizeValues() {
         let low = RendererPathTracerSettings(
             denoiseStrength: -1,
