@@ -1405,9 +1405,13 @@ static float3 pt_trace_path(float3 origin,
                 : normalize(material.normal);
         }
 
-        // Emissive or unlit surfaces act as light sources / backdrops; terminate the path here.
+        // Emissive or unlit surfaces act as light sources / backdrops; terminate the path here. Emissive
+        // surfaces are also sampled by NEE (P2), so a hit reached via a diffuse continuation is suppressed
+        // to avoid double counting (matches the additive-emission path below). Non-emissive unlit backdrops
+        // are not in the NEE list, so they are never suppressed; the camera ray (bounce 0) always counts.
         if (isEmissive || !lightingEnabled) {
-            radiance += throughput * preview_unlit_surface_radiance(
+            float emissiveMisWeight = (isEmissive && prevBounceWasDiffuse) ? 0.0 : 1.0;
+            radiance += throughput * emissiveMisWeight * preview_unlit_surface_radiance(
                 hit, materialTextureAtlas, materialTextureRegions, materialTextureRegionCount, materialSampler);
             break;
         }
