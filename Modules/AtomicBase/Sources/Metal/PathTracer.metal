@@ -1372,6 +1372,7 @@ static float3 pt_trace_path(float3 origin,
                             float3 direction,
                             thread const Scene& scene,
                             constant PathTracerLight* lights,
+                            constant PathTracerEmissiveLight* emissiveLights,
                             constant PathTracerUniforms& uniforms,
                             texture2d<float> materialTextureAtlas,
                             constant PathTracerTextureRegion* materialTextureRegions,
@@ -1383,6 +1384,7 @@ static float3 pt_trace_path(float3 origin,
                             thread float& outPrimaryDistance) {
     float3 throughput = float3(1.0);
     float3 radiance = float3(0.0);
+    bool prevBounceWasDiffuse = false; // lobe-split MIS: was the previous continuation the diffuse lobe?
     float3 rayOrigin = origin;
     float3 rayDir = normalize(direction);
     outPrimaryNormal = float3(0.0);
@@ -1430,7 +1432,10 @@ static float3 pt_trace_path(float3 origin,
         // Surface self-emission, then analytic direct lighting (with shadow rays). The transmissive
         // fraction passes through instead of reflecting, so scale reflected direct light by
         // (1 - transmission); the transmitted radiance arrives via the continuation ray below.
-        radiance += throughput * material.emission;
+        // Emission reached via a diffuse continuation is suppressed — NEE below already sampled it
+        // explicitly (lobe-split MIS, avoids double counting). The camera ray (bounce 0) and specular
+        // continuations keep their emission.
+        radiance += throughput * material.emission * (prevBounceWasDiffuse ? 0.0 : 1.0);
         radiance += throughput * (1.0 - transmission) * preview_direct_lighting(
             hit,
             material.baseColor, material.roughness, material.metallic, material.specularStrength,
@@ -1448,6 +1453,36 @@ static float3 pt_trace_path(float3 origin,
         // Diffuse albedo only — metals reflect ambient specularly, not diffusely.
         radiance += throughput * material.baseColor * (1.0 - material.metallic)
             * uniforms.ambient.rgb * material.ambientOcclusion;
+
+        // Next-event estimation (P2): explicitly sample the emissive geometry for the diffuse lobe, so
+        // diffuse surfaces lit by small emitters converge without waiting for a continuation ray to hit
+        // them. Specular emissive reflections stay with the continuation ray; the diffuse continuation's
+        // emission is suppressed above to avoid double counting (lobe-split MIS).
+        uint emissiveCount = uniforms.accumulation.w;
+        if (emissiveCount > 0u) {
+            uint li = min(uint(preview_hash_unit(vertexSeed * 2246822539u + 31u) * float(emissiveCount)),
+                          emissiveCount - 1u);
+            PathTracerEmissiveLight light = emissiveLights[li];
+            float2 bu = preview_hash2(vertexSeed * 2654435789u + 37u);
+            float su = sqrt(bu.x);
+            float b1 = bu.y * su;
+            float3 lightPoint = light.v0.xyz * (1.0 - su) + light.v1.xyz * b1 + light.v2.xyz * (su - b1);
+            float3 toLight = lightPoint - hit.position;
+            float dist2 = max(dot(toLight, toLight), 1e-8);
+            float dist = sqrt(dist2);
+            float3 wi = toLight / dist;
+            float cosSurface = dot(normal, wi);
+            float3 lightNormal = normalize(cross(light.v1.xyz - light.v0.xyz, light.v2.xyz - light.v0.xyz));
+            float cosLight = abs(dot(lightNormal, wi)); // two-sided emission
+            float area = max(light.emissionAndArea.w, 1e-8);
+            if (cosSurface > 1e-4 && cosLight > 1e-4 &&
+                scene.visibility(hit.position, normal, wi, dist - 0.002) > 0.5) {
+                float3 diffuseBRDF = material.baseColor * (1.0 - material.metallic) * (1.0 / 3.14159265);
+                // Uniform area sampling -> solid-angle pdf: dist^2 / (cosLight * area * triangleCount).
+                float pdfLight = dist2 / (cosLight * area * float(emissiveCount));
+                radiance += throughput * diffuseBRDF * cosSurface * light.emissionAndArea.rgb / max(pdfLight, 1e-6);
+            }
+        }
 
         // Russian roulette: unbiased termination of low-throughput paths.
         if (bounce >= russianRouletteStart) {
@@ -1490,6 +1525,7 @@ static float3 pt_trace_path(float3 origin,
         float3 nextDir;
         float3 nextOrigin;
         float surfaceBias = 0.001;
+        prevBounceWasDiffuse = (lobeXi < pDiffuse); // lobe-split MIS bookkeeping for the next vertex's emission
 
         if (lobeXi < pDiffuse) {
             // Cosine-weighted diffuse: BRDF*cos/pdf cancels to the albedo. Energy split — light reflected
@@ -1581,6 +1617,7 @@ static float3 pt_trace_path(float3 origin,
 template<typename Scene>
 static void preview_accumulate_pixel(thread const Scene& scene,
                                      constant PathTracerLight* lights,
+                                     constant PathTracerEmissiveLight* emissiveLights,
                                      constant PathTracerUniforms& uniforms,
                                      texture2d<float> materialTextureAtlas,
                                      constant PathTracerTextureRegion* materialTextureRegions,
@@ -1609,7 +1646,7 @@ static void preview_accumulate_pixel(thread const Scene& scene,
         color = preview_background(direction, uniforms);
     } else {
         color = pt_trace_path(
-            origin, direction, scene, lights, uniforms,
+            origin, direction, scene, lights, emissiveLights, uniforms,
             materialTextureAtlas, materialTextureRegions, materialTextureRegionCount, materialSampler,
             sampleIndex, tid.x + tid.y * width,
             hitNormal, hitDistance);
@@ -1639,6 +1676,7 @@ kernel void path_tracer_first_hit(texture2d<float, access::read> previousAccumul
                                         constant PathTracerBVHNode* nodes [[buffer(3)]],
                                         texture2d<float> materialTextureAtlas [[texture(3)]],
                                         constant PathTracerTextureRegion* materialTextureRegions [[buffer(7)]],
+                                        constant PathTracerEmissiveLight* emissiveLights [[buffer(8)]],
                                         sampler materialSampler [[sampler(0)]],
                                         uint2 tid [[thread_position_in_grid]]) {
     uint width = nextAccumulation.get_width();
@@ -1651,7 +1689,7 @@ kernel void path_tracer_first_hit(texture2d<float, access::read> previousAccumul
     uint nodeCount = uniforms.acceleration.x;
     uint rootNodeIndex = uniforms.acceleration.y;
     BVHSceneQuery scene{triangles, triangleCount, nodes, nodeCount, rootNodeIndex};
-    preview_accumulate_pixel(scene, lights, uniforms, materialTextureAtlas, materialTextureRegions,
+    preview_accumulate_pixel(scene, lights, emissiveLights, uniforms, materialTextureAtlas, materialTextureRegions,
                              materialSampler, previousAccumulation, nextAccumulation, attributes,
                              tid, width, height);
 }
@@ -1670,6 +1708,7 @@ kernel void path_tracer_metal_rt_first_hit(texture2d<float, access::read> previo
                                                  instance_acceleration_structure accelerationStructure [[buffer(6)]],
                                                  texture2d<float> materialTextureAtlas [[texture(3)]],
                                                  constant PathTracerTextureRegion* materialTextureRegions [[buffer(7)]],
+                                                 constant PathTracerEmissiveLight* emissiveLights [[buffer(8)]],
                                                  sampler materialSampler [[sampler(0)]],
                                                  uint2 tid [[thread_position_in_grid]]) {
     uint width = nextAccumulation.get_width();
@@ -1680,7 +1719,7 @@ kernel void path_tracer_metal_rt_first_hit(texture2d<float, access::read> previo
 
     uint triangleCount = (uint)round(uniforms.principalPointAndCounts.z);
     RTSceneQuery scene{triangles, triangleCount, instancePrimitiveOffsets, primitiveTriangleIndices, accelerationStructure};
-    preview_accumulate_pixel(scene, lights, uniforms, materialTextureAtlas, materialTextureRegions,
+    preview_accumulate_pixel(scene, lights, emissiveLights, uniforms, materialTextureAtlas, materialTextureRegions,
                              materialSampler, previousAccumulation, nextAccumulation, attributes,
                              tid, width, height);
 }

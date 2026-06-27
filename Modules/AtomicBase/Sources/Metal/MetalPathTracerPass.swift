@@ -64,6 +64,8 @@ final class MetalPathTracerPass {
     private var rootNodeIndex = UInt32.max
     private var lightsBuffer: MTLBuffer?
     private var lightsBufferKey: [RenderLight]?
+    private var emissiveLightsBuffer: MTLBuffer?
+    private var emissiveLightsCount = 0
     private var textureReferences: [TextureReference] = []
     private let materialTextureAtlas: MetalPathTracerTextureAtlas
     private var materialTextureAtlasContentRevision: UInt64 = 0
@@ -151,6 +153,8 @@ final class MetalPathTracerPass {
         rootNodeIndex = UInt32.max
         lightsBuffer = nil
         lightsBufferKey = nil
+        emissiveLightsBuffer = nil
+        emissiveLightsCount = 0
         textureReferences = []
         materialTextureAtlas.reset()
         materialTextureAtlasContentRevision = 0
@@ -283,6 +287,7 @@ final class MetalPathTracerPass {
             resetAccumulationIfNeeded(nextAccumulationKey)
         }
         updateLights(snapshot.lights)
+        updateEmissiveLights(snapshot)
         let primitiveMapBuffer: MTLBuffer?
         if let metalRTAccelerationFrame {
             guard let cachedAccelerationStructure else { return nil }
@@ -334,6 +339,7 @@ final class MetalPathTracerPass {
         }
         encoder.setTexture(textureAtlasFrame.texture, index: 3)
         encoder.setBuffer(textureAtlasFrame.regionsBuffer, offset: 0, index: 7)
+        encoder.setBuffer(emissiveLightsBuffer, offset: 0, index: 8)
         if let materialSamplerState {
             encoder.setSamplerState(materialSamplerState, index: 0)
         }
@@ -532,6 +538,19 @@ final class MetalPathTracerPass {
         lightsBuffer = makeBuffer(from: gpuLights)
     }
 
+    /// Rebuilds the emissive triangle light list for next-event estimation. Rebuilt each frame so live
+    /// emission/geometry edits take effect immediately (caching by geometry+material revision is a
+    /// later refinement). Keeps a 1-element dummy buffer bound when there are no emitters so buffer(8)
+    /// is never unbound; the shader skips NEE when the count is zero.
+    private func updateEmissiveLights(_ snapshot: SceneRenderSnapshot) {
+        let lights = Self.packEmissiveLights(from: snapshot)
+        emissiveLightsCount = lights.count
+        let payload = lights.isEmpty
+            ? [GPUPathTracerEmissiveLight(v0: .zero, v1: .zero, v2: .zero, emissionAndArea: .zero)]
+            : lights
+        emissiveLightsBuffer = makeBuffer(from: payload)
+    }
+
     private func makeMaterialSamplerState() -> MTLSamplerState? {
         let descriptor = MTLSamplerDescriptor()
         descriptor.minFilter = .linear
@@ -593,7 +612,7 @@ final class MetalPathTracerPass {
                 sampleIndex,
                 UInt32(clamping: materialTextureRegionCount),
                 UInt32(clamping: qualitySettings.maxBounces),
-                0
+                UInt32(clamping: emissiveLightsCount)
             ),
             viewProjection: camera.viewProjectionMatrix.metalSIMD,
             volumetricParams: snapshot.volumetric.gpuParams,

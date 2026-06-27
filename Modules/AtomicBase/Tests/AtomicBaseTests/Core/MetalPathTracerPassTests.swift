@@ -607,6 +607,55 @@ final class MetalPathTracerPassTests: XCTestCase {
     }
 
     @MainActor
+    func testGPUPreviewNextEventEstimationLightsDiffuseFromEmitter() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            throw XCTSkip("Metal device unavailable")
+        }
+        let library = try makeAtomicBaseLibrary(device: device)
+
+        // A bright emitter hovering above a diffuse floor, rendered at a SINGLE sample. With next-event
+        // estimation the floor is explicitly lit by the emitter in that one sample; without NEE a lone
+        // diffuse bounce almost never hits the small emitter, so the floor would be ~black. Regression
+        // guard for emissive NEE.
+        let scene = Scene(environment: SceneEnvironment(
+            background: .color(Vector3(0, 0, 0), colorEncoding: .linear),
+            ambientLight: .zero
+        ))
+        let cameraNode = scene.addCamera(position: Vector3(0, 2.5, 3.5), lookAt: Vector3(0, 0, 0), fov: 50, far: 30)
+        let camera = try XCTUnwrap(cameraNode.getComponent(CameraComponent.self))
+
+        let floor = BasicMaterial(color: Vector3(1, 1, 1), colorEncoding: .linear)
+        scene.addMesh(name: "Floor", mesh: Primitives.plane(width: 10, depth: 10), material: floor)
+
+        let emitter = BasicMaterial(color: Vector3(0, 0, 0), colorEncoding: .linear)
+        emitter.surface.emissionColor = Vector3(1, 1, 1)
+        emitter.surface.emissionStrength = 8
+        let emitterMesh = Mesh(vertices: [
+            Vertex(position: Vector3(-0.75, 2, -0.75), color: Vector3(1, 1, 1), uv: Vector2(0, 0)),
+            Vertex(position: Vector3(0.75, 2, -0.75), color: Vector3(1, 1, 1), uv: Vector2(1, 0)),
+            Vertex(position: Vector3(-0.75, 2, 0.75), color: Vector3(1, 1, 1), uv: Vector2(0, 1)),
+            Vertex(position: Vector3(0.75, 2, -0.75), color: Vector3(1, 1, 1), uv: Vector2(1, 0)),
+            Vertex(position: Vector3(0.75, 2, 0.75), color: Vector3(1, 1, 1), uv: Vector2(1, 1)),
+            Vertex(position: Vector3(-0.75, 2, 0.75), color: Vector3(1, 1, 1), uv: Vector2(0, 1))
+        ])
+        scene.addMesh(name: "Emitter", mesh: emitterMesh, material: emitter)
+
+        let snapshot = SceneRenderSnapshot.make(scene: scene, camera: camera)
+        let pixels = try renderPreviewPixels(
+            backend: .compute,
+            snapshot: snapshot,
+            width: 24,
+            height: 24,
+            device: device,
+            library: library
+        )
+
+        let center = pixels[12 + 12 * 24]
+        let luminance = center.x * 0.2126 + center.y * 0.7152 + center.z * 0.0722
+        XCTAssertGreaterThan(luminance, 0.05, "NEE must light the diffuse floor from the emitter in a single sample")
+    }
+
+    @MainActor
     func testMaterialScalarChangesReusePathTracerTextureAtlas() throws {
         guard let device = MTLCreateSystemDefaultDevice() else {
             throw XCTSkip("Metal device unavailable")
