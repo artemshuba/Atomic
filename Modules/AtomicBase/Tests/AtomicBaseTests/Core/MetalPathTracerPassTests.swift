@@ -1384,6 +1384,134 @@ final class MetalPathTracerPassTests: XCTestCase {
         return (gpuPixels, cpuPixels)
     }
 
+    // MARK: - Quality / convergence harness (Tier 1 foundation)
+
+    /// Bench/quality harness: render a fixture at increasing sample counts and check that error vs a
+    /// converged reference falls. This is the measurable foundation every later RT/PT (and raster GI)
+    /// feature is evaluated against — it keeps "did this help?" a number, not a guess.
+    @MainActor
+    func testQualityHarnessMeasuresConvergence() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            throw XCTSkip("Metal device unavailable")
+        }
+        let library = try makeAtomicBaseLibrary(device: device)
+        let snapshot = try makeConvergenceFixtureSnapshot()
+        let width = 24, height = 24
+
+        let reference = try renderAccumulatedPixels(
+            backend: .compute, snapshot: snapshot, width: width, height: height, samples: 128,
+            device: device, library: library)
+        let low = try renderAccumulatedPixels(
+            backend: .compute, snapshot: snapshot, width: width, height: height, samples: 2,
+            device: device, library: library)
+        let high = try renderAccumulatedPixels(
+            backend: .compute, snapshot: snapshot, width: width, height: height, samples: 32,
+            device: device, library: library)
+
+        let errLow = convergenceError(low, vs: reference)
+        let errHigh = convergenceError(high, vs: reference)
+
+        // The fixture has real Monte Carlo noise (interreflection), and accumulating samples must move
+        // the image toward the reference. Deterministic seeds make this stable, not flaky.
+        XCTAssertGreaterThan(errLow, 0.0, "fixture must carry Monte Carlo noise to measure")
+        XCTAssertLessThan(errHigh, errLow, "more samples must reduce error vs the converged reference")
+    }
+
+    /// A diffuse floor + a saturated cube under a point light: color-bleed interreflection gives a clear
+    /// convergence signal (direct light is clean via NEE; the indirect bounce is what converges).
+    @MainActor
+    private func makeConvergenceFixtureSnapshot() throws -> SceneRenderSnapshot {
+        let scene = Scene(environment: SceneEnvironment(
+            background: .color(Vector3(0, 0, 0), colorEncoding: .linear),
+            ambientLight: .zero))
+        let cameraNode = scene.addCamera(position: Vector3(3, 2.5, 3), lookAt: Vector3(0, 0.5, 0), fov: 45, far: 50)
+        let camera = try XCTUnwrap(cameraNode.getComponent(CameraComponent.self))
+        scene.addMesh(
+            name: "Floor", mesh: Primitives.plane(width: 8, depth: 8),
+            material: BasicMaterial(color: Vector3(0.8, 0.8, 0.8), colorEncoding: .linear))
+        scene.addMesh(
+            name: "Cube", mesh: Primitives.cube(size: 1),
+            material: BasicMaterial(color: Vector3(0.9, 0.1, 0.1), colorEncoding: .linear),
+            position: Vector3(0, 0.5, 0))
+        scene.addLight(type: .point, color: Vector3(1, 1, 1), intensity: 30, range: 40, position: Vector3(2.5, 4, 2.5))
+        return SceneRenderSnapshot.make(scene: scene, camera: camera)
+    }
+
+    /// Renders `samples` accumulation passes on a single pass instance (the accumulator integrates
+    /// across frames with a stable key) and reads back the resolved result.
+    @MainActor
+    private func renderAccumulatedPixels(
+        backend: PreviewParityBackend,
+        snapshot: SceneRenderSnapshot,
+        width: Int,
+        height: Int,
+        samples: Int,
+        device: MTLDevice,
+        library: MTLLibrary
+    ) throws -> [SIMD4<Float>] {
+        let queue = try XCTUnwrap(device.makeCommandQueue())
+        let pass = MetalPathTracerPass(device: device, maximumDimension: max(width, height), frameSlotCount: 1)
+        try pass.configure(library: library)
+        let resourceCache = MetalResourceCache(device: device)
+        let builder = MetalRTAccelerationStructureBuilder(device: device)
+        var pixels: [SIMD4<Float>] = []
+        let total = max(1, samples)
+        for sampleIndex in 0..<total {
+            let commandBuffer = try XCTUnwrap(queue.makeCommandBuffer())
+            var stats = RendererStats()
+            let frame: MetalPathTracerFrame?
+            switch backend {
+            case .compute:
+                frame = pass.render(
+                    snapshot: snapshot, requestedWidth: width, requestedHeight: height,
+                    exposure: 0, toneMappingMode: .none, frameSlot: 0,
+                    commandBuffer: commandBuffer, resourceCache: resourceCache, stats: &stats)
+            case .hardware:
+                let accel = try XCTUnwrap(builder.makeFrame(snapshot: snapshot, commandBuffer: commandBuffer))
+                frame = pass.renderMetalRT(
+                    snapshot: snapshot, requestedWidth: width, requestedHeight: height,
+                    exposure: 0, toneMappingMode: .none, frameSlot: 0,
+                    commandBuffer: commandBuffer, resourceCache: resourceCache,
+                    accelerationFrame: accel, stats: &stats)
+            }
+            let resolved = try XCTUnwrap(frame)
+            if sampleIndex == total - 1 {
+                let readback = try makeReadbackBuffer(for: resolved.texture, device: device)
+                encodeReadback(from: resolved.texture, into: readback, commandBuffer: commandBuffer)
+                commandBuffer.commit()
+                commandBuffer.waitUntilCompleted()
+                pixels = unpackRGBA16FloatPixels(from: readback, width: resolved.width, height: resolved.height)
+            } else {
+                commandBuffer.commit()
+                commandBuffer.waitUntilCompleted()
+            }
+        }
+        return pixels
+    }
+
+    /// Convergence/noise metric: RMSE of `image` vs a converged `reference`, normalized by the mean
+    /// reference luminance so it reads as a brightness-independent fraction (and does not blow up on the
+    /// black background).
+    private func convergenceError(_ image: [SIMD4<Float>], vs reference: [SIMD4<Float>]) -> Float {
+        guard image.count == reference.count, !image.isEmpty else { return .infinity }
+        var squaredSum: Float = 0
+        var referenceSum: Float = 0
+        var count: Float = 0
+        for i in image.indices {
+            for channel in 0..<3 {
+                let r = reference[i][channel]
+                let delta = image[i][channel] - r
+                squaredSum += delta * delta
+                referenceSum += r
+                count += 1
+            }
+        }
+        guard count > 0 else { return .infinity }
+        let rmse = (squaredSum / count).squareRoot()
+        let mean = referenceSum / count
+        return rmse / max(mean, 1e-3)
+    }
+
     @MainActor
     private func renderPreviewPixels(
         backend: PreviewParityBackend,
