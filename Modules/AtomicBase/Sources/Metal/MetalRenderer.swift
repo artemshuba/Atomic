@@ -186,11 +186,15 @@ public final class MetalRenderer: @MainActor Renderer {
             return true
         }
         guard renderMode == .pathTracer else { return false }
-        // Keep driving frames while the progressive preview is still accumulating toward the configured
-        // sampling-budget target (covers denoise/upscale passes too). A reported sample count of 0 means
+        // Keep driving frames while the progressive preview is still within its sampling budget (covers
+        // denoise/upscale passes too). `.fixedSamples`/`.convergeTo` stop at a sample count; `.timeBudget`
+        // stops once the current convergence has run for its wall-clock budget. A sample count of 0 means
         // no preview frame was produced yet, so there is nothing to converge.
-        let samples = stats.pathTracerSampleCount
-        return samples >= 1 && samples < pathTracerSettings.samplingBudget.sampleTarget
+        let elapsedMilliseconds = pathTracerConvergenceStartedAt.map { (CACurrentMediaTime() - $0) * 1000 }
+        return pathTracerSettings.samplingBudget.wantsMoreSamples(
+            sampleCount: stats.pathTracerSampleCount,
+            convergenceElapsedMilliseconds: elapsedMilliseconds
+        )
     }
     nonisolated static let maxShaderLights = 8
     nonisolated static let maxRasterForwardLights = 64
@@ -261,6 +265,9 @@ public final class MetalRenderer: @MainActor Renderer {
     private let spatialUpscaler: MetalSpatialUpscaler
     private var frameTiming = MetalFrameTiming()
     private let gpuFrameTime = MetalGPUFrameTimeStore()
+    /// Wall-clock (CACurrentMediaTime) when the current path-traced convergence produced its first
+    /// sample. Used to pace `.timeBudget`; `nil` while no convergence is in flight.
+    private var pathTracerConvergenceStartedAt: CFTimeInterval?
     /// Backs the render-graph path's intermediate targets (e.g. the scene-colour texture). The graph
     /// declares transients with descriptors; this pool realises them as `MTLTexture`s and reuses them
     /// across frames. Unused by the classic path. See `useRenderGraph`.
@@ -519,6 +526,7 @@ public final class MetalRenderer: @MainActor Renderer {
         stats.pathTracerWidth = 0
         stats.pathTracerHeight = 0
         stats.pathTracerSampleCount = 0
+        pathTracerConvergenceStartedAt = nil
     }
 
     private func finalizeFrameStats(
@@ -566,6 +574,12 @@ public final class MetalRenderer: @MainActor Renderer {
                 - frameStats.cpuDrawableWaitTimeSeconds
                 - frameStats.cpuFrameThrottleTimeSeconds
         )
+        // Track when the current path-traced convergence began so `.timeBudget` can pace by wall-clock.
+        // Sample 1 is a fresh convergence (camera/scene changed → accumulation reset); 0 means no
+        // preview, so there is no window to time.
+        if frameStats.pathTracerSampleCount <= 1 {
+            pathTracerConvergenceStartedAt = frameStats.pathTracerSampleCount == 1 ? frameEnd : nil
+        }
         stats = frameStats
     }
 

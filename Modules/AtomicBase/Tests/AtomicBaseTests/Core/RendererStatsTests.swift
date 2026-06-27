@@ -203,11 +203,41 @@ final class RendererStatsTests: XCTestCase {
         // sampleTarget drives the live accumulation loop.
         XCTAssertEqual(RendererSamplingBudget.fixedSamples(1).sampleTarget, 1)
         XCTAssertEqual(RendererSamplingBudget.convergeTo(samples: 512).sampleTarget, 512)
-        // .timeBudget has no real ms pacing yet (Tier-2 #5), so it uses the documented fallback cap.
+        // .timeBudget paces the live loop by wall-clock; `sampleTarget` is only the fallback cap it
+        // reports to consumers that cannot pace by time (e.g. an offline still render).
         XCTAssertEqual(
             RendererSamplingBudget.timeBudget(milliseconds: 8).sampleTarget,
             RendererSamplingBudget.timeBudgetFallbackSamples
         )
+    }
+
+    func testSamplingBudgetWantsMoreSamplesPolicy() {
+        // No preview yet (0 samples): never request more, regardless of budget.
+        XCTAssertFalse(RendererSamplingBudget.fixedSamples(4).wantsMoreSamples(
+            sampleCount: 0, convergenceElapsedMilliseconds: nil))
+        XCTAssertFalse(RendererSamplingBudget.timeBudget(milliseconds: 16).wantsMoreSamples(
+            sampleCount: 0, convergenceElapsedMilliseconds: 0))
+
+        // Sample-paced modes accumulate up to the target and ignore elapsed time.
+        XCTAssertTrue(RendererSamplingBudget.fixedSamples(4).wantsMoreSamples(
+            sampleCount: 3, convergenceElapsedMilliseconds: 9_999))
+        XCTAssertFalse(RendererSamplingBudget.fixedSamples(4).wantsMoreSamples(
+            sampleCount: 4, convergenceElapsedMilliseconds: nil))
+        XCTAssertTrue(RendererSamplingBudget.convergeTo(samples: 64).wantsMoreSamples(
+            sampleCount: 63, convergenceElapsedMilliseconds: nil))
+        XCTAssertFalse(RendererSamplingBudget.convergeTo(samples: 64).wantsMoreSamples(
+            sampleCount: 64, convergenceElapsedMilliseconds: nil))
+
+        // .timeBudget paces purely by elapsed wall-clock: keep going under budget, stop once over.
+        let sixteenMs = RendererSamplingBudget.timeBudget(milliseconds: 16)
+        XCTAssertTrue(sixteenMs.wantsMoreSamples(sampleCount: 5, convergenceElapsedMilliseconds: 10))
+        XCTAssertFalse(sixteenMs.wantsMoreSamples(sampleCount: 5, convergenceElapsedMilliseconds: 20))
+        // Unknown elapsed (first frame of a convergence) keeps going; the next frame supplies timing.
+        XCTAssertTrue(sixteenMs.wantsMoreSamples(sampleCount: 1, convergenceElapsedMilliseconds: nil))
+        // It is time-bounded, not sample-bounded: well past the fallback cap but still under time.
+        XCTAssertTrue(sixteenMs.wantsMoreSamples(
+            sampleCount: RendererSamplingBudget.timeBudgetFallbackSamples + 1000,
+            convergenceElapsedMilliseconds: 5))
     }
 
     func testPathTracerSettingsDefaultsStayBackwardCompatible() {
