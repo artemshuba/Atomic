@@ -1192,16 +1192,6 @@ static float3 preview_direct_lighting(PreviewHit hit,
     return color;
 }
 
-// Per-channel Beer-Lambert transmittance: at traveled == distance the result equals `color`.
-// A non-finite or non-positive distance means no volume absorption.
-static float3 preview_beer_lambert(float3 color, float distance, float traveled) {
-    if (!isfinite(distance) || distance <= 0.0 || traveled <= 0.0) {
-        return float3(1.0);
-    }
-    float exponent = traveled / distance;
-    return pow(max(color, float3(1e-5)), float3(exponent));
-}
-
 static float preview_luminance(float3 color) {
     return dot(color, float3(0.2126, 0.7152, 0.0722));
 }
