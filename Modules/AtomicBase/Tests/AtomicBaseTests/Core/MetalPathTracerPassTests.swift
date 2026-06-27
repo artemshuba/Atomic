@@ -6,6 +6,10 @@ import simd
 import XCTest
 @testable import AtomicBase
 
+#if canImport(MetalFX)
+import MetalFX
+#endif
+
 final class MetalPathTracerPassTests: XCTestCase {
     @MainActor
     func testPackTrianglesUsesWorldSpaceGeometryAndMaterialProperties() throws {
@@ -1016,6 +1020,21 @@ final class MetalPathTracerPassTests: XCTestCase {
         XCTAssertTrue(source.contains("resolvedColor += bloomColor"))
     }
 
+    func testPathTracerShaderWritesMotionVectorAOV() throws {
+        let sourceURL = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent("Sources/Metal/PathTracer.metal")
+        let source = try String(contentsOf: sourceURL, encoding: .utf8)
+
+        // The shared sample path exports the motion-vector AOV (keystone for temporal/MetalFX). Both
+        // kernels bind it at texture index 4, and the write appears once in `preview_accumulate_pixel`.
+        XCTAssertTrue(source.contains("texture2d<float, access::write> motion [[texture(4)]]"))
+        XCTAssertEqual(source.components(separatedBy: "motion.write(").count - 1, 1)
+    }
+
     @MainActor
     func testPathTracerDepthPipelineCanEncodeDepthTexture() throws {
         guard let device = MTLCreateSystemDefaultDevice() else {
@@ -1098,6 +1117,173 @@ final class MetalPathTracerPassTests: XCTestCase {
 
         XCTAssertEqual(commandBuffer.status, .completed)
         XCTAssertNil(commandBuffer.error)
+    }
+
+    @MainActor
+    func testGPUPathTracerExportsZeroedMotionVectorAOV() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            throw XCTSkip("Metal device unavailable")
+        }
+        let library = try makeAtomicBaseLibrary(device: device)
+        let queue = try XCTUnwrap(device.makeCommandQueue())
+        let resourceCache = MetalResourceCache(device: device)
+        let snapshot = try makePreviewParitySnapshot()
+        let width = 8
+        let height = 8
+
+        let pass = MetalPathTracerPass(device: device, maximumDimension: max(width, height), frameSlotCount: 1)
+        try pass.configure(library: library)
+
+        // First render allocates and populates the motion-vector AOV.
+        let firstBuffer = try XCTUnwrap(queue.makeCommandBuffer())
+        var stats = RendererStats()
+        let firstFrame = try XCTUnwrap(pass.render(
+            snapshot: snapshot, requestedWidth: width, requestedHeight: height,
+            exposure: 0, toneMappingMode: .none, frameSlot: 0,
+            commandBuffer: firstBuffer, resourceCache: resourceCache, stats: &stats))
+        let motion = try XCTUnwrap(firstFrame.motionTexture, "GPU path tracer must export a motion-vector AOV")
+        XCTAssertEqual(motion.pixelFormat, .rg16Float)
+        XCTAssertEqual(motion.width, width)
+        XCTAssertEqual(motion.height, height)
+
+        // Seed a non-zero sentinel into the same cached texture so a passing read-back proves the
+        // megakernel actually wrote texture index 4 (catches a mis-bound AOV), not that it is zero-init.
+        let componentCount = width * height * 2
+        let bytesPerRow = width * 2 * MemoryLayout<Float16>.stride
+        let sentinel = [Float16](repeating: Float16(987), count: componentCount)
+        let sentinelBuffer = try XCTUnwrap(device.makeBuffer(
+            bytes: sentinel,
+            length: componentCount * MemoryLayout<Float16>.stride,
+            options: .storageModeShared))
+        let seedBlit = try XCTUnwrap(firstBuffer.makeBlitCommandEncoder())
+        seedBlit.copy(
+            from: sentinelBuffer,
+            sourceOffset: 0,
+            sourceBytesPerRow: bytesPerRow,
+            sourceBytesPerImage: componentCount * MemoryLayout<Float16>.stride,
+            sourceSize: MTLSize(width: width, height: height, depth: 1),
+            to: motion,
+            destinationSlice: 0,
+            destinationLevel: 0,
+            destinationOrigin: MTLOrigin(x: 0, y: 0, z: 0))
+        seedBlit.endEncoding()
+        firstBuffer.commit()
+        firstBuffer.waitUntilCompleted()
+        XCTAssertNil(firstBuffer.error)
+
+        // Second render reuses the cached texture; the kernel must overwrite the sentinel with zero.
+        let secondBuffer = try XCTUnwrap(queue.makeCommandBuffer())
+        let secondFrame = try XCTUnwrap(pass.render(
+            snapshot: snapshot, requestedWidth: width, requestedHeight: height,
+            exposure: 0, toneMappingMode: .none, frameSlot: 0,
+            commandBuffer: secondBuffer, resourceCache: resourceCache, stats: &stats))
+        XCTAssertEqual(
+            ObjectIdentifier(try XCTUnwrap(secondFrame.motionTexture) as AnyObject),
+            ObjectIdentifier(motion as AnyObject))
+
+        let readback = try XCTUnwrap(device.makeBuffer(
+            length: componentCount * MemoryLayout<Float16>.stride,
+            options: .storageModeShared))
+        let readBlit = try XCTUnwrap(secondBuffer.makeBlitCommandEncoder())
+        readBlit.copy(
+            from: motion,
+            sourceSlice: 0,
+            sourceLevel: 0,
+            sourceOrigin: MTLOrigin(x: 0, y: 0, z: 0),
+            sourceSize: MTLSize(width: width, height: height, depth: 1),
+            to: readback,
+            destinationOffset: 0,
+            destinationBytesPerRow: bytesPerRow,
+            destinationBytesPerImage: componentCount * MemoryLayout<Float16>.stride)
+        readBlit.endEncoding()
+        secondBuffer.commit()
+        secondBuffer.waitUntilCompleted()
+        XCTAssertNil(secondBuffer.error)
+
+        let components = readback.contents().bindMemory(to: Float16.self, capacity: componentCount)
+        for index in 0..<componentCount {
+            XCTAssertEqual(
+                Float(components[index]), 0, accuracy: 1e-4,
+                "static-camera motion vectors must be zero (kernel must overwrite the sentinel)")
+        }
+    }
+
+    @MainActor
+    func testMetalFXSpatialUpscalerEncodesUpscaledFrameOnDevice() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            throw XCTSkip("Metal device unavailable")
+        }
+        #if canImport(MetalFX)
+        guard MTLFXSpatialScalerDescriptor.supportsDevice(device) else {
+            throw XCTSkip("MetalFX spatial scaler unsupported on this device")
+        }
+        // The keystone signal: with the kill switch lifted, MetalFX spatial must actually encode an
+        // upscaled frame on this hardware — settling the old "needs a motion texture" claim on-device.
+        XCTAssertTrue(MetalSpatialUpscaler.canEncodeCurrentPreviewSpatialUpscale)
+
+        let queue = try XCTUnwrap(device.makeCommandQueue())
+        let upscaler = MetalSpatialUpscaler(device: device)
+        let sourceWidth = 32
+        let sourceHeight = 18
+        let outputWidth = 64
+        let outputHeight = 36
+
+        // Non-black rgba16Float source (the format the resolve pass already produces).
+        let sourceDescriptor = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: .rgba16Float, width: sourceWidth, height: sourceHeight, mipmapped: false)
+        sourceDescriptor.storageMode = .private
+        sourceDescriptor.usage = [.shaderRead, .shaderWrite]
+        let source = try XCTUnwrap(device.makeTexture(descriptor: sourceDescriptor))
+
+        let sourceComponentCount = sourceWidth * sourceHeight * 4
+        let sourcePixels = [Float16](repeating: Float16(0.5), count: sourceComponentCount)
+        let sourceStaging = try XCTUnwrap(device.makeBuffer(
+            bytes: sourcePixels,
+            length: sourceComponentCount * MemoryLayout<Float16>.stride,
+            options: .storageModeShared))
+
+        let commandBuffer = try XCTUnwrap(queue.makeCommandBuffer())
+        let seedBlit = try XCTUnwrap(commandBuffer.makeBlitCommandEncoder())
+        seedBlit.copy(
+            from: sourceStaging,
+            sourceOffset: 0,
+            sourceBytesPerRow: sourceWidth * 4 * MemoryLayout<Float16>.stride,
+            sourceBytesPerImage: sourceComponentCount * MemoryLayout<Float16>.stride,
+            sourceSize: MTLSize(width: sourceWidth, height: sourceHeight, depth: 1),
+            to: source,
+            destinationSlice: 0,
+            destinationLevel: 0,
+            destinationOrigin: MTLOrigin(x: 0, y: 0, z: 0))
+        seedBlit.endEncoding()
+
+        let upscaled = try XCTUnwrap(
+            upscaler.encodeSpatialUpscale(
+                sourceTexture: source,
+                sourceWidth: sourceWidth,
+                sourceHeight: sourceHeight,
+                outputWidth: outputWidth,
+                outputHeight: outputHeight,
+                mode: .spatial,
+                commandBuffer: commandBuffer),
+            "MetalFX spatial must encode now that the kill switch is lifted")
+        XCTAssertEqual(upscaled.width, outputWidth)
+        XCTAssertEqual(upscaled.height, outputHeight)
+        XCTAssertEqual(upscaled.texture.width, outputWidth)
+        XCTAssertEqual(upscaled.texture.height, outputHeight)
+
+        let readback = try makeReadbackBuffer(for: upscaled.texture, device: device)
+        encodeReadback(from: upscaled.texture, into: readback, commandBuffer: commandBuffer)
+        commandBuffer.commit()
+        commandBuffer.waitUntilCompleted()
+        XCTAssertEqual(commandBuffer.status, .completed)
+        XCTAssertNil(commandBuffer.error)
+
+        let pixels = unpackRGBA16FloatPixels(from: readback, width: outputWidth, height: outputHeight)
+        let center = pixels[outputWidth / 2 + (outputHeight / 2) * outputWidth]
+        XCTAssertGreaterThan(center.x, 0.1, "MetalFX must upscale the non-black source into a non-black output")
+        #else
+        throw XCTSkip("MetalFX unavailable in this build")
+        #endif
     }
 
     func testMetalRendererRealisticStillImageAttemptsGPUBeforeCPUFallback() throws {
