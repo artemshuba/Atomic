@@ -8,11 +8,11 @@
 import Foundation
 import CoreGraphics
 
-/// A pointer click at a viewport position, with the viewport's pixel size for picking.
+/// A pointer click in viewport point coordinates, with the viewport's point size for picking.
 public struct PointerClick: Sendable, Equatable {
-    /// Click position in viewport pixels (origin top-left).
+    /// Click position in viewport points (origin top-left).
     public var position: Vector2
-    /// Viewport size in pixels at the moment of the click.
+    /// Viewport size in points at the moment of the click.
     public var viewportSize: Vector2
 
     /// Creates a pointer click sample.
@@ -24,11 +24,11 @@ public struct PointerClick: Sendable, Equatable {
 
 /// Pointer hover/move sample over a viewport, without starting a drag gesture.
 public struct PointerHover: Sendable, Equatable {
-    /// Pointer position in viewport pixels (origin top-left).
+    /// Pointer position in viewport points (origin top-left).
     public var position: Vector2
-    /// Viewport size in pixels at the moment of the hover sample.
+    /// Viewport size in points at the moment of the hover sample.
     public var viewportSize: Vector2
-    /// Movement since the previous hover/move sample, in viewport pixels.
+    /// Movement since the previous hover/move sample, in viewport points.
     public var delta: Vector2
     /// Keyboard modifiers held for this pointer event.
     public var modifiers: Set<InputModifier>
@@ -56,11 +56,11 @@ public enum PointerDragPhase: Sendable, Equatable {
 
 /// A pointer drag sample: current position, per-event movement ``delta``, and gesture ``phase``.
 public struct PointerDrag: Sendable, Equatable {
-    /// Pointer position in viewport pixels (origin top-left).
+    /// Pointer position in viewport points (origin top-left).
     public var position: Vector2
-    /// Viewport size in pixels at this drag sample.
+    /// Viewport size in points at this drag sample.
     public var viewportSize: Vector2
-    /// Movement since the previous sample, in viewport pixels.
+    /// Movement since the previous sample, in viewport points.
     public var delta: Vector2
     /// Gesture lifecycle phase for this drag sample.
     public var phase: PointerDragPhase
@@ -81,9 +81,9 @@ public struct PointerDrag: Sendable, Equatable {
 
 /// A pinch-to-zoom sample (e.g. trackpad), with the incremental ``magnification``.
 public struct PointerMagnification: Sendable, Equatable {
-    /// Gesture centroid in viewport pixels.
+    /// Gesture centroid in viewport points.
     public var position: Vector2
-    /// Viewport size in pixels at this gesture sample.
+    /// Viewport size in points at this gesture sample.
     public var viewportSize: Vector2
     /// Incremental magnification delta for this sample.
     public var magnification: Float
@@ -98,9 +98,9 @@ public struct PointerMagnification: Sendable, Equatable {
 
 /// A two-finger rotation sample (e.g. trackpad), with the incremental ``rotationDegrees``.
 public struct PointerRotation: Sendable, Equatable {
-    /// Gesture centroid in viewport pixels.
+    /// Gesture centroid in viewport points.
     public var position: Vector2
-    /// Viewport size in pixels at this gesture sample.
+    /// Viewport size in points at this gesture sample.
     public var viewportSize: Vector2
     /// Incremental rotation delta in degrees for this sample.
     public var rotationDegrees: Float
@@ -133,9 +133,9 @@ public final class Input {
     private var mouseDelta: Vector2 = .zero
     private var scrollDelta: Float = 0
     private var primaryClick: PointerClick?
-    /// Last known pointer position in viewport pixels.
+    /// Last known pointer position in viewport points.
     public private(set) var mousePosition: Vector2 = .zero
-    /// Last known viewport size in pixels.
+    /// Last known viewport size in points.
     public private(set) var viewportSize: Vector2 = .zero
     /// Whether the primary mouse button is currently held.
     public private(set) var isLeftMouseButtonPressed: Bool = false

@@ -31,6 +31,11 @@ struct AtomicEditor: App {
         .commands {
             AtomicEditorDocumentCommands()
         }
+        // Seed a sensible initial size/position for new document windows. macOS then auto-restores each
+        // document window's frame natively (state restoration is enabled for the DocumentGroup), so the
+        // window remembers its size/position instead of opening at an arbitrary default.
+        .defaultSize(width: 1280, height: 820)
+        .defaultPosition(.center)
     }
 }
 

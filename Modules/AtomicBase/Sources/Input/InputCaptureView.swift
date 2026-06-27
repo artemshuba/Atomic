@@ -438,6 +438,8 @@ final class InputCaptureNSView: NSView {
     }
 
     private func pointerPosition(from point: CGPoint) -> (position: Vector2, viewportSize: Vector2) {
+        // NSView bounds and converted event locations are logical points. Do not pass these
+        // values into Metal drawable-size math without applying the backing scale.
         let width = max(Float(bounds.width), 1)
         let height = max(Float(bounds.height), 1)
         let x = min(max(Float(point.x), 0), width)
