@@ -1384,7 +1384,12 @@ static float3 pt_trace_path(float3 origin,
     if (maxBounces == 0u) {
         maxBounces = 4u;
     }
-    const uint russianRouletteStart = 2u;
+    // Russian-roulette start bounce, configured via RendererPathTracerSettings and packed into
+    // viewOptions.w by the host (0 falls back to the historical default of 2).
+    uint russianRouletteStart = (uint)round(uniforms.viewOptions.w);
+    if (russianRouletteStart == 0u) {
+        russianRouletteStart = 2u;
+    }
 
     for (uint bounce = 0u; bounce < maxBounces; ++bounce) {
         PreviewHit hit = scene.closestHit(rayOrigin, rayDir, INFINITY);
@@ -1619,6 +1624,7 @@ static void preview_accumulate_pixel(thread const Scene& scene,
                                      texture2d<float, access::read> previousAccumulation,
                                      texture2d<float, access::write> nextAccumulation,
                                      texture2d<float, access::write> attributes,
+                                     texture2d<float, access::write> motion,
                                      uint2 tid,
                                      uint width,
                                      uint height) {
@@ -1658,12 +1664,17 @@ static void preview_accumulate_pixel(thread const Scene& scene,
 
     nextAccumulation.write(float4(accumulatedColor, 1.0), tid);
     attributes.write(float4(hitNormal, hitDistance), tid);
+    // Motion-vector AOV (keystone for temporal reprojection / MetalFX). Screen-space pixel delta
+    // current->previous. Zero is exact for a static camera; TODO(B0): reproject the primary hit
+    // through the previous frame's camera/object transforms once previous-frame state is tracked.
+    motion.write(float4(0.0, 0.0, 0.0, 0.0), tid);
 }
 
 // Software-BVH progressive sample pass: builds a BVHSceneQuery and accumulates one jittered sample.
 kernel void path_tracer_first_hit(texture2d<float, access::read> previousAccumulation [[texture(0)]],
                                         texture2d<float, access::write> nextAccumulation [[texture(1)]],
                                         texture2d<float, access::write> attributes [[texture(2)]],
+                                        texture2d<float, access::write> motion [[texture(4)]],
                                         constant PathTracerTriangle* triangles [[buffer(0)]],
                                         constant PathTracerLight* lights [[buffer(1)]],
                                         constant PathTracerUniforms& uniforms [[buffer(2)]],
@@ -1684,7 +1695,7 @@ kernel void path_tracer_first_hit(texture2d<float, access::read> previousAccumul
     uint rootNodeIndex = uniforms.acceleration.y;
     BVHSceneQuery scene{triangles, triangleCount, nodes, nodeCount, rootNodeIndex};
     preview_accumulate_pixel(scene, lights, emissiveLights, uniforms, materialTextureAtlas, materialTextureRegions,
-                             materialSampler, previousAccumulation, nextAccumulation, attributes,
+                             materialSampler, previousAccumulation, nextAccumulation, attributes, motion,
                              tid, width, height);
 }
 
@@ -1693,6 +1704,7 @@ kernel void path_tracer_first_hit(texture2d<float, access::read> previousAccumul
 kernel void path_tracer_metal_rt_first_hit(texture2d<float, access::read> previousAccumulation [[texture(0)]],
                                                  texture2d<float, access::write> nextAccumulation [[texture(1)]],
                                                  texture2d<float, access::write> attributes [[texture(2)]],
+                                                 texture2d<float, access::write> motion [[texture(4)]],
                                                  constant PathTracerTriangle* triangles [[buffer(0)]],
                                                  constant PathTracerLight* lights [[buffer(1)]],
                                                  constant PathTracerUniforms& uniforms [[buffer(2)]],
@@ -1714,6 +1726,6 @@ kernel void path_tracer_metal_rt_first_hit(texture2d<float, access::read> previo
     uint triangleCount = (uint)round(uniforms.principalPointAndCounts.z);
     RTSceneQuery scene{triangles, triangleCount, instancePrimitiveOffsets, primitiveTriangleIndices, accelerationStructure};
     preview_accumulate_pixel(scene, lights, emissiveLights, uniforms, materialTextureAtlas, materialTextureRegions,
-                             materialSampler, previousAccumulation, nextAccumulation, attributes,
+                             materialSampler, previousAccumulation, nextAccumulation, attributes, motion,
                              tid, width, height);
 }

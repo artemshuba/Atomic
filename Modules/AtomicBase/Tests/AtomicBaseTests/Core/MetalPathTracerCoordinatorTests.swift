@@ -65,8 +65,11 @@ final class MetalPathTracerCoordinatorTests: XCTestCase {
         ))
     }
 
-    func testSpatialUpscalerSkipsUnsafeMetalFXEncodeUntilMotionVectorsExist() {
-        XCTAssertFalse(MetalSpatialUpscaler.canEncodeCurrentPreviewSpatialUpscale)
+    func testSpatialUpscalerKillSwitchEnabled() {
+        // The kill switch is lifted: a spatial scaler has no motion-vector input, so the encode is
+        // gated only by `supportsDevice` + the `rgba16Float` color-format guards (validated on-device
+        // in MetalPathTracerPassTests). It must still only attempt when actually upscaling.
+        XCTAssertTrue(MetalSpatialUpscaler.canEncodeCurrentPreviewSpatialUpscale)
         XCTAssertTrue(MetalSpatialUpscaler.shouldAttempt(
             mode: .spatial,
             sourceWidth: 320,

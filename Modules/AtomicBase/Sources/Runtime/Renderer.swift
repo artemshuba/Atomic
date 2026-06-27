@@ -370,6 +370,48 @@ public enum RendererUpscalerMode: String, Codable, CaseIterable, Sendable, Equat
     case spatial
 }
 
+/// Progressive-sampling budget for the realistic (path-traced) preview — the "real-time vs production"
+/// switch. The live preview accumulates one sample per frame; this mode decides how many samples it
+/// gathers before it stops driving frames and lets the GPU idle on the converged image.
+public enum RendererSamplingBudget: Equatable, Sendable {
+    /// Accumulate exactly `samples` per converged image, then idle. Deterministic; at `samples == 1`
+    /// this is the real-time floor (~1 spp every frame, with denoise/upscale carrying quality).
+    /// Clamped to `samples >= 1`.
+    case fixedSamples(Int)
+    /// Spend up to `milliseconds` of GPU time per presented frame, then show what converged so far —
+    /// the frame-rate-targeting real-time mode. NOTE: true per-frame ms pacing is wired in a later step
+    /// (Tier-2 #5); until then this behaves like `.convergeTo(timeBudgetFallbackSamples)`.
+    /// Clamped to `milliseconds > 0`.
+    case timeBudget(milliseconds: Double)
+    /// Keep accumulating until `samples` are gathered, then idle on the converged image — the
+    /// production-still mode (higher `samples` = lower noise). Clamped to `samples >= 1`.
+    case convergeTo(samples: Int)
+
+    /// Sample cap used by `.timeBudget` until real per-frame ms pacing lands (Tier-2 #5).
+    public static let timeBudgetFallbackSamples = 256
+
+    /// Number of accumulated samples after which the live loop stops requesting new frames. Today
+    /// `.fixedSamples` and `.convergeTo` share this accumulate-to-target behavior; they diverge once
+    /// temporal reuse / real-time ms pacing lands. `.timeBudget` uses ``timeBudgetFallbackSamples``
+    /// until Tier-2 #5.
+    public var sampleTarget: Int {
+        switch self {
+        case let .fixedSamples(samples): return max(1, samples)
+        case .timeBudget: return Self.timeBudgetFallbackSamples
+        case let .convergeTo(samples): return max(1, samples)
+        }
+    }
+
+    /// Returns a clamped copy (sample counts `>= 1`, time budget `> 0` falling back to 8 ms ≈ 120 fps).
+    public func sanitized() -> RendererSamplingBudget {
+        switch self {
+        case let .fixedSamples(samples): return .fixedSamples(max(1, samples))
+        case let .timeBudget(milliseconds): return .timeBudget(milliseconds: milliseconds > 0 ? milliseconds : 8)
+        case let .convergeTo(samples): return .convergeTo(samples: max(1, samples))
+        }
+    }
+}
+
 /// Quality knobs for the realistic (path-traced) preview path. Values are clamped on init.
 public struct RendererPathTracerSettings: Equatable, Sendable {
     /// Maximum number of material texture bindings accepted by the preview atlas.
@@ -386,13 +428,23 @@ public struct RendererPathTracerSettings: Equatable, Sendable {
     public var materialTextureBindingLimit: Int
     /// Presentation upscaler for the realistic-preview result.
     public var upscalerMode: RendererUpscalerMode
+    /// Progressive-sampling budget — the real-time vs production switch (see ``RendererSamplingBudget``).
+    /// Default `.convergeTo(samples: 256)` matches the renderer's historical fixed convergence target,
+    /// so the default behaves exactly as before.
+    public var samplingBudget: RendererSamplingBudget
+    /// Path-vertex index at which unbiased Russian-roulette path termination begins. Lower values kill
+    /// low-throughput paths sooner (faster, noisier); higher values keep longer paths (slower, cleaner).
+    /// Clamped to `1...maxBounces`. Default `2` — the renderer's historical fixed start.
+    public var russianRouletteStartBounce: Int
 
     /// Creates sanitized realistic-preview quality settings.
     public init(
         maxBounces: Int = 4,
         denoiseStrength: Float = 1,
         materialTextureBindingLimit: Int = RendererPathTracerSettings.maximumMaterialTextureBindings,
-        upscalerMode: RendererUpscalerMode = .native
+        upscalerMode: RendererUpscalerMode = .native,
+        samplingBudget: RendererSamplingBudget = .convergeTo(samples: 256),
+        russianRouletteStartBounce: Int = 2
     ) {
         self.maxBounces = min(max(maxBounces, 1), RendererPathTracerSettings.maximumBounces)
         self.denoiseStrength = min(max(denoiseStrength, 0), 1)
@@ -401,6 +453,8 @@ public struct RendererPathTracerSettings: Equatable, Sendable {
             RendererPathTracerSettings.maximumMaterialTextureBindings
         )
         self.upscalerMode = upscalerMode
+        self.samplingBudget = samplingBudget.sanitized()
+        self.russianRouletteStartBounce = min(max(russianRouletteStartBounce, 1), self.maxBounces)
     }
 
     /// Returns a sanitized copy of these settings.
@@ -409,9 +463,45 @@ public struct RendererPathTracerSettings: Equatable, Sendable {
             maxBounces: maxBounces,
             denoiseStrength: denoiseStrength,
             materialTextureBindingLimit: materialTextureBindingLimit,
-            upscalerMode: upscalerMode
+            upscalerMode: upscalerMode,
+            samplingBudget: samplingBudget,
+            russianRouletteStartBounce: russianRouletteStartBounce
         )
     }
+
+    // MARK: - Presets
+    //
+    // Named starting points the plan calls for ("users start from a preset and override fields").
+    // These are path-tracer-only config values; they are complementary to the editor-facing
+    // ``RendererQualityPreset`` (performance/balanced/quality/upscaled), which bundles shadows + PT for
+    // the whole viewport. Host apps (and the standalone game) can adopt these directly.
+
+    /// Real-time: 1 spp per frame + MetalFX spatial upscale + full denoise, shallow paths. Lowest
+    /// latency; leans on denoise/upscale (and, later, temporal) for quality. (Will move its budget to
+    /// `.timeBudget` once Tier-2 #5 wires per-frame ms pacing.)
+    public static let realtime = RendererPathTracerSettings(
+        maxBounces: 3,
+        denoiseStrength: 1,
+        upscalerMode: .spatial,
+        samplingBudget: .fixedSamples(1),
+        russianRouletteStartBounce: 2
+    )
+
+    /// Balanced: moderate convergence at native resolution — a middle ground for interactive editing.
+    public static let balanced = RendererPathTracerSettings(
+        maxBounces: 5,
+        denoiseStrength: 0.85,
+        upscalerMode: .native,
+        samplingBudget: .convergeTo(samples: 64)
+    )
+
+    /// Production still: deep convergence, light denoise, native resolution — for final still output.
+    public static let productionStill = RendererPathTracerSettings(
+        maxBounces: 12,
+        denoiseStrength: 0.4,
+        upscalerMode: .native,
+        samplingBudget: .convergeTo(samples: 1024)
+    )
 }
 
 /// A bundle of the quality-related settings selected by a ``RendererQualityPreset``.
@@ -436,6 +526,10 @@ public enum RendererQualityPreset: String, CaseIterable, Sendable, Equatable {
     case performance
     case balanced
     case quality
+    /// Performance-tier shadows/budget plus MetalFX spatial upscaling of the realistic preview
+    /// (`upscalerMode = .spatial`): the path tracer renders below native and MetalFX upscales to the
+    /// drawable. An orthogonal "render low, upscale" mode, not a higher quality tier.
+    case upscaled
 
     /// The concrete settings for this preset.
     public var settings: RendererQualitySettings {
@@ -479,6 +573,24 @@ public enum RendererQualityPreset: String, CaseIterable, Sendable, Equatable {
                 pathTracerSettings: RendererPathTracerSettings(
                     denoiseStrength: 0.55,
                     materialTextureBindingLimit: RendererPathTracerSettings.maximumMaterialTextureBindings
+                )
+            )
+        case .upscaled:
+            return RendererQualitySettings(
+                shadowSettings: RendererShadowSettings(
+                    isEnabled: true,
+                    mapSize: 1024,
+                    bias: 0.003,
+                    slopeBias: 0.0025,
+                    strength: 0.85,
+                    softness: 3,
+                    cascadeCount: 2,
+                    spotShadowMapSize: 512
+                ),
+                pathTracerSettings: RendererPathTracerSettings(
+                    denoiseStrength: 1,
+                    materialTextureBindingLimit: 32,
+                    upscalerMode: .spatial
                 )
             )
         }

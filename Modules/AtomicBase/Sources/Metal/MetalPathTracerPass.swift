@@ -9,6 +9,9 @@ struct MetalPathTracerFrame {
     var uniforms: GPUPathTracerUniforms
     var width: Int
     var height: Int
+    /// Motion-vector AOV (screen-space pixel delta current->previous), produced by the GPU path tracer
+    /// as the keystone input for temporal reprojection / MetalFX. `nil` on the CPU display path.
+    var motionTexture: MTLTexture? = nil
 }
 
 struct GPUPathTracerAcceleration {
@@ -49,6 +52,7 @@ final class MetalPathTracerPass {
     private var resolvePipeline: MTLComputePipelineState?
     private var outputTextures: [MTLTexture?]
     private var attributeTexture: MTLTexture?
+    private var motionTexture: MTLTexture?
     private var triangleBuffer: MTLBuffer?
     private var nodeBuffer: MTLBuffer?
     private var accumulationTextures: [MTLTexture?] = Array(repeating: nil, count: 2)
@@ -125,11 +129,20 @@ final class MetalPathTracerPass {
 
         let didChangeTextureBindingLimit =
             sanitizedSettings.materialTextureBindingLimit != qualitySettings.materialTextureBindingLimit
+        // Sampling parameters that change the rendered image must restart accumulation, otherwise stale
+        // samples (traced with the previous bounce / Russian-roulette settings) blend into the new ones.
+        // `denoiseStrength` (resolve filter), `upscalerMode` (presentation) and `samplingBudget` (only
+        // changes when accumulation stops) do not affect already-traced samples, so they don't reset.
+        let didChangeSampling =
+            sanitizedSettings.maxBounces != qualitySettings.maxBounces
+            || sanitizedSettings.russianRouletteStartBounce != qualitySettings.russianRouletteStartBounce
         qualitySettings = sanitizedSettings
         if didChangeTextureBindingLimit {
             triangleBufferKey = nil
             materialTextureAtlas.reset()
             materialTextureAtlasContentRevision = 0
+        }
+        if didChangeTextureBindingLimit || didChangeSampling {
             accumulationKey = nil
             accumulationSampleCount = 0
         }
@@ -138,6 +151,7 @@ final class MetalPathTracerPass {
     func reset() {
         outputTextures = Array(repeating: nil, count: outputTextures.count)
         attributeTexture = nil
+        motionTexture = nil
         triangleBuffer = nil
         nodeBuffer = nil
         accumulationTextures = Array(repeating: nil, count: 2)
@@ -163,6 +177,7 @@ final class MetalPathTracerPass {
     private func resetSizeDependentTextures() {
         outputTextures = Array(repeating: nil, count: outputTextures.count)
         attributeTexture = nil
+        motionTexture = nil
         accumulationTextures = Array(repeating: nil, count: 2)
         accumulationKey = nil
         accumulationSampleCount = 0
@@ -171,7 +186,8 @@ final class MetalPathTracerPass {
     var transientMemory: RendererTransientMemoryStats {
         RendererTransientMemoryStats(
             pathTracerOutputTextureByteCount: outputTextures.reduce(0) { $0 + ($1?.allocatedSize ?? 0) },
-            pathTracerAttributeTextureByteCount: attributeTexture?.allocatedSize ?? 0,
+            pathTracerAttributeTextureByteCount: (attributeTexture?.allocatedSize ?? 0)
+                + (motionTexture?.allocatedSize ?? 0),
             pathTracerAccumulationTextureByteCount: accumulationTextures.reduce(0) { $0 + ($1?.allocatedSize ?? 0) },
             pathTracerAccelerationBufferByteCount: (triangleBuffer?.allocatedSize ?? 0) + (nodeBuffer?.allocatedSize ?? 0),
             pathTracerLightBufferByteCount: lightsBuffer?.allocatedSize ?? 0,
@@ -256,7 +272,8 @@ final class MetalPathTracerPass {
 
         let size = renderSize(requestedWidth: requestedWidth, requestedHeight: requestedHeight)
         guard let output = outputTexture(width: size.width, height: size.height, frameSlot: frameSlot),
-              let attributes = attributeTexture(width: size.width, height: size.height) else {
+              let attributes = attributeTexture(width: size.width, height: size.height),
+              let motion = motionTexture(width: size.width, height: size.height) else {
             return nil
         }
 
@@ -328,6 +345,7 @@ final class MetalPathTracerPass {
         encoder.setTexture(previousAccumulation, index: 0)
         encoder.setTexture(nextAccumulation, index: 1)
         encoder.setTexture(attributes, index: 2)
+        encoder.setTexture(motion, index: 4)
         encoder.setBuffer(triangleBuffer, offset: 0, index: 0)
         encoder.setBuffer(lightsBuffer, offset: 0, index: 1)
         encoder.setBytes(&uniforms, length: MemoryLayout<GPUPathTracerUniforms>.stride, index: 2)
@@ -375,7 +393,8 @@ final class MetalPathTracerPass {
             attributesTexture: attributes,
             uniforms: uniforms,
             width: size.width,
-            height: size.height
+            height: size.height,
+            motionTexture: motion
         )
     }
 
@@ -464,6 +483,27 @@ final class MetalPathTracerPass {
         descriptor.usage = [.shaderWrite, .shaderRead]
         attributeTexture = device.makeTexture(descriptor: descriptor)
         return attributeTexture
+    }
+
+    // Motion-vector AOV target: screen-space pixel deltas in `rg16Float`, the format the MetalFX
+    // temporal scaler and temporal reprojection consume. Kept a regular `.private` texture for now;
+    // the memoryless tile-memory target (Apple-Silicon-First #2) waits on the B0 compute->tile pass.
+    private func motionTexture(width: Int, height: Int) -> MTLTexture? {
+        let needsNewTexture = motionTexture?.width != width
+            || motionTexture?.height != height
+            || motionTexture?.pixelFormat != .rg16Float
+        guard needsNewTexture else { return motionTexture }
+
+        let descriptor = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: .rg16Float,
+            width: width,
+            height: height,
+            mipmapped: false
+        )
+        descriptor.storageMode = .private
+        descriptor.usage = [.shaderWrite, .shaderRead]
+        motionTexture = device.makeTexture(descriptor: descriptor)
+        return motionTexture
     }
 
     private func updateTrianglesIfNeeded(snapshot: SceneRenderSnapshot) {
@@ -605,7 +645,7 @@ final class MetalPathTracerPass {
                 exposure,
                 Float(toneMappingMode.rawValue),
                 qualitySettings.denoiseStrength,
-                0
+                Float(qualitySettings.russianRouletteStartBounce)
             ),
             acceleration: SIMD4<UInt32>(UInt32(nodeCount), rootNodeIndex, 0, 0),
             accumulation: SIMD4<UInt32>(

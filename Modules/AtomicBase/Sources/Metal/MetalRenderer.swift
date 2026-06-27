@@ -180,21 +180,17 @@ public final class MetalRenderer: @MainActor Renderer {
         renderMode == .pathTracer && pathTracerCoordinator.hasPendingRenderResources
     }
 
-    /// Realistic-preview accumulation keeps requesting frames until it reaches this many samples,
-    /// after which on-demand hosts let the GPU idle on the converged image.
-    static let pathTracerConvergenceSampleTarget = 256
-
     /// Whether the renderer needs another frame even if the scene is otherwise unchanged.
     public var wantsContinuousRendering: Bool {
         if renderWorker.hasAsyncFrameInFlight {
             return true
         }
         guard renderMode == .pathTracer else { return false }
-        // Keep driving frames while the progressive preview is still accumulating toward its sample
-        // target (covers denoise/upscale passes too). A reported sample count of 0 means no preview
-        // frame was produced yet, so there is nothing to converge.
+        // Keep driving frames while the progressive preview is still accumulating toward the configured
+        // sampling-budget target (covers denoise/upscale passes too). A reported sample count of 0 means
+        // no preview frame was produced yet, so there is nothing to converge.
         let samples = stats.pathTracerSampleCount
-        return samples >= 1 && samples < Self.pathTracerConvergenceSampleTarget
+        return samples >= 1 && samples < pathTracerSettings.samplingBudget.sampleTarget
     }
     nonisolated static let maxShaderLights = 8
     nonisolated static let maxRasterForwardLights = 64

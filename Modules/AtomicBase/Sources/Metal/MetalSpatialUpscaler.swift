@@ -114,11 +114,12 @@ final class MetalSpatialUpscaler {
     }
 
     static var canEncodeCurrentPreviewSpatialUpscale: Bool {
-        // The current macOS 27 MetalFX runtime asserts inside spatial encode unless a
-        // motion texture is present, but Atomic's spatial preview path has no motion
-        // vectors yet. Treat MetalFX spatial as unavailable and fall back to native
-        // presentation until the renderer exports the temporal/motion-vector inputs.
-        false
+        // Kill switch for the MetalFX spatial encode, kept so we can disable it again if a runtime
+        // surfaces a problem on a given OS/GPU. A *spatial* scaler (`MTLFXSpatialScaler`) takes only
+        // color in / color out and has no motion-vector input — the earlier "needs a motion texture"
+        // assertion was a misdiagnosis — so the encode is safe once `supportsDevice` and the
+        // `rgba16Float` color-format guards below pass. Motion vectors are the temporal scaler's input.
+        true
     }
 
     #if canImport(MetalFX)
