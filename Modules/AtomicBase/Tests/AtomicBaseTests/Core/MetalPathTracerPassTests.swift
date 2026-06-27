@@ -1035,6 +1035,54 @@ final class MetalPathTracerPassTests: XCTestCase {
         XCTAssertEqual(source.components(separatedBy: "motion.write(").count - 1, 1)
     }
 
+    func testPathTracerShaderReadsRussianRouletteStartFromUniforms() throws {
+        let sourceURL = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent("Sources/Metal/PathTracer.metal")
+        let source = try String(contentsOf: sourceURL, encoding: .utf8)
+
+        // RR start is configured via RendererPathTracerSettings and packed into viewOptions.w; the shader
+        // must read it from the uniform, not the old hardcoded constant.
+        XCTAssertTrue(source.contains("uniforms.viewOptions.w"))
+        XCTAssertFalse(source.contains("const uint russianRouletteStart = 2u"))
+    }
+
+    @MainActor
+    func testGPUPathTracerRendersWithConfiguredRussianRouletteStart() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            throw XCTSkip("Metal device unavailable")
+        }
+        let library = try makeAtomicBaseLibrary(device: device)
+        let queue = try XCTUnwrap(device.makeCommandQueue())
+        let resourceCache = MetalResourceCache(device: device)
+        let snapshot = try makePreviewParitySnapshot()
+
+        // Both an aggressive (early) and a deep RR start must drive the uniform path without error.
+        for startBounce in [1, 8] {
+            let pass = MetalPathTracerPass(
+                device: device,
+                maximumDimension: 16,
+                frameSlotCount: 1,
+                qualitySettings: RendererPathTracerSettings(maxBounces: 8, russianRouletteStartBounce: startBounce)
+            )
+            try pass.configure(library: library)
+            let commandBuffer = try XCTUnwrap(queue.makeCommandBuffer())
+            var stats = RendererStats()
+            let frame = pass.render(
+                snapshot: snapshot, requestedWidth: 16, requestedHeight: 16,
+                exposure: 0, toneMappingMode: .none, frameSlot: 0,
+                commandBuffer: commandBuffer, resourceCache: resourceCache, stats: &stats)
+            XCTAssertNotNil(frame, "path tracer must render with russianRouletteStartBounce \(startBounce)")
+            commandBuffer.commit()
+            commandBuffer.waitUntilCompleted()
+            XCTAssertEqual(commandBuffer.status, .completed)
+            XCTAssertNil(commandBuffer.error)
+        }
+    }
+
     @MainActor
     func testPathTracerDepthPipelineCanEncodeDepthTexture() throws {
         guard let device = MTLCreateSystemDefaultDevice() else {

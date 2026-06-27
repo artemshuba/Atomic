@@ -1384,7 +1384,12 @@ static float3 pt_trace_path(float3 origin,
     if (maxBounces == 0u) {
         maxBounces = 4u;
     }
-    const uint russianRouletteStart = 2u;
+    // Russian-roulette start bounce, configured via RendererPathTracerSettings and packed into
+    // viewOptions.w by the host (0 falls back to the historical default of 2).
+    uint russianRouletteStart = (uint)round(uniforms.viewOptions.w);
+    if (russianRouletteStart == 0u) {
+        russianRouletteStart = 2u;
+    }
 
     for (uint bounce = 0u; bounce < maxBounces; ++bounce) {
         PreviewHit hit = scene.closestHit(rayOrigin, rayDir, INFINITY);

@@ -194,6 +194,55 @@ final class RendererStatsTests: XCTestCase {
         XCTAssertEqual(high.upscalerMode, .native)
     }
 
+    func testSamplingBudgetSanitizesAndReportsSampleTarget() {
+        // Sample counts clamp to >= 1; a non-positive time budget falls back to 8 ms.
+        XCTAssertEqual(RendererSamplingBudget.fixedSamples(-5).sanitized(), .fixedSamples(1))
+        XCTAssertEqual(RendererSamplingBudget.convergeTo(samples: 0).sanitized(), .convergeTo(samples: 1))
+        XCTAssertEqual(RendererSamplingBudget.timeBudget(milliseconds: -3).sanitized(), .timeBudget(milliseconds: 8))
+
+        // sampleTarget drives the live accumulation loop.
+        XCTAssertEqual(RendererSamplingBudget.fixedSamples(1).sampleTarget, 1)
+        XCTAssertEqual(RendererSamplingBudget.convergeTo(samples: 512).sampleTarget, 512)
+        // .timeBudget has no real ms pacing yet (Tier-2 #5), so it uses the documented fallback cap.
+        XCTAssertEqual(
+            RendererSamplingBudget.timeBudget(milliseconds: 8).sampleTarget,
+            RendererSamplingBudget.timeBudgetFallbackSamples
+        )
+    }
+
+    func testPathTracerSettingsDefaultsStayBackwardCompatible() {
+        // Defaults must reproduce the renderer's historical behaviour exactly.
+        let defaults = RendererPathTracerSettings()
+        XCTAssertEqual(defaults.samplingBudget, .convergeTo(samples: 256))
+        XCTAssertEqual(defaults.russianRouletteStartBounce, 2)
+    }
+
+    func testPathTracerSettingsClampRussianRouletteToBounceRange() {
+        XCTAssertEqual(
+            RendererPathTracerSettings(maxBounces: 3, russianRouletteStartBounce: 10).russianRouletteStartBounce,
+            3
+        )
+        XCTAssertEqual(RendererPathTracerSettings(russianRouletteStartBounce: 0).russianRouletteStartBounce, 1)
+    }
+
+    func testPathTracerPresetsCarryDocumentedConfig() {
+        let realtime = RendererPathTracerSettings.realtime
+        let balanced = RendererPathTracerSettings.balanced
+        let production = RendererPathTracerSettings.productionStill
+
+        XCTAssertEqual(realtime.upscalerMode, .spatial)
+        XCTAssertEqual(realtime.samplingBudget, .fixedSamples(1))
+        XCTAssertEqual(balanced.upscalerMode, .native)
+        XCTAssertEqual(balanced.samplingBudget.sampleTarget, 64)
+        XCTAssertEqual(production.upscalerMode, .native)
+
+        // Convergence and path depth increase from real-time toward production.
+        XCTAssertLessThan(realtime.samplingBudget.sampleTarget, balanced.samplingBudget.sampleTarget)
+        XCTAssertLessThan(balanced.samplingBudget.sampleTarget, production.samplingBudget.sampleTarget)
+        XCTAssertLessThan(realtime.maxBounces, balanced.maxBounces)
+        XCTAssertLessThan(balanced.maxBounces, production.maxBounces)
+    }
+
     func testRendererQualityPresetsOrderTiersByIncreasingQuality() {
         // The contract is the *ordering* between tiers, not the exact tuning constants (which are
         // free to change). Higher tiers must sharpen shadows and give the realistic preview more

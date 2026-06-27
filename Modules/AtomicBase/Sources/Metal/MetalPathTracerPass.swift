@@ -129,11 +129,20 @@ final class MetalPathTracerPass {
 
         let didChangeTextureBindingLimit =
             sanitizedSettings.materialTextureBindingLimit != qualitySettings.materialTextureBindingLimit
+        // Sampling parameters that change the rendered image must restart accumulation, otherwise stale
+        // samples (traced with the previous bounce / Russian-roulette settings) blend into the new ones.
+        // `denoiseStrength` (resolve filter), `upscalerMode` (presentation) and `samplingBudget` (only
+        // changes when accumulation stops) do not affect already-traced samples, so they don't reset.
+        let didChangeSampling =
+            sanitizedSettings.maxBounces != qualitySettings.maxBounces
+            || sanitizedSettings.russianRouletteStartBounce != qualitySettings.russianRouletteStartBounce
         qualitySettings = sanitizedSettings
         if didChangeTextureBindingLimit {
             triangleBufferKey = nil
             materialTextureAtlas.reset()
             materialTextureAtlasContentRevision = 0
+        }
+        if didChangeTextureBindingLimit || didChangeSampling {
             accumulationKey = nil
             accumulationSampleCount = 0
         }
@@ -636,7 +645,7 @@ final class MetalPathTracerPass {
                 exposure,
                 Float(toneMappingMode.rawValue),
                 qualitySettings.denoiseStrength,
-                0
+                Float(qualitySettings.russianRouletteStartBounce)
             ),
             acceleration: SIMD4<UInt32>(UInt32(nodeCount), rootNodeIndex, 0, 0),
             accumulation: SIMD4<UInt32>(
