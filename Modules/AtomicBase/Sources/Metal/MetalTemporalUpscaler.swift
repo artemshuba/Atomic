@@ -19,14 +19,18 @@ private struct MetalTemporalUpscalerKey: Equatable {
     var colorFormat: MTLPixelFormat
     var depthFormat: MTLPixelFormat
     var motionFormat: MTLPixelFormat
-    var normalFormat: MTLPixelFormat
     var outputFormat: MTLPixelFormat
 }
 
-/// Wraps Apple's neural-denoised temporal scaler (`MTLFXTemporalDenoisedScaler`): one pass reprojects the
-/// previous result via motion vectors, denoises the noisy path-traced color, and upscales low-res→native.
-/// This supersedes hand-rolled temporal accumulation / SVGF (per the GI design doc). Mirrors
-/// ``MetalSpatialUpscaler``: the scaler + output texture are cached by an input/output size+format key.
+/// Wraps Apple's temporal scaler (`MTLFXTemporalScaler`): one pass reprojects the previous frame via the
+/// motion-vector AOV, temporally integrates (reducing the path tracer's per-frame noise the way sample
+/// accumulation does, but across reprojected history so a moving camera stays clean), and upscales
+/// low-res→native. It needs only color+depth+motion — the AOVs the path tracer already exports.
+///
+/// The neural-*denoised* variant (`MTLFXTemporalDenoisedScaler`) additionally requires a demodulation
+/// G-buffer (normal + diffuse/specular albedo) we do not export yet; adopting it is a quality follow-up.
+/// Mirrors ``MetalSpatialUpscaler``: the scaler + output texture are cached by an input/output size+format
+/// key.
 @MainActor
 final class MetalTemporalUpscaler {
     private let device: MTLDevice
@@ -37,7 +41,7 @@ final class MetalTemporalUpscaler {
     private var historyNeedsReset = true
 
     #if canImport(MetalFX)
-    private var scaler: (any MTLFXTemporalDenoisedScaler)?
+    private var scaler: (any MTLFXTemporalScaler)?
     #endif
 
     init(device: MTLDevice) {
@@ -53,17 +57,17 @@ final class MetalTemporalUpscaler {
         #endif
     }
 
-    /// Whether the device can run the denoised temporal scaler at all (gates `.temporal` selection).
+    /// Whether the device can run the temporal scaler at all (gates `.temporal` selection).
     static func supportsDevice(_ device: MTLDevice) -> Bool {
         #if canImport(MetalFX)
-        return MTLFXTemporalDenoisedScalerDescriptor.supportsDevice(device)
+        return MTLFXTemporalScalerDescriptor.supportsDevice(device)
         #else
         return false
         #endif
     }
 
     /// Pure policy: temporal is valid in `.temporal` mode for any non-degenerate size where the output is
-    /// at least the source (it denoises even at 1:1, and upscales when output is larger).
+    /// at least the source (it temporally integrates even at 1:1, and upscales when output is larger).
     static func shouldAttempt(
         mode: RendererUpscalerMode,
         sourceWidth: Int,
@@ -81,7 +85,7 @@ final class MetalTemporalUpscaler {
         return outputWidth >= sourceWidth && outputHeight >= sourceHeight
     }
 
-    /// Encodes one denoised temporal upscale. `colorTexture` is the resolved HDR (`rgba16Float`) preview,
+    /// Encodes one temporal upscale. `colorTexture` is the resolved HDR (`rgba16Float`) preview,
     /// `depthTexture` the device-depth AOV, `motionTexture` the screen-space motion AOV (prev−cur pixels).
     /// `jitterOffset` is the current frame's sub-pixel jitter; `resetHistory` is true on a camera cut.
     func encode(
@@ -110,7 +114,7 @@ final class MetalTemporalUpscaler {
         }
 
         #if canImport(MetalFX)
-        guard MTLFXTemporalDenoisedScalerDescriptor.supportsDevice(device),
+        guard MTLFXTemporalScalerDescriptor.supportsDevice(device),
               colorTexture.pixelFormat == .rgba16Float else {
             return nil
         }
@@ -130,7 +134,6 @@ final class MetalTemporalUpscaler {
             colorFormat: colorTexture.pixelFormat,
             depthFormat: depthTexture.pixelFormat,
             motionFormat: motionTexture.pixelFormat,
-            normalFormat: .invalid,
             outputFormat: colorTexture.pixelFormat
         )
         guard let scaler = scaler(for: nextKey),
@@ -142,12 +145,14 @@ final class MetalTemporalUpscaler {
         scaler.depthTexture = depthTexture
         scaler.motionTexture = motionTexture
         scaler.outputTexture = outputTexture
+        scaler.inputContentWidth = sourceWidth
+        scaler.inputContentHeight = sourceHeight
         scaler.jitterOffsetX = jitterOffset.x
         scaler.jitterOffsetY = jitterOffset.y
         scaler.motionVectorScaleX = motionVectorScale.x
         scaler.motionVectorScaleY = motionVectorScale.y
         scaler.isDepthReversed = depthReversed
-        scaler.shouldResetHistory = resetHistory || historyNeedsReset
+        scaler.reset = resetHistory || historyNeedsReset
         historyNeedsReset = false
         scaler.encode(commandBuffer: commandBuffer)
         return MetalTemporalUpscaledFrame(texture: outputTexture, width: scaledOutputWidth, height: scaledOutputHeight)
@@ -157,12 +162,12 @@ final class MetalTemporalUpscaler {
     }
 
     #if canImport(MetalFX)
-    private func scaler(for nextKey: MetalTemporalUpscalerKey) -> (any MTLFXTemporalDenoisedScaler)? {
+    private func scaler(for nextKey: MetalTemporalUpscalerKey) -> (any MTLFXTemporalScaler)? {
         if key == nextKey, let scaler {
             return scaler
         }
 
-        let descriptor = MTLFXTemporalDenoisedScalerDescriptor()
+        let descriptor = MTLFXTemporalScalerDescriptor()
         descriptor.colorTextureFormat = nextKey.colorFormat
         descriptor.depthTextureFormat = nextKey.depthFormat
         descriptor.motionTextureFormat = nextKey.motionFormat
@@ -172,7 +177,7 @@ final class MetalTemporalUpscaler {
         descriptor.outputWidth = nextKey.outputWidth
         descriptor.outputHeight = nextKey.outputHeight
 
-        guard let newScaler = descriptor.makeTemporalDenoisedScaler(device: device) else {
+        guard let newScaler = descriptor.makeTemporalScaler(device: device) else {
             reset()
             return nil
         }
@@ -186,7 +191,7 @@ final class MetalTemporalUpscaler {
 
     private func outputTexture(
         for key: MetalTemporalUpscalerKey,
-        scaler: any MTLFXTemporalDenoisedScaler
+        scaler: any MTLFXTemporalScaler
     ) -> MTLTexture? {
         if let outputTexture,
            outputTexture.width == key.outputWidth,
