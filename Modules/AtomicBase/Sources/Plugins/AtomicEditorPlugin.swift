@@ -55,6 +55,7 @@ public struct AtomicEditorPluginDescriptor: Equatable, Sendable {
 @MainActor
 public final class AtomicEditorPluginRegistrationContext {
     private var assetLoaders: [any AssetLoader] = []
+    private var packageImporters: [any AtomicAssetPackageImporter] = []
 
     /// Creates an empty registration context.
     public init() {}
@@ -64,9 +65,19 @@ public final class AtomicEditorPluginRegistrationContext {
         assetLoaders.append(loader)
     }
 
+    /// Registers a package importer (e.g. a `.pak` content importer) contributed by the plug-in.
+    public func registerPackageImporter(_ importer: any AtomicAssetPackageImporter) {
+        packageImporters.append(importer)
+    }
+
     /// Asset loaders registered by the plug-in during ``AtomicEditorPlugin/register(into:)``.
     public var registeredAssetLoaders: [any AssetLoader] {
         assetLoaders
+    }
+
+    /// Package importers registered by the plug-in during ``AtomicEditorPlugin/register(into:)``.
+    public var registeredPackageImporters: [any AtomicAssetPackageImporter] {
+        packageImporters
     }
 }
 

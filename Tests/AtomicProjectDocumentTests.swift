@@ -23,7 +23,8 @@ struct AtomicProjectDocumentTests {
         let snapshot = AtomicProjectDocumentSnapshot(
             project: project,
             packageURL: sourceURL,
-            mainSceneData: sceneData
+            sceneData: sceneData,
+            sceneRelativePath: nil
         )
         let progress = Progress(totalUnitCount: 1)
 
@@ -64,7 +65,8 @@ struct AtomicProjectDocumentTests {
         let snapshot = AtomicProjectDocumentSnapshot(
             project: project,
             packageURL: packageURL,
-            mainSceneData: nil
+            sceneData: nil,
+            sceneRelativePath: nil
         )
         let progress = Progress(totalUnitCount: 1)
 

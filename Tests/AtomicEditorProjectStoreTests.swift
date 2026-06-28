@@ -308,10 +308,42 @@ struct AtomicEditorProjectStoreTests {
         }
         """.utf8)
 
-        try store.save(createdProject, at: packageURL, mainSceneData: sceneData)
+        try store.save(createdProject, at: packageURL, sceneData: sceneData)
 
         let savedSceneData = try Data(contentsOf: packageURL.appendingPathComponent("Scenes/Main.ascene"))
         #expect(savedSceneData == sceneData)
+    }
+
+    @Test("Save writes the active scene to its own path and leaves the main scene untouched")
+    func saveTargetsActiveSceneRelativePath() throws {
+        let tempDirectory = try TemporaryEditorDirectory()
+        let store = AtomicEditorProjectStore()
+        let packageURL = try store.packageURL(forProjectNamed: "Multi Scene", in: tempDirectory.url)
+        let createdProject = try store.createProject(name: "Multi Scene", at: packageURL)
+
+        let mainSceneURL = packageURL.appendingPathComponent("Scenes/Main.ascene")
+        let mainBefore = try Data(contentsOf: mainSceneURL)
+        let level2Data = Data("""
+        {
+          "version": 1,
+          "nodes": [
+            { "name": "Level 2 Root" }
+          ]
+        }
+        """.utf8)
+
+        try store.save(
+            createdProject,
+            at: packageURL,
+            sceneData: level2Data,
+            sceneRelativePath: "Scenes/Level2.ascene"
+        )
+
+        let level2Written = try Data(contentsOf: packageURL.appendingPathComponent("Scenes/Level2.ascene"))
+        #expect(level2Written == level2Data)
+        // Saving a non-main scene must not clobber the main scene.
+        let mainAfter = try Data(contentsOf: mainSceneURL)
+        #expect(mainAfter == mainBefore)
     }
 
     @Test("Save As copies the full project package and updates metadata")
@@ -336,7 +368,7 @@ struct AtomicEditorProjectStoreTests {
             project,
             from: sourceURL,
             to: destinationURL,
-            mainSceneData: sceneData
+            sceneData: sceneData
         )
 
         let loadedCopy = try saveAsStore.loadProject(at: destinationURL)
