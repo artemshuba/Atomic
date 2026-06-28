@@ -181,6 +181,57 @@ final class SceneRenderCollectorTests: XCTestCase {
     }
 
     @MainActor
+    func testForegroundLayerRendersButDefaultsOutOfWorldSystems() throws {
+        let scene = Scene()
+        let cameraNode = scene.addCamera(position: Vector3(0, 0, 5), lookAt: Vector3(0, 0, 0), fov: 90, far: 20)
+        let camera = try XCTUnwrap(cameraNode.getComponent(CameraComponent.self))
+
+        let foreground = scene.addMesh(
+            name: "Foreground",
+            mesh: Primitives.cube(),
+            position: Vector3(0, 0, 0),
+            renderLayer: .foreground
+        )
+        let component = try XCTUnwrap(foreground.getComponent(MeshComponent.self))
+
+        let submission = SceneRenderCollector(renderItemSortMode: .byRenderState).collect(scene: scene, camera: camera)
+
+        XCTAssertFalse(component.isSelectable)
+        XCTAssertFalse(component.castsShadows)
+        XCTAssertFalse(component.contributesToPathTracing)
+        XCTAssertEqual(submission.renderItems.map(\.node.name), ["Foreground"])
+        XCTAssertEqual(submission.renderItems.map(\.renderLayer), [.foreground])
+        XCTAssertTrue(submission.sceneItems.isEmpty)
+        XCTAssertTrue(submission.shadowItems.isEmpty)
+    }
+
+    @MainActor
+    func testForegroundLayerCanExplicitlyOptIntoWorldSystems() throws {
+        let scene = Scene()
+        let cameraNode = scene.addCamera(position: Vector3(0, 0, 5), lookAt: Vector3(0, 0, 0), fov: 90, far: 20)
+        let camera = try XCTUnwrap(cameraNode.getComponent(CameraComponent.self))
+
+        let foreground = scene.addMesh(
+            name: "Foreground",
+            mesh: Primitives.cube(),
+            position: Vector3(0, 0, 0),
+            isSelectable: true,
+            castsShadows: true,
+            renderLayer: .foreground,
+            contributesToPathTracing: true
+        )
+        let component = try XCTUnwrap(foreground.getComponent(MeshComponent.self))
+
+        let submission = SceneRenderCollector(renderItemSortMode: .byRenderState).collect(scene: scene, camera: camera)
+
+        XCTAssertTrue(component.isSelectable)
+        XCTAssertTrue(component.castsShadows)
+        XCTAssertTrue(component.contributesToPathTracing)
+        XCTAssertEqual(submission.sceneItems.map(\.node.name), ["Foreground"])
+        XCTAssertEqual(submission.shadowItems.map(\.node.name), ["Foreground"])
+    }
+
+    @MainActor
     func testCollectsSceneEnvironment() throws {
         let scene = Scene(environment: SceneEnvironment(
             background: .color(Vector3(0.1, 0.2, 0.3), colorEncoding: .linear),

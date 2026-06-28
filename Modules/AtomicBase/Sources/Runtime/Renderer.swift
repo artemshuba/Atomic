@@ -935,6 +935,38 @@ public struct RendererViewportGridSettings: Equatable, Sendable {
     }
 }
 
+/// Controls the realtime raster foreground mesh layer.
+///
+/// Meshes assigned to ``MeshRenderLayer/foreground`` are rendered after the world colour pass and
+/// before editor/game UI overlays. The layer is intended for camera-facing foreground geometry that
+/// should not be clipped by nearby world depth. Foreground mesh participation in picking, shadows,
+/// and path-tracing geometry is controlled per ``MeshComponent``; by default foreground components
+/// opt out of those world systems.
+public struct RendererForegroundLayerSettings: Equatable, Sendable {
+    /// Depth policy used when drawing foreground meshes.
+    public enum DepthMode: Int, Sendable, Equatable {
+        /// Clear a foreground-only depth target before drawing the layer, so foreground meshes depth
+        /// test against each other but never against world depth.
+        case clearDepthBeforeLayer = 0
+        /// Ignore depth tests and do not write depth. Useful for simple single-mesh overlays.
+        case alwaysPassNoDepthWrite = 1
+    }
+
+    /// Whether foreground-layer meshes are drawn by the raster path.
+    public var isEnabled: Bool
+    /// Depth behavior for the foreground layer.
+    public var depthMode: DepthMode
+
+    /// Creates foreground-layer settings.
+    public init(
+        isEnabled: Bool = true,
+        depthMode: DepthMode = .clearDepthBeforeLayer
+    ) {
+        self.isEnabled = isEnabled
+        self.depthMode = depthMode
+    }
+}
+
 /// Immutable-at-construction renderer setup: clear color, output pixel format, initial render mode,
 /// preview/quality/shadow defaults, exposure, and tone mapping. Pass one to `MetalRenderer(configuration:)`.
 public struct RenderConfiguration {
@@ -973,6 +1005,8 @@ public struct RenderConfiguration {
     public var ambientOcclusion: RendererAmbientOcclusionSettings
     /// Realtime raster specular anti-aliasing. Default enabled.
     public var specularAntialiasing: RendererSpecularAntialiasingSettings
+    /// Realtime raster foreground mesh layer. Default enabled with world-depth reset.
+    public var foregroundLayer: RendererForegroundLayerSettings
 
     /// Creates renderer configuration, decoding clear colour and applying preset overrides.
     public init(
@@ -993,7 +1027,8 @@ public struct RenderConfiguration {
         bloom: RendererBloomSettings = RendererBloomSettings(),
         colorGrading: RendererColorGradeSettings = RendererColorGradeSettings(),
         ambientOcclusion: RendererAmbientOcclusionSettings = RendererAmbientOcclusionSettings(),
-        specularAntialiasing: RendererSpecularAntialiasingSettings = RendererSpecularAntialiasingSettings()
+        specularAntialiasing: RendererSpecularAntialiasingSettings = RendererSpecularAntialiasingSettings(),
+        foregroundLayer: RendererForegroundLayerSettings = RendererForegroundLayerSettings()
     ) {
         self.clearColor = clearColorEncoding.decodeToLinear(clearColor)
         self.colorPixelFormat = colorPixelFormat
@@ -1018,6 +1053,7 @@ public struct RenderConfiguration {
         self.colorGrading = colorGrading.sanitized()
         self.ambientOcclusion = ambientOcclusion.sanitized()
         self.specularAntialiasing = specularAntialiasing.sanitized()
+        self.foregroundLayer = foregroundLayer
     }
 }
 
@@ -1424,6 +1460,8 @@ public protocol Renderer: AnyObject {
     var shadowSettings: RendererShadowSettings { get set }
     /// Realtime raster specular anti-aliasing. Backends that do not shade raster specular can ignore it.
     var specularAntialiasing: RendererSpecularAntialiasingSettings { get set }
+    /// Realtime raster foreground mesh layer settings.
+    var foregroundLayer: RendererForegroundLayerSettings { get set }
     /// Volumetric media settings.
     var volumetric: RendererVolumetricSettings { get set }
     /// Live raster bloom settings.
@@ -1654,6 +1692,12 @@ public extension Renderer {
     /// Default specular anti-aliasing settings for simple/stub renderers.
     var specularAntialiasing: RendererSpecularAntialiasingSettings {
         get { RendererSpecularAntialiasingSettings() }
+        set {}
+    }
+
+    /// Default foreground layer settings for simple/stub renderers.
+    var foregroundLayer: RendererForegroundLayerSettings {
+        get { RendererForegroundLayerSettings() }
         set {}
     }
 

@@ -91,6 +91,8 @@ public final class MetalRenderer: @MainActor Renderer {
     public var specularAntialiasing: RendererSpecularAntialiasingSettings {
         didSet { specularAntialiasing = specularAntialiasing.sanitized() }
     }
+    /// Realtime raster foreground mesh layer settings.
+    public var foregroundLayer: RendererForegroundLayerSettings
     /// Optional shader-generated viewport grid settings.
     public var viewportGrid: RendererViewportGridSettings?
     /// Optional editor/helper overlay settings composited over the scene.
@@ -232,6 +234,8 @@ public final class MetalRenderer: @MainActor Renderer {
     /// Single-sample depth resolved from the MSAA forward pass, so the post-resolve passes
     /// (selection mask/outline, wire, overlays) keep their single-sample pipelines and depth.
     private var resolvedDepthTexture: MTLTexture?
+    /// Single-sample depth used only by the foreground layer after the world image is composed.
+    private var foregroundDepthTexture: MTLTexture?
     /// Shader-readable forward depth target used as the conservative Hi-Z source. Under MSAA this keeps
     /// all samples so `MetalHiZPyramidPass` can max-resolve them instead of relying on sample0 depth.
     private var hiZForwardDepthTexture: MTLTexture?
@@ -305,6 +309,7 @@ public final class MetalRenderer: @MainActor Renderer {
         self.colorGrading = configuration.colorGrading.sanitized()
         self.ambientOcclusion = configuration.ambientOcclusion.sanitized()
         self.specularAntialiasing = configuration.specularAntialiasing.sanitized()
+        self.foregroundLayer = configuration.foregroundLayer
         self.viewportGrid = nil
         self.viewportOverlays = nil
         self.objectOutlines = nil
@@ -440,6 +445,7 @@ public final class MetalRenderer: @MainActor Renderer {
     public func updateDrawableSize(to size: CGSize) {
         selectionOutlinePass.updateDrawableSize(to: size)
         updateResolvedDepthTexture(to: size)
+        updateForegroundDepthTexture(to: size)
         hiZForwardDepthTexture = nil
     }
 
@@ -496,6 +502,33 @@ public final class MetalRenderer: @MainActor Renderer {
         descriptor.storageMode = .private
         descriptor.usage = [.renderTarget, .shaderRead]
         resolvedDepthTexture = device.makeTexture(descriptor: descriptor)
+    }
+
+    @discardableResult
+    private func updateForegroundDepthTexture(to size: CGSize) -> MTLTexture? {
+        guard size.width > 0, size.height > 0 else {
+            foregroundDepthTexture = nil
+            return nil
+        }
+
+        let width = Int(size.width.rounded())
+        let height = Int(size.height.rounded())
+        guard width > 0, height > 0,
+              foregroundDepthTexture?.width != width || foregroundDepthTexture?.height != height else {
+            return foregroundDepthTexture
+        }
+
+        let descriptor = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: .depth32Float,
+            width: width,
+            height: height,
+            mipmapped: false
+        )
+        descriptor.storageMode = .private
+        descriptor.usage = [.renderTarget]
+        foregroundDepthTexture = device.makeTexture(descriptor: descriptor)
+        foregroundDepthTexture?.label = "Foreground Layer Depth"
+        return foregroundDepthTexture
     }
 
     /// Allocates a depth target that the forward pass can render into and the Hi-Z builder can read.
@@ -678,6 +711,7 @@ public final class MetalRenderer: @MainActor Renderer {
             fog: settings.fog,
             volumetric: settings.volumetric,
             specularAntialiasing: settings.specularAntialiasing,
+            foregroundLayer: settings.foregroundLayer,
             shadowSettings: settings.shadowSettings,
             viewportGrid: settings.viewportGrid,
             isWireframeModeEnabled: settings.isWireframeModeEnabled
@@ -695,6 +729,7 @@ public final class MetalRenderer: @MainActor Renderer {
             colorGrading: colorGrading,
             ambientOcclusion: ambientOcclusion,
             specularAntialiasing: specularAntialiasing,
+            foregroundLayer: foregroundLayer,
             shadowSettings: shadowSettings,
             viewportGrid: viewportGrid,
             viewportOverlays: viewportOverlays,
@@ -1025,6 +1060,7 @@ public final class MetalRenderer: @MainActor Renderer {
             let drawableResource = graph.importResource("drawable")
             let graphWidth = rasterFrameSnapshot.target.width
             let graphHeight = rasterFrameSnapshot.target.height
+            let drawsForegroundLayer = hasForegroundLayerItems(in: rasterFrameSnapshot)
             func transientDescriptor(_ format: MTLPixelFormat, _ usage: MTLTextureUsage) -> RenderGraph.RenderGraphTextureDescriptor {
                 RenderGraph.RenderGraphTextureDescriptor(
                     width: graphWidth,
@@ -1058,6 +1094,10 @@ public final class MetalRenderer: @MainActor Renderer {
             // forward pass instead of depending on the colour target, which transparent/post/chrome also
             // mutate later in the graph.
             let forwardDepthResource = graph.declareTransient("forwardDepth")
+            let worldColorCompleteResource = graph.declareTransient("worldColorComplete")
+            let foregroundCompleteResource = drawsForegroundLayer
+                ? graph.declareTransient("foregroundComplete")
+                : nil
 
             // Frame uniforms depend on shadow output (spot view-projections), so the shadows node
             // builds the bindings + uniforms after rendering shadows. Declared uninitialised here only
@@ -1087,7 +1127,9 @@ public final class MetalRenderer: @MainActor Renderer {
                 )
             }
 
-            graph.addPass("forward", reads: [shadowMapsResource], writes: [forwardTarget, forwardDepthResource]) { [self] in
+            let forwardWrites = [forwardTarget, forwardDepthResource]
+                + (sceneColorResource == nil ? [worldColorCompleteResource] : [])
+            graph.addPass("forward", reads: [shadowMapsResource], writes: forwardWrites) { [self] in
                 guard pipelineFailure == nil else { return }
                 // GPU light tiling (opt-in): build the per-tile light lists via a compute pass on cmd
                 // before the forward render encoder; the transparent node reuses the same bindings.
@@ -1269,7 +1311,7 @@ public final class MetalRenderer: @MainActor Renderer {
                     : nil
                 let postReads = [sceneColorResource]
                     + [oitAccumulationResource, oitRevealageResource].compactMap { $0 }
-                graph.addPass("post", reads: postReads, writes: [drawableResource]) { [self] in
+                graph.addPass("post", reads: postReads, writes: [drawableResource, worldColorCompleteResource]) { [self] in
                     guard pipelineFailure == nil else { return }
                     guard let graphSceneColor else {
                         pipelineFailure = .skippedDrawableUnavailable
@@ -1294,7 +1336,29 @@ public final class MetalRenderer: @MainActor Renderer {
                 }
             }
 
-            graph.addPass("editorChrome", reads: [drawableResource], writes: [drawableResource]) { [self] in
+            if drawsForegroundLayer, let foregroundCompleteResource {
+                graph.addPass("foreground", reads: [worldColorCompleteResource], writes: [drawableResource, foregroundCompleteResource]) { [self] in
+                    guard pipelineFailure == nil else { return }
+                    guard encodeForegroundLayer(
+                        snapshot: rasterFrameSnapshot,
+                        frameUniforms: frameU,
+                        drawableTexture: drawable.texture,
+                        drawableSize: drawableSize,
+                        environment: forwardEnvironment,
+                        shadows: forwardShadows,
+                        options: forwardOptions,
+                        precomputedTileBindings: graphLightTiles,
+                        commandBuffer: cmd,
+                        stats: &frameStats
+                    ) else {
+                        pipelineFailure = .skippedDrawableUnavailable
+                        return
+                    }
+                }
+            }
+
+            let chromeInputResource = foregroundCompleteResource ?? worldColorCompleteResource
+            graph.addPass("editorChrome", reads: [chromeInputResource], writes: [drawableResource]) { [self] in
                 guard pipelineFailure == nil else { return }
                 encodeEditorChrome(
                     snapshot: rasterFrameSnapshot,
@@ -1526,6 +1590,22 @@ public final class MetalRenderer: @MainActor Renderer {
                 ),
                 commandBuffer: cmd
                ) {
+                classicFailure = .skippedDrawableUnavailable
+                return
+            }
+
+            guard encodeForegroundLayer(
+                snapshot: rasterFrameSnapshot,
+                frameUniforms: frameU,
+                drawableTexture: drawable.texture,
+                drawableSize: drawableSize,
+                environment: forwardEnvironment,
+                shadows: forwardShadows,
+                options: forwardOptions,
+                precomputedTileBindings: nil,
+                commandBuffer: cmd,
+                stats: &frameStats
+            ) else {
                 classicFailure = .skippedDrawableUnavailable
                 return
             }
@@ -2212,6 +2292,21 @@ public final class MetalRenderer: @MainActor Renderer {
                 sampleCount: 1
             )
             forwardEncoder.endEncoding()
+
+            guard encodeForegroundLayer(
+                snapshot: rasterFrameSnapshot,
+                frameUniforms: frameU,
+                drawableTexture: target.colorTexture,
+                drawableSize: CGSize(width: target.renderWidth, height: target.renderHeight),
+                environment: forwardEnvironment,
+                shadows: forwardShadows,
+                options: forwardOptions,
+                precomputedTileBindings: nil,
+                commandBuffer: commandBuffer,
+                stats: &stats
+            ) else {
+                return false
+            }
             return true
         } encodePostProcessing: { [self] commandBuffer, sourceTexture, targetTexture, depthTexture in
             let postSettings = forwardRenderSettingsSnapshot()
@@ -2290,6 +2385,58 @@ public final class MetalRenderer: @MainActor Renderer {
         return commandBuffer.makeRenderCommandEncoder(descriptor: descriptor)
     }
 
+    private func hasForegroundLayerItems(in snapshot: RenderFrameSnapshot) -> Bool {
+        snapshot.settings.foregroundLayer.isEnabled
+            && snapshot.visibleItems.contains { $0.renderLayer == .foreground }
+    }
+
+    private func encodeForegroundLayer(
+        snapshot: RenderFrameSnapshot,
+        frameUniforms: GPUFrameUniforms,
+        drawableTexture: MTLTexture,
+        drawableSize: CGSize,
+        environment: MetalForwardRenderPass.EnvironmentBindings,
+        shadows: MetalForwardRenderPass.ShadowBindings,
+        options: MetalForwardRenderPass.RenderOptions,
+        precomputedTileBindings: MetalForwardRenderPass.ForwardLightTileBindings?,
+        commandBuffer: MTLCommandBuffer,
+        stats: inout RendererStats
+    ) -> Bool {
+        guard hasForegroundLayerItems(in: snapshot),
+              let pipeline = forwardPass.singleSamplePipeline,
+              let depthTexture = updateForegroundDepthTexture(to: drawableSize) else {
+            return true
+        }
+
+        let descriptor = makeForegroundLayerRenderPassDescriptor(
+            drawableTexture: drawableTexture,
+            depthTexture: depthTexture
+        )
+        guard let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: descriptor) else {
+            return false
+        }
+
+        var foregroundUniforms = frameUniforms
+        forwardPass.encodeForwardPass(
+            snapshot: snapshot,
+            frameUniforms: &foregroundUniforms,
+            pipeline: pipeline,
+            transparentPipeline: forwardPass.transparentPipelineForRenderPass(useMSAA: false),
+            viewportSize: drawableSize,
+            drawsViewportGrid: false,
+            environment: environment,
+            shadows: shadows,
+            options: options,
+            encoder: encoder,
+            stats: &stats,
+            layerMode: .foregroundOnly,
+            precomputedTileBindings: precomputedTileBindings,
+            sampleCount: 1
+        )
+        encoder.endEncoding()
+        return true
+    }
+
     private func makeDrawableLoadRenderPassDescriptor(
         drawableTexture: MTLTexture,
         depthTexture: MTLTexture?
@@ -2303,6 +2450,21 @@ public final class MetalRenderer: @MainActor Renderer {
             descriptor.depthAttachment.loadAction = .load
             descriptor.depthAttachment.storeAction = .store
         }
+        return descriptor
+    }
+
+    private func makeForegroundLayerRenderPassDescriptor(
+        drawableTexture: MTLTexture,
+        depthTexture: MTLTexture
+    ) -> MTLRenderPassDescriptor {
+        let descriptor = MTLRenderPassDescriptor()
+        descriptor.colorAttachments[0].texture = drawableTexture
+        descriptor.colorAttachments[0].loadAction = .load
+        descriptor.colorAttachments[0].storeAction = .store
+        descriptor.depthAttachment.texture = depthTexture
+        descriptor.depthAttachment.loadAction = .clear
+        descriptor.depthAttachment.clearDepth = 1.0
+        descriptor.depthAttachment.storeAction = .dontCare
         return descriptor
     }
 
