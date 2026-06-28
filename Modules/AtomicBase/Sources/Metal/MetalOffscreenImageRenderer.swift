@@ -22,14 +22,15 @@ final class MetalOffscreenImageRenderer {
 
     func renderImage(
         size: CGSize,
-        supersampleFactor: Int,
+        options: RenderImageOptions,
         colorPixelFormat: MTLPixelFormat,
         downsamplePipeline: MTLRenderPipelineState,
-        encodeContent: (_ commandBuffer: MTLCommandBuffer, _ target: RenderTarget) -> Bool
+        encodeContent: (_ commandBuffer: MTLCommandBuffer, _ target: RenderTarget) -> Bool,
+        encodePostProcessing: ((_ commandBuffer: MTLCommandBuffer, _ sourceTexture: MTLTexture, _ targetTexture: MTLTexture, _ depthTexture: MTLTexture) -> Bool)? = nil
     ) -> RenderedImage? {
         let targetWidth = max(1, Int(size.width.rounded()))
         let targetHeight = max(1, Int(size.height.rounded()))
-        let factor = max(1, min(supersampleFactor, 4))
+        let factor = options.supersampleFactor
         let renderWidth = targetWidth * factor
         let renderHeight = targetHeight * factor
 
@@ -40,6 +41,14 @@ final class MetalOffscreenImageRenderer {
             storageMode: .private
         ),
               let depthTexture = makeDepthTexture(width: renderWidth, height: renderHeight),
+              let postProcessedColor = options.includesPostProcessing
+                ? makeColorTexture(
+                    width: renderWidth,
+                    height: renderHeight,
+                    format: colorPixelFormat,
+                    storageMode: .private
+                )
+                : supersampledColor,
               let targetTexture = makeColorTexture(
                 width: targetWidth,
                 height: targetHeight,
@@ -59,9 +68,24 @@ final class MetalOffscreenImageRenderer {
             depthTexture: depthTexture
         )
 
-        guard encodeContent(commandBuffer, target),
+        guard encodeContent(commandBuffer, target) else {
+            return nil
+        }
+
+        let downsampleSource: MTLTexture
+        if options.includesPostProcessing {
+            guard let encodePostProcessing,
+                  encodePostProcessing(commandBuffer, supersampledColor, postProcessedColor, depthTexture) else {
+                return nil
+            }
+            downsampleSource = postProcessedColor
+        } else {
+            downsampleSource = supersampledColor
+        }
+
+        guard
               encodeDownsample(
-                sourceTexture: supersampledColor,
+                sourceTexture: downsampleSource,
                 targetTexture: targetTexture,
                 renderWidth: renderWidth,
                 renderHeight: renderHeight,
@@ -108,7 +132,7 @@ final class MetalOffscreenImageRenderer {
             mipmapped: false
         )
         descriptor.storageMode = .private
-        descriptor.usage = [.renderTarget]
+        descriptor.usage = [.renderTarget, .shaderRead]
         return device.makeTexture(descriptor: descriptor)
     }
 

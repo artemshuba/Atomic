@@ -14,6 +14,12 @@ private struct ProjectedOverlayLineSegment {
     var endWasClipped: Bool
 }
 
+private struct CachedBillboardBatchBuffer {
+    var revision: Int
+    var instanceCount: Int
+    var buffer: MTLBuffer
+}
+
 /// Draws viewport editor overlay lines and icons from value-type overlay settings.
 ///
 /// The pass mutates per-frame and cached Metal buffers, so renderer code must serialize access.
@@ -23,7 +29,10 @@ final class MetalViewportOverlayPass: @unchecked Sendable {
     private var linePipeline: MTLRenderPipelineState?
     private var iconPipeline: MTLRenderPipelineState?
     private var instancedIconPipeline: MTLRenderPipelineState?
+    private var billboardAlphaPipeline: MTLRenderPipelineState?
+    private var billboardAdditivePipeline: MTLRenderPipelineState?
     private var iconVertexBuffers: [MTLBuffer?]
+    private var billboardTemplateBuffer: MTLBuffer?
     private let frameSlotCount: Int
 
     // Instanced icon rendering: each glyph's geometry is built once into a local template
@@ -32,6 +41,8 @@ final class MetalViewportOverlayPass: @unchecked Sendable {
     // every frame (which dominated editor-chrome cost with many light gizmos).
     private var iconTemplateBuffers: [RendererOverlayIconGlyph: (buffer: MTLBuffer, vertexCount: Int)] = [:]
     private var iconInstanceBuffers: [RendererOverlayIconGlyph: [MTLBuffer?]] = [:]
+    private var billboardTransientInstanceBuffers: [Int: [MTLBuffer?]] = [:]
+    private var cachedBillboardBatchBuffers: [Int: CachedBillboardBatchBuffer] = [:]
 
     // World-line geometry cache. lines3D is world-space (projected in the vertex shader), so the built
     // vertex buffer is camera-independent and only changes when the lines do (the host bumps
@@ -70,6 +81,18 @@ final class MetalViewportOverlayPass: @unchecked Sendable {
             library: library,
             view: view
         )
+        billboardAlphaPipeline = try MetalPipelineFactory.makeViewportBillboardPipelineState(
+            device: device,
+            library: library,
+            view: view,
+            blendMode: .alpha
+        )
+        billboardAdditivePipeline = try MetalPipelineFactory.makeViewportBillboardPipelineState(
+            device: device,
+            library: library,
+            view: view,
+            blendMode: .additive
+        )
     }
 
     func render(
@@ -90,6 +113,15 @@ final class MetalViewportOverlayPass: @unchecked Sendable {
             lines: settings.lines3D,
             revision: settings.lines3DRevision,
             frameUniforms: frameUniforms,
+            depthReadOnlyState: depthReadOnlyState,
+            depthAlwaysReadOnlyState: depthAlwaysReadOnlyState,
+            encoder: encoder
+        )
+        drawBillboardBatchesIfNeeded(
+            batches: settings.billboardBatches,
+            frameUniforms: frameUniforms,
+            drawableSize: drawableSize,
+            frameSlot: frameSlot,
             depthReadOnlyState: depthReadOnlyState,
             depthAlwaysReadOnlyState: depthAlwaysReadOnlyState,
             encoder: encoder
@@ -265,6 +297,163 @@ final class MetalViewportOverlayPass: @unchecked Sendable {
                     instanceCount: glyphInstances.count
                 )
             }
+        }
+    }
+
+    private func drawBillboardBatchesIfNeeded(
+        batches: [RendererOverlayBillboardBatch],
+        frameUniforms: GPUFrameUniforms,
+        drawableSize: CGSize,
+        frameSlot: Int,
+        depthReadOnlyState: MTLDepthStencilState?,
+        depthAlwaysReadOnlyState: MTLDepthStencilState?,
+        encoder: MTLRenderCommandEncoder
+    ) {
+        guard !batches.isEmpty,
+              drawableSize.width > 0,
+              drawableSize.height > 0,
+              let template = billboardTemplate(),
+              let billboardAlphaPipeline,
+              let billboardAdditivePipeline else {
+            return
+        }
+
+        pruneBillboardCaches(keepingBatchCount: batches.count)
+
+        var frameUniforms = frameUniforms
+        encoder.setCullMode(.none)
+        encoder.setTriangleFillMode(.fill)
+        encoder.setVertexBuffer(template.buffer, offset: 0, index: 0)
+        encoder.setVertexBytes(&frameUniforms, length: MemoryLayout<GPUFrameUniforms>.stride, index: 2)
+
+        for (batchIndex, batch) in batches.enumerated() where !batch.instances.isEmpty {
+            guard let instanceBuffer = billboardInstanceBuffer(
+                for: batch,
+                batchIndex: batchIndex,
+                frameSlot: frameSlot
+            ) else {
+                continue
+            }
+
+            var uniforms = GPUViewportBillboardUniforms(
+                drawableSizeAndShape: SIMD4<Float>(
+                    Float(drawableSize.width),
+                    Float(drawableSize.height),
+                    Float(batch.shape.rawValue),
+                    0
+                )
+            )
+
+            encoder.setRenderPipelineState(
+                batch.blendMode == .additive ? billboardAdditivePipeline : billboardAlphaPipeline
+            )
+            encoder.setDepthStencilState(
+                batch.depthMode == .alwaysVisible ? depthAlwaysReadOnlyState : depthReadOnlyState
+            )
+            encoder.setVertexBuffer(instanceBuffer, offset: 0, index: 1)
+            encoder.setVertexBytes(
+                &uniforms,
+                length: MemoryLayout<GPUViewportBillboardUniforms>.stride,
+                index: 3
+            )
+            encoder.drawPrimitives(
+                type: .triangle,
+                vertexStart: 0,
+                vertexCount: template.vertexCount,
+                instanceCount: batch.instances.count
+            )
+        }
+    }
+
+    private func pruneBillboardCaches(keepingBatchCount batchCount: Int) {
+        cachedBillboardBatchBuffers = cachedBillboardBatchBuffers.filter { $0.key < batchCount }
+        billboardTransientInstanceBuffers = billboardTransientInstanceBuffers.filter { $0.key < batchCount }
+    }
+
+    private func billboardTemplate() -> (buffer: MTLBuffer, vertexCount: Int)? {
+        if let billboardTemplateBuffer {
+            return (billboardTemplateBuffer, 6)
+        }
+        let vertices = [
+            GPUViewportBillboardTemplateVertex(localPosition: SIMD2<Float>(-0.5, -0.5)),
+            GPUViewportBillboardTemplateVertex(localPosition: SIMD2<Float>(0.5, -0.5)),
+            GPUViewportBillboardTemplateVertex(localPosition: SIMD2<Float>(0.5, 0.5)),
+            GPUViewportBillboardTemplateVertex(localPosition: SIMD2<Float>(-0.5, -0.5)),
+            GPUViewportBillboardTemplateVertex(localPosition: SIMD2<Float>(0.5, 0.5)),
+            GPUViewportBillboardTemplateVertex(localPosition: SIMD2<Float>(-0.5, 0.5))
+        ]
+        let byteCount = vertices.count * MemoryLayout<GPUViewportBillboardTemplateVertex>.stride
+        guard let buffer = device.makeBuffer(bytes: vertices, length: byteCount, options: []) else {
+            return nil
+        }
+        billboardTemplateBuffer = buffer
+        return (buffer, vertices.count)
+    }
+
+    private func billboardInstanceBuffer(
+        for batch: RendererOverlayBillboardBatch,
+        batchIndex: Int,
+        frameSlot: Int
+    ) -> MTLBuffer? {
+        let byteCount = batch.instances.count * MemoryLayout<GPUViewportBillboardInstance>.stride
+        guard byteCount > 0 else { return nil }
+
+        if batch.revision != 0,
+           let cached = cachedBillboardBatchBuffers[batchIndex],
+           cached.revision == batch.revision,
+           cached.instanceCount == batch.instances.count {
+            return cached.buffer
+        }
+
+        let instances = makeBillboardInstances(from: batch.instances)
+
+        if batch.revision != 0 {
+            guard let buffer = device.makeBuffer(length: byteCount, options: []) else {
+                return nil
+            }
+            instances.withUnsafeBytes { bytes in
+                guard let source = bytes.baseAddress else { return }
+                memcpy(buffer.contents(), source, byteCount)
+            }
+            cachedBillboardBatchBuffers[batchIndex] = CachedBillboardBatchBuffer(
+                revision: batch.revision,
+                instanceCount: batch.instances.count,
+                buffer: buffer
+            )
+            return buffer
+        }
+
+        var slotBuffers = billboardTransientInstanceBuffers[batchIndex]
+            ?? Array(repeating: nil, count: frameSlotCount)
+        let buffer = overlayVertexBuffer(in: &slotBuffers, slot: frameSlot, byteCount: byteCount)
+        billboardTransientInstanceBuffers[batchIndex] = slotBuffers
+        guard let buffer else { return nil }
+        instances.withUnsafeBytes { bytes in
+            guard let source = bytes.baseAddress else { return }
+            memcpy(buffer.contents(), source, byteCount)
+        }
+        return buffer
+    }
+
+    private func makeBillboardInstances(
+        from billboards: [RendererOverlayBillboard]
+    ) -> [GPUViewportBillboardInstance] {
+        billboards.map { billboard in
+            GPUViewportBillboardInstance(
+                worldPositionAndSize: SIMD4<Float>(
+                    billboard.worldPosition.x,
+                    billboard.worldPosition.y,
+                    billboard.worldPosition.z,
+                    max(0.5, billboard.sizeInPixels)
+                ),
+                colorAndAlpha: SIMD4<Float>(
+                    billboard.color.x,
+                    billboard.color.y,
+                    billboard.color.z,
+                    max(0, min(billboard.alpha, 1))
+                ),
+                options: SIMD4<Float>(billboard.rotationRadians, 0, 0, 0)
+            )
         }
     }
 

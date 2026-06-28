@@ -8,6 +8,7 @@ public enum AtomicSceneAssetLoaderError: Error, Equatable, Sendable {
     case unsupportedLightType(path: String, type: String, name: String?)
     case unsupportedBackgroundType(path: String, type: String)
     case unsupportedColorEncoding(path: String, encoding: String)
+    case unsupportedSkyNoiseBlendMode(path: String, mode: String)
     case unsupportedMaterialType(path: String, type: String, name: String?)
     case unsupportedMaterialCullMode(path: String, mode: String, name: String?)
     case unsupportedProceduralType(path: String, type: String, name: String?)
@@ -303,6 +304,8 @@ private struct SceneBackgroundFile: Decodable {
     var sunColor: Vector3Value?
     var sunIntensity: Float?
     var sunGlowExponent: Float?
+    var noiseLayers: [ProceduralSkyNoiseLayerFile]?
+    var stars: ProceduralSkyStarsFile?
 
     func makeBackground(path: String) throws -> SceneBackground {
         switch type ?? "color" {
@@ -326,7 +329,9 @@ private struct SceneBackgroundFile: Decodable {
                     sunDirection: sunDirection?.makeVector(path: "\(path).sunDirection") ?? defaults.sunDirection,
                     sunColor: sunColor?.makeVector(path: "\(path).sunColor") ?? defaults.sunColor,
                     sunIntensity: sunIntensity ?? defaults.sunIntensity,
-                    sunGlowExponent: sunGlowExponent ?? defaults.sunGlowExponent
+                    sunGlowExponent: sunGlowExponent ?? defaults.sunGlowExponent,
+                    noiseLayers: try makeNoiseLayers(path: "\(path).noiseLayers"),
+                    stars: try stars?.makeStars(path: "\(path).stars") ?? defaults.stars
                 )
             )
         case let value:
@@ -345,6 +350,74 @@ private struct SceneBackgroundFile: Decodable {
         case let value?:
             throw AtomicSceneAssetLoaderError.unsupportedColorEncoding(path: path, encoding: value)
         }
+    }
+
+    private func makeNoiseLayers(path: String) throws -> [ProceduralSkyNoiseLayer] {
+        guard let noiseLayers else { return ProceduralSky().noiseLayers }
+        return try noiseLayers.enumerated().map { index, layer in
+            try layer.makeLayer(path: "\(path)[\(index)]")
+        }
+    }
+}
+
+private struct ProceduralSkyNoiseLayerFile: Decodable {
+    var isEnabled: Bool?
+    var seed: UInt32?
+    var color: Vector3Value?
+    var opacity: Float?
+    var scale: Float?
+    var coverage: Float?
+    var softness: Float?
+    var drift: Vector2Value?
+    var blendMode: String?
+
+    func makeLayer(path: String) throws -> ProceduralSkyNoiseLayer {
+        let defaults = ProceduralSkyNoiseLayer()
+        return try ProceduralSkyNoiseLayer(
+            isEnabled: isEnabled ?? ((opacity ?? defaults.opacity) > 0),
+            seed: seed ?? defaults.seed,
+            color: color?.makeVector(path: "\(path).color") ?? defaults.color,
+            opacity: opacity ?? defaults.opacity,
+            scale: scale ?? defaults.scale,
+            coverage: coverage ?? defaults.coverage,
+            softness: softness ?? defaults.softness,
+            drift: drift?.makeVector(path: "\(path).drift") ?? defaults.drift,
+            blendMode: makeBlendMode(path: "\(path).blendMode")
+        )
+    }
+
+    private func makeBlendMode(path: String) throws -> ProceduralSkyNoiseLayerBlendMode {
+        switch blendMode {
+        case nil, "alpha":
+            return .alpha
+        case "additive":
+            return .additive
+        case "multiply":
+            return .multiply
+        case let value?:
+            throw AtomicSceneAssetLoaderError.unsupportedSkyNoiseBlendMode(path: path, mode: value)
+        }
+    }
+}
+
+private struct ProceduralSkyStarsFile: Decodable {
+    var isEnabled: Bool?
+    var seed: UInt32?
+    var density: Float?
+    var brightness: Float?
+    var size: Float?
+    var color: Vector3Value?
+
+    func makeStars(path: String) throws -> ProceduralSkyStars {
+        let defaults = ProceduralSkyStars()
+        return try ProceduralSkyStars(
+            isEnabled: isEnabled ?? ((density ?? defaults.density) > 0),
+            seed: seed ?? defaults.seed,
+            density: density ?? defaults.density,
+            brightness: brightness ?? defaults.brightness,
+            size: size ?? defaults.size,
+            color: color?.makeVector(path: "\(path).color") ?? defaults.color
+        )
     }
 }
 

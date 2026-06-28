@@ -34,7 +34,7 @@ final class RendererStatsTests: XCTestCase {
             clearColorEncoding: .linear,
             colorPixelFormat: .bgra8Unorm,
             renderMode: .pathTracer,
-            pathTracerBackend: .cpu,
+            pathTracerBackend: .compute,
             debugViewMode: .normals,
             qualityPreset: nil,
             exposure: 0.75,
@@ -50,7 +50,7 @@ final class RendererStatsTests: XCTestCase {
 
         XCTAssertEqual(configuration.colorPixelFormat, .bgra8Unorm)
         XCTAssertEqual(configuration.renderMode, .pathTracer)
-        XCTAssertEqual(configuration.pathTracerBackend, .cpu)
+        XCTAssertEqual(configuration.pathTracerBackend, .compute)
         XCTAssertEqual(configuration.debugViewMode, .normals)
         XCTAssertNil(configuration.qualityPreset)
         XCTAssertEqual(configuration.exposure, 0.75)
@@ -203,11 +203,41 @@ final class RendererStatsTests: XCTestCase {
         // sampleTarget drives the live accumulation loop.
         XCTAssertEqual(RendererSamplingBudget.fixedSamples(1).sampleTarget, 1)
         XCTAssertEqual(RendererSamplingBudget.convergeTo(samples: 512).sampleTarget, 512)
-        // .timeBudget has no real ms pacing yet (Tier-2 #5), so it uses the documented fallback cap.
+        // .timeBudget paces the live loop by wall-clock; `sampleTarget` is only the fallback cap it
+        // reports to consumers that cannot pace by time (e.g. an offline still render).
         XCTAssertEqual(
             RendererSamplingBudget.timeBudget(milliseconds: 8).sampleTarget,
             RendererSamplingBudget.timeBudgetFallbackSamples
         )
+    }
+
+    func testSamplingBudgetWantsMoreSamplesPolicy() {
+        // No preview yet (0 samples): never request more, regardless of budget.
+        XCTAssertFalse(RendererSamplingBudget.fixedSamples(4).wantsMoreSamples(
+            sampleCount: 0, convergenceElapsedMilliseconds: nil))
+        XCTAssertFalse(RendererSamplingBudget.timeBudget(milliseconds: 16).wantsMoreSamples(
+            sampleCount: 0, convergenceElapsedMilliseconds: 0))
+
+        // Sample-paced modes accumulate up to the target and ignore elapsed time.
+        XCTAssertTrue(RendererSamplingBudget.fixedSamples(4).wantsMoreSamples(
+            sampleCount: 3, convergenceElapsedMilliseconds: 9_999))
+        XCTAssertFalse(RendererSamplingBudget.fixedSamples(4).wantsMoreSamples(
+            sampleCount: 4, convergenceElapsedMilliseconds: nil))
+        XCTAssertTrue(RendererSamplingBudget.convergeTo(samples: 64).wantsMoreSamples(
+            sampleCount: 63, convergenceElapsedMilliseconds: nil))
+        XCTAssertFalse(RendererSamplingBudget.convergeTo(samples: 64).wantsMoreSamples(
+            sampleCount: 64, convergenceElapsedMilliseconds: nil))
+
+        // .timeBudget paces purely by elapsed wall-clock: keep going under budget, stop once over.
+        let sixteenMs = RendererSamplingBudget.timeBudget(milliseconds: 16)
+        XCTAssertTrue(sixteenMs.wantsMoreSamples(sampleCount: 5, convergenceElapsedMilliseconds: 10))
+        XCTAssertFalse(sixteenMs.wantsMoreSamples(sampleCount: 5, convergenceElapsedMilliseconds: 20))
+        // Unknown elapsed (first frame of a convergence) keeps going; the next frame supplies timing.
+        XCTAssertTrue(sixteenMs.wantsMoreSamples(sampleCount: 1, convergenceElapsedMilliseconds: nil))
+        // It is time-bounded, not sample-bounded: well past the fallback cap but still under time.
+        XCTAssertTrue(sixteenMs.wantsMoreSamples(
+            sampleCount: RendererSamplingBudget.timeBudgetFallbackSamples + 1000,
+            convergenceElapsedMilliseconds: 5))
     }
 
     func testPathTracerSettingsDefaultsStayBackwardCompatible() {
@@ -292,7 +322,6 @@ final class RendererStatsTests: XCTestCase {
 
     func testRayTracingBackendKeepsStableRawValues() {
         XCTAssertEqual(RayTracingBackend.automatic.rawValue, "auto")
-        XCTAssertEqual(RayTracingBackend.cpu.rawValue, "cpu")
         XCTAssertEqual(RayTracingBackend.compute.rawValue, "compute")
         XCTAssertEqual(RayTracingBackend.hardware.rawValue, "hardware")
     }
@@ -446,8 +475,6 @@ final class RendererStatsTests: XCTestCase {
         // (encodeDepthPrepass), so editor chrome occludes against rasterized depth like the raster path,
         // rather than a depth reconstructed from ray hits.
         XCTAssertTrue(methodSource.contains("encodeDepthPrepass("))
-        XCTAssertTrue(methodSource.contains("displayFrame(for: cpuPreviewFrame, snapshot: snapshot)"))
-        XCTAssertTrue(methodSource.contains("stats.pathTracerSampleCount = cpuPreviewFrame.sampleCount"))
         XCTAssertTrue(methodSource.contains("drawViewportGridOverlayIfNeeded"))
         XCTAssertTrue(methodSource.contains("selectionOutlinePass.render"))
         XCTAssertTrue(methodSource.contains("selectionWirePass.render"))
@@ -480,7 +507,7 @@ final class RendererStatsTests: XCTestCase {
 
         guard let methodStart = source.range(of: "func encodeForwardPass("),
               let methodEnd = source.range(
-                of: "let firstMainIndex =",
+                of: "let ranges = layerRanges",
                 range: methodStart.upperBound..<source.endIndex
               ) else {
             XCTFail("MetalForwardRenderPass.encodeForwardPass must stay visible to the source guard")
@@ -774,7 +801,6 @@ final class RendererStatsTests: XCTestCase {
         let transientMemory = RendererTransientMemoryStats(
             shadowByteCount: 128,
             selectionByteCount: 64,
-            cpuPathTracerTextureByteCount: 32,
             pathTracerOutputTextureByteCount: 64,
             pathTracerAttributeTextureByteCount: 64,
             pathTracerAccumulationTextureByteCount: 96,
@@ -866,7 +892,7 @@ final class RendererStatsTests: XCTestCase {
         XCTAssertEqual(erased.stats.textureResourceCacheCount, 1)
         XCTAssertEqual(erased.stats.textureResourceMemoryByteCount, 2048)
         XCTAssertEqual(erased.stats.transientRenderMemory, transientMemory)
-        XCTAssertEqual(erased.stats.transientRenderMemoryByteCount, 560)
+        XCTAssertEqual(erased.stats.transientRenderMemoryByteCount, 528)
         XCTAssertEqual(erased.stats.pathTracerResolvedBackend, .hardware)
         XCTAssertEqual(erased.stats.pathTracerWidth, 320)
         XCTAssertEqual(erased.stats.pathTracerHeight, 180)
@@ -879,7 +905,7 @@ final class RendererStatsTests: XCTestCase {
         XCTAssertTrue(erased.stats.pathTracerAccelerationDidReuse)
         XCTAssertEqual(erased.stats.pathTracerAccelerationPrimitiveCount, 42)
         XCTAssertEqual(erased.stats.pathTracerAccelerationInstanceCount, 3)
-        XCTAssertEqual(erased.stats.totalResourceMemoryByteCount, 3632)
+        XCTAssertEqual(erased.stats.totalResourceMemoryByteCount, 3600)
     }
 }
 

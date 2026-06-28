@@ -85,6 +85,9 @@ public enum RasterMaterialSnapshot: Sendable, Equatable {
     case texture(RenderTextureMaterialSnapshot)
     /// Snapshot of a ``PortalBackdropMaterial``.
     case portalBackdrop(RasterPortalBackdropMaterialSnapshot)
+    /// Snapshot of a ``ShaderMaterial``. The raster path uses the custom shader only when the Metal
+    /// renderer has a matching registered shader definition; otherwise it binds the fallback surface.
+    case shader(RasterShaderMaterialSnapshot)
     /// Conservative fallback for unsupported or missing material types.
     case fallback(cullMode: MaterialCullMode)
 
@@ -98,6 +101,8 @@ public enum RasterMaterialSnapshot: Sendable, Equatable {
         case .texture(let material):
             return material.cullMode
         case .portalBackdrop(let material):
+            return material.cullMode
+        case .shader(let material):
             return material.cullMode
         case .fallback(let cullMode):
             return cullMode
@@ -113,6 +118,8 @@ public enum RasterMaterialSnapshot: Sendable, Equatable {
             return material.surface.transmission
         case .texture(let material):
             return material.surface.transmission
+        case .shader(let material):
+            return material.fallback.surface.transmission
         case .portalBackdrop, .fallback:
             return 0
         }
@@ -129,11 +136,54 @@ public enum RasterMaterialSnapshot: Sendable, Equatable {
             self = .texture(RenderTextureMaterialSnapshot(material: material))
         case let material as PortalBackdropMaterial:
             self = .portalBackdrop(RasterPortalBackdropMaterialSnapshot(material: material))
+        case let material as ShaderMaterial:
+            self = .shader(RasterShaderMaterialSnapshot(material: material))
         case .some(let material):
             self = .fallback(cullMode: material.cullMode)
         case nil:
             self = .fallback(cullMode: .back)
         }
+    }
+}
+
+/// Realtime raster value snapshot of ``ShaderMaterial``.
+public struct RasterShaderMaterialSnapshot: Sendable, Equatable {
+    /// Stable ID looked up in the Metal renderer's shader-material registry.
+    public let shaderID: String
+    /// Fixed user parameter block uploaded to the fragment function.
+    public let parameters: ShaderMaterialParameters
+    /// Custom textures, capped to ``ShaderMaterial/maximumTextureCount``.
+    public let textures: [TextureReference]
+    /// Standard fallback material used when the shader is not registered or when another render path
+    /// cannot execute custom raster code.
+    public let fallback: RenderBasicMaterialSnapshot
+    /// Face culling mode.
+    public let cullMode: MaterialCullMode
+
+    /// Captures a live shader material.
+    public init(material: ShaderMaterial) {
+        self.init(
+            shaderID: material.shaderID,
+            parameters: material.parameters,
+            textures: material.textures,
+            fallback: RenderBasicMaterialSnapshot(shaderFallback: material),
+            cullMode: material.cullMode
+        )
+    }
+
+    /// Creates a shader material snapshot directly from value data.
+    public init(
+        shaderID: String,
+        parameters: ShaderMaterialParameters = ShaderMaterialParameters(),
+        textures: [TextureReference] = [],
+        fallback: RenderBasicMaterialSnapshot = RenderBasicMaterialSnapshot(surface: SurfaceProperties()),
+        cullMode: MaterialCullMode = .back
+    ) {
+        self.shaderID = shaderID
+        self.parameters = parameters
+        self.textures = Array(textures.prefix(ShaderMaterial.maximumTextureCount))
+        self.fallback = fallback
+        self.cullMode = cullMode
     }
 }
 
@@ -196,12 +246,16 @@ public struct RenderFrameSettingsSnapshot: Sendable, Equatable {
     public var fog: RendererFogSettings
     /// Volumetric settings captured for this frame.
     public var volumetric: RendererVolumetricSettings
+    /// Bloom settings captured for this frame.
+    public var bloom: RendererBloomSettings
     /// Colour grading settings captured for this frame.
     public var colorGrading: RendererColorGradeSettings
     /// Ambient occlusion settings captured for this frame.
     public var ambientOcclusion: RendererAmbientOcclusionSettings
     /// Specular anti-aliasing settings captured for this frame.
     public var specularAntialiasing: RendererSpecularAntialiasingSettings
+    /// Foreground mesh layer settings captured for this frame.
+    public var foregroundLayer: RendererForegroundLayerSettings
     /// Shadow settings captured for this frame.
     public var shadowSettings: RendererShadowSettings
     /// Optional viewport grid settings for editor/diagnostic rendering.
@@ -220,9 +274,11 @@ public struct RenderFrameSettingsSnapshot: Sendable, Equatable {
         toneMappingMode: RendererToneMappingMode = .acesApproximation,
         fog: RendererFogSettings = RendererFogSettings(),
         volumetric: RendererVolumetricSettings = RendererVolumetricSettings(),
+        bloom: RendererBloomSettings = RendererBloomSettings(),
         colorGrading: RendererColorGradeSettings = RendererColorGradeSettings(),
         ambientOcclusion: RendererAmbientOcclusionSettings = RendererAmbientOcclusionSettings(),
         specularAntialiasing: RendererSpecularAntialiasingSettings = RendererSpecularAntialiasingSettings(),
+        foregroundLayer: RendererForegroundLayerSettings = RendererForegroundLayerSettings(),
         shadowSettings: RendererShadowSettings = RendererShadowSettings(),
         viewportGrid: RendererViewportGridSettings? = nil,
         viewportOverlays: RendererViewportOverlaySettings? = nil,
@@ -234,9 +290,11 @@ public struct RenderFrameSettingsSnapshot: Sendable, Equatable {
         self.toneMappingMode = toneMappingMode
         self.fog = fog.sanitized()
         self.volumetric = volumetric.sanitized()
+        self.bloom = bloom.sanitized()
         self.colorGrading = colorGrading.sanitized()
         self.ambientOcclusion = ambientOcclusion.sanitized()
         self.specularAntialiasing = specularAntialiasing.sanitized()
+        self.foregroundLayer = foregroundLayer
         self.shadowSettings = shadowSettings
         self.viewportGrid = viewportGrid
         self.viewportOverlays = viewportOverlays

@@ -44,6 +44,21 @@ final class ShaderAlignmentTests: XCTestCase {
         XCTAssertEqual(MemoryLayout<MaterialUniforms>.offset(of: \.emissionTextureOptions), 416)
     }
 
+    func testShaderMaterialParametersAlignment() {
+        XCTAssertEqual(MemoryLayout<ShaderMaterialParameters>.size, 128)
+        XCTAssertEqual(MemoryLayout<ShaderMaterialParameters>.stride, 128)
+        XCTAssertEqual(MemoryLayout<ShaderMaterialParameters>.alignment, 16)
+
+        XCTAssertEqual(MemoryLayout<ShaderMaterialParameters>.offset(of: \.vector0), 0)
+        XCTAssertEqual(MemoryLayout<ShaderMaterialParameters>.offset(of: \.vector1), 16)
+        XCTAssertEqual(MemoryLayout<ShaderMaterialParameters>.offset(of: \.vector2), 32)
+        XCTAssertEqual(MemoryLayout<ShaderMaterialParameters>.offset(of: \.vector3), 48)
+        XCTAssertEqual(MemoryLayout<ShaderMaterialParameters>.offset(of: \.vector4), 64)
+        XCTAssertEqual(MemoryLayout<ShaderMaterialParameters>.offset(of: \.vector5), 80)
+        XCTAssertEqual(MemoryLayout<ShaderMaterialParameters>.offset(of: \.vector6), 96)
+        XCTAssertEqual(MemoryLayout<ShaderMaterialParameters>.offset(of: \.vector7), 112)
+    }
+
     func testMaterialUniformsSurfaceEncoding() {
         let uniforms = MaterialUniforms.surface(
             color: Vector3(0.2, 0.3, 0.4),
@@ -219,6 +234,24 @@ final class ShaderAlignmentTests: XCTestCase {
         XCTAssertTrue(source.contains("outputColor = mix(outputColor, refractedColor, refractionWeight)"))
     }
 
+    func testForwardShaderExposesShaderMaterialABI() throws {
+        let shaderURL = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .appendingPathComponent("../../../Sources/Metal/Shaders.metal")
+            .standardizedFileURL
+        let headerURL = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .appendingPathComponent("../../../Sources/Metal/ShaderCommon.h")
+            .standardizedFileURL
+        let shaderSource = try String(contentsOf: shaderURL, encoding: .utf8)
+        let headerSource = try String(contentsOf: headerURL, encoding: .utf8)
+
+        XCTAssertTrue(headerSource.contains("struct ShaderMaterialParameters"))
+        XCTAssertTrue(shaderSource.contains("constant ShaderMaterialParameters& params [[buffer(5)]]"))
+        XCTAssertTrue(shaderSource.contains("texture2d<float> texture0 [[texture(18)]]"))
+        XCTAssertTrue(shaderSource.contains("f_atomic_test_shader_material"))
+    }
+
     func testRasterRefractionCopiesOpaqueSceneBeforeTransparentPass() throws {
         let rendererSourceURL = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent()
@@ -293,7 +326,8 @@ final class ShaderAlignmentTests: XCTestCase {
         let metalSource = try String(contentsOf: metalSourceURL, encoding: .utf8)
 
         XCTAssertTrue(metalSource.contains("f_raster_bloom_composite"))
-        XCTAssertTrue(metalSource.contains("smoothstep(0.78, 1.0, luminance)"))
+        XCTAssertTrue(metalSource.contains("smoothstep(threshold, threshold + softKnee, luminance)"))
+        XCTAssertTrue(metalSource.contains("post.bloomParams.z"))
         XCTAssertTrue(metalSource.contains("min(centerColor * ao + bloom, float3(1.0))"))
 
         let rendererSourceURL = URL(fileURLWithPath: #filePath)
@@ -443,13 +477,74 @@ final class ShaderAlignmentTests: XCTestCase {
         XCTAssertEqual(MemoryLayout<GPUFrameUniforms>.stride, MemoryLayout<RasterFrameUniformsLayout>.stride)
     }
 
+    func testSkyUniformsAlignmentAndProceduralLayerShader() throws {
+        XCTAssertEqual(MemoryLayout<GPUSkyUniforms>.size, 304)
+        XCTAssertEqual(MemoryLayout<GPUSkyUniforms>.stride, 304)
+        XCTAssertEqual(MemoryLayout<GPUSkyUniforms>.alignment, 16)
+        XCTAssertEqual(MemoryLayout<GPUSkyUniforms>.offset(of: \.inverseViewProj), 0)
+        XCTAssertEqual(MemoryLayout<GPUSkyUniforms>.offset(of: \.cameraPosition), 64)
+        XCTAssertEqual(MemoryLayout<GPUSkyUniforms>.offset(of: \.zenithColor), 80)
+        XCTAssertEqual(MemoryLayout<GPUSkyUniforms>.offset(of: \.horizonColor), 96)
+        XCTAssertEqual(MemoryLayout<GPUSkyUniforms>.offset(of: \.groundColor), 112)
+        XCTAssertEqual(MemoryLayout<GPUSkyUniforms>.offset(of: \.sunDirection), 128)
+        XCTAssertEqual(MemoryLayout<GPUSkyUniforms>.offset(of: \.sunColor), 144)
+        XCTAssertEqual(MemoryLayout<GPUSkyUniforms>.offset(of: \.environment), 160)
+        XCTAssertEqual(MemoryLayout<GPUSkyUniforms>.offset(of: \.stars), 176)
+        XCTAssertEqual(MemoryLayout<GPUSkyUniforms>.offset(of: \.starColorSeed), 192)
+        XCTAssertEqual(MemoryLayout<GPUSkyUniforms>.offset(of: \.noiseLayer0), 208)
+        XCTAssertEqual(MemoryLayout<GPUSkyUniforms>.offset(of: \.noiseLayer0ColorMode), 224)
+        XCTAssertEqual(MemoryLayout<GPUSkyUniforms>.offset(of: \.noiseLayer0MotionSeedSoftness), 240)
+        XCTAssertEqual(MemoryLayout<GPUSkyUniforms>.offset(of: \.noiseLayer1), 256)
+        XCTAssertEqual(MemoryLayout<GPUSkyUniforms>.offset(of: \.noiseLayer1ColorMode), 272)
+        XCTAssertEqual(MemoryLayout<GPUSkyUniforms>.offset(of: \.noiseLayer1MotionSeedSoftness), 288)
+
+        let sourceURL = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .appendingPathComponent("../../../Sources/Metal/Sky.metal")
+            .standardizedFileURL
+        let source = try String(contentsOf: sourceURL, encoding: .utf8)
+        XCTAssertTrue(source.contains("float3 procedural_sky_stars"))
+        XCTAssertTrue(source.contains("sky_hash21(cell, seed)"))
+        XCTAssertTrue(source.contains("float3 procedural_sky_noise_layer"))
+        XCTAssertTrue(source.contains("sky_fbm(animatedUV * max(params.y, 0.1)"))
+        XCTAssertTrue(source.contains("color += procedural_sky_stars(skyUV, sky)"))
+    }
+
     func testRasterPostUniformsAlignment() {
-        XCTAssertEqual(MemoryLayout<GPURasterPostUniforms>.size, 48)
-        XCTAssertEqual(MemoryLayout<GPURasterPostUniforms>.stride, 48)
+        XCTAssertEqual(MemoryLayout<GPURasterPostUniforms>.size, 80)
+        XCTAssertEqual(MemoryLayout<GPURasterPostUniforms>.stride, 80)
         XCTAssertEqual(MemoryLayout<GPURasterPostUniforms>.alignment, 16)
         XCTAssertEqual(MemoryLayout<GPURasterPostUniforms>.offset(of: \.tintAndSaturation), 0)
         XCTAssertEqual(MemoryLayout<GPURasterPostUniforms>.offset(of: \.gradeParams), 16)
         XCTAssertEqual(MemoryLayout<GPURasterPostUniforms>.offset(of: \.aoParams), 32)
+        XCTAssertEqual(MemoryLayout<GPURasterPostUniforms>.offset(of: \.bloomParams), 48)
+        XCTAssertEqual(MemoryLayout<GPURasterPostUniforms>.offset(of: \.bloomOptions), 64)
+    }
+
+    func testViewportBillboardShaderLayouts() throws {
+        XCTAssertEqual(MemoryLayout<GPUViewportBillboardTemplateVertex>.size, 8)
+        XCTAssertEqual(MemoryLayout<GPUViewportBillboardTemplateVertex>.stride, 8)
+        XCTAssertEqual(MemoryLayout<GPUViewportBillboardTemplateVertex>.alignment, 8)
+
+        XCTAssertEqual(MemoryLayout<GPUViewportBillboardInstance>.size, 48)
+        XCTAssertEqual(MemoryLayout<GPUViewportBillboardInstance>.stride, 48)
+        XCTAssertEqual(MemoryLayout<GPUViewportBillboardInstance>.alignment, 16)
+        XCTAssertEqual(MemoryLayout<GPUViewportBillboardInstance>.offset(of: \.worldPositionAndSize), 0)
+        XCTAssertEqual(MemoryLayout<GPUViewportBillboardInstance>.offset(of: \.colorAndAlpha), 16)
+        XCTAssertEqual(MemoryLayout<GPUViewportBillboardInstance>.offset(of: \.options), 32)
+
+        XCTAssertEqual(MemoryLayout<GPUViewportBillboardUniforms>.size, 16)
+        XCTAssertEqual(MemoryLayout<GPUViewportBillboardUniforms>.stride, 16)
+        XCTAssertEqual(MemoryLayout<GPUViewportBillboardUniforms>.alignment, 16)
+
+        let sourceURL = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .appendingPathComponent("../../../Sources/Metal/EditorOverlays.metal")
+            .standardizedFileURL
+        let source = try String(contentsOf: sourceURL, encoding: .utf8)
+        XCTAssertTrue(source.contains("struct ViewportBillboardInstance"))
+        XCTAssertTrue(source.contains("clip.xy += ndcOffset * clip.w"))
+        XCTAssertTrue(source.contains("fragment float4 f_viewport_billboard"))
     }
 
     func testRasterDrawUniformsAlignment() {

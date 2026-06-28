@@ -1222,6 +1222,23 @@ fragment OITFragmentOut f_main_oit(VSOut in [[stage_in]],
     return encode_weighted_oit(shaded, in.position.z);
 }
 
+// Test/diagnostic shader-material entry point used by Atomic unit tests and by hosts that want a
+// minimal ABI reference. Real host shaders should live in the host's metallib and be registered with
+// MetalRenderer; this function proves the engine-side custom-pipeline path without adding a product
+// material preset.
+fragment float4 f_atomic_test_shader_material(VSOut in [[stage_in]],
+                                              constant ShaderMaterialParameters& params [[buffer(5)]],
+                                              texture2d<float> texture0 [[texture(18)]],
+                                              sampler textureSampler [[sampler(0)]])
+{
+    (void)in;
+    (void)texture0;
+    (void)textureSampler;
+    float4 color = params.vector0;
+    color.a = color.a > 0.0 ? color.a : 1.0;
+    return color;
+}
+
 // GPU forward light culling. One thread per screen tile builds that tile's light index list from
 // per-light tile AABBs precomputed on the CPU (cheap, O(lights), identical projection math). This
 // replaces the CPU tile×light binning double-loop (countForwardLight/writeForwardLight), which

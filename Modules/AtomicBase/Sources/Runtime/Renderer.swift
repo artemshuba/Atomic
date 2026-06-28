@@ -183,10 +183,57 @@ extension RendererVolumetricSettings {
     }
 }
 
+/// Conservative bloom controls for the realtime raster post pass.
+///
+/// Bloom extracts high-luminance colour from the resolved scene, blurs it with a small fixed kernel,
+/// and adds it back before color grading. The default matches Atomic's historical built-in bloom so
+/// existing scenes keep their look; hosts can disable or tune it without changing material emission.
+/// Offscreen stills apply bloom only when ``RenderImageOptions/includesPostProcessing`` is enabled.
+public struct RendererBloomSettings: Equatable, Sendable {
+    /// Whether bloom is applied in the raster post pass.
+    public var isEnabled: Bool
+    /// Luminance threshold where bloom starts. Clamped to `0...16`.
+    public var threshold: Float
+    /// Bloom multiplier. `1` preserves Atomic's historical conservative bloom strength. Clamped to
+    /// `0...8`.
+    public var intensity: Float
+    /// Screen-space blur radius multiplier for the fixed bloom sample kernel. Clamped to `0.25...8`.
+    public var radius: Float
+    /// Smooth transition width above ``threshold``. Clamped to `0.001...8`.
+    public var softKnee: Float
+
+    /// Creates sanitized bloom settings.
+    public init(
+        isEnabled: Bool = true,
+        threshold: Float = 0.78,
+        intensity: Float = 1,
+        radius: Float = 1,
+        softKnee: Float = 0.22
+    ) {
+        self.isEnabled = isEnabled
+        self.threshold = max(0, min(16, threshold))
+        self.intensity = max(0, min(8, intensity))
+        self.radius = max(0.25, min(8, radius))
+        self.softKnee = max(0.001, min(8, softKnee))
+    }
+
+    /// Returns a sanitized copy of these settings.
+    public func sanitized() -> RendererBloomSettings {
+        RendererBloomSettings(
+            isEnabled: isEnabled,
+            threshold: threshold,
+            intensity: intensity,
+            radius: radius,
+            softKnee: softKnee
+        )
+    }
+}
+
 /// Final-image color grading for the realtime raster path, applied in the post pass after the bloom
 /// composite and tone mapping. Order of operations: tint multiply → contrast about mid-gray →
-/// saturation → lift, then clamp to `0...1`. Like bloom, grading runs only in the live raster path,
-/// not the raster still path. Values are clamped on init; the default is identity and disabled.
+/// saturation → lift, then clamp to `0...1`. Offscreen stills apply grading only when
+/// ``RenderImageOptions/includesPostProcessing`` is enabled. Values are clamped on init; the default
+/// is identity and disabled.
 public struct RendererColorGradeSettings: Equatable, Sendable {
     /// Whether grading is applied. When `false`, the post pass leaves the composited image unchanged.
     public var isEnabled: Bool
@@ -226,10 +273,11 @@ public struct RendererColorGradeSettings: Equatable, Sendable {
     }
 }
 
-/// Screen-space ambient occlusion for the live realtime raster path. This is a post-process contact
+/// Screen-space ambient occlusion for the realtime raster path. This is a post-process contact
 /// shadow approximation that samples the resolved depth buffer after opaque raster rendering and
-/// before editor/host overlays. It is intentionally conservative: the default is disabled and leaves
-/// existing scenes unchanged.
+/// before editor/host overlays. Offscreen stills apply AO only when
+/// ``RenderImageOptions/includesPostProcessing`` is enabled. It is intentionally conservative: the
+/// default is disabled and leaves existing scenes unchanged.
 public struct RendererAmbientOcclusionSettings: Equatable, Sendable {
     /// Whether screen-space AO is applied in the live raster post pass.
     public var isEnabled: Bool
@@ -300,6 +348,24 @@ public struct RendererSpecularAntialiasingSettings: Equatable, Sendable {
     }
 }
 
+extension RendererBloomSettings {
+    /// `GPURasterPostUniforms.bloomParams`: x = enabled flag, y = threshold, z = intensity,
+    /// w = radius multiplier.
+    var gpuParams: SIMD4<Float> {
+        SIMD4<Float>(
+            isEnabled ? 1 : 0,
+            max(0, min(16, threshold)),
+            max(0, min(8, intensity)),
+            max(0.25, min(8, radius))
+        )
+    }
+
+    /// `GPURasterPostUniforms.bloomOptions`: x = soft knee, yzw = reserved.
+    var gpuOptions: SIMD4<Float> {
+        SIMD4<Float>(max(0.001, min(8, softKnee)), 0, 0, 0)
+    }
+}
+
 extension RendererColorGradeSettings {
     /// `GPURasterPostUniforms.tintAndSaturation`: rgb = tint, w = saturation.
     var gpuTintAndSaturation: SIMD4<Float> {
@@ -351,8 +417,6 @@ public enum RendererMode: String, Codable, CaseIterable, Sendable, Equatable {
 public enum RayTracingBackend: String, Codable, CaseIterable, Sendable, Equatable {
     /// Prefer the fastest available backend on the current device.
     case automatic = "auto"
-    /// CPU reference path backed by `RenderAccelerationStructure`.
-    case cpu
     /// Portable Metal compute path backed by renderer-owned GPU buffers.
     case compute
     /// Experimental backend built on Metal acceleration structures.
@@ -378,27 +442,48 @@ public enum RendererSamplingBudget: Equatable, Sendable {
     /// this is the real-time floor (~1 spp every frame, with denoise/upscale carrying quality).
     /// Clamped to `samples >= 1`.
     case fixedSamples(Int)
-    /// Spend up to `milliseconds` of GPU time per presented frame, then show what converged so far —
-    /// the frame-rate-targeting real-time mode. NOTE: true per-frame ms pacing is wired in a later step
-    /// (Tier-2 #5); until then this behaves like `.convergeTo(timeBudgetFallbackSamples)`.
+    /// Refine for up to `milliseconds` of wall-clock after each change, then idle on what converged —
+    /// the time-bounded analog of `.convergeTo` (stop by elapsed time instead of a sample count). Use it
+    /// for "spend at most N ms cleaning up the image, then stop." (Packing several samples into each
+    /// presented frame to hold a target frame time is a later real-time refinement; today the live
+    /// preview accumulates one sample per frame and simply stops once the budget elapses.)
     /// Clamped to `milliseconds > 0`.
     case timeBudget(milliseconds: Double)
     /// Keep accumulating until `samples` are gathered, then idle on the converged image — the
     /// production-still mode (higher `samples` = lower noise). Clamped to `samples >= 1`.
     case convergeTo(samples: Int)
 
-    /// Sample cap used by `.timeBudget` until real per-frame ms pacing lands (Tier-2 #5).
+    /// Sample target reported for `.timeBudget` to consumers that cannot pace by wall-clock (e.g. an
+    /// offline still render). The live preview paces `.timeBudget` by elapsed time, not this count.
     public static let timeBudgetFallbackSamples = 256
 
-    /// Number of accumulated samples after which the live loop stops requesting new frames. Today
-    /// `.fixedSamples` and `.convergeTo` share this accumulate-to-target behavior; they diverge once
-    /// temporal reuse / real-time ms pacing lands. `.timeBudget` uses ``timeBudgetFallbackSamples``
-    /// until Tier-2 #5.
+    /// Number of accumulated samples after which a sample-paced consumer stops requesting new frames.
+    /// `.fixedSamples` and `.convergeTo` use this directly (they diverge once temporal reuse lands);
+    /// `.timeBudget` reports ``timeBudgetFallbackSamples`` here, but the live loop paces it by time via
+    /// ``wantsMoreSamples(sampleCount:convergenceElapsedMilliseconds:)``.
     public var sampleTarget: Int {
         switch self {
         case let .fixedSamples(samples): return max(1, samples)
         case .timeBudget: return Self.timeBudgetFallbackSamples
         case let .convergeTo(samples): return max(1, samples)
+        }
+    }
+
+    /// Whether the progressive preview should keep accumulating under this budget. Pure policy (no
+    /// device/clock) so the live render loop and tests share one definition.
+    /// - Parameters:
+    ///   - sampleCount: samples accumulated into the current convergence (`0` = no preview produced yet).
+    ///   - convergenceElapsedMilliseconds: wall-clock since this convergence's first sample, or `nil`
+    ///     when no convergence is in flight yet (treated as "keep going"). Only consulted for
+    ///     `.timeBudget`; the sample-count modes ignore it.
+    public func wantsMoreSamples(sampleCount: Int, convergenceElapsedMilliseconds: Double?) -> Bool {
+        guard sampleCount >= 1 else { return false }
+        switch self {
+        case let .timeBudget(milliseconds):
+            guard let elapsed = convergenceElapsedMilliseconds else { return true }
+            return elapsed < milliseconds
+        case .fixedSamples, .convergeTo:
+            return sampleCount < sampleTarget
         }
     }
 
@@ -477,8 +562,7 @@ public struct RendererPathTracerSettings: Equatable, Sendable {
     // the whole viewport. Host apps (and the standalone game) can adopt these directly.
 
     /// Real-time: 1 spp per frame + MetalFX spatial upscale + full denoise, shallow paths. Lowest
-    /// latency; leans on denoise/upscale (and, later, temporal) for quality. (Will move its budget to
-    /// `.timeBudget` once Tier-2 #5 wires per-frame ms pacing.)
+    /// latency; leans on denoise/upscale (and, later, temporal) for quality.
     public static let realtime = RendererPathTracerSettings(
         maxBounces: 3,
         denoiseStrength: 1,
@@ -851,6 +935,38 @@ public struct RendererViewportGridSettings: Equatable, Sendable {
     }
 }
 
+/// Controls the realtime raster foreground mesh layer.
+///
+/// Meshes assigned to ``MeshRenderLayer/foreground`` are rendered after the world colour pass and
+/// before editor/game UI overlays. The layer is intended for camera-facing foreground geometry that
+/// should not be clipped by nearby world depth. Foreground mesh participation in picking, shadows,
+/// and path-tracing geometry is controlled per ``MeshComponent``; by default foreground components
+/// opt out of those world systems.
+public struct RendererForegroundLayerSettings: Equatable, Sendable {
+    /// Depth policy used when drawing foreground meshes.
+    public enum DepthMode: Int, Sendable, Equatable {
+        /// Clear a foreground-only depth target before drawing the layer, so foreground meshes depth
+        /// test against each other but never against world depth.
+        case clearDepthBeforeLayer = 0
+        /// Ignore depth tests and do not write depth. Useful for simple single-mesh overlays.
+        case alwaysPassNoDepthWrite = 1
+    }
+
+    /// Whether foreground-layer meshes are drawn by the raster path.
+    public var isEnabled: Bool
+    /// Depth behavior for the foreground layer.
+    public var depthMode: DepthMode
+
+    /// Creates foreground-layer settings.
+    public init(
+        isEnabled: Bool = true,
+        depthMode: DepthMode = .clearDepthBeforeLayer
+    ) {
+        self.isEnabled = isEnabled
+        self.depthMode = depthMode
+    }
+}
+
 /// Immutable-at-construction renderer setup: clear color, output pixel format, initial render mode,
 /// preview/quality/shadow defaults, exposure, and tone mapping. Pass one to `MetalRenderer(configuration:)`.
 public struct RenderConfiguration {
@@ -881,12 +997,16 @@ public struct RenderConfiguration {
     public var fog: RendererFogSettings
     /// Participating media / volumetric light scattering. Default disabled.
     public var volumetric: RendererVolumetricSettings
+    /// Raster bloom applied in the post pass. Default preserves Atomic's historical bloom.
+    public var bloom: RendererBloomSettings
     /// Final-image color grading applied in the raster post pass. Default identity/disabled.
     public var colorGrading: RendererColorGradeSettings
     /// Live raster screen-space ambient occlusion. Default disabled.
     public var ambientOcclusion: RendererAmbientOcclusionSettings
     /// Realtime raster specular anti-aliasing. Default enabled.
     public var specularAntialiasing: RendererSpecularAntialiasingSettings
+    /// Realtime raster foreground mesh layer. Default enabled with world-depth reset.
+    public var foregroundLayer: RendererForegroundLayerSettings
 
     /// Creates renderer configuration, decoding clear colour and applying preset overrides.
     public init(
@@ -904,9 +1024,11 @@ public struct RenderConfiguration {
         shadowSettings: RendererShadowSettings = RendererShadowSettings(),
         fog: RendererFogSettings = RendererFogSettings(),
         volumetric: RendererVolumetricSettings = RendererVolumetricSettings(),
+        bloom: RendererBloomSettings = RendererBloomSettings(),
         colorGrading: RendererColorGradeSettings = RendererColorGradeSettings(),
         ambientOcclusion: RendererAmbientOcclusionSettings = RendererAmbientOcclusionSettings(),
-        specularAntialiasing: RendererSpecularAntialiasingSettings = RendererSpecularAntialiasingSettings()
+        specularAntialiasing: RendererSpecularAntialiasingSettings = RendererSpecularAntialiasingSettings(),
+        foregroundLayer: RendererForegroundLayerSettings = RendererForegroundLayerSettings()
     ) {
         self.clearColor = clearColorEncoding.decodeToLinear(clearColor)
         self.colorPixelFormat = colorPixelFormat
@@ -927,9 +1049,11 @@ public struct RenderConfiguration {
         }
         self.fog = fog.sanitized()
         self.volumetric = volumetric.sanitized()
+        self.bloom = bloom.sanitized()
         self.colorGrading = colorGrading.sanitized()
         self.ambientOcclusion = ambientOcclusion.sanitized()
         self.specularAntialiasing = specularAntialiasing.sanitized()
+        self.foregroundLayer = foregroundLayer
     }
 }
 
@@ -962,8 +1086,6 @@ public struct RendererTransientMemoryStats: Equatable, Sendable {
     public var shadowByteCount: Int
     /// Selection mask/outline intermediate targets retained for reuse across frames.
     public var selectionByteCount: Int
-    /// Texture ring used to upload CPU realistic-preview frames to the drawable pass.
-    public var cpuPathTracerTextureByteCount: Int
     /// GPU realistic-preview output textures.
     public var pathTracerOutputTextureByteCount: Int
     /// GPU realistic-preview depth/normal/albedo attribute texture.
@@ -994,7 +1116,6 @@ public struct RendererTransientMemoryStats: Equatable, Sendable {
     public var totalByteCount: Int {
         shadowByteCount
             + selectionByteCount
-            + cpuPathTracerTextureByteCount
             + pathTracerByteCount
     }
 
@@ -1002,7 +1123,6 @@ public struct RendererTransientMemoryStats: Equatable, Sendable {
     public init(
         shadowByteCount: Int = 0,
         selectionByteCount: Int = 0,
-        cpuPathTracerTextureByteCount: Int = 0,
         pathTracerOutputTextureByteCount: Int = 0,
         pathTracerAttributeTextureByteCount: Int = 0,
         pathTracerAccumulationTextureByteCount: Int = 0,
@@ -1013,7 +1133,6 @@ public struct RendererTransientMemoryStats: Equatable, Sendable {
     ) {
         self.shadowByteCount = shadowByteCount
         self.selectionByteCount = selectionByteCount
-        self.cpuPathTracerTextureByteCount = cpuPathTracerTextureByteCount
         self.pathTracerOutputTextureByteCount = pathTracerOutputTextureByteCount
         self.pathTracerAttributeTextureByteCount = pathTracerAttributeTextureByteCount
         self.pathTracerAccumulationTextureByteCount = pathTracerAccumulationTextureByteCount
@@ -1264,6 +1383,38 @@ public struct RenderedImage: Sendable {
     }
 }
 
+/// Options for renderer-owned offscreen still rendering.
+///
+/// The legacy `renderImage(..., supersampleFactor:)` API forwards to this contract with
+/// ``includesPostProcessing`` disabled, preserving historical offscreen output for thumbnails and
+/// tests. Hosts that use still images for visual QA should opt into post processing so bloom, color
+/// grading, and depth-based raster post effects match the live viewport more closely.
+public struct RenderImageOptions: Sendable, Equatable {
+    /// Supersampling factor for raster stills. Values are clamped by renderers, currently to `1...4`.
+    public var supersampleFactor: Int
+    /// Whether the raster still path runs the live raster post stack before readback.
+    public var includesPostProcessing: Bool
+    /// Explicit future hook for renderer overlays. The current Metal raster still path does not draw
+    /// viewport overlays because depth-tested overlay parity needs a downsampled-depth contract.
+    public var includesViewportOverlays: Bool
+    /// Optional tone-mapping override for this still render. `nil` uses the renderer's current
+    /// ``Renderer/toneMappingMode``.
+    public var toneMappingMode: RendererToneMappingMode?
+
+    /// Creates offscreen render options.
+    public init(
+        supersampleFactor: Int = 1,
+        includesPostProcessing: Bool = false,
+        includesViewportOverlays: Bool = false,
+        toneMappingMode: RendererToneMappingMode? = nil
+    ) {
+        self.supersampleFactor = max(1, min(supersampleFactor, 4))
+        self.includesPostProcessing = includesPostProcessing
+        self.includesViewportOverlays = includesViewportOverlays
+        self.toneMappingMode = toneMappingMode
+    }
+}
+
 /// Renderer-owned state for prepared HDR image-based lighting data.
 public enum RendererEnvironmentIBLPreparationState: Sendable, Equatable {
     /// No HDR environment is selected.
@@ -1309,8 +1460,12 @@ public protocol Renderer: AnyObject {
     var shadowSettings: RendererShadowSettings { get set }
     /// Realtime raster specular anti-aliasing. Backends that do not shade raster specular can ignore it.
     var specularAntialiasing: RendererSpecularAntialiasingSettings { get set }
+    /// Realtime raster foreground mesh layer settings.
+    var foregroundLayer: RendererForegroundLayerSettings { get set }
     /// Volumetric media settings.
     var volumetric: RendererVolumetricSettings { get set }
+    /// Live raster bloom settings.
+    var bloom: RendererBloomSettings { get set }
     /// Optional viewport grid overlay settings.
     var viewportGrid: RendererViewportGridSettings? { get set }
     /// Optional viewport overlay/chrome settings.
@@ -1399,6 +1554,12 @@ public protocol Renderer: AnyObject {
     ///   large sizes or factors. Call it off the live render path (e.g. for export/thumbnails), not
     ///   every frame.
     func renderImage(scene: Scene, camera: Node, size: CGSize, supersampleFactor: Int) -> RenderedImage?
+    /// Renders `scene` from `camera` to an offscreen RGBA8 image with explicit still-render options.
+    ///
+    /// `RenderImageOptions.includesPostProcessing` opts into the live raster post stack for visual
+    /// QA parity. The legacy `supersampleFactor` overload remains source-compatible and keeps the
+    /// historical no-post output by default.
+    func renderImage(scene: Scene, camera: Node, size: CGSize, options: RenderImageOptions) -> RenderedImage?
 }
 
 public extension Renderer {
@@ -1410,6 +1571,16 @@ public extension Renderer {
 
     /// Default offscreen image rendering is unsupported.
     func renderImage(scene: Scene, camera: Node, size: CGSize, supersampleFactor: Int) -> RenderedImage? {
+        renderImage(
+            scene: scene,
+            camera: camera,
+            size: size,
+            options: RenderImageOptions(supersampleFactor: supersampleFactor)
+        )
+    }
+
+    /// Default offscreen image rendering is unsupported.
+    func renderImage(scene: Scene, camera: Node, size: CGSize, options: RenderImageOptions) -> RenderedImage? {
         nil
     }
 
@@ -1524,9 +1695,21 @@ public extension Renderer {
         set {}
     }
 
+    /// Default foreground layer settings for simple/stub renderers.
+    var foregroundLayer: RendererForegroundLayerSettings {
+        get { RendererForegroundLayerSettings() }
+        set {}
+    }
+
     /// Default disabled volumetric settings for simple/stub renderers.
     var volumetric: RendererVolumetricSettings {
         get { RendererVolumetricSettings() }
+        set {}
+    }
+
+    /// Default bloom settings for simple/stub renderers.
+    var bloom: RendererBloomSettings {
+        get { RendererBloomSettings() }
         set {}
     }
 

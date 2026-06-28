@@ -7,7 +7,8 @@ import simd
 public struct SceneRenderSnapshot: Sendable {
     /// Camera state captured for this snapshot.
     public let camera: RenderCameraSnapshot
-    /// All scene geometry items captured for diagnostics or full-scene acceleration structures.
+    /// Scene geometry captured for diagnostics or full-scene acceleration structures. Foreground
+    /// meshes opt out by default via ``MeshComponent/contributesToPathTracing``.
     public let items: [RenderGeometrySnapshot]
     /// Visible main-pass geometry items.
     public let visibleItems: [RenderGeometrySnapshot]
@@ -205,6 +206,8 @@ public enum RenderMaterialSnapshot: Sendable, Equatable {
             self = .texture(RenderTextureMaterialSnapshot(material: material))
         case let material as PortalBackdropMaterial:
             self = .basic(RenderBasicMaterialSnapshot(portalBackdrop: material))
+        case let material as ShaderMaterial:
+            self = .basic(RenderBasicMaterialSnapshot(shaderFallback: material))
         case .some(let material):
             self = .fallback(cullMode: material.cullMode)
         case nil:
@@ -249,6 +252,16 @@ public struct RenderBasicMaterialSnapshot: Sendable, Equatable {
             isEmissive: true,
             lightingEnabled: false,
             usesVertexColor: false,
+            cullMode: material.cullMode
+        )
+    }
+
+    init(shaderFallback material: ShaderMaterial) {
+        self.init(
+            surface: material.fallbackSurface,
+            isEmissive: material.fallbackIsEmissive,
+            lightingEnabled: material.fallbackLightingEnabled,
+            usesVertexColor: material.fallbackUsesVertexColor,
             cullMode: material.cullMode
         )
     }

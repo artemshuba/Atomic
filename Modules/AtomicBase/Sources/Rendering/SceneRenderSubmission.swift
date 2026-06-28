@@ -164,9 +164,10 @@ public struct RenderLight: Sendable, Equatable {
 ///   shares buffers (copy-on-write). Consume it within the frame; retaining it past the next
 ///   `collect` forces a copy and defeats the pooling.
 public struct SceneRenderSubmission {
-    /// All renderable mesh items before camera-frustum culling. Realtime raster paths normally use
-    /// `renderItems`; ray/path tracing snapshots need this full set because secondary rays can hit
-    /// geometry outside the current camera frustum.
+    /// Mesh items before camera-frustum culling that contribute to non-raster scene geometry.
+    /// Realtime raster paths normally use `renderItems`; ray/path tracing snapshots need this full
+    /// set because secondary rays can hit geometry outside the current camera frustum. Foreground
+    /// meshes opt out by default via ``MeshComponent/contributesToPathTracing``.
     public var sceneItems: [RenderItem]
     /// Visible mesh items after frustum culling, ordered per ``RenderItemSortMode``.
     public var renderItems: [RenderItem]
@@ -399,6 +400,7 @@ public final class SceneRenderCollector {
             normalMatrix: node.worldNormalMatrix,
             worldBounds: meshComponent.worldBounds,
             castsShadows: meshComponent.castsShadows,
+            contributesToPathTracing: meshComponent.contributesToPathTracing,
             renderLayer: meshComponent.renderLayer,
             frustum: frustum,
             submission: &submission
@@ -422,6 +424,7 @@ public final class SceneRenderCollector {
             normalMatrix: entry.normalMatrix,
             worldBounds: entry.worldBounds,
             castsShadows: entry.castsShadows,
+            contributesToPathTracing: entry.contributesToPathTracing,
             renderLayer: entry.renderLayer,
             frustum: frustum,
             submission: &submission
@@ -439,6 +442,7 @@ public final class SceneRenderCollector {
         normalMatrix: simd_float3x3,
         worldBounds: AxisAlignedBoundingBox?,
         castsShadows: Bool,
+        contributesToPathTracing: Bool,
         renderLayer: MeshRenderLayer,
         frustum: Frustum,
         submission: inout SceneRenderSubmission
@@ -468,7 +472,7 @@ public final class SceneRenderCollector {
         )
         // `sceneItems` (full pre-cull set) is only consumed by the RT/preview snapshot; skip it on the
         // realtime raster path (saves ~all-mesh RenderItem allocs + ARC every frame).
-        if collectsSceneItems {
+        if collectsSceneItems && contributesToPathTracing {
             submission.sceneItems.append(renderItem)
         }
         // Only shadow casters go in shadowItems — receivers (ground planes, floor slabs) and
@@ -513,6 +517,10 @@ public final class SceneRenderCollector {
                 if let texture = layer.texture {
                     references.insert(texture)
                 }
+            }
+        case let material as ShaderMaterial:
+            for texture in material.textures {
+                references.insert(texture)
             }
         default:
             return
@@ -717,8 +725,10 @@ public final class SceneRenderCollector {
             return (3, ObjectIdentifier(material))
         case let material as PortalBackdropMaterial:
             return (4, ObjectIdentifier(material))
+        case let material as ShaderMaterial:
+            return (5, ObjectIdentifier(material))
         case .some:
-            return (5, nil)
+            return (6, nil)
         }
     }
 }

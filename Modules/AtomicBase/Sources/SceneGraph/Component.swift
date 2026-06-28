@@ -36,12 +36,18 @@ extension Component {
 }
 
 /// Draw ordering bucket for meshes. Layers are drawn in declaration order so background surfaces
-/// sit behind viewport helpers and regular geometry.
+/// sit behind viewport helpers and regular geometry, while foreground surfaces draw after the world.
 public enum MeshRenderLayer: Int, Sendable, Equatable {
     /// Editor/background surfaces rendered before viewport helpers and regular scene geometry.
     case background
     /// Regular scene geometry rendered over background surfaces and viewport helpers.
     case main
+    /// Camera-facing foreground geometry rendered after the world. Use this for meshes that should
+    /// not clip against world depth, such as first-person foreground props or tools.
+    ///
+    /// Foreground meshes are intentionally excluded from default world picking, shadow-caster lists,
+    /// and non-raster/path-tracing scene geometry. Keep scene-affecting meshes in ``main``.
+    case foreground
 }
 
 /// Makes a node renderable: it pairs a ``Mesh`` with an optional ``Material`` and drawing options.
@@ -63,10 +69,19 @@ public class MeshComponent: Component {
         didSet { Node.bumpContentRevision() }
     }
     /// Whether viewport picking can select this mesh.
-    public var isSelectable: Bool
+    public var isSelectable: Bool {
+        didSet { Node.bumpContentRevision() }
+    }
     /// Draw-order bucket (see ``MeshRenderLayer``).
     public var renderLayer: MeshRenderLayer {
-        didSet { Node.bumpContentRevision() }
+        didSet {
+            if renderLayer == .foreground, oldValue != .foreground {
+                isSelectable = false
+                castsShadows = false
+                contributesToPathTracing = false
+            }
+            Node.bumpContentRevision()
+        }
     }
     /// Whether this mesh casts shadows. Receivers that never cast — large ground planes, floor
     /// slabs — should set this `false`: they still *receive* shadows (the forward pass samples the
@@ -74,6 +89,14 @@ public class MeshComponent: Component {
     /// shadow fit tight to the real occluders, so a given bias stays small in world space instead
     /// of being stretched into peter-panning by a huge ground plane.
     public var castsShadows: Bool {
+        didSet { Node.bumpContentRevision() }
+    }
+    /// Whether this mesh contributes to non-raster scene geometry (path tracing / RT acceleration).
+    ///
+    /// Foreground meshes default to `false`, so camera-attached foreground props do not invalidate
+    /// or enter world acceleration structures. Set this to `true` only for foreground geometry that
+    /// should physically exist in ray-traced world queries.
+    public var contributesToPathTracing: Bool {
         didSet { Node.bumpContentRevision() }
     }
 
@@ -110,15 +133,17 @@ public class MeshComponent: Component {
     public init(
         mesh: Mesh,
         material: Material? = nil,
-        isSelectable: Bool = true,
-        castsShadows: Bool = true,
-        renderLayer: MeshRenderLayer = .main
+        isSelectable: Bool? = nil,
+        castsShadows: Bool? = nil,
+        renderLayer: MeshRenderLayer = .main,
+        contributesToPathTracing: Bool? = nil
     ) {
         self.mesh = mesh
         self.material = material
-        self.isSelectable = isSelectable
-        self.castsShadows = castsShadows
         self.renderLayer = renderLayer
+        self.isSelectable = isSelectable ?? (renderLayer != .foreground)
+        self.castsShadows = castsShadows ?? (renderLayer != .foreground)
+        self.contributesToPathTracing = contributesToPathTracing ?? (renderLayer != .foreground)
     }
 }
 

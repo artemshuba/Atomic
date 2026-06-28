@@ -115,6 +115,80 @@ fragment float4 f_viewport_icon(ViewportIconOut in [[stage_in]]) {
     return in.color;
 }
 
+struct ViewportBillboardTemplateVertex {
+    float2 localPosition;
+};
+
+struct ViewportBillboardInstance {
+    float4 worldPositionAndSize; // xyz = world position, w = screen-space size in pixels
+    float4 colorAndAlpha;
+    float4 options; // x = rotation radians
+};
+
+struct ViewportBillboardUniforms {
+    float4 drawableSizeAndShape; // xy = drawable size in pixels, z = shape raw value
+};
+
+struct ViewportBillboardOut {
+    float4 position [[position]];
+    float2 localPosition;
+    float4 color;
+    float shape;
+};
+
+// World-anchored, screen-sized billboard batches. The CPU uploads only per-instance values; the GPU
+// projects each anchor and expands a shared quad template in clip space, preserving a constant pixel
+// size from orbit/editor cameras.
+vertex ViewportBillboardOut v_viewport_billboard(
+    uint vertexID [[vertex_id]],
+    uint instanceID [[instance_id]],
+    const device ViewportBillboardTemplateVertex* templateVertices [[buffer(0)]],
+    const device ViewportBillboardInstance* instances [[buffer(1)]],
+    constant FrameUniforms& F [[buffer(2)]],
+    constant ViewportBillboardUniforms& U [[buffer(3)]]
+) {
+    ViewportBillboardTemplateVertex tv = templateVertices[vertexID];
+    ViewportBillboardInstance inst = instances[instanceID];
+
+    float4 clip = F.viewProj * float4(inst.worldPositionAndSize.xyz, 1.0);
+    if (clip.w <= 0.000001) {
+        clip = float4(2.0, 2.0, 0.0, 1.0);
+    } else {
+        float rotation = inst.options.x;
+        float c = cos(rotation);
+        float s = sin(rotation);
+        float2 local = float2(
+            tv.localPosition.x * c - tv.localPosition.y * s,
+            tv.localPosition.x * s + tv.localPosition.y * c
+        );
+        float2 drawableSize = max(U.drawableSizeAndShape.xy, float2(1.0));
+        float2 ndcOffset = float2(
+            local.x * inst.worldPositionAndSize.w / drawableSize.x * 2.0,
+            -local.y * inst.worldPositionAndSize.w / drawableSize.y * 2.0
+        );
+        clip.xy += ndcOffset * clip.w;
+    }
+
+    ViewportBillboardOut out;
+    out.position = clip;
+    out.localPosition = tv.localPosition;
+    out.color = inst.colorAndAlpha;
+    out.shape = U.drawableSizeAndShape.z;
+    return out;
+}
+
+fragment float4 f_viewport_billboard(ViewportBillboardOut in [[stage_in]]) {
+    float alpha = in.color.a;
+    if (in.shape > 0.5) {
+        float distanceFromCenter = length(in.localPosition * 2.0);
+        if (distanceFromCenter > 1.0) {
+            discard_fragment();
+        }
+        alpha *= 1.0 - smoothstep(0.72, 1.0, distanceFromCenter);
+    }
+    return float4(in.color.rgb, alpha);
+}
+
 struct ViewportIconTemplateVertex {
     float2 base;
     float2 normal;

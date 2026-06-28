@@ -28,6 +28,8 @@ final class MetalMaterialBinder: @unchecked Sendable {
             bindTextureMaterial(material, encoder: encoder, stats: &stats)
         case let material as PortalBackdropMaterial:
             bindPortalBackdropMaterial(material, encoder: encoder, stats: &stats)
+        case let material as ShaderMaterial:
+            bindShaderMaterial(RasterShaderMaterialSnapshot(material: material), encoder: encoder, stats: &stats)
         default:
             bindDefaultMaterial(encoder: encoder)
         }
@@ -43,6 +45,8 @@ final class MetalMaterialBinder: @unchecked Sendable {
             bindTextureMaterial(material, encoder: encoder, stats: &stats)
         case .portalBackdrop(let material):
             bindPortalBackdropMaterial(material, encoder: encoder, stats: &stats)
+        case .shader(let material):
+            bindShaderMaterial(material, encoder: encoder, stats: &stats)
         case .fallback:
             bindDefaultMaterial(encoder: encoder)
         }
@@ -258,6 +262,30 @@ final class MetalMaterialBinder: @unchecked Sendable {
             hasLayer1Texture: layer1Texture != nil
         )
         encoder.setFragmentBytes(&uniforms, length: MemoryLayout<MaterialUniforms>.stride, index: 0)
+    }
+
+    private func bindShaderMaterial(
+        _ material: RasterShaderMaterialSnapshot,
+        encoder: MTLRenderCommandEncoder,
+        stats: inout RendererStats
+    ) {
+        bindBasicMaterial(material.fallback, encoder: encoder)
+
+        var parameters = material.parameters
+        encoder.setFragmentBytes(
+            &parameters,
+            length: MemoryLayout<ShaderMaterialParameters>.stride,
+            index: 5
+        )
+
+        for slot in 0..<ShaderMaterial.maximumTextureCount {
+            encoder.setFragmentTexture(nil, index: 18 + slot)
+        }
+        for (slot, reference) in material.textures.prefix(ShaderMaterial.maximumTextureCount).enumerated() {
+            if let texture = resourceCache.resolveTexture(reference, stats: &stats) {
+                encoder.setFragmentTexture(texture, index: 18 + slot)
+            }
+        }
     }
 
     private func bindDefaultMaterial(encoder: MTLRenderCommandEncoder) {

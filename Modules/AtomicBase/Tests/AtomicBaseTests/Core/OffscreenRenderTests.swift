@@ -49,6 +49,42 @@ final class OffscreenRenderTests: XCTestCase {
         XCTAssertLessThan(corner.b, 30)
     }
 
+    func testRegisteredShaderMaterialRendersThroughCustomFragment() throws {
+        let renderer = try makeRenderer()
+        try renderer.registerShaderMaterial(MetalShaderMaterialDefinition(
+            shaderID: "atomic.test.solid",
+            fragmentFunctionName: "f_atomic_test_shader_material"
+        ))
+
+        let scene = Scene(environment: SceneEnvironment(
+            background: .color(Vector3(0, 0, 0), colorEncoding: .linear)
+        ))
+        let cameraNode = scene.addCamera(position: Vector3(0, 0, 4), lookAt: Vector3(0, 0, 0), fov: 60)
+        scene.addMesh(
+            name: "Shader Cube",
+            mesh: Primitives.cube(size: 1.4),
+            material: ShaderMaterial(
+                shaderID: "atomic.test.solid",
+                parameters: ShaderMaterialParameters([SIMD4<Float>(0, 1, 0, 1)]),
+                fallbackSurface: SurfaceProperties(baseColor: Vector3(1, 0, 0)),
+                fallbackIsEmissive: true,
+                fallbackLightingEnabled: false
+            )
+        )
+
+        let image = try XCTUnwrap(renderer.renderImage(
+            scene: scene,
+            camera: cameraNode,
+            size: CGSize(width: 64, height: 64),
+            supersampleFactor: 1
+        ))
+
+        let center = pixel(in: image, x: 32, y: 32)
+        XCTAssertGreaterThan(center.g, 180)
+        XCTAssertLessThan(center.r, 80)
+        XCTAssertLessThan(center.b, 80)
+    }
+
     func testImageOrientationIsNotFlippedOrMirrored() throws {
         let renderer = try makeRenderer()
 
@@ -84,10 +120,10 @@ final class OffscreenRenderTests: XCTestCase {
         XCTAssertGreaterThan(topRight, bottomLeft)
     }
 
-    func testPathTracerModeRendersStillImageThroughPreviewPath() throws {
+    func testPathTracerModeRendersStillImageThroughComputePath() throws {
         let renderer = try makeRenderer()
         renderer.renderMode = .pathTracer
-        renderer.pathTracerBackend = .cpu
+        renderer.pathTracerBackend = .compute
 
         let scene = Scene(environment: SceneEnvironment(
             background: .color(Vector3(0, 0, 0), colorEncoding: .linear)
@@ -143,6 +179,174 @@ final class OffscreenRenderTests: XCTestCase {
         XCTAssertGreaterThan(center.b, center.r)
         XCTAssertGreaterThan(center.b, center.g)
         XCTAssertGreaterThan(center.b, 120)
+    }
+
+    func testRenderImageOptionsDefaultPreservesLegacyNoPostOutput() throws {
+        let renderer = try makeRenderer()
+        renderer.colorGrading = RendererColorGradeSettings(
+            isEnabled: true,
+            tint: Vector3(0, 1, 0),
+            saturation: 1,
+            contrast: 1,
+            lift: 0
+        )
+
+        let scene = Scene(environment: SceneEnvironment(
+            background: .color(Vector3(0, 0, 0), colorEncoding: .linear)
+        ))
+        let cameraNode = scene.addCamera(position: Vector3(0, 0, 4), lookAt: Vector3(0, 0, 0), fov: 60)
+        scene.addMesh(
+            name: "White Cube",
+            mesh: Primitives.cube(size: 1.4),
+            material: BasicMaterial(color: Vector3(1, 1, 1), isEmissive: true, lightingEnabled: false)
+        )
+
+        let legacy = try XCTUnwrap(renderer.renderImage(
+            scene: scene,
+            camera: cameraNode,
+            size: CGSize(width: 48, height: 48),
+            supersampleFactor: 1
+        ))
+        let optioned = try XCTUnwrap(renderer.renderImage(
+            scene: scene,
+            camera: cameraNode,
+            size: CGSize(width: 48, height: 48),
+            options: RenderImageOptions(supersampleFactor: 1)
+        ))
+
+        XCTAssertEqual(optioned.width, legacy.width)
+        XCTAssertEqual(optioned.height, legacy.height)
+        XCTAssertEqual(optioned.rgba8Pixels, legacy.rgba8Pixels)
+    }
+
+    func testRenderImageOptionsCanOptIntoRasterPostColorGrade() throws {
+        let renderer = try makeRenderer()
+        renderer.colorGrading = RendererColorGradeSettings(
+            isEnabled: true,
+            tint: Vector3(0, 1, 0),
+            saturation: 1,
+            contrast: 1,
+            lift: 0
+        )
+
+        let scene = Scene(environment: SceneEnvironment(
+            background: .color(Vector3(0, 0, 0), colorEncoding: .linear)
+        ))
+        let cameraNode = scene.addCamera(position: Vector3(0, 0, 4), lookAt: Vector3(0, 0, 0), fov: 60)
+        scene.addMesh(
+            name: "White Cube",
+            mesh: Primitives.cube(size: 1.4),
+            material: BasicMaterial(color: Vector3(1, 1, 1), isEmissive: true, lightingEnabled: false)
+        )
+
+        let noPost = try XCTUnwrap(renderer.renderImage(
+            scene: scene,
+            camera: cameraNode,
+            size: CGSize(width: 48, height: 48),
+            options: RenderImageOptions(supersampleFactor: 1)
+        ))
+        let post = try XCTUnwrap(renderer.renderImage(
+            scene: scene,
+            camera: cameraNode,
+            size: CGSize(width: 48, height: 48),
+            options: RenderImageOptions(supersampleFactor: 1, includesPostProcessing: true)
+        ))
+
+        let centerNoPost = pixel(in: noPost, x: 24, y: 24)
+        XCTAssertGreaterThan(centerNoPost.r, 150)
+        XCTAssertGreaterThan(centerNoPost.g, 150)
+        XCTAssertGreaterThan(centerNoPost.b, 150)
+
+        let centerPost = pixel(in: post, x: 24, y: 24)
+        XCTAssertGreaterThan(centerPost.g, 150)
+        XCTAssertLessThan(centerPost.r, 40)
+        XCTAssertLessThan(centerPost.b, 40)
+    }
+
+    func testProceduralSkyStarsRenderWithoutTextureAssets() throws {
+        let renderer = try makeRenderer()
+        let sky = ProceduralSky(
+            zenithColor: .zero,
+            horizonColor: .zero,
+            groundColor: .zero,
+            colorEncoding: .linear,
+            sunIntensity: 0,
+            stars: ProceduralSkyStars(
+                isEnabled: true,
+                seed: 123,
+                density: 1,
+                brightness: 8,
+                size: 0.42,
+                color: Vector3(1, 1, 1)
+            )
+        )
+        let scene = Scene(environment: SceneEnvironment(background: .proceduralSky(sky)))
+        let cameraNode = scene.addCamera(position: Vector3(0, 0, 0), lookAt: Vector3(0, 0, -1), fov: 70)
+
+        let image = try XCTUnwrap(renderer.renderImage(
+            scene: scene,
+            camera: cameraNode,
+            size: CGSize(width: 64, height: 64),
+            supersampleFactor: 1
+        ))
+
+        var brightPixels = 0
+        var index = 0
+        while index + 2 < image.rgba8Pixels.count {
+            if image.rgba8Pixels[index] > 160
+                && image.rgba8Pixels[index + 1] > 160
+                && image.rgba8Pixels[index + 2] > 160 {
+                brightPixels += 1
+            }
+            index += 4
+        }
+        XCTAssertGreaterThan(brightPixels, 20)
+    }
+
+    func testProceduralSkyNoiseLayersRenderWithoutTextureAssets() throws {
+        let renderer = try makeRenderer()
+        let sky = ProceduralSky(
+            zenithColor: .zero,
+            horizonColor: .zero,
+            groundColor: .zero,
+            colorEncoding: .linear,
+            sunIntensity: 0,
+            noiseLayers: [
+                ProceduralSkyNoiseLayer(
+                    isEnabled: true,
+                    seed: 7,
+                    color: Vector3(1, 0.1, 0.05),
+                    opacity: 2,
+                    scale: 4,
+                    coverage: 0,
+                    softness: 1,
+                    blendMode: .additive
+                ),
+                ProceduralSkyNoiseLayer(
+                    isEnabled: true,
+                    seed: 8,
+                    color: Vector3(0.35, 0.45, 1),
+                    opacity: 0.65,
+                    scale: 12,
+                    coverage: 0.2,
+                    softness: 0.6,
+                    blendMode: .alpha
+                )
+            ]
+        )
+        let scene = Scene(environment: SceneEnvironment(background: .proceduralSky(sky)))
+        let cameraNode = scene.addCamera(position: Vector3(0, 0, 0), lookAt: Vector3(0, 0, -1), fov: 70)
+
+        let image = try XCTUnwrap(renderer.renderImage(
+            scene: scene,
+            camera: cameraNode,
+            size: CGSize(width: 64, height: 64),
+            supersampleFactor: 1
+        ))
+
+        let center = pixel(in: image, x: 32, y: 32)
+        XCTAssertGreaterThan(brightness(of: center), 30)
+        XCTAssertNotEqual(center.r, center.g)
     }
 
     private func quadrantBrightness(_ image: RenderedImage, xRange: Range<Int>, yRange: Range<Int>) -> Int {

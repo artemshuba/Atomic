@@ -4,6 +4,22 @@ public enum RendererOverlayDepthMode: Int, Sendable, Equatable {
     case alwaysVisible
 }
 
+/// Blend policy for viewport overlay primitives.
+public enum RendererOverlayBlendMode: Int, Sendable, Equatable {
+    /// Standard source-alpha compositing.
+    case alpha
+    /// Additive light/glow-style compositing.
+    case additive
+}
+
+/// Built-in billboard fill shape for high-count viewport marker batches.
+public enum RendererOverlayBillboardShape: Int, Sendable, Equatable {
+    /// A filled rectangular quad.
+    case quad
+    /// A filled circle with a soft alpha falloff near its edge.
+    case softCircle
+}
+
 /// The built-in glyph an overlay icon can display (e.g. a camera or light marker).
 public enum RendererOverlayIconGlyph: Int, CaseIterable, Sendable, Equatable {
     case camera
@@ -41,6 +57,78 @@ public struct RendererOverlayIcon: Sendable, Equatable {
         self.color = color
         self.sizeInPixels = max(8, sizeInPixels)
         self.isHighlighted = isHighlighted
+    }
+}
+
+/// One world-anchored billboard instance inside a ``RendererOverlayBillboardBatch``.
+///
+/// Billboards are intended for renderer-only helper/VFX markers. They are not scene nodes, are not
+/// serialized, and are not considered by mesh picking. Size is screen-space pixels in this first API
+/// slice, so dense markers remain readable from orbit/editor cameras without per-frame CPU quad
+/// construction.
+public struct RendererOverlayBillboard: Sendable, Equatable {
+    /// Caller-assigned stable identity, useful for host-side hit-testing or diagnostics.
+    public var id: UInt64
+    /// World-space anchor point for the billboard center.
+    public var worldPosition: Vector3
+    /// Linear RGB tint.
+    public var color: Vector3
+    /// Billboard alpha in `[0, 1]`.
+    public var alpha: Float
+    /// Target billboard diameter/edge size in screen pixels.
+    public var sizeInPixels: Float
+    /// Rotation about the view axis in radians.
+    public var rotationRadians: Float
+
+    /// Creates a world-anchored screen-sized billboard instance.
+    public init(
+        id: UInt64,
+        worldPosition: Vector3,
+        color: Vector3,
+        alpha: Float = 1,
+        sizeInPixels: Float = 8,
+        rotationRadians: Float = 0
+    ) {
+        self.id = id
+        self.worldPosition = worldPosition
+        self.color = color
+        self.alpha = max(0, min(alpha, 1))
+        self.sizeInPixels = max(0.5, sizeInPixels)
+        self.rotationRadians = rotationRadians
+    }
+}
+
+/// A renderer-only batch of world-anchored billboards.
+///
+/// Use this for dense non-pickable viewport markers, glints, and lightweight VFX where creating one
+/// scene node or one CPU-built quad per marker would be excessive. Batches are drawn with GPU
+/// instancing. Hosts that can track changes should bump ``revision`` whenever ``instances`` changes;
+/// `revision == 0` is always valid but tells the renderer to refresh the instance buffer every frame.
+public struct RendererOverlayBillboardBatch: Sendable, Equatable {
+    /// Billboard instances in this batch.
+    public var instances: [RendererOverlayBillboard]
+    /// Whether billboards test against scene depth or always draw over the viewport.
+    public var depthMode: RendererOverlayDepthMode
+    /// Blend policy used when compositing the batch.
+    public var blendMode: RendererOverlayBlendMode
+    /// Built-in fill shape used by all instances in the batch.
+    public var shape: RendererOverlayBillboardShape
+    /// Monotonic revision bumped by the host whenever instances change. `0` disables caching.
+    public var revision: Int
+
+    /// Creates a viewport billboard batch.
+    public init(
+        instances: [RendererOverlayBillboard] = [],
+        depthMode: RendererOverlayDepthMode = .depthTested,
+        blendMode: RendererOverlayBlendMode = .alpha,
+        shape: RendererOverlayBillboardShape = .softCircle,
+        revision: Int = 0
+    ) {
+        self.instances = instances
+        self.depthMode = depthMode
+        self.blendMode = blendMode
+        self.shape = shape
+        self.revision = revision
     }
 }
 
@@ -176,7 +264,8 @@ public struct RendererOverlayLine3D: Sendable, Equatable {
 }
 
 /// The set of editor-helper overlays the renderer draws over the scene each frame: world lines,
-/// billboarded icons, screen-space lines, and projected gizmo primitives. Hosts rebuild this per frame.
+/// billboarded icons/batches, screen-space lines, and projected gizmo primitives. Hosts rebuild this
+/// per frame.
 public struct RendererViewportOverlaySettings: Sendable, Equatable {
     /// Whether viewport overlay rendering is enabled.
     public var isEnabled: Bool
@@ -184,6 +273,8 @@ public struct RendererViewportOverlaySettings: Sendable, Equatable {
     public var lines3D: [RendererOverlayLine3D]
     /// Billboarded world-space icons.
     public var icons: [RendererOverlayIcon]
+    /// High-count world-space billboard batches.
+    public var billboardBatches: [RendererOverlayBillboardBatch]
     /// Screen-space overlay lines.
     public var screenLines: [RendererOverlayScreenLine]
     /// Projected world-space quads filled in screen space.
@@ -200,6 +291,7 @@ public struct RendererViewportOverlaySettings: Sendable, Equatable {
         isEnabled: Bool = true,
         lines3D: [RendererOverlayLine3D] = [],
         icons: [RendererOverlayIcon] = [],
+        billboardBatches: [RendererOverlayBillboardBatch] = [],
         screenLines: [RendererOverlayScreenLine] = [],
         projectedQuads: [RendererOverlayProjectedQuad] = [],
         projectedLines: [RendererOverlayProjectedLine] = [],
@@ -208,6 +300,7 @@ public struct RendererViewportOverlaySettings: Sendable, Equatable {
         self.isEnabled = isEnabled
         self.lines3D = lines3D
         self.icons = icons
+        self.billboardBatches = billboardBatches
         self.screenLines = screenLines
         self.projectedQuads = projectedQuads
         self.projectedLines = projectedLines

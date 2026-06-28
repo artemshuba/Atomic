@@ -272,6 +272,8 @@ final class MetalPointShadowPass: @unchecked Sendable {
             return material.lightingEnabled
         case let material as GridMaterial:
             return material.lightingEnabled
+        case let material as ShaderMaterial:
+            return material.fallbackLightingEnabled && !material.fallbackIsEmissive
         case _ as PortalBackdropMaterial:
             return false
         default:
@@ -290,6 +292,8 @@ final class MetalPointShadowPass: @unchecked Sendable {
             return material.lightingEnabled
         case .grid(let material):
             return material.lightingEnabled
+        case .shader(let material):
+            return material.fallback.lightingEnabled && !material.fallback.isEmissive
         case .portalBackdrop:
             return false
         case .fallback:
