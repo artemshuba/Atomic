@@ -44,6 +44,21 @@ final class ShaderAlignmentTests: XCTestCase {
         XCTAssertEqual(MemoryLayout<MaterialUniforms>.offset(of: \.emissionTextureOptions), 416)
     }
 
+    func testShaderMaterialParametersAlignment() {
+        XCTAssertEqual(MemoryLayout<ShaderMaterialParameters>.size, 128)
+        XCTAssertEqual(MemoryLayout<ShaderMaterialParameters>.stride, 128)
+        XCTAssertEqual(MemoryLayout<ShaderMaterialParameters>.alignment, 16)
+
+        XCTAssertEqual(MemoryLayout<ShaderMaterialParameters>.offset(of: \.vector0), 0)
+        XCTAssertEqual(MemoryLayout<ShaderMaterialParameters>.offset(of: \.vector1), 16)
+        XCTAssertEqual(MemoryLayout<ShaderMaterialParameters>.offset(of: \.vector2), 32)
+        XCTAssertEqual(MemoryLayout<ShaderMaterialParameters>.offset(of: \.vector3), 48)
+        XCTAssertEqual(MemoryLayout<ShaderMaterialParameters>.offset(of: \.vector4), 64)
+        XCTAssertEqual(MemoryLayout<ShaderMaterialParameters>.offset(of: \.vector5), 80)
+        XCTAssertEqual(MemoryLayout<ShaderMaterialParameters>.offset(of: \.vector6), 96)
+        XCTAssertEqual(MemoryLayout<ShaderMaterialParameters>.offset(of: \.vector7), 112)
+    }
+
     func testMaterialUniformsSurfaceEncoding() {
         let uniforms = MaterialUniforms.surface(
             color: Vector3(0.2, 0.3, 0.4),
@@ -217,6 +232,24 @@ final class ShaderAlignmentTests: XCTestCase {
         XCTAssertTrue(source.contains("frame.viewProj * float4(worldPosition + normal * distortionScale, 1.0)"))
         XCTAssertTrue(source.contains("refractiveSceneTexture.get_width() > 1"))
         XCTAssertTrue(source.contains("outputColor = mix(outputColor, refractedColor, refractionWeight)"))
+    }
+
+    func testForwardShaderExposesShaderMaterialABI() throws {
+        let shaderURL = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .appendingPathComponent("../../../Sources/Metal/Shaders.metal")
+            .standardizedFileURL
+        let headerURL = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .appendingPathComponent("../../../Sources/Metal/ShaderCommon.h")
+            .standardizedFileURL
+        let shaderSource = try String(contentsOf: shaderURL, encoding: .utf8)
+        let headerSource = try String(contentsOf: headerURL, encoding: .utf8)
+
+        XCTAssertTrue(headerSource.contains("struct ShaderMaterialParameters"))
+        XCTAssertTrue(shaderSource.contains("constant ShaderMaterialParameters& params [[buffer(5)]]"))
+        XCTAssertTrue(shaderSource.contains("texture2d<float> texture0 [[texture(18)]]"))
+        XCTAssertTrue(shaderSource.contains("f_atomic_test_shader_material"))
     }
 
     func testRasterRefractionCopiesOpaqueSceneBeforeTransparentPass() throws {

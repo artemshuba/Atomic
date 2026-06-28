@@ -87,6 +87,42 @@ enum MetalPipelineFactory {
         return try device.makeRenderPipelineState(descriptor: descriptor)
     }
 
+    nonisolated static func makeShaderMaterialForwardPipelineState(
+        device: MTLDevice,
+        vertexLibrary: MTLLibrary,
+        fragmentLibrary: MTLLibrary,
+        fragmentFunctionName: String,
+        colorPixelFormat: MTLPixelFormat,
+        depthPixelFormat: MTLPixelFormat,
+        sampleCount: Int = 1,
+        isBlendingEnabled: Bool = false
+    ) throws -> MTLRenderPipelineState {
+        guard let vertexFunction = vertexLibrary.makeFunction(name: "v_main") else {
+            throw MetalRendererError.functionNotFound("v_main")
+        }
+        guard let fragmentFunction = fragmentLibrary.makeFunction(name: fragmentFunctionName) else {
+            throw MetalRendererError.functionNotFound(fragmentFunctionName)
+        }
+
+        let descriptor = MTLRenderPipelineDescriptor()
+        descriptor.vertexDescriptor = makeVertexDescriptor()
+        descriptor.vertexFunction = vertexFunction
+        descriptor.fragmentFunction = fragmentFunction
+        descriptor.colorAttachments[0].pixelFormat = colorPixelFormat
+        descriptor.colorAttachments[0].isBlendingEnabled = isBlendingEnabled
+        if isBlendingEnabled {
+            descriptor.colorAttachments[0].rgbBlendOperation = .add
+            descriptor.colorAttachments[0].alphaBlendOperation = .add
+            descriptor.colorAttachments[0].sourceRGBBlendFactor = .sourceAlpha
+            descriptor.colorAttachments[0].sourceAlphaBlendFactor = .sourceAlpha
+            descriptor.colorAttachments[0].destinationRGBBlendFactor = .oneMinusSourceAlpha
+            descriptor.colorAttachments[0].destinationAlphaBlendFactor = .oneMinusSourceAlpha
+        }
+        descriptor.depthAttachmentPixelFormat = depthPixelFormat
+        descriptor.rasterSampleCount = sampleCount
+        return try device.makeRenderPipelineState(descriptor: descriptor)
+    }
+
     static func makeForwardWeightedOITPipelineState(
         device: MTLDevice,
         library: MTLLibrary,
@@ -419,7 +455,7 @@ enum MetalPipelineFactory {
         return device.makeSamplerState(descriptor: descriptor)
     }
 
-    private static func makeVertexDescriptor() -> MTLVertexDescriptor {
+    private nonisolated static func makeVertexDescriptor() -> MTLVertexDescriptor {
         let descriptor = MTLVertexDescriptor()
         descriptor.attributes[0].format = .float3
         descriptor.attributes[0].offset = 0

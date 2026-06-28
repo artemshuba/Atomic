@@ -115,6 +115,14 @@ enum MetalHiZVisibilityCullingGate {
             return 2
         case .portalBackdrop:
             return 3
+        case .shader(let material):
+            var hasher = Hasher()
+            hasher.combine(5)
+            hasher.combine(material.shaderID)
+            hasher.combine(material.fallback.surface.transmission.bitPattern)
+            hasher.combine(material.fallback.lightingEnabled)
+            hasher.combine(material.fallback.isEmissive)
+            return hasher.finalize()
         case .fallback:
             return 4
         }

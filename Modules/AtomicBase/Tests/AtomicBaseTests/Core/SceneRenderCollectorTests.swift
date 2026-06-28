@@ -465,6 +465,24 @@ final class SceneRenderCollectorTests: XCTestCase {
         XCTAssertTrue(submission.shadowItems.isEmpty)
     }
 
+    @MainActor
+    func testCollectsShaderMaterialTextureReferences() throws {
+        let scene = Scene()
+        let cameraNode = scene.addCamera(position: Vector3(0, 0, 5), lookAt: Vector3(0, 0, 0), fov: 90, far: 20)
+        let camera = try XCTUnwrap(cameraNode.getComponent(CameraComponent.self))
+        let first = TextureReference.file(URL(fileURLWithPath: "/tmp/shader-a.png"), colorEncoding: .linear)
+        let second = TextureReference.file(URL(fileURLWithPath: "/tmp/shader-b.png"), colorEncoding: .sRGB)
+        scene.addMesh(
+            name: "Shader Material",
+            mesh: Primitives.cube(),
+            material: ShaderMaterial(shaderID: "test.shader", textures: [first, second])
+        )
+
+        let submission = SceneRenderCollector().collect(scene: scene, camera: camera)
+
+        XCTAssertEqual(submission.activeTextureReferences, Set([first, second]))
+    }
+
     private func fixedCubeMesh(id: String) -> Mesh {
         let cube = Primitives.cube()
         return Mesh(id: UUID(uuidString: id)!, vertices: cube.vertices, indices: cube.indices)

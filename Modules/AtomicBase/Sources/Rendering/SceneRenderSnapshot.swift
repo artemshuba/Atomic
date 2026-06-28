@@ -205,6 +205,8 @@ public enum RenderMaterialSnapshot: Sendable, Equatable {
             self = .texture(RenderTextureMaterialSnapshot(material: material))
         case let material as PortalBackdropMaterial:
             self = .basic(RenderBasicMaterialSnapshot(portalBackdrop: material))
+        case let material as ShaderMaterial:
+            self = .basic(RenderBasicMaterialSnapshot(shaderFallback: material))
         case .some(let material):
             self = .fallback(cullMode: material.cullMode)
         case nil:
@@ -249,6 +251,16 @@ public struct RenderBasicMaterialSnapshot: Sendable, Equatable {
             isEmissive: true,
             lightingEnabled: false,
             usesVertexColor: false,
+            cullMode: material.cullMode
+        )
+    }
+
+    init(shaderFallback material: ShaderMaterial) {
+        self.init(
+            surface: material.fallbackSurface,
+            isEmissive: material.fallbackIsEmissive,
+            lightingEnabled: material.fallbackLightingEnabled,
+            usesVertexColor: material.fallbackUsesVertexColor,
             cullMode: material.cullMode
         )
     }

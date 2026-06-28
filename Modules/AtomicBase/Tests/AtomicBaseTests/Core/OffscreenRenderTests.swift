@@ -49,6 +49,42 @@ final class OffscreenRenderTests: XCTestCase {
         XCTAssertLessThan(corner.b, 30)
     }
 
+    func testRegisteredShaderMaterialRendersThroughCustomFragment() throws {
+        let renderer = try makeRenderer()
+        try renderer.registerShaderMaterial(MetalShaderMaterialDefinition(
+            shaderID: "atomic.test.solid",
+            fragmentFunctionName: "f_atomic_test_shader_material"
+        ))
+
+        let scene = Scene(environment: SceneEnvironment(
+            background: .color(Vector3(0, 0, 0), colorEncoding: .linear)
+        ))
+        let cameraNode = scene.addCamera(position: Vector3(0, 0, 4), lookAt: Vector3(0, 0, 0), fov: 60)
+        scene.addMesh(
+            name: "Shader Cube",
+            mesh: Primitives.cube(size: 1.4),
+            material: ShaderMaterial(
+                shaderID: "atomic.test.solid",
+                parameters: ShaderMaterialParameters([SIMD4<Float>(0, 1, 0, 1)]),
+                fallbackSurface: SurfaceProperties(baseColor: Vector3(1, 0, 0)),
+                fallbackIsEmissive: true,
+                fallbackLightingEnabled: false
+            )
+        )
+
+        let image = try XCTUnwrap(renderer.renderImage(
+            scene: scene,
+            camera: cameraNode,
+            size: CGSize(width: 64, height: 64),
+            supersampleFactor: 1
+        ))
+
+        let center = pixel(in: image, x: 32, y: 32)
+        XCTAssertGreaterThan(center.g, 180)
+        XCTAssertLessThan(center.r, 80)
+        XCTAssertLessThan(center.b, 80)
+    }
+
     func testImageOrientationIsNotFlippedOrMirrored() throws {
         let renderer = try makeRenderer()
 

@@ -514,6 +514,10 @@ public final class SceneRenderCollector {
                     references.insert(texture)
                 }
             }
+        case let material as ShaderMaterial:
+            for texture in material.textures {
+                references.insert(texture)
+            }
         default:
             return
         }
@@ -717,8 +721,10 @@ public final class SceneRenderCollector {
             return (3, ObjectIdentifier(material))
         case let material as PortalBackdropMaterial:
             return (4, ObjectIdentifier(material))
+        case let material as ShaderMaterial:
+            return (5, ObjectIdentifier(material))
         case .some:
-            return (5, nil)
+            return (6, nil)
         }
     }
 }

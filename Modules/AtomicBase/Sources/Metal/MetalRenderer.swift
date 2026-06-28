@@ -14,6 +14,7 @@ import QuartzCore
 public enum MetalRendererError: Error {
     case deviceInitFailed
     case functionNotFound(String)
+    case invalidShaderMaterialDefinition(String)
 }
 
 /// Metal-backed implementation of ``Renderer``.
@@ -358,6 +359,28 @@ public final class MetalRenderer: @MainActor Renderer {
                 environmentIBLPass.invalidatePreparedEnvironment()
             }
         }
+    }
+
+    /// Registers a Metal fragment function for ``ShaderMaterial`` instances with a matching shader ID.
+    ///
+    /// Registration validates that the fragment function exists before any scene material can use it.
+    /// The material itself remains renderer-neutral data; if a shader ID is not registered, or if a
+    /// non-raster render path consumes it, the renderer uses the material's fallback surface.
+    ///
+    /// - Parameter definition: Shader ID, fragment function name, and optional host metallib.
+    /// - Throws: ``MetalRendererError/functionNotFound(_:)`` when the fragment function does not
+    ///   exist, or ``MetalRendererError/invalidShaderMaterialDefinition(_:)`` for malformed IDs.
+    public func registerShaderMaterial(_ definition: MetalShaderMaterialDefinition) throws {
+        let lib = try loadCoreResourcesIfNeeded()
+        try forwardPass.registerShaderMaterial(definition, defaultLibrary: lib)
+    }
+
+    /// Removes a registered shader-material definition and cached pipelines for ``shaderID``.
+    ///
+    /// Existing ``ShaderMaterial`` instances with this ID keep drawing through their fallback surface
+    /// until another definition is registered.
+    public func unregisterShaderMaterial(shaderID: String) {
+        forwardPass.unregisterShaderMaterial(shaderID: shaderID)
     }
 
     /// Attaches the renderer to an `MTKView` and configures view-dependent pipelines.
@@ -1122,7 +1145,8 @@ public final class MetalRenderer: @MainActor Renderer {
                     stats: &frameStats,
                     layerMode: usesRefractionSplit ? .opaqueOnly : .all,
                     precomputedTileBindings: graphLightTiles,
-                    hiZCulledObjectIDs: hiZCulledObjectIDs
+                    hiZCulledObjectIDs: hiZCulledObjectIDs,
+                    sampleCount: useMSAA ? sampleCount : 1
                 )
                 frameU = forwardFrameU
                 enc.endEncoding()
@@ -1230,7 +1254,9 @@ public final class MetalRenderer: @MainActor Renderer {
                         stats: &frameStats,
                         layerMode: .transparentOnly,
                         refractionTexture: graphRefraction,
-                        precomputedTileBindings: graphLightTiles
+                        precomputedTileBindings: graphLightTiles,
+                        sampleCount: 1,
+                        usesWeightedOIT: usesWeightedOIT
                     )
                     frameU = transparentFrameU
                     transparentEncoder.endEncoding()
@@ -1423,7 +1449,8 @@ public final class MetalRenderer: @MainActor Renderer {
                 options: forwardOptions,
                 encoder: enc,
                 stats: &frameStats,
-                layerMode: usesRefractionSplit ? .opaqueOnly : .all
+                layerMode: usesRefractionSplit ? .opaqueOnly : .all,
+                sampleCount: useMSAA ? sampleCount : 1
             )
             enc.endEncoding()
 
@@ -1474,7 +1501,9 @@ public final class MetalRenderer: @MainActor Renderer {
                     encoder: transparentEncoder,
                     stats: &frameStats,
                     layerMode: .transparentOnly,
-                    refractionTexture: refractionSourceTexture
+                    refractionTexture: refractionSourceTexture,
+                    sampleCount: 1,
+                    usesWeightedOIT: usesWeightedOIT
                 )
                 transparentEncoder.endEncoding()
             }
@@ -2179,7 +2208,8 @@ public final class MetalRenderer: @MainActor Renderer {
                 shadows: forwardShadows,
                 options: forwardOptions,
                 encoder: forwardEncoder,
-                stats: &stats
+                stats: &stats,
+                sampleCount: 1
             )
             forwardEncoder.endEncoding()
             return true

@@ -103,6 +103,20 @@ struct DrawUniforms {
     float3x3 normalMatrix;
 };
 
+// Public custom shader-material parameter ABI. Host fragment functions registered through
+// MetalRenderer use this exact layout at fragment buffer(5). Texture slots 18...21 are reserved for
+// ShaderMaterial custom textures; MaterialUniforms fallback data remains at fragment buffer(0).
+struct ShaderMaterialParameters {
+    float4 vector0;
+    float4 vector1;
+    float4 vector2;
+    float4 vector3;
+    float4 vector4;
+    float4 vector5;
+    float4 vector6;
+    float4 vector7;
+};
+
 // --- Cross-file functions (defined in one .metal, resolved at metallib link time) ---
 
 // Defined in Shaders.metal (forward pass); reused by the IBL prefilter and realistic preview.

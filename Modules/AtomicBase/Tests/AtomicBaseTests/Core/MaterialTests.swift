@@ -209,6 +209,74 @@ final class MaterialTests: XCTestCase {
         XCTAssertEqual(TextureMaterial().specularStrength, 0.5)
     }
 
+    func testShaderMaterialStoresParametersTexturesAndFallbackSurface() {
+        let textures = (0..<6).map {
+            TextureReference.file(URL(fileURLWithPath: "/tmp/shader-\($0).png"), colorEncoding: .linear)
+        }
+        let parameters = ShaderMaterialParameters([
+            SIMD4<Float>(1, 2, 3, 4),
+            SIMD4<Float>(.nan, .infinity, -.infinity, 5)
+        ])
+        let fallback = SurfaceProperties(
+            baseColor: Vector3(0.2, 0.4, 0.6),
+            roughness: 0.25,
+            metallic: 0.1,
+            transmission: 0.35
+        )
+
+        let material = ShaderMaterial(
+            shaderID: "example.noise",
+            parameters: parameters,
+            textures: textures,
+            fallbackSurface: fallback,
+            fallbackIsEmissive: true,
+            fallbackLightingEnabled: false,
+            fallbackUsesVertexColor: true,
+            cullMode: .none
+        )
+
+        XCTAssertEqual(material.shaderID, "example.noise")
+        XCTAssertEqual(material.parameters[0], SIMD4<Float>(1, 2, 3, 4))
+        XCTAssertEqual(material.parameters[1], SIMD4<Float>(0, 0, 0, 5))
+        XCTAssertEqual(material.textures, Array(textures.prefix(ShaderMaterial.maximumTextureCount)))
+        XCTAssertEqual(material.fallbackSurface, fallback)
+        XCTAssertTrue(material.fallbackIsEmissive)
+        XCTAssertFalse(material.fallbackLightingEnabled)
+        XCTAssertTrue(material.fallbackUsesVertexColor)
+        XCTAssertEqual(material.cullMode, .none)
+        XCTAssertEqual(material.fallbackSurface.transmission, 0.35)
+    }
+
+    func testShaderMaterialSnapshotsPreserveRasterDataAndUseFallbackForNonRaster() {
+        let texture = TextureReference.file(URL(fileURLWithPath: "/tmp/noise.png"), colorEncoding: .linear)
+        let material = ShaderMaterial(
+            shaderID: "example.noise",
+            parameters: ShaderMaterialParameters([SIMD4<Float>(0.1, 0.2, 0.3, 0.4)]),
+            textures: [texture],
+            fallbackSurface: SurfaceProperties(baseColor: Vector3(0.8, 0.7, 0.6), roughness: 0.4),
+            fallbackLightingEnabled: false,
+            cullMode: .front
+        )
+
+        let raster = RasterMaterialSnapshot(material: material)
+        guard case .shader(let shaderSnapshot) = raster else {
+            return XCTFail("Expected shader raster snapshot")
+        }
+        XCTAssertEqual(shaderSnapshot.shaderID, "example.noise")
+        XCTAssertEqual(shaderSnapshot.parameters[0], SIMD4<Float>(0.1, 0.2, 0.3, 0.4))
+        XCTAssertEqual(shaderSnapshot.textures, [texture])
+        XCTAssertEqual(shaderSnapshot.fallback.surface.baseColor, Vector3(0.8, 0.7, 0.6))
+        XCTAssertEqual(shaderSnapshot.cullMode, .front)
+
+        let nonRaster = RenderMaterialSnapshot(material: material)
+        guard case .basic(let fallbackSnapshot) = nonRaster else {
+            return XCTFail("Expected non-raster fallback snapshot")
+        }
+        XCTAssertEqual(fallbackSnapshot.surface.baseColor, Vector3(0.8, 0.7, 0.6))
+        XCTAssertFalse(fallbackSnapshot.lightingEnabled)
+        XCTAssertEqual(fallbackSnapshot.cullMode, .front)
+    }
+
     func testTextureReferenceColorEncodingParticipatesInIdentity() {
         let url = URL(fileURLWithPath: "/tmp/shared.png")
         let srgb = TextureReference.file(url, colorEncoding: .sRGB)
