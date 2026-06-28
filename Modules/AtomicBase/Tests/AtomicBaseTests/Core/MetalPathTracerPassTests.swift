@@ -1189,7 +1189,8 @@ final class MetalPathTracerPassTests: XCTestCase {
             viewProjection: matrix_identity_float4x4,
             volumetricParams: .zero,
             volumetricAmbient: .zero,
-            volumetricOptions: .zero
+            volumetricOptions: .zero,
+            previousViewProjection: matrix_identity_float4x4
         )
 
         let descriptor = MTLRenderPassDescriptor()
@@ -1378,6 +1379,77 @@ final class MetalPathTracerPassTests: XCTestCase {
         #else
         throw XCTSkip("MetalFX unavailable in this build")
         #endif
+    }
+
+    func testPathTracerShaderReprojectsMotionAndDepthFromPreviousViewProjection() throws {
+        let sourceURL = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent("Sources/Metal/PathTracer.metal")
+        let source = try String(contentsOf: sourceURL, encoding: .utf8)
+
+        // Motion vectors must be reprojected through the previous frame's matrix (real, not the zero
+        // stub), and the device-depth AOV must be written — both inputs to the MetalFX temporal scaler.
+        XCTAssertTrue(source.contains("uniforms.previousViewProjection"))
+        XCTAssertTrue(source.contains("preview_motion_and_depth("))
+        XCTAssertTrue(source.contains("depth.write("))
+    }
+
+    @MainActor
+    func testMetalFXTemporalDenoisedUpscalerEncodesOnDevice() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            throw XCTSkip("Metal device unavailable")
+        }
+        guard MetalTemporalUpscaler.supportsDevice(device) else {
+            throw XCTSkip("MetalFX denoised temporal scaler unsupported on this device")
+        }
+
+        let queue = try XCTUnwrap(device.makeCommandQueue())
+        let upscaler = MetalTemporalUpscaler(device: device)
+        // Request a >3x ratio (the real Retina case: low-res render → large drawable). MetalFX temporal
+        // asserts beyond 3x per dimension, so the wrapper must clamp the scaler output to 3x (96x54).
+        let sourceWidth = 32, sourceHeight = 18, outputWidth = 160, outputHeight = 90
+
+        func makeAOV(_ format: MTLPixelFormat) throws -> MTLTexture {
+            let descriptor = MTLTextureDescriptor.texture2DDescriptor(
+                pixelFormat: format, width: sourceWidth, height: sourceHeight, mipmapped: false)
+            descriptor.storageMode = .private
+            descriptor.usage = [.shaderRead, .shaderWrite]
+            return try XCTUnwrap(device.makeTexture(descriptor: descriptor))
+        }
+        let color = try makeAOV(.rgba16Float)   // resolved HDR, the format the resolve pass produces
+        let depth = try makeAOV(.r32Float)       // device-depth AOV
+        let motion = try makeAOV(.rg16Float)     // screen-space motion AOV
+
+        let commandBuffer = try XCTUnwrap(queue.makeCommandBuffer())
+        let upscaled = try XCTUnwrap(
+            upscaler.encode(
+                colorTexture: color,
+                depthTexture: depth,
+                motionTexture: motion,
+                sourceWidth: sourceWidth,
+                sourceHeight: sourceHeight,
+                outputWidth: outputWidth,
+                outputHeight: outputHeight,
+                jitterOffset: .zero,
+                motionVectorScale: SIMD2<Float>(1, 1),
+                resetHistory: true,
+                depthReversed: false,
+                mode: .temporal,
+                commandBuffer: commandBuffer),
+            "MetalFX denoised temporal must encode color+depth+motion on this hardware (the keystone signal)")
+        // Output is clamped to 3x the input so the >3x request does not trip the runtime assertion.
+        XCTAssertEqual(upscaled.texture.width, sourceWidth * 3)
+        XCTAssertEqual(upscaled.texture.height, sourceHeight * 3)
+        XCTAssertEqual(upscaled.width, sourceWidth * 3)
+        XCTAssertEqual(upscaled.height, sourceHeight * 3)
+
+        commandBuffer.commit()
+        commandBuffer.waitUntilCompleted()
+        XCTAssertEqual(commandBuffer.status, .completed)
+        XCTAssertNil(commandBuffer.error)
     }
 
     @MainActor

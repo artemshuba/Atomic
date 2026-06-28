@@ -205,6 +205,25 @@ public final class MetalRenderer: @MainActor Renderer {
     }
     nonisolated static let maxShaderLights = 8
     nonisolated static let maxRasterForwardLights = 64
+
+    /// Sub-pixel jitter offset the megakernel applied for `sampleIndex`, fed to the MetalFX temporal
+    /// scaler so it can resolve sub-pixel detail. Mirrors `preview_pixel_jitter`/`preview_halton` in
+    /// PathTracer.metal exactly (Halton base 2/3, centered on the pixel) — keep the two in sync.
+    nonisolated static func pathTracerJitterOffset(sampleIndex: Int) -> SIMD2<Float> {
+        guard sampleIndex > 0 else { return .zero }
+        func halton(_ index: Int, _ base: Int) -> Float {
+            var result: Float = 0
+            var fraction = 1 / Float(base)
+            var value = index
+            while value > 0 {
+                result += Float(value % base) * fraction
+                value /= base
+                fraction /= Float(base)
+            }
+            return result
+        }
+        return SIMD2<Float>(halton(sampleIndex, 2) - 0.5, halton(sampleIndex, 3) - 0.5)
+    }
     private static let maxLights = maxRasterForwardLights
 
     private struct ShadowStagePlan {
@@ -272,6 +291,7 @@ public final class MetalRenderer: @MainActor Renderer {
     private var environmentSourceTextureIdentifier: ObjectIdentifier?
     private let pathTracerCoordinator: MetalPathTracerCoordinator
     private let spatialUpscaler: MetalSpatialUpscaler
+    private let temporalUpscaler: MetalTemporalUpscaler
     private var frameTiming = MetalFrameTiming()
     private let gpuFrameTime = MetalGPUFrameTimeStore()
     /// Wall-clock (CACurrentMediaTime) when the current path-traced convergence produced its first
@@ -346,6 +366,7 @@ public final class MetalRenderer: @MainActor Renderer {
             qualitySettings: self.pathTracerSettings
         )
         self.spatialUpscaler = MetalSpatialUpscaler(device: device)
+        self.temporalUpscaler = MetalTemporalUpscaler(device: device)
     }
 
     /// Sets the HDR/environment texture and optional source URL used for IBL cache identity.
@@ -575,6 +596,7 @@ public final class MetalRenderer: @MainActor Renderer {
         resourceCache.clear()
         pathTracerCoordinator.reset()
         spatialUpscaler.reset()
+        temporalUpscaler.reset()
         rasterPostProcessPass.reset()
         selectionWirePass.clearCache()
         stats.meshBufferCacheCount = 0
@@ -1951,7 +1973,32 @@ public final class MetalRenderer: @MainActor Renderer {
             sourceHeight = 1
         }
 
-        if let texture = sourceTexture,
+        if let texture = sourceTexture, let gpuPreviewFrame,
+           pathTracerSettings.upscalerMode == .temporal,
+           let motionAOV = gpuPreviewFrame.motionTexture,
+           let depthAOV = gpuPreviewFrame.depthTexture,
+           let upscaledFrame = temporalUpscaler.encode(
+               colorTexture: texture,
+               depthTexture: depthAOV,
+               motionTexture: motionAOV,
+               sourceWidth: sourceWidth,
+               sourceHeight: sourceHeight,
+               outputWidth: requestedWidth,
+               outputHeight: requestedHeight,
+               jitterOffset: Self.pathTracerJitterOffset(sampleIndex: max(0, stats.pathTracerSampleCount - 1)),
+               motionVectorScale: SIMD2<Float>(1, 1),
+               resetHistory: false,
+               depthReversed: false,
+               mode: pathTracerSettings.upscalerMode,
+               commandBuffer: cmd
+        ) {
+            // MetalFX denoised temporal: reproject history via the motion AOV + denoise + upscale. Camera
+            // motion stays clean because the scaler reprojects instead of resetting to 1 spp.
+            sourceTexture = upscaledFrame.texture
+            sourceWidth = upscaledFrame.width
+            sourceHeight = upscaledFrame.height
+            stats.pathTracerAppliedUpscaler = .temporal
+        } else if let texture = sourceTexture,
            let upscaledFrame = spatialUpscaler.encodeSpatialUpscale(
                sourceTexture: texture,
                sourceWidth: sourceWidth,
