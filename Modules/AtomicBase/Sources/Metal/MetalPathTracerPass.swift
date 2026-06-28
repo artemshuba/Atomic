@@ -14,6 +14,11 @@ struct MetalPathTracerFrame {
     var motionTexture: MTLTexture? = nil
     /// Device-depth AOV (clip.z/clip.w in [0,1]), an input to the MetalFX temporal denoised upscaler.
     var depthTexture: MTLTexture? = nil
+    /// Diffuse/specular albedo AOVs (demodulation G-buffer for the MetalFX denoised temporal upscaler).
+    var diffuseAlbedoTexture: MTLTexture? = nil
+    var specularAlbedoTexture: MTLTexture? = nil
+    /// Surface roughness AOV (single channel), the last required input of the MetalFX denoised upscaler.
+    var roughnessTexture: MTLTexture? = nil
 }
 
 struct GPUPathTracerAcceleration {
@@ -56,6 +61,9 @@ final class MetalPathTracerPass {
     private var attributeTexture: MTLTexture?
     private var motionTexture: MTLTexture?
     private var depthTexture: MTLTexture?
+    private var diffuseAlbedoTexture: MTLTexture?
+    private var specularAlbedoTexture: MTLTexture?
+    private var roughnessTexture: MTLTexture?
     private var triangleBuffer: MTLBuffer?
     private var nodeBuffer: MTLBuffer?
     private var accumulationTextures: [MTLTexture?] = Array(repeating: nil, count: 2)
@@ -159,6 +167,9 @@ final class MetalPathTracerPass {
         attributeTexture = nil
         motionTexture = nil
         depthTexture = nil
+        diffuseAlbedoTexture = nil
+        specularAlbedoTexture = nil
+        roughnessTexture = nil
         triangleBuffer = nil
         nodeBuffer = nil
         accumulationTextures = Array(repeating: nil, count: 2)
@@ -187,6 +198,9 @@ final class MetalPathTracerPass {
         attributeTexture = nil
         motionTexture = nil
         depthTexture = nil
+        diffuseAlbedoTexture = nil
+        specularAlbedoTexture = nil
+        roughnessTexture = nil
         accumulationTextures = Array(repeating: nil, count: 2)
         accumulationKey = nil
         accumulationSampleCount = 0
@@ -197,7 +211,10 @@ final class MetalPathTracerPass {
             pathTracerOutputTextureByteCount: outputTextures.reduce(0) { $0 + ($1?.allocatedSize ?? 0) },
             pathTracerAttributeTextureByteCount: (attributeTexture?.allocatedSize ?? 0)
                 + (motionTexture?.allocatedSize ?? 0)
-                + (depthTexture?.allocatedSize ?? 0),
+                + (depthTexture?.allocatedSize ?? 0)
+                + (diffuseAlbedoTexture?.allocatedSize ?? 0)
+                + (specularAlbedoTexture?.allocatedSize ?? 0)
+                + (roughnessTexture?.allocatedSize ?? 0),
             pathTracerAccumulationTextureByteCount: accumulationTextures.reduce(0) { $0 + ($1?.allocatedSize ?? 0) },
             pathTracerAccelerationBufferByteCount: (triangleBuffer?.allocatedSize ?? 0) + (nodeBuffer?.allocatedSize ?? 0),
             pathTracerLightBufferByteCount: lightsBuffer?.allocatedSize ?? 0,
@@ -284,7 +301,10 @@ final class MetalPathTracerPass {
         guard let output = outputTexture(width: size.width, height: size.height, frameSlot: frameSlot),
               let attributes = attributeTexture(width: size.width, height: size.height),
               let motion = motionTexture(width: size.width, height: size.height),
-              let depthAOV = depthTexture(width: size.width, height: size.height) else {
+              let depthAOV = depthTexture(width: size.width, height: size.height),
+              let diffuseAOV = diffuseAlbedoTexture(width: size.width, height: size.height),
+              let specularAOV = specularAlbedoTexture(width: size.width, height: size.height),
+              let roughnessAOV = roughnessTexture(width: size.width, height: size.height) else {
             return nil
         }
 
@@ -358,6 +378,9 @@ final class MetalPathTracerPass {
         encoder.setTexture(attributes, index: 2)
         encoder.setTexture(motion, index: 4)
         encoder.setTexture(depthAOV, index: 5)
+        encoder.setTexture(diffuseAOV, index: 6)
+        encoder.setTexture(specularAOV, index: 7)
+        encoder.setTexture(roughnessAOV, index: 8)
         encoder.setBuffer(triangleBuffer, offset: 0, index: 0)
         encoder.setBuffer(lightsBuffer, offset: 0, index: 1)
         encoder.setBytes(&uniforms, length: MemoryLayout<GPUPathTracerUniforms>.stride, index: 2)
@@ -407,7 +430,10 @@ final class MetalPathTracerPass {
             width: size.width,
             height: size.height,
             motionTexture: motion,
-            depthTexture: depthAOV
+            depthTexture: depthAOV,
+            diffuseAlbedoTexture: diffuseAOV,
+            specularAlbedoTexture: specularAOV,
+            roughnessTexture: roughnessAOV
         )
     }
 
@@ -537,6 +563,56 @@ final class MetalPathTracerPass {
         descriptor.usage = [.shaderWrite, .shaderRead]
         depthTexture = device.makeTexture(descriptor: descriptor)
         return depthTexture
+    }
+
+    // Diffuse/specular albedo AOV targets (`rgba16Float`) — the demodulation G-buffer the MetalFX denoised
+    // temporal upscaler uses to denoise lighting independent of surface colour.
+    private func diffuseAlbedoTexture(width: Int, height: Int) -> MTLTexture? {
+        if diffuseAlbedoTexture?.width == width, diffuseAlbedoTexture?.height == height,
+           diffuseAlbedoTexture?.pixelFormat == .rgba16Float {
+            return diffuseAlbedoTexture
+        }
+        diffuseAlbedoTexture = makeAlbedoTexture(width: width, height: height)
+        return diffuseAlbedoTexture
+    }
+
+    private func specularAlbedoTexture(width: Int, height: Int) -> MTLTexture? {
+        if specularAlbedoTexture?.width == width, specularAlbedoTexture?.height == height,
+           specularAlbedoTexture?.pixelFormat == .rgba16Float {
+            return specularAlbedoTexture
+        }
+        specularAlbedoTexture = makeAlbedoTexture(width: width, height: height)
+        return specularAlbedoTexture
+    }
+
+    // Surface-roughness AOV target (`r16Float`), the last required input of the MetalFX denoised upscaler.
+    private func roughnessTexture(width: Int, height: Int) -> MTLTexture? {
+        if roughnessTexture?.width == width, roughnessTexture?.height == height,
+           roughnessTexture?.pixelFormat == .r16Float {
+            return roughnessTexture
+        }
+        let descriptor = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: .r16Float,
+            width: width,
+            height: height,
+            mipmapped: false
+        )
+        descriptor.storageMode = .private
+        descriptor.usage = [.shaderWrite, .shaderRead]
+        roughnessTexture = device.makeTexture(descriptor: descriptor)
+        return roughnessTexture
+    }
+
+    private func makeAlbedoTexture(width: Int, height: Int) -> MTLTexture? {
+        let descriptor = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: .rgba16Float,
+            width: width,
+            height: height,
+            mipmapped: false
+        )
+        descriptor.storageMode = .private
+        descriptor.usage = [.shaderWrite, .shaderRead]
+        return device.makeTexture(descriptor: descriptor)
     }
 
     private func updateTrianglesIfNeeded(snapshot: SceneRenderSnapshot) {

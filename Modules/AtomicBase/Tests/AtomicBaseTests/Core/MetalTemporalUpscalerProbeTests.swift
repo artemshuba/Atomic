@@ -16,11 +16,11 @@ final class MetalTemporalUpscalerProbeTests: XCTestCase {
         guard let device = MTLCreateSystemDefaultDevice() else {
             throw XCTSkip("Metal device unavailable")
         }
-        guard MTLFXTemporalScalerDescriptor.supportsDevice(device) else {
-            throw XCTSkip("MTLFXTemporalScaler unsupported on this device")
+        guard MTLFXTemporalDenoisedScalerDescriptor.supportsDevice(device) else {
+            throw XCTSkip("MTLFXTemporalDenoisedScaler unsupported on this device")
         }
 
-        let descriptor = MTLFXTemporalScalerDescriptor()
+        let descriptor = MTLFXTemporalDenoisedScalerDescriptor()
         descriptor.colorTextureFormat = .rgba16Float
         descriptor.depthTextureFormat = .r32Float
         descriptor.motionTextureFormat = .rg16Float
@@ -30,7 +30,7 @@ final class MetalTemporalUpscalerProbeTests: XCTestCase {
         descriptor.outputWidth = 640
         descriptor.outputHeight = 360
 
-        let scaler = descriptor.makeTemporalScaler(device: device)
+        let scaler = descriptor.makeTemporalDenoisedScaler(device: device)
         XCTAssertNotNil(scaler, "Temporal scaler should be creatable when the device reports support")
         XCTAssertGreaterThan(scaler?.inputContentMaxScale ?? 0, 0)
         #else
