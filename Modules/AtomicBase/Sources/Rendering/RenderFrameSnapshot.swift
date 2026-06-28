@@ -196,6 +196,8 @@ public struct RenderFrameSettingsSnapshot: Sendable, Equatable {
     public var fog: RendererFogSettings
     /// Volumetric settings captured for this frame.
     public var volumetric: RendererVolumetricSettings
+    /// Bloom settings captured for this frame.
+    public var bloom: RendererBloomSettings
     /// Colour grading settings captured for this frame.
     public var colorGrading: RendererColorGradeSettings
     /// Ambient occlusion settings captured for this frame.
@@ -220,6 +222,7 @@ public struct RenderFrameSettingsSnapshot: Sendable, Equatable {
         toneMappingMode: RendererToneMappingMode = .acesApproximation,
         fog: RendererFogSettings = RendererFogSettings(),
         volumetric: RendererVolumetricSettings = RendererVolumetricSettings(),
+        bloom: RendererBloomSettings = RendererBloomSettings(),
         colorGrading: RendererColorGradeSettings = RendererColorGradeSettings(),
         ambientOcclusion: RendererAmbientOcclusionSettings = RendererAmbientOcclusionSettings(),
         specularAntialiasing: RendererSpecularAntialiasingSettings = RendererSpecularAntialiasingSettings(),
@@ -234,6 +237,7 @@ public struct RenderFrameSettingsSnapshot: Sendable, Equatable {
         self.toneMappingMode = toneMappingMode
         self.fog = fog.sanitized()
         self.volumetric = volumetric.sanitized()
+        self.bloom = bloom.sanitized()
         self.colorGrading = colorGrading.sanitized()
         self.ambientOcclusion = ambientOcclusion.sanitized()
         self.specularAntialiasing = specularAntialiasing.sanitized()

@@ -21,12 +21,28 @@ enum MetalPipelineFactory {
         library: MTLLibrary,
         view: MTKView
     ) throws -> MTLRenderPipelineState {
+        try makeSkyboxPipelineState(
+            device: device,
+            library: library,
+            colorPixelFormat: view.colorPixelFormat,
+            depthPixelFormat: view.depthStencilPixelFormat,
+            sampleCount: view.sampleCount
+        )
+    }
+
+    static func makeSkyboxPipelineState(
+        device: MTLDevice,
+        library: MTLLibrary,
+        colorPixelFormat: MTLPixelFormat,
+        depthPixelFormat: MTLPixelFormat,
+        sampleCount: Int = 1
+    ) throws -> MTLRenderPipelineState {
         let descriptor = MTLRenderPipelineDescriptor()
         descriptor.vertexFunction = library.makeFunction(name: "v_sky")
         descriptor.fragmentFunction = library.makeFunction(name: "f_sky")
-        descriptor.colorAttachments[0].pixelFormat = view.colorPixelFormat
-        descriptor.depthAttachmentPixelFormat = view.depthStencilPixelFormat
-        descriptor.rasterSampleCount = view.sampleCount
+        descriptor.colorAttachments[0].pixelFormat = colorPixelFormat
+        descriptor.depthAttachmentPixelFormat = depthPixelFormat
+        descriptor.rasterSampleCount = sampleCount
         return try device.makeRenderPipelineState(descriptor: descriptor)
     }
 
@@ -242,6 +258,35 @@ enum MetalPipelineFactory {
         descriptor.colorAttachments[0].sourceAlphaBlendFactor = .sourceAlpha
         descriptor.colorAttachments[0].destinationRGBBlendFactor = .oneMinusSourceAlpha
         descriptor.colorAttachments[0].destinationAlphaBlendFactor = .oneMinusSourceAlpha
+        descriptor.depthAttachmentPixelFormat = view.depthStencilPixelFormat
+        return try device.makeRenderPipelineState(descriptor: descriptor)
+    }
+
+    static func makeViewportBillboardPipelineState(
+        device: MTLDevice,
+        library: MTLLibrary,
+        view: MTKView,
+        blendMode: RendererOverlayBlendMode
+    ) throws -> MTLRenderPipelineState {
+        let descriptor = MTLRenderPipelineDescriptor()
+        descriptor.vertexFunction = library.makeFunction(name: "v_viewport_billboard")
+        descriptor.fragmentFunction = library.makeFunction(name: "f_viewport_billboard")
+        descriptor.colorAttachments[0].pixelFormat = view.colorPixelFormat
+        descriptor.colorAttachments[0].isBlendingEnabled = true
+        descriptor.colorAttachments[0].rgbBlendOperation = .add
+        descriptor.colorAttachments[0].alphaBlendOperation = .add
+        switch blendMode {
+        case .alpha:
+            descriptor.colorAttachments[0].sourceRGBBlendFactor = .sourceAlpha
+            descriptor.colorAttachments[0].sourceAlphaBlendFactor = .sourceAlpha
+            descriptor.colorAttachments[0].destinationRGBBlendFactor = .oneMinusSourceAlpha
+            descriptor.colorAttachments[0].destinationAlphaBlendFactor = .oneMinusSourceAlpha
+        case .additive:
+            descriptor.colorAttachments[0].sourceRGBBlendFactor = .sourceAlpha
+            descriptor.colorAttachments[0].sourceAlphaBlendFactor = .sourceAlpha
+            descriptor.colorAttachments[0].destinationRGBBlendFactor = .one
+            descriptor.colorAttachments[0].destinationAlphaBlendFactor = .one
+        }
         descriptor.depthAttachmentPixelFormat = view.depthStencilPixelFormat
         return try device.makeRenderPipelineState(descriptor: descriptor)
     }

@@ -2,6 +2,28 @@ import XCTest
 @testable import AtomicBase
 
 final class MetalViewportOverlayPassTests: XCTestCase {
+    func testBillboardOverlayDefaultsAndSanitization() {
+        let billboard = RendererOverlayBillboard(
+            id: 7,
+            worldPosition: Vector3(1, 2, 3),
+            color: Vector3(0.25, 0.5, 0.75),
+            alpha: 4,
+            sizeInPixels: -12,
+            rotationRadians: 0.5
+        )
+
+        XCTAssertEqual(billboard.id, 7)
+        XCTAssertEqual(billboard.alpha, 1)
+        XCTAssertEqual(billboard.sizeInPixels, 0.5)
+        XCTAssertEqual(billboard.rotationRadians, 0.5, accuracy: 0.000_001)
+
+        let batch = RendererOverlayBillboardBatch(instances: [billboard], revision: 12)
+        XCTAssertEqual(batch.depthMode, .depthTested)
+        XCTAssertEqual(batch.blendMode, .alpha)
+        XCTAssertEqual(batch.shape, .softCircle)
+        XCTAssertEqual(batch.revision, 12)
+    }
+
     func testProjectedOverlayLineClipsWhenOnlyEndIsOutsideViewport() {
         let clipped = MetalViewportOverlayPass.clipLineSegmentToClipVolume(
             start: SIMD4<Float>(0, 0, 0.5, 1),
@@ -53,5 +75,22 @@ final class MetalViewportOverlayPassTests: XCTestCase {
         XCTAssertTrue(source.contains("clipLineSegmentToClipVolume"))
         XCTAssertTrue(source.contains("endWasClipped"))
         XCTAssertFalse(source.contains("guard let start = project(\n                worldPosition: line.start"))
+    }
+
+    func testBillboardBatchesUseInstancedGpuProjectionAndRevisionCaching() throws {
+        let sourceURL = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent("Sources/Metal/MetalViewportOverlayPass.swift")
+        let source = try String(contentsOf: sourceURL, encoding: .utf8)
+
+        XCTAssertTrue(source.contains("drawBillboardBatchesIfNeeded"))
+        XCTAssertTrue(source.contains("cachedBillboardBatchBuffers"))
+        XCTAssertTrue(source.contains("batch.revision != 0"))
+        XCTAssertTrue(source.contains("encoder.drawPrimitives(\n                type: .triangle"))
+        XCTAssertTrue(source.contains("instanceCount: batch.instances.count"))
+        XCTAssertFalse(source.contains("settings.billboardBatches.flatMap"))
     }
 }

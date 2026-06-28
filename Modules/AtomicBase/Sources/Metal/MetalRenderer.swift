@@ -73,6 +73,10 @@ public final class MetalRenderer: @MainActor Renderer {
     public var volumetric: RendererVolumetricSettings {
         didSet { volumetric = volumetric.sanitized() }
     }
+    /// Live raster bloom controls. Sanitized on assignment; defaults preserve the historical bloom.
+    public var bloom: RendererBloomSettings {
+        didSet { bloom = bloom.sanitized() }
+    }
     /// Final-image color grading applied in the raster post pass. Sanitized on assignment; default
     /// identity/disabled.
     public var colorGrading: RendererColorGradeSettings {
@@ -289,6 +293,7 @@ public final class MetalRenderer: @MainActor Renderer {
         self.toneMappingMode = configuration.toneMappingMode
         self.fog = configuration.fog.sanitized()
         self.volumetric = configuration.volumetric.sanitized()
+        self.bloom = configuration.bloom.sanitized()
         self.colorGrading = configuration.colorGrading.sanitized()
         self.ambientOcclusion = configuration.ambientOcclusion.sanitized()
         self.specularAntialiasing = configuration.specularAntialiasing.sanitized()
@@ -650,6 +655,7 @@ public final class MetalRenderer: @MainActor Renderer {
             toneMappingMode: toneMappingMode,
             fog: fog,
             volumetric: volumetric,
+            bloom: bloom,
             colorGrading: colorGrading,
             ambientOcclusion: ambientOcclusion,
             specularAntialiasing: specularAntialiasing,
@@ -1238,7 +1244,9 @@ public final class MetalRenderer: @MainActor Renderer {
                         postUniforms: GPURasterPostUniforms(
                             tintAndSaturation: rasterFrameSnapshot.settings.colorGrading.gpuTintAndSaturation,
                             gradeParams: rasterFrameSnapshot.settings.colorGrading.gpuParams,
-                            aoParams: rasterFrameSnapshot.settings.ambientOcclusion.gpuParams
+                            aoParams: rasterFrameSnapshot.settings.ambientOcclusion.gpuParams,
+                            bloomParams: rasterFrameSnapshot.settings.bloom.gpuParams,
+                            bloomOptions: rasterFrameSnapshot.settings.bloom.gpuOptions
                         ),
                         commandBuffer: cmd
                     ) {
@@ -1470,7 +1478,9 @@ public final class MetalRenderer: @MainActor Renderer {
                 postUniforms: GPURasterPostUniforms(
                     tintAndSaturation: rasterFrameSnapshot.settings.colorGrading.gpuTintAndSaturation,
                     gradeParams: rasterFrameSnapshot.settings.colorGrading.gpuParams,
-                    aoParams: rasterFrameSnapshot.settings.ambientOcclusion.gpuParams
+                    aoParams: rasterFrameSnapshot.settings.ambientOcclusion.gpuParams,
+                    bloomParams: rasterFrameSnapshot.settings.bloom.gpuParams,
+                    bloomOptions: rasterFrameSnapshot.settings.bloom.gpuOptions
                 ),
                 commandBuffer: cmd
                ) {
@@ -2021,12 +2031,22 @@ public final class MetalRenderer: @MainActor Renderer {
 
     /// Renders a still image from `scene` using `cameraNode`.
     public func renderImage(scene: Scene, camera cameraNode: Node, size: CGSize, supersampleFactor: Int) -> RenderedImage? {
+        renderImage(
+            scene: scene,
+            camera: cameraNode,
+            size: size,
+            options: RenderImageOptions(supersampleFactor: supersampleFactor)
+        )
+    }
+
+    /// Renders a still image from `scene` using `cameraNode` and explicit still-render options.
+    public func renderImage(scene: Scene, camera cameraNode: Node, size: CGSize, options: RenderImageOptions) -> RenderedImage? {
         if renderMode == .pathTracer {
             return renderPathTracerImage(
                 scene: scene,
                 camera: cameraNode,
                 size: size,
-                supersampleFactor: supersampleFactor
+                supersampleFactor: options.supersampleFactor
             )
         }
 
@@ -2036,12 +2056,15 @@ public final class MetalRenderer: @MainActor Renderer {
               let camera = cameraNode.getComponent(CameraComponent.self) else {
             return nil
         }
+        guard !options.includesPostProcessing || rasterPostProcessPass.isReady else {
+            return nil
+        }
 
         let colorFormat = configuration.colorPixelFormat
 
         return offscreenImageRenderer.renderImage(
             size: size,
-            supersampleFactor: supersampleFactor,
+            options: options,
             colorPixelFormat: colorFormat,
             downsamplePipeline: downsamplePipeline
         ) { [self] commandBuffer, target in
@@ -2058,7 +2081,10 @@ public final class MetalRenderer: @MainActor Renderer {
             sceneRenderCollector.useSpatialIndex = useSpatialIndex
             sceneRenderCollector.collectsSceneItems = true
             let submission = sceneRenderCollector.collect(scene: scene, camera: camera)
-            let frameSettings = forwardRenderSettingsSnapshot()
+            var frameSettings = forwardRenderSettingsSnapshot()
+            if let toneMappingMode = options.toneMappingMode {
+                frameSettings.toneMappingMode = toneMappingMode
+            }
             let rasterFrameSnapshot = RenderFrameSnapshot(
                 submission: submission,
                 camera: camera,
@@ -2143,6 +2169,14 @@ public final class MetalRenderer: @MainActor Renderer {
             guard let forwardEncoder = commandBuffer.makeRenderCommandEncoder(descriptor: forwardDescriptor) else {
                 return false
             }
+            forwardPass.drawSkyIfNeeded(
+                sceneEnvironment: rasterFrameSnapshot.environment,
+                environment: forwardEnvironment,
+                frameUniforms: frameU,
+                viewProjection: viewProjectionMatrix,
+                cameraPosition: cameraPosition,
+                encoder: forwardEncoder
+            )
             forwardPass.encodeForwardPass(
                 snapshot: rasterFrameSnapshot,
                 frameUniforms: &frameU,
@@ -2158,6 +2192,21 @@ public final class MetalRenderer: @MainActor Renderer {
             )
             forwardEncoder.endEncoding()
             return true
+        } encodePostProcessing: { [self] commandBuffer, sourceTexture, targetTexture, depthTexture in
+            let postSettings = forwardRenderSettingsSnapshot()
+            return rasterPostProcessPass.render(
+                sceneColorTexture: sourceTexture,
+                drawableTexture: targetTexture,
+                depthTexture: depthTexture,
+                postUniforms: GPURasterPostUniforms(
+                    tintAndSaturation: postSettings.colorGrading.gpuTintAndSaturation,
+                    gradeParams: postSettings.colorGrading.gpuParams,
+                    aoParams: postSettings.ambientOcclusion.gpuParams,
+                    bloomParams: postSettings.bloom.gpuParams,
+                    bloomOptions: postSettings.bloom.gpuOptions
+                ),
+                commandBuffer: commandBuffer
+            )
         }
     }
 

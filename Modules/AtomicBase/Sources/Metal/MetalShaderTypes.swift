@@ -52,9 +52,9 @@ struct GPUFrameUniforms {
 }
 
 /// Uniforms for the raster post pass (`f_raster_bloom_composite`). Carries the color-grade controls
-/// and screen-space ambient occlusion controls applied after the bloom composite and tone mapping.
-/// Built from ``RendererColorGradeSettings`` and ``RendererAmbientOcclusionSettings``; ``identity``
-/// leaves the composited image unchanged.
+/// screen-space ambient occlusion controls, and public bloom controls applied after opaque raster
+/// shading. Built from ``RendererBloomSettings``, ``RendererColorGradeSettings``, and
+/// ``RendererAmbientOcclusionSettings``; ``identity`` preserves the renderer's default post look.
 struct GPURasterPostUniforms {
     /// rgb = multiplicative tint, w = saturation.
     var tintAndSaturation: SIMD4<Float>
@@ -62,11 +62,17 @@ struct GPURasterPostUniforms {
     var gradeParams: SIMD4<Float>
     /// x = AO enabled (0/1), y = intensity, z = radius pixels, w = depth bias.
     var aoParams: SIMD4<Float>
+    /// x = bloom enabled (0/1), y = threshold, z = intensity, w = radius multiplier.
+    var bloomParams: SIMD4<Float>
+    /// x = bloom soft knee, yzw = reserved.
+    var bloomOptions: SIMD4<Float>
 
     static let identity = GPURasterPostUniforms(
         tintAndSaturation: SIMD4<Float>(1, 1, 1, 1),
         gradeParams: SIMD4<Float>(0, 1, 0, 0),
-        aoParams: SIMD4<Float>(0, 0.35, 4, 0.002)
+        aoParams: SIMD4<Float>(0, 0.35, 4, 0.002),
+        bloomParams: RendererBloomSettings().gpuParams,
+        bloomOptions: RendererBloomSettings().gpuOptions
     )
 }
 
@@ -124,6 +130,27 @@ struct GPUViewportIconInstance {
     var color: SIMD4<Float>
 }
 
+/// One vertex of the shared viewport-billboard quad template.
+struct GPUViewportBillboardTemplateVertex {
+    var localPosition: SIMD2<Float>
+}
+
+/// Per-instance data for world-anchored viewport billboards.
+struct GPUViewportBillboardInstance {
+    /// xyz = world position, w = screen-space size in pixels.
+    var worldPositionAndSize: SIMD4<Float>
+    /// rgba = linear color and alpha.
+    var colorAndAlpha: SIMD4<Float>
+    /// x = rotation radians, yzw = reserved.
+    var options: SIMD4<Float>
+}
+
+/// Per-batch viewport-billboard uniforms.
+struct GPUViewportBillboardUniforms {
+    /// xy = drawable size in pixels, z = shape raw value, w = reserved.
+    var drawableSizeAndShape: SIMD4<Float>
+}
+
 struct GPUSelectionOutlineUniforms {
     var color: SIMD4<Float>
     var options: SIMD4<Float> // x=texel width, y=texel height, z=thickness pixels
@@ -142,6 +169,20 @@ struct GPUSkyUniforms {
     var sunDirection: SIMD4<Float>     // xyz = normalized direction toward sun, w = glow exponent
     var sunColor: SIMD4<Float>         // rgb linear, w = intensity
     var environment: SIMD4<Float>      // x = sample equirect texture (0/1), y = intensity
+    var stars: SIMD4<Float>            // x = enabled, y = density, z = brightness, w = size
+    var starColorSeed: SIMD4<Float>    // rgb = linear color, w = seed
+    /// x = enabled, y = scale, z = opacity, w = coverage.
+    var noiseLayer0: SIMD4<Float>
+    /// rgb = linear color, w = blend mode raw value.
+    var noiseLayer0ColorMode: SIMD4<Float>
+    /// xy = drift, z = seed, w = softness.
+    var noiseLayer0MotionSeedSoftness: SIMD4<Float>
+    /// x = enabled, y = scale, z = opacity, w = coverage.
+    var noiseLayer1: SIMD4<Float>
+    /// rgb = linear color, w = blend mode raw value.
+    var noiseLayer1ColorMode: SIMD4<Float>
+    /// xy = drift, z = seed, w = softness.
+    var noiseLayer1MotionSeedSoftness: SIMD4<Float>
 }
 
 struct GPUDownsampleUniforms {

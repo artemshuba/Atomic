@@ -183,10 +183,57 @@ extension RendererVolumetricSettings {
     }
 }
 
+/// Conservative bloom controls for the realtime raster post pass.
+///
+/// Bloom extracts high-luminance colour from the resolved scene, blurs it with a small fixed kernel,
+/// and adds it back before color grading. The default matches Atomic's historical built-in bloom so
+/// existing scenes keep their look; hosts can disable or tune it without changing material emission.
+/// Offscreen stills apply bloom only when ``RenderImageOptions/includesPostProcessing`` is enabled.
+public struct RendererBloomSettings: Equatable, Sendable {
+    /// Whether bloom is applied in the raster post pass.
+    public var isEnabled: Bool
+    /// Luminance threshold where bloom starts. Clamped to `0...16`.
+    public var threshold: Float
+    /// Bloom multiplier. `1` preserves Atomic's historical conservative bloom strength. Clamped to
+    /// `0...8`.
+    public var intensity: Float
+    /// Screen-space blur radius multiplier for the fixed bloom sample kernel. Clamped to `0.25...8`.
+    public var radius: Float
+    /// Smooth transition width above ``threshold``. Clamped to `0.001...8`.
+    public var softKnee: Float
+
+    /// Creates sanitized bloom settings.
+    public init(
+        isEnabled: Bool = true,
+        threshold: Float = 0.78,
+        intensity: Float = 1,
+        radius: Float = 1,
+        softKnee: Float = 0.22
+    ) {
+        self.isEnabled = isEnabled
+        self.threshold = max(0, min(16, threshold))
+        self.intensity = max(0, min(8, intensity))
+        self.radius = max(0.25, min(8, radius))
+        self.softKnee = max(0.001, min(8, softKnee))
+    }
+
+    /// Returns a sanitized copy of these settings.
+    public func sanitized() -> RendererBloomSettings {
+        RendererBloomSettings(
+            isEnabled: isEnabled,
+            threshold: threshold,
+            intensity: intensity,
+            radius: radius,
+            softKnee: softKnee
+        )
+    }
+}
+
 /// Final-image color grading for the realtime raster path, applied in the post pass after the bloom
 /// composite and tone mapping. Order of operations: tint multiply → contrast about mid-gray →
-/// saturation → lift, then clamp to `0...1`. Like bloom, grading runs only in the live raster path,
-/// not the raster still path. Values are clamped on init; the default is identity and disabled.
+/// saturation → lift, then clamp to `0...1`. Offscreen stills apply grading only when
+/// ``RenderImageOptions/includesPostProcessing`` is enabled. Values are clamped on init; the default
+/// is identity and disabled.
 public struct RendererColorGradeSettings: Equatable, Sendable {
     /// Whether grading is applied. When `false`, the post pass leaves the composited image unchanged.
     public var isEnabled: Bool
@@ -226,10 +273,11 @@ public struct RendererColorGradeSettings: Equatable, Sendable {
     }
 }
 
-/// Screen-space ambient occlusion for the live realtime raster path. This is a post-process contact
+/// Screen-space ambient occlusion for the realtime raster path. This is a post-process contact
 /// shadow approximation that samples the resolved depth buffer after opaque raster rendering and
-/// before editor/host overlays. It is intentionally conservative: the default is disabled and leaves
-/// existing scenes unchanged.
+/// before editor/host overlays. Offscreen stills apply AO only when
+/// ``RenderImageOptions/includesPostProcessing`` is enabled. It is intentionally conservative: the
+/// default is disabled and leaves existing scenes unchanged.
 public struct RendererAmbientOcclusionSettings: Equatable, Sendable {
     /// Whether screen-space AO is applied in the live raster post pass.
     public var isEnabled: Bool
@@ -297,6 +345,24 @@ public struct RendererSpecularAntialiasingSettings: Equatable, Sendable {
             strength: strength,
             maxRoughnessIncrease: maxRoughnessIncrease
         )
+    }
+}
+
+extension RendererBloomSettings {
+    /// `GPURasterPostUniforms.bloomParams`: x = enabled flag, y = threshold, z = intensity,
+    /// w = radius multiplier.
+    var gpuParams: SIMD4<Float> {
+        SIMD4<Float>(
+            isEnabled ? 1 : 0,
+            max(0, min(16, threshold)),
+            max(0, min(8, intensity)),
+            max(0.25, min(8, radius))
+        )
+    }
+
+    /// `GPURasterPostUniforms.bloomOptions`: x = soft knee, yzw = reserved.
+    var gpuOptions: SIMD4<Float> {
+        SIMD4<Float>(max(0.001, min(8, softKnee)), 0, 0, 0)
     }
 }
 
@@ -881,6 +947,8 @@ public struct RenderConfiguration {
     public var fog: RendererFogSettings
     /// Participating media / volumetric light scattering. Default disabled.
     public var volumetric: RendererVolumetricSettings
+    /// Raster bloom applied in the post pass. Default preserves Atomic's historical bloom.
+    public var bloom: RendererBloomSettings
     /// Final-image color grading applied in the raster post pass. Default identity/disabled.
     public var colorGrading: RendererColorGradeSettings
     /// Live raster screen-space ambient occlusion. Default disabled.
@@ -904,6 +972,7 @@ public struct RenderConfiguration {
         shadowSettings: RendererShadowSettings = RendererShadowSettings(),
         fog: RendererFogSettings = RendererFogSettings(),
         volumetric: RendererVolumetricSettings = RendererVolumetricSettings(),
+        bloom: RendererBloomSettings = RendererBloomSettings(),
         colorGrading: RendererColorGradeSettings = RendererColorGradeSettings(),
         ambientOcclusion: RendererAmbientOcclusionSettings = RendererAmbientOcclusionSettings(),
         specularAntialiasing: RendererSpecularAntialiasingSettings = RendererSpecularAntialiasingSettings()
@@ -927,6 +996,7 @@ public struct RenderConfiguration {
         }
         self.fog = fog.sanitized()
         self.volumetric = volumetric.sanitized()
+        self.bloom = bloom.sanitized()
         self.colorGrading = colorGrading.sanitized()
         self.ambientOcclusion = ambientOcclusion.sanitized()
         self.specularAntialiasing = specularAntialiasing.sanitized()
@@ -1264,6 +1334,38 @@ public struct RenderedImage: Sendable {
     }
 }
 
+/// Options for renderer-owned offscreen still rendering.
+///
+/// The legacy `renderImage(..., supersampleFactor:)` API forwards to this contract with
+/// ``includesPostProcessing`` disabled, preserving historical offscreen output for thumbnails and
+/// tests. Hosts that use still images for visual QA should opt into post processing so bloom, color
+/// grading, and depth-based raster post effects match the live viewport more closely.
+public struct RenderImageOptions: Sendable, Equatable {
+    /// Supersampling factor for raster stills. Values are clamped by renderers, currently to `1...4`.
+    public var supersampleFactor: Int
+    /// Whether the raster still path runs the live raster post stack before readback.
+    public var includesPostProcessing: Bool
+    /// Explicit future hook for renderer overlays. The current Metal raster still path does not draw
+    /// viewport overlays because depth-tested overlay parity needs a downsampled-depth contract.
+    public var includesViewportOverlays: Bool
+    /// Optional tone-mapping override for this still render. `nil` uses the renderer's current
+    /// ``Renderer/toneMappingMode``.
+    public var toneMappingMode: RendererToneMappingMode?
+
+    /// Creates offscreen render options.
+    public init(
+        supersampleFactor: Int = 1,
+        includesPostProcessing: Bool = false,
+        includesViewportOverlays: Bool = false,
+        toneMappingMode: RendererToneMappingMode? = nil
+    ) {
+        self.supersampleFactor = max(1, min(supersampleFactor, 4))
+        self.includesPostProcessing = includesPostProcessing
+        self.includesViewportOverlays = includesViewportOverlays
+        self.toneMappingMode = toneMappingMode
+    }
+}
+
 /// Renderer-owned state for prepared HDR image-based lighting data.
 public enum RendererEnvironmentIBLPreparationState: Sendable, Equatable {
     /// No HDR environment is selected.
@@ -1311,6 +1413,8 @@ public protocol Renderer: AnyObject {
     var specularAntialiasing: RendererSpecularAntialiasingSettings { get set }
     /// Volumetric media settings.
     var volumetric: RendererVolumetricSettings { get set }
+    /// Live raster bloom settings.
+    var bloom: RendererBloomSettings { get set }
     /// Optional viewport grid overlay settings.
     var viewportGrid: RendererViewportGridSettings? { get set }
     /// Optional viewport overlay/chrome settings.
@@ -1399,6 +1503,12 @@ public protocol Renderer: AnyObject {
     ///   large sizes or factors. Call it off the live render path (e.g. for export/thumbnails), not
     ///   every frame.
     func renderImage(scene: Scene, camera: Node, size: CGSize, supersampleFactor: Int) -> RenderedImage?
+    /// Renders `scene` from `camera` to an offscreen RGBA8 image with explicit still-render options.
+    ///
+    /// `RenderImageOptions.includesPostProcessing` opts into the live raster post stack for visual
+    /// QA parity. The legacy `supersampleFactor` overload remains source-compatible and keeps the
+    /// historical no-post output by default.
+    func renderImage(scene: Scene, camera: Node, size: CGSize, options: RenderImageOptions) -> RenderedImage?
 }
 
 public extension Renderer {
@@ -1410,6 +1520,16 @@ public extension Renderer {
 
     /// Default offscreen image rendering is unsupported.
     func renderImage(scene: Scene, camera: Node, size: CGSize, supersampleFactor: Int) -> RenderedImage? {
+        renderImage(
+            scene: scene,
+            camera: camera,
+            size: size,
+            options: RenderImageOptions(supersampleFactor: supersampleFactor)
+        )
+    }
+
+    /// Default offscreen image rendering is unsupported.
+    func renderImage(scene: Scene, camera: Node, size: CGSize, options: RenderImageOptions) -> RenderedImage? {
         nil
     }
 
@@ -1527,6 +1647,12 @@ public extension Renderer {
     /// Default disabled volumetric settings for simple/stub renderers.
     var volumetric: RendererVolumetricSettings {
         get { RendererVolumetricSettings() }
+        set {}
+    }
+
+    /// Default bloom settings for simple/stub renderers.
+    var bloom: RendererBloomSettings {
+        get { RendererBloomSettings() }
         set {}
     }
 

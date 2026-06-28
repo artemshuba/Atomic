@@ -154,6 +154,12 @@ final class MetalForwardRenderPass: @unchecked Sendable {
             library: library,
             depthPixelFormat: .depth32Float
         )
+        skyboxPipeline = try MetalPipelineFactory.makeSkyboxPipelineState(
+            device: device,
+            library: library,
+            colorPixelFormat: configuration.colorPixelFormat,
+            depthPixelFormat: .depth32Float
+        )
         depthState = MetalPipelineFactory.makeDepthState(device: device)
         depthReadOnlyState = MetalPipelineFactory.makeDepthReadOnlyState(device: device)
         depthAlwaysReadOnlyState = MetalPipelineFactory.makeDepthAlwaysReadOnlyState(device: device)
@@ -389,6 +395,9 @@ final class MetalForwardRenderPass: @unchecked Sendable {
         let ground = sky.colorEncoding.decodeToLinear(sky.groundColor)
         let sun = sky.colorEncoding.decodeToLinear(sky.sunColor)
         let sunDir = sky.sunDirection.normalized()
+        let starColor = sky.colorEncoding.decodeToLinear(sky.stars.color)
+        let layer0 = packedSkyNoiseLayer(sky.noiseLayers.indices.contains(0) ? sky.noiseLayers[0] : nil, sky: sky)
+        let layer1 = packedSkyNoiseLayer(sky.noiseLayers.indices.contains(1) ? sky.noiseLayers[1] : nil, sky: sky)
 
         var frame = frameUniforms
         var uniforms = GPUSkyUniforms(
@@ -399,7 +408,25 @@ final class MetalForwardRenderPass: @unchecked Sendable {
             groundColor: SIMD4<Float>(ground.x, ground.y, ground.z, 1),
             sunDirection: SIMD4<Float>(sunDir.x, sunDir.y, sunDir.z, sky.sunGlowExponent),
             sunColor: SIMD4<Float>(sun.x, sun.y, sun.z, sky.sunIntensity),
-            environment: SIMD4<Float>(environment.equirectTexture != nil ? 1 : 0, environment.intensity, 0, 0)
+            environment: SIMD4<Float>(environment.equirectTexture != nil ? 1 : 0, environment.intensity, 0, 0),
+            stars: SIMD4<Float>(
+                sky.stars.isEnabled ? 1 : 0,
+                sky.stars.density,
+                sky.stars.brightness,
+                sky.stars.size
+            ),
+            starColorSeed: SIMD4<Float>(
+                starColor.x,
+                starColor.y,
+                starColor.z,
+                Float(sky.stars.seed)
+            ),
+            noiseLayer0: layer0.params,
+            noiseLayer0ColorMode: layer0.colorMode,
+            noiseLayer0MotionSeedSoftness: layer0.motionSeedSoftness,
+            noiseLayer1: layer1.params,
+            noiseLayer1ColorMode: layer1.colorMode,
+            noiseLayer1MotionSeedSoftness: layer1.motionSeedSoftness
         )
 
         encoder.setRenderPipelineState(skyboxPipeline)
@@ -409,6 +436,41 @@ final class MetalForwardRenderPass: @unchecked Sendable {
         encoder.setFragmentBytes(&uniforms, length: MemoryLayout<GPUSkyUniforms>.stride, index: 1)
         encoder.setFragmentTexture(environment.equirectTexture ?? placeholderEnvironmentTexture(), index: 0)
         encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
+    }
+
+    private func packedSkyNoiseLayer(
+        _ layer: ProceduralSkyNoiseLayer?,
+        sky: ProceduralSky
+    ) -> (
+        params: SIMD4<Float>,
+        colorMode: SIMD4<Float>,
+        motionSeedSoftness: SIMD4<Float>
+    ) {
+        guard let layer, layer.isEnabled, layer.opacity > 0 else {
+            return (.zero, .zero, .zero)
+        }
+
+        let color = sky.colorEncoding.decodeToLinear(layer.color)
+        return (
+            SIMD4<Float>(
+                layer.isEnabled ? 1 : 0,
+                layer.scale,
+                layer.opacity,
+                layer.coverage
+            ),
+            SIMD4<Float>(
+                color.x,
+                color.y,
+                color.z,
+                Float(layer.blendMode.rawValue)
+            ),
+            SIMD4<Float>(
+                layer.drift.x,
+                layer.drift.y,
+                Float(layer.seed),
+                layer.softness
+            )
+        )
     }
 
     /// Shared scene forward pass used by both the live view path and the offscreen still render.
