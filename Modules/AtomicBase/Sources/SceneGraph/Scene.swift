@@ -32,6 +32,10 @@ public class Scene {
     private var simulationFrameIndex: UInt64 = 0
 
     /// Creates a scene with an empty root and the given environment.
+    ///
+    /// - Parameters:
+    ///   - root: Root node for the scene graph.
+    ///   - environment: Background and lighting environment used when rendering the scene.
     public init(
         root: Node = Node(name: "Root"),
         environment: SceneEnvironment = SceneEnvironment()
@@ -41,22 +45,37 @@ public class Scene {
     }
 
     /// Adds a scene-wide fixed-step system if it is not already registered.
+    ///
+    /// Systems are deduplicated by object identity, so adding the same instance twice has no effect.
+    ///
+    /// - Parameter system: System instance to run during subsequent ``update(_:)`` calls.
     public func addSystem(_ system: any SceneSystem) {
         guard !systems.contains(where: { $0 === system }) else { return }
         systems.append(system)
     }
 
     /// Removes a previously registered scene-wide fixed-step system.
+    ///
+    /// - Parameter system: System instance to detach from subsequent ``update(_:)`` calls.
     public func removeSystem(_ system: any SceneSystem) {
         systems.removeAll { $0 === system }
     }
 
     /// Publishes a contact to this step's ``contactEvents`` channel for later phases to consume.
+    ///
+    /// Contacts are cleared at the start of the next ``update(_:)`` call.
+    ///
+    /// - Parameter event: Contact to append to the current fixed-step contact list.
     public func publishContact(_ event: ContactEvent) {
         contactEvents.append(event)
     }
 
     /// Advances every node's components by `deltaTime` (called by the ``RenderLoop``).
+    ///
+    /// Scene systems run first in ``SceneSystemPhase`` order, then normal node/component traversal
+    /// runs from ``root``. The contact channel is cleared before systems run.
+    ///
+    /// - Parameter deltaTime: Fixed simulation step in seconds.
     public func update(_ deltaTime: Float) {
         contactEvents.removeAll(keepingCapacity: true)
         let context = SceneUpdateContext(

@@ -14,6 +14,10 @@ public enum SceneSystemPhase: Int, CaseIterable, Sendable, Comparable {
     /// Publishes events and commits solver outputs back to the scene graph.
     case postSimulation
 
+    /// Returns whether `lhs` runs before `rhs` in the scene fixed-step update order.
+    ///
+    /// The comparison follows the enum declaration order: ``preSimulation``, ``simulation``, then
+    /// ``postSimulation``.
     public static func < (lhs: SceneSystemPhase, rhs: SceneSystemPhase) -> Bool {
         lhs.rawValue < rhs.rawValue
     }
@@ -28,6 +32,13 @@ public struct SceneUpdateContext: Sendable, Equatable {
     /// Zero-based fixed-step index for deterministic per-step bookkeeping.
     public let frameIndex: UInt64
 
+    /// Creates fixed-step context passed to scene-wide systems.
+    ///
+    /// - Parameters:
+    ///   - deltaTime: Fixed simulation step in seconds.
+    ///   - simulationTime: Total fixed-step simulation time accumulated by the scene before this
+    ///     step.
+    ///   - frameIndex: Zero-based fixed-step index for deterministic per-step bookkeeping.
     public init(deltaTime: Float, simulationTime: Float, frameIndex: UInt64) {
         self.deltaTime = deltaTime
         self.simulationTime = simulationTime
@@ -45,5 +56,9 @@ public protocol SceneSystem: AnyObject {
     /// The fixed-step phase this system runs in.
     var phase: SceneSystemPhase { get }
     /// Advances the system for one fixed step.
+    ///
+    /// - Parameters:
+    ///   - scene: Scene being advanced. Systems may inspect and mutate scene state on the main actor.
+    ///   - context: Fixed-step timing context for this update.
     func update(scene: Scene, context: SceneUpdateContext)
 }

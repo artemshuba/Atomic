@@ -20,6 +20,15 @@ public struct ContactEvent {
     /// Magnitude of the normal impulse applied at the contact this step.
     public var impulse: Float
 
+    /// Creates a frame-scoped contact event.
+    ///
+    /// - Parameters:
+    ///   - nodeA: Primary participant's node, commonly the one the contact normal points toward.
+    ///   - nodeB: Other participant's node, or `nil` for static geometry without a node.
+    ///   - point: Approximate world-space contact point.
+    ///   - normal: Contact normal, pointing toward `nodeA` by convention.
+    ///   - penetration: Penetration depth resolved at the contact.
+    ///   - impulse: Magnitude of the normal impulse applied at the contact this step.
     public init(
         nodeA: Node?,
         nodeB: Node?,
