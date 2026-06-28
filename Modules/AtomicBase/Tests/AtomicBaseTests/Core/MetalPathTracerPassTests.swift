@@ -1408,7 +1408,9 @@ final class MetalPathTracerPassTests: XCTestCase {
 
         let queue = try XCTUnwrap(device.makeCommandQueue())
         let upscaler = MetalTemporalUpscaler(device: device)
-        let sourceWidth = 32, sourceHeight = 18, outputWidth = 64, outputHeight = 36
+        // Request a >3x ratio (the real Retina case: low-res render → large drawable). MetalFX temporal
+        // asserts beyond 3x per dimension, so the wrapper must clamp the scaler output to 3x (96x54).
+        let sourceWidth = 32, sourceHeight = 18, outputWidth = 160, outputHeight = 90
 
         func makeAOV(_ format: MTLPixelFormat) throws -> MTLTexture {
             let descriptor = MTLTextureDescriptor.texture2DDescriptor(
@@ -1438,8 +1440,11 @@ final class MetalPathTracerPassTests: XCTestCase {
                 mode: .temporal,
                 commandBuffer: commandBuffer),
             "MetalFX denoised temporal must encode color+depth+motion on this hardware (the keystone signal)")
-        XCTAssertEqual(upscaled.texture.width, outputWidth)
-        XCTAssertEqual(upscaled.texture.height, outputHeight)
+        // Output is clamped to 3x the input so the >3x request does not trip the runtime assertion.
+        XCTAssertEqual(upscaled.texture.width, sourceWidth * 3)
+        XCTAssertEqual(upscaled.texture.height, sourceHeight * 3)
+        XCTAssertEqual(upscaled.width, sourceWidth * 3)
+        XCTAssertEqual(upscaled.height, sourceHeight * 3)
 
         commandBuffer.commit()
         commandBuffer.waitUntilCompleted()
