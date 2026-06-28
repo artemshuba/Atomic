@@ -209,7 +209,7 @@ public enum Primitives {
                 let c = UInt32((latitude + 1) * rowStride + longitude)
                 let d = UInt32((latitude + 1) * rowStride + longitude + 1)
 
-                indices += [a, c, b, b, c, d]
+                indices += [a, b, c, b, d, c]
             }
         }
 
