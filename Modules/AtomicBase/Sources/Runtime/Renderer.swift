@@ -366,6 +366,11 @@ public enum RayTracingBackend: String, Codable, CaseIterable, Sendable, Equatabl
 public enum RendererUpscalerMode: String, Codable, CaseIterable, Sendable, Equatable {
     case native
     case spatial
+    /// MetalFX neural-denoised temporal upscaler: reprojects the previous frame via the motion-vector
+    /// AOV, denoises the noisy path-traced color, and upscales low-res→native in one pass — so a moving
+    /// camera stays clean instead of resetting to 1 spp. Needs the motion/depth AOVs; falls back to
+    /// native when the device or inputs are unavailable.
+    case temporal
 }
 
 /// Progressive-sampling budget for the realistic (path-traced) preview — the "real-time vs production"
