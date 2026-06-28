@@ -417,8 +417,6 @@ public enum RendererMode: String, Codable, CaseIterable, Sendable, Equatable {
 public enum RayTracingBackend: String, Codable, CaseIterable, Sendable, Equatable {
     /// Prefer the fastest available backend on the current device.
     case automatic = "auto"
-    /// CPU reference path backed by `RenderAccelerationStructure`.
-    case cpu
     /// Portable Metal compute path backed by renderer-owned GPU buffers.
     case compute
     /// Experimental backend built on Metal acceleration structures.
@@ -1052,8 +1050,6 @@ public struct RendererTransientMemoryStats: Equatable, Sendable {
     public var shadowByteCount: Int
     /// Selection mask/outline intermediate targets retained for reuse across frames.
     public var selectionByteCount: Int
-    /// Texture ring used to upload CPU realistic-preview frames to the drawable pass.
-    public var cpuPathTracerTextureByteCount: Int
     /// GPU realistic-preview output textures.
     public var pathTracerOutputTextureByteCount: Int
     /// GPU realistic-preview depth/normal/albedo attribute texture.
@@ -1084,7 +1080,6 @@ public struct RendererTransientMemoryStats: Equatable, Sendable {
     public var totalByteCount: Int {
         shadowByteCount
             + selectionByteCount
-            + cpuPathTracerTextureByteCount
             + pathTracerByteCount
     }
 
@@ -1092,7 +1087,6 @@ public struct RendererTransientMemoryStats: Equatable, Sendable {
     public init(
         shadowByteCount: Int = 0,
         selectionByteCount: Int = 0,
-        cpuPathTracerTextureByteCount: Int = 0,
         pathTracerOutputTextureByteCount: Int = 0,
         pathTracerAttributeTextureByteCount: Int = 0,
         pathTracerAccumulationTextureByteCount: Int = 0,
@@ -1103,7 +1097,6 @@ public struct RendererTransientMemoryStats: Equatable, Sendable {
     ) {
         self.shadowByteCount = shadowByteCount
         self.selectionByteCount = selectionByteCount
-        self.cpuPathTracerTextureByteCount = cpuPathTracerTextureByteCount
         self.pathTracerOutputTextureByteCount = pathTracerOutputTextureByteCount
         self.pathTracerAttributeTextureByteCount = pathTracerAttributeTextureByteCount
         self.pathTracerAccumulationTextureByteCount = pathTracerAccumulationTextureByteCount

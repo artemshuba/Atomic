@@ -79,7 +79,7 @@ final class MetalRealisticStillImageRenderer {
                 accelerationFrame: accelerationFrame,
                 stats: &stats
             )
-        case .automatic, .cpu:
+        case .automatic:
             frame = nil
         }
 

@@ -4,20 +4,13 @@ import XCTest
 
 @MainActor
 final class MetalPathTracerCoordinatorTests: XCTestCase {
-    func testBackendPolicyKeepsExistingFallbackBehavior() {
+    func testBackendPolicyRoutesComputeAndAutomaticToGPUSoftwareBVH() {
+        // The portable compute path (and the automatic default) use the renderer-owned software BVH;
+        // .hardware drives the Metal RT acceleration-structure path instead, so it is not the GPU
+        // software-BVH backend here. (The legacy CPU backend has been removed.)
         XCTAssertTrue(MetalPathTracerCoordinator.shouldUseGPUBackend(.automatic))
         XCTAssertTrue(MetalPathTracerCoordinator.shouldUseGPUBackend(.compute))
-        XCTAssertFalse(MetalPathTracerCoordinator.shouldUseGPUBackend(.cpu))
         XCTAssertFalse(MetalPathTracerCoordinator.shouldUseGPUBackend(.hardware))
-
-        XCTAssertFalse(MetalPathTracerCoordinator.shouldUseCPUBackend(.automatic, gpuFrameAvailable: true))
-        XCTAssertTrue(MetalPathTracerCoordinator.shouldUseCPUBackend(.automatic, gpuFrameAvailable: false))
-        XCTAssertFalse(MetalPathTracerCoordinator.shouldUseCPUBackend(.compute, gpuFrameAvailable: true))
-        XCTAssertTrue(MetalPathTracerCoordinator.shouldUseCPUBackend(.compute, gpuFrameAvailable: false))
-        XCTAssertTrue(MetalPathTracerCoordinator.shouldUseCPUBackend(.cpu, gpuFrameAvailable: true))
-        XCTAssertTrue(MetalPathTracerCoordinator.shouldUseCPUBackend(.cpu, gpuFrameAvailable: false))
-        XCTAssertFalse(MetalPathTracerCoordinator.shouldUseCPUBackend(.hardware, gpuFrameAvailable: true))
-        XCTAssertTrue(MetalPathTracerCoordinator.shouldUseCPUBackend(.hardware, gpuFrameAvailable: false))
     }
 
     func testMaximumDimensionIsForwardedAndClamped() throws {
