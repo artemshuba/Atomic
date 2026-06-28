@@ -507,7 +507,7 @@ final class RendererStatsTests: XCTestCase {
 
         guard let methodStart = source.range(of: "func encodeForwardPass("),
               let methodEnd = source.range(
-                of: "let firstMainIndex =",
+                of: "let ranges = layerRanges",
                 range: methodStart.upperBound..<source.endIndex
               ) else {
             XCTFail("MetalForwardRenderPass.encodeForwardPass must stay visible to the source guard")

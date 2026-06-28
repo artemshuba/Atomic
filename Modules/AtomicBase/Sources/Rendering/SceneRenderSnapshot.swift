@@ -7,7 +7,8 @@ import simd
 public struct SceneRenderSnapshot: Sendable {
     /// Camera state captured for this snapshot.
     public let camera: RenderCameraSnapshot
-    /// All scene geometry items captured for diagnostics or full-scene acceleration structures.
+    /// Scene geometry captured for diagnostics or full-scene acceleration structures. Foreground
+    /// meshes opt out by default via ``MeshComponent/contributesToPathTracing``.
     public let items: [RenderGeometrySnapshot]
     /// Visible main-pass geometry items.
     public let visibleItems: [RenderGeometrySnapshot]

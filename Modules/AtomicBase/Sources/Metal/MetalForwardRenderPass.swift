@@ -36,6 +36,7 @@ final class MetalForwardRenderPass: @unchecked Sendable {
         var fog: RendererFogSettings
         var volumetric: RendererVolumetricSettings
         var specularAntialiasing: RendererSpecularAntialiasingSettings
+        var foregroundLayer: RendererForegroundLayerSettings
         var shadowSettings: RendererShadowSettings
         var viewportGrid: RendererViewportGridSettings?
         var isWireframeModeEnabled: Bool
@@ -45,6 +46,7 @@ final class MetalForwardRenderPass: @unchecked Sendable {
         case all
         case opaqueOnly
         case transparentOnly
+        case foregroundOnly
     }
 
     private let device: MTLDevice
@@ -125,22 +127,20 @@ final class MetalForwardRenderPass: @unchecked Sendable {
 
     @MainActor
     func hasRasterTransparentMainItems(in submission: SceneRenderSubmission) -> Bool {
-        let firstMainIndex = submission.renderItems.firstIndex { $0.renderLayer == .main }
-            ?? submission.renderItems.endIndex
-        guard firstMainIndex < submission.renderItems.endIndex else { return false }
+        let ranges = layerRanges(for: submission.renderItems)
+        guard !ranges.main.isEmpty else { return false }
 
-        for item in submission.renderItems[firstMainIndex...] where isRasterTransparent(item) {
+        for item in submission.renderItems[ranges.main] where isRasterTransparent(item) {
             return true
         }
         return false
     }
 
     func hasRasterTransparentMainItems(in snapshot: RenderFrameSnapshot) -> Bool {
-        let firstMainIndex = snapshot.visibleItems.firstIndex { $0.renderLayer == .main }
-            ?? snapshot.visibleItems.endIndex
-        guard firstMainIndex < snapshot.visibleItems.endIndex else { return false }
+        let ranges = layerRanges(for: snapshot.visibleItems)
+        guard !ranges.main.isEmpty else { return false }
 
-        for item in snapshot.visibleItems[firstMainIndex...] where isRasterTransparent(item) {
+        for item in snapshot.visibleItems[ranges.main] where isRasterTransparent(item) {
             return true
         }
         return false
@@ -574,12 +574,28 @@ final class MetalForwardRenderPass: @unchecked Sendable {
             encoder.setFragmentBuffer(lightBuffer, offset: 0, index: 2)
         }
 
-        let firstMainIndex = submission.renderItems.firstIndex { $0.renderLayer == .main }
-            ?? submission.renderItems.endIndex
-        let backgroundItems = submission.renderItems[..<firstMainIndex]
-        let mainItems = submission.renderItems[firstMainIndex...]
-        let drawsOpaqueLayers = layerMode != .transparentOnly
-        let drawsTransparentLayer = layerMode != .opaqueOnly
+        let ranges = layerRanges(for: submission.renderItems)
+        let backgroundItems = submission.renderItems[ranges.background]
+        let mainItems = submission.renderItems[ranges.main]
+        let foregroundItems = submission.renderItems[ranges.foreground]
+        let drawsOpaqueLayers = layerMode == .all || layerMode == .opaqueOnly
+        let drawsTransparentLayer = layerMode == .all || layerMode == .transparentOnly
+        let drawsForegroundLayer = layerMode == .foregroundOnly && options.foregroundLayer.isEnabled
+
+        if drawsForegroundLayer {
+            drawForegroundItems(
+                foregroundItems,
+                frameUniforms: frameUniforms,
+                pipeline: pipeline,
+                transparentPipeline: transparentPipeline,
+                encoder: encoder,
+                stats: &stats,
+                options: options,
+                sampleCount: sampleCount,
+                usesWeightedOIT: usesWeightedOIT
+            )
+            return
+        }
 
         if drawsOpaqueLayers && !backgroundItems.isEmpty {
             encoder.setDepthStencilState(depthState)
@@ -666,8 +682,9 @@ final class MetalForwardRenderPass: @unchecked Sendable {
         ))
         encoder.setDepthStencilState(depthState)
         encoder.setVertexBytes(&frameUniforms, length: MemoryLayout<GPUFrameUniforms>.stride, index: 1)
+        let ranges = layerRanges(for: submission.renderItems)
         drawRenderItems(
-            submission.renderItems,
+            submission.renderItems[submission.renderItems.startIndex..<ranges.foreground.lowerBound],
             encoder: encoder,
             stats: &stats,
             basePipeline: pipeline,
@@ -757,12 +774,28 @@ final class MetalForwardRenderPass: @unchecked Sendable {
             encoder.setFragmentBuffer(lightBuffer, offset: 0, index: 2)
         }
 
-        let firstMainIndex = snapshot.visibleItems.firstIndex { $0.renderLayer == .main }
-            ?? snapshot.visibleItems.endIndex
-        let backgroundItems = snapshot.visibleItems[..<firstMainIndex]
-        let mainItems = snapshot.visibleItems[firstMainIndex...]
-        let drawsOpaqueLayers = layerMode != .transparentOnly
-        let drawsTransparentLayer = layerMode != .opaqueOnly
+        let ranges = layerRanges(for: snapshot.visibleItems)
+        let backgroundItems = snapshot.visibleItems[ranges.background]
+        let mainItems = snapshot.visibleItems[ranges.main]
+        let foregroundItems = snapshot.visibleItems[ranges.foreground]
+        let drawsOpaqueLayers = layerMode == .all || layerMode == .opaqueOnly
+        let drawsTransparentLayer = layerMode == .all || layerMode == .transparentOnly
+        let drawsForegroundLayer = layerMode == .foregroundOnly && options.foregroundLayer.isEnabled
+
+        if drawsForegroundLayer {
+            drawForegroundItemSnapshots(
+                foregroundItems,
+                frameUniforms: frameUniforms,
+                pipeline: pipeline,
+                transparentPipeline: transparentPipeline,
+                encoder: encoder,
+                stats: &stats,
+                options: options,
+                sampleCount: sampleCount,
+                usesWeightedOIT: usesWeightedOIT
+            )
+            return
+        }
 
         if drawsOpaqueLayers && !backgroundItems.isEmpty {
             encoder.setDepthStencilState(depthState)
@@ -1314,6 +1347,113 @@ final class MetalForwardRenderPass: @unchecked Sendable {
     }
 
     @MainActor
+    private func drawForegroundItems(
+        _ items: ArraySlice<RenderItem>,
+        frameUniforms: GPUFrameUniforms,
+        pipeline: MTLRenderPipelineState,
+        transparentPipeline: MTLRenderPipelineState?,
+        encoder: MTLRenderCommandEncoder,
+        stats: inout RendererStats,
+        options: RenderOptions,
+        sampleCount: Int,
+        usesWeightedOIT: Bool
+    ) {
+        guard !items.isEmpty else { return }
+        var uniformBytes = frameUniforms
+        encoder.setRenderPipelineState(pipeline)
+        encoder.setTriangleFillMode(options.isWireframeModeEnabled ? .lines : .fill)
+        encoder.setVertexBytes(&uniformBytes, length: MemoryLayout<GPUFrameUniforms>.stride, index: 1)
+        encoder.setFragmentBytes(&uniformBytes, length: MemoryLayout<GPUFrameUniforms>.stride, index: 1)
+        splitMainItems(items, cameraPosition: frameUniforms.cameraPositionAndTime)
+
+        switch options.foregroundLayer.depthMode {
+        case .clearDepthBeforeLayer:
+            encoder.setDepthStencilState(depthState)
+        case .alwaysPassNoDepthWrite:
+            encoder.setDepthStencilState(depthAlwaysReadOnlyState)
+        }
+        drawRenderItems(
+            opaqueMainItems,
+            encoder: encoder,
+            stats: &stats,
+            basePipeline: pipeline,
+            sampleCount: sampleCount
+        )
+
+        guard !transparentMainItems.isEmpty, let transparentPipeline else { return }
+        encoder.setRenderPipelineState(transparentPipeline)
+        encoder.setVertexBytes(&uniformBytes, length: MemoryLayout<GPUFrameUniforms>.stride, index: 1)
+        encoder.setFragmentBytes(&uniformBytes, length: MemoryLayout<GPUFrameUniforms>.stride, index: 1)
+        switch options.foregroundLayer.depthMode {
+        case .clearDepthBeforeLayer:
+            encoder.setDepthStencilState(depthReadOnlyState)
+        case .alwaysPassNoDepthWrite:
+            encoder.setDepthStencilState(depthAlwaysReadOnlyState)
+        }
+        drawRenderItems(
+            transparentMainItems,
+            encoder: encoder,
+            stats: &stats,
+            basePipeline: transparentPipeline,
+            shaderPipelineMode: usesWeightedOIT ? .disabled : .alphaBlend,
+            sampleCount: usesWeightedOIT ? 1 : sampleCount
+        )
+    }
+
+    private func drawForegroundItemSnapshots(
+        _ items: ArraySlice<RasterRenderItemSnapshot>,
+        frameUniforms: GPUFrameUniforms,
+        pipeline: MTLRenderPipelineState,
+        transparentPipeline: MTLRenderPipelineState?,
+        encoder: MTLRenderCommandEncoder,
+        stats: inout RendererStats,
+        options: RenderOptions,
+        sampleCount: Int,
+        usesWeightedOIT: Bool
+    ) {
+        guard !items.isEmpty else { return }
+        var uniformBytes = frameUniforms
+        encoder.setRenderPipelineState(pipeline)
+        encoder.setTriangleFillMode(options.isWireframeModeEnabled ? .lines : .fill)
+        encoder.setVertexBytes(&uniformBytes, length: MemoryLayout<GPUFrameUniforms>.stride, index: 1)
+        encoder.setFragmentBytes(&uniformBytes, length: MemoryLayout<GPUFrameUniforms>.stride, index: 1)
+        splitMainItemSnapshots(items, cameraPosition: frameUniforms.cameraPositionAndTime)
+
+        switch options.foregroundLayer.depthMode {
+        case .clearDepthBeforeLayer:
+            encoder.setDepthStencilState(depthState)
+        case .alwaysPassNoDepthWrite:
+            encoder.setDepthStencilState(depthAlwaysReadOnlyState)
+        }
+        drawRenderItemSnapshots(
+            opaqueMainItemSnapshots,
+            encoder: encoder,
+            stats: &stats,
+            basePipeline: pipeline,
+            sampleCount: sampleCount
+        )
+
+        guard !transparentMainItemSnapshots.isEmpty, let transparentPipeline else { return }
+        encoder.setRenderPipelineState(transparentPipeline)
+        encoder.setVertexBytes(&uniformBytes, length: MemoryLayout<GPUFrameUniforms>.stride, index: 1)
+        encoder.setFragmentBytes(&uniformBytes, length: MemoryLayout<GPUFrameUniforms>.stride, index: 1)
+        switch options.foregroundLayer.depthMode {
+        case .clearDepthBeforeLayer:
+            encoder.setDepthStencilState(depthReadOnlyState)
+        case .alwaysPassNoDepthWrite:
+            encoder.setDepthStencilState(depthAlwaysReadOnlyState)
+        }
+        drawRenderItemSnapshots(
+            transparentMainItemSnapshots,
+            encoder: encoder,
+            stats: &stats,
+            basePipeline: transparentPipeline,
+            shaderPipelineMode: usesWeightedOIT ? .disabled : .alphaBlend,
+            sampleCount: usesWeightedOIT ? 1 : sampleCount
+        )
+    }
+
+    @MainActor
     private func drawOpaqueMainItems(_ items: [RenderItem],
                                      culledObjectIDs: Set<UInt64>?,
                                      encoder: MTLRenderCommandEncoder,
@@ -1417,6 +1557,36 @@ final class MetalForwardRenderPass: @unchecked Sendable {
             }
             return lhs.traversalIndex < rhs.traversalIndex
         }
+    }
+
+    private struct RenderLayerRanges {
+        var background: Range<Int>
+        var main: Range<Int>
+        var foreground: Range<Int>
+    }
+
+    private func layerRanges(for items: [RenderItem]) -> RenderLayerRanges {
+        let firstMainOrLater = items.firstIndex { $0.renderLayer.rawValue >= MeshRenderLayer.main.rawValue }
+            ?? items.endIndex
+        let firstForeground = items[firstMainOrLater...].firstIndex { $0.renderLayer == .foreground }
+            ?? items.endIndex
+        return RenderLayerRanges(
+            background: items.startIndex..<firstMainOrLater,
+            main: firstMainOrLater..<firstForeground,
+            foreground: firstForeground..<items.endIndex
+        )
+    }
+
+    private func layerRanges(for items: [RasterRenderItemSnapshot]) -> RenderLayerRanges {
+        let firstMainOrLater = items.firstIndex { $0.renderLayer.rawValue >= MeshRenderLayer.main.rawValue }
+            ?? items.endIndex
+        let firstForeground = items[firstMainOrLater...].firstIndex { $0.renderLayer == .foreground }
+            ?? items.endIndex
+        return RenderLayerRanges(
+            background: items.startIndex..<firstMainOrLater,
+            main: firstMainOrLater..<firstForeground,
+            foreground: firstForeground..<items.endIndex
+        )
     }
 
     @MainActor

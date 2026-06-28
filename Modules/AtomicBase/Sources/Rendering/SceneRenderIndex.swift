@@ -23,6 +23,7 @@ final class SceneRenderIndex {
         let normalMatrix: simd_float3x3
         let worldBounds: AxisAlignedBoundingBox?
         let castsShadows: Bool
+        let contributesToPathTracing: Bool
         let renderLayer: MeshRenderLayer
         /// `node.worldTransformVersion` at build time; a mismatch means the mesh moved.
         let transformVersion: UInt64
@@ -84,6 +85,7 @@ final class SceneRenderIndex {
                     normalMatrix: node.worldNormalMatrix,
                     worldBounds: bounds,
                     castsShadows: component.castsShadows,
+                    contributesToPathTracing: component.contributesToPathTracing,
                     renderLayer: component.renderLayer,
                     transformVersion: node.worldTransformVersion
                 ))

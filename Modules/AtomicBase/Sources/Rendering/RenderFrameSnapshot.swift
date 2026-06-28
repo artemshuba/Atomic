@@ -254,6 +254,8 @@ public struct RenderFrameSettingsSnapshot: Sendable, Equatable {
     public var ambientOcclusion: RendererAmbientOcclusionSettings
     /// Specular anti-aliasing settings captured for this frame.
     public var specularAntialiasing: RendererSpecularAntialiasingSettings
+    /// Foreground mesh layer settings captured for this frame.
+    public var foregroundLayer: RendererForegroundLayerSettings
     /// Shadow settings captured for this frame.
     public var shadowSettings: RendererShadowSettings
     /// Optional viewport grid settings for editor/diagnostic rendering.
@@ -276,6 +278,7 @@ public struct RenderFrameSettingsSnapshot: Sendable, Equatable {
         colorGrading: RendererColorGradeSettings = RendererColorGradeSettings(),
         ambientOcclusion: RendererAmbientOcclusionSettings = RendererAmbientOcclusionSettings(),
         specularAntialiasing: RendererSpecularAntialiasingSettings = RendererSpecularAntialiasingSettings(),
+        foregroundLayer: RendererForegroundLayerSettings = RendererForegroundLayerSettings(),
         shadowSettings: RendererShadowSettings = RendererShadowSettings(),
         viewportGrid: RendererViewportGridSettings? = nil,
         viewportOverlays: RendererViewportOverlaySettings? = nil,
@@ -291,6 +294,7 @@ public struct RenderFrameSettingsSnapshot: Sendable, Equatable {
         self.colorGrading = colorGrading.sanitized()
         self.ambientOcclusion = ambientOcclusion.sanitized()
         self.specularAntialiasing = specularAntialiasing.sanitized()
+        self.foregroundLayer = foregroundLayer
         self.shadowSettings = shadowSettings
         self.viewportGrid = viewportGrid
         self.viewportOverlays = viewportOverlays
