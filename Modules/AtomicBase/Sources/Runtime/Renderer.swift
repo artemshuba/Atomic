@@ -444,27 +444,48 @@ public enum RendererSamplingBudget: Equatable, Sendable {
     /// this is the real-time floor (~1 spp every frame, with denoise/upscale carrying quality).
     /// Clamped to `samples >= 1`.
     case fixedSamples(Int)
-    /// Spend up to `milliseconds` of GPU time per presented frame, then show what converged so far —
-    /// the frame-rate-targeting real-time mode. NOTE: true per-frame ms pacing is wired in a later step
-    /// (Tier-2 #5); until then this behaves like `.convergeTo(timeBudgetFallbackSamples)`.
+    /// Refine for up to `milliseconds` of wall-clock after each change, then idle on what converged —
+    /// the time-bounded analog of `.convergeTo` (stop by elapsed time instead of a sample count). Use it
+    /// for "spend at most N ms cleaning up the image, then stop." (Packing several samples into each
+    /// presented frame to hold a target frame time is a later real-time refinement; today the live
+    /// preview accumulates one sample per frame and simply stops once the budget elapses.)
     /// Clamped to `milliseconds > 0`.
     case timeBudget(milliseconds: Double)
     /// Keep accumulating until `samples` are gathered, then idle on the converged image — the
     /// production-still mode (higher `samples` = lower noise). Clamped to `samples >= 1`.
     case convergeTo(samples: Int)
 
-    /// Sample cap used by `.timeBudget` until real per-frame ms pacing lands (Tier-2 #5).
+    /// Sample target reported for `.timeBudget` to consumers that cannot pace by wall-clock (e.g. an
+    /// offline still render). The live preview paces `.timeBudget` by elapsed time, not this count.
     public static let timeBudgetFallbackSamples = 256
 
-    /// Number of accumulated samples after which the live loop stops requesting new frames. Today
-    /// `.fixedSamples` and `.convergeTo` share this accumulate-to-target behavior; they diverge once
-    /// temporal reuse / real-time ms pacing lands. `.timeBudget` uses ``timeBudgetFallbackSamples``
-    /// until Tier-2 #5.
+    /// Number of accumulated samples after which a sample-paced consumer stops requesting new frames.
+    /// `.fixedSamples` and `.convergeTo` use this directly (they diverge once temporal reuse lands);
+    /// `.timeBudget` reports ``timeBudgetFallbackSamples`` here, but the live loop paces it by time via
+    /// ``wantsMoreSamples(sampleCount:convergenceElapsedMilliseconds:)``.
     public var sampleTarget: Int {
         switch self {
         case let .fixedSamples(samples): return max(1, samples)
         case .timeBudget: return Self.timeBudgetFallbackSamples
         case let .convergeTo(samples): return max(1, samples)
+        }
+    }
+
+    /// Whether the progressive preview should keep accumulating under this budget. Pure policy (no
+    /// device/clock) so the live render loop and tests share one definition.
+    /// - Parameters:
+    ///   - sampleCount: samples accumulated into the current convergence (`0` = no preview produced yet).
+    ///   - convergenceElapsedMilliseconds: wall-clock since this convergence's first sample, or `nil`
+    ///     when no convergence is in flight yet (treated as "keep going"). Only consulted for
+    ///     `.timeBudget`; the sample-count modes ignore it.
+    public func wantsMoreSamples(sampleCount: Int, convergenceElapsedMilliseconds: Double?) -> Bool {
+        guard sampleCount >= 1 else { return false }
+        switch self {
+        case let .timeBudget(milliseconds):
+            guard let elapsed = convergenceElapsedMilliseconds else { return true }
+            return elapsed < milliseconds
+        case .fixedSamples, .convergeTo:
+            return sampleCount < sampleTarget
         }
     }
 
@@ -543,8 +564,7 @@ public struct RendererPathTracerSettings: Equatable, Sendable {
     // the whole viewport. Host apps (and the standalone game) can adopt these directly.
 
     /// Real-time: 1 spp per frame + MetalFX spatial upscale + full denoise, shallow paths. Lowest
-    /// latency; leans on denoise/upscale (and, later, temporal) for quality. (Will move its budget to
-    /// `.timeBudget` once Tier-2 #5 wires per-frame ms pacing.)
+    /// latency; leans on denoise/upscale (and, later, temporal) for quality.
     public static let realtime = RendererPathTracerSettings(
         maxBounces: 3,
         denoiseStrength: 1,

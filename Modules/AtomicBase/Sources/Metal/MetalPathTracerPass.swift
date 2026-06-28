@@ -755,7 +755,40 @@ final class MetalPathTracerPass {
                 }
             }
         }
+
+        assignEmissiveImportanceSampling(to: &lights)
         return lights
+    }
+
+    /// A2-lite emissive importance sampling: weight emitter selection by power (luminance(radiance) *
+    /// area) instead of uniformly, so a few bright/large emitters are not drowned out by many dim ones.
+    /// The spare `.w` slots carry the sampling data (no extra buffer):
+    ///   v0.w = CDF upper bound (prefix sum of normalized power; last clamped to 1) — the selection scan,
+    ///   v1.w = this emitter's selection pdf (power / totalPower) — the NEE pdf factor,
+    ///   v2.w = total emissive power — lets the BSDF-hit MIS weight recompute any emitter's pdf.
+    /// A Walker alias table would make GPU selection O(1) for many-emitter scenes; the CDF scan is
+    /// equivalent in variance and fine for the low-emitter showcase target (alias is a perf follow-up).
+    static func assignEmissiveImportanceSampling(to lights: inout [GPUPathTracerEmissiveLight]) {
+        let powers = lights.map {
+            relativeLuminance($0.emissionAndArea.x, $0.emissionAndArea.y, $0.emissionAndArea.z)
+                * max($0.emissionAndArea.w, 0)
+        }
+        let totalPower = powers.reduce(0, +)
+        guard totalPower > 0 else { return }
+        var cumulative: Float = 0
+        for index in lights.indices {
+            let selectionPdf = powers[index] / totalPower
+            cumulative += selectionPdf
+            lights[index].v0.w = index == lights.count - 1 ? 1 : cumulative
+            lights[index].v1.w = selectionPdf
+            lights[index].v2.w = totalPower
+        }
+    }
+
+    /// Rec. 709 relative luminance — must match the shader's `preview_luminance` so the emitter power
+    /// used to build the CDF equals the power the BSDF-hit MIS weight recomputes on the GPU.
+    static func relativeLuminance(_ r: Float, _ g: Float, _ b: Float) -> Float {
+        0.2126 * r + 0.7152 * g + 0.0722 * b
     }
 
     private static func appendTriangles(from item: RenderGeometrySnapshot, to triangles: inout [GPUPathTracerTriangle]) {
