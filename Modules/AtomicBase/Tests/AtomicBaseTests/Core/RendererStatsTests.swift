@@ -34,7 +34,7 @@ final class RendererStatsTests: XCTestCase {
             clearColorEncoding: .linear,
             colorPixelFormat: .bgra8Unorm,
             renderMode: .pathTracer,
-            pathTracerBackend: .cpu,
+            pathTracerBackend: .compute,
             debugViewMode: .normals,
             qualityPreset: nil,
             exposure: 0.75,
@@ -50,7 +50,7 @@ final class RendererStatsTests: XCTestCase {
 
         XCTAssertEqual(configuration.colorPixelFormat, .bgra8Unorm)
         XCTAssertEqual(configuration.renderMode, .pathTracer)
-        XCTAssertEqual(configuration.pathTracerBackend, .cpu)
+        XCTAssertEqual(configuration.pathTracerBackend, .compute)
         XCTAssertEqual(configuration.debugViewMode, .normals)
         XCTAssertNil(configuration.qualityPreset)
         XCTAssertEqual(configuration.exposure, 0.75)
@@ -322,7 +322,6 @@ final class RendererStatsTests: XCTestCase {
 
     func testRayTracingBackendKeepsStableRawValues() {
         XCTAssertEqual(RayTracingBackend.automatic.rawValue, "auto")
-        XCTAssertEqual(RayTracingBackend.cpu.rawValue, "cpu")
         XCTAssertEqual(RayTracingBackend.compute.rawValue, "compute")
         XCTAssertEqual(RayTracingBackend.hardware.rawValue, "hardware")
     }
@@ -476,8 +475,6 @@ final class RendererStatsTests: XCTestCase {
         // (encodeDepthPrepass), so editor chrome occludes against rasterized depth like the raster path,
         // rather than a depth reconstructed from ray hits.
         XCTAssertTrue(methodSource.contains("encodeDepthPrepass("))
-        XCTAssertTrue(methodSource.contains("displayFrame(for: cpuPreviewFrame, snapshot: snapshot)"))
-        XCTAssertTrue(methodSource.contains("stats.pathTracerSampleCount = cpuPreviewFrame.sampleCount"))
         XCTAssertTrue(methodSource.contains("drawViewportGridOverlayIfNeeded"))
         XCTAssertTrue(methodSource.contains("selectionOutlinePass.render"))
         XCTAssertTrue(methodSource.contains("selectionWirePass.render"))
@@ -804,7 +801,6 @@ final class RendererStatsTests: XCTestCase {
         let transientMemory = RendererTransientMemoryStats(
             shadowByteCount: 128,
             selectionByteCount: 64,
-            cpuPathTracerTextureByteCount: 32,
             pathTracerOutputTextureByteCount: 64,
             pathTracerAttributeTextureByteCount: 64,
             pathTracerAccumulationTextureByteCount: 96,
@@ -896,7 +892,7 @@ final class RendererStatsTests: XCTestCase {
         XCTAssertEqual(erased.stats.textureResourceCacheCount, 1)
         XCTAssertEqual(erased.stats.textureResourceMemoryByteCount, 2048)
         XCTAssertEqual(erased.stats.transientRenderMemory, transientMemory)
-        XCTAssertEqual(erased.stats.transientRenderMemoryByteCount, 560)
+        XCTAssertEqual(erased.stats.transientRenderMemoryByteCount, 528)
         XCTAssertEqual(erased.stats.pathTracerResolvedBackend, .hardware)
         XCTAssertEqual(erased.stats.pathTracerWidth, 320)
         XCTAssertEqual(erased.stats.pathTracerHeight, 180)
@@ -909,7 +905,7 @@ final class RendererStatsTests: XCTestCase {
         XCTAssertTrue(erased.stats.pathTracerAccelerationDidReuse)
         XCTAssertEqual(erased.stats.pathTracerAccelerationPrimitiveCount, 42)
         XCTAssertEqual(erased.stats.pathTracerAccelerationInstanceCount, 3)
-        XCTAssertEqual(erased.stats.totalResourceMemoryByteCount, 3632)
+        XCTAssertEqual(erased.stats.totalResourceMemoryByteCount, 3600)
     }
 }
 

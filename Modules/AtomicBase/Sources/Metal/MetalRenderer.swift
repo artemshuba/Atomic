@@ -556,7 +556,6 @@ public final class MetalRenderer: @MainActor Renderer {
             let transientMemory = RendererTransientMemoryStats(
                 shadowByteCount: shadowPass.depthTexture?.allocatedSize ?? 0,
                 selectionByteCount: selectionOutlinePass.memoryByteCount,
-                cpuPathTracerTextureByteCount: pathTracerCoordinator.cpuTextureMemoryByteCount,
                 pathTracerOutputTextureByteCount: pathTracerMemory.pathTracerOutputTextureByteCount,
                 pathTracerAttributeTextureByteCount: pathTracerMemory.pathTracerAttributeTextureByteCount,
                 pathTracerAccumulationTextureByteCount: pathTracerMemory.pathTracerAccumulationTextureByteCount,
@@ -1820,19 +1819,6 @@ public final class MetalRenderer: @MainActor Renderer {
             gpuPreviewFrame = nil
         }
 
-        let cpuPreviewFrame: PathTracerWorker.CompletedFrame?
-        if pathTracerCoordinator.shouldUseCPU(for: backend, gpuFrame: gpuPreviewFrame) {
-            cpuPreviewFrame = pathTracerCoordinator.requestCPUFrame(
-                snapshot: snapshot,
-                requestedWidth: requestedWidth,
-                requestedHeight: requestedHeight,
-                exposure: exposure,
-                toneMappingMode: toneMappingMode
-            )
-        } else {
-            cpuPreviewFrame = nil
-        }
-
         var sourceTexture: MTLTexture?
         var sourceWidth: Int
         var sourceHeight: Int
@@ -1840,15 +1826,6 @@ public final class MetalRenderer: @MainActor Renderer {
             sourceTexture = gpuPreviewFrame.texture
             sourceWidth = gpuPreviewFrame.width
             sourceHeight = gpuPreviewFrame.height
-        } else if let cpuPreviewFrame,
-                  let cpuFrame = pathTracerCoordinator.displayFrame(for: cpuPreviewFrame, snapshot: snapshot) {
-            sourceTexture = cpuFrame.texture
-            sourceWidth = cpuPreviewFrame.image.width
-            sourceHeight = cpuPreviewFrame.image.height
-            stats.pathTracerWidth = cpuPreviewFrame.image.width
-            stats.pathTracerHeight = cpuPreviewFrame.image.height
-            stats.pathTracerSampleCount = cpuPreviewFrame.sampleCount
-            stats.pathTracerResolvedBackend = .cpu
         } else {
             sourceTexture = nil
             sourceWidth = 1
@@ -2217,51 +2194,9 @@ public final class MetalRenderer: @MainActor Renderer {
             return gpuImage
         }
 
-        let previewRenderer = FirstHitPreviewRenderer(maximumDimension: max(renderWidth, renderHeight))
-        let supersampled = previewRenderer.renderFrame(
-            snapshot: snapshot,
-            accelerationStructure: RenderAccelerationStructure(snapshot: snapshot),
-            requestedWidth: renderWidth,
-            requestedHeight: renderHeight,
-            exposure: exposure,
-            toneMappingMode: toneMappingMode
-        ).image
-        guard factor > 1 else { return supersampled }
-        return Self.downsampleRGBA8(supersampled, width: targetWidth, height: targetHeight, factor: factor)
-    }
-
-    private static func downsampleRGBA8(_ image: RenderedImage, width: Int, height: Int, factor: Int) -> RenderedImage {
-        guard factor > 1 else { return image }
-
-        var pixels = [UInt8](repeating: 255, count: width * height * 4)
-        for y in 0..<height {
-            for x in 0..<width {
-                var red = 0
-                var green = 0
-                var blue = 0
-                var alpha = 0
-                for sampleY in 0..<factor {
-                    for sampleX in 0..<factor {
-                        let sourceX = x * factor + sampleX
-                        let sourceY = y * factor + sampleY
-                        let sourceIndex = (sourceY * image.width + sourceX) * 4
-                        red += Int(image.rgba8Pixels[sourceIndex])
-                        green += Int(image.rgba8Pixels[sourceIndex + 1])
-                        blue += Int(image.rgba8Pixels[sourceIndex + 2])
-                        alpha += Int(image.rgba8Pixels[sourceIndex + 3])
-                    }
-                }
-
-                let sampleCount = factor * factor
-                let targetIndex = (y * width + x) * 4
-                pixels[targetIndex] = UInt8(red / sampleCount)
-                pixels[targetIndex + 1] = UInt8(green / sampleCount)
-                pixels[targetIndex + 2] = UInt8(blue / sampleCount)
-                pixels[targetIndex + 3] = UInt8(alpha / sampleCount)
-            }
-        }
-
-        return RenderedImage(width: width, height: height, rgba8Pixels: pixels)
+        // The realistic still image is GPU-only (the legacy CPU path tracer has been removed); if the GPU
+        // still-image renderer is unavailable there is no fallback.
+        return nil
     }
 
     private func makeDrawableLoadRenderCommandEncoder(

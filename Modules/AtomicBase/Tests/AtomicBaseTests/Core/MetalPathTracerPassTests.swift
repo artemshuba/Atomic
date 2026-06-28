@@ -1380,107 +1380,6 @@ final class MetalPathTracerPassTests: XCTestCase {
         #endif
     }
 
-    func testMetalRendererRealisticStillImageAttemptsGPUBeforeCPUFallback() throws {
-        let sourceURL = URL(fileURLWithPath: #filePath)
-            .deletingLastPathComponent()
-            .deletingLastPathComponent()
-            .deletingLastPathComponent()
-            .deletingLastPathComponent()
-            .appendingPathComponent("Sources/Metal/MetalRenderer.swift")
-        let source = try String(contentsOf: sourceURL, encoding: .utf8)
-
-        guard let methodRange = source.range(of: "private func renderPathTracerImage"),
-              let fallbackRange = source.range(
-                of: "let previewRenderer = FirstHitPreviewRenderer",
-                range: methodRange.upperBound..<source.endIndex
-              )
-        else {
-            XCTFail("MetalRenderer realistic still-image path must keep an explicit CPU fallback")
-            return
-        }
-
-        let gpuAttemptRange = methodRange.upperBound..<fallbackRange.lowerBound
-        XCTAssertNotNil(source.range(of: "MetalRealisticStillImageRenderer", range: gpuAttemptRange))
-        XCTAssertNotNil(source.range(of: "pathTracerBackend", range: gpuAttemptRange))
-    }
-
-    @MainActor
-    func testCPUPreviewTracksGPUComputeForBasicBaseline() throws {
-        let result = try assertCPUPreviewTracksGPUCompute(
-            snapshot: try makePreviewParitySnapshot(),
-            size: 32,
-            meanTolerance: 0.08,
-            maximumTolerance: 0.45
-        )
-
-        XCTAssertGreaterThan(maximumLuminance(result.gpuPixels), 0.05)
-        XCTAssertGreaterThan(maximumLuminance(result.cpuPixels), 0.05)
-    }
-
-    @MainActor
-    func testCPUPreviewTracksGPUComputeForMultiObjectBaseline() throws {
-        let result = try assertCPUPreviewTracksGPUCompute(
-            snapshot: try makeMultiObjectMetalRTBaselineSnapshot(),
-            size: 40,
-            meanTolerance: 0.12,
-            maximumTolerance: 0.80
-        )
-
-        XCTAssertGreaterThan(maximumLuminance(result.gpuPixels), 0.08)
-        XCTAssertGreaterThan(maximumLuminance(result.cpuPixels), 0.08)
-        XCTAssertGreaterThan(backgroundCoverage(in: result.gpuPixels), 0.10)
-    }
-
-    @MainActor
-    func testCPUPreviewTracksGPUComputeForSpotLightBaseline() throws {
-        let result = try assertCPUPreviewTracksGPUCompute(
-            snapshot: try makeSpotLightMetalRTBaselineSnapshot(),
-            size: 36,
-            meanTolerance: 0.12,
-            maximumTolerance: 0.90
-        )
-
-        XCTAssertGreaterThan(maximumLuminance(result.gpuPixels), 0.06)
-        XCTAssertGreaterThan(maximumLuminance(result.cpuPixels), 0.06)
-        XCTAssertGreaterThan(backgroundCoverage(in: result.gpuPixels), 0.20)
-    }
-
-    @MainActor
-    func testCPUPreviewTracksGPUComputeForTextureAtlasBaseline() throws {
-        let directory = FileManager.default.temporaryDirectory
-            .appendingPathComponent("AtomicCPUTextureParityTests", isDirectory: true)
-            .appendingPathComponent(UUID().uuidString, isDirectory: true)
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        let textureURL = directory.appendingPathComponent("material.png")
-        try writeRGBA8PNG(
-            to: textureURL,
-            width: 2,
-            height: 2,
-            pixels: [
-                210, 70, 25, 255, 210, 70, 25, 255,
-                210, 70, 25, 255, 210, 70, 25, 255
-            ]
-        )
-
-        let result = try assertCPUPreviewTracksGPUCompute(
-            snapshot: try makeUnlitTexturedSnapshot(
-                textureReference: TextureReference.file(textureURL, colorEncoding: .linear)
-            ),
-            size: 32,
-            meanTolerance: 0.04,
-            maximumTolerance: 0.35,
-            waitForMaterialTextureAtlas: true
-        )
-
-        let centerIndex = (32 / 2) + (32 / 2) * 32
-        let gpuCenter = result.gpuPixels[centerIndex]
-        let cpuCenter = result.cpuPixels[centerIndex]
-        XCTAssertGreaterThan(gpuCenter.x, 0.45)
-        XCTAssertGreaterThan(cpuCenter.x, 0.45)
-        XCTAssertLessThan(gpuCenter.y, gpuCenter.x)
-        XCTAssertLessThan(cpuCenter.y, cpuCenter.x)
-    }
-
     @MainActor
     func testMetalRTPreviewMatchesGPUComputeSmoke() throws {
         let snapshot = try makePreviewParitySnapshot()
@@ -1489,21 +1388,12 @@ final class MetalPathTracerPassTests: XCTestCase {
             snapshot: snapshot,
             size: size
         ).gpuPixels
-        let cpuImage = FirstHitPreviewRenderer(maximumDimension: size).render(
-            snapshot: snapshot,
-            requestedWidth: size,
-            requestedHeight: size
-        )
 
         let centerIndex = (size / 2) + (size / 2) * size
         let gpuCenter = gpuPixels[centerIndex]
-        let cpuCenter = normalizedPixel(in: cpuImage, x: size / 2, y: size / 2)
         XCTAssertGreaterThan(gpuCenter.x + gpuCenter.y + gpuCenter.z, 0.05)
-        XCTAssertGreaterThan(cpuCenter.x + cpuCenter.y + cpuCenter.z, 0.05)
         XCTAssertGreaterThan(gpuCenter.x, gpuCenter.y)
         XCTAssertGreaterThan(gpuCenter.y, gpuCenter.z)
-        XCTAssertGreaterThan(cpuCenter.x, cpuCenter.y)
-        XCTAssertGreaterThan(cpuCenter.y, cpuCenter.z)
     }
 
     @MainActor
@@ -1613,55 +1503,6 @@ final class MetalPathTracerPassTests: XCTestCase {
         XCTAssertLessThan(maximumDifference, maximumTolerance, file: file, line: line)
 
         return (gpuPixels, metalRTPixels)
-    }
-
-    @MainActor
-    private func assertCPUPreviewTracksGPUCompute(
-        snapshot: SceneRenderSnapshot,
-        size: Int,
-        meanTolerance: Float,
-        maximumTolerance: Float,
-        waitForMaterialTextureAtlas: Bool = false,
-        file: StaticString = #filePath,
-        line: UInt = #line
-    ) throws -> (gpuPixels: [SIMD4<Float>], cpuPixels: [SIMD4<Float>]) {
-        guard let device = MTLCreateSystemDefaultDevice() else {
-            throw XCTSkip("Metal device unavailable")
-        }
-
-        let gpuPixels = try renderPreviewPixels(
-            backend: .compute,
-            snapshot: snapshot,
-            width: size,
-            height: size,
-            device: device,
-            library: try makeAtomicBaseLibrary(device: device),
-            waitForMaterialTextureAtlas: waitForMaterialTextureAtlas
-        )
-        let cpuImage = FirstHitPreviewRenderer(maximumDimension: size).render(
-            snapshot: snapshot,
-            requestedWidth: size,
-            requestedHeight: size
-        )
-        XCTAssertEqual(cpuImage.width, size, file: file, line: line)
-        XCTAssertEqual(cpuImage.height, size, file: file, line: line)
-        let cpuPixels = linearPixels(in: cpuImage)
-
-        XCTAssertEqual(gpuPixels.count, cpuPixels.count, file: file, line: line)
-        var totalDifference: Float = 0
-        var maximumDifference: Float = 0
-        for (gpuPixel, cpuPixel) in zip(gpuPixels, cpuPixels) {
-            let difference = abs(gpuPixel.x - cpuPixel.x)
-                + abs(gpuPixel.y - cpuPixel.y)
-                + abs(gpuPixel.z - cpuPixel.z)
-            totalDifference += difference
-            maximumDifference = max(maximumDifference, difference)
-        }
-        let meanDifference = totalDifference / Float(max(gpuPixels.count, 1))
-        XCTAssertLessThan(meanDifference, meanTolerance, file: file, line: line)
-        XCTAssertLessThan(maximumDifference, maximumTolerance, file: file, line: line)
-
-        return (gpuPixels, cpuPixels)
     }
 
     // MARK: - Quality / convergence harness (Tier 1 foundation)
