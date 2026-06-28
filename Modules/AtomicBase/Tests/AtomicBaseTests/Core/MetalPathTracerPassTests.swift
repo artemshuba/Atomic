@@ -1051,6 +1051,52 @@ final class MetalPathTracerPassTests: XCTestCase {
     }
 
     @MainActor
+    func testEmissiveImportanceSamplingWeightsByPower() {
+        func emitter(_ radiance: Float, area: Float) -> GPUPathTracerEmissiveLight {
+            GPUPathTracerEmissiveLight(
+                v0: .zero, v1: .zero, v2: .zero,
+                emissionAndArea: SIMD4<Float>(radiance, radiance, radiance, area))
+        }
+        // A bright/large emitter and a dim/small one: selection should favour the brighter.
+        var lights = [emitter(10, area: 2), emitter(1, area: 0.5)]
+        MetalPathTracerPass.assignEmissiveImportanceSampling(to: &lights)
+
+        let p0 = MetalPathTracerPass.relativeLuminance(10, 10, 10) * 2
+        let p1 = MetalPathTracerPass.relativeLuminance(1, 1, 1) * 0.5
+        let total = p0 + p1
+
+        // Selection pdfs (v1.w) are power-proportional and sum to 1; the brighter emitter wins.
+        XCTAssertEqual(lights[0].v1.w, p0 / total, accuracy: 1e-5)
+        XCTAssertEqual(lights[1].v1.w, p1 / total, accuracy: 1e-5)
+        XCTAssertEqual(lights[0].v1.w + lights[1].v1.w, 1, accuracy: 1e-5)
+        XCTAssertGreaterThan(lights[0].v1.w, lights[1].v1.w)
+
+        // CDF (v0.w) is monotonic and clamped to exactly 1 at the last bucket.
+        XCTAssertEqual(lights[0].v0.w, p0 / total, accuracy: 1e-5)
+        XCTAssertEqual(lights[1].v0.w, 1)
+        XCTAssertLessThan(lights[0].v0.w, lights[1].v0.w)
+
+        // Total power is broadcast so the BSDF-hit MIS weight can recompute any emitter's pdf.
+        XCTAssertEqual(lights[0].v2.w, total, accuracy: 1e-4)
+        XCTAssertEqual(lights[1].v2.w, total, accuracy: 1e-4)
+    }
+
+    func testPathTracerShaderUsesPowerWeightedEmissiveSelection() throws {
+        let sourceURL = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent("Sources/Metal/PathTracer.metal")
+        let source = try String(contentsOf: sourceURL, encoding: .utf8)
+
+        // NEE must scan the power CDF (emissiveLights[e].v0.w) and weight by the stored selection pdf
+        // (light.v1.w) rather than picking uniformly.
+        XCTAssertTrue(source.contains("emissiveLights[e].v0.w"))
+        XCTAssertTrue(source.contains("light.v1.w"))
+    }
+
+    @MainActor
     func testGPUPathTracerRendersWithConfiguredRussianRouletteStart() throws {
         guard let device = MTLCreateSystemDefaultDevice() else {
             throw XCTSkip("Metal device unavailable")

@@ -244,9 +244,11 @@ struct GPUSelectionWireVertex {
 /// One emissive triangle for path-tracer next-event estimation (P2). World-space and self-contained
 /// so it is independent of acceleration-structure triangle ordering (works for both PT backends).
 struct GPUPathTracerEmissiveLight {
-    /// xyz = world-space triangle vertices; w unused.
+    /// xyz = world-space triangle vertex 0; w = power CDF upper bound (emitter selection scan).
     var v0: SIMD4<Float>
+    /// xyz = world-space triangle vertex 1; w = selection pdf (power / totalPower).
     var v1: SIMD4<Float>
+    /// xyz = world-space triangle vertex 2; w = total emissive power (broadcast to every emitter).
     var v2: SIMD4<Float>
     /// rgb = emitted radiance (emission colour * strength), w = triangle area.
     var emissionAndArea: SIMD4<Float>
