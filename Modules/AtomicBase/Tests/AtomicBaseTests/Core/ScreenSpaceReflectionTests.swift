@@ -29,6 +29,18 @@ final class ScreenSpaceReflectionTests: XCTestCase {
         XCTAssertFalse(RendererScreenSpaceReflectionSettings().isEnabled)
     }
 
+    /// Direct member mutation of the renderer's SSR settings is re-sanitized, so out-of-range values
+    /// never reach the ray-march shader loop.
+    func testRendererReSanitizesMemberMutation() throws {
+        let renderer = try MetalRenderer()
+        renderer.screenSpaceReflection.stepCount = 1_000_000
+        renderer.screenSpaceReflection.intensity = 5
+        renderer.screenSpaceReflection.maxRoughness = -3
+        XCTAssertEqual(renderer.screenSpaceReflection.stepCount, 256)
+        XCTAssertEqual(renderer.screenSpaceReflection.intensity, 1)
+        XCTAssertEqual(renderer.screenSpaceReflection.maxRoughness, 0)
+    }
+
     /// The G-buffer prepass targets allocate at the requested size, in the documented format, and are
     /// reused until the size changes.
     func testGBufferTargetsAllocateInFormatAndReuse() throws {
