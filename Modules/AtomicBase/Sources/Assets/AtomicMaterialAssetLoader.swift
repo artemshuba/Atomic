@@ -89,6 +89,8 @@ public struct AtomicMaterialAssetDocument: Codable, Equatable, Sendable {
     public var occlusionRoughnessMetallicTexture: String?
     /// Optional emissive texture path relative to the material document.
     public var emissionTexture: String?
+    /// Optional lightmap texture path (sampled by the second UV) relative to the material document.
+    public var lightmapTexture: String?
     /// Optional displacement/height texture path relative to the material document.
     public var displacementTexture: String?
     /// Optional UV transform applied to all texture maps.
@@ -173,6 +175,7 @@ public struct AtomicMaterialAssetDocument: Codable, Equatable, Sendable {
         ambientOcclusionTexture: String? = nil,
         occlusionRoughnessMetallicTexture: String? = nil,
         emissionTexture: String? = nil,
+        lightmapTexture: String? = nil,
         displacementTexture: String? = nil,
         uvTransform: TextureUVTransform? = nil,
         textureFactors: TextureFactors? = nil
@@ -213,6 +216,7 @@ public struct AtomicMaterialAssetDocument: Codable, Equatable, Sendable {
         self.ambientOcclusionTexture = ambientOcclusionTexture
         self.occlusionRoughnessMetallicTexture = occlusionRoughnessMetallicTexture
         self.emissionTexture = emissionTexture
+        self.lightmapTexture = lightmapTexture
         self.displacementTexture = displacementTexture
         self.uvTransform = uvTransform
         self.textureFactors = textureFactors
@@ -353,6 +357,7 @@ public struct AtomicMaterialAssetDocument: Codable, Equatable, Sendable {
                     occlusionRoughnessMetallicTexture, baseURL: baseURL, colorEncoding: .linear
                 ),
                 emissionTexture: textureReference(emissionTexture, baseURL: baseURL, colorEncoding: .linear),
+                lightmapTexture: textureReference(lightmapTexture, baseURL: baseURL, colorEncoding: .linear),
                 displacementTexture: textureReference(displacementTexture, baseURL: baseURL, colorEncoding: .linear),
                 uvTransform: makeUVTransform(),
                 textureFactors: makeTextureFactors(),

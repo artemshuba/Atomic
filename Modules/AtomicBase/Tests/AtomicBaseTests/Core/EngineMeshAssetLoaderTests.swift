@@ -40,6 +40,35 @@ final class AtomicMeshAssetLoaderTests: XCTestCase {
         XCTAssertEqual(mesh.vertices[1].normal.y, 1)
     }
 
+    func testLoadsSecondUVSetForLightmaps() async throws {
+        let url = try writeTemporaryMeshFile(
+            name: "lightmapped.amesh",
+            contents: """
+            {
+              "vertices": [
+                { "position": [0, 1, 0], "uv": [0.5, 1], "uv1": [0.25, 0.75] },
+                { "position": [-1, -1, 0] },
+                { "position": [1, -1, 0] }
+              ],
+              "indices": [0, 1, 2]
+            }
+            """
+        )
+
+        let registry = AssetRegistry()
+        registry.register(AtomicMeshAssetLoader())
+        let renderer = try XCTUnwrap(MeshLoaderStubRenderer())
+        let context = AssetLoadingContext(renderer: renderer, registry: registry)
+        let asset = try await registry.load(AssetLoadRequest(url: url, requestedKind: .mesh), context: context)
+
+        guard case .mesh(let mesh) = asset else {
+            return XCTFail("Expected mesh asset")
+        }
+        XCTAssertEqual(mesh.vertices[0].uv1.x, 0.25, accuracy: 0.0001)
+        XCTAssertEqual(mesh.vertices[0].uv1.y, 0.75, accuracy: 0.0001)
+        XCTAssertEqual(mesh.vertices[1].uv1, .zero, "a vertex without uv1 defaults to zero (backward compatible)")
+    }
+
     func testPersistedMeshIdentitySurvivesReload() async throws {
         let persistedID = UUID()
         let url = try writeTemporaryMeshFile(

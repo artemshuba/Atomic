@@ -35,6 +35,19 @@ final class LightmapTests: XCTestCase {
         XCTAssertGreaterThan(r, b + 60, "lightmap must zero the blue channel")
     }
 
+    /// A textured material document round-trips its lightmap path into the live material (the
+    /// .amaterial / .ascene save-load path the editor uses).
+    func testTexturedMaterialDocumentRoundTripsLightmap() throws {
+        let document = AtomicMaterialAssetDocument(
+            type: "textured",
+            diffuseTexture: "albedo.png",
+            lightmapTexture: "lightmap.png")
+        let material = try document.makeMaterial(
+            baseURL: URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true))
+        let textured = try XCTUnwrap(material as? TextureMaterial)
+        XCTAssertNotNil(textured.lightmapTexture, "lightmap path must round-trip into the material")
+    }
+
     /// The collector keeps the lightmap texture resident by gathering its reference.
     func testLightmapTextureIsGatheredByCollector() throws {
         let lightmap = redLightmap()
