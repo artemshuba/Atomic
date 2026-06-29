@@ -22,6 +22,15 @@ final class ShaderDataTests: XCTestCase {
         XCTAssertEqual(MemoryLayout<Vertex>.offset(of: \.uv1), 44)
         XCTAssertEqual(MemoryLayout<Vector3>.stride, 12)
         XCTAssertEqual(MemoryLayout<Vector2>.stride, 8)
+
+        // Tripwire: if you add or remove a Vertex field, this fails. A new field must be wired through
+        // ALL of: makeVertexDescriptor (+ stride/offset above), VSIn/VSOut/v_main, MeshAssetVertex
+        // (.amesh read), HMeshVertex + saveMesh (editor write), and the full-fidelity serialization
+        // round-trip fixture (EditorSceneSerializerTests.roundTripsAllGeneratedMeshVertexFields).
+        // Then update this count. This guards the whole class of "added a field but forgot a path".
+        XCTAssertEqual(
+            Mirror(reflecting: Vertex(position: .zero, color: .zero)).children.count, 5,
+            "Vertex field count changed — see the wiring checklist above")
     }
     
     func testGPUFrameUniformsLayout() {

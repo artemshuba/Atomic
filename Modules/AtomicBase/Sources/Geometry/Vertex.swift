@@ -8,7 +8,7 @@
 import Foundation
 
 /// A single mesh vertex: object-space position, vertex color, normal, and texture coordinates.
-public struct Vertex: Sendable {
+public struct Vertex: Sendable, Equatable {
     /// Object-space vertex position.
     public var position: Vector3
     /// Per-vertex color, used when a material enables vertex coloring.
