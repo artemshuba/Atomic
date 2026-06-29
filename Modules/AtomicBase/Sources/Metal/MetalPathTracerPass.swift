@@ -770,6 +770,15 @@ final class MetalPathTracerPass {
     ) -> GPUPathTracerUniforms {
         let camera = snapshot.camera
         let background = Self.backgroundUniforms(for: snapshot.environment.background)
+        // ReSTIR DI (RIS): number of emissive light candidates resampled per shading vertex; 0 selects the
+        // single-sample NEE path; the sentinel 0xFFFFFFFF selects the BSDF-only diagnostic (no NEE). Packed
+        // into the spare `acceleration.w` uniform slot.
+        let emissiveRisCandidates: UInt32
+        switch qualitySettings.lightSampling {
+        case .nee: emissiveRisCandidates = 0
+        case .restir: emissiveRisCandidates = UInt32(qualitySettings.restirCandidateCount)
+        case .bsdfOnly: emissiveRisCandidates = 0xFFFFFFFF
+        }
         let currentViewProjection = camera.viewProjectionMatrix.metalSIMD
         // First frame (or after a reset) reprojects onto itself → zero motion; afterwards we carry the
         // prior frame's matrix forward so a moving camera produces real screen-space motion vectors.
@@ -802,7 +811,7 @@ final class MetalPathTracerPass {
                 qualitySettings.denoiseStrength,
                 Float(qualitySettings.russianRouletteStartBounce)
             ),
-            acceleration: SIMD4<UInt32>(UInt32(nodeCount), rootNodeIndex, jitterSeedIndex, 0),
+            acceleration: SIMD4<UInt32>(UInt32(nodeCount), rootNodeIndex, jitterSeedIndex, emissiveRisCandidates),
             accumulation: SIMD4<UInt32>(
                 sampleIndex,
                 UInt32(clamping: materialTextureRegionCount),

@@ -1468,7 +1468,13 @@ static float3 pt_trace_path(float3 origin,
             // backdrops, hits not reached via diffuse, and the case with no NEE emitter list keep full weight.
             uint emissiveCountForMis = uniforms.accumulation.w;
             float emissiveMisWeight = 1.0;
-            if (isEmissive && prevBounceWasDiffuse && emissiveCountForMis > 0u) {
+            if (isEmissive && prevBounceWasDiffuse && emissiveCountForMis > 0u && uniforms.acceleration.w == 0xFFFFFFFFu) {
+                // BSDF-only diagnostic: NEE is disabled, so the BSDF-sampled emissive hit keeps full weight.
+            } else if (isEmissive && prevBounceWasDiffuse && emissiveCountForMis > 0u && uniforms.acceleration.w > 0u) {
+                // Under ReSTIR DI (RIS), NEE takes the entire diffuse direct-emissive term, so fully
+                // suppress this BSDF-sampled hit for the diffuse lobe to avoid double counting.
+                emissiveMisWeight = 0.0;
+            } else if (isEmissive && prevBounceWasDiffuse && emissiveCountForMis > 0u) {
                 float3 emitterEdge1 = hit.triangle.v1.xyz - hit.triangle.v0.xyz;
                 float3 emitterEdge2 = hit.triangle.v2.xyz - hit.triangle.v0.xyz;
                 float emitterArea = max(0.5 * length(cross(emitterEdge1, emitterEdge2)), 1e-8);
@@ -1526,7 +1532,62 @@ static float3 pt_trace_path(float3 origin,
         // them. Specular emissive reflections stay with the continuation ray; the diffuse continuation's
         // emission is suppressed above to avoid double counting (lobe-split MIS).
         uint emissiveCount = uniforms.accumulation.w;
-        if (emissiveCount > 0u) {
+        uint risCandidates = uniforms.acceleration.w; // 0 -> single-sample NEE; 0xFFFFFFFF -> BSDF-only (no NEE)
+        bool bsdfOnly = risCandidates == 0xFFFFFFFFu;
+        float3 diffuseBRDF = material.baseColor * (1.0 - material.metallic) * (1.0 / 3.14159265);
+        if (emissiveCount > 0u && risCandidates > 0u && !bsdfOnly) {
+            // ReSTIR DI (RIS): stream `risCandidates` emissive samples and resample one with probability
+            // proportional to its unshadowed contribution (weighted reservoir sampling), then shade the
+            // winner with a single shadow ray. Unbiased — only the variance drops. The diffuse
+            // BSDF->emissive-hit partner is fully suppressed under RIS (NEE takes the whole diffuse term).
+            float wSum = 0.0;
+            float3 selectedIntegrand = float3(0.0); // f(X) = diffuseBRDF * cosSurface * Le (unshadowed)
+            float selectedTarget = 0.0;             // p̂(X) = luminance(f(X))
+            float3 selectedWi = float3(0.0);
+            float selectedDist = 0.0;
+            for (uint c = 0u; c < risCandidates; ++c) {
+                uint cseed = vertexSeed * 9176u + c * 2654435761u + 13u;
+                float pick = preview_hash_unit(cseed * 2246822539u + 31u);
+                uint li = emissiveCount - 1u;
+                for (uint e = 0u; e < emissiveCount; ++e) {
+                    if (pick < emissiveLights[e].v0.w) { li = e; break; }
+                }
+                PathTracerEmissiveLight light = emissiveLights[li];
+                float selectionPdf = max(light.v1.w, 1e-8);
+                float2 bu = preview_hash2(cseed * 2654435789u + 37u);
+                float su = sqrt(bu.x);
+                float b1 = bu.y * su;
+                float3 lightPoint = light.v0.xyz * (1.0 - su) + light.v1.xyz * b1 + light.v2.xyz * (su - b1);
+                float3 toLight = lightPoint - hit.position;
+                float dist2 = max(dot(toLight, toLight), 1e-8);
+                float dist = sqrt(dist2);
+                float3 wi = toLight / dist;
+                float cosSurface = dot(normal, wi);
+                if (cosSurface <= 1e-4) { continue; }
+                float3 lightNormal = normalize(cross(light.v1.xyz - light.v0.xyz, light.v2.xyz - light.v0.xyz));
+                float cosLight = abs(dot(lightNormal, wi));
+                if (cosLight <= 1e-4) { continue; }
+                float area = max(light.emissionAndArea.w, 1e-8);
+                float sourcePdf = selectionPdf * dist2 / (cosLight * area); // q(x), solid angle
+                float3 integrand = diffuseBRDF * cosSurface * light.emissionAndArea.rgb; // f(x)
+                float target = preview_luminance(integrand); // p̂(x)
+                if (target <= 0.0) { continue; }
+                float w = target / max(sourcePdf, 1e-8);
+                wSum += w;
+                if (preview_hash_unit(cseed * 2654435761u + 7u) * wSum < w) { // replace with prob w/wSum
+                    selectedIntegrand = integrand;
+                    selectedTarget = target;
+                    selectedWi = wi;
+                    selectedDist = dist;
+                }
+            }
+            if (wSum > 0.0 && selectedTarget > 0.0 &&
+                scene.visibility(hit.position, normal, selectedWi, selectedDist - 0.002) > 0.5) {
+                // RIS estimate: f(X)/p̂(X) * (wSum / M). f/p̂ keeps the colour, scaled by 1/luminance.
+                float risWeight = (wSum / float(risCandidates)) / selectedTarget;
+                radiance += throughput * selectedIntegrand * risWeight;
+            }
+        } else if (emissiveCount > 0u && risCandidates == 0u) {
             // Power-weighted selection (A2-lite): scan the CDF in v0.w instead of picking uniformly, so
             // brighter/larger emitters are chosen more often.
             float emitterPick = preview_hash_unit(vertexSeed * 2246822539u + 31u);
@@ -1549,7 +1610,6 @@ static float3 pt_trace_path(float3 origin,
             float area = max(light.emissionAndArea.w, 1e-8);
             if (cosSurface > 1e-4 && cosLight > 1e-4 &&
                 scene.visibility(hit.position, normal, wi, dist - 0.002) > 0.5) {
-                float3 diffuseBRDF = material.baseColor * (1.0 - material.metallic) * (1.0 / 3.14159265);
                 // Power-weighted area sampling -> solid-angle pdf: selectionPdf * dist^2 / (cosLight * area).
                 float selectionPdf = max(light.v1.w, 1e-8);
                 float pdfLight = selectionPdf * dist2 / (cosLight * area);

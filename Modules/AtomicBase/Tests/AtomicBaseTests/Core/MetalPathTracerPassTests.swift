@@ -1721,6 +1721,116 @@ final class MetalPathTracerPassTests: XCTestCase {
         return SceneRenderSnapshot.make(scene: scene, camera: camera)
     }
 
+    /// A bright emissive area light hovering over a diffuse floor — the direct lighting RIS improves
+    /// (it resamples the emitter sample point ∝ contribution instead of sampling the area uniformly).
+    @MainActor
+    private func makeEmissiveAreaLightSnapshot() throws -> SceneRenderSnapshot {
+        let scene = Scene(environment: SceneEnvironment(
+            background: .color(Vector3(0, 0, 0), colorEncoding: .linear), ambientLight: .zero))
+        let cameraNode = scene.addCamera(position: Vector3(0, 2.5, 3.5), lookAt: Vector3(0, 0, 0), fov: 50, far: 30)
+        let camera = try XCTUnwrap(cameraNode.getComponent(CameraComponent.self))
+        scene.addMesh(name: "Floor", mesh: Primitives.plane(width: 10, depth: 10),
+                      material: BasicMaterial(color: Vector3(1, 1, 1), colorEncoding: .linear))
+        let emitter = BasicMaterial(color: Vector3(0, 0, 0), colorEncoding: .linear)
+        emitter.surface.emissionColor = Vector3(1, 1, 1)
+        emitter.surface.emissionStrength = 8
+        let emitterMesh = Mesh(vertices: [
+            Vertex(position: Vector3(-0.75, 2, -0.75), color: Vector3(1, 1, 1), uv: Vector2(0, 0)),
+            Vertex(position: Vector3(0.75, 2, -0.75), color: Vector3(1, 1, 1), uv: Vector2(1, 0)),
+            Vertex(position: Vector3(-0.75, 2, 0.75), color: Vector3(1, 1, 1), uv: Vector2(0, 1)),
+            Vertex(position: Vector3(0.75, 2, -0.75), color: Vector3(1, 1, 1), uv: Vector2(1, 0)),
+            Vertex(position: Vector3(0.75, 2, 0.75), color: Vector3(1, 1, 1), uv: Vector2(1, 1)),
+            Vertex(position: Vector3(-0.75, 2, 0.75), color: Vector3(1, 1, 1), uv: Vector2(0, 1))
+        ])
+        scene.addMesh(name: "Emitter", mesh: emitterMesh, material: emitter)
+        return SceneRenderSnapshot.make(scene: scene, camera: camera)
+    }
+
+    @MainActor
+    func testRestirReducesVarianceWithMoreCandidates() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal device unavailable") }
+        let library = try makeAtomicBaseLibrary(device: device)
+        let snapshot = try makeEmissiveAreaLightSnapshot()
+        let width = 24, height = 24
+
+        // Converged RIS reference (RIS is unbiased; its expectation does not depend on candidate count).
+        // We compare RIS-vs-RIS rather than RIS-vs-NEE because the #6 balance-MIS NEE has a separate
+        // emissive-energy bug (it converges ~lower than the textbook full-light-sampling value).
+        let reference = try renderAccumulatedPixels(
+            backend: .compute, snapshot: snapshot, width: width, height: height, samples: 256,
+            device: device, library: library,
+            settings: RendererPathTracerSettings(lightSampling: .restir, restirCandidateCount: 16))
+
+        let err1 = convergenceError(try renderAccumulatedPixels(
+            backend: .compute, snapshot: snapshot, width: width, height: height, samples: 4,
+            device: device, library: library,
+            settings: RendererPathTracerSettings(lightSampling: .restir, restirCandidateCount: 1)), vs: reference)
+        let err16 = convergenceError(try renderAccumulatedPixels(
+            backend: .compute, snapshot: snapshot, width: width, height: height, samples: 4,
+            device: device, library: library,
+            settings: RendererPathTracerSettings(lightSampling: .restir, restirCandidateCount: 16)), vs: reference)
+
+        XCTAssertGreaterThan(err1, 0.0, "fixture must carry direct-lighting noise to measure")
+        XCTAssertLessThan(err16, err1, "more RIS candidates must reduce direct-lighting variance at equal samples")
+    }
+
+    /// A large emitter close above the floor — subtends a big solid angle, so even BSDF sampling (no NEE)
+    /// converges at feasible sample counts, giving an independent energy ground truth.
+    @MainActor
+    private func makeLargeEmitterSnapshot() throws -> SceneRenderSnapshot {
+        let scene = Scene(environment: SceneEnvironment(
+            background: .color(Vector3(0, 0, 0), colorEncoding: .linear), ambientLight: .zero))
+        let cameraNode = scene.addCamera(position: Vector3(2.4, 1.0, 2.4), lookAt: Vector3(0, 0, 0), fov: 55, far: 30)
+        let camera = try XCTUnwrap(cameraNode.getComponent(CameraComponent.self))
+        scene.addMesh(name: "Floor", mesh: Primitives.plane(width: 4, depth: 4),
+                      material: BasicMaterial(color: Vector3(1, 1, 1), colorEncoding: .linear))
+        let emitter = BasicMaterial(color: Vector3(0, 0, 0), colorEncoding: .linear)
+        emitter.surface.emissionColor = Vector3(1, 1, 1)
+        emitter.surface.emissionStrength = 1 // low, so no sample trips the firefly clamp (clean energy compare)
+        let emitterMesh = Mesh(vertices: [
+            Vertex(position: Vector3(-1.5, 1.5, -1.5), color: Vector3(1, 1, 1), uv: Vector2(0, 0)),
+            Vertex(position: Vector3(1.5, 1.5, -1.5), color: Vector3(1, 1, 1), uv: Vector2(1, 0)),
+            Vertex(position: Vector3(-1.5, 1.5, 1.5), color: Vector3(1, 1, 1), uv: Vector2(0, 1)),
+            Vertex(position: Vector3(1.5, 1.5, -1.5), color: Vector3(1, 1, 1), uv: Vector2(1, 0)),
+            Vertex(position: Vector3(1.5, 1.5, 1.5), color: Vector3(1, 1, 1), uv: Vector2(1, 1)),
+            Vertex(position: Vector3(-1.5, 1.5, 1.5), color: Vector3(1, 1, 1), uv: Vector2(0, 1))
+        ])
+        scene.addMesh(name: "Emitter", mesh: emitterMesh, material: emitter)
+        return SceneRenderSnapshot.make(scene: scene, camera: camera)
+    }
+
+    @MainActor
+    func testRestirIsUnbiasedAcrossCandidateCounts() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal device unavailable") }
+        let library = try makeAtomicBaseLibrary(device: device)
+        let snapshot = try makeLargeEmitterSnapshot()
+        let width = 24, height = 24
+
+        func meanLuminance(_ pixels: [SIMD4<Float>]) -> Float {
+            guard !pixels.isEmpty else { return 0 }
+            var sum: Float = 0
+            for p in pixels { sum += p.x * 0.2126 + p.y * 0.7152 + p.z * 0.0722 }
+            return sum / Float(pixels.count)
+        }
+
+        // RIS is unbiased: its expected value does not depend on the candidate count, so the converged
+        // M=1 and M=16 images must agree (only their variance differs). M=1 is algebraically the textbook
+        // full-light-sampling estimator, so this also pins RIS to the correct energy. (We deliberately do
+        // NOT compare against the `.nee` balance-MIS path here — it has a separate emissive-energy bug that
+        // converges ~lower than full light sampling, tracked for a separate fix.)
+        let mean1 = meanLuminance(try renderAccumulatedPixels(
+            backend: .compute, snapshot: snapshot, width: width, height: height, samples: 256,
+            device: device, library: library,
+            settings: RendererPathTracerSettings(lightSampling: .restir, restirCandidateCount: 1)))
+        let mean16 = meanLuminance(try renderAccumulatedPixels(
+            backend: .compute, snapshot: snapshot, width: width, height: height, samples: 256,
+            device: device, library: library,
+            settings: RendererPathTracerSettings(lightSampling: .restir, restirCandidateCount: 16)))
+
+        XCTAssertGreaterThan(mean1, 0.0)
+        XCTAssertEqual(mean16, mean1, accuracy: mean1 * 0.04, "RIS must be unbiased across candidate counts")
+    }
+
     /// Renders `samples` accumulation passes on a single pass instance (the accumulator integrates
     /// across frames with a stable key) and reads back the resolved result.
     @MainActor
