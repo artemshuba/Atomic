@@ -1826,9 +1826,16 @@ final class MetalPathTracerPassTests: XCTestCase {
             backend: .compute, snapshot: snapshot, width: width, height: height, samples: 256,
             device: device, library: library,
             settings: RendererPathTracerSettings(lightSampling: .restir, restirCandidateCount: 16)))
+        // The default NEE (binary lobe-split) must agree on energy too: NEE, RIS, and full light sampling
+        // are the same estimator's expectation. (This guards the #6 emissive-energy regression — an earlier
+        // balance-heuristic MIS here converged ~20% dark.)
+        let neeMean = meanLuminance(try renderAccumulatedPixels(
+            backend: .compute, snapshot: snapshot, width: width, height: height, samples: 256,
+            device: device, library: library, settings: RendererPathTracerSettings(lightSampling: .nee)))
 
         XCTAssertGreaterThan(mean1, 0.0)
         XCTAssertEqual(mean16, mean1, accuracy: mean1 * 0.04, "RIS must be unbiased across candidate counts")
+        XCTAssertEqual(neeMean, mean1, accuracy: mean1 * 0.04, "NEE and RIS must converge to the same energy")
     }
 
     /// Renders `samples` accumulation passes on a single pass instance (the accumulator integrates
