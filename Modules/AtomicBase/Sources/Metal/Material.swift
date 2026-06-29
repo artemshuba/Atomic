@@ -1535,6 +1535,9 @@ public class TextureMaterial: Material {
     /// Precomputed lightmap sampled by the mesh's secondary UV (`Vertex.uv1`) and multiplied into the
     /// albedo. With lighting disabled this gives a baked-lit look (e.g. Quake BSP) without baking the
     /// lightmap into the diffuse atlas. `nil` disables lightmapping.
+    ///
+    /// - Note: Raster-only (the path tracer does not sample it), and set at runtime — the asset/editor
+    ///   serialization pipeline does not yet round-trip the lightmap texture or the second UV set.
     public var lightmapTexture: TextureReference?
     /// Height/displacement map used by shader-only parallax/bump effects.
     public var displacementTexture: TextureReference?
