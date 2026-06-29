@@ -10,14 +10,16 @@ final class ShaderDataTests: XCTestCase {
     }
     
     func testVertexLayout() {
-        // Expected:
+        // Expected (must match makeVertexDescriptor):
         // position: offset 0, size 12
         // color: offset 12, size 12
         // normal: offset 24, size 12
         // uv: offset 36, size 8
-        // stride: 44
-        
-        XCTAssertEqual(MemoryLayout<Vertex>.stride, 44)
+        // uv1: offset 44, size 8   (secondary UV for lightmaps)
+        // stride: 52
+
+        XCTAssertEqual(MemoryLayout<Vertex>.stride, 52)
+        XCTAssertEqual(MemoryLayout<Vertex>.offset(of: \.uv1), 44)
         XCTAssertEqual(MemoryLayout<Vector3>.stride, 12)
         XCTAssertEqual(MemoryLayout<Vector2>.stride, 8)
     }

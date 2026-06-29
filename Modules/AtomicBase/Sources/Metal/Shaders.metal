@@ -22,6 +22,7 @@ vertex VSOut v_main(VSIn in                  [[stage_in]],
     out.color = in.color;
     out.normal = normalize(D.normalMatrix * in.normal);
     out.uv = in.uv;
+    out.uv1 = in.uv1;
     return out;
 }
 

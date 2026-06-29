@@ -514,7 +514,12 @@ enum MetalPipelineFactory {
         descriptor.attributes[3].offset = 36
         descriptor.attributes[3].bufferIndex = 0
 
-        descriptor.layouts[0].stride = 44
+        // Secondary UV (lightmaps).
+        descriptor.attributes[4].format = .float2
+        descriptor.attributes[4].offset = 44
+        descriptor.attributes[4].bufferIndex = 0
+
+        descriptor.layouts[0].stride = 52
         descriptor.layouts[0].stepRate = 1
         descriptor.layouts[0].stepFunction = .perVertex
         return descriptor

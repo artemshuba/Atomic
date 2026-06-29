@@ -15,14 +15,24 @@ public struct Vertex: Sendable {
     public var color: Vector3
     /// Object-space vertex normal.
     public var normal: Vector3
-    /// Texture coordinates.
+    /// Primary texture coordinates (albedo / material maps).
     public var uv: Vector2
-    
+    /// Secondary texture coordinates, used for lightmaps. Defaults to `.zero` for meshes with no
+    /// second UV set.
+    public var uv1: Vector2
+
     /// Creates a mesh vertex.
-    public init(position: Vector3, color: Vector3, normal: Vector3 = Vector3(0, 1, 0), uv: Vector2 = Vector2(0, 0)) {
+    public init(
+        position: Vector3,
+        color: Vector3,
+        normal: Vector3 = Vector3(0, 1, 0),
+        uv: Vector2 = Vector2(0, 0),
+        uv1: Vector2 = Vector2(0, 0)
+    ) {
         self.position = position
         self.color = color
         self.normal = normal
         self.uv = uv
+        self.uv1 = uv1
     }
 }

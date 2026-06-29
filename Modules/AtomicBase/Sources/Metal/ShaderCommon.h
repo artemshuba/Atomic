@@ -63,6 +63,7 @@ struct VSIn {
     float3 color    [[attribute(1)]];
     float3 normal   [[attribute(2)]];
     float2 uv       [[attribute(3)]];
+    float2 uv1      [[attribute(4)]];
 };
 
 struct VSOut {
@@ -71,6 +72,7 @@ struct VSOut {
     float3 color;
     float3 normal;
     float2 uv;
+    float2 uv1;
 };
 
 struct MaterialUniforms {

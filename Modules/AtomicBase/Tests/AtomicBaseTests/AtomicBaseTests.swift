@@ -3,7 +3,8 @@ import XCTest
 
 final class AtomicBaseTests: XCTestCase {
     func testVertexStride() {
-        XCTAssertEqual(MemoryLayout<Vertex>.stride, 44, "Vertex stride must be 44 bytes")
+        // position(12) + color(12) + normal(12) + uv(8) + uv1(8) = 52.
+        XCTAssertEqual(MemoryLayout<Vertex>.stride, 52, "Vertex stride must be 52 bytes")
     }
     
     func testPrimitivesCube() {
