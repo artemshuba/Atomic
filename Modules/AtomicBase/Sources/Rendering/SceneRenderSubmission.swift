@@ -256,8 +256,8 @@ public final class SceneRenderCollector {
     /// to the graph walk (it reuses `collectMesh`/`collectLight` over the same nodes in the same
     /// order); only `visitedNodeCount` differs. Default off.
     public var useSpatialIndex = false
-    /// When false, skip building `sceneItems` (the full pre-cull scene set). Only the realistic-preview
-    /// / ray-tracing snapshot consumes `sceneItems`; the realtime raster path draws from `renderItems`,
+    /// When false, skip building `sceneItems` (the full pre-cull scene set). Only the path-tracer
+    /// snapshot consumes `sceneItems`; the realtime raster path draws from `renderItems`,
     /// so building ~all meshes into `sceneItems` every realtime frame is pure ARC/alloc waste. Default
     /// true to preserve behavior; the renderer sets it false for the realtime raster path.
     public var collectsSceneItems = true

@@ -885,7 +885,7 @@ public final class MetalRenderer: @MainActor Renderer {
         let cameraPosition = cameraNode.worldPosition
         sceneRenderCollector.cullsLightsOutsideFrustum = cullsLightsOutsideFrustum
         sceneRenderCollector.useSpatialIndex = useSpatialIndex
-        // Only the realistic-preview path consumes `sceneItems`; the realtime raster path draws from
+        // Only the path-tracer path consumes `sceneItems`; the realtime raster path draws from
         // `renderItems`, so skip building the full pre-cull set otherwise (big per-frame ARC saving).
         sceneRenderCollector.collectsSceneItems = renderMode == .pathTracer
         let submission = sceneRenderCollector.collect(scene: scene, camera: camera)
@@ -896,7 +896,7 @@ public final class MetalRenderer: @MainActor Renderer {
         frameStats.lightCount = submission.lights.count
 
         if renderMode == .pathTracer {
-            renderFirstHitPreview(submission: submission, camera: camera, stats: &frameStats)
+            renderPathTracerPreview(submission: submission, camera: camera, stats: &frameStats)
             return
         }
 
@@ -1922,7 +1922,7 @@ public final class MetalRenderer: @MainActor Renderer {
         }
     }
 
-    private func renderFirstHitPreview(
+    private func renderPathTracerPreview(
         submission: SceneRenderSubmission,
         camera: CameraComponent,
         stats: inout RendererStats
@@ -1965,9 +1965,9 @@ public final class MetalRenderer: @MainActor Renderer {
             commandBuffer: cmd,
             stats: &stats
         )
-        let gpuPreviewFrame: MetalPathTracerFrame?
-        if backend == .hardware, let metalRTAccelerationFrame {
-            gpuPreviewFrame = pathTracerCoordinator.renderMetalRTFrame(
+        var gpuPreviewFrame: MetalPathTracerFrame?
+        if let metalRTAccelerationFrame {
+            let metalRTFrame = pathTracerCoordinator.renderMetalRTFrame(
                 snapshot: snapshot,
                 requestedWidth: requestedWidth,
                 requestedHeight: requestedHeight,
@@ -1979,11 +1979,14 @@ public final class MetalRenderer: @MainActor Renderer {
                 accelerationFrame: metalRTAccelerationFrame,
                 stats: &stats
             )
-            if gpuPreviewFrame != nil {
+            if metalRTFrame != nil {
                 stats.pathTracerResolvedBackend = .hardware
             }
-        } else if pathTracerCoordinator.shouldUseGPU(for: backend) {
-            gpuPreviewFrame = pathTracerCoordinator.renderGPUFrame(
+            gpuPreviewFrame = metalRTFrame
+        }
+
+        if gpuPreviewFrame == nil, pathTracerCoordinator.shouldUseComputeFallback(for: backend) {
+            let computeFrame = pathTracerCoordinator.renderGPUFrame(
                 snapshot: snapshot,
                 requestedWidth: requestedWidth,
                 requestedHeight: requestedHeight,
@@ -1994,11 +1997,10 @@ public final class MetalRenderer: @MainActor Renderer {
                 resourceCache: resourceCache,
                 stats: &stats
             )
-            if gpuPreviewFrame != nil {
+            if computeFrame != nil {
                 stats.pathTracerResolvedBackend = .compute
             }
-        } else {
-            gpuPreviewFrame = nil
+            gpuPreviewFrame = computeFrame
         }
 
         var sourceTexture: MTLTexture?
@@ -2441,7 +2443,7 @@ public final class MetalRenderer: @MainActor Renderer {
             volumetric: volumetric
         )
         if let library = try? loadCoreResourcesIfNeeded(),
-           let gpuImage = MetalRealisticStillImageRenderer(device: device, queue: queue).renderImage(
+           let gpuImage = MetalPathTracerStillImageRenderer(device: device, queue: queue).renderImage(
                snapshot: snapshot,
                backend: pathTracerBackend,
                targetWidth: targetWidth,

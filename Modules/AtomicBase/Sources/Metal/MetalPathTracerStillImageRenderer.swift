@@ -2,7 +2,7 @@ import Foundation
 import Metal
 
 @MainActor
-final class MetalRealisticStillImageRenderer {
+final class MetalPathTracerStillImageRenderer {
     private let device: MTLDevice
     private let queue: MTLCommandQueue
 
@@ -23,10 +23,6 @@ final class MetalRealisticStillImageRenderer {
         library: MTLLibrary,
         resourceCache: MetalResourceCache
     ) -> RenderedImage? {
-        guard backend == .compute || backend == .hardware else {
-            return nil
-        }
-
         let factor = max(1, min(supersampleFactor, 4))
         let renderWidth = max(1, targetWidth) * factor
         let renderHeight = max(1, targetHeight) * factor
@@ -48,10 +44,8 @@ final class MetalRealisticStillImageRenderer {
         }
 
         var stats = RendererStats()
-        let frame: MetalPathTracerFrame?
-        switch backend {
-        case .compute:
-            frame = pass.render(
+        func renderComputeFrame() -> MetalPathTracerFrame? {
+            pass.render(
                 snapshot: snapshot,
                 requestedWidth: renderWidth,
                 requestedHeight: renderHeight,
@@ -62,12 +56,15 @@ final class MetalRealisticStillImageRenderer {
                 resourceCache: resourceCache,
                 stats: &stats
             )
-        case .hardware:
+        }
+
+        func renderHardwareFrame() -> MetalPathTracerFrame? {
             let builder = MetalRTAccelerationStructureBuilder(device: device)
+            guard builder.isSupported else { return nil }
             guard let accelerationFrame = builder.makeFrame(snapshot: snapshot, commandBuffer: commandBuffer) else {
                 return nil
             }
-            frame = pass.renderMetalRT(
+            return pass.renderMetalRT(
                 snapshot: snapshot,
                 requestedWidth: renderWidth,
                 requestedHeight: renderHeight,
@@ -79,8 +76,16 @@ final class MetalRealisticStillImageRenderer {
                 accelerationFrame: accelerationFrame,
                 stats: &stats
             )
+        }
+
+        let frame: MetalPathTracerFrame?
+        switch backend {
         case .automatic:
-            frame = nil
+            frame = renderHardwareFrame() ?? renderComputeFrame()
+        case .compute:
+            frame = renderComputeFrame()
+        case .hardware:
+            frame = renderHardwareFrame() ?? renderComputeFrame()
         }
 
         guard let frame,

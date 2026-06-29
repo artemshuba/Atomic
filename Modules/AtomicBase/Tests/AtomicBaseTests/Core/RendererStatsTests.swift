@@ -167,7 +167,7 @@ final class RendererStatsTests: XCTestCase {
     }
 
     func testMetalFXUpscaledPresetEnablesSpatialUpscaling() {
-        // The "MetalFX Upscaled" preset is the one tier that turns the realistic-preview upscaler on,
+        // The "MetalFX Upscaled" preset is the one tier that turns the path-tracer upscaler on,
         // so picking it in the UI engages MetalFX spatial. The other tiers stay at native.
         XCTAssertEqual(RendererQualityPreset.upscaled.settings.pathTracerSettings.upscalerMode, .spatial)
         XCTAssertEqual(RendererQualityPreset.performance.settings.pathTracerSettings.upscalerMode, .native)
@@ -275,7 +275,7 @@ final class RendererStatsTests: XCTestCase {
 
     func testRendererQualityPresetsOrderTiersByIncreasingQuality() {
         // The contract is the *ordering* between tiers, not the exact tuning constants (which are
-        // free to change). Higher tiers must sharpen shadows and give the realistic preview more
+        // free to change). Higher tiers must sharpen shadows and give the path-tracer preview more
         // texture budget while leaning less on denoise.
         let performance = RendererQualityPreset.performance.settings
         let balanced = RendererQualityPreset.balanced.settings
@@ -461,12 +461,12 @@ final class RendererStatsTests: XCTestCase {
             .appendingPathComponent("Sources/Metal/MetalRenderer.swift")
         let source = try String(contentsOf: sourceURL, encoding: .utf8)
 
-        guard let methodStart = source.range(of: "private func renderFirstHitPreview("),
+        guard let methodStart = source.range(of: "private func renderPathTracerPreview("),
               let methodEnd = source.range(
                 of: "public func renderImage",
                 range: methodStart.upperBound..<source.endIndex
               ) else {
-            XCTFail("MetalRenderer realistic-preview live path must stay visible to the source guard")
+            XCTFail("MetalRenderer path-tracer live path must stay visible to the source guard")
             return
         }
 
@@ -640,7 +640,7 @@ final class RendererStatsTests: XCTestCase {
             of: "private func encodeEditorChrome(\n        snapshot: RenderFrameSnapshot,"
         ),
               let previewStart = source.range(
-                of: "private func renderFirstHitPreview(",
+                of: "private func renderPathTracerPreview(",
                 range: chromeStart.upperBound..<source.endIndex
               ) else {
             XCTFail("MetalRenderer editor chrome helper must keep its snapshot-taking helper visible to this guard")

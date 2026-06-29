@@ -1,10 +1,10 @@
 #include "ShaderCommon.h"
 using namespace raytracing;
 
-// Portable GPU realistic-preview path. It traces a CPU-built linear BVH in Metal compute,
+// Portable GPU path-tracer path. It traces a CPU-built linear BVH in Metal compute,
 // accumulates jittered samples in an HDR ping-pong buffer, and resolves through a small
 // normal/depth-aware denoise filter. The goal is progressive still-preview quality on every
-// Apple GPU, not hardware-RT-specific performance.
+// Apple GPU, with Metal RT available as a backend-specific acceleration path.
 
 constant uint previewToneMappingReinhard = 1;
 constant uint previewToneMappingACESApproximation = 2;

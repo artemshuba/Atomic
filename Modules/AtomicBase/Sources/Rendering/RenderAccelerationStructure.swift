@@ -169,9 +169,8 @@ public struct RenderAccelerationStructure: Sendable, Equatable {
     /// Builds the BVH from a scene snapshot.
     ///
     /// - Performance: This walks every triangle in the snapshot and builds the tree (roughly
-    ///   O(n log n)). Build it once and reuse the structure across many rays/frames — pass it to
-    ///   ``intersect(_:tMin:tMax:scratch:)`` and the `FirstHitPreviewRenderer` overloads that take a
-    ///   prebuilt structure. Rebuild only when the geometry changes.
+    ///   O(n log n)). Build it once and reuse the structure across many rays/frames — pass caller-owned
+    ///   scratch storage to ``intersect(_:tMin:tMax:scratch:)`` and rebuild only when the geometry changes.
     public init(snapshot: SceneRenderSnapshot, leafTriangleLimit: Int = 4) {
         var builder = RenderAccelerationStructureBuilder(leafTriangleLimit: leafTriangleLimit)
         self = builder.build(snapshot: snapshot)

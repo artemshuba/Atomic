@@ -4,13 +4,33 @@ import XCTest
 
 @MainActor
 final class MetalPathTracerCoordinatorTests: XCTestCase {
-    func testBackendPolicyRoutesComputeAndAutomaticToGPUSoftwareBVH() {
-        // The portable compute path (and the automatic default) use the renderer-owned software BVH;
-        // .hardware drives the Metal RT acceleration-structure path instead, so it is not the GPU
-        // software-BVH backend here. (The legacy CPU backend has been removed.)
-        XCTAssertTrue(MetalPathTracerCoordinator.shouldUseGPUBackend(.automatic))
-        XCTAssertTrue(MetalPathTracerCoordinator.shouldUseGPUBackend(.compute))
-        XCTAssertFalse(MetalPathTracerCoordinator.shouldUseGPUBackend(.hardware))
+    func testBackendPolicyAttemptsMetalRTOnlyWhenRequestedAndSupported() {
+        XCTAssertTrue(MetalPathTracerCoordinator.shouldAttemptMetalRTBackend(
+            .automatic,
+            deviceSupportsRaytracing: true
+        ))
+        XCTAssertFalse(MetalPathTracerCoordinator.shouldAttemptMetalRTBackend(
+            .automatic,
+            deviceSupportsRaytracing: false
+        ))
+        XCTAssertFalse(MetalPathTracerCoordinator.shouldAttemptMetalRTBackend(
+            .compute,
+            deviceSupportsRaytracing: true
+        ))
+        XCTAssertTrue(MetalPathTracerCoordinator.shouldAttemptMetalRTBackend(
+            .hardware,
+            deviceSupportsRaytracing: true
+        ))
+        XCTAssertFalse(MetalPathTracerCoordinator.shouldAttemptMetalRTBackend(
+            .hardware,
+            deviceSupportsRaytracing: false
+        ))
+    }
+
+    func testBackendPolicyKeepsComputeFallbackForEveryBackend() {
+        XCTAssertTrue(MetalPathTracerCoordinator.shouldUseComputeFallbackBackend(.automatic))
+        XCTAssertTrue(MetalPathTracerCoordinator.shouldUseComputeFallbackBackend(.compute))
+        XCTAssertTrue(MetalPathTracerCoordinator.shouldUseComputeFallbackBackend(.hardware))
     }
 
     func testMaximumDimensionIsForwardedAndClamped() throws {

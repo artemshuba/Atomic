@@ -151,6 +151,7 @@ struct AtomicEditorProjectStoreTests {
         try Data(Self.materialX.utf8).write(to: materialURL)
         try Data("base".utf8).write(to: textureDirectoryURL.appendingPathComponent("Wood_BaseColor.png"))
         try Data("normal".utf8).write(to: textureDirectoryURL.appendingPathComponent("Wood_Normal.png"))
+        try Data("emission".utf8).write(to: textureDirectoryURL.appendingPathComponent("Wood_Emission.png"))
         try Data("height".utf8).write(to: textureDirectoryURL.appendingPathComponent("Wood_Height.png"))
 
         let imports = try store.importAssets(from: [materialURL], into: project, at: packageURL)
@@ -161,6 +162,7 @@ struct AtomicEditorProjectStoreTests {
         #expect(Set(index.assets.map(\.relativePath)) == Set([
             "Materials/Wood.amaterial",
             "Materials/textures/Wood_BaseColor.png",
+            "Materials/textures/Wood_Emission.png",
             "Materials/textures/Wood_Height.png",
             "Materials/textures/Wood_Normal.png"
         ]))
@@ -169,6 +171,7 @@ struct AtomicEditorProjectStoreTests {
         #expect(document.type == "textured")
         #expect(document.diffuseTexture == "textures/Wood_BaseColor.png")
         #expect(document.normalTexture == "textures/Wood_Normal.png")
+        #expect(document.emissionTexture == "textures/Wood_Emission.png")
         #expect(document.displacementTexture == "textures/Wood_Height.png")
         #expect(document.roughness == 0.35)
         #expect(document.clearcoat == 0.6)
@@ -180,11 +183,15 @@ struct AtomicEditorProjectStoreTests {
         let importedNormal = try Data(
             contentsOf: packageURL.appendingPathComponent("Assets/Materials/textures/Wood_Normal.png")
         )
+        let importedEmission = try Data(
+            contentsOf: packageURL.appendingPathComponent("Assets/Materials/textures/Wood_Emission.png")
+        )
         let importedHeight = try Data(
             contentsOf: packageURL.appendingPathComponent("Assets/Materials/textures/Wood_Height.png")
         )
         #expect(String(decoding: importedBaseColor, as: UTF8.self) == "base")
         #expect(String(decoding: importedNormal, as: UTF8.self) == "normal")
+        #expect(String(decoding: importedEmission, as: UTF8.self) == "emission")
         #expect(String(decoding: importedHeight, as: UTF8.self) == "height")
     }
 
@@ -482,11 +489,16 @@ struct AtomicEditorProjectStoreTests {
           <input name="file" type="filename" value="textures/Wood_Height.png" colorspace="linear_texture"/>
         </tiledimage>
         <output name="Height_Map_out" type="float" nodename="Height_Map"/>
+        <tiledimage name="Emission_Map" type="color3">
+          <input name="file" type="filename" value="textures/Wood_Emission.png" colorspace="linear_texture"/>
+        </tiledimage>
+        <output name="Emission_Map_out" type="color3" nodename="Emission_Map"/>
       </nodegraph>
       <standard_surface name="Wood" type="surfaceshader">
         <input name="base_color" type="color3" nodegraph="Wood_NG" output="BaseColor_Map_out"/>
         <input name="specular_roughness" type="float" value="0.35"/>
         <input name="coat" type="float" value="0.6"/>
+        <input name="emission_color" type="color3" nodegraph="Wood_NG" output="Emission_Map_out"/>
         <input name="normal" type="vector3" nodegraph="Wood_NG" output="Normalmap_out"/>
         <input name="displacement" type="float" nodegraph="Wood_NG" output="Height_Map_out"/>
       </standard_surface>

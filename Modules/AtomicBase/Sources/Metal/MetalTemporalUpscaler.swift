@@ -122,7 +122,7 @@ final class MetalTemporalUpscaler {
 
         // MetalFX temporal supports at most 3x upscale per dimension (the runtime asserts beyond that).
         // Clamp the scaler's output to 3x the input; the presentation pass already scales an arbitrary
-        // source to the drawable, so it covers any remaining ratio (the realistic preview commonly renders
+        // source to the drawable, so it covers any remaining ratio (the path-tracer preview commonly renders
         // well below 1/3 of a Retina drawable).
         let scaledOutputWidth = min(outputWidth, colorTexture.width * 3)
         let scaledOutputHeight = min(outputHeight, colorTexture.height * 3)

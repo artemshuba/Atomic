@@ -415,15 +415,15 @@ public enum RendererMode: String, Codable, CaseIterable, Sendable, Equatable {
 /// separate from the public render mode so experimental backends can be added/removed without
 /// changing the product-level mode contract.
 public enum RayTracingBackend: String, Codable, CaseIterable, Sendable, Equatable {
-    /// Prefer the fastest available backend on the current device.
+    /// Prefer Metal RT on ray-tracing-capable devices and fall back to the portable compute path otherwise.
     case automatic = "auto"
     /// Portable Metal compute path backed by renderer-owned GPU buffers.
     case compute
-    /// Experimental backend built on Metal acceleration structures.
+    /// Experimental backend built on Metal acceleration structures; falls back to compute when unavailable.
     case hardware
 }
 
-/// Presentation scaler requested for realistic-preview output.
+/// Presentation scaler requested for path-tracer output.
 ///
 /// `.native` keeps the current fullscreen presentation path. `.spatial` asks the Metal backend
 /// to spatially upscale the low-resolution progressive/RT texture when the current runtime
@@ -439,7 +439,7 @@ public enum RendererUpscalerMode: String, Codable, CaseIterable, Sendable, Equat
     case temporal
 }
 
-/// Progressive-sampling budget for the realistic (path-traced) preview — the "real-time vs production"
+/// Progressive-sampling budget for the path-tracer preview — the "real-time vs production"
 /// switch. The live preview accumulates one sample per frame; this mode decides how many samples it
 /// gathers before it stops driving frames and lets the GPU idle on the converged image.
 public enum RendererSamplingBudget: Equatable, Sendable {
@@ -517,7 +517,7 @@ public enum RendererLightSampling: String, Codable, CaseIterable, Sendable, Equa
     case bsdfOnly
 }
 
-/// Quality knobs for the realistic (path-traced) preview path. Values are clamped on init.
+/// Quality knobs for the path-tracer preview path. Values are clamped on init.
 public struct RendererPathTracerSettings: Equatable, Sendable {
     /// Maximum number of material texture bindings accepted by the preview atlas.
     public static let maximumMaterialTextureBindings = 4096
@@ -529,9 +529,9 @@ public struct RendererPathTracerSettings: Equatable, Sendable {
     public var maxBounces: Int
     /// Blend amount for the normal/depth-aware resolve filter. `0` disables it, `1` keeps full filtering.
     public var denoiseStrength: Float
-    /// Upper bound for material textures packed into the realistic-preview atlas.
+    /// Upper bound for material textures packed into the path-tracer atlas.
     public var materialTextureBindingLimit: Int
-    /// Presentation upscaler for the realistic-preview result.
+    /// Presentation upscaler for the path-tracer result.
     public var upscalerMode: RendererUpscalerMode
     /// Progressive-sampling budget — the real-time vs production switch (see ``RendererSamplingBudget``).
     /// Default `.convergeTo(samples: 256)` matches the renderer's historical fixed convergence target,
@@ -564,7 +564,7 @@ public struct RendererPathTracerSettings: Equatable, Sendable {
     /// Upper bound for `restirCandidateCount`.
     public static let maximumRestirCandidateCount = 32
 
-    /// Creates sanitized realistic-preview quality settings.
+    /// Creates sanitized path-tracer quality settings.
     public init(
         maxBounces: Int = 4,
         denoiseStrength: Float = 1,
@@ -652,7 +652,7 @@ public struct RendererPathTracerSettings: Equatable, Sendable {
 public struct RendererQualitySettings: Equatable, Sendable {
     /// Shadow settings supplied by the preset.
     public var shadowSettings: RendererShadowSettings
-    /// Realistic-preview/path-tracer settings supplied by the preset.
+    /// Path-tracer settings supplied by the preset.
     public var pathTracerSettings: RendererPathTracerSettings
 
     /// Creates a sanitized quality settings bundle.
@@ -665,12 +665,12 @@ public struct RendererQualitySettings: Equatable, Sendable {
     }
 }
 
-/// Named quality tiers that map to concrete ``RendererQualitySettings`` (shadows + preview).
+/// Named quality tiers that map to concrete ``RendererQualitySettings`` (shadows + path tracer).
 public enum RendererQualityPreset: String, CaseIterable, Sendable, Equatable {
     case performance
     case balanced
     case quality
-    /// Performance-tier shadows/budget plus MetalFX spatial upscaling of the realistic preview
+    /// Performance-tier shadows/budget plus MetalFX spatial upscaling of the path-tracer preview
     /// (`upscalerMode = .spatial`): the path tracer renders below native and MetalFX upscales to the
     /// drawable. An orthogonal "render low, upscale" mode, not a higher quality tier.
     case upscaled
@@ -1036,12 +1036,12 @@ public struct RenderConfiguration {
     public var colorPixelFormat: MTLPixelFormat
     /// Initial renderer mode.
     public var renderMode: RendererMode
-    /// Initial backend preference for path-traced/realistic preview output.
+    /// Initial backend preference for path-tracer output.
     public var pathTracerBackend: RayTracingBackend
-    /// Longest-side cap for the interactive realistic preview. Hosts can raise it
+    /// Longest-side cap for the interactive path-tracer preview. Hosts can raise it
     /// for sharper inspection without changing the final render contract.
     public var pathTracerMaximumDimension: Int
-    /// Initial realistic-preview/path-tracer quality settings.
+    /// Initial path-tracer quality settings.
     public var pathTracerSettings: RendererPathTracerSettings
     /// Initial debug view mode.
     public var debugViewMode: RendererDebugViewMode
@@ -1146,22 +1146,22 @@ public struct RendererTransientMemoryStats: Equatable, Sendable {
     public var shadowByteCount: Int
     /// Selection mask/outline intermediate targets retained for reuse across frames.
     public var selectionByteCount: Int
-    /// GPU realistic-preview output textures.
+    /// GPU path-tracer output textures.
     public var pathTracerOutputTextureByteCount: Int
-    /// GPU realistic-preview depth/normal/albedo attribute texture.
+    /// GPU path-tracer depth/normal/albedo attribute texture.
     public var pathTracerAttributeTextureByteCount: Int
-    /// GPU realistic-preview HDR accumulation ping-pong textures.
+    /// GPU path-tracer HDR accumulation ping-pong textures.
     public var pathTracerAccumulationTextureByteCount: Int
-    /// GPU realistic-preview linear BVH triangle/node buffers.
+    /// GPU path-tracer linear BVH triangle/node buffers.
     public var pathTracerAccelerationBufferByteCount: Int
     /// Metal RT acceleration structures and their retained build buffers.
     public var pathTracerMetalRTAccelerationStructureByteCount: Int
-    /// GPU realistic-preview light-list buffer.
+    /// GPU path-tracer light-list buffer.
     public var pathTracerLightBufferByteCount: Int
     /// Fallback material texture used when a sampled material map is unavailable.
     public var pathTracerFallbackTextureByteCount: Int
 
-    /// Total memory owned by the GPU realistic-preview pass.
+    /// Total memory owned by the GPU path-tracer pass.
     public var pathTracerByteCount: Int {
         pathTracerOutputTextureByteCount
             + pathTracerAttributeTextureByteCount
@@ -1204,7 +1204,7 @@ public struct RendererTransientMemoryStats: Equatable, Sendable {
 }
 
 /// Per-frame renderer diagnostics: timing (CPU/GPU), scene/draw counts, cache hit/miss/memory, and
-/// realistic-preview state. Some memory fields are only populated when `collectsDetailedStats` is on.
+/// path-tracer state. Some memory fields are only populated when `collectsDetailedStats` is on.
 public struct RendererStats: Equatable, Sendable {
     /// Monotonic renderer frame index.
     public var frameIndex: UInt64
@@ -1294,16 +1294,16 @@ public struct RendererStats: Equatable, Sendable {
     public var transientRenderMemory: RendererTransientMemoryStats
     /// Total transient render memory for compatibility with older diagnostics UIs.
     public var transientRenderMemoryByteCount: Int
-    /// Actual backend that produced the current realistic-preview frame.
-    /// `.automatic` means no concrete preview backend produced a frame this tick.
+    /// Actual backend that produced the current path-tracer frame.
+    /// `.automatic` means no concrete path-tracer backend produced a frame this tick.
     public var pathTracerResolvedBackend: RayTracingBackend
-    /// Width of the internal realistic-preview render target.
+    /// Width of the internal path-tracer render target.
     public var pathTracerWidth: Int
-    /// Height of the internal realistic-preview render target.
+    /// Height of the internal path-tracer render target.
     public var pathTracerHeight: Int
-    /// Accumulated realistic-preview sample count.
+    /// Accumulated path-tracer sample count.
     public var pathTracerSampleCount: Int
-    /// Upscaler requested by the host for realistic-preview presentation.
+    /// Upscaler requested by the host for path-tracer presentation.
     public var pathTracerRequestedUpscaler: RendererUpscalerMode
     /// Upscaler that was actually applied this frame; `.native` means no upscaling pass ran.
     public var pathTracerAppliedUpscaler: RendererUpscalerMode
@@ -1311,13 +1311,13 @@ public struct RendererStats: Equatable, Sendable {
     public var pathTracerPresentationWidth: Int
     /// Height presented to the drawable after optional upscaling.
     public var pathTracerPresentationHeight: Int
-    /// CPU time spent preparing realistic-preview acceleration data for this frame.
+    /// CPU time spent preparing path-tracer acceleration data for this frame.
     public var pathTracerAccelerationBuildTimeSeconds: Double
     /// True when the acceleration data came from the cached geometry key instead of a rebuild.
     public var pathTracerAccelerationDidReuse: Bool
-    /// Primitive count represented by the realistic-preview acceleration data.
+    /// Primitive count represented by the path-tracer acceleration data.
     public var pathTracerAccelerationPrimitiveCount: Int
-    /// Instance/geometry count represented by the realistic-preview acceleration data.
+    /// Instance/geometry count represented by the path-tracer acceleration data.
     public var pathTracerAccelerationInstanceCount: Int
     /// Number of lights submitted to the renderer this frame.
     public var lightCount: Int
@@ -1501,11 +1501,11 @@ public protocol Renderer: AnyObject {
     var isWireframeModeEnabled: Bool { get set }
     /// Current high-level renderer mode.
     var renderMode: RendererMode { get set }
-    /// Backend preference for path-traced/realistic preview output.
+    /// Backend preference for path-tracer output.
     var pathTracerBackend: RayTracingBackend { get set }
-    /// Longest-side cap for interactive path-traced/realistic preview output.
+    /// Longest-side cap for interactive path-tracer output.
     var pathTracerMaximumDimension: Int { get set }
-    /// Quality settings for path-traced/realistic preview output.
+    /// Quality settings for path-tracer output.
     var pathTracerSettings: RendererPathTracerSettings { get set }
     /// Current debug visualization mode.
     var debugViewMode: RendererDebugViewMode { get set }
@@ -1544,7 +1544,7 @@ public protocol Renderer: AnyObject {
     /// picked up by another frame, even in on-demand hosts.
     var hasPendingRenderResources: Bool { get }
     /// `true` while the renderer still wants additional frames even though scene inputs are
-    /// unchanged — e.g. a progressive realistic-preview/path-traced image still accumulating
+    /// unchanged — e.g. a progressive path-traced image still accumulating
     /// samples toward convergence, or denoise/upscale that needs more passes.
     ///
     /// On-demand hosts should keep rendering while this is `true` and stop once it returns `false`
@@ -1707,13 +1707,13 @@ public extension Renderer {
         set {}
     }
 
-    /// Default realistic-preview size cap for simple/stub renderers.
+    /// Default path-tracer size cap for simple/stub renderers.
     var pathTracerMaximumDimension: Int {
         get { 720 }
         set {}
     }
 
-    /// Default realistic-preview settings for simple/stub renderers.
+    /// Default path-tracer settings for simple/stub renderers.
     var pathTracerSettings: RendererPathTracerSettings {
         get { RendererPathTracerSettings() }
         set {}
@@ -1851,7 +1851,7 @@ public extension Renderer {
         render(scene: scene)
     }
 
-    /// Applies a quality preset in full: both ``RendererShadowSettings`` and the realistic-preview
+    /// Applies a quality preset in full: both ``RendererShadowSettings`` and the path-tracer
     /// settings. This is the backend-neutral convenience for hosts that want one-call preset setup.
     func applyQualityPreset(_ preset: RendererQualityPreset) {
         let settings = preset.settings

@@ -119,7 +119,7 @@ struct ShaderMaterialParameters {
 
 // --- Cross-file functions (defined in one .metal, resolved at metallib link time) ---
 
-// Defined in Shaders.metal (forward pass); reused by the IBL prefilter and realistic preview.
+// Defined in Shaders.metal (forward pass); reused by the IBL prefilter and path tracer.
 float distribution_ggx(float NdotH, float roughness);
 float geometry_smith(float NdotV, float NdotL, float roughness);
 float3 fresnel_schlick(float cosTheta, float3 F0);

@@ -342,14 +342,14 @@ final class MetalPathTracerPassTests: XCTestCase {
     }
 
     @MainActor
-    func testGPURealisticStillImageRendererProducesRGBA8Image() throws {
+    func testGPUPathTracerStillImageRendererProducesRGBA8Image() throws {
         guard let device = MTLCreateSystemDefaultDevice() else {
             throw XCTSkip("Metal device unavailable")
         }
         let queue = try XCTUnwrap(device.makeCommandQueue())
         let library = try makeAtomicBaseLibrary(device: device)
         let snapshot = try makePreviewParitySnapshot()
-        let renderer = MetalRealisticStillImageRenderer(device: device, queue: queue)
+        let renderer = MetalPathTracerStillImageRenderer(device: device, queue: queue)
         let image = try XCTUnwrap(renderer.renderImage(
             snapshot: snapshot,
             backend: .compute,
@@ -372,7 +372,7 @@ final class MetalPathTracerPassTests: XCTestCase {
     }
 
     @MainActor
-    func testGPURealisticStillImageRendererUsesMaterialTextureAtlas() throws {
+    func testGPUPathTracerStillImageRendererUsesMaterialTextureAtlas() throws {
         guard let device = MTLCreateSystemDefaultDevice() else {
             throw XCTSkip("Metal device unavailable")
         }
@@ -396,7 +396,7 @@ final class MetalPathTracerPassTests: XCTestCase {
         let snapshot = try makeUnlitTexturedSnapshot(
             textureReference: TextureReference.file(textureURL, colorEncoding: .linear)
         )
-        let renderer = MetalRealisticStillImageRenderer(device: device, queue: queue)
+        let renderer = MetalPathTracerStillImageRenderer(device: device, queue: queue)
         let image = try XCTUnwrap(renderer.renderImage(
             snapshot: snapshot,
             backend: .compute,
@@ -523,8 +523,8 @@ final class MetalPathTracerPassTests: XCTestCase {
             library: library
         )
 
-        // The red background refracts through the glass plane on the GPU path, matching the
-        // CPU reference (FirstHitPreviewGlassSubsurfaceTests): the center pixel reads red-dominant.
+        // The red background refracts through the glass plane on the GPU path; the center pixel reads
+        // red-dominant.
         let center = pixels[8 + 8 * 16]
         XCTAssertGreaterThan(center.x, center.y + 0.3)
         XCTAssertGreaterThan(center.x, center.z + 0.3)
@@ -1463,7 +1463,7 @@ final class MetalPathTracerPassTests: XCTestCase {
         let library = try makeAtomicBaseLibrary(device: device)
         let queue = try XCTUnwrap(device.makeCommandQueue())
         let resourceCache = MetalResourceCache(device: device)
-        let width = 720, height = 536 // match the live realistic-preview render size (the app's failing case)
+        let width = 720, height = 536 // match the live path-tracer render size (the app's failing case)
         // A camera that translates each frame so the motion-vector AOV is non-zero — the failing kernel is
         // `flow_splat`, which only exercises the real-motion path (a static snapshot never triggered it).
         func movingSnapshot(cameraX: Float) throws -> SceneRenderSnapshot {

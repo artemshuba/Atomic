@@ -57,8 +57,12 @@ final class MetalPathTracerCoordinator {
         metalRTBuilder.reset()
     }
 
-    func shouldUseGPU(for backend: RayTracingBackend) -> Bool {
-        Self.shouldUseGPUBackend(backend)
+    func shouldAttemptMetalRT(for backend: RayTracingBackend) -> Bool {
+        Self.shouldAttemptMetalRTBackend(backend, deviceSupportsRaytracing: metalRTBuilder.isSupported)
+    }
+
+    func shouldUseComputeFallback(for backend: RayTracingBackend) -> Bool {
+        Self.shouldUseComputeFallbackBackend(backend)
     }
 
     func renderGPUFrame(
@@ -118,7 +122,7 @@ final class MetalPathTracerCoordinator {
         commandBuffer: MTLCommandBuffer,
         stats: inout RendererStats
     ) -> MetalRTAccelerationStructureFrame? {
-        guard backend == .hardware else { return nil }
+        guard shouldAttemptMetalRT(for: backend) else { return nil }
         let result = metalRTBuilder.makeFrameResult(snapshot: snapshot, commandBuffer: commandBuffer)
         stats.pathTracerAccelerationBuildTimeSeconds = result.buildTimeSeconds
         stats.pathTracerAccelerationDidReuse = result.didReuseCachedFrame
@@ -129,12 +133,23 @@ final class MetalPathTracerCoordinator {
         return result.frame
     }
 
-    static func shouldUseGPUBackend(_ backend: RayTracingBackend) -> Bool {
+    static func shouldAttemptMetalRTBackend(
+        _ backend: RayTracingBackend,
+        deviceSupportsRaytracing: Bool
+    ) -> Bool {
+        guard deviceSupportsRaytracing else { return false }
         switch backend {
-        case .automatic, .compute:
+        case .automatic, .hardware:
             return true
-        case .hardware:
+        case .compute:
             return false
+        }
+    }
+
+    static func shouldUseComputeFallbackBackend(_ backend: RayTracingBackend) -> Bool {
+        switch backend {
+        case .automatic, .compute, .hardware:
+            return true
         }
     }
 }
