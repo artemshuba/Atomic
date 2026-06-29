@@ -12,7 +12,7 @@ struct SkyUniforms {
     float4 groundColor;      // linear rgb
     float4 sunDirection;     // xyz = normalized direction toward sun, w = glow exponent
     float4 sunColor;         // rgb linear, w = intensity
-    float4 environment;      // x = sample equirect texture (0/1), y = intensity
+    float4 environment;      // x = sample environment texture (0/1), y = intensity, z = is cubemap (0/1)
     float4 stars;            // x = enabled, y = density, z = brightness, w = size
     float4 starColorSeed;    // rgb linear, w = seed
     float4 noiseLayer0;      // x = enabled, y = scale, z = opacity, w = coverage
@@ -129,7 +129,8 @@ static float3 procedural_sky_stars(float2 uv, constant SkyUniforms& sky) {
 fragment float4 f_sky(SkyOut in [[stage_in]],
                       constant FrameUniforms& frame [[buffer(0)]],
                       constant SkyUniforms& sky [[buffer(1)]],
-                      texture2d<float> environmentTexture [[texture(0)]]) {
+                      texture2d<float> environmentTexture [[texture(0)]],
+                      texturecube<float> environmentCubeTexture [[texture(1)]]) {
     // Reconstruct the world-space view ray for this pixel from its NDC position.
     float4 farPoint = sky.inverseViewProj * float4(in.ndc, 1.0, 1.0);
     farPoint /= farPoint.w;
@@ -139,10 +140,16 @@ fragment float4 f_sky(SkyOut in [[stage_in]],
     float v = acos(clamp(dir.y, -1.0, 1.0)) / pi;
     float2 skyUV = float2(u, v);
 
-    // Equirectangular HDR environment, if one is bound.
+    // HDR environment background, if one is bound. A cubemap is sampled directly by view direction
+    // (crisp, no pole/seam distortion); an equirectangular texture uses the lat-long mapping.
     if (sky.environment.x > 0.5) {
-        constexpr sampler envSampler(coord::normalized, address::repeat, filter::linear);
-        float3 envColor = environmentTexture.sample(envSampler, skyUV).rgb * sky.environment.y;
+        constexpr sampler envSampler(coord::normalized, address::repeat, filter::linear, mip_filter::linear);
+        float3 envColor;
+        if (sky.environment.z > 0.5) {
+            envColor = environmentCubeTexture.sample(envSampler, dir).rgb * sky.environment.y;
+        } else {
+            envColor = environmentTexture.sample(envSampler, skyUV).rgb * sky.environment.y;
+        }
         return float4(apply_view_transform(envColor, frame), 1.0);
     }
 

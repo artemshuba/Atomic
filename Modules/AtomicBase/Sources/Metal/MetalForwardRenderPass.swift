@@ -9,6 +9,10 @@ import simd
 final class MetalForwardRenderPass: @unchecked Sendable {
     struct EnvironmentBindings {
         var equirectTexture: MTLTexture?
+        /// Host-supplied 6-face environment cubemap, mutually exclusive with `equirectTexture`.
+        var environmentCubeTexture: MTLTexture?
+        /// Whether the background should sample `environmentCubeTexture` instead of `equirectTexture`.
+        var environmentIsCube: Bool
         var intensity: Float
         var irradianceTexture: MTLTexture?
         var prefilteredTexture: MTLTexture?
@@ -426,7 +430,12 @@ final class MetalForwardRenderPass: @unchecked Sendable {
             groundColor: SIMD4<Float>(ground.x, ground.y, ground.z, 1),
             sunDirection: SIMD4<Float>(sunDir.x, sunDir.y, sunDir.z, sky.sunGlowExponent),
             sunColor: SIMD4<Float>(sun.x, sun.y, sun.z, sky.sunIntensity),
-            environment: SIMD4<Float>(environment.equirectTexture != nil ? 1 : 0, environment.intensity, 0, 0),
+            environment: SIMD4<Float>(
+                (environment.equirectTexture != nil || environment.environmentCubeTexture != nil) ? 1 : 0,
+                environment.intensity,
+                environment.environmentIsCube ? 1 : 0,
+                0
+            ),
             stars: SIMD4<Float>(
                 sky.stars.isEnabled ? 1 : 0,
                 sky.stars.density,
@@ -453,6 +462,7 @@ final class MetalForwardRenderPass: @unchecked Sendable {
         encoder.setFragmentBytes(&frame, length: MemoryLayout<GPUFrameUniforms>.stride, index: 0)
         encoder.setFragmentBytes(&uniforms, length: MemoryLayout<GPUSkyUniforms>.stride, index: 1)
         encoder.setFragmentTexture(environment.equirectTexture ?? placeholderEnvironmentTexture(), index: 0)
+        encoder.setFragmentTexture(environment.environmentCubeTexture ?? placeholderEnvironmentCubeTexture(), index: 1)
         encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
     }
 

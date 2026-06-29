@@ -39,6 +39,23 @@ kernel void ibl_equirect_to_cube(texture2d<float, access::sample>   equirect [[t
     cube.write(float4(color, 1.0), gid.xy, gid.z);
 }
 
+// Host-supplied environment cubemap -> the renderer's standard-size environment cubemap (mip 0).
+// Resamples by face direction so the downstream convolution cost is independent of the host cube's
+// resolution, and so a host cube without mips/usage flags never has to be sampled directly. The
+// direction convention matches `ibl_equirect_to_cube`, so the equirect and cube inputs produce an
+// identical environment cube for the irradiance/prefilter stages.
+kernel void ibl_cube_to_env(texturecube<float, access::sample> source [[texture(0)]],
+                            texturecube<float, access::write>  cube   [[texture(1)]],
+                            uint3 gid [[thread_position_in_grid]]) {
+    uint size = cube.get_width();
+    if (gid.x >= size || gid.y >= size) { return; }
+    constexpr sampler s(coord::normalized, filter::linear, mip_filter::linear);
+    float2 st = (float2(gid.xy) + 0.5) / float(size);
+    float3 dir = ibl_cube_direction(gid.z, st * 2.0 - 1.0);
+    float3 color = source.sample(s, dir).rgb;
+    cube.write(float4(color, 1.0), gid.xy, gid.z);
+}
+
 // Cosine-weighted hemisphere convolution -> diffuse irradiance cubemap. The
 // stored value folds the pi factor so the shader uses `irradiance * albedo`.
 kernel void ibl_irradiance(texturecube<float, access::sample> env [[texture(0)]],

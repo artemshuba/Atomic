@@ -15,6 +15,8 @@ public enum MetalRendererError: Error {
     case deviceInitFailed
     case functionNotFound(String)
     case invalidShaderMaterialDefinition(String)
+    /// `setEnvironmentCubemap(_:sourceURL:)` was given a texture whose `textureType` is not `.typeCube`.
+    case environmentTextureNotCube(MTLTextureType)
 }
 
 /// Metal-backed implementation of ``Renderer``.
@@ -99,8 +101,15 @@ public final class MetalRenderer: @MainActor Renderer {
     public var viewportOverlays: RendererViewportOverlaySettings?
     /// Optional selected-object outline settings.
     public var objectOutlines: RendererObjectOutlineSettings?
-    /// Optional equirectangular HDR environment. When set, it replaces the procedural sky
-    /// as the background (load via `TextureLoader.loadEquirectangularEnvironment`).
+    /// Optional HDR environment texture. When set, it replaces the procedural sky as the background
+    /// and drives environment IBL.
+    ///
+    /// Accepts either an **equirectangular** 2D texture (load via
+    /// `TextureLoader.loadEquirectangularEnvironment`) or a 6-face **cubemap** (`.typeCube`). The kind
+    /// is detected from `textureType`: a cubemap is sampled directly by view direction — crisp, with no
+    /// pole/seam distortion — which is the recommended format for close, zoomable backdrops. Prefer
+    /// ``setEnvironmentCubemap(_:sourceURL:)`` for the cube case so the type is validated at the call
+    /// site. `rgba16Float`/`rgba32Float` sources are accepted for HDR range.
     public var environmentTexture: MTLTexture? {
         didSet {
             let oldIdentifier = oldValue.map(ObjectIdentifier.init)
@@ -370,6 +379,10 @@ public final class MetalRenderer: @MainActor Renderer {
     }
 
     /// Sets the HDR/environment texture and optional source URL used for IBL cache identity.
+    ///
+    /// The texture may be equirectangular 2D or a `.typeCube` cubemap; the kind is auto-detected from
+    /// `textureType` (see ``environmentTexture``). For an explicit, validated cube entry point use
+    /// ``setEnvironmentCubemap(_:sourceURL:)``.
     public func setEnvironmentTexture(_ texture: MTLTexture?, sourceURL: URL?) {
         let previousSourceURL = environmentSourceURL
         let previousSourceTextureIdentifier = environmentSourceTextureIdentifier
@@ -385,6 +398,28 @@ public final class MetalRenderer: @MainActor Renderer {
                 environmentIBLPass.invalidatePreparedEnvironment()
             }
         }
+    }
+
+    /// Sets a 6-face cubemap as the HDR environment, validating the texture type at the call site.
+    ///
+    /// A cubemap is the recommended format for a close, zoomable backdrop: it is sampled directly by
+    /// view direction with uniform texel density and no pole/seam distortion. The cube drives both the
+    /// background sky pass and environment IBL (irradiance + prefiltered specular). `rgba16Float` or
+    /// `rgba32Float` faces are accepted for HDR range.
+    ///
+    /// This is a thin, type-checked wrapper over ``setEnvironmentTexture(_:sourceURL:)`` (which also
+    /// auto-detects cubes); prefer this overload when the caller knows it holds a cube.
+    ///
+    /// - Parameters:
+    ///   - texture: A texture whose `textureType` is `.typeCube`.
+    ///   - sourceURL: Optional source URL retained for parity with the equirect path; cube IBL is not
+    ///     disk-cached yet, so it currently affects only source identity.
+    /// - Throws: ``MetalRendererError/environmentTextureNotCube(_:)`` if `texture` is not a cubemap.
+    public func setEnvironmentCubemap(_ texture: MTLTexture, sourceURL: URL?) throws {
+        guard texture.textureType == .typeCube else {
+            throw MetalRendererError.environmentTextureNotCube(texture.textureType)
+        }
+        setEnvironmentTexture(texture, sourceURL: sourceURL)
     }
 
     /// Registers a Metal fragment function for ``ShaderMaterial`` instances with a matching shader ID.
@@ -684,8 +719,14 @@ public final class MetalRenderer: @MainActor Renderer {
     }
 
     private func forwardEnvironmentBindings() -> MetalForwardRenderPass.EnvironmentBindings {
-        MetalForwardRenderPass.EnvironmentBindings(
-            equirectTexture: environmentTexture,
+        // A `.typeCube` environment is sampled directly by the sky pass; any other texture type is
+        // treated as an equirectangular lat-long source. IBL (irradiance/prefiltered) is built from
+        // either kind, so the lit-geometry bindings are identical regardless of source.
+        let isCube = environmentTexture?.textureType == .typeCube
+        return MetalForwardRenderPass.EnvironmentBindings(
+            equirectTexture: isCube ? nil : environmentTexture,
+            environmentCubeTexture: isCube ? environmentTexture : nil,
+            environmentIsCube: isCube,
             intensity: environmentIntensity,
             irradianceTexture: environmentIBLPass.irradianceTexture,
             prefilteredTexture: environmentIBLPass.prefilteredTexture,

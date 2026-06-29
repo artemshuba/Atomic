@@ -17,6 +17,7 @@ final class MetalEnvironmentIBLPass {
     private let device: MTLDevice
 
     private var equirectToCubePipeline: MTLComputePipelineState?
+    private var cubeToEnvPipeline: MTLComputePipelineState?
     private var irradiancePipeline: MTLComputePipelineState?
     private var prefilterPipeline: MTLComputePipelineState?
     private var brdfLUTPipeline: MTLComputePipelineState?
@@ -44,6 +45,8 @@ final class MetalEnvironmentIBLPass {
     func configure(library: MTLLibrary) throws {
         equirectToCubePipeline = try MetalPipelineFactory.makeComputePipelineState(
             device: device, library: library, function: "ibl_equirect_to_cube")
+        cubeToEnvPipeline = try MetalPipelineFactory.makeComputePipelineState(
+            device: device, library: library, function: "ibl_cube_to_env")
         irradiancePipeline = try MetalPipelineFactory.makeComputePipelineState(
             device: device, library: library, function: "ibl_irradiance")
         prefilterPipeline = try MetalPipelineFactory.makeComputePipelineState(
@@ -61,28 +64,32 @@ final class MetalEnvironmentIBLPass {
     /// Highest mip level of the prefiltered cube (roughness 1.0 maps here).
     var maxSpecularMip: Float { Float(prefilteredMipCount - 1) }
 
-    /// Rebuilds the IBL maps from `equirect` when the source changed; a no-op if the
+    /// Rebuilds the IBL maps from `environmentSource` when the source changed; a no-op if the
     /// same source already produced the current maps (so this is cheap to call per frame).
+    ///
+    /// `environmentSource` may be an equirectangular 2D texture or a 6-face `.typeCube` texture; the
+    /// source kind is detected from `textureType`, and both produce the same internal environment cube
+    /// for the diffuse/specular convolution.
     @discardableResult
-    func build(from equirect: MTLTexture?,
+    func build(from environmentSource: MTLTexture?,
                sourceURL: URL? = nil,
                cacheDirectory: URL? = nil,
                commandQueue: MTLCommandQueue) -> RendererEnvironmentIBLPreparationState {
-        guard let equirect else {
+        guard let environmentSource else {
             irradianceTexture = nil
             prefilteredTexture = nil
             builtSource = nil
             return .none
         }
 
-        let source = ObjectIdentifier(equirect)
+        let source = ObjectIdentifier(environmentSource)
         if builtSource == source, hasDiffuseIBL, hasSpecularIBL { return .ready }
 
         irradianceTexture = nil
         prefilteredTexture = nil
         builtSource = nil
 
-        let cacheDescriptor = makeCacheDescriptor(sourceURL: sourceURL, sourceTexture: equirect)
+        let cacheDescriptor = makeCacheDescriptor(sourceURL: sourceURL, sourceTexture: environmentSource)
         if let cacheDirectory, let cacheDescriptor {
             let diskCache = MetalEnvironmentIBLDiskCache(rootDirectory: cacheDirectory)
             if let loaded = try? diskCache.load(device: device, descriptor: cacheDescriptor),
@@ -94,7 +101,7 @@ final class MetalEnvironmentIBLPass {
             }
         }
 
-        let result = buildPreparedTextures(from: equirect, source: source, commandQueue: commandQueue)
+        let result = buildPreparedTextures(from: environmentSource, source: source, commandQueue: commandQueue)
         if result == .ready,
            let cacheDirectory,
            let cacheDescriptor,
@@ -116,10 +123,12 @@ final class MetalEnvironmentIBLPass {
         builtSource = nil
     }
 
-    private func buildPreparedTextures(from equirect: MTLTexture,
+    private func buildPreparedTextures(from environmentSource: MTLTexture,
                                        source: ObjectIdentifier,
                                        commandQueue: MTLCommandQueue) -> RendererEnvironmentIBLPreparationState {
+        let sourceIsCube = environmentSource.textureType == .typeCube
         guard let equirectToCubePipeline,
+              let cubeToEnvPipeline,
               let irradiancePipeline,
               let prefilterPipeline else {
             return .failed("IBL compute pipelines are not configured")
@@ -145,12 +154,14 @@ final class MetalEnvironmentIBLPass {
             return .failed("Unable to allocate IBL textures or command buffer")
         }
 
-        // 1) equirectangular HDR -> environment cubemap (mip 0).
+        // 1) source -> environment cubemap (mip 0). An equirect source is projected per face; a
+        //    host cube source is resampled by direction into the renderer's standard cube size.
+        let initPipeline = sourceIsCube ? cubeToEnvPipeline : equirectToCubePipeline
         if let encoder = commandBuffer.makeComputeCommandEncoder() {
-            encoder.setComputePipelineState(equirectToCubePipeline)
-            encoder.setTexture(equirect, index: 0)
+            encoder.setComputePipelineState(initPipeline)
+            encoder.setTexture(environmentSource, index: 0)
             encoder.setTexture(environmentCube, index: 1)
-            dispatchCubeFaces(encoder, pipeline: equirectToCubePipeline, size: environmentCubeSize)
+            dispatchCubeFaces(encoder, pipeline: initPipeline, size: environmentCubeSize)
             encoder.endEncoding()
         }
 
@@ -220,6 +231,12 @@ final class MetalEnvironmentIBLPass {
     private func makeCacheDescriptor(sourceURL: URL?,
                                      sourceTexture: MTLTexture) -> MetalEnvironmentIBLDiskCache.Descriptor? {
         guard let sourceURL else { return nil }
+        // The on-disk cache key is identified by source path + 2D dimensions, which does not encode
+        // the source texture type. Host cubemaps are typically generated per session (no stable URL,
+        // so already uncached here); for file-backed cubes the IBL convolution is a sub-millisecond
+        // one-time cost. Skip caching cube sources rather than risk an equirect/cube key collision.
+        // (Adding a cube-aware cache key is tracked for a later release.)
+        guard sourceTexture.textureType != .typeCube else { return nil }
         return MetalEnvironmentIBLDiskCache.makeDescriptor(
             sourceURL: sourceURL,
             sourceTextureWidth: sourceTexture.width,
