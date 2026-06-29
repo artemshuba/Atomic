@@ -138,7 +138,13 @@ public final class MetalRenderer: @MainActor Renderer {
     public var environmentIntensity: Float = 1.0
     /// Screen-space reflection settings for the live raster post pipeline. Disabled by default; enabling
     /// it adds a G-buffer prepass and a ray-march reflection pass.
-    public var screenSpaceReflection = RendererScreenSpaceReflectionSettings()
+    ///
+    /// Re-sanitized on every assignment so direct member mutation (e.g.
+    /// `renderer.screenSpaceReflection.stepCount = 1_000_000`) cannot push out-of-range values into the
+    /// shader. (Assigning within `didSet` does not re-trigger the observer.)
+    public var screenSpaceReflection = RendererScreenSpaceReflectionSettings() {
+        didSet { screenSpaceReflection = screenSpaceReflection.sanitized() }
+    }
     /// Shadow-map quality and enablement settings.
     public var shadowSettings: RendererShadowSettings {
         didSet {
@@ -2182,7 +2188,7 @@ public final class MetalRenderer: @MainActor Renderer {
                outputHeight: requestedHeight,
                jitterOffset: Self.pathTracerJitterOffset(sampleIndex: Int(gpuPreviewFrame.jitterIndex)),
                motionVectorScale: SIMD2<Float>(1, 1),
-               resetHistory: false,
+               resetHistory: gpuPreviewFrame.resetHistory,
                depthReversed: false,
                mode: pathTracerSettings.upscalerMode,
                commandBuffer: cmd

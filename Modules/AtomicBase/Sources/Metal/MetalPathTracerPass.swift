@@ -22,6 +22,10 @@ struct MetalPathTracerFrame {
     /// Halton index used for this frame's sub-pixel jitter — the renderer feeds the matching offset to the
     /// temporal scaler so MetalFX un-jitters correctly. Free-running in temporal mode.
     var jitterIndex: UInt32 = 0
+    /// True when this frame is a temporal discontinuity (scene/material/light/geometry change), so the
+    /// caller should reset the temporal upscaler history. Continuous camera motion does NOT set this —
+    /// reprojection handles it — so temporal reuse is preserved while navigating.
+    var resetHistory: Bool = false
 }
 
 struct GPUPathTracerAcceleration {
@@ -368,7 +372,12 @@ final class MetalPathTracerPass {
             height: size.height,
             backend: backend
         )
+        // Temporal history (ReSTIR reservoirs + MetalFX upscaler) must survive continuous camera motion
+        // (reprojection handles it) but reset on a real discontinuity — a scene/geometry/material/light
+        // change. The accumulation key includes the camera, so compare everything *except* the camera.
+        let historyContentChanged = isContentDiscontinuity(previous: accumulationKey, next: nextAccumulationKey)
         resetAccumulationIfNeeded(nextAccumulationKey)
+        var historyDidReset = historyContentChanged
         guard let accumulation = accumulationTexturePair(width: size.width, height: size.height) else {
             return nil
         }
@@ -387,6 +396,10 @@ final class MetalPathTracerPass {
             accumulationKey = nil
             accumulationSampleCount = 0
             resetAccumulationIfNeeded(nextAccumulationKey)
+            historyDidReset = true // material-texture content changed -> a temporal discontinuity
+        }
+        if historyDidReset {
+            reservoirHistoryValid = false // drop stale ReSTIR reservoirs across a content cut
         }
         updateLights(snapshot.lights)
         updateEmissiveLights(snapshot)
@@ -542,7 +555,8 @@ final class MetalPathTracerPass {
             diffuseAlbedoTexture: diffuseAOV,
             specularAlbedoTexture: specularAOV,
             roughnessTexture: roughnessAOV,
-            jitterIndex: reportedJitterIndex
+            jitterIndex: reportedJitterIndex,
+            resetHistory: historyDidReset
         )
     }
 
@@ -565,6 +579,23 @@ final class MetalPathTracerPass {
         guard accumulationKey != nextKey else { return }
         accumulationKey = nextKey
         accumulationSampleCount = 0
+    }
+
+    /// Whether `next` differs from `previous` in anything other than the camera — a scene / geometry /
+    /// material / light / environment / size / backend change that invalidates temporal history.
+    /// Camera-only changes (continuous navigation) return `false`, so reprojection-based temporal reuse
+    /// (ReSTIR reservoirs + the MetalFX upscaler) is preserved while the camera moves.
+    private func isContentDiscontinuity(
+        previous: MetalPathTracerAccumulationKey?,
+        next: MetalPathTracerAccumulationKey
+    ) -> Bool {
+        guard let previous else { return false }
+        if previous.width != next.width || previous.height != next.height || previous.backend != next.backend {
+            return true
+        }
+        var previousContent = previous.frameKey
+        previousContent.camera = next.frameKey.camera
+        return previousContent != next.frameKey
     }
 
     private func accumulationTexturePair(width: Int, height: Int) -> [MTLTexture?]? {
