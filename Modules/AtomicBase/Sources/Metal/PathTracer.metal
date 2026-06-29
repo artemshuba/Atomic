@@ -60,6 +60,12 @@ struct PathTracerEmissiveLight {
     float4 emissionAndArea; // rgb: emitted radiance (colour * strength), w: triangle area
 };
 
+// Per-pixel ReSTIR DI reservoir (temporal reuse). Mirrors `GPUReservoir` (MetalShaderTypes.swift).
+struct PathTracerReservoir {
+    float4 sample; // x: emitter index (float), yz: barycentric (su, b1) sample params, w: M (sample count)
+    float4 weight; // x: W (contribution weight), y: target pdf at store time, z: valid (0/1), w: reserved
+};
+
 struct PathTracerTextureRegion {
     float4 originAndScale;
     float4 texelSizeAndFlags;
@@ -1746,6 +1752,8 @@ static void preview_accumulate_pixel(thread const Scene& scene,
                                      texture2d<float, access::write> diffuseAlbedo,
                                      texture2d<float, access::write> specularAlbedo,
                                      texture2d<float, access::write> roughness,
+                                     const device PathTracerReservoir* prevReservoir,
+                                     device PathTracerReservoir* currentReservoir,
                                      uint2 tid,
                                      uint width,
                                      uint height) {
@@ -1826,6 +1834,8 @@ kernel void path_tracer_first_hit(texture2d<float, access::read> previousAccumul
                                         texture2d<float> materialTextureAtlas [[texture(3)]],
                                         constant PathTracerTextureRegion* materialTextureRegions [[buffer(7)]],
                                         constant PathTracerEmissiveLight* emissiveLights [[buffer(8)]],
+                                        const device PathTracerReservoir* prevReservoir [[buffer(9)]],
+                                        device PathTracerReservoir* currentReservoir [[buffer(10)]],
                                         sampler materialSampler [[sampler(0)]],
                                         uint2 tid [[thread_position_in_grid]]) {
     uint width = nextAccumulation.get_width();
@@ -1841,6 +1851,7 @@ kernel void path_tracer_first_hit(texture2d<float, access::read> previousAccumul
     preview_accumulate_pixel(scene, lights, emissiveLights, uniforms, materialTextureAtlas, materialTextureRegions,
                              materialSampler, previousAccumulation, nextAccumulation, attributes, motion, depth,
                              diffuseAlbedo, specularAlbedo, roughness,
+                             prevReservoir, currentReservoir,
                              tid, width, height);
 }
 
@@ -1864,6 +1875,8 @@ kernel void path_tracer_metal_rt_first_hit(texture2d<float, access::read> previo
                                                  texture2d<float> materialTextureAtlas [[texture(3)]],
                                                  constant PathTracerTextureRegion* materialTextureRegions [[buffer(7)]],
                                                  constant PathTracerEmissiveLight* emissiveLights [[buffer(8)]],
+                                                 const device PathTracerReservoir* prevReservoir [[buffer(9)]],
+                                                 device PathTracerReservoir* currentReservoir [[buffer(10)]],
                                                  sampler materialSampler [[sampler(0)]],
                                                  uint2 tid [[thread_position_in_grid]]) {
     uint width = nextAccumulation.get_width();
@@ -1877,5 +1890,6 @@ kernel void path_tracer_metal_rt_first_hit(texture2d<float, access::read> previo
     preview_accumulate_pixel(scene, lights, emissiveLights, uniforms, materialTextureAtlas, materialTextureRegions,
                              materialSampler, previousAccumulation, nextAccumulation, attributes, motion, depth,
                              diffuseAlbedo, specularAlbedo, roughness,
+                             prevReservoir, currentReservoir,
                              tid, width, height);
 }

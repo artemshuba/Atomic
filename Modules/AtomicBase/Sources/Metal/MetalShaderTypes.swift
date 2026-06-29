@@ -257,6 +257,22 @@ struct GPUPathTracerEmissiveLight {
     var emissionAndArea: SIMD4<Float>
 }
 
+/// Per-pixel ReSTIR DI reservoir (temporal reuse). Stores the *selected light sample* (so its target pdf
+/// can be re-evaluated at the reusing pixel), not shaded colour. 32 bytes, 16-byte aligned.
+struct GPUReservoir {
+    /// x = selected emitter index (as float; emitter counts are small so exactly representable),
+    /// y/z = barycentric (u, v) of the sample point on that emitter, w = M (effective sample count).
+    var sample: SIMD4<Float>
+    /// x = W (unbiased contribution weight), y = target pdf of the selected sample at store time,
+    /// z = valid (0/1), w = reserved.
+    var weight: SIMD4<Float>
+
+    init() {
+        self.sample = .zero
+        self.weight = .zero
+    }
+}
+
 struct GPULight {
     /// xyz = world position, w = type (0 point / 1 directional / 2 spot).
     var positionAndType: SIMD4<Float>
