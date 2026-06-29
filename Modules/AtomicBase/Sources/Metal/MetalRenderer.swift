@@ -1257,6 +1257,18 @@ public final class MetalRenderer: @MainActor Renderer {
                     sampleCount: useMSAA ? sampleCount : 1
                 )
                 frameU = forwardFrameU
+                particlePass.encode(
+                    batches: rasterFrameSnapshot.particleBatches,
+                    frameUniforms: forwardFrameU,
+                    cameraRight: rasterFrameSnapshot.camera.right,
+                    cameraUp: rasterFrameSnapshot.camera.up,
+                    colorFormat: configuration.colorPixelFormat,
+                    depthFormat: .depth32Float,
+                    sampleCount: useMSAA ? sampleCount : 1,
+                    resourceCache: resourceCache,
+                    stats: &frameStats,
+                    encoder: enc
+                )
                 enc.endEncoding()
             }
 
@@ -1581,6 +1593,18 @@ public final class MetalRenderer: @MainActor Renderer {
                 stats: &frameStats,
                 layerMode: usesRefractionSplit ? .opaqueOnly : .all,
                 sampleCount: useMSAA ? sampleCount : 1
+            )
+            particlePass.encode(
+                batches: rasterFrameSnapshot.particleBatches,
+                frameUniforms: frameU,
+                cameraRight: rasterFrameSnapshot.camera.right,
+                cameraUp: rasterFrameSnapshot.camera.up,
+                colorFormat: configuration.colorPixelFormat,
+                depthFormat: .depth32Float,
+                sampleCount: useMSAA ? sampleCount : 1,
+                resourceCache: resourceCache,
+                stats: &frameStats,
+                encoder: enc
             )
             enc.endEncoding()
 
