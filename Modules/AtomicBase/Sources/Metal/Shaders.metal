@@ -28,36 +28,6 @@ vertex VSOut v_main(VSIn in                  [[stage_in]],
 // GPU mirror of Swift `MaterialUniforms`. Channel packing is deliberate: adding fields here
 // changes every draw-call payload, so prefer material variants before growing this for features
 // that only one specialized material uses.
-struct MaterialUniforms {
-    float4 color;
-    float4 flags; // x=hasDiffuse, y=hasSpecular, z=hasNormal, w=lightingEnabled
-    float4 extra; // x=isEmissive, y=usesVertexColor, z=hasRoughness, w=hasMetallic
-    float4 surface; // x=roughness, y=metallic, z=specularStrength, w=shininess
-    float4 emission; // rgb=linear emission color, w=strength
-    float4 clearcoat; // x=amount, y=roughness, zw=reserved
-    float4 sheen; // rgb=linear tint, w=amount
-    float4 anisotropy; // x=amount, y=rotation radians, z=sheen roughness, w=reserved
-    float4 subsurface; // rgb=linear scattering color, w=amount
-    float4 transmissionOptions; // x=ior, y=thickness, z=attenuation distance, w=reserved
-    float4 attenuation; // rgb=linear attenuation color, w=reserved
-    float4 textureOptions; // x=hasAmbientOcclusion, y=hasORM, z=hasDisplacement, w=transmission
-    float4 uvTransform; // xy=offset, zw=scale
-    float4 textureFactors; // x=roughness, y=metallic, z=aoStrength, w=displacementScale
-    float4 procedural; // x=grid enabled, y=spacing, z=major interval, w=reserved
-    float4 gridMinorColorAlpha;
-    float4 gridMajorColorAlpha;
-    float4 gridXAxisColorAlpha;
-    float4 gridZAxisColorAlpha;
-    float4 gridLineOptions; // x=minor px, y=major px, z=axis px, w=reserved
-    float4 gridFade; // x=start distance, y=end distance, zw=reserved
-    float4 backdropOptions; // x=enabled, y=projection, z=depth behavior, w=layer count
-    float4 backdropLayer0Transform; // xy=offset, zw=scale
-    float4 backdropLayer0ScrollOpacity; // xy=scroll velocity, z=opacity, w=has texture
-    float4 backdropLayer1Transform; // xy=offset, zw=scale
-    float4 backdropLayer1ScrollOpacity; // xy=scroll velocity, z=opacity, w=has texture
-    float4 emissionTextureOptions; // x=has emission texture, yzw=reserved
-};
-
 struct SceneLight {
     float4 positionAndType;     // xyz=world position, w=0 point / 1 directional / 2 spot
     float4 directionAndRange;   // xyz=world direction light travels, w=range

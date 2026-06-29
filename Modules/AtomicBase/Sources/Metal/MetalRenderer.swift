@@ -136,6 +136,9 @@ public final class MetalRenderer: @MainActor Renderer {
     public private(set) var environmentIBLPreparationState: RendererEnvironmentIBLPreparationState = .none
     /// Intensity multiplier for environment lighting and background contribution.
     public var environmentIntensity: Float = 1.0
+    /// Screen-space reflection settings for the live raster post pipeline. Disabled by default; enabling
+    /// it adds a G-buffer prepass and a ray-march reflection pass.
+    public var screenSpaceReflection = RendererScreenSpaceReflectionSettings()
     /// Shadow-map quality and enablement settings.
     public var shadowSettings: RendererShadowSettings {
         didSet {
@@ -286,6 +289,7 @@ public final class MetalRenderer: @MainActor Renderer {
     private let selectionOutlinePass: MetalSelectionOutlinePass
     private let selectionWirePass: MetalSelectionWirePass
     private let particlePass: MetalParticlePass
+    private let screenSpaceReflectionPass: MetalScreenSpaceReflectionPass
     private let viewportOverlayPass: MetalViewportOverlayPass
     private let rasterPostProcessPass: MetalRasterPostProcessPass
     private let environmentIBLPass: MetalEnvironmentIBLPass
@@ -360,6 +364,7 @@ public final class MetalRenderer: @MainActor Renderer {
         self.selectionOutlinePass = MetalSelectionOutlinePass(device: device)
         self.selectionWirePass = MetalSelectionWirePass(device: device)
         self.particlePass = MetalParticlePass(device: device)
+        self.screenSpaceReflectionPass = MetalScreenSpaceReflectionPass(device: device)
         self.viewportOverlayPass = MetalViewportOverlayPass(device: device, frameSlotCount: Self.maxFramesInFlight)
         self.rasterPostProcessPass = MetalRasterPostProcessPass(device: device)
         self.environmentIBLPass = MetalEnvironmentIBLPass(device: device)
@@ -485,6 +490,7 @@ public final class MetalRenderer: @MainActor Renderer {
         try spotShadowPass.configure(library: lib)
         try environmentIBLPass.configure(library: lib)
         particlePass.configure(library: lib)
+        try screenSpaceReflectionPass.configure(library: lib)
         try hiZPyramidPass.configure(library: lib)
         try hiZVisibilityPass.configure(library: lib)
         try pathTracerCoordinator.configure(library: lib)

@@ -313,6 +313,62 @@ public struct RendererAmbientOcclusionSettings: Equatable, Sendable {
     }
 }
 
+/// Screen-space reflection (SSR) settings for the live raster post pipeline.
+///
+/// SSR reflects the on-screen scene off glossy surfaces (floors, mirrors, polished metal) by marching
+/// the depth buffer. It uses a G-buffer prepass (world normal + roughness + metallic) and the captured
+/// scene color, so it adds cost only while ``isEnabled``. Reflections are screen-space, so geometry
+/// outside the frame or behind other geometry cannot be reflected — the renderer fades those misses.
+public struct RendererScreenSpaceReflectionSettings: Equatable, Sendable {
+    /// Whether SSR is applied in the live raster post pass.
+    public var isEnabled: Bool
+    /// Overall reflection strength. Clamped to `0...1`.
+    public var intensity: Float
+    /// Maximum reflection ray distance in world units. Clamped to be positive.
+    public var maxRayDistance: Float
+    /// Depth-comparison tolerance (world units) for accepting a ray hit. Clamped to be positive.
+    public var thickness: Float
+    /// Surfaces rougher than this get no reflection (SSR cannot represent very blurry reflections
+    /// cheaply). Clamped to `0...1`.
+    public var maxRoughness: Float
+    /// Fraction of the screen edge over which reflections fade out, to hide ray exits. Clamped `0...0.5`.
+    public var edgeFade: Float
+    /// Number of ray-march steps. Clamped to `8...256`.
+    public var stepCount: Int
+
+    /// Creates sanitized screen-space reflection settings.
+    public init(
+        isEnabled: Bool = false,
+        intensity: Float = 0.6,
+        maxRayDistance: Float = 30,
+        thickness: Float = 0.5,
+        maxRoughness: Float = 0.6,
+        edgeFade: Float = 0.1,
+        stepCount: Int = 64
+    ) {
+        self.isEnabled = isEnabled
+        self.intensity = max(0, min(1, intensity))
+        self.maxRayDistance = max(0.01, maxRayDistance)
+        self.thickness = max(0.0001, thickness)
+        self.maxRoughness = max(0, min(1, maxRoughness))
+        self.edgeFade = max(0, min(0.5, edgeFade))
+        self.stepCount = max(8, min(256, stepCount))
+    }
+
+    /// Returns a sanitized copy of these settings.
+    public func sanitized() -> RendererScreenSpaceReflectionSettings {
+        RendererScreenSpaceReflectionSettings(
+            isEnabled: isEnabled,
+            intensity: intensity,
+            maxRayDistance: maxRayDistance,
+            thickness: thickness,
+            maxRoughness: maxRoughness,
+            edgeFade: edgeFade,
+            stepCount: stepCount
+        )
+    }
+}
+
 /// Specular anti-aliasing for the realtime raster path.
 ///
 /// High-frequency normal maps can make GGX and clearcoat highlights sparkle under minification

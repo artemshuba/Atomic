@@ -183,11 +183,16 @@ final class ShaderAlignmentTests: XCTestCase {
     }
 
     func testForwardShaderConsumesMaterialV2Uniforms() throws {
-        let sourceURL = URL(fileURLWithPath: #filePath)
+        // The `MaterialUniforms` struct lives in the shared ShaderCommon.h header; the shading code that
+        // consumes it lives in Shaders.metal. Check both so the field-layout and the shading assertions
+        // each resolve against the file that actually declares them.
+        let metalDirectory = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent()
-            .appendingPathComponent("../../../Sources/Metal/Shaders.metal")
+            .appendingPathComponent("../../../Sources/Metal")
             .standardizedFileURL
-        let source = try String(contentsOf: sourceURL, encoding: .utf8)
+        let source = try String(contentsOf: metalDirectory.appendingPathComponent("Shaders.metal"), encoding: .utf8)
+            + "\n"
+            + String(contentsOf: metalDirectory.appendingPathComponent("ShaderCommon.h"), encoding: .utf8)
 
         XCTAssertTrue(source.contains("float4 subsurface"))
         XCTAssertTrue(source.contains("subsurfaceAmount"))

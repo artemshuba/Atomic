@@ -87,6 +87,26 @@ enum MetalPipelineFactory {
         return try device.makeRenderPipelineState(descriptor: descriptor)
     }
 
+    /// G-buffer prepass pipeline for screen-space reflections: the standard forward vertex `v_main`
+    /// feeds `f_gbuffer`, which packs the world normal (octahedral) + roughness + metallic. Single
+    /// sample, no blending; the SSR ray-march reads the result as a regular texture.
+    static func makeGBufferPipelineState(
+        device: MTLDevice,
+        library: MTLLibrary,
+        colorPixelFormat: MTLPixelFormat,
+        depthPixelFormat: MTLPixelFormat,
+        sampleCount: Int = 1
+    ) throws -> MTLRenderPipelineState {
+        let descriptor = MTLRenderPipelineDescriptor()
+        descriptor.vertexDescriptor = makeVertexDescriptor()
+        descriptor.vertexFunction = library.makeFunction(name: "v_main")
+        descriptor.fragmentFunction = library.makeFunction(name: "f_gbuffer")
+        descriptor.colorAttachments[0].pixelFormat = colorPixelFormat
+        descriptor.depthAttachmentPixelFormat = depthPixelFormat
+        descriptor.rasterSampleCount = sampleCount
+        return try device.makeRenderPipelineState(descriptor: descriptor)
+    }
+
     nonisolated static func makeShaderMaterialForwardPipelineState(
         device: MTLDevice,
         vertexLibrary: MTLLibrary,
