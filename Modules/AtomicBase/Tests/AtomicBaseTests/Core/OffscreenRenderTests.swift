@@ -349,6 +349,83 @@ final class OffscreenRenderTests: XCTestCase {
         XCTAssertNotEqual(center.r, center.g)
     }
 
+    // MARK: - Offscreen sky/environment parity
+
+    /// The offscreen raster still must draw the same environment background as the live path: setting an
+    /// `environmentTexture` has to change the returned image (the bug this fixes left offscreen stills
+    /// showing only the cleared background, so environment regressions were invisible to headless smoke).
+    func testEnvironmentTextureChangesAreVisibleInOffscreenRasterImage() throws {
+        let renderer = try makeRenderer()
+        let scene = Scene(environment: SceneEnvironment(background: .proceduralSky(ProceduralSky())))
+        let cameraNode = scene.addCamera(position: Vector3(0, 0, 4), lookAt: Vector3(0, 0, 0), fov: 60)
+        let size = CGSize(width: 48, height: 48)
+
+        // Control: the default procedural sky background (no environment) is a blue/white gradient.
+        let baseline = try XCTUnwrap(renderer.renderImage(
+            scene: scene, camera: cameraNode, size: size, supersampleFactor: 1))
+        let baselineCorner = pixel(in: baseline, x: 2, y: 2)
+
+        // A solid-red equirect environment must replace that background with red in the offscreen image.
+        let equirect = try makeSolidEquirectTexture(device: renderer.device, color: SIMD4<Float>(1, 0, 0, 1))
+        renderer.setEnvironmentTexture(equirect, sourceURL: nil)
+        let withEnvironment = try XCTUnwrap(renderer.renderImage(
+            scene: scene, camera: cameraNode, size: size, supersampleFactor: 1))
+        let environmentCorner = pixel(in: withEnvironment, x: 2, y: 2)
+
+        XCTAssertGreaterThan(Int(environmentCorner.r), Int(environmentCorner.g) + 40)
+        XCTAssertGreaterThan(Int(environmentCorner.r), Int(environmentCorner.b) + 40)
+        XCTAssertGreaterThan(Int(environmentCorner.r), Int(baselineCorner.r) + 40,
+                             "the environment texture must visibly change the offscreen background")
+    }
+
+    /// `environmentIntensity` is applied in the offscreen path, matching live raster.
+    func testEnvironmentIntensityScalesOffscreenBackground() throws {
+        let renderer = try makeRenderer()
+        let equirect = try makeSolidEquirectTexture(device: renderer.device, color: SIMD4<Float>(1, 1, 1, 1))
+        renderer.setEnvironmentTexture(equirect, sourceURL: nil)
+        let scene = Scene(environment: SceneEnvironment(background: .proceduralSky(ProceduralSky())))
+        let cameraNode = scene.addCamera(position: Vector3(0, 0, 4), lookAt: Vector3(0, 0, 0), fov: 60)
+        let size = CGSize(width: 32, height: 32)
+
+        renderer.environmentIntensity = 1.0
+        let bright = try XCTUnwrap(renderer.renderImage(
+            scene: scene, camera: cameraNode, size: size, supersampleFactor: 1))
+        renderer.environmentIntensity = 0.0
+        let dark = try XCTUnwrap(renderer.renderImage(
+            scene: scene, camera: cameraNode, size: size, supersampleFactor: 1))
+
+        XCTAssertGreaterThan(Int(pixel(in: bright, x: 2, y: 2).r), Int(pixel(in: dark, x: 2, y: 2).r) + 40)
+    }
+
+    private func makeSolidEquirectTexture(
+        device: MTLDevice,
+        color: SIMD4<Float>,
+        width: Int = 8,
+        height: Int = 4
+    ) throws -> MTLTexture {
+        let descriptor = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: .rgba16Float, width: width, height: height, mipmapped: false)
+        descriptor.usage = [.shaderRead]
+        descriptor.storageMode = .shared
+        let texture = try XCTUnwrap(device.makeTexture(descriptor: descriptor))
+        let texelCount = width * height
+        var pixels = [Float16](repeating: 0, count: texelCount * 4)
+        for texel in 0..<texelCount {
+            pixels[texel * 4 + 0] = Float16(color.x)
+            pixels[texel * 4 + 1] = Float16(color.y)
+            pixels[texel * 4 + 2] = Float16(color.z)
+            pixels[texel * 4 + 3] = Float16(color.w)
+        }
+        pixels.withUnsafeBytes { raw in
+            texture.replace(
+                region: MTLRegionMake2D(0, 0, width, height),
+                mipmapLevel: 0,
+                withBytes: raw.baseAddress!,
+                bytesPerRow: width * 4 * MemoryLayout<Float16>.stride)
+        }
+        return texture
+    }
+
     private func quadrantBrightness(_ image: RenderedImage, xRange: Range<Int>, yRange: Range<Int>) -> Int {
         var total = 0
         for y in yRange {
