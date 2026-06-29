@@ -1838,6 +1838,28 @@ final class MetalPathTracerPassTests: XCTestCase {
         XCTAssertEqual(neeMean, mean1, accuracy: mean1 * 0.04, "NEE and RIS must converge to the same energy")
     }
 
+    @MainActor
+    func testRestirTemporalReuseRunsAndIsFinite() throws {
+        // Exercises the temporal-reservoir-reuse path (off by default) so it can't rot / NaN / crash.
+        // NOTE: the temporal combine still has a known ~10% energy bias (the unbiasedness guard above is why
+        // it ships off-by-default); a correct energy assertion here is deferred to the bias-corrected
+        // combine (Increment 2b). For now we only require a finite, positive, plausible image.
+        guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal device unavailable") }
+        let library = try makeAtomicBaseLibrary(device: device)
+        let snapshot = try makeLargeEmitterSnapshot()
+        let pixels = try renderAccumulatedPixels(
+            backend: .compute, snapshot: snapshot, width: 24, height: 24, samples: 64,
+            device: device, library: library,
+            settings: RendererPathTracerSettings(lightSampling: .restir, restirCandidateCount: 8,
+                                                  restirTemporalReuse: true))
+        var sum: Float = 0
+        for p in pixels {
+            XCTAssertTrue(p.x.isFinite && p.y.isFinite && p.z.isFinite, "temporal reuse must not produce NaN/Inf")
+            sum += p.x * 0.2126 + p.y * 0.7152 + p.z * 0.0722
+        }
+        XCTAssertGreaterThan(sum / Float(pixels.count), 0.0, "temporal reuse must still light the scene")
+    }
+
     /// Renders `samples` accumulation passes on a single pass instance (the accumulator integrates
     /// across frames with a stable key) and reads back the resolved result.
     @MainActor

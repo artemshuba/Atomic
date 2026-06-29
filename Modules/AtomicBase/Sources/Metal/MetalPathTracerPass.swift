@@ -424,7 +424,9 @@ final class MetalPathTracerPass {
         // satisfied when reuse is inactive.
         let restirTemporalActive = qualitySettings.lightSampling == .restir && qualitySettings.restirTemporalReuse
         let reservoirPair = restirTemporalActive ? reservoirBufferPair(width: size.width, height: size.height) : nil
-        let reuseActiveThisFrame = reservoirPair != nil && reservoirHistoryValid
+        // Reservoir state in uniforms.ambient.w: 0 = inactive (dummy buffers, don't touch), 1 = active but
+        // history not yet valid (write only, first frame after alloc/reset), 2 = active + valid (read+write).
+        let reservoirState: Float = reservoirPair == nil ? 0 : (reservoirHistoryValid ? 2 : 1)
         guard let prevReservoir = reservoirPair?[1 - reservoirWriteIndex] ?? reservoirDummy(),
               let currentReservoir = reservoirPair?[reservoirWriteIndex] ?? reservoirDummy() else { return nil }
 
@@ -449,7 +451,7 @@ final class MetalPathTracerPass {
                 sampleIndex: blendIndex,
                 jitterSeedIndex: seedIndex,
                 materialTextureRegionCount: textureAtlasFrame.regionCount,
-                restirTemporalReuseActive: reuseActiveThisFrame
+                reservoirState: reservoirState
             )
 
             guard let encoder = commandBuffer.makeComputeCommandEncoder() else { return nil }
@@ -826,7 +828,7 @@ final class MetalPathTracerPass {
         sampleIndex: UInt32,
         jitterSeedIndex: UInt32,
         materialTextureRegionCount: Int,
-        restirTemporalReuseActive: Bool = false
+        reservoirState: Float = 0
     ) -> GPUPathTracerUniforms {
         let camera = snapshot.camera
         let background = Self.backgroundUniforms(for: snapshot.environment.background)
@@ -862,7 +864,7 @@ final class MetalPathTracerPass {
                 Float(min(snapshot.lights.count, MetalRenderer.maxShaderLights))
             ),
             ambient: SIMD4<Float>(snapshot.ambientLight.x, snapshot.ambientLight.y, snapshot.ambientLight.z,
-                                  restirTemporalReuseActive ? 1 : 0), // w: ReSTIR temporal reuse active (read prev reservoir)
+                                  reservoirState), // w: ReSTIR reservoir state (0 off / 1 write-only / 2 read+write)
             backgroundZenith: background.zenith,
             backgroundHorizon: background.horizon,
             backgroundGround: background.ground,

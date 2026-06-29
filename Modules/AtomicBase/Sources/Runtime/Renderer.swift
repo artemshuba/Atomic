@@ -488,8 +488,10 @@ public struct RendererPathTracerSettings: Equatable, Sendable {
     /// More candidates = lower direct-lighting variance at higher cost. Clamped to `1...32`. Default `8`.
     public var restirCandidateCount: Int
     /// When `lightSampling == .restir`, reuse the previous frame's reservoir (reprojected via the motion
-    /// AOV) — ReSTIR's temporal reuse, the big variance win that keeps a moving camera clean. Default `true`
-    /// (ignored for `.nee`). Turn off to isolate the per-frame RIS.
+    /// AOV) — ReSTIR's temporal reuse, the big variance win that keeps a moving camera clean. **Default
+    /// `false`:** the current temporal combine has a known ~10% energy bias (caught by the unbiasedness
+    /// test) — it stays opt-in/experimental until the bias-corrected (MIS-weighted) combine lands. With it
+    /// off, `.restir` is the validated, unbiased per-frame RIS. Ignored for `.nee`.
     public var restirTemporalReuse: Bool
 
     /// Upper bound for `temporalSamplesPerFrame`.
@@ -508,7 +510,7 @@ public struct RendererPathTracerSettings: Equatable, Sendable {
         temporalSamplesPerFrame: Int = 1,
         lightSampling: RendererLightSampling = .nee,
         restirCandidateCount: Int = 8,
-        restirTemporalReuse: Bool = true
+        restirTemporalReuse: Bool = false
     ) {
         self.maxBounces = min(max(maxBounces, 1), RendererPathTracerSettings.maximumBounces)
         self.denoiseStrength = min(max(denoiseStrength, 0), 1)
