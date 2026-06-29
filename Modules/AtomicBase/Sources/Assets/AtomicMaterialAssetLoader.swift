@@ -223,6 +223,12 @@ public struct AtomicMaterialAssetDocument: Codable, Equatable, Sendable {
     }
 
     /// Creates a document from a runtime material, preserving supported Atomic material families.
+    ///
+    /// - Important: This captures surface scalars only — it does **not** serialize texture references
+    ///   (diffuse, normal, emission, lightmap, …), because relativizing a texture's file URL needs the
+    ///   target `.amaterial` directory, which this value-only initializer does not have. There is no
+    ///   caller today (documents are authored field-by-field or via the scene serializer, which does
+    ///   relativize). If a live→document texture path is needed, add a `baseURL`-aware variant.
     public init(material: any Material) {
         switch material {
         case let basic as BasicMaterial:
