@@ -1473,6 +1473,28 @@ public final class MetalRenderer: @MainActor Renderer {
                 let rasterPostDepthTexture = postForwardDepth?.usage.contains(.shaderRead) == true
                     ? postForwardDepth
                     : nil
+                if screenSpaceReflection.isEnabled {
+                    // Reflect the resolved opaque scene color before post/bloom. RMW of the scene-color
+                    // resource orders this after the forward/transparent writers and before the post read.
+                    graph.addPass("ssr", reads: [sceneColorResource], writes: [sceneColorResource]) { [self] in
+                        guard pipelineFailure == nil, let graphSceneColor else { return }
+                        var ssrFrameUniforms = frameU!
+                        encodeScreenSpaceReflections(
+                            snapshot: rasterFrameSnapshot,
+                            frameUniforms: &ssrFrameUniforms,
+                            colorTexture: graphSceneColor,
+                            width: graphWidth,
+                            height: graphHeight,
+                            viewProjection: viewProjectionMatrix,
+                            cameraPosition: cameraPosition,
+                            environment: forwardEnvironment,
+                            shadows: forwardShadows,
+                            options: forwardOptions,
+                            commandBuffer: cmd,
+                            stats: &frameStats)
+                    }
+                }
+
                 let postReads = [sceneColorResource]
                     + [oitAccumulationResource, oitRevealageResource].compactMap { $0 }
                 graph.addPass("post", reads: postReads, writes: [drawableResource, worldColorCompleteResource]) { [self] in
@@ -1746,6 +1768,23 @@ public final class MetalRenderer: @MainActor Renderer {
                     usesWeightedOIT: usesWeightedOIT
                 )
                 transparentEncoder.endEncoding()
+            }
+
+            if screenSpaceReflection.isEnabled, let rasterSceneColorTexture {
+                // Reflect into the resolved scene color before post/bloom.
+                encodeScreenSpaceReflections(
+                    snapshot: rasterFrameSnapshot,
+                    frameUniforms: &frameU,
+                    colorTexture: rasterSceneColorTexture,
+                    width: rasterSceneColorTexture.width,
+                    height: rasterSceneColorTexture.height,
+                    viewProjection: viewProjectionMatrix,
+                    cameraPosition: cameraPosition,
+                    environment: forwardEnvironment,
+                    shadows: forwardShadows,
+                    options: forwardOptions,
+                    commandBuffer: cmd,
+                    stats: &frameStats)
             }
 
             let rasterPostDepthTexture = postForwardDepth?.usage.contains(.shaderRead) == true
