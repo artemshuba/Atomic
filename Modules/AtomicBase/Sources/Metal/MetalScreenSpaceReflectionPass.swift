@@ -16,28 +16,36 @@ final class MetalScreenSpaceReflectionPass: @unchecked Sendable {
 
     private let device: MTLDevice
     private var gBufferPipeline: MTLRenderPipelineState?
+    private var ssrPipeline: MTLRenderPipelineState?
     private(set) var gBufferTexture: MTLTexture?
-    private var gBufferDepthTexture: MTLTexture?
+    private(set) var gBufferDepthTexture: MTLTexture?
+    private var colorSourceTexture: MTLTexture?
+    private var colorSourceFormat: MTLPixelFormat = .invalid
 
     init(device: MTLDevice) {
         self.device = device
     }
 
-    /// Whether the prepass pipeline is ready (set once the shader library is configured).
-    var isReady: Bool { gBufferPipeline != nil }
+    /// Whether the prepass + ray-march pipelines are ready (set once the shader library is configured).
+    var isReady: Bool { gBufferPipeline != nil && ssrPipeline != nil }
 
     @MainActor
-    func configure(library: MTLLibrary) throws {
+    func configure(library: MTLLibrary, sceneColorPixelFormat: MTLPixelFormat) throws {
         gBufferPipeline = try MetalPipelineFactory.makeGBufferPipelineState(
             device: device,
             library: library,
             colorPixelFormat: Self.gBufferPixelFormat,
             depthPixelFormat: Self.gBufferDepthFormat)
+        ssrPipeline = try MetalPipelineFactory.makeScreenSpaceReflectionPipelineState(
+            device: device,
+            library: library,
+            colorPixelFormat: sceneColorPixelFormat)
     }
 
     func reset() {
         gBufferTexture = nil
         gBufferDepthTexture = nil
+        colorSourceTexture = nil
     }
 
     /// Ensures the G-buffer color + depth targets exist at `width`×`height`, returning both. Returns
@@ -57,7 +65,8 @@ final class MetalScreenSpaceReflectionPass: @unchecked Sendable {
         let depthDescriptor = MTLTextureDescriptor.texture2DDescriptor(
             pixelFormat: Self.gBufferDepthFormat, width: width, height: height, mipmapped: false)
         depthDescriptor.storageMode = .private
-        depthDescriptor.usage = [.renderTarget]
+        // `.shaderRead` so the ray-march can sample the prepass depth.
+        depthDescriptor.usage = [.renderTarget, .shaderRead]
 
         guard let color = device.makeTexture(descriptor: colorDescriptor),
               let depth = device.makeTexture(descriptor: depthDescriptor) else {
@@ -84,10 +93,50 @@ final class MetalScreenSpaceReflectionPass: @unchecked Sendable {
         descriptor.depthAttachment.texture = depth
         descriptor.depthAttachment.loadAction = .clear
         descriptor.depthAttachment.clearDepth = 1
-        descriptor.depthAttachment.storeAction = .dontCare
+        // `.store` so the ray-march can sample this depth as the scene depth.
+        descriptor.depthAttachment.storeAction = .store
         return descriptor
     }
 
     /// The configured G-buffer prepass pipeline, or `nil` before `configure`.
     var pipeline: MTLRenderPipelineState? { gBufferPipeline }
+
+    /// A scene-color copy target for the ray-march to sample (it cannot read the color attachment it
+    /// blends into). The caller blits the live scene color into this before encoding reflections.
+    func colorSource(width: Int, height: Int, pixelFormat: MTLPixelFormat) -> MTLTexture? {
+        guard width > 0, height > 0 else { return nil }
+        if let texture = colorSourceTexture,
+           texture.width == width, texture.height == height, colorSourceFormat == pixelFormat {
+            return texture
+        }
+        let descriptor = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: pixelFormat, width: width, height: height, mipmapped: false)
+        descriptor.storageMode = .private
+        descriptor.usage = [.shaderRead]
+        guard let texture = device.makeTexture(descriptor: descriptor) else {
+            colorSourceTexture = nil
+            return nil
+        }
+        texture.label = "SSR Scene Color Source"
+        colorSourceTexture = texture
+        colorSourceFormat = pixelFormat
+        return texture
+    }
+
+    /// Encodes the fullscreen reflection ray-march, additively blending the result into the bound color
+    /// attachment. `colorSource` must be a copy of that attachment (see ``colorSource(width:height:pixelFormat:)``).
+    func encodeReflections(
+        colorSource: MTLTexture,
+        uniforms: GPUSSRUniforms,
+        encoder: MTLRenderCommandEncoder
+    ) {
+        guard let ssrPipeline, let gBufferTexture, let gBufferDepthTexture else { return }
+        var uniforms = uniforms
+        encoder.setRenderPipelineState(ssrPipeline)
+        encoder.setFragmentTexture(colorSource, index: 0)
+        encoder.setFragmentTexture(gBufferTexture, index: 1)
+        encoder.setFragmentTexture(gBufferDepthTexture, index: 2)
+        encoder.setFragmentBytes(&uniforms, length: MemoryLayout<GPUSSRUniforms>.stride, index: 0)
+        encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
+    }
 }

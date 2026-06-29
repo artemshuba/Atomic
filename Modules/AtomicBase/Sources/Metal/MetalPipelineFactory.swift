@@ -107,6 +107,27 @@ enum MetalPipelineFactory {
         return try device.makeRenderPipelineState(descriptor: descriptor)
     }
 
+    /// Screen-space reflection ray-march pipeline: a fullscreen triangle (`v_ssr`) feeds `f_ssr`,
+    /// whose reflected color is additively blended onto the resolved scene color.
+    static func makeScreenSpaceReflectionPipelineState(
+        device: MTLDevice,
+        library: MTLLibrary,
+        colorPixelFormat: MTLPixelFormat
+    ) throws -> MTLRenderPipelineState {
+        let descriptor = MTLRenderPipelineDescriptor()
+        descriptor.vertexFunction = library.makeFunction(name: "v_ssr")
+        descriptor.fragmentFunction = library.makeFunction(name: "f_ssr")
+        descriptor.colorAttachments[0].pixelFormat = colorPixelFormat
+        descriptor.colorAttachments[0].isBlendingEnabled = true
+        descriptor.colorAttachments[0].rgbBlendOperation = .add
+        descriptor.colorAttachments[0].alphaBlendOperation = .add
+        descriptor.colorAttachments[0].sourceRGBBlendFactor = .one
+        descriptor.colorAttachments[0].sourceAlphaBlendFactor = .one
+        descriptor.colorAttachments[0].destinationRGBBlendFactor = .one
+        descriptor.colorAttachments[0].destinationAlphaBlendFactor = .one
+        return try device.makeRenderPipelineState(descriptor: descriptor)
+    }
+
     nonisolated static func makeShaderMaterialForwardPipelineState(
         device: MTLDevice,
         vertexLibrary: MTLLibrary,

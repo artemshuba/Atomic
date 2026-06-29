@@ -216,6 +216,21 @@ struct GPUParticleBatchUniforms {
     var atlas: SIMD4<Float>
 }
 
+/// Uniforms for the screen-space reflection ray-march pass. Mirrors `SSRUniforms` in
+/// `ScreenSpaceReflection.metal`.
+struct GPUSSRUniforms {
+    /// World→clip transform used to project marched ray points to screen UVs.
+    var viewProj: simd_float4x4
+    /// Clip→world transform used to reconstruct world positions from depth.
+    var invViewProj: simd_float4x4
+    /// xyz = world-space camera position.
+    var cameraPos: SIMD4<Float>
+    /// x = intensity, y = max ray distance, z = thickness, w = max roughness.
+    var params0: SIMD4<Float>
+    /// x = edge fade, y = step count.
+    var params1: SIMD4<Float>
+}
+
 
 struct GPUPathTracerTriangle {
     var v0: SIMD4<Float>

@@ -490,7 +490,7 @@ public final class MetalRenderer: @MainActor Renderer {
         try spotShadowPass.configure(library: lib)
         try environmentIBLPass.configure(library: lib)
         particlePass.configure(library: lib)
-        try screenSpaceReflectionPass.configure(library: lib)
+        try screenSpaceReflectionPass.configure(library: lib, sceneColorPixelFormat: configuration.colorPixelFormat)
         try hiZPyramidPass.configure(library: lib)
         try hiZVisibilityPass.configure(library: lib)
         try pathTracerCoordinator.configure(library: lib)
@@ -788,6 +788,86 @@ public final class MetalRenderer: @MainActor Renderer {
             viewportGrid: settings.viewportGrid,
             isWireframeModeEnabled: settings.isWireframeModeEnabled
         )
+    }
+
+    /// Encodes screen-space reflections into `colorTexture`: a G-buffer prepass (opaque normal +
+    /// roughness + metallic + depth), a copy of the scene color, then a ray-march pass that additively
+    /// blends reflections back in. No-op unless ``screenSpaceReflection`` is enabled. Runs after the
+    /// forward pass and before foreground/post so reflections are tone-mapped and bloomed with the scene.
+    private func encodeScreenSpaceReflections(
+        snapshot: RenderFrameSnapshot,
+        frameUniforms: inout GPUFrameUniforms,
+        colorTexture: MTLTexture,
+        width: Int,
+        height: Int,
+        viewProjection: Matrix4x4,
+        cameraPosition: Vector3,
+        environment: MetalForwardRenderPass.EnvironmentBindings,
+        shadows: MetalForwardRenderPass.ShadowBindings,
+        options: MetalForwardRenderPass.RenderOptions,
+        commandBuffer: MTLCommandBuffer,
+        stats: inout RendererStats
+    ) {
+        let settings = screenSpaceReflection
+        guard settings.isEnabled,
+              screenSpaceReflectionPass.isReady,
+              let gPipeline = screenSpaceReflectionPass.pipeline,
+              let targets = screenSpaceReflectionPass.gBufferTargets(width: width, height: height),
+              let colorSource = screenSpaceReflectionPass.colorSource(
+                  width: width, height: height, pixelFormat: colorTexture.pixelFormat) else {
+            return
+        }
+
+        // 1) G-buffer prepass: opaque geometry -> packed normal/roughness/metallic + depth.
+        let gBufferDescriptor = screenSpaceReflectionPass.makeGBufferRenderPassDescriptor(
+            color: targets.color, depth: targets.depth)
+        if let gBufferEncoder = commandBuffer.makeRenderCommandEncoder(descriptor: gBufferDescriptor) {
+            forwardPass.encodeForwardPass(
+                snapshot: snapshot,
+                frameUniforms: &frameUniforms,
+                pipeline: gPipeline,
+                transparentPipeline: gPipeline,
+                viewportSize: CGSize(width: width, height: height),
+                drawsViewportGrid: false,
+                environment: environment,
+                shadows: shadows,
+                options: options,
+                encoder: gBufferEncoder,
+                stats: &stats,
+                layerMode: .opaqueOnly,
+                sampleCount: 1)
+            gBufferEncoder.endEncoding()
+        }
+
+        // 2) Copy the scene color so the ray-march can sample it while blending into the same target.
+        if let blit = commandBuffer.makeBlitCommandEncoder() {
+            blit.copy(
+                from: colorTexture,
+                sourceSlice: 0, sourceLevel: 0,
+                sourceOrigin: MTLOrigin(x: 0, y: 0, z: 0),
+                sourceSize: MTLSize(width: width, height: height, depth: 1),
+                to: colorSource,
+                destinationSlice: 0, destinationLevel: 0,
+                destinationOrigin: MTLOrigin(x: 0, y: 0, z: 0))
+            blit.endEncoding()
+        }
+
+        // 3) Ray-march reflections, additively blended into the scene color.
+        let ssrDescriptor = MTLRenderPassDescriptor()
+        ssrDescriptor.colorAttachments[0].texture = colorTexture
+        ssrDescriptor.colorAttachments[0].loadAction = .load
+        ssrDescriptor.colorAttachments[0].storeAction = .store
+        if let ssrEncoder = commandBuffer.makeRenderCommandEncoder(descriptor: ssrDescriptor) {
+            let uniforms = GPUSSRUniforms(
+                viewProj: viewProjection.metalSIMD,
+                invViewProj: viewProjection.inverse.metalSIMD,
+                cameraPos: SIMD4<Float>(cameraPosition.x, cameraPosition.y, cameraPosition.z, 1),
+                params0: SIMD4<Float>(settings.intensity, settings.maxRayDistance, settings.thickness, settings.maxRoughness),
+                params1: SIMD4<Float>(settings.edgeFade, Float(settings.stepCount), 0, 0))
+            screenSpaceReflectionPass.encodeReflections(
+                colorSource: colorSource, uniforms: uniforms, encoder: ssrEncoder)
+            ssrEncoder.endEncoding()
+        }
     }
 
     private func forwardRenderSettingsSnapshot() -> RenderFrameSettingsSnapshot {
@@ -2427,6 +2507,21 @@ public final class MetalRenderer: @MainActor Renderer {
                 encoder: forwardEncoder
             )
             forwardEncoder.endEncoding()
+
+            encodeScreenSpaceReflections(
+                snapshot: rasterFrameSnapshot,
+                frameUniforms: &frameU,
+                colorTexture: target.colorTexture,
+                width: target.renderWidth,
+                height: target.renderHeight,
+                viewProjection: viewProjectionMatrix,
+                cameraPosition: cameraPosition,
+                environment: forwardEnvironment,
+                shadows: forwardShadows,
+                options: forwardOptions,
+                commandBuffer: commandBuffer,
+                stats: &stats
+            )
 
             guard encodeForegroundLayer(
                 snapshot: rasterFrameSnapshot,
