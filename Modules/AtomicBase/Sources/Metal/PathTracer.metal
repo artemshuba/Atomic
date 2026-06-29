@@ -60,6 +60,12 @@ struct PathTracerEmissiveLight {
     float4 emissionAndArea; // rgb: emitted radiance (colour * strength), w: triangle area
 };
 
+// Per-pixel ReSTIR DI reservoir (temporal reuse). Mirrors `GPUReservoir` (MetalShaderTypes.swift).
+struct PathTracerReservoir {
+    float4 sample; // x: emitter index (float), yz: barycentric (su, b1) sample params, w: M (sample count)
+    float4 weight; // x: W (contribution weight), y: target pdf at store time, z: valid (0/1), w: reserved
+};
+
 struct PathTracerTextureRegion {
     float4 originAndScale;
     float4 texelSizeAndFlags;
@@ -1400,7 +1406,12 @@ static float3 pt_trace_path(float3 origin,
                             thread float& outPrimaryDistance,
                             thread float3& outPrimaryDiffuseAlbedo,
                             thread float3& outPrimarySpecularAlbedo,
-                            thread float& outPrimaryRoughness) {
+                            thread float& outPrimaryRoughness,
+                            const device PathTracerReservoir* prevReservoir,
+                            device PathTracerReservoir* currentReservoir,
+                            uint2 pixelCoord,
+                            uint frameWidth,
+                            uint frameHeight) {
     float3 throughput = float3(1.0);
     float3 radiance = float3(0.0);
     bool prevBounceWasDiffuse = false; // lobe-split MIS: was the previous continuation the diffuse lobe?
@@ -1525,6 +1536,8 @@ static float3 pt_trace_path(float3 origin,
             float selectedTarget = 0.0;             // p̂(X) = luminance(f(X))
             float3 selectedWi = float3(0.0);
             float selectedDist = 0.0;
+            uint selectedLight = 0u;                // selected emitter + barycentric params (for the reservoir)
+            float selectedSu = 0.0, selectedB1 = 0.0;
             for (uint c = 0u; c < risCandidates; ++c) {
                 uint cseed = vertexSeed * 9176u + c * 2654435761u + 13u;
                 float pick = preview_hash_unit(cseed * 2246822539u + 31u);
@@ -1559,13 +1572,76 @@ static float3 pt_trace_path(float3 origin,
                     selectedTarget = target;
                     selectedWi = wi;
                     selectedDist = dist;
+                    selectedLight = li;
+                    selectedSu = su;
+                    selectedB1 = b1;
                 }
             }
-            if (wSum > 0.0 && selectedTarget > 0.0 &&
-                scene.visibility(hit.position, normal, selectedWi, selectedDist - 0.002) > 0.5) {
-                // RIS estimate: f(X)/p̂(X) * (wSum / M). f/p̂ keeps the colour, scaled by 1/luminance.
-                float risWeight = (wSum / float(risCandidates)) / selectedTarget;
-                radiance += throughput * selectedIntegrand * risWeight;
+            // The current RIS reservoir's resampling-weight contribution to a combine is exactly its wSum;
+            // M = candidate count. Temporal reuse folds in the previous frame's reservoir below.
+            float reservoirM = float(risCandidates);
+            float reservoirState = uniforms.ambient.w; // 0 inactive, 1 write-only (first frame), 2 read+write
+
+            // Temporal reuse — primary hit only (the reservoir is screen-space, indexed by pixel). Reproject
+            // this hit into the previous frame, read that reservoir, re-evaluate its sample's target pdf at
+            // THIS shading point (so reuse stays correct), and WRS-combine. M is capped to bound history.
+            if (bounce == 0u && reservoirState > 1.5 && selectedTarget > 0.0) {
+                float4 prevClip = uniforms.previousViewProjection * float4(hit.position, 1.0);
+                if (prevClip.w > 1e-6) {
+                    float2 pndc = prevClip.xy / prevClip.w;
+                    // Map the reprojected position to a pixel with floor(), NOT round(): the camera ray is
+                    // jittered (sample = tid + 0.5 + jitter), so the back-projected position is
+                    // (prevPixel + 0.5 + jitter) and floor() recovers prevPixel for jitter in [-0.5, 0.5);
+                    // round() would land on prevPixel+1 whenever jitter >= 0, reading a neighbour's reservoir
+                    // (~half the frames) and biasing the temporal estimate.
+                    int px = int(floor((pndc.x * 0.5 + 0.5) * float(frameWidth)));
+                    int py = int(floor((0.5 - pndc.y * 0.5) * float(frameHeight)));
+                    if (px >= 0 && px < int(frameWidth) && py >= 0 && py < int(frameHeight)) {
+                        PathTracerReservoir prev = prevReservoir[uint(py) * frameWidth + uint(px)];
+                        float prevM = min(prev.sample.w, 20.0); // M cap bounds temporal history length
+                        if (prev.weight.z > 0.5 && prevM > 0.0) {
+                            uint pli = min(uint(round(prev.sample.x)), emissiveCount - 1u);
+                            float psu = prev.sample.y, pb1 = prev.sample.z;
+                            PathTracerEmissiveLight pl = emissiveLights[pli];
+                            float3 plp = pl.v0.xyz * (1.0 - psu) + pl.v1.xyz * pb1 + pl.v2.xyz * (psu - pb1);
+                            float3 ptoL = plp - hit.position;
+                            float pdist = sqrt(max(dot(ptoL, ptoL), 1e-8));
+                            float3 pwi = ptoL / pdist;
+                            float pcosS = dot(normal, pwi);
+                            float3 pln = normalize(cross(pl.v1.xyz - pl.v0.xyz, pl.v2.xyz - pl.v0.xyz));
+                            float pcosL = abs(dot(pln, pwi));
+                            float3 pintegrand = diffuseBRDF * max(pcosS, 0.0) * pl.emissionAndArea.rgb;
+                            float ptarget = preview_luminance(pintegrand); // re-evaluated at the current pixel
+                            if (pcosS > 1e-4 && pcosL > 1e-4 && ptarget > 0.0) {
+                                float prevContribution = ptarget * prev.weight.x * prevM;
+                                wSum += prevContribution;
+                                reservoirM += prevM;
+                                if (preview_hash_unit(vertexSeed * 40543u + 101u) * wSum < prevContribution) {
+                                    selectedIntegrand = pintegrand; selectedTarget = ptarget;
+                                    selectedWi = pwi; selectedDist = pdist;
+                                    selectedLight = pli; selectedSu = psu; selectedB1 = pb1;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Unbiased contribution weight W = (wSum / M) / p̂(selected); shade with one shadow ray.
+            float reservoirW = 0.0;
+            if (wSum > 0.0 && selectedTarget > 0.0) {
+                reservoirW = (wSum / reservoirM) / selectedTarget;
+                if (scene.visibility(hit.position, normal, selectedWi, selectedDist - 0.002) > 0.5) {
+                    radiance += throughput * selectedIntegrand * reservoirW;
+                }
+            }
+
+            // Persist this pixel's reservoir for next frame (primary hit only).
+            if (bounce == 0u && reservoirState > 0.5) {
+                PathTracerReservoir outReservoir;
+                outReservoir.sample = float4(float(selectedLight), selectedSu, selectedB1, reservoirM);
+                outReservoir.weight = float4(reservoirW, selectedTarget, selectedTarget > 0.0 ? 1.0 : 0.0, 0.0);
+                currentReservoir[pixelCoord.y * frameWidth + pixelCoord.x] = outReservoir;
             }
         } else if (emissiveCount > 0u && risCandidates == 0u) {
             // Power-weighted selection (A2-lite): scan the CDF in v0.w instead of picking uniformly, so
@@ -1746,6 +1822,8 @@ static void preview_accumulate_pixel(thread const Scene& scene,
                                      texture2d<float, access::write> diffuseAlbedo,
                                      texture2d<float, access::write> specularAlbedo,
                                      texture2d<float, access::write> roughness,
+                                     const device PathTracerReservoir* prevReservoir,
+                                     device PathTracerReservoir* currentReservoir,
                                      uint2 tid,
                                      uint width,
                                      uint height) {
@@ -1774,7 +1852,8 @@ static void preview_accumulate_pixel(thread const Scene& scene,
             origin, direction, scene, lights, emissiveLights, uniforms,
             materialTextureAtlas, materialTextureRegions, materialTextureRegionCount, materialSampler,
             frameIndex, tid.x + tid.y * width,
-            hitNormal, hitDistance, primaryDiffuseAlbedo, primarySpecularAlbedo, primaryRoughness);
+            hitNormal, hitDistance, primaryDiffuseAlbedo, primarySpecularAlbedo, primaryRoughness,
+            prevReservoir, currentReservoir, tid, width, height);
     }
 
     color = preview_apply_volumetric_medium(color, origin, direction, hitDistance, lights, uniforms);
@@ -1826,6 +1905,8 @@ kernel void path_tracer_first_hit(texture2d<float, access::read> previousAccumul
                                         texture2d<float> materialTextureAtlas [[texture(3)]],
                                         constant PathTracerTextureRegion* materialTextureRegions [[buffer(7)]],
                                         constant PathTracerEmissiveLight* emissiveLights [[buffer(8)]],
+                                        const device PathTracerReservoir* prevReservoir [[buffer(9)]],
+                                        device PathTracerReservoir* currentReservoir [[buffer(10)]],
                                         sampler materialSampler [[sampler(0)]],
                                         uint2 tid [[thread_position_in_grid]]) {
     uint width = nextAccumulation.get_width();
@@ -1841,6 +1922,7 @@ kernel void path_tracer_first_hit(texture2d<float, access::read> previousAccumul
     preview_accumulate_pixel(scene, lights, emissiveLights, uniforms, materialTextureAtlas, materialTextureRegions,
                              materialSampler, previousAccumulation, nextAccumulation, attributes, motion, depth,
                              diffuseAlbedo, specularAlbedo, roughness,
+                             prevReservoir, currentReservoir,
                              tid, width, height);
 }
 
@@ -1864,6 +1946,8 @@ kernel void path_tracer_metal_rt_first_hit(texture2d<float, access::read> previo
                                                  texture2d<float> materialTextureAtlas [[texture(3)]],
                                                  constant PathTracerTextureRegion* materialTextureRegions [[buffer(7)]],
                                                  constant PathTracerEmissiveLight* emissiveLights [[buffer(8)]],
+                                                 const device PathTracerReservoir* prevReservoir [[buffer(9)]],
+                                                 device PathTracerReservoir* currentReservoir [[buffer(10)]],
                                                  sampler materialSampler [[sampler(0)]],
                                                  uint2 tid [[thread_position_in_grid]]) {
     uint width = nextAccumulation.get_width();
@@ -1877,5 +1961,6 @@ kernel void path_tracer_metal_rt_first_hit(texture2d<float, access::read> previo
     preview_accumulate_pixel(scene, lights, emissiveLights, uniforms, materialTextureAtlas, materialTextureRegions,
                              materialSampler, previousAccumulation, nextAccumulation, attributes, motion, depth,
                              diffuseAlbedo, specularAlbedo, roughness,
+                             prevReservoir, currentReservoir,
                              tid, width, height);
 }

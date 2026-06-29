@@ -76,6 +76,14 @@ final class MetalPathTracerPass {
     /// vary on every frame even while the accumulation blend resets to 1 spp on camera motion — which is
     /// exactly what the MetalFX temporal denoiser needs to reconstruct from.
     private var frameJitterCounter: UInt32 = 0
+    /// ReSTIR DI temporal reservoir buffers (ping-pong: 0/1 swap each frame), `GPUReservoir` × width*height.
+    /// History persists across camera motion (reprojected via the motion AOV in the kernel); it is reset
+    /// only on resize / first frame / `reset()`. A 1-element dummy is bound when `.restir` is inactive.
+    private var reservoirBuffers: [MTLBuffer?] = [nil, nil]
+    private var reservoirDummyBuffer: MTLBuffer?
+    private var reservoirWriteIndex = 0
+    private var reservoirAllocatedSize = (width: 0, height: 0)
+    private var reservoirHistoryValid = false
     private var geometryBufferKey: PathTracerGeometryKey?
     private var triangleBufferKey: PathTracerAccelerationKey?
     private var cachedAccelerationStructure: RenderAccelerationStructure?
@@ -198,6 +206,9 @@ final class MetalPathTracerPass {
         materialTextureAtlas.reset()
         materialTextureAtlasContentRevision = 0
         previousViewProjectionMatrix = nil
+        reservoirBuffers = [nil, nil]
+        reservoirAllocatedSize = (0, 0)
+        reservoirHistoryValid = false
     }
 
     private func resetSizeDependentTextures() {
@@ -211,6 +222,42 @@ final class MetalPathTracerPass {
         accumulationTextures = Array(repeating: nil, count: 2)
         accumulationKey = nil
         accumulationSampleCount = 0
+        reservoirBuffers = [nil, nil]
+        reservoirAllocatedSize = (0, 0)
+        reservoirHistoryValid = false
+    }
+
+    /// Ensures the reservoir ping-pong buffers exist at `width*height`; reallocates (and invalidates the
+    /// temporal history) on a size change. Returns nil if allocation fails.
+    private func reservoirBufferPair(width: Int, height: Int) -> [MTLBuffer]? {
+        if reservoirAllocatedSize != (width, height) || reservoirBuffers.contains(where: { $0 == nil }) {
+            let byteCount = max(1, width * height) * MemoryLayout<GPUReservoir>.stride
+            // Shared storage: zero-copy on Apple Silicon UMA, and lets tests read back the reservoir for
+            // value-level validation of the temporal combine.
+            guard let a = device.makeBuffer(length: byteCount, options: .storageModeShared),
+                  let b = device.makeBuffer(length: byteCount, options: .storageModeShared) else {
+                return nil
+            }
+            reservoirBuffers = [a, b]
+            reservoirAllocatedSize = (width, height)
+            reservoirHistoryValid = false // freshly (re)allocated buffers hold garbage until first written
+        }
+        return reservoirBuffers.compactMap { $0 }
+    }
+
+    /// A 1-element private reservoir buffer bound when ReSTIR temporal reuse is inactive (the kernel still
+    /// declares the bindings, but guards all access behind the temporal-reuse uniform flag).
+    private func reservoirDummy() -> MTLBuffer? {
+        if let reservoirDummyBuffer { return reservoirDummyBuffer }
+        reservoirDummyBuffer = device.makeBuffer(
+            length: MemoryLayout<GPUReservoir>.stride, options: .storageModeShared)
+        return reservoirDummyBuffer
+    }
+
+    /// The reservoir buffer the most recent frame wrote (post-swap index), for test value-readback. Nil
+    /// until a `.restir` + temporal-reuse frame has run.
+    var lastWrittenReservoirBufferForTesting: MTLBuffer? {
+        reservoirBuffers[1 - reservoirWriteIndex]
     }
 
     var transientMemory: RendererTransientMemoryStats {
@@ -379,6 +426,18 @@ final class MetalPathTracerPass {
         stats.pathTracerSampleCount = Int(sampleIndex) + samplesPerFrame
         guard let triangleBuffer, let nodeBuffer, let lightsBuffer else { return nil }
 
+        // ReSTIR DI temporal reuse: ping-pong reservoir buffers. The kernel reads the previous frame's
+        // reservoir (reprojected via motion) and writes the merged one to current. Reuse only kicks in once
+        // history is valid (not the first frame after (re)allocation/reset). Dummy buffers keep the bindings
+        // satisfied when reuse is inactive.
+        let restirTemporalActive = qualitySettings.lightSampling == .restir && qualitySettings.restirTemporalReuse
+        let reservoirPair = restirTemporalActive ? reservoirBufferPair(width: size.width, height: size.height) : nil
+        // Reservoir state in uniforms.ambient.w: 0 = inactive (dummy buffers, don't touch), 1 = active but
+        // history not yet valid (write only, first frame after alloc/reset), 2 = active + valid (read+write).
+        let reservoirState: Float = reservoirPair == nil ? 0 : (reservoirHistoryValid ? 2 : 1)
+        guard let prevReservoir = reservoirPair?[1 - reservoirWriteIndex] ?? reservoirDummy(),
+              let currentReservoir = reservoirPair?[reservoirWriteIndex] ?? reservoirDummy() else { return nil }
+
         var savedUniforms: GPUPathTracerUniforms?
         var resolveAccumulationIndex = Int(sampleIndex % 2)
         for innerSample in 0..<samplesPerFrame {
@@ -399,7 +458,8 @@ final class MetalPathTracerPass {
                 toneMappingMode: toneMappingMode,
                 sampleIndex: blendIndex,
                 jitterSeedIndex: seedIndex,
-                materialTextureRegionCount: textureAtlasFrame.regionCount
+                materialTextureRegionCount: textureAtlasFrame.regionCount,
+                reservoirState: reservoirState
             )
 
             guard let encoder = commandBuffer.makeComputeCommandEncoder() else { return nil }
@@ -424,6 +484,8 @@ final class MetalPathTracerPass {
             encoder.setTexture(textureAtlasFrame.texture, index: 3)
             encoder.setBuffer(textureAtlasFrame.regionsBuffer, offset: 0, index: 7)
             encoder.setBuffer(emissiveLightsBuffer, offset: 0, index: 8)
+            encoder.setBuffer(prevReservoir, offset: 0, index: 9)    // ReSTIR DI: previous-frame reservoir (read)
+            encoder.setBuffer(currentReservoir, offset: 0, index: 10) // ReSTIR DI: current reservoir (write)
             if let materialSamplerState {
                 encoder.setSamplerState(materialSamplerState, index: 0)
             }
@@ -458,6 +520,13 @@ final class MetalPathTracerPass {
         // Advance the free-running counter past the seeds this frame consumed (one per inner sample) so the
         // next frame uses fresh seeds. The +1 already applied above covers the first inner sample.
         frameJitterCounter &+= UInt32(samplesPerFrame - 1)
+
+        // The kernel just wrote a fresh reservoir to `currentReservoir`; make it next frame's history and
+        // swap the ping-pong. (When ReSTIR temporal reuse is inactive the buffers aren't touched.)
+        if reservoirPair != nil {
+            reservoirHistoryValid = true
+            reservoirWriteIndex = 1 - reservoirWriteIndex
+        }
 
         // A multi-sample frame is a multi-jittered supersample (≈ centered), so report no net jitter to the
         // scaler; a single-sample frame reports its one Halton offset for MetalFX to un-jitter.
@@ -766,7 +835,8 @@ final class MetalPathTracerPass {
         toneMappingMode: RendererToneMappingMode,
         sampleIndex: UInt32,
         jitterSeedIndex: UInt32,
-        materialTextureRegionCount: Int
+        materialTextureRegionCount: Int,
+        reservoirState: Float = 0
     ) -> GPUPathTracerUniforms {
         let camera = snapshot.camera
         let background = Self.backgroundUniforms(for: snapshot.environment.background)
@@ -801,7 +871,8 @@ final class MetalPathTracerPass {
                 Float(triangleCount),
                 Float(min(snapshot.lights.count, MetalRenderer.maxShaderLights))
             ),
-            ambient: SIMD4<Float>(snapshot.ambientLight.x, snapshot.ambientLight.y, snapshot.ambientLight.z, 0),
+            ambient: SIMD4<Float>(snapshot.ambientLight.x, snapshot.ambientLight.y, snapshot.ambientLight.z,
+                                  reservoirState), // w: ReSTIR reservoir state (0 off / 1 write-only / 2 read+write)
             backgroundZenith: background.zenith,
             backgroundHorizon: background.horizon,
             backgroundGround: background.ground,

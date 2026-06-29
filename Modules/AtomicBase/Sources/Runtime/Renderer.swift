@@ -553,6 +553,11 @@ public struct RendererPathTracerSettings: Equatable, Sendable {
     /// Light candidates resampled per shading vertex when `lightSampling == .restir` (ignored for `.nee`).
     /// More candidates = lower direct-lighting variance at higher cost. Clamped to `1...32`. Default `8`.
     public var restirCandidateCount: Int
+    /// When `lightSampling == .restir`, reuse the previous frame's reservoir (reprojected via the camera) —
+    /// ReSTIR's temporal reuse, the big variance win that keeps a moving camera clean. Default `true`;
+    /// unbiased (validated NEE ≡ RIS ≡ RIS+temporal on the energy guard). Ignored for `.nee`. Turn off to
+    /// isolate the per-frame RIS.
+    public var restirTemporalReuse: Bool
 
     /// Upper bound for `temporalSamplesPerFrame`.
     public static let maximumTemporalSamplesPerFrame = 16
@@ -569,7 +574,8 @@ public struct RendererPathTracerSettings: Equatable, Sendable {
         russianRouletteStartBounce: Int = 2,
         temporalSamplesPerFrame: Int = 1,
         lightSampling: RendererLightSampling = .nee,
-        restirCandidateCount: Int = 8
+        restirCandidateCount: Int = 8,
+        restirTemporalReuse: Bool = true
     ) {
         self.maxBounces = min(max(maxBounces, 1), RendererPathTracerSettings.maximumBounces)
         self.denoiseStrength = min(max(denoiseStrength, 0), 1)
@@ -589,6 +595,7 @@ public struct RendererPathTracerSettings: Equatable, Sendable {
             max(restirCandidateCount, 1),
             RendererPathTracerSettings.maximumRestirCandidateCount
         )
+        self.restirTemporalReuse = restirTemporalReuse
     }
 
     /// Returns a sanitized copy of these settings.
@@ -602,7 +609,8 @@ public struct RendererPathTracerSettings: Equatable, Sendable {
             russianRouletteStartBounce: russianRouletteStartBounce,
             temporalSamplesPerFrame: temporalSamplesPerFrame,
             lightSampling: lightSampling,
-            restirCandidateCount: restirCandidateCount
+            restirCandidateCount: restirCandidateCount,
+            restirTemporalReuse: restirTemporalReuse
         )
     }
 
