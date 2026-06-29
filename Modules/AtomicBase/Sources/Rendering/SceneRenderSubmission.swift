@@ -176,6 +176,8 @@ public struct SceneRenderSubmission {
     /// Direct lights (point/directional/spot), capped at the collector's `maxLights` after
     /// camera-relative importance selection.
     public var lights: [RenderLight]
+    /// Camera-facing particle/billboard batches captured from ``ParticleSource`` components.
+    public var particleBatches: [ParticleBatchSnapshot]
     /// Environment captured from the scene.
     public var environment: SceneEnvironment
     /// Ambient light captured from the scene or collector default.
@@ -199,6 +201,7 @@ public struct SceneRenderSubmission {
         renderItems: [RenderItem] = [],
         shadowItems: [RenderItem] = [],
         lights: [RenderLight] = [],
+        particleBatches: [ParticleBatchSnapshot] = [],
         environment: SceneEnvironment = SceneEnvironment(),
         ambientLight: Vector3 = Vector3(0.08, 0.08, 0.08),
         activeMeshIDs: Set<UUID> = [],
@@ -212,6 +215,7 @@ public struct SceneRenderSubmission {
         self.renderItems = renderItems
         self.shadowItems = shadowItems
         self.lights = lights
+        self.particleBatches = particleBatches
         self.environment = environment
         self.ambientLight = ambientLight
         self.activeMeshIDs = activeMeshIDs
@@ -227,6 +231,7 @@ public struct SceneRenderSubmission {
         renderItems.removeAll(keepingCapacity: true)
         shadowItems.removeAll(keepingCapacity: true)
         lights.removeAll(keepingCapacity: true)
+        particleBatches.removeAll(keepingCapacity: true)
         activeMeshIDs.removeAll(keepingCapacity: true)
         activeTextureReferences.removeAll(keepingCapacity: true)
         self.environment = environment
@@ -341,7 +346,12 @@ public final class SceneRenderCollector {
                     submission: &reusableSubmission
                 )
             }
-            reusableSubmission.visitedNodeCount = sceneRenderIndex.entries.count + sceneRenderIndex.lightComponents.count
+            for source in sceneRenderIndex.particleSources {
+                collectParticleSource(source.component, submission: &reusableSubmission)
+            }
+            reusableSubmission.visitedNodeCount = sceneRenderIndex.entries.count
+                + sceneRenderIndex.lightComponents.count
+                + sceneRenderIndex.particleSources.count
         } else {
             while let node = traversalStack.popLast() {
                 reusableSubmission.visitedNodeCount += 1
@@ -361,6 +371,12 @@ public final class SceneRenderCollector {
                         cameraPosition: cameraPosition,
                         submission: &reusableSubmission
                     )
+                }
+
+                for component in node.components {
+                    if let source = component as? ParticleSource {
+                        collectParticleSource(source, submission: &reusableSubmission)
+                    }
                 }
 
                 traversalStack.append(contentsOf: node.children)
@@ -496,6 +512,17 @@ public final class SceneRenderCollector {
             traversalIndex: visibleRenderItem.traversalIndex
         )
         submission.renderItems.append(visibleRenderItem)
+    }
+
+    /// Captures one particle source's current billboards into the submission, registering its texture
+    /// so the resource cache keeps it resident. Particle batches bypass mesh frustum culling: they are
+    /// few and cheap, and a source's bounds are not tracked in this first slice.
+    private func collectParticleSource(_ source: ParticleSource, submission: inout SceneRenderSubmission) {
+        guard let batch = source.captureParticleBatch(), !batch.instances.isEmpty else { return }
+        if let texture = batch.texture {
+            submission.activeTextureReferences.insert(texture)
+        }
+        submission.particleBatches.append(batch)
     }
 
     /// Records a material once per unique instance (by reference identity) for end-of-collect

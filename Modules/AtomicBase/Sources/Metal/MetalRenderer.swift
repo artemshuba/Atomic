@@ -285,6 +285,7 @@ public final class MetalRenderer: @MainActor Renderer {
     public private(set) var shadowDiagnostics = ShadowDiagnostics()
     private let selectionOutlinePass: MetalSelectionOutlinePass
     private let selectionWirePass: MetalSelectionWirePass
+    private let particlePass: MetalParticlePass
     private let viewportOverlayPass: MetalViewportOverlayPass
     private let rasterPostProcessPass: MetalRasterPostProcessPass
     private let environmentIBLPass: MetalEnvironmentIBLPass
@@ -358,6 +359,7 @@ public final class MetalRenderer: @MainActor Renderer {
         self.spotShadowPass = MetalSpotShadowPass(device: device, mapSize: self.shadowSettings.spotShadowMapSize)
         self.selectionOutlinePass = MetalSelectionOutlinePass(device: device)
         self.selectionWirePass = MetalSelectionWirePass(device: device)
+        self.particlePass = MetalParticlePass(device: device)
         self.viewportOverlayPass = MetalViewportOverlayPass(device: device, frameSlotCount: Self.maxFramesInFlight)
         self.rasterPostProcessPass = MetalRasterPostProcessPass(device: device)
         self.environmentIBLPass = MetalEnvironmentIBLPass(device: device)
@@ -482,6 +484,7 @@ public final class MetalRenderer: @MainActor Renderer {
         try pointShadowPass.configure(library: lib)
         try spotShadowPass.configure(library: lib)
         try environmentIBLPass.configure(library: lib)
+        particlePass.configure(library: lib)
         try hiZPyramidPass.configure(library: lib)
         try hiZVisibilityPass.configure(library: lib)
         try pathTracerCoordinator.configure(library: lib)
@@ -2380,6 +2383,18 @@ public final class MetalRenderer: @MainActor Renderer {
                 encoder: forwardEncoder,
                 stats: &stats,
                 sampleCount: 1
+            )
+            particlePass.encode(
+                batches: rasterFrameSnapshot.particleBatches,
+                frameUniforms: frameU,
+                cameraRight: cameraNode.right,
+                cameraUp: cameraNode.up,
+                colorFormat: colorFormat,
+                depthFormat: .depth32Float,
+                sampleCount: 1,
+                resourceCache: resourceCache,
+                stats: &stats,
+                encoder: forwardEncoder
             )
             forwardEncoder.endEncoding()
 

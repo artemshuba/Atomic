@@ -191,6 +191,31 @@ struct GPUDownsampleUniforms {
     var pad: UInt32 = 0
 }
 
+/// One camera-facing particle billboard instance uploaded to `v_particle`.
+///
+/// Mirrors `ParticleInstance` in `Particles.metal`; the 48-byte layout is asserted by
+/// `ParticleRenderTests`.
+struct GPUParticleInstance {
+    /// xyz = world-space center, w = billboard edge length in world units.
+    var worldPositionAndSize: SIMD4<Float>
+    /// rgb = linear tint, a = alpha.
+    var colorAndAlpha: SIMD4<Float>
+    /// x = rotation radians, y = sprite-sheet frame index, zw = reserved.
+    var params: SIMD4<Float>
+}
+
+/// Per-batch uniforms for the particle pass, shared by every instance in one draw.
+///
+/// Mirrors `ParticleBatchUniforms` in `Particles.metal`.
+struct GPUParticleBatchUniforms {
+    /// xyz = world-space camera right vector used to expand the billboard quad.
+    var cameraRight: SIMD4<Float>
+    /// xyz = world-space camera up vector used to expand the billboard quad.
+    var cameraUp: SIMD4<Float>
+    /// x = sprite columns, y = sprite rows, z = has-texture (0/1), w = soft-circle (0/1).
+    var atlas: SIMD4<Float>
+}
+
 
 struct GPUPathTracerTriangle {
     var v0: SIMD4<Float>

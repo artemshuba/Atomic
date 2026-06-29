@@ -1321,6 +1321,8 @@ public struct RendererStats: Equatable, Sendable {
     public var pathTracerAccelerationInstanceCount: Int
     /// Number of lights submitted to the renderer this frame.
     public var lightCount: Int
+    /// Number of particle/billboard instances drawn this frame.
+    public var particleInstanceCount: Int = 0
 
     /// Total durable + transient resource memory represented by this stats snapshot.
     public var totalResourceMemoryByteCount: Int {

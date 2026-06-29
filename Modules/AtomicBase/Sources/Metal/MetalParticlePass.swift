@@ -1,0 +1,197 @@
+import Metal
+import simd
+
+/// Draws world-sized, camera-facing particle billboards (``ParticleBatchSnapshot``) into the forward
+/// color target during the transparent stage.
+///
+/// Each batch is one GPU-instanced draw of a shared quad expanded on the camera plane (see
+/// `Particles.metal`). Billboards are depth-tested against the scene but never write depth, so they
+/// blend over opaque geometry without occluding one another. Render pipelines are built lazily per
+/// (color format, depth format, sample count, blend mode) so the same pass serves the multisampled
+/// live viewport and the single-sample offscreen still path.
+///
+/// The pass is `nonisolated`/`@unchecked Sendable` so encoding can run on the render worker; it only
+/// touches the `Sendable` snapshot batches and the thread-safe ``MetalResourceCache``.
+final class MetalParticlePass: @unchecked Sendable {
+    private let device: MTLDevice
+    private var library: MTLLibrary?
+    private var depthTestedState: MTLDepthStencilState?
+    private var depthAlwaysState: MTLDepthStencilState?
+    private var placeholderTexture: MTLTexture?
+
+    private struct PipelineKey: Hashable {
+        var colorFormat: UInt
+        var depthFormat: UInt
+        var sampleCount: Int
+        var additive: Bool
+    }
+
+    private let lock = NSLock()
+    private var pipelineCache: [PipelineKey: MTLRenderPipelineState] = [:]
+
+    init(device: MTLDevice) {
+        self.device = device
+    }
+
+    @MainActor
+    func configure(library: MTLLibrary) {
+        self.library = library
+
+        let tested = MTLDepthStencilDescriptor()
+        tested.depthCompareFunction = .less
+        tested.isDepthWriteEnabled = false
+        depthTestedState = device.makeDepthStencilState(descriptor: tested)
+
+        let always = MTLDepthStencilDescriptor()
+        always.depthCompareFunction = .always
+        always.isDepthWriteEnabled = false
+        depthAlwaysState = device.makeDepthStencilState(descriptor: always)
+
+        placeholderTexture = makePlaceholderTexture()
+    }
+
+    /// Encodes every batch into `encoder`. Call inside the forward render encoder after opaque
+    /// geometry; `colorFormat`/`depthFormat`/`sampleCount` must match that encoder's attachments.
+    func encode(
+        batches: [ParticleBatchSnapshot],
+        frameUniforms: GPUFrameUniforms,
+        cameraRight: Vector3,
+        cameraUp: Vector3,
+        colorFormat: MTLPixelFormat,
+        depthFormat: MTLPixelFormat,
+        sampleCount: Int,
+        resourceCache: MetalResourceCache,
+        stats: inout RendererStats,
+        encoder: MTLRenderCommandEncoder
+    ) {
+        guard !batches.isEmpty else { return }
+
+        var frame = frameUniforms
+        encoder.setCullMode(.none)
+        encoder.setVertexBytes(&frame, length: MemoryLayout<GPUFrameUniforms>.stride, index: 2)
+        encoder.setFragmentBytes(&frame, length: MemoryLayout<GPUFrameUniforms>.stride, index: 0)
+
+        for batch in batches where !batch.instances.isEmpty {
+            guard let pipeline = pipeline(
+                colorFormat: colorFormat,
+                depthFormat: depthFormat,
+                sampleCount: sampleCount,
+                additive: batch.blendMode == .additive
+            ) else {
+                continue
+            }
+
+            var instances = batch.instances.map(Self.makeGPUInstance)
+            let instanceByteCount = instances.count * MemoryLayout<GPUParticleInstance>.stride
+            guard let instanceBuffer = device.makeBuffer(
+                bytes: &instances,
+                length: instanceByteCount,
+                options: []
+            ) else {
+                continue
+            }
+
+            let texture = resourceCache.resolveTexture(batch.texture, stats: &stats)
+            var uniforms = GPUParticleBatchUniforms(
+                cameraRight: SIMD4<Float>(cameraRight.x, cameraRight.y, cameraRight.z, 0),
+                cameraUp: SIMD4<Float>(cameraUp.x, cameraUp.y, cameraUp.z, 0),
+                atlas: SIMD4<Float>(
+                    Float(batch.spriteSheet?.columns ?? 1),
+                    Float(batch.spriteSheet?.rows ?? 1),
+                    texture != nil ? 1 : 0,
+                    batch.shape == .softCircle ? 1 : 0
+                )
+            )
+
+            encoder.setRenderPipelineState(pipeline)
+            encoder.setDepthStencilState(batch.isDepthTested ? depthTestedState : depthAlwaysState)
+            encoder.setVertexBuffer(instanceBuffer, offset: 0, index: 1)
+            encoder.setVertexBytes(&uniforms, length: MemoryLayout<GPUParticleBatchUniforms>.stride, index: 3)
+            encoder.setFragmentTexture(texture ?? placeholderTexture, index: 0)
+            encoder.drawPrimitives(
+                type: .triangle,
+                vertexStart: 0,
+                vertexCount: 6,
+                instanceCount: instances.count
+            )
+
+            stats.drawCallCount += 1
+            stats.particleInstanceCount += instances.count
+        }
+    }
+
+    private static func makeGPUInstance(_ instance: ParticleInstance) -> GPUParticleInstance {
+        GPUParticleInstance(
+            worldPositionAndSize: SIMD4<Float>(
+                instance.worldPosition.x,
+                instance.worldPosition.y,
+                instance.worldPosition.z,
+                instance.size
+            ),
+            colorAndAlpha: SIMD4<Float>(
+                instance.color.x,
+                instance.color.y,
+                instance.color.z,
+                instance.alpha
+            ),
+            params: SIMD4<Float>(instance.rotationRadians, Float(instance.spriteFrame), 0, 0)
+        )
+    }
+
+    private func pipeline(
+        colorFormat: MTLPixelFormat,
+        depthFormat: MTLPixelFormat,
+        sampleCount: Int,
+        additive: Bool
+    ) -> MTLRenderPipelineState? {
+        let key = PipelineKey(
+            colorFormat: colorFormat.rawValue,
+            depthFormat: depthFormat.rawValue,
+            sampleCount: sampleCount,
+            additive: additive
+        )
+        lock.lock()
+        defer { lock.unlock() }
+        if let cached = pipelineCache[key] { return cached }
+        guard let library,
+              let vertexFunction = library.makeFunction(name: "v_particle"),
+              let fragmentFunction = library.makeFunction(name: "f_particle") else {
+            return nil
+        }
+
+        let descriptor = MTLRenderPipelineDescriptor()
+        descriptor.vertexFunction = vertexFunction
+        descriptor.fragmentFunction = fragmentFunction
+        descriptor.rasterSampleCount = sampleCount
+        descriptor.colorAttachments[0].pixelFormat = colorFormat
+        descriptor.colorAttachments[0].isBlendingEnabled = true
+        descriptor.colorAttachments[0].rgbBlendOperation = .add
+        descriptor.colorAttachments[0].alphaBlendOperation = .add
+        descriptor.colorAttachments[0].sourceRGBBlendFactor = .sourceAlpha
+        descriptor.colorAttachments[0].sourceAlphaBlendFactor = .sourceAlpha
+        descriptor.colorAttachments[0].destinationRGBBlendFactor = additive ? .one : .oneMinusSourceAlpha
+        descriptor.colorAttachments[0].destinationAlphaBlendFactor = additive ? .one : .oneMinusSourceAlpha
+        descriptor.depthAttachmentPixelFormat = depthFormat
+
+        let state = try? device.makeRenderPipelineState(descriptor: descriptor)
+        pipelineCache[key] = state
+        return state
+    }
+
+    /// 1×1 opaque-white texture bound when a batch has no texture, so the fragment function always has
+    /// a valid binding even though it samples only when `hasTexture` is set.
+    private func makePlaceholderTexture() -> MTLTexture? {
+        let descriptor = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: .rgba8Unorm, width: 1, height: 1, mipmapped: false)
+        descriptor.usage = [.shaderRead]
+        let texture = device.makeTexture(descriptor: descriptor)
+        var pixel: [UInt8] = [255, 255, 255, 255]
+        texture?.replace(
+            region: MTLRegionMake2D(0, 0, 1, 1),
+            mipmapLevel: 0,
+            withBytes: &pixel,
+            bytesPerRow: 4
+        )
+        return texture
+    }
+}

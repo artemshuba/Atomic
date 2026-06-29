@@ -355,6 +355,8 @@ public struct RenderFrameSnapshot: Sendable {
     public let shadowItems: [RasterRenderItemSnapshot]
     /// Lights visible to the renderer for this frame.
     public let lights: [RenderLight]
+    /// Camera-facing particle/billboard batches captured for this frame.
+    public let particleBatches: [ParticleBatchSnapshot]
     /// Scene environment captured for this frame.
     public let environment: SceneEnvironment
     /// Ambient light fallback captured for this frame.
@@ -387,6 +389,7 @@ public struct RenderFrameSnapshot: Sendable {
         self.visibleItems = submission.renderItems.map(RasterRenderItemSnapshot.init(item:))
         self.shadowItems = submission.shadowItems.map(RasterRenderItemSnapshot.init(item:))
         self.lights = submission.lights
+        self.particleBatches = submission.particleBatches
         self.environment = submission.environment
         self.ambientLight = submission.ambientLight
         self.volumetric = self.settings.volumetric

@@ -34,6 +34,11 @@ final class SceneRenderIndex {
     /// Kept as `(node, component)` pairs read live each frame (position/intensity), so light *movement*
     /// needs no index rebuild — only light add/remove/visibility (which bumps `contentRevision`) does.
     private(set) var lightComponents: [(node: Node, component: LightComponent)] = []
+    /// Particle sources (billboards, emitters), gathered alongside meshes/lights so the per-frame
+    /// collect never walks the graph. Captured as `(node, component)` and read live each frame, so a
+    /// source's *movement* or simulation update needs no index rebuild — only add/remove/visibility
+    /// (which bumps `contentRevision`) does.
+    private(set) var particleSources: [(node: Node, component: ParticleSource)] = []
     private(set) var bvh = BoundingVolumeHierarchy(bounds: [])
     /// `bvh` payload → `entries` index (only entries that have world bounds are in the BVH).
     private(set) var boundedEntryIndices: [Int] = []
@@ -67,6 +72,7 @@ final class SceneRenderIndex {
     func rebuild(scene: Scene, contentRevision: UInt64, renderTransformRevision: UInt64) {
         entries.removeAll(keepingCapacity: true)
         lightComponents.removeAll(keepingCapacity: true)
+        particleSources.removeAll(keepingCapacity: true)
         boundedEntryIndices.removeAll(keepingCapacity: true)
         unboundedEntryIndices.removeAll(keepingCapacity: true)
 
@@ -97,6 +103,11 @@ final class SceneRenderIndex {
             }
             if let light = node.getComponent(LightComponent.self) {
                 lightComponents.append((node, light))
+            }
+            for component in node.components {
+                if let source = component as? ParticleSource {
+                    particleSources.append((node, source))
+                }
             }
             stack.append(contentsOf: node.children)
         }
