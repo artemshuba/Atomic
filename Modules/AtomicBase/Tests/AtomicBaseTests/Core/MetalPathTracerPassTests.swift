@@ -1815,9 +1815,9 @@ final class MetalPathTracerPassTests: XCTestCase {
 
         // RIS is unbiased: its expected value does not depend on the candidate count, so the converged
         // M=1 and M=16 images must agree (only their variance differs). M=1 is algebraically the textbook
-        // full-light-sampling estimator, so this also pins RIS to the correct energy. (We deliberately do
-        // NOT compare against the `.nee` balance-MIS path here — it has a separate emissive-energy bug that
-        // converges ~lower than full light sampling, tracked for a separate fix.)
+        // full-light-sampling estimator, so this also pins RIS to the correct energy. `.restir` uses
+        // temporal reservoir reuse by default, so this also validates the temporal combine is unbiased
+        // (the NEE≡RIS assertion below would fail on the old reprojection bug).
         let mean1 = meanLuminance(try renderAccumulatedPixels(
             backend: .compute, snapshot: snapshot, width: width, height: height, samples: 256,
             device: device, library: library,
@@ -1838,26 +1838,41 @@ final class MetalPathTracerPassTests: XCTestCase {
         XCTAssertEqual(neeMean, mean1, accuracy: mean1 * 0.04, "NEE and RIS must converge to the same energy")
     }
 
+
     @MainActor
-    func testRestirTemporalReuseRunsAndIsFinite() throws {
-        // Exercises the temporal-reservoir-reuse path (off by default) so it can't rot / NaN / crash.
-        // NOTE: the temporal combine still has a known ~10% energy bias (the unbiasedness guard above is why
-        // it ships off-by-default); a correct energy assertion here is deferred to the bias-corrected
-        // combine (Increment 2b). For now we only require a finite, positive, plausible image.
+    func testRestirTemporalReuseIsUnbiasedPerRegion() throws {
+        // Temporal reuse must match NEE energy *per region*, not just on the whole-image mean — the
+        // reprojection bug (jittered ray + round() reading a neighbour's reservoir) under-lit the diffuse
+        // FLOOR ~15% while leaving the bright emitter pixels untouched, so a whole-image mean alone hid it.
+        // This guards the reprojection: floor and emitter regions must both agree with NEE.
         guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal device unavailable") }
         let library = try makeAtomicBaseLibrary(device: device)
         let snapshot = try makeLargeEmitterSnapshot()
-        let pixels = try renderAccumulatedPixels(
-            backend: .compute, snapshot: snapshot, width: 24, height: 24, samples: 64,
+        let w = 24, h = 24
+        func lum(_ p: SIMD4<Float>) -> Float { p.x * 0.2126 + p.y * 0.7152 + p.z * 0.0722 }
+
+        let nee = try renderAccumulatedPixels(
+            backend: .compute, snapshot: snapshot, width: w, height: h, samples: 256,
+            device: device, library: library, settings: RendererPathTracerSettings(lightSampling: .nee))
+        let temporal = try renderAccumulatedPixels(
+            backend: .compute, snapshot: snapshot, width: w, height: h, samples: 256,
             device: device, library: library,
-            settings: RendererPathTracerSettings(lightSampling: .restir, restirCandidateCount: 8,
+            settings: RendererPathTracerSettings(lightSampling: .restir, restirCandidateCount: 1,
                                                   restirTemporalReuse: true))
-        var sum: Float = 0
-        for p in pixels {
-            XCTAssertTrue(p.x.isFinite && p.y.isFinite && p.z.isFinite, "temporal reuse must not produce NaN/Inf")
-            sum += p.x * 0.2126 + p.y * 0.7152 + p.z * 0.0722
+
+        var neeFloor: Float = 0, tmpFloor: Float = 0, floorCount = 0
+        var neeBright: Float = 0, tmpBright: Float = 0, brightCount = 0
+        for i in 0..<nee.count {
+            XCTAssertTrue(temporal[i].x.isFinite && temporal[i].y.isFinite && temporal[i].z.isFinite)
+            if lum(nee[i]) < 1.0 { neeFloor += lum(nee[i]); tmpFloor += lum(temporal[i]); floorCount += 1 }
+            else { neeBright += lum(nee[i]); tmpBright += lum(temporal[i]); brightCount += 1 }
         }
-        XCTAssertGreaterThan(sum / Float(pixels.count), 0.0, "temporal reuse must still light the scene")
+        let fc = Float(max(1, floorCount)), bc = Float(max(1, brightCount))
+        XCTAssertGreaterThan(neeFloor / fc, 0.0)
+        XCTAssertEqual(tmpFloor / fc, neeFloor / fc, accuracy: neeFloor / fc * 0.05,
+                       "temporal reuse must match NEE on the diffuse floor (guards the reprojection bug)")
+        XCTAssertEqual(tmpBright / bc, neeBright / bc, accuracy: neeBright / bc * 0.05,
+                       "temporal reuse must match NEE on emitter pixels")
     }
 
     /// Renders `samples` accumulation passes on a single pass instance (the accumulator integrates

@@ -1589,8 +1589,13 @@ static float3 pt_trace_path(float3 origin,
                 float4 prevClip = uniforms.previousViewProjection * float4(hit.position, 1.0);
                 if (prevClip.w > 1e-6) {
                     float2 pndc = prevClip.xy / prevClip.w;
-                    int px = int(round((pndc.x * 0.5 + 0.5) * float(frameWidth)));
-                    int py = int(round((0.5 - pndc.y * 0.5) * float(frameHeight)));
+                    // Map the reprojected position to a pixel with floor(), NOT round(): the camera ray is
+                    // jittered (sample = tid + 0.5 + jitter), so the back-projected position is
+                    // (prevPixel + 0.5 + jitter) and floor() recovers prevPixel for jitter in [-0.5, 0.5);
+                    // round() would land on prevPixel+1 whenever jitter >= 0, reading a neighbour's reservoir
+                    // (~half the frames) and biasing the temporal estimate.
+                    int px = int(floor((pndc.x * 0.5 + 0.5) * float(frameWidth)));
+                    int py = int(floor((0.5 - pndc.y * 0.5) * float(frameHeight)));
                     if (px >= 0 && px < int(frameWidth) && py >= 0 && py < int(frameHeight)) {
                         PathTracerReservoir prev = prevReservoir[uint(py) * frameWidth + uint(px)];
                         float prevM = min(prev.sample.w, 20.0); // M cap bounds temporal history length

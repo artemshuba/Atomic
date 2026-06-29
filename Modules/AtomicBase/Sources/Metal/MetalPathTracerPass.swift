@@ -232,8 +232,10 @@ final class MetalPathTracerPass {
     private func reservoirBufferPair(width: Int, height: Int) -> [MTLBuffer]? {
         if reservoirAllocatedSize != (width, height) || reservoirBuffers.contains(where: { $0 == nil }) {
             let byteCount = max(1, width * height) * MemoryLayout<GPUReservoir>.stride
-            guard let a = device.makeBuffer(length: byteCount, options: .storageModePrivate),
-                  let b = device.makeBuffer(length: byteCount, options: .storageModePrivate) else {
+            // Shared storage: zero-copy on Apple Silicon UMA, and lets tests read back the reservoir for
+            // value-level validation of the temporal combine.
+            guard let a = device.makeBuffer(length: byteCount, options: .storageModeShared),
+                  let b = device.makeBuffer(length: byteCount, options: .storageModeShared) else {
                 return nil
             }
             reservoirBuffers = [a, b]
@@ -248,8 +250,14 @@ final class MetalPathTracerPass {
     private func reservoirDummy() -> MTLBuffer? {
         if let reservoirDummyBuffer { return reservoirDummyBuffer }
         reservoirDummyBuffer = device.makeBuffer(
-            length: MemoryLayout<GPUReservoir>.stride, options: .storageModePrivate)
+            length: MemoryLayout<GPUReservoir>.stride, options: .storageModeShared)
         return reservoirDummyBuffer
+    }
+
+    /// The reservoir buffer the most recent frame wrote (post-swap index), for test value-readback. Nil
+    /// until a `.restir` + temporal-reuse frame has run.
+    var lastWrittenReservoirBufferForTesting: MTLBuffer? {
+        reservoirBuffers[1 - reservoirWriteIndex]
     }
 
     var transientMemory: RendererTransientMemoryStats {
