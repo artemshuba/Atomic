@@ -83,6 +83,7 @@ struct PathTracerUniforms {
     float4 volumetricParams;
     float4 volumetricAmbient;
     float4 volumetricOptions;
+    float4x4 previousViewProjection;
 };
 
 struct PathTracerDepthIn {
@@ -318,6 +319,31 @@ static float2 preview_pixel_jitter(uint sampleIndex) {
 
 static float preview_fract(float value) {
     return value - floor(value);
+}
+
+// Screen-space motion vector + device depth for the temporal AOVs. `point` is a world-space surface hit
+// (`w = 1`) or a ray direction for the background (`w = 0`, a point at infinity → translation-invariant,
+// rotation still moves it). Both are reprojected through the current and previous view-projection
+// matrices; motion follows the MetalFX convention (points to the pixel's location in the PREVIOUS frame,
+// i.e. prevPixel - curPixel). Depth is clip.z/clip.w in [0,1], matching `f_path_tracer_depth`.
+static void preview_motion_and_depth(float3 point, float w,
+                                     constant PathTracerUniforms& uniforms,
+                                     thread float2& outMotion, thread float& outDepth) {
+    outMotion = float2(0.0);
+    outDepth = 1.0;
+    float4 curClip = uniforms.viewProjection * float4(point, w);
+    if (fabs(curClip.w) < 1e-6) { return; }
+    float2 curNdc = curClip.xy / curClip.w;
+    float2 curPixel = float2((curNdc.x * 0.5 + 0.5) * uniforms.viewport.x,
+                             (0.5 - curNdc.y * 0.5) * uniforms.viewport.y);
+    outDepth = clamp(curClip.z / curClip.w, 0.0, 1.0);
+
+    float4 prevClip = uniforms.previousViewProjection * float4(point, w);
+    if (fabs(prevClip.w) < 1e-6) { return; }
+    float2 prevNdc = prevClip.xy / prevClip.w;
+    float2 prevPixel = float2((prevNdc.x * 0.5 + 0.5) * uniforms.viewport.x,
+                              (0.5 - prevNdc.y * 0.5) * uniforms.viewport.y);
+    outMotion = prevPixel - curPixel;
 }
 
 static float preview_hash_unit(uint value) {
@@ -1371,7 +1397,10 @@ static float3 pt_trace_path(float3 origin,
                             uint sampleIndex,
                             uint pixelSeed,
                             thread float3& outPrimaryNormal,
-                            thread float& outPrimaryDistance) {
+                            thread float& outPrimaryDistance,
+                            thread float3& outPrimaryDiffuseAlbedo,
+                            thread float3& outPrimarySpecularAlbedo,
+                            thread float& outPrimaryRoughness) {
     float3 throughput = float3(1.0);
     float3 radiance = float3(0.0);
     bool prevBounceWasDiffuse = false; // lobe-split MIS: was the previous continuation the diffuse lobe?
@@ -1380,6 +1409,11 @@ static float3 pt_trace_path(float3 origin,
     float3 rayDir = normalize(direction);
     outPrimaryNormal = float3(0.0);
     outPrimaryDistance = -1.0;
+    // Demodulation albedo for the MetalFX denoiser. Neutral (diffuse 1, specular 0) for background / no
+    // hit so the sky colour passes through unchanged.
+    outPrimaryDiffuseAlbedo = float3(1.0);
+    outPrimarySpecularAlbedo = float3(0.0);
+    outPrimaryRoughness = 1.0;
 
     uint maxBounces = uniforms.accumulation.z;
     if (maxBounces == 0u) {
@@ -1406,9 +1440,20 @@ static float3 pt_trace_path(float3 origin,
 
         if (bounce == 0u) {
             outPrimaryDistance = hit.distance;
-            outPrimaryNormal = (isEmissive || !lightingEnabled)
-                ? normalize(hit.normal)
-                : normalize(material.normal);
+            if (isEmissive || !lightingEnabled) {
+                outPrimaryNormal = normalize(hit.normal);
+                // Emissive/unlit surfaces carry their colour directly — neutral albedo so the denoiser's
+                // demodulation passes it through unchanged.
+                outPrimaryDiffuseAlbedo = float3(1.0);
+                outPrimarySpecularAlbedo = float3(0.0);
+                outPrimaryRoughness = 1.0;
+            } else {
+                outPrimaryNormal = normalize(material.normal);
+                // Standard split: diffuse reflectance, and Fresnel F0 (0.04 dielectric, base colour metal).
+                outPrimaryDiffuseAlbedo = material.baseColor * (1.0 - material.metallic);
+                outPrimarySpecularAlbedo = mix(float3(0.04), material.baseColor, material.metallic);
+                outPrimaryRoughness = material.roughness;
+            }
         }
 
         // Emissive or unlit surfaces act as light sources / backdrops; terminate the path here. Emissive
@@ -1662,6 +1707,10 @@ static void preview_accumulate_pixel(thread const Scene& scene,
                                      texture2d<float, access::write> nextAccumulation,
                                      texture2d<float, access::write> attributes,
                                      texture2d<float, access::write> motion,
+                                     texture2d<float, access::write> depth,
+                                     texture2d<float, access::write> diffuseAlbedo,
+                                     texture2d<float, access::write> specularAlbedo,
+                                     texture2d<float, access::write> roughness,
                                      uint2 tid,
                                      uint width,
                                      uint height) {
@@ -1678,6 +1727,9 @@ static void preview_accumulate_pixel(thread const Scene& scene,
 
     float3 hitNormal = float3(0.0);
     float hitDistance = -1.0;
+    float3 primaryDiffuseAlbedo = float3(1.0);
+    float3 primarySpecularAlbedo = float3(0.0);
+    float primaryRoughness = 1.0;
     float3 color;
     if (triangleCount == 0) {
         color = preview_background(direction, uniforms);
@@ -1686,7 +1738,7 @@ static void preview_accumulate_pixel(thread const Scene& scene,
             origin, direction, scene, lights, emissiveLights, uniforms,
             materialTextureAtlas, materialTextureRegions, materialTextureRegionCount, materialSampler,
             sampleIndex, tid.x + tid.y * width,
-            hitNormal, hitDistance);
+            hitNormal, hitDistance, primaryDiffuseAlbedo, primarySpecularAlbedo, primaryRoughness);
     }
 
     color = preview_apply_volumetric_medium(color, origin, direction, hitDistance, lights, uniforms);
@@ -1701,10 +1753,25 @@ static void preview_accumulate_pixel(thread const Scene& scene,
 
     nextAccumulation.write(float4(accumulatedColor, 1.0), tid);
     attributes.write(float4(hitNormal, hitDistance), tid);
-    // Motion-vector AOV (keystone for temporal reprojection / MetalFX). Screen-space pixel delta
-    // current->previous. Zero is exact for a static camera; TODO(B0): reproject the primary hit
-    // through the previous frame's camera/object transforms once previous-frame state is tracked.
-    motion.write(float4(0.0, 0.0, 0.0, 0.0), tid);
+
+    // Motion-vector + depth AOVs for temporal reprojection / the MetalFX temporal denoised upscaler.
+    // A surface hit reprojects its world position; the background reprojects the ray direction (sky moves
+    // under camera rotation only). Camera reprojection covers a moving camera over static geometry;
+    // per-object motion for movers is a later Tier-3 step.
+    float2 motionVector;
+    float deviceDepth;
+    if (hitDistance >= 0.0) {
+        preview_motion_and_depth(origin + direction * hitDistance, 1.0, uniforms, motionVector, deviceDepth);
+    } else {
+        preview_motion_and_depth(direction, 0.0, uniforms, motionVector, deviceDepth);
+    }
+    motion.write(float4(motionVector, 0.0, 0.0), tid);
+    depth.write(float4(deviceDepth, 0.0, 0.0, 0.0), tid);
+
+    // Albedo AOVs for the MetalFX denoiser's demodulation (diffuse reflectance + Fresnel F0).
+    diffuseAlbedo.write(float4(primaryDiffuseAlbedo, 1.0), tid);
+    specularAlbedo.write(float4(primarySpecularAlbedo, 1.0), tid);
+    roughness.write(float4(primaryRoughness, 0.0, 0.0, 0.0), tid);
 }
 
 // Software-BVH progressive sample pass: builds a BVHSceneQuery and accumulates one jittered sample.
@@ -1712,6 +1779,10 @@ kernel void path_tracer_first_hit(texture2d<float, access::read> previousAccumul
                                         texture2d<float, access::write> nextAccumulation [[texture(1)]],
                                         texture2d<float, access::write> attributes [[texture(2)]],
                                         texture2d<float, access::write> motion [[texture(4)]],
+                                        texture2d<float, access::write> depth [[texture(5)]],
+                                        texture2d<float, access::write> diffuseAlbedo [[texture(6)]],
+                                        texture2d<float, access::write> specularAlbedo [[texture(7)]],
+                                        texture2d<float, access::write> roughness [[texture(8)]],
                                         constant PathTracerTriangle* triangles [[buffer(0)]],
                                         constant PathTracerLight* lights [[buffer(1)]],
                                         constant PathTracerUniforms& uniforms [[buffer(2)]],
@@ -1732,7 +1803,8 @@ kernel void path_tracer_first_hit(texture2d<float, access::read> previousAccumul
     uint rootNodeIndex = uniforms.acceleration.y;
     BVHSceneQuery scene{triangles, triangleCount, nodes, nodeCount, rootNodeIndex};
     preview_accumulate_pixel(scene, lights, emissiveLights, uniforms, materialTextureAtlas, materialTextureRegions,
-                             materialSampler, previousAccumulation, nextAccumulation, attributes, motion,
+                             materialSampler, previousAccumulation, nextAccumulation, attributes, motion, depth,
+                             diffuseAlbedo, specularAlbedo, roughness,
                              tid, width, height);
 }
 
@@ -1742,6 +1814,10 @@ kernel void path_tracer_metal_rt_first_hit(texture2d<float, access::read> previo
                                                  texture2d<float, access::write> nextAccumulation [[texture(1)]],
                                                  texture2d<float, access::write> attributes [[texture(2)]],
                                                  texture2d<float, access::write> motion [[texture(4)]],
+                                                 texture2d<float, access::write> depth [[texture(5)]],
+                                                 texture2d<float, access::write> diffuseAlbedo [[texture(6)]],
+                                                 texture2d<float, access::write> specularAlbedo [[texture(7)]],
+                                                 texture2d<float, access::write> roughness [[texture(8)]],
                                                  constant PathTracerTriangle* triangles [[buffer(0)]],
                                                  constant PathTracerLight* lights [[buffer(1)]],
                                                  constant PathTracerUniforms& uniforms [[buffer(2)]],
@@ -1763,6 +1839,7 @@ kernel void path_tracer_metal_rt_first_hit(texture2d<float, access::read> previo
     uint triangleCount = (uint)round(uniforms.principalPointAndCounts.z);
     RTSceneQuery scene{triangles, triangleCount, instancePrimitiveOffsets, primitiveTriangleIndices, accelerationStructure};
     preview_accumulate_pixel(scene, lights, emissiveLights, uniforms, materialTextureAtlas, materialTextureRegions,
-                             materialSampler, previousAccumulation, nextAccumulation, attributes, motion,
+                             materialSampler, previousAccumulation, nextAccumulation, attributes, motion, depth,
+                             diffuseAlbedo, specularAlbedo, roughness,
                              tid, width, height);
 }

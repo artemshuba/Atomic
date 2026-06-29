@@ -1189,7 +1189,8 @@ final class MetalPathTracerPassTests: XCTestCase {
             viewProjection: matrix_identity_float4x4,
             volumetricParams: .zero,
             volumetricAmbient: .zero,
-            volumetricOptions: .zero
+            volumetricOptions: .zero,
+            previousViewProjection: matrix_identity_float4x4
         )
 
         let descriptor = MTLRenderPassDescriptor()
@@ -1378,6 +1379,154 @@ final class MetalPathTracerPassTests: XCTestCase {
         #else
         throw XCTSkip("MetalFX unavailable in this build")
         #endif
+    }
+
+    func testPathTracerShaderReprojectsMotionAndDepthFromPreviousViewProjection() throws {
+        let sourceURL = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent("Sources/Metal/PathTracer.metal")
+        let source = try String(contentsOf: sourceURL, encoding: .utf8)
+
+        // Motion vectors must be reprojected through the previous frame's matrix (real, not the zero
+        // stub), and the device-depth AOV must be written — both inputs to the MetalFX temporal scaler.
+        XCTAssertTrue(source.contains("uniforms.previousViewProjection"))
+        XCTAssertTrue(source.contains("preview_motion_and_depth("))
+        XCTAssertTrue(source.contains("depth.write("))
+    }
+
+    @MainActor
+    func testMetalFXTemporalDenoisedUpscalerEncodesOnDevice() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            throw XCTSkip("Metal device unavailable")
+        }
+        guard MetalTemporalUpscaler.supportsDevice(device) else {
+            throw XCTSkip("MetalFX denoised temporal scaler unsupported on this device")
+        }
+
+        let queue = try XCTUnwrap(device.makeCommandQueue())
+        let upscaler = MetalTemporalUpscaler(device: device)
+        // Request a >3x ratio (the real Retina case: low-res render → large drawable). MetalFX temporal
+        // asserts beyond 3x per dimension, so the wrapper must clamp the scaler output to 3x (96x54).
+        let sourceWidth = 32, sourceHeight = 18, outputWidth = 160, outputHeight = 90
+
+        func makeAOV(_ format: MTLPixelFormat) throws -> MTLTexture {
+            let descriptor = MTLTextureDescriptor.texture2DDescriptor(
+                pixelFormat: format, width: sourceWidth, height: sourceHeight, mipmapped: false)
+            descriptor.storageMode = .private
+            descriptor.usage = [.shaderRead, .shaderWrite]
+            return try XCTUnwrap(device.makeTexture(descriptor: descriptor))
+        }
+        let color = try makeAOV(.rgba16Float)   // resolved HDR, the format the resolve pass produces
+        let depth = try makeAOV(.r32Float)       // device-depth AOV
+        let motion = try makeAOV(.rg16Float)     // screen-space motion AOV
+        let normal = try makeAOV(.rgba32Float)   // normal AOV (the `attributes` texture)
+        let diffuse = try makeAOV(.rgba16Float)  // diffuse-albedo AOV (demodulation G-buffer)
+        let specular = try makeAOV(.rgba16Float) // specular-albedo AOV
+        let roughness = try makeAOV(.r16Float)   // roughness AOV
+
+        let commandBuffer = try XCTUnwrap(queue.makeCommandBuffer())
+        let upscaled = try XCTUnwrap(
+            upscaler.encode(
+                colorTexture: color,
+                depthTexture: depth,
+                motionTexture: motion,
+                normalTexture: normal,
+                diffuseAlbedoTexture: diffuse,
+                specularAlbedoTexture: specular,
+                roughnessTexture: roughness,
+                sourceWidth: sourceWidth,
+                sourceHeight: sourceHeight,
+                outputWidth: outputWidth,
+                outputHeight: outputHeight,
+                jitterOffset: .zero,
+                motionVectorScale: SIMD2<Float>(1, 1),
+                resetHistory: true,
+                depthReversed: false,
+                mode: .temporal,
+                commandBuffer: commandBuffer),
+            "MetalFX denoised temporal must encode color+depth+motion on this hardware (the keystone signal)")
+        // Output is clamped to 3x the input so the >3x request does not trip the runtime assertion.
+        XCTAssertEqual(upscaled.texture.width, sourceWidth * 3)
+        XCTAssertEqual(upscaled.texture.height, sourceHeight * 3)
+        XCTAssertEqual(upscaled.width, sourceWidth * 3)
+        XCTAssertEqual(upscaled.height, sourceHeight * 3)
+
+        commandBuffer.commit()
+        commandBuffer.waitUntilCompleted()
+        XCTAssertEqual(commandBuffer.status, .completed)
+        XCTAssertNil(commandBuffer.error)
+    }
+
+    @MainActor
+    func testTemporalDenoiserEncodesRealRenderedFrameOnDevice() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            throw XCTSkip("Metal device unavailable")
+        }
+        guard MetalTemporalUpscaler.supportsDevice(device) else {
+            throw XCTSkip("MetalFX denoised temporal scaler unsupported on this device")
+        }
+        let library = try makeAtomicBaseLibrary(device: device)
+        let queue = try XCTUnwrap(device.makeCommandQueue())
+        let resourceCache = MetalResourceCache(device: device)
+        let width = 720, height = 536 // match the live realistic-preview render size (the app's failing case)
+        // A camera that translates each frame so the motion-vector AOV is non-zero — the failing kernel is
+        // `flow_splat`, which only exercises the real-motion path (a static snapshot never triggered it).
+        func movingSnapshot(cameraX: Float) throws -> SceneRenderSnapshot {
+            let scene = Scene(environment: SceneEnvironment(
+                background: .color(Vector3(0, 0, 0), colorEncoding: .linear), ambientLight: .zero))
+            let cameraNode = scene.addCamera(position: Vector3(cameraX, 0, 5), lookAt: Vector3(0, 0, 0), fov: 42, far: 20)
+            let camera = try XCTUnwrap(cameraNode.getComponent(CameraComponent.self))
+            scene.addMesh(name: "Cube", mesh: Primitives.cube(size: 1.4),
+                          material: BasicMaterial(color: Vector3(1, 0.3, 0.1)))
+            return SceneRenderSnapshot.make(scene: scene, camera: camera)
+        }
+
+        let pass = MetalPathTracerPass(device: device, maximumDimension: max(width, height), frameSlotCount: 1)
+        try pass.configure(library: library)
+
+        // Render a real frame so every G-buffer AOV is populated by the megakernel (this is what the live
+        // renderer feeds the denoiser — synthetic textures did not catch the real-pipeline binding error).
+        // Run several frames, each rendering AND denoising on ONE command buffer (exactly like the live
+        // renderer). The first frame resets history; from the second on the denoiser runs its temporal
+        // flow/reprojection passes — which is where the app failed. A single frame did not reproduce it.
+        let upscaler = MetalTemporalUpscaler(device: device)
+        var stats = RendererStats()
+        for frameIndex in 0..<3 {
+            let commandBuffer = try XCTUnwrap(queue.makeCommandBuffer())
+            commandBuffer.addCompletedHandler { _ in } // mirror the renderer's frame command buffer
+            let frameSnapshot = try movingSnapshot(cameraX: Float(frameIndex) * 0.4)
+            let frame = try XCTUnwrap(pass.render(
+                snapshot: frameSnapshot, requestedWidth: width, requestedHeight: height,
+                exposure: 0, toneMappingMode: .none, frameSlot: 0,
+                commandBuffer: commandBuffer, resourceCache: resourceCache, stats: &stats))
+            let upscaled = try XCTUnwrap(upscaler.encode(
+                colorTexture: frame.texture,
+                depthTexture: try XCTUnwrap(frame.depthTexture),
+                motionTexture: try XCTUnwrap(frame.motionTexture),
+                normalTexture: frame.attributesTexture,
+                diffuseAlbedoTexture: try XCTUnwrap(frame.diffuseAlbedoTexture),
+                specularAlbedoTexture: try XCTUnwrap(frame.specularAlbedoTexture),
+                roughnessTexture: try XCTUnwrap(frame.roughnessTexture),
+                sourceWidth: frame.width,
+                sourceHeight: frame.height,
+                outputWidth: frame.width * 4,
+                outputHeight: frame.height * 4,
+                jitterOffset: MetalRenderer.pathTracerJitterOffset(sampleIndex: max(0, stats.pathTracerSampleCount - 1)),
+                motionVectorScale: SIMD2<Float>(1, 1),
+                resetHistory: false,
+                depthReversed: false,
+                mode: .temporal,
+                commandBuffer: commandBuffer),
+                "Denoised temporal must encode real frame \(frameIndex) on this hardware")
+            commandBuffer.commit()
+            commandBuffer.waitUntilCompleted()
+            XCTAssertEqual(commandBuffer.status, .completed, "frame \(frameIndex)")
+            XCTAssertNil(commandBuffer.error, "frame \(frameIndex)")
+            XCTAssertEqual(upscaled.texture.width, frame.width * 3) // clamped to MetalFX's 3x limit
+        }
     }
 
     @MainActor

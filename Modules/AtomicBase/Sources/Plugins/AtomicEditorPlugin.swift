@@ -85,6 +85,10 @@ public final class AtomicEditorPluginRegistrationContext {
 ///
 /// A plug-in bundle should set `NSPrincipalClass` to a public `NSObject` subclass that conforms to
 /// this protocol. The editor instantiates it after `Bundle.load()` and invokes ``register(into:)``.
+/// Plug-ins must link against the `AtomicBase` runtime supplied by the running editor and must not
+/// embed their own `AtomicBase.framework` or `libAtomicBase.dylib` copy in the plug-in bundle.
+/// Production plug-ins should resolve `AtomicBase` through the editor app's `@rpath`, not through
+/// `-undefined dynamic_lookup`.
 @MainActor
 public protocol AtomicEditorPlugin: AnyObject {
     /// Creates the plug-in principal object after its bundle has been loaded.

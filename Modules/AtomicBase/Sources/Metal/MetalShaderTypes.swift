@@ -276,6 +276,9 @@ struct GPUPathTracerUniforms {
     var volumetricAmbient: SIMD4<Float>
     /// x = max distance, y = sample count, z = height falloff, w = height.
     var volumetricOptions: SIMD4<Float>
+    /// Previous frame's view-projection matrix, used to reproject hits into the prior frame for the
+    /// screen-space motion-vector AOV (temporal reprojection / MetalFX temporal denoised upscaler).
+    var previousViewProjection: simd_float4x4
 }
 
 struct GPUSelectionWireVertex {
