@@ -322,6 +322,8 @@ public struct RenderTextureMaterialSnapshot: Sendable, Equatable {
     public let occlusionRoughnessMetallicTexture: TextureReference?
     /// Emission texture.
     public let emissionTexture: TextureReference?
+    /// Lightmap texture sampled by the secondary UV and multiplied into the albedo.
+    public let lightmapTexture: TextureReference?
     /// Height/displacement texture.
     public let displacementTexture: TextureReference?
     /// UV transform applied to texture lookups.
@@ -346,6 +348,7 @@ public struct RenderTextureMaterialSnapshot: Sendable, Equatable {
         self.ambientOcclusionTexture = material.ambientOcclusionTexture
         self.occlusionRoughnessMetallicTexture = material.occlusionRoughnessMetallicTexture
         self.emissionTexture = material.emissionTexture
+        self.lightmapTexture = material.lightmapTexture
         self.displacementTexture = material.displacementTexture
         self.uvTransform = material.uvTransform
         self.textureFactors = material.textureFactors

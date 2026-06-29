@@ -1254,6 +1254,7 @@ struct MaterialUniforms {
         hasOcclusionRoughnessMetallicTexture: Bool = false,
         hasDisplacementTexture: Bool = false,
         hasEmissionTexture: Bool = false,
+        hasLightmap: Bool = false,
         uvTransform: MaterialUVTransform = MaterialUVTransform(),
         textureFactors: MaterialTextureFactors = MaterialTextureFactors(),
         lightingEnabled: Bool = true,
@@ -1423,7 +1424,7 @@ struct MaterialUniforms {
             backdropLayer0ScrollOpacity: .zero,
             backdropLayer1Transform: SIMD4<Float>(0, 0, 1, 1),
             backdropLayer1ScrollOpacity: .zero,
-            emissionTextureOptions: SIMD4<Float>(hasEmissionTexture ? 1 : 0, 0, 0, 0)
+            emissionTextureOptions: SIMD4<Float>(hasEmissionTexture ? 1 : 0, hasLightmap ? 1 : 0, 0, 0)
         )
     }
 
@@ -1531,6 +1532,10 @@ public class TextureMaterial: Material {
     /// `emissionTexture.rgb * surface.emissionColor * surface.emissionStrength`; when nil, the
     /// multiplier is white and existing uniform emission behavior is preserved.
     public var emissionTexture: TextureReference?
+    /// Precomputed lightmap sampled by the mesh's secondary UV (`Vertex.uv1`) and multiplied into the
+    /// albedo. With lighting disabled this gives a baked-lit look (e.g. Quake BSP) without baking the
+    /// lightmap into the diffuse atlas. `nil` disables lightmapping.
+    public var lightmapTexture: TextureReference?
     /// Height/displacement map used by shader-only parallax/bump effects.
     public var displacementTexture: TextureReference?
     /// Tiling/offset applied to all texture lookups.
@@ -1694,6 +1699,7 @@ public class TextureMaterial: Material {
         ambientOcclusionTexture: TextureReference? = nil,
         occlusionRoughnessMetallicTexture: TextureReference? = nil,
         emissionTexture: TextureReference? = nil,
+        lightmapTexture: TextureReference? = nil,
         displacementTexture: TextureReference? = nil,
         uvTransform: MaterialUVTransform = MaterialUVTransform(),
         textureFactors: MaterialTextureFactors = MaterialTextureFactors(),
@@ -1756,6 +1762,7 @@ public class TextureMaterial: Material {
         self.ambientOcclusionTexture = ambientOcclusionTexture
         self.occlusionRoughnessMetallicTexture = occlusionRoughnessMetallicTexture
         self.emissionTexture = emissionTexture
+        self.lightmapTexture = lightmapTexture
         self.displacementTexture = displacementTexture
         self.uvTransform = uvTransform
         self.textureFactors = textureFactors

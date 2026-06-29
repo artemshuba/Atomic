@@ -157,6 +157,7 @@ final class MetalMaterialBinder: @unchecked Sendable {
             stats: &stats
         )
         let emissionTexture = resourceCache.resolveTexture(material.emissionTexture, stats: &stats)
+        let lightmapTexture = resourceCache.resolveTexture(material.lightmapTexture, stats: &stats)
         let displacementTexture = resourceCache.resolveTexture(material.displacementTexture, stats: &stats)
 
         if let diffuseTexture {
@@ -186,6 +187,9 @@ final class MetalMaterialBinder: @unchecked Sendable {
         if let emissionTexture {
             encoder.setFragmentTexture(emissionTexture, index: 17)
         }
+        if let lightmapTexture {
+            encoder.setFragmentTexture(lightmapTexture, index: 18)
+        }
 
         var uniforms = MaterialUniforms.surface(
             color: material.surface.baseColor,
@@ -201,6 +205,7 @@ final class MetalMaterialBinder: @unchecked Sendable {
             hasOcclusionRoughnessMetallicTexture: occlusionRoughnessMetallicTexture != nil,
             hasDisplacementTexture: displacementTexture != nil,
             hasEmissionTexture: emissionTexture != nil,
+            hasLightmap: lightmapTexture != nil,
             uvTransform: material.uvTransform,
             textureFactors: material.textureFactors,
             lightingEnabled: material.lightingEnabled,

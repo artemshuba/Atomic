@@ -591,6 +591,7 @@ static float4 shade_forward_main(VSOut in,
                                  texture2d<float> backdropLayer1Texture,
                                  texture2d<float> refractiveSceneTexture,
                                  texture2d<float> emissionTexture,
+                                 texture2d<float> lightmapTexture,
                                  sampler textureSampler,
                                  sampler shadowSampler,
                                  constant MaterialUniforms& material,
@@ -656,6 +657,13 @@ static float4 shade_forward_main(VSOut in,
     float4 baseColor = material.color;
     if (usesVertexColor) {
         baseColor *= float4(srgb_to_linear(in.color), 1.0);
+    }
+
+    // Lightmap: precomputed irradiance modulating the surface albedo, sampled by the secondary UV.
+    // With lighting disabled (e.g. baked-lit Quake BSP) this yields albedo x lightmap directly.
+    bool hasLightmap = material.emissionTextureOptions.y > 0.5;
+    if (hasLightmap) {
+        baseColor.rgb *= lightmapTexture.sample(textureSampler, in.uv1).rgb;
     }
 
     if (isPortalBackdrop) {
@@ -1096,6 +1104,7 @@ fragment float4 f_main(VSOut in [[stage_in]],
                        texture2d<float> backdropLayer1Texture [[texture(15)]],
                        texture2d<float> refractiveSceneTexture [[texture(16)]],
                        texture2d<float> emissionTexture [[texture(17)]],
+                       texture2d<float> lightmapTexture [[texture(18)]],
                        sampler textureSampler [[sampler(0)]],
                        sampler shadowSampler [[sampler(1)]],
                        constant MaterialUniforms& material [[buffer(0)]],
@@ -1124,6 +1133,7 @@ fragment float4 f_main(VSOut in [[stage_in]],
         backdropLayer1Texture,
         refractiveSceneTexture,
         emissionTexture,
+        lightmapTexture,
         textureSampler,
         shadowSampler,
         material,
@@ -1154,6 +1164,7 @@ fragment OITFragmentOut f_main_oit(VSOut in [[stage_in]],
                                    texture2d<float> backdropLayer1Texture [[texture(15)]],
                                    texture2d<float> refractiveSceneTexture [[texture(16)]],
                                    texture2d<float> emissionTexture [[texture(17)]],
+                                   texture2d<float> lightmapTexture [[texture(18)]],
                                    sampler textureSampler [[sampler(0)]],
                                    sampler shadowSampler [[sampler(1)]],
                                    constant MaterialUniforms& material [[buffer(0)]],
@@ -1182,6 +1193,7 @@ fragment OITFragmentOut f_main_oit(VSOut in [[stage_in]],
         backdropLayer1Texture,
         refractiveSceneTexture,
         emissionTexture,
+        lightmapTexture,
         textureSampler,
         shadowSampler,
         material,
