@@ -1714,8 +1714,9 @@ static void preview_accumulate_pixel(thread const Scene& scene,
                                      uint2 tid,
                                      uint width,
                                      uint height) {
-    uint sampleIndex = uniforms.accumulation.x;
-    float2 pixel = float2(tid) + 0.5 + preview_pixel_jitter(sampleIndex);
+    uint sampleIndex = uniforms.accumulation.x;       // accumulation blend weight (resets on camera move)
+    uint frameIndex = uniforms.acceleration.z;          // free-running jitter + RNG seed (varies every frame)
+    float2 pixel = float2(tid) + 0.5 + preview_pixel_jitter(frameIndex);
     float2 ndc = float2(pixel.x / uniforms.viewport.x, pixel.y / uniforms.viewport.y) * 2.0 - 1.0;
     ndc.y = -ndc.y;
     float viewX = (ndc.x + uniforms.principalPointAndCounts.x) * uniforms.viewport.z * uniforms.viewport.w;
@@ -1737,7 +1738,7 @@ static void preview_accumulate_pixel(thread const Scene& scene,
         color = pt_trace_path(
             origin, direction, scene, lights, emissiveLights, uniforms,
             materialTextureAtlas, materialTextureRegions, materialTextureRegionCount, materialSampler,
-            sampleIndex, tid.x + tid.y * width,
+            frameIndex, tid.x + tid.y * width,
             hitNormal, hitDistance, primaryDiffuseAlbedo, primarySpecularAlbedo, primaryRoughness);
     }
 

@@ -19,6 +19,9 @@ struct MetalPathTracerFrame {
     var specularAlbedoTexture: MTLTexture? = nil
     /// Surface roughness AOV (single channel), the last required input of the MetalFX denoised upscaler.
     var roughnessTexture: MTLTexture? = nil
+    /// Halton index used for this frame's sub-pixel jitter — the renderer feeds the matching offset to the
+    /// temporal scaler so MetalFX un-jitters correctly. Free-running in temporal mode.
+    var jitterIndex: UInt32 = 0
 }
 
 struct GPUPathTracerAcceleration {
@@ -69,6 +72,10 @@ final class MetalPathTracerPass {
     private var accumulationTextures: [MTLTexture?] = Array(repeating: nil, count: 2)
     private var accumulationKey: MetalPathTracerAccumulationKey?
     private var accumulationSampleCount: UInt32 = 0
+    /// Monotonic per-render counter (never reset). In temporal mode it drives the jitter + RNG seed so they
+    /// vary on every frame even while the accumulation blend resets to 1 spp on camera motion — which is
+    /// exactly what the MetalFX temporal denoiser needs to reconstruct from.
+    private var frameJitterCounter: UInt32 = 0
     private var geometryBufferKey: PathTracerGeometryKey?
     private var triangleBufferKey: PathTracerAccelerationKey?
     private var cachedAccelerationStructure: RenderAccelerationStructure?
@@ -351,6 +358,13 @@ final class MetalPathTracerPass {
         }
 
         let sampleIndex = accumulationSampleCount
+        // Temporal mode: jitter + RNG seed run off a free-running counter (cycled 1...16 so the jitter
+        // stays well-distributed and is never the un-jittered sample 0), independent of the accumulation
+        // blend index. Other modes keep jitter+seed tied to the accumulation index (unchanged behavior).
+        frameJitterCounter &+= 1
+        let jitterSeedIndex: UInt32 = qualitySettings.upscalerMode == .temporal
+            ? (frameJitterCounter % 16) + 1
+            : sampleIndex
         stats.pathTracerWidth = size.width
         stats.pathTracerHeight = size.height
         stats.pathTracerSampleCount = Int(sampleIndex) + 1
@@ -368,6 +382,7 @@ final class MetalPathTracerPass {
             exposure: exposure,
             toneMappingMode: toneMappingMode,
             sampleIndex: sampleIndex,
+            jitterSeedIndex: jitterSeedIndex,
             materialTextureRegionCount: textureAtlasFrame.regionCount
         )
 
@@ -433,7 +448,8 @@ final class MetalPathTracerPass {
             depthTexture: depthAOV,
             diffuseAlbedoTexture: diffuseAOV,
             specularAlbedoTexture: specularAOV,
-            roughnessTexture: roughnessAOV
+            roughnessTexture: roughnessAOV,
+            jitterIndex: jitterSeedIndex
         )
     }
 
@@ -725,6 +741,7 @@ final class MetalPathTracerPass {
         exposure: Float,
         toneMappingMode: RendererToneMappingMode,
         sampleIndex: UInt32,
+        jitterSeedIndex: UInt32,
         materialTextureRegionCount: Int
     ) -> GPUPathTracerUniforms {
         let camera = snapshot.camera
@@ -761,7 +778,7 @@ final class MetalPathTracerPass {
                 qualitySettings.denoiseStrength,
                 Float(qualitySettings.russianRouletteStartBounce)
             ),
-            acceleration: SIMD4<UInt32>(UInt32(nodeCount), rootNodeIndex, 0, 0),
+            acceleration: SIMD4<UInt32>(UInt32(nodeCount), rootNodeIndex, jitterSeedIndex, 0),
             accumulation: SIMD4<UInt32>(
                 sampleIndex,
                 UInt32(clamping: materialTextureRegionCount),

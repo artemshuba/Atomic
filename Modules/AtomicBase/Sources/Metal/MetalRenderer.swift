@@ -1873,7 +1873,7 @@ public final class MetalRenderer: @MainActor Renderer {
                sourceHeight: sourceHeight,
                outputWidth: requestedWidth,
                outputHeight: requestedHeight,
-               jitterOffset: Self.pathTracerJitterOffset(sampleIndex: max(0, stats.pathTracerSampleCount - 1)),
+               jitterOffset: Self.pathTracerJitterOffset(sampleIndex: Int(gpuPreviewFrame.jitterIndex)),
                motionVectorScale: SIMD2<Float>(1, 1),
                resetHistory: false,
                depthReversed: false,
