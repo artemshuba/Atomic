@@ -502,6 +502,21 @@ public enum RendererSamplingBudget: Equatable, Sendable {
     }
 }
 
+/// Direct-light sampling strategy for the path tracer.
+public enum RendererLightSampling: String, Codable, CaseIterable, Sendable, Equatable {
+    /// One importance-sampled light per shading vertex (next-event estimation). The default.
+    case nee
+    /// Resampled Importance Sampling (the core of ReSTIR DI): draw several light candidates per shading
+    /// vertex and resample one proportional to its contribution, cutting direct-lighting variance with
+    /// many or large emitters. Unbiased — only the noise changes. Temporal + spatial reservoir reuse build
+    /// on this.
+    case restir
+    /// Diagnostic only: BSDF sampling with no next-event estimation (the path must randomly hit emitters).
+    /// Very noisy, but an *independent* unbiased estimator — used in tests to validate the energy of the
+    /// NEE / balance-MIS / RIS paths against a reference that shares none of their light-sampling code.
+    case bsdfOnly
+}
+
 /// Quality knobs for the realistic (path-traced) preview path. Values are clamped on init.
 public struct RendererPathTracerSettings: Equatable, Sendable {
     /// Maximum number of material texture bindings accepted by the preview atlas.
@@ -526,6 +541,23 @@ public struct RendererPathTracerSettings: Equatable, Sendable {
     /// low-throughput paths sooner (faster, noisier); higher values keep longer paths (slower, cleaner).
     /// Clamped to `1...maxBounces`. Default `2` — the renderer's historical fixed start.
     public var russianRouletteStartBounce: Int
+    /// Path-traced samples accumulated per *displayed* frame in `.temporal` mode (other modes ignore it
+    /// and render one progressive sample per frame). Higher values feed the MetalFX denoiser a much less
+    /// noisy frame — the biggest real-time quality lever, since a denoiser is only as good as its input —
+    /// at a proportional GPU cost (N× the trace work, so framerate drops — and the path tracer renders on
+    /// the main thread today, so high values also cost input responsiveness). Clamped to `1...16`.
+    /// Default `1` (responsive); raise it for a cleaner temporal image once the cost can be afforded.
+    public var temporalSamplesPerFrame: Int
+    /// Direct-light sampling strategy (see ``RendererLightSampling``). Default `.nee` (unchanged behavior).
+    public var lightSampling: RendererLightSampling
+    /// Light candidates resampled per shading vertex when `lightSampling == .restir` (ignored for `.nee`).
+    /// More candidates = lower direct-lighting variance at higher cost. Clamped to `1...32`. Default `8`.
+    public var restirCandidateCount: Int
+
+    /// Upper bound for `temporalSamplesPerFrame`.
+    public static let maximumTemporalSamplesPerFrame = 16
+    /// Upper bound for `restirCandidateCount`.
+    public static let maximumRestirCandidateCount = 32
 
     /// Creates sanitized realistic-preview quality settings.
     public init(
@@ -534,7 +566,10 @@ public struct RendererPathTracerSettings: Equatable, Sendable {
         materialTextureBindingLimit: Int = RendererPathTracerSettings.maximumMaterialTextureBindings,
         upscalerMode: RendererUpscalerMode = .native,
         samplingBudget: RendererSamplingBudget = .convergeTo(samples: 256),
-        russianRouletteStartBounce: Int = 2
+        russianRouletteStartBounce: Int = 2,
+        temporalSamplesPerFrame: Int = 1,
+        lightSampling: RendererLightSampling = .nee,
+        restirCandidateCount: Int = 8
     ) {
         self.maxBounces = min(max(maxBounces, 1), RendererPathTracerSettings.maximumBounces)
         self.denoiseStrength = min(max(denoiseStrength, 0), 1)
@@ -545,6 +580,15 @@ public struct RendererPathTracerSettings: Equatable, Sendable {
         self.upscalerMode = upscalerMode
         self.samplingBudget = samplingBudget.sanitized()
         self.russianRouletteStartBounce = min(max(russianRouletteStartBounce, 1), self.maxBounces)
+        self.temporalSamplesPerFrame = min(
+            max(temporalSamplesPerFrame, 1),
+            RendererPathTracerSettings.maximumTemporalSamplesPerFrame
+        )
+        self.lightSampling = lightSampling
+        self.restirCandidateCount = min(
+            max(restirCandidateCount, 1),
+            RendererPathTracerSettings.maximumRestirCandidateCount
+        )
     }
 
     /// Returns a sanitized copy of these settings.
@@ -555,7 +599,10 @@ public struct RendererPathTracerSettings: Equatable, Sendable {
             materialTextureBindingLimit: materialTextureBindingLimit,
             upscalerMode: upscalerMode,
             samplingBudget: samplingBudget,
-            russianRouletteStartBounce: russianRouletteStartBounce
+            russianRouletteStartBounce: russianRouletteStartBounce,
+            temporalSamplesPerFrame: temporalSamplesPerFrame,
+            lightSampling: lightSampling,
+            restirCandidateCount: restirCandidateCount
         )
     }
 

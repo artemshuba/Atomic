@@ -19,6 +19,9 @@ struct MetalPathTracerFrame {
     var specularAlbedoTexture: MTLTexture? = nil
     /// Surface roughness AOV (single channel), the last required input of the MetalFX denoised upscaler.
     var roughnessTexture: MTLTexture? = nil
+    /// Halton index used for this frame's sub-pixel jitter — the renderer feeds the matching offset to the
+    /// temporal scaler so MetalFX un-jitters correctly. Free-running in temporal mode.
+    var jitterIndex: UInt32 = 0
 }
 
 struct GPUPathTracerAcceleration {
@@ -69,6 +72,10 @@ final class MetalPathTracerPass {
     private var accumulationTextures: [MTLTexture?] = Array(repeating: nil, count: 2)
     private var accumulationKey: MetalPathTracerAccumulationKey?
     private var accumulationSampleCount: UInt32 = 0
+    /// Monotonic per-render counter (never reset). In temporal mode it drives the jitter + RNG seed so they
+    /// vary on every frame even while the accumulation blend resets to 1 spp on camera motion — which is
+    /// exactly what the MetalFX temporal denoiser needs to reconstruct from.
+    private var frameJitterCounter: UInt32 = 0
     private var geometryBufferKey: PathTracerGeometryKey?
     private var triangleBufferKey: PathTracerAccelerationKey?
     private var cachedAccelerationStructure: RenderAccelerationStructure?
@@ -351,64 +358,92 @@ final class MetalPathTracerPass {
         }
 
         let sampleIndex = accumulationSampleCount
+        // Temporal mode: jitter + RNG seed run off an unbounded free-running counter (independent of the
+        // accumulation blend index, which resets to 0 on camera motion). The counter must stay unbounded —
+        // it seeds the RNG, so cycling it would cap convergence at a few repeated noise realizations (a
+        // still image would never clean up). Halton stays well-distributed at any index. Other modes keep
+        // jitter+seed tied to the accumulation index (unchanged behavior).
+        frameJitterCounter &+= 1
+        let jitterSeedIndex: UInt32 = qualitySettings.upscalerMode == .temporal
+            ? frameJitterCounter
+            : sampleIndex
+        // Samples accumulated per displayed frame. In temporal mode we trace several and average them so
+        // the MetalFX denoiser receives a far less noisy frame (a denoiser is only as good as its input);
+        // each inner sample uses a fresh jitter+seed, making the frame a multi-jittered supersample. Other
+        // modes keep the historical one-sample-per-frame behavior.
+        let samplesPerFrame = qualitySettings.upscalerMode == .temporal
+            ? max(1, qualitySettings.temporalSamplesPerFrame)
+            : 1
         stats.pathTracerWidth = size.width
         stats.pathTracerHeight = size.height
-        stats.pathTracerSampleCount = Int(sampleIndex) + 1
-        let readIndex = sampleIndex == 0 ? 1 : Int((sampleIndex - 1) % 2)
-        let writeIndex = Int(sampleIndex % 2)
-        guard let previousAccumulation = accumulation[readIndex],
-              let nextAccumulation = accumulation[writeIndex],
-              let triangleBuffer,
-              let nodeBuffer,
-              let lightsBuffer else { return nil }
-        var uniforms = makeUniforms(
-            snapshot: snapshot,
-            width: size.width,
-            height: size.height,
-            exposure: exposure,
-            toneMappingMode: toneMappingMode,
-            sampleIndex: sampleIndex,
-            materialTextureRegionCount: textureAtlasFrame.regionCount
-        )
+        stats.pathTracerSampleCount = Int(sampleIndex) + samplesPerFrame
+        guard let triangleBuffer, let nodeBuffer, let lightsBuffer else { return nil }
 
-        guard let encoder = commandBuffer.makeComputeCommandEncoder() else { return nil }
-        encoder.setComputePipelineState(firstHitPipeline)
-        encoder.setTexture(previousAccumulation, index: 0)
-        encoder.setTexture(nextAccumulation, index: 1)
-        encoder.setTexture(attributes, index: 2)
-        encoder.setTexture(motion, index: 4)
-        encoder.setTexture(depthAOV, index: 5)
-        encoder.setTexture(diffuseAOV, index: 6)
-        encoder.setTexture(specularAOV, index: 7)
-        encoder.setTexture(roughnessAOV, index: 8)
-        encoder.setBuffer(triangleBuffer, offset: 0, index: 0)
-        encoder.setBuffer(lightsBuffer, offset: 0, index: 1)
-        encoder.setBytes(&uniforms, length: MemoryLayout<GPUPathTracerUniforms>.stride, index: 2)
-        encoder.setBuffer(nodeBuffer, offset: 0, index: 3)
-        if let metalRTAccelerationFrame, let primitiveMapBuffer {
-            encoder.setBuffer(metalRTAccelerationFrame.instancePrimitiveOffsetBuffer, offset: 0, index: 4)
-            encoder.setBuffer(primitiveMapBuffer, offset: 0, index: 5)
-            encoder.setAccelerationStructure(metalRTAccelerationFrame.topLevelAccelerationStructure, bufferIndex: 6)
-        }
-        encoder.setTexture(textureAtlasFrame.texture, index: 3)
-        encoder.setBuffer(textureAtlasFrame.regionsBuffer, offset: 0, index: 7)
-        encoder.setBuffer(emissiveLightsBuffer, offset: 0, index: 8)
-        if let materialSamplerState {
-            encoder.setSamplerState(materialSamplerState, index: 0)
-        }
+        var savedUniforms: GPUPathTracerUniforms?
+        var resolveAccumulationIndex = Int(sampleIndex % 2)
+        for innerSample in 0..<samplesPerFrame {
+            let blendIndex = sampleIndex &+ UInt32(innerSample)
+            let readIndex = blendIndex == 0 ? 1 : Int((blendIndex - 1) % 2)
+            let writeIndex = Int(blendIndex % 2)
+            resolveAccumulationIndex = writeIndex
+            let seedIndex = qualitySettings.upscalerMode == .temporal
+                ? (jitterSeedIndex &+ UInt32(innerSample))
+                : blendIndex
+            guard let previousAccumulation = accumulation[readIndex],
+                  let nextAccumulation = accumulation[writeIndex] else { return nil }
+            var uniforms = makeUniforms(
+                snapshot: snapshot,
+                width: size.width,
+                height: size.height,
+                exposure: exposure,
+                toneMappingMode: toneMappingMode,
+                sampleIndex: blendIndex,
+                jitterSeedIndex: seedIndex,
+                materialTextureRegionCount: textureAtlasFrame.regionCount
+            )
 
-        let threadsWide = firstHitPipeline.threadExecutionWidth
-        let threadsHigh = max(1, firstHitPipeline.maxTotalThreadsPerThreadgroup / max(threadsWide, 1))
-        encoder.dispatchThreads(
-            MTLSize(width: size.width, height: size.height, depth: 1),
-            threadsPerThreadgroup: MTLSize(width: threadsWide, height: threadsHigh, depth: 1)
-        )
-        encoder.endEncoding()
+            guard let encoder = commandBuffer.makeComputeCommandEncoder() else { return nil }
+            encoder.setComputePipelineState(firstHitPipeline)
+            encoder.setTexture(previousAccumulation, index: 0)
+            encoder.setTexture(nextAccumulation, index: 1)
+            encoder.setTexture(attributes, index: 2)
+            encoder.setTexture(motion, index: 4)
+            encoder.setTexture(depthAOV, index: 5)
+            encoder.setTexture(diffuseAOV, index: 6)
+            encoder.setTexture(specularAOV, index: 7)
+            encoder.setTexture(roughnessAOV, index: 8)
+            encoder.setBuffer(triangleBuffer, offset: 0, index: 0)
+            encoder.setBuffer(lightsBuffer, offset: 0, index: 1)
+            encoder.setBytes(&uniforms, length: MemoryLayout<GPUPathTracerUniforms>.stride, index: 2)
+            encoder.setBuffer(nodeBuffer, offset: 0, index: 3)
+            if let metalRTAccelerationFrame, let primitiveMapBuffer {
+                encoder.setBuffer(metalRTAccelerationFrame.instancePrimitiveOffsetBuffer, offset: 0, index: 4)
+                encoder.setBuffer(primitiveMapBuffer, offset: 0, index: 5)
+                encoder.setAccelerationStructure(metalRTAccelerationFrame.topLevelAccelerationStructure, bufferIndex: 6)
+            }
+            encoder.setTexture(textureAtlasFrame.texture, index: 3)
+            encoder.setBuffer(textureAtlasFrame.regionsBuffer, offset: 0, index: 7)
+            encoder.setBuffer(emissiveLightsBuffer, offset: 0, index: 8)
+            if let materialSamplerState {
+                encoder.setSamplerState(materialSamplerState, index: 0)
+            }
+
+            let threadsWide = firstHitPipeline.threadExecutionWidth
+            let threadsHigh = max(1, firstHitPipeline.maxTotalThreadsPerThreadgroup / max(threadsWide, 1))
+            encoder.dispatchThreads(
+                MTLSize(width: size.width, height: size.height, depth: 1),
+                threadsPerThreadgroup: MTLSize(width: threadsWide, height: threadsHigh, depth: 1)
+            )
+            encoder.endEncoding()
+            savedUniforms = uniforms
+        }
+        guard let resolveAccumulation = accumulation[resolveAccumulationIndex],
+              var uniforms = savedUniforms else { return nil }
 
         guard let resolveEncoder = commandBuffer.makeComputeCommandEncoder() else { return nil }
         resolveEncoder.setComputePipelineState(resolvePipeline)
         resolveEncoder.setTexture(output, index: 0)
-        resolveEncoder.setTexture(nextAccumulation, index: 1)
+        resolveEncoder.setTexture(resolveAccumulation, index: 1)
         resolveEncoder.setTexture(attributes, index: 2)
         resolveEncoder.setBytes(&uniforms, length: MemoryLayout<GPUPathTracerUniforms>.stride, index: 0)
         let resolveThreadsWide = resolvePipeline.threadExecutionWidth
@@ -419,10 +454,14 @@ final class MetalPathTracerPass {
         )
         resolveEncoder.endEncoding()
 
-        if accumulationSampleCount < UInt32.max {
-            accumulationSampleCount += 1
-        }
+        accumulationSampleCount = accumulationSampleCount &+ UInt32(samplesPerFrame)
+        // Advance the free-running counter past the seeds this frame consumed (one per inner sample) so the
+        // next frame uses fresh seeds. The +1 already applied above covers the first inner sample.
+        frameJitterCounter &+= UInt32(samplesPerFrame - 1)
 
+        // A multi-sample frame is a multi-jittered supersample (≈ centered), so report no net jitter to the
+        // scaler; a single-sample frame reports its one Halton offset for MetalFX to un-jitter.
+        let reportedJitterIndex: UInt32 = samplesPerFrame > 1 ? 0 : jitterSeedIndex
         return MetalPathTracerFrame(
             texture: output,
             attributesTexture: attributes,
@@ -433,7 +472,8 @@ final class MetalPathTracerPass {
             depthTexture: depthAOV,
             diffuseAlbedoTexture: diffuseAOV,
             specularAlbedoTexture: specularAOV,
-            roughnessTexture: roughnessAOV
+            roughnessTexture: roughnessAOV,
+            jitterIndex: reportedJitterIndex
         )
     }
 
@@ -725,10 +765,20 @@ final class MetalPathTracerPass {
         exposure: Float,
         toneMappingMode: RendererToneMappingMode,
         sampleIndex: UInt32,
+        jitterSeedIndex: UInt32,
         materialTextureRegionCount: Int
     ) -> GPUPathTracerUniforms {
         let camera = snapshot.camera
         let background = Self.backgroundUniforms(for: snapshot.environment.background)
+        // ReSTIR DI (RIS): number of emissive light candidates resampled per shading vertex; 0 selects the
+        // single-sample NEE path; the sentinel 0xFFFFFFFF selects the BSDF-only diagnostic (no NEE). Packed
+        // into the spare `acceleration.w` uniform slot.
+        let emissiveRisCandidates: UInt32
+        switch qualitySettings.lightSampling {
+        case .nee: emissiveRisCandidates = 0
+        case .restir: emissiveRisCandidates = UInt32(qualitySettings.restirCandidateCount)
+        case .bsdfOnly: emissiveRisCandidates = 0xFFFFFFFF
+        }
         let currentViewProjection = camera.viewProjectionMatrix.metalSIMD
         // First frame (or after a reset) reprojects onto itself → zero motion; afterwards we carry the
         // prior frame's matrix forward so a moving camera produces real screen-space motion vectors.
@@ -761,7 +811,7 @@ final class MetalPathTracerPass {
                 qualitySettings.denoiseStrength,
                 Float(qualitySettings.russianRouletteStartBounce)
             ),
-            acceleration: SIMD4<UInt32>(UInt32(nodeCount), rootNodeIndex, 0, 0),
+            acceleration: SIMD4<UInt32>(UInt32(nodeCount), rootNodeIndex, jitterSeedIndex, emissiveRisCandidates),
             accumulation: SIMD4<UInt32>(
                 sampleIndex,
                 UInt32(clamping: materialTextureRegionCount),

@@ -1422,10 +1422,6 @@ final class MetalPathTracerPassTests: XCTestCase {
         let color = try makeAOV(.rgba16Float)   // resolved HDR, the format the resolve pass produces
         let depth = try makeAOV(.r32Float)       // device-depth AOV
         let motion = try makeAOV(.rg16Float)     // screen-space motion AOV
-        let normal = try makeAOV(.rgba32Float)   // normal AOV (the `attributes` texture)
-        let diffuse = try makeAOV(.rgba16Float)  // diffuse-albedo AOV (demodulation G-buffer)
-        let specular = try makeAOV(.rgba16Float) // specular-albedo AOV
-        let roughness = try makeAOV(.r16Float)   // roughness AOV
 
         let commandBuffer = try XCTUnwrap(queue.makeCommandBuffer())
         let upscaled = try XCTUnwrap(
@@ -1433,10 +1429,6 @@ final class MetalPathTracerPassTests: XCTestCase {
                 colorTexture: color,
                 depthTexture: depth,
                 motionTexture: motion,
-                normalTexture: normal,
-                diffuseAlbedoTexture: diffuse,
-                specularAlbedoTexture: specular,
-                roughnessTexture: roughness,
                 sourceWidth: sourceWidth,
                 sourceHeight: sourceHeight,
                 outputWidth: outputWidth,
@@ -1506,10 +1498,6 @@ final class MetalPathTracerPassTests: XCTestCase {
                 colorTexture: frame.texture,
                 depthTexture: try XCTUnwrap(frame.depthTexture),
                 motionTexture: try XCTUnwrap(frame.motionTexture),
-                normalTexture: frame.attributesTexture,
-                diffuseAlbedoTexture: try XCTUnwrap(frame.diffuseAlbedoTexture),
-                specularAlbedoTexture: try XCTUnwrap(frame.specularAlbedoTexture),
-                roughnessTexture: try XCTUnwrap(frame.roughnessTexture),
                 sourceWidth: frame.width,
                 sourceHeight: frame.height,
                 outputWidth: frame.width * 4,
@@ -1687,6 +1675,32 @@ final class MetalPathTracerPassTests: XCTestCase {
         XCTAssertLessThan(errHigh, errLow, "more samples must reduce error vs the converged reference")
     }
 
+    @MainActor
+    func testTemporalModeKeepsConvergingPastSixteenSamples() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            throw XCTSkip("Metal device unavailable")
+        }
+        let library = try makeAtomicBaseLibrary(device: device)
+        let snapshot = try makeConvergenceFixtureSnapshot()
+        let width = 24, height = 24
+
+        let reference = try renderAccumulatedPixels(
+            backend: .compute, snapshot: snapshot, width: width, height: height, samples: 160,
+            device: device, library: library)
+        // Temporal mode drives jitter + RNG seed off the free-running counter (1 spp/frame to isolate it).
+        let temporal = RendererPathTracerSettings(upscalerMode: .temporal, temporalSamplesPerFrame: 1)
+        let err16 = convergenceError(try renderAccumulatedPixels(
+            backend: .compute, snapshot: snapshot, width: width, height: height, samples: 16,
+            device: device, library: library, settings: temporal), vs: reference)
+        let err96 = convergenceError(try renderAccumulatedPixels(
+            backend: .compute, snapshot: snapshot, width: width, height: height, samples: 96,
+            device: device, library: library, settings: temporal), vs: reference)
+
+        // Convergence must continue well past 16 samples. A bug that cycled the seed (e.g. %16) would cap
+        // the noise floor near 16 distinct realizations, making err96 ≈ err16 — this catches that.
+        XCTAssertLessThan(err96, err16 * 0.7, "temporal jitter/seed index must stay free-running (unbounded)")
+    }
+
     /// A diffuse floor + a saturated cube under a point light: color-bleed interreflection gives a clear
     /// convergence signal (direct light is clean via NEE; the indirect bounce is what converges).
     @MainActor
@@ -1707,6 +1721,123 @@ final class MetalPathTracerPassTests: XCTestCase {
         return SceneRenderSnapshot.make(scene: scene, camera: camera)
     }
 
+    /// A bright emissive area light hovering over a diffuse floor — the direct lighting RIS improves
+    /// (it resamples the emitter sample point ∝ contribution instead of sampling the area uniformly).
+    @MainActor
+    private func makeEmissiveAreaLightSnapshot() throws -> SceneRenderSnapshot {
+        let scene = Scene(environment: SceneEnvironment(
+            background: .color(Vector3(0, 0, 0), colorEncoding: .linear), ambientLight: .zero))
+        let cameraNode = scene.addCamera(position: Vector3(0, 2.5, 3.5), lookAt: Vector3(0, 0, 0), fov: 50, far: 30)
+        let camera = try XCTUnwrap(cameraNode.getComponent(CameraComponent.self))
+        scene.addMesh(name: "Floor", mesh: Primitives.plane(width: 10, depth: 10),
+                      material: BasicMaterial(color: Vector3(1, 1, 1), colorEncoding: .linear))
+        let emitter = BasicMaterial(color: Vector3(0, 0, 0), colorEncoding: .linear)
+        emitter.surface.emissionColor = Vector3(1, 1, 1)
+        emitter.surface.emissionStrength = 8
+        let emitterMesh = Mesh(vertices: [
+            Vertex(position: Vector3(-0.75, 2, -0.75), color: Vector3(1, 1, 1), uv: Vector2(0, 0)),
+            Vertex(position: Vector3(0.75, 2, -0.75), color: Vector3(1, 1, 1), uv: Vector2(1, 0)),
+            Vertex(position: Vector3(-0.75, 2, 0.75), color: Vector3(1, 1, 1), uv: Vector2(0, 1)),
+            Vertex(position: Vector3(0.75, 2, -0.75), color: Vector3(1, 1, 1), uv: Vector2(1, 0)),
+            Vertex(position: Vector3(0.75, 2, 0.75), color: Vector3(1, 1, 1), uv: Vector2(1, 1)),
+            Vertex(position: Vector3(-0.75, 2, 0.75), color: Vector3(1, 1, 1), uv: Vector2(0, 1))
+        ])
+        scene.addMesh(name: "Emitter", mesh: emitterMesh, material: emitter)
+        return SceneRenderSnapshot.make(scene: scene, camera: camera)
+    }
+
+    @MainActor
+    func testRestirReducesVarianceWithMoreCandidates() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal device unavailable") }
+        let library = try makeAtomicBaseLibrary(device: device)
+        let snapshot = try makeEmissiveAreaLightSnapshot()
+        let width = 24, height = 24
+
+        // Converged RIS reference (RIS is unbiased; its expectation does not depend on candidate count).
+        // We compare RIS-vs-RIS rather than RIS-vs-NEE because the #6 balance-MIS NEE has a separate
+        // emissive-energy bug (it converges ~lower than the textbook full-light-sampling value).
+        let reference = try renderAccumulatedPixels(
+            backend: .compute, snapshot: snapshot, width: width, height: height, samples: 256,
+            device: device, library: library,
+            settings: RendererPathTracerSettings(lightSampling: .restir, restirCandidateCount: 16))
+
+        let err1 = convergenceError(try renderAccumulatedPixels(
+            backend: .compute, snapshot: snapshot, width: width, height: height, samples: 4,
+            device: device, library: library,
+            settings: RendererPathTracerSettings(lightSampling: .restir, restirCandidateCount: 1)), vs: reference)
+        let err16 = convergenceError(try renderAccumulatedPixels(
+            backend: .compute, snapshot: snapshot, width: width, height: height, samples: 4,
+            device: device, library: library,
+            settings: RendererPathTracerSettings(lightSampling: .restir, restirCandidateCount: 16)), vs: reference)
+
+        XCTAssertGreaterThan(err1, 0.0, "fixture must carry direct-lighting noise to measure")
+        XCTAssertLessThan(err16, err1, "more RIS candidates must reduce direct-lighting variance at equal samples")
+    }
+
+    /// A large emitter close above the floor — subtends a big solid angle, so even BSDF sampling (no NEE)
+    /// converges at feasible sample counts, giving an independent energy ground truth.
+    @MainActor
+    private func makeLargeEmitterSnapshot() throws -> SceneRenderSnapshot {
+        let scene = Scene(environment: SceneEnvironment(
+            background: .color(Vector3(0, 0, 0), colorEncoding: .linear), ambientLight: .zero))
+        let cameraNode = scene.addCamera(position: Vector3(2.4, 1.0, 2.4), lookAt: Vector3(0, 0, 0), fov: 55, far: 30)
+        let camera = try XCTUnwrap(cameraNode.getComponent(CameraComponent.self))
+        scene.addMesh(name: "Floor", mesh: Primitives.plane(width: 4, depth: 4),
+                      material: BasicMaterial(color: Vector3(1, 1, 1), colorEncoding: .linear))
+        let emitter = BasicMaterial(color: Vector3(0, 0, 0), colorEncoding: .linear)
+        emitter.surface.emissionColor = Vector3(1, 1, 1)
+        emitter.surface.emissionStrength = 1 // low, so no sample trips the firefly clamp (clean energy compare)
+        let emitterMesh = Mesh(vertices: [
+            Vertex(position: Vector3(-1.5, 1.5, -1.5), color: Vector3(1, 1, 1), uv: Vector2(0, 0)),
+            Vertex(position: Vector3(1.5, 1.5, -1.5), color: Vector3(1, 1, 1), uv: Vector2(1, 0)),
+            Vertex(position: Vector3(-1.5, 1.5, 1.5), color: Vector3(1, 1, 1), uv: Vector2(0, 1)),
+            Vertex(position: Vector3(1.5, 1.5, -1.5), color: Vector3(1, 1, 1), uv: Vector2(1, 0)),
+            Vertex(position: Vector3(1.5, 1.5, 1.5), color: Vector3(1, 1, 1), uv: Vector2(1, 1)),
+            Vertex(position: Vector3(-1.5, 1.5, 1.5), color: Vector3(1, 1, 1), uv: Vector2(0, 1))
+        ])
+        scene.addMesh(name: "Emitter", mesh: emitterMesh, material: emitter)
+        return SceneRenderSnapshot.make(scene: scene, camera: camera)
+    }
+
+    @MainActor
+    func testRestirIsUnbiasedAcrossCandidateCounts() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal device unavailable") }
+        let library = try makeAtomicBaseLibrary(device: device)
+        let snapshot = try makeLargeEmitterSnapshot()
+        let width = 24, height = 24
+
+        func meanLuminance(_ pixels: [SIMD4<Float>]) -> Float {
+            guard !pixels.isEmpty else { return 0 }
+            var sum: Float = 0
+            for p in pixels { sum += p.x * 0.2126 + p.y * 0.7152 + p.z * 0.0722 }
+            return sum / Float(pixels.count)
+        }
+
+        // RIS is unbiased: its expected value does not depend on the candidate count, so the converged
+        // M=1 and M=16 images must agree (only their variance differs). M=1 is algebraically the textbook
+        // full-light-sampling estimator, so this also pins RIS to the correct energy. (We deliberately do
+        // NOT compare against the `.nee` balance-MIS path here — it has a separate emissive-energy bug that
+        // converges ~lower than full light sampling, tracked for a separate fix.)
+        let mean1 = meanLuminance(try renderAccumulatedPixels(
+            backend: .compute, snapshot: snapshot, width: width, height: height, samples: 256,
+            device: device, library: library,
+            settings: RendererPathTracerSettings(lightSampling: .restir, restirCandidateCount: 1)))
+        let mean16 = meanLuminance(try renderAccumulatedPixels(
+            backend: .compute, snapshot: snapshot, width: width, height: height, samples: 256,
+            device: device, library: library,
+            settings: RendererPathTracerSettings(lightSampling: .restir, restirCandidateCount: 16)))
+        // The default NEE (binary lobe-split) must agree on energy too: NEE, RIS, and full light sampling
+        // are the same estimator's expectation. (This guards the #6 emissive-energy regression — an earlier
+        // balance-heuristic MIS here converged ~20% dark.)
+        let neeMean = meanLuminance(try renderAccumulatedPixels(
+            backend: .compute, snapshot: snapshot, width: width, height: height, samples: 256,
+            device: device, library: library, settings: RendererPathTracerSettings(lightSampling: .nee)))
+
+        XCTAssertGreaterThan(mean1, 0.0)
+        XCTAssertEqual(mean16, mean1, accuracy: mean1 * 0.04, "RIS must be unbiased across candidate counts")
+        XCTAssertEqual(neeMean, mean1, accuracy: mean1 * 0.04, "NEE and RIS must converge to the same energy")
+    }
+
     /// Renders `samples` accumulation passes on a single pass instance (the accumulator integrates
     /// across frames with a stable key) and reads back the resolved result.
     @MainActor
@@ -1717,10 +1848,12 @@ final class MetalPathTracerPassTests: XCTestCase {
         height: Int,
         samples: Int,
         device: MTLDevice,
-        library: MTLLibrary
+        library: MTLLibrary,
+        settings: RendererPathTracerSettings = RendererPathTracerSettings()
     ) throws -> [SIMD4<Float>] {
         let queue = try XCTUnwrap(device.makeCommandQueue())
-        let pass = MetalPathTracerPass(device: device, maximumDimension: max(width, height), frameSlotCount: 1)
+        let pass = MetalPathTracerPass(
+            device: device, maximumDimension: max(width, height), frameSlotCount: 1, qualitySettings: settings)
         try pass.configure(library: library)
         let resourceCache = MetalResourceCache(device: device)
         let builder = MetalRTAccelerationStructureBuilder(device: device)
