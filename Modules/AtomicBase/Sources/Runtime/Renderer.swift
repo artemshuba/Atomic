@@ -463,7 +463,9 @@ public struct RendererPathTracerSettings: Equatable, Sendable {
     /// Path-traced samples accumulated per *displayed* frame in `.temporal` mode (other modes ignore it
     /// and render one progressive sample per frame). Higher values feed the MetalFX denoiser a much less
     /// noisy frame — the biggest real-time quality lever, since a denoiser is only as good as its input —
-    /// at a proportional GPU cost (N× the trace work, so framerate drops). Clamped to `1...16`. Default `4`.
+    /// at a proportional GPU cost (N× the trace work, so framerate drops — and the path tracer renders on
+    /// the main thread today, so high values also cost input responsiveness). Clamped to `1...16`.
+    /// Default `1` (responsive); raise it for a cleaner temporal image once the cost can be afforded.
     public var temporalSamplesPerFrame: Int
 
     /// Upper bound for `temporalSamplesPerFrame`.
@@ -477,7 +479,7 @@ public struct RendererPathTracerSettings: Equatable, Sendable {
         upscalerMode: RendererUpscalerMode = .native,
         samplingBudget: RendererSamplingBudget = .convergeTo(samples: 256),
         russianRouletteStartBounce: Int = 2,
-        temporalSamplesPerFrame: Int = 4
+        temporalSamplesPerFrame: Int = 1
     ) {
         self.maxBounces = min(max(maxBounces, 1), RendererPathTracerSettings.maximumBounces)
         self.denoiseStrength = min(max(denoiseStrength, 0), 1)
