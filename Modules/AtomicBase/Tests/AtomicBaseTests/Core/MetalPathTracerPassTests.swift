@@ -1422,10 +1422,6 @@ final class MetalPathTracerPassTests: XCTestCase {
         let color = try makeAOV(.rgba16Float)   // resolved HDR, the format the resolve pass produces
         let depth = try makeAOV(.r32Float)       // device-depth AOV
         let motion = try makeAOV(.rg16Float)     // screen-space motion AOV
-        let normal = try makeAOV(.rgba32Float)   // normal AOV (the `attributes` texture)
-        let diffuse = try makeAOV(.rgba16Float)  // diffuse-albedo AOV (demodulation G-buffer)
-        let specular = try makeAOV(.rgba16Float) // specular-albedo AOV
-        let roughness = try makeAOV(.r16Float)   // roughness AOV
 
         let commandBuffer = try XCTUnwrap(queue.makeCommandBuffer())
         let upscaled = try XCTUnwrap(
@@ -1433,10 +1429,6 @@ final class MetalPathTracerPassTests: XCTestCase {
                 colorTexture: color,
                 depthTexture: depth,
                 motionTexture: motion,
-                normalTexture: normal,
-                diffuseAlbedoTexture: diffuse,
-                specularAlbedoTexture: specular,
-                roughnessTexture: roughness,
                 sourceWidth: sourceWidth,
                 sourceHeight: sourceHeight,
                 outputWidth: outputWidth,
@@ -1506,10 +1498,6 @@ final class MetalPathTracerPassTests: XCTestCase {
                 colorTexture: frame.texture,
                 depthTexture: try XCTUnwrap(frame.depthTexture),
                 motionTexture: try XCTUnwrap(frame.motionTexture),
-                normalTexture: frame.attributesTexture,
-                diffuseAlbedoTexture: try XCTUnwrap(frame.diffuseAlbedoTexture),
-                specularAlbedoTexture: try XCTUnwrap(frame.specularAlbedoTexture),
-                roughnessTexture: try XCTUnwrap(frame.roughnessTexture),
                 sourceWidth: frame.width,
                 sourceHeight: frame.height,
                 outputWidth: frame.width * 4,
