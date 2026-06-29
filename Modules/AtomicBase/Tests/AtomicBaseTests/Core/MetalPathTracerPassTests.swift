@@ -1687,6 +1687,32 @@ final class MetalPathTracerPassTests: XCTestCase {
         XCTAssertLessThan(errHigh, errLow, "more samples must reduce error vs the converged reference")
     }
 
+    @MainActor
+    func testTemporalModeKeepsConvergingPastSixteenSamples() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            throw XCTSkip("Metal device unavailable")
+        }
+        let library = try makeAtomicBaseLibrary(device: device)
+        let snapshot = try makeConvergenceFixtureSnapshot()
+        let width = 24, height = 24
+
+        let reference = try renderAccumulatedPixels(
+            backend: .compute, snapshot: snapshot, width: width, height: height, samples: 160,
+            device: device, library: library)
+        // Temporal mode drives jitter + RNG seed off the free-running counter (1 spp/frame to isolate it).
+        let temporal = RendererPathTracerSettings(upscalerMode: .temporal, temporalSamplesPerFrame: 1)
+        let err16 = convergenceError(try renderAccumulatedPixels(
+            backend: .compute, snapshot: snapshot, width: width, height: height, samples: 16,
+            device: device, library: library, settings: temporal), vs: reference)
+        let err96 = convergenceError(try renderAccumulatedPixels(
+            backend: .compute, snapshot: snapshot, width: width, height: height, samples: 96,
+            device: device, library: library, settings: temporal), vs: reference)
+
+        // Convergence must continue well past 16 samples. A bug that cycled the seed (e.g. %16) would cap
+        // the noise floor near 16 distinct realizations, making err96 ≈ err16 — this catches that.
+        XCTAssertLessThan(err96, err16 * 0.7, "temporal jitter/seed index must stay free-running (unbounded)")
+    }
+
     /// A diffuse floor + a saturated cube under a point light: color-bleed interreflection gives a clear
     /// convergence signal (direct light is clean via NEE; the indirect bounce is what converges).
     @MainActor
@@ -1717,10 +1743,12 @@ final class MetalPathTracerPassTests: XCTestCase {
         height: Int,
         samples: Int,
         device: MTLDevice,
-        library: MTLLibrary
+        library: MTLLibrary,
+        settings: RendererPathTracerSettings = RendererPathTracerSettings()
     ) throws -> [SIMD4<Float>] {
         let queue = try XCTUnwrap(device.makeCommandQueue())
-        let pass = MetalPathTracerPass(device: device, maximumDimension: max(width, height), frameSlotCount: 1)
+        let pass = MetalPathTracerPass(
+            device: device, maximumDimension: max(width, height), frameSlotCount: 1, qualitySettings: settings)
         try pass.configure(library: library)
         let resourceCache = MetalResourceCache(device: device)
         let builder = MetalRTAccelerationStructureBuilder(device: device)

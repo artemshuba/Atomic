@@ -460,6 +460,14 @@ public struct RendererPathTracerSettings: Equatable, Sendable {
     /// low-throughput paths sooner (faster, noisier); higher values keep longer paths (slower, cleaner).
     /// Clamped to `1...maxBounces`. Default `2` — the renderer's historical fixed start.
     public var russianRouletteStartBounce: Int
+    /// Path-traced samples accumulated per *displayed* frame in `.temporal` mode (other modes ignore it
+    /// and render one progressive sample per frame). Higher values feed the MetalFX denoiser a much less
+    /// noisy frame — the biggest real-time quality lever, since a denoiser is only as good as its input —
+    /// at a proportional GPU cost (N× the trace work, so framerate drops). Clamped to `1...16`. Default `4`.
+    public var temporalSamplesPerFrame: Int
+
+    /// Upper bound for `temporalSamplesPerFrame`.
+    public static let maximumTemporalSamplesPerFrame = 16
 
     /// Creates sanitized realistic-preview quality settings.
     public init(
@@ -468,7 +476,8 @@ public struct RendererPathTracerSettings: Equatable, Sendable {
         materialTextureBindingLimit: Int = RendererPathTracerSettings.maximumMaterialTextureBindings,
         upscalerMode: RendererUpscalerMode = .native,
         samplingBudget: RendererSamplingBudget = .convergeTo(samples: 256),
-        russianRouletteStartBounce: Int = 2
+        russianRouletteStartBounce: Int = 2,
+        temporalSamplesPerFrame: Int = 4
     ) {
         self.maxBounces = min(max(maxBounces, 1), RendererPathTracerSettings.maximumBounces)
         self.denoiseStrength = min(max(denoiseStrength, 0), 1)
@@ -479,6 +488,10 @@ public struct RendererPathTracerSettings: Equatable, Sendable {
         self.upscalerMode = upscalerMode
         self.samplingBudget = samplingBudget.sanitized()
         self.russianRouletteStartBounce = min(max(russianRouletteStartBounce, 1), self.maxBounces)
+        self.temporalSamplesPerFrame = min(
+            max(temporalSamplesPerFrame, 1),
+            RendererPathTracerSettings.maximumTemporalSamplesPerFrame
+        )
     }
 
     /// Returns a sanitized copy of these settings.
@@ -489,7 +502,8 @@ public struct RendererPathTracerSettings: Equatable, Sendable {
             materialTextureBindingLimit: materialTextureBindingLimit,
             upscalerMode: upscalerMode,
             samplingBudget: samplingBudget,
-            russianRouletteStartBounce: russianRouletteStartBounce
+            russianRouletteStartBounce: russianRouletteStartBounce,
+            temporalSamplesPerFrame: temporalSamplesPerFrame
         )
     }
 
