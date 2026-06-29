@@ -358,12 +358,14 @@ final class MetalPathTracerPass {
         }
 
         let sampleIndex = accumulationSampleCount
-        // Temporal mode: jitter + RNG seed run off a free-running counter (cycled 1...16 so the jitter
-        // stays well-distributed and is never the un-jittered sample 0), independent of the accumulation
-        // blend index. Other modes keep jitter+seed tied to the accumulation index (unchanged behavior).
+        // Temporal mode: jitter + RNG seed run off an unbounded free-running counter (independent of the
+        // accumulation blend index, which resets to 0 on camera motion). The counter must stay unbounded —
+        // it seeds the RNG, so cycling it would cap convergence at a few repeated noise realizations (a
+        // still image would never clean up). Halton stays well-distributed at any index. Other modes keep
+        // jitter+seed tied to the accumulation index (unchanged behavior).
         frameJitterCounter &+= 1
         let jitterSeedIndex: UInt32 = qualitySettings.upscalerMode == .temporal
-            ? (frameJitterCounter % 16) + 1
+            ? frameJitterCounter
             : sampleIndex
         stats.pathTracerWidth = size.width
         stats.pathTracerHeight = size.height
