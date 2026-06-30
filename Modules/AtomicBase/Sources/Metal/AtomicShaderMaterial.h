@@ -105,4 +105,48 @@ static inline float3 atomic_wave_normal(float3 normal, float2 uv,
     return normalize(normal + tangent * slopeU + bitangent * slopeV);
 }
 
+/// Deterministic 2D hash in [0,1] (texture-free), used by the value-noise helper.
+static inline float atomic_hash21(float2 p) {
+    p = fract(p * float2(123.34, 345.45));
+    p += dot(p, p + 34.345);
+    return fract(p.x * p.y);
+}
+
+/// Smooth 2D value noise in [0,1] (bilinear smoothstep over a hashed lattice).
+static inline float atomic_value_noise(float2 p) {
+    float2 i = floor(p);
+    float2 f = fract(p);
+    float2 u = f * f * (3.0 - 2.0 * f);
+    float a = atomic_hash21(i + float2(0.0, 0.0));
+    float b = atomic_hash21(i + float2(1.0, 0.0));
+    float c = atomic_hash21(i + float2(0.0, 1.0));
+    float d = atomic_hash21(i + float2(1.0, 1.0));
+    return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
+}
+
+/// Fractal Brownian motion in ~[0,1]: `octaves` (clamped 1…8) layers of value noise at doubling
+/// frequency / halving amplitude. Scroll `p` by time for animated cloud/coverage fields.
+static inline float atomic_fbm(float2 p, int octaves) {
+    int count = clamp(octaves, 1, 8);
+    float value = 0.0;
+    float amplitude = 0.5;
+    float totalAmplitude = 0.0;
+    for (int i = 0; i < count; ++i) {
+        value += amplitude * atomic_value_noise(p);
+        totalAmplitude += amplitude;
+        p *= 2.0;
+        amplitude *= 0.5;
+    }
+    return value / max(totalAmplitude, 1e-4);
+}
+
+/// Cloud coverage mask in [0,1] from a density field (e.g. `atomic_fbm`): higher `coverage` → more
+/// cloud, `softness` widens the threshold edge. Drive `coverage` from a parameter and light the
+/// resulting shell with `atomic_primary_sun_light` for terminator-consistent cloud lighting.
+static inline float atomic_cloud_coverage(float density, float coverage, float softness) {
+    float threshold = 1.0 - clamp(coverage, 0.0, 1.0);
+    float edge = max(softness, 1e-3);
+    return smoothstep(threshold, threshold + edge, density);
+}
+
 #endif // ATOMIC_SHADER_MATERIAL_H
