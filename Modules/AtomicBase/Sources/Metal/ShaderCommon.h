@@ -102,7 +102,7 @@ struct MaterialUniforms {
     float4 backdropLayer0ScrollOpacity; // xy=scroll velocity, z=opacity, w=has texture
     float4 backdropLayer1Transform; // xy=offset, zw=scale
     float4 backdropLayer1ScrollOpacity; // xy=scroll velocity, z=opacity, w=has texture
-    float4 emissionTextureOptions; // x=has emission texture, yzw=reserved
+    float4 emissionTextureOptions; // x=has emission texture, y=has lightmap, z=emission daylight suppression, w=reserved
 };
 
 struct FrameUniforms {

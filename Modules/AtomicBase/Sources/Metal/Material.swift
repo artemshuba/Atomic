@@ -39,6 +39,28 @@ public enum ColorEncoding: String, Sendable, Hashable, Codable {
     }
 }
 
+/// Controls whether a surface's emission is gated by the key directional light's incidence — e.g. city
+/// night-lights that glow only on the hemisphere facing away from the sun. Shares the atmosphere
+/// terminator so the lights fade in exactly where daylight fades out. Default `.always` keeps the
+/// existing unconditional emission behavior.
+public enum EmissionLightGating: Sendable, Equatable {
+    /// Emission is unconditional (default; current behavior).
+    case always
+    /// Emission appears only on the unlit hemisphere, fading smoothly through the terminator.
+    case nightSide
+    /// Explicit lit-side suppression in `0...1` (`0` == ``always``, `1` == ``nightSide``).
+    case daylightSuppression(Float)
+
+    /// Lit-side suppression factor in `0...1` packed for the GPU (`0` = unconditional, `1` = night-only).
+    public var daylightSuppression: Float {
+        switch self {
+        case .always: return 0
+        case .nightSide: return 1
+        case .daylightSuppression(let value): return min(max(value, 0), 1)
+        }
+    }
+}
+
 /// Shared PBR-ish surface parameters used by the material types. Values are sanitized on assignment
 /// (roughness clamped to `minimumRoughness...1`, metallic/specular to valid ranges). Exposes a
 /// legacy `shininess` view mapped to/from `roughness`.
@@ -70,6 +92,9 @@ public struct SurfaceProperties: Sendable, Equatable {
     public var emissionStrength: Float {
         didSet { emissionStrength = Self.nonNegative(emissionStrength) }
     }
+    /// Whether emission is gated by the key directional light's incidence (e.g. night-side city lights).
+    /// Defaults to ``EmissionLightGating/always`` — unconditional, the previous behavior.
+    public var emissionLightGating: EmissionLightGating = .always
     /// Clearcoat layer amount in `0...1`.
     public var clearcoat: Float {
         didSet { clearcoat = Self.saturate(clearcoat) }
@@ -1238,7 +1263,7 @@ struct MaterialUniforms {
     var backdropLayer0ScrollOpacity: SIMD4<Float> // xy=scroll velocity, z=opacity, w=has texture
     var backdropLayer1Transform: SIMD4<Float> // xy=offset, zw=scale
     var backdropLayer1ScrollOpacity: SIMD4<Float> // xy=scroll velocity, z=opacity, w=has texture
-    var emissionTextureOptions: SIMD4<Float> // x=has emission texture, yzw=reserved
+    var emissionTextureOptions: SIMD4<Float> // x=has emission texture, y=has lightmap, z=emission daylight suppression, w=reserved
 
     static func surface(
         color: Vector3 = Vector3(1, 1, 1),
@@ -1264,6 +1289,7 @@ struct MaterialUniforms {
         shininess: Float? = nil,
         emissionColor: Vector3 = Vector3(0, 0, 0),
         emissionStrength: Float = 0,
+        emissionDaylightSuppression: Float = 0,
         clearcoat: Float = 0,
         clearcoatRoughness: Float = 0.1,
         sheen: Float = 0,
@@ -1424,7 +1450,12 @@ struct MaterialUniforms {
             backdropLayer0ScrollOpacity: .zero,
             backdropLayer1Transform: SIMD4<Float>(0, 0, 1, 1),
             backdropLayer1ScrollOpacity: .zero,
-            emissionTextureOptions: SIMD4<Float>(hasEmissionTexture ? 1 : 0, hasLightmap ? 1 : 0, 0, 0)
+            emissionTextureOptions: SIMD4<Float>(
+                hasEmissionTexture ? 1 : 0,
+                hasLightmap ? 1 : 0,
+                max(0, min(1, emissionDaylightSuppression)),
+                0
+            )
         )
     }
 

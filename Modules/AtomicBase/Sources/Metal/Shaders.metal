@@ -638,6 +638,30 @@ static float3 atmosphere_aerial_perspective(float3 camPos, float3 worldPos,
     return max(rad, float3(0.0));
 }
 
+// Primary directional light = the scene "sun". Shared by aerial perspective and night-side
+// emission gating so they agree on which light defines the terminator. Returns true and sets
+// `dir` (normalized, toward the light) / `radiance` when a directional light is present.
+static bool primary_sun_light(constant SceneLight* lights, uint count,
+                              thread float3& dir, thread float3& radiance) {
+    for (uint i = 0; i < count; ++i) {
+        if (lights[i].positionAndType.w == 1.0) {
+            dir = normalize(-lights[i].directionAndRange.xyz);
+            radiance = max(lights[i].colorAndIntensity.rgb, float3(0.0))
+                * max(lights[i].colorAndIntensity.w, 0.0);
+            return true;
+        }
+    }
+    dir = float3(0.0, 1.0, 0.0);
+    radiance = float3(0.0);
+    return false;
+}
+
+// Smooth day factor in [0,1]: ~1 on the lit hemisphere, ~0 on the unlit hemisphere, blended across the
+// terminator. The shared terminator function used by night-side emission gating.
+static inline float sun_day_factor(float NdotSun) {
+    return smoothstep(-0.1, 0.1, NdotSun);
+}
+
 static float4 shade_forward_main(VSOut in,
                                  bool frontFacing,
                                  texture2d<float> diffuseTexture,
@@ -840,6 +864,19 @@ static float4 shade_forward_main(VSOut in,
 
     uint submittedLightCount = min((uint)frame.ambientColorAndLightCount.w, maxForwardLights);
     uint shadowedLightIndex = (uint)round(frame.rendererOptions.w);
+
+    // Night-side emission gating: fade the emission term toward the unlit hemisphere using the
+    // key directional light (the same "sun" as aerial perspective) so e.g. city night-lights glow only
+    // on the dark side. material.emissionTextureOptions.z = lit-side suppression in [0,1] (0 = always).
+    float emissionDaylightSuppression = saturate(material.emissionTextureOptions.z);
+    if (emissionDaylightSuppression > 0.0) {
+        float3 sunDir;
+        float3 sunRadiance;
+        if (primary_sun_light(lights, submittedLightCount, sunDir, sunRadiance)) {
+            float dayFactor = sun_day_factor(dot(N, sunDir));
+            explicitEmission *= mix(1.0, 1.0 - dayFactor, emissionDaylightSuppression);
+        }
+    }
 
     if (debugViewMode == debugViewShadows) {
         float3 shadowLightDir = float3(0.0, 1.0, 0.0);
@@ -1114,16 +1151,9 @@ static float4 shade_forward_main(VSOut in,
                                             shadowSampler);
     shaded = apply_fog(shaded, in.worldPos, frame);
     if (frame.atmosphereEnabledRadii.x > 0.5) {
-        float3 apSunDir = float3(0.0, 1.0, 0.0);
-        float3 apSunRadiance = float3(0.0);
-        for (uint apIndex = 0; apIndex < submittedLightCount; ++apIndex) {
-            if (lights[apIndex].positionAndType.w == 1.0) { // directional light = sun
-                apSunDir = normalize(-lights[apIndex].directionAndRange.xyz);
-                apSunRadiance = max(lights[apIndex].colorAndIntensity.rgb, float3(0.0))
-                    * max(lights[apIndex].colorAndIntensity.w, 0.0);
-                break;
-            }
-        }
+        float3 apSunDir;
+        float3 apSunRadiance;
+        primary_sun_light(lights, submittedLightCount, apSunDir, apSunRadiance);
         float3 apTransmittance;
         float3 apInscatter = atmosphere_aerial_perspective(
             frame.cameraPositionAndTime.xyz, in.worldPos, frame,
