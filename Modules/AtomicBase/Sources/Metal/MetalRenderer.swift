@@ -1497,18 +1497,28 @@ public final class MetalRenderer: @MainActor Renderer {
                     pipelineFailure = .skippedDrawableUnavailable
                     return
                 }
+                let postUniforms = GPURasterPostUniforms(
+                    tintAndSaturation: rasterFrameSnapshot.settings.colorGrading.gpuTintAndSaturation,
+                    gradeParams: rasterFrameSnapshot.settings.colorGrading.gpuParams,
+                    aoParams: rasterFrameSnapshot.settings.ambientOcclusion.gpuParams,
+                    bloomParams: rasterFrameSnapshot.settings.bloom.gpuParams,
+                    bloomOptions: rasterFrameSnapshot.settings.bloom.gpuOptions
+                )
+                let bloomTexture = rasterFrameSnapshot.settings.bloom.usesMipChain
+                    ? rasterPostProcessPass.encodeBloomMipChain(
+                        sceneColorTexture: graphSceneColor,
+                        weightedOITTargets: usesWeightedOIT ? graphOITTargets : nil,
+                        drawableSize: CGSize(width: drawable.texture.width, height: drawable.texture.height),
+                        postUniforms: postUniforms,
+                        commandBuffer: cmd)
+                    : nil
                 if !rasterPostProcessPass.render(
                     sceneColorTexture: graphSceneColor,
                     drawableTexture: drawable.texture,
                     weightedOITTargets: usesWeightedOIT ? graphOITTargets : nil,
                     depthTexture: rasterPostDepthTexture,
-                    postUniforms: GPURasterPostUniforms(
-                        tintAndSaturation: rasterFrameSnapshot.settings.colorGrading.gpuTintAndSaturation,
-                        gradeParams: rasterFrameSnapshot.settings.colorGrading.gpuParams,
-                        aoParams: rasterFrameSnapshot.settings.ambientOcclusion.gpuParams,
-                        bloomParams: rasterFrameSnapshot.settings.bloom.gpuParams,
-                        bloomOptions: rasterFrameSnapshot.settings.bloom.gpuOptions
-                    ),
+                    bloomTexture: bloomTexture,
+                    postUniforms: postUniforms,
                     commandBuffer: cmd
                 ) {
                     pipelineFailure = .skippedDrawableUnavailable
@@ -2338,17 +2348,27 @@ public final class MetalRenderer: @MainActor Renderer {
             return true
         } encodePostProcessing: { [self] commandBuffer, sourceTexture, targetTexture, depthTexture in
             let postSettings = forwardRenderSettingsSnapshot()
+            let postUniforms = GPURasterPostUniforms(
+                tintAndSaturation: postSettings.colorGrading.gpuTintAndSaturation,
+                gradeParams: postSettings.colorGrading.gpuParams,
+                aoParams: postSettings.ambientOcclusion.gpuParams,
+                bloomParams: postSettings.bloom.gpuParams,
+                bloomOptions: postSettings.bloom.gpuOptions
+            )
+            let bloomTexture = postSettings.bloom.usesMipChain
+                ? rasterPostProcessPass.encodeBloomMipChain(
+                    sceneColorTexture: sourceTexture,
+                    weightedOITTargets: nil,
+                    drawableSize: CGSize(width: targetTexture.width, height: targetTexture.height),
+                    postUniforms: postUniforms,
+                    commandBuffer: commandBuffer)
+                : nil
             return rasterPostProcessPass.render(
                 sceneColorTexture: sourceTexture,
                 drawableTexture: targetTexture,
                 depthTexture: depthTexture,
-                postUniforms: GPURasterPostUniforms(
-                    tintAndSaturation: postSettings.colorGrading.gpuTintAndSaturation,
-                    gradeParams: postSettings.colorGrading.gpuParams,
-                    aoParams: postSettings.ambientOcclusion.gpuParams,
-                    bloomParams: postSettings.bloom.gpuParams,
-                    bloomOptions: postSettings.bloom.gpuOptions
-                ),
+                bloomTexture: bloomTexture,
+                postUniforms: postUniforms,
                 commandBuffer: commandBuffer
             )
         }

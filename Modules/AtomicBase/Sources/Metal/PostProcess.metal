@@ -129,6 +129,7 @@ fragment float4 f_raster_bloom_composite(RasterPostOut in [[stage_in]],
                                          texture2d<float> oitAccumulation [[texture(1)]],
                                          texture2d<float> oitRevealage [[texture(2)]],
                                          depth2d<float> sceneDepth [[texture(3)]],
+                                         texture2d<float> bloomTexture [[texture(4)]],
                                          constant RasterPostUniforms& post [[buffer(0)]]) {
     constexpr sampler colorSampler(coord::normalized, address::clamp_to_edge, filter::linear);
     float2 texelSize = 1.0 / float2(sceneColor.get_width(), sceneColor.get_height());
@@ -136,33 +137,41 @@ fragment float4 f_raster_bloom_composite(RasterPostOut in [[stage_in]],
     centerColor = max(composite_weighted_oit(centerColor, in.uv, oitAccumulation, oitRevealage), float3(0.0));
     float ao = raster_ssao_factor(in.uv, sceneDepth, post);
 
-    float3 bloom = raster_bloom_extract(centerColor, post) * 0.30;
-    float2 offsets[8] = {
-        float2( 2.0,  0.0),
-        float2(-2.0,  0.0),
-        float2( 0.0,  2.0),
-        float2( 0.0, -2.0),
-        float2( 4.0,  4.0),
-        float2(-4.0,  4.0),
-        float2( 4.0, -4.0),
-        float2(-4.0, -4.0)
-    };
-    float weights[8] = {
-        0.11,
-        0.11,
-        0.11,
-        0.11,
-        0.055,
-        0.055,
-        0.055,
-        0.055
-    };
+    float3 bloom;
+    if (post.bloomOptions.y > 0.5) {
+        // Mip-chain bloom: the precomputed, already-blurred glow is sampled (bilinear upscale) and scaled
+        // by intensity. No inline kernel, so there is no ring/stripe undersampling.
+        bloom = max(bloomTexture.sample(colorSampler, in.uv).rgb, float3(0.0)) * max(post.bloomParams.z, 0.0);
+    } else {
+        // Fixed-kernel bloom (historical): a single-pass 8-tap gather scaled by radius.
+        bloom = raster_bloom_extract(centerColor, post) * 0.30;
+        float2 offsets[8] = {
+            float2( 2.0,  0.0),
+            float2(-2.0,  0.0),
+            float2( 0.0,  2.0),
+            float2( 0.0, -2.0),
+            float2( 4.0,  4.0),
+            float2(-4.0,  4.0),
+            float2( 4.0, -4.0),
+            float2(-4.0, -4.0)
+        };
+        float weights[8] = {
+            0.11,
+            0.11,
+            0.11,
+            0.11,
+            0.055,
+            0.055,
+            0.055,
+            0.055
+        };
 
-    for (uint i = 0; i < 8; ++i) {
-        float2 sampleUV = in.uv + offsets[i] * texelSize * post.bloomParams.w;
-        float3 sampleColor = max(sceneColor.sample(colorSampler, sampleUV).rgb, float3(0.0));
-        sampleColor = max(composite_weighted_oit(sampleColor, sampleUV, oitAccumulation, oitRevealage), float3(0.0));
-        bloom += raster_bloom_extract(sampleColor, post) * weights[i];
+        for (uint i = 0; i < 8; ++i) {
+            float2 sampleUV = in.uv + offsets[i] * texelSize * post.bloomParams.w;
+            float3 sampleColor = max(sceneColor.sample(colorSampler, sampleUV).rgb, float3(0.0));
+            sampleColor = max(composite_weighted_oit(sampleColor, sampleUV, oitAccumulation, oitRevealage), float3(0.0));
+            bloom += raster_bloom_extract(sampleColor, post) * weights[i];
+        }
     }
 
     float3 composited = min(centerColor * ao + bloom, float3(1.0));
@@ -170,4 +179,86 @@ fragment float4 f_raster_bloom_composite(RasterPostOut in [[stage_in]],
         composited = apply_color_grade(composited, post);
     }
     return float4(composited, 1.0);
+}
+
+// --- Mip-chain bloom (dual-filter): prefilter → 13-tap downsample chain → 3x3-tent upsample-accumulate ---
+
+constexpr sampler bloom_sampler(coord::normalized, address::clamp_to_edge, filter::linear);
+
+// Soft-knee bright-pass extraction (no intensity; the composite applies intensity).
+static float3 bloom_threshold(float3 color, constant RasterPostUniforms& post) {
+    float3 c = max(color, float3(0.0));
+    float lum = raster_post_luminance(c);
+    float threshold = max(post.bloomParams.y, 0.0);
+    float knee = max(post.bloomOptions.x, 0.001);
+    return c * smoothstep(threshold, threshold + knee, lum);
+}
+
+// One prefilter tap: OIT-composite the scene color, then bright-pass extract.
+static float3 bloom_prefilter_tap(texture2d<float> sceneColor,
+                                  texture2d<float> oitAccumulation,
+                                  texture2d<float> oitRevealage,
+                                  float2 uv, constant RasterPostUniforms& post) {
+    float3 c = max(sceneColor.sample(bloom_sampler, uv).rgb, float3(0.0));
+    c = max(composite_weighted_oit(c, uv, oitAccumulation, oitRevealage), float3(0.0));
+    return bloom_threshold(c, post);
+}
+
+// 13-tap downsample weights (Jimenez / Call of Duty); the four 2x2 groups sum to weight 1.
+static float3 bloom_downsample_weighted(float3 j, float3 k, float3 l, float3 m,
+                                        float3 a, float3 b, float3 c, float3 d, float3 e,
+                                        float3 f, float3 g, float3 h, float3 i) {
+    float3 r = (j + k + l + m) * (0.25 * 0.5);
+    r += (a + b + d + e) * (0.25 * 0.125);
+    r += (b + c + e + f) * (0.25 * 0.125);
+    r += (d + e + g + h) * (0.25 * 0.125);
+    r += (e + f + h + i) * (0.25 * 0.125);
+    return r;
+}
+
+// Prefilter + downsample full-res scene color into half-res mip 0.
+fragment float4 f_bloom_prefilter(RasterPostOut in [[stage_in]],
+                                  texture2d<float> sceneColor [[texture(0)]],
+                                  texture2d<float> oitAccumulation [[texture(1)]],
+                                  texture2d<float> oitRevealage [[texture(2)]],
+                                  constant RasterPostUniforms& post [[buffer(0)]]) {
+    float2 t = 1.0 / float2(sceneColor.get_width(), sceneColor.get_height());
+    float2 uv = in.uv;
+#define P(ox, oy) bloom_prefilter_tap(sceneColor, oitAccumulation, oitRevealage, uv + t * float2(ox, oy), post)
+    float3 r = bloom_downsample_weighted(
+        P(-1, 1), P(1, 1), P(-1, -1), P(1, -1),
+        P(-2, 2), P(0, 2), P(2, 2), P(-2, 0), P(0, 0), P(2, 0), P(-2, -2), P(0, -2), P(2, -2));
+#undef P
+    return float4(r, 1.0);
+}
+
+// Plain 13-tap downsample of `input` into the next (smaller) mip.
+fragment float4 f_bloom_downsample(RasterPostOut in [[stage_in]],
+                                   texture2d<float> input [[texture(0)]],
+                                   constant RasterPostUniforms& post [[buffer(0)]]) {
+    float2 t = 1.0 / float2(input.get_width(), input.get_height());
+    float2 uv = in.uv;
+#define S(ox, oy) input.sample(bloom_sampler, uv + t * float2(ox, oy)).rgb
+    float3 r = bloom_downsample_weighted(
+        S(-1, 1), S(1, 1), S(-1, -1), S(1, -1),
+        S(-2, 2), S(0, 2), S(2, 2), S(-2, 0), S(0, 0), S(2, 0), S(-2, -2), S(0, -2), S(2, -2));
+#undef S
+    return float4(r, 1.0);
+}
+
+// 3x3 tent upsample of the smaller `input` mip; the pipeline blends this additively onto the larger mip.
+// The glow width comes from the mip-pyramid depth, so the tent must stay within neighbouring texels — a
+// large per-texel offset would create a box-shaped ring. `radius` (bloomParams.w) only gently scales it.
+fragment float4 f_bloom_upsample(RasterPostOut in [[stage_in]],
+                                 texture2d<float> input [[texture(0)]],
+                                 constant RasterPostUniforms& post [[buffer(0)]]) {
+    float scale = clamp(0.85 + max(post.bloomParams.w, 0.25) * 0.1, 0.85, 1.6);
+    float2 t = (1.0 / float2(input.get_width(), input.get_height())) * scale;
+    float2 uv = in.uv;
+#define S(ox, oy) input.sample(bloom_sampler, uv + t * float2(ox, oy)).rgb
+    float3 r = S(-1, 1) * 1.0 + S(0, 1) * 2.0 + S(1, 1) * 1.0
+             + S(-1, 0) * 2.0 + S(0, 0) * 4.0 + S(1, 0) * 2.0
+             + S(-1, -1) * 1.0 + S(0, -1) * 2.0 + S(1, -1) * 1.0;
+#undef S
+    return float4(r * (1.0 / 16.0), 1.0);
 }

@@ -189,6 +189,16 @@ extension RendererVolumetricSettings {
 /// and adds it back before color grading. The default matches Atomic's historical built-in bloom so
 /// existing scenes keep their look; hosts can disable or tune it without changing material emission.
 /// Offscreen stills apply bloom only when ``RenderImageOptions/includesPostProcessing`` is enabled.
+/// Bloom blur algorithm.
+public enum BloomQuality: Int, Sendable, Equatable {
+    /// Single-pass fixed-offset kernel (default; the historical behavior). Cheap, but a large ``radius``
+    /// undersamples and shows concentric rings around bright points.
+    case fixedKernel
+    /// Progressive downsample → blur → upsample-accumulate over a half-res mip chain (dual-filter): a
+    /// wide, soft, ringing-free glow at any ``radius``/``intensity``. A few extra half-res passes.
+    case mipChain
+}
+
 public struct RendererBloomSettings: Equatable, Sendable {
     /// Whether bloom is applied in the raster post pass.
     public var isEnabled: Bool
@@ -197,10 +207,14 @@ public struct RendererBloomSettings: Equatable, Sendable {
     /// Bloom multiplier. `1` preserves Atomic's historical conservative bloom strength. Clamped to
     /// `0...8`.
     public var intensity: Float
-    /// Screen-space blur radius multiplier for the fixed bloom sample kernel. Clamped to `0.25...8`.
+    /// Blur spread. For ``BloomQuality/fixedKernel`` this scales the fixed sample kernel; for
+    /// ``BloomQuality/mipChain`` it scales the upsample filter width (smooth wide glow). Clamped to
+    /// `0.25...8`.
     public var radius: Float
     /// Smooth transition width above ``threshold``. Clamped to `0.001...8`.
     public var softKnee: Float
+    /// Blur algorithm. Defaults to ``BloomQuality/fixedKernel`` (byte-for-byte the historical bloom).
+    public var quality: BloomQuality
 
     /// Creates sanitized bloom settings.
     public init(
@@ -208,14 +222,19 @@ public struct RendererBloomSettings: Equatable, Sendable {
         threshold: Float = 0.78,
         intensity: Float = 1,
         radius: Float = 1,
-        softKnee: Float = 0.22
+        softKnee: Float = 0.22,
+        quality: BloomQuality = .fixedKernel
     ) {
         self.isEnabled = isEnabled
         self.threshold = max(0, min(16, threshold))
         self.intensity = max(0, min(8, intensity))
         self.radius = max(0.25, min(8, radius))
         self.softKnee = max(0.001, min(8, softKnee))
+        self.quality = quality
     }
+
+    /// Whether this frame runs the multi-pass mip-chain bloom.
+    public var usesMipChain: Bool { isEnabled && quality == .mipChain }
 
     /// Returns a sanitized copy of these settings.
     public func sanitized() -> RendererBloomSettings {
@@ -224,7 +243,8 @@ public struct RendererBloomSettings: Equatable, Sendable {
             threshold: threshold,
             intensity: intensity,
             radius: radius,
-            softKnee: softKnee
+            softKnee: softKnee,
+            quality: quality
         )
     }
 }
@@ -416,9 +436,10 @@ extension RendererBloomSettings {
         )
     }
 
-    /// `GPURasterPostUniforms.bloomOptions`: x = soft knee, yzw = reserved.
+    /// `GPURasterPostUniforms.bloomOptions`: x = soft knee, y = mip-chain mode (0/1; the composite then
+    /// samples the precomputed bloom texture instead of the inline kernel), zw = reserved.
     var gpuOptions: SIMD4<Float> {
-        SIMD4<Float>(max(0.001, min(8, softKnee)), 0, 0, 0)
+        SIMD4<Float>(max(0.001, min(8, softKnee)), usesMipChain ? 1 : 0, 0, 0)
     }
 }
 

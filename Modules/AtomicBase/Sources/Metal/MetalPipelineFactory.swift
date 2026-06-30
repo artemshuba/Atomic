@@ -492,6 +492,30 @@ enum MetalPipelineFactory {
         return try device.makeRenderPipelineState(descriptor: descriptor)
     }
 
+    /// A fullscreen `rgba16Float` pipeline for a mip-chain bloom pass. `additiveBlending` enables
+    /// one-to-one additive blend (used by the upsample-accumulate pass).
+    static func makeBloomMipPipelineState(
+        device: MTLDevice,
+        library: MTLLibrary,
+        fragmentFunctionName: String,
+        additiveBlending: Bool
+    ) throws -> MTLRenderPipelineState {
+        let descriptor = MTLRenderPipelineDescriptor()
+        descriptor.vertexFunction = library.makeFunction(name: "v_raster_post_fullscreen")
+        descriptor.fragmentFunction = library.makeFunction(name: fragmentFunctionName)
+        descriptor.colorAttachments[0].pixelFormat = .rgba16Float
+        if additiveBlending {
+            descriptor.colorAttachments[0].isBlendingEnabled = true
+            descriptor.colorAttachments[0].rgbBlendOperation = .add
+            descriptor.colorAttachments[0].alphaBlendOperation = .add
+            descriptor.colorAttachments[0].sourceRGBBlendFactor = .one
+            descriptor.colorAttachments[0].sourceAlphaBlendFactor = .one
+            descriptor.colorAttachments[0].destinationRGBBlendFactor = .one
+            descriptor.colorAttachments[0].destinationAlphaBlendFactor = .one
+        }
+        return try device.makeRenderPipelineState(descriptor: descriptor)
+    }
+
     static func makeDepthState(device: MTLDevice) -> MTLDepthStencilState? {
         let descriptor = MTLDepthStencilDescriptor()
         descriptor.depthCompareFunction = .less
