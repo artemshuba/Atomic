@@ -445,8 +445,8 @@ final class ShaderAlignmentTests: XCTestCase {
     }
 
     func testRasterFrameUniformsAlignment() {
-        XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.size, 880)
-        XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.stride, 880)
+        XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.size, 944)
+        XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.stride, 944)
         XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.alignment, 16)
 
         XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.offset(of: \.viewProj), 0)
@@ -477,6 +477,10 @@ final class ShaderAlignmentTests: XCTestCase {
         XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.offset(of: \.volumetricAmbient), 832)
         XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.offset(of: \.volumetricOptions), 848)
         XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.offset(of: \.specularAAOptions), 864)
+        XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.offset(of: \.atmosphereEnabledRadii), 880)
+        XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.offset(of: \.atmosphereRayleigh), 896)
+        XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.offset(of: \.atmosphereMie), 912)
+        XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.offset(of: \.atmospherePlanetCenter), 928)
 
         // The mirror must stay byte-identical to the real GPU struct for this test to mean anything.
         XCTAssertEqual(MemoryLayout<GPUFrameUniforms>.stride, MemoryLayout<RasterFrameUniformsLayout>.stride)
@@ -655,6 +659,10 @@ private struct RasterFrameUniformsLayout {
     var volumetricAmbient: SIMD4<Float>
     var volumetricOptions: SIMD4<Float>
     var specularAAOptions: SIMD4<Float>
+    var atmosphereEnabledRadii: SIMD4<Float>
+    var atmosphereRayleigh: SIMD4<Float>
+    var atmosphereMie: SIMD4<Float>
+    var atmospherePlanetCenter: SIMD4<Float>
 }
 
 private struct RasterDrawUniformsLayout {

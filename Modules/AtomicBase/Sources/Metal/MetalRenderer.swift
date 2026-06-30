@@ -801,6 +801,7 @@ public final class MetalRenderer: @MainActor Renderer {
             fog: settings.fog,
             volumetric: settings.volumetric,
             specularAntialiasing: settings.specularAntialiasing,
+            atmosphere: settings.atmosphere,
             foregroundLayer: settings.foregroundLayer,
             shadowSettings: settings.shadowSettings,
             viewportGrid: settings.viewportGrid,

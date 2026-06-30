@@ -49,6 +49,10 @@ struct GPUFrameUniforms {
     var volumetricOptions: SIMD4<Float>
     /// x = specular AA enabled, y = normal-variance strength, z = max roughness increase, w = reserved.
     var specularAAOptions: SIMD4<Float>
+    var atmosphereEnabledRadii: SIMD4<Float> = .zero
+    var atmosphereRayleigh: SIMD4<Float> = .zero
+    var atmosphereMie: SIMD4<Float> = .zero
+    var atmospherePlanetCenter: SIMD4<Float> = .zero
 }
 
 /// Uniforms for the raster post pass (`f_raster_bloom_composite`). Carries the color-grade controls

@@ -128,3 +128,24 @@ public struct RendererAtmosphereSettings: Equatable, Sendable {
         RendererAtmosphereSettings(isEnabled: isEnabled, profile: profile.sanitized())
     }
 }
+
+extension RendererAtmosphereSettings {
+    /// `FrameUniforms.atmosphereEnabledRadii` / `SkyUniforms`: x=enabled, y=bottom, z=top, w=intensity.
+    var gpuEnabledRadii: SIMD4<Float> {
+        SIMD4<Float>(isEnabled ? 1 : 0, profile.bottomRadius, profile.topRadius, profile.intensity)
+    }
+    /// rgb = Rayleigh scattering, w = Rayleigh scale height.
+    var gpuRayleigh: SIMD4<Float> {
+        SIMD4<Float>(profile.rayleighScattering.x, profile.rayleighScattering.y,
+                     profile.rayleighScattering.z, profile.rayleighScaleHeight)
+    }
+    /// x = Mie scattering, y = Mie scale height, z = anisotropy, w = Mie extinction (scattering + absorption).
+    var gpuMie: SIMD4<Float> {
+        SIMD4<Float>(profile.mieScattering, profile.mieScaleHeight, profile.mieAnisotropy,
+                     profile.mieScattering + profile.mieAbsorption)
+    }
+    /// xyz = planet center (world), w unused.
+    var gpuPlanetCenter: SIMD4<Float> {
+        SIMD4<Float>(profile.planetCenter.x, profile.planetCenter.y, profile.planetCenter.z, 0)
+    }
+}

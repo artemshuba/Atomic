@@ -40,6 +40,7 @@ final class MetalForwardRenderPass: @unchecked Sendable {
         var fog: RendererFogSettings
         var volumetric: RendererVolumetricSettings
         var specularAntialiasing: RendererSpecularAntialiasingSettings
+        var atmosphere: RendererAtmosphereSettings
         var foregroundLayer: RendererForegroundLayerSettings
         var shadowSettings: RendererShadowSettings
         var viewportGrid: RendererViewportGridSettings?
@@ -305,7 +306,11 @@ final class MetalForwardRenderPass: @unchecked Sendable {
             volumetricParams: options.volumetric.gpuParams,
             volumetricAmbient: options.volumetric.gpuAmbient,
             volumetricOptions: options.volumetric.gpuOptions,
-            specularAAOptions: options.specularAntialiasing.gpuOptions
+            specularAAOptions: options.specularAntialiasing.gpuOptions,
+            atmosphereEnabledRadii: options.atmosphere.gpuEnabledRadii,
+            atmosphereRayleigh: options.atmosphere.gpuRayleigh,
+            atmosphereMie: options.atmosphere.gpuMie,
+            atmospherePlanetCenter: options.atmosphere.gpuPlanetCenter
         )
     }
 
@@ -392,7 +397,11 @@ final class MetalForwardRenderPass: @unchecked Sendable {
             volumetricParams: options.volumetric.gpuParams,
             volumetricAmbient: options.volumetric.gpuAmbient,
             volumetricOptions: options.volumetric.gpuOptions,
-            specularAAOptions: options.specularAntialiasing.gpuOptions
+            specularAAOptions: options.specularAntialiasing.gpuOptions,
+            atmosphereEnabledRadii: options.atmosphere.gpuEnabledRadii,
+            atmosphereRayleigh: options.atmosphere.gpuRayleigh,
+            atmosphereMie: options.atmosphere.gpuMie,
+            atmospherePlanetCenter: options.atmosphere.gpuPlanetCenter
         )
     }
 

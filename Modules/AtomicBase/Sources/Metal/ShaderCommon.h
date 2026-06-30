@@ -128,6 +128,10 @@ struct FrameUniforms {
     float4 volumetricAmbient; // rgb=ambient in-scatter, w=intensity
     float4 volumetricOptions; // x=max distance, y=sample count, z=height falloff, w=height
     float4 specularAAOptions; // x=enabled, y=strength, z=max roughness increase, w=reserved
+    float4 atmosphereEnabledRadii;   // x=enabled, y=bottom radius, z=top radius, w=intensity
+    float4 atmosphereRayleigh;       // rgb=Rayleigh scattering, w=Rayleigh scale height
+    float4 atmosphereMie;            // x=Mie scattering, y=Mie scale height, z=anisotropy g, w=Mie extinction
+    float4 atmospherePlanetCenter;   // xyz=planet center (world), w unused
 };
 
 struct DrawUniforms {
