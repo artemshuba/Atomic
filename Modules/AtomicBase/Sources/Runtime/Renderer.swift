@@ -1123,6 +1123,8 @@ public struct RenderConfiguration {
     public var specularAntialiasing: RendererSpecularAntialiasingSettings
     /// Realtime raster foreground mesh layer. Default enabled with world-depth reset.
     public var foregroundLayer: RendererForegroundLayerSettings
+    /// Planetary atmospheric scattering (Rayleigh/Mie). Default disabled.
+    public var atmosphere: RendererAtmosphereSettings
 
     /// Creates renderer configuration, decoding clear colour and applying preset overrides.
     public init(
@@ -1144,7 +1146,8 @@ public struct RenderConfiguration {
         colorGrading: RendererColorGradeSettings = RendererColorGradeSettings(),
         ambientOcclusion: RendererAmbientOcclusionSettings = RendererAmbientOcclusionSettings(),
         specularAntialiasing: RendererSpecularAntialiasingSettings = RendererSpecularAntialiasingSettings(),
-        foregroundLayer: RendererForegroundLayerSettings = RendererForegroundLayerSettings()
+        foregroundLayer: RendererForegroundLayerSettings = RendererForegroundLayerSettings(),
+        atmosphere: RendererAtmosphereSettings = RendererAtmosphereSettings()
     ) {
         self.clearColor = clearColorEncoding.decodeToLinear(clearColor)
         self.colorPixelFormat = colorPixelFormat
@@ -1170,6 +1173,7 @@ public struct RenderConfiguration {
         self.ambientOcclusion = ambientOcclusion.sanitized()
         self.specularAntialiasing = specularAntialiasing.sanitized()
         self.foregroundLayer = foregroundLayer
+        self.atmosphere = atmosphere.sanitized()
     }
 }
 
@@ -1580,6 +1584,8 @@ public protocol Renderer: AnyObject {
     var specularAntialiasing: RendererSpecularAntialiasingSettings { get set }
     /// Realtime raster foreground mesh layer settings.
     var foregroundLayer: RendererForegroundLayerSettings { get set }
+    /// Planetary atmospheric scattering settings.
+    var atmosphere: RendererAtmosphereSettings { get set }
     /// Volumetric media settings.
     var volumetric: RendererVolumetricSettings { get set }
     /// Live raster bloom settings.
@@ -1805,6 +1811,12 @@ public extension Renderer {
     /// Default foreground layer settings for simple/stub renderers.
     var foregroundLayer: RendererForegroundLayerSettings {
         get { RendererForegroundLayerSettings() }
+        set {}
+    }
+
+    /// Default disabled atmosphere settings for simple/stub renderers.
+    var atmosphere: RendererAtmosphereSettings {
+        get { RendererAtmosphereSettings() }
         set {}
     }
 

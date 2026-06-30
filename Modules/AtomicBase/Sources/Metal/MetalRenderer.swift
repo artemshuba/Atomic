@@ -76,6 +76,10 @@ public final class MetalRenderer: @MainActor Renderer {
     public var volumetric: RendererVolumetricSettings {
         didSet { volumetric = volumetric.sanitized() }
     }
+    /// Planetary atmospheric scattering (Rayleigh/Mie). Sanitized on assignment; default disabled.
+    public var atmosphere: RendererAtmosphereSettings {
+        didSet { atmosphere = atmosphere.sanitized() }
+    }
     /// Live raster bloom controls. Sanitized on assignment; defaults preserve the historical bloom.
     public var bloom: RendererBloomSettings {
         didSet { bloom = bloom.sanitized() }
@@ -339,6 +343,7 @@ public final class MetalRenderer: @MainActor Renderer {
         self.toneMappingMode = configuration.toneMappingMode
         self.fog = configuration.fog.sanitized()
         self.volumetric = configuration.volumetric.sanitized()
+        self.atmosphere = configuration.atmosphere.sanitized()
         self.bloom = configuration.bloom.sanitized()
         self.colorGrading = configuration.colorGrading.sanitized()
         self.ambientOcclusion = configuration.ambientOcclusion.sanitized()
@@ -877,6 +882,7 @@ public final class MetalRenderer: @MainActor Renderer {
             toneMappingMode: toneMappingMode,
             fog: fog,
             volumetric: volumetric,
+            atmosphere: atmosphere,
             bloom: bloom,
             colorGrading: colorGrading,
             ambientOcclusion: ambientOcclusion,
