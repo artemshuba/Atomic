@@ -760,7 +760,8 @@ public final class MetalRenderer: @MainActor Renderer {
             brdfLUTTexture: environmentIBLPass.brdfLUTTexture,
             hasDiffuseIBL: environmentIBLPass.hasDiffuseIBL,
             hasSpecularIBL: environmentIBLPass.hasSpecularIBL,
-            maxSpecularMip: environmentIBLPass.maxSpecularMip
+            maxSpecularMip: environmentIBLPass.maxSpecularMip,
+            atmosphereTransmittanceLUT: atmosphereLUTPass.transmittanceLUT
         )
     }
 

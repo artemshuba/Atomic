@@ -571,6 +571,73 @@ static float3 sample_refracted_scene_color(texture2d<float> sceneColor,
 // Main shaded material evaluator. Texture channel precedence matches the asset/material
 // contract: separate AO/roughness/metallic maps override the matching packed ORM channel when
 // present.
+// Aerial perspective: single-scattering in-scatter + view extinction along the camera->fragment ray
+// where it crosses the planetary atmosphere shell (parallels the sky march in Sky.metal, bounded to
+// the fragment). Returns in-scattered radiance; writes camera->fragment transmittance to
+// `outTransmittance` (multiply the surface radiance by it). Default-off via atmosphereEnabledRadii.x.
+static float3 atmosphere_aerial_perspective(float3 camPos, float3 worldPos,
+                                            constant FrameUniforms& frame,
+                                            float3 sunDir, float3 sunRadiance,
+                                            texture2d<float> transmittanceLUT,
+                                            thread float3& outTransmittance) {
+    outTransmittance = float3(1.0);
+    if (frame.atmosphereEnabledRadii.x < 0.5) { return float3(0.0); }
+    constexpr sampler lutSampler(coord::normalized, address::clamp_to_edge, filter::linear);
+    const int kSteps = 16;
+
+    float bottom = frame.atmosphereEnabledRadii.y;
+    float top = frame.atmosphereEnabledRadii.z;
+    float intensity = frame.atmosphereEnabledRadii.w;
+    float3 betaR = frame.atmosphereRayleigh.rgb;
+    float Hr = frame.atmosphereRayleigh.w;
+    float betaMScat = frame.atmosphereMie.x;
+    float Hm = frame.atmosphereMie.y;
+    float g = frame.atmosphereMie.z;
+    float betaMExt = frame.atmosphereMie.w;
+
+    float3 origin = camPos - frame.atmospherePlanetCenter.xyz;
+    float3 toFrag = worldPos - camPos;
+    float fragDist = length(toFrag);
+    if (fragDist < 1e-4) { return float3(0.0); }
+    float3 rayDir = toFrag / fragDist;
+
+    float b = dot(origin, rayDir);
+    float discTop = b * b - (dot(origin, origin) - top * top);
+    if (discTop <= 0.0) { return float3(0.0); }
+    float sq = sqrt(discTop);
+    float tEnter = max(0.0, -b - sq);
+    float tEnd = min(fragDist, -b + sq);
+    if (tEnd <= tEnter) { return float3(0.0); }
+
+    float segment = (tEnd - tEnter) / float(kSteps);
+    float mu = dot(rayDir, sunDir);
+    float phaseR = (3.0 / (16.0 * pi)) * (1.0 + mu * mu);
+    float denom = pow(max(1.0 + g * g - 2.0 * g * mu, 1e-4), 1.5);
+    float phaseM = (3.0 / (8.0 * pi)) * ((1.0 - g * g) * (1.0 + mu * mu)) / ((2.0 + g * g) * denom);
+
+    float3 inscatterR = float3(0.0);
+    float3 inscatterM = float3(0.0);
+    float3 od = float3(0.0);
+    for (int i = 0; i < kSteps; ++i) {
+        float t = tEnter + (float(i) + 0.5) * segment;
+        float3 p = origin + rayDir * t;
+        float radius = length(p);
+        float h = max(0.0, radius - bottom);
+        float dR = exp(-h / Hr) * segment;
+        float dM = exp(-h / Hm) * segment;
+        od += betaR * dR + float3(betaMExt) * dM;
+        float3 tv = exp(-od);
+        float muSun = dot(p / max(radius, 1e-4), sunDir);
+        float2 uv = float2(muSun * 0.5 + 0.5, saturate((radius - bottom) / max(top - bottom, 1e-4)));
+        float3 w = tv * transmittanceLUT.sample(lutSampler, uv).rgb;
+        inscatterR += dR * w;
+        inscatterM += dM * w;
+    }
+    outTransmittance = exp(-od);
+    float3 rad = (inscatterR * betaR * phaseR + inscatterM * betaMScat * phaseM) * sunRadiance * intensity;
+    return max(rad, float3(0.0));
+}
+
 static float4 shade_forward_main(VSOut in,
                                  bool frontFacing,
                                  texture2d<float> diffuseTexture,
@@ -592,6 +659,7 @@ static float4 shade_forward_main(VSOut in,
                                  texture2d<float> refractiveSceneTexture,
                                  texture2d<float> emissionTexture,
                                  texture2d<float> lightmapTexture,
+                                 texture2d<float> atmosphereTransmittanceLUT,
                                  sampler textureSampler,
                                  sampler shadowSampler,
                                  constant MaterialUniforms& material,
@@ -1045,6 +1113,23 @@ static float4 shade_forward_main(VSOut in,
                                             textureSampler,
                                             shadowSampler);
     shaded = apply_fog(shaded, in.worldPos, frame);
+    if (frame.atmosphereEnabledRadii.x > 0.5) {
+        float3 apSunDir = float3(0.0, 1.0, 0.0);
+        float3 apSunRadiance = float3(0.0);
+        for (uint apIndex = 0; apIndex < submittedLightCount; ++apIndex) {
+            if (lights[apIndex].positionAndType.w == 1.0) { // directional light = sun
+                apSunDir = normalize(-lights[apIndex].directionAndRange.xyz);
+                apSunRadiance = max(lights[apIndex].colorAndIntensity.rgb, float3(0.0))
+                    * max(lights[apIndex].colorAndIntensity.w, 0.0);
+                break;
+            }
+        }
+        float3 apTransmittance;
+        float3 apInscatter = atmosphere_aerial_perspective(
+            frame.cameraPositionAndTime.xyz, in.worldPos, frame,
+            apSunDir, apSunRadiance, atmosphereTransmittanceLUT, apTransmittance);
+        shaded = shaded * apTransmittance + apInscatter;
+    }
     float3 outputColor = apply_view_transform(shaded, frame);
     if (transmission > 0.0
         && refractiveSceneTexture.get_width() > 1
@@ -1105,6 +1190,7 @@ fragment float4 f_main(VSOut in [[stage_in]],
                        texture2d<float> refractiveSceneTexture [[texture(16)]],
                        texture2d<float> emissionTexture [[texture(17)]],
                        texture2d<float> lightmapTexture [[texture(18)]],
+                       texture2d<float> atmosphereTransmittanceLUT [[texture(22)]],
                        sampler textureSampler [[sampler(0)]],
                        sampler shadowSampler [[sampler(1)]],
                        constant MaterialUniforms& material [[buffer(0)]],
@@ -1134,6 +1220,7 @@ fragment float4 f_main(VSOut in [[stage_in]],
         refractiveSceneTexture,
         emissionTexture,
         lightmapTexture,
+        atmosphereTransmittanceLUT,
         textureSampler,
         shadowSampler,
         material,
@@ -1165,6 +1252,7 @@ fragment OITFragmentOut f_main_oit(VSOut in [[stage_in]],
                                    texture2d<float> refractiveSceneTexture [[texture(16)]],
                                    texture2d<float> emissionTexture [[texture(17)]],
                                    texture2d<float> lightmapTexture [[texture(18)]],
+                       texture2d<float> atmosphereTransmittanceLUT [[texture(22)]],
                                    sampler textureSampler [[sampler(0)]],
                                    sampler shadowSampler [[sampler(1)]],
                                    constant MaterialUniforms& material [[buffer(0)]],
@@ -1194,6 +1282,7 @@ fragment OITFragmentOut f_main_oit(VSOut in [[stage_in]],
         refractiveSceneTexture,
         emissionTexture,
         lightmapTexture,
+        atmosphereTransmittanceLUT,
         textureSampler,
         shadowSampler,
         material,
