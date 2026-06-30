@@ -149,4 +149,80 @@ static inline float atomic_cloud_coverage(float density, float coverage, float s
     return smoothstep(threshold, threshold + edge, density);
 }
 
+// --- Volumetric building blocks (generic; nebulae, fog volumes, dust, smoke) ---
+
+/// Deterministic 3D hash in [0,1], used by the 3D value-noise helper.
+static inline float atomic_hash31(float3 p) {
+    p = fract(p * float3(123.34, 345.45, 567.56));
+    p += dot(p, p + 34.345);
+    return fract(p.x * p.y * p.z);
+}
+
+/// Smooth 3D value noise in [0,1] (trilinear smoothstep over a hashed lattice).
+static inline float atomic_value_noise_3d(float3 p) {
+    float3 i = floor(p);
+    float3 f = fract(p);
+    float3 u = f * f * (3.0 - 2.0 * f);
+    float c000 = atomic_hash31(i + float3(0.0, 0.0, 0.0));
+    float c100 = atomic_hash31(i + float3(1.0, 0.0, 0.0));
+    float c010 = atomic_hash31(i + float3(0.0, 1.0, 0.0));
+    float c110 = atomic_hash31(i + float3(1.0, 1.0, 0.0));
+    float c001 = atomic_hash31(i + float3(0.0, 0.0, 1.0));
+    float c101 = atomic_hash31(i + float3(1.0, 0.0, 1.0));
+    float c011 = atomic_hash31(i + float3(0.0, 1.0, 1.0));
+    float c111 = atomic_hash31(i + float3(1.0, 1.0, 1.0));
+    float x00 = mix(c000, c100, u.x);
+    float x10 = mix(c010, c110, u.x);
+    float x01 = mix(c001, c101, u.x);
+    float x11 = mix(c011, c111, u.x);
+    return mix(mix(x00, x10, u.y), mix(x01, x11, u.y), u.z);
+}
+
+/// 3D fractal Brownian motion in ~[0,1]: `octaves` (clamped 1…8) layers of 3D value noise. Scroll/offset
+/// `p` by time for drifting volumes.
+static inline float atomic_fbm_3d(float3 p, int octaves) {
+    int count = clamp(octaves, 1, 8);
+    float value = 0.0;
+    float amplitude = 0.5;
+    float totalAmplitude = 0.0;
+    for (int i = 0; i < count; ++i) {
+        value += amplitude * atomic_value_noise_3d(p);
+        totalAmplitude += amplitude;
+        p *= 2.0;
+        amplitude *= 0.5;
+    }
+    return value / max(totalAmplitude, 1e-4);
+}
+
+/// Ray vs axis-aligned box (slab test), in the box's space. Returns true and the `[tNear, tFar]` hit
+/// interval ahead of the origin (`tNear` clamped to 0 when the origin is inside). Use it to find the
+/// entry/exit of a bounding volume before raymarching it.
+static inline bool atomic_ray_box(float3 origin, float3 dir, float3 boxMin, float3 boxMax,
+                                  thread float& tNear, thread float& tFar) {
+    float3 invDir = 1.0 / dir;
+    float3 t0 = (boxMin - origin) * invDir;
+    float3 t1 = (boxMax - origin) * invDir;
+    float3 tsmaller = min(t0, t1);
+    float3 tbigger = max(t0, t1);
+    tNear = max(max(tsmaller.x, tsmaller.y), tsmaller.z);
+    tFar = min(min(tbigger.x, tbigger.y), tbigger.z);
+    tNear = max(tNear, 0.0);
+    return tFar > tNear;
+}
+
+/// One front-to-back emission/absorption integration step for volume raymarching. `density` (≥0) is the
+/// local field value (e.g. `atomic_fbm_3d`), `emission` the local emitted color, `absorption` the
+/// extinction coefficient, `stepSize` the ray-segment length. Accumulates into `color` and reduces
+/// `transmittance`; march near→far and stop early once `transmittance` is small. 3D parallax comes for
+/// free when the ray is built in world space.
+static inline void atomic_volume_integrate_step(thread float3& color, thread float& transmittance,
+                                                float density, float3 emission, float absorption,
+                                                float stepSize) {
+    float d = max(density, 0.0);
+    float step = max(stepSize, 0.0);
+    float extinction = d * max(absorption, 0.0) * step;
+    color += transmittance * emission * d * step;
+    transmittance *= exp(-extinction);
+}
+
 #endif // ATOMIC_SHADER_MATERIAL_H
