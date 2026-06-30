@@ -865,16 +865,17 @@ static float4 shade_forward_main(VSOut in,
     uint submittedLightCount = min((uint)frame.ambientColorAndLightCount.w, maxForwardLights);
     uint shadowedLightIndex = (uint)round(frame.rendererOptions.w);
 
-    // Night-side emission gating: fade the emission term toward the unlit hemisphere using the
-    // key directional light (the same "sun" as aerial perspective) so e.g. city night-lights glow only
-    // on the dark side. material.emissionTextureOptions.z = lit-side suppression in [0,1] (0 = always).
-    float emissionDaylightSuppression = saturate(material.emissionTextureOptions.z);
-    if (emissionDaylightSuppression > 0.0) {
-        float3 sunDir;
-        float3 sunRadiance;
-        if (primary_sun_light(lights, submittedLightCount, sunDir, sunRadiance)) {
-            float dayFactor = sun_day_factor(dot(N, sunDir));
-            explicitEmission *= mix(1.0, 1.0 - dayFactor, emissionDaylightSuppression);
+    // Light-gated emission: suppress the emission term where the key directional light illuminates the
+    // fragment, so an emissive surface glows only where it faces away from that light. Reuses the key
+    // light + N·L terminator helper. material.emissionTextureOptions.z = key-light suppression in [0,1]
+    // (0 = unconditional). The host assigns any domain meaning (e.g. night-side) to this.
+    float emissionKeyLightSuppression = saturate(material.emissionTextureOptions.z);
+    if (emissionKeyLightSuppression > 0.0) {
+        float3 keyLightDir;
+        float3 keyLightRadiance;
+        if (primary_sun_light(lights, submittedLightCount, keyLightDir, keyLightRadiance)) {
+            float litFactor = sun_day_factor(dot(N, keyLightDir));
+            explicitEmission *= mix(1.0, 1.0 - litFactor, emissionKeyLightSuppression);
         }
     }
 

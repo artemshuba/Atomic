@@ -39,24 +39,27 @@ public enum ColorEncoding: String, Sendable, Hashable, Codable {
     }
 }
 
-/// Controls whether a surface's emission is gated by the key directional light's incidence — e.g. city
-/// night-lights that glow only on the hemisphere facing away from the sun. Shares the atmosphere
-/// terminator so the lights fade in exactly where daylight fades out. Default `.always` keeps the
-/// existing unconditional emission behavior.
+/// Controls whether a surface's emission is gated by the **key directional light's** incidence: a surface
+/// can glow everywhere (`.always`) or only where it faces away from the key light (e.g. an emissive sign
+/// or panel that should read only when it is not directly lit). Uses the key light's `N·L`, so the glow
+/// fades in smoothly across the incidence boundary. Generic — the engine assigns no domain meaning to the
+/// lit/unlit sides; a host maps it to its own concept. Default `.always` keeps unconditional emission.
 public enum EmissionLightGating: Sendable, Equatable {
     /// Emission is unconditional (default; current behavior).
     case always
-    /// Emission appears only on the unlit hemisphere, fading smoothly through the terminator.
-    case nightSide
-    /// Explicit lit-side suppression in `0...1` (`0` == ``always``, `1` == ``nightSide``).
-    case daylightSuppression(Float)
+    /// Emission appears only where the surface is shadowed from the key directional light (`N·L <= 0`),
+    /// fading smoothly through the incidence boundary.
+    case keyLightShadowed
+    /// Explicit suppression of emission by key-light incidence in `0...1`
+    /// (`0` == ``always``, `1` == ``keyLightShadowed``).
+    case keyLightSuppression(Float)
 
-    /// Lit-side suppression factor in `0...1` packed for the GPU (`0` = unconditional, `1` = night-only).
-    public var daylightSuppression: Float {
+    /// Key-light suppression factor in `0...1` packed for the GPU (`0` = unconditional, `1` = shadowed-only).
+    public var keyLightSuppression: Float {
         switch self {
         case .always: return 0
-        case .nightSide: return 1
-        case .daylightSuppression(let value): return min(max(value, 0), 1)
+        case .keyLightShadowed: return 1
+        case .keyLightSuppression(let value): return min(max(value, 0), 1)
         }
     }
 }
@@ -92,8 +95,9 @@ public struct SurfaceProperties: Sendable, Equatable {
     public var emissionStrength: Float {
         didSet { emissionStrength = Self.nonNegative(emissionStrength) }
     }
-    /// Whether emission is gated by the key directional light's incidence (e.g. night-side city lights).
-    /// Defaults to ``EmissionLightGating/always`` — unconditional, the previous behavior.
+    /// Whether emission is gated by the key directional light's incidence (e.g. a surface that should glow
+    /// only where it faces away from the key light). Defaults to ``EmissionLightGating/always`` —
+    /// unconditional, the previous behavior.
     public var emissionLightGating: EmissionLightGating = .always
     /// Clearcoat layer amount in `0...1`.
     public var clearcoat: Float {
@@ -1319,7 +1323,7 @@ struct MaterialUniforms {
         shininess: Float? = nil,
         emissionColor: Vector3 = Vector3(0, 0, 0),
         emissionStrength: Float = 0,
-        emissionDaylightSuppression: Float = 0,
+        emissionKeyLightSuppression: Float = 0,
         clearcoat: Float = 0,
         clearcoatRoughness: Float = 0.1,
         sheen: Float = 0,
@@ -1483,7 +1487,7 @@ struct MaterialUniforms {
             emissionTextureOptions: SIMD4<Float>(
                 hasEmissionTexture ? 1 : 0,
                 hasLightmap ? 1 : 0,
-                max(0, min(1, emissionDaylightSuppression)),
+                max(0, min(1, emissionKeyLightSuppression)),
                 0
             )
         )

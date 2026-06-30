@@ -2,14 +2,14 @@ import XCTest
 import CoreGraphics
 @testable import AtomicBase
 
-/// Night-side emission, end-to-end through the forward shader. A sphere is lit by a
-/// side directional light so the terminator crosses the visible disc; bright emission is added on a dark
-/// albedo so emission dominates. Comparing total rendered brightness validates the shader gating without
-/// depending on the exact light direction:
-///   - `.always`   emission shows on the whole disc;
-///   - `.nightSide` emission is suppressed on the lit half but kept on the unlit half.
+/// Light-gated emission, end-to-end through the forward shader. A sphere is lit by
+/// a side directional light so the incidence boundary crosses the visible disc; bright emission is added
+/// on a dark albedo so emission dominates. Comparing total rendered brightness validates the shader gating
+/// without depending on the exact light direction:
+///   - `.always`            emission shows on the whole disc;
+///   - `.keyLightShadowed`  emission is suppressed where the key light hits but kept where it is shadowed.
 @MainActor
-final class NightSideEmissionRenderTests: XCTestCase {
+final class EmissionLightGatingRenderTests: XCTestCase {
     private func renderTotalBrightness(
         gating: EmissionLightGating,
         emissionStrength: Float,
@@ -20,7 +20,7 @@ final class NightSideEmissionRenderTests: XCTestCase {
             ambientLight: .none))
         let camera = scene.addCamera(position: Vector3(0, 0, 4), lookAt: .zero, fov: 50)
         // Side light: forward (-Z) rotated +90° about Y → travels toward -X, lighting the +X hemisphere,
-        // so the disc the camera sees has a lit (+X) half and an unlit (-X) half.
+        // so the disc the camera sees has a lit (+X) half and a shadowed (-X) half.
         scene.addLight(type: .directional, intensity: 1, rotation: Vector3(0, .pi / 2, 0))
 
         let material = BasicMaterial(
@@ -43,14 +43,14 @@ final class NightSideEmissionRenderTests: XCTestCase {
         return total
     }
 
-    func testNightSideGatingSuppressesLitEmissionButKeepsDarkSide() throws {
+    func testKeyLightShadowedGatingSuppressesLitEmissionButKeepsShadowedSide() throws {
         let renderer = try MetalRenderer()
         let baseline = try renderTotalBrightness(gating: .always, emissionStrength: 0, renderer: renderer)
         let always = try renderTotalBrightness(gating: .always, emissionStrength: 3, renderer: renderer)
-        let night = try renderTotalBrightness(gating: .nightSide, emissionStrength: 3, renderer: renderer)
+        let shadowed = try renderTotalBrightness(gating: .keyLightShadowed, emissionStrength: 3, renderer: renderer)
 
         XCTAssertGreaterThan(always, baseline, "emission must brighten the disc")
-        XCTAssertGreaterThan(always, night, "night-side gating suppresses emission on the lit hemisphere")
-        XCTAssertGreaterThan(night, baseline, "night-side gating keeps emission on the unlit hemisphere")
+        XCTAssertGreaterThan(always, shadowed, "gating suppresses emission where the key light hits")
+        XCTAssertGreaterThan(shadowed, baseline, "gating keeps emission where the surface is shadowed")
     }
 }
