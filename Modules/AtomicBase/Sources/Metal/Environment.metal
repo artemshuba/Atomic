@@ -210,3 +210,55 @@ kernel void ibl_brdf_lut(texture2d<float, access::write> lut [[texture(0)]],
     }
     lut.write(float4(a / float(sampleCount), b / float(sampleCount), 0.0, 0.0), gid.xy);
 }
+
+// MARK: - Atmospheric scattering
+
+// Transmittance-LUT parameters. Mirrored by `AtmosphereLUTParams` in MetalAtmosphereLUTPass.swift.
+struct AtmosphereLUTParams {
+    // x = bottom radius, y = top radius, z = Rayleigh scale height, w = Mie scale height.
+    float4 radiiAndScaleHeights;
+    // rgb = Rayleigh scattering coefficient (per world unit), w = integration step count.
+    float4 rayleighAndSteps;
+    // x = Mie extinction (scattering + absorption), yzw reserved.
+    float4 mie;
+};
+
+// Radius at distance `t` along a ray starting at radius `r` with view-zenith cosine `mu`.
+static float atmosphere_radius_at(float r, float mu, float t) {
+    return sqrt(max(0.0, t * t + 2.0 * r * mu * t + r * r));
+}
+
+// Optical-depth integral -> transmittance to the top of the atmosphere along a view ray.
+// LUT axes: x = view-zenith cosine mu in [-1, 1], y = altitude r in [bottom, top].
+// Rayleigh + Mie for this slice; ozone folds in with the scattering slice.
+kernel void atmosphere_transmittance_lut(texture2d<float, access::write> lut [[texture(0)]],
+                                         constant AtmosphereLUTParams& params [[buffer(0)]],
+                                         uint2 gid [[thread_position_in_grid]]) {
+    uint width = lut.get_width();
+    uint height = lut.get_height();
+    if (gid.x >= width || gid.y >= height) { return; }
+
+    float bottom = params.radiiAndScaleHeights.x;
+    float top = params.radiiAndScaleHeights.y;
+    float Hr = params.radiiAndScaleHeights.z;
+    float Hm = params.radiiAndScaleHeights.w;
+    float3 rayleigh = params.rayleighAndSteps.rgb;
+    int steps = max(2, int(params.rayleighAndSteps.w));
+    float mieExt = params.mie.x;
+
+    float mu = clamp(2.0 * (float(gid.x) + 0.5) / float(width) - 1.0, -1.0, 1.0);
+    float r = mix(bottom, top, (float(gid.y) + 0.5) / float(height));
+
+    // Distance to the top-of-atmosphere boundary along (r, mu).
+    float disc = r * r * (mu * mu - 1.0) + top * top;
+    float distToTop = max(0.0, -r * mu + sqrt(max(0.0, disc)));
+    float segment = distToTop / float(steps);
+
+    float3 opticalDepth = float3(0.0);
+    for (int i = 0; i < steps; ++i) {
+        float t = (float(i) + 0.5) * segment;
+        float h = max(0.0, atmosphere_radius_at(r, mu, t) - bottom);
+        opticalDepth += (rayleigh * exp(-h / Hr) + float3(mieExt) * exp(-h / Hm)) * segment;
+    }
+    lut.write(float4(exp(-opticalDepth), 1.0), gid);
+}

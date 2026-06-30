@@ -297,6 +297,7 @@ public final class MetalRenderer: @MainActor Renderer {
     private let viewportOverlayPass: MetalViewportOverlayPass
     private let rasterPostProcessPass: MetalRasterPostProcessPass
     private let environmentIBLPass: MetalEnvironmentIBLPass
+    private let atmosphereLUTPass: MetalAtmosphereLUTPass
     private let hiZPyramidPass: MetalHiZPyramidPass
     private let hiZVisibilityPass: MetalHiZVisibilityPass
     private var hiZCandidateCountsBySlot = Array(repeating: 0, count: MetalRenderer.maxFramesInFlight)
@@ -321,12 +322,12 @@ public final class MetalRenderer: @MainActor Renderer {
     private let graphTransientPool: MetalTransientTexturePool
     private let renderWorker: MetalRenderWorker
     private let frameResourcePreparer: MetalFrameResourcePreparer
-    
+
     /// Creates and configures a Metal renderer.
     public init(configuration: RenderConfiguration = RenderConfiguration()) throws {
         guard let device = MTLCreateSystemDefaultDevice(),
               let commandQueue = device.makeCommandQueue() else { throw MetalRendererError.deviceInitFailed }
-        
+
         self.device = device
         self.queue = commandQueue
         self.configuration = configuration
@@ -373,6 +374,7 @@ public final class MetalRenderer: @MainActor Renderer {
         self.viewportOverlayPass = MetalViewportOverlayPass(device: device, frameSlotCount: Self.maxFramesInFlight)
         self.rasterPostProcessPass = MetalRasterPostProcessPass(device: device)
         self.environmentIBLPass = MetalEnvironmentIBLPass(device: device)
+        self.atmosphereLUTPass = MetalAtmosphereLUTPass(device: device)
         self.hiZPyramidPass = MetalHiZPyramidPass(device: device)
         self.hiZVisibilityPass = MetalHiZVisibilityPass(device: device, frameSlotCount: Self.maxFramesInFlight)
         self.frameResourcePreparer = MetalFrameResourcePreparer(
@@ -494,6 +496,7 @@ public final class MetalRenderer: @MainActor Renderer {
         try pointShadowPass.configure(library: lib)
         try spotShadowPass.configure(library: lib)
         try environmentIBLPass.configure(library: lib)
+        try atmosphereLUTPass.configure(library: lib)
         particlePass.configure(library: lib)
         try screenSpaceReflectionPass.configure(library: lib, sceneColorPixelFormat: configuration.colorPixelFormat)
         try hiZPyramidPass.configure(library: lib)
@@ -730,6 +733,16 @@ public final class MetalRenderer: @MainActor Renderer {
             cacheDirectory: environmentCacheDirectory,
             commandQueue: queue
         )
+    }
+
+    /// Internal: the atmospheric transmittance LUT for the current profile, or nil when unbuilt.
+    var atmosphereTransmittanceLUT: MTLTexture? { atmosphereLUTPass.transmittanceLUT }
+
+    /// Builds the atmospheric transmittance LUT when atmosphere is enabled (revision-gated on the
+    /// profile, so an unchanged profile reuses the cached LUT). Sky/scattering consumes it.
+    private func prepareAtmosphereLUTIfNeeded() {
+        guard atmosphere.isEnabled else { return }
+        atmosphereLUTPass.build(profile: atmosphere.profile, commandQueue: queue)
     }
 
     private func forwardEnvironmentBindings() -> MetalForwardRenderPass.EnvironmentBindings {
@@ -1160,6 +1173,7 @@ public final class MetalRenderer: @MainActor Renderer {
 
         // Rebuild or restore the IBL maps if the HDR environment changed (cheap no-op otherwise).
         prepareEnvironmentIBLIfNeeded()
+        prepareAtmosphereLUTIfNeeded()
 
         // Shadows + frame uniforms run in a dedicated "shadows" graph node (it must precede the
         // colour passes because spot view-projections are uploaded into FrameUniforms).
@@ -2179,6 +2193,7 @@ public final class MetalRenderer: @MainActor Renderer {
             let shadowFrame = shadowPass.makeFrame(from: rasterFrameSnapshot)
             // Rebuild or restore the IBL maps if the HDR environment changed (cheap no-op otherwise).
             prepareEnvironmentIBLIfNeeded()
+            prepareAtmosphereLUTIfNeeded()
 
             // Offscreen stills use the same snapshot shadow stage as the live path, but render point
             // shadows fresh so exports never reuse the live viewport's cached shadow slices.
