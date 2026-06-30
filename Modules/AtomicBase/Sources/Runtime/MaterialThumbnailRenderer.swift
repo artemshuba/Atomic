@@ -69,7 +69,7 @@ public final class MaterialThumbnailRenderer {
     public static func makeScene(material: any Material) -> Scene {
         let scene = Scene(environment: SceneEnvironment(
             background: .color(Vector3(0.015, 0.015, 0.018), colorEncoding: .linear),
-            ambientLight: Vector3(0.015, 0.016, 0.018),
+            ambientLight: .color(Vector3(0.015, 0.016, 0.018)),
             lighting: SceneEnvironmentLighting(
                 color: Vector3(0.05, 0.06, 0.07),
                 colorEncoding: .linear,

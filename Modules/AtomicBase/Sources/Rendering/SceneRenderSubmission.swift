@@ -314,7 +314,7 @@ public final class SceneRenderCollector {
         let cameraPosition = camera.node?.worldPosition ?? Vector3(0, 0, 0)
         reusableSubmission.reset(
             environment: scene.environment,
-            ambientLight: scene.environment.ambientLight ?? defaultAmbientLight
+            ambientLight: scene.environment.ambientLight.resolved(rendererDefault: defaultAmbientLight)
         )
         traversalStack.removeAll(keepingCapacity: true)
         traversalStack.append(scene.root)

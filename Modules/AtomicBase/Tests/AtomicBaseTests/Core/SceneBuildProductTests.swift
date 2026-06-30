@@ -112,7 +112,7 @@ final class SceneBuildProductTests: XCTestCase {
         let asset = SceneAsset(
             environment: SceneEnvironment(
                 background: .color(Vector3(0.1, 0.2, 0.3), colorEncoding: .linear),
-                ambientLight: Vector3(0.04, 0.05, 0.06)
+                ambientLight: .color(Vector3(0.04, 0.05, 0.06))
             ),
             meshes: [
                 SceneMeshAsset(

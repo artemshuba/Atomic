@@ -228,7 +228,7 @@ private struct SceneEnvironmentFile: Decodable {
     func makeEnvironment(path: String) throws -> SceneEnvironment {
         try SceneEnvironment(
             background: background?.makeBackground(path: "\(path).background") ?? .rendererDefault,
-            ambientLight: ambient?.makeVector(path: "\(path).ambient"),
+            ambientLight: ambient.map { SceneAmbientLight.color(try $0.makeVector(path: "\(path).ambient")) } ?? .rendererDefault,
             lighting: lighting?.makeLighting(path: "\(path).lighting"),
             imageBasedLighting: imageBasedLighting?.makeImageBasedLighting(path: "\(path).imageBasedLighting")
         )

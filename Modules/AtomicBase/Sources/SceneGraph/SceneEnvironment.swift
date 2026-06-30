@@ -210,13 +210,36 @@ public struct SceneImageBasedLighting: Sendable, Equatable {
     }
 }
 
+/// How a scene's ambient (indirect fill) term is chosen. Made explicit so "no ambient" is
+/// distinguishable from "let the renderer pick a fill": physically lit scenes (e.g. space) want
+/// ``none`` so only the sun / IBL / atmosphere light surfaces, while quick scenes can keep the
+/// renderer's convenience fill.
+public enum SceneAmbientLight: Sendable, Equatable {
+    /// Use the renderer's default preview fill (a small neutral grey). Convenient, not physical.
+    case rendererDefault
+    /// No ambient term — physically correct zero fill.
+    case none
+    /// A specific linear-RGB ambient colour.
+    case color(Vector3)
+
+    /// Resolves to the concrete linear-RGB ambient the renderer applies.
+    public func resolved(rendererDefault: Vector3) -> Vector3 {
+        switch self {
+        case .rendererDefault: return rendererDefault
+        case .none: return Vector3(0, 0, 0)
+        case .color(let color): return color
+        }
+    }
+}
+
 /// The scene's surrounding environment: what's drawn behind geometry (``background``) and the
 /// indirect/ambient lighting applied to it.
 public struct SceneEnvironment: Sendable, Equatable {
     /// Background source drawn behind scene geometry.
     public var background: SceneBackground
-    /// Optional override for the collector's default ambient term.
-    public var ambientLight: Vector3?
+    /// How the ambient (indirect fill) term is chosen. Default ``SceneAmbientLight/rendererDefault``
+    /// keeps the renderer's preview fill; use ``SceneAmbientLight/none`` for a physically zero ambient.
+    public var ambientLight: SceneAmbientLight
     /// Constant-color indirect lighting; ignored when ``imageBasedLighting`` is set.
     public var lighting: SceneEnvironmentLighting?
     /// Image-based lighting; takes precedence over ``lighting`` when present.
@@ -225,7 +248,7 @@ public struct SceneEnvironment: Sendable, Equatable {
     /// Creates a scene environment.
     public init(
         background: SceneBackground = .rendererDefault,
-        ambientLight: Vector3? = nil,
+        ambientLight: SceneAmbientLight = .rendererDefault,
         lighting: SceneEnvironmentLighting? = nil,
         imageBasedLighting: SceneImageBasedLighting? = nil
     ) {

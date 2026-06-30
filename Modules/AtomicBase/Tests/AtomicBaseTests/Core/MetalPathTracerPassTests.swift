@@ -503,7 +503,7 @@ final class MetalPathTracerPassTests: XCTestCase {
 
         let scene = Scene(environment: SceneEnvironment(
             background: .color(Vector3(1, 0, 0), colorEncoding: .linear),
-            ambientLight: .zero
+            ambientLight: .none
         ))
         let cameraNode = scene.addCamera(position: Vector3(0, 3, 4), lookAt: .zero, fov: 45, far: 20)
         let camera = try XCTUnwrap(cameraNode.getComponent(CameraComponent.self))
@@ -545,7 +545,7 @@ final class MetalPathTracerPassTests: XCTestCase {
         let furnace: Float = 0.6
         let scene = Scene(environment: SceneEnvironment(
             background: .color(Vector3(furnace, furnace, furnace), colorEncoding: .linear),
-            ambientLight: .zero
+            ambientLight: .none
         ))
         let cameraNode = scene.addCamera(position: Vector3(0, 3, 4), lookAt: .zero, fov: 45, far: 20)
         let camera = try XCTUnwrap(cameraNode.getComponent(CameraComponent.self))
@@ -582,7 +582,7 @@ final class MetalPathTracerPassTests: XCTestCase {
         // the CPU path tracer applied them).
         let scene = Scene(environment: SceneEnvironment(
             background: .color(Vector3(0, 0, 0), colorEncoding: .linear),
-            ambientLight: .zero
+            ambientLight: .none
         ))
         let cameraNode = scene.addCamera(position: Vector3(0, 3, 4), lookAt: .zero, fov: 45, far: 20)
         let camera = try XCTUnwrap(cameraNode.getComponent(CameraComponent.self))
@@ -623,7 +623,7 @@ final class MetalPathTracerPassTests: XCTestCase {
         // guard for emissive NEE.
         let scene = Scene(environment: SceneEnvironment(
             background: .color(Vector3(0, 0, 0), colorEncoding: .linear),
-            ambientLight: .zero
+            ambientLight: .none
         ))
         let cameraNode = scene.addCamera(position: Vector3(0, 2.5, 3.5), lookAt: Vector3(0, 0, 0), fov: 50, far: 30)
         let camera = try XCTUnwrap(cameraNode.getComponent(CameraComponent.self))
@@ -1468,7 +1468,7 @@ final class MetalPathTracerPassTests: XCTestCase {
         // `flow_splat`, which only exercises the real-motion path (a static snapshot never triggered it).
         func movingSnapshot(cameraX: Float) throws -> SceneRenderSnapshot {
             let scene = Scene(environment: SceneEnvironment(
-                background: .color(Vector3(0, 0, 0), colorEncoding: .linear), ambientLight: .zero))
+                background: .color(Vector3(0, 0, 0), colorEncoding: .linear), ambientLight: .none))
             let cameraNode = scene.addCamera(position: Vector3(cameraX, 0, 5), lookAt: Vector3(0, 0, 0), fov: 42, far: 20)
             let camera = try XCTUnwrap(cameraNode.getComponent(CameraComponent.self))
             scene.addMesh(name: "Cube", mesh: Primitives.cube(size: 1.4),
@@ -1707,7 +1707,7 @@ final class MetalPathTracerPassTests: XCTestCase {
     private func makeConvergenceFixtureSnapshot() throws -> SceneRenderSnapshot {
         let scene = Scene(environment: SceneEnvironment(
             background: .color(Vector3(0, 0, 0), colorEncoding: .linear),
-            ambientLight: .zero))
+            ambientLight: .none))
         let cameraNode = scene.addCamera(position: Vector3(3, 2.5, 3), lookAt: Vector3(0, 0.5, 0), fov: 45, far: 50)
         let camera = try XCTUnwrap(cameraNode.getComponent(CameraComponent.self))
         scene.addMesh(
@@ -1726,7 +1726,7 @@ final class MetalPathTracerPassTests: XCTestCase {
     @MainActor
     private func makeEmissiveAreaLightSnapshot() throws -> SceneRenderSnapshot {
         let scene = Scene(environment: SceneEnvironment(
-            background: .color(Vector3(0, 0, 0), colorEncoding: .linear), ambientLight: .zero))
+            background: .color(Vector3(0, 0, 0), colorEncoding: .linear), ambientLight: .none))
         let cameraNode = scene.addCamera(position: Vector3(0, 2.5, 3.5), lookAt: Vector3(0, 0, 0), fov: 50, far: 30)
         let camera = try XCTUnwrap(cameraNode.getComponent(CameraComponent.self))
         scene.addMesh(name: "Floor", mesh: Primitives.plane(width: 10, depth: 10),
@@ -1779,7 +1779,7 @@ final class MetalPathTracerPassTests: XCTestCase {
     @MainActor
     private func makeLargeEmitterSnapshot() throws -> SceneRenderSnapshot {
         let scene = Scene(environment: SceneEnvironment(
-            background: .color(Vector3(0, 0, 0), colorEncoding: .linear), ambientLight: .zero))
+            background: .color(Vector3(0, 0, 0), colorEncoding: .linear), ambientLight: .none))
         let cameraNode = scene.addCamera(position: Vector3(2.4, 1.0, 2.4), lookAt: Vector3(0, 0, 0), fov: 55, far: 30)
         let camera = try XCTUnwrap(cameraNode.getComponent(CameraComponent.self))
         scene.addMesh(name: "Floor", mesh: Primitives.plane(width: 4, depth: 4),
@@ -2240,7 +2240,7 @@ final class MetalPathTracerPassTests: XCTestCase {
     private func makeUnlitTexturedSnapshot(textureReference: TextureReference) throws -> SceneRenderSnapshot {
         let scene = Scene(environment: SceneEnvironment(
             background: .color(Vector3(0, 0, 0), colorEncoding: .linear),
-            ambientLight: .zero
+            ambientLight: .none
         ))
         let cameraNode = scene.addCamera(position: Vector3(0, 0, 5), lookAt: Vector3(0, 0, 0), fov: 42, far: 20)
         let camera = try XCTUnwrap(cameraNode.getComponent(CameraComponent.self))
@@ -2269,7 +2269,7 @@ final class MetalPathTracerPassTests: XCTestCase {
     private func makeEmissionTexturedSnapshot(textureReference: TextureReference) throws -> SceneRenderSnapshot {
         let scene = Scene(environment: SceneEnvironment(
             background: .color(Vector3(0, 0, 0), colorEncoding: .linear),
-            ambientLight: .zero
+            ambientLight: .none
         ))
         let cameraNode = scene.addCamera(position: Vector3(0, 0, 5), lookAt: Vector3(0, 0, 0), fov: 42, far: 20)
         let camera = try XCTUnwrap(cameraNode.getComponent(CameraComponent.self))
@@ -2299,7 +2299,7 @@ final class MetalPathTracerPassTests: XCTestCase {
     private func makePreviewParitySnapshot() throws -> SceneRenderSnapshot {
         let scene = Scene(environment: SceneEnvironment(
             background: .color(Vector3(0.02, 0.025, 0.03), colorEncoding: .linear),
-            ambientLight: Vector3(0.03, 0.03, 0.03)
+            ambientLight: .color(Vector3(0.03, 0.03, 0.03))
         ))
         let cameraNode = scene.addCamera(position: Vector3(0, 0, 5), lookAt: Vector3(0, 0, 0), fov: 42, far: 20)
         let camera = try XCTUnwrap(cameraNode.getComponent(CameraComponent.self))
@@ -2369,7 +2369,7 @@ final class MetalPathTracerPassTests: XCTestCase {
     private func makeMultiObjectMetalRTBaselineSnapshot() throws -> SceneRenderSnapshot {
         let scene = Scene(environment: SceneEnvironment(
             background: .color(Vector3(0.015, 0.018, 0.022), colorEncoding: .linear),
-            ambientLight: Vector3(0.035, 0.035, 0.04)
+            ambientLight: .color(Vector3(0.035, 0.035, 0.04))
         ))
         let cameraNode = scene.addCamera(
             position: Vector3(0.25, 1.6, 5.5),
@@ -2440,7 +2440,7 @@ final class MetalPathTracerPassTests: XCTestCase {
     private func makeSpotLightMetalRTBaselineSnapshot() throws -> SceneRenderSnapshot {
         let scene = Scene(environment: SceneEnvironment(
             background: .color(Vector3(0.01, 0.012, 0.018), colorEncoding: .linear),
-            ambientLight: Vector3(0.015, 0.018, 0.025)
+            ambientLight: .color(Vector3(0.015, 0.018, 0.025))
         ))
         let cameraNode = scene.addCamera(
             position: Vector3(0, 0.4, 5.0),

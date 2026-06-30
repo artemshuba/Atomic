@@ -235,7 +235,7 @@ final class SceneRenderCollectorTests: XCTestCase {
     func testCollectsSceneEnvironment() throws {
         let scene = Scene(environment: SceneEnvironment(
             background: .color(Vector3(0.1, 0.2, 0.3), colorEncoding: .linear),
-            ambientLight: Vector3(0.2, 0.3, 0.4),
+            ambientLight: .color(Vector3(0.2, 0.3, 0.4)),
             lighting: SceneEnvironmentLighting(
                 color: Vector3(0.8, 0.9, 1.0),
                 colorEncoding: .sRGB,

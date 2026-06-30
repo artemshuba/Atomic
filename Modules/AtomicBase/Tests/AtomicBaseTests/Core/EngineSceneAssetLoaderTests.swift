@@ -29,7 +29,7 @@ final class AtomicSceneAssetLoaderTests: XCTestCase {
         }
 
         XCTAssertEqual(sceneAsset.environment.background, .color(Vector3(0.03, 0.05, 0.08), colorEncoding: .linear))
-        XCTAssertEqual(sceneAsset.environment.ambientLight, Vector3(0.05, 0.06, 0.07))
+        XCTAssertEqual(sceneAsset.environment.ambientLight, .color(Vector3(0.05, 0.06, 0.07)))
         XCTAssertEqual(sceneAsset.environment.lighting?.color, Vector3(0.9, 0.95, 1.0))
         XCTAssertEqual(sceneAsset.environment.lighting?.colorEncoding, .sRGB)
         XCTAssertEqual(sceneAsset.environment.lighting?.intensity ?? -1, 0.18, accuracy: 0.001)
@@ -104,7 +104,7 @@ final class AtomicSceneAssetLoaderTests: XCTestCase {
         let meshNodes = scene.addSceneAsset(sceneAsset)
 
         XCTAssertEqual(scene.environment.background, .color(Vector3(0.03, 0.05, 0.08), colorEncoding: .linear))
-        XCTAssertEqual(scene.environment.ambientLight, Vector3(0.05, 0.06, 0.07))
+        XCTAssertEqual(scene.environment.ambientLight, .color(Vector3(0.05, 0.06, 0.07)))
         XCTAssertEqual(scene.environment.lighting, sceneAsset.environment.lighting)
         XCTAssertEqual(scene.environment.imageBasedLighting, sceneAsset.environment.imageBasedLighting)
         XCTAssertEqual(meshNodes.count, 1)
