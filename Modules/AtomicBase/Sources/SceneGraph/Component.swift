@@ -50,6 +50,22 @@ public enum MeshRenderLayer: Int, Sendable, Equatable {
     case foreground
 }
 
+/// One distance-keyed level of detail for a ``MeshComponent``. The level is selected when the camera is
+/// at least ``minDistance`` away from the mesh (until a farther level applies). ``MeshComponent/mesh`` is
+/// the implicit highest-detail level (LOD0), used when nearer than every level.
+public struct MeshLODLevel {
+    /// Camera distance (world units) at or beyond which this coarser level becomes active.
+    public var minDistance: Float
+    /// Geometry drawn at this level.
+    public var mesh: Mesh
+
+    /// Creates a level of detail active from ``minDistance`` outward.
+    public init(minDistance: Float, mesh: Mesh) {
+        self.minDistance = max(0, minDistance)
+        self.mesh = mesh
+    }
+}
+
 /// Makes a node renderable: it pairs a ``Mesh`` with an optional ``Material`` and drawing options.
 public class MeshComponent: Component {
     /// Node this component is attached to.
@@ -98,6 +114,27 @@ public class MeshComponent: Component {
     /// should physically exist in ray-traced world queries.
     public var contributesToPathTracing: Bool {
         didSet { Node.bumpContentRevision() }
+    }
+
+    /// Optional distance-based levels of detail, coarser than ``mesh``. When non-empty, the renderer
+    /// draws the level whose ``MeshLODLevel/minDistance`` is the largest not exceeding the camera
+    /// distance, falling back to ``mesh`` (LOD0) when nearer than every level. Empty (default) means
+    /// ``mesh`` is always drawn. Generic — works for any mesh (e.g. a `Primitives.cubeSphere` at
+    /// decreasing subdivision counts). Distance is measured to the mesh's world-bounds center.
+    public var levelsOfDetail: [MeshLODLevel] = [] {
+        didSet { Node.bumpContentRevision() }
+    }
+
+    /// The mesh to draw at `cameraDistance`: the coarsest level whose `minDistance <= cameraDistance`, or
+    /// ``mesh`` (LOD0) when nearer than every level or no levels are set.
+    public func resolvedMesh(forCameraDistance cameraDistance: Float) -> Mesh {
+        var chosen = mesh
+        var bestDistance = -Float.greatestFiniteMagnitude
+        for level in levelsOfDetail where level.minDistance <= cameraDistance && level.minDistance > bestDistance {
+            chosen = level.mesh
+            bestDistance = level.minDistance
+        }
+        return chosen
     }
 
     private var cachedWorldBounds: AxisAlignedBoundingBox?

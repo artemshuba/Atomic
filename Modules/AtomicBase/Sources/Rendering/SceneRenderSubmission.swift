@@ -335,7 +335,7 @@ public final class SceneRenderCollector {
                 contentRevision: Node.contentRevision,
                 renderTransformRevision: Node.renderTransformRevision)
             for entry in sceneRenderIndex.entries {
-                collectMesh(from: entry, frustum: frustum, submission: &reusableSubmission)
+                collectMesh(from: entry, frustum: frustum, cameraPosition: cameraPosition, submission: &reusableSubmission)
             }
             for light in sceneRenderIndex.lightComponents {
                 collectLight(
@@ -360,7 +360,7 @@ public final class SceneRenderCollector {
                 }
 
                 if let meshComponent = node.getComponent(MeshComponent.self) {
-                    collectMesh(from: meshComponent, node: node, frustum: frustum, submission: &reusableSubmission)
+                    collectMesh(from: meshComponent, node: node, frustum: frustum, cameraPosition: cameraPosition, submission: &reusableSubmission)
                 }
 
                 if let lightComponent = node.getComponent(LightComponent.self) {
@@ -406,21 +406,33 @@ public final class SceneRenderCollector {
         from meshComponent: MeshComponent,
         node: Node,
         frustum: Frustum,
+        cameraPosition: Vector3,
         submission: inout SceneRenderSubmission
     ) {
+        let worldBounds = meshComponent.worldBounds
+        let mesh = meshComponent.levelsOfDetail.isEmpty
+            ? meshComponent.mesh
+            : meshComponent.resolvedMesh(forCameraDistance: cameraDistance(to: worldBounds, from: cameraPosition))
         collectMeshItem(
             node: node,
-            mesh: meshComponent.mesh,
+            mesh: mesh,
             material: meshComponent.material,
             worldMatrix: node.worldMatrix,
             normalMatrix: node.worldNormalMatrix,
-            worldBounds: meshComponent.worldBounds,
+            worldBounds: worldBounds,
             castsShadows: meshComponent.castsShadows,
             contributesToPathTracing: meshComponent.contributesToPathTracing,
             renderLayer: meshComponent.renderLayer,
             frustum: frustum,
             submission: &submission
         )
+    }
+
+    /// Camera distance to a renderable, measured to its world-bounds center (0 when it has no bounds, so
+    /// boundless meshes always resolve to LOD0).
+    private func cameraDistance(to worldBounds: AxisAlignedBoundingBox?, from cameraPosition: Vector3) -> Float {
+        guard let center = worldBounds?.center else { return 0 }
+        return (center - cameraPosition).length()
     }
 
     /// Index path: reads geometry data from the cached ``SceneRenderIndex/Entry`` snapshot, avoiding
@@ -430,11 +442,17 @@ public final class SceneRenderCollector {
     private func collectMesh(
         from entry: SceneRenderIndex.Entry,
         frustum: Frustum,
+        cameraPosition: Vector3,
         submission: inout SceneRenderSubmission
     ) {
+        // LOD is a per-frame, camera-relative choice, so it is resolved live off the entry's (live)
+        // mesh component rather than cached in the index snapshot.
+        let mesh = entry.meshComponent.levelsOfDetail.isEmpty
+            ? entry.mesh
+            : entry.meshComponent.resolvedMesh(forCameraDistance: cameraDistance(to: entry.worldBounds, from: cameraPosition))
         collectMeshItem(
             node: entry.node,
-            mesh: entry.mesh,
+            mesh: mesh,
             material: entry.material,
             worldMatrix: entry.worldMatrix,
             normalMatrix: entry.normalMatrix,
