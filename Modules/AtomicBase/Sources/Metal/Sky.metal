@@ -21,6 +21,10 @@ struct SkyUniforms {
     float4 noiseLayer1;
     float4 noiseLayer1ColorMode;
     float4 noiseLayer1MotionSeedSoftness;
+    float4 atmosphereEnabledRadii;   // x = enabled, y = bottom radius, z = top radius, w = intensity
+    float4 atmosphereRayleigh;       // rgb = Rayleigh scattering, w = Rayleigh scale height
+    float4 atmosphereMie;            // x = Mie scattering, y = Mie scale height, z = anisotropy g, w = Mie extinction
+    float4 atmospherePlanetCenter;   // xyz = planet center (world), w unused
 };
 
 struct SkyOut {
@@ -126,11 +130,86 @@ static float3 procedural_sky_stars(float2 uv, constant SkyUniforms& sky) {
     return sky.starColorSeed.rgb * sky.stars.z * core * sparkle;
 }
 
+// Single-scattering sky radiance for an enabled planetary atmosphere. Integrates Rayleigh + Mie
+// in-scattering along the view ray inside the atmosphere shell, using the precomputed transmittance
+// LUT for the sample->sun term and an inline accumulation for the camera->sample term. Returns linear
+// radiance to add over the background; zero when the ray misses the atmosphere.
+static float3 atmosphere_sky_radiance(float3 rayDir, constant SkyUniforms& sky,
+                                      texture2d<float> transmittanceLUT) {
+    if (sky.atmosphereEnabledRadii.x < 0.5) { return float3(0.0); }
+
+    constexpr sampler lutSampler(coord::normalized, address::clamp_to_edge, filter::linear);
+    const int kSteps = 24;
+
+    float bottom = sky.atmosphereEnabledRadii.y;
+    float top = sky.atmosphereEnabledRadii.z;
+    float intensity = sky.atmosphereEnabledRadii.w;
+    float3 betaR = sky.atmosphereRayleigh.rgb;
+    float Hr = sky.atmosphereRayleigh.w;
+    float betaMScat = sky.atmosphereMie.x;
+    float Hm = sky.atmosphereMie.y;
+    float g = sky.atmosphereMie.z;
+    float betaMExt = sky.atmosphereMie.w;
+
+    float3 origin = sky.cameraPosition.xyz - sky.atmospherePlanetCenter.xyz;
+    float3 sunDir = normalize(sky.sunDirection.xyz);
+    float3 sunRadiance = sky.sunColor.rgb * sky.sunColor.w;
+
+    // Ray vs the top (outer) sphere.
+    float b = dot(origin, rayDir);
+    float discTop = b * b - (dot(origin, origin) - top * top);
+    if (discTop <= 0.0) { return float3(0.0); }
+    float sqrtTop = sqrt(discTop);
+    float tEnter = max(0.0, -b - sqrtTop);
+    float tExit = -b + sqrtTop;
+    if (tExit <= tEnter) { return float3(0.0); }
+
+    // Ray vs the ground (inner) sphere: stop the march at the surface if it is hit ahead.
+    float tEnd = tExit;
+    float discGround = b * b - (dot(origin, origin) - bottom * bottom);
+    if (discGround > 0.0) {
+        float tGround = -b - sqrt(discGround);
+        if (tGround > tEnter) { tEnd = min(tEnd, tGround); }
+    }
+    float segment = (tEnd - tEnter) / float(kSteps);
+    if (segment <= 0.0) { return float3(0.0); }
+
+    float mu = dot(rayDir, sunDir);
+    float phaseR = (3.0 / (16.0 * pi)) * (1.0 + mu * mu);
+    float denom = pow(max(1.0 + g * g - 2.0 * g * mu, 1e-4), 1.5);
+    float phaseM = (3.0 / (8.0 * pi)) * ((1.0 - g * g) * (1.0 + mu * mu)) / ((2.0 + g * g) * denom);
+
+    float3 inscatterR = float3(0.0);
+    float3 inscatterM = float3(0.0);
+    float3 opticalDepthView = float3(0.0);
+    for (int i = 0; i < kSteps; ++i) {
+        float t = tEnter + (float(i) + 0.5) * segment;
+        float3 p = origin + rayDir * t;
+        float radius = length(p);
+        float h = max(0.0, radius - bottom);
+        float densR = exp(-h / Hr) * segment;
+        float densM = exp(-h / Hm) * segment;
+
+        opticalDepthView += betaR * densR + float3(betaMExt) * densM;
+        float3 transView = exp(-opticalDepthView);
+
+        float muSun = dot(p / max(radius, 1e-4), sunDir);
+        float2 uv = float2(muSun * 0.5 + 0.5, saturate((radius - bottom) / max(top - bottom, 1e-4)));
+        float3 weight = transView * transmittanceLUT.sample(lutSampler, uv).rgb;
+        inscatterR += densR * weight;
+        inscatterM += densM * weight;
+    }
+
+    float3 radiance = (inscatterR * betaR * phaseR + inscatterM * betaMScat * phaseM) * sunRadiance * intensity;
+    return max(radiance, float3(0.0));
+}
+
 fragment float4 f_sky(SkyOut in [[stage_in]],
                       constant FrameUniforms& frame [[buffer(0)]],
                       constant SkyUniforms& sky [[buffer(1)]],
                       texture2d<float> environmentTexture [[texture(0)]],
-                      texturecube<float> environmentCubeTexture [[texture(1)]]) {
+                      texturecube<float> environmentCubeTexture [[texture(1)]],
+                      texture2d<float> atmosphereTransmittanceLUT [[texture(2)]]) {
     // Reconstruct the world-space view ray for this pixel from its NDC position.
     float4 farPoint = sky.inverseViewProj * float4(in.ndc, 1.0, 1.0);
     farPoint /= farPoint.w;
@@ -182,6 +261,9 @@ fragment float4 f_sky(SkyOut in [[stage_in]],
         sky.noiseLayer1MotionSeedSoftness
     );
     color += procedural_sky_stars(skyUV, sky);
+
+    // Planetary atmosphere (single scattering) over the background where the view ray crosses it.
+    color += atmosphere_sky_radiance(dir, sky, atmosphereTransmittanceLUT);
 
     // Match the scene's exposure + tone mapping so the background and geometry agree.
     return float4(apply_view_transform(color, frame), 1.0);

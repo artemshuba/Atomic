@@ -404,6 +404,8 @@ final class MetalForwardRenderPass: @unchecked Sendable {
         frameUniforms: GPUFrameUniforms,
         viewProjection: Matrix4x4,
         cameraPosition: Vector3,
+        atmosphere: RendererAtmosphereSettings,
+        atmosphereTransmittanceLUT: MTLTexture?,
         encoder: MTLRenderCommandEncoder
     ) {
         guard case let .proceduralSky(sky) = sceneEnvironment.background,
@@ -453,7 +455,27 @@ final class MetalForwardRenderPass: @unchecked Sendable {
             noiseLayer0MotionSeedSoftness: layer0.motionSeedSoftness,
             noiseLayer1: layer1.params,
             noiseLayer1ColorMode: layer1.colorMode,
-            noiseLayer1MotionSeedSoftness: layer1.motionSeedSoftness
+            noiseLayer1MotionSeedSoftness: layer1.motionSeedSoftness,
+            atmosphereEnabledRadii: SIMD4<Float>(
+                atmosphere.isEnabled ? 1 : 0,
+                atmosphere.profile.bottomRadius,
+                atmosphere.profile.topRadius,
+                atmosphere.profile.intensity),
+            atmosphereRayleigh: SIMD4<Float>(
+                atmosphere.profile.rayleighScattering.x,
+                atmosphere.profile.rayleighScattering.y,
+                atmosphere.profile.rayleighScattering.z,
+                atmosphere.profile.rayleighScaleHeight),
+            atmosphereMie: SIMD4<Float>(
+                atmosphere.profile.mieScattering,
+                atmosphere.profile.mieScaleHeight,
+                atmosphere.profile.mieAnisotropy,
+                atmosphere.profile.mieScattering + atmosphere.profile.mieAbsorption),
+            atmospherePlanetCenter: SIMD4<Float>(
+                atmosphere.profile.planetCenter.x,
+                atmosphere.profile.planetCenter.y,
+                atmosphere.profile.planetCenter.z,
+                0)
         )
 
         encoder.setRenderPipelineState(skyboxPipeline)
@@ -463,6 +485,7 @@ final class MetalForwardRenderPass: @unchecked Sendable {
         encoder.setFragmentBytes(&uniforms, length: MemoryLayout<GPUSkyUniforms>.stride, index: 1)
         encoder.setFragmentTexture(environment.equirectTexture ?? placeholderEnvironmentTexture(), index: 0)
         encoder.setFragmentTexture(environment.environmentCubeTexture ?? placeholderEnvironmentCubeTexture(), index: 1)
+        encoder.setFragmentTexture(atmosphereTransmittanceLUT ?? placeholderEnvironmentTexture(), index: 2)
         encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
     }
 

@@ -1308,6 +1308,8 @@ public final class MetalRenderer: @MainActor Renderer {
                 frameUniforms: frameU,
                 viewProjection: viewProjectionMatrix,
                 cameraPosition: cameraPosition,
+                atmosphere: rasterFrameSnapshot.settings.atmosphere,
+                atmosphereTransmittanceLUT: atmosphereLUTPass.transmittanceLUT,
                 encoder: enc
             )
             // frameU is an IUO captured var (assigned by the shadows node); take a local for the
@@ -2268,6 +2270,8 @@ public final class MetalRenderer: @MainActor Renderer {
                 frameUniforms: frameU,
                 viewProjection: viewProjectionMatrix,
                 cameraPosition: cameraPosition,
+                atmosphere: rasterFrameSnapshot.settings.atmosphere,
+                atmosphereTransmittanceLUT: atmosphereLUTPass.transmittanceLUT,
                 encoder: forwardEncoder
             )
             forwardPass.encodeForwardPass(

@@ -483,8 +483,8 @@ final class ShaderAlignmentTests: XCTestCase {
     }
 
     func testSkyUniformsAlignmentAndProceduralLayerShader() throws {
-        XCTAssertEqual(MemoryLayout<GPUSkyUniforms>.size, 304)
-        XCTAssertEqual(MemoryLayout<GPUSkyUniforms>.stride, 304)
+        XCTAssertEqual(MemoryLayout<GPUSkyUniforms>.size, 368)
+        XCTAssertEqual(MemoryLayout<GPUSkyUniforms>.stride, 368)
         XCTAssertEqual(MemoryLayout<GPUSkyUniforms>.alignment, 16)
         XCTAssertEqual(MemoryLayout<GPUSkyUniforms>.offset(of: \.inverseViewProj), 0)
         XCTAssertEqual(MemoryLayout<GPUSkyUniforms>.offset(of: \.cameraPosition), 64)
@@ -502,6 +502,10 @@ final class ShaderAlignmentTests: XCTestCase {
         XCTAssertEqual(MemoryLayout<GPUSkyUniforms>.offset(of: \.noiseLayer1), 256)
         XCTAssertEqual(MemoryLayout<GPUSkyUniforms>.offset(of: \.noiseLayer1ColorMode), 272)
         XCTAssertEqual(MemoryLayout<GPUSkyUniforms>.offset(of: \.noiseLayer1MotionSeedSoftness), 288)
+        XCTAssertEqual(MemoryLayout<GPUSkyUniforms>.offset(of: \.atmosphereEnabledRadii), 304)
+        XCTAssertEqual(MemoryLayout<GPUSkyUniforms>.offset(of: \.atmosphereRayleigh), 320)
+        XCTAssertEqual(MemoryLayout<GPUSkyUniforms>.offset(of: \.atmosphereMie), 336)
+        XCTAssertEqual(MemoryLayout<GPUSkyUniforms>.offset(of: \.atmospherePlanetCenter), 352)
 
         let sourceURL = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent()

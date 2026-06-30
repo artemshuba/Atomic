@@ -183,6 +183,14 @@ struct GPUSkyUniforms {
     var noiseLayer1ColorMode: SIMD4<Float>
     /// xy = drift, z = seed, w = softness.
     var noiseLayer1MotionSeedSoftness: SIMD4<Float>
+    /// x = atmosphere enabled, y = bottom radius, z = top radius, w = intensity.
+    var atmosphereEnabledRadii: SIMD4<Float>
+    /// rgb = Rayleigh scattering coefficient, w = Rayleigh scale height.
+    var atmosphereRayleigh: SIMD4<Float>
+    /// x = Mie scattering, y = Mie scale height, z = anisotropy g, w = Mie extinction.
+    var atmosphereMie: SIMD4<Float>
+    /// xyz = planet center (world), w unused.
+    var atmospherePlanetCenter: SIMD4<Float>
 }
 
 struct GPUDownsampleUniforms {
