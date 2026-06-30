@@ -158,7 +158,7 @@ final class MetalForwardRenderPass: @unchecked Sendable {
         let ranges = layerRanges(for: submission.renderItems)
         guard !ranges.main.isEmpty else { return false }
 
-        for item in submission.renderItems[ranges.main] where isRasterShaderAlphaBlend(item) {
+        for item in submission.renderItems[ranges.main] where isRasterShaderAlphaBlendWithoutOIT(item) {
             return true
         }
         return false
@@ -168,7 +168,7 @@ final class MetalForwardRenderPass: @unchecked Sendable {
         let ranges = layerRanges(for: snapshot.visibleItems)
         guard !ranges.main.isEmpty else { return false }
 
-        for item in snapshot.visibleItems[ranges.main] where isRasterShaderAlphaBlend(item) {
+        for item in snapshot.visibleItems[ranges.main] where isRasterShaderAlphaBlendWithoutOIT(item) {
             return true
         }
         return false
@@ -715,7 +715,7 @@ final class MetalForwardRenderPass: @unchecked Sendable {
                     encoder: encoder,
                     stats: &stats,
                     basePipeline: transparentPipeline,
-                    shaderPipelineMode: usesWeightedOIT ? .disabled : .alphaBlend,
+                    shaderPipelineMode: usesWeightedOIT ? .weightedOIT : .alphaBlend,
                     sampleCount: usesWeightedOIT ? 1 : sampleCount
                 )
             }
@@ -916,7 +916,7 @@ final class MetalForwardRenderPass: @unchecked Sendable {
                     encoder: encoder,
                     stats: &stats,
                     basePipeline: transparentPipeline,
-                    shaderPipelineMode: usesWeightedOIT ? .disabled : .alphaBlend,
+                    shaderPipelineMode: usesWeightedOIT ? .weightedOIT : .alphaBlend,
                     sampleCount: usesWeightedOIT ? 1 : sampleCount
                 )
             }
@@ -1329,12 +1329,15 @@ final class MetalForwardRenderPass: @unchecked Sendable {
     private enum ShaderPipelineMode {
         case opaque
         case alphaBlend
+        /// In a weighted-OIT transparent pass: use the shader's OIT pipeline if it registered one, else
+        /// keep the base `f_main_oit` fallback (so the draw still composites).
+        case weightedOIT
         case disabled
 
         var isBlendingEnabled: Bool {
             switch self {
             case .alphaBlend: return true
-            case .opaque, .disabled: return false
+            case .opaque, .weightedOIT, .disabled: return false
             }
         }
     }
@@ -1462,7 +1465,7 @@ final class MetalForwardRenderPass: @unchecked Sendable {
             encoder: encoder,
             stats: &stats,
             basePipeline: transparentPipeline,
-            shaderPipelineMode: usesWeightedOIT ? .disabled : .alphaBlend,
+            shaderPipelineMode: usesWeightedOIT ? .weightedOIT : .alphaBlend,
             sampleCount: usesWeightedOIT ? 1 : sampleCount
         )
     }
@@ -1515,7 +1518,7 @@ final class MetalForwardRenderPass: @unchecked Sendable {
             encoder: encoder,
             stats: &stats,
             basePipeline: transparentPipeline,
-            shaderPipelineMode: usesWeightedOIT ? .disabled : .alphaBlend,
+            shaderPipelineMode: usesWeightedOIT ? .weightedOIT : .alphaBlend,
             sampleCount: usesWeightedOIT ? 1 : sampleCount
         )
     }
@@ -1665,15 +1668,22 @@ final class MetalForwardRenderPass: @unchecked Sendable {
         item.material.rasterTransmission > 0.001
     }
 
+    /// An alpha-blend shader material that lacks a weighted-OIT fragment: only these force the frame off
+    /// weighted OIT onto the simple transparent pass (to keep their custom fragment active). Alpha-blend
+    /// shader materials that registered an OIT fragment stay in weighted OIT via their OIT pipeline.
     @MainActor
-    private func isRasterShaderAlphaBlend(_ item: RenderItem) -> Bool {
-        guard let material = item.material as? ShaderMaterial else { return false }
-        return material.rasterBlendMode == .alphaBlend
+    private func isRasterShaderAlphaBlendWithoutOIT(_ item: RenderItem) -> Bool {
+        guard let material = item.material as? ShaderMaterial, material.rasterBlendMode == .alphaBlend else {
+            return false
+        }
+        return !shaderMaterialRegistry.hasOITFragment(shaderID: material.shaderID)
     }
 
-    private func isRasterShaderAlphaBlend(_ item: RasterRenderItemSnapshot) -> Bool {
-        guard case .shader(let material) = item.material else { return false }
-        return material.rasterBlendMode == .alphaBlend
+    private func isRasterShaderAlphaBlendWithoutOIT(_ item: RasterRenderItemSnapshot) -> Bool {
+        guard case .shader(let material) = item.material, material.rasterBlendMode == .alphaBlend else {
+            return false
+        }
+        return !shaderMaterialRegistry.hasOITFragment(shaderID: material.shaderID)
     }
 
     @MainActor
@@ -1827,8 +1837,23 @@ final class MetalForwardRenderPass: @unchecked Sendable {
         sampleCount: Int,
         encoder: MTLRenderCommandEncoder
     ) {
-        guard mode != .disabled,
-              let pipeline = shaderMaterialRegistry.pipeline(
+        switch mode {
+        case .disabled:
+            return
+        case .weightedOIT:
+            // Use the host's OIT fragment if registered; otherwise keep the base f_main_oit pipeline
+            // already bound, so the transparent draw still composites (with fallback shading).
+            guard let pipeline = shaderMaterialRegistry.oitPipeline(
+                for: shaderID,
+                device: device,
+                defaultLibrary: defaultLibrary,
+                depthPixelFormat: depthPixelFormat
+            ) else {
+                return
+            }
+            encoder.setRenderPipelineState(pipeline)
+        case .opaque, .alphaBlend:
+            guard let pipeline = shaderMaterialRegistry.pipeline(
                 for: shaderID,
                 device: device,
                 defaultLibrary: defaultLibrary,
@@ -1836,10 +1861,11 @@ final class MetalForwardRenderPass: @unchecked Sendable {
                 depthPixelFormat: depthPixelFormat,
                 sampleCount: max(1, sampleCount),
                 isBlendingEnabled: mode.isBlendingEnabled
-              ) else {
-            return
+            ) else {
+                return
+            }
+            encoder.setRenderPipelineState(pipeline)
         }
-        encoder.setRenderPipelineState(pipeline)
     }
 
     private func triangleCount(for mesh: Mesh) -> Int {

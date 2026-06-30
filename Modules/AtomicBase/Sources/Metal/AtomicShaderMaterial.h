@@ -225,4 +225,29 @@ static inline void atomic_volume_integrate_step(thread float3& color, thread flo
     transmittance *= exp(-extinction);
 }
 
+// --- Weighted order-independent transparency (OIT) output ---
+
+/// Fragment output for a host shader material that participates in the engine's weighted-OIT transparent
+/// pass. Register it via `MetalShaderMaterialDefinition.oitFragmentFunctionName` so transparent custom
+/// fragments composite order-independently instead of falling back to fallback-surface shading.
+struct AtomicOITFragmentOut {
+    float4 accumulation [[color(0)]];
+    float revealage [[color(1)]];
+};
+
+/// Encodes a resolved `color` (rgb + alpha) at screen `depth` (`in.position.z`, in [0,1]) into the
+/// engine's weighted-OIT accumulation/revealage targets. Use the *same* color your opaque/alpha-blend
+/// fragment would output; the engine's resolve pass composites it. Matches the engine's built-in
+/// `f_main_oit` weighting exactly, so custom and stock transparent materials blend consistently.
+static inline AtomicOITFragmentOut atomic_encode_weighted_oit(float4 color, float depth) {
+    float alpha = saturate(color.a);
+    float depthWeight = max(0.01, pow(1.0 - saturate(depth), 3.0));
+    float weight = clamp(max(alpha, 0.01) * depthWeight * 16.0, 0.01, 16.0);
+
+    AtomicOITFragmentOut out;
+    out.accumulation = float4(max(color.rgb, float3(0.0)) * alpha, alpha) * weight;
+    out.revealage = alpha;
+    return out;
+}
+
 #endif // ATOMIC_SHADER_MATERIAL_H

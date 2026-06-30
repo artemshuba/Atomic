@@ -164,6 +164,52 @@ enum MetalPipelineFactory {
         return try device.makeRenderPipelineState(descriptor: descriptor)
     }
 
+    /// Weighted-OIT variant of a host shader-material pipeline: Atomic's `v_main` vertex + the host's
+    /// fragment returning `AtomicOITFragmentOut`, with the same accumulation/revealage attachment formats
+    /// and blend state as the built-in `f_main_oit` so custom and stock transparent materials composite
+    /// consistently. Single-sampled, matching the engine's weighted-OIT pass.
+    nonisolated static func makeShaderMaterialWeightedOITPipelineState(
+        device: MTLDevice,
+        vertexLibrary: MTLLibrary,
+        fragmentLibrary: MTLLibrary,
+        fragmentFunctionName: String,
+        depthPixelFormat: MTLPixelFormat
+    ) throws -> MTLRenderPipelineState {
+        guard let vertexFunction = vertexLibrary.makeFunction(name: "v_main") else {
+            throw MetalRendererError.functionNotFound("v_main")
+        }
+        guard let fragmentFunction = fragmentLibrary.makeFunction(name: fragmentFunctionName) else {
+            throw MetalRendererError.functionNotFound(fragmentFunctionName)
+        }
+
+        let descriptor = MTLRenderPipelineDescriptor()
+        descriptor.vertexDescriptor = makeVertexDescriptor()
+        descriptor.vertexFunction = vertexFunction
+        descriptor.fragmentFunction = fragmentFunction
+
+        descriptor.colorAttachments[0].pixelFormat = .rgba16Float
+        descriptor.colorAttachments[0].isBlendingEnabled = true
+        descriptor.colorAttachments[0].rgbBlendOperation = .add
+        descriptor.colorAttachments[0].alphaBlendOperation = .add
+        descriptor.colorAttachments[0].sourceRGBBlendFactor = .one
+        descriptor.colorAttachments[0].sourceAlphaBlendFactor = .one
+        descriptor.colorAttachments[0].destinationRGBBlendFactor = .one
+        descriptor.colorAttachments[0].destinationAlphaBlendFactor = .one
+
+        descriptor.colorAttachments[1].pixelFormat = .r8Unorm
+        descriptor.colorAttachments[1].isBlendingEnabled = true
+        descriptor.colorAttachments[1].rgbBlendOperation = .add
+        descriptor.colorAttachments[1].alphaBlendOperation = .add
+        descriptor.colorAttachments[1].sourceRGBBlendFactor = .zero
+        descriptor.colorAttachments[1].sourceAlphaBlendFactor = .zero
+        descriptor.colorAttachments[1].destinationRGBBlendFactor = .oneMinusSourceColor
+        descriptor.colorAttachments[1].destinationAlphaBlendFactor = .oneMinusSourceAlpha
+
+        descriptor.depthAttachmentPixelFormat = depthPixelFormat
+        descriptor.rasterSampleCount = 1
+        return try device.makeRenderPipelineState(descriptor: descriptor)
+    }
+
     static func makeForwardWeightedOITPipelineState(
         device: MTLDevice,
         library: MTLLibrary,
