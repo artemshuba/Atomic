@@ -162,12 +162,6 @@ public final class MetalRenderer: @MainActor Renderer {
     /// Whether expensive per-frame memory/cache diagnostics are collected.
     public var collectsDetailedStats = false
     public private(set) var stats = RendererStats()
-    /// Selects the realtime raster colour-pipeline backend (forward → transparent → post → editor
-    /// chrome). When true (the default), it is orchestrated through `RenderGraph`; set it to false to
-    /// fall back to the classic inline sequence. The two are visually identical and within ~0.4% CPU
-    /// of each other (validated by A/B profiling); the classic path is retained as an escape hatch and
-    /// is slated for removal after a soak release. Realistic-preview is unaffected by this flag.
-    public var useRenderGraph = true
     /// Encode live raster frames on the render worker when the host uses the completion-based render
     /// entry point (e.g. `SceneRuntime`/`RenderLoop`). Direct `render(scene:)` calls remain
     /// synchronous for source-compatible host behavior. Enabled by default; disable as an escape hatch
@@ -317,9 +311,9 @@ public final class MetalRenderer: @MainActor Renderer {
     /// Wall-clock (CACurrentMediaTime) when the current path-traced convergence produced its first
     /// sample. Used to pace `.timeBudget`; `nil` while no convergence is in flight.
     private var pathTracerConvergenceStartedAt: CFTimeInterval?
-    /// Backs the render-graph path's intermediate targets (e.g. the scene-colour texture). The graph
+    /// Backs the raster pipeline's intermediate targets (e.g. the scene-colour texture). The graph
     /// declares transients with descriptors; this pool realises them as `MTLTexture`s and reuses them
-    /// across frames. Unused by the classic path. See `useRenderGraph`.
+    /// across frames.
     private let graphTransientPool: MetalTransientTexturePool
     private let renderWorker: MetalRenderWorker
     private let frameResourcePreparer: MetalFrameResourcePreparer
@@ -1025,11 +1019,10 @@ public final class MetalRenderer: @MainActor Renderer {
             target: forwardRenderTargetSnapshot(drawableSize: drawableSize),
             time: time
         )
-        let usesHiZCullingThisFrame = usesHiZVisibilityCulling && useRenderGraph
+        let usesHiZCullingThisFrame = usesHiZVisibilityCulling
         let workerFrame = renderWorker.beginFrame(MetalRenderWorker.FrameInput(
             snapshot: capturedRasterFrameSnapshot,
             frameSlot: frameSlot,
-            usesRenderGraph: useRenderGraph,
             buildsHiZPyramid: buildsHiZPyramid,
             usesHiZVisibilityCulling: usesHiZCullingThisFrame
         ))
@@ -1116,29 +1109,10 @@ public final class MetalRenderer: @MainActor Renderer {
                 usesMSAA: useMSAA
             )
         )
-        // The raster post pass's own intermediate targets back the classic path only. The graph path
-        // owns its intermediates in the transient pool, so it does not allocate these here — that
-        // avoids a transitional double-allocation in graph mode.
-        let rasterSceneColorTexture = framePlan.allocatesClassicSceneColorTarget
-            ? rasterPostProcessPass.sceneColorTarget(to: drawableSize, pixelFormat: configuration.colorPixelFormat)
-            : nil
-        let refractionSourceTexture = framePlan.allocatesClassicRefractionSourceTarget
-            ? rasterPostProcessPass.refractionSourceTarget(to: drawableSize, pixelFormat: configuration.colorPixelFormat)
-            : nil
-        let weightedOITTargets = framePlan.allocatesClassicWeightedOITTargets
-            ? rasterPostProcessPass.weightedOITTargets(to: drawableSize)
-            : nil
-        // Effect decisions: the classic path keys off whether its textures actually allocated; the
-        // graph path keys off availability (its textures are realised from the pool after compile).
-        let usesRefractionSplit: Bool
-        let usesWeightedOIT: Bool
-        if framePlan.usesRenderGraph {
-            usesRefractionSplit = framePlan.wantsRefractionSplit
-            usesWeightedOIT = framePlan.wantsWeightedOIT
-        } else {
-            usesRefractionSplit = rasterSceneColorTexture != nil && refractionSourceTexture != nil
-            usesWeightedOIT = usesRefractionSplit && weightedOITTargets != nil && hasWeightedOITPipeline
-        }
+        // The graph owns its colour-pipeline intermediates (scene colour, refraction source,
+        // weighted-OIT accumulation/revealage) in the transient pool; nothing is allocated here.
+        let usesRefractionSplit = framePlan.wantsRefractionSplit
+        let usesWeightedOIT = framePlan.wantsWeightedOIT
 
         rpd.colorAttachments[0].clearColor = clearColor(for: submission.environment.background)
 
@@ -1164,16 +1138,6 @@ public final class MetalRenderer: @MainActor Renderer {
             hiZForwardDepthTexture = nil
             hiZDepthSource = nil
         }
-        if let rasterSceneColorTexture {
-            if useMSAA {
-                rpd.colorAttachments[0].storeAction = .multisampleResolve
-                rpd.colorAttachments[0].resolveTexture = rasterSceneColorTexture
-            } else {
-                rpd.colorAttachments[0].texture = rasterSceneColorTexture
-                rpd.colorAttachments[0].resolveTexture = nil
-                rpd.colorAttachments[0].storeAction = .store
-            }
-        }
         if useMSAA {
             rpd.depthAttachment.storeAction = .storeAndMultisampleResolve
             rpd.depthAttachment.resolveTexture = resolvedDepthTexture
@@ -1191,471 +1155,81 @@ public final class MetalRenderer: @MainActor Renderer {
         // Rebuild or restore the IBL maps if the HDR environment changed (cheap no-op otherwise).
         prepareEnvironmentIBLIfNeeded()
 
-        // Shadows + frame uniforms are built per backend below: the classic path runs them inline
-        // before its forward pass, the graph path runs them in a dedicated "shadows" node (they must
-        // precede the colour passes because spot view-projections are uploaded into FrameUniforms).
-        if framePlan.usesRenderGraph {
-            // Render-graph orchestration of the realtime raster colour pipeline (forward + sky ->
-            // transparent/refraction OIT -> raster post -> editor chrome). Built inline so the pass
-            // nodes capture the locals prepared above; the graph orders them by their declared
-            // resource reads/writes and runs them in compiled order.
-            //
-            // The colour pipeline's intermediate targets (scene colour, refraction source, weighted-OIT
-            // accumulation/revealage) are owned by the graph's transient pool: each is declared as a
-            // transient with a descriptor, the graph is compiled, the pool realises the planned slots,
-            // and the textures are bound before the pass closures run. In graph mode prep does not
-            // allocate the raster post pass's own copies, so there is no double-allocation.
-            var pipelineFailure: RendererFrameStatus?
-            let sceneColorActive = framePlan.sceneColorActive
-            var graphSceneColor: MTLTexture?
-            var graphRefraction: MTLTexture?
-            // GPU-built per-tile light lists (when useGPULightTiling); computed once in the forward
-            // node before its render encoder, reused by the transparent node. nil -> CPU tiling.
-            var graphLightTiles: MetalForwardRenderPass.ForwardLightTileBindings?
-            var graphOITTargets: MetalRasterPostProcessPass.WeightedOITTargets?
+        // Shadows + frame uniforms run in a dedicated "shadows" graph node (it must precede the
+        // colour passes because spot view-projections are uploaded into FrameUniforms).
+        // Render-graph orchestration of the realtime raster colour pipeline (forward + sky ->
+        // transparent/refraction OIT -> raster post -> editor chrome). Built inline so the pass
+        // nodes capture the locals prepared above; the graph orders them by their declared
+        // resource reads/writes and runs them in compiled order.
+        //
+        // The colour pipeline's intermediate targets (scene colour, refraction source, weighted-OIT
+        // accumulation/revealage) are owned by the graph's transient pool: each is declared as a
+        // transient with a descriptor, the graph is compiled, the pool realises the planned slots,
+        // and the textures are bound before the pass closures run. In graph mode prep does not
+        // allocate the raster post pass's own copies, so there is no double-allocation.
+        var pipelineFailure: RendererFrameStatus?
+        let sceneColorActive = framePlan.sceneColorActive
+        var graphSceneColor: MTLTexture?
+        var graphRefraction: MTLTexture?
+        // GPU-built per-tile light lists (when useGPULightTiling); computed once in the forward
+        // node before its render encoder, reused by the transparent node. nil -> CPU tiling.
+        var graphLightTiles: MetalForwardRenderPass.ForwardLightTileBindings?
+        var graphOITTargets: MetalRasterPostProcessPass.WeightedOITTargets?
 
-            let graph = RenderGraph()
-            let drawableResource = graph.importResource("drawable")
-            let graphWidth = rasterFrameSnapshot.target.width
-            let graphHeight = rasterFrameSnapshot.target.height
-            let drawsForegroundLayer = hasForegroundLayerItems(in: rasterFrameSnapshot)
-            func transientDescriptor(_ format: MTLPixelFormat, _ usage: MTLTextureUsage) -> RenderGraph.RenderGraphTextureDescriptor {
-                RenderGraph.RenderGraphTextureDescriptor(
-                    width: graphWidth,
-                    height: graphHeight,
-                    format: format.rawValue,
-                    usage: usage.rawValue
-                )
-            }
-            // Declare the colour pipeline's intermediate targets as graph transients (realised from the
-            // pool after compile). Refraction is a shader-read copy of the scene colour; the weighted-OIT
-            // accumulation/revealage targets are written by the transparent pass and read by post.
-            let sceneColorResource: RenderGraph.ResourceHandle? = sceneColorActive
-                ? graph.declareTransient("sceneColor", descriptor: transientDescriptor(configuration.colorPixelFormat, [.renderTarget, .shaderRead]))
-                : nil
-            let refractionResource: RenderGraph.ResourceHandle? = usesRefractionSplit
-                ? graph.declareTransient("refractionSource", descriptor: transientDescriptor(configuration.colorPixelFormat, [.shaderRead]))
-                : nil
-            let oitAccumulationResource: RenderGraph.ResourceHandle? = usesWeightedOIT
-                ? graph.declareTransient("oitAccumulation", descriptor: transientDescriptor(.rgba16Float, [.renderTarget, .shaderRead]))
-                : nil
-            let oitRevealageResource: RenderGraph.ResourceHandle? = usesWeightedOIT
-                ? graph.declareTransient("oitRevealage", descriptor: transientDescriptor(.r8Unorm, [.renderTarget, .shaderRead]))
-                : nil
-            let forwardTarget = sceneColorResource ?? drawableResource
-            // Abstract dependency marker: the shadows node "writes" the shadow maps, the forward node
-            // "reads" them, so the graph orders shadows first. (Shadow maps are persistent pass-owned
-            // caches, not pooled transients, so this resource carries no descriptor.)
-            let shadowMapsResource = graph.declareTransient("shadowMaps")
-            // Abstract dependency marker for the forward depth attachment. The depth texture itself is
-            // persistent/renderer-owned (or MTKView-owned), but Hi-Z must be ordered immediately after the
-            // forward pass instead of depending on the colour target, which transparent/post/chrome also
-            // mutate later in the graph.
-            let forwardDepthResource = graph.declareTransient("forwardDepth")
-            let worldColorCompleteResource = graph.declareTransient("worldColorComplete")
-            let foregroundCompleteResource = drawsForegroundLayer
-                ? graph.declareTransient("foregroundComplete")
-                : nil
-
-            // Frame uniforms depend on shadow output (spot view-projections), so the shadows node
-            // builds the bindings + uniforms after rendering shadows. Declared uninitialised here only
-            // so the colour nodes can capture them; the shadows node — which the graph orders first —
-            // assigns them before any colour node runs, so there is no throwaway pre-computation.
-            var forwardEnvironment: MetalForwardRenderPass.EnvironmentBindings! = nil
-            var forwardShadows: MetalForwardRenderPass.ShadowBindings! = nil
-            var forwardOptions: MetalForwardRenderPass.RenderOptions! = nil
-            var frameU: GPUFrameUniforms! = nil
-
-            graph.addPass("shadows", writes: [shadowMapsResource]) { [self] in
-                guard pipelineFailure == nil else { return }
-                encodeShadows(
-                    snapshot: rasterFrameSnapshot,
-                    shadowFrame: shadowFrame,
-                    shadowStage: shadowStage,
-                    commandBuffer: cmd,
-                    stats: &frameStats
-                )
-                forwardEnvironment = forwardEnvironmentBindings()
-                forwardShadows = forwardShadowBindings(for: shadowStage)
-                forwardOptions = forwardRenderOptions(from: rasterFrameSnapshot.settings)
-                frameU = forwardPass.makeFrameUniforms(
-                    snapshot: rasterFrameSnapshot, viewProjection: vp, cameraPosition: cameraPosition,
-                    time: rasterFrameSnapshot.time,
-                    shadowFrame: shadowFrame, environment: forwardEnvironment, shadows: forwardShadows, options: forwardOptions
-                )
-            }
-
-            let forwardWrites = [forwardTarget, forwardDepthResource]
-                + (sceneColorResource == nil ? [worldColorCompleteResource] : [])
-            graph.addPass("forward", reads: [shadowMapsResource], writes: forwardWrites) { [self] in
-                guard pipelineFailure == nil else { return }
-                // GPU light tiling (opt-in): build the per-tile light lists via a compute pass on cmd
-                // before the forward render encoder; the transparent node reuses the same bindings.
-                if useGPULightTiling, graphLightTiles == nil {
-                    graphLightTiles = forwardPass.computeForwardLightTilesGPU(
-                        snapshot: rasterFrameSnapshot,
-                        viewProjection: vp,
-                        viewportSize: drawableSize,
-                        commandBuffer: cmd
-                    )
-                    frameStats.usedGPULightTiling = graphLightTiles != nil
-                }
-                if sceneColorActive {
-                    guard let graphSceneColor else {
-                        pipelineFailure = .skippedDrawableUnavailable
-                        return
-                    }
-                    // Retarget the colour attachment from the classic post-pass texture (bound during
-                    // prep) to the graph-owned transient, keeping the same MSAA resolve/store policy.
-                    if useMSAA {
-                        rpd.colorAttachments[0].storeAction = .multisampleResolve
-                        rpd.colorAttachments[0].resolveTexture = graphSceneColor
-                    } else {
-                        rpd.colorAttachments[0].texture = graphSceneColor
-                        rpd.colorAttachments[0].resolveTexture = nil
-                        rpd.colorAttachments[0].storeAction = .store
-                    }
-                }
-                guard let enc = cmd.makeRenderCommandEncoder(descriptor: rpd) else {
-                    pipelineFailure = .skippedDrawableUnavailable
-                    return
-                }
-                forwardPass.drawSkyIfNeeded(
-                    sceneEnvironment: submission.environment,
-                    environment: forwardEnvironment,
-                    frameUniforms: frameU,
-                    viewProjection: viewProjectionMatrix,
-                    cameraPosition: cameraPosition,
-                    encoder: enc
-                )
-                // frameU is an IUO captured var (assigned by the shadows node); take a local for the
-                // inout call, then write it back so the transparent node sees this pass's mutations.
-                var forwardFrameU = frameU!
-                forwardPass.encodeForwardPass(
-                    snapshot: rasterFrameSnapshot,
-                    frameUniforms: &forwardFrameU,
-                    pipeline: forwardPipeline,
-                    transparentPipeline: forwardPass.transparentPipelineForRenderPass(useMSAA: useMSAA),
-                    viewportSize: drawableSize,
-                    drawsViewportGrid: true,
-                    environment: forwardEnvironment,
-                    shadows: forwardShadows,
-                    options: forwardOptions,
-                    encoder: enc,
-                    stats: &frameStats,
-                    layerMode: usesRefractionSplit ? .opaqueOnly : .all,
-                    precomputedTileBindings: graphLightTiles,
-                    hiZCulledObjectIDs: hiZCulledObjectIDs,
-                    sampleCount: useMSAA ? sampleCount : 1
-                )
-                frameU = forwardFrameU
-                particlePass.encode(
-                    batches: rasterFrameSnapshot.particleBatches,
-                    frameUniforms: forwardFrameU,
-                    cameraRight: rasterFrameSnapshot.camera.right,
-                    cameraUp: rasterFrameSnapshot.camera.up,
-                    colorFormat: configuration.colorPixelFormat,
-                    depthFormat: .depth32Float,
-                    sampleCount: useMSAA ? sampleCount : 1,
-                    resourceCache: resourceCache,
-                    stats: &frameStats,
-                    encoder: enc
-                )
-                enc.endEncoding()
-            }
-
-            // Hi-Z: build the max-depth pyramid from the opaque scene depth after the forward pass and
-            // before post/chrome. The logical `hizPyramid`
-            // resource carries ordering intent. Under MSAA this uses the renderer-owned
-            // shader-readable depth target above, preserving all samples for a conservative max resolve.
-            if runsHiZPyramid, let hizDepth = hiZDepthSource {
-                // Imported (not transient): the pyramid is a pass-owned persistent target, and importing
-                // it marks hizBuild as a graph output so the compiler never culls it as a dead pass when
-                // the pyramid is built without classification.
-                let hizPyramidResource = graph.importResource("hizPyramid")
-                graph.addPass("hizBuild", reads: [forwardDepthResource], writes: [hizPyramidResource]) { [self] in
-                    guard pipelineFailure == nil else { return }
-                    hiZPyramidPass.build(source: hizDepth, commandBuffer: cmd)
-                    frameStats.hizPyramidWidth = hiZPyramidPass.width
-                    frameStats.hizPyramidHeight = hiZPyramidPass.height
-                    frameStats.hizPyramidMipCount = hiZPyramidPass.mipCount
-                }
-
-                if runsHiZVisibility {
-                    // Classify each frustum-visible render item against the pyramid (visible /
-                    // occluded / unknown) on the GPU. Ordered after hizBuild (reads the pyramid);
-                    // imported output so the compiler keeps it. This only runs when culling consumes
-                    // previous-frame visibility; standalone pyramid builds stay cheap otherwise.
-                    let hizVisibilityResource = graph.importResource("hizVisibility")
-                    graph.addPass("hizVisibility", reads: [hizPyramidResource], writes: [hizVisibilityResource]) { [self] in
-                        guard pipelineFailure == nil, let pyramid = hiZPyramidPass.pyramidTexture else { return }
-                        let projector = ScreenSpaceProjector(
-                            viewProjectionMatrix: viewProjectionMatrix,
-                            width: hiZPyramidPass.width, height: hiZPyramidPass.height)
-                        MetalHiZVisibilityPass.fillCandidates(
-                            snapshot: rasterFrameSnapshot, projector: projector,
-                            width: hiZPyramidPass.width, height: hiZPyramidPass.height,
-                            into: &hiZVisibilityCandidates)
-                        hiZVisibilityPass.classify(
-                            candidates: hiZVisibilityCandidates, pyramid: pyramid,
-                            mip0Width: hiZPyramidPass.width, mip0Height: hiZPyramidPass.height,
-                            mipCount: hiZPyramidPass.mipCount, frameSlot: frameSlot, commandBuffer: cmd)
-                        if hiZCandidateCountsBySlot.indices.contains(frameSlot) {
-                            hiZCandidateCountsBySlot[frameSlot] = hiZVisibilityCandidates.count
-                            hiZCullingSignaturesBySlot[frameSlot] = hiZCullingSignature
-                        }
-                        frameStats.hizVisibleCount = Int(hiZVisibilityPass.lastCounts.visible)
-                        frameStats.hizOccludedCount = Int(hiZVisibilityPass.lastCounts.occluded)
-                        frameStats.hizUnknownCount = Int(hiZVisibilityPass.lastCounts.unknown)
-                    }
-                }
-            }
-
-            if usesRefractionSplit,
-               let sceneColorResource,
-               let refractionResource {
-                let transparentWrites = [sceneColorResource, refractionResource]
-                    + [oitAccumulationResource, oitRevealageResource].compactMap { $0 }
-                graph.addPass("transparent", reads: [sceneColorResource], writes: transparentWrites) { [self] in
-                    guard pipelineFailure == nil else { return }
-                    guard let graphSceneColor,
-                    let graphRefraction,
-                    rasterPostProcessPass.copySceneColorToRefractionSource(
-                        sceneColorTexture: graphSceneColor,
-                        refractionSourceTexture: graphRefraction,
-                        commandBuffer: cmd
-                    ),
-                    let singleSamplePipeline = forwardPass.singleSamplePipeline,
-                    let postForwardDepth,
-                    let transparentPipeline = usesWeightedOIT
-                        ? forwardPass.transparentWeightedOITPipelineForRenderPass()
-                        : forwardPass.transparentPipelineForRenderPass(useMSAA: false) else {
-                        pipelineFailure = .skippedDrawableUnavailable
-                        return
-                    }
-
-                    let transparentDescriptor: MTLRenderPassDescriptor
-                    if usesWeightedOIT, let graphOITTargets {
-                        transparentDescriptor = rasterPostProcessPass.makeWeightedOITRenderPassDescriptor(
-                            targets: graphOITTargets,
-                            depthTexture: postForwardDepth
-                        )
-                    } else {
-                        transparentDescriptor = makeDrawableLoadRenderPassDescriptor(
-                            drawableTexture: graphSceneColor,
-                            depthTexture: postForwardDepth
-                        )
-                    }
-                    guard let transparentEncoder = cmd.makeRenderCommandEncoder(descriptor: transparentDescriptor) else {
-                        pipelineFailure = .skippedDrawableUnavailable
-                        return
-                    }
-
-                    var transparentFrameU = frameU!
-                    forwardPass.encodeForwardPass(
-                        snapshot: rasterFrameSnapshot,
-                        frameUniforms: &transparentFrameU,
-                        pipeline: usesWeightedOIT ? transparentPipeline : singleSamplePipeline,
-                        transparentPipeline: transparentPipeline,
-                        viewportSize: drawableSize,
-                        drawsViewportGrid: false,
-                        environment: forwardEnvironment,
-                        shadows: forwardShadows,
-                        options: forwardOptions,
-                        encoder: transparentEncoder,
-                        stats: &frameStats,
-                        layerMode: .transparentOnly,
-                        refractionTexture: graphRefraction,
-                        precomputedTileBindings: graphLightTiles,
-                        sampleCount: 1,
-                        usesWeightedOIT: usesWeightedOIT
-                    )
-                    frameU = transparentFrameU
-                    transparentEncoder.endEncoding()
-                }
-            }
-
-            if let sceneColorResource {
-                let rasterPostDepthTexture = postForwardDepth?.usage.contains(.shaderRead) == true
-                    ? postForwardDepth
-                    : nil
-                if screenSpaceReflection.isEnabled {
-                    // Reflect the resolved opaque scene color before post/bloom. RMW of the scene-color
-                    // resource orders this after the forward/transparent writers and before the post read.
-                    graph.addPass("ssr", reads: [sceneColorResource], writes: [sceneColorResource]) { [self] in
-                        guard pipelineFailure == nil, let graphSceneColor else { return }
-                        var ssrFrameUniforms = frameU!
-                        encodeScreenSpaceReflections(
-                            snapshot: rasterFrameSnapshot,
-                            frameUniforms: &ssrFrameUniforms,
-                            colorTexture: graphSceneColor,
-                            width: graphWidth,
-                            height: graphHeight,
-                            viewProjection: viewProjectionMatrix,
-                            cameraPosition: cameraPosition,
-                            environment: forwardEnvironment,
-                            shadows: forwardShadows,
-                            options: forwardOptions,
-                            commandBuffer: cmd,
-                            stats: &frameStats)
-                    }
-                }
-
-                let postReads = [sceneColorResource]
-                    + [oitAccumulationResource, oitRevealageResource].compactMap { $0 }
-                graph.addPass("post", reads: postReads, writes: [drawableResource, worldColorCompleteResource]) { [self] in
-                    guard pipelineFailure == nil else { return }
-                    guard let graphSceneColor else {
-                        pipelineFailure = .skippedDrawableUnavailable
-                        return
-                    }
-                    if !rasterPostProcessPass.render(
-                        sceneColorTexture: graphSceneColor,
-                        drawableTexture: drawable.texture,
-                        weightedOITTargets: usesWeightedOIT ? graphOITTargets : nil,
-                        depthTexture: rasterPostDepthTexture,
-                        postUniforms: GPURasterPostUniforms(
-                            tintAndSaturation: rasterFrameSnapshot.settings.colorGrading.gpuTintAndSaturation,
-                            gradeParams: rasterFrameSnapshot.settings.colorGrading.gpuParams,
-                            aoParams: rasterFrameSnapshot.settings.ambientOcclusion.gpuParams,
-                            bloomParams: rasterFrameSnapshot.settings.bloom.gpuParams,
-                            bloomOptions: rasterFrameSnapshot.settings.bloom.gpuOptions
-                        ),
-                        commandBuffer: cmd
-                    ) {
-                        pipelineFailure = .skippedDrawableUnavailable
-                    }
-                }
-            }
-
-            if drawsForegroundLayer, let foregroundCompleteResource {
-                graph.addPass("foreground", reads: [worldColorCompleteResource], writes: [drawableResource, foregroundCompleteResource]) { [self] in
-                    guard pipelineFailure == nil else { return }
-                    guard encodeForegroundLayer(
-                        snapshot: rasterFrameSnapshot,
-                        frameUniforms: frameU,
-                        drawableTexture: drawable.texture,
-                        drawableSize: drawableSize,
-                        environment: forwardEnvironment,
-                        shadows: forwardShadows,
-                        options: forwardOptions,
-                        precomputedTileBindings: graphLightTiles,
-                        commandBuffer: cmd,
-                        stats: &frameStats
-                    ) else {
-                        pipelineFailure = .skippedDrawableUnavailable
-                        return
-                    }
-                }
-            }
-
-            let chromeInputResource = foregroundCompleteResource ?? worldColorCompleteResource
-            graph.addPass("editorChrome", reads: [chromeInputResource], writes: [drawableResource]) { [self] in
-                guard pipelineFailure == nil else { return }
-                encodeEditorChrome(
-                    snapshot: rasterFrameSnapshot,
-                    frameUniforms: frameU,
-                    viewProjectionMatrix: viewProjectionMatrix,
-                    drawableTexture: drawable.texture,
-                    depthTexture: postForwardDepth,
-                    drawableSize: drawableSize,
-                    frameSlot: frameSlot,
-                    commandBuffer: cmd,
-                    stats: &frameStats
-                )
-            }
-
-            // Compile first so the transient pool can realise the planned slots, then bind the
-            // graph-owned intermediate textures before executing the pass closures.
-            do {
-                let plan = try graph.compile()
-                let slotTextures = graphTransientPool.textures(for: plan.slotDescriptors)
-                if !plan.slotDescriptors.isEmpty && slotTextures == nil {
-                    frameStats.frameStatus = .skippedDrawableUnavailable
-                    cmd.commit()
-                    return
-                }
-                func resolve(_ handle: RenderGraph.ResourceHandle?) -> MTLTexture? {
-                    guard let handle,
-                          let slot = plan.transientSlots[handle],
-                          let slotTextures,
-                          slot < slotTextures.count else { return nil }
-                    return slotTextures[slot]
-                }
-                graphSceneColor = resolve(sceneColorResource)
-                graphRefraction = resolve(refractionResource)
-                if let accumulation = resolve(oitAccumulationResource),
-                   let revealage = resolve(oitRevealageResource) {
-                    graphOITTargets = MetalRasterPostProcessPass.WeightedOITTargets(
-                        accumulationTexture: accumulation,
-                        revealageTexture: revealage
-                    )
-                }
-                func finishGraphFrame() {
-                    if let pipelineFailure {
-                        frameStats.frameStatus = pipelineFailure
-                        cmd.commit()
-                        return
-                    }
-
-                    resourceCache.pruneMeshBufferCache(retaining: submission.activeMeshIDs)
-                    resourceCache.pruneTextureResourceCache(retaining: submission.activeTextureReferences, stats: &frameStats)
-                    selectionWirePass.pruneBufferCache(retaining: submission.activeMeshIDs)
-
-                    frameStats.usedRenderGraph = true
-                    frameStats.didRenderFrame = true
-                    frameStats.frameStatus = .rendered
-                    cmd.present(drawable)
-                    cmd.commit()
-                }
-
-                if usesAsyncWorkerSubmission {
-                    let didSchedule = renderWorker.submitFrameIfIdle(
-                        for: framePlan,
-                        {
-                            self.resourceCache.uploadBuffers(for: meshUploadRequests, stats: &frameStats)
-                            graph.execute(plan)
-                        },
-                        completion: { [self] in
-                            finishGraphFrame()
-                            self.finalizeFrameStats(
-                                &frameStats,
-                                previousStats: previousStats,
-                                frameStart: frameStart
-                            )
-                            completion()
-                        }
-                    )
-                    guard didSchedule else {
-                        frameStats.frameStatus = .skippedRendererNotReady
-                        cmd.commit()
-                        return
-                    }
-                    finishesAsynchronously = true
-                    return
-                }
-
-                renderWorker.encodeFrame(for: framePlan) {
-                    self.resourceCache.uploadBuffers(for: meshUploadRequests, stats: &frameStats)
-                    graph.execute(plan)
-                }
-                finishGraphFrame()
-                return
-            } catch {
-                pipelineFailure = .skippedDrawableUnavailable
-            }
-
-            if let pipelineFailure {
-                frameStats.frameStatus = pipelineFailure
-                cmd.commit()
-            }
-            return
+        let graph = RenderGraph()
+        let drawableResource = graph.importResource("drawable")
+        let graphWidth = rasterFrameSnapshot.target.width
+        let graphHeight = rasterFrameSnapshot.target.height
+        let drawsForegroundLayer = hasForegroundLayerItems(in: rasterFrameSnapshot)
+        func transientDescriptor(_ format: MTLPixelFormat, _ usage: MTLTextureUsage) -> RenderGraph.RenderGraphTextureDescriptor {
+            RenderGraph.RenderGraphTextureDescriptor(
+                width: graphWidth,
+                height: graphHeight,
+                format: format.rawValue,
+                usage: usage.rawValue
+            )
         }
+        // Declare the colour pipeline's intermediate targets as graph transients (realised from the
+        // pool after compile). Refraction is a shader-read copy of the scene colour; the weighted-OIT
+        // accumulation/revealage targets are written by the transparent pass and read by post.
+        let sceneColorResource: RenderGraph.ResourceHandle? = sceneColorActive
+            ? graph.declareTransient("sceneColor", descriptor: transientDescriptor(configuration.colorPixelFormat, [.renderTarget, .shaderRead]))
+            : nil
+        let refractionResource: RenderGraph.ResourceHandle? = usesRefractionSplit
+            ? graph.declareTransient("refractionSource", descriptor: transientDescriptor(configuration.colorPixelFormat, [.shaderRead]))
+            : nil
+        let oitAccumulationResource: RenderGraph.ResourceHandle? = usesWeightedOIT
+            ? graph.declareTransient("oitAccumulation", descriptor: transientDescriptor(.rgba16Float, [.renderTarget, .shaderRead]))
+            : nil
+        let oitRevealageResource: RenderGraph.ResourceHandle? = usesWeightedOIT
+            ? graph.declareTransient("oitRevealage", descriptor: transientDescriptor(.r8Unorm, [.renderTarget, .shaderRead]))
+            : nil
+        let forwardTarget = sceneColorResource ?? drawableResource
+        // Abstract dependency marker: the shadows node "writes" the shadow maps, the forward node
+        // "reads" them, so the graph orders shadows first. (Shadow maps are persistent pass-owned
+        // caches, not pooled transients, so this resource carries no descriptor.)
+        let shadowMapsResource = graph.declareTransient("shadowMaps")
+        // Abstract dependency marker for the forward depth attachment. The depth texture itself is
+        // persistent/renderer-owned (or MTKView-owned), but Hi-Z must be ordered immediately after the
+        // forward pass instead of depending on the colour target, which transparent/post/chrome also
+        // mutate later in the graph.
+        let forwardDepthResource = graph.declareTransient("forwardDepth")
+        let worldColorCompleteResource = graph.declareTransient("worldColorComplete")
+        let foregroundCompleteResource = drawsForegroundLayer
+            ? graph.declareTransient("foregroundComplete")
+            : nil
 
-        // Classic path: spot-light perspective shadows must be resolved before the frame uniforms are
-        // built (each spot's view-projection is uploaded in FrameUniforms.spotShadowViewProj).
-        var classicFailure: RendererFrameStatus?
-        func encodeClassicFrame() {
+        // Frame uniforms depend on shadow output (spot view-projections), so the shadows node
+        // builds the bindings + uniforms after rendering shadows. Declared uninitialised here only
+        // so the colour nodes can capture them; the shadows node — which the graph orders first —
+        // assigns them before any colour node runs, so there is no throwaway pre-computation.
+        var forwardEnvironment: MetalForwardRenderPass.EnvironmentBindings! = nil
+        var forwardShadows: MetalForwardRenderPass.ShadowBindings! = nil
+        var forwardOptions: MetalForwardRenderPass.RenderOptions! = nil
+        var frameU: GPUFrameUniforms! = nil
+
+        graph.addPass("shadows", writes: [shadowMapsResource]) { [self] in
+            guard pipelineFailure == nil else { return }
             encodeShadows(
                 snapshot: rasterFrameSnapshot,
                 shadowFrame: shadowFrame,
@@ -1663,27 +1237,51 @@ public final class MetalRenderer: @MainActor Renderer {
                 commandBuffer: cmd,
                 stats: &frameStats
             )
-            let forwardEnvironment = forwardEnvironmentBindings()
-            let forwardShadows = forwardShadowBindings(for: shadowStage)
-            let forwardOptions = forwardRenderOptions(from: rasterFrameSnapshot.settings)
-            var frameU = forwardPass.makeFrameUniforms(
-                snapshot: rasterFrameSnapshot,
-                viewProjection: vp,
-                cameraPosition: cameraPosition,
+            forwardEnvironment = forwardEnvironmentBindings()
+            forwardShadows = forwardShadowBindings(for: shadowStage)
+            forwardOptions = forwardRenderOptions(from: rasterFrameSnapshot.settings)
+            frameU = forwardPass.makeFrameUniforms(
+                snapshot: rasterFrameSnapshot, viewProjection: vp, cameraPosition: cameraPosition,
                 time: rasterFrameSnapshot.time,
-                shadowFrame: shadowFrame,
-                environment: forwardEnvironment,
-                shadows: forwardShadows,
-                options: forwardOptions
+                shadowFrame: shadowFrame, environment: forwardEnvironment, shadows: forwardShadows, options: forwardOptions
             )
+        }
 
+        let forwardWrites = [forwardTarget, forwardDepthResource]
+            + (sceneColorResource == nil ? [worldColorCompleteResource] : [])
+        graph.addPass("forward", reads: [shadowMapsResource], writes: forwardWrites) { [self] in
+            guard pipelineFailure == nil else { return }
+            // GPU light tiling (opt-in): build the per-tile light lists via a compute pass on cmd
+            // before the forward render encoder; the transparent node reuses the same bindings.
+            if useGPULightTiling, graphLightTiles == nil {
+                graphLightTiles = forwardPass.computeForwardLightTilesGPU(
+                    snapshot: rasterFrameSnapshot,
+                    viewProjection: vp,
+                    viewportSize: drawableSize,
+                    commandBuffer: cmd
+                )
+                frameStats.usedGPULightTiling = graphLightTiles != nil
+            }
+            if sceneColorActive {
+                guard let graphSceneColor else {
+                    pipelineFailure = .skippedDrawableUnavailable
+                    return
+                }
+                // Retarget the colour attachment from the classic post-pass texture (bound during
+                // prep) to the graph-owned transient, keeping the same MSAA resolve/store policy.
+                if useMSAA {
+                    rpd.colorAttachments[0].storeAction = .multisampleResolve
+                    rpd.colorAttachments[0].resolveTexture = graphSceneColor
+                } else {
+                    rpd.colorAttachments[0].texture = graphSceneColor
+                    rpd.colorAttachments[0].resolveTexture = nil
+                    rpd.colorAttachments[0].storeAction = .store
+                }
+            }
             guard let enc = cmd.makeRenderCommandEncoder(descriptor: rpd) else {
-                classicFailure = .skippedDrawableUnavailable
+                pipelineFailure = .skippedDrawableUnavailable
                 return
             }
-
-            // The procedural sky fills the background before geometry (depth writes off), so the
-            // scene draws over it where it exists and the sky shows through everywhere else.
             forwardPass.drawSkyIfNeeded(
                 sceneEnvironment: submission.environment,
                 environment: forwardEnvironment,
@@ -1692,10 +1290,12 @@ public final class MetalRenderer: @MainActor Renderer {
                 cameraPosition: cameraPosition,
                 encoder: enc
             )
-
+            // frameU is an IUO captured var (assigned by the shadows node); take a local for the
+            // inout call, then write it back so the transparent node sees this pass's mutations.
+            var forwardFrameU = frameU!
             forwardPass.encodeForwardPass(
                 snapshot: rasterFrameSnapshot,
-                frameUniforms: &frameU,
+                frameUniforms: &forwardFrameU,
                 pipeline: forwardPipeline,
                 transparentPipeline: forwardPass.transparentPipelineForRenderPass(useMSAA: useMSAA),
                 viewportSize: drawableSize,
@@ -1706,11 +1306,14 @@ public final class MetalRenderer: @MainActor Renderer {
                 encoder: enc,
                 stats: &frameStats,
                 layerMode: usesRefractionSplit ? .opaqueOnly : .all,
+                precomputedTileBindings: graphLightTiles,
+                hiZCulledObjectIDs: hiZCulledObjectIDs,
                 sampleCount: useMSAA ? sampleCount : 1
             )
+            frameU = forwardFrameU
             particlePass.encode(
                 batches: rasterFrameSnapshot.particleBatches,
-                frameUniforms: frameU,
+                frameUniforms: forwardFrameU,
                 cameraRight: rasterFrameSnapshot.camera.right,
                 cameraUp: rasterFrameSnapshot.camera.up,
                 colorFormat: configuration.colorPixelFormat,
@@ -1721,13 +1324,67 @@ public final class MetalRenderer: @MainActor Renderer {
                 encoder: enc
             )
             enc.endEncoding()
+        }
 
-            if usesRefractionSplit,
-               let rasterSceneColorTexture,
-               let refractionSourceTexture {
-                guard rasterPostProcessPass.copySceneColorToRefractionSource(
-                    sceneColorTexture: rasterSceneColorTexture,
-                    refractionSourceTexture: refractionSourceTexture,
+        // Hi-Z: build the max-depth pyramid from the opaque scene depth after the forward pass and
+        // before post/chrome. The logical `hizPyramid`
+        // resource carries ordering intent. Under MSAA this uses the renderer-owned
+        // shader-readable depth target above, preserving all samples for a conservative max resolve.
+        if runsHiZPyramid, let hizDepth = hiZDepthSource {
+            // Imported (not transient): the pyramid is a pass-owned persistent target, and importing
+            // it marks hizBuild as a graph output so the compiler never culls it as a dead pass when
+            // the pyramid is built without classification.
+            let hizPyramidResource = graph.importResource("hizPyramid")
+            graph.addPass("hizBuild", reads: [forwardDepthResource], writes: [hizPyramidResource]) { [self] in
+                guard pipelineFailure == nil else { return }
+                hiZPyramidPass.build(source: hizDepth, commandBuffer: cmd)
+                frameStats.hizPyramidWidth = hiZPyramidPass.width
+                frameStats.hizPyramidHeight = hiZPyramidPass.height
+                frameStats.hizPyramidMipCount = hiZPyramidPass.mipCount
+            }
+
+            if runsHiZVisibility {
+                // Classify each frustum-visible render item against the pyramid (visible /
+                // occluded / unknown) on the GPU. Ordered after hizBuild (reads the pyramid);
+                // imported output so the compiler keeps it. This only runs when culling consumes
+                // previous-frame visibility; standalone pyramid builds stay cheap otherwise.
+                let hizVisibilityResource = graph.importResource("hizVisibility")
+                graph.addPass("hizVisibility", reads: [hizPyramidResource], writes: [hizVisibilityResource]) { [self] in
+                    guard pipelineFailure == nil, let pyramid = hiZPyramidPass.pyramidTexture else { return }
+                    let projector = ScreenSpaceProjector(
+                        viewProjectionMatrix: viewProjectionMatrix,
+                        width: hiZPyramidPass.width, height: hiZPyramidPass.height)
+                    MetalHiZVisibilityPass.fillCandidates(
+                        snapshot: rasterFrameSnapshot, projector: projector,
+                        width: hiZPyramidPass.width, height: hiZPyramidPass.height,
+                        into: &hiZVisibilityCandidates)
+                    hiZVisibilityPass.classify(
+                        candidates: hiZVisibilityCandidates, pyramid: pyramid,
+                        mip0Width: hiZPyramidPass.width, mip0Height: hiZPyramidPass.height,
+                        mipCount: hiZPyramidPass.mipCount, frameSlot: frameSlot, commandBuffer: cmd)
+                    if hiZCandidateCountsBySlot.indices.contains(frameSlot) {
+                        hiZCandidateCountsBySlot[frameSlot] = hiZVisibilityCandidates.count
+                        hiZCullingSignaturesBySlot[frameSlot] = hiZCullingSignature
+                    }
+                    frameStats.hizVisibleCount = Int(hiZVisibilityPass.lastCounts.visible)
+                    frameStats.hizOccludedCount = Int(hiZVisibilityPass.lastCounts.occluded)
+                    frameStats.hizUnknownCount = Int(hiZVisibilityPass.lastCounts.unknown)
+                }
+            }
+        }
+
+        if usesRefractionSplit,
+           let sceneColorResource,
+           let refractionResource {
+            let transparentWrites = [sceneColorResource, refractionResource]
+                + [oitAccumulationResource, oitRevealageResource].compactMap { $0 }
+            graph.addPass("transparent", reads: [sceneColorResource], writes: transparentWrites) { [self] in
+                guard pipelineFailure == nil else { return }
+                guard let graphSceneColor,
+                let graphRefraction,
+                rasterPostProcessPass.copySceneColorToRefractionSource(
+                    sceneColorTexture: graphSceneColor,
+                    refractionSourceTexture: graphRefraction,
                     commandBuffer: cmd
                 ),
                 let singleSamplePipeline = forwardPass.singleSamplePipeline,
@@ -1735,30 +1392,31 @@ public final class MetalRenderer: @MainActor Renderer {
                 let transparentPipeline = usesWeightedOIT
                     ? forwardPass.transparentWeightedOITPipelineForRenderPass()
                     : forwardPass.transparentPipelineForRenderPass(useMSAA: false) else {
-                    classicFailure = .skippedDrawableUnavailable
+                    pipelineFailure = .skippedDrawableUnavailable
                     return
                 }
 
                 let transparentDescriptor: MTLRenderPassDescriptor
-                if usesWeightedOIT, let weightedOITTargets {
+                if usesWeightedOIT, let graphOITTargets {
                     transparentDescriptor = rasterPostProcessPass.makeWeightedOITRenderPassDescriptor(
-                        targets: weightedOITTargets,
+                        targets: graphOITTargets,
                         depthTexture: postForwardDepth
                     )
                 } else {
                     transparentDescriptor = makeDrawableLoadRenderPassDescriptor(
-                        drawableTexture: rasterSceneColorTexture,
+                        drawableTexture: graphSceneColor,
                         depthTexture: postForwardDepth
                     )
                 }
                 guard let transparentEncoder = cmd.makeRenderCommandEncoder(descriptor: transparentDescriptor) else {
-                    classicFailure = .skippedDrawableUnavailable
+                    pipelineFailure = .skippedDrawableUnavailable
                     return
                 }
 
+                var transparentFrameU = frameU!
                 forwardPass.encodeForwardPass(
                     snapshot: rasterFrameSnapshot,
-                    frameUniforms: &frameU,
+                    frameUniforms: &transparentFrameU,
                     pipeline: usesWeightedOIT ? transparentPipeline : singleSamplePipeline,
                     transparentPipeline: transparentPipeline,
                     viewportSize: drawableSize,
@@ -1769,68 +1427,93 @@ public final class MetalRenderer: @MainActor Renderer {
                     encoder: transparentEncoder,
                     stats: &frameStats,
                     layerMode: .transparentOnly,
-                    refractionTexture: refractionSourceTexture,
+                    refractionTexture: graphRefraction,
+                    precomputedTileBindings: graphLightTiles,
                     sampleCount: 1,
                     usesWeightedOIT: usesWeightedOIT
                 )
+                frameU = transparentFrameU
                 transparentEncoder.endEncoding()
             }
+        }
 
-            if screenSpaceReflection.isEnabled, let rasterSceneColorTexture {
-                // Reflect into the resolved scene color before post/bloom.
-                encodeScreenSpaceReflections(
-                    snapshot: rasterFrameSnapshot,
-                    frameUniforms: &frameU,
-                    colorTexture: rasterSceneColorTexture,
-                    width: rasterSceneColorTexture.width,
-                    height: rasterSceneColorTexture.height,
-                    viewProjection: viewProjectionMatrix,
-                    cameraPosition: cameraPosition,
-                    environment: forwardEnvironment,
-                    shadows: forwardShadows,
-                    options: forwardOptions,
-                    commandBuffer: cmd,
-                    stats: &frameStats)
-            }
-
+        if let sceneColorResource {
             let rasterPostDepthTexture = postForwardDepth?.usage.contains(.shaderRead) == true
                 ? postForwardDepth
                 : nil
-            if let rasterSceneColorTexture,
-               !rasterPostProcessPass.render(
-                sceneColorTexture: rasterSceneColorTexture,
-                drawableTexture: drawable.texture,
-                weightedOITTargets: usesWeightedOIT ? weightedOITTargets : nil,
-                depthTexture: rasterPostDepthTexture,
-                postUniforms: GPURasterPostUniforms(
-                    tintAndSaturation: rasterFrameSnapshot.settings.colorGrading.gpuTintAndSaturation,
-                    gradeParams: rasterFrameSnapshot.settings.colorGrading.gpuParams,
-                    aoParams: rasterFrameSnapshot.settings.ambientOcclusion.gpuParams,
-                    bloomParams: rasterFrameSnapshot.settings.bloom.gpuParams,
-                    bloomOptions: rasterFrameSnapshot.settings.bloom.gpuOptions
-                ),
-                commandBuffer: cmd
-               ) {
-                classicFailure = .skippedDrawableUnavailable
-                return
+            if screenSpaceReflection.isEnabled {
+                // Reflect the resolved opaque scene color before post/bloom. RMW of the scene-color
+                // resource orders this after the forward/transparent writers and before the post read.
+                graph.addPass("ssr", reads: [sceneColorResource], writes: [sceneColorResource]) { [self] in
+                    guard pipelineFailure == nil, let graphSceneColor else { return }
+                    var ssrFrameUniforms = frameU!
+                    encodeScreenSpaceReflections(
+                        snapshot: rasterFrameSnapshot,
+                        frameUniforms: &ssrFrameUniforms,
+                        colorTexture: graphSceneColor,
+                        width: graphWidth,
+                        height: graphHeight,
+                        viewProjection: viewProjectionMatrix,
+                        cameraPosition: cameraPosition,
+                        environment: forwardEnvironment,
+                        shadows: forwardShadows,
+                        options: forwardOptions,
+                        commandBuffer: cmd,
+                        stats: &frameStats)
+                }
             }
 
-            guard encodeForegroundLayer(
-                snapshot: rasterFrameSnapshot,
-                frameUniforms: frameU,
-                drawableTexture: drawable.texture,
-                drawableSize: drawableSize,
-                environment: forwardEnvironment,
-                shadows: forwardShadows,
-                options: forwardOptions,
-                precomputedTileBindings: nil,
-                commandBuffer: cmd,
-                stats: &frameStats
-            ) else {
-                classicFailure = .skippedDrawableUnavailable
-                return
+            let postReads = [sceneColorResource]
+                + [oitAccumulationResource, oitRevealageResource].compactMap { $0 }
+            graph.addPass("post", reads: postReads, writes: [drawableResource, worldColorCompleteResource]) { [self] in
+                guard pipelineFailure == nil else { return }
+                guard let graphSceneColor else {
+                    pipelineFailure = .skippedDrawableUnavailable
+                    return
+                }
+                if !rasterPostProcessPass.render(
+                    sceneColorTexture: graphSceneColor,
+                    drawableTexture: drawable.texture,
+                    weightedOITTargets: usesWeightedOIT ? graphOITTargets : nil,
+                    depthTexture: rasterPostDepthTexture,
+                    postUniforms: GPURasterPostUniforms(
+                        tintAndSaturation: rasterFrameSnapshot.settings.colorGrading.gpuTintAndSaturation,
+                        gradeParams: rasterFrameSnapshot.settings.colorGrading.gpuParams,
+                        aoParams: rasterFrameSnapshot.settings.ambientOcclusion.gpuParams,
+                        bloomParams: rasterFrameSnapshot.settings.bloom.gpuParams,
+                        bloomOptions: rasterFrameSnapshot.settings.bloom.gpuOptions
+                    ),
+                    commandBuffer: cmd
+                ) {
+                    pipelineFailure = .skippedDrawableUnavailable
+                }
             }
+        }
 
+        if drawsForegroundLayer, let foregroundCompleteResource {
+            graph.addPass("foreground", reads: [worldColorCompleteResource], writes: [drawableResource, foregroundCompleteResource]) { [self] in
+                guard pipelineFailure == nil else { return }
+                guard encodeForegroundLayer(
+                    snapshot: rasterFrameSnapshot,
+                    frameUniforms: frameU,
+                    drawableTexture: drawable.texture,
+                    drawableSize: drawableSize,
+                    environment: forwardEnvironment,
+                    shadows: forwardShadows,
+                    options: forwardOptions,
+                    precomputedTileBindings: graphLightTiles,
+                    commandBuffer: cmd,
+                    stats: &frameStats
+                ) else {
+                    pipelineFailure = .skippedDrawableUnavailable
+                    return
+                }
+            }
+        }
+
+        let chromeInputResource = foregroundCompleteResource ?? worldColorCompleteResource
+        graph.addPass("editorChrome", reads: [chromeInputResource], writes: [drawableResource]) { [self] in
+            guard pipelineFailure == nil else { return }
             encodeEditorChrome(
                 snapshot: rasterFrameSnapshot,
                 frameUniforms: frameU,
@@ -1844,50 +1527,91 @@ public final class MetalRenderer: @MainActor Renderer {
             )
         }
 
-        func finishClassicFrame() {
-            if let classicFailure {
-                frameStats.frameStatus = classicFailure
+        // Compile first so the transient pool can realise the planned slots, then bind the
+        // graph-owned intermediate textures before executing the pass closures.
+        do {
+            let plan = try graph.compile()
+            let slotTextures = graphTransientPool.textures(for: plan.slotDescriptors)
+            if !plan.slotDescriptors.isEmpty && slotTextures == nil {
+                frameStats.frameStatus = .skippedDrawableUnavailable
                 cmd.commit()
                 return
             }
+            func resolve(_ handle: RenderGraph.ResourceHandle?) -> MTLTexture? {
+                guard let handle,
+                      let slot = plan.transientSlots[handle],
+                      let slotTextures,
+                      slot < slotTextures.count else { return nil }
+                return slotTextures[slot]
+            }
+            graphSceneColor = resolve(sceneColorResource)
+            graphRefraction = resolve(refractionResource)
+            if let accumulation = resolve(oitAccumulationResource),
+               let revealage = resolve(oitRevealageResource) {
+                graphOITTargets = MetalRasterPostProcessPass.WeightedOITTargets(
+                    accumulationTexture: accumulation,
+                    revealageTexture: revealage
+                )
+            }
+            func finishGraphFrame() {
+                if let pipelineFailure {
+                    frameStats.frameStatus = pipelineFailure
+                    cmd.commit()
+                    return
+                }
 
-            resourceCache.pruneMeshBufferCache(retaining: submission.activeMeshIDs)
-            resourceCache.pruneTextureResourceCache(retaining: submission.activeTextureReferences, stats: &frameStats)
-            selectionWirePass.pruneBufferCache(retaining: submission.activeMeshIDs)
+                resourceCache.pruneMeshBufferCache(retaining: submission.activeMeshIDs)
+                resourceCache.pruneTextureResourceCache(retaining: submission.activeTextureReferences, stats: &frameStats)
+                selectionWirePass.pruneBufferCache(retaining: submission.activeMeshIDs)
 
-            frameStats.didRenderFrame = true
-            frameStats.frameStatus = .rendered
-            cmd.present(drawable)
+                frameStats.usedRenderGraph = true
+                frameStats.didRenderFrame = true
+                frameStats.frameStatus = .rendered
+                cmd.present(drawable)
+                cmd.commit()
+            }
+
+            if usesAsyncWorkerSubmission {
+                let didSchedule = renderWorker.submitFrameIfIdle(
+                    for: framePlan,
+                    {
+                        self.resourceCache.uploadBuffers(for: meshUploadRequests, stats: &frameStats)
+                        graph.execute(plan)
+                    },
+                    completion: { [self] in
+                        finishGraphFrame()
+                        self.finalizeFrameStats(
+                            &frameStats,
+                            previousStats: previousStats,
+                            frameStart: frameStart
+                        )
+                        completion()
+                    }
+                )
+                guard didSchedule else {
+                    frameStats.frameStatus = .skippedRendererNotReady
+                    cmd.commit()
+                    return
+                }
+                finishesAsynchronously = true
+                return
+            }
+
+            renderWorker.encodeFrame(for: framePlan) {
+                self.resourceCache.uploadBuffers(for: meshUploadRequests, stats: &frameStats)
+                graph.execute(plan)
+            }
+            finishGraphFrame()
+            return
+        } catch {
+            pipelineFailure = .skippedDrawableUnavailable
+        }
+
+        if let pipelineFailure {
+            frameStats.frameStatus = pipelineFailure
             cmd.commit()
         }
-
-        if usesAsyncWorkerSubmission {
-            let didSchedule = renderWorker.submitFrameIfIdle(
-                for: framePlan,
-                {
-                    self.resourceCache.uploadBuffers(for: meshUploadRequests, stats: &frameStats)
-                    encodeClassicFrame()
-                },
-                completion: { [self] in
-                    finishClassicFrame()
-                    self.finalizeFrameStats(&frameStats, previousStats: previousStats, frameStart: frameStart)
-                    completion()
-                }
-            )
-            guard didSchedule else {
-                frameStats.frameStatus = .skippedRendererNotReady
-                cmd.commit()
-                return
-            }
-            finishesAsynchronously = true
-            return
-        }
-
-        renderWorker.encodeFrame(for: framePlan) {
-            self.resourceCache.uploadBuffers(for: meshUploadRequests, stats: &frameStats)
-            encodeClassicFrame()
-        }
-        finishClassicFrame()
+        return
     }
 
     private func makeShadowStagePlan(

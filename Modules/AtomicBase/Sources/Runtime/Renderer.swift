@@ -1268,8 +1268,8 @@ public struct RendererStats: Equatable, Sendable {
     public var frameStatus: RendererFrameStatus
     /// Whether the most recent tick produced and submitted a frame.
     public var didRenderFrame: Bool
-    /// True when this frame's colour pipeline was orchestrated through the experimental render-graph
-    /// backend (`Renderer.useRenderGraph`); false for the classic inline path. Diagnostics only.
+    /// True when this frame's colour pipeline ran through the render graph. Always true now that
+    /// the render graph is the only raster backend; retained for diagnostics/compatibility.
     public var usedRenderGraph = false
     /// True when this frame built its forward per-tile light lists on the GPU
     /// (`Renderer.useGPULightTiling`); false for the CPU path. Diagnostics only.
@@ -1616,10 +1616,6 @@ public protocol Renderer: AnyObject {
     var collectsDetailedStats: Bool { get set }
     /// The latest per-frame diagnostics (see ``RendererStats``).
     var stats: RendererStats { get }
-    /// Experimental A/B toggle: route the realtime raster colour pipeline through the render-graph
-    /// backend instead of the classic inline sequence. A default (off, no-op) is provided, so only
-    /// backends that implement a graph path need to override it.
-    var useRenderGraph: Bool { get set }
     /// Encode live raster frames through an off-main worker when the host uses the completion-based
     /// render entry point. A default (off, no-op) is provided, so synchronous renderers ignore it.
     var usesAsyncRenderWorker: Bool { get set }
@@ -1700,13 +1696,6 @@ public extension Renderer {
     /// Default offscreen image rendering is unsupported.
     func renderImage(scene: Scene, camera: Node, size: CGSize, options: RenderImageOptions) -> RenderedImage? {
         nil
-    }
-
-    /// Default: no graph backend. Backends that implement one (e.g. `MetalRenderer`) override this
-    /// with a stored property.
-    var useRenderGraph: Bool {
-        get { false }
-        set { }
     }
 
     /// Default: no async render worker.

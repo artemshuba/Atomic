@@ -9,20 +9,17 @@ final class MetalRenderWorker: @unchecked Sendable {
     struct FrameInput: Sendable {
         let snapshot: RenderFrameSnapshot
         let frameSlot: Int
-        let usesRenderGraph: Bool
         let buildsHiZPyramid: Bool
         let usesHiZVisibilityCulling: Bool
 
         init(
             snapshot: RenderFrameSnapshot,
             frameSlot: Int,
-            usesRenderGraph: Bool,
             buildsHiZPyramid: Bool,
             usesHiZVisibilityCulling: Bool
         ) {
             self.snapshot = snapshot
             self.frameSlot = max(0, frameSlot)
-            self.usesRenderGraph = usesRenderGraph
             self.buildsHiZPyramid = buildsHiZPyramid
             self.usesHiZVisibilityCulling = usesHiZVisibilityCulling
         }
@@ -55,14 +52,10 @@ final class MetalRenderWorker: @unchecked Sendable {
 
     struct FramePlan: Sendable {
         let frame: FrameRecord
-        let usesRenderGraph: Bool
         let usesMSAA: Bool
         let sceneColorActive: Bool
         let wantsRefractionSplit: Bool
         let wantsWeightedOIT: Bool
-        let allocatesClassicSceneColorTarget: Bool
-        let allocatesClassicRefractionSourceTarget: Bool
-        let allocatesClassicWeightedOITTargets: Bool
         let runsHiZPyramid: Bool
         let runsHiZVisibility: Bool
         let needsHiZDepthSource: Bool
@@ -178,24 +171,18 @@ final class MetalRenderWorker: @unchecked Sendable {
     /// encoding without touching public renderer state.
     func makeFramePlan(for frame: FrameRecord, capabilities: FrameCapabilities) -> FramePlan {
         runOnWorkerQueue { [self] in
-            let usesRenderGraph = frame.input.usesRenderGraph
             let sceneColorActive = capabilities.postProcessReady
             let wantsRefractionSplit = capabilities.postProcessReady && capabilities.hasRasterTransparentMainItems
             let wantsWeightedOIT = wantsRefractionSplit && capabilities.hasWeightedOITPipeline
-            let runsHiZPyramid = (frame.input.buildsHiZPyramid || frame.input.usesHiZVisibilityCulling)
-                && usesRenderGraph
-            let runsHiZVisibility = frame.input.usesHiZVisibilityCulling && usesRenderGraph
+            let runsHiZPyramid = frame.input.buildsHiZPyramid || frame.input.usesHiZVisibilityCulling
+            let runsHiZVisibility = frame.input.usesHiZVisibilityCulling
 
             return FramePlan(
                 frame: frame,
-                usesRenderGraph: usesRenderGraph,
                 usesMSAA: capabilities.usesMSAA,
                 sceneColorActive: sceneColorActive,
                 wantsRefractionSplit: wantsRefractionSplit,
                 wantsWeightedOIT: wantsWeightedOIT,
-                allocatesClassicSceneColorTarget: capabilities.postProcessReady && !usesRenderGraph,
-                allocatesClassicRefractionSourceTarget: capabilities.hasRasterTransparentMainItems && !usesRenderGraph,
-                allocatesClassicWeightedOITTargets: capabilities.hasRasterTransparentMainItems && !usesRenderGraph,
                 runsHiZPyramid: runsHiZPyramid,
                 runsHiZVisibility: runsHiZVisibility,
                 needsHiZDepthSource: runsHiZPyramid,

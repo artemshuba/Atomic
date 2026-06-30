@@ -318,9 +318,9 @@ final class ShaderAlignmentTests: XCTestCase {
             .standardizedFileURL
         let rendererSource = try String(contentsOf: rendererSourceURL, encoding: .utf8)
 
-        XCTAssertTrue(rendererSource.contains("weightedOITTargets(to: drawableSize)"))
+        XCTAssertTrue(rendererSource.contains("graphOITTargets = MetalRasterPostProcessPass.WeightedOITTargets("))
         XCTAssertTrue(rendererSource.contains("makeWeightedOITRenderPassDescriptor"))
-        XCTAssertTrue(rendererSource.contains("weightedOITTargets: usesWeightedOIT ? weightedOITTargets : nil"))
+        XCTAssertTrue(rendererSource.contains("weightedOITTargets: usesWeightedOIT ? graphOITTargets : nil"))
     }
 
     func testRasterPostProcessUsesConservativeBloomBeforeEditorOverlays() throws {
