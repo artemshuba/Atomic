@@ -55,4 +55,27 @@ final class DoublePrecisionMathTests: XCTestCase {
         XCTAssertEqual(a.dot(b), 0, accuracy: 1e-3)
         XCTAssertEqual(Vector3D(3, 4, 0).length, 5, accuracy: 1e-12)
     }
+
+    func testCameraRelativeHelperRebasesAndNarrows() {
+        let world = Matrix4x4D.translation(Vector3D(au + 12, au - 8, au + 3))
+        let cameraWorld = Vector3D(au, au, au)
+        let m = Matrix4x4.cameraRelative(world: world, origin: cameraWorld)
+        XCTAssertEqual(m[3], 12, accuracy: 1e-3)
+        XCTAssertEqual(m[7], -8, accuracy: 1e-3)
+        XCTAssertEqual(m[11], 3, accuracy: 1e-3)
+        XCTAssertEqual(Vector3.cameraRelative(world: Vector3D(au + 1, au + 2, au + 3), origin: cameraWorld),
+                       Vector3(1, 2, 3))
+    }
+
+    func testCameraRelativeHasNoDriftAsOriginMoves() {
+        // The same far world point, with the origin (camera) marching along: the relative position
+        // tracks (world - origin) accurately at every step — no accumulated drift.
+        let world = Vector3D(au + 100, au, au)
+        for step in 0..<6 {
+            let origin = Vector3D(au + Double(step), au, au)
+            let rel = Vector3.cameraRelative(world: world, origin: origin)
+            XCTAssertEqual(rel.x, Float(100 - step), accuracy: 1e-2)
+            XCTAssertEqual(rel.y, 0, accuracy: 1e-2)
+        }
+    }
 }

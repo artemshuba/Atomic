@@ -115,3 +115,22 @@ public extension Matrix4x4D {
         self.init(f.m.map { Double($0) })
     }
 }
+
+public extension Matrix4x4 {
+    /// Builds an origin-relative ("camera-relative" / floating-origin) model matrix: rebases a
+    /// double-precision world transform onto `origin` (typically the camera's world position) and
+    /// narrows to `Float`. The result's translation is small (near `origin`), so it stays accurate in
+    /// `Float` no matter how far `world` is from the absolute origin — the basis for jitter-free
+    /// rendering at large scale. Render with the camera placed at the relative origin.
+    static func cameraRelative(world: Matrix4x4D, origin: Vector3D) -> Matrix4x4 {
+        Matrix4x4(Matrix4x4D.translation(-origin) * world)
+    }
+}
+
+public extension Vector3 {
+    /// The origin-relative position of a double-precision world point, narrowed to `Float`. Use to
+    /// place objects/cameras in a camera-relative frame; accurate while `world` is near `origin`.
+    static func cameraRelative(world: Vector3D, origin: Vector3D) -> Vector3 {
+        Vector3(world - origin)
+    }
+}
