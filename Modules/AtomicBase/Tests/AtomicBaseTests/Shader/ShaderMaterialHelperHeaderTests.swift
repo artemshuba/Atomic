@@ -33,12 +33,12 @@ final class ShaderMaterialHelperHeaderTests: XCTestCase {
                                                    constant ShaderMaterialParameters& params [[buffer(5)]]) {
             float3 sunDir;
             float3 sunRadiance;
-            atomic_primary_sun_light(lights, uint(frame.ambientColorAndLightCount.w), sunDir, sunRadiance);
-            float3 N = atomic_wave_normal(normalize(in.normal), in.uv,
+            atomic_primary_directional_light(lights, uint(frame.ambientColorAndLightCount.w), sunDir, sunRadiance);
+            float3 N = atomic_ripple_normal(normalize(in.normal), in.uv,
                                           params.vector4, params.vector3, frame.cameraPositionAndTime.w);
             float3 V = normalize(frame.cameraPositionAndTime.xyz - in.worldPos);
             float fresnel = atomic_fresnel_schlick(saturate(dot(N, V)), 0.02);
-            float glint = atomic_sun_glint(N, V, sunDir, params.vector1.a);
+            float glint = atomic_specular_glint(N, V, sunDir, params.vector1.a);
             float3 color = params.vector0.rgb * saturate(dot(N, sunDir)) + glint + fresnel;
             return float4(color, 1.0);
         }

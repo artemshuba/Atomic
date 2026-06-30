@@ -26,7 +26,7 @@ final class CloudNoiseHelpersTests: XCTestCase {
             out[i * 3 + 0] = atomic_value_noise(p);
             float f = atomic_fbm(p, 5);
             out[i * 3 + 1] = f;
-            out[i * 3 + 2] = atomic_cloud_coverage(f, coverage, 0.1);
+            out[i * 3 + 2] = atomic_coverage_mask(f, coverage, 0.1);
         }
         """
         let library = try device.makeLibrary(source: source, options: nil)

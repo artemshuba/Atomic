@@ -51,10 +51,10 @@ struct ShaderMaterialParameters {
 
 // --- Reusable shading building blocks (generic; not domain-specific) ---
 
-/// The scene's key directional light (the "sun"). Returns true and sets `dir` (normalized, toward the
+/// The scene's key (first) directional light. Returns true and sets `dir` (normalized, toward the
 /// light) / `radiance` when a directional light is present; otherwise a straight-up fallback. Pass
 /// `count = uint(frame.ambientColorAndLightCount.w)`.
-static inline bool atomic_primary_sun_light(constant SceneLight* lights, uint count,
+static inline bool atomic_primary_directional_light(constant SceneLight* lights, uint count,
                                             thread float3& dir, thread float3& radiance) {
     for (uint i = 0; i < count; ++i) {
         if (lights[i].positionAndType.w == 1.0) {
@@ -76,7 +76,7 @@ static inline float atomic_fresnel_schlick(float NdotV, float F0) {
 }
 
 /// Specular "glint" toward a light: a Blinn-Phong highlight of `power` sharpness. N, V, L normalized.
-static inline float atomic_sun_glint(float3 N, float3 V, float3 L, float power) {
+static inline float atomic_specular_glint(float3 N, float3 V, float3 L, float power) {
     float3 H = normalize(L + V);
     return pow(saturate(dot(N, H)), max(power, 1.0));
 }
@@ -84,7 +84,7 @@ static inline float atomic_sun_glint(float3 N, float3 V, float3 L, float power) 
 /// Two crossing animated waves perturbing `normal` for water-like ripples (also flags, jelly, heat-haze).
 /// `waveParams`: x=slope strength, y=primary frequency, z=secondary frequency.
 /// `animationParams`: x=primary scroll speed, y=secondary scroll speed. `time` in seconds.
-static inline float3 atomic_wave_normal(float3 normal, float2 uv,
+static inline float3 atomic_ripple_normal(float3 normal, float2 uv,
                                         float4 waveParams, float4 animationParams, float time) {
     constexpr float tau = 6.28318530718;
     float strength = max(waveParams.x, 0.0);
@@ -140,10 +140,10 @@ static inline float atomic_fbm(float2 p, int octaves) {
     return value / max(totalAmplitude, 1e-4);
 }
 
-/// Cloud coverage mask in [0,1] from a density field (e.g. `atomic_fbm`): higher `coverage` → more
-/// cloud, `softness` widens the threshold edge. Drive `coverage` from a parameter and light the
-/// resulting shell with `atomic_primary_sun_light` for terminator-consistent cloud lighting.
-static inline float atomic_cloud_coverage(float density, float coverage, float softness) {
+/// Coverage mask in [0,1] from a density field (e.g. `atomic_fbm`): higher `coverage` → more covered
+/// area, `softness` widens the threshold edge. Drive `coverage` from a parameter and light the resulting
+/// surface with `atomic_primary_directional_light` for incidence-consistent lighting (e.g. a cloud shell).
+static inline float atomic_coverage_mask(float density, float coverage, float softness) {
     float threshold = 1.0 - clamp(coverage, 0.0, 1.0);
     float edge = max(softness, 1e-3);
     return smoothstep(threshold, threshold + edge, density);

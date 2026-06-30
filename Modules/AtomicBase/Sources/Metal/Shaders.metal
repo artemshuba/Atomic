@@ -638,10 +638,10 @@ static float3 atmosphere_aerial_perspective(float3 camPos, float3 worldPos,
     return max(rad, float3(0.0));
 }
 
-// Primary directional light = the scene "sun". Shared by aerial perspective and night-side
-// emission gating so they agree on which light defines the terminator. Returns true and sets
-// `dir` (normalized, toward the light) / `radiance` when a directional light is present.
-static bool primary_sun_light(constant SceneLight* lights, uint count,
+// Primary (first) directional light. Shared by aerial perspective and light-gated emission so they
+// agree on which light defines the incidence boundary. Returns true and sets `dir` (normalized, toward
+// the light) / `radiance` when a directional light is present.
+static bool primary_directional_light(constant SceneLight* lights, uint count,
                               thread float3& dir, thread float3& radiance) {
     for (uint i = 0; i < count; ++i) {
         if (lights[i].positionAndType.w == 1.0) {
@@ -656,10 +656,10 @@ static bool primary_sun_light(constant SceneLight* lights, uint count,
     return false;
 }
 
-// Smooth day factor in [0,1]: ~1 on the lit hemisphere, ~0 on the unlit hemisphere, blended across the
-// terminator. The shared terminator function used by night-side emission gating.
-static inline float sun_day_factor(float NdotSun) {
-    return smoothstep(-0.1, 0.1, NdotSun);
+// Smooth incidence factor in [0,1]: ~1 where the key directional light faces the surface (N·L > 0),
+// ~0 where it is shadowed from it, blended across the boundary. Shared by light-gated emission.
+static inline float directional_light_incidence(float NdotL) {
+    return smoothstep(-0.1, 0.1, NdotL);
 }
 
 static float4 shade_forward_main(VSOut in,
@@ -873,8 +873,8 @@ static float4 shade_forward_main(VSOut in,
     if (emissionKeyLightSuppression > 0.0) {
         float3 keyLightDir;
         float3 keyLightRadiance;
-        if (primary_sun_light(lights, submittedLightCount, keyLightDir, keyLightRadiance)) {
-            float litFactor = sun_day_factor(dot(N, keyLightDir));
+        if (primary_directional_light(lights, submittedLightCount, keyLightDir, keyLightRadiance)) {
+            float litFactor = directional_light_incidence(dot(N, keyLightDir));
             explicitEmission *= mix(1.0, 1.0 - litFactor, emissionKeyLightSuppression);
         }
     }
@@ -1154,7 +1154,7 @@ static float4 shade_forward_main(VSOut in,
     if (frame.atmosphereEnabledRadii.x > 0.5) {
         float3 apSunDir;
         float3 apSunRadiance;
-        primary_sun_light(lights, submittedLightCount, apSunDir, apSunRadiance);
+        primary_directional_light(lights, submittedLightCount, apSunDir, apSunRadiance);
         float3 apTransmittance;
         float3 apInscatter = atmosphere_aerial_perspective(
             frame.cameraPositionAndTime.xyz, in.worldPos, frame,
