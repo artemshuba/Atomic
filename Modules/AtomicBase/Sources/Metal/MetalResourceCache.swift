@@ -22,7 +22,7 @@ struct MetalMeshBufferUploadRequest: Sendable {
 /// The renderer still keeps one off-main frame in flight, but the cache also serializes its
 /// dictionaries internally so async encoding cannot race with main-side cleanup.
 final class MetalResourceCache: @unchecked Sendable {
-    private let device: MTLDevice
+    let device: MTLDevice
     private let textureLoader: TextureLoader
     private let lock = NSLock()
 

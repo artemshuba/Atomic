@@ -87,6 +87,33 @@ final class EnvironmentCubemapTests: XCTestCase {
                        "an rgba32Float cube must be a valid HDR environment source")
     }
 
+    func testProceduralSkyCubeEnvironmentWithUntexturedMaterialRendersWithoutSlotLeak() throws {
+        // Regression (a host app, AtomicBase 0.6.0): the sky pass binds the environment cube at fragment
+        // slot 1; a BasicMaterial draw left its material texture slots untouched, so `f_main` saw the
+        // cube in `texture2d specularTexture [[texture(1)]]` and crashed under Metal API validation.
+        // The binder now lays a 2D placeholder over the standard material slots before each draw.
+        // Run with `MTL_DEBUG_LAYER=1` to exercise the validation path that originally crashed.
+        let renderer = try MetalRenderer()
+        let cube = try makeCubeTexture(
+            device: renderer.device, faceSize: 16, pixelFormat: .rgba16Float,
+            faceColors: Array(repeating: SIMD4<Float>(0.5, 0.5, 0.5, 1), count: 6))
+        try renderer.setEnvironmentCubemap(cube, sourceURL: nil)
+
+        let scene = skyScene()
+        let cameraNode = scene.addCamera(position: Vector3(0, 0, 4), lookAt: Vector3(0, 0, 0), fov: 60)
+        scene.addMesh(name: "Untextured", mesh: Primitives.cube(), material: BasicMaterial())
+
+        let image = renderer.renderImage(
+            scene: scene,
+            camera: cameraNode,
+            size: CGSize(width: 48, height: 48),
+            supersampleFactor: 1)
+        XCTAssertNotNil(
+            image,
+            "procedural-sky cube environment + an untextured BasicMaterial must render without leaking "
+            + "the environment cube into an f_main texture2d material slot")
+    }
+
     // MARK: - Helpers
 
     private func skyScene() -> Scene {
