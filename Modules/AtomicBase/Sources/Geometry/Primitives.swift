@@ -216,6 +216,83 @@ public enum Primitives {
         return Mesh(vertices: vertices, indices: indices)
     }
 
+    /// A cube-sphere: each of the 6 cube faces is a `subdivisions × subdivisions` grid spherified onto
+    /// the sphere. Unlike ``sphere(radius:latitudeSegments:longitudeSegments:color:)`` (a UV sphere) it
+    /// has no pole pinch and a near-even vertex distribution — better for planets and any sphere that
+    /// needs uniform surface detail. Deterministic for a given `subdivisions`; per-face UVs in `0...1`;
+    /// outward-facing.
+    ///
+    /// - Parameters:
+    ///   - radius: sphere radius (> 0).
+    ///   - subdivisions: grid cells per face edge (>= 1). Vertices = `6 * (subdivisions + 1)^2`.
+    ///   - color: per-vertex color.
+    public static func cubeSphere(
+        radius: Float = 1,
+        subdivisions: Int = 16,
+        color: Vector3 = Vector3(1, 1, 1)
+    ) -> Mesh {
+        precondition(radius > 0)
+        precondition(subdivisions >= 1)
+        precondition(6 * (subdivisions + 1) * (subdivisions + 1) <= Int(UInt32.max))
+
+        // Each face: (right, up) span the [-1,1]^2 cube face; `right × up` is the outward normal, so the
+        // standard quad winding below is consistently front-facing across all six faces.
+        let faces: [(right: Vector3, up: Vector3, normal: Vector3)] = [
+            (Vector3(1, 0, 0), Vector3(0, 1, 0), Vector3(0, 0, 1)),   // +Z
+            (Vector3(-1, 0, 0), Vector3(0, 1, 0), Vector3(0, 0, -1)), // -Z
+            (Vector3(0, 0, -1), Vector3(0, 1, 0), Vector3(1, 0, 0)),  // +X
+            (Vector3(0, 0, 1), Vector3(0, 1, 0), Vector3(-1, 0, 0)),  // -X
+            (Vector3(1, 0, 0), Vector3(0, 0, -1), Vector3(0, 1, 0)),  // +Y
+            (Vector3(1, 0, 0), Vector3(0, 0, 1), Vector3(0, -1, 0))   // -Y
+        ]
+
+        // Maps a point on the cube surface ([-1,1]^3) onto the unit sphere with a more even area
+        // distribution than a plain normalize (Philip Nowell's cube-to-sphere mapping).
+        func spherify(_ p: Vector3) -> Vector3 {
+            let x2 = p.x * p.x, y2 = p.y * p.y, z2 = p.z * p.z
+            return Vector3(
+                p.x * (1 - y2 / 2 - z2 / 2 + y2 * z2 / 3).squareRoot(),
+                p.y * (1 - z2 / 2 - x2 / 2 + z2 * x2 / 3).squareRoot(),
+                p.z * (1 - x2 / 2 - y2 / 2 + x2 * y2 / 3).squareRoot())
+        }
+
+        var vertices: [Vertex] = []
+        var indices: [UInt32] = []
+        let perRow = subdivisions + 1
+        vertices.reserveCapacity(6 * perRow * perRow)
+        indices.reserveCapacity(6 * subdivisions * subdivisions * 6)
+
+        for face in faces {
+            let base = UInt32(vertices.count)
+            for j in 0...subdivisions {
+                let sv = Float(j) / Float(subdivisions)
+                let v = sv * 2 - 1
+                for i in 0...subdivisions {
+                    let su = Float(i) / Float(subdivisions)
+                    let u = su * 2 - 1
+                    let cube = face.normal + face.right * u + face.up * v
+                    let dir = spherify(cube)
+                    vertices.append(Vertex(
+                        position: dir * radius,
+                        color: color,
+                        normal: dir,
+                        uv: Vector2(su, 1 - sv)))
+                }
+            }
+            for j in 0..<subdivisions {
+                for i in 0..<subdivisions {
+                    let a = base + UInt32(j * perRow + i)
+                    let b = base + UInt32(j * perRow + i + 1)
+                    let c = base + UInt32((j + 1) * perRow + i)
+                    let d = base + UInt32((j + 1) * perRow + i + 1)
+                    indices += [a, b, c, b, d, c]
+                }
+            }
+        }
+
+        return Mesh(vertices: vertices, indices: indices)
+    }
+
     /// A line-list mesh of grid lines on the XZ plane (for an editor floor grid).
     public static func grid(
         size: Float = 10,
