@@ -1118,8 +1118,10 @@ public final class MetalRenderer: @MainActor Renderer {
             snapshot: rasterFrameSnapshot
         )
         let hasRasterTransparentMainItems = forwardPass.hasRasterTransparentMainItems(in: rasterFrameSnapshot)
+        let hasRasterShaderAlphaBlendMainItems = forwardPass.hasRasterShaderAlphaBlendMainItems(in: rasterFrameSnapshot)
         let postProcessReady = rasterPostProcessPass.isReady
-        let hasWeightedOITPipeline = forwardPass.transparentWeightedOITPipelineForRenderPass() != nil
+        let hasWeightedOITPipeline = !hasRasterShaderAlphaBlendMainItems
+            && forwardPass.transparentWeightedOITPipelineForRenderPass() != nil
         let useMSAA = sampleCount > 1 && forwardPass.hasMultisamplePipeline && resolvedDepthTexture != nil
         let framePlan = renderWorker.makeFramePlan(
             for: workerFrame,

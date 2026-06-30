@@ -289,6 +289,21 @@ public enum MaterialCullMode: String, Sendable, Equatable, Codable {
     case back
 }
 
+/// Raster blending policy for ``ShaderMaterial``.
+///
+/// The default ``fallbackSurface`` mode preserves the legacy behavior where the fallback
+/// ``SurfaceProperties/transmission`` value decides whether the raster path treats the material as
+/// transparent. Use ``alphaBlend`` when a registered shader fragment returns straight-alpha color
+/// data for Atomic's standard source-alpha blend pass.
+public enum ShaderMaterialRasterBlendMode: String, Sendable, Equatable, Codable {
+    /// Use ``ShaderMaterial/fallbackSurface`` transmission to choose the raster transparency path.
+    case fallbackSurface
+    /// Draw through the registered shader in the opaque forward pass.
+    case opaque
+    /// Draw through the registered shader in Atomic's source-alpha transparent pass.
+    case alphaBlend
+}
+
 /// A surface appearance assignable to a ``MeshComponent``. Concrete kinds (``BasicMaterial``,
 /// ``TextureMaterial``, ``GridMaterial``, ``PortalBackdropMaterial``, ``ShaderMaterial``) are
 /// matched by the renderer's material binder.
@@ -312,7 +327,7 @@ extension Material {
         case let material as GridMaterial:
             return material.surface.transmission
         case let material as ShaderMaterial:
-            return material.fallbackSurface.transmission
+            return material.rasterTransmission
         default:
             return 0
         }
@@ -1211,6 +1226,8 @@ public final class ShaderMaterial: Material {
     public var fallbackLightingEnabled: Bool
     /// Whether vertex colours modulate the fallback surface.
     public var fallbackUsesVertexColor: Bool
+    /// Raster blending policy used when a registered shader fragment is available.
+    public var rasterBlendMode: ShaderMaterialRasterBlendMode
     /// Face culling mode for raster, depth, and shadow passes.
     public var cullMode: MaterialCullMode
 
@@ -1223,6 +1240,7 @@ public final class ShaderMaterial: Material {
         fallbackIsEmissive: Bool = false,
         fallbackLightingEnabled: Bool = true,
         fallbackUsesVertexColor: Bool = false,
+        rasterBlendMode: ShaderMaterialRasterBlendMode = .fallbackSurface,
         cullMode: MaterialCullMode = .back
     ) {
         self.shaderID = shaderID
@@ -1232,7 +1250,19 @@ public final class ShaderMaterial: Material {
         self.fallbackIsEmissive = fallbackIsEmissive
         self.fallbackLightingEnabled = fallbackLightingEnabled
         self.fallbackUsesVertexColor = fallbackUsesVertexColor
+        self.rasterBlendMode = rasterBlendMode
         self.cullMode = cullMode
+    }
+
+    var rasterTransmission: Float {
+        switch rasterBlendMode {
+        case .fallbackSurface:
+            return fallbackSurface.transmission
+        case .opaque:
+            return 0
+        case .alphaBlend:
+            return 1
+        }
     }
 }
 

@@ -154,6 +154,27 @@ final class MetalForwardRenderPass: @unchecked Sendable {
     }
 
     @MainActor
+    func hasRasterShaderAlphaBlendMainItems(in submission: SceneRenderSubmission) -> Bool {
+        let ranges = layerRanges(for: submission.renderItems)
+        guard !ranges.main.isEmpty else { return false }
+
+        for item in submission.renderItems[ranges.main] where isRasterShaderAlphaBlend(item) {
+            return true
+        }
+        return false
+    }
+
+    func hasRasterShaderAlphaBlendMainItems(in snapshot: RenderFrameSnapshot) -> Bool {
+        let ranges = layerRanges(for: snapshot.visibleItems)
+        guard !ranges.main.isEmpty else { return false }
+
+        for item in snapshot.visibleItems[ranges.main] where isRasterShaderAlphaBlend(item) {
+            return true
+        }
+        return false
+    }
+
+    @MainActor
     func configureCore(library: MTLLibrary, configuration: RenderConfiguration) throws {
         defaultLibrary = library
         colorPixelFormat = configuration.colorPixelFormat
@@ -1642,6 +1663,17 @@ final class MetalForwardRenderPass: @unchecked Sendable {
 
     private func isRasterTransparent(_ item: RasterRenderItemSnapshot) -> Bool {
         item.material.rasterTransmission > 0.001
+    }
+
+    @MainActor
+    private func isRasterShaderAlphaBlend(_ item: RenderItem) -> Bool {
+        guard let material = item.material as? ShaderMaterial else { return false }
+        return material.rasterBlendMode == .alphaBlend
+    }
+
+    private func isRasterShaderAlphaBlend(_ item: RasterRenderItemSnapshot) -> Bool {
+        guard case .shader(let material) = item.material else { return false }
+        return material.rasterBlendMode == .alphaBlend
     }
 
     @MainActor

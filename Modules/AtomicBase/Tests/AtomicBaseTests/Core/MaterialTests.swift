@@ -232,6 +232,7 @@ final class MaterialTests: XCTestCase {
             fallbackIsEmissive: true,
             fallbackLightingEnabled: false,
             fallbackUsesVertexColor: true,
+            rasterBlendMode: .alphaBlend,
             cullMode: .none
         )
 
@@ -243,6 +244,7 @@ final class MaterialTests: XCTestCase {
         XCTAssertTrue(material.fallbackIsEmissive)
         XCTAssertFalse(material.fallbackLightingEnabled)
         XCTAssertTrue(material.fallbackUsesVertexColor)
+        XCTAssertEqual(material.rasterBlendMode, .alphaBlend)
         XCTAssertEqual(material.cullMode, .none)
         XCTAssertEqual(material.fallbackSurface.transmission, 0.35)
     }
@@ -255,6 +257,7 @@ final class MaterialTests: XCTestCase {
             textures: [texture],
             fallbackSurface: SurfaceProperties(baseColor: Vector3(0.8, 0.7, 0.6), roughness: 0.4),
             fallbackLightingEnabled: false,
+            rasterBlendMode: .opaque,
             cullMode: .front
         )
 
@@ -266,6 +269,8 @@ final class MaterialTests: XCTestCase {
         XCTAssertEqual(shaderSnapshot.parameters[0], SIMD4<Float>(0.1, 0.2, 0.3, 0.4))
         XCTAssertEqual(shaderSnapshot.textures, [texture])
         XCTAssertEqual(shaderSnapshot.fallback.surface.baseColor, Vector3(0.8, 0.7, 0.6))
+        XCTAssertEqual(shaderSnapshot.rasterBlendMode, .opaque)
+        XCTAssertEqual(raster.rasterTransmission, 0)
         XCTAssertEqual(shaderSnapshot.cullMode, .front)
 
         let nonRaster = RenderMaterialSnapshot(material: material)
@@ -275,6 +280,31 @@ final class MaterialTests: XCTestCase {
         XCTAssertEqual(fallbackSnapshot.surface.baseColor, Vector3(0.8, 0.7, 0.6))
         XCTAssertFalse(fallbackSnapshot.lightingEnabled)
         XCTAssertEqual(fallbackSnapshot.cullMode, .front)
+    }
+
+    func testShaderMaterialRasterBlendModeClassifiesTransparencyIndependentOfFallback() {
+        let transparentFallback = SurfaceProperties(transmission: 0.35)
+
+        let legacy = ShaderMaterial(
+            shaderID: "example.legacy",
+            fallbackSurface: transparentFallback
+        )
+        XCTAssertEqual(legacy.rasterBlendMode, .fallbackSurface)
+        XCTAssertEqual(RasterMaterialSnapshot(material: legacy).rasterTransmission, 0.35)
+
+        let opaque = ShaderMaterial(
+            shaderID: "example.opaque",
+            fallbackSurface: transparentFallback,
+            rasterBlendMode: .opaque
+        )
+        XCTAssertEqual(RasterMaterialSnapshot(material: opaque).rasterTransmission, 0)
+
+        let alphaBlend = ShaderMaterial(
+            shaderID: "example.alpha",
+            fallbackSurface: SurfaceProperties(transmission: 0),
+            rasterBlendMode: .alphaBlend
+        )
+        XCTAssertEqual(RasterMaterialSnapshot(material: alphaBlend).rasterTransmission, 1)
     }
 
     func testTextureReferenceColorEncodingParticipatesInIdentity() {

@@ -119,7 +119,7 @@ public enum RasterMaterialSnapshot: Sendable, Equatable {
         case .texture(let material):
             return material.surface.transmission
         case .shader(let material):
-            return material.fallback.surface.transmission
+            return material.rasterTransmission
         case .portalBackdrop, .fallback:
             return 0
         }
@@ -157,6 +157,8 @@ public struct RasterShaderMaterialSnapshot: Sendable, Equatable {
     /// Standard fallback material used when the shader is not registered or when another render path
     /// cannot execute custom raster code.
     public let fallback: RenderBasicMaterialSnapshot
+    /// Raster blending policy used when a registered shader fragment is available.
+    public let rasterBlendMode: ShaderMaterialRasterBlendMode
     /// Face culling mode.
     public let cullMode: MaterialCullMode
 
@@ -167,6 +169,7 @@ public struct RasterShaderMaterialSnapshot: Sendable, Equatable {
             parameters: material.parameters,
             textures: material.textures,
             fallback: RenderBasicMaterialSnapshot(shaderFallback: material),
+            rasterBlendMode: material.rasterBlendMode,
             cullMode: material.cullMode
         )
     }
@@ -177,13 +180,26 @@ public struct RasterShaderMaterialSnapshot: Sendable, Equatable {
         parameters: ShaderMaterialParameters = ShaderMaterialParameters(),
         textures: [TextureReference] = [],
         fallback: RenderBasicMaterialSnapshot = RenderBasicMaterialSnapshot(surface: SurfaceProperties()),
+        rasterBlendMode: ShaderMaterialRasterBlendMode = .fallbackSurface,
         cullMode: MaterialCullMode = .back
     ) {
         self.shaderID = shaderID
         self.parameters = parameters
         self.textures = Array(textures.prefix(ShaderMaterial.maximumTextureCount))
         self.fallback = fallback
+        self.rasterBlendMode = rasterBlendMode
         self.cullMode = cullMode
+    }
+
+    var rasterTransmission: Float {
+        switch rasterBlendMode {
+        case .fallbackSurface:
+            return fallback.surface.transmission
+        case .opaque:
+            return 0
+        case .alphaBlend:
+            return 1
+        }
     }
 }
 
