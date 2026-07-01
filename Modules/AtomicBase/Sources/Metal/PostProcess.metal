@@ -262,3 +262,41 @@ fragment float4 f_bloom_upsample(RasterPostOut in [[stage_in]],
 #undef S
     return float4(r * (1.0 / 16.0), 1.0);
 }
+
+// --- Reduced-resolution upsample-composite ---
+// Composites a reduced-resolution **premultiplied** HDR source (e.g. a raymarched transparent shell drawn
+// at scale x native) back to full resolution. The pipeline blends the result source-over onto the target
+// (premultiplied: srcRGB = one, dstRGB = oneMinusSourceAlpha). `mode`: 0 = bilinear; 1 = depth-aware
+// bilateral — weights the reduced taps by how well their depth matches the full-res depth at this pixel,
+// so the shell's edge against opaque geometry stays crisp instead of bleeding.
+struct ReducedResolutionCompositeUniforms {
+    float4 params; // x = mode (0 bilinear / 1 depth-aware), y = depthSigma, zw = reserved
+};
+
+fragment float4 f_reduced_resolution_composite(
+    RasterPostOut in [[stage_in]],
+    texture2d<float> source [[texture(0)]],
+    texture2d<float> sourceDepth [[texture(1)]],
+    texture2d<float> fullDepth [[texture(2)]],
+    constant ReducedResolutionCompositeUniforms& u [[buffer(0)]]) {
+    constexpr sampler linearSampler(mag_filter::linear, min_filter::linear, address::clamp_to_edge);
+    if (u.params.x < 0.5) {
+        return source.sample(linearSampler, in.uv);
+    }
+    constexpr sampler pointSampler(mag_filter::nearest, min_filter::nearest, address::clamp_to_edge);
+    float2 texel = 1.0 / float2(source.get_width(), source.get_height());
+    float centerDepth = fullDepth.sample(pointSampler, in.uv).r;
+    float sigma = max(u.params.y, 1e-4);
+    float4 accum = float4(0.0);
+    float weightSum = 0.0;
+    for (int oy = 0; oy <= 1; ++oy) {
+        for (int ox = 0; ox <= 1; ++ox) {
+            float2 uv = in.uv + texel * (float2(float(ox), float(oy)) - 0.5);
+            float sampleDepth = sourceDepth.sample(pointSampler, uv).r;
+            float weight = exp(-abs(sampleDepth - centerDepth) / sigma);
+            accum += source.sample(linearSampler, uv) * weight;
+            weightSum += weight;
+        }
+    }
+    return accum / max(weightSum, 1e-4);
+}
