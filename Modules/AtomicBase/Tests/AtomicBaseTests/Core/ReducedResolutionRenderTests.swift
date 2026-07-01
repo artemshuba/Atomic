@@ -2,11 +2,13 @@ import Metal
 import XCTest
 @testable import AtomicBase
 
-/// A transparent `ShaderMaterial` shell flagged for reduced
-/// resolution renders into the reduced side target and composites back into the scene. The critical
-/// correctness check is that the flagged shell is **not lost** by the collector split — it must still be
-/// visible in the final image. Bloom is enabled to force the HDR scene-color path the reduced composite
-/// needs (`sceneColorActive`).
+/// planet-scale scenes, slice A. NOTE: this renders through the offscreen still path (`renderImage`),
+/// which is a simplified **direct** forward render with **no HDR scene-color stage** — so the reduced-
+/// resolution composite (a live render-graph feature) is NOT active here. What this guards is that the
+/// collector split (`separateReducedResolution`) does **not drop** a flagged shell: it must still render
+/// (full-res, via the normal transparent bucket) in the offscreen path. Verifying the actual reduced-
+/// resolution downsample + composite requires the live render-graph path (editor/app); it is not
+/// reachable headlessly through `renderImage`.
 @MainActor
 final class ReducedResolutionRenderTests: XCTestCase {
     private func makeShellLibrary(_ device: MTLDevice) throws -> MTLLibrary {
