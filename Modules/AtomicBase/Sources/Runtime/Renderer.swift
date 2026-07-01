@@ -199,6 +199,54 @@ public enum BloomQuality: Int, Sendable, Equatable {
     case mipChain
 }
 
+/// Upsample filter used to composite a reduced-resolution side target back to full resolution.
+public enum RendererUpsampleFilter: Sendable, Equatable {
+    /// Plain bilinear magnification. Cheapest; can soften edges against opaque geometry.
+    case bilinear
+    /// Bilateral upsample weighted by full-resolution depth, so edges against opaque geometry stay crisp.
+    case depthAware
+}
+
+/// Temporal-reconstruction mode for a reduced-resolution pass.
+public enum RendererTemporalReconstructionMode: Sendable, Equatable {
+    /// Plain spatial reduced-resolution: render at `scale`, upsample, composite. No history.
+    case off
+    /// Reconstruct a full-resolution-looking result by updating a rotating subset of pixels per frame and
+    /// reprojecting history via camera motion. `sampleFraction` is the fraction of pixels refreshed each
+    /// frame (e.g. `1/16`); `historyReprojection` enables motion/depth reprojection of the previous frame.
+    case reconstruct(sampleFraction: Float, historyReprojection: Bool)
+}
+
+/// Opt-in reduced-resolution + optional temporal reconstruction for a host-flagged expensive fragment pass
+/// or `ShaderMaterial`. **Generic**: the engine renders the flagged work at a lower
+/// spatial (and optionally temporal) resolution into an HDR side target and composites it back before tone
+/// mapping, while opaque geometry, bloom, and UI stay at full native resolution. `scale = 1, temporal = .off`
+/// is the identity (byte-identical to full-res).
+public struct RendererReducedResolutionSettings: Equatable, Sendable {
+    /// Fraction of native resolution to render the flagged work at (e.g. `0.5` = half res). Clamped to
+    /// `(0, 1]`; `1` disables the reduction (identity path).
+    public var scale: Float
+    /// Temporal reconstruction mode (`.off` = plain spatial reduced res).
+    public var temporal: RendererTemporalReconstructionMode
+    /// Filter used to composite the reduced side target back to full resolution.
+    public var upsample: RendererUpsampleFilter
+
+    /// Creates reduced-resolution settings. `scale` is clamped to `(0, 1]`.
+    public init(
+        scale: Float,
+        temporal: RendererTemporalReconstructionMode = .off,
+        upsample: RendererUpsampleFilter = .depthAware
+    ) {
+        self.scale = min(1, max(0.0001, scale))
+        self.temporal = temporal
+        self.upsample = upsample
+    }
+
+    /// Whether these settings actually reduce resolution (`scale < 1`). At `scale == 1` the flagged work
+    /// renders at full res and the mechanism is the identity path.
+    public var reducesResolution: Bool { scale < 1 }
+}
+
 public struct RendererBloomSettings: Equatable, Sendable {
     /// Whether bloom is applied in the raster post pass.
     public var isEnabled: Bool

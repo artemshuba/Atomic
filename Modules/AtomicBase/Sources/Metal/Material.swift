@@ -1234,6 +1234,10 @@ public final class ShaderMaterial: Material {
     public var rasterBlendMode: ShaderMaterialRasterBlendMode
     /// Face culling mode for raster, depth, and shadow passes.
     public var cullMode: MaterialCullMode
+    /// Opt-in reduced-resolution + temporal reconstruction for this material's raster draw.
+    /// `nil` (default) renders at full native resolution, unchanged. Only meaningful for transparent
+    /// draws in the first slice. Generic host-flag — see `RendererReducedResolutionSettings`.
+    public var reducedResolution: RendererReducedResolutionSettings?
 
     /// Creates a custom shader material with a standard fallback surface.
     public init(
@@ -1245,7 +1249,8 @@ public final class ShaderMaterial: Material {
         fallbackLightingEnabled: Bool = true,
         fallbackUsesVertexColor: Bool = false,
         rasterBlendMode: ShaderMaterialRasterBlendMode = .fallbackSurface,
-        cullMode: MaterialCullMode = .back
+        cullMode: MaterialCullMode = .back,
+        reducedResolution: RendererReducedResolutionSettings? = nil
     ) {
         self.shaderID = shaderID
         self.parameters = parameters
@@ -1256,6 +1261,7 @@ public final class ShaderMaterial: Material {
         self.fallbackUsesVertexColor = fallbackUsesVertexColor
         self.rasterBlendMode = rasterBlendMode
         self.cullMode = cullMode
+        self.reducedResolution = reducedResolution
     }
 
     var rasterTransmission: Float {

@@ -161,6 +161,9 @@ public struct RasterShaderMaterialSnapshot: Sendable, Equatable {
     public let rasterBlendMode: ShaderMaterialRasterBlendMode
     /// Face culling mode.
     public let cullMode: MaterialCullMode
+    /// Opt-in reduced-resolution + temporal reconstruction for this material's raster draw. `nil`
+    /// renders at full native resolution, unchanged.
+    public let reducedResolution: RendererReducedResolutionSettings?
 
     /// Captures a live shader material.
     public init(material: ShaderMaterial) {
@@ -170,7 +173,8 @@ public struct RasterShaderMaterialSnapshot: Sendable, Equatable {
             textures: material.textures,
             fallback: RenderBasicMaterialSnapshot(shaderFallback: material),
             rasterBlendMode: material.rasterBlendMode,
-            cullMode: material.cullMode
+            cullMode: material.cullMode,
+            reducedResolution: material.reducedResolution
         )
     }
 
@@ -181,7 +185,8 @@ public struct RasterShaderMaterialSnapshot: Sendable, Equatable {
         textures: [TextureReference] = [],
         fallback: RenderBasicMaterialSnapshot = RenderBasicMaterialSnapshot(surface: SurfaceProperties()),
         rasterBlendMode: ShaderMaterialRasterBlendMode = .fallbackSurface,
-        cullMode: MaterialCullMode = .back
+        cullMode: MaterialCullMode = .back,
+        reducedResolution: RendererReducedResolutionSettings? = nil
     ) {
         self.shaderID = shaderID
         self.parameters = parameters
@@ -189,6 +194,7 @@ public struct RasterShaderMaterialSnapshot: Sendable, Equatable {
         self.fallback = fallback
         self.rasterBlendMode = rasterBlendMode
         self.cullMode = cullMode
+        self.reducedResolution = reducedResolution
     }
 
     var rasterTransmission: Float {
