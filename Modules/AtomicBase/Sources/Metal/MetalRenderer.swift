@@ -311,6 +311,7 @@ public final class MetalRenderer: @MainActor Renderer {
     private let pathTracerCoordinator: MetalPathTracerCoordinator
     private let spatialUpscaler: MetalSpatialUpscaler
     private let temporalUpscaler: MetalTemporalUpscaler
+    private let pathTracerPreviewDriver: MetalPathTracerPreviewDriver
     private var frameTiming = MetalFrameTiming()
     private let gpuFrameTime = MetalGPUFrameTimeStore()
     /// Wall-clock (CACurrentMediaTime) when the current path-traced convergence produced its first
@@ -390,6 +391,11 @@ public final class MetalRenderer: @MainActor Renderer {
         )
         self.spatialUpscaler = MetalSpatialUpscaler(device: device)
         self.temporalUpscaler = MetalTemporalUpscaler(device: device)
+        self.pathTracerPreviewDriver = MetalPathTracerPreviewDriver(
+            coordinator: self.pathTracerCoordinator,
+            temporalUpscaler: self.temporalUpscaler,
+            spatialUpscaler: self.spatialUpscaler
+        )
     }
 
     /// Sets the HDR/environment texture and optional source URL used for IBL cache identity.
@@ -1871,136 +1877,30 @@ public final class MetalRenderer: @MainActor Renderer {
         let drawableSize = view.drawableSize
         let requestedWidth = max(1, Int(drawableSize.width.rounded()))
         let requestedHeight = max(1, Int(drawableSize.height.rounded()))
-        stats.pathTracerRequestedUpscaler = pathTracerSettings.upscalerMode
-        stats.pathTracerAppliedUpscaler = .native
-        stats.pathTracerPresentationWidth = requestedWidth
-        stats.pathTracerPresentationHeight = requestedHeight
         let snapshot = SceneRenderSnapshot(submission: submission, camera: camera, volumetric: volumetric)
-        let backend = pathTracerBackend
-        let metalRTAccelerationFrame = pathTracerCoordinator.prepareMetalRTAccelerationIfNeeded(
-            for: backend,
+        let previewInput = MetalPathTracerPreviewDriver.Input(
+            backend: pathTracerBackend,
+            pathTracerSettings: pathTracerSettings,
+            exposure: exposure,
+            toneMappingMode: toneMappingMode,
+            requestedWidth: requestedWidth,
+            requestedHeight: requestedHeight,
+            frameSlot: frameSlot,
+            clearColor: clearColor(for: submission.environment.background)
+        )
+        guard pathTracerPreviewDriver.encode(
             snapshot: snapshot,
+            input: previewInput,
+            downsamplePipeline: downsamplePipeline,
+            targetTexture: drawable.texture,
+            resourceCache: resourceCache,
             commandBuffer: cmd,
             stats: &stats
-        )
-        var gpuPreviewFrame: MetalPathTracerFrame?
-        if let metalRTAccelerationFrame {
-            let metalRTFrame = pathTracerCoordinator.renderMetalRTFrame(
-                snapshot: snapshot,
-                requestedWidth: requestedWidth,
-                requestedHeight: requestedHeight,
-                exposure: exposure,
-                toneMappingMode: toneMappingMode,
-                frameSlot: frameSlot,
-                commandBuffer: cmd,
-                resourceCache: resourceCache,
-                accelerationFrame: metalRTAccelerationFrame,
-                stats: &stats
-            )
-            if metalRTFrame != nil {
-                stats.pathTracerResolvedBackend = .hardware
-            }
-            gpuPreviewFrame = metalRTFrame
-        }
-
-        if gpuPreviewFrame == nil, pathTracerCoordinator.shouldUseComputeFallback(for: backend) {
-            let computeFrame = pathTracerCoordinator.renderGPUFrame(
-                snapshot: snapshot,
-                requestedWidth: requestedWidth,
-                requestedHeight: requestedHeight,
-                exposure: exposure,
-                toneMappingMode: toneMappingMode,
-                frameSlot: frameSlot,
-                commandBuffer: cmd,
-                resourceCache: resourceCache,
-                stats: &stats
-            )
-            if computeFrame != nil {
-                stats.pathTracerResolvedBackend = .compute
-            }
-            gpuPreviewFrame = computeFrame
-        }
-
-        var sourceTexture: MTLTexture?
-        var sourceWidth: Int
-        var sourceHeight: Int
-        if let gpuPreviewFrame {
-            sourceTexture = gpuPreviewFrame.texture
-            sourceWidth = gpuPreviewFrame.width
-            sourceHeight = gpuPreviewFrame.height
-        } else {
-            sourceTexture = nil
-            sourceWidth = 1
-            sourceHeight = 1
-        }
-
-        if let texture = sourceTexture, let gpuPreviewFrame,
-           pathTracerSettings.upscalerMode == .temporal,
-           let motionAOV = gpuPreviewFrame.motionTexture,
-           let depthAOV = gpuPreviewFrame.depthTexture,
-           let upscaledFrame = temporalUpscaler.encode(
-               colorTexture: texture,
-               depthTexture: depthAOV,
-               motionTexture: motionAOV,
-               sourceWidth: sourceWidth,
-               sourceHeight: sourceHeight,
-               outputWidth: requestedWidth,
-               outputHeight: requestedHeight,
-               jitterOffset: Self.pathTracerJitterOffset(sampleIndex: Int(gpuPreviewFrame.jitterIndex)),
-               motionVectorScale: SIMD2<Float>(1, 1),
-               resetHistory: gpuPreviewFrame.resetHistory,
-               depthReversed: false,
-               mode: pathTracerSettings.upscalerMode,
-               commandBuffer: cmd
-        ) {
-            // MetalFX denoised temporal: reproject history via the motion AOV + denoise + upscale. Camera
-            // motion stays clean because the scaler reprojects instead of resetting to 1 spp.
-            sourceTexture = upscaledFrame.texture
-            sourceWidth = upscaledFrame.width
-            sourceHeight = upscaledFrame.height
-            stats.pathTracerAppliedUpscaler = .temporal
-        } else if let texture = sourceTexture,
-           let upscaledFrame = spatialUpscaler.encodeSpatialUpscale(
-               sourceTexture: texture,
-               sourceWidth: sourceWidth,
-               sourceHeight: sourceHeight,
-               outputWidth: requestedWidth,
-               outputHeight: requestedHeight,
-               mode: pathTracerSettings.upscalerMode,
-               commandBuffer: cmd
-        ) {
-            sourceTexture = upscaledFrame.texture
-            sourceWidth = upscaledFrame.width
-            sourceHeight = upscaledFrame.height
-            stats.pathTracerAppliedUpscaler = pathTracerSettings.upscalerMode
-        }
-
-        let descriptor = MTLRenderPassDescriptor()
-        descriptor.colorAttachments[0].texture = drawable.texture
-        descriptor.colorAttachments[0].loadAction = .clear
-        descriptor.colorAttachments[0].storeAction = .store
-        descriptor.colorAttachments[0].clearColor = clearColor(for: submission.environment.background)
-
-        guard let encoder = cmd.makeRenderCommandEncoder(descriptor: descriptor) else {
+        ) else {
             stats.frameStatus = .skippedDrawableUnavailable
             cmd.commit()
             return
         }
-
-        if let sourceTexture {
-            encoder.setRenderPipelineState(downsamplePipeline)
-            encoder.setFragmentTexture(sourceTexture, index: 0)
-            var uniforms = GPUDownsampleUniforms(
-                sourceTexelSize: SIMD2<Float>(1 / Float(sourceWidth), 1 / Float(sourceHeight)),
-                factor: 1
-            )
-            encoder.setFragmentBytes(&uniforms, length: MemoryLayout<GPUDownsampleUniforms>.stride, index: 0)
-            encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
-            stats.drawCallCount = 1
-        } else {
-            stats.drawCallCount = 0
-        }
-        encoder.endEncoding()
 
         let previewDepthTexture = updatePathTracerDepthTexture(to: drawableSize)
 
