@@ -4,7 +4,6 @@ import Metal
 import MetalFX
 #endif
 
-@MainActor
 struct MetalSpatialUpscaledFrame {
     var texture: MTLTexture
     var width: Int
@@ -20,7 +19,6 @@ private struct MetalSpatialUpscalerKey: Equatable {
     var outputFormat: MTLPixelFormat
 }
 
-@MainActor
 final class MetalSpatialUpscaler {
     private let device: MTLDevice
     private var key: MetalSpatialUpscalerKey?

@@ -2,7 +2,6 @@ import Foundation
 import Metal
 import simd
 
-@MainActor
 struct MetalPathTracerFrame {
     var texture: MTLTexture
     var attributesTexture: MTLTexture
@@ -57,7 +56,6 @@ private struct MetalRTPrimitiveMapKey: Equatable {
     var instanceGeometryIndices: [Int]
 }
 
-@MainActor
 final class MetalPathTracerPass {
     private let device: MTLDevice
     private var maximumDimension: Int

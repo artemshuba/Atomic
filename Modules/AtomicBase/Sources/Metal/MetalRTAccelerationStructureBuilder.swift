@@ -2,7 +2,6 @@ import Metal
 import QuartzCore
 import simd
 
-@MainActor
 struct MetalRTAccelerationStructureFrame {
     var topLevelAccelerationStructure: any MTLAccelerationStructure
     var bottomLevelAccelerationStructures: [any MTLAccelerationStructure]
@@ -13,14 +12,12 @@ struct MetalRTAccelerationStructureFrame {
     var memoryByteCount: Int
 }
 
-@MainActor
 struct MetalRTAccelerationStructureBuildResult {
     var frame: MetalRTAccelerationStructureFrame?
     var buildTimeSeconds: Double
     var didReuseCachedFrame: Bool
 }
 
-@MainActor
 final class MetalRTAccelerationStructureBuilder {
     private struct GeometryBuffers {
         var vertexBuffer: MTLBuffer

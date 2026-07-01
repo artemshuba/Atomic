@@ -4,7 +4,6 @@ import Metal
 import MetalFX
 #endif
 
-@MainActor
 struct MetalTemporalUpscaledFrame {
     var texture: MTLTexture
     var width: Int
@@ -32,7 +31,6 @@ private struct MetalTemporalUpscalerKey: Equatable {
 /// exports the full demodulation G-buffer (normal + diffuse/specular albedo), so re-enabling the denoised
 /// scaler is a one-line swap once MetalFX stabilizes. Feeding it a cleaner signal (more samples per frame)
 /// is the lever that keeps the plain scaler from smearing. Mirrors ``MetalSpatialUpscaler``.
-@MainActor
 final class MetalTemporalUpscaler {
     private let device: MTLDevice
     private var key: MetalTemporalUpscalerKey?

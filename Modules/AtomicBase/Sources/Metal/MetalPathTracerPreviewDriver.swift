@@ -5,7 +5,6 @@ import Metal
 /// the result into the drawable target. Extracted from `MetalRenderer.renderPathTracerPreview` so the
 /// renderer facade no longer holds the ray-traced-image production inline (it keeps only drawable
 /// acquisition, the editor-chrome composite, and present). Behavior-preserving.
-@MainActor
 final class MetalPathTracerPreviewDriver {
     private let coordinator: MetalPathTracerCoordinator
     private let temporalUpscaler: MetalTemporalUpscaler

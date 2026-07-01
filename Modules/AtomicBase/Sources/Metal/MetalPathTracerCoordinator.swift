@@ -1,7 +1,6 @@
 import Metal
 import simd
 
-@MainActor
 final class MetalPathTracerCoordinator {
     private let device: MTLDevice
     private let pass: MetalPathTracerPass
