@@ -10,6 +10,22 @@ import simd
 @testable import AtomicBase
 
 final class ShaderAlignmentTests: XCTestCase {
+    /// Forward shading now spans two files: `Shaders.metal` (channel gather + fragment entry points) and
+    /// `AtomicForwardShading.h` (the shared `shade_surface` lighting composition, reused verbatim by host
+    /// surface shaders). Source-inspection tests read both so assertions resolve wherever the code lives.
+    private func forwardShadingSource(includeCommon: Bool = false) throws -> String {
+        let metalDirectory = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .appendingPathComponent("../../../Sources/Metal")
+            .standardizedFileURL
+        var source = try String(contentsOf: metalDirectory.appendingPathComponent("Shaders.metal"), encoding: .utf8)
+        source += "\n" + (try String(contentsOf: metalDirectory.appendingPathComponent("AtomicForwardShading.h"), encoding: .utf8))
+        if includeCommon {
+            source += "\n" + (try String(contentsOf: metalDirectory.appendingPathComponent("ShaderCommon.h"), encoding: .utf8))
+        }
+        return source
+    }
+
     func testMaterialUniformsAlignment() {
         XCTAssertEqual(MemoryLayout<MaterialUniforms>.size, 432)
         XCTAssertEqual(MemoryLayout<MaterialUniforms>.stride, 432)
@@ -184,15 +200,9 @@ final class ShaderAlignmentTests: XCTestCase {
 
     func testForwardShaderConsumesMaterialV2Uniforms() throws {
         // The `MaterialUniforms` struct lives in the shared ShaderCommon.h header; the shading code that
-        // consumes it lives in Shaders.metal. Check both so the field-layout and the shading assertions
-        // each resolve against the file that actually declares them.
-        let metalDirectory = URL(fileURLWithPath: #filePath)
-            .deletingLastPathComponent()
-            .appendingPathComponent("../../../Sources/Metal")
-            .standardizedFileURL
-        let source = try String(contentsOf: metalDirectory.appendingPathComponent("Shaders.metal"), encoding: .utf8)
-            + "\n"
-            + String(contentsOf: metalDirectory.appendingPathComponent("ShaderCommon.h"), encoding: .utf8)
+        // consumes it lives in Shaders.metal + AtomicForwardShading.h. Check all so the field-layout and the
+        // shading assertions each resolve against the file that actually declares them.
+        let source = try forwardShadingSource(includeCommon: true)
 
         XCTAssertTrue(source.contains("float4 subsurface"))
         XCTAssertTrue(source.contains("subsurfaceAmount"))
@@ -208,11 +218,7 @@ final class ShaderAlignmentTests: XCTestCase {
     }
 
     func testForwardShaderUsesTiledLightListsInsteadOfLegacyEightLightLoop() throws {
-        let sourceURL = URL(fileURLWithPath: #filePath)
-            .deletingLastPathComponent()
-            .appendingPathComponent("../../../Sources/Metal/Shaders.metal")
-            .standardizedFileURL
-        let source = try String(contentsOf: sourceURL, encoding: .utf8)
+        let source = try forwardShadingSource()
 
         XCTAssertTrue(source.contains("maxForwardLights = 64"))
         XCTAssertTrue(source.contains("lightTileHeaders"))
@@ -226,11 +232,7 @@ final class ShaderAlignmentTests: XCTestCase {
     }
 
     func testForwardShaderSamplesOpaqueSceneForRasterRefraction() throws {
-        let sourceURL = URL(fileURLWithPath: #filePath)
-            .deletingLastPathComponent()
-            .appendingPathComponent("../../../Sources/Metal/Shaders.metal")
-            .standardizedFileURL
-        let source = try String(contentsOf: sourceURL, encoding: .utf8)
+        let source = try forwardShadingSource()
 
         XCTAssertTrue(source.contains("texture2d<float> refractiveSceneTexture [[texture(16)]]"))
         XCTAssertTrue(source.contains("sample_refracted_scene_color"))
@@ -349,39 +351,27 @@ final class ShaderAlignmentTests: XCTestCase {
     }
 
     func testForwardShaderAppliesAtmosphericFogBeforeToneMapping() throws {
-        let sourceURL = URL(fileURLWithPath: #filePath)
-            .deletingLastPathComponent()
-            .appendingPathComponent("../../../Sources/Metal/Shaders.metal")
-            .standardizedFileURL
-        let source = try String(contentsOf: sourceURL, encoding: .utf8)
+        let source = try forwardShadingSource()
 
         XCTAssertTrue(source.contains("float3 apply_fog("))
         XCTAssertTrue(source.contains("frame.fogParams"))
         XCTAssertTrue(source.contains("frame.fogColorAndDensity"))
         // Fog wraps the shaded radiance, and the tone-map transform runs on the fogged result.
-        XCTAssertTrue(source.contains("shaded = apply_fog(shaded, in.worldPos, frame)"))
+        XCTAssertTrue(source.contains("shaded = apply_fog(shaded, worldPos, frame)"))
         XCTAssertTrue(source.contains("apply_view_transform(shaded, frame)"))
     }
 
     func testForwardShaderAppliesVolumetricsBeforeAtmosphericFog() throws {
-        let sourceURL = URL(fileURLWithPath: #filePath)
-            .deletingLastPathComponent()
-            .appendingPathComponent("../../../Sources/Metal/Shaders.metal")
-            .standardizedFileURL
-        let source = try String(contentsOf: sourceURL, encoding: .utf8)
+        let source = try forwardShadingSource()
 
         XCTAssertTrue(source.contains("static float3 apply_volumetric_medium("))
         XCTAssertTrue(source.contains("frame.volumetricParams"))
         XCTAssertTrue(source.contains("light.volumetricData.x"))
-        XCTAssertTrue(source.contains("shaded = apply_fog(shaded, in.worldPos, frame)"))
+        XCTAssertTrue(source.contains("shaded = apply_fog(shaded, worldPos, frame)"))
     }
 
     func testForwardShaderAppliesSpecularAntialiasingToBaseAndClearcoatLobes() throws {
-        let sourceURL = URL(fileURLWithPath: #filePath)
-            .deletingLastPathComponent()
-            .appendingPathComponent("../../../Sources/Metal/Shaders.metal")
-            .standardizedFileURL
-        let source = try String(contentsOf: sourceURL, encoding: .utf8)
+        let source = try forwardShadingSource()
 
         XCTAssertTrue(source.contains("static float specular_antialias_roughness("))
         XCTAssertTrue(source.contains("frame.specularAAOptions"))
