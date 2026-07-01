@@ -1,6 +1,5 @@
 import MetalKit
 
-@MainActor
 enum MetalPipelineFactory {
     /// A compute pipeline for the named kernel function (e.g. the IBL precompute kernels).
     static func makeComputePipelineState(
