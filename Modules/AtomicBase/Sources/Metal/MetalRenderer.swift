@@ -1244,7 +1244,15 @@ public final class MetalRenderer: @MainActor Renderer {
         let drawableResource = graph.importResource("drawable")
         let graphWidth = rasterFrameSnapshot.target.width
         let graphHeight = rasterFrameSnapshot.target.height
-        let drawsForegroundLayer = hasForegroundLayerItems(in: rasterFrameSnapshot)
+        let drawsForegroundLayer = Self.hasForegroundLayerItems(in: rasterFrameSnapshot)
+        let foregroundForwardPass = forwardPass
+        let foregroundPipeline = drawsForegroundLayer ? foregroundForwardPass.singleSamplePipeline : nil
+        let foregroundTransparentPipeline = drawsForegroundLayer
+            ? foregroundForwardPass.transparentPipelineForRenderPass(useMSAA: false)
+            : nil
+        let foregroundDepthTexture = drawsForegroundLayer
+            ? updateForegroundDepthTexture(to: drawableSize)
+            : nil
         func transientDescriptor(_ format: MTLPixelFormat, _ usage: MTLTextureUsage) -> RenderGraph.RenderGraphTextureDescriptor {
             RenderGraph.RenderGraphTextureDescriptor(
                 width: graphWidth,
@@ -1652,13 +1660,17 @@ public final class MetalRenderer: @MainActor Renderer {
         }
 
         if drawsForegroundLayer, let foregroundCompleteResource {
-            graph.addPass("foreground", reads: [worldColorCompleteResource], writes: [drawableResource, foregroundCompleteResource]) { [self] in
+            graph.addPass("foreground", reads: [worldColorCompleteResource], writes: [drawableResource, foregroundCompleteResource]) {
                 guard pipelineFailure == nil else { return }
-                guard encodeForegroundLayer(
+                guard Self.encodeForegroundLayer(
                     snapshot: rasterFrameSnapshot,
                     frameUniforms: frameU,
                     drawableTexture: drawable.texture,
                     drawableSize: drawableSize,
+                    depthTexture: foregroundDepthTexture,
+                    forwardPass: foregroundForwardPass,
+                    pipeline: foregroundPipeline,
+                    transparentPipeline: foregroundTransparentPipeline,
                     environment: forwardEnvironment,
                     shadows: forwardShadows,
                     options: forwardOptions,
@@ -2329,11 +2341,20 @@ public final class MetalRenderer: @MainActor Renderer {
                 stats: &stats
             )
 
-            guard encodeForegroundLayer(
+            let foregroundDrawableSize = CGSize(width: target.renderWidth, height: target.renderHeight)
+            let drawsForegroundLayer = Self.hasForegroundLayerItems(in: rasterFrameSnapshot)
+            let foregroundDepthTexture = drawsForegroundLayer
+                ? updateForegroundDepthTexture(to: foregroundDrawableSize)
+                : nil
+            guard Self.encodeForegroundLayer(
                 snapshot: rasterFrameSnapshot,
                 frameUniforms: frameU,
                 drawableTexture: target.colorTexture,
-                drawableSize: CGSize(width: target.renderWidth, height: target.renderHeight),
+                drawableSize: foregroundDrawableSize,
+                depthTexture: foregroundDepthTexture,
+                forwardPass: forwardPass,
+                pipeline: forwardPass.singleSamplePipeline,
+                transparentPipeline: forwardPass.transparentPipelineForRenderPass(useMSAA: false),
                 environment: forwardEnvironment,
                 shadows: forwardShadows,
                 options: forwardOptions,
@@ -2478,16 +2499,20 @@ public final class MetalRenderer: @MainActor Renderer {
         return commandBuffer.makeRenderCommandEncoder(descriptor: descriptor)
     }
 
-    private func hasForegroundLayerItems(in snapshot: RenderFrameSnapshot) -> Bool {
+    private nonisolated static func hasForegroundLayerItems(in snapshot: RenderFrameSnapshot) -> Bool {
         snapshot.settings.foregroundLayer.isEnabled
             && snapshot.visibleItems.contains { $0.renderLayer == .foreground }
     }
 
-    private func encodeForegroundLayer(
+    private nonisolated static func encodeForegroundLayer(
         snapshot: RenderFrameSnapshot,
         frameUniforms: GPUFrameUniforms,
         drawableTexture: MTLTexture,
         drawableSize: CGSize,
+        depthTexture: MTLTexture?,
+        forwardPass: MetalForwardRenderPass,
+        pipeline: MTLRenderPipelineState?,
+        transparentPipeline: MTLRenderPipelineState?,
         environment: MetalForwardRenderPass.EnvironmentBindings,
         shadows: MetalForwardRenderPass.ShadowBindings,
         options: MetalForwardRenderPass.RenderOptions,
@@ -2496,8 +2521,8 @@ public final class MetalRenderer: @MainActor Renderer {
         stats: inout RendererStats
     ) -> Bool {
         guard hasForegroundLayerItems(in: snapshot),
-              let pipeline = forwardPass.singleSamplePipeline,
-              let depthTexture = updateForegroundDepthTexture(to: drawableSize) else {
+              let pipeline,
+              let depthTexture else {
             return true
         }
 
@@ -2514,7 +2539,7 @@ public final class MetalRenderer: @MainActor Renderer {
             snapshot: snapshot,
             frameUniforms: &foregroundUniforms,
             pipeline: pipeline,
-            transparentPipeline: forwardPass.transparentPipelineForRenderPass(useMSAA: false),
+            transparentPipeline: transparentPipeline,
             viewportSize: drawableSize,
             drawsViewportGrid: false,
             environment: environment,
@@ -2546,7 +2571,7 @@ public final class MetalRenderer: @MainActor Renderer {
         return descriptor
     }
 
-    private func makeForegroundLayerRenderPassDescriptor(
+    private nonisolated static func makeForegroundLayerRenderPassDescriptor(
         drawableTexture: MTLTexture,
         depthTexture: MTLTexture
     ) -> MTLRenderPassDescriptor {
