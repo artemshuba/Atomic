@@ -14,6 +14,10 @@ import MetalKit
 public enum TextureLoaderError: Error {
     case decodeFailed(URL)
     case textureCreationFailed
+    /// A file could not be interpreted as a 6-face cubemap (native cube container or 1:6 vertical strip).
+    case notACubemap(URL)
+    /// `loadCubemap(fromFaces:)` was given other than 6 same-size, same-format faces.
+    case invalidCubemapFaces
 }
 
 /// Utility for loading file-backed and generated textures into Metal textures.
@@ -86,6 +90,63 @@ public class TextureLoader {
         return texture
     }
     
+    /// Loads a **native Metal cubemap** into a `.typeCube` texture, suitable for
+    /// ``MetalRenderer/setEnvironmentCubemap(_:sourceURL:)``. Accepts either a native cube container that
+    /// already carries six faces (e.g. a cube KTX/KTX2), or a single image laid out as a **1:6 vertical
+    /// strip** of the six faces (+X, −X, +Y, −Y, +Z, −Z, top→bottom), which `MTKTextureLoader` assembles.
+    /// Throws ``TextureLoaderError/notACubemap`` if the file is neither.
+    public func loadCubemap(from url: URL, colorEncoding: ColorEncoding = .sRGB) throws -> MTLTexture {
+        let baseOptions: [MTKTextureLoader.Option: Any] = [
+            .SRGB: colorEncoding == .sRGB,
+            .textureUsage: NSNumber(value: MTLTextureUsage.shaderRead.rawValue)
+        ]
+        // A native cube container (cube KTX/KTX2) already declares six faces → a plain load returns a cube.
+        if let texture = try? textureLoader.newTexture(URL: url, options: baseOptions),
+           texture.textureType == .typeCube {
+            return texture
+        }
+        // Otherwise interpret a 1:6 vertical strip image as the six cube faces.
+        var cubeOptions = baseOptions
+        cubeOptions[.cubeLayout] = MTKTextureLoader.CubeLayout.vertical
+        guard let texture = try? textureLoader.newTexture(URL: url, options: cubeOptions),
+              texture.textureType == .typeCube else {
+            throw TextureLoaderError.notACubemap(url)
+        }
+        return texture
+    }
+
+    /// Assembles a `.typeCube` texture from **six separate face images** (order: +X, −X, +Y, −Y, +Z, −Z),
+    /// which must be square and share size + pixel format. Suitable for
+    /// ``MetalRenderer/setEnvironmentCubemap(_:sourceURL:)``.
+    public func loadCubemap(fromFaces urls: [URL], colorEncoding: ColorEncoding = .sRGB) throws -> MTLTexture {
+        guard urls.count == 6 else { throw TextureLoaderError.invalidCubemapFaces }
+        let faces = try urls.map { try loadTexture(from: $0, colorEncoding: colorEncoding) }
+        let size = faces[0].width
+        guard faces.allSatisfy({ $0.width == size && $0.height == size && $0.pixelFormat == faces[0].pixelFormat }) else {
+            throw TextureLoaderError.invalidCubemapFaces
+        }
+        let descriptor = MTLTextureDescriptor.textureCubeDescriptor(
+            pixelFormat: faces[0].pixelFormat, size: size, mipmapped: false)
+        descriptor.usage = [.shaderRead]
+        guard let cube = device.makeTexture(descriptor: descriptor),
+              let commandBuffer = commandQueue?.makeCommandBuffer(),
+              let blit = commandBuffer.makeBlitCommandEncoder() else {
+            throw TextureLoaderError.textureCreationFailed
+        }
+        for (face, texture) in faces.enumerated() {
+            blit.copy(
+                from: texture, sourceSlice: 0, sourceLevel: 0,
+                sourceOrigin: MTLOrigin(x: 0, y: 0, z: 0),
+                sourceSize: MTLSize(width: size, height: size, depth: 1),
+                to: cube, destinationSlice: face, destinationLevel: 0,
+                destinationOrigin: MTLOrigin(x: 0, y: 0, z: 0))
+        }
+        blit.endEncoding()
+        commandBuffer.commit()
+        commandBuffer.waitUntilCompleted()
+        return cube
+    }
+
     /// Loads an image file into a Metal texture.
     public func loadTexture(from url: URL, colorEncoding: ColorEncoding = .sRGB) throws -> MTLTexture {
         let options: [MTKTextureLoader.Option: Any] = [
