@@ -262,6 +262,7 @@ public final class MetalRenderer: @MainActor Renderer {
     private let sampleCount: Int
 
     private var downsamplePipeline: MTLRenderPipelineState?
+    private var reducedResolutionCompositePass: MetalReducedResolutionCompositePass?
     /// Depth-only raster pipeline that fills the chrome depth buffer with real scene-geometry depth in
     /// the path-tracer viewport, so editor chrome occludes against rasterized depth like the raster path.
     private var forwardDepthOnlyPipeline: MTLRenderPipelineState?
@@ -492,6 +493,11 @@ public final class MetalRenderer: @MainActor Renderer {
             device: device,
             library: lib,
             colorPixelFormat: configuration.colorPixelFormat
+        )
+        reducedResolutionCompositePass = try MetalReducedResolutionCompositePass(
+            device: device,
+            library: lib,
+            colorPixelFormat: .rgba16Float
         )
         forwardDepthOnlyPipeline = try MetalPipelineFactory.makeForwardDepthOnlyPipelineState(
             device: device,
@@ -1201,6 +1207,8 @@ public final class MetalRenderer: @MainActor Renderer {
         let sceneColorActive = framePlan.sceneColorActive
         var graphSceneColor: MTLTexture?
         var graphRefraction: MTLTexture?
+        var graphReducedColor: MTLTexture?
+        var graphReducedDepth: MTLTexture?
         // GPU-built per-tile light lists (when useGPULightTiling); computed once in the forward
         // node before its render encoder, reused by the transparent node. nil -> CPU tiling.
         var graphLightTiles: MetalForwardRenderPass.ForwardLightTileBindings?
@@ -1233,6 +1241,27 @@ public final class MetalRenderer: @MainActor Renderer {
             : nil
         let oitRevealageResource: RenderGraph.ResourceHandle? = usesWeightedOIT
             ? graph.declareTransient("oitRevealage", descriptor: transientDescriptor(.r8Unorm, [.renderTarget, .shaderRead]))
+            : nil
+        // Transparent shells flagged for reduced resolution render into a smaller HDR target, then
+        // composite back into scene color. Requires the HDR scene-color path (post ready).
+        let reducedScale = sceneColorActive
+            ? forwardPass.reducedResolutionScale(in: rasterFrameSnapshot)
+            : nil
+        let reducedUpsampleFilter = reducedScale != nil
+            ? forwardPass.reducedResolutionUpsampleFilter(in: rasterFrameSnapshot)
+            : .bilinear
+        let usesReducedResolution = reducedScale != nil && reducedResolutionCompositePass != nil
+        let reducedWidth = max(1, Int((Float(graphWidth) * (reducedScale ?? 1)).rounded()))
+        let reducedHeight = max(1, Int((Float(graphHeight) * (reducedScale ?? 1)).rounded()))
+        let reducedColorResource: RenderGraph.ResourceHandle? = usesReducedResolution
+            ? graph.declareTransient("reducedResolutionColor", descriptor: RenderGraph.RenderGraphTextureDescriptor(
+                width: reducedWidth, height: reducedHeight, format: MTLPixelFormat.rgba16Float.rawValue,
+                usage: MTLTextureUsage([.renderTarget, .shaderRead]).rawValue))
+            : nil
+        let reducedDepthResource: RenderGraph.ResourceHandle? = usesReducedResolution
+            ? graph.declareTransient("reducedResolutionDepth", descriptor: RenderGraph.RenderGraphTextureDescriptor(
+                width: reducedWidth, height: reducedHeight, format: MTLPixelFormat.depth32Float.rawValue,
+                usage: MTLTextureUsage([.renderTarget]).rawValue))
             : nil
         let forwardTarget = sceneColorResource ?? drawableResource
         // Abstract dependency marker: the shadows node "writes" the shadow maps, the forward node
@@ -1453,6 +1482,7 @@ public final class MetalRenderer: @MainActor Renderer {
                     transparentPipeline: transparentPipeline,
                     viewportSize: drawableSize,
                     drawsViewportGrid: false,
+                    separateReducedResolution: usesReducedResolution,
                     environment: forwardEnvironment,
                     shadows: forwardShadows,
                     options: forwardOptions,
@@ -1466,6 +1496,69 @@ public final class MetalRenderer: @MainActor Renderer {
                 )
                 frameU = transparentFrameU
                 transparentEncoder.endEncoding()
+            }
+        }
+
+        // Draw the reduced-resolution-flagged shells into the smaller HDR target, then composite the
+        // result source-over into scene color at full resolution (before SSR/post/tone-map).
+        if usesReducedResolution,
+           let reducedColorResource,
+           let reducedDepthResource,
+           let sceneColorResource {
+            graph.addPass("reducedResolutionTransparent", writes: [reducedColorResource, reducedDepthResource]) { [self] in
+                guard pipelineFailure == nil else { return }
+                guard let graphReducedColor, let graphReducedDepth,
+                      let transparentPipeline = forwardPass.transparentPipelineForRenderPass(useMSAA: false) else {
+                    pipelineFailure = .skippedDrawableUnavailable
+                    return
+                }
+                let rpd = MTLRenderPassDescriptor()
+                rpd.colorAttachments[0].texture = graphReducedColor
+                rpd.colorAttachments[0].loadAction = .clear
+                rpd.colorAttachments[0].storeAction = .store
+                rpd.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 0)
+                rpd.depthAttachment.texture = graphReducedDepth
+                rpd.depthAttachment.loadAction = .clear
+                rpd.depthAttachment.storeAction = .dontCare
+                rpd.depthAttachment.clearDepth = 1.0
+                guard let reducedEncoder = cmd.makeRenderCommandEncoder(descriptor: rpd) else {
+                    pipelineFailure = .skippedDrawableUnavailable
+                    return
+                }
+                var reducedFrameU = frameU!
+                forwardPass.encodeForwardPass(
+                    snapshot: rasterFrameSnapshot,
+                    frameUniforms: &reducedFrameU,
+                    pipeline: transparentPipeline,
+                    transparentPipeline: transparentPipeline,
+                    viewportSize: CGSize(width: reducedWidth, height: reducedHeight),
+                    drawsViewportGrid: false,
+                    separateReducedResolution: true,
+                    environment: forwardEnvironment,
+                    shadows: forwardShadows,
+                    options: forwardOptions,
+                    encoder: reducedEncoder,
+                    stats: &frameStats,
+                    layerMode: .reducedResolutionOnly,
+                    refractionTexture: nil,
+                    precomputedTileBindings: graphLightTiles,
+                    sampleCount: 1,
+                    usesWeightedOIT: false
+                )
+                reducedEncoder.endEncoding()
+            }
+            graph.addPass("reducedResolutionComposite", reads: [reducedColorResource], writes: [sceneColorResource]) { [self] in
+                guard pipelineFailure == nil else { return }
+                guard let graphReducedColor, let graphReducedDepth, let graphSceneColor else { return }
+                reducedResolutionCompositePass?.encode(
+                    source: graphReducedColor,
+                    sourceDepth: graphReducedDepth,
+                    fullDepth: graphReducedDepth,
+                    target: graphSceneColor,
+                    filter: reducedUpsampleFilter,
+                    depthSigma: 0.01,
+                    commandBuffer: cmd
+                )
             }
         }
 
@@ -1588,6 +1681,8 @@ public final class MetalRenderer: @MainActor Renderer {
             }
             graphSceneColor = resolve(sceneColorResource)
             graphRefraction = resolve(refractionResource)
+            graphReducedColor = resolve(reducedColorResource)
+            graphReducedDepth = resolve(reducedDepthResource)
             if let accumulation = resolve(oitAccumulationResource),
                let revealage = resolve(oitRevealageResource) {
                 graphOITTargets = MetalRasterPostProcessPass.WeightedOITTargets(

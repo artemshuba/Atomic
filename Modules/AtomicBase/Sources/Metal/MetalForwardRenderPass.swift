@@ -54,6 +54,10 @@ final class MetalForwardRenderPass: @unchecked Sendable {
         case opaqueOnly
         case transparentOnly
         case foregroundOnly
+        /// Draws only the reduced-resolution-flagged transparent main items, into a reduced-size
+        /// target. Requires `separateReducedResolution: true` so those items were split out of the normal
+        /// transparent bucket.
+        case reducedResolutionOnly
     }
 
     private let device: MTLDevice
@@ -91,6 +95,9 @@ final class MetalForwardRenderPass: @unchecked Sendable {
     private var transparentMainItems: [RenderItem] = []
     private var opaqueMainItemSnapshots: [RasterRenderItemSnapshot] = []
     private var transparentMainItemSnapshots: [RasterRenderItemSnapshot] = []
+    /// Transparent main items flagged for reduced-resolution rendering, split out of
+    /// `transparentMainItemSnapshots` only when `separateReducedResolution` is set for the pass.
+    private var reducedResolutionMainItemSnapshots: [RasterRenderItemSnapshot] = []
     private var forwardLightTileHeaders: [SIMD4<UInt32>] = []
     private var forwardLightTileIndices: [UInt32] = []
     private var forwardLightTileWriteCounts: [UInt32] = []
@@ -766,6 +773,7 @@ final class MetalForwardRenderPass: @unchecked Sendable {
         transparentPipeline: MTLRenderPipelineState?,
         viewportSize: CGSize,
         drawsViewportGrid: Bool,
+        separateReducedResolution: Bool = false,
         environment: EnvironmentBindings,
         shadows: ShadowBindings,
         options: RenderOptions,
@@ -848,6 +856,7 @@ final class MetalForwardRenderPass: @unchecked Sendable {
         let drawsOpaqueLayers = layerMode == .all || layerMode == .opaqueOnly
         let drawsTransparentLayer = layerMode == .all || layerMode == .transparentOnly
         let drawsForegroundLayer = layerMode == .foregroundOnly && options.foregroundLayer.isEnabled
+        let drawsReducedLayer = layerMode == .reducedResolutionOnly
 
         if drawsForegroundLayer {
             drawForegroundItemSnapshots(
@@ -891,7 +900,8 @@ final class MetalForwardRenderPass: @unchecked Sendable {
             encoder.setVertexBytes(&frameUniforms, length: MemoryLayout<GPUFrameUniforms>.stride, index: 1)
             encoder.setFragmentBytes(&frameUniforms, length: MemoryLayout<GPUFrameUniforms>.stride, index: 1)
             encoder.setDepthStencilState(depthState)
-            splitMainItemSnapshots(mainItems, cameraPosition: frameUniforms.cameraPositionAndTime)
+            splitMainItemSnapshots(mainItems, cameraPosition: frameUniforms.cameraPositionAndTime,
+                                   separateReducedResolution: separateReducedResolution)
             if drawsOpaqueLayers {
                 drawOpaqueMainItemSnapshots(
                     opaqueMainItemSnapshots,
@@ -918,6 +928,26 @@ final class MetalForwardRenderPass: @unchecked Sendable {
                     basePipeline: transparentPipeline,
                     shaderPipelineMode: usesWeightedOIT ? .weightedOIT : .alphaBlend,
                     sampleCount: usesWeightedOIT ? 1 : sampleCount
+                )
+            }
+
+            // The reduced-resolution pass draws only the flagged shells (simple alpha blend) into the
+            // reduced side target; the renderer composites the result back into scene color afterwards.
+            if drawsReducedLayer,
+               !reducedResolutionMainItemSnapshots.isEmpty,
+               let transparentPipeline,
+               let depthReadOnlyState {
+                encoder.setRenderPipelineState(transparentPipeline)
+                encoder.setVertexBytes(&frameUniforms, length: MemoryLayout<GPUFrameUniforms>.stride, index: 1)
+                encoder.setFragmentBytes(&frameUniforms, length: MemoryLayout<GPUFrameUniforms>.stride, index: 1)
+                encoder.setDepthStencilState(depthReadOnlyState)
+                drawRenderItemSnapshots(
+                    reducedResolutionMainItemSnapshots,
+                    encoder: encoder,
+                    stats: &stats,
+                    basePipeline: transparentPipeline,
+                    shaderPipelineMode: .alphaBlend,
+                    sampleCount: 1
                 )
             }
         }
@@ -1605,13 +1635,22 @@ final class MetalForwardRenderPass: @unchecked Sendable {
         }
     }
 
-    private func splitMainItemSnapshots(_ items: ArraySlice<RasterRenderItemSnapshot>, cameraPosition: SIMD4<Float>) {
+    private func splitMainItemSnapshots(
+        _ items: ArraySlice<RasterRenderItemSnapshot>,
+        cameraPosition: SIMD4<Float>,
+        separateReducedResolution: Bool = false
+    ) {
         opaqueMainItemSnapshots.removeAll(keepingCapacity: true)
         transparentMainItemSnapshots.removeAll(keepingCapacity: true)
+        reducedResolutionMainItemSnapshots.removeAll(keepingCapacity: true)
 
         for item in items {
             if isRasterTransparent(item) {
-                transparentMainItemSnapshots.append(item)
+                if separateReducedResolution && isReducedResolutionTransparent(item) {
+                    reducedResolutionMainItemSnapshots.append(item)
+                } else {
+                    transparentMainItemSnapshots.append(item)
+                }
             } else {
                 opaqueMainItemSnapshots.append(item)
             }
@@ -1666,6 +1705,51 @@ final class MetalForwardRenderPass: @unchecked Sendable {
 
     private func isRasterTransparent(_ item: RasterRenderItemSnapshot) -> Bool {
         item.material.rasterTransmission > 0.001
+    }
+
+    /// A transparent shader material flagged for reduced-resolution rendering at `scale < 1`.
+    private func isReducedResolutionTransparent(_ item: RasterRenderItemSnapshot) -> Bool {
+        guard case .shader(let material) = item.material else { return false }
+        return material.reducedResolution?.reducesResolution == true
+    }
+
+    /// Whether `snapshot` has any transparent main item flagged for reduced-resolution rendering — the
+    /// renderer uses this to decide whether to allocate the reduced target + composite.
+    func hasReducedResolutionTransparentMainItems(in snapshot: RenderFrameSnapshot) -> Bool {
+        let ranges = layerRanges(for: snapshot.visibleItems)
+        guard !ranges.main.isEmpty else { return false }
+        for item in snapshot.visibleItems[ranges.main]
+        where isRasterTransparent(item) && isReducedResolutionTransparent(item) {
+            return true
+        }
+        return false
+    }
+
+    /// The largest (coarsest) reduced-resolution scale requested by the flagged transparent items in
+    /// `snapshot`, or `nil` if none. Used to size the reduced target.
+    func reducedResolutionScale(in snapshot: RenderFrameSnapshot) -> Float? {
+        let ranges = layerRanges(for: snapshot.visibleItems)
+        guard !ranges.main.isEmpty else { return nil }
+        var scale: Float?
+        for item in snapshot.visibleItems[ranges.main] where isRasterTransparent(item) {
+            guard case .shader(let material) = item.material,
+                  let settings = material.reducedResolution, settings.reducesResolution else { continue }
+            scale = min(scale ?? settings.scale, settings.scale)
+        }
+        return scale
+    }
+
+    /// The upsample filter of the first flagged reduced-resolution transparent item in `snapshot`
+    /// (`.bilinear` if none).
+    func reducedResolutionUpsampleFilter(in snapshot: RenderFrameSnapshot) -> RendererUpsampleFilter {
+        let ranges = layerRanges(for: snapshot.visibleItems)
+        guard !ranges.main.isEmpty else { return .bilinear }
+        for item in snapshot.visibleItems[ranges.main] where isRasterTransparent(item) {
+            guard case .shader(let material) = item.material,
+                  let settings = material.reducedResolution, settings.reducesResolution else { continue }
+            return settings.upsample
+        }
+        return .bilinear
     }
 
     /// An alpha-blend shader material that lacks a weighted-OIT fragment: only these force the frame off
