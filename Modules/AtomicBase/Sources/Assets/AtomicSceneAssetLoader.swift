@@ -40,7 +40,7 @@ public final class AtomicSceneAssetLoader: AssetLoader {
         let file = try JSONDecoder().decode(SceneAssetFile.self, from: data)
         try file.validateVersion()
         let baseURL = request.url.deletingLastPathComponent()
-        let environment = try file.environment.makeEnvironment(path: "environment")
+        let environment = try file.environment.makeEnvironment(path: "environment", baseURL: baseURL)
         let issues = SceneAssetIssueCollector()
 
         let cameras = try file.cameras.enumerated().map { index, camera in
@@ -173,7 +173,7 @@ private struct SceneAssetFile: Decodable {
     }
 
     func makeSelfContainedSceneAsset(baseURL: URL) throws -> SceneAsset {
-        let environment = try environment.makeEnvironment(path: "environment")
+        let environment = try environment.makeEnvironment(path: "environment", baseURL: baseURL)
         let cameras = try cameras.enumerated().map { index, camera in
             try camera.makeCamera(path: "cameras[\(index)]")
         }
@@ -225,9 +225,9 @@ private struct SceneEnvironmentFile: Decodable {
     var lighting: SceneEnvironmentLightingFile?
     var imageBasedLighting: SceneImageBasedLightingFile?
 
-    func makeEnvironment(path: String) throws -> SceneEnvironment {
+    func makeEnvironment(path: String, baseURL: URL) throws -> SceneEnvironment {
         try SceneEnvironment(
-            background: background?.makeBackground(path: "\(path).background") ?? .rendererDefault,
+            background: background?.makeBackground(path: "\(path).background", baseURL: baseURL) ?? .rendererDefault,
             ambientLight: ambient.map { SceneAmbientLight.color(try $0.makeVector(path: "\(path).ambient")) } ?? .rendererDefault,
             lighting: lighting?.makeLighting(path: "\(path).lighting"),
             imageBasedLighting: imageBasedLighting?.makeImageBasedLighting(path: "\(path).imageBasedLighting")
@@ -297,6 +297,8 @@ private struct SceneBackgroundFile: Decodable {
     var type: String?
     var color: Vector3Value?
     var colorEncoding: String?
+    /// Cubemap file path (relative to the scene document), for `type == "cubemap"`.
+    var file: String?
     var zenithColor: Vector3Value?
     var horizonColor: Vector3Value?
     var groundColor: Vector3Value?
@@ -307,7 +309,7 @@ private struct SceneBackgroundFile: Decodable {
     var noiseLayers: [ProceduralSkyNoiseLayerFile]?
     var stars: ProceduralSkyStarsFile?
 
-    func makeBackground(path: String) throws -> SceneBackground {
+    func makeBackground(path: String, baseURL: URL) throws -> SceneBackground {
         switch type ?? "color" {
         case "rendererDefault":
             return .rendererDefault
@@ -334,6 +336,14 @@ private struct SceneBackgroundFile: Decodable {
                     stars: try stars?.makeStars(path: "\(path).stars") ?? defaults.stars
                 )
             )
+        case "cubemap":
+            guard let file, !file.isEmpty else {
+                throw AtomicSceneAssetLoaderError.unsupportedBackgroundType(
+                    path: "\(path).file", type: "cubemap requires a file path")
+            }
+            return try .cubemap(
+                url: URL(fileURLWithPath: file, relativeTo: baseURL),
+                colorEncoding: makeColorEncoding(path: "\(path).colorEncoding"))
         case let value:
             throw AtomicSceneAssetLoaderError.unsupportedBackgroundType(path: "\(path).type", type: value)
         }

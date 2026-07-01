@@ -1460,6 +1460,11 @@ final class MetalPathTracerPass {
                 SIMD4<Float>(horizon.x, horizon.y, horizon.z, 0),
                 SIMD4<Float>(ground.x, ground.y, ground.z, 0)
             )
+        case .cubemap:
+            // Cubemap environments reach the path tracer through the environment-texture path; this
+            // gradient triple is only the procedural fallback, so use a neutral tone.
+            let color = SIMD4<Float>(0.07, 0.07, 0.09, 0)
+            return (color, color, color)
         }
     }
 }

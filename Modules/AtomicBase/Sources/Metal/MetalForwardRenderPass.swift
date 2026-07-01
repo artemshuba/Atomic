@@ -447,9 +447,19 @@ final class MetalForwardRenderPass: @unchecked Sendable {
         atmosphereTransmittanceLUT: MTLTexture?,
         encoder: MTLRenderCommandEncoder
     ) {
-        guard case let .proceduralSky(sky) = sceneEnvironment.background,
-              let skyboxPipeline,
-              let depthAlwaysReadOnlyState else {
+        // The skybox pass renders the procedural sky *or*, when the environment holds a cubemap, samples
+        // that cube directly (`environmentIsCube == 1`, params ignored). A `.cubemap` scene background thus
+        // renders here too, provided the environment cube is bound; other backgrounds skip the pass.
+        let sky: ProceduralSky
+        switch sceneEnvironment.background {
+        case .proceduralSky(let proceduralSky):
+            sky = proceduralSky
+        case .cubemap where environment.environmentCubeTexture != nil:
+            sky = ProceduralSky()
+        case .rendererDefault, .color, .cubemap:
+            return
+        }
+        guard let skyboxPipeline, let depthAlwaysReadOnlyState else {
             return
         }
 

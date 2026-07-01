@@ -157,6 +157,11 @@ public enum SceneBackground: Sendable, Equatable {
     case rendererDefault
     case color(Vector3, colorEncoding: ColorEncoding = .sRGB)
     case proceduralSky(ProceduralSky)
+    /// A native Metal cubemap loaded from `url` (a cube container or a 1:6 vertical strip — see
+    /// ``TextureLoader/loadCubemap(from:colorEncoding:)``). The renderer loads it and uses it as the
+    /// environment cubemap (skybox background + image-based lighting), so a scene can author a fixed
+    /// cubemap backdrop without imperatively calling ``MetalRenderer/setEnvironmentCubemap(_:sourceURL:)``.
+    case cubemap(url: URL, colorEncoding: ColorEncoding = .sRGB)
 }
 
 /// A simple constant-color indirect lighting term used when no image-based lighting is present.

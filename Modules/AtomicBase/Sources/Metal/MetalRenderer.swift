@@ -309,6 +309,11 @@ public final class MetalRenderer: @MainActor Renderer {
     private let offscreenImageRenderer: MetalOffscreenImageRenderer
     private var environmentSourceURL: URL?
     private var environmentSourceTextureIdentifier: ObjectIdentifier?
+    /// Loader for a `SceneBackground.cubemap` environment; created lazily on first use.
+    private lazy var backgroundTextureLoader = TextureLoader(device: device)
+    /// The `(url, encoding)` of the cubemap the renderer loaded from a `SceneBackground.cubemap` — so it
+    /// loads once per reference and only clears the environment it itself set (never an imperative one).
+    private var backgroundManagedCubemap: (url: URL, encoding: ColorEncoding)?
     private let pathTracerCoordinator: MetalPathTracerCoordinator
     private let spatialUpscaler: MetalSpatialUpscaler
     private let temporalUpscaler: MetalTemporalUpscaler
@@ -729,6 +734,26 @@ public final class MetalRenderer: @MainActor Renderer {
         stats = frameStats
     }
 
+    /// Applies a `SceneBackground.cubemap` as the environment cubemap (skybox + IBL): loads the cube once
+    /// per `(url, encoding)` and sets it via ``setEnvironmentCubemap(_:sourceURL:)``. When the scene
+    /// switches away from a cubemap background the renderer previously loaded, it clears that environment —
+    /// but never an environment set imperatively by the host.
+    private func applySceneBackgroundEnvironment(_ background: SceneBackground) {
+        if case .cubemap(let url, let encoding) = background {
+            guard backgroundManagedCubemap?.url != url || backgroundManagedCubemap?.encoding != encoding else {
+                return
+            }
+            // Record the attempt before loading so a persistent failure does not retry every frame.
+            backgroundManagedCubemap = (url, encoding)
+            if let cube = try? backgroundTextureLoader.loadCubemap(from: url, colorEncoding: encoding) {
+                try? setEnvironmentCubemap(cube, sourceURL: url)
+            }
+        } else if backgroundManagedCubemap != nil {
+            backgroundManagedCubemap = nil
+            environmentTexture = nil
+        }
+    }
+
     private func prepareEnvironmentIBLIfNeeded() {
         let sourceURL: URL?
         if let environmentTexture,
@@ -954,6 +979,7 @@ public final class MetalRenderer: @MainActor Renderer {
         allowsAsyncWorkerSubmission: Bool,
         completion: @MainActor @escaping () -> Void
     ) {
+        applySceneBackgroundEnvironment(scene.environment.background)
         let usesAsyncWorkerSubmission = allowsAsyncWorkerSubmission && usesAsyncRenderWorker
         let frameStart = CACurrentMediaTime()
         let previousStats = stats
@@ -2139,6 +2165,7 @@ public final class MetalRenderer: @MainActor Renderer {
             return nil
         }
 
+        applySceneBackgroundEnvironment(scene.environment.background)
         let colorFormat = configuration.colorPixelFormat
 
         return offscreenImageRenderer.renderImage(
@@ -2556,6 +2583,9 @@ public final class MetalRenderer: @MainActor Renderer {
                 blue: Double(linearColor.z),
                 alpha: 1
             )
+        case .cubemap:
+            // The skybox samples the environment cubemap over every pixel; this clear is only a fallback.
+            return MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1)
         }
     }
 
