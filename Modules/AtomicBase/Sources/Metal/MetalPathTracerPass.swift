@@ -2,13 +2,29 @@ import Foundation
 import Metal
 import simd
 
-@MainActor
 struct MetalPathTracerFrame {
     var texture: MTLTexture
     var attributesTexture: MTLTexture
     var uniforms: GPUPathTracerUniforms
     var width: Int
     var height: Int
+    /// Motion-vector AOV (screen-space pixel delta current->previous), produced by the GPU path tracer
+    /// as the keystone input for temporal reprojection / MetalFX. `nil` on the CPU display path.
+    var motionTexture: MTLTexture? = nil
+    /// Device-depth AOV (clip.z/clip.w in [0,1]), an input to the MetalFX temporal denoised upscaler.
+    var depthTexture: MTLTexture? = nil
+    /// Diffuse/specular albedo AOVs (demodulation G-buffer for the MetalFX denoised temporal upscaler).
+    var diffuseAlbedoTexture: MTLTexture? = nil
+    var specularAlbedoTexture: MTLTexture? = nil
+    /// Surface roughness AOV (single channel), the last required input of the MetalFX denoised upscaler.
+    var roughnessTexture: MTLTexture? = nil
+    /// Halton index used for this frame's sub-pixel jitter — the renderer feeds the matching offset to the
+    /// temporal scaler so MetalFX un-jitters correctly. Free-running in temporal mode.
+    var jitterIndex: UInt32 = 0
+    /// True when this frame is a temporal discontinuity (scene/material/light/geometry change), so the
+    /// caller should reset the temporal upscaler history. Continuous camera motion does NOT set this —
+    /// reprojection handles it — so temporal reuse is preserved while navigating.
+    var resetHistory: Bool = false
 }
 
 struct GPUPathTracerAcceleration {
@@ -40,7 +56,6 @@ private struct MetalRTPrimitiveMapKey: Equatable {
     var instanceGeometryIndices: [Int]
 }
 
-@MainActor
 final class MetalPathTracerPass {
     private let device: MTLDevice
     private var maximumDimension: Int
@@ -49,11 +64,28 @@ final class MetalPathTracerPass {
     private var resolvePipeline: MTLComputePipelineState?
     private var outputTextures: [MTLTexture?]
     private var attributeTexture: MTLTexture?
+    private var motionTexture: MTLTexture?
+    private var depthTexture: MTLTexture?
+    private var diffuseAlbedoTexture: MTLTexture?
+    private var specularAlbedoTexture: MTLTexture?
+    private var roughnessTexture: MTLTexture?
     private var triangleBuffer: MTLBuffer?
     private var nodeBuffer: MTLBuffer?
     private var accumulationTextures: [MTLTexture?] = Array(repeating: nil, count: 2)
     private var accumulationKey: MetalPathTracerAccumulationKey?
     private var accumulationSampleCount: UInt32 = 0
+    /// Monotonic per-render counter (never reset). In temporal mode it drives the jitter + RNG seed so they
+    /// vary on every frame even while the accumulation blend resets to 1 spp on camera motion — which is
+    /// exactly what the MetalFX temporal denoiser needs to reconstruct from.
+    private var frameJitterCounter: UInt32 = 0
+    /// ReSTIR DI temporal reservoir buffers (ping-pong: 0/1 swap each frame), `GPUReservoir` × width*height.
+    /// History persists across camera motion (reprojected via the motion AOV in the kernel); it is reset
+    /// only on resize / first frame / `reset()`. A 1-element dummy is bound when `.restir` is inactive.
+    private var reservoirBuffers: [MTLBuffer?] = [nil, nil]
+    private var reservoirDummyBuffer: MTLBuffer?
+    private var reservoirWriteIndex = 0
+    private var reservoirAllocatedSize = (width: 0, height: 0)
+    private var reservoirHistoryValid = false
     private var geometryBufferKey: PathTracerGeometryKey?
     private var triangleBufferKey: PathTracerAccelerationKey?
     private var cachedAccelerationStructure: RenderAccelerationStructure?
@@ -64,9 +96,14 @@ final class MetalPathTracerPass {
     private var rootNodeIndex = UInt32.max
     private var lightsBuffer: MTLBuffer?
     private var lightsBufferKey: [RenderLight]?
+    private var emissiveLightsBuffer: MTLBuffer?
+    private var emissiveLightsCount = 0
     private var textureReferences: [TextureReference] = []
     private let materialTextureAtlas: MetalPathTracerTextureAtlas
     private var materialTextureAtlasContentRevision: UInt64 = 0
+    /// Last frame's view-projection, fed to the next frame's uniforms as `previousViewProjection` so the
+    /// megakernel can reproject hits for the screen-space motion-vector AOV. `nil` until the first frame.
+    private var previousViewProjectionMatrix: matrix_float4x4?
     private let buildsMaterialTextureAtlasSynchronously: Bool
     private var materialSamplerState: MTLSamplerState?
     private var qualitySettings: RendererPathTracerSettings
@@ -123,11 +160,20 @@ final class MetalPathTracerPass {
 
         let didChangeTextureBindingLimit =
             sanitizedSettings.materialTextureBindingLimit != qualitySettings.materialTextureBindingLimit
+        // Sampling parameters that change the rendered image must restart accumulation, otherwise stale
+        // samples (traced with the previous bounce / Russian-roulette settings) blend into the new ones.
+        // `denoiseStrength` (resolve filter), `upscalerMode` (presentation) and `samplingBudget` (only
+        // changes when accumulation stops) do not affect already-traced samples, so they don't reset.
+        let didChangeSampling =
+            sanitizedSettings.maxBounces != qualitySettings.maxBounces
+            || sanitizedSettings.russianRouletteStartBounce != qualitySettings.russianRouletteStartBounce
         qualitySettings = sanitizedSettings
         if didChangeTextureBindingLimit {
             triangleBufferKey = nil
             materialTextureAtlas.reset()
             materialTextureAtlasContentRevision = 0
+        }
+        if didChangeTextureBindingLimit || didChangeSampling {
             accumulationKey = nil
             accumulationSampleCount = 0
         }
@@ -136,6 +182,11 @@ final class MetalPathTracerPass {
     func reset() {
         outputTextures = Array(repeating: nil, count: outputTextures.count)
         attributeTexture = nil
+        motionTexture = nil
+        depthTexture = nil
+        diffuseAlbedoTexture = nil
+        specularAlbedoTexture = nil
+        roughnessTexture = nil
         triangleBuffer = nil
         nodeBuffer = nil
         accumulationTextures = Array(repeating: nil, count: 2)
@@ -151,23 +202,75 @@ final class MetalPathTracerPass {
         rootNodeIndex = UInt32.max
         lightsBuffer = nil
         lightsBufferKey = nil
+        emissiveLightsBuffer = nil
+        emissiveLightsCount = 0
         textureReferences = []
         materialTextureAtlas.reset()
         materialTextureAtlasContentRevision = 0
+        previousViewProjectionMatrix = nil
+        reservoirBuffers = [nil, nil]
+        reservoirAllocatedSize = (0, 0)
+        reservoirHistoryValid = false
     }
 
     private func resetSizeDependentTextures() {
         outputTextures = Array(repeating: nil, count: outputTextures.count)
         attributeTexture = nil
+        motionTexture = nil
+        depthTexture = nil
+        diffuseAlbedoTexture = nil
+        specularAlbedoTexture = nil
+        roughnessTexture = nil
         accumulationTextures = Array(repeating: nil, count: 2)
         accumulationKey = nil
         accumulationSampleCount = 0
+        reservoirBuffers = [nil, nil]
+        reservoirAllocatedSize = (0, 0)
+        reservoirHistoryValid = false
+    }
+
+    /// Ensures the reservoir ping-pong buffers exist at `width*height`; reallocates (and invalidates the
+    /// temporal history) on a size change. Returns nil if allocation fails.
+    private func reservoirBufferPair(width: Int, height: Int) -> [MTLBuffer]? {
+        if reservoirAllocatedSize != (width, height) || reservoirBuffers.contains(where: { $0 == nil }) {
+            let byteCount = max(1, width * height) * MemoryLayout<GPUReservoir>.stride
+            // Shared storage: zero-copy on Apple Silicon UMA, and lets tests read back the reservoir for
+            // value-level validation of the temporal combine.
+            guard let a = device.makeBuffer(length: byteCount, options: .storageModeShared),
+                  let b = device.makeBuffer(length: byteCount, options: .storageModeShared) else {
+                return nil
+            }
+            reservoirBuffers = [a, b]
+            reservoirAllocatedSize = (width, height)
+            reservoirHistoryValid = false // freshly (re)allocated buffers hold garbage until first written
+        }
+        return reservoirBuffers.compactMap { $0 }
+    }
+
+    /// A 1-element private reservoir buffer bound when ReSTIR temporal reuse is inactive (the kernel still
+    /// declares the bindings, but guards all access behind the temporal-reuse uniform flag).
+    private func reservoirDummy() -> MTLBuffer? {
+        if let reservoirDummyBuffer { return reservoirDummyBuffer }
+        reservoirDummyBuffer = device.makeBuffer(
+            length: MemoryLayout<GPUReservoir>.stride, options: .storageModeShared)
+        return reservoirDummyBuffer
+    }
+
+    /// The reservoir buffer the most recent frame wrote (post-swap index), for test value-readback. Nil
+    /// until a `.restir` + temporal-reuse frame has run.
+    var lastWrittenReservoirBufferForTesting: MTLBuffer? {
+        reservoirBuffers[1 - reservoirWriteIndex]
     }
 
     var transientMemory: RendererTransientMemoryStats {
         RendererTransientMemoryStats(
             pathTracerOutputTextureByteCount: outputTextures.reduce(0) { $0 + ($1?.allocatedSize ?? 0) },
-            pathTracerAttributeTextureByteCount: attributeTexture?.allocatedSize ?? 0,
+            pathTracerAttributeTextureByteCount: (attributeTexture?.allocatedSize ?? 0)
+                + (motionTexture?.allocatedSize ?? 0)
+                + (depthTexture?.allocatedSize ?? 0)
+                + (diffuseAlbedoTexture?.allocatedSize ?? 0)
+                + (specularAlbedoTexture?.allocatedSize ?? 0)
+                + (roughnessTexture?.allocatedSize ?? 0),
             pathTracerAccumulationTextureByteCount: accumulationTextures.reduce(0) { $0 + ($1?.allocatedSize ?? 0) },
             pathTracerAccelerationBufferByteCount: (triangleBuffer?.allocatedSize ?? 0) + (nodeBuffer?.allocatedSize ?? 0),
             pathTracerLightBufferByteCount: lightsBuffer?.allocatedSize ?? 0,
@@ -252,7 +355,12 @@ final class MetalPathTracerPass {
 
         let size = renderSize(requestedWidth: requestedWidth, requestedHeight: requestedHeight)
         guard let output = outputTexture(width: size.width, height: size.height, frameSlot: frameSlot),
-              let attributes = attributeTexture(width: size.width, height: size.height) else {
+              let attributes = attributeTexture(width: size.width, height: size.height),
+              let motion = motionTexture(width: size.width, height: size.height),
+              let depthAOV = depthTexture(width: size.width, height: size.height),
+              let diffuseAOV = diffuseAlbedoTexture(width: size.width, height: size.height),
+              let specularAOV = specularAlbedoTexture(width: size.width, height: size.height),
+              let roughnessAOV = roughnessTexture(width: size.width, height: size.height) else {
             return nil
         }
 
@@ -262,7 +370,12 @@ final class MetalPathTracerPass {
             height: size.height,
             backend: backend
         )
+        // Temporal history (ReSTIR reservoirs + MetalFX upscaler) must survive continuous camera motion
+        // (reprojection handles it) but reset on a real discontinuity — a scene/geometry/material/light
+        // change. The accumulation key includes the camera, so compare everything *except* the camera.
+        let historyContentChanged = isContentDiscontinuity(previous: accumulationKey, next: nextAccumulationKey)
         resetAccumulationIfNeeded(nextAccumulationKey)
+        var historyDidReset = historyContentChanged
         guard let accumulation = accumulationTexturePair(width: size.width, height: size.height) else {
             return nil
         }
@@ -281,8 +394,13 @@ final class MetalPathTracerPass {
             accumulationKey = nil
             accumulationSampleCount = 0
             resetAccumulationIfNeeded(nextAccumulationKey)
+            historyDidReset = true // material-texture content changed -> a temporal discontinuity
+        }
+        if historyDidReset {
+            reservoirHistoryValid = false // drop stale ReSTIR reservoirs across a content cut
         }
         updateLights(snapshot.lights)
+        updateEmissiveLights(snapshot)
         let primitiveMapBuffer: MTLBuffer?
         if let metalRTAccelerationFrame {
             guard let cachedAccelerationStructure else { return nil }
@@ -298,58 +416,107 @@ final class MetalPathTracerPass {
         }
 
         let sampleIndex = accumulationSampleCount
+        // Temporal mode: jitter + RNG seed run off an unbounded free-running counter (independent of the
+        // accumulation blend index, which resets to 0 on camera motion). The counter must stay unbounded —
+        // it seeds the RNG, so cycling it would cap convergence at a few repeated noise realizations (a
+        // still image would never clean up). Halton stays well-distributed at any index. Other modes keep
+        // jitter+seed tied to the accumulation index (unchanged behavior).
+        frameJitterCounter &+= 1
+        let jitterSeedIndex: UInt32 = qualitySettings.upscalerMode == .temporal
+            ? frameJitterCounter
+            : sampleIndex
+        // Samples accumulated per displayed frame. In temporal mode we trace several and average them so
+        // the MetalFX denoiser receives a far less noisy frame (a denoiser is only as good as its input);
+        // each inner sample uses a fresh jitter+seed, making the frame a multi-jittered supersample. Other
+        // modes keep the historical one-sample-per-frame behavior.
+        let samplesPerFrame = qualitySettings.upscalerMode == .temporal
+            ? max(1, qualitySettings.temporalSamplesPerFrame)
+            : 1
         stats.pathTracerWidth = size.width
         stats.pathTracerHeight = size.height
-        stats.pathTracerSampleCount = Int(sampleIndex) + 1
-        let readIndex = sampleIndex == 0 ? 1 : Int((sampleIndex - 1) % 2)
-        let writeIndex = Int(sampleIndex % 2)
-        guard let previousAccumulation = accumulation[readIndex],
-              let nextAccumulation = accumulation[writeIndex],
-              let triangleBuffer,
-              let nodeBuffer,
-              let lightsBuffer else { return nil }
-        var uniforms = makeUniforms(
-            snapshot: snapshot,
-            width: size.width,
-            height: size.height,
-            exposure: exposure,
-            toneMappingMode: toneMappingMode,
-            sampleIndex: sampleIndex,
-            materialTextureRegionCount: textureAtlasFrame.regionCount
-        )
+        stats.pathTracerSampleCount = Int(sampleIndex) + samplesPerFrame
+        guard let triangleBuffer, let nodeBuffer, let lightsBuffer else { return nil }
 
-        guard let encoder = commandBuffer.makeComputeCommandEncoder() else { return nil }
-        encoder.setComputePipelineState(firstHitPipeline)
-        encoder.setTexture(previousAccumulation, index: 0)
-        encoder.setTexture(nextAccumulation, index: 1)
-        encoder.setTexture(attributes, index: 2)
-        encoder.setBuffer(triangleBuffer, offset: 0, index: 0)
-        encoder.setBuffer(lightsBuffer, offset: 0, index: 1)
-        encoder.setBytes(&uniforms, length: MemoryLayout<GPUPathTracerUniforms>.stride, index: 2)
-        encoder.setBuffer(nodeBuffer, offset: 0, index: 3)
-        if let metalRTAccelerationFrame, let primitiveMapBuffer {
-            encoder.setBuffer(metalRTAccelerationFrame.instancePrimitiveOffsetBuffer, offset: 0, index: 4)
-            encoder.setBuffer(primitiveMapBuffer, offset: 0, index: 5)
-            encoder.setAccelerationStructure(metalRTAccelerationFrame.topLevelAccelerationStructure, bufferIndex: 6)
-        }
-        encoder.setTexture(textureAtlasFrame.texture, index: 3)
-        encoder.setBuffer(textureAtlasFrame.regionsBuffer, offset: 0, index: 7)
-        if let materialSamplerState {
-            encoder.setSamplerState(materialSamplerState, index: 0)
-        }
+        // ReSTIR DI temporal reuse: ping-pong reservoir buffers. The kernel reads the previous frame's
+        // reservoir (reprojected via motion) and writes the merged one to current. Reuse only kicks in once
+        // history is valid (not the first frame after (re)allocation/reset). Dummy buffers keep the bindings
+        // satisfied when reuse is inactive.
+        let restirTemporalActive = qualitySettings.lightSampling == .restir && qualitySettings.restirTemporalReuse
+        let reservoirPair = restirTemporalActive ? reservoirBufferPair(width: size.width, height: size.height) : nil
+        // Reservoir state in uniforms.ambient.w: 0 = inactive (dummy buffers, don't touch), 1 = active but
+        // history not yet valid (write only, first frame after alloc/reset), 2 = active + valid (read+write).
+        let reservoirState: Float = reservoirPair == nil ? 0 : (reservoirHistoryValid ? 2 : 1)
+        guard let prevReservoir = reservoirPair?[1 - reservoirWriteIndex] ?? reservoirDummy(),
+              let currentReservoir = reservoirPair?[reservoirWriteIndex] ?? reservoirDummy() else { return nil }
 
-        let threadsWide = firstHitPipeline.threadExecutionWidth
-        let threadsHigh = max(1, firstHitPipeline.maxTotalThreadsPerThreadgroup / max(threadsWide, 1))
-        encoder.dispatchThreads(
-            MTLSize(width: size.width, height: size.height, depth: 1),
-            threadsPerThreadgroup: MTLSize(width: threadsWide, height: threadsHigh, depth: 1)
-        )
-        encoder.endEncoding()
+        var savedUniforms: GPUPathTracerUniforms?
+        var resolveAccumulationIndex = Int(sampleIndex % 2)
+        for innerSample in 0..<samplesPerFrame {
+            let blendIndex = sampleIndex &+ UInt32(innerSample)
+            let readIndex = blendIndex == 0 ? 1 : Int((blendIndex - 1) % 2)
+            let writeIndex = Int(blendIndex % 2)
+            resolveAccumulationIndex = writeIndex
+            let seedIndex = qualitySettings.upscalerMode == .temporal
+                ? (jitterSeedIndex &+ UInt32(innerSample))
+                : blendIndex
+            guard let previousAccumulation = accumulation[readIndex],
+                  let nextAccumulation = accumulation[writeIndex] else { return nil }
+            var uniforms = makeUniforms(
+                snapshot: snapshot,
+                width: size.width,
+                height: size.height,
+                exposure: exposure,
+                toneMappingMode: toneMappingMode,
+                sampleIndex: blendIndex,
+                jitterSeedIndex: seedIndex,
+                materialTextureRegionCount: textureAtlasFrame.regionCount,
+                reservoirState: reservoirState
+            )
+
+            guard let encoder = commandBuffer.makeComputeCommandEncoder() else { return nil }
+            encoder.setComputePipelineState(firstHitPipeline)
+            encoder.setTexture(previousAccumulation, index: 0)
+            encoder.setTexture(nextAccumulation, index: 1)
+            encoder.setTexture(attributes, index: 2)
+            encoder.setTexture(motion, index: 4)
+            encoder.setTexture(depthAOV, index: 5)
+            encoder.setTexture(diffuseAOV, index: 6)
+            encoder.setTexture(specularAOV, index: 7)
+            encoder.setTexture(roughnessAOV, index: 8)
+            encoder.setBuffer(triangleBuffer, offset: 0, index: 0)
+            encoder.setBuffer(lightsBuffer, offset: 0, index: 1)
+            encoder.setBytes(&uniforms, length: MemoryLayout<GPUPathTracerUniforms>.stride, index: 2)
+            encoder.setBuffer(nodeBuffer, offset: 0, index: 3)
+            if let metalRTAccelerationFrame, let primitiveMapBuffer {
+                encoder.setBuffer(metalRTAccelerationFrame.instancePrimitiveOffsetBuffer, offset: 0, index: 4)
+                encoder.setBuffer(primitiveMapBuffer, offset: 0, index: 5)
+                encoder.setAccelerationStructure(metalRTAccelerationFrame.topLevelAccelerationStructure, bufferIndex: 6)
+            }
+            encoder.setTexture(textureAtlasFrame.texture, index: 3)
+            encoder.setBuffer(textureAtlasFrame.regionsBuffer, offset: 0, index: 7)
+            encoder.setBuffer(emissiveLightsBuffer, offset: 0, index: 8)
+            encoder.setBuffer(prevReservoir, offset: 0, index: 9)    // ReSTIR DI: previous-frame reservoir (read)
+            encoder.setBuffer(currentReservoir, offset: 0, index: 10) // ReSTIR DI: current reservoir (write)
+            if let materialSamplerState {
+                encoder.setSamplerState(materialSamplerState, index: 0)
+            }
+
+            let threadsWide = firstHitPipeline.threadExecutionWidth
+            let threadsHigh = max(1, firstHitPipeline.maxTotalThreadsPerThreadgroup / max(threadsWide, 1))
+            encoder.dispatchThreads(
+                MTLSize(width: size.width, height: size.height, depth: 1),
+                threadsPerThreadgroup: MTLSize(width: threadsWide, height: threadsHigh, depth: 1)
+            )
+            encoder.endEncoding()
+            savedUniforms = uniforms
+        }
+        guard let resolveAccumulation = accumulation[resolveAccumulationIndex],
+              var uniforms = savedUniforms else { return nil }
 
         guard let resolveEncoder = commandBuffer.makeComputeCommandEncoder() else { return nil }
         resolveEncoder.setComputePipelineState(resolvePipeline)
         resolveEncoder.setTexture(output, index: 0)
-        resolveEncoder.setTexture(nextAccumulation, index: 1)
+        resolveEncoder.setTexture(resolveAccumulation, index: 1)
         resolveEncoder.setTexture(attributes, index: 2)
         resolveEncoder.setBytes(&uniforms, length: MemoryLayout<GPUPathTracerUniforms>.stride, index: 0)
         let resolveThreadsWide = resolvePipeline.threadExecutionWidth
@@ -360,16 +527,34 @@ final class MetalPathTracerPass {
         )
         resolveEncoder.endEncoding()
 
-        if accumulationSampleCount < UInt32.max {
-            accumulationSampleCount += 1
+        accumulationSampleCount = accumulationSampleCount &+ UInt32(samplesPerFrame)
+        // Advance the free-running counter past the seeds this frame consumed (one per inner sample) so the
+        // next frame uses fresh seeds. The +1 already applied above covers the first inner sample.
+        frameJitterCounter &+= UInt32(samplesPerFrame - 1)
+
+        // The kernel just wrote a fresh reservoir to `currentReservoir`; make it next frame's history and
+        // swap the ping-pong. (When ReSTIR temporal reuse is inactive the buffers aren't touched.)
+        if reservoirPair != nil {
+            reservoirHistoryValid = true
+            reservoirWriteIndex = 1 - reservoirWriteIndex
         }
 
+        // A multi-sample frame is a multi-jittered supersample (≈ centered), so report no net jitter to the
+        // scaler; a single-sample frame reports its one Halton offset for MetalFX to un-jitter.
+        let reportedJitterIndex: UInt32 = samplesPerFrame > 1 ? 0 : jitterSeedIndex
         return MetalPathTracerFrame(
             texture: output,
             attributesTexture: attributes,
             uniforms: uniforms,
             width: size.width,
-            height: size.height
+            height: size.height,
+            motionTexture: motion,
+            depthTexture: depthAOV,
+            diffuseAlbedoTexture: diffuseAOV,
+            specularAlbedoTexture: specularAOV,
+            roughnessTexture: roughnessAOV,
+            jitterIndex: reportedJitterIndex,
+            resetHistory: historyDidReset
         )
     }
 
@@ -392,6 +577,23 @@ final class MetalPathTracerPass {
         guard accumulationKey != nextKey else { return }
         accumulationKey = nextKey
         accumulationSampleCount = 0
+    }
+
+    /// Whether `next` differs from `previous` in anything other than the camera — a scene / geometry /
+    /// material / light / environment / size / backend change that invalidates temporal history.
+    /// Camera-only changes (continuous navigation) return `false`, so reprojection-based temporal reuse
+    /// (ReSTIR reservoirs + the MetalFX upscaler) is preserved while the camera moves.
+    private func isContentDiscontinuity(
+        previous: MetalPathTracerAccumulationKey?,
+        next: MetalPathTracerAccumulationKey
+    ) -> Bool {
+        guard let previous else { return false }
+        if previous.width != next.width || previous.height != next.height || previous.backend != next.backend {
+            return true
+        }
+        var previousContent = previous.frameKey
+        previousContent.camera = next.frameKey.camera
+        return previousContent != next.frameKey
     }
 
     private func accumulationTexturePair(width: Int, height: Int) -> [MTLTexture?]? {
@@ -458,6 +660,97 @@ final class MetalPathTracerPass {
         descriptor.usage = [.shaderWrite, .shaderRead]
         attributeTexture = device.makeTexture(descriptor: descriptor)
         return attributeTexture
+    }
+
+    // Motion-vector AOV target: screen-space pixel deltas in `rg16Float`, the format the MetalFX
+    // temporal scaler and temporal reprojection consume. Kept a regular `.private` texture for now;
+    // the memoryless tile-memory target (Apple-Silicon-First #2) waits on the B0 compute->tile pass.
+    private func motionTexture(width: Int, height: Int) -> MTLTexture? {
+        let needsNewTexture = motionTexture?.width != width
+            || motionTexture?.height != height
+            || motionTexture?.pixelFormat != .rg16Float
+        guard needsNewTexture else { return motionTexture }
+
+        let descriptor = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: .rg16Float,
+            width: width,
+            height: height,
+            mipmapped: false
+        )
+        descriptor.storageMode = .private
+        descriptor.usage = [.shaderWrite, .shaderRead]
+        motionTexture = device.makeTexture(descriptor: descriptor)
+        return motionTexture
+    }
+
+    // Device-depth AOV target (`r32Float`, clip.z/clip.w in [0,1]) consumed by the MetalFX temporal
+    // denoised upscaler. Like the motion AOV, a regular `.private` texture until the B0 memoryless pass.
+    private func depthTexture(width: Int, height: Int) -> MTLTexture? {
+        let needsNewTexture = depthTexture?.width != width
+            || depthTexture?.height != height
+            || depthTexture?.pixelFormat != .r32Float
+        guard needsNewTexture else { return depthTexture }
+
+        let descriptor = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: .r32Float,
+            width: width,
+            height: height,
+            mipmapped: false
+        )
+        descriptor.storageMode = .private
+        descriptor.usage = [.shaderWrite, .shaderRead]
+        depthTexture = device.makeTexture(descriptor: descriptor)
+        return depthTexture
+    }
+
+    // Diffuse/specular albedo AOV targets (`rgba16Float`) — the demodulation G-buffer the MetalFX denoised
+    // temporal upscaler uses to denoise lighting independent of surface colour.
+    private func diffuseAlbedoTexture(width: Int, height: Int) -> MTLTexture? {
+        if diffuseAlbedoTexture?.width == width, diffuseAlbedoTexture?.height == height,
+           diffuseAlbedoTexture?.pixelFormat == .rgba16Float {
+            return diffuseAlbedoTexture
+        }
+        diffuseAlbedoTexture = makeAlbedoTexture(width: width, height: height)
+        return diffuseAlbedoTexture
+    }
+
+    private func specularAlbedoTexture(width: Int, height: Int) -> MTLTexture? {
+        if specularAlbedoTexture?.width == width, specularAlbedoTexture?.height == height,
+           specularAlbedoTexture?.pixelFormat == .rgba16Float {
+            return specularAlbedoTexture
+        }
+        specularAlbedoTexture = makeAlbedoTexture(width: width, height: height)
+        return specularAlbedoTexture
+    }
+
+    // Surface-roughness AOV target (`r16Float`), the last required input of the MetalFX denoised upscaler.
+    private func roughnessTexture(width: Int, height: Int) -> MTLTexture? {
+        if roughnessTexture?.width == width, roughnessTexture?.height == height,
+           roughnessTexture?.pixelFormat == .r16Float {
+            return roughnessTexture
+        }
+        let descriptor = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: .r16Float,
+            width: width,
+            height: height,
+            mipmapped: false
+        )
+        descriptor.storageMode = .private
+        descriptor.usage = [.shaderWrite, .shaderRead]
+        roughnessTexture = device.makeTexture(descriptor: descriptor)
+        return roughnessTexture
+    }
+
+    private func makeAlbedoTexture(width: Int, height: Int) -> MTLTexture? {
+        let descriptor = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: .rgba16Float,
+            width: width,
+            height: height,
+            mipmapped: false
+        )
+        descriptor.storageMode = .private
+        descriptor.usage = [.shaderWrite, .shaderRead]
+        return device.makeTexture(descriptor: descriptor)
     }
 
     private func updateTrianglesIfNeeded(snapshot: SceneRenderSnapshot) {
@@ -532,6 +825,19 @@ final class MetalPathTracerPass {
         lightsBuffer = makeBuffer(from: gpuLights)
     }
 
+    /// Rebuilds the emissive triangle light list for next-event estimation. Rebuilt each frame so live
+    /// emission/geometry edits take effect immediately (caching by geometry+material revision is a
+    /// later refinement). Keeps a 1-element dummy buffer bound when there are no emitters so buffer(8)
+    /// is never unbound; the shader skips NEE when the count is zero.
+    private func updateEmissiveLights(_ snapshot: SceneRenderSnapshot) {
+        let lights = Self.packEmissiveLights(from: snapshot)
+        emissiveLightsCount = lights.count
+        let payload = lights.isEmpty
+            ? [GPUPathTracerEmissiveLight(v0: .zero, v1: .zero, v2: .zero, emissionAndArea: .zero)]
+            : lights
+        emissiveLightsBuffer = makeBuffer(from: payload)
+    }
+
     private func makeMaterialSamplerState() -> MTLSamplerState? {
         let descriptor = MTLSamplerDescriptor()
         descriptor.minFilter = .linear
@@ -557,10 +863,26 @@ final class MetalPathTracerPass {
         exposure: Float,
         toneMappingMode: RendererToneMappingMode,
         sampleIndex: UInt32,
-        materialTextureRegionCount: Int
+        jitterSeedIndex: UInt32,
+        materialTextureRegionCount: Int,
+        reservoirState: Float = 0
     ) -> GPUPathTracerUniforms {
         let camera = snapshot.camera
         let background = Self.backgroundUniforms(for: snapshot.environment.background)
+        // ReSTIR DI (RIS): number of emissive light candidates resampled per shading vertex; 0 selects the
+        // single-sample NEE path; the sentinel 0xFFFFFFFF selects the BSDF-only diagnostic (no NEE). Packed
+        // into the spare `acceleration.w` uniform slot.
+        let emissiveRisCandidates: UInt32
+        switch qualitySettings.lightSampling {
+        case .nee: emissiveRisCandidates = 0
+        case .restir: emissiveRisCandidates = UInt32(qualitySettings.restirCandidateCount)
+        case .bsdfOnly: emissiveRisCandidates = 0xFFFFFFFF
+        }
+        let currentViewProjection = camera.viewProjectionMatrix.metalSIMD
+        // First frame (or after a reset) reprojects onto itself → zero motion; afterwards we carry the
+        // prior frame's matrix forward so a moving camera produces real screen-space motion vectors.
+        let previousViewProjection = previousViewProjectionMatrix ?? currentViewProjection
+        previousViewProjectionMatrix = currentViewProjection
         return GPUPathTracerUniforms(
             cameraPosition: SIMD4<Float>(camera.position.x, camera.position.y, camera.position.z, 0),
             cameraForward: SIMD4<Float>(camera.forward.x, camera.forward.y, camera.forward.z, 0),
@@ -578,7 +900,8 @@ final class MetalPathTracerPass {
                 Float(triangleCount),
                 Float(min(snapshot.lights.count, MetalRenderer.maxShaderLights))
             ),
-            ambient: SIMD4<Float>(snapshot.ambientLight.x, snapshot.ambientLight.y, snapshot.ambientLight.z, 0),
+            ambient: SIMD4<Float>(snapshot.ambientLight.x, snapshot.ambientLight.y, snapshot.ambientLight.z,
+                                  reservoirState), // w: ReSTIR reservoir state (0 off / 1 write-only / 2 read+write)
             backgroundZenith: background.zenith,
             backgroundHorizon: background.horizon,
             backgroundGround: background.ground,
@@ -586,19 +909,20 @@ final class MetalPathTracerPass {
                 exposure,
                 Float(toneMappingMode.rawValue),
                 qualitySettings.denoiseStrength,
-                0
+                Float(qualitySettings.russianRouletteStartBounce)
             ),
-            acceleration: SIMD4<UInt32>(UInt32(nodeCount), rootNodeIndex, 0, 0),
+            acceleration: SIMD4<UInt32>(UInt32(nodeCount), rootNodeIndex, jitterSeedIndex, emissiveRisCandidates),
             accumulation: SIMD4<UInt32>(
                 sampleIndex,
                 UInt32(clamping: materialTextureRegionCount),
                 UInt32(clamping: qualitySettings.maxBounces),
-                0
+                UInt32(clamping: emissiveLightsCount)
             ),
-            viewProjection: camera.viewProjectionMatrix.metalSIMD,
+            viewProjection: currentViewProjection,
             volumetricParams: snapshot.volumetric.gpuParams,
             volumetricAmbient: snapshot.volumetric.gpuAmbient,
-            volumetricOptions: snapshot.volumetric.gpuOptions
+            volumetricOptions: snapshot.volumetric.gpuOptions,
+            previousViewProjection: previousViewProjection
         )
     }
 
@@ -654,6 +978,82 @@ final class MetalPathTracerPass {
             appendTriangles(from: item, to: &triangles)
         }
         return triangles
+    }
+
+    /// Collects the scene's emissive triangles (world-space) into a light list for path-tracer NEE.
+    /// Self-contained (positions + radiance + area), so it is independent of acceleration-structure
+    /// triangle ordering and works for both the compute and hardware backends.
+    static func packEmissiveLights(from snapshot: SceneRenderSnapshot) -> [GPUPathTracerEmissiveLight] {
+        var lights: [GPUPathTracerEmissiveLight] = []
+        for item in snapshot.items {
+            let emission = emissionColorAndStrength(for: item.material)
+            let radiance = SIMD3<Float>(emission.x, emission.y, emission.z) * emission.w
+            guard max(radiance.x, max(radiance.y, radiance.z)) > 1e-4 else { continue }
+            let vertices = item.vertices
+            guard vertices.count >= 3 else { continue }
+
+            func emit(_ i0: Int, _ i1: Int, _ i2: Int) {
+                guard vertices.indices.contains(i0),
+                      vertices.indices.contains(i1),
+                      vertices.indices.contains(i2) else { return }
+                let p0 = transform(vertices[i0].position, by: item.worldMatrix)
+                let p1 = transform(vertices[i1].position, by: item.worldMatrix)
+                let p2 = transform(vertices[i2].position, by: item.worldMatrix)
+                let area: Float = 0.5 * Vector3.cross(p1 - p0, p2 - p0).length()
+                guard area > 1e-9 else { return }
+                lights.append(GPUPathTracerEmissiveLight(
+                    v0: SIMD4<Float>(p0.x, p0.y, p0.z, 0),
+                    v1: SIMD4<Float>(p1.x, p1.y, p1.z, 0),
+                    v2: SIMD4<Float>(p2.x, p2.y, p2.z, 0),
+                    emissionAndArea: SIMD4<Float>(radiance.x, radiance.y, radiance.z, area)
+                ))
+            }
+
+            if item.indices.isEmpty {
+                var v = 0
+                while v + 2 < vertices.count { emit(v, v + 1, v + 2); v += 3 }
+            } else {
+                var i = 0
+                while i + 2 < item.indices.count {
+                    emit(Int(item.indices[i]), Int(item.indices[i + 1]), Int(item.indices[i + 2]))
+                    i += 3
+                }
+            }
+        }
+
+        assignEmissiveImportanceSampling(to: &lights)
+        return lights
+    }
+
+    /// A2-lite emissive importance sampling: weight emitter selection by power (luminance(radiance) *
+    /// area) instead of uniformly, so a few bright/large emitters are not drowned out by many dim ones.
+    /// The spare `.w` slots carry the sampling data (no extra buffer):
+    ///   v0.w = CDF upper bound (prefix sum of normalized power; last clamped to 1) — the selection scan,
+    ///   v1.w = this emitter's selection pdf (power / totalPower) — the NEE pdf factor,
+    ///   v2.w = total emissive power — lets the BSDF-hit MIS weight recompute any emitter's pdf.
+    /// A Walker alias table would make GPU selection O(1) for many-emitter scenes; the CDF scan is
+    /// equivalent in variance and fine for the low-emitter showcase target (alias is a perf follow-up).
+    static func assignEmissiveImportanceSampling(to lights: inout [GPUPathTracerEmissiveLight]) {
+        let powers = lights.map {
+            relativeLuminance($0.emissionAndArea.x, $0.emissionAndArea.y, $0.emissionAndArea.z)
+                * max($0.emissionAndArea.w, 0)
+        }
+        let totalPower = powers.reduce(0, +)
+        guard totalPower > 0 else { return }
+        var cumulative: Float = 0
+        for index in lights.indices {
+            let selectionPdf = powers[index] / totalPower
+            cumulative += selectionPdf
+            lights[index].v0.w = index == lights.count - 1 ? 1 : cumulative
+            lights[index].v1.w = selectionPdf
+            lights[index].v2.w = totalPower
+        }
+    }
+
+    /// Rec. 709 relative luminance — must match the shader's `preview_luminance` so the emitter power
+    /// used to build the CDF equals the power the BSDF-hit MIS weight recomputes on the GPU.
+    static func relativeLuminance(_ r: Float, _ g: Float, _ b: Float) -> Float {
+        0.2126 * r + 0.7152 * g + 0.0722 * b
     }
 
     private static func appendTriangles(from item: RenderGeometrySnapshot, to triangles: inout [GPUPathTracerTriangle]) {
@@ -1060,6 +1460,11 @@ final class MetalPathTracerPass {
                 SIMD4<Float>(horizon.x, horizon.y, horizon.z, 0),
                 SIMD4<Float>(ground.x, ground.y, ground.z, 0)
             )
+        case .cubemap:
+            // Cubemap environments reach the path tracer through the environment-texture path; this
+            // gradient triple is only the procedural fallback, so use a neutral tone.
+            let color = SIMD4<Float>(0.07, 0.07, 0.09, 0)
+            return (color, color, color)
         }
     }
 }

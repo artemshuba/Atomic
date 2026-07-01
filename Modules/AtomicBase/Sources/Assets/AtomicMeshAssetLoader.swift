@@ -52,13 +52,15 @@ private struct MeshAssetVertex: Decodable {
     var color: Vector3Value?
     var normal: Vector3Value?
     var uv: Vector2Value?
+    var uv1: Vector2Value?
 
     func makeVertex() throws -> Vertex {
         try Vertex(
             position: position.makeVector(field: "position"),
             color: color?.makeVector(field: "color") ?? Vector3(1, 1, 1),
             normal: normal?.makeVector(field: "normal") ?? Vector3(0, 1, 0),
-            uv: uv?.makeVector(field: "uv") ?? .zero
+            uv: uv?.makeVector(field: "uv") ?? .zero,
+            uv1: uv1?.makeVector(field: "uv1") ?? .zero
         )
     }
 }

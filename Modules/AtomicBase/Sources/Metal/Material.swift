@@ -39,6 +39,31 @@ public enum ColorEncoding: String, Sendable, Hashable, Codable {
     }
 }
 
+/// Controls whether a surface's emission is gated by the **key directional light's** incidence: a surface
+/// can glow everywhere (`.always`) or only where it faces away from the key light (e.g. an emissive sign
+/// or panel that should read only when it is not directly lit). Uses the key light's `N·L`, so the glow
+/// fades in smoothly across the incidence boundary. Generic — the engine assigns no domain meaning to the
+/// lit/unlit sides; a host maps it to its own concept. Default `.always` keeps unconditional emission.
+public enum EmissionLightGating: Sendable, Equatable {
+    /// Emission is unconditional (default; current behavior).
+    case always
+    /// Emission appears only where the surface is shadowed from the key directional light (`N·L <= 0`),
+    /// fading smoothly through the incidence boundary.
+    case keyLightShadowed
+    /// Explicit suppression of emission by key-light incidence in `0...1`
+    /// (`0` == ``always``, `1` == ``keyLightShadowed``).
+    case keyLightSuppression(Float)
+
+    /// Key-light suppression factor in `0...1` packed for the GPU (`0` = unconditional, `1` = shadowed-only).
+    public var keyLightSuppression: Float {
+        switch self {
+        case .always: return 0
+        case .keyLightShadowed: return 1
+        case .keyLightSuppression(let value): return min(max(value, 0), 1)
+        }
+    }
+}
+
 /// Shared PBR-ish surface parameters used by the material types. Values are sanitized on assignment
 /// (roughness clamped to `minimumRoughness...1`, metallic/specular to valid ranges). Exposes a
 /// legacy `shininess` view mapped to/from `roughness`.
@@ -70,6 +95,10 @@ public struct SurfaceProperties: Sendable, Equatable {
     public var emissionStrength: Float {
         didSet { emissionStrength = Self.nonNegative(emissionStrength) }
     }
+    /// Whether emission is gated by the key directional light's incidence (e.g. a surface that should glow
+    /// only where it faces away from the key light). Defaults to ``EmissionLightGating/always`` —
+    /// unconditional, the previous behavior.
+    public var emissionLightGating: EmissionLightGating = .always
     /// Clearcoat layer amount in `0...1`.
     public var clearcoat: Float {
         didSet { clearcoat = Self.saturate(clearcoat) }
@@ -264,9 +293,24 @@ public enum MaterialCullMode: String, Sendable, Equatable, Codable {
     case back
 }
 
+/// Raster blending policy for ``ShaderMaterial``.
+///
+/// The default ``fallbackSurface`` mode preserves the legacy behavior where the fallback
+/// ``SurfaceProperties/transmission`` value decides whether the raster path treats the material as
+/// transparent. Use ``alphaBlend`` when a registered shader fragment returns straight-alpha color
+/// data for Atomic's standard source-alpha blend pass.
+public enum ShaderMaterialRasterBlendMode: String, Sendable, Equatable, Codable {
+    /// Use ``ShaderMaterial/fallbackSurface`` transmission to choose the raster transparency path.
+    case fallbackSurface
+    /// Draw through the registered shader in the opaque forward pass.
+    case opaque
+    /// Draw through the registered shader in Atomic's source-alpha transparent pass.
+    case alphaBlend
+}
+
 /// A surface appearance assignable to a ``MeshComponent``. Concrete kinds (``BasicMaterial``,
-/// ``TextureMaterial``, ``GridMaterial``, ``PortalBackdropMaterial``) are matched by the renderer's
-/// material binder.
+/// ``TextureMaterial``, ``GridMaterial``, ``PortalBackdropMaterial``, ``ShaderMaterial``) are
+/// matched by the renderer's material binder.
 public protocol Material {
     /// Face culling mode; defaults to ``MaterialCullMode/back``.
     var cullMode: MaterialCullMode { get }
@@ -286,6 +330,8 @@ extension Material {
             return material.surface.transmission
         case let material as GridMaterial:
             return material.surface.transmission
+        case let material as ShaderMaterial:
+            return material.rasterTransmission
         default:
             return 0
         }
@@ -1061,6 +1107,175 @@ public struct MaterialTextureFactors: Sendable, Equatable {
     }
 }
 
+/// Fixed-size value block passed to a registered ``ShaderMaterial`` fragment function.
+///
+/// The Metal ABI mirrors this as `ShaderMaterialParameters` in `ShaderCommon.h`. It is intentionally
+/// a small fixed block rather than a dictionary so raster draws can bind it with `setFragmentBytes`
+/// without heap work or runtime reflection. Host apps should document their own vector layout per
+/// shader ID.
+public struct ShaderMaterialParameters: Sendable, Equatable {
+    /// Maximum `float4` parameter vectors uploaded for one shader material.
+    public static let maximumVectorCount = 8
+
+    /// User-defined vector slot 0.
+    public var vector0: SIMD4<Float>
+    /// User-defined vector slot 1.
+    public var vector1: SIMD4<Float>
+    /// User-defined vector slot 2.
+    public var vector2: SIMD4<Float>
+    /// User-defined vector slot 3.
+    public var vector3: SIMD4<Float>
+    /// User-defined vector slot 4.
+    public var vector4: SIMD4<Float>
+    /// User-defined vector slot 5.
+    public var vector5: SIMD4<Float>
+    /// User-defined vector slot 6.
+    public var vector6: SIMD4<Float>
+    /// User-defined vector slot 7.
+    public var vector7: SIMD4<Float>
+
+    /// Creates a parameter block from up to ``maximumVectorCount`` `float4` values. Missing slots are
+    /// zero-filled; extra values are ignored.
+    public init(_ vectors: [SIMD4<Float>] = []) {
+        var padded = Array(vectors.prefix(Self.maximumVectorCount))
+        while padded.count < Self.maximumVectorCount {
+            padded.append(.zero)
+        }
+        self.vector0 = Self.sanitized(padded[0])
+        self.vector1 = Self.sanitized(padded[1])
+        self.vector2 = Self.sanitized(padded[2])
+        self.vector3 = Self.sanitized(padded[3])
+        self.vector4 = Self.sanitized(padded[4])
+        self.vector5 = Self.sanitized(padded[5])
+        self.vector6 = Self.sanitized(padded[6])
+        self.vector7 = Self.sanitized(padded[7])
+    }
+
+    /// Array view of the fixed parameter slots.
+    public var vectors: [SIMD4<Float>] {
+        get { [vector0, vector1, vector2, vector3, vector4, vector5, vector6, vector7] }
+        set { self = ShaderMaterialParameters(newValue) }
+    }
+
+    /// Reads or writes a parameter vector by slot. Out-of-range reads return zero; out-of-range writes
+    /// are ignored so host-side editor tools can clamp UI dynamically without trapping.
+    public subscript(index: Int) -> SIMD4<Float> {
+        get {
+            switch index {
+            case 0: return vector0
+            case 1: return vector1
+            case 2: return vector2
+            case 3: return vector3
+            case 4: return vector4
+            case 5: return vector5
+            case 6: return vector6
+            case 7: return vector7
+            default: return .zero
+            }
+        }
+        set {
+            let value = Self.sanitized(newValue)
+            switch index {
+            case 0: vector0 = value
+            case 1: vector1 = value
+            case 2: vector2 = value
+            case 3: vector3 = value
+            case 4: vector4 = value
+            case 5: vector5 = value
+            case 6: vector6 = value
+            case 7: vector7 = value
+            default: break
+            }
+        }
+    }
+
+    private static func sanitized(_ value: SIMD4<Float>) -> SIMD4<Float> {
+        SIMD4<Float>(
+            value.x.isFinite ? value.x : 0,
+            value.y.isFinite ? value.y : 0,
+            value.z.isFinite ? value.z : 0,
+            value.w.isFinite ? value.w : 0
+        )
+    }
+}
+
+/// Raster-only custom shader material.
+///
+/// `ShaderMaterial` stores engine-owned data only: a stable shader ID, fixed-size parameter vectors,
+/// optional texture references, culling, and a standard fallback surface. The Metal backend executes
+/// custom code only after a host registers a matching ``MetalShaderMaterialDefinition`` with
+/// ``MetalRenderer/registerShaderMaterial(_:)``. Non-Metal renderers, RT/PT paths, shadow/depth
+/// passes, and unregistered shader IDs use ``fallbackSurface``.
+///
+/// - Important: Do not store raw Metal objects or shader source strings in the material. Register
+///   compiled Metal functions on the renderer and keep the material as serializable scene data.
+public final class ShaderMaterial: Material {
+    /// Maximum custom textures bound for a shader material. They are available to the fragment
+    /// function at texture slots 18...21.
+    public static let maximumTextureCount = 4
+
+    /// Stable ID used to look up a renderer-registered shader definition.
+    public var shaderID: String
+    /// Fixed parameter payload uploaded to the fragment function at buffer slot 5.
+    public var parameters: ShaderMaterialParameters
+    /// Custom texture references uploaded to texture slots 18...21.
+    public var textures: [TextureReference] {
+        didSet { textures = Array(textures.prefix(Self.maximumTextureCount)) }
+    }
+    /// Standard surface used by RT/PT paths, depth/shadow passes, and unregistered shader IDs.
+    public var fallbackSurface: SurfaceProperties
+    /// Whether the fallback surface emits and ignores lighting.
+    public var fallbackIsEmissive: Bool
+    /// Whether scene lights affect the fallback surface.
+    public var fallbackLightingEnabled: Bool
+    /// Whether vertex colours modulate the fallback surface.
+    public var fallbackUsesVertexColor: Bool
+    /// Raster blending policy used when a registered shader fragment is available.
+    public var rasterBlendMode: ShaderMaterialRasterBlendMode
+    /// Face culling mode for raster, depth, and shadow passes.
+    public var cullMode: MaterialCullMode
+    /// Opt-in reduced-resolution + temporal reconstruction for this material's raster draw.
+    /// `nil` (default) renders at full native resolution, unchanged. Only meaningful for transparent
+    /// draws in the first slice. Generic host-flag — see `RendererReducedResolutionSettings`.
+    public var reducedResolution: RendererReducedResolutionSettings?
+
+    /// Creates a custom shader material with a standard fallback surface.
+    public init(
+        shaderID: String,
+        parameters: ShaderMaterialParameters = ShaderMaterialParameters(),
+        textures: [TextureReference] = [],
+        fallbackSurface: SurfaceProperties = SurfaceProperties(),
+        fallbackIsEmissive: Bool = false,
+        fallbackLightingEnabled: Bool = true,
+        fallbackUsesVertexColor: Bool = false,
+        rasterBlendMode: ShaderMaterialRasterBlendMode = .fallbackSurface,
+        cullMode: MaterialCullMode = .back,
+        reducedResolution: RendererReducedResolutionSettings? = nil
+    ) {
+        self.shaderID = shaderID
+        self.parameters = parameters
+        self.textures = Array(textures.prefix(Self.maximumTextureCount))
+        self.fallbackSurface = fallbackSurface
+        self.fallbackIsEmissive = fallbackIsEmissive
+        self.fallbackLightingEnabled = fallbackLightingEnabled
+        self.fallbackUsesVertexColor = fallbackUsesVertexColor
+        self.rasterBlendMode = rasterBlendMode
+        self.cullMode = cullMode
+        self.reducedResolution = reducedResolution
+    }
+
+    var rasterTransmission: Float {
+        switch rasterBlendMode {
+        case .fallbackSurface:
+            return fallbackSurface.transmission
+        case .opaque:
+            return 0
+        case .alphaBlend:
+            return 1
+        }
+    }
+}
+
 struct MaterialUniforms {
     var color: SIMD4<Float>
     var flags: SIMD4<Float> // x=hasDiffuse, y=hasSpecular, z=hasNormal, w=lightingEnabled
@@ -1088,7 +1303,7 @@ struct MaterialUniforms {
     var backdropLayer0ScrollOpacity: SIMD4<Float> // xy=scroll velocity, z=opacity, w=has texture
     var backdropLayer1Transform: SIMD4<Float> // xy=offset, zw=scale
     var backdropLayer1ScrollOpacity: SIMD4<Float> // xy=scroll velocity, z=opacity, w=has texture
-    var emissionTextureOptions: SIMD4<Float> // x=has emission texture, yzw=reserved
+    var emissionTextureOptions: SIMD4<Float> // x=has emission texture, y=has lightmap, z=emission daylight suppression, w=reserved
 
     static func surface(
         color: Vector3 = Vector3(1, 1, 1),
@@ -1104,6 +1319,7 @@ struct MaterialUniforms {
         hasOcclusionRoughnessMetallicTexture: Bool = false,
         hasDisplacementTexture: Bool = false,
         hasEmissionTexture: Bool = false,
+        hasLightmap: Bool = false,
         uvTransform: MaterialUVTransform = MaterialUVTransform(),
         textureFactors: MaterialTextureFactors = MaterialTextureFactors(),
         lightingEnabled: Bool = true,
@@ -1113,6 +1329,7 @@ struct MaterialUniforms {
         shininess: Float? = nil,
         emissionColor: Vector3 = Vector3(0, 0, 0),
         emissionStrength: Float = 0,
+        emissionKeyLightSuppression: Float = 0,
         clearcoat: Float = 0,
         clearcoatRoughness: Float = 0.1,
         sheen: Float = 0,
@@ -1273,7 +1490,12 @@ struct MaterialUniforms {
             backdropLayer0ScrollOpacity: .zero,
             backdropLayer1Transform: SIMD4<Float>(0, 0, 1, 1),
             backdropLayer1ScrollOpacity: .zero,
-            emissionTextureOptions: SIMD4<Float>(hasEmissionTexture ? 1 : 0, 0, 0, 0)
+            emissionTextureOptions: SIMD4<Float>(
+                hasEmissionTexture ? 1 : 0,
+                hasLightmap ? 1 : 0,
+                max(0, min(1, emissionKeyLightSuppression)),
+                0
+            )
         )
     }
 
@@ -1381,6 +1603,14 @@ public class TextureMaterial: Material {
     /// `emissionTexture.rgb * surface.emissionColor * surface.emissionStrength`; when nil, the
     /// multiplier is white and existing uniform emission behavior is preserved.
     public var emissionTexture: TextureReference?
+    /// Precomputed lightmap sampled by the mesh's secondary UV (`Vertex.uv1`) and multiplied into the
+    /// albedo. With lighting disabled this gives a baked-lit look (e.g. Quake BSP) without baking the
+    /// lightmap into the diffuse atlas. `nil` disables lightmapping.
+    ///
+    /// - Note: Raster-only (the path tracer does not sample it). Round-trips through `.ascene`,
+    ///   `.amaterial`, and `.amesh` (with the second UV); ModelIO model import does not yet read a
+    ///   second UV set.
+    public var lightmapTexture: TextureReference?
     /// Height/displacement map used by shader-only parallax/bump effects.
     public var displacementTexture: TextureReference?
     /// Tiling/offset applied to all texture lookups.
@@ -1544,6 +1774,7 @@ public class TextureMaterial: Material {
         ambientOcclusionTexture: TextureReference? = nil,
         occlusionRoughnessMetallicTexture: TextureReference? = nil,
         emissionTexture: TextureReference? = nil,
+        lightmapTexture: TextureReference? = nil,
         displacementTexture: TextureReference? = nil,
         uvTransform: MaterialUVTransform = MaterialUVTransform(),
         textureFactors: MaterialTextureFactors = MaterialTextureFactors(),
@@ -1606,6 +1837,7 @@ public class TextureMaterial: Material {
         self.ambientOcclusionTexture = ambientOcclusionTexture
         self.occlusionRoughnessMetallicTexture = occlusionRoughnessMetallicTexture
         self.emissionTexture = emissionTexture
+        self.lightmapTexture = lightmapTexture
         self.displacementTexture = displacementTexture
         self.uvTransform = uvTransform
         self.textureFactors = textureFactors

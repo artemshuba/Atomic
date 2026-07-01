@@ -6,23 +6,23 @@
 # XCODE & SWIFT PACKAGES
 # =============================================================================
 
-# Xcode
-*.xcodeproj/xcuserdata/
-*.xcodeproj/project.xcworkspace/xcuserdata/
-*.xcodeproj/project.xcworkspace/xcshareddata/
-*.xcworkspace/xcuserdata/
-*.xcworkspace/xcshareddata/
+# Xcode (**/ so these match whether a project lives at the repo root or under a subfolder like Editor/)
+**/*.xcodeproj/xcuserdata/
+**/*.xcodeproj/project.xcworkspace/xcuserdata/
+**/*.xcodeproj/project.xcworkspace/xcshareddata/
+**/*.xcworkspace/xcuserdata/
+**/*.xcworkspace/xcshareddata/
 
 # Swift Package Manager
 .build/
 .swiftpm/
 Packages/
-*.xcodeproj/project.xcworkspace/xcshareddata/xcswiftpm/
-*.xcworkspace/xcshareddata/xcswiftpm/
+**/*.xcodeproj/project.xcworkspace/xcshareddata/xcswiftpm/
+**/*.xcworkspace/xcshareddata/xcswiftpm/
 
 # Derived Data
 DerivedData/
-*.xcodeproj/project.xcworkspace/xcshareddata/IDEWorkspaceChecks.plist
+**/*.xcodeproj/project.xcworkspace/xcshareddata/IDEWorkspaceChecks.plist
 
 # =============================================================================
 # SYSTEM FILES

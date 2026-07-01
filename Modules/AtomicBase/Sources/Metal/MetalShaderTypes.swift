@@ -49,12 +49,16 @@ struct GPUFrameUniforms {
     var volumetricOptions: SIMD4<Float>
     /// x = specular AA enabled, y = normal-variance strength, z = max roughness increase, w = reserved.
     var specularAAOptions: SIMD4<Float>
+    var atmosphereEnabledRadii: SIMD4<Float> = .zero
+    var atmosphereRayleigh: SIMD4<Float> = .zero
+    var atmosphereMie: SIMD4<Float> = .zero
+    var atmospherePlanetCenter: SIMD4<Float> = .zero
 }
 
 /// Uniforms for the raster post pass (`f_raster_bloom_composite`). Carries the color-grade controls
-/// and screen-space ambient occlusion controls applied after the bloom composite and tone mapping.
-/// Built from ``RendererColorGradeSettings`` and ``RendererAmbientOcclusionSettings``; ``identity``
-/// leaves the composited image unchanged.
+/// screen-space ambient occlusion controls, and public bloom controls applied after opaque raster
+/// shading. Built from ``RendererBloomSettings``, ``RendererColorGradeSettings``, and
+/// ``RendererAmbientOcclusionSettings``; ``identity`` preserves the renderer's default post look.
 struct GPURasterPostUniforms {
     /// rgb = multiplicative tint, w = saturation.
     var tintAndSaturation: SIMD4<Float>
@@ -62,11 +66,17 @@ struct GPURasterPostUniforms {
     var gradeParams: SIMD4<Float>
     /// x = AO enabled (0/1), y = intensity, z = radius pixels, w = depth bias.
     var aoParams: SIMD4<Float>
+    /// x = bloom enabled (0/1), y = threshold, z = intensity, w = radius multiplier.
+    var bloomParams: SIMD4<Float>
+    /// x = bloom soft knee, yzw = reserved.
+    var bloomOptions: SIMD4<Float>
 
     static let identity = GPURasterPostUniforms(
         tintAndSaturation: SIMD4<Float>(1, 1, 1, 1),
         gradeParams: SIMD4<Float>(0, 1, 0, 0),
-        aoParams: SIMD4<Float>(0, 0.35, 4, 0.002)
+        aoParams: SIMD4<Float>(0, 0.35, 4, 0.002),
+        bloomParams: RendererBloomSettings().gpuParams,
+        bloomOptions: RendererBloomSettings().gpuOptions
     )
 }
 
@@ -124,6 +134,27 @@ struct GPUViewportIconInstance {
     var color: SIMD4<Float>
 }
 
+/// One vertex of the shared viewport-billboard quad template.
+struct GPUViewportBillboardTemplateVertex {
+    var localPosition: SIMD2<Float>
+}
+
+/// Per-instance data for world-anchored viewport billboards.
+struct GPUViewportBillboardInstance {
+    /// xyz = world position, w = screen-space size in pixels.
+    var worldPositionAndSize: SIMD4<Float>
+    /// rgba = linear color and alpha.
+    var colorAndAlpha: SIMD4<Float>
+    /// x = rotation radians, yzw = reserved.
+    var options: SIMD4<Float>
+}
+
+/// Per-batch viewport-billboard uniforms.
+struct GPUViewportBillboardUniforms {
+    /// xy = drawable size in pixels, z = shape raw value, w = reserved.
+    var drawableSizeAndShape: SIMD4<Float>
+}
+
 struct GPUSelectionOutlineUniforms {
     var color: SIMD4<Float>
     var options: SIMD4<Float> // x=texel width, y=texel height, z=thickness pixels
@@ -142,12 +173,74 @@ struct GPUSkyUniforms {
     var sunDirection: SIMD4<Float>     // xyz = normalized direction toward sun, w = glow exponent
     var sunColor: SIMD4<Float>         // rgb linear, w = intensity
     var environment: SIMD4<Float>      // x = sample equirect texture (0/1), y = intensity
+    var stars: SIMD4<Float>            // x = enabled, y = density, z = brightness, w = size
+    var starColorSeed: SIMD4<Float>    // rgb = linear color, w = seed
+    /// x = enabled, y = scale, z = opacity, w = coverage.
+    var noiseLayer0: SIMD4<Float>
+    /// rgb = linear color, w = blend mode raw value.
+    var noiseLayer0ColorMode: SIMD4<Float>
+    /// xy = drift, z = seed, w = softness.
+    var noiseLayer0MotionSeedSoftness: SIMD4<Float>
+    /// x = enabled, y = scale, z = opacity, w = coverage.
+    var noiseLayer1: SIMD4<Float>
+    /// rgb = linear color, w = blend mode raw value.
+    var noiseLayer1ColorMode: SIMD4<Float>
+    /// xy = drift, z = seed, w = softness.
+    var noiseLayer1MotionSeedSoftness: SIMD4<Float>
+    /// x = atmosphere enabled, y = bottom radius, z = top radius, w = intensity.
+    var atmosphereEnabledRadii: SIMD4<Float>
+    /// rgb = Rayleigh scattering coefficient, w = Rayleigh scale height.
+    var atmosphereRayleigh: SIMD4<Float>
+    /// x = Mie scattering, y = Mie scale height, z = anisotropy g, w = Mie extinction.
+    var atmosphereMie: SIMD4<Float>
+    /// xyz = planet center (world), w unused.
+    var atmospherePlanetCenter: SIMD4<Float>
 }
 
 struct GPUDownsampleUniforms {
     var sourceTexelSize: SIMD2<Float>
     var factor: UInt32
     var pad: UInt32 = 0
+}
+
+/// One camera-facing particle billboard instance uploaded to `v_particle`.
+///
+/// Mirrors `ParticleInstance` in `Particles.metal`; the 48-byte layout is asserted by
+/// `ParticleRenderTests`.
+struct GPUParticleInstance {
+    /// xyz = world-space center, w = billboard edge length in world units.
+    var worldPositionAndSize: SIMD4<Float>
+    /// rgb = linear tint, a = alpha.
+    var colorAndAlpha: SIMD4<Float>
+    /// x = rotation radians, y = sprite-sheet frame index, zw = reserved.
+    var params: SIMD4<Float>
+}
+
+/// Per-batch uniforms for the particle pass, shared by every instance in one draw.
+///
+/// Mirrors `ParticleBatchUniforms` in `Particles.metal`.
+struct GPUParticleBatchUniforms {
+    /// xyz = world-space camera right vector used to expand the billboard quad.
+    var cameraRight: SIMD4<Float>
+    /// xyz = world-space camera up vector used to expand the billboard quad.
+    var cameraUp: SIMD4<Float>
+    /// x = sprite columns, y = sprite rows, z = has-texture (0/1), w = soft-circle (0/1).
+    var atlas: SIMD4<Float>
+}
+
+/// Uniforms for the screen-space reflection ray-march pass. Mirrors `SSRUniforms` in
+/// `ScreenSpaceReflection.metal`.
+struct GPUSSRUniforms {
+    /// World→clip transform used to project marched ray points to screen UVs.
+    var viewProj: simd_float4x4
+    /// Clip→world transform used to reconstruct world positions from depth.
+    var invViewProj: simd_float4x4
+    /// xyz = world-space camera position.
+    var cameraPos: SIMD4<Float>
+    /// x = intensity, y = max ray distance, z = thickness, w = max roughness.
+    var params0: SIMD4<Float>
+    /// x = edge fade, y = step count.
+    var params1: SIMD4<Float>
 }
 
 
@@ -235,10 +328,42 @@ struct GPUPathTracerUniforms {
     var volumetricAmbient: SIMD4<Float>
     /// x = max distance, y = sample count, z = height falloff, w = height.
     var volumetricOptions: SIMD4<Float>
+    /// Previous frame's view-projection matrix, used to reproject hits into the prior frame for the
+    /// screen-space motion-vector AOV (temporal reprojection / MetalFX temporal denoised upscaler).
+    var previousViewProjection: simd_float4x4
 }
 
 struct GPUSelectionWireVertex {
     var position: SIMD3<Float>
+}
+
+/// One emissive triangle for path-tracer next-event estimation (P2). World-space and self-contained
+/// so it is independent of acceleration-structure triangle ordering (works for both PT backends).
+struct GPUPathTracerEmissiveLight {
+    /// xyz = world-space triangle vertex 0; w = power CDF upper bound (emitter selection scan).
+    var v0: SIMD4<Float>
+    /// xyz = world-space triangle vertex 1; w = selection pdf (power / totalPower).
+    var v1: SIMD4<Float>
+    /// xyz = world-space triangle vertex 2; w = total emissive power (broadcast to every emitter).
+    var v2: SIMD4<Float>
+    /// rgb = emitted radiance (emission colour * strength), w = triangle area.
+    var emissionAndArea: SIMD4<Float>
+}
+
+/// Per-pixel ReSTIR DI reservoir (temporal reuse). Stores the *selected light sample* (so its target pdf
+/// can be re-evaluated at the reusing pixel), not shaded colour. 32 bytes, 16-byte aligned.
+struct GPUReservoir {
+    /// x = selected emitter index (as float; emitter counts are small so exactly representable),
+    /// y/z = barycentric (u, v) of the sample point on that emitter, w = M (effective sample count).
+    var sample: SIMD4<Float>
+    /// x = W (unbiased contribution weight), y = target pdf of the selected sample at store time,
+    /// z = valid (0/1), w = reserved.
+    var weight: SIMD4<Float>
+
+    init() {
+        self.sample = .zero
+        self.weight = .zero
+    }
 }
 
 struct GPULight {

@@ -36,12 +36,34 @@ extension Component {
 }
 
 /// Draw ordering bucket for meshes. Layers are drawn in declaration order so background surfaces
-/// sit behind viewport helpers and regular geometry.
+/// sit behind viewport helpers and regular geometry, while foreground surfaces draw after the world.
 public enum MeshRenderLayer: Int, Sendable, Equatable {
     /// Editor/background surfaces rendered before viewport helpers and regular scene geometry.
     case background
     /// Regular scene geometry rendered over background surfaces and viewport helpers.
     case main
+    /// Camera-facing foreground geometry rendered after the world. Use this for meshes that should
+    /// not clip against world depth, such as first-person foreground props or tools.
+    ///
+    /// Foreground meshes are intentionally excluded from default world picking, shadow-caster lists,
+    /// and non-raster/path-tracing scene geometry. Keep scene-affecting meshes in ``main``.
+    case foreground
+}
+
+/// One distance-keyed level of detail for a ``MeshComponent``. The level is selected when the camera is
+/// at least ``minDistance`` away from the mesh (until a farther level applies). ``MeshComponent/mesh`` is
+/// the implicit highest-detail level (LOD0), used when nearer than every level.
+public struct MeshLODLevel {
+    /// Camera distance (world units) at or beyond which this coarser level becomes active.
+    public var minDistance: Float
+    /// Geometry drawn at this level.
+    public var mesh: Mesh
+
+    /// Creates a level of detail active from ``minDistance`` outward.
+    public init(minDistance: Float, mesh: Mesh) {
+        self.minDistance = max(0, minDistance)
+        self.mesh = mesh
+    }
 }
 
 /// Makes a node renderable: it pairs a ``Mesh`` with an optional ``Material`` and drawing options.
@@ -63,10 +85,19 @@ public class MeshComponent: Component {
         didSet { Node.bumpContentRevision() }
     }
     /// Whether viewport picking can select this mesh.
-    public var isSelectable: Bool
+    public var isSelectable: Bool {
+        didSet { Node.bumpContentRevision() }
+    }
     /// Draw-order bucket (see ``MeshRenderLayer``).
     public var renderLayer: MeshRenderLayer {
-        didSet { Node.bumpContentRevision() }
+        didSet {
+            if renderLayer == .foreground, oldValue != .foreground {
+                isSelectable = false
+                castsShadows = false
+                contributesToPathTracing = false
+            }
+            Node.bumpContentRevision()
+        }
     }
     /// Whether this mesh casts shadows. Receivers that never cast — large ground planes, floor
     /// slabs — should set this `false`: they still *receive* shadows (the forward pass samples the
@@ -75,6 +106,35 @@ public class MeshComponent: Component {
     /// of being stretched into peter-panning by a huge ground plane.
     public var castsShadows: Bool {
         didSet { Node.bumpContentRevision() }
+    }
+    /// Whether this mesh contributes to non-raster scene geometry (path tracing / RT acceleration).
+    ///
+    /// Foreground meshes default to `false`, so camera-attached foreground props do not invalidate
+    /// or enter world acceleration structures. Set this to `true` only for foreground geometry that
+    /// should physically exist in ray-traced world queries.
+    public var contributesToPathTracing: Bool {
+        didSet { Node.bumpContentRevision() }
+    }
+
+    /// Optional distance-based levels of detail, coarser than ``mesh``. When non-empty, the renderer
+    /// draws the level whose ``MeshLODLevel/minDistance`` is the largest not exceeding the camera
+    /// distance, falling back to ``mesh`` (LOD0) when nearer than every level. Empty (default) means
+    /// ``mesh`` is always drawn. Generic — works for any mesh (e.g. a `Primitives.cubeSphere` at
+    /// decreasing subdivision counts). Distance is measured to the mesh's world-bounds center.
+    public var levelsOfDetail: [MeshLODLevel] = [] {
+        didSet { Node.bumpContentRevision() }
+    }
+
+    /// The mesh to draw at `cameraDistance`: the coarsest level whose `minDistance <= cameraDistance`, or
+    /// ``mesh`` (LOD0) when nearer than every level or no levels are set.
+    public func resolvedMesh(forCameraDistance cameraDistance: Float) -> Mesh {
+        var chosen = mesh
+        var bestDistance = -Float.greatestFiniteMagnitude
+        for level in levelsOfDetail where level.minDistance <= cameraDistance && level.minDistance > bestDistance {
+            chosen = level.mesh
+            bestDistance = level.minDistance
+        }
+        return chosen
     }
 
     private var cachedWorldBounds: AxisAlignedBoundingBox?
@@ -110,15 +170,17 @@ public class MeshComponent: Component {
     public init(
         mesh: Mesh,
         material: Material? = nil,
-        isSelectable: Bool = true,
-        castsShadows: Bool = true,
-        renderLayer: MeshRenderLayer = .main
+        isSelectable: Bool? = nil,
+        castsShadows: Bool? = nil,
+        renderLayer: MeshRenderLayer = .main,
+        contributesToPathTracing: Bool? = nil
     ) {
         self.mesh = mesh
         self.material = material
-        self.isSelectable = isSelectable
-        self.castsShadows = castsShadows
         self.renderLayer = renderLayer
+        self.isSelectable = isSelectable ?? (renderLayer != .foreground)
+        self.castsShadows = castsShadows ?? (renderLayer != .foreground)
+        self.contributesToPathTracing = contributesToPathTracing ?? (renderLayer != .foreground)
     }
 }
 

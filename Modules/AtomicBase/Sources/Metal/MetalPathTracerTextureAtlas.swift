@@ -3,7 +3,6 @@ import Foundation
 import ImageIO
 import Metal
 
-@MainActor
 struct MetalPathTracerTextureAtlasFrame {
     var texture: MTLTexture
     var regionsBuffer: MTLBuffer
@@ -11,8 +10,9 @@ struct MetalPathTracerTextureAtlasFrame {
     var contentRevision: UInt64
 }
 
-@MainActor
-final class MetalPathTracerTextureAtlas {
+// Access is serialized on the renderer's frame thread; the internal background build only reads value-typed
+// references and re-applies its result via `DispatchQueue.main.async`, so no field is mutated concurrently.
+final class MetalPathTracerTextureAtlas: @unchecked Sendable {
     private struct SourceImage: Sendable {
         var sourceIndex: Int
         var width: Int

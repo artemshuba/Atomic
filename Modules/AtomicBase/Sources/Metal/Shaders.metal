@@ -22,42 +22,13 @@ vertex VSOut v_main(VSIn in                  [[stage_in]],
     out.color = in.color;
     out.normal = normalize(D.normalMatrix * in.normal);
     out.uv = in.uv;
+    out.uv1 = in.uv1;
     return out;
 }
 
 // GPU mirror of Swift `MaterialUniforms`. Channel packing is deliberate: adding fields here
 // changes every draw-call payload, so prefer material variants before growing this for features
 // that only one specialized material uses.
-struct MaterialUniforms {
-    float4 color;
-    float4 flags; // x=hasDiffuse, y=hasSpecular, z=hasNormal, w=lightingEnabled
-    float4 extra; // x=isEmissive, y=usesVertexColor, z=hasRoughness, w=hasMetallic
-    float4 surface; // x=roughness, y=metallic, z=specularStrength, w=shininess
-    float4 emission; // rgb=linear emission color, w=strength
-    float4 clearcoat; // x=amount, y=roughness, zw=reserved
-    float4 sheen; // rgb=linear tint, w=amount
-    float4 anisotropy; // x=amount, y=rotation radians, z=sheen roughness, w=reserved
-    float4 subsurface; // rgb=linear scattering color, w=amount
-    float4 transmissionOptions; // x=ior, y=thickness, z=attenuation distance, w=reserved
-    float4 attenuation; // rgb=linear attenuation color, w=reserved
-    float4 textureOptions; // x=hasAmbientOcclusion, y=hasORM, z=hasDisplacement, w=transmission
-    float4 uvTransform; // xy=offset, zw=scale
-    float4 textureFactors; // x=roughness, y=metallic, z=aoStrength, w=displacementScale
-    float4 procedural; // x=grid enabled, y=spacing, z=major interval, w=reserved
-    float4 gridMinorColorAlpha;
-    float4 gridMajorColorAlpha;
-    float4 gridXAxisColorAlpha;
-    float4 gridZAxisColorAlpha;
-    float4 gridLineOptions; // x=minor px, y=major px, z=axis px, w=reserved
-    float4 gridFade; // x=start distance, y=end distance, zw=reserved
-    float4 backdropOptions; // x=enabled, y=projection, z=depth behavior, w=layer count
-    float4 backdropLayer0Transform; // xy=offset, zw=scale
-    float4 backdropLayer0ScrollOpacity; // xy=scroll velocity, z=opacity, w=has texture
-    float4 backdropLayer1Transform; // xy=offset, zw=scale
-    float4 backdropLayer1ScrollOpacity; // xy=scroll velocity, z=opacity, w=has texture
-    float4 emissionTextureOptions; // x=has emission texture, yzw=reserved
-};
-
 struct SceneLight {
     float4 positionAndType;     // xyz=world position, w=0 point / 1 directional / 2 spot
     float4 directionAndRange;   // xyz=world direction light travels, w=range
@@ -136,191 +107,7 @@ float3 apply_view_transform(float3 linearColor, constant FrameUniforms& frame) {
     return exposedColor;
 }
 
-// Atmospheric distance fog. Blends linear shaded radiance toward the fog color by world-space
-// camera distance, with an exponential-squared falloff past `startDistance` clamped to `maxOpacity`.
-// Applied before `apply_view_transform` (i.e. in linear HDR, before exposure/tone mapping). Returns
-// the input unchanged when disabled (`fogParams.x < 0.5`), keeping the no-fog path byte-identical.
-float3 apply_fog(float3 linearColor, float3 worldPos, constant FrameUniforms& frame) {
-    if (frame.fogParams.x < 0.5) {
-        return linearColor;
-    }
-    float density = max(frame.fogColorAndDensity.w, 0.0);
-    float startDistance = max(frame.fogParams.y, 0.0);
-    float maxOpacity = clamp(frame.fogParams.z, 0.0, 1.0);
-    float distance = length(worldPos - frame.cameraPositionAndTime.xyz);
-    float scaled = max(distance - startDistance, 0.0) * density;
-    float fogFactor = min(1.0 - exp(-scaled * scaled), maxOpacity);
-    return mix(linearColor, frame.fogColorAndDensity.rgb, fogFactor);
-}
 
-static float volumetric_density_at(float3 worldPos, constant FrameUniforms& frame) {
-    float heightFalloff = max(frame.volumetricOptions.z, 0.0);
-    if (heightFalloff <= 0.0) {
-        return 1.0;
-    }
-    float altitude = max(worldPos.y - frame.volumetricOptions.w, 0.0);
-    return exp(-altitude * heightFalloff);
-}
-
-static float volumetric_hg_phase(float cosTheta, float anisotropy) {
-    float g = clamp(anisotropy, -0.95, 0.95);
-    float g2 = g * g;
-    float denominator = max(1.0 + g2 - 2.0 * g * clamp(cosTheta, -1.0, 1.0), 0.001);
-    return (1.0 - g2) / max(4.0 * pi * pow(denominator, 1.5), 0.0001);
-}
-
-static float3 volumetric_light_radiance(float3 samplePosition,
-                                        float3 viewRayDirection,
-                                        uint lightIndex,
-                                        constant FrameUniforms& frame,
-                                        constant SceneLight* lights,
-                                        depth2d_array<float> shadowTexture,
-                                        texturecube_array<float> pointShadowTexture,
-                                        depth2d_array<float> spotShadowTexture,
-                                        sampler textureSampler,
-                                        sampler shadowSampler) {
-    SceneLight light = lights[lightIndex];
-    if (light.volumetricData.x <= 0.5 || light.colorAndIntensity.w <= 0.0) {
-        return float3(0.0);
-    }
-
-    float lightType = light.positionAndType.w;
-    bool isDirectional = lightType > 0.5 && lightType < 1.5;
-    bool isSpot = lightType > 1.5 && lightType < 2.5;
-    if (lightType > 2.5) {
-        return float3(0.0);
-    }
-
-    float3 lightDirection;
-    float attenuation = 1.0;
-    if (isDirectional) {
-        lightDirection = normalize(-light.directionAndRange.xyz);
-    } else {
-        float3 toLight = light.positionAndType.xyz - samplePosition;
-        float distanceToLight = length(toLight);
-        if (distanceToLight <= 0.0001) {
-            return float3(0.0);
-        }
-        lightDirection = toLight / distanceToLight;
-        float range = max(light.directionAndRange.w, 0.0001);
-        float normalizedDistance = saturate(distanceToLight / range);
-        attenuation = (1.0 - normalizedDistance) * (1.0 - normalizedDistance);
-        if (isSpot) {
-            float3 spotAxis = normalize(light.directionAndRange.xyz);
-            float cosAngle = dot(spotAxis, -lightDirection);
-            attenuation *= smoothstep(light.shadowData.w, light.shadowData.z, cosAngle);
-        }
-    }
-
-    if (attenuation <= 0.0) {
-        return float3(0.0);
-    }
-
-    float visibility = 1.0;
-    uint shadowedLightIndex = (uint)round(frame.rendererOptions.w);
-    if (isDirectional) {
-        if (lightIndex == shadowedLightIndex) {
-            visibility = sample_directional_shadow(samplePosition,
-                                                   shadowTexture,
-                                                   shadowSampler,
-                                                   frame,
-                                                   lightDirection,
-                                                   lightDirection);
-        }
-    } else if (isSpot) {
-        if (light.shadowData.y >= 0.0) {
-            visibility = sample_spot_shadow(samplePosition,
-                                            lightDirection,
-                                            lightDirection,
-                                            spotShadowTexture,
-                                            shadowSampler,
-                                            frame,
-                                            uint(light.shadowData.y));
-        }
-    } else if (light.shadowData.x >= 0.0) {
-        visibility = sample_point_shadow(samplePosition,
-                                         light.positionAndType.xyz,
-                                         light.directionAndRange.w,
-                                         uint(light.shadowData.x),
-                                         frame.shadowParameters.y,
-                                         pointShadowTexture,
-                                         textureSampler);
-    }
-
-    float phase = volumetric_hg_phase(dot(lightDirection, -viewRayDirection), frame.volumetricParams.w);
-    return max(light.colorAndIntensity.rgb, float3(0.0))
-        * max(light.colorAndIntensity.w, 0.0)
-        * attenuation
-        * visibility
-        * phase;
-}
-
-static float3 apply_volumetric_medium(float3 linearColor,
-                                      float3 worldPos,
-                                      constant FrameUniforms& frame,
-                                      constant SceneLight* lights,
-                                      depth2d_array<float> shadowTexture,
-                                      texturecube_array<float> pointShadowTexture,
-                                      depth2d_array<float> spotShadowTexture,
-                                      sampler textureSampler,
-                                      sampler shadowSampler) {
-    if (frame.volumetricParams.x < 0.5) {
-        return linearColor;
-    }
-
-    float3 cameraPosition = frame.cameraPositionAndTime.xyz;
-    float3 ray = worldPos - cameraPosition;
-    float surfaceDistance = length(ray);
-    if (surfaceDistance <= 0.0001) {
-        return linearColor;
-    }
-
-    float3 rayDirection = ray / surfaceDistance;
-    float marchDistance = min(surfaceDistance, max(frame.volumetricOptions.x, 0.001));
-    int sampleCount = clamp((int)round(frame.volumetricOptions.y), 1, 32);
-    float stepLength = marchDistance / max((float)sampleCount, 1.0);
-    float scattering = max(frame.volumetricParams.y, 0.0);
-    float absorption = max(frame.volumetricParams.z, 0.0);
-    float extinction = scattering + absorption;
-    if (extinction <= 0.0 || stepLength <= 0.0) {
-        return linearColor;
-    }
-
-    float opticalDepth = 0.0;
-    float3 inScatter = float3(0.0);
-    float3 ambientScatter = max(frame.volumetricAmbient.rgb, float3(0.0)) * max(frame.volumetricAmbient.w, 0.0);
-    uint lightCount = min((uint)frame.ambientColorAndLightCount.w, maxForwardLights);
-
-    for (int i = 0; i < sampleCount; ++i) {
-        float travel = (float(i) + 0.5) * stepLength;
-        float3 samplePosition = cameraPosition + rayDirection * travel;
-        float density = volumetric_density_at(samplePosition, frame);
-        if (density <= 0.00001) {
-            continue;
-        }
-
-        float transmittance = exp(-extinction * opticalDepth);
-        float3 source = ambientScatter;
-        for (uint lightIndex = 0; lightIndex < lightCount; ++lightIndex) {
-            source += volumetric_light_radiance(samplePosition,
-                                                rayDirection,
-                                                lightIndex,
-                                                frame,
-                                                lights,
-                                                shadowTexture,
-                                                pointShadowTexture,
-                                                spotShadowTexture,
-                                                textureSampler,
-                                                shadowSampler);
-        }
-
-        inScatter += source * scattering * density * transmittance * stepLength;
-        opticalDepth += density * stepLength;
-    }
-
-    float surfaceTransmittance = exp(-extinction * opticalDepth);
-    return linearColor * surfaceTransmittance + inScatter;
-}
 
 float distribution_ggx(float NdotH, float roughness) {
     float alpha = max(roughness, 0.04);
@@ -329,19 +116,6 @@ float distribution_ggx(float NdotH, float roughness) {
     return alpha2 / max(pi * denom * denom, 0.0001);
 }
 
-float distribution_ggx_anisotropic(float3 N, float3 H, float3 T, float3 B, float roughness, float anisotropy) {
-    float alpha = max(roughness, 0.04);
-    float aspect = sqrt(max(0.1, 1.0 - 0.9 * saturate(anisotropy)));
-    float alphaX = max(alpha / aspect, 0.001);
-    float alphaY = max(alpha * aspect, 0.001);
-    float TdotH = dot(T, H);
-    float BdotH = dot(B, H);
-    float NdotH = max(dot(N, H), 0.0);
-    float denominator = (TdotH * TdotH) / (alphaX * alphaX)
-        + (BdotH * BdotH) / (alphaY * alphaY)
-        + NdotH * NdotH;
-    return 1.0 / max(pi * alphaX * alphaY * denominator * denominator, 0.0001);
-}
 
 float geometry_schlick_ggx(float NdotV, float roughness) {
     float r = roughness + 1.0;
@@ -358,49 +132,13 @@ float3 fresnel_schlick(float cosTheta, float3 F0) {
     return F0 + (1.0 - F0) * pow(clamped, 5.0);
 }
 
-// Roughness-aware Fresnel for IBL: rough surfaces keep less grazing reflectance.
-float3 fresnel_schlick_roughness(float cosTheta, float3 F0, float roughness) {
-    float3 Fr = max(float3(1.0 - roughness), F0);
-    return F0 + (Fr - F0) * pow(saturate(1.0 - cosTheta), 5.0);
-}
 
 float3 perpendicular_direction(float3 direction) {
     float3 reference = abs(direction.y) < 0.9 ? float3(0.0, 1.0, 0.0) : float3(1.0, 0.0, 0.0);
     return normalize(cross(reference, direction));
 }
 
-static void rotated_anisotropy_frame(float3 N,
-                                     float3 worldPosition,
-                                     float2 uv,
-                                     float rotation,
-                                     thread float3& tangent,
-                                     thread float3& bitangent) {
-    float3x3 frame = cotangent_frame(N, -worldPosition, uv);
-    float3 T = frame[0];
-    float3 B = frame[1];
-    if (!(dot(T, T) > 0.000001) || !(dot(B, B) > 0.000001)) {
-        T = perpendicular_direction(N);
-        B = normalize(cross(N, T));
-    } else {
-        T = normalize(T);
-        B = normalize(B);
-    }
 
-    float s = sin(rotation);
-    float c = cos(rotation);
-    tangent = normalize(T * c + B * s);
-    bitangent = normalize(-T * s + B * c);
-}
-
-float3 sheen_brdf(float sheenAmount,
-                  float3 sheenTint,
-                  float sheenRoughness,
-                  float HdotV,
-                  float metallic) {
-    float exponent = mix(5.0, 2.0, saturate(sheenRoughness));
-    float glancing = pow(saturate(1.0 - HdotV), exponent);
-    return max(sheenTint, float3(0.0)) * saturate(sheenAmount) * glancing * (1.0 - metallic);
-}
 
 // Blends a procedural XZ grid into the material base color before lighting. Because the grid is
 // part of the same fragment as the surface, it shares the surface depth value and cannot z-fight
@@ -545,61 +283,17 @@ static float3 height_bump_normal(float3 surfaceNormal,
     return normalize(TBN * tangentNormal);
 }
 
-static float specular_antialias_roughness(float roughness,
-                                          float3 normal,
-                                          constant FrameUniforms& frame) {
-    if (frame.specularAAOptions.x <= 0.5 || frame.specularAAOptions.y <= 0.0) {
-        return roughness;
-    }
 
-    float3 resolvedNormal = normalize(normal);
-    float3 dndx = dfdx(resolvedNormal);
-    float3 dndy = dfdy(resolvedNormal);
-    float normalVariance = max(dot(dndx, dndx), dot(dndy, dndy));
-    float widened = sqrt(roughness * roughness + saturate(normalVariance * frame.specularAAOptions.y));
-    float maxRoughness = min(1.0, roughness + max(frame.specularAAOptions.z, 0.0));
-    return clamp(widened, roughness, maxRoughness);
-}
-
-static float3 sample_refracted_scene_color(texture2d<float> sceneColor,
-                                           float4 fragmentPosition,
-                                           float3 worldPosition,
-                                           float3 normal,
-                                           float transmission,
-                                           float roughness,
-                                           float thickness,
-                                           constant FrameUniforms& frame) {
-    constexpr sampler refractionSampler(coord::normalized, address::clamp_to_edge, filter::linear);
-    float2 sceneSize = float2(sceneColor.get_width(), sceneColor.get_height());
-    if (sceneSize.x <= 1.0 || sceneSize.y <= 1.0 || transmission <= 0.0) {
-        return float3(0.0);
-    }
-
-    float fallbackThickness = mix(0.025, 0.18, saturate(transmission));
-    float opticalThickness = thickness > 0.0 ? thickness : fallbackThickness;
-    float distortionScale = saturate(transmission)
-        * (1.0 - saturate(roughness) * 0.75)
-        * clamp(opticalThickness, 0.01, 0.55);
-
-    float4 currentClip = frame.viewProj * float4(worldPosition, 1.0);
-    float4 offsetClip = frame.viewProj * float4(worldPosition + normal * distortionScale, 1.0);
-    float2 screenOffset = float2(0.0);
-    if (abs(currentClip.w) > 0.0001 && abs(offsetClip.w) > 0.0001) {
-        float2 currentNDC = currentClip.xy / currentClip.w;
-        float2 offsetNDC = offsetClip.xy / offsetClip.w;
-        float2 ndcOffset = clamp(offsetNDC - currentNDC, float2(-0.08), float2(0.08));
-        screenOffset = float2(ndcOffset.x * 0.5, -ndcOffset.y * 0.5);
-    }
-
-    float2 screenUV = fragmentPosition.xy / sceneSize;
-    return sceneColor.sample(refractionSampler, screenUV + screenOffset).rgb;
-}
 
 // MARK: - Fragment Shader
 
 // Main shaded material evaluator. Texture channel precedence matches the asset/material
 // contract: separate AO/roughness/metallic maps override the matching packed ORM channel when
 // present.
+// Engine forward PBR lighting composition (shade_surface + its private helpers), shared verbatim with
+// host surface shaders via AtomicShaderMaterial.h so both light identically. Included here after the
+// forward pass leaf helpers (BRDF, tone map, portal/parallax) and ShaderCommon.h shadow decls are in scope.
+#include "AtomicForwardShading.h"
 static float4 shade_forward_main(VSOut in,
                                  bool frontFacing,
                                  texture2d<float> diffuseTexture,
@@ -620,6 +314,8 @@ static float4 shade_forward_main(VSOut in,
                                  texture2d<float> backdropLayer1Texture,
                                  texture2d<float> refractiveSceneTexture,
                                  texture2d<float> emissionTexture,
+                                 texture2d<float> lightmapTexture,
+                                 texture2d<float> atmosphereTransmittanceLUT,
                                  sampler textureSampler,
                                  sampler shadowSampler,
                                  constant MaterialUniforms& material,
@@ -685,6 +381,13 @@ static float4 shade_forward_main(VSOut in,
     float4 baseColor = material.color;
     if (usesVertexColor) {
         baseColor *= float4(srgb_to_linear(in.color), 1.0);
+    }
+
+    // Lightmap: precomputed irradiance modulating the surface albedo, sampled by the secondary UV.
+    // With lighting disabled (e.g. baked-lit Quake BSP) this yields albedo x lightmap directly.
+    bool hasLightmap = material.emissionTextureOptions.y > 0.5;
+    if (hasLightmap) {
+        baseColor.rgb *= lightmapTexture.sample(textureSampler, in.uv1).rgb;
     }
 
     if (isPortalBackdrop) {
@@ -791,303 +494,57 @@ static float4 shade_forward_main(VSOut in,
         return float4(float3(ambientOcclusion), baseColor.a);
     }
 
-    uint submittedLightCount = min((uint)frame.ambientColorAndLightCount.w, maxForwardLights);
-    uint shadowedLightIndex = (uint)round(frame.rendererOptions.w);
+    ForwardSurface surface;
+    surface.baseColor = baseColor;
+    surface.N = N;
+    surface.viewDir = viewDir;
+    surface.NdotV = NdotV;
+    surface.roughness = roughness;
+    surface.metallic = metallic;
+    surface.specularStrength = specularStrength;
+    surface.specularRoughness = specularRoughness;
+    surface.clearcoatSpecularRoughness = clearcoatSpecularRoughness;
+    surface.ambientOcclusion = ambientOcclusion;
+    surface.explicitEmission = explicitEmission;
+    surface.clearcoatAmount = clearcoatAmount;
+    surface.sheenAmount = sheenAmount;
+    surface.sheenTint = sheenTint;
+    surface.sheenRoughness = sheenRoughness;
+    surface.anisotropyAmount = anisotropyAmount;
+    surface.anisotropyRotation = anisotropyRotation;
+    surface.transmission = transmission;
+    surface.transmissionTint = transmissionTint;
+    surface.ior = ior;
+    surface.thickness = thickness;
+    surface.subsurfaceColor = subsurfaceColor;
+    surface.subsurfaceAmount = subsurfaceAmount;
+    surface.materialUV = materialUV;
+    surface.debugViewMode = debugViewMode;
+    surface.isEmissive = isEmissive;
+    surface.lightingEnabled = lightingEnabled;
+    surface.hasSpecular = hasSpecular;
 
-    if (debugViewMode == debugViewShadows) {
-        float3 shadowLightDir = float3(0.0, 1.0, 0.0);
-        if (shadowedLightIndex < submittedLightCount && lights[shadowedLightIndex].positionAndType.w > 0.5) {
-            shadowLightDir = normalize(-lights[shadowedLightIndex].directionAndRange.xyz);
-        }
-        float shadowVisibility = sample_directional_shadow(
-            in.worldPos,
-            shadowTexture,
-            shadowSampler,
-            frame,
-            N,
-            shadowLightDir
-        );
-        return float4(float3(shadowVisibility), baseColor.a);
-    }
-
-    float specularIntensity = specularStrength;
-    if (hasSpecular) {
-        specularIntensity *= specularTexture.sample(textureSampler, materialUV).r;
-    }
-    float3 dielectricF0 = float3(0.08 * specularIntensity);
-    float3 F0 = mix(dielectricF0, baseColor.rgb, metallic);
-
-    if (debugViewMode == debugViewRoughness) {
-        return float4(float3(roughness), baseColor.a);
-    }
-
-    if (debugViewMode == debugViewMetallic) {
-        return float4(float3(metallic), baseColor.a);
-    }
-
-    if (debugViewMode == debugViewSpecular) {
-        return float4(F0, baseColor.a);
-    }
-    
-    // If emissive or lighting disabled, return base color
-    if (isEmissive || !lightingEnabled) {
-        if (debugViewMode == debugViewLightingOnly) {
-            return float4(0.0, 0.0, 0.0, baseColor.a);
-        }
-        float3 emissiveShaded = apply_volumetric_medium(baseColor.rgb + explicitEmission,
-                                                        in.worldPos,
-                                                        frame,
-                                                        lights,
-                                                        shadowTexture,
-                                                        pointShadowTexture,
-                                                        spotShadowTexture,
-                                                        textureSampler,
-                                                        shadowSampler);
-        emissiveShaded = apply_fog(emissiveShaded, in.worldPos, frame);
-        return float4(apply_view_transform(emissiveShaded, frame), baseColor.a);
-    }
-    
-    float3 anisotropicTangent = float3(1.0, 0.0, 0.0);
-    float3 anisotropicBitangent = float3(0.0, 1.0, 0.0);
-    if (anisotropyAmount > 0.0) {
-        rotated_anisotropy_frame(
-            N,
-            in.worldPos,
-            materialUV,
-            anisotropyRotation,
-            anisotropicTangent,
-            anisotropicBitangent
-        );
-    }
-
-    // ---- Indirect lighting: constant ambient + scalar probe, or HDR image-based lighting. ----
-    constexpr sampler iblSampler(coord::normalized, filter::linear, mip_filter::linear);
-    float3 fresnelIBL = fresnel_schlick_roughness(NdotV, F0, specularRoughness);
-
-    // Incoming diffuse irradiance (pre-albedo): constant ambient + scalar env, plus the HDR
-    // irradiance cube sampled along N when diffuse IBL is active.
-    float3 diffuseIrradiance = frame.ambientColorAndLightCount.rgb + max(frame.environmentLighting.rgb, float3(0.0));
-    if (frame.iblParameters.x > 0.5) {
-        diffuseIrradiance += max(irradianceTexture.sample(iblSampler, N).rgb, float3(0.0)) * frame.iblParameters.w;
-    }
-
-    // Outgoing specular: prefiltered-environment split-sum when specular IBL is active, else
-    // the legacy flat scalar approximation. `specularReflectance` drives diffuse energy split.
-    float3 indirectSpecular;
-    float3 specularReflectance;
-    if (frame.iblParameters.y > 0.5) {
-        float3 reflection = reflect(-viewDir, N);
-        float3 prefiltered = prefilteredTexture.sample(iblSampler, reflection, level(specularRoughness * frame.iblParameters.z)).rgb * frame.iblParameters.w;
-        float2 brdf = brdfLUT.sample(iblSampler, float2(NdotV, specularRoughness)).rg;
-        indirectSpecular = prefiltered * (fresnelIBL * brdf.x + brdf.y);
-        specularReflectance = fresnelIBL;
-
-        if (clearcoatAmount > 0.0) {
-            float3 clearcoatFresnel = fresnel_schlick_roughness(NdotV, float3(0.04), clearcoatSpecularRoughness);
-            float3 clearcoatPrefiltered = prefilteredTexture.sample(
-                iblSampler,
-                reflection,
-                level(clearcoatSpecularRoughness * frame.iblParameters.z)
-            ).rgb * frame.iblParameters.w;
-            float2 clearcoatBRDF = brdfLUT.sample(iblSampler, float2(NdotV, clearcoatSpecularRoughness)).rg;
-            indirectSpecular += clearcoatPrefiltered
-                * (clearcoatFresnel * clearcoatBRDF.x + clearcoatBRDF.y)
-                * clearcoatAmount;
-            specularReflectance = min(specularReflectance + clearcoatFresnel * clearcoatAmount, float3(1.0));
-        }
-    } else {
-        indirectSpecular = F0 * max(frame.environmentSpecularLighting.rgb, float3(0.0)) * (1.0 - specularRoughness * 0.75);
-        if (clearcoatAmount > 0.0) {
-            float3 clearcoatFresnel = fresnel_schlick_roughness(NdotV, float3(0.04), clearcoatSpecularRoughness);
-            indirectSpecular += clearcoatFresnel
-                * max(frame.environmentSpecularLighting.rgb, float3(0.0))
-                * (1.0 - clearcoatSpecularRoughness * 0.75)
-                * clearcoatAmount;
-        }
-        specularReflectance = float3(0.0); // legacy path preserves the previous diffuse look
-    }
-
-    // Diffuse outgoing radiance: energy-conserving (1 - specular) * non-metal albedo * irradiance.
-    float3 iblDiffuseFactor = (1.0 - specularReflectance) * (1.0 - metallic);
-    float3 indirectDiffuse = iblDiffuseFactor * baseColor.rgb * diffuseIrradiance * ambientOcclusion;
-    indirectSpecular *= ambientOcclusion;
-
-    float3 litColor = indirectDiffuse + indirectSpecular;
-    float3 lightingOnlyColor = diffuseIrradiance * ambientOcclusion + indirectSpecular;
-
-    if (subsurfaceAmount > 0.0) {
-        float3 subsurfaceIBL = subsurfaceColor
-            * diffuseIrradiance
-            * ambientOcclusion
-            * subsurfaceAmount
-            * 0.35;
-        litColor += subsurfaceIBL;
-        lightingOnlyColor += subsurfaceIBL;
-    }
-
-    if (sheenAmount > 0.0) {
-        float3 sheenIBL = sheen_brdf(sheenAmount, sheenTint, sheenRoughness, NdotV, metallic)
-            * diffuseIrradiance
-            * ambientOcclusion;
-        litColor += sheenIBL;
-        lightingOnlyColor += sheenIBL;
-    }
-
-    bool hasTileGrid = frame.forwardTileOptions.x > 0.5
-        && frame.forwardTileOptions.y > 0.5
-        && frame.forwardTileOptions.z > 0.5;
-    uint tileLightBase = 0;
-    uint tileLightCount = submittedLightCount;
-    if (hasTileGrid) {
-        uint tileSize = max((uint)round(frame.forwardTileOptions.x), 1u);
-        uint tileColumns = max((uint)round(frame.forwardTileOptions.y), 1u);
-        uint tileRows = max((uint)round(frame.forwardTileOptions.z), 1u);
-        uint tileX = min((uint)(in.position.x / float(tileSize)), tileColumns - 1u);
-        uint tileY = min((uint)(in.position.y / float(tileSize)), tileRows - 1u);
-        uint tileIndex = tileY * tileColumns + tileX;
-        uint4 tileHeader = lightTileHeaders[tileIndex];
-        tileLightBase = tileHeader.x;
-        tileLightCount = min(tileHeader.y, maxForwardLightsPerTile);
-    }
-
-    for (uint tileSlot = 0; tileSlot < tileLightCount; ++tileSlot) {
-        uint lightIndex = hasTileGrid ? lightTileIndices[tileLightBase + tileSlot] : tileSlot;
-        if (lightIndex >= submittedLightCount) {
-            continue;
-        }
-
-        SceneLight light = lights[lightIndex];
-        float lightType = light.positionAndType.w; // 0 point, 1 directional, 2 spot
-        bool isDirectional = lightType > 0.5 && lightType < 1.5;
-        bool isSpot = lightType > 1.5;
-
-        float3 lightDir;
-        float attenuation = 1.0;
-        if (isDirectional) {
-            lightDir = normalize(-light.directionAndRange.xyz);
-        } else {
-            float3 toLight = light.positionAndType.xyz - in.worldPos;
-            float distanceToLight = length(toLight);
-            lightDir = distanceToLight > 0.0001 ? toLight / distanceToLight : float3(0, 1, 0);
-            float range = max(light.directionAndRange.w, 0.0001);
-            float normalizedDistance = saturate(distanceToLight / range);
-            attenuation = (1.0 - normalizedDistance) * (1.0 - normalizedDistance);
-            if (isSpot) {
-                // Cone falloff: full intensity inside the inner half-angle, smoothly to zero at the
-                // outer. `spotAxis` is the direction the light travels; -lightDir points light→fragment.
-                float3 spotAxis = normalize(light.directionAndRange.xyz);
-                float cosAngle = dot(spotAxis, -lightDir);
-                attenuation *= smoothstep(light.shadowData.w, light.shadowData.z, cosAngle);
-            }
-        }
-
-        float NdotL = max(dot(N, lightDir), 0.0);
-        float3 radiance = light.colorAndIntensity.rgb * light.colorAndIntensity.w * attenuation;
-        float shadowVisibility = 1.0;
-        if (isDirectional) {
-            if (lightIndex == shadowedLightIndex) {
-                shadowVisibility = sample_directional_shadow(in.worldPos, shadowTexture, shadowSampler, frame, N, lightDir);
-            }
-        } else if (isSpot) {
-            if (light.shadowData.y >= 0.0) {
-                shadowVisibility = sample_spot_shadow(in.worldPos, N, lightDir, spotShadowTexture,
-                                                      shadowSampler, frame, uint(light.shadowData.y));
-            }
-        } else if (light.shadowData.x >= 0.0) {
-            shadowVisibility = sample_point_shadow(in.worldPos, light.positionAndType.xyz,
-                                                   light.directionAndRange.w, uint(light.shadowData.x),
-                                                   frame.shadowParameters.y,
-                                                   pointShadowTexture, textureSampler);
-        }
-        radiance *= shadowVisibility;
-
-        if (subsurfaceAmount > 0.0) {
-            float wrappedNdotL = saturate((dot(N, lightDir) + 0.45) / 1.45);
-            float backScatter = pow(saturate(dot(viewDir, -lightDir)), 2.0) * (1.0 - saturate(NdotL));
-            float scatterWeight = wrappedNdotL * 0.35 + backScatter * 0.55;
-            float3 subsurfaceDirect = subsurfaceColor * radiance * subsurfaceAmount * scatterWeight;
-            litColor += subsurfaceDirect;
-            lightingOnlyColor += subsurfaceDirect;
-        }
-
-        if (NdotL > 0.0) {
-            float3 halfVector = normalize(lightDir + viewDir);
-            float NdotH = max(dot(N, halfVector), 0.0);
-            float HdotV = max(dot(halfVector, viewDir), 0.0);
-
-            float D = anisotropyAmount > 0.0
-                ? distribution_ggx_anisotropic(
-                    N,
-                    halfVector,
-                    anisotropicTangent,
-                    anisotropicBitangent,
-                    specularRoughness,
-                    anisotropyAmount
-                )
-                : distribution_ggx(NdotH, specularRoughness);
-            float G = geometry_smith(NdotV, NdotL, specularRoughness);
-            float3 F = fresnel_schlick(HdotV, F0);
-
-            float3 specularBRDF = (D * G * F) / max(4.0 * NdotV * NdotL, 0.0001);
-            float3 kD = (1.0 - F) * (1.0 - metallic);
-            float3 diffuseBRDF = kD * baseColor.rgb / pi;
-            float3 contribution = (diffuseBRDF + specularBRDF) * radiance * NdotL;
-
-            if (clearcoatAmount > 0.0) {
-                float Dcc = distribution_ggx(NdotH, clearcoatSpecularRoughness);
-                float Gcc = geometry_smith(NdotV, NdotL, clearcoatSpecularRoughness);
-                float3 Fcc = fresnel_schlick(HdotV, float3(0.04));
-                float3 clearcoatBRDF = (Dcc * Gcc * Fcc) / max(4.0 * NdotV * NdotL, 0.0001);
-                contribution += clearcoatBRDF * radiance * NdotL * clearcoatAmount;
-            }
-
-            if (sheenAmount > 0.0) {
-                contribution += sheen_brdf(sheenAmount, sheenTint, sheenRoughness, HdotV, metallic)
-                    * radiance
-                    * NdotL;
-            }
-
-            litColor += contribution;
-            lightingOnlyColor += contribution;
-        }
-    }
-    if (debugViewMode == debugViewLightingOnly) {
-        return float4(max(lightingOnlyColor, float3(0.0)), baseColor.a);
-    }
-    // Fog the surface's own lit radiance in linear HDR before tone mapping; the refracted scene
-    // behind glass is sampled from an already-fogged scene texture, so it needs no extra fog here.
-    float3 shaded = apply_volumetric_medium(litColor + explicitEmission,
-                                            in.worldPos,
-                                            frame,
-                                            lights,
-                                            shadowTexture,
-                                            pointShadowTexture,
-                                            spotShadowTexture,
-                                            textureSampler,
-                                            shadowSampler);
-    shaded = apply_fog(shaded, in.worldPos, frame);
-    float3 outputColor = apply_view_transform(shaded, frame);
-    if (transmission > 0.0
-        && refractiveSceneTexture.get_width() > 1
-        && refractiveSceneTexture.get_height() > 1) {
-        float eta = (ior - 1.0) / max(ior + 1.0, 0.0001);
-        float fresnel = fresnel_schlick(NdotV, float3(eta * eta)).x;
-        float refractionWeight = saturate(transmission * (1.0 - fresnel) * (1.0 - metallic) * (1.0 - roughness * 0.5));
-        float3 refractedColor = sample_refracted_scene_color(
-            refractiveSceneTexture,
-            in.position,
-            in.worldPos,
-            N,
-            transmission,
-            roughness,
-            thickness,
-            frame
-        ) * transmissionTint;
-        outputColor = mix(outputColor, refractedColor, refractionWeight);
-        baseColor.a = max(baseColor.a, refractionWeight);
-    }
-    return float4(outputColor, baseColor.a);
+    return shade_surface(surface,
+                         in.worldPos,
+                         in.position,
+                         specularTexture,
+                         shadowTexture,
+                         irradianceTexture,
+                         prefilteredTexture,
+                         brdfLUT,
+                         pointShadowTexture,
+                         spotShadowTexture,
+                         refractiveSceneTexture,
+                         atmosphereTransmittanceLUT,
+                         textureSampler,
+                         shadowSampler,
+                         material,
+                         frame,
+                         lights,
+                         lightTileHeaders,
+                         lightTileIndices);
 }
+
 
 struct OITFragmentOut {
     float4 accumulation [[color(0)]];
@@ -1125,6 +582,8 @@ fragment float4 f_main(VSOut in [[stage_in]],
                        texture2d<float> backdropLayer1Texture [[texture(15)]],
                        texture2d<float> refractiveSceneTexture [[texture(16)]],
                        texture2d<float> emissionTexture [[texture(17)]],
+                       texture2d<float> lightmapTexture [[texture(18)]],
+                       texture2d<float> atmosphereTransmittanceLUT [[texture(22)]],
                        sampler textureSampler [[sampler(0)]],
                        sampler shadowSampler [[sampler(1)]],
                        constant MaterialUniforms& material [[buffer(0)]],
@@ -1153,6 +612,8 @@ fragment float4 f_main(VSOut in [[stage_in]],
         backdropLayer1Texture,
         refractiveSceneTexture,
         emissionTexture,
+        lightmapTexture,
+        atmosphereTransmittanceLUT,
         textureSampler,
         shadowSampler,
         material,
@@ -1183,6 +644,8 @@ fragment OITFragmentOut f_main_oit(VSOut in [[stage_in]],
                                    texture2d<float> backdropLayer1Texture [[texture(15)]],
                                    texture2d<float> refractiveSceneTexture [[texture(16)]],
                                    texture2d<float> emissionTexture [[texture(17)]],
+                                   texture2d<float> lightmapTexture [[texture(18)]],
+                       texture2d<float> atmosphereTransmittanceLUT [[texture(22)]],
                                    sampler textureSampler [[sampler(0)]],
                                    sampler shadowSampler [[sampler(1)]],
                                    constant MaterialUniforms& material [[buffer(0)]],
@@ -1211,6 +674,8 @@ fragment OITFragmentOut f_main_oit(VSOut in [[stage_in]],
         backdropLayer1Texture,
         refractiveSceneTexture,
         emissionTexture,
+        lightmapTexture,
+        atmosphereTransmittanceLUT,
         textureSampler,
         shadowSampler,
         material,
@@ -1220,6 +685,23 @@ fragment OITFragmentOut f_main_oit(VSOut in [[stage_in]],
         lightTileIndices
     );
     return encode_weighted_oit(shaded, in.position.z);
+}
+
+// Test/diagnostic shader-material entry point used by Atomic unit tests and by hosts that want a
+// minimal ABI reference. Real host shaders should live in the host's metallib and be registered with
+// MetalRenderer; this function proves the engine-side custom-pipeline path without adding a product
+// material preset.
+fragment float4 f_atomic_test_shader_material(VSOut in [[stage_in]],
+                                              constant ShaderMaterialParameters& params [[buffer(5)]],
+                                              texture2d<float> texture0 [[texture(18)]],
+                                              sampler textureSampler [[sampler(0)]])
+{
+    (void)in;
+    (void)texture0;
+    (void)textureSampler;
+    float4 color = params.vector0;
+    color.a = color.a > 0.0 ? color.a : 1.0;
+    return color;
 }
 
 // GPU forward light culling. One thread per screen tile builds that tile's light index list from

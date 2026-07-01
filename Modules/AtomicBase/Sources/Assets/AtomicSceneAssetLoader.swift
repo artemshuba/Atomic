@@ -8,6 +8,7 @@ public enum AtomicSceneAssetLoaderError: Error, Equatable, Sendable {
     case unsupportedLightType(path: String, type: String, name: String?)
     case unsupportedBackgroundType(path: String, type: String)
     case unsupportedColorEncoding(path: String, encoding: String)
+    case unsupportedSkyNoiseBlendMode(path: String, mode: String)
     case unsupportedMaterialType(path: String, type: String, name: String?)
     case unsupportedMaterialCullMode(path: String, mode: String, name: String?)
     case unsupportedProceduralType(path: String, type: String, name: String?)
@@ -39,7 +40,7 @@ public final class AtomicSceneAssetLoader: AssetLoader {
         let file = try JSONDecoder().decode(SceneAssetFile.self, from: data)
         try file.validateVersion()
         let baseURL = request.url.deletingLastPathComponent()
-        let environment = try file.environment.makeEnvironment(path: "environment")
+        let environment = try file.environment.makeEnvironment(path: "environment", baseURL: baseURL)
         let issues = SceneAssetIssueCollector()
 
         let cameras = try file.cameras.enumerated().map { index, camera in
@@ -172,7 +173,7 @@ private struct SceneAssetFile: Decodable {
     }
 
     func makeSelfContainedSceneAsset(baseURL: URL) throws -> SceneAsset {
-        let environment = try environment.makeEnvironment(path: "environment")
+        let environment = try environment.makeEnvironment(path: "environment", baseURL: baseURL)
         let cameras = try cameras.enumerated().map { index, camera in
             try camera.makeCamera(path: "cameras[\(index)]")
         }
@@ -224,10 +225,10 @@ private struct SceneEnvironmentFile: Decodable {
     var lighting: SceneEnvironmentLightingFile?
     var imageBasedLighting: SceneImageBasedLightingFile?
 
-    func makeEnvironment(path: String) throws -> SceneEnvironment {
+    func makeEnvironment(path: String, baseURL: URL) throws -> SceneEnvironment {
         try SceneEnvironment(
-            background: background?.makeBackground(path: "\(path).background") ?? .rendererDefault,
-            ambientLight: ambient?.makeVector(path: "\(path).ambient"),
+            background: background?.makeBackground(path: "\(path).background", baseURL: baseURL) ?? .rendererDefault,
+            ambientLight: ambient.map { SceneAmbientLight.color(try $0.makeVector(path: "\(path).ambient")) } ?? .rendererDefault,
             lighting: lighting?.makeLighting(path: "\(path).lighting"),
             imageBasedLighting: imageBasedLighting?.makeImageBasedLighting(path: "\(path).imageBasedLighting")
         )
@@ -296,6 +297,8 @@ private struct SceneBackgroundFile: Decodable {
     var type: String?
     var color: Vector3Value?
     var colorEncoding: String?
+    /// Cubemap file path (relative to the scene document), for `type == "cubemap"`.
+    var file: String?
     var zenithColor: Vector3Value?
     var horizonColor: Vector3Value?
     var groundColor: Vector3Value?
@@ -303,8 +306,10 @@ private struct SceneBackgroundFile: Decodable {
     var sunColor: Vector3Value?
     var sunIntensity: Float?
     var sunGlowExponent: Float?
+    var noiseLayers: [ProceduralSkyNoiseLayerFile]?
+    var stars: ProceduralSkyStarsFile?
 
-    func makeBackground(path: String) throws -> SceneBackground {
+    func makeBackground(path: String, baseURL: URL) throws -> SceneBackground {
         switch type ?? "color" {
         case "rendererDefault":
             return .rendererDefault
@@ -326,9 +331,19 @@ private struct SceneBackgroundFile: Decodable {
                     sunDirection: sunDirection?.makeVector(path: "\(path).sunDirection") ?? defaults.sunDirection,
                     sunColor: sunColor?.makeVector(path: "\(path).sunColor") ?? defaults.sunColor,
                     sunIntensity: sunIntensity ?? defaults.sunIntensity,
-                    sunGlowExponent: sunGlowExponent ?? defaults.sunGlowExponent
+                    sunGlowExponent: sunGlowExponent ?? defaults.sunGlowExponent,
+                    noiseLayers: try makeNoiseLayers(path: "\(path).noiseLayers"),
+                    stars: try stars?.makeStars(path: "\(path).stars") ?? defaults.stars
                 )
             )
+        case "cubemap":
+            guard let file, !file.isEmpty else {
+                throw AtomicSceneAssetLoaderError.unsupportedBackgroundType(
+                    path: "\(path).file", type: "cubemap requires a file path")
+            }
+            return try .cubemap(
+                url: URL(fileURLWithPath: file, relativeTo: baseURL),
+                colorEncoding: makeColorEncoding(path: "\(path).colorEncoding"))
         case let value:
             throw AtomicSceneAssetLoaderError.unsupportedBackgroundType(path: "\(path).type", type: value)
         }
@@ -345,6 +360,74 @@ private struct SceneBackgroundFile: Decodable {
         case let value?:
             throw AtomicSceneAssetLoaderError.unsupportedColorEncoding(path: path, encoding: value)
         }
+    }
+
+    private func makeNoiseLayers(path: String) throws -> [ProceduralSkyNoiseLayer] {
+        guard let noiseLayers else { return ProceduralSky().noiseLayers }
+        return try noiseLayers.enumerated().map { index, layer in
+            try layer.makeLayer(path: "\(path)[\(index)]")
+        }
+    }
+}
+
+private struct ProceduralSkyNoiseLayerFile: Decodable {
+    var isEnabled: Bool?
+    var seed: UInt32?
+    var color: Vector3Value?
+    var opacity: Float?
+    var scale: Float?
+    var coverage: Float?
+    var softness: Float?
+    var drift: Vector2Value?
+    var blendMode: String?
+
+    func makeLayer(path: String) throws -> ProceduralSkyNoiseLayer {
+        let defaults = ProceduralSkyNoiseLayer()
+        return try ProceduralSkyNoiseLayer(
+            isEnabled: isEnabled ?? ((opacity ?? defaults.opacity) > 0),
+            seed: seed ?? defaults.seed,
+            color: color?.makeVector(path: "\(path).color") ?? defaults.color,
+            opacity: opacity ?? defaults.opacity,
+            scale: scale ?? defaults.scale,
+            coverage: coverage ?? defaults.coverage,
+            softness: softness ?? defaults.softness,
+            drift: drift?.makeVector(path: "\(path).drift") ?? defaults.drift,
+            blendMode: makeBlendMode(path: "\(path).blendMode")
+        )
+    }
+
+    private func makeBlendMode(path: String) throws -> ProceduralSkyNoiseLayerBlendMode {
+        switch blendMode {
+        case nil, "alpha":
+            return .alpha
+        case "additive":
+            return .additive
+        case "multiply":
+            return .multiply
+        case let value?:
+            throw AtomicSceneAssetLoaderError.unsupportedSkyNoiseBlendMode(path: path, mode: value)
+        }
+    }
+}
+
+private struct ProceduralSkyStarsFile: Decodable {
+    var isEnabled: Bool?
+    var seed: UInt32?
+    var density: Float?
+    var brightness: Float?
+    var size: Float?
+    var color: Vector3Value?
+
+    func makeStars(path: String) throws -> ProceduralSkyStars {
+        let defaults = ProceduralSkyStars()
+        return try ProceduralSkyStars(
+            isEnabled: isEnabled ?? ((density ?? defaults.density) > 0),
+            seed: seed ?? defaults.seed,
+            density: density ?? defaults.density,
+            brightness: brightness ?? defaults.brightness,
+            size: size ?? defaults.size,
+            color: color?.makeVector(path: "\(path).color") ?? defaults.color
+        )
     }
 }
 
@@ -947,6 +1030,7 @@ private struct SceneMaterialFile: Decodable {
     var ambientOcclusionTexture: String?
     var occlusionRoughnessMetallicTexture: String?
     var emissionTexture: String?
+    var lightmapTexture: String?
     var displacementTexture: String?
     var ormTexture: String?
     var uvTransform: SceneUVTransformFile?
@@ -1084,6 +1168,7 @@ private struct SceneMaterialFile: Decodable {
                         colorEncoding: .linear
                     ),
                     emissionTexture: makeTextureReference(emissionTexture, baseURL: baseURL, colorEncoding: .linear),
+                    lightmapTexture: makeTextureReference(lightmapTexture, baseURL: baseURL, colorEncoding: .linear),
                     displacementTexture: makeTextureReference(displacementTexture, baseURL: baseURL, colorEncoding: .linear),
                     uvTransform: try uvTransform?.makeUVTransform(path: "\(path).uvTransform") ?? MaterialUVTransform(),
                     textureFactors: textureFactors?.makeTextureFactors() ?? MaterialTextureFactors(),

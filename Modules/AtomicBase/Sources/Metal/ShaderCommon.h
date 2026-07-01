@@ -63,6 +63,7 @@ struct VSIn {
     float3 color    [[attribute(1)]];
     float3 normal   [[attribute(2)]];
     float2 uv       [[attribute(3)]];
+    float2 uv1      [[attribute(4)]];
 };
 
 struct VSOut {
@@ -71,6 +72,37 @@ struct VSOut {
     float3 color;
     float3 normal;
     float2 uv;
+    float2 uv1;
+};
+
+struct MaterialUniforms {
+    float4 color;
+    float4 flags; // x=hasDiffuse, y=hasSpecular, z=hasNormal, w=lightingEnabled
+    float4 extra; // x=isEmissive, y=usesVertexColor, z=hasRoughness, w=hasMetallic
+    float4 surface; // x=roughness, y=metallic, z=specularStrength, w=shininess
+    float4 emission; // rgb=linear emission color, w=strength
+    float4 clearcoat; // x=amount, y=roughness, zw=reserved
+    float4 sheen; // rgb=linear tint, w=amount
+    float4 anisotropy; // x=amount, y=rotation radians, z=sheen roughness, w=reserved
+    float4 subsurface; // rgb=linear scattering color, w=amount
+    float4 transmissionOptions; // x=ior, y=thickness, z=attenuation distance, w=reserved
+    float4 attenuation; // rgb=linear attenuation color, w=reserved
+    float4 textureOptions; // x=hasAmbientOcclusion, y=hasORM, z=hasDisplacement, w=transmission
+    float4 uvTransform; // xy=offset, zw=scale
+    float4 textureFactors; // x=roughness, y=metallic, z=aoStrength, w=displacementScale
+    float4 procedural; // x=grid enabled, y=spacing, z=major interval, w=reserved
+    float4 gridMinorColorAlpha;
+    float4 gridMajorColorAlpha;
+    float4 gridXAxisColorAlpha;
+    float4 gridZAxisColorAlpha;
+    float4 gridLineOptions; // x=minor px, y=major px, z=axis px, w=reserved
+    float4 gridFade; // x=start distance, y=end distance, zw=reserved
+    float4 backdropOptions; // x=enabled, y=projection, z=depth behavior, w=layer count
+    float4 backdropLayer0Transform; // xy=offset, zw=scale
+    float4 backdropLayer0ScrollOpacity; // xy=scroll velocity, z=opacity, w=has texture
+    float4 backdropLayer1Transform; // xy=offset, zw=scale
+    float4 backdropLayer1ScrollOpacity; // xy=scroll velocity, z=opacity, w=has texture
+    float4 emissionTextureOptions; // x=has emission texture, y=has lightmap, z=emission daylight suppression, w=reserved
 };
 
 struct FrameUniforms {
@@ -96,6 +128,10 @@ struct FrameUniforms {
     float4 volumetricAmbient; // rgb=ambient in-scatter, w=intensity
     float4 volumetricOptions; // x=max distance, y=sample count, z=height falloff, w=height
     float4 specularAAOptions; // x=enabled, y=strength, z=max roughness increase, w=reserved
+    float4 atmosphereEnabledRadii;   // x=enabled, y=bottom radius, z=top radius, w=intensity
+    float4 atmosphereRayleigh;       // rgb=Rayleigh scattering, w=Rayleigh scale height
+    float4 atmosphereMie;            // x=Mie scattering, y=Mie scale height, z=anisotropy g, w=Mie extinction
+    float4 atmospherePlanetCenter;   // xyz=planet center (world), w unused
 };
 
 struct DrawUniforms {
@@ -103,9 +139,23 @@ struct DrawUniforms {
     float3x3 normalMatrix;
 };
 
+// Public custom shader-material parameter ABI. Host fragment functions registered through
+// MetalRenderer use this exact layout at fragment buffer(5). Texture slots 18...21 are reserved for
+// ShaderMaterial custom textures; MaterialUniforms fallback data remains at fragment buffer(0).
+struct ShaderMaterialParameters {
+    float4 vector0;
+    float4 vector1;
+    float4 vector2;
+    float4 vector3;
+    float4 vector4;
+    float4 vector5;
+    float4 vector6;
+    float4 vector7;
+};
+
 // --- Cross-file functions (defined in one .metal, resolved at metallib link time) ---
 
-// Defined in Shaders.metal (forward pass); reused by the IBL prefilter and realistic preview.
+// Defined in Shaders.metal (forward pass); reused by the IBL prefilter and path tracer.
 float distribution_ggx(float NdotH, float roughness);
 float geometry_smith(float NdotV, float NdotL, float roughness);
 float3 fresnel_schlick(float cosTheta, float3 F0);

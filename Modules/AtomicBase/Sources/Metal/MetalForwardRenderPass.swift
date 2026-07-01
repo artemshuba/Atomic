@@ -9,6 +9,10 @@ import simd
 final class MetalForwardRenderPass: @unchecked Sendable {
     struct EnvironmentBindings {
         var equirectTexture: MTLTexture?
+        /// Host-supplied 6-face environment cubemap, mutually exclusive with `equirectTexture`.
+        var environmentCubeTexture: MTLTexture?
+        /// Whether the background should sample `environmentCubeTexture` instead of `equirectTexture`.
+        var environmentIsCube: Bool
         var intensity: Float
         var irradianceTexture: MTLTexture?
         var prefilteredTexture: MTLTexture?
@@ -16,6 +20,8 @@ final class MetalForwardRenderPass: @unchecked Sendable {
         var hasDiffuseIBL: Bool
         var hasSpecularIBL: Bool
         var maxSpecularMip: Float
+        /// Atmospheric transmittance LUT for aerial perspective on lit geometry (nil = none).
+        var atmosphereTransmittanceLUT: MTLTexture?
     }
 
     struct ShadowBindings {
@@ -36,6 +42,8 @@ final class MetalForwardRenderPass: @unchecked Sendable {
         var fog: RendererFogSettings
         var volumetric: RendererVolumetricSettings
         var specularAntialiasing: RendererSpecularAntialiasingSettings
+        var atmosphere: RendererAtmosphereSettings
+        var foregroundLayer: RendererForegroundLayerSettings
         var shadowSettings: RendererShadowSettings
         var viewportGrid: RendererViewportGridSettings?
         var isWireframeModeEnabled: Bool
@@ -45,14 +53,23 @@ final class MetalForwardRenderPass: @unchecked Sendable {
         case all
         case opaqueOnly
         case transparentOnly
+        case foregroundOnly
+        /// Draws only the reduced-resolution-flagged transparent main items, into a reduced-size
+        /// target. Requires `separateReducedResolution: true` so those items were split out of the normal
+        /// transparent bucket.
+        case reducedResolutionOnly
     }
 
     private let device: MTLDevice
     private let materialBinder: MetalMaterialBinder
     private let resourceCache: MetalResourceCache
+    private let shaderMaterialRegistry = MetalShaderMaterialRegistry()
     private static let forwardTileSizePixels = 32
     private static let maxForwardLightsPerTile = 64
 
+    private var defaultLibrary: MTLLibrary?
+    private var colorPixelFormat: MTLPixelFormat = .invalid
+    private var depthPixelFormat: MTLPixelFormat = .invalid
     private var pipeline: MTLRenderPipelineState?
     private var multisamplePipeline: MTLRenderPipelineState?
     private var transparentPipeline: MTLRenderPipelineState?
@@ -78,6 +95,9 @@ final class MetalForwardRenderPass: @unchecked Sendable {
     private var transparentMainItems: [RenderItem] = []
     private var opaqueMainItemSnapshots: [RasterRenderItemSnapshot] = []
     private var transparentMainItemSnapshots: [RasterRenderItemSnapshot] = []
+    /// Transparent main items flagged for reduced-resolution rendering, split out of
+    /// `transparentMainItemSnapshots` only when `separateReducedResolution` is set for the pass.
+    private var reducedResolutionMainItemSnapshots: [RasterRenderItemSnapshot] = []
     private var forwardLightTileHeaders: [SIMD4<UInt32>] = []
     private var forwardLightTileIndices: [UInt32] = []
     private var forwardLightTileWriteCounts: [UInt32] = []
@@ -111,24 +131,51 @@ final class MetalForwardRenderPass: @unchecked Sendable {
         transparentWeightedOITPipeline
     }
 
+    func registerShaderMaterial(_ definition: MetalShaderMaterialDefinition, defaultLibrary: MTLLibrary?) throws {
+        try shaderMaterialRegistry.register(definition, defaultLibrary: defaultLibrary ?? self.defaultLibrary)
+    }
+
+    func unregisterShaderMaterial(shaderID: String) {
+        shaderMaterialRegistry.unregister(shaderID: shaderID)
+    }
+
     @MainActor
     func hasRasterTransparentMainItems(in submission: SceneRenderSubmission) -> Bool {
-        let firstMainIndex = submission.renderItems.firstIndex { $0.renderLayer == .main }
-            ?? submission.renderItems.endIndex
-        guard firstMainIndex < submission.renderItems.endIndex else { return false }
+        let ranges = layerRanges(for: submission.renderItems)
+        guard !ranges.main.isEmpty else { return false }
 
-        for item in submission.renderItems[firstMainIndex...] where isRasterTransparent(item) {
+        for item in submission.renderItems[ranges.main] where isRasterTransparent(item) {
             return true
         }
         return false
     }
 
     func hasRasterTransparentMainItems(in snapshot: RenderFrameSnapshot) -> Bool {
-        let firstMainIndex = snapshot.visibleItems.firstIndex { $0.renderLayer == .main }
-            ?? snapshot.visibleItems.endIndex
-        guard firstMainIndex < snapshot.visibleItems.endIndex else { return false }
+        let ranges = layerRanges(for: snapshot.visibleItems)
+        guard !ranges.main.isEmpty else { return false }
 
-        for item in snapshot.visibleItems[firstMainIndex...] where isRasterTransparent(item) {
+        for item in snapshot.visibleItems[ranges.main] where isRasterTransparent(item) {
+            return true
+        }
+        return false
+    }
+
+    @MainActor
+    func hasRasterShaderAlphaBlendMainItems(in submission: SceneRenderSubmission) -> Bool {
+        let ranges = layerRanges(for: submission.renderItems)
+        guard !ranges.main.isEmpty else { return false }
+
+        for item in submission.renderItems[ranges.main] where isRasterShaderAlphaBlendWithoutOIT(item) {
+            return true
+        }
+        return false
+    }
+
+    func hasRasterShaderAlphaBlendMainItems(in snapshot: RenderFrameSnapshot) -> Bool {
+        let ranges = layerRanges(for: snapshot.visibleItems)
+        guard !ranges.main.isEmpty else { return false }
+
+        for item in snapshot.visibleItems[ranges.main] where isRasterShaderAlphaBlendWithoutOIT(item) {
             return true
         }
         return false
@@ -136,6 +183,9 @@ final class MetalForwardRenderPass: @unchecked Sendable {
 
     @MainActor
     func configureCore(library: MTLLibrary, configuration: RenderConfiguration) throws {
+        defaultLibrary = library
+        colorPixelFormat = configuration.colorPixelFormat
+        depthPixelFormat = .depth32Float
         pipeline = try MetalPipelineFactory.makeForwardPipelineState(
             device: device,
             library: library,
@@ -154,6 +204,12 @@ final class MetalForwardRenderPass: @unchecked Sendable {
             library: library,
             depthPixelFormat: .depth32Float
         )
+        skyboxPipeline = try MetalPipelineFactory.makeSkyboxPipelineState(
+            device: device,
+            library: library,
+            colorPixelFormat: configuration.colorPixelFormat,
+            depthPixelFormat: .depth32Float
+        )
         depthState = MetalPipelineFactory.makeDepthState(device: device)
         depthReadOnlyState = MetalPipelineFactory.makeDepthReadOnlyState(device: device)
         depthAlwaysReadOnlyState = MetalPipelineFactory.makeDepthAlwaysReadOnlyState(device: device)
@@ -166,6 +222,9 @@ final class MetalForwardRenderPass: @unchecked Sendable {
 
     @MainActor
     func configureView(library: MTLLibrary, view: MTKView, sampleCount: Int) throws {
+        defaultLibrary = library
+        colorPixelFormat = view.colorPixelFormat
+        depthPixelFormat = view.depthStencilPixelFormat
         multisamplePipeline = sampleCount > 1
             ? try MetalPipelineFactory.makeForwardPipelineState(device: device, library: library, view: view)
             : nil
@@ -277,7 +336,11 @@ final class MetalForwardRenderPass: @unchecked Sendable {
             volumetricParams: options.volumetric.gpuParams,
             volumetricAmbient: options.volumetric.gpuAmbient,
             volumetricOptions: options.volumetric.gpuOptions,
-            specularAAOptions: options.specularAntialiasing.gpuOptions
+            specularAAOptions: options.specularAntialiasing.gpuOptions,
+            atmosphereEnabledRadii: options.atmosphere.gpuEnabledRadii,
+            atmosphereRayleigh: options.atmosphere.gpuRayleigh,
+            atmosphereMie: options.atmosphere.gpuMie,
+            atmospherePlanetCenter: options.atmosphere.gpuPlanetCenter
         )
     }
 
@@ -364,7 +427,11 @@ final class MetalForwardRenderPass: @unchecked Sendable {
             volumetricParams: options.volumetric.gpuParams,
             volumetricAmbient: options.volumetric.gpuAmbient,
             volumetricOptions: options.volumetric.gpuOptions,
-            specularAAOptions: options.specularAntialiasing.gpuOptions
+            specularAAOptions: options.specularAntialiasing.gpuOptions,
+            atmosphereEnabledRadii: options.atmosphere.gpuEnabledRadii,
+            atmosphereRayleigh: options.atmosphere.gpuRayleigh,
+            atmosphereMie: options.atmosphere.gpuMie,
+            atmospherePlanetCenter: options.atmosphere.gpuPlanetCenter
         )
     }
 
@@ -376,11 +443,23 @@ final class MetalForwardRenderPass: @unchecked Sendable {
         frameUniforms: GPUFrameUniforms,
         viewProjection: Matrix4x4,
         cameraPosition: Vector3,
+        atmosphere: RendererAtmosphereSettings,
+        atmosphereTransmittanceLUT: MTLTexture?,
         encoder: MTLRenderCommandEncoder
     ) {
-        guard case let .proceduralSky(sky) = sceneEnvironment.background,
-              let skyboxPipeline,
-              let depthAlwaysReadOnlyState else {
+        // The skybox pass renders the procedural sky *or*, when the environment holds a cubemap, samples
+        // that cube directly (`environmentIsCube == 1`, params ignored). A `.cubemap` scene background thus
+        // renders here too, provided the environment cube is bound; other backgrounds skip the pass.
+        let sky: ProceduralSky
+        switch sceneEnvironment.background {
+        case .proceduralSky(let proceduralSky):
+            sky = proceduralSky
+        case .cubemap where environment.environmentCubeTexture != nil:
+            sky = ProceduralSky()
+        case .rendererDefault, .color, .cubemap:
+            return
+        }
+        guard let skyboxPipeline, let depthAlwaysReadOnlyState else {
             return
         }
 
@@ -389,6 +468,9 @@ final class MetalForwardRenderPass: @unchecked Sendable {
         let ground = sky.colorEncoding.decodeToLinear(sky.groundColor)
         let sun = sky.colorEncoding.decodeToLinear(sky.sunColor)
         let sunDir = sky.sunDirection.normalized()
+        let starColor = sky.colorEncoding.decodeToLinear(sky.stars.color)
+        let layer0 = packedSkyNoiseLayer(sky.noiseLayers.indices.contains(0) ? sky.noiseLayers[0] : nil, sky: sky)
+        let layer1 = packedSkyNoiseLayer(sky.noiseLayers.indices.contains(1) ? sky.noiseLayers[1] : nil, sky: sky)
 
         var frame = frameUniforms
         var uniforms = GPUSkyUniforms(
@@ -399,7 +481,50 @@ final class MetalForwardRenderPass: @unchecked Sendable {
             groundColor: SIMD4<Float>(ground.x, ground.y, ground.z, 1),
             sunDirection: SIMD4<Float>(sunDir.x, sunDir.y, sunDir.z, sky.sunGlowExponent),
             sunColor: SIMD4<Float>(sun.x, sun.y, sun.z, sky.sunIntensity),
-            environment: SIMD4<Float>(environment.equirectTexture != nil ? 1 : 0, environment.intensity, 0, 0)
+            environment: SIMD4<Float>(
+                (environment.equirectTexture != nil || environment.environmentCubeTexture != nil) ? 1 : 0,
+                environment.intensity,
+                environment.environmentIsCube ? 1 : 0,
+                0
+            ),
+            stars: SIMD4<Float>(
+                sky.stars.isEnabled ? 1 : 0,
+                sky.stars.density,
+                sky.stars.brightness,
+                sky.stars.size
+            ),
+            starColorSeed: SIMD4<Float>(
+                starColor.x,
+                starColor.y,
+                starColor.z,
+                Float(sky.stars.seed)
+            ),
+            noiseLayer0: layer0.params,
+            noiseLayer0ColorMode: layer0.colorMode,
+            noiseLayer0MotionSeedSoftness: layer0.motionSeedSoftness,
+            noiseLayer1: layer1.params,
+            noiseLayer1ColorMode: layer1.colorMode,
+            noiseLayer1MotionSeedSoftness: layer1.motionSeedSoftness,
+            atmosphereEnabledRadii: SIMD4<Float>(
+                atmosphere.isEnabled ? 1 : 0,
+                atmosphere.profile.bottomRadius,
+                atmosphere.profile.topRadius,
+                atmosphere.profile.intensity),
+            atmosphereRayleigh: SIMD4<Float>(
+                atmosphere.profile.rayleighScattering.x,
+                atmosphere.profile.rayleighScattering.y,
+                atmosphere.profile.rayleighScattering.z,
+                atmosphere.profile.rayleighScaleHeight),
+            atmosphereMie: SIMD4<Float>(
+                atmosphere.profile.mieScattering,
+                atmosphere.profile.mieScaleHeight,
+                atmosphere.profile.mieAnisotropy,
+                atmosphere.profile.mieScattering + atmosphere.profile.mieAbsorption),
+            atmospherePlanetCenter: SIMD4<Float>(
+                atmosphere.profile.planetCenter.x,
+                atmosphere.profile.planetCenter.y,
+                atmosphere.profile.planetCenter.z,
+                0)
         )
 
         encoder.setRenderPipelineState(skyboxPipeline)
@@ -408,7 +533,44 @@ final class MetalForwardRenderPass: @unchecked Sendable {
         encoder.setFragmentBytes(&frame, length: MemoryLayout<GPUFrameUniforms>.stride, index: 0)
         encoder.setFragmentBytes(&uniforms, length: MemoryLayout<GPUSkyUniforms>.stride, index: 1)
         encoder.setFragmentTexture(environment.equirectTexture ?? placeholderEnvironmentTexture(), index: 0)
+        encoder.setFragmentTexture(environment.environmentCubeTexture ?? placeholderEnvironmentCubeTexture(), index: 1)
+        encoder.setFragmentTexture(atmosphereTransmittanceLUT ?? placeholderEnvironmentTexture(), index: 2)
         encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
+    }
+
+    private func packedSkyNoiseLayer(
+        _ layer: ProceduralSkyNoiseLayer?,
+        sky: ProceduralSky
+    ) -> (
+        params: SIMD4<Float>,
+        colorMode: SIMD4<Float>,
+        motionSeedSoftness: SIMD4<Float>
+    ) {
+        guard let layer, layer.isEnabled, layer.opacity > 0 else {
+            return (.zero, .zero, .zero)
+        }
+
+        let color = sky.colorEncoding.decodeToLinear(layer.color)
+        return (
+            SIMD4<Float>(
+                layer.isEnabled ? 1 : 0,
+                layer.scale,
+                layer.opacity,
+                layer.coverage
+            ),
+            SIMD4<Float>(
+                color.x,
+                color.y,
+                color.z,
+                Float(layer.blendMode.rawValue)
+            ),
+            SIMD4<Float>(
+                layer.drift.x,
+                layer.drift.y,
+                Float(layer.seed),
+                layer.softness
+            )
+        )
     }
 
     /// Shared scene forward pass used by both the live view path and the offscreen still render.
@@ -428,7 +590,9 @@ final class MetalForwardRenderPass: @unchecked Sendable {
         layerMode: LayerMode = .all,
         refractionTexture: MTLTexture? = nil,
         precomputedTileBindings: ForwardLightTileBindings? = nil,
-        hiZCulledObjectIDs: Set<UInt64>? = nil
+        hiZCulledObjectIDs: Set<UInt64>? = nil,
+        sampleCount: Int = 1,
+        usesWeightedOIT: Bool = false
     ) {
         encoder.setRenderPipelineState(pipeline)
         encoder.setFrontFacing(.counterClockwise)
@@ -447,6 +611,7 @@ final class MetalForwardRenderPass: @unchecked Sendable {
         encoder.setFragmentTexture(environment.irradianceTexture ?? placeholderEnvironmentCubeTexture(), index: 8)
         encoder.setFragmentTexture(environment.prefilteredTexture ?? placeholderEnvironmentCubeTexture(), index: 9)
         encoder.setFragmentTexture(environment.brdfLUTTexture ?? placeholderEnvironmentTexture(), index: 10)
+        encoder.setFragmentTexture(environment.atmosphereTransmittanceLUT ?? placeholderEnvironmentTexture(), index: 22)
         encoder.setFragmentTexture(shadows.pointShadowCubeArray ?? placeholderPointShadowCubeArray(), index: 11)
         encoder.setFragmentTexture(shadows.spotShadowDepthArray ?? placeholderSpotShadowArray(), index: 12)
         encoder.setFragmentTexture(placeholderEnvironmentTexture(), index: 14)
@@ -492,16 +657,38 @@ final class MetalForwardRenderPass: @unchecked Sendable {
             encoder.setFragmentBuffer(lightBuffer, offset: 0, index: 2)
         }
 
-        let firstMainIndex = submission.renderItems.firstIndex { $0.renderLayer == .main }
-            ?? submission.renderItems.endIndex
-        let backgroundItems = submission.renderItems[..<firstMainIndex]
-        let mainItems = submission.renderItems[firstMainIndex...]
-        let drawsOpaqueLayers = layerMode != .transparentOnly
-        let drawsTransparentLayer = layerMode != .opaqueOnly
+        let ranges = layerRanges(for: submission.renderItems)
+        let backgroundItems = submission.renderItems[ranges.background]
+        let mainItems = submission.renderItems[ranges.main]
+        let foregroundItems = submission.renderItems[ranges.foreground]
+        let drawsOpaqueLayers = layerMode == .all || layerMode == .opaqueOnly
+        let drawsTransparentLayer = layerMode == .all || layerMode == .transparentOnly
+        let drawsForegroundLayer = layerMode == .foregroundOnly && options.foregroundLayer.isEnabled
+
+        if drawsForegroundLayer {
+            drawForegroundItems(
+                foregroundItems,
+                frameUniforms: frameUniforms,
+                pipeline: pipeline,
+                transparentPipeline: transparentPipeline,
+                encoder: encoder,
+                stats: &stats,
+                options: options,
+                sampleCount: sampleCount,
+                usesWeightedOIT: usesWeightedOIT
+            )
+            return
+        }
 
         if drawsOpaqueLayers && !backgroundItems.isEmpty {
             encoder.setDepthStencilState(depthState)
-            drawRenderItems(backgroundItems, encoder: encoder, stats: &stats)
+            drawRenderItems(
+                backgroundItems,
+                encoder: encoder,
+                stats: &stats,
+                basePipeline: pipeline,
+                sampleCount: sampleCount
+            )
         }
 
         if drawsOpaqueLayers && drawsViewportGrid {
@@ -522,7 +709,14 @@ final class MetalForwardRenderPass: @unchecked Sendable {
             encoder.setDepthStencilState(depthState)
             splitMainItems(mainItems, cameraPosition: frameUniforms.cameraPositionAndTime)
             if drawsOpaqueLayers {
-                drawOpaqueMainItems(opaqueMainItems, culledObjectIDs: hiZCulledObjectIDs, encoder: encoder, stats: &stats)
+                drawOpaqueMainItems(
+                    opaqueMainItems,
+                    culledObjectIDs: hiZCulledObjectIDs,
+                    encoder: encoder,
+                    stats: &stats,
+                    basePipeline: pipeline,
+                    sampleCount: sampleCount
+                )
             }
 
             if drawsTransparentLayer,
@@ -533,7 +727,14 @@ final class MetalForwardRenderPass: @unchecked Sendable {
                 encoder.setVertexBytes(&frameUniforms, length: MemoryLayout<GPUFrameUniforms>.stride, index: 1)
                 encoder.setFragmentBytes(&frameUniforms, length: MemoryLayout<GPUFrameUniforms>.stride, index: 1)
                 encoder.setDepthStencilState(depthReadOnlyState)
-                drawRenderItems(transparentMainItems, encoder: encoder, stats: &stats)
+                drawRenderItems(
+                    transparentMainItems,
+                    encoder: encoder,
+                    stats: &stats,
+                    basePipeline: transparentPipeline,
+                    shaderPipelineMode: usesWeightedOIT ? .weightedOIT : .alphaBlend,
+                    sampleCount: usesWeightedOIT ? 1 : sampleCount
+                )
             }
         }
     }
@@ -564,7 +765,14 @@ final class MetalForwardRenderPass: @unchecked Sendable {
         ))
         encoder.setDepthStencilState(depthState)
         encoder.setVertexBytes(&frameUniforms, length: MemoryLayout<GPUFrameUniforms>.stride, index: 1)
-        drawRenderItems(submission.renderItems, encoder: encoder, stats: &stats)
+        let ranges = layerRanges(for: submission.renderItems)
+        drawRenderItems(
+            submission.renderItems[submission.renderItems.startIndex..<ranges.foreground.lowerBound],
+            encoder: encoder,
+            stats: &stats,
+            basePipeline: pipeline,
+            shaderPipelineMode: .disabled
+        )
     }
 
     /// Snapshot-backed forward pass used as the migration boundary for future off-main encoding.
@@ -575,6 +783,7 @@ final class MetalForwardRenderPass: @unchecked Sendable {
         transparentPipeline: MTLRenderPipelineState?,
         viewportSize: CGSize,
         drawsViewportGrid: Bool,
+        separateReducedResolution: Bool = false,
         environment: EnvironmentBindings,
         shadows: ShadowBindings,
         options: RenderOptions,
@@ -583,7 +792,9 @@ final class MetalForwardRenderPass: @unchecked Sendable {
         layerMode: LayerMode = .all,
         refractionTexture: MTLTexture? = nil,
         precomputedTileBindings: ForwardLightTileBindings? = nil,
-        hiZCulledObjectIDs: Set<UInt64>? = nil
+        hiZCulledObjectIDs: Set<UInt64>? = nil,
+        sampleCount: Int = 1,
+        usesWeightedOIT: Bool = false
     ) {
         encoder.setRenderPipelineState(pipeline)
         encoder.setFrontFacing(.counterClockwise)
@@ -602,6 +813,7 @@ final class MetalForwardRenderPass: @unchecked Sendable {
         encoder.setFragmentTexture(environment.irradianceTexture ?? placeholderEnvironmentCubeTexture(), index: 8)
         encoder.setFragmentTexture(environment.prefilteredTexture ?? placeholderEnvironmentCubeTexture(), index: 9)
         encoder.setFragmentTexture(environment.brdfLUTTexture ?? placeholderEnvironmentTexture(), index: 10)
+        encoder.setFragmentTexture(environment.atmosphereTransmittanceLUT ?? placeholderEnvironmentTexture(), index: 22)
         encoder.setFragmentTexture(shadows.pointShadowCubeArray ?? placeholderPointShadowCubeArray(), index: 11)
         encoder.setFragmentTexture(shadows.spotShadowDepthArray ?? placeholderSpotShadowArray(), index: 12)
         encoder.setFragmentTexture(placeholderEnvironmentTexture(), index: 14)
@@ -647,16 +859,39 @@ final class MetalForwardRenderPass: @unchecked Sendable {
             encoder.setFragmentBuffer(lightBuffer, offset: 0, index: 2)
         }
 
-        let firstMainIndex = snapshot.visibleItems.firstIndex { $0.renderLayer == .main }
-            ?? snapshot.visibleItems.endIndex
-        let backgroundItems = snapshot.visibleItems[..<firstMainIndex]
-        let mainItems = snapshot.visibleItems[firstMainIndex...]
-        let drawsOpaqueLayers = layerMode != .transparentOnly
-        let drawsTransparentLayer = layerMode != .opaqueOnly
+        let ranges = layerRanges(for: snapshot.visibleItems)
+        let backgroundItems = snapshot.visibleItems[ranges.background]
+        let mainItems = snapshot.visibleItems[ranges.main]
+        let foregroundItems = snapshot.visibleItems[ranges.foreground]
+        let drawsOpaqueLayers = layerMode == .all || layerMode == .opaqueOnly
+        let drawsTransparentLayer = layerMode == .all || layerMode == .transparentOnly
+        let drawsForegroundLayer = layerMode == .foregroundOnly && options.foregroundLayer.isEnabled
+        let drawsReducedLayer = layerMode == .reducedResolutionOnly
+
+        if drawsForegroundLayer {
+            drawForegroundItemSnapshots(
+                foregroundItems,
+                frameUniforms: frameUniforms,
+                pipeline: pipeline,
+                transparentPipeline: transparentPipeline,
+                encoder: encoder,
+                stats: &stats,
+                options: options,
+                sampleCount: sampleCount,
+                usesWeightedOIT: usesWeightedOIT
+            )
+            return
+        }
 
         if drawsOpaqueLayers && !backgroundItems.isEmpty {
             encoder.setDepthStencilState(depthState)
-            drawRenderItemSnapshots(backgroundItems, encoder: encoder, stats: &stats)
+            drawRenderItemSnapshots(
+                backgroundItems,
+                encoder: encoder,
+                stats: &stats,
+                basePipeline: pipeline,
+                sampleCount: sampleCount
+            )
         }
 
         if drawsOpaqueLayers && drawsViewportGrid {
@@ -675,13 +910,16 @@ final class MetalForwardRenderPass: @unchecked Sendable {
             encoder.setVertexBytes(&frameUniforms, length: MemoryLayout<GPUFrameUniforms>.stride, index: 1)
             encoder.setFragmentBytes(&frameUniforms, length: MemoryLayout<GPUFrameUniforms>.stride, index: 1)
             encoder.setDepthStencilState(depthState)
-            splitMainItemSnapshots(mainItems, cameraPosition: frameUniforms.cameraPositionAndTime)
+            splitMainItemSnapshots(mainItems, cameraPosition: frameUniforms.cameraPositionAndTime,
+                                   separateReducedResolution: separateReducedResolution)
             if drawsOpaqueLayers {
                 drawOpaqueMainItemSnapshots(
                     opaqueMainItemSnapshots,
                     culledObjectIDs: hiZCulledObjectIDs,
                     encoder: encoder,
-                    stats: &stats
+                    stats: &stats,
+                    basePipeline: pipeline,
+                    sampleCount: sampleCount
                 )
             }
 
@@ -693,7 +931,34 @@ final class MetalForwardRenderPass: @unchecked Sendable {
                 encoder.setVertexBytes(&frameUniforms, length: MemoryLayout<GPUFrameUniforms>.stride, index: 1)
                 encoder.setFragmentBytes(&frameUniforms, length: MemoryLayout<GPUFrameUniforms>.stride, index: 1)
                 encoder.setDepthStencilState(depthReadOnlyState)
-                drawRenderItemSnapshots(transparentMainItemSnapshots, encoder: encoder, stats: &stats)
+                drawRenderItemSnapshots(
+                    transparentMainItemSnapshots,
+                    encoder: encoder,
+                    stats: &stats,
+                    basePipeline: transparentPipeline,
+                    shaderPipelineMode: usesWeightedOIT ? .weightedOIT : .alphaBlend,
+                    sampleCount: usesWeightedOIT ? 1 : sampleCount
+                )
+            }
+
+            // The reduced-resolution pass draws only the flagged shells (simple alpha blend) into the
+            // reduced side target; the renderer composites the result back into scene color afterwards.
+            if drawsReducedLayer,
+               !reducedResolutionMainItemSnapshots.isEmpty,
+               let transparentPipeline,
+               let depthReadOnlyState {
+                encoder.setRenderPipelineState(transparentPipeline)
+                encoder.setVertexBytes(&frameUniforms, length: MemoryLayout<GPUFrameUniforms>.stride, index: 1)
+                encoder.setFragmentBytes(&frameUniforms, length: MemoryLayout<GPUFrameUniforms>.stride, index: 1)
+                encoder.setDepthStencilState(depthReadOnlyState)
+                drawRenderItemSnapshots(
+                    reducedResolutionMainItemSnapshots,
+                    encoder: encoder,
+                    stats: &stats,
+                    basePipeline: transparentPipeline,
+                    shaderPipelineMode: .alphaBlend,
+                    sampleCount: 1
+                )
             }
         }
     }
@@ -1101,47 +1366,212 @@ final class MetalForwardRenderPass: @unchecked Sendable {
         return buffer
     }
 
+    private enum ShaderPipelineMode {
+        case opaque
+        case alphaBlend
+        /// In a weighted-OIT transparent pass: use the shader's OIT pipeline if it registered one, else
+        /// keep the base `f_main_oit` fallback (so the draw still composites).
+        case weightedOIT
+        case disabled
+
+        var isBlendingEnabled: Bool {
+            switch self {
+            case .alphaBlend: return true
+            case .opaque, .weightedOIT, .disabled: return false
+            }
+        }
+    }
+
     @MainActor
     private func drawRenderItems(_ items: ArraySlice<RenderItem>,
                                  encoder: MTLRenderCommandEncoder,
-                                 stats: inout RendererStats) {
+                                 stats: inout RendererStats,
+                                 basePipeline: MTLRenderPipelineState? = nil,
+                                 shaderPipelineMode: ShaderPipelineMode = .opaque,
+                                 sampleCount: Int = 1) {
         for item in items {
-            drawMesh(item: item, encoder: encoder, stats: &stats)
+            drawMesh(
+                item: item,
+                encoder: encoder,
+                stats: &stats,
+                basePipeline: basePipeline,
+                shaderPipelineMode: shaderPipelineMode,
+                sampleCount: sampleCount
+            )
         }
     }
 
     @MainActor
     private func drawRenderItems(_ items: [RenderItem],
                                  encoder: MTLRenderCommandEncoder,
-                                 stats: inout RendererStats) {
+                                 stats: inout RendererStats,
+                                 basePipeline: MTLRenderPipelineState? = nil,
+                                 shaderPipelineMode: ShaderPipelineMode = .opaque,
+                                 sampleCount: Int = 1) {
         for item in items {
-            drawMesh(item: item, encoder: encoder, stats: &stats)
+            drawMesh(
+                item: item,
+                encoder: encoder,
+                stats: &stats,
+                basePipeline: basePipeline,
+                shaderPipelineMode: shaderPipelineMode,
+                sampleCount: sampleCount
+            )
         }
     }
 
     private func drawRenderItemSnapshots(_ items: ArraySlice<RasterRenderItemSnapshot>,
                                          encoder: MTLRenderCommandEncoder,
-                                         stats: inout RendererStats) {
+                                         stats: inout RendererStats,
+                                         basePipeline: MTLRenderPipelineState? = nil,
+                                         shaderPipelineMode: ShaderPipelineMode = .opaque,
+                                         sampleCount: Int = 1) {
         for item in items {
-            drawMesh(item: item, encoder: encoder, stats: &stats)
+            drawMesh(
+                item: item,
+                encoder: encoder,
+                stats: &stats,
+                basePipeline: basePipeline,
+                shaderPipelineMode: shaderPipelineMode,
+                sampleCount: sampleCount
+            )
         }
     }
 
     private func drawRenderItemSnapshots(_ items: [RasterRenderItemSnapshot],
                                          encoder: MTLRenderCommandEncoder,
-                                         stats: inout RendererStats) {
+                                         stats: inout RendererStats,
+                                         basePipeline: MTLRenderPipelineState? = nil,
+                                         shaderPipelineMode: ShaderPipelineMode = .opaque,
+                                         sampleCount: Int = 1) {
         for item in items {
-            drawMesh(item: item, encoder: encoder, stats: &stats)
+            drawMesh(
+                item: item,
+                encoder: encoder,
+                stats: &stats,
+                basePipeline: basePipeline,
+                shaderPipelineMode: shaderPipelineMode,
+                sampleCount: sampleCount
+            )
         }
+    }
+
+    @MainActor
+    private func drawForegroundItems(
+        _ items: ArraySlice<RenderItem>,
+        frameUniforms: GPUFrameUniforms,
+        pipeline: MTLRenderPipelineState,
+        transparentPipeline: MTLRenderPipelineState?,
+        encoder: MTLRenderCommandEncoder,
+        stats: inout RendererStats,
+        options: RenderOptions,
+        sampleCount: Int,
+        usesWeightedOIT: Bool
+    ) {
+        guard !items.isEmpty else { return }
+        var uniformBytes = frameUniforms
+        encoder.setRenderPipelineState(pipeline)
+        encoder.setTriangleFillMode(options.isWireframeModeEnabled ? .lines : .fill)
+        encoder.setVertexBytes(&uniformBytes, length: MemoryLayout<GPUFrameUniforms>.stride, index: 1)
+        encoder.setFragmentBytes(&uniformBytes, length: MemoryLayout<GPUFrameUniforms>.stride, index: 1)
+        splitMainItems(items, cameraPosition: frameUniforms.cameraPositionAndTime)
+
+        switch options.foregroundLayer.depthMode {
+        case .clearDepthBeforeLayer:
+            encoder.setDepthStencilState(depthState)
+        case .alwaysPassNoDepthWrite:
+            encoder.setDepthStencilState(depthAlwaysReadOnlyState)
+        }
+        drawRenderItems(
+            opaqueMainItems,
+            encoder: encoder,
+            stats: &stats,
+            basePipeline: pipeline,
+            sampleCount: sampleCount
+        )
+
+        guard !transparentMainItems.isEmpty, let transparentPipeline else { return }
+        encoder.setRenderPipelineState(transparentPipeline)
+        encoder.setVertexBytes(&uniformBytes, length: MemoryLayout<GPUFrameUniforms>.stride, index: 1)
+        encoder.setFragmentBytes(&uniformBytes, length: MemoryLayout<GPUFrameUniforms>.stride, index: 1)
+        switch options.foregroundLayer.depthMode {
+        case .clearDepthBeforeLayer:
+            encoder.setDepthStencilState(depthReadOnlyState)
+        case .alwaysPassNoDepthWrite:
+            encoder.setDepthStencilState(depthAlwaysReadOnlyState)
+        }
+        drawRenderItems(
+            transparentMainItems,
+            encoder: encoder,
+            stats: &stats,
+            basePipeline: transparentPipeline,
+            shaderPipelineMode: usesWeightedOIT ? .weightedOIT : .alphaBlend,
+            sampleCount: usesWeightedOIT ? 1 : sampleCount
+        )
+    }
+
+    private func drawForegroundItemSnapshots(
+        _ items: ArraySlice<RasterRenderItemSnapshot>,
+        frameUniforms: GPUFrameUniforms,
+        pipeline: MTLRenderPipelineState,
+        transparentPipeline: MTLRenderPipelineState?,
+        encoder: MTLRenderCommandEncoder,
+        stats: inout RendererStats,
+        options: RenderOptions,
+        sampleCount: Int,
+        usesWeightedOIT: Bool
+    ) {
+        guard !items.isEmpty else { return }
+        var uniformBytes = frameUniforms
+        encoder.setRenderPipelineState(pipeline)
+        encoder.setTriangleFillMode(options.isWireframeModeEnabled ? .lines : .fill)
+        encoder.setVertexBytes(&uniformBytes, length: MemoryLayout<GPUFrameUniforms>.stride, index: 1)
+        encoder.setFragmentBytes(&uniformBytes, length: MemoryLayout<GPUFrameUniforms>.stride, index: 1)
+        splitMainItemSnapshots(items, cameraPosition: frameUniforms.cameraPositionAndTime)
+
+        switch options.foregroundLayer.depthMode {
+        case .clearDepthBeforeLayer:
+            encoder.setDepthStencilState(depthState)
+        case .alwaysPassNoDepthWrite:
+            encoder.setDepthStencilState(depthAlwaysReadOnlyState)
+        }
+        drawRenderItemSnapshots(
+            opaqueMainItemSnapshots,
+            encoder: encoder,
+            stats: &stats,
+            basePipeline: pipeline,
+            sampleCount: sampleCount
+        )
+
+        guard !transparentMainItemSnapshots.isEmpty, let transparentPipeline else { return }
+        encoder.setRenderPipelineState(transparentPipeline)
+        encoder.setVertexBytes(&uniformBytes, length: MemoryLayout<GPUFrameUniforms>.stride, index: 1)
+        encoder.setFragmentBytes(&uniformBytes, length: MemoryLayout<GPUFrameUniforms>.stride, index: 1)
+        switch options.foregroundLayer.depthMode {
+        case .clearDepthBeforeLayer:
+            encoder.setDepthStencilState(depthReadOnlyState)
+        case .alwaysPassNoDepthWrite:
+            encoder.setDepthStencilState(depthAlwaysReadOnlyState)
+        }
+        drawRenderItemSnapshots(
+            transparentMainItemSnapshots,
+            encoder: encoder,
+            stats: &stats,
+            basePipeline: transparentPipeline,
+            shaderPipelineMode: usesWeightedOIT ? .weightedOIT : .alphaBlend,
+            sampleCount: usesWeightedOIT ? 1 : sampleCount
+        )
     }
 
     @MainActor
     private func drawOpaqueMainItems(_ items: [RenderItem],
                                      culledObjectIDs: Set<UInt64>?,
                                      encoder: MTLRenderCommandEncoder,
-                                     stats: inout RendererStats) {
+                                     stats: inout RendererStats,
+                                     basePipeline: MTLRenderPipelineState,
+                                     sampleCount: Int) {
         guard let culledObjectIDs, !culledObjectIDs.isEmpty else {
-            drawRenderItems(items, encoder: encoder, stats: &stats)
+            drawRenderItems(items, encoder: encoder, stats: &stats, basePipeline: basePipeline, sampleCount: sampleCount)
             return
         }
         for item in items {
@@ -1149,16 +1579,30 @@ final class MetalForwardRenderPass: @unchecked Sendable {
                 stats.hizCulledDrawCount += 1
                 continue
             }
-            drawMesh(item: item, encoder: encoder, stats: &stats)
+            drawMesh(
+                item: item,
+                encoder: encoder,
+                stats: &stats,
+                basePipeline: basePipeline,
+                sampleCount: sampleCount
+            )
         }
     }
 
     private func drawOpaqueMainItemSnapshots(_ items: [RasterRenderItemSnapshot],
                                              culledObjectIDs: Set<UInt64>?,
                                              encoder: MTLRenderCommandEncoder,
-                                             stats: inout RendererStats) {
+                                             stats: inout RendererStats,
+                                             basePipeline: MTLRenderPipelineState,
+                                             sampleCount: Int) {
         guard let culledObjectIDs, !culledObjectIDs.isEmpty else {
-            drawRenderItemSnapshots(items, encoder: encoder, stats: &stats)
+            drawRenderItemSnapshots(
+                items,
+                encoder: encoder,
+                stats: &stats,
+                basePipeline: basePipeline,
+                sampleCount: sampleCount
+            )
             return
         }
         for item in items {
@@ -1166,7 +1610,13 @@ final class MetalForwardRenderPass: @unchecked Sendable {
                 stats.hizCulledDrawCount += 1
                 continue
             }
-            drawMesh(item: item, encoder: encoder, stats: &stats)
+            drawMesh(
+                item: item,
+                encoder: encoder,
+                stats: &stats,
+                basePipeline: basePipeline,
+                sampleCount: sampleCount
+            )
         }
     }
 
@@ -1195,13 +1645,22 @@ final class MetalForwardRenderPass: @unchecked Sendable {
         }
     }
 
-    private func splitMainItemSnapshots(_ items: ArraySlice<RasterRenderItemSnapshot>, cameraPosition: SIMD4<Float>) {
+    private func splitMainItemSnapshots(
+        _ items: ArraySlice<RasterRenderItemSnapshot>,
+        cameraPosition: SIMD4<Float>,
+        separateReducedResolution: Bool = false
+    ) {
         opaqueMainItemSnapshots.removeAll(keepingCapacity: true)
         transparentMainItemSnapshots.removeAll(keepingCapacity: true)
+        reducedResolutionMainItemSnapshots.removeAll(keepingCapacity: true)
 
         for item in items {
             if isRasterTransparent(item) {
-                transparentMainItemSnapshots.append(item)
+                if separateReducedResolution && isReducedResolutionTransparent(item) {
+                    reducedResolutionMainItemSnapshots.append(item)
+                } else {
+                    transparentMainItemSnapshots.append(item)
+                }
             } else {
                 opaqueMainItemSnapshots.append(item)
             }
@@ -1219,6 +1678,36 @@ final class MetalForwardRenderPass: @unchecked Sendable {
         }
     }
 
+    private struct RenderLayerRanges {
+        var background: Range<Int>
+        var main: Range<Int>
+        var foreground: Range<Int>
+    }
+
+    private func layerRanges(for items: [RenderItem]) -> RenderLayerRanges {
+        let firstMainOrLater = items.firstIndex { $0.renderLayer.rawValue >= MeshRenderLayer.main.rawValue }
+            ?? items.endIndex
+        let firstForeground = items[firstMainOrLater...].firstIndex { $0.renderLayer == .foreground }
+            ?? items.endIndex
+        return RenderLayerRanges(
+            background: items.startIndex..<firstMainOrLater,
+            main: firstMainOrLater..<firstForeground,
+            foreground: firstForeground..<items.endIndex
+        )
+    }
+
+    private func layerRanges(for items: [RasterRenderItemSnapshot]) -> RenderLayerRanges {
+        let firstMainOrLater = items.firstIndex { $0.renderLayer.rawValue >= MeshRenderLayer.main.rawValue }
+            ?? items.endIndex
+        let firstForeground = items[firstMainOrLater...].firstIndex { $0.renderLayer == .foreground }
+            ?? items.endIndex
+        return RenderLayerRanges(
+            background: items.startIndex..<firstMainOrLater,
+            main: firstMainOrLater..<firstForeground,
+            foreground: firstForeground..<items.endIndex
+        )
+    }
+
     @MainActor
     private func isRasterTransparent(_ item: RenderItem) -> Bool {
         (item.material?.rasterTransmission ?? 0) > 0.001
@@ -1226,6 +1715,69 @@ final class MetalForwardRenderPass: @unchecked Sendable {
 
     private func isRasterTransparent(_ item: RasterRenderItemSnapshot) -> Bool {
         item.material.rasterTransmission > 0.001
+    }
+
+    /// A transparent shader material flagged for reduced-resolution rendering at `scale < 1`.
+    private func isReducedResolutionTransparent(_ item: RasterRenderItemSnapshot) -> Bool {
+        guard case .shader(let material) = item.material else { return false }
+        return material.reducedResolution?.reducesResolution == true
+    }
+
+    /// Whether `snapshot` has any transparent main item flagged for reduced-resolution rendering — the
+    /// renderer uses this to decide whether to allocate the reduced target + composite.
+    func hasReducedResolutionTransparentMainItems(in snapshot: RenderFrameSnapshot) -> Bool {
+        let ranges = layerRanges(for: snapshot.visibleItems)
+        guard !ranges.main.isEmpty else { return false }
+        for item in snapshot.visibleItems[ranges.main]
+        where isRasterTransparent(item) && isReducedResolutionTransparent(item) {
+            return true
+        }
+        return false
+    }
+
+    /// The largest (coarsest) reduced-resolution scale requested by the flagged transparent items in
+    /// `snapshot`, or `nil` if none. Used to size the reduced target.
+    func reducedResolutionScale(in snapshot: RenderFrameSnapshot) -> Float? {
+        let ranges = layerRanges(for: snapshot.visibleItems)
+        guard !ranges.main.isEmpty else { return nil }
+        var scale: Float?
+        for item in snapshot.visibleItems[ranges.main] where isRasterTransparent(item) {
+            guard case .shader(let material) = item.material,
+                  let settings = material.reducedResolution, settings.reducesResolution else { continue }
+            scale = min(scale ?? settings.scale, settings.scale)
+        }
+        return scale
+    }
+
+    /// The upsample filter of the first flagged reduced-resolution transparent item in `snapshot`
+    /// (`.bilinear` if none).
+    func reducedResolutionUpsampleFilter(in snapshot: RenderFrameSnapshot) -> RendererUpsampleFilter {
+        let ranges = layerRanges(for: snapshot.visibleItems)
+        guard !ranges.main.isEmpty else { return .bilinear }
+        for item in snapshot.visibleItems[ranges.main] where isRasterTransparent(item) {
+            guard case .shader(let material) = item.material,
+                  let settings = material.reducedResolution, settings.reducesResolution else { continue }
+            return settings.upsample
+        }
+        return .bilinear
+    }
+
+    /// An alpha-blend shader material that lacks a weighted-OIT fragment: only these force the frame off
+    /// weighted OIT onto the simple transparent pass (to keep their custom fragment active). Alpha-blend
+    /// shader materials that registered an OIT fragment stay in weighted OIT via their OIT pipeline.
+    @MainActor
+    private func isRasterShaderAlphaBlendWithoutOIT(_ item: RenderItem) -> Bool {
+        guard let material = item.material as? ShaderMaterial, material.rasterBlendMode == .alphaBlend else {
+            return false
+        }
+        return !shaderMaterialRegistry.hasOITFragment(shaderID: material.shaderID)
+    }
+
+    private func isRasterShaderAlphaBlendWithoutOIT(_ item: RasterRenderItemSnapshot) -> Bool {
+        guard case .shader(let material) = item.material, material.rasterBlendMode == .alphaBlend else {
+            return false
+        }
+        return !shaderMaterialRegistry.hasOITFragment(shaderID: material.shaderID)
     }
 
     @MainActor
@@ -1247,11 +1799,27 @@ final class MetalForwardRenderPass: @unchecked Sendable {
     }
 
     @MainActor
-    private func drawMesh(item: RenderItem, encoder: MTLRenderCommandEncoder, stats: inout RendererStats) {
+    private func drawMesh(
+        item: RenderItem,
+        encoder: MTLRenderCommandEncoder,
+        stats: inout RendererStats,
+        basePipeline: MTLRenderPipelineState? = nil,
+        shaderPipelineMode: ShaderPipelineMode = .opaque,
+        sampleCount: Int = 1
+    ) {
         let mesh = item.mesh
         guard !mesh.vertices.isEmpty else { return }
 
+        if let basePipeline {
+            encoder.setRenderPipelineState(basePipeline)
+        }
         encoder.setCullMode(MetalMaterialBinder.metalCullMode(for: item.material?.cullMode ?? .back))
+        applyShaderMaterialPipelineIfNeeded(
+            material: item.material,
+            mode: shaderPipelineMode,
+            sampleCount: sampleCount,
+            encoder: encoder
+        )
         materialBinder.bind(item.material, encoder: encoder, stats: &stats)
 
         var drawUniforms = GPUDrawUniforms(
@@ -1282,11 +1850,23 @@ final class MetalForwardRenderPass: @unchecked Sendable {
     private func drawMesh(
         item: RasterRenderItemSnapshot,
         encoder: MTLRenderCommandEncoder,
-        stats: inout RendererStats
+        stats: inout RendererStats,
+        basePipeline: MTLRenderPipelineState? = nil,
+        shaderPipelineMode: ShaderPipelineMode = .opaque,
+        sampleCount: Int = 1
     ) {
         guard item.vertexCount > 0 else { return }
 
+        if let basePipeline {
+            encoder.setRenderPipelineState(basePipeline)
+        }
         encoder.setCullMode(MetalMaterialBinder.metalCullMode(for: item.material.cullMode))
+        applyShaderMaterialPipelineIfNeeded(
+            material: item.material,
+            mode: shaderPipelineMode,
+            sampleCount: sampleCount,
+            encoder: encoder
+        )
         materialBinder.bind(item.material, encoder: encoder, stats: &stats)
 
         var drawUniforms = GPUDrawUniforms(
@@ -1312,6 +1892,74 @@ final class MetalForwardRenderPass: @unchecked Sendable {
         stats.drawCallCount += 1
         stats.drawnVertexCount += item.vertexCount
         stats.drawnTriangleCount += item.triangleCount
+    }
+
+    @MainActor
+    private func applyShaderMaterialPipelineIfNeeded(
+        material: (any Material)?,
+        mode: ShaderPipelineMode,
+        sampleCount: Int,
+        encoder: MTLRenderCommandEncoder
+    ) {
+        guard let shaderMaterial = material as? ShaderMaterial else { return }
+        applyShaderMaterialPipeline(
+            shaderID: shaderMaterial.shaderID,
+            mode: mode,
+            sampleCount: sampleCount,
+            encoder: encoder
+        )
+    }
+
+    private func applyShaderMaterialPipelineIfNeeded(
+        material: RasterMaterialSnapshot,
+        mode: ShaderPipelineMode,
+        sampleCount: Int,
+        encoder: MTLRenderCommandEncoder
+    ) {
+        guard case .shader(let shaderMaterial) = material else { return }
+        applyShaderMaterialPipeline(
+            shaderID: shaderMaterial.shaderID,
+            mode: mode,
+            sampleCount: sampleCount,
+            encoder: encoder
+        )
+    }
+
+    private func applyShaderMaterialPipeline(
+        shaderID: String,
+        mode: ShaderPipelineMode,
+        sampleCount: Int,
+        encoder: MTLRenderCommandEncoder
+    ) {
+        switch mode {
+        case .disabled:
+            return
+        case .weightedOIT:
+            // Use the host's OIT fragment if registered; otherwise keep the base f_main_oit pipeline
+            // already bound, so the transparent draw still composites (with fallback shading).
+            guard let pipeline = shaderMaterialRegistry.oitPipeline(
+                for: shaderID,
+                device: device,
+                defaultLibrary: defaultLibrary,
+                depthPixelFormat: depthPixelFormat
+            ) else {
+                return
+            }
+            encoder.setRenderPipelineState(pipeline)
+        case .opaque, .alphaBlend:
+            guard let pipeline = shaderMaterialRegistry.pipeline(
+                for: shaderID,
+                device: device,
+                defaultLibrary: defaultLibrary,
+                colorPixelFormat: colorPixelFormat,
+                depthPixelFormat: depthPixelFormat,
+                sampleCount: max(1, sampleCount),
+                isBlendingEnabled: mode.isBlendingEnabled
+            ) else {
+                return
+            }
+            encoder.setRenderPipelineState(pipeline)
+        }
     }
 
     private func triangleCount(for mesh: Mesh) -> Int {

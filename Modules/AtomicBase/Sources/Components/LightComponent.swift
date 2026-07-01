@@ -31,7 +31,7 @@ public class LightComponent: Component {
     public var intensity: Float
     /// Falloff distance in meters for point/spot lights (ignored by directional/ambient).
     public var range: Float
-    /// Physical radius in meters for progressive realistic-preview area-light sampling. Zero keeps
+    /// Physical radius in meters for progressive path-tracer area-light sampling. Zero keeps
     /// legacy point/spot behavior.
     public var sourceRadius: Float
     /// Whether this light casts shadows. The renderer's shadow budget is limited, so only lights

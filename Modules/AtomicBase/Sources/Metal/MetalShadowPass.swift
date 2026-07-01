@@ -374,41 +374,23 @@ final class MetalShadowPass: @unchecked Sendable {
 
     @MainActor
     private func castsShadow(_ item: RenderItem) -> Bool {
+        // `MeshComponent.castsShadows` (already applied when building `shadowItems`) is authoritative. The
+        // pass only drops what physically cannot cast an opaque shadow: transparent surfaces and portal
+        // backdrops. Emissive / unlit materials cast like any solid — matching the ray-traced path.
         if (item.material?.rasterTransmission ?? 0) > 0.001 {
             return false
         }
-        switch item.material {
-        case let material as BasicMaterial:
-            return material.lightingEnabled && !material.isEmissive
-        case let material as TextureMaterial:
-            return material.lightingEnabled
-        case let material as GridMaterial:
-            return material.lightingEnabled
-        case _ as PortalBackdropMaterial:
-            return false
-        case nil:
-            return true
-        default:
-            return true
-        }
+        return !(item.material is PortalBackdropMaterial)
     }
 
     private func castsShadow(_ item: RasterRenderItemSnapshot) -> Bool {
         if item.material.rasterTransmission > 0.001 {
             return false
         }
-        switch item.material {
-        case .basic(let material):
-            return material.lightingEnabled && !material.isEmissive
-        case .texture(let material):
-            return material.lightingEnabled
-        case .grid(let material):
-            return material.lightingEnabled
-        case .portalBackdrop:
+        if case .portalBackdrop = item.material {
             return false
-        case .fallback:
-            return true
         }
+        return true
     }
 
 }

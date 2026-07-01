@@ -12,13 +12,18 @@ final class MetalRasterPostProcessPass: @unchecked Sendable {
 
     private let device: MTLDevice
     private var bloomCompositePipeline: MTLRenderPipelineState?
+    private var bloomPrefilterPipeline: MTLRenderPipelineState?
+    private var bloomDownsamplePipeline: MTLRenderPipelineState?
+    private var bloomUpsamplePipeline: MTLRenderPipelineState?
     private var sceneColorTexture: MTLTexture?
     private var refractionSourceTexture: MTLTexture?
     private var oitAccumulationTexture: MTLTexture?
     private var oitRevealageTexture: MTLTexture?
+    private var bloomMipTextures: [MTLTexture] = []
     private var emptyOITAccumulationTexture: MTLTexture?
     private var emptyOITRevealageTexture: MTLTexture?
     private var emptyDepthTexture: MTLTexture?
+    private var emptyBloomTexture: MTLTexture?
 
     init(device: MTLDevice) {
         self.device = device
@@ -33,6 +38,12 @@ final class MetalRasterPostProcessPass: @unchecked Sendable {
             library: library,
             colorPixelFormat: colorPixelFormat
         )
+        bloomPrefilterPipeline = try MetalPipelineFactory.makeBloomMipPipelineState(
+            device: device, library: library, fragmentFunctionName: "f_bloom_prefilter", additiveBlending: false)
+        bloomDownsamplePipeline = try MetalPipelineFactory.makeBloomMipPipelineState(
+            device: device, library: library, fragmentFunctionName: "f_bloom_downsample", additiveBlending: false)
+        bloomUpsamplePipeline = try MetalPipelineFactory.makeBloomMipPipelineState(
+            device: device, library: library, fragmentFunctionName: "f_bloom_upsample", additiveBlending: true)
     }
 
     func reset() {
@@ -40,9 +51,11 @@ final class MetalRasterPostProcessPass: @unchecked Sendable {
         refractionSourceTexture = nil
         oitAccumulationTexture = nil
         oitRevealageTexture = nil
+        bloomMipTextures = []
         emptyOITAccumulationTexture = nil
         emptyOITRevealageTexture = nil
         emptyDepthTexture = nil
+        emptyBloomTexture = nil
     }
 
     func sceneColorTarget(to size: CGSize, pixelFormat: MTLPixelFormat) -> MTLTexture? {
@@ -188,6 +201,108 @@ final class MetalRasterPostProcessPass: @unchecked Sendable {
         return true
     }
 
+    // MARK: - Mip-chain bloom
+
+    /// Allocates/reuses the half-res bloom mip chain for `size` (up to 6 levels, down to ≥8px).
+    func bloomMipChain(to size: CGSize) -> [MTLTexture] {
+        let width = Int(size.width.rounded())
+        let height = Int(size.height.rounded())
+        guard width > 2, height > 2 else {
+            bloomMipTextures = []
+            return []
+        }
+        var dims: [(Int, Int)] = []
+        var w = max(1, width / 2)
+        var h = max(1, height / 2)
+        while dims.count < 6 && w >= 8 && h >= 8 {
+            dims.append((w, h))
+            w = max(1, w / 2)
+            h = max(1, h / 2)
+        }
+        if dims.isEmpty {
+            dims.append((max(1, width / 2), max(1, height / 2)))
+        }
+        if bloomMipTextures.count == dims.count,
+           zip(bloomMipTextures, dims).allSatisfy({ $0.width == $1.0 && $0.height == $1.1 }) {
+            return bloomMipTextures
+        }
+        bloomMipTextures = dims.compactMap { makeBloomMip(width: $0.0, height: $0.1) }
+        return bloomMipTextures.count == dims.count ? bloomMipTextures : []
+    }
+
+    private func makeBloomMip(width: Int, height: Int) -> MTLTexture? {
+        let descriptor = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: .rgba16Float, width: width, height: height, mipmapped: false)
+        descriptor.storageMode = .private
+        descriptor.usage = [.renderTarget, .shaderRead]
+        return device.makeTexture(descriptor: descriptor)
+    }
+
+    /// Builds the wide, ring-free bloom into a half-res texture: prefilter (OIT-composite + bright-pass +
+    /// downsample) into mip 0, a 13-tap downsample chain, then a tent upsample-accumulate back up.
+    /// Returns the full-bloom texture (mip 0) for the composite, or nil when bloom mips are unavailable.
+    func encodeBloomMipChain(
+        sceneColorTexture: MTLTexture,
+        weightedOITTargets: WeightedOITTargets?,
+        drawableSize: CGSize,
+        postUniforms: GPURasterPostUniforms,
+        commandBuffer: MTLCommandBuffer
+    ) -> MTLTexture? {
+        guard let prefilter = bloomPrefilterPipeline,
+              let downsample = bloomDownsamplePipeline,
+              let upsample = bloomUpsamplePipeline,
+              let accumulation = weightedOITTargets?.accumulationTexture ?? emptyAccumulationTexture(),
+              let revealage = weightedOITTargets?.revealageTexture ?? emptyRevealageTexture() else {
+            return nil
+        }
+        let mips = bloomMipChain(to: drawableSize)
+        guard !mips.isEmpty else { return nil }
+
+        var uniforms = postUniforms
+        let stride = MemoryLayout<GPURasterPostUniforms>.stride
+
+        // Prefilter scene color -> mip 0.
+        encodeFullscreen(into: mips[0], load: .dontCare, pipeline: prefilter, commandBuffer: commandBuffer) { encoder in
+            encoder.setFragmentTexture(sceneColorTexture, index: 0)
+            encoder.setFragmentTexture(accumulation, index: 1)
+            encoder.setFragmentTexture(revealage, index: 2)
+            encoder.setFragmentBytes(&uniforms, length: stride, index: 0)
+        }
+        // Downsample mip[i-1] -> mip[i].
+        for i in 1..<mips.count {
+            encodeFullscreen(into: mips[i], load: .dontCare, pipeline: downsample, commandBuffer: commandBuffer) { encoder in
+                encoder.setFragmentTexture(mips[i - 1], index: 0)
+                encoder.setFragmentBytes(&uniforms, length: stride, index: 0)
+            }
+        }
+        // Upsample-accumulate mip[i+1] -> mip[i] (additive; preserves mip[i]'s downsampled content).
+        for level in Swift.stride(from: mips.count - 2, through: 0, by: -1) {
+            encodeFullscreen(into: mips[level], load: .load, pipeline: upsample, commandBuffer: commandBuffer) { encoder in
+                encoder.setFragmentTexture(mips[level + 1], index: 0)
+                encoder.setFragmentBytes(&uniforms, length: stride, index: 0)
+            }
+        }
+        return mips[0]
+    }
+
+    private func encodeFullscreen(
+        into target: MTLTexture,
+        load: MTLLoadAction,
+        pipeline: MTLRenderPipelineState,
+        commandBuffer: MTLCommandBuffer,
+        _ bind: (MTLRenderCommandEncoder) -> Void
+    ) {
+        let descriptor = MTLRenderPassDescriptor()
+        descriptor.colorAttachments[0].texture = target
+        descriptor.colorAttachments[0].loadAction = load
+        descriptor.colorAttachments[0].storeAction = .store
+        guard let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: descriptor) else { return }
+        encoder.setRenderPipelineState(pipeline)
+        bind(encoder)
+        encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
+        encoder.endEncoding()
+    }
+
     /// Composites bloom, optional screen-space AO, and color grading from `postUniforms` into the
     /// drawable.
     /// - Parameter postUniforms: Post controls; ``GPURasterPostUniforms/identity`` leaves the
@@ -197,6 +312,7 @@ final class MetalRasterPostProcessPass: @unchecked Sendable {
         drawableTexture: MTLTexture,
         weightedOITTargets: WeightedOITTargets? = nil,
         depthTexture: MTLTexture? = nil,
+        bloomTexture: MTLTexture? = nil,
         postUniforms: GPURasterPostUniforms,
         commandBuffer: MTLCommandBuffer
     ) -> Bool {
@@ -222,6 +338,7 @@ final class MetalRasterPostProcessPass: @unchecked Sendable {
         encoder.setFragmentTexture(accumulationTexture, index: 1)
         encoder.setFragmentTexture(revealageTexture, index: 2)
         encoder.setFragmentTexture(depthTexture, index: 3)
+        encoder.setFragmentTexture(bloomTexture ?? emptyBloom(), index: 4)
         var uniforms = postUniforms
         encoder.setFragmentBytes(&uniforms, length: MemoryLayout<GPURasterPostUniforms>.stride, index: 0)
         encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
@@ -255,6 +372,16 @@ final class MetalRasterPostProcessPass: @unchecked Sendable {
         }
         emptyOITRevealageTexture = makeOITTexture(pixelFormat: .r8Unorm, width: 1, height: 1)
         return emptyOITRevealageTexture
+    }
+
+    /// A 1x1 placeholder bound to the composite's bloom slot when mip-chain bloom is inactive (the
+    /// fixed-kernel branch never samples it, but the binding must be present).
+    private func emptyBloom() -> MTLTexture? {
+        if let emptyBloomTexture {
+            return emptyBloomTexture
+        }
+        emptyBloomTexture = makeBloomMip(width: 1, height: 1)
+        return emptyBloomTexture
     }
 
     private func emptyRasterDepthTexture() -> MTLTexture? {

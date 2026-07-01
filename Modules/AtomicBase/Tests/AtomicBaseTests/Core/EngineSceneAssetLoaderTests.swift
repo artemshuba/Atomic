@@ -29,7 +29,7 @@ final class AtomicSceneAssetLoaderTests: XCTestCase {
         }
 
         XCTAssertEqual(sceneAsset.environment.background, .color(Vector3(0.03, 0.05, 0.08), colorEncoding: .linear))
-        XCTAssertEqual(sceneAsset.environment.ambientLight, Vector3(0.05, 0.06, 0.07))
+        XCTAssertEqual(sceneAsset.environment.ambientLight, .color(Vector3(0.05, 0.06, 0.07)))
         XCTAssertEqual(sceneAsset.environment.lighting?.color, Vector3(0.9, 0.95, 1.0))
         XCTAssertEqual(sceneAsset.environment.lighting?.colorEncoding, .sRGB)
         XCTAssertEqual(sceneAsset.environment.lighting?.intensity ?? -1, 0.18, accuracy: 0.001)
@@ -104,7 +104,7 @@ final class AtomicSceneAssetLoaderTests: XCTestCase {
         let meshNodes = scene.addSceneAsset(sceneAsset)
 
         XCTAssertEqual(scene.environment.background, .color(Vector3(0.03, 0.05, 0.08), colorEncoding: .linear))
-        XCTAssertEqual(scene.environment.ambientLight, Vector3(0.05, 0.06, 0.07))
+        XCTAssertEqual(scene.environment.ambientLight, .color(Vector3(0.05, 0.06, 0.07)))
         XCTAssertEqual(scene.environment.lighting, sceneAsset.environment.lighting)
         XCTAssertEqual(scene.environment.imageBasedLighting, sceneAsset.environment.imageBasedLighting)
         XCTAssertEqual(meshNodes.count, 1)
@@ -643,7 +643,39 @@ final class AtomicSceneAssetLoaderTests: XCTestCase {
                     sunDirection: Vector3(0, 1, 0),
                     sunColor: Vector3(1.0, 0.5, 0.25),
                     sunIntensity: 0.75,
-                    sunGlowExponent: 256
+                    sunGlowExponent: 256,
+                    noiseLayers: [
+                        ProceduralSkyNoiseLayer(
+                            isEnabled: true,
+                            seed: 7,
+                            color: Vector3(0.2, 0.1, 0.6),
+                            opacity: 0.35,
+                            scale: 5,
+                            coverage: 0.4,
+                            softness: 0.2,
+                            drift: Vector2(0.01, -0.02),
+                            blendMode: .additive
+                        ),
+                        ProceduralSkyNoiseLayer(
+                            isEnabled: true,
+                            seed: 8,
+                            color: Vector3(0.7, 0.65, 0.55),
+                            opacity: 0.5,
+                            scale: 12,
+                            coverage: 0.65,
+                            softness: 0.15,
+                            drift: Vector2(-0.02, 0.01),
+                            blendMode: .multiply
+                        )
+                    ],
+                    stars: ProceduralSkyStars(
+                        isEnabled: true,
+                        seed: 42,
+                        density: 0.2,
+                        brightness: 3.5,
+                        size: 0.18,
+                        color: Vector3(0.8, 0.9, 1.0)
+                    )
                 )
             )
         )
@@ -653,6 +685,18 @@ final class AtomicSceneAssetLoaderTests: XCTestCase {
         let sceneAsset = try await loadSceneAsset(Self.sparseProceduralSkySceneJSON)
 
         XCTAssertEqual(sceneAsset.environment.background, .proceduralSky(ProceduralSky()))
+    }
+
+    func testReportsPathForUnsupportedSkyNoiseBlendMode() async throws {
+        do {
+            _ = try await loadSceneAsset(Self.unsupportedSkyNoiseBlendModeSceneJSON)
+            XCTFail("Expected unsupported sky noise blend mode error")
+        } catch let error as AtomicSceneAssetLoaderError {
+            XCTAssertEqual(
+                error,
+                .unsupportedSkyNoiseBlendMode(path: "environment.background.noiseLayers[0].blendMode", mode: "screen")
+            )
+        }
     }
 
     func testLoadsLegacyHsceneReferencingHmesh() async throws {
@@ -1150,7 +1194,54 @@ final class AtomicSceneAssetLoaderTests: XCTestCase {
           "sunDirection": [0.0, 1.0, 0.0],
           "sunColor": [1.0, 0.5, 0.25],
           "sunIntensity": 0.75,
-          "sunGlowExponent": 256
+          "sunGlowExponent": 256,
+          "noiseLayers": [
+            {
+              "isEnabled": true,
+              "seed": 7,
+              "color": [0.2, 0.1, 0.6],
+              "opacity": 0.35,
+              "scale": 5,
+              "coverage": 0.4,
+              "softness": 0.2,
+              "drift": [0.01, -0.02],
+              "blendMode": "additive"
+            },
+            {
+              "isEnabled": true,
+              "seed": 8,
+              "color": [0.7, 0.65, 0.55],
+              "opacity": 0.5,
+              "scale": 12,
+              "coverage": 0.65,
+              "softness": 0.15,
+              "drift": [-0.02, 0.01],
+              "blendMode": "multiply"
+            }
+          ],
+          "stars": {
+            "isEnabled": true,
+            "seed": 42,
+            "density": 0.2,
+            "brightness": 3.5,
+            "size": 0.18,
+            "color": [0.8, 0.9, 1.0]
+          }
+        }
+      }
+    }
+    """
+
+    private static let unsupportedSkyNoiseBlendModeSceneJSON = """
+    {
+      "environment": {
+        "background": {
+          "type": "proceduralSky",
+          "noiseLayers": [
+            {
+              "blendMode": "screen"
+            }
+          ]
         }
       }
     }

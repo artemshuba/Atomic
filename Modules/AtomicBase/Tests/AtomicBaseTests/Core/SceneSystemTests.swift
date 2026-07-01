@@ -3,81 +3,162 @@ import XCTest
 
 final class SceneSystemTests: XCTestCase {
     @MainActor
-    func testSceneSystemsRunByPhaseBeforeComponents() {
+    func testSceneRunsSystemsByPhaseBeforeComponents() {
         let scene = Scene()
-        var events: [String] = []
-        let component = ComponentProbe { events.append("component") }
-        scene.root.addComponent(component)
-
-        scene.addSystem(SystemProbe(phase: .postSimulation) { context in
-            events.append("post:\(context.frameIndex)")
-        })
-        scene.addSystem(SystemProbe(phase: .preSimulation) { context in
-            events.append("pre:\(context.frameIndex)")
-        })
-        scene.addSystem(SystemProbe(phase: .simulation) { context in
-            events.append("simulation:\(context.frameIndex)")
-        })
+        let events = EventRecorder()
+        let post = SceneSystemProbe(phase: .postSimulation, label: "post", events: events)
+        let simulation = SceneSystemProbe(phase: .simulation, label: "simulation", events: events)
+        let pre = SceneSystemProbe(phase: .preSimulation, label: "pre", events: events)
+        scene.addSystem(post)
+        scene.addSystem(simulation)
+        scene.addSystem(pre)
+        scene.root.addComponent(ComponentUpdateProbe(events: events))
 
         scene.update(1.0 / 60.0)
 
-        XCTAssertEqual(events, ["pre:0", "simulation:0", "post:0", "component"])
+        XCTAssertEqual(events.values, ["pre", "simulation", "post", "component"])
     }
 
     @MainActor
-    func testSceneSystemContextAdvancesAcrossFixedSteps() {
+    func testSceneUpdateContextCarriesFixedStepTimeAndFrameIndex() {
         let scene = Scene()
-        var contexts: [SceneUpdateContext] = []
-        scene.addSystem(SystemProbe(phase: .simulation) { contexts.append($0) })
+        let probe = ContextCaptureSystem()
+        scene.addSystem(probe)
 
-        scene.update(0.25)
-        scene.update(0.25)
+        scene.update(1.0 / 60.0)
+        scene.update(1.0 / 30.0)
 
-        XCTAssertEqual(contexts, [
-            SceneUpdateContext(deltaTime: 0.25, simulationTime: 0, frameIndex: 0),
-            SceneUpdateContext(deltaTime: 0.25, simulationTime: 0.25, frameIndex: 1)
-        ])
+        XCTAssertEqual(probe.contexts.map(\.deltaTime), [1.0 / 60.0, 1.0 / 30.0])
+        XCTAssertEqual(probe.contexts.map(\.simulationTime), [0, 1.0 / 60.0])
+        XCTAssertEqual(probe.contexts.map(\.frameIndex), [0, 1])
     }
 
     @MainActor
-    func testAddingSameSystemTwiceDoesNotDuplicateUpdates() {
+    func testContactEventsAreFrameScopedAndVisibleToLaterPhases() {
         let scene = Scene()
-        var updateCount = 0
-        let system = SystemProbe(phase: .simulation) { _ in updateCount += 1 }
+        let sourceNode = Node(name: "Source")
+        let otherNode = Node(name: "Other")
+        scene.root.addChild(sourceNode)
+        scene.root.addChild(otherNode)
+        let publisher = ContactPublishingSystem(sourceNode: sourceNode, otherNode: otherNode)
+        let consumer = ContactConsumingSystem()
+        scene.addSystem(publisher)
+        scene.addSystem(consumer)
 
-        scene.addSystem(system)
-        scene.addSystem(system)
         scene.update(1.0 / 60.0)
 
-        XCTAssertEqual(updateCount, 1)
+        XCTAssertEqual(consumer.contactCounts, [1])
+        XCTAssertTrue(consumer.capturedNodeA === sourceNode)
+        XCTAssertTrue(consumer.capturedNodeB === otherNode)
+
+        scene.removeSystem(publisher)
+        scene.update(1.0 / 60.0)
+
+        XCTAssertEqual(consumer.contactCounts, [1, 0])
+    }
+
+    @MainActor
+    func testAddSystemDeduplicatesByIdentityAndRemoveSystemDetachesIt() {
+        let scene = Scene()
+        let system = ContextCaptureSystem()
+        scene.addSystem(system)
+        scene.addSystem(system)
+
+        scene.update(1.0 / 60.0)
+        XCTAssertEqual(system.contexts.count, 1)
+        XCTAssertEqual(scene.systems.count, 1)
+
+        scene.removeSystem(system)
+        scene.update(1.0 / 60.0)
+
+        XCTAssertEqual(system.contexts.count, 1)
+        XCTAssertTrue(scene.systems.isEmpty)
     }
 }
 
 @MainActor
-private final class SystemProbe: SceneSystem {
-    let phase: SceneSystemPhase
-    private let onUpdate: (SceneUpdateContext) -> Void
+private final class EventRecorder {
+    private(set) var values: [String] = []
 
-    init(phase: SceneSystemPhase, onUpdate: @escaping (SceneUpdateContext) -> Void) {
+    func append(_ value: String) {
+        values.append(value)
+    }
+}
+
+@MainActor
+private final class SceneSystemProbe: SceneSystem {
+    let phase: SceneSystemPhase
+    private let label: String
+    private let events: EventRecorder
+
+    init(phase: SceneSystemPhase, label: String, events: EventRecorder) {
         self.phase = phase
-        self.onUpdate = onUpdate
+        self.label = label
+        self.events = events
     }
 
     func update(scene: Scene, context: SceneUpdateContext) {
-        onUpdate(context)
+        events.append(label)
     }
 }
 
 @MainActor
-private final class ComponentProbe: Component {
+private final class ComponentUpdateProbe: Component {
     weak var node: Node?
-    private let onUpdate: () -> Void
+    private let events: EventRecorder
 
-    init(onUpdate: @escaping () -> Void) {
-        self.onUpdate = onUpdate
+    init(events: EventRecorder) {
+        self.events = events
     }
 
     func update(deltaTime: Float) {
-        onUpdate()
+        events.append("component")
+    }
+}
+
+@MainActor
+private final class ContextCaptureSystem: SceneSystem {
+    let phase: SceneSystemPhase = .simulation
+    private(set) var contexts: [SceneUpdateContext] = []
+
+    func update(scene: Scene, context: SceneUpdateContext) {
+        contexts.append(context)
+    }
+}
+
+@MainActor
+private final class ContactPublishingSystem: SceneSystem {
+    let phase: SceneSystemPhase = .simulation
+    private weak var sourceNode: Node?
+    private weak var otherNode: Node?
+
+    init(sourceNode: Node, otherNode: Node) {
+        self.sourceNode = sourceNode
+        self.otherNode = otherNode
+    }
+
+    func update(scene: Scene, context: SceneUpdateContext) {
+        scene.publishContact(ContactEvent(
+            nodeA: sourceNode,
+            nodeB: otherNode,
+            point: Vector3(1, 2, 3),
+            normal: Vector3(0, 1, 0),
+            penetration: 0.25,
+            impulse: 3
+        ))
+    }
+}
+
+@MainActor
+private final class ContactConsumingSystem: SceneSystem {
+    let phase: SceneSystemPhase = .postSimulation
+    private(set) var contactCounts: [Int] = []
+    private(set) weak var capturedNodeA: Node?
+    private(set) weak var capturedNodeB: Node?
+
+    func update(scene: Scene, context: SceneUpdateContext) {
+        contactCounts.append(scene.contactEvents.count)
+        capturedNodeA = scene.contactEvents.first?.nodeA
+        capturedNodeB = scene.contactEvents.first?.nodeB
     }
 }

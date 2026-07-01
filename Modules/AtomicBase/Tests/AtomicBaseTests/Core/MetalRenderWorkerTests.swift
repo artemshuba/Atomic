@@ -15,14 +15,12 @@ final class MetalRenderWorkerTests: XCTestCase {
         let first = worker.beginFrame(MetalRenderWorker.FrameInput(
             snapshot: snapshot,
             frameSlot: 2,
-            usesRenderGraph: true,
             buildsHiZPyramid: true,
             usesHiZVisibilityCulling: true
         ))
         let second = worker.beginFrame(MetalRenderWorker.FrameInput(
             snapshot: snapshot,
             frameSlot: -5,
-            usesRenderGraph: false,
             buildsHiZPyramid: true,
             usesHiZVisibilityCulling: false
         ))
@@ -34,10 +32,8 @@ final class MetalRenderWorkerTests: XCTestCase {
         XCTAssertTrue(second.preparedOnWorkerQueue)
         XCTAssertEqual(first.input.frameSlot, 2)
         XCTAssertEqual(second.input.frameSlot, 0)
-        XCTAssertTrue(first.input.usesRenderGraph)
         XCTAssertTrue(first.input.buildsHiZPyramid)
         XCTAssertTrue(first.input.usesHiZVisibilityCulling)
-        XCTAssertFalse(second.input.usesRenderGraph)
         XCTAssertFalse(second.input.usesHiZVisibilityCulling)
         XCTAssertEqual(first.input.snapshot.target.width, 1280)
         XCTAssertEqual(first.input.snapshot.target.height, 720)
@@ -60,7 +56,6 @@ final class MetalRenderWorkerTests: XCTestCase {
         let frame = worker.beginFrame(MetalRenderWorker.FrameInput(
             snapshot: snapshot,
             frameSlot: 1,
-            usesRenderGraph: true,
             buildsHiZPyramid: true,
             usesHiZVisibilityCulling: true
         ))
@@ -76,44 +71,14 @@ final class MetalRenderWorkerTests: XCTestCase {
         )
 
         assertSendable(graphPlan)
-        XCTAssertTrue(graphPlan.usesRenderGraph)
         XCTAssertTrue(graphPlan.usesMSAA)
         XCTAssertTrue(graphPlan.sceneColorActive)
         XCTAssertTrue(graphPlan.wantsRefractionSplit)
         XCTAssertTrue(graphPlan.wantsWeightedOIT)
-        XCTAssertFalse(graphPlan.allocatesClassicSceneColorTarget)
-        XCTAssertFalse(graphPlan.allocatesClassicRefractionSourceTarget)
-        XCTAssertFalse(graphPlan.allocatesClassicWeightedOITTargets)
         XCTAssertTrue(graphPlan.runsHiZPyramid)
         XCTAssertTrue(graphPlan.runsHiZVisibility)
         XCTAssertTrue(graphPlan.needsHiZDepthSource)
         XCTAssertTrue(graphPlan.preparedOnWorkerQueue)
-
-        let classicFrame = worker.beginFrame(MetalRenderWorker.FrameInput(
-            snapshot: snapshot,
-            frameSlot: 2,
-            usesRenderGraph: false,
-            buildsHiZPyramid: true,
-            usesHiZVisibilityCulling: true
-        ))
-        let classicPlan = worker.makeFramePlan(
-            for: classicFrame,
-            capabilities: MetalRenderWorker.FrameCapabilities(
-                postProcessReady: true,
-                hasRasterTransparentMainItems: true,
-                hasWeightedOITPipeline: true,
-                usesMSAA: false
-            )
-        )
-
-        XCTAssertFalse(classicPlan.usesRenderGraph)
-        XCTAssertTrue(classicPlan.allocatesClassicSceneColorTarget)
-        XCTAssertTrue(classicPlan.allocatesClassicRefractionSourceTarget)
-        XCTAssertTrue(classicPlan.allocatesClassicWeightedOITTargets)
-        XCTAssertFalse(classicPlan.runsHiZPyramid)
-        XCTAssertFalse(classicPlan.runsHiZVisibility)
-        XCTAssertFalse(classicPlan.needsHiZDepthSource)
-        XCTAssertTrue(classicPlan.preparedOnWorkerQueue)
     }
 
     @MainActor
@@ -126,7 +91,6 @@ final class MetalRenderWorkerTests: XCTestCase {
         let frame = worker.beginFrame(MetalRenderWorker.FrameInput(
             snapshot: snapshot,
             frameSlot: 0,
-            usesRenderGraph: true,
             buildsHiZPyramid: false,
             usesHiZVisibilityCulling: false
         ))
@@ -157,7 +121,6 @@ final class MetalRenderWorkerTests: XCTestCase {
         let frame = worker.beginFrame(MetalRenderWorker.FrameInput(
             snapshot: snapshot,
             frameSlot: 0,
-            usesRenderGraph: true,
             buildsHiZPyramid: false,
             usesHiZVisibilityCulling: false
         ))

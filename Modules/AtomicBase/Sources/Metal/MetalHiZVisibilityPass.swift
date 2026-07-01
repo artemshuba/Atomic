@@ -174,14 +174,14 @@ final class MetalHiZVisibilityPass: @unchecked Sendable {
     /// and background surfaces are kept rather than classified.
     @MainActor
     private static func isNonDepthWriting(_ item: RenderItem) -> Bool {
-        if item.renderLayer == .background { return true }
+        if item.renderLayer == .background || item.renderLayer == .foreground { return true }
         if item.material is PortalBackdropMaterial { return true }
         if let material = item.material, material.rasterTransmission > 0.001 { return true }
         return false
     }
 
     private static func isNonDepthWriting(_ item: RasterRenderItemSnapshot) -> Bool {
-        if item.renderLayer == .background { return true }
+        if item.renderLayer == .background || item.renderLayer == .foreground { return true }
         if case .portalBackdrop = item.material { return true }
         if item.material.rasterTransmission > 0.001 { return true }
         return false

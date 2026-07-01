@@ -4,20 +4,33 @@ import XCTest
 
 @MainActor
 final class MetalPathTracerCoordinatorTests: XCTestCase {
-    func testBackendPolicyKeepsExistingFallbackBehavior() {
-        XCTAssertTrue(MetalPathTracerCoordinator.shouldUseGPUBackend(.automatic))
-        XCTAssertTrue(MetalPathTracerCoordinator.shouldUseGPUBackend(.compute))
-        XCTAssertFalse(MetalPathTracerCoordinator.shouldUseGPUBackend(.cpu))
-        XCTAssertFalse(MetalPathTracerCoordinator.shouldUseGPUBackend(.hardware))
+    func testBackendPolicyAttemptsMetalRTOnlyWhenRequestedAndSupported() {
+        XCTAssertTrue(MetalPathTracerCoordinator.shouldAttemptMetalRTBackend(
+            .automatic,
+            deviceSupportsRaytracing: true
+        ))
+        XCTAssertFalse(MetalPathTracerCoordinator.shouldAttemptMetalRTBackend(
+            .automatic,
+            deviceSupportsRaytracing: false
+        ))
+        XCTAssertFalse(MetalPathTracerCoordinator.shouldAttemptMetalRTBackend(
+            .compute,
+            deviceSupportsRaytracing: true
+        ))
+        XCTAssertTrue(MetalPathTracerCoordinator.shouldAttemptMetalRTBackend(
+            .hardware,
+            deviceSupportsRaytracing: true
+        ))
+        XCTAssertFalse(MetalPathTracerCoordinator.shouldAttemptMetalRTBackend(
+            .hardware,
+            deviceSupportsRaytracing: false
+        ))
+    }
 
-        XCTAssertFalse(MetalPathTracerCoordinator.shouldUseCPUBackend(.automatic, gpuFrameAvailable: true))
-        XCTAssertTrue(MetalPathTracerCoordinator.shouldUseCPUBackend(.automatic, gpuFrameAvailable: false))
-        XCTAssertFalse(MetalPathTracerCoordinator.shouldUseCPUBackend(.compute, gpuFrameAvailable: true))
-        XCTAssertTrue(MetalPathTracerCoordinator.shouldUseCPUBackend(.compute, gpuFrameAvailable: false))
-        XCTAssertTrue(MetalPathTracerCoordinator.shouldUseCPUBackend(.cpu, gpuFrameAvailable: true))
-        XCTAssertTrue(MetalPathTracerCoordinator.shouldUseCPUBackend(.cpu, gpuFrameAvailable: false))
-        XCTAssertFalse(MetalPathTracerCoordinator.shouldUseCPUBackend(.hardware, gpuFrameAvailable: true))
-        XCTAssertTrue(MetalPathTracerCoordinator.shouldUseCPUBackend(.hardware, gpuFrameAvailable: false))
+    func testBackendPolicyKeepsComputeFallbackForEveryBackend() {
+        XCTAssertTrue(MetalPathTracerCoordinator.shouldUseComputeFallbackBackend(.automatic))
+        XCTAssertTrue(MetalPathTracerCoordinator.shouldUseComputeFallbackBackend(.compute))
+        XCTAssertTrue(MetalPathTracerCoordinator.shouldUseComputeFallbackBackend(.hardware))
     }
 
     func testMaximumDimensionIsForwardedAndClamped() throws {
@@ -65,8 +78,11 @@ final class MetalPathTracerCoordinatorTests: XCTestCase {
         ))
     }
 
-    func testSpatialUpscalerSkipsUnsafeMetalFXEncodeUntilMotionVectorsExist() {
-        XCTAssertFalse(MetalSpatialUpscaler.canEncodeCurrentPreviewSpatialUpscale)
+    func testSpatialUpscalerKillSwitchEnabled() {
+        // The kill switch is lifted: a spatial scaler has no motion-vector input, so the encode is
+        // gated only by `supportsDevice` + the `rgba16Float` color-format guards (validated on-device
+        // in MetalPathTracerPassTests). It must still only attempt when actually upscaling.
+        XCTAssertTrue(MetalSpatialUpscaler.canEncodeCurrentPreviewSpatialUpscale)
         XCTAssertTrue(MetalSpatialUpscaler.shouldAttempt(
             mode: .spatial,
             sourceWidth: 320,

@@ -1,0 +1,443 @@
+#ifndef ATOMIC_SURFACE_SHADER_H
+#define ATOMIC_SURFACE_SHADER_H
+
+#include "AtomicShaderMaterial.h"
+
+// =============================================================================
+// Surface shaders (procedural PBR) — fill an AtomicSurface, return atomic_shade_surface(...).
+//
+// A "surface shader" is a host ShaderMaterial whose fragment outputs material *channels* instead of a
+// final color; the engine then lights it exactly like a BasicMaterial. To run the engine's real forward
+// lighting inside the host metallib, this section mirrors the engine's full lighting ABI (structs,
+// constants and leaf BRDF/shadow/tone-map helpers from ShaderCommon.h / Shaders.metal / Shadows.metal),
+// then includes the shared lighting *composition* (AtomicForwardShading.h). The mirrored leaf helpers are
+// stable primitives; the composition (shade_surface) is single-source, so stock and procedural materials
+// never drift (guarded by an offscreen parity test).
+// =============================================================================
+
+constant float pi = 3.14159265359;
+constant uint debugViewAlbedo = 1;
+constant uint debugViewNormals = 2;
+constant uint debugViewUV = 3;
+constant uint debugViewLightingOnly = 4;
+constant uint debugViewShadows = 5;
+constant uint debugViewRoughness = 6;
+constant uint debugViewMetallic = 7;
+constant uint debugViewSpecular = 8;
+constant uint debugViewAmbientOcclusion = 9;
+constant uint toneMappingReinhard = 1;
+constant uint toneMappingACESApproximation = 2;
+constant uint maxForwardLights = 64;
+constant uint maxForwardLightsPerTile = 64;
+
+struct MaterialUniforms {
+    float4 color;
+    float4 flags; // x=hasDiffuse, y=hasSpecular, z=hasNormal, w=lightingEnabled
+    float4 extra; // x=isEmissive, y=usesVertexColor, z=hasRoughness, w=hasMetallic
+    float4 surface; // x=roughness, y=metallic, z=specularStrength, w=shininess
+    float4 emission; // rgb=linear emission color, w=strength
+    float4 clearcoat; // x=amount, y=roughness, zw=reserved
+    float4 sheen; // rgb=linear tint, w=amount
+    float4 anisotropy; // x=amount, y=rotation radians, z=sheen roughness, w=reserved
+    float4 subsurface; // rgb=linear scattering color, w=amount
+    float4 transmissionOptions; // x=ior, y=thickness, z=attenuation distance, w=reserved
+    float4 attenuation; // rgb=linear attenuation color, w=reserved
+    float4 textureOptions; // x=hasAmbientOcclusion, y=hasORM, z=hasDisplacement, w=transmission
+    float4 uvTransform; // xy=offset, zw=scale
+    float4 textureFactors; // x=roughness, y=metallic, z=aoStrength, w=displacementScale
+    float4 procedural; // x=grid enabled, y=spacing, z=major interval, w=reserved
+    float4 gridMinorColorAlpha;
+    float4 gridMajorColorAlpha;
+    float4 gridXAxisColorAlpha;
+    float4 gridZAxisColorAlpha;
+    float4 gridLineOptions; // x=minor px, y=major px, z=axis px, w=reserved
+    float4 gridFade; // x=start distance, y=end distance, zw=reserved
+    float4 backdropOptions; // x=enabled, y=projection, z=depth behavior, w=layer count
+    float4 backdropLayer0Transform; // xy=offset, zw=scale
+    float4 backdropLayer0ScrollOpacity; // xy=scroll velocity, z=opacity, w=has texture
+    float4 backdropLayer1Transform; // xy=offset, zw=scale
+    float4 backdropLayer1ScrollOpacity; // xy=scroll velocity, z=opacity, w=has texture
+    float4 emissionTextureOptions; // x=has emission texture, y=has lightmap, z=emission daylight suppression, w=reserved
+};
+
+struct FrameUniforms {
+    float4x4 viewProj;
+    float4 cameraPositionAndTime;
+    float4 ambientColorAndLightCount;
+    float4 rendererOptions; // x=debug view mode, y=exposure stops, z=tone mapping mode, w=shadowed light index
+    float4 environmentLighting; // rgb=linear diffuse irradiance approximation, w=intensity
+    float4 environmentSpecularLighting; // rgb=linear specular radiance approximation, w=intensity
+    float4x4 shadowCascadeViewProj[4]; // one light view-projection per cascade
+    float4 shadowCascadeSplits; // far view-depth of each cascade (x..w)
+    float4 shadowCascadeTexelSizes; // world size of one shadow texel per cascade (x..w)
+    float4 shadowOptions; // x=enabled, y=texel size, z=constant bias, w=slope bias
+    float4 shadowParameters; // x=strength, y=softness texels, z=cascade count, w=normal bias texels
+    float4 cameraForward; // xyz = camera forward (world), for view-depth cascade selection
+    float4 iblParameters; // x=diffuse IBL, y=specular IBL, z=max specular mip, w=intensity
+    float4x4 spotShadowViewProj[4]; // one perspective light view-projection per shadow-casting spot
+    float4 spotShadowParams; // x=texel size (1/mapSize), y=spot shadow count, z=world normal offset, w=reserved
+    float4 forwardTileOptions; // x=tile size px, y=tile columns, z=tile rows, w=max lights per tile
+    float4 fogColorAndDensity; // rgb=linear fog color, w=exponential density
+    float4 fogParams; // x=enabled (0/1), y=start distance, z=max opacity, w=reserved
+    float4 volumetricParams; // x=enabled, y=scattering, z=absorption, w=anisotropy
+    float4 volumetricAmbient; // rgb=ambient in-scatter, w=intensity
+    float4 volumetricOptions; // x=max distance, y=sample count, z=height falloff, w=height
+    float4 specularAAOptions; // x=enabled, y=strength, z=max roughness increase, w=reserved
+    float4 atmosphereEnabledRadii;   // x=enabled, y=bottom radius, z=top radius, w=intensity
+    float4 atmosphereRayleigh;       // rgb=Rayleigh scattering, w=Rayleigh scale height
+    float4 atmosphereMie;            // x=Mie scattering, y=Mie scale height, z=anisotropy g, w=Mie extinction
+    float4 atmospherePlanetCenter;   // xyz=planet center (world), w unused
+};
+
+// -- Leaf helpers: verbatim mirror of the engine forward pass (composition lives in AtomicForwardShading.h) --
+static float3x3 cotangent_frame(float3 N, float3 p, float2 uv) {
+    // get edge vectors of the pixel triangle
+    float3 dp1 = dfdx(p);
+    float3 dp2 = dfdy(p);
+    float2 duv1 = dfdx(uv);
+    float2 duv2 = dfdy(uv);
+    
+    // solve the linear system
+    float3 dp2perp = cross(dp2, N);
+    float3 dp1perp = cross(N, dp1);
+    float3 T = dp2perp * duv1.x + dp1perp * duv2.x;
+    float3 B = dp2perp * duv1.y + dp1perp * duv2.y;
+    
+    // construct a scale-invariant frame
+    float invmax = rsqrt(max(dot(T,T), dot(B,B)));
+    return float3x3(T * invmax, B * invmax, N);
+}
+
+static float3 perpendicular_direction(float3 direction) {
+    float3 reference = abs(direction.y) < 0.9 ? float3(0.0, 1.0, 0.0) : float3(1.0, 0.0, 0.0);
+    return normalize(cross(reference, direction));
+}
+
+static float3 aces_fitted_approximation(float3 color) {
+    // Narkowicz 2015 ACES approximation for viewport display, not a full ACES pipeline.
+    const float a = 2.51;
+    const float b = 0.03;
+    const float c = 2.43;
+    const float d = 0.59;
+    const float e = 0.14;
+    return saturate((color * (a * color + b)) / (color * (c * color + d) + e));
+}
+
+static float3 apply_view_transform(float3 linearColor, constant FrameUniforms& frame) {
+    uint toneMappingMode = (uint)round(frame.rendererOptions.z);
+    float exposureMultiplier = exp2(clamp(frame.rendererOptions.y, -10.0, 10.0));
+    float3 exposedColor = max(linearColor, float3(0.0)) * exposureMultiplier;
+
+    if (toneMappingMode == toneMappingReinhard) {
+        return exposedColor / (exposedColor + float3(1.0));
+    }
+
+    if (toneMappingMode == toneMappingACESApproximation) {
+        return aces_fitted_approximation(exposedColor);
+    }
+
+    return exposedColor;
+}
+
+static float distribution_ggx(float NdotH, float roughness) {
+    float alpha = max(roughness, 0.04);
+    float alpha2 = alpha * alpha;
+    float denom = (NdotH * NdotH) * (alpha2 - 1.0) + 1.0;
+    return alpha2 / max(pi * denom * denom, 0.0001);
+}
+
+static float geometry_schlick_ggx(float NdotV, float roughness) {
+    float r = roughness + 1.0;
+    float k = (r * r) / 8.0;
+    return NdotV / max(NdotV * (1.0 - k) + k, 0.0001);
+}
+
+static float geometry_smith(float NdotV, float NdotL, float roughness) {
+    return geometry_schlick_ggx(NdotV, roughness) * geometry_schlick_ggx(NdotL, roughness);
+}
+
+static float3 fresnel_schlick(float cosTheta, float3 F0) {
+    float clamped = saturate(1.0 - cosTheta);
+    return F0 + (1.0 - F0) * pow(clamped, 5.0);
+}
+
+constant float2 shadowPoissonDisk[16] = {
+    float2(-0.942016, -0.399062), float2( 0.945586, -0.768907),
+    float2(-0.094184, -0.929389), float2( 0.344959,  0.293878),
+    float2(-0.915886,  0.457714), float2(-0.815442, -0.879125),
+    float2(-0.382775,  0.276768), float2( 0.974844,  0.756484),
+    float2( 0.443233, -0.975116), float2( 0.537430, -0.473734),
+    float2(-0.264969, -0.418930), float2( 0.791975,  0.190902),
+    float2(-0.241888,  0.997065), float2(-0.814100,  0.914376),
+    float2( 0.199841,  0.786414), float2( 0.143832, -0.141008)
+};
+
+static float shadow_rotation_noise(float2 p) {
+    return fract(52.9829189 * fract(dot(p, float2(0.06711056, 0.00583715))));
+}
+
+static float sample_shadow_cascade(int cascade,
+                            float3 worldPos,
+                            float3 surfaceNormal,
+                            depth2d_array<float> shadowTexture,
+                            sampler shadowSampler,
+                            constant FrameUniforms& frame,
+                            float slopeFactor) {
+    float worldPerTexel = max(frame.shadowCascadeTexelSizes[cascade], 1e-6);
+    float referencePerTexel = max(frame.shadowCascadeTexelSizes[0], 1e-6);
+
+    float3 biasedPos = worldPos + surfaceNormal * (frame.shadowParameters.w * worldPerTexel);
+    float4 shadowPosition = frame.shadowCascadeViewProj[cascade] * float4(biasedPos, 1.0);
+    float3 projected = shadowPosition.xyz / max(shadowPosition.w, 0.00001);
+    if (projected.x < -1.0 || projected.x > 1.0 ||
+        projected.y < -1.0 || projected.y > 1.0 ||
+        projected.z < 0.0 || projected.z > 1.0) {
+        return 1.0;
+    }
+
+    float2 uv = projected.xy * 0.5 + 0.5;
+    uv.y = 1.0 - uv.y;
+
+    float texelSize = max(frame.shadowOptions.y, 0.000001);
+    float depthBias = frame.shadowOptions.z + frame.shadowOptions.w * slopeFactor;
+    float compareDepth = projected.z - depthBias;
+
+    // Soft PCF: a Poisson disk whose radius is `softness` texels, rotated per pixel so the penumbra
+    // dithers smoothly. Scale by referencePerTexel/worldPerTexel so the soft falloff stays ~constant
+    // in world space across cascades; the ~1-texel floor keeps even a hard shadow anti-aliased.
+    float softnessTexels = max(frame.shadowParameters.y, 0.0) * (referencePerTexel / worldPerTexel);
+    float radius = max(softnessTexels, 1.0) * texelSize;
+    float angle = shadow_rotation_noise(uv / texelSize) * 6.2831853;
+    float cosA = cos(angle);
+    float sinA = sin(angle);
+    float2x2 rotation = float2x2(cosA, -sinA, sinA, cosA);
+
+    float visibility = 0.0;
+    for (int i = 0; i < 16; ++i) {
+        float2 offset = (rotation * shadowPoissonDisk[i]) * radius;
+        visibility += shadowTexture.sample_compare(shadowSampler, uv + offset, uint(cascade), compareDepth);
+    }
+    return visibility / 16.0;
+}
+
+static float sample_directional_shadow(float3 worldPos,
+                                depth2d_array<float> shadowTexture,
+                                sampler shadowSampler,
+                                constant FrameUniforms& frame,
+                                float3 surfaceNormal,
+                                float3 lightDir) {
+    if (frame.shadowOptions.x <= 0.5) {
+        return 1.0;
+    }
+
+    float3 N = normalize(surfaceNormal);
+    float NdotL = dot(N, normalize(lightDir));
+    if (NdotL <= 0.0) {
+        return 1.0;
+    }
+    NdotL = saturate(NdotL);
+    float slopeFactor = min(sqrt(max(1.0 - NdotL * NdotL, 0.0)) / max(NdotL, 0.1), 4.0);
+
+    // Pick a cascade by the fragment's view-space depth (distance along the camera forward axis).
+    float viewDepth = dot(worldPos - frame.cameraPositionAndTime.xyz, frame.cameraForward.xyz);
+    int cascadeCount = max(int(frame.shadowParameters.z), 1);
+    int cascade = cascadeCount - 1;
+    for (int c = 0; c < cascadeCount; ++c) {
+        if (viewDepth <= frame.shadowCascadeSplits[c]) { cascade = c; break; }
+    }
+
+    float nearSplit = (cascade == 0) ? 0.0 : frame.shadowCascadeSplits[cascade - 1];
+    float farSplit = frame.shadowCascadeSplits[cascade];
+
+    float visibility = sample_shadow_cascade(cascade, worldPos, N, shadowTexture, shadowSampler,
+                                             frame, slopeFactor);
+
+    // Cross-fade into the next cascade over the last fraction of this cascade's depth range, so
+    // the change in resolution/penumbra is a gradient instead of a hard seam.
+    if (cascade + 1 < cascadeCount) {
+        float band = 0.2 * max(farSplit - nearSplit, 0.0001);
+        float bandStart = farSplit - band;
+        if (viewDepth > bandStart) {
+            float t = saturate((viewDepth - bandStart) / band);
+            float nextVisibility = sample_shadow_cascade(cascade + 1, worldPos, N, shadowTexture,
+                                                         shadowSampler, frame, slopeFactor);
+            visibility = mix(visibility, nextVisibility, t);
+        }
+    }
+
+    return mix(1.0 - saturate(frame.shadowParameters.x), 1.0, visibility);
+}
+
+static float sample_spot_shadow(float3 worldPos,
+                         float3 surfaceNormal,
+                         float3 lightDir,
+                         depth2d_array<float> spotShadowTexture,
+                         sampler shadowSampler,
+                         constant FrameUniforms& frame,
+                         uint slice) {
+    float3 N = normalize(surfaceNormal);
+    float NdotL = dot(N, normalize(lightDir));
+    if (NdotL <= 0.0) {
+        return 1.0;
+    }
+    NdotL = saturate(NdotL);
+    float slopeFactor = min(sqrt(max(1.0 - NdotL * NdotL, 0.0)) / max(NdotL, 0.1), 4.0);
+
+    // Normal-offset bias (world units) to suppress acne, then project into the spot's clip space.
+    float3 biasedPos = worldPos + N * frame.spotShadowParams.z;
+    float4 shadowPosition = frame.spotShadowViewProj[slice] * float4(biasedPos, 1.0);
+    if (shadowPosition.w <= 0.0) {
+        return 1.0;
+    }
+    float3 projected = shadowPosition.xyz / shadowPosition.w;
+    if (projected.x < -1.0 || projected.x > 1.0 ||
+        projected.y < -1.0 || projected.y > 1.0 ||
+        projected.z < 0.0 || projected.z > 1.0) {
+        return 1.0;
+    }
+
+    float2 uv = projected.xy * 0.5 + 0.5;
+    uv.y = 1.0 - uv.y;
+
+    float texelSize = max(frame.spotShadowParams.x, 0.000001);
+    float depthBias = frame.shadowOptions.z + frame.shadowOptions.w * slopeFactor;
+    float compareDepth = projected.z - depthBias;
+
+    // Same rotated Poisson-disk PCF as the directional cascade, sharing the softness texel control.
+    float softnessTexels = max(frame.shadowParameters.y, 0.0);
+    float radius = max(softnessTexels, 1.0) * texelSize;
+    float angle = shadow_rotation_noise(uv / texelSize) * 6.2831853;
+    float cosA = cos(angle);
+    float sinA = sin(angle);
+    float2x2 rotation = float2x2(cosA, -sinA, sinA, cosA);
+
+    float visibility = 0.0;
+    for (int i = 0; i < 16; ++i) {
+        float2 offset = (rotation * shadowPoissonDisk[i]) * radius;
+        visibility += spotShadowTexture.sample_compare(shadowSampler, uv + offset, slice, compareDepth);
+    }
+    visibility /= 16.0;
+
+    return mix(1.0 - saturate(frame.shadowParameters.x), 1.0, visibility);
+}
+
+constant float pointShadowFaceSize = 1024.0;
+
+static float sample_point_shadow(float3 worldPos,
+                          float3 lightPosition,
+                          float range,
+                          uint slice,
+                          float softness,
+                          texturecube_array<float> pointShadowTexture,
+                          sampler pointShadowSampler) {
+    float3 toFragment = worldPos - lightPosition;
+    float currentDistance = length(toFragment) / max(range, 0.0001);
+    float3 direction = normalize(toFragment);
+    const float bias = 0.02;     // normalized; tuned against acne vs peter-panning
+    // Penumbra of `softness` cube-texels expressed as an angular offset (90° per face); the ~1
+    // texel floor keeps softness 0 a crisp edge, matching the directional shadow.
+    float diskRadius = max(softness, 1.0) * (pi * 0.5 / pointShadowFaceSize);
+
+    // Soft PCF: average the depth comparison over a small disk of directions perpendicular to the
+    // fragment->light direction, rotated per pixel, so the cube-resolution edge dithers into a
+    // penumbra instead of showing raw stair-steps (the single-tap version looked jagged).
+    float3 up = abs(direction.y) < 0.999 ? float3(0.0, 1.0, 0.0) : float3(1.0, 0.0, 0.0);
+    float3 tangent = normalize(cross(up, direction));
+    float3 bitangent = cross(direction, tangent);
+    float angle = shadow_rotation_noise(direction.xy * 37.0 + direction.z) * 6.2831853;
+    float2x2 rotation = float2x2(cos(angle), -sin(angle), sin(angle), cos(angle));
+
+    float visibility = 0.0;
+    for (int i = 0; i < 16; ++i) {
+        float2 offset = (rotation * shadowPoissonDisk[i]) * diskRadius;
+        float3 sampleDirection = normalize(direction + tangent * offset.x + bitangent * offset.y);
+        float storedDistance = pointShadowTexture.sample(pointShadowSampler, sampleDirection, slice).r;
+        visibility += (currentDistance - bias > storedDistance) ? 0.0 : 1.0;
+    }
+    return visibility / 16.0;
+}
+
+#include "AtomicForwardShading.h"
+
+// --- Public procedural surface descriptor + engine lighting entry point ---
+
+/// A host-authored PBR surface. Fill these channels procedurally in your `ShaderMaterial` fragment and
+/// return `atomic_shade_surface(...)` so Atomic lights the surface exactly like a `BasicMaterial` with the
+/// same channels (sun, clustered lights, directional/point/spot shadows, IBL, fog/atmosphere, tone mapping).
+/// Append-only across releases — pin this header to the engine version you build against.
+struct AtomicSurface {
+    float3 baseColor;         // linear albedo
+    float opacity;            // 0..1 straight alpha
+    float3 normal;            // world-space shading normal (need not be pre-normalized)
+    float roughness;          // 0..1 (clamped to >= 0.04 for stable speculars)
+    float metallic;           // 0..1
+    float specular;           // dielectric specular strength; 1.0 matches the BasicMaterial default
+    float clearcoat;          // 0..1 clearcoat layer amount
+    float clearcoatRoughness; // 0..1
+    float ambientOcclusion;   // 0..1 (1 = no occlusion)
+    float3 emission;          // linear additive emission (pre-exposure)
+};
+
+/// Applies Atomic's standard forward PBR lighting to a host-authored `AtomicSurface` and returns the final
+/// shaded color — the surface-output evolution of a final-color `ShaderMaterial`. Declare the lighting set
+/// the engine binds for a surface-shader draw and forward it here (slots documented on `shade_surface`):
+///   buffer(0) MaterialUniforms  buffer(1) FrameUniforms  buffer(2) SceneLight[]  buffer(3)/(4) light tiles
+///   texture(1) specular  texture(3) directional-shadow  texture(8) irradiance  texture(9) prefiltered
+///   texture(10) BRDF LUT  texture(11) point-shadow cube  texture(12) spot-shadow  texture(16) refraction
+///   texture(22) atmosphere-transmittance LUT  sampler(0) texture  sampler(1) shadow
+/// (Your custom ShaderMaterial params stay at buffer(5) and custom textures at 18..21.)
+static inline float4 atomic_shade_surface(thread const AtomicSurface& surface,
+                                          ShaderMaterialVertex in,
+                                          texture2d<float> specularTexture,
+                                          depth2d_array<float> shadowTexture,
+                                          texturecube<float> irradianceTexture,
+                                          texturecube<float> prefilteredTexture,
+                                          texture2d<float> brdfLUT,
+                                          texturecube_array<float> pointShadowTexture,
+                                          depth2d_array<float> spotShadowTexture,
+                                          texture2d<float> refractiveSceneTexture,
+                                          texture2d<float> atmosphereTransmittanceLUT,
+                                          sampler textureSampler,
+                                          sampler shadowSampler,
+                                          constant MaterialUniforms& material,
+                                          constant FrameUniforms& frame,
+                                          constant SceneLight* lights,
+                                          constant uint4* lightTileHeaders,
+                                          constant uint* lightTileIndices) {
+    ForwardSurface s;
+    s.baseColor = float4(max(surface.baseColor, float3(0.0)), saturate(surface.opacity));
+    s.N = normalize(surface.normal);
+    s.viewDir = normalize(frame.cameraPositionAndTime.xyz - in.worldPos);
+    s.NdotV = max(dot(s.N, s.viewDir), 0.0001);
+    s.roughness = clamp(surface.roughness, 0.04, 1.0);
+    s.metallic = saturate(surface.metallic);
+    s.specularStrength = max(surface.specular, 0.0);
+    s.specularRoughness = specular_antialias_roughness(s.roughness, s.N, frame);
+    s.clearcoatSpecularRoughness = specular_antialias_roughness(clamp(surface.clearcoatRoughness, 0.04, 1.0), s.N, frame);
+    s.ambientOcclusion = saturate(surface.ambientOcclusion);
+    s.explicitEmission = max(surface.emission, float3(0.0));
+    s.clearcoatAmount = saturate(surface.clearcoat);
+    s.sheenAmount = 0.0;
+    s.sheenTint = float3(0.0);
+    s.sheenRoughness = 0.5;
+    s.anisotropyAmount = 0.0;
+    s.anisotropyRotation = 0.0;
+    s.transmission = 0.0;
+    s.transmissionTint = float3(1.0);
+    s.ior = 1.5;
+    s.thickness = 0.0;
+    s.subsurfaceColor = float3(0.0);
+    s.subsurfaceAmount = 0.0;
+    s.materialUV = in.uv;
+    s.debugViewMode = (uint)round(frame.rendererOptions.x);
+    s.isEmissive = false;
+    s.lightingEnabled = true;
+    s.hasSpecular = false;
+    return shade_surface(s, in.worldPos, in.position,
+                         specularTexture, shadowTexture, irradianceTexture, prefilteredTexture,
+                         brdfLUT, pointShadowTexture, spotShadowTexture, refractiveSceneTexture,
+                         atmosphereTransmittanceLUT, textureSampler, shadowSampler,
+                         material, frame, lights, lightTileHeaders, lightTileIndices);
+}
+
+#endif // ATOMIC_SURFACE_SHADER_H

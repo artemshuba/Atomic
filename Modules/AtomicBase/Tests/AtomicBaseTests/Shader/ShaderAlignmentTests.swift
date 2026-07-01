@@ -10,6 +10,22 @@ import simd
 @testable import AtomicBase
 
 final class ShaderAlignmentTests: XCTestCase {
+    /// Forward shading now spans two files: `Shaders.metal` (channel gather + fragment entry points) and
+    /// `AtomicForwardShading.h` (the shared `shade_surface` lighting composition, reused verbatim by host
+    /// surface shaders). Source-inspection tests read both so assertions resolve wherever the code lives.
+    private func forwardShadingSource(includeCommon: Bool = false) throws -> String {
+        let metalDirectory = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .appendingPathComponent("../../../Sources/Metal")
+            .standardizedFileURL
+        var source = try String(contentsOf: metalDirectory.appendingPathComponent("Shaders.metal"), encoding: .utf8)
+        source += "\n" + (try String(contentsOf: metalDirectory.appendingPathComponent("AtomicForwardShading.h"), encoding: .utf8))
+        if includeCommon {
+            source += "\n" + (try String(contentsOf: metalDirectory.appendingPathComponent("ShaderCommon.h"), encoding: .utf8))
+        }
+        return source
+    }
+
     func testMaterialUniformsAlignment() {
         XCTAssertEqual(MemoryLayout<MaterialUniforms>.size, 432)
         XCTAssertEqual(MemoryLayout<MaterialUniforms>.stride, 432)
@@ -42,6 +58,21 @@ final class ShaderAlignmentTests: XCTestCase {
         XCTAssertEqual(MemoryLayout<MaterialUniforms>.offset(of: \.backdropLayer1Transform), 384)
         XCTAssertEqual(MemoryLayout<MaterialUniforms>.offset(of: \.backdropLayer1ScrollOpacity), 400)
         XCTAssertEqual(MemoryLayout<MaterialUniforms>.offset(of: \.emissionTextureOptions), 416)
+    }
+
+    func testShaderMaterialParametersAlignment() {
+        XCTAssertEqual(MemoryLayout<ShaderMaterialParameters>.size, 128)
+        XCTAssertEqual(MemoryLayout<ShaderMaterialParameters>.stride, 128)
+        XCTAssertEqual(MemoryLayout<ShaderMaterialParameters>.alignment, 16)
+
+        XCTAssertEqual(MemoryLayout<ShaderMaterialParameters>.offset(of: \.vector0), 0)
+        XCTAssertEqual(MemoryLayout<ShaderMaterialParameters>.offset(of: \.vector1), 16)
+        XCTAssertEqual(MemoryLayout<ShaderMaterialParameters>.offset(of: \.vector2), 32)
+        XCTAssertEqual(MemoryLayout<ShaderMaterialParameters>.offset(of: \.vector3), 48)
+        XCTAssertEqual(MemoryLayout<ShaderMaterialParameters>.offset(of: \.vector4), 64)
+        XCTAssertEqual(MemoryLayout<ShaderMaterialParameters>.offset(of: \.vector5), 80)
+        XCTAssertEqual(MemoryLayout<ShaderMaterialParameters>.offset(of: \.vector6), 96)
+        XCTAssertEqual(MemoryLayout<ShaderMaterialParameters>.offset(of: \.vector7), 112)
     }
 
     func testMaterialUniformsSurfaceEncoding() {
@@ -168,11 +199,10 @@ final class ShaderAlignmentTests: XCTestCase {
     }
 
     func testForwardShaderConsumesMaterialV2Uniforms() throws {
-        let sourceURL = URL(fileURLWithPath: #filePath)
-            .deletingLastPathComponent()
-            .appendingPathComponent("../../../Sources/Metal/Shaders.metal")
-            .standardizedFileURL
-        let source = try String(contentsOf: sourceURL, encoding: .utf8)
+        // The `MaterialUniforms` struct lives in the shared ShaderCommon.h header; the shading code that
+        // consumes it lives in Shaders.metal + AtomicForwardShading.h. Check all so the field-layout and the
+        // shading assertions each resolve against the file that actually declares them.
+        let source = try forwardShadingSource(includeCommon: true)
 
         XCTAssertTrue(source.contains("float4 subsurface"))
         XCTAssertTrue(source.contains("subsurfaceAmount"))
@@ -188,11 +218,7 @@ final class ShaderAlignmentTests: XCTestCase {
     }
 
     func testForwardShaderUsesTiledLightListsInsteadOfLegacyEightLightLoop() throws {
-        let sourceURL = URL(fileURLWithPath: #filePath)
-            .deletingLastPathComponent()
-            .appendingPathComponent("../../../Sources/Metal/Shaders.metal")
-            .standardizedFileURL
-        let source = try String(contentsOf: sourceURL, encoding: .utf8)
+        let source = try forwardShadingSource()
 
         XCTAssertTrue(source.contains("maxForwardLights = 64"))
         XCTAssertTrue(source.contains("lightTileHeaders"))
@@ -206,17 +232,31 @@ final class ShaderAlignmentTests: XCTestCase {
     }
 
     func testForwardShaderSamplesOpaqueSceneForRasterRefraction() throws {
-        let sourceURL = URL(fileURLWithPath: #filePath)
-            .deletingLastPathComponent()
-            .appendingPathComponent("../../../Sources/Metal/Shaders.metal")
-            .standardizedFileURL
-        let source = try String(contentsOf: sourceURL, encoding: .utf8)
+        let source = try forwardShadingSource()
 
         XCTAssertTrue(source.contains("texture2d<float> refractiveSceneTexture [[texture(16)]]"))
         XCTAssertTrue(source.contains("sample_refracted_scene_color"))
         XCTAssertTrue(source.contains("frame.viewProj * float4(worldPosition + normal * distortionScale, 1.0)"))
         XCTAssertTrue(source.contains("refractiveSceneTexture.get_width() > 1"))
         XCTAssertTrue(source.contains("outputColor = mix(outputColor, refractedColor, refractionWeight)"))
+    }
+
+    func testForwardShaderExposesShaderMaterialABI() throws {
+        let shaderURL = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .appendingPathComponent("../../../Sources/Metal/Shaders.metal")
+            .standardizedFileURL
+        let headerURL = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .appendingPathComponent("../../../Sources/Metal/ShaderCommon.h")
+            .standardizedFileURL
+        let shaderSource = try String(contentsOf: shaderURL, encoding: .utf8)
+        let headerSource = try String(contentsOf: headerURL, encoding: .utf8)
+
+        XCTAssertTrue(headerSource.contains("struct ShaderMaterialParameters"))
+        XCTAssertTrue(shaderSource.contains("constant ShaderMaterialParameters& params [[buffer(5)]]"))
+        XCTAssertTrue(shaderSource.contains("texture2d<float> texture0 [[texture(18)]]"))
+        XCTAssertTrue(shaderSource.contains("f_atomic_test_shader_material"))
     }
 
     func testRasterRefractionCopiesOpaqueSceneBeforeTransparentPass() throws {
@@ -280,9 +320,9 @@ final class ShaderAlignmentTests: XCTestCase {
             .standardizedFileURL
         let rendererSource = try String(contentsOf: rendererSourceURL, encoding: .utf8)
 
-        XCTAssertTrue(rendererSource.contains("weightedOITTargets(to: drawableSize)"))
+        XCTAssertTrue(rendererSource.contains("graphOITTargets = MetalRasterPostProcessPass.WeightedOITTargets("))
         XCTAssertTrue(rendererSource.contains("makeWeightedOITRenderPassDescriptor"))
-        XCTAssertTrue(rendererSource.contains("weightedOITTargets: usesWeightedOIT ? weightedOITTargets : nil"))
+        XCTAssertTrue(rendererSource.contains("weightedOITTargets: usesWeightedOIT ? graphOITTargets : nil"))
     }
 
     func testRasterPostProcessUsesConservativeBloomBeforeEditorOverlays() throws {
@@ -293,7 +333,8 @@ final class ShaderAlignmentTests: XCTestCase {
         let metalSource = try String(contentsOf: metalSourceURL, encoding: .utf8)
 
         XCTAssertTrue(metalSource.contains("f_raster_bloom_composite"))
-        XCTAssertTrue(metalSource.contains("smoothstep(0.78, 1.0, luminance)"))
+        XCTAssertTrue(metalSource.contains("smoothstep(threshold, threshold + softKnee, luminance)"))
+        XCTAssertTrue(metalSource.contains("post.bloomParams.z"))
         XCTAssertTrue(metalSource.contains("min(centerColor * ao + bloom, float3(1.0))"))
 
         let rendererSourceURL = URL(fileURLWithPath: #filePath)
@@ -310,39 +351,27 @@ final class ShaderAlignmentTests: XCTestCase {
     }
 
     func testForwardShaderAppliesAtmosphericFogBeforeToneMapping() throws {
-        let sourceURL = URL(fileURLWithPath: #filePath)
-            .deletingLastPathComponent()
-            .appendingPathComponent("../../../Sources/Metal/Shaders.metal")
-            .standardizedFileURL
-        let source = try String(contentsOf: sourceURL, encoding: .utf8)
+        let source = try forwardShadingSource()
 
         XCTAssertTrue(source.contains("float3 apply_fog("))
         XCTAssertTrue(source.contains("frame.fogParams"))
         XCTAssertTrue(source.contains("frame.fogColorAndDensity"))
         // Fog wraps the shaded radiance, and the tone-map transform runs on the fogged result.
-        XCTAssertTrue(source.contains("shaded = apply_fog(shaded, in.worldPos, frame)"))
+        XCTAssertTrue(source.contains("shaded = apply_fog(shaded, worldPos, frame)"))
         XCTAssertTrue(source.contains("apply_view_transform(shaded, frame)"))
     }
 
     func testForwardShaderAppliesVolumetricsBeforeAtmosphericFog() throws {
-        let sourceURL = URL(fileURLWithPath: #filePath)
-            .deletingLastPathComponent()
-            .appendingPathComponent("../../../Sources/Metal/Shaders.metal")
-            .standardizedFileURL
-        let source = try String(contentsOf: sourceURL, encoding: .utf8)
+        let source = try forwardShadingSource()
 
         XCTAssertTrue(source.contains("static float3 apply_volumetric_medium("))
         XCTAssertTrue(source.contains("frame.volumetricParams"))
         XCTAssertTrue(source.contains("light.volumetricData.x"))
-        XCTAssertTrue(source.contains("shaded = apply_fog(shaded, in.worldPos, frame)"))
+        XCTAssertTrue(source.contains("shaded = apply_fog(shaded, worldPos, frame)"))
     }
 
     func testForwardShaderAppliesSpecularAntialiasingToBaseAndClearcoatLobes() throws {
-        let sourceURL = URL(fileURLWithPath: #filePath)
-            .deletingLastPathComponent()
-            .appendingPathComponent("../../../Sources/Metal/Shaders.metal")
-            .standardizedFileURL
-        let source = try String(contentsOf: sourceURL, encoding: .utf8)
+        let source = try forwardShadingSource()
 
         XCTAssertTrue(source.contains("static float specular_antialias_roughness("))
         XCTAssertTrue(source.contains("frame.specularAAOptions"))
@@ -406,8 +435,8 @@ final class ShaderAlignmentTests: XCTestCase {
     }
 
     func testRasterFrameUniformsAlignment() {
-        XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.size, 880)
-        XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.stride, 880)
+        XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.size, 944)
+        XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.stride, 944)
         XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.alignment, 16)
 
         XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.offset(of: \.viewProj), 0)
@@ -438,18 +467,87 @@ final class ShaderAlignmentTests: XCTestCase {
         XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.offset(of: \.volumetricAmbient), 832)
         XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.offset(of: \.volumetricOptions), 848)
         XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.offset(of: \.specularAAOptions), 864)
+        XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.offset(of: \.atmosphereEnabledRadii), 880)
+        XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.offset(of: \.atmosphereRayleigh), 896)
+        XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.offset(of: \.atmosphereMie), 912)
+        XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.offset(of: \.atmospherePlanetCenter), 928)
 
         // The mirror must stay byte-identical to the real GPU struct for this test to mean anything.
         XCTAssertEqual(MemoryLayout<GPUFrameUniforms>.stride, MemoryLayout<RasterFrameUniformsLayout>.stride)
     }
 
+    func testSkyUniformsAlignmentAndProceduralLayerShader() throws {
+        XCTAssertEqual(MemoryLayout<GPUSkyUniforms>.size, 368)
+        XCTAssertEqual(MemoryLayout<GPUSkyUniforms>.stride, 368)
+        XCTAssertEqual(MemoryLayout<GPUSkyUniforms>.alignment, 16)
+        XCTAssertEqual(MemoryLayout<GPUSkyUniforms>.offset(of: \.inverseViewProj), 0)
+        XCTAssertEqual(MemoryLayout<GPUSkyUniforms>.offset(of: \.cameraPosition), 64)
+        XCTAssertEqual(MemoryLayout<GPUSkyUniforms>.offset(of: \.zenithColor), 80)
+        XCTAssertEqual(MemoryLayout<GPUSkyUniforms>.offset(of: \.horizonColor), 96)
+        XCTAssertEqual(MemoryLayout<GPUSkyUniforms>.offset(of: \.groundColor), 112)
+        XCTAssertEqual(MemoryLayout<GPUSkyUniforms>.offset(of: \.sunDirection), 128)
+        XCTAssertEqual(MemoryLayout<GPUSkyUniforms>.offset(of: \.sunColor), 144)
+        XCTAssertEqual(MemoryLayout<GPUSkyUniforms>.offset(of: \.environment), 160)
+        XCTAssertEqual(MemoryLayout<GPUSkyUniforms>.offset(of: \.stars), 176)
+        XCTAssertEqual(MemoryLayout<GPUSkyUniforms>.offset(of: \.starColorSeed), 192)
+        XCTAssertEqual(MemoryLayout<GPUSkyUniforms>.offset(of: \.noiseLayer0), 208)
+        XCTAssertEqual(MemoryLayout<GPUSkyUniforms>.offset(of: \.noiseLayer0ColorMode), 224)
+        XCTAssertEqual(MemoryLayout<GPUSkyUniforms>.offset(of: \.noiseLayer0MotionSeedSoftness), 240)
+        XCTAssertEqual(MemoryLayout<GPUSkyUniforms>.offset(of: \.noiseLayer1), 256)
+        XCTAssertEqual(MemoryLayout<GPUSkyUniforms>.offset(of: \.noiseLayer1ColorMode), 272)
+        XCTAssertEqual(MemoryLayout<GPUSkyUniforms>.offset(of: \.noiseLayer1MotionSeedSoftness), 288)
+        XCTAssertEqual(MemoryLayout<GPUSkyUniforms>.offset(of: \.atmosphereEnabledRadii), 304)
+        XCTAssertEqual(MemoryLayout<GPUSkyUniforms>.offset(of: \.atmosphereRayleigh), 320)
+        XCTAssertEqual(MemoryLayout<GPUSkyUniforms>.offset(of: \.atmosphereMie), 336)
+        XCTAssertEqual(MemoryLayout<GPUSkyUniforms>.offset(of: \.atmospherePlanetCenter), 352)
+
+        let sourceURL = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .appendingPathComponent("../../../Sources/Metal/Sky.metal")
+            .standardizedFileURL
+        let source = try String(contentsOf: sourceURL, encoding: .utf8)
+        XCTAssertTrue(source.contains("float3 procedural_sky_stars"))
+        XCTAssertTrue(source.contains("sky_hash21(cell, seed)"))
+        XCTAssertTrue(source.contains("float3 procedural_sky_noise_layer"))
+        XCTAssertTrue(source.contains("sky_fbm(animatedUV * max(params.y, 0.1)"))
+        XCTAssertTrue(source.contains("color += procedural_sky_stars(skyUV, sky)"))
+    }
+
     func testRasterPostUniformsAlignment() {
-        XCTAssertEqual(MemoryLayout<GPURasterPostUniforms>.size, 48)
-        XCTAssertEqual(MemoryLayout<GPURasterPostUniforms>.stride, 48)
+        XCTAssertEqual(MemoryLayout<GPURasterPostUniforms>.size, 80)
+        XCTAssertEqual(MemoryLayout<GPURasterPostUniforms>.stride, 80)
         XCTAssertEqual(MemoryLayout<GPURasterPostUniforms>.alignment, 16)
         XCTAssertEqual(MemoryLayout<GPURasterPostUniforms>.offset(of: \.tintAndSaturation), 0)
         XCTAssertEqual(MemoryLayout<GPURasterPostUniforms>.offset(of: \.gradeParams), 16)
         XCTAssertEqual(MemoryLayout<GPURasterPostUniforms>.offset(of: \.aoParams), 32)
+        XCTAssertEqual(MemoryLayout<GPURasterPostUniforms>.offset(of: \.bloomParams), 48)
+        XCTAssertEqual(MemoryLayout<GPURasterPostUniforms>.offset(of: \.bloomOptions), 64)
+    }
+
+    func testViewportBillboardShaderLayouts() throws {
+        XCTAssertEqual(MemoryLayout<GPUViewportBillboardTemplateVertex>.size, 8)
+        XCTAssertEqual(MemoryLayout<GPUViewportBillboardTemplateVertex>.stride, 8)
+        XCTAssertEqual(MemoryLayout<GPUViewportBillboardTemplateVertex>.alignment, 8)
+
+        XCTAssertEqual(MemoryLayout<GPUViewportBillboardInstance>.size, 48)
+        XCTAssertEqual(MemoryLayout<GPUViewportBillboardInstance>.stride, 48)
+        XCTAssertEqual(MemoryLayout<GPUViewportBillboardInstance>.alignment, 16)
+        XCTAssertEqual(MemoryLayout<GPUViewportBillboardInstance>.offset(of: \.worldPositionAndSize), 0)
+        XCTAssertEqual(MemoryLayout<GPUViewportBillboardInstance>.offset(of: \.colorAndAlpha), 16)
+        XCTAssertEqual(MemoryLayout<GPUViewportBillboardInstance>.offset(of: \.options), 32)
+
+        XCTAssertEqual(MemoryLayout<GPUViewportBillboardUniforms>.size, 16)
+        XCTAssertEqual(MemoryLayout<GPUViewportBillboardUniforms>.stride, 16)
+        XCTAssertEqual(MemoryLayout<GPUViewportBillboardUniforms>.alignment, 16)
+
+        let sourceURL = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .appendingPathComponent("../../../Sources/Metal/EditorOverlays.metal")
+            .standardizedFileURL
+        let source = try String(contentsOf: sourceURL, encoding: .utf8)
+        XCTAssertTrue(source.contains("struct ViewportBillboardInstance"))
+        XCTAssertTrue(source.contains("clip.xy += ndcOffset * clip.w"))
+        XCTAssertTrue(source.contains("fragment float4 f_viewport_billboard"))
     }
 
     func testRasterDrawUniformsAlignment() {
@@ -490,9 +588,10 @@ final class ShaderAlignmentTests: XCTestCase {
         XCTAssertEqual(MemoryLayout<GPUPathTracerBVHNode>.offset(of: \.boundsMax), 16)
         XCTAssertEqual(MemoryLayout<GPUPathTracerBVHNode>.offset(of: \.data), 32)
 
-        XCTAssertEqual(MemoryLayout<GPUPathTracerUniforms>.size, 320)
-        XCTAssertEqual(MemoryLayout<GPUPathTracerUniforms>.stride, 320)
+        XCTAssertEqual(MemoryLayout<GPUPathTracerUniforms>.size, 384)
+        XCTAssertEqual(MemoryLayout<GPUPathTracerUniforms>.stride, 384)
         XCTAssertEqual(MemoryLayout<GPUPathTracerUniforms>.alignment, 16)
+        XCTAssertEqual(MemoryLayout<GPUPathTracerUniforms>.offset(of: \.previousViewProjection), 320)
         XCTAssertEqual(MemoryLayout<GPUPathTracerUniforms>.offset(of: \.cameraPosition), 0)
         XCTAssertEqual(MemoryLayout<GPUPathTracerUniforms>.offset(of: \.cameraForward), 16)
         XCTAssertEqual(MemoryLayout<GPUPathTracerUniforms>.offset(of: \.cameraRight), 32)
@@ -550,6 +649,10 @@ private struct RasterFrameUniformsLayout {
     var volumetricAmbient: SIMD4<Float>
     var volumetricOptions: SIMD4<Float>
     var specularAAOptions: SIMD4<Float>
+    var atmosphereEnabledRadii: SIMD4<Float>
+    var atmosphereRayleigh: SIMD4<Float>
+    var atmosphereMie: SIMD4<Float>
+    var atmospherePlanetCenter: SIMD4<Float>
 }
 
 private struct RasterDrawUniformsLayout {

@@ -47,8 +47,10 @@ public extension Scene {
         return node
     }
 
-    /// Adds a renderable node with a ``MeshComponent``. See ``MeshComponent/castsShadows`` for the
-    /// shadow-caster opt-out and ``MeshRenderLayer`` for draw ordering.
+    /// Adds a renderable node with a ``MeshComponent``. See ``MeshComponent/castsShadows`` and
+    /// ``MeshComponent/contributesToPathTracing`` for world-system participation and
+    /// ``MeshRenderLayer`` for draw ordering. Foreground meshes default out of picking, shadows, and
+    /// path-tracing geometry unless those flags are explicitly supplied.
     @discardableResult
     func addMesh(
         name: String,
@@ -57,9 +59,10 @@ public extension Scene {
         position: Vector3 = .zero,
         rotation: Vector3 = .zero,
         scale: Vector3 = Vector3(1, 1, 1),
-        isSelectable: Bool = true,
-        castsShadows: Bool = true,
+        isSelectable: Bool? = nil,
+        castsShadows: Bool? = nil,
         renderLayer: MeshRenderLayer = .main,
+        contributesToPathTracing: Bool? = nil,
         parent: Node? = nil
     ) -> Node {
         let node = Node(name: name)
@@ -70,7 +73,8 @@ public extension Scene {
                                         material: material,
                                         isSelectable: isSelectable,
                                         castsShadows: castsShadows,
-                                        renderLayer: renderLayer))
+                                        renderLayer: renderLayer,
+                                        contributesToPathTracing: contributesToPathTracing))
         (parent ?? root).addChild(node)
         return node
     }

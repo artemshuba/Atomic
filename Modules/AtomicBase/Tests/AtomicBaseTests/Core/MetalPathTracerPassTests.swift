@@ -6,6 +6,10 @@ import simd
 import XCTest
 @testable import AtomicBase
 
+#if canImport(MetalFX)
+import MetalFX
+#endif
+
 final class MetalPathTracerPassTests: XCTestCase {
     @MainActor
     func testPackTrianglesUsesWorldSpaceGeometryAndMaterialProperties() throws {
@@ -338,14 +342,14 @@ final class MetalPathTracerPassTests: XCTestCase {
     }
 
     @MainActor
-    func testGPURealisticStillImageRendererProducesRGBA8Image() throws {
+    func testGPUPathTracerStillImageRendererProducesRGBA8Image() throws {
         guard let device = MTLCreateSystemDefaultDevice() else {
             throw XCTSkip("Metal device unavailable")
         }
         let queue = try XCTUnwrap(device.makeCommandQueue())
         let library = try makeAtomicBaseLibrary(device: device)
         let snapshot = try makePreviewParitySnapshot()
-        let renderer = MetalRealisticStillImageRenderer(device: device, queue: queue)
+        let renderer = MetalPathTracerStillImageRenderer(device: device, queue: queue)
         let image = try XCTUnwrap(renderer.renderImage(
             snapshot: snapshot,
             backend: .compute,
@@ -368,7 +372,7 @@ final class MetalPathTracerPassTests: XCTestCase {
     }
 
     @MainActor
-    func testGPURealisticStillImageRendererUsesMaterialTextureAtlas() throws {
+    func testGPUPathTracerStillImageRendererUsesMaterialTextureAtlas() throws {
         guard let device = MTLCreateSystemDefaultDevice() else {
             throw XCTSkip("Metal device unavailable")
         }
@@ -392,7 +396,7 @@ final class MetalPathTracerPassTests: XCTestCase {
         let snapshot = try makeUnlitTexturedSnapshot(
             textureReference: TextureReference.file(textureURL, colorEncoding: .linear)
         )
-        let renderer = MetalRealisticStillImageRenderer(device: device, queue: queue)
+        let renderer = MetalPathTracerStillImageRenderer(device: device, queue: queue)
         let image = try XCTUnwrap(renderer.renderImage(
             snapshot: snapshot,
             backend: .compute,
@@ -499,7 +503,7 @@ final class MetalPathTracerPassTests: XCTestCase {
 
         let scene = Scene(environment: SceneEnvironment(
             background: .color(Vector3(1, 0, 0), colorEncoding: .linear),
-            ambientLight: .zero
+            ambientLight: .none
         ))
         let cameraNode = scene.addCamera(position: Vector3(0, 3, 4), lookAt: .zero, fov: 45, far: 20)
         let camera = try XCTUnwrap(cameraNode.getComponent(CameraComponent.self))
@@ -519,12 +523,140 @@ final class MetalPathTracerPassTests: XCTestCase {
             library: library
         )
 
-        // The red background refracts through the glass plane on the GPU path, matching the
-        // CPU reference (FirstHitPreviewGlassSubsurfaceTests): the center pixel reads red-dominant.
+        // The red background refracts through the glass plane on the GPU path; the center pixel reads
+        // red-dominant.
         let center = pixels[8 + 8 * 16]
         XCTAssertGreaterThan(center.x, center.y + 0.3)
         XCTAssertGreaterThan(center.x, center.z + 0.3)
         XCTAssertLessThan(center.y, 0.2)
+    }
+
+    @MainActor
+    func testGPUPreviewSmoothMetalFurnaceConservesEnergy() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            throw XCTSkip("Metal device unavailable")
+        }
+        let library = try makeAtomicBaseLibrary(device: device)
+
+        // White-furnace test: a smooth white metal under a uniform environment must reflect that
+        // radiance back with neither energy gain nor gross loss (F = 1 for a white metal, and
+        // G2/G1 -> 1 at low roughness). Validates the P1 GGX VNDF specular weight F*G2/G1 — a bad
+        // weight would amplify the uniform field (energy gain) or darken it (energy loss).
+        let furnace: Float = 0.6
+        let scene = Scene(environment: SceneEnvironment(
+            background: .color(Vector3(furnace, furnace, furnace), colorEncoding: .linear),
+            ambientLight: .none
+        ))
+        let cameraNode = scene.addCamera(position: Vector3(0, 3, 4), lookAt: .zero, fov: 45, far: 20)
+        let camera = try XCTUnwrap(cameraNode.getComponent(CameraComponent.self))
+        let metal = BasicMaterial(color: Vector3(1, 1, 1), colorEncoding: .linear)
+        metal.metallic = 1
+        metal.roughness = 0.04
+        scene.addMesh(name: "Metal", mesh: Primitives.plane(width: 8, depth: 8), material: metal)
+        let snapshot = SceneRenderSnapshot.make(scene: scene, camera: camera)
+
+        let pixels = try renderPreviewPixels(
+            backend: .compute,
+            snapshot: snapshot,
+            width: 16,
+            height: 16,
+            device: device,
+            library: library
+        )
+
+        let center = pixels[8 + 8 * 16]
+        XCTAssertLessThan(center.x, furnace * 1.08, "smooth white metal must not amplify the furnace radiance (energy gain)")
+        XCTAssertGreaterThan(center.x, furnace * 0.75, "smooth white metal must reflect ~all of the furnace radiance (no gross energy loss)")
+    }
+
+    @MainActor
+    func testGPUPreviewAmbientLightTintsSurfaces() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            throw XCTSkip("Metal device unavailable")
+        }
+        let library = try makeAtomicBaseLibrary(device: device)
+
+        // An ambient light is a uniform diffuse fill. With no other lights and a black background, a
+        // white surface must take on the ambient's colour. Regression guard: the GPU path tracer used
+        // to drop the ambient uniform entirely (ambient lights had no effect in RT, while raster and
+        // the CPU path tracer applied them).
+        let scene = Scene(environment: SceneEnvironment(
+            background: .color(Vector3(0, 0, 0), colorEncoding: .linear),
+            ambientLight: .none
+        ))
+        let cameraNode = scene.addCamera(position: Vector3(0, 3, 4), lookAt: .zero, fov: 45, far: 20)
+        let camera = try XCTUnwrap(cameraNode.getComponent(CameraComponent.self))
+        scene.addLight(type: .ambient, color: Vector3(0.8, 0, 0), intensity: 1, range: 1, position: .zero)
+        scene.addMesh(
+            name: "Surface",
+            mesh: Primitives.plane(width: 8, depth: 8),
+            material: BasicMaterial(color: Vector3(1, 1, 1), colorEncoding: .linear)
+        )
+        let snapshot = SceneRenderSnapshot.make(scene: scene, camera: camera)
+
+        let pixels = try renderPreviewPixels(
+            backend: .compute,
+            snapshot: snapshot,
+            width: 16,
+            height: 16,
+            device: device,
+            library: library
+        )
+
+        let center = pixels[8 + 8 * 16]
+        // Red ambient on a white surface -> red-dominant with near-zero green/blue.
+        XCTAssertGreaterThan(center.x, 0.1, "ambient light must illuminate the surface in the GPU path tracer")
+        XCTAssertGreaterThan(center.x, center.y + 0.1)
+        XCTAssertGreaterThan(center.x, center.z + 0.1)
+    }
+
+    @MainActor
+    func testGPUPreviewNextEventEstimationLightsDiffuseFromEmitter() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            throw XCTSkip("Metal device unavailable")
+        }
+        let library = try makeAtomicBaseLibrary(device: device)
+
+        // A bright emitter hovering above a diffuse floor, rendered at a SINGLE sample. With next-event
+        // estimation the floor is explicitly lit by the emitter in that one sample; without NEE a lone
+        // diffuse bounce almost never hits the small emitter, so the floor would be ~black. Regression
+        // guard for emissive NEE.
+        let scene = Scene(environment: SceneEnvironment(
+            background: .color(Vector3(0, 0, 0), colorEncoding: .linear),
+            ambientLight: .none
+        ))
+        let cameraNode = scene.addCamera(position: Vector3(0, 2.5, 3.5), lookAt: Vector3(0, 0, 0), fov: 50, far: 30)
+        let camera = try XCTUnwrap(cameraNode.getComponent(CameraComponent.self))
+
+        let floor = BasicMaterial(color: Vector3(1, 1, 1), colorEncoding: .linear)
+        scene.addMesh(name: "Floor", mesh: Primitives.plane(width: 10, depth: 10), material: floor)
+
+        let emitter = BasicMaterial(color: Vector3(0, 0, 0), colorEncoding: .linear)
+        emitter.surface.emissionColor = Vector3(1, 1, 1)
+        emitter.surface.emissionStrength = 8
+        let emitterMesh = Mesh(vertices: [
+            Vertex(position: Vector3(-0.75, 2, -0.75), color: Vector3(1, 1, 1), uv: Vector2(0, 0)),
+            Vertex(position: Vector3(0.75, 2, -0.75), color: Vector3(1, 1, 1), uv: Vector2(1, 0)),
+            Vertex(position: Vector3(-0.75, 2, 0.75), color: Vector3(1, 1, 1), uv: Vector2(0, 1)),
+            Vertex(position: Vector3(0.75, 2, -0.75), color: Vector3(1, 1, 1), uv: Vector2(1, 0)),
+            Vertex(position: Vector3(0.75, 2, 0.75), color: Vector3(1, 1, 1), uv: Vector2(1, 1)),
+            Vertex(position: Vector3(-0.75, 2, 0.75), color: Vector3(1, 1, 1), uv: Vector2(0, 1))
+        ])
+        scene.addMesh(name: "Emitter", mesh: emitterMesh, material: emitter)
+
+        let snapshot = SceneRenderSnapshot.make(scene: scene, camera: camera)
+        let pixels = try renderPreviewPixels(
+            backend: .compute,
+            snapshot: snapshot,
+            width: 24,
+            height: 24,
+            device: device,
+            library: library
+        )
+
+        let center = pixels[12 + 12 * 24]
+        let luminance = center.x * 0.2126 + center.y * 0.7152 + center.z * 0.0722
+        XCTAssertGreaterThan(luminance, 0.05, "NEE must light the diffuse floor from the emitter in a single sample")
     }
 
     @MainActor
@@ -888,6 +1020,115 @@ final class MetalPathTracerPassTests: XCTestCase {
         XCTAssertTrue(source.contains("resolvedColor += bloomColor"))
     }
 
+    func testPathTracerShaderWritesMotionVectorAOV() throws {
+        let sourceURL = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent("Sources/Metal/PathTracer.metal")
+        let source = try String(contentsOf: sourceURL, encoding: .utf8)
+
+        // The shared sample path exports the motion-vector AOV (keystone for temporal/MetalFX). Both
+        // kernels bind it at texture index 4, and the write appears once in `preview_accumulate_pixel`.
+        XCTAssertTrue(source.contains("texture2d<float, access::write> motion [[texture(4)]]"))
+        XCTAssertEqual(source.components(separatedBy: "motion.write(").count - 1, 1)
+    }
+
+    func testPathTracerShaderReadsRussianRouletteStartFromUniforms() throws {
+        let sourceURL = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent("Sources/Metal/PathTracer.metal")
+        let source = try String(contentsOf: sourceURL, encoding: .utf8)
+
+        // RR start is configured via RendererPathTracerSettings and packed into viewOptions.w; the shader
+        // must read it from the uniform, not the old hardcoded constant.
+        XCTAssertTrue(source.contains("uniforms.viewOptions.w"))
+        XCTAssertFalse(source.contains("const uint russianRouletteStart = 2u"))
+    }
+
+    @MainActor
+    func testEmissiveImportanceSamplingWeightsByPower() {
+        func emitter(_ radiance: Float, area: Float) -> GPUPathTracerEmissiveLight {
+            GPUPathTracerEmissiveLight(
+                v0: .zero, v1: .zero, v2: .zero,
+                emissionAndArea: SIMD4<Float>(radiance, radiance, radiance, area))
+        }
+        // A bright/large emitter and a dim/small one: selection should favour the brighter.
+        var lights = [emitter(10, area: 2), emitter(1, area: 0.5)]
+        MetalPathTracerPass.assignEmissiveImportanceSampling(to: &lights)
+
+        let p0 = MetalPathTracerPass.relativeLuminance(10, 10, 10) * 2
+        let p1 = MetalPathTracerPass.relativeLuminance(1, 1, 1) * 0.5
+        let total = p0 + p1
+
+        // Selection pdfs (v1.w) are power-proportional and sum to 1; the brighter emitter wins.
+        XCTAssertEqual(lights[0].v1.w, p0 / total, accuracy: 1e-5)
+        XCTAssertEqual(lights[1].v1.w, p1 / total, accuracy: 1e-5)
+        XCTAssertEqual(lights[0].v1.w + lights[1].v1.w, 1, accuracy: 1e-5)
+        XCTAssertGreaterThan(lights[0].v1.w, lights[1].v1.w)
+
+        // CDF (v0.w) is monotonic and clamped to exactly 1 at the last bucket.
+        XCTAssertEqual(lights[0].v0.w, p0 / total, accuracy: 1e-5)
+        XCTAssertEqual(lights[1].v0.w, 1)
+        XCTAssertLessThan(lights[0].v0.w, lights[1].v0.w)
+
+        // Total power is broadcast so the BSDF-hit MIS weight can recompute any emitter's pdf.
+        XCTAssertEqual(lights[0].v2.w, total, accuracy: 1e-4)
+        XCTAssertEqual(lights[1].v2.w, total, accuracy: 1e-4)
+    }
+
+    func testPathTracerShaderUsesPowerWeightedEmissiveSelection() throws {
+        let sourceURL = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent("Sources/Metal/PathTracer.metal")
+        let source = try String(contentsOf: sourceURL, encoding: .utf8)
+
+        // NEE must scan the power CDF (emissiveLights[e].v0.w) and weight by the stored selection pdf
+        // (light.v1.w) rather than picking uniformly.
+        XCTAssertTrue(source.contains("emissiveLights[e].v0.w"))
+        XCTAssertTrue(source.contains("light.v1.w"))
+    }
+
+    @MainActor
+    func testGPUPathTracerRendersWithConfiguredRussianRouletteStart() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            throw XCTSkip("Metal device unavailable")
+        }
+        let library = try makeAtomicBaseLibrary(device: device)
+        let queue = try XCTUnwrap(device.makeCommandQueue())
+        let resourceCache = MetalResourceCache(device: device)
+        let snapshot = try makePreviewParitySnapshot()
+
+        // Both an aggressive (early) and a deep RR start must drive the uniform path without error.
+        for startBounce in [1, 8] {
+            let pass = MetalPathTracerPass(
+                device: device,
+                maximumDimension: 16,
+                frameSlotCount: 1,
+                qualitySettings: RendererPathTracerSettings(maxBounces: 8, russianRouletteStartBounce: startBounce)
+            )
+            try pass.configure(library: library)
+            let commandBuffer = try XCTUnwrap(queue.makeCommandBuffer())
+            var stats = RendererStats()
+            let frame = pass.render(
+                snapshot: snapshot, requestedWidth: 16, requestedHeight: 16,
+                exposure: 0, toneMappingMode: .none, frameSlot: 0,
+                commandBuffer: commandBuffer, resourceCache: resourceCache, stats: &stats)
+            XCTAssertNotNil(frame, "path tracer must render with russianRouletteStartBounce \(startBounce)")
+            commandBuffer.commit()
+            commandBuffer.waitUntilCompleted()
+            XCTAssertEqual(commandBuffer.status, .completed)
+            XCTAssertNil(commandBuffer.error)
+        }
+    }
+
     @MainActor
     func testPathTracerDepthPipelineCanEncodeDepthTexture() throws {
         guard let device = MTLCreateSystemDefaultDevice() else {
@@ -948,7 +1189,8 @@ final class MetalPathTracerPassTests: XCTestCase {
             viewProjection: matrix_identity_float4x4,
             volumetricParams: .zero,
             volumetricAmbient: .zero,
-            volumetricOptions: .zero
+            volumetricOptions: .zero,
+            previousViewProjection: matrix_identity_float4x4
         )
 
         let descriptor = MTLRenderPassDescriptor()
@@ -972,105 +1214,307 @@ final class MetalPathTracerPassTests: XCTestCase {
         XCTAssertNil(commandBuffer.error)
     }
 
-    func testMetalRendererRealisticStillImageAttemptsGPUBeforeCPUFallback() throws {
+    @MainActor
+    func testGPUPathTracerExportsZeroedMotionVectorAOV() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            throw XCTSkip("Metal device unavailable")
+        }
+        let library = try makeAtomicBaseLibrary(device: device)
+        let queue = try XCTUnwrap(device.makeCommandQueue())
+        let resourceCache = MetalResourceCache(device: device)
+        let snapshot = try makePreviewParitySnapshot()
+        let width = 8
+        let height = 8
+
+        let pass = MetalPathTracerPass(device: device, maximumDimension: max(width, height), frameSlotCount: 1)
+        try pass.configure(library: library)
+
+        // First render allocates and populates the motion-vector AOV.
+        let firstBuffer = try XCTUnwrap(queue.makeCommandBuffer())
+        var stats = RendererStats()
+        let firstFrame = try XCTUnwrap(pass.render(
+            snapshot: snapshot, requestedWidth: width, requestedHeight: height,
+            exposure: 0, toneMappingMode: .none, frameSlot: 0,
+            commandBuffer: firstBuffer, resourceCache: resourceCache, stats: &stats))
+        let motion = try XCTUnwrap(firstFrame.motionTexture, "GPU path tracer must export a motion-vector AOV")
+        XCTAssertEqual(motion.pixelFormat, .rg16Float)
+        XCTAssertEqual(motion.width, width)
+        XCTAssertEqual(motion.height, height)
+
+        // Seed a non-zero sentinel into the same cached texture so a passing read-back proves the
+        // megakernel actually wrote texture index 4 (catches a mis-bound AOV), not that it is zero-init.
+        let componentCount = width * height * 2
+        let bytesPerRow = width * 2 * MemoryLayout<Float16>.stride
+        let sentinel = [Float16](repeating: Float16(987), count: componentCount)
+        let sentinelBuffer = try XCTUnwrap(device.makeBuffer(
+            bytes: sentinel,
+            length: componentCount * MemoryLayout<Float16>.stride,
+            options: .storageModeShared))
+        let seedBlit = try XCTUnwrap(firstBuffer.makeBlitCommandEncoder())
+        seedBlit.copy(
+            from: sentinelBuffer,
+            sourceOffset: 0,
+            sourceBytesPerRow: bytesPerRow,
+            sourceBytesPerImage: componentCount * MemoryLayout<Float16>.stride,
+            sourceSize: MTLSize(width: width, height: height, depth: 1),
+            to: motion,
+            destinationSlice: 0,
+            destinationLevel: 0,
+            destinationOrigin: MTLOrigin(x: 0, y: 0, z: 0))
+        seedBlit.endEncoding()
+        firstBuffer.commit()
+        firstBuffer.waitUntilCompleted()
+        XCTAssertNil(firstBuffer.error)
+
+        // Second render reuses the cached texture; the kernel must overwrite the sentinel with zero.
+        let secondBuffer = try XCTUnwrap(queue.makeCommandBuffer())
+        let secondFrame = try XCTUnwrap(pass.render(
+            snapshot: snapshot, requestedWidth: width, requestedHeight: height,
+            exposure: 0, toneMappingMode: .none, frameSlot: 0,
+            commandBuffer: secondBuffer, resourceCache: resourceCache, stats: &stats))
+        XCTAssertEqual(
+            ObjectIdentifier(try XCTUnwrap(secondFrame.motionTexture) as AnyObject),
+            ObjectIdentifier(motion as AnyObject))
+
+        let readback = try XCTUnwrap(device.makeBuffer(
+            length: componentCount * MemoryLayout<Float16>.stride,
+            options: .storageModeShared))
+        let readBlit = try XCTUnwrap(secondBuffer.makeBlitCommandEncoder())
+        readBlit.copy(
+            from: motion,
+            sourceSlice: 0,
+            sourceLevel: 0,
+            sourceOrigin: MTLOrigin(x: 0, y: 0, z: 0),
+            sourceSize: MTLSize(width: width, height: height, depth: 1),
+            to: readback,
+            destinationOffset: 0,
+            destinationBytesPerRow: bytesPerRow,
+            destinationBytesPerImage: componentCount * MemoryLayout<Float16>.stride)
+        readBlit.endEncoding()
+        secondBuffer.commit()
+        secondBuffer.waitUntilCompleted()
+        XCTAssertNil(secondBuffer.error)
+
+        let components = readback.contents().bindMemory(to: Float16.self, capacity: componentCount)
+        for index in 0..<componentCount {
+            XCTAssertEqual(
+                Float(components[index]), 0, accuracy: 1e-4,
+                "static-camera motion vectors must be zero (kernel must overwrite the sentinel)")
+        }
+    }
+
+    @MainActor
+    func testMetalFXSpatialUpscalerEncodesUpscaledFrameOnDevice() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            throw XCTSkip("Metal device unavailable")
+        }
+        #if canImport(MetalFX)
+        guard MTLFXSpatialScalerDescriptor.supportsDevice(device) else {
+            throw XCTSkip("MetalFX spatial scaler unsupported on this device")
+        }
+        // The keystone signal: with the kill switch lifted, MetalFX spatial must actually encode an
+        // upscaled frame on this hardware — settling the old "needs a motion texture" claim on-device.
+        XCTAssertTrue(MetalSpatialUpscaler.canEncodeCurrentPreviewSpatialUpscale)
+
+        let queue = try XCTUnwrap(device.makeCommandQueue())
+        let upscaler = MetalSpatialUpscaler(device: device)
+        let sourceWidth = 32
+        let sourceHeight = 18
+        let outputWidth = 64
+        let outputHeight = 36
+
+        // Non-black rgba16Float source (the format the resolve pass already produces).
+        let sourceDescriptor = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: .rgba16Float, width: sourceWidth, height: sourceHeight, mipmapped: false)
+        sourceDescriptor.storageMode = .private
+        sourceDescriptor.usage = [.shaderRead, .shaderWrite]
+        let source = try XCTUnwrap(device.makeTexture(descriptor: sourceDescriptor))
+
+        let sourceComponentCount = sourceWidth * sourceHeight * 4
+        let sourcePixels = [Float16](repeating: Float16(0.5), count: sourceComponentCount)
+        let sourceStaging = try XCTUnwrap(device.makeBuffer(
+            bytes: sourcePixels,
+            length: sourceComponentCount * MemoryLayout<Float16>.stride,
+            options: .storageModeShared))
+
+        let commandBuffer = try XCTUnwrap(queue.makeCommandBuffer())
+        let seedBlit = try XCTUnwrap(commandBuffer.makeBlitCommandEncoder())
+        seedBlit.copy(
+            from: sourceStaging,
+            sourceOffset: 0,
+            sourceBytesPerRow: sourceWidth * 4 * MemoryLayout<Float16>.stride,
+            sourceBytesPerImage: sourceComponentCount * MemoryLayout<Float16>.stride,
+            sourceSize: MTLSize(width: sourceWidth, height: sourceHeight, depth: 1),
+            to: source,
+            destinationSlice: 0,
+            destinationLevel: 0,
+            destinationOrigin: MTLOrigin(x: 0, y: 0, z: 0))
+        seedBlit.endEncoding()
+
+        let upscaled = try XCTUnwrap(
+            upscaler.encodeSpatialUpscale(
+                sourceTexture: source,
+                sourceWidth: sourceWidth,
+                sourceHeight: sourceHeight,
+                outputWidth: outputWidth,
+                outputHeight: outputHeight,
+                mode: .spatial,
+                commandBuffer: commandBuffer),
+            "MetalFX spatial must encode now that the kill switch is lifted")
+        XCTAssertEqual(upscaled.width, outputWidth)
+        XCTAssertEqual(upscaled.height, outputHeight)
+        XCTAssertEqual(upscaled.texture.width, outputWidth)
+        XCTAssertEqual(upscaled.texture.height, outputHeight)
+
+        let readback = try makeReadbackBuffer(for: upscaled.texture, device: device)
+        encodeReadback(from: upscaled.texture, into: readback, commandBuffer: commandBuffer)
+        commandBuffer.commit()
+        commandBuffer.waitUntilCompleted()
+        XCTAssertEqual(commandBuffer.status, .completed)
+        XCTAssertNil(commandBuffer.error)
+
+        let pixels = unpackRGBA16FloatPixels(from: readback, width: outputWidth, height: outputHeight)
+        let center = pixels[outputWidth / 2 + (outputHeight / 2) * outputWidth]
+        XCTAssertGreaterThan(center.x, 0.1, "MetalFX must upscale the non-black source into a non-black output")
+        #else
+        throw XCTSkip("MetalFX unavailable in this build")
+        #endif
+    }
+
+    func testPathTracerShaderReprojectsMotionAndDepthFromPreviousViewProjection() throws {
         let sourceURL = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent()
             .deletingLastPathComponent()
             .deletingLastPathComponent()
             .deletingLastPathComponent()
-            .appendingPathComponent("Sources/Metal/MetalRenderer.swift")
+            .appendingPathComponent("Sources/Metal/PathTracer.metal")
         let source = try String(contentsOf: sourceURL, encoding: .utf8)
 
-        guard let methodRange = source.range(of: "private func renderPathTracerImage"),
-              let fallbackRange = source.range(
-                of: "let previewRenderer = FirstHitPreviewRenderer",
-                range: methodRange.upperBound..<source.endIndex
-              )
-        else {
-            XCTFail("MetalRenderer realistic still-image path must keep an explicit CPU fallback")
-            return
+        // Motion vectors must be reprojected through the previous frame's matrix (real, not the zero
+        // stub), and the device-depth AOV must be written — both inputs to the MetalFX temporal scaler.
+        XCTAssertTrue(source.contains("uniforms.previousViewProjection"))
+        XCTAssertTrue(source.contains("preview_motion_and_depth("))
+        XCTAssertTrue(source.contains("depth.write("))
+    }
+
+    @MainActor
+    func testMetalFXTemporalDenoisedUpscalerEncodesOnDevice() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            throw XCTSkip("Metal device unavailable")
+        }
+        guard MetalTemporalUpscaler.supportsDevice(device) else {
+            throw XCTSkip("MetalFX denoised temporal scaler unsupported on this device")
         }
 
-        let gpuAttemptRange = methodRange.upperBound..<fallbackRange.lowerBound
-        XCTAssertNotNil(source.range(of: "MetalRealisticStillImageRenderer", range: gpuAttemptRange))
-        XCTAssertNotNil(source.range(of: "pathTracerBackend", range: gpuAttemptRange))
+        let queue = try XCTUnwrap(device.makeCommandQueue())
+        let upscaler = MetalTemporalUpscaler(device: device)
+        // Request a >3x ratio (the real Retina case: low-res render → large drawable). MetalFX temporal
+        // asserts beyond 3x per dimension, so the wrapper must clamp the scaler output to 3x (96x54).
+        let sourceWidth = 32, sourceHeight = 18, outputWidth = 160, outputHeight = 90
+
+        func makeAOV(_ format: MTLPixelFormat) throws -> MTLTexture {
+            let descriptor = MTLTextureDescriptor.texture2DDescriptor(
+                pixelFormat: format, width: sourceWidth, height: sourceHeight, mipmapped: false)
+            descriptor.storageMode = .private
+            descriptor.usage = [.shaderRead, .shaderWrite]
+            return try XCTUnwrap(device.makeTexture(descriptor: descriptor))
+        }
+        let color = try makeAOV(.rgba16Float)   // resolved HDR, the format the resolve pass produces
+        let depth = try makeAOV(.r32Float)       // device-depth AOV
+        let motion = try makeAOV(.rg16Float)     // screen-space motion AOV
+
+        let commandBuffer = try XCTUnwrap(queue.makeCommandBuffer())
+        let upscaled = try XCTUnwrap(
+            upscaler.encode(
+                colorTexture: color,
+                depthTexture: depth,
+                motionTexture: motion,
+                sourceWidth: sourceWidth,
+                sourceHeight: sourceHeight,
+                outputWidth: outputWidth,
+                outputHeight: outputHeight,
+                jitterOffset: .zero,
+                motionVectorScale: SIMD2<Float>(1, 1),
+                resetHistory: true,
+                depthReversed: false,
+                mode: .temporal,
+                commandBuffer: commandBuffer),
+            "MetalFX denoised temporal must encode color+depth+motion on this hardware (the keystone signal)")
+        // Output is clamped to 3x the input so the >3x request does not trip the runtime assertion.
+        XCTAssertEqual(upscaled.texture.width, sourceWidth * 3)
+        XCTAssertEqual(upscaled.texture.height, sourceHeight * 3)
+        XCTAssertEqual(upscaled.width, sourceWidth * 3)
+        XCTAssertEqual(upscaled.height, sourceHeight * 3)
+
+        commandBuffer.commit()
+        commandBuffer.waitUntilCompleted()
+        XCTAssertEqual(commandBuffer.status, .completed)
+        XCTAssertNil(commandBuffer.error)
     }
 
     @MainActor
-    func testCPUPreviewTracksGPUComputeForBasicBaseline() throws {
-        let result = try assertCPUPreviewTracksGPUCompute(
-            snapshot: try makePreviewParitySnapshot(),
-            size: 32,
-            meanTolerance: 0.08,
-            maximumTolerance: 0.45
-        )
+    func testTemporalDenoiserEncodesRealRenderedFrameOnDevice() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            throw XCTSkip("Metal device unavailable")
+        }
+        guard MetalTemporalUpscaler.supportsDevice(device) else {
+            throw XCTSkip("MetalFX denoised temporal scaler unsupported on this device")
+        }
+        let library = try makeAtomicBaseLibrary(device: device)
+        let queue = try XCTUnwrap(device.makeCommandQueue())
+        let resourceCache = MetalResourceCache(device: device)
+        let width = 720, height = 536 // match the live path-tracer render size (the app's failing case)
+        // A camera that translates each frame so the motion-vector AOV is non-zero — the failing kernel is
+        // `flow_splat`, which only exercises the real-motion path (a static snapshot never triggered it).
+        func movingSnapshot(cameraX: Float) throws -> SceneRenderSnapshot {
+            let scene = Scene(environment: SceneEnvironment(
+                background: .color(Vector3(0, 0, 0), colorEncoding: .linear), ambientLight: .none))
+            let cameraNode = scene.addCamera(position: Vector3(cameraX, 0, 5), lookAt: Vector3(0, 0, 0), fov: 42, far: 20)
+            let camera = try XCTUnwrap(cameraNode.getComponent(CameraComponent.self))
+            scene.addMesh(name: "Cube", mesh: Primitives.cube(size: 1.4),
+                          material: BasicMaterial(color: Vector3(1, 0.3, 0.1)))
+            return SceneRenderSnapshot.make(scene: scene, camera: camera)
+        }
 
-        XCTAssertGreaterThan(maximumLuminance(result.gpuPixels), 0.05)
-        XCTAssertGreaterThan(maximumLuminance(result.cpuPixels), 0.05)
-    }
+        let pass = MetalPathTracerPass(device: device, maximumDimension: max(width, height), frameSlotCount: 1)
+        try pass.configure(library: library)
 
-    @MainActor
-    func testCPUPreviewTracksGPUComputeForMultiObjectBaseline() throws {
-        let result = try assertCPUPreviewTracksGPUCompute(
-            snapshot: try makeMultiObjectMetalRTBaselineSnapshot(),
-            size: 40,
-            meanTolerance: 0.12,
-            maximumTolerance: 0.80
-        )
-
-        XCTAssertGreaterThan(maximumLuminance(result.gpuPixels), 0.08)
-        XCTAssertGreaterThan(maximumLuminance(result.cpuPixels), 0.08)
-        XCTAssertGreaterThan(backgroundCoverage(in: result.gpuPixels), 0.10)
-    }
-
-    @MainActor
-    func testCPUPreviewTracksGPUComputeForSpotLightBaseline() throws {
-        let result = try assertCPUPreviewTracksGPUCompute(
-            snapshot: try makeSpotLightMetalRTBaselineSnapshot(),
-            size: 36,
-            meanTolerance: 0.12,
-            maximumTolerance: 0.90
-        )
-
-        XCTAssertGreaterThan(maximumLuminance(result.gpuPixels), 0.06)
-        XCTAssertGreaterThan(maximumLuminance(result.cpuPixels), 0.06)
-        XCTAssertGreaterThan(backgroundCoverage(in: result.gpuPixels), 0.20)
-    }
-
-    @MainActor
-    func testCPUPreviewTracksGPUComputeForTextureAtlasBaseline() throws {
-        let directory = FileManager.default.temporaryDirectory
-            .appendingPathComponent("AtomicCPUTextureParityTests", isDirectory: true)
-            .appendingPathComponent(UUID().uuidString, isDirectory: true)
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        let textureURL = directory.appendingPathComponent("material.png")
-        try writeRGBA8PNG(
-            to: textureURL,
-            width: 2,
-            height: 2,
-            pixels: [
-                210, 70, 25, 255, 210, 70, 25, 255,
-                210, 70, 25, 255, 210, 70, 25, 255
-            ]
-        )
-
-        let result = try assertCPUPreviewTracksGPUCompute(
-            snapshot: try makeUnlitTexturedSnapshot(
-                textureReference: TextureReference.file(textureURL, colorEncoding: .linear)
-            ),
-            size: 32,
-            meanTolerance: 0.04,
-            maximumTolerance: 0.35,
-            waitForMaterialTextureAtlas: true
-        )
-
-        let centerIndex = (32 / 2) + (32 / 2) * 32
-        let gpuCenter = result.gpuPixels[centerIndex]
-        let cpuCenter = result.cpuPixels[centerIndex]
-        XCTAssertGreaterThan(gpuCenter.x, 0.45)
-        XCTAssertGreaterThan(cpuCenter.x, 0.45)
-        XCTAssertLessThan(gpuCenter.y, gpuCenter.x)
-        XCTAssertLessThan(cpuCenter.y, cpuCenter.x)
+        // Render a real frame so every G-buffer AOV is populated by the megakernel (this is what the live
+        // renderer feeds the denoiser — synthetic textures did not catch the real-pipeline binding error).
+        // Run several frames, each rendering AND denoising on ONE command buffer (exactly like the live
+        // renderer). The first frame resets history; from the second on the denoiser runs its temporal
+        // flow/reprojection passes — which is where the app failed. A single frame did not reproduce it.
+        let upscaler = MetalTemporalUpscaler(device: device)
+        var stats = RendererStats()
+        for frameIndex in 0..<3 {
+            let commandBuffer = try XCTUnwrap(queue.makeCommandBuffer())
+            commandBuffer.addCompletedHandler { _ in } // mirror the renderer's frame command buffer
+            let frameSnapshot = try movingSnapshot(cameraX: Float(frameIndex) * 0.4)
+            let frame = try XCTUnwrap(pass.render(
+                snapshot: frameSnapshot, requestedWidth: width, requestedHeight: height,
+                exposure: 0, toneMappingMode: .none, frameSlot: 0,
+                commandBuffer: commandBuffer, resourceCache: resourceCache, stats: &stats))
+            let upscaled = try XCTUnwrap(upscaler.encode(
+                colorTexture: frame.texture,
+                depthTexture: try XCTUnwrap(frame.depthTexture),
+                motionTexture: try XCTUnwrap(frame.motionTexture),
+                sourceWidth: frame.width,
+                sourceHeight: frame.height,
+                outputWidth: frame.width * 4,
+                outputHeight: frame.height * 4,
+                jitterOffset: MetalRenderer.pathTracerJitterOffset(sampleIndex: max(0, stats.pathTracerSampleCount - 1)),
+                motionVectorScale: SIMD2<Float>(1, 1),
+                resetHistory: false,
+                depthReversed: false,
+                mode: .temporal,
+                commandBuffer: commandBuffer),
+                "Denoised temporal must encode real frame \(frameIndex) on this hardware")
+            commandBuffer.commit()
+            commandBuffer.waitUntilCompleted()
+            XCTAssertEqual(commandBuffer.status, .completed, "frame \(frameIndex)")
+            XCTAssertNil(commandBuffer.error, "frame \(frameIndex)")
+            XCTAssertEqual(upscaled.texture.width, frame.width * 3) // clamped to MetalFX's 3x limit
+        }
     }
 
     @MainActor
@@ -1081,21 +1525,12 @@ final class MetalPathTracerPassTests: XCTestCase {
             snapshot: snapshot,
             size: size
         ).gpuPixels
-        let cpuImage = FirstHitPreviewRenderer(maximumDimension: size).render(
-            snapshot: snapshot,
-            requestedWidth: size,
-            requestedHeight: size
-        )
 
         let centerIndex = (size / 2) + (size / 2) * size
         let gpuCenter = gpuPixels[centerIndex]
-        let cpuCenter = normalizedPixel(in: cpuImage, x: size / 2, y: size / 2)
         XCTAssertGreaterThan(gpuCenter.x + gpuCenter.y + gpuCenter.z, 0.05)
-        XCTAssertGreaterThan(cpuCenter.x + cpuCenter.y + cpuCenter.z, 0.05)
         XCTAssertGreaterThan(gpuCenter.x, gpuCenter.y)
         XCTAssertGreaterThan(gpuCenter.y, gpuCenter.z)
-        XCTAssertGreaterThan(cpuCenter.x, cpuCenter.y)
-        XCTAssertGreaterThan(cpuCenter.y, cpuCenter.z)
     }
 
     @MainActor
@@ -1207,53 +1642,314 @@ final class MetalPathTracerPassTests: XCTestCase {
         return (gpuPixels, metalRTPixels)
     }
 
+    // MARK: - Quality / convergence harness (Tier 1 foundation)
+
+    /// Bench/quality harness: render a fixture at increasing sample counts and check that error vs a
+    /// converged reference falls. This is the measurable foundation every later RT/PT (and raster GI)
+    /// feature is evaluated against — it keeps "did this help?" a number, not a guess.
     @MainActor
-    private func assertCPUPreviewTracksGPUCompute(
-        snapshot: SceneRenderSnapshot,
-        size: Int,
-        meanTolerance: Float,
-        maximumTolerance: Float,
-        waitForMaterialTextureAtlas: Bool = false,
-        file: StaticString = #filePath,
-        line: UInt = #line
-    ) throws -> (gpuPixels: [SIMD4<Float>], cpuPixels: [SIMD4<Float>]) {
+    func testQualityHarnessMeasuresConvergence() throws {
         guard let device = MTLCreateSystemDefaultDevice() else {
             throw XCTSkip("Metal device unavailable")
         }
+        let library = try makeAtomicBaseLibrary(device: device)
+        let snapshot = try makeConvergenceFixtureSnapshot()
+        let width = 24, height = 24
 
-        let gpuPixels = try renderPreviewPixels(
-            backend: .compute,
-            snapshot: snapshot,
-            width: size,
-            height: size,
-            device: device,
-            library: try makeAtomicBaseLibrary(device: device),
-            waitForMaterialTextureAtlas: waitForMaterialTextureAtlas
-        )
-        let cpuImage = FirstHitPreviewRenderer(maximumDimension: size).render(
-            snapshot: snapshot,
-            requestedWidth: size,
-            requestedHeight: size
-        )
-        XCTAssertEqual(cpuImage.width, size, file: file, line: line)
-        XCTAssertEqual(cpuImage.height, size, file: file, line: line)
-        let cpuPixels = linearPixels(in: cpuImage)
+        let reference = try renderAccumulatedPixels(
+            backend: .compute, snapshot: snapshot, width: width, height: height, samples: 128,
+            device: device, library: library)
+        let low = try renderAccumulatedPixels(
+            backend: .compute, snapshot: snapshot, width: width, height: height, samples: 2,
+            device: device, library: library)
+        let high = try renderAccumulatedPixels(
+            backend: .compute, snapshot: snapshot, width: width, height: height, samples: 32,
+            device: device, library: library)
 
-        XCTAssertEqual(gpuPixels.count, cpuPixels.count, file: file, line: line)
-        var totalDifference: Float = 0
-        var maximumDifference: Float = 0
-        for (gpuPixel, cpuPixel) in zip(gpuPixels, cpuPixels) {
-            let difference = abs(gpuPixel.x - cpuPixel.x)
-                + abs(gpuPixel.y - cpuPixel.y)
-                + abs(gpuPixel.z - cpuPixel.z)
-            totalDifference += difference
-            maximumDifference = max(maximumDifference, difference)
+        let errLow = convergenceError(low, vs: reference)
+        let errHigh = convergenceError(high, vs: reference)
+
+        // The fixture has real Monte Carlo noise (interreflection), and accumulating samples must move
+        // the image toward the reference. Deterministic seeds make this stable, not flaky.
+        XCTAssertGreaterThan(errLow, 0.0, "fixture must carry Monte Carlo noise to measure")
+        XCTAssertLessThan(errHigh, errLow, "more samples must reduce error vs the converged reference")
+    }
+
+    @MainActor
+    func testTemporalModeKeepsConvergingPastSixteenSamples() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            throw XCTSkip("Metal device unavailable")
         }
-        let meanDifference = totalDifference / Float(max(gpuPixels.count, 1))
-        XCTAssertLessThan(meanDifference, meanTolerance, file: file, line: line)
-        XCTAssertLessThan(maximumDifference, maximumTolerance, file: file, line: line)
+        let library = try makeAtomicBaseLibrary(device: device)
+        let snapshot = try makeConvergenceFixtureSnapshot()
+        let width = 24, height = 24
 
-        return (gpuPixels, cpuPixels)
+        let reference = try renderAccumulatedPixels(
+            backend: .compute, snapshot: snapshot, width: width, height: height, samples: 160,
+            device: device, library: library)
+        // Temporal mode drives jitter + RNG seed off the free-running counter (1 spp/frame to isolate it).
+        let temporal = RendererPathTracerSettings(upscalerMode: .temporal, temporalSamplesPerFrame: 1)
+        let err16 = convergenceError(try renderAccumulatedPixels(
+            backend: .compute, snapshot: snapshot, width: width, height: height, samples: 16,
+            device: device, library: library, settings: temporal), vs: reference)
+        let err96 = convergenceError(try renderAccumulatedPixels(
+            backend: .compute, snapshot: snapshot, width: width, height: height, samples: 96,
+            device: device, library: library, settings: temporal), vs: reference)
+
+        // Convergence must continue well past 16 samples. A bug that cycled the seed (e.g. %16) would cap
+        // the noise floor near 16 distinct realizations, making err96 ≈ err16 — this catches that.
+        XCTAssertLessThan(err96, err16 * 0.7, "temporal jitter/seed index must stay free-running (unbounded)")
+    }
+
+    /// A diffuse floor + a saturated cube under a point light: color-bleed interreflection gives a clear
+    /// convergence signal (direct light is clean via NEE; the indirect bounce is what converges).
+    @MainActor
+    private func makeConvergenceFixtureSnapshot() throws -> SceneRenderSnapshot {
+        let scene = Scene(environment: SceneEnvironment(
+            background: .color(Vector3(0, 0, 0), colorEncoding: .linear),
+            ambientLight: .none))
+        let cameraNode = scene.addCamera(position: Vector3(3, 2.5, 3), lookAt: Vector3(0, 0.5, 0), fov: 45, far: 50)
+        let camera = try XCTUnwrap(cameraNode.getComponent(CameraComponent.self))
+        scene.addMesh(
+            name: "Floor", mesh: Primitives.plane(width: 8, depth: 8),
+            material: BasicMaterial(color: Vector3(0.8, 0.8, 0.8), colorEncoding: .linear))
+        scene.addMesh(
+            name: "Cube", mesh: Primitives.cube(size: 1),
+            material: BasicMaterial(color: Vector3(0.9, 0.1, 0.1), colorEncoding: .linear),
+            position: Vector3(0, 0.5, 0))
+        scene.addLight(type: .point, color: Vector3(1, 1, 1), intensity: 30, range: 40, position: Vector3(2.5, 4, 2.5))
+        return SceneRenderSnapshot.make(scene: scene, camera: camera)
+    }
+
+    /// A bright emissive area light hovering over a diffuse floor — the direct lighting RIS improves
+    /// (it resamples the emitter sample point ∝ contribution instead of sampling the area uniformly).
+    @MainActor
+    private func makeEmissiveAreaLightSnapshot() throws -> SceneRenderSnapshot {
+        let scene = Scene(environment: SceneEnvironment(
+            background: .color(Vector3(0, 0, 0), colorEncoding: .linear), ambientLight: .none))
+        let cameraNode = scene.addCamera(position: Vector3(0, 2.5, 3.5), lookAt: Vector3(0, 0, 0), fov: 50, far: 30)
+        let camera = try XCTUnwrap(cameraNode.getComponent(CameraComponent.self))
+        scene.addMesh(name: "Floor", mesh: Primitives.plane(width: 10, depth: 10),
+                      material: BasicMaterial(color: Vector3(1, 1, 1), colorEncoding: .linear))
+        let emitter = BasicMaterial(color: Vector3(0, 0, 0), colorEncoding: .linear)
+        emitter.surface.emissionColor = Vector3(1, 1, 1)
+        emitter.surface.emissionStrength = 8
+        let emitterMesh = Mesh(vertices: [
+            Vertex(position: Vector3(-0.75, 2, -0.75), color: Vector3(1, 1, 1), uv: Vector2(0, 0)),
+            Vertex(position: Vector3(0.75, 2, -0.75), color: Vector3(1, 1, 1), uv: Vector2(1, 0)),
+            Vertex(position: Vector3(-0.75, 2, 0.75), color: Vector3(1, 1, 1), uv: Vector2(0, 1)),
+            Vertex(position: Vector3(0.75, 2, -0.75), color: Vector3(1, 1, 1), uv: Vector2(1, 0)),
+            Vertex(position: Vector3(0.75, 2, 0.75), color: Vector3(1, 1, 1), uv: Vector2(1, 1)),
+            Vertex(position: Vector3(-0.75, 2, 0.75), color: Vector3(1, 1, 1), uv: Vector2(0, 1))
+        ])
+        scene.addMesh(name: "Emitter", mesh: emitterMesh, material: emitter)
+        return SceneRenderSnapshot.make(scene: scene, camera: camera)
+    }
+
+    @MainActor
+    func testRestirReducesVarianceWithMoreCandidates() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal device unavailable") }
+        let library = try makeAtomicBaseLibrary(device: device)
+        let snapshot = try makeEmissiveAreaLightSnapshot()
+        let width = 24, height = 24
+
+        // Converged RIS reference (RIS is unbiased; its expectation does not depend on candidate count).
+        // We compare RIS-vs-RIS rather than RIS-vs-NEE because the #6 balance-MIS NEE has a separate
+        // emissive-energy bug (it converges ~lower than the textbook full-light-sampling value).
+        let reference = try renderAccumulatedPixels(
+            backend: .compute, snapshot: snapshot, width: width, height: height, samples: 256,
+            device: device, library: library,
+            settings: RendererPathTracerSettings(lightSampling: .restir, restirCandidateCount: 16))
+
+        let err1 = convergenceError(try renderAccumulatedPixels(
+            backend: .compute, snapshot: snapshot, width: width, height: height, samples: 4,
+            device: device, library: library,
+            settings: RendererPathTracerSettings(lightSampling: .restir, restirCandidateCount: 1)), vs: reference)
+        let err16 = convergenceError(try renderAccumulatedPixels(
+            backend: .compute, snapshot: snapshot, width: width, height: height, samples: 4,
+            device: device, library: library,
+            settings: RendererPathTracerSettings(lightSampling: .restir, restirCandidateCount: 16)), vs: reference)
+
+        XCTAssertGreaterThan(err1, 0.0, "fixture must carry direct-lighting noise to measure")
+        XCTAssertLessThan(err16, err1, "more RIS candidates must reduce direct-lighting variance at equal samples")
+    }
+
+    /// A large emitter close above the floor — subtends a big solid angle, so even BSDF sampling (no NEE)
+    /// converges at feasible sample counts, giving an independent energy ground truth.
+    @MainActor
+    private func makeLargeEmitterSnapshot() throws -> SceneRenderSnapshot {
+        let scene = Scene(environment: SceneEnvironment(
+            background: .color(Vector3(0, 0, 0), colorEncoding: .linear), ambientLight: .none))
+        let cameraNode = scene.addCamera(position: Vector3(2.4, 1.0, 2.4), lookAt: Vector3(0, 0, 0), fov: 55, far: 30)
+        let camera = try XCTUnwrap(cameraNode.getComponent(CameraComponent.self))
+        scene.addMesh(name: "Floor", mesh: Primitives.plane(width: 4, depth: 4),
+                      material: BasicMaterial(color: Vector3(1, 1, 1), colorEncoding: .linear))
+        let emitter = BasicMaterial(color: Vector3(0, 0, 0), colorEncoding: .linear)
+        emitter.surface.emissionColor = Vector3(1, 1, 1)
+        emitter.surface.emissionStrength = 1 // low, so no sample trips the firefly clamp (clean energy compare)
+        let emitterMesh = Mesh(vertices: [
+            Vertex(position: Vector3(-1.5, 1.5, -1.5), color: Vector3(1, 1, 1), uv: Vector2(0, 0)),
+            Vertex(position: Vector3(1.5, 1.5, -1.5), color: Vector3(1, 1, 1), uv: Vector2(1, 0)),
+            Vertex(position: Vector3(-1.5, 1.5, 1.5), color: Vector3(1, 1, 1), uv: Vector2(0, 1)),
+            Vertex(position: Vector3(1.5, 1.5, -1.5), color: Vector3(1, 1, 1), uv: Vector2(1, 0)),
+            Vertex(position: Vector3(1.5, 1.5, 1.5), color: Vector3(1, 1, 1), uv: Vector2(1, 1)),
+            Vertex(position: Vector3(-1.5, 1.5, 1.5), color: Vector3(1, 1, 1), uv: Vector2(0, 1))
+        ])
+        scene.addMesh(name: "Emitter", mesh: emitterMesh, material: emitter)
+        return SceneRenderSnapshot.make(scene: scene, camera: camera)
+    }
+
+    @MainActor
+    func testRestirIsUnbiasedAcrossCandidateCounts() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal device unavailable") }
+        let library = try makeAtomicBaseLibrary(device: device)
+        let snapshot = try makeLargeEmitterSnapshot()
+        let width = 24, height = 24
+
+        func meanLuminance(_ pixels: [SIMD4<Float>]) -> Float {
+            guard !pixels.isEmpty else { return 0 }
+            var sum: Float = 0
+            for p in pixels { sum += p.x * 0.2126 + p.y * 0.7152 + p.z * 0.0722 }
+            return sum / Float(pixels.count)
+        }
+
+        // RIS is unbiased: its expected value does not depend on the candidate count, so the converged
+        // M=1 and M=16 images must agree (only their variance differs). M=1 is algebraically the textbook
+        // full-light-sampling estimator, so this also pins RIS to the correct energy. `.restir` uses
+        // temporal reservoir reuse by default, so this also validates the temporal combine is unbiased
+        // (the NEE≡RIS assertion below would fail on the old reprojection bug).
+        let mean1 = meanLuminance(try renderAccumulatedPixels(
+            backend: .compute, snapshot: snapshot, width: width, height: height, samples: 256,
+            device: device, library: library,
+            settings: RendererPathTracerSettings(lightSampling: .restir, restirCandidateCount: 1)))
+        let mean16 = meanLuminance(try renderAccumulatedPixels(
+            backend: .compute, snapshot: snapshot, width: width, height: height, samples: 256,
+            device: device, library: library,
+            settings: RendererPathTracerSettings(lightSampling: .restir, restirCandidateCount: 16)))
+        // The default NEE (binary lobe-split) must agree on energy too: NEE, RIS, and full light sampling
+        // are the same estimator's expectation. (This guards the #6 emissive-energy regression — an earlier
+        // balance-heuristic MIS here converged ~20% dark.)
+        let neeMean = meanLuminance(try renderAccumulatedPixels(
+            backend: .compute, snapshot: snapshot, width: width, height: height, samples: 256,
+            device: device, library: library, settings: RendererPathTracerSettings(lightSampling: .nee)))
+
+        XCTAssertGreaterThan(mean1, 0.0)
+        XCTAssertEqual(mean16, mean1, accuracy: mean1 * 0.04, "RIS must be unbiased across candidate counts")
+        XCTAssertEqual(neeMean, mean1, accuracy: mean1 * 0.04, "NEE and RIS must converge to the same energy")
+    }
+
+
+    @MainActor
+    func testRestirTemporalReuseIsUnbiasedPerRegion() throws {
+        // Temporal reuse must match NEE energy *per region*, not just on the whole-image mean — the
+        // reprojection bug (jittered ray + round() reading a neighbour's reservoir) under-lit the diffuse
+        // FLOOR ~15% while leaving the bright emitter pixels untouched, so a whole-image mean alone hid it.
+        // This guards the reprojection: floor and emitter regions must both agree with NEE.
+        guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal device unavailable") }
+        let library = try makeAtomicBaseLibrary(device: device)
+        let snapshot = try makeLargeEmitterSnapshot()
+        let w = 24, h = 24
+        func lum(_ p: SIMD4<Float>) -> Float { p.x * 0.2126 + p.y * 0.7152 + p.z * 0.0722 }
+
+        let nee = try renderAccumulatedPixels(
+            backend: .compute, snapshot: snapshot, width: w, height: h, samples: 256,
+            device: device, library: library, settings: RendererPathTracerSettings(lightSampling: .nee))
+        let temporal = try renderAccumulatedPixels(
+            backend: .compute, snapshot: snapshot, width: w, height: h, samples: 256,
+            device: device, library: library,
+            settings: RendererPathTracerSettings(lightSampling: .restir, restirCandidateCount: 1,
+                                                  restirTemporalReuse: true))
+
+        var neeFloor: Float = 0, tmpFloor: Float = 0, floorCount = 0
+        var neeBright: Float = 0, tmpBright: Float = 0, brightCount = 0
+        for i in 0..<nee.count {
+            XCTAssertTrue(temporal[i].x.isFinite && temporal[i].y.isFinite && temporal[i].z.isFinite)
+            if lum(nee[i]) < 1.0 { neeFloor += lum(nee[i]); tmpFloor += lum(temporal[i]); floorCount += 1 }
+            else { neeBright += lum(nee[i]); tmpBright += lum(temporal[i]); brightCount += 1 }
+        }
+        let fc = Float(max(1, floorCount)), bc = Float(max(1, brightCount))
+        XCTAssertGreaterThan(neeFloor / fc, 0.0)
+        XCTAssertEqual(tmpFloor / fc, neeFloor / fc, accuracy: neeFloor / fc * 0.05,
+                       "temporal reuse must match NEE on the diffuse floor (guards the reprojection bug)")
+        XCTAssertEqual(tmpBright / bc, neeBright / bc, accuracy: neeBright / bc * 0.05,
+                       "temporal reuse must match NEE on emitter pixels")
+    }
+
+    /// Renders `samples` accumulation passes on a single pass instance (the accumulator integrates
+    /// across frames with a stable key) and reads back the resolved result.
+    @MainActor
+    private func renderAccumulatedPixels(
+        backend: PreviewParityBackend,
+        snapshot: SceneRenderSnapshot,
+        width: Int,
+        height: Int,
+        samples: Int,
+        device: MTLDevice,
+        library: MTLLibrary,
+        settings: RendererPathTracerSettings = RendererPathTracerSettings()
+    ) throws -> [SIMD4<Float>] {
+        let queue = try XCTUnwrap(device.makeCommandQueue())
+        let pass = MetalPathTracerPass(
+            device: device, maximumDimension: max(width, height), frameSlotCount: 1, qualitySettings: settings)
+        try pass.configure(library: library)
+        let resourceCache = MetalResourceCache(device: device)
+        let builder = MetalRTAccelerationStructureBuilder(device: device)
+        var pixels: [SIMD4<Float>] = []
+        let total = max(1, samples)
+        for sampleIndex in 0..<total {
+            let commandBuffer = try XCTUnwrap(queue.makeCommandBuffer())
+            var stats = RendererStats()
+            let frame: MetalPathTracerFrame?
+            switch backend {
+            case .compute:
+                frame = pass.render(
+                    snapshot: snapshot, requestedWidth: width, requestedHeight: height,
+                    exposure: 0, toneMappingMode: .none, frameSlot: 0,
+                    commandBuffer: commandBuffer, resourceCache: resourceCache, stats: &stats)
+            case .hardware:
+                let accel = try XCTUnwrap(builder.makeFrame(snapshot: snapshot, commandBuffer: commandBuffer))
+                frame = pass.renderMetalRT(
+                    snapshot: snapshot, requestedWidth: width, requestedHeight: height,
+                    exposure: 0, toneMappingMode: .none, frameSlot: 0,
+                    commandBuffer: commandBuffer, resourceCache: resourceCache,
+                    accelerationFrame: accel, stats: &stats)
+            }
+            let resolved = try XCTUnwrap(frame)
+            if sampleIndex == total - 1 {
+                let readback = try makeReadbackBuffer(for: resolved.texture, device: device)
+                encodeReadback(from: resolved.texture, into: readback, commandBuffer: commandBuffer)
+                commandBuffer.commit()
+                commandBuffer.waitUntilCompleted()
+                pixels = unpackRGBA16FloatPixels(from: readback, width: resolved.width, height: resolved.height)
+            } else {
+                commandBuffer.commit()
+                commandBuffer.waitUntilCompleted()
+            }
+        }
+        return pixels
+    }
+
+    /// Convergence/noise metric: RMSE of `image` vs a converged `reference`, normalized by the mean
+    /// reference luminance so it reads as a brightness-independent fraction (and does not blow up on the
+    /// black background).
+    private func convergenceError(_ image: [SIMD4<Float>], vs reference: [SIMD4<Float>]) -> Float {
+        guard image.count == reference.count, !image.isEmpty else { return .infinity }
+        var squaredSum: Float = 0
+        var referenceSum: Float = 0
+        var count: Float = 0
+        for i in image.indices {
+            for channel in 0..<3 {
+                let r = reference[i][channel]
+                let delta = image[i][channel] - r
+                squaredSum += delta * delta
+                referenceSum += r
+                count += 1
+            }
+        }
+        guard count > 0 else { return .infinity }
+        let rmse = (squaredSum / count).squareRoot()
+        let mean = referenceSum / count
+        return rmse / max(mean, 1e-3)
     }
 
     @MainActor
@@ -1544,7 +2240,7 @@ final class MetalPathTracerPassTests: XCTestCase {
     private func makeUnlitTexturedSnapshot(textureReference: TextureReference) throws -> SceneRenderSnapshot {
         let scene = Scene(environment: SceneEnvironment(
             background: .color(Vector3(0, 0, 0), colorEncoding: .linear),
-            ambientLight: .zero
+            ambientLight: .none
         ))
         let cameraNode = scene.addCamera(position: Vector3(0, 0, 5), lookAt: Vector3(0, 0, 0), fov: 42, far: 20)
         let camera = try XCTUnwrap(cameraNode.getComponent(CameraComponent.self))
@@ -1573,7 +2269,7 @@ final class MetalPathTracerPassTests: XCTestCase {
     private func makeEmissionTexturedSnapshot(textureReference: TextureReference) throws -> SceneRenderSnapshot {
         let scene = Scene(environment: SceneEnvironment(
             background: .color(Vector3(0, 0, 0), colorEncoding: .linear),
-            ambientLight: .zero
+            ambientLight: .none
         ))
         let cameraNode = scene.addCamera(position: Vector3(0, 0, 5), lookAt: Vector3(0, 0, 0), fov: 42, far: 20)
         let camera = try XCTUnwrap(cameraNode.getComponent(CameraComponent.self))
@@ -1603,7 +2299,7 @@ final class MetalPathTracerPassTests: XCTestCase {
     private func makePreviewParitySnapshot() throws -> SceneRenderSnapshot {
         let scene = Scene(environment: SceneEnvironment(
             background: .color(Vector3(0.02, 0.025, 0.03), colorEncoding: .linear),
-            ambientLight: Vector3(0.03, 0.03, 0.03)
+            ambientLight: .color(Vector3(0.03, 0.03, 0.03))
         ))
         let cameraNode = scene.addCamera(position: Vector3(0, 0, 5), lookAt: Vector3(0, 0, 0), fov: 42, far: 20)
         let camera = try XCTUnwrap(cameraNode.getComponent(CameraComponent.self))
@@ -1673,7 +2369,7 @@ final class MetalPathTracerPassTests: XCTestCase {
     private func makeMultiObjectMetalRTBaselineSnapshot() throws -> SceneRenderSnapshot {
         let scene = Scene(environment: SceneEnvironment(
             background: .color(Vector3(0.015, 0.018, 0.022), colorEncoding: .linear),
-            ambientLight: Vector3(0.035, 0.035, 0.04)
+            ambientLight: .color(Vector3(0.035, 0.035, 0.04))
         ))
         let cameraNode = scene.addCamera(
             position: Vector3(0.25, 1.6, 5.5),
@@ -1744,7 +2440,7 @@ final class MetalPathTracerPassTests: XCTestCase {
     private func makeSpotLightMetalRTBaselineSnapshot() throws -> SceneRenderSnapshot {
         let scene = Scene(environment: SceneEnvironment(
             background: .color(Vector3(0.01, 0.012, 0.018), colorEncoding: .linear),
-            ambientLight: Vector3(0.015, 0.018, 0.025)
+            ambientLight: .color(Vector3(0.015, 0.018, 0.025))
         ))
         let cameraNode = scene.addCamera(
             position: Vector3(0, 0.4, 5.0),

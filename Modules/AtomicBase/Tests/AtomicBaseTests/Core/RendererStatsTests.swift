@@ -34,7 +34,7 @@ final class RendererStatsTests: XCTestCase {
             clearColorEncoding: .linear,
             colorPixelFormat: .bgra8Unorm,
             renderMode: .pathTracer,
-            pathTracerBackend: .cpu,
+            pathTracerBackend: .compute,
             debugViewMode: .normals,
             qualityPreset: nil,
             exposure: 0.75,
@@ -50,7 +50,7 @@ final class RendererStatsTests: XCTestCase {
 
         XCTAssertEqual(configuration.colorPixelFormat, .bgra8Unorm)
         XCTAssertEqual(configuration.renderMode, .pathTracer)
-        XCTAssertEqual(configuration.pathTracerBackend, .cpu)
+        XCTAssertEqual(configuration.pathTracerBackend, .compute)
         XCTAssertEqual(configuration.debugViewMode, .normals)
         XCTAssertNil(configuration.qualityPreset)
         XCTAssertEqual(configuration.exposure, 0.75)
@@ -166,6 +166,15 @@ final class RendererStatsTests: XCTestCase {
         )
     }
 
+    func testMetalFXUpscaledPresetEnablesSpatialUpscaling() {
+        // The "MetalFX Upscaled" preset is the one tier that turns the path-tracer upscaler on,
+        // so picking it in the UI engages MetalFX spatial. The other tiers stay at native.
+        XCTAssertEqual(RendererQualityPreset.upscaled.settings.pathTracerSettings.upscalerMode, .spatial)
+        XCTAssertEqual(RendererQualityPreset.performance.settings.pathTracerSettings.upscalerMode, .native)
+        XCTAssertEqual(RendererQualityPreset.balanced.settings.pathTracerSettings.upscalerMode, .native)
+        XCTAssertEqual(RendererQualityPreset.quality.settings.pathTracerSettings.upscalerMode, .native)
+    }
+
     func testPathTracerSettingsSanitizeValues() {
         let low = RendererPathTracerSettings(
             denoiseStrength: -1,
@@ -185,9 +194,88 @@ final class RendererStatsTests: XCTestCase {
         XCTAssertEqual(high.upscalerMode, .native)
     }
 
+    func testSamplingBudgetSanitizesAndReportsSampleTarget() {
+        // Sample counts clamp to >= 1; a non-positive time budget falls back to 8 ms.
+        XCTAssertEqual(RendererSamplingBudget.fixedSamples(-5).sanitized(), .fixedSamples(1))
+        XCTAssertEqual(RendererSamplingBudget.convergeTo(samples: 0).sanitized(), .convergeTo(samples: 1))
+        XCTAssertEqual(RendererSamplingBudget.timeBudget(milliseconds: -3).sanitized(), .timeBudget(milliseconds: 8))
+
+        // sampleTarget drives the live accumulation loop.
+        XCTAssertEqual(RendererSamplingBudget.fixedSamples(1).sampleTarget, 1)
+        XCTAssertEqual(RendererSamplingBudget.convergeTo(samples: 512).sampleTarget, 512)
+        // .timeBudget paces the live loop by wall-clock; `sampleTarget` is only the fallback cap it
+        // reports to consumers that cannot pace by time (e.g. an offline still render).
+        XCTAssertEqual(
+            RendererSamplingBudget.timeBudget(milliseconds: 8).sampleTarget,
+            RendererSamplingBudget.timeBudgetFallbackSamples
+        )
+    }
+
+    func testSamplingBudgetWantsMoreSamplesPolicy() {
+        // No preview yet (0 samples): never request more, regardless of budget.
+        XCTAssertFalse(RendererSamplingBudget.fixedSamples(4).wantsMoreSamples(
+            sampleCount: 0, convergenceElapsedMilliseconds: nil))
+        XCTAssertFalse(RendererSamplingBudget.timeBudget(milliseconds: 16).wantsMoreSamples(
+            sampleCount: 0, convergenceElapsedMilliseconds: 0))
+
+        // Sample-paced modes accumulate up to the target and ignore elapsed time.
+        XCTAssertTrue(RendererSamplingBudget.fixedSamples(4).wantsMoreSamples(
+            sampleCount: 3, convergenceElapsedMilliseconds: 9_999))
+        XCTAssertFalse(RendererSamplingBudget.fixedSamples(4).wantsMoreSamples(
+            sampleCount: 4, convergenceElapsedMilliseconds: nil))
+        XCTAssertTrue(RendererSamplingBudget.convergeTo(samples: 64).wantsMoreSamples(
+            sampleCount: 63, convergenceElapsedMilliseconds: nil))
+        XCTAssertFalse(RendererSamplingBudget.convergeTo(samples: 64).wantsMoreSamples(
+            sampleCount: 64, convergenceElapsedMilliseconds: nil))
+
+        // .timeBudget paces purely by elapsed wall-clock: keep going under budget, stop once over.
+        let sixteenMs = RendererSamplingBudget.timeBudget(milliseconds: 16)
+        XCTAssertTrue(sixteenMs.wantsMoreSamples(sampleCount: 5, convergenceElapsedMilliseconds: 10))
+        XCTAssertFalse(sixteenMs.wantsMoreSamples(sampleCount: 5, convergenceElapsedMilliseconds: 20))
+        // Unknown elapsed (first frame of a convergence) keeps going; the next frame supplies timing.
+        XCTAssertTrue(sixteenMs.wantsMoreSamples(sampleCount: 1, convergenceElapsedMilliseconds: nil))
+        // It is time-bounded, not sample-bounded: well past the fallback cap but still under time.
+        XCTAssertTrue(sixteenMs.wantsMoreSamples(
+            sampleCount: RendererSamplingBudget.timeBudgetFallbackSamples + 1000,
+            convergenceElapsedMilliseconds: 5))
+    }
+
+    func testPathTracerSettingsDefaultsStayBackwardCompatible() {
+        // Defaults must reproduce the renderer's historical behaviour exactly.
+        let defaults = RendererPathTracerSettings()
+        XCTAssertEqual(defaults.samplingBudget, .convergeTo(samples: 256))
+        XCTAssertEqual(defaults.russianRouletteStartBounce, 2)
+    }
+
+    func testPathTracerSettingsClampRussianRouletteToBounceRange() {
+        XCTAssertEqual(
+            RendererPathTracerSettings(maxBounces: 3, russianRouletteStartBounce: 10).russianRouletteStartBounce,
+            3
+        )
+        XCTAssertEqual(RendererPathTracerSettings(russianRouletteStartBounce: 0).russianRouletteStartBounce, 1)
+    }
+
+    func testPathTracerPresetsCarryDocumentedConfig() {
+        let realtime = RendererPathTracerSettings.realtime
+        let balanced = RendererPathTracerSettings.balanced
+        let production = RendererPathTracerSettings.productionStill
+
+        XCTAssertEqual(realtime.upscalerMode, .spatial)
+        XCTAssertEqual(realtime.samplingBudget, .fixedSamples(1))
+        XCTAssertEqual(balanced.upscalerMode, .native)
+        XCTAssertEqual(balanced.samplingBudget.sampleTarget, 64)
+        XCTAssertEqual(production.upscalerMode, .native)
+
+        // Convergence and path depth increase from real-time toward production.
+        XCTAssertLessThan(realtime.samplingBudget.sampleTarget, balanced.samplingBudget.sampleTarget)
+        XCTAssertLessThan(balanced.samplingBudget.sampleTarget, production.samplingBudget.sampleTarget)
+        XCTAssertLessThan(realtime.maxBounces, balanced.maxBounces)
+        XCTAssertLessThan(balanced.maxBounces, production.maxBounces)
+    }
+
     func testRendererQualityPresetsOrderTiersByIncreasingQuality() {
         // The contract is the *ordering* between tiers, not the exact tuning constants (which are
-        // free to change). Higher tiers must sharpen shadows and give the realistic preview more
+        // free to change). Higher tiers must sharpen shadows and give the path-tracer preview more
         // texture budget while leaning less on denoise.
         let performance = RendererQualityPreset.performance.settings
         let balanced = RendererQualityPreset.balanced.settings
@@ -234,7 +322,6 @@ final class RendererStatsTests: XCTestCase {
 
     func testRayTracingBackendKeepsStableRawValues() {
         XCTAssertEqual(RayTracingBackend.automatic.rawValue, "auto")
-        XCTAssertEqual(RayTracingBackend.cpu.rawValue, "cpu")
         XCTAssertEqual(RayTracingBackend.compute.rawValue, "compute")
         XCTAssertEqual(RayTracingBackend.hardware.rawValue, "hardware")
     }
@@ -374,26 +461,24 @@ final class RendererStatsTests: XCTestCase {
             .appendingPathComponent("Sources/Metal/MetalRenderer.swift")
         let source = try String(contentsOf: sourceURL, encoding: .utf8)
 
-        guard let methodStart = source.range(of: "private func renderFirstHitPreview("),
+        guard let methodStart = source.range(of: "private func renderPathTracerPreview("),
               let methodEnd = source.range(
                 of: "public func renderImage",
                 range: methodStart.upperBound..<source.endIndex
               ) else {
-            XCTFail("MetalRenderer realistic-preview live path must stay visible to the source guard")
+            XCTFail("MetalRenderer path-tracer live path must stay visible to the source guard")
             return
         }
 
         let methodSource = source[methodStart.lowerBound..<methodEnd.lowerBound]
         // The chrome depth buffer is filled by a real depth-only raster pre-pass of the scene geometry
         // (encodeDepthPrepass), so editor chrome occludes against rasterized depth like the raster path,
-        // rather than a depth reconstructed from ray hits.
+        // rather than a depth reconstructed from ray hits. Selection outline + wire + viewport overlays are
+        // then composited through the shared `encodeEditorChrome` stage (the same one the raster path uses),
+        // rather than duplicated inline here.
         XCTAssertTrue(methodSource.contains("encodeDepthPrepass("))
-        XCTAssertTrue(methodSource.contains("displayFrame(for: cpuPreviewFrame, snapshot: snapshot)"))
-        XCTAssertTrue(methodSource.contains("stats.pathTracerSampleCount = cpuPreviewFrame.sampleCount"))
         XCTAssertTrue(methodSource.contains("drawViewportGridOverlayIfNeeded"))
-        XCTAssertTrue(methodSource.contains("selectionOutlinePass.render"))
-        XCTAssertTrue(methodSource.contains("selectionWirePass.render"))
-        XCTAssertTrue(methodSource.contains("viewportOverlayPass.render"))
+        XCTAssertTrue(methodSource.contains("encodeEditorChrome("))
     }
 
     func testPathTracerGridOverlayUsesSingleSampleDepthTestedPipeline() throws {
@@ -422,7 +507,7 @@ final class RendererStatsTests: XCTestCase {
 
         guard let methodStart = source.range(of: "func encodeForwardPass("),
               let methodEnd = source.range(
-                of: "let firstMainIndex =",
+                of: "let ranges = layerRanges",
                 range: methodStart.upperBound..<source.endIndex
               ) else {
             XCTFail("MetalForwardRenderPass.encodeForwardPass must stay visible to the source guard")
@@ -555,7 +640,7 @@ final class RendererStatsTests: XCTestCase {
             of: "private func encodeEditorChrome(\n        snapshot: RenderFrameSnapshot,"
         ),
               let previewStart = source.range(
-                of: "private func renderFirstHitPreview(",
+                of: "private func renderPathTracerPreview(",
                 range: chromeStart.upperBound..<source.endIndex
               ) else {
             XCTFail("MetalRenderer editor chrome helper must keep its snapshot-taking helper visible to this guard")
@@ -605,11 +690,45 @@ final class RendererStatsTests: XCTestCase {
         XCTAssertTrue(source.contains("let rasterFrameSnapshot = workerFrame.input.snapshot"))
         XCTAssertTrue(source.contains("var meshUploadRequests = frameResourcePreparer.prepareVisibleMeshes("))
         XCTAssertTrue(source.contains("requestedKeys: &meshUploadRequestKeys"))
-        XCTAssertTrue(source.contains("self.resourceCache.uploadBuffers(for: meshUploadRequests, stats: &frameStats)\n                            graph.execute(plan)"))
-        XCTAssertTrue(source.contains("self.resourceCache.uploadBuffers(for: meshUploadRequests, stats: &frameStats)\n                    encodeClassicFrame()"))
+        XCTAssertTrue(source.contains("self.resourceCache.uploadBuffers(for: meshUploadRequests, stats: &frameStats)"))
+        XCTAssertTrue(source.contains("graph.execute(plan)"))
         XCTAssertTrue(source.contains("let framePlan = renderWorker.makeFramePlan("))
         XCTAssertTrue(source.contains("capabilities: MetalRenderWorker.FrameCapabilities("))
         XCTAssertTrue(source.contains("renderWorker.encodeFrame(for: framePlan)"))
+    }
+
+    func testForegroundLayerWorkerPathUsesNonisolatedHelpersSourceGuard() throws {
+        let sourceURL = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent("Sources/Metal/MetalRenderer.swift")
+        let source = try String(contentsOf: sourceURL, encoding: .utf8)
+
+        XCTAssertTrue(source.contains("let drawsForegroundLayer = Self.hasForegroundLayerItems(in: rasterFrameSnapshot)"))
+        XCTAssertTrue(source.contains("let foregroundDepthTexture = drawsForegroundLayer\n            ? updateForegroundDepthTexture(to: drawableSize)\n            : nil"))
+        XCTAssertTrue(source.contains("private nonisolated static func hasForegroundLayerItems(in snapshot: RenderFrameSnapshot) -> Bool"))
+        XCTAssertTrue(source.contains("private nonisolated static func encodeForegroundLayer("))
+        XCTAssertTrue(source.contains("private nonisolated static func makeForegroundLayerRenderPassDescriptor("))
+
+        guard let foregroundPassStart = source.range(of: "graph.addPass(\"foreground\"") else {
+            XCTFail("MetalRenderer foreground pass must stay visible to this worker-isolation guard")
+            return
+        }
+        guard let chromeInputStart = source.range(
+            of: "let chromeInputResource",
+            range: foregroundPassStart.upperBound..<source.endIndex
+        ) else {
+            XCTFail("MetalRenderer editor chrome pass marker must stay visible to this worker-isolation guard")
+            return
+        }
+        let foregroundPass = source[foregroundPassStart.lowerBound..<chromeInputStart.lowerBound]
+
+        XCTAssertTrue(foregroundPass.contains("Self.encodeForegroundLayer("))
+        XCTAssertFalse(foregroundPass.contains("hasForegroundLayerItems(in:"))
+        XCTAssertFalse(foregroundPass.contains("updateForegroundDepthTexture(to:"))
+        XCTAssertFalse(foregroundPass.contains("[self]"))
     }
 
     func testFrameResourcePreparerBuildsWorkerUploadRequestsSourceGuard() throws {
@@ -716,7 +835,6 @@ final class RendererStatsTests: XCTestCase {
         let transientMemory = RendererTransientMemoryStats(
             shadowByteCount: 128,
             selectionByteCount: 64,
-            cpuPathTracerTextureByteCount: 32,
             pathTracerOutputTextureByteCount: 64,
             pathTracerAttributeTextureByteCount: 64,
             pathTracerAccumulationTextureByteCount: 96,
@@ -808,7 +926,7 @@ final class RendererStatsTests: XCTestCase {
         XCTAssertEqual(erased.stats.textureResourceCacheCount, 1)
         XCTAssertEqual(erased.stats.textureResourceMemoryByteCount, 2048)
         XCTAssertEqual(erased.stats.transientRenderMemory, transientMemory)
-        XCTAssertEqual(erased.stats.transientRenderMemoryByteCount, 560)
+        XCTAssertEqual(erased.stats.transientRenderMemoryByteCount, 528)
         XCTAssertEqual(erased.stats.pathTracerResolvedBackend, .hardware)
         XCTAssertEqual(erased.stats.pathTracerWidth, 320)
         XCTAssertEqual(erased.stats.pathTracerHeight, 180)
@@ -821,7 +939,7 @@ final class RendererStatsTests: XCTestCase {
         XCTAssertTrue(erased.stats.pathTracerAccelerationDidReuse)
         XCTAssertEqual(erased.stats.pathTracerAccelerationPrimitiveCount, 42)
         XCTAssertEqual(erased.stats.pathTracerAccelerationInstanceCount, 3)
-        XCTAssertEqual(erased.stats.totalResourceMemoryByteCount, 3632)
+        XCTAssertEqual(erased.stats.totalResourceMemoryByteCount, 3600)
     }
 }
 

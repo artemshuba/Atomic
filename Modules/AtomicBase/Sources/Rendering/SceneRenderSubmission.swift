@@ -164,9 +164,10 @@ public struct RenderLight: Sendable, Equatable {
 ///   shares buffers (copy-on-write). Consume it within the frame; retaining it past the next
 ///   `collect` forces a copy and defeats the pooling.
 public struct SceneRenderSubmission {
-    /// All renderable mesh items before camera-frustum culling. Realtime raster paths normally use
-    /// `renderItems`; ray/path tracing snapshots need this full set because secondary rays can hit
-    /// geometry outside the current camera frustum.
+    /// Mesh items before camera-frustum culling that contribute to non-raster scene geometry.
+    /// Realtime raster paths normally use `renderItems`; ray/path tracing snapshots need this full
+    /// set because secondary rays can hit geometry outside the current camera frustum. Foreground
+    /// meshes opt out by default via ``MeshComponent/contributesToPathTracing``.
     public var sceneItems: [RenderItem]
     /// Visible mesh items after frustum culling, ordered per ``RenderItemSortMode``.
     public var renderItems: [RenderItem]
@@ -175,6 +176,8 @@ public struct SceneRenderSubmission {
     /// Direct lights (point/directional/spot), capped at the collector's `maxLights` after
     /// camera-relative importance selection.
     public var lights: [RenderLight]
+    /// Camera-facing particle/billboard batches captured from ``ParticleSource`` components.
+    public var particleBatches: [ParticleBatchSnapshot]
     /// Environment captured from the scene.
     public var environment: SceneEnvironment
     /// Ambient light captured from the scene or collector default.
@@ -198,6 +201,7 @@ public struct SceneRenderSubmission {
         renderItems: [RenderItem] = [],
         shadowItems: [RenderItem] = [],
         lights: [RenderLight] = [],
+        particleBatches: [ParticleBatchSnapshot] = [],
         environment: SceneEnvironment = SceneEnvironment(),
         ambientLight: Vector3 = Vector3(0.08, 0.08, 0.08),
         activeMeshIDs: Set<UUID> = [],
@@ -211,6 +215,7 @@ public struct SceneRenderSubmission {
         self.renderItems = renderItems
         self.shadowItems = shadowItems
         self.lights = lights
+        self.particleBatches = particleBatches
         self.environment = environment
         self.ambientLight = ambientLight
         self.activeMeshIDs = activeMeshIDs
@@ -226,6 +231,7 @@ public struct SceneRenderSubmission {
         renderItems.removeAll(keepingCapacity: true)
         shadowItems.removeAll(keepingCapacity: true)
         lights.removeAll(keepingCapacity: true)
+        particleBatches.removeAll(keepingCapacity: true)
         activeMeshIDs.removeAll(keepingCapacity: true)
         activeTextureReferences.removeAll(keepingCapacity: true)
         self.environment = environment
@@ -255,8 +261,8 @@ public final class SceneRenderCollector {
     /// to the graph walk (it reuses `collectMesh`/`collectLight` over the same nodes in the same
     /// order); only `visitedNodeCount` differs. Default off.
     public var useSpatialIndex = false
-    /// When false, skip building `sceneItems` (the full pre-cull scene set). Only the realistic-preview
-    /// / ray-tracing snapshot consumes `sceneItems`; the realtime raster path draws from `renderItems`,
+    /// When false, skip building `sceneItems` (the full pre-cull scene set). Only the path-tracer
+    /// snapshot consumes `sceneItems`; the realtime raster path draws from `renderItems`,
     /// so building ~all meshes into `sceneItems` every realtime frame is pure ARC/alloc waste. Default
     /// true to preserve behavior; the renderer sets it false for the realtime raster path.
     public var collectsSceneItems = true
@@ -308,7 +314,7 @@ public final class SceneRenderCollector {
         let cameraPosition = camera.node?.worldPosition ?? Vector3(0, 0, 0)
         reusableSubmission.reset(
             environment: scene.environment,
-            ambientLight: scene.environment.ambientLight ?? defaultAmbientLight
+            ambientLight: scene.environment.ambientLight.resolved(rendererDefault: defaultAmbientLight)
         )
         traversalStack.removeAll(keepingCapacity: true)
         traversalStack.append(scene.root)
@@ -329,7 +335,7 @@ public final class SceneRenderCollector {
                 contentRevision: Node.contentRevision,
                 renderTransformRevision: Node.renderTransformRevision)
             for entry in sceneRenderIndex.entries {
-                collectMesh(from: entry, frustum: frustum, submission: &reusableSubmission)
+                collectMesh(from: entry, frustum: frustum, cameraPosition: cameraPosition, submission: &reusableSubmission)
             }
             for light in sceneRenderIndex.lightComponents {
                 collectLight(
@@ -340,7 +346,12 @@ public final class SceneRenderCollector {
                     submission: &reusableSubmission
                 )
             }
-            reusableSubmission.visitedNodeCount = sceneRenderIndex.entries.count + sceneRenderIndex.lightComponents.count
+            for source in sceneRenderIndex.particleSources {
+                collectParticleSource(source.component, submission: &reusableSubmission)
+            }
+            reusableSubmission.visitedNodeCount = sceneRenderIndex.entries.count
+                + sceneRenderIndex.lightComponents.count
+                + sceneRenderIndex.particleSources.count
         } else {
             while let node = traversalStack.popLast() {
                 reusableSubmission.visitedNodeCount += 1
@@ -349,7 +360,7 @@ public final class SceneRenderCollector {
                 }
 
                 if let meshComponent = node.getComponent(MeshComponent.self) {
-                    collectMesh(from: meshComponent, node: node, frustum: frustum, submission: &reusableSubmission)
+                    collectMesh(from: meshComponent, node: node, frustum: frustum, cameraPosition: cameraPosition, submission: &reusableSubmission)
                 }
 
                 if let lightComponent = node.getComponent(LightComponent.self) {
@@ -360,6 +371,12 @@ public final class SceneRenderCollector {
                         cameraPosition: cameraPosition,
                         submission: &reusableSubmission
                     )
+                }
+
+                for component in node.components {
+                    if let source = component as? ParticleSource {
+                        collectParticleSource(source, submission: &reusableSubmission)
+                    }
                 }
 
                 traversalStack.append(contentsOf: node.children)
@@ -389,20 +406,33 @@ public final class SceneRenderCollector {
         from meshComponent: MeshComponent,
         node: Node,
         frustum: Frustum,
+        cameraPosition: Vector3,
         submission: inout SceneRenderSubmission
     ) {
+        let worldBounds = meshComponent.worldBounds
+        let mesh = meshComponent.levelsOfDetail.isEmpty
+            ? meshComponent.mesh
+            : meshComponent.resolvedMesh(forCameraDistance: cameraDistance(to: worldBounds, from: cameraPosition))
         collectMeshItem(
             node: node,
-            mesh: meshComponent.mesh,
+            mesh: mesh,
             material: meshComponent.material,
             worldMatrix: node.worldMatrix,
             normalMatrix: node.worldNormalMatrix,
-            worldBounds: meshComponent.worldBounds,
+            worldBounds: worldBounds,
             castsShadows: meshComponent.castsShadows,
+            contributesToPathTracing: meshComponent.contributesToPathTracing,
             renderLayer: meshComponent.renderLayer,
             frustum: frustum,
             submission: &submission
         )
+    }
+
+    /// Camera distance to a renderable, measured to its world-bounds center (0 when it has no bounds, so
+    /// boundless meshes always resolve to LOD0).
+    private func cameraDistance(to worldBounds: AxisAlignedBoundingBox?, from cameraPosition: Vector3) -> Float {
+        guard let center = worldBounds?.center else { return 0 }
+        return (center - cameraPosition).length()
     }
 
     /// Index path: reads geometry data from the cached ``SceneRenderIndex/Entry`` snapshot, avoiding
@@ -412,16 +442,23 @@ public final class SceneRenderCollector {
     private func collectMesh(
         from entry: SceneRenderIndex.Entry,
         frustum: Frustum,
+        cameraPosition: Vector3,
         submission: inout SceneRenderSubmission
     ) {
+        // LOD is a per-frame, camera-relative choice, so it is resolved live off the entry's (live)
+        // mesh component rather than cached in the index snapshot.
+        let mesh = entry.meshComponent.levelsOfDetail.isEmpty
+            ? entry.mesh
+            : entry.meshComponent.resolvedMesh(forCameraDistance: cameraDistance(to: entry.worldBounds, from: cameraPosition))
         collectMeshItem(
             node: entry.node,
-            mesh: entry.mesh,
+            mesh: mesh,
             material: entry.material,
             worldMatrix: entry.worldMatrix,
             normalMatrix: entry.normalMatrix,
             worldBounds: entry.worldBounds,
             castsShadows: entry.castsShadows,
+            contributesToPathTracing: entry.contributesToPathTracing,
             renderLayer: entry.renderLayer,
             frustum: frustum,
             submission: &submission
@@ -439,6 +476,7 @@ public final class SceneRenderCollector {
         normalMatrix: simd_float3x3,
         worldBounds: AxisAlignedBoundingBox?,
         castsShadows: Bool,
+        contributesToPathTracing: Bool,
         renderLayer: MeshRenderLayer,
         frustum: Frustum,
         submission: inout SceneRenderSubmission
@@ -468,7 +506,7 @@ public final class SceneRenderCollector {
         )
         // `sceneItems` (full pre-cull set) is only consumed by the RT/preview snapshot; skip it on the
         // realtime raster path (saves ~all-mesh RenderItem allocs + ARC every frame).
-        if collectsSceneItems {
+        if collectsSceneItems && contributesToPathTracing {
             submission.sceneItems.append(renderItem)
         }
         // Only shadow casters go in shadowItems — receivers (ground planes, floor slabs) and
@@ -494,6 +532,17 @@ public final class SceneRenderCollector {
         submission.renderItems.append(visibleRenderItem)
     }
 
+    /// Captures one particle source's current billboards into the submission, registering its texture
+    /// so the resource cache keeps it resident. Particle batches bypass mesh frustum culling: they are
+    /// few and cheap, and a source's bounds are not tracked in this first slice.
+    private func collectParticleSource(_ source: ParticleSource, submission: inout SceneRenderSubmission) {
+        guard let batch = source.captureParticleBatch(), !batch.instances.isEmpty else { return }
+        if let texture = batch.texture {
+            submission.activeTextureReferences.insert(texture)
+        }
+        submission.particleBatches.append(batch)
+    }
+
     /// Records a material once per unique instance (by reference identity) for end-of-collect
     /// texture-reference gathering, so repeated/shared materials don't re-collect their textures.
     private func noteMaterial(_ material: (any Material)?) {
@@ -513,6 +562,10 @@ public final class SceneRenderCollector {
                 if let texture = layer.texture {
                     references.insert(texture)
                 }
+            }
+        case let material as ShaderMaterial:
+            for texture in material.textures {
+                references.insert(texture)
             }
         default:
             return
@@ -543,6 +596,9 @@ public final class SceneRenderCollector {
         }
         if let emissionTexture = material.emissionTexture {
             references.insert(emissionTexture)
+        }
+        if let lightmapTexture = material.lightmapTexture {
+            references.insert(lightmapTexture)
         }
         if let displacementTexture = material.displacementTexture {
             references.insert(displacementTexture)
@@ -717,8 +773,10 @@ public final class SceneRenderCollector {
             return (3, ObjectIdentifier(material))
         case let material as PortalBackdropMaterial:
             return (4, ObjectIdentifier(material))
+        case let material as ShaderMaterial:
+            return (5, ObjectIdentifier(material))
         case .some:
-            return (5, nil)
+            return (6, nil)
         }
     }
 }

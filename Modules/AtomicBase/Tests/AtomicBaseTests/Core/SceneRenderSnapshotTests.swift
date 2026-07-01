@@ -82,7 +82,7 @@ final class SceneRenderSnapshotTests: XCTestCase {
     func testSnapshotCapturesCameraAndLightingContext() throws {
         let scene = Scene(environment: SceneEnvironment(
             background: .color(Vector3(0.1, 0.2, 0.3), colorEncoding: .linear),
-            ambientLight: Vector3(0.05, 0.06, 0.07)
+            ambientLight: .color(Vector3(0.05, 0.06, 0.07))
         ))
         let cameraNode = scene.addCamera(position: Vector3(1, 2, 5), lookAt: Vector3(0, 0, 0), fov: 70, far: 50)
         let camera = try XCTUnwrap(cameraNode.getComponent(CameraComponent.self))

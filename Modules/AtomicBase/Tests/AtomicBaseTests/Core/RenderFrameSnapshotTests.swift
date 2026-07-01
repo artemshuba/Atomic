@@ -66,6 +66,7 @@ final class RenderFrameSnapshotTests: XCTestCase {
             exposure: 2.5,
             toneMappingMode: .reinhard,
             fog: RendererFogSettings(isEnabled: true, color: Vector3(0.1, 0.2, 0.3), density: 0.05),
+            bloom: RendererBloomSettings(isEnabled: true, threshold: 1.5, intensity: 2, radius: 3, softKnee: 0.4),
             colorGrading: RendererColorGradeSettings(isEnabled: true, saturation: 0.65, contrast: 1.2),
             ambientOcclusion: RendererAmbientOcclusionSettings(isEnabled: true, intensity: 0.7, radius: 3),
             specularAntialiasing: RendererSpecularAntialiasingSettings(
@@ -78,6 +79,24 @@ final class RenderFrameSnapshotTests: XCTestCase {
             viewportOverlays: RendererViewportOverlaySettings(
                 icons: [
                     RendererOverlayIcon(id: 42, glyph: .camera, worldPosition: Vector3(1, 2, 3), color: Vector3(1, 0, 0))
+                ],
+                billboardBatches: [
+                    RendererOverlayBillboardBatch(
+                        instances: [
+                            RendererOverlayBillboard(
+                                id: 99,
+                                worldPosition: Vector3(4, 5, 6),
+                                color: Vector3(0.2, 0.3, 0.4),
+                                alpha: 0.75,
+                                sizeInPixels: 14,
+                                rotationRadians: 0.25
+                            )
+                        ],
+                        depthMode: .alwaysVisible,
+                        blendMode: .additive,
+                        shape: .quad,
+                        revision: 8
+                    )
                 ],
                 lines3DRevision: 7
             ),
@@ -101,6 +120,9 @@ final class RenderFrameSnapshotTests: XCTestCase {
         XCTAssertEqual(snapshot.settings.exposure, 2.5, accuracy: 0.000_001)
         XCTAssertEqual(snapshot.settings.toneMappingMode, .reinhard)
         XCTAssertTrue(snapshot.settings.fog.isEnabled)
+        XCTAssertTrue(snapshot.settings.bloom.isEnabled)
+        XCTAssertEqual(snapshot.settings.bloom.threshold, 1.5, accuracy: 0.000_001)
+        XCTAssertEqual(snapshot.settings.bloom.intensity, 2, accuracy: 0.000_001)
         XCTAssertTrue(snapshot.settings.colorGrading.isEnabled)
         XCTAssertEqual(snapshot.settings.colorGrading.saturation, 0.65, accuracy: 0.000_001)
         XCTAssertTrue(snapshot.settings.ambientOcclusion.isEnabled)
@@ -111,6 +133,11 @@ final class RenderFrameSnapshotTests: XCTestCase {
         XCTAssertFalse(snapshot.settings.shadowSettings.isEnabled)
         XCTAssertEqual(snapshot.settings.viewportGrid?.isEnabled, false)
         XCTAssertEqual(snapshot.settings.viewportOverlays?.icons.first?.id, 42)
+        XCTAssertEqual(snapshot.settings.viewportOverlays?.billboardBatches.first?.instances.first?.id, 99)
+        XCTAssertEqual(snapshot.settings.viewportOverlays?.billboardBatches.first?.depthMode, .alwaysVisible)
+        XCTAssertEqual(snapshot.settings.viewportOverlays?.billboardBatches.first?.blendMode, .additive)
+        XCTAssertEqual(snapshot.settings.viewportOverlays?.billboardBatches.first?.shape, .quad)
+        XCTAssertEqual(snapshot.settings.viewportOverlays?.billboardBatches.first?.revision, 8)
         XCTAssertEqual(snapshot.settings.viewportOverlays?.lines3DRevision, 7)
         XCTAssertEqual(snapshot.settings.objectOutlines?.targetIDs, Set([RendererObjectID(node: scene.root)]))
         XCTAssertEqual(snapshot.settings.objectOutlines?.color, Vector3(1, 0.5, 0.25))

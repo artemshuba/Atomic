@@ -1,6 +1,5 @@
 import MetalKit
 
-@MainActor
 enum MetalPipelineFactory {
     /// A compute pipeline for the named kernel function (e.g. the IBL precompute kernels).
     static func makeComputePipelineState(
@@ -21,12 +20,28 @@ enum MetalPipelineFactory {
         library: MTLLibrary,
         view: MTKView
     ) throws -> MTLRenderPipelineState {
+        try makeSkyboxPipelineState(
+            device: device,
+            library: library,
+            colorPixelFormat: view.colorPixelFormat,
+            depthPixelFormat: view.depthStencilPixelFormat,
+            sampleCount: view.sampleCount
+        )
+    }
+
+    static func makeSkyboxPipelineState(
+        device: MTLDevice,
+        library: MTLLibrary,
+        colorPixelFormat: MTLPixelFormat,
+        depthPixelFormat: MTLPixelFormat,
+        sampleCount: Int = 1
+    ) throws -> MTLRenderPipelineState {
         let descriptor = MTLRenderPipelineDescriptor()
         descriptor.vertexFunction = library.makeFunction(name: "v_sky")
         descriptor.fragmentFunction = library.makeFunction(name: "f_sky")
-        descriptor.colorAttachments[0].pixelFormat = view.colorPixelFormat
-        descriptor.depthAttachmentPixelFormat = view.depthStencilPixelFormat
-        descriptor.rasterSampleCount = view.sampleCount
+        descriptor.colorAttachments[0].pixelFormat = colorPixelFormat
+        descriptor.depthAttachmentPixelFormat = depthPixelFormat
+        descriptor.rasterSampleCount = sampleCount
         return try device.makeRenderPipelineState(descriptor: descriptor)
     }
 
@@ -68,6 +83,129 @@ enum MetalPipelineFactory {
         }
         descriptor.depthAttachmentPixelFormat = depthPixelFormat
         descriptor.rasterSampleCount = sampleCount
+        return try device.makeRenderPipelineState(descriptor: descriptor)
+    }
+
+    /// G-buffer prepass pipeline for screen-space reflections: the standard forward vertex `v_main`
+    /// feeds `f_gbuffer`, which packs the world normal (octahedral) + roughness + metallic. Single
+    /// sample, no blending; the SSR ray-march reads the result as a regular texture.
+    static func makeGBufferPipelineState(
+        device: MTLDevice,
+        library: MTLLibrary,
+        colorPixelFormat: MTLPixelFormat,
+        depthPixelFormat: MTLPixelFormat,
+        sampleCount: Int = 1
+    ) throws -> MTLRenderPipelineState {
+        let descriptor = MTLRenderPipelineDescriptor()
+        descriptor.vertexDescriptor = makeVertexDescriptor()
+        descriptor.vertexFunction = library.makeFunction(name: "v_main")
+        descriptor.fragmentFunction = library.makeFunction(name: "f_gbuffer")
+        descriptor.colorAttachments[0].pixelFormat = colorPixelFormat
+        descriptor.depthAttachmentPixelFormat = depthPixelFormat
+        descriptor.rasterSampleCount = sampleCount
+        return try device.makeRenderPipelineState(descriptor: descriptor)
+    }
+
+    /// Screen-space reflection ray-march pipeline: a fullscreen triangle (`v_ssr`) feeds `f_ssr`,
+    /// whose reflected color is additively blended onto the resolved scene color.
+    static func makeScreenSpaceReflectionPipelineState(
+        device: MTLDevice,
+        library: MTLLibrary,
+        colorPixelFormat: MTLPixelFormat
+    ) throws -> MTLRenderPipelineState {
+        let descriptor = MTLRenderPipelineDescriptor()
+        descriptor.vertexFunction = library.makeFunction(name: "v_ssr")
+        descriptor.fragmentFunction = library.makeFunction(name: "f_ssr")
+        descriptor.colorAttachments[0].pixelFormat = colorPixelFormat
+        descriptor.colorAttachments[0].isBlendingEnabled = true
+        descriptor.colorAttachments[0].rgbBlendOperation = .add
+        descriptor.colorAttachments[0].alphaBlendOperation = .add
+        descriptor.colorAttachments[0].sourceRGBBlendFactor = .one
+        descriptor.colorAttachments[0].sourceAlphaBlendFactor = .one
+        descriptor.colorAttachments[0].destinationRGBBlendFactor = .one
+        descriptor.colorAttachments[0].destinationAlphaBlendFactor = .one
+        return try device.makeRenderPipelineState(descriptor: descriptor)
+    }
+
+    nonisolated static func makeShaderMaterialForwardPipelineState(
+        device: MTLDevice,
+        vertexLibrary: MTLLibrary,
+        fragmentLibrary: MTLLibrary,
+        fragmentFunctionName: String,
+        colorPixelFormat: MTLPixelFormat,
+        depthPixelFormat: MTLPixelFormat,
+        sampleCount: Int = 1,
+        isBlendingEnabled: Bool = false
+    ) throws -> MTLRenderPipelineState {
+        guard let vertexFunction = vertexLibrary.makeFunction(name: "v_main") else {
+            throw MetalRendererError.functionNotFound("v_main")
+        }
+        guard let fragmentFunction = fragmentLibrary.makeFunction(name: fragmentFunctionName) else {
+            throw MetalRendererError.functionNotFound(fragmentFunctionName)
+        }
+
+        let descriptor = MTLRenderPipelineDescriptor()
+        descriptor.vertexDescriptor = makeVertexDescriptor()
+        descriptor.vertexFunction = vertexFunction
+        descriptor.fragmentFunction = fragmentFunction
+        descriptor.colorAttachments[0].pixelFormat = colorPixelFormat
+        descriptor.colorAttachments[0].isBlendingEnabled = isBlendingEnabled
+        if isBlendingEnabled {
+            descriptor.colorAttachments[0].rgbBlendOperation = .add
+            descriptor.colorAttachments[0].alphaBlendOperation = .add
+            descriptor.colorAttachments[0].sourceRGBBlendFactor = .sourceAlpha
+            descriptor.colorAttachments[0].sourceAlphaBlendFactor = .sourceAlpha
+            descriptor.colorAttachments[0].destinationRGBBlendFactor = .oneMinusSourceAlpha
+            descriptor.colorAttachments[0].destinationAlphaBlendFactor = .oneMinusSourceAlpha
+        }
+        descriptor.depthAttachmentPixelFormat = depthPixelFormat
+        descriptor.rasterSampleCount = sampleCount
+        return try device.makeRenderPipelineState(descriptor: descriptor)
+    }
+
+    /// Weighted-OIT variant of a host shader-material pipeline: Atomic's `v_main` vertex + the host's
+    /// fragment returning `AtomicOITFragmentOut`, with the same accumulation/revealage attachment formats
+    /// and blend state as the built-in `f_main_oit` so custom and stock transparent materials composite
+    /// consistently. Single-sampled, matching the engine's weighted-OIT pass.
+    nonisolated static func makeShaderMaterialWeightedOITPipelineState(
+        device: MTLDevice,
+        vertexLibrary: MTLLibrary,
+        fragmentLibrary: MTLLibrary,
+        fragmentFunctionName: String,
+        depthPixelFormat: MTLPixelFormat
+    ) throws -> MTLRenderPipelineState {
+        guard let vertexFunction = vertexLibrary.makeFunction(name: "v_main") else {
+            throw MetalRendererError.functionNotFound("v_main")
+        }
+        guard let fragmentFunction = fragmentLibrary.makeFunction(name: fragmentFunctionName) else {
+            throw MetalRendererError.functionNotFound(fragmentFunctionName)
+        }
+
+        let descriptor = MTLRenderPipelineDescriptor()
+        descriptor.vertexDescriptor = makeVertexDescriptor()
+        descriptor.vertexFunction = vertexFunction
+        descriptor.fragmentFunction = fragmentFunction
+
+        descriptor.colorAttachments[0].pixelFormat = .rgba16Float
+        descriptor.colorAttachments[0].isBlendingEnabled = true
+        descriptor.colorAttachments[0].rgbBlendOperation = .add
+        descriptor.colorAttachments[0].alphaBlendOperation = .add
+        descriptor.colorAttachments[0].sourceRGBBlendFactor = .one
+        descriptor.colorAttachments[0].sourceAlphaBlendFactor = .one
+        descriptor.colorAttachments[0].destinationRGBBlendFactor = .one
+        descriptor.colorAttachments[0].destinationAlphaBlendFactor = .one
+
+        descriptor.colorAttachments[1].pixelFormat = .r8Unorm
+        descriptor.colorAttachments[1].isBlendingEnabled = true
+        descriptor.colorAttachments[1].rgbBlendOperation = .add
+        descriptor.colorAttachments[1].alphaBlendOperation = .add
+        descriptor.colorAttachments[1].sourceRGBBlendFactor = .zero
+        descriptor.colorAttachments[1].sourceAlphaBlendFactor = .zero
+        descriptor.colorAttachments[1].destinationRGBBlendFactor = .oneMinusSourceColor
+        descriptor.colorAttachments[1].destinationAlphaBlendFactor = .oneMinusSourceAlpha
+
+        descriptor.depthAttachmentPixelFormat = depthPixelFormat
+        descriptor.rasterSampleCount = 1
         return try device.makeRenderPipelineState(descriptor: descriptor)
     }
 
@@ -246,6 +384,35 @@ enum MetalPipelineFactory {
         return try device.makeRenderPipelineState(descriptor: descriptor)
     }
 
+    static func makeViewportBillboardPipelineState(
+        device: MTLDevice,
+        library: MTLLibrary,
+        view: MTKView,
+        blendMode: RendererOverlayBlendMode
+    ) throws -> MTLRenderPipelineState {
+        let descriptor = MTLRenderPipelineDescriptor()
+        descriptor.vertexFunction = library.makeFunction(name: "v_viewport_billboard")
+        descriptor.fragmentFunction = library.makeFunction(name: "f_viewport_billboard")
+        descriptor.colorAttachments[0].pixelFormat = view.colorPixelFormat
+        descriptor.colorAttachments[0].isBlendingEnabled = true
+        descriptor.colorAttachments[0].rgbBlendOperation = .add
+        descriptor.colorAttachments[0].alphaBlendOperation = .add
+        switch blendMode {
+        case .alpha:
+            descriptor.colorAttachments[0].sourceRGBBlendFactor = .sourceAlpha
+            descriptor.colorAttachments[0].sourceAlphaBlendFactor = .sourceAlpha
+            descriptor.colorAttachments[0].destinationRGBBlendFactor = .oneMinusSourceAlpha
+            descriptor.colorAttachments[0].destinationAlphaBlendFactor = .oneMinusSourceAlpha
+        case .additive:
+            descriptor.colorAttachments[0].sourceRGBBlendFactor = .sourceAlpha
+            descriptor.colorAttachments[0].sourceAlphaBlendFactor = .sourceAlpha
+            descriptor.colorAttachments[0].destinationRGBBlendFactor = .one
+            descriptor.colorAttachments[0].destinationAlphaBlendFactor = .one
+        }
+        descriptor.depthAttachmentPixelFormat = view.depthStencilPixelFormat
+        return try device.makeRenderPipelineState(descriptor: descriptor)
+    }
+
     static func makeSelectionOutlineMaskPipelineState(
         device: MTLDevice,
         library: MTLLibrary,
@@ -324,6 +491,51 @@ enum MetalPipelineFactory {
         return try device.makeRenderPipelineState(descriptor: descriptor)
     }
 
+    /// Composites a reduced-resolution premultiplied HDR source back onto a full-resolution target
+    /// source-over: `dst = src + dst * (1 - src.a)`.
+    nonisolated static func makeReducedResolutionCompositePipelineState(
+        device: MTLDevice,
+        library: MTLLibrary,
+        colorPixelFormat: MTLPixelFormat
+    ) throws -> MTLRenderPipelineState {
+        let descriptor = MTLRenderPipelineDescriptor()
+        descriptor.vertexFunction = library.makeFunction(name: "v_raster_post_fullscreen")
+        descriptor.fragmentFunction = library.makeFunction(name: "f_reduced_resolution_composite")
+        descriptor.colorAttachments[0].pixelFormat = colorPixelFormat
+        descriptor.colorAttachments[0].isBlendingEnabled = true
+        descriptor.colorAttachments[0].rgbBlendOperation = .add
+        descriptor.colorAttachments[0].alphaBlendOperation = .add
+        descriptor.colorAttachments[0].sourceRGBBlendFactor = .one
+        descriptor.colorAttachments[0].sourceAlphaBlendFactor = .one
+        descriptor.colorAttachments[0].destinationRGBBlendFactor = .oneMinusSourceAlpha
+        descriptor.colorAttachments[0].destinationAlphaBlendFactor = .oneMinusSourceAlpha
+        return try device.makeRenderPipelineState(descriptor: descriptor)
+    }
+
+    /// A fullscreen `rgba16Float` pipeline for a mip-chain bloom pass. `additiveBlending` enables
+    /// one-to-one additive blend (used by the upsample-accumulate pass).
+    static func makeBloomMipPipelineState(
+        device: MTLDevice,
+        library: MTLLibrary,
+        fragmentFunctionName: String,
+        additiveBlending: Bool
+    ) throws -> MTLRenderPipelineState {
+        let descriptor = MTLRenderPipelineDescriptor()
+        descriptor.vertexFunction = library.makeFunction(name: "v_raster_post_fullscreen")
+        descriptor.fragmentFunction = library.makeFunction(name: fragmentFunctionName)
+        descriptor.colorAttachments[0].pixelFormat = .rgba16Float
+        if additiveBlending {
+            descriptor.colorAttachments[0].isBlendingEnabled = true
+            descriptor.colorAttachments[0].rgbBlendOperation = .add
+            descriptor.colorAttachments[0].alphaBlendOperation = .add
+            descriptor.colorAttachments[0].sourceRGBBlendFactor = .one
+            descriptor.colorAttachments[0].sourceAlphaBlendFactor = .one
+            descriptor.colorAttachments[0].destinationRGBBlendFactor = .one
+            descriptor.colorAttachments[0].destinationAlphaBlendFactor = .one
+        }
+        return try device.makeRenderPipelineState(descriptor: descriptor)
+    }
+
     static func makeDepthState(device: MTLDevice) -> MTLDepthStencilState? {
         let descriptor = MTLDepthStencilDescriptor()
         descriptor.depthCompareFunction = .less
@@ -374,7 +586,7 @@ enum MetalPipelineFactory {
         return device.makeSamplerState(descriptor: descriptor)
     }
 
-    private static func makeVertexDescriptor() -> MTLVertexDescriptor {
+    private nonisolated static func makeVertexDescriptor() -> MTLVertexDescriptor {
         let descriptor = MTLVertexDescriptor()
         descriptor.attributes[0].format = .float3
         descriptor.attributes[0].offset = 0
@@ -392,7 +604,12 @@ enum MetalPipelineFactory {
         descriptor.attributes[3].offset = 36
         descriptor.attributes[3].bufferIndex = 0
 
-        descriptor.layouts[0].stride = 44
+        // Secondary UV (lightmaps).
+        descriptor.attributes[4].format = .float2
+        descriptor.attributes[4].offset = 44
+        descriptor.attributes[4].bufferIndex = 0
+
+        descriptor.layouts[0].stride = 52
         descriptor.layouts[0].stepRate = 1
         descriptor.layouts[0].stepFunction = .perVertex
         return descriptor

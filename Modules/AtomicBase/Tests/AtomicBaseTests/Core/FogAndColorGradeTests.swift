@@ -130,6 +130,48 @@ final class FogAndColorGradeTests: XCTestCase {
         XCTAssertEqual(GPURasterPostUniforms.identity.gradeParams.x, 0)
         XCTAssertEqual(GPURasterPostUniforms.identity.tintAndSaturation, SIMD4<Float>(1, 1, 1, 1))
         XCTAssertEqual(GPURasterPostUniforms.identity.aoParams.x, 0)
+        XCTAssertEqual(GPURasterPostUniforms.identity.bloomParams, RendererBloomSettings().gpuParams)
+        XCTAssertEqual(GPURasterPostUniforms.identity.bloomOptions, RendererBloomSettings().gpuOptions)
+    }
+
+    // MARK: - Bloom settings + packing
+
+    func testBloomDefaultsPreserveConservativeRasterBloom() {
+        let bloom = RendererBloomSettings()
+
+        XCTAssertTrue(bloom.isEnabled)
+        XCTAssertEqual(bloom.threshold, 0.78, accuracy: 0.000_001)
+        XCTAssertEqual(bloom.intensity, 1, accuracy: 0.000_001)
+        XCTAssertEqual(bloom.radius, 1, accuracy: 0.000_001)
+        XCTAssertEqual(bloom.softKnee, 0.22, accuracy: 0.000_001)
+    }
+
+    func testBloomPackingCarriesThresholdIntensityRadiusAndSoftKnee() {
+        let bloom = RendererBloomSettings(
+            isEnabled: true,
+            threshold: 1.2,
+            intensity: 2.5,
+            radius: 3,
+            softKnee: 0.4
+        )
+
+        XCTAssertEqual(bloom.gpuParams, SIMD4<Float>(1, 1.2, 2.5, 3))
+        XCTAssertEqual(bloom.gpuOptions, SIMD4<Float>(0.4, 0, 0, 0))
+    }
+
+    func testBloomSanitizesOutOfRangeInputs() {
+        let bloom = RendererBloomSettings(
+            isEnabled: true,
+            threshold: -1,
+            intensity: 40,
+            radius: 0,
+            softKnee: -0.5
+        )
+
+        XCTAssertEqual(bloom.threshold, 0)
+        XCTAssertEqual(bloom.intensity, 8)
+        XCTAssertEqual(bloom.radius, 0.25)
+        XCTAssertEqual(bloom.softKnee, 0.001)
     }
 
     // MARK: - Ambient occlusion settings + packing

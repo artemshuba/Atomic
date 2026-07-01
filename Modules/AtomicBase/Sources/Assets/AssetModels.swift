@@ -57,6 +57,7 @@ public enum MaterialAsset: Sendable {
                 ambientOcclusionTexture: descriptor.ambientOcclusionTexture,
                 occlusionRoughnessMetallicTexture: descriptor.occlusionRoughnessMetallicTexture,
                 emissionTexture: descriptor.emissionTexture,
+                lightmapTexture: descriptor.lightmapTexture,
                 displacementTexture: descriptor.displacementTexture,
                 uvTransform: descriptor.uvTransform,
                 textureFactors: descriptor.textureFactors,
@@ -303,6 +304,8 @@ public struct TextureMaterialDescriptor: Sendable {
     public var occlusionRoughnessMetallicTexture: TextureReference?
     /// Emission texture multiplier.
     public var emissionTexture: TextureReference?
+    /// Lightmap texture sampled by the second UV and multiplied into the albedo.
+    public var lightmapTexture: TextureReference?
     /// Height/displacement texture for shader-only parallax/bump effects.
     public var displacementTexture: TextureReference?
     /// Tiling/offset applied to all texture lookups.
@@ -466,6 +469,7 @@ public struct TextureMaterialDescriptor: Sendable {
         ambientOcclusionTexture: TextureReference? = nil,
         occlusionRoughnessMetallicTexture: TextureReference? = nil,
         emissionTexture: TextureReference? = nil,
+        lightmapTexture: TextureReference? = nil,
         displacementTexture: TextureReference? = nil,
         uvTransform: MaterialUVTransform = MaterialUVTransform(),
         textureFactors: MaterialTextureFactors = MaterialTextureFactors(),
@@ -528,6 +532,7 @@ public struct TextureMaterialDescriptor: Sendable {
         self.ambientOcclusionTexture = ambientOcclusionTexture
         self.occlusionRoughnessMetallicTexture = occlusionRoughnessMetallicTexture
         self.emissionTexture = emissionTexture
+        self.lightmapTexture = lightmapTexture
         self.displacementTexture = displacementTexture
         self.uvTransform = uvTransform
         self.textureFactors = textureFactors
