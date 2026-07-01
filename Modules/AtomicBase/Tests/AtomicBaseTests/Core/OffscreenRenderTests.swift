@@ -151,6 +151,39 @@ final class OffscreenRenderTests: XCTestCase {
         XCTAssertLessThan(center.b, 60)
     }
 
+    func testPathTracerPreviewDriverRendersImageThroughComputePath() throws {
+        let renderer = try makeRenderer()
+        renderer.renderMode = .pathTracer
+        renderer.pathTracerBackend = .compute
+
+        let scene = Scene(environment: SceneEnvironment(
+            background: .color(Vector3(0, 0, 0), colorEncoding: .linear)
+        ))
+        let cameraNode = scene.addCamera(position: Vector3(0, 0, 4), lookAt: Vector3(0, 0, 0), fov: 60)
+        scene.addMesh(
+            name: "Preview Cube",
+            mesh: Primitives.cube(size: 1.4),
+            material: BasicMaterial(color: Vector3(1, 0, 0), isEmissive: true, lightingEnabled: false)
+        )
+
+        // The live-preview image-production path (MetalPathTracerPreviewDriver: ray trace + upscale + blit)
+        // rendered headless into an offscreen texture. Unlike the still-image path, the preview driver has
+        // no other headless coverage — this is the regression net for the off-main isolation refactor of
+        // the path-tracer compute stack.
+        let image = try XCTUnwrap(renderer.renderPathTracerPreviewImageForTesting(
+            scene: scene,
+            camera: cameraNode,
+            size: CGSize(width: 64, height: 64)
+        ))
+
+        XCTAssertEqual(image.width, 64)
+        XCTAssertEqual(image.height, 64)
+        let center = pixel(in: image, x: 32, y: 32)
+        XCTAssertGreaterThan(center.r, 180)
+        XCTAssertLessThan(center.g, 60)
+        XCTAssertLessThan(center.b, 60)
+    }
+
     func testPortalBackdropMaterialRendersStableFallbackInRasterPath() throws {
         let renderer = try makeRenderer()
 

@@ -2297,6 +2297,53 @@ public final class MetalRenderer: @MainActor Renderer {
         return nil
     }
 
+    /// Test seam: runs the live path-tracer preview's image-production stage — the
+    /// ``MetalPathTracerPreviewDriver`` (ray trace + upscale + blit) — into an offscreen texture, with no
+    /// view/drawable and no editor chrome, so the preview driver is headless-testable. Not a production
+    /// entry point; the live preview goes through ``renderPathTracerPreview``. Requires `renderMode` to be
+    /// `.pathTracer` at the call site so the collector gathers scene items.
+    func renderPathTracerPreviewImageForTesting(scene: Scene, camera cameraNode: Node, size: CGSize) -> RenderedImage? {
+        guard let camera = cameraNode.getComponent(CameraComponent.self),
+              (try? loadCoreResourcesIfNeeded()) != nil,
+              let downsamplePipeline else {
+            return nil
+        }
+        return offscreenImageRenderer.renderImage(
+            size: size,
+            options: RenderImageOptions(supersampleFactor: 1),
+            colorPixelFormat: configuration.colorPixelFormat,
+            downsamplePipeline: downsamplePipeline
+        ) { [self] commandBuffer, target in
+            let savedAspect = camera.aspect
+            camera.setAspect(width: Float(target.renderWidth), height: Float(target.renderHeight))
+            defer { camera.aspect = savedAspect }
+
+            sceneRenderCollector.collectsSceneItems = true
+            let submission = sceneRenderCollector.collect(scene: scene, camera: camera)
+            let snapshot = SceneRenderSnapshot(submission: submission, camera: camera, volumetric: volumetric)
+            let input = MetalPathTracerPreviewDriver.Input(
+                backend: pathTracerBackend,
+                pathTracerSettings: pathTracerSettings,
+                exposure: exposure,
+                toneMappingMode: toneMappingMode,
+                requestedWidth: target.renderWidth,
+                requestedHeight: target.renderHeight,
+                frameSlot: 0,
+                clearColor: clearColor(for: submission.environment.background)
+            )
+            var stats = RendererStats()
+            return pathTracerPreviewDriver.encode(
+                snapshot: snapshot,
+                input: input,
+                downsamplePipeline: downsamplePipeline,
+                targetTexture: target.colorTexture,
+                resourceCache: resourceCache,
+                commandBuffer: commandBuffer,
+                stats: &stats
+            )
+        }
+    }
+
     private func makeDrawableLoadRenderCommandEncoder(
         drawableTexture: MTLTexture,
         depthTexture: MTLTexture?,
