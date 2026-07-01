@@ -697,6 +697,40 @@ final class RendererStatsTests: XCTestCase {
         XCTAssertTrue(source.contains("renderWorker.encodeFrame(for: framePlan)"))
     }
 
+    func testForegroundLayerWorkerPathUsesNonisolatedHelpersSourceGuard() throws {
+        let sourceURL = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent("Sources/Metal/MetalRenderer.swift")
+        let source = try String(contentsOf: sourceURL, encoding: .utf8)
+
+        XCTAssertTrue(source.contains("let drawsForegroundLayer = Self.hasForegroundLayerItems(in: rasterFrameSnapshot)"))
+        XCTAssertTrue(source.contains("let foregroundDepthTexture = drawsForegroundLayer\n            ? updateForegroundDepthTexture(to: drawableSize)\n            : nil"))
+        XCTAssertTrue(source.contains("private nonisolated static func hasForegroundLayerItems(in snapshot: RenderFrameSnapshot) -> Bool"))
+        XCTAssertTrue(source.contains("private nonisolated static func encodeForegroundLayer("))
+        XCTAssertTrue(source.contains("private nonisolated static func makeForegroundLayerRenderPassDescriptor("))
+
+        guard let foregroundPassStart = source.range(of: "graph.addPass(\"foreground\"") else {
+            XCTFail("MetalRenderer foreground pass must stay visible to this worker-isolation guard")
+            return
+        }
+        guard let chromeInputStart = source.range(
+            of: "let chromeInputResource",
+            range: foregroundPassStart.upperBound..<source.endIndex
+        ) else {
+            XCTFail("MetalRenderer editor chrome pass marker must stay visible to this worker-isolation guard")
+            return
+        }
+        let foregroundPass = source[foregroundPassStart.lowerBound..<chromeInputStart.lowerBound]
+
+        XCTAssertTrue(foregroundPass.contains("Self.encodeForegroundLayer("))
+        XCTAssertFalse(foregroundPass.contains("hasForegroundLayerItems(in:"))
+        XCTAssertFalse(foregroundPass.contains("updateForegroundDepthTexture(to:"))
+        XCTAssertFalse(foregroundPass.contains("[self]"))
+    }
+
     func testFrameResourcePreparerBuildsWorkerUploadRequestsSourceGuard() throws {
         let sourceURL = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent()
