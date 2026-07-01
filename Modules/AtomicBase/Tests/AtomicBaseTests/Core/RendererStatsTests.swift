@@ -473,12 +473,12 @@ final class RendererStatsTests: XCTestCase {
         let methodSource = source[methodStart.lowerBound..<methodEnd.lowerBound]
         // The chrome depth buffer is filled by a real depth-only raster pre-pass of the scene geometry
         // (encodeDepthPrepass), so editor chrome occludes against rasterized depth like the raster path,
-        // rather than a depth reconstructed from ray hits.
+        // rather than a depth reconstructed from ray hits. Selection outline + wire + viewport overlays are
+        // then composited through the shared `encodeEditorChrome` stage (the same one the raster path uses),
+        // rather than duplicated inline here.
         XCTAssertTrue(methodSource.contains("encodeDepthPrepass("))
         XCTAssertTrue(methodSource.contains("drawViewportGridOverlayIfNeeded"))
-        XCTAssertTrue(methodSource.contains("selectionOutlinePass.render"))
-        XCTAssertTrue(methodSource.contains("selectionWirePass.render"))
-        XCTAssertTrue(methodSource.contains("viewportOverlayPass.render"))
+        XCTAssertTrue(methodSource.contains("encodeEditorChrome("))
     }
 
     func testPathTracerGridOverlayUsesSingleSampleDepthTestedPipeline() throws {

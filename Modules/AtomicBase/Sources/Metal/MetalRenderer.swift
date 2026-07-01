@@ -2085,46 +2085,22 @@ public final class MetalRenderer: @MainActor Renderer {
             submission: submission,
             snapshot: rasterChromeSnapshot
         )
-        selectionOutlinePass.render(
-            settings: objectOutlines,
+        // Selection outline + selection wire + viewport overlays, via the shared chrome stage the raster
+        // path already uses (this block previously duplicated it inline). The resource prep above stays —
+        // `encodeEditorChrome` composites but does not upload chrome resources. `rasterChromeSnapshot`
+        // carries the same `objectOutlines` / `viewportOverlays` the inline calls read live, since it is
+        // built from `forwardRenderSettingsSnapshot()`.
+        encodeEditorChrome(
             snapshot: rasterChromeSnapshot,
             frameUniforms: chromeFrameUniforms,
+            viewProjectionMatrix: snapshot.camera.viewProjectionMatrix,
             drawableTexture: drawable.texture,
             depthTexture: previewDepthTexture,
             drawableSize: drawableSize,
+            frameSlot: frameSlot,
             commandBuffer: cmd,
-            resourceCache: resourceCache,
             stats: &stats
         )
-
-        selectionWirePass.render(
-            settings: objectOutlines,
-            snapshot: rasterChromeSnapshot,
-            frameUniforms: chromeFrameUniforms,
-            drawableTexture: drawable.texture,
-            depthTexture: previewDepthTexture,
-            drawableSize: drawableSize,
-            commandBuffer: cmd
-        )
-
-        if let previewDepthTexture,
-           let overlayEncoder = makeDrawableLoadRenderCommandEncoder(
-            drawableTexture: drawable.texture,
-            depthTexture: previewDepthTexture,
-            commandBuffer: cmd
-        ) {
-            viewportOverlayPass.render(
-                settings: viewportOverlays,
-                frameUniforms: chromeFrameUniforms,
-                viewProjectionMatrix: snapshot.camera.viewProjectionMatrix,
-                drawableSize: drawableSize,
-                frameSlot: frameSlot,
-                depthReadOnlyState: forwardPass.depthReadOnlyState,
-                depthAlwaysReadOnlyState: forwardPass.depthAlwaysReadOnlyState,
-                encoder: overlayEncoder
-            )
-            overlayEncoder.endEncoding()
-        }
 
         stats.drawnVertexCount = submission.sceneVertexCount
         stats.drawnTriangleCount = submission.sceneTriangleCount
