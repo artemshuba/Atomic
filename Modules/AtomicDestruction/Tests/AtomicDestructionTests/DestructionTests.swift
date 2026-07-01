@@ -76,6 +76,43 @@ final class DestructionTests: XCTestCase {
         XCTAssertLessThanOrEqual(shards.count, 10, "live shards must stay within the budget")
     }
 
+    /// Shards of a spinning body must start with the tangential velocity of their own center
+    /// (`v + ω × r`), so a spinning object's debris flies off along its tangents instead of
+    /// shattering like a static one. The fracture is triggered by a synthetic over-threshold
+    /// contact so shard velocities can be checked before any solver step touches them.
+    @MainActor
+    func testSpinningBodyShardsInheritTangentialVelocity() {
+        let scene = Scene()
+        let system = DestructionSystem()
+        scene.addSystem(system)
+        let cube = makeGlassCube(position: .zero, velocity: .zero)
+        let angular = Vector3(0, 0, 10)
+        cube.getComponent(RigidBodyComponent.self)!.angularVelocity = angular
+        scene.root.addChild(cube)
+
+        scene.publishContact(ContactEvent(
+            nodeA: cube, nodeB: nil,
+            point: .zero, normal: Vector3(0, 1, 0), penetration: 0, impulse: 100
+        ))
+        system.update(scene: scene, context: SceneUpdateContext(
+            deltaTime: 1.0 / 60.0, simulationTime: 0, frameIndex: 0
+        ))
+
+        let shards = convexShards(in: scene)
+        XCTAssertFalse(shards.isEmpty, "the synthetic impact should have shattered the cube")
+        for shard in shards {
+            let expected = Vector3.cross(angular, shard.position)
+            let velocity = shard.getComponent(RigidBodyComponent.self)!.linearVelocity
+            XCTAssertEqual(velocity.x, expected.x, accuracy: 1e-4)
+            XCTAssertEqual(velocity.y, expected.y, accuracy: 1e-4)
+            XCTAssertEqual(velocity.z, expected.z, accuracy: 1e-4)
+        }
+        let hasMovingShard = shards.contains {
+            $0.getComponent(RigidBodyComponent.self)!.linearVelocity.length() > 0.5
+        }
+        XCTAssertTrue(hasMovingShard, "off-axis shards of a fast-spinning body must be moving")
+    }
+
     // MARK: - Helpers
 
     @MainActor

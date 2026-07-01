@@ -253,7 +253,7 @@ public final class PhysicsWorld {
                 switch staticCollider.collider.shape {
                 case let .plane(normal, offset):
                     if let constraint = makePlaneConstraint(
-                        entry, normal: normal.normalized(), offset: offset, staticNode: staticCollider.node,
+                        entry, normal: normal.normalized(), offset: offset, staticCollider: staticCollider,
                         contactedBodies: &contactedBodies, stableRestingBodies: &stableRestingBodies
                     ) {
                         constraints.append(constraint)
@@ -321,13 +321,14 @@ public final class PhysicsWorld {
         _ entry: DynamicBodyEntry,
         normal: Vector3,
         offset: Float,
-        staticNode: Node,
+        staticCollider: StaticColliderEntry,
         contactedBodies: inout Set<ObjectIdentifier>,
         stableRestingBodies: inout Set<ObjectIdentifier>
     ) -> ContactConstraint? {
         guard normal.length() > 0,
               let contact = planeContact(for: entry, normal: normal, offset: offset) else { return nil }
 
+        let staticNode = staticCollider.node
         markContacted(entry.body, contactedBodies: &contactedBodies)
         if contact.isStableRestingContact {
             markStableResting(entry.body, stableRestingBodies: &stableRestingBodies)
@@ -335,7 +336,7 @@ public final class PhysicsWorld {
 
         let inverseMassA = inverseMass(for: entry.body)
         let inverseInertiaA = worldInverseInertia(entry)
-        let material = entry.collider.material
+        let material = combinedMaterial(entry.collider, staticCollider.collider)
         let points = makePointStates(
             a: entry, b: nil, normal: normal, points: contact.points,
             aInverseMass: inverseMassA, bInverseMass: 0,
@@ -744,6 +745,8 @@ public final class PhysicsWorld {
         return simd_dot(back, simd3(direction))
     }
 
+    /// Contact material of a collider pair: averaged friction, bounciest restitution. Density is not a
+    /// contact property (it only feeds mass-from-shape helpers), so it is passed through untouched.
     private func combinedMaterial(_ first: ColliderComponent, _ second: ColliderComponent) -> PhysicsMaterial {
         PhysicsMaterial(
             friction: (first.material.friction + second.material.friction) * 0.5,

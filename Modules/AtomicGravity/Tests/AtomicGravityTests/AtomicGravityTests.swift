@@ -798,6 +798,40 @@ final class AtomicGravityTests: XCTestCase {
         XCTAssertGreaterThan(countComponents(ColliderComponent.self, in: scene.root), 0)
     }
 
+    /// Contact materials combine both colliders: a dead ball (restitution 0) dropped on a bouncy
+    /// plane must bounce, because the pair's restitution is `max(ball, plane)`, not the ball's alone.
+    @MainActor
+    func testPlaneMaterialParticipatesInContactRestitution() {
+        let scene = Scene()
+        let floor = Node(name: "Floor")
+        floor.addComponent(ColliderComponent(shape: .plane(), material: PhysicsMaterial(restitution: 0.9)))
+        scene.root.addChild(floor)
+
+        let ball = Node(name: "Ball")
+        ball.position = Vector3(0, 1, 0)
+        ball.addComponent(RigidBodyComponent(mass: 1, linearDamping: 0))
+        ball.addComponent(ColliderComponent(
+            shape: .sphere(radius: 0.2),
+            material: PhysicsMaterial(restitution: 0)
+        ))
+        scene.root.addChild(ball)
+        let body = ball.getComponent(RigidBodyComponent.self)!
+
+        let world = PhysicsWorld()
+        var maximumUpwardSpeed: Float = 0
+        for frame in 0..<120 {
+            world.step(scene: scene, context: SceneUpdateContext(
+                deltaTime: 1.0 / 60.0, simulationTime: Float(frame) / 60.0, frameIndex: UInt64(frame)
+            ))
+            maximumUpwardSpeed = max(maximumUpwardSpeed, body.linearVelocity.y)
+        }
+
+        XCTAssertGreaterThan(
+            maximumUpwardSpeed, 1.0,
+            "the bouncy plane's restitution must apply to the contact"
+        )
+    }
+
     @MainActor
     private func countComponents<T: Component>(_ type: T.Type, in node: Node) -> Int {
         let selfCount = node.getComponent(type) == nil ? 0 : 1

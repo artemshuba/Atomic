@@ -100,9 +100,12 @@ public final class DestructionSystem: SceneSystem {
             shard.addComponent(MeshComponent(mesh: chunk.mesh, material: renderMaterial))
 
             let mass = max(0.02, chunk.volume * component.profile.chunkDensity)
+            // A rigid body's points move at v + ω × r, so each shard starts with the tangential
+            // velocity of its own center — a spinning body's shards fly off along their tangents.
+            let tangential = Vector3.cross(inheritedAngular, worldCenter - basePosition)
             let body = RigidBodyComponent(
                 mass: mass,
-                linearVelocity: inheritedLinear,
+                linearVelocity: inheritedLinear + tangential,
                 angularVelocity: inheritedAngular,
                 linearDamping: 0.02,
                 angularDamping: 0.05
