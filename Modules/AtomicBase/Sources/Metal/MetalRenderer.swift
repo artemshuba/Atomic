@@ -1324,10 +1324,13 @@ public final class MetalRenderer: @MainActor Renderer {
                 width: reducedWidth, height: reducedHeight, format: MTLPixelFormat.rgba16Float.rawValue,
                 usage: MTLTextureUsage([.renderTarget, .shaderRead]).rawValue))
             : nil
+        // The composite's `.depthAware` upsample samples the reduced depth in the fragment, so the
+        // texture needs `.shaderRead` on top of `.renderTarget` (follow-up: render-target-only
+        // usage tripped Metal's draw validation on the live path).
         let reducedDepthResource: RenderGraph.ResourceHandle? = usesReducedResolution
             ? graph.declareTransient("reducedResolutionDepth", descriptor: RenderGraph.RenderGraphTextureDescriptor(
                 width: reducedWidth, height: reducedHeight, format: MTLPixelFormat.depth32Float.rawValue,
-                usage: MTLTextureUsage([.renderTarget]).rawValue))
+                usage: MTLTextureUsage([.renderTarget, .shaderRead]).rawValue))
             : nil
         let forwardTarget = sceneColorResource ?? drawableResource
         // Abstract dependency marker: the shadows node "writes" the shadow maps, the forward node
@@ -1610,7 +1613,9 @@ public final class MetalRenderer: @MainActor Renderer {
                 rpd.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 0)
                 rpd.depthAttachment.texture = graphReducedDepth
                 rpd.depthAttachment.loadAction = .clear
-                rpd.depthAttachment.storeAction = .dontCare
+                // The `.depthAware` composite samples this depth after the pass — `.dontCare` would
+                // leave it undefined (follow-up; bilinear never reads it, so skip the store).
+                rpd.depthAttachment.storeAction = reducedUpsampleFilter == .depthAware ? .store : .dontCare
                 rpd.depthAttachment.clearDepth = 1.0
                 guard let reducedEncoder = cmd.makeRenderCommandEncoder(descriptor: rpd) else {
                     pipelineFailure = .failedRenderEncoding
