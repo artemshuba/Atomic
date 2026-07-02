@@ -899,6 +899,22 @@ public struct RendererShadowSettings: Equatable, Sendable {
     /// Hard cap on cascades — must match the array size in the shader's `FrameUniforms`.
     public static let maxCascades = 4
 
+    /// Hard cap on simultaneous shadow-casting point lights; each granted caster owns one slice of
+    /// the shared shadow cube array (allocated at this size, so the budget is fixed).
+    ///
+    /// When a scene submits more opted-in casters than this budget, the renderer grants slices to
+    /// the strongest candidates by camera-relative priority (`intensity · maxChannel · range² /
+    /// distance²`, the same shape as forward light selection) and keeps the assignment sticky: a
+    /// light that owns a slice keeps it while it stays submitted and shadow-casting, and a stronger
+    /// candidate must exceed the weakest owner's priority by ~2× to take its slice. Oversubscription
+    /// therefore degrades to a stable "most relevant casters shadow" instead of per-frame popping.
+    /// Requested-vs-active caster counts are reported through ``ShadowDiagnostics``.
+    public static let maxPointShadowLights = 4
+
+    /// Hard cap on simultaneous shadow-casting spot lights (one perspective shadow map each).
+    /// Oversubscription behaves exactly like ``maxPointShadowLights``.
+    public static let maxSpotShadowLights = 4
+
     /// Creates sanitized shadow settings.
     public init(
         isEnabled: Bool = true,

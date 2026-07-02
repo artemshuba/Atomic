@@ -19,8 +19,9 @@ final class MetalSpotShadowPass: @unchecked Sendable {
         var slice: Int
     }
 
-    /// Maximum simultaneous spot-light shadows (one map slice each).
-    static let maxLights = 4
+    /// Maximum simultaneous spot-light shadows (one map slice each) — the public budget, see
+    /// ``RendererShadowSettings/maxSpotShadowLights`` for the oversubscription behavior.
+    static let maxLights = RendererShadowSettings.maxSpotShadowLights
 
     private let device: MTLDevice
     private var mapSize: Int

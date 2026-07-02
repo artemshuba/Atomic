@@ -291,6 +291,9 @@ public final class MetalRenderer: @MainActor Renderer {
     private let shadowPass: MetalShadowPass
     private let pointShadowPass: MetalPointShadowPass
     private let spotShadowPass: MetalSpotShadowPass
+    /// Sticky per-frame owners of the point/spot shadow slices (see `MetalShadowSlotAssigner`).
+    private var pointShadowSlotAssigner = MetalShadowSlotAssigner(slotCount: MetalPointShadowPass.maxLights)
+    private var spotShadowSlotAssigner = MetalShadowSlotAssigner(slotCount: MetalSpotShadowPass.maxLights)
     /// Snapshot of the active shadow configuration, refreshed each rendered frame for host diagnostics.
     public private(set) var shadowDiagnostics = ShadowDiagnostics()
     private let selectionOutlinePass: MetalSelectionOutlinePass
@@ -1817,9 +1820,13 @@ public final class MetalRenderer: @MainActor Renderer {
         return
     }
 
+    /// `updatesShadowSlotOwners` must be true for live viewport frames (slot ownership advances to
+    /// the next frame) and false for offscreen stills, which reuse the live assignment without
+    /// disturbing it.
     private func makeShadowStagePlan(
         from snapshot: RenderFrameSnapshot,
-        shadowFrame: MetalShadowFrame
+        shadowFrame: MetalShadowFrame,
+        updatesShadowSlotOwners: Bool = true
     ) -> ShadowStagePlan {
         let settings = snapshot.settings.shadowSettings
         var pointShadowSlices = [Int](repeating: -1, count: snapshot.lights.count)
@@ -1829,14 +1836,17 @@ public final class MetalRenderer: @MainActor Renderer {
         var spotLights: [MetalSpotShadowPass.Light] = []
 
         if settings.isEnabled {
-            let pointCasterIndices = Self.shadowCasterIndices(
-                ofType: .point,
-                in: snapshot.lights,
-                limit: MetalPointShadowPass.maxLights
-            )
-            pointLights = pointCasterIndices.enumerated().map { slice, index in
-                pointShadowSlices[index] = slice
-                let light = snapshot.lights[index]
+            let pointAssignments = updatesShadowSlotOwners
+                ? pointShadowSlotAssigner.assign(
+                    ofType: .point, in: snapshot.lights, cameraPosition: snapshot.camera.position
+                )
+                : MetalShadowSlotAssigner.assignment(
+                    ofType: .point, in: snapshot.lights,
+                    owners: pointShadowSlotAssigner.owners, cameraPosition: snapshot.camera.position
+                )
+            pointLights = pointAssignments.map { lightIndex, slice in
+                pointShadowSlices[lightIndex] = slice
+                let light = snapshot.lights[lightIndex]
                 return MetalPointShadowPass.Light(
                     position: light.position,
                     range: light.range,
@@ -1845,15 +1855,18 @@ public final class MetalRenderer: @MainActor Renderer {
                 )
             }
 
-            let spotCasterIndices = Self.shadowCasterIndices(
-                ofType: .spot,
-                in: snapshot.lights,
-                limit: MetalSpotShadowPass.maxLights
-            )
+            let spotAssignments = updatesShadowSlotOwners
+                ? spotShadowSlotAssigner.assign(
+                    ofType: .spot, in: snapshot.lights, cameraPosition: snapshot.camera.position
+                )
+                : MetalShadowSlotAssigner.assignment(
+                    ofType: .spot, in: snapshot.lights,
+                    owners: spotShadowSlotAssigner.owners, cameraPosition: snapshot.camera.position
+                )
             var maxWorldPerTexel: Float = 0
-            spotLights = spotCasterIndices.enumerated().map { slice, index in
-                spotShadowSlices[index] = slice
-                let light = snapshot.lights[index]
+            spotLights = spotAssignments.map { lightIndex, slice in
+                spotShadowSlices[lightIndex] = slice
+                let light = snapshot.lights[lightIndex]
                 let coneTangent = tan(min(max(light.outerConeAngle, 0.05), 1.39))
                 maxWorldPerTexel = max(
                     maxWorldPerTexel,
@@ -2251,8 +2264,11 @@ public final class MetalRenderer: @MainActor Renderer {
             prepareAtmosphereLUTIfNeeded()
 
             // Offscreen stills use the same snapshot shadow stage as the live path, but render point
-            // shadows fresh so exports never reuse the live viewport's cached shadow slices.
-            var shadowStage = makeShadowStagePlan(from: rasterFrameSnapshot, shadowFrame: shadowFrame)
+            // shadows fresh so exports never reuse the live viewport's cached shadow slices, and
+            // without advancing the live viewport's sticky slot ownership.
+            var shadowStage = makeShadowStagePlan(
+                from: rasterFrameSnapshot, shadowFrame: shadowFrame, updatesShadowSlotOwners: false
+            )
             shadowStage.cacheStaticShadows = false
             var meshUploadRequestKeys = Set<RenderMeshResourceKey>()
             var meshUploadRequests = frameResourcePreparer.prepareVisibleMeshes(
@@ -2641,17 +2657,6 @@ public final class MetalRenderer: @MainActor Renderer {
             // The skybox samples the environment cubemap over every pixel; this clear is only a fallback.
             return MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1)
         }
-    }
-
-    /// Submission indices of the lights of `type` that opt into shadows (`castsShadows`), capped at
-    /// `limit` in submission order — the shared budget/eligibility rule for point and spot shadows.
-    static func shadowCasterIndices(ofType type: LightType, in lights: [RenderLight], limit: Int) -> [Int] {
-        var indices: [Int] = []
-        for (index, light) in lights.enumerated() where light.type == type && light.castsShadows {
-            guard indices.count < limit else { break }
-            indices.append(index)
-        }
-        return indices
     }
 
     private func updateShadowDiagnostics(

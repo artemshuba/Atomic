@@ -19,8 +19,9 @@ final class MetalPointShadowPass: @unchecked Sendable {
         var id: ObjectIdentifier?
     }
 
-    /// Maximum simultaneous point-light shadows (one cube-array slice each).
-    static let maxLights = 4
+    /// Maximum simultaneous point-light shadows (one cube-array slice each) — the public budget,
+    /// see ``RendererShadowSettings/maxPointShadowLights`` for the oversubscription behavior.
+    static let maxLights = RendererShadowSettings.maxPointShadowLights
 
     /// When true, a light's 6 cube faces are re-rendered only when its identity, position, range, or the
     /// shadow-caster set changed since the slice was last drawn (static lights then cost nothing).
