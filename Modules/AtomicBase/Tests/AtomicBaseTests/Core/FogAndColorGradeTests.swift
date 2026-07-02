@@ -88,6 +88,41 @@ final class FogAndColorGradeTests: XCTestCase {
         XCTAssertEqual(volumetric.heightFalloff, 0)
     }
 
+    /// Reduced-resolution jittered volumetrics: the deliberate default migration
+    /// is half-resolution deferred evaluation with full-strength jitter and depth-aware upsampling.
+    func testVolumetricReducedResolutionDefaultsAndPacking() {
+        let volumetric = RendererVolumetricSettings()
+        XCTAssertEqual(volumetric.resolutionScale, 0.5)
+        XCTAssertEqual(volumetric.jitterStrength, 1)
+        XCTAssertEqual(volumetric.upsampleFilter, .depthAware)
+        XCTAssertEqual(volumetric.gpuRender, SIMD4<Float>(1, 0, 0, 0))
+
+        let unjittered = RendererVolumetricSettings(jitterStrength: 0.25)
+        XCTAssertEqual(unjittered.gpuRender.x, 0.25)
+    }
+
+    func testVolumetricReducedResolutionSanitizesAndRoundTrips() {
+        let volumetric = RendererVolumetricSettings(
+            resolutionScale: 0.05,
+            jitterStrength: -1,
+            upsampleFilter: .bilinear
+        )
+        XCTAssertEqual(volumetric.resolutionScale, 0.25, "scale clamps up to the 1/4-res floor")
+        XCTAssertEqual(volumetric.jitterStrength, 0, "jitter clamps to 0...1")
+        XCTAssertEqual(volumetric.upsampleFilter, .bilinear)
+
+        let oversized = RendererVolumetricSettings(resolutionScale: 4, jitterStrength: 3)
+        XCTAssertEqual(oversized.resolutionScale, 1, "scale clamps down to native")
+        XCTAssertEqual(oversized.jitterStrength, 1)
+
+        let sanitized = RendererVolumetricSettings(
+            resolutionScale: 0.75, jitterStrength: 0.5, upsampleFilter: .bilinear
+        ).sanitized()
+        XCTAssertEqual(sanitized.resolutionScale, 0.75)
+        XCTAssertEqual(sanitized.jitterStrength, 0.5)
+        XCTAssertEqual(sanitized.upsampleFilter, .bilinear)
+    }
+
     // MARK: - Color grade settings + packing
 
     func testColorGradeDefaultsAreIdentityAndDisabled() {

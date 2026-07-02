@@ -123,6 +123,28 @@ public struct RendererVolumetricSettings: Equatable, Sendable {
     public var heightFalloff: Float
     /// Reference world-space height for ``heightFalloff``.
     public var height: Float
+    /// Resolution of the deferred volumetric pass relative to the native target, clamped to
+    /// `0.25...1`. The live raster path evaluates the volumetric integral in its own
+    /// reduced-resolution pass (reconstructing world positions from the resolved opaque depth) and
+    /// composites it back with ``upsampleFilter`` before the transparent pass and tone mapping, so
+    /// volumetric cost scales with this knob instead of native (Retina) resolution. When the frame
+    /// has no HDR scene-color intermediate or no shader-readable resolved depth, rendering falls
+    /// back to the previous inline in-fragment march at native resolution. Offscreen stills
+    /// (`renderImage`) always use the inline full-resolution march (quality path).
+    ///
+    /// Default `0.5` — a deliberate default migration from the original inline implementation; see
+    /// the release changelog. `1` keeps the deferred pass at full resolution.
+    public var resolutionScale: Float
+    /// Per-pixel jitter of the raymarch start in `0...1`, using interleaved gradient noise. `1`
+    /// (default) offsets each pixel's march start by up to one step length, replacing the visible
+    /// layer banding of the fixed step grid with unstructured noise; `0` restores centered,
+    /// unjittered steps (the original behavior). Applies to both the deferred pass and the inline
+    /// fallback/still paths.
+    public var jitterStrength: Float
+    /// Filter used to composite the reduced-resolution volumetric result back to full resolution.
+    /// Default ``RendererUpsampleFilter/depthAware``, which keeps opaque edges crisp; use
+    /// ``RendererUpsampleFilter/bilinear`` to trade edge fidelity for a slightly cheaper composite.
+    public var upsampleFilter: RendererUpsampleFilter
 
     /// Creates sanitized volumetric media settings.
     public init(
@@ -135,7 +157,10 @@ public struct RendererVolumetricSettings: Equatable, Sendable {
         maxDistance: Float = 60,
         sampleCount: Int = 8,
         heightFalloff: Float = 0,
-        height: Float = 0
+        height: Float = 0,
+        resolutionScale: Float = 0.5,
+        jitterStrength: Float = 1,
+        upsampleFilter: RendererUpsampleFilter = .depthAware
     ) {
         self.isEnabled = isEnabled
         self.scattering = max(0, scattering)
@@ -147,6 +172,9 @@ public struct RendererVolumetricSettings: Equatable, Sendable {
         self.sampleCount = max(1, min(32, sampleCount))
         self.heightFalloff = max(0, heightFalloff)
         self.height = height
+        self.resolutionScale = max(0.25, min(1, resolutionScale))
+        self.jitterStrength = max(0, min(1, jitterStrength))
+        self.upsampleFilter = upsampleFilter
     }
 
     /// Returns a sanitized copy of these settings.
@@ -161,7 +189,10 @@ public struct RendererVolumetricSettings: Equatable, Sendable {
             maxDistance: maxDistance,
             sampleCount: sampleCount,
             heightFalloff: heightFalloff,
-            height: height
+            height: height,
+            resolutionScale: resolutionScale,
+            jitterStrength: jitterStrength,
+            upsampleFilter: upsampleFilter
         )
     }
 }
@@ -180,6 +211,11 @@ extension RendererVolumetricSettings {
     /// `FrameUniforms.volumetricOptions`: x=max distance, y=sample count, z=height falloff, w=height.
     var gpuOptions: SIMD4<Float> {
         SIMD4<Float>(maxDistance, Float(sampleCount), heightFalloff, height)
+    }
+
+    /// `FrameUniforms.volumetricRender`: x=jitter strength, yzw=reserved.
+    var gpuRender: SIMD4<Float> {
+        SIMD4<Float>(max(0, min(1, jitterStrength)), 0, 0, 0)
     }
 }
 
@@ -1414,6 +1450,11 @@ public struct RendererStats: Equatable, Sendable {
     /// True when this frame built its forward per-tile light lists on the GPU
     /// (`Renderer.useGPULightTiling`); false for the CPU path. Diagnostics only.
     public var usedGPULightTiling = false
+    /// True when this frame evaluated volumetrics in the deferred reduced-resolution pass
+    /// (``RendererVolumetricSettings/resolutionScale``); false when volumetrics were disabled or
+    /// fell back to the inline in-fragment march (no post pass / no readable depth / debug view).
+    /// Diagnostics only.
+    public var usedDeferredVolumetrics = false
     /// Completed-frame rate reported by the renderer.
     public var framesPerSecond: Double
     /// CPU wall time for the current frame.

@@ -132,6 +132,7 @@ struct FrameUniforms {
     float4 atmosphereRayleigh;       // rgb=Rayleigh scattering, w=Rayleigh scale height
     float4 atmosphereMie;            // x=Mie scattering, y=Mie scale height, z=anisotropy g, w=Mie extinction
     float4 atmospherePlanetCenter;   // xyz=planet center (world), w unused
+    float4 volumetricRender;         // x=raymarch jitter strength (0=centered steps), yzw=reserved
 };
 
 struct DrawUniforms {

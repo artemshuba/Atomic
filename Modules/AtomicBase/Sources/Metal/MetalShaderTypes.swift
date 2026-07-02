@@ -53,6 +53,9 @@ struct GPUFrameUniforms {
     var atmosphereRayleigh: SIMD4<Float> = .zero
     var atmosphereMie: SIMD4<Float> = .zero
     var atmospherePlanetCenter: SIMD4<Float> = .zero
+    /// x = volumetric raymarch jitter strength (0 = centered steps), yzw = reserved. Packed by
+    /// ``RendererVolumetricSettings``. Appended slot — never reorder (shared GPU-layout rule).
+    var volumetricRender: SIMD4<Float> = .zero
 }
 
 /// Uniforms for the raster post pass (`f_raster_bloom_composite`). Carries the color-grade controls

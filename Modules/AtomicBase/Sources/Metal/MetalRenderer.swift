@@ -276,6 +276,9 @@ public final class MetalRenderer: @MainActor Renderer {
 
     private var downsamplePipeline: MTLRenderPipelineState?
     private var reducedResolutionCompositePass: MetalReducedResolutionCompositePass?
+    /// Deferred reduced-resolution volumetric raymarch; composited back through
+    /// `reducedResolutionCompositePass`. `nil` until the shader library is configured.
+    private var volumetricPass: MetalVolumetricPass?
     /// Depth-only raster pipeline that fills the chrome depth buffer with real scene-geometry depth in
     /// the path-tracer viewport, so editor chrome occludes against rasterized depth like the raster path.
     private var forwardDepthOnlyPipeline: MTLRenderPipelineState?
@@ -546,6 +549,7 @@ public final class MetalRenderer: @MainActor Renderer {
             library: lib,
             colorPixelFormat: .rgba16Float
         )
+        volumetricPass = try MetalVolumetricPass(device: device, library: lib)
         forwardDepthOnlyPipeline = try MetalPipelineFactory.makeForwardDepthOnlyPipelineState(
             device: device,
             library: lib
@@ -1285,6 +1289,8 @@ public final class MetalRenderer: @MainActor Renderer {
         var graphRefraction: MTLTexture?
         var graphReducedColor: MTLTexture?
         var graphReducedDepth: MTLTexture?
+        var graphVolumetricScatter: MTLTexture?
+        var graphVolumetricDepth: MTLTexture?
         // GPU-built per-tile light lists for the full-resolution drawable grid (when
         // useGPULightTiling); computed once in the forward node before its render encoder, reused by
         // the transparent/foreground nodes. nil -> CPU tiling. The reduced-resolution node must
@@ -1350,6 +1356,33 @@ public final class MetalRenderer: @MainActor Renderer {
         let reducedDepthResource: RenderGraph.ResourceHandle? = usesReducedResolution
             ? graph.declareTransient("reducedResolutionDepth", descriptor: RenderGraph.RenderGraphTextureDescriptor(
                 width: reducedWidth, height: reducedHeight, format: MTLPixelFormat.depth32Float.rawValue,
+                usage: MTLTextureUsage([.renderTarget, .shaderRead]).rawValue))
+            : nil
+        // Deferred reduced-resolution volumetrics: the medium is marched in its own pass at
+        // `volumetric.resolutionScale × native` against the resolved opaque depth, then composited
+        // source-over into scene color before the transparent pass/SSR/post. Requires the HDR
+        // scene-color path and a shader-readable resolved depth; otherwise the frame keeps the
+        // inline in-fragment march (same integral, native-res cost). Debug views bypass the
+        // deferred pass because the inline path never fogs them.
+        let volumetricSettings = rasterFrameSnapshot.settings.volumetric
+        let usesDeferredVolumetrics = volumetricSettings.isEnabled
+            && sceneColorActive
+            && volumetricPass != nil
+            && reducedResolutionCompositePass != nil
+            && rasterFrameSnapshot.settings.debugViewMode == .shaded
+            && postForwardDepth?.usage.contains(.shaderRead) == true
+        let volumetricWidth = max(1, Int((Float(graphWidth) * volumetricSettings.resolutionScale).rounded()))
+        let volumetricHeight = max(1, Int((Float(graphHeight) * volumetricSettings.resolutionScale).rounded()))
+        let volumetricScatterResource: RenderGraph.ResourceHandle? = usesDeferredVolumetrics
+            ? graph.declareTransient("volumetricScatter", descriptor: RenderGraph.RenderGraphTextureDescriptor(
+                width: volumetricWidth, height: volumetricHeight, format: MTLPixelFormat.rgba16Float.rawValue,
+                usage: MTLTextureUsage([.renderTarget, .shaderRead]).rawValue))
+            : nil
+        // Marched device depth for the depth-aware upsample, written as a second color attachment
+        // (the fullscreen march has no depth attachment of its own).
+        let volumetricDepthResource: RenderGraph.ResourceHandle? = usesDeferredVolumetrics
+            ? graph.declareTransient("volumetricDepth", descriptor: RenderGraph.RenderGraphTextureDescriptor(
+                width: volumetricWidth, height: volumetricHeight, format: MTLPixelFormat.r32Float.rawValue,
                 usage: MTLTextureUsage([.renderTarget, .shaderRead]).rawValue))
             : nil
         let forwardTarget = sceneColorResource ?? drawableResource
@@ -1444,6 +1477,12 @@ public final class MetalRenderer: @MainActor Renderer {
             // frameU is an IUO captured var (assigned by the shadows node); take a local for the
             // inout call, then write it back so the transparent node sees this pass's mutations.
             var forwardFrameU = frameU!
+            // Deferred volumetrics own the medium for opaque pixels — zero the inline flag for this
+            // encode only. The write-back below restores it so the transparent pass still marches
+            // inline for the medium in front of transparent surfaces.
+            if usesDeferredVolumetrics {
+                forwardFrameU.volumetricParams.x = 0
+            }
             forwardPass.encodeForwardPass(
                 snapshot: rasterFrameSnapshot,
                 frameUniforms: &forwardFrameU,
@@ -1462,6 +1501,7 @@ public final class MetalRenderer: @MainActor Renderer {
                 hiZCulledObjectIDs: hiZCulledObjectIDs,
                 sampleCount: useMSAA ? sampleCount : 1
             )
+            forwardFrameU.volumetricParams = frameU.volumetricParams
             frameU = forwardFrameU
             // Light-source visual: disc + HDR glare for the primary directional light, drawn after
             // opaque + sky so scene geometry occludes it, before bloom/tone mapping so the glare blooms.
@@ -1530,6 +1570,57 @@ public final class MetalRenderer: @MainActor Renderer {
                     frameStats.hizOccludedCount = Int(hiZVisibilityPass.lastCounts.occluded)
                     frameStats.hizUnknownCount = Int(hiZVisibilityPass.lastCounts.unknown)
                 }
+            }
+        }
+
+        // Deferred volumetrics: march the medium at reduced resolution against the resolved opaque
+        // depth, then composite source-over into scene color. Added before the transparent pass so
+        // the refraction copy / OIT composite see a volumetric-correct background; transparent
+        // fragments keep the inline march for the medium in front of them.
+        if usesDeferredVolumetrics,
+           let volumetricScatterResource,
+           let volumetricDepthResource,
+           let sceneColorResource,
+           let volumetricFullDepth = postForwardDepth {
+            graph.addPass("volumetrics", reads: [shadowMapsResource, forwardDepthResource], writes: [volumetricScatterResource, volumetricDepthResource]) { [self] in
+                guard pipelineFailure == nil else { return }
+                guard let volumetricPass,
+                      let graphVolumetricScatter,
+                      let graphVolumetricDepth,
+                      let lightBuffer = forwardPass.makeVolumetricLightBuffer(
+                          snapshot: rasterFrameSnapshot,
+                          shadows: forwardShadows,
+                          frameSlot: frameSlot
+                      ) else {
+                    pipelineFailure = .failedRenderEncoding
+                    return
+                }
+                volumetricPass.encode(
+                    sceneDepth: volumetricFullDepth,
+                    directionalShadowTexture: forwardShadows.directionalDepthTexture,
+                    pointShadowCubeArray: forwardShadows.pointShadowCubeArray,
+                    spotShadowDepthArray: forwardShadows.spotShadowDepthArray,
+                    lightBuffer: lightBuffer,
+                    frameUniforms: frameU,
+                    inverseViewProjection: viewProjectionMatrix.inverse.metalSIMD,
+                    colorTarget: graphVolumetricScatter,
+                    depthTarget: graphVolumetricDepth,
+                    commandBuffer: cmd
+                )
+                frameStats.usedDeferredVolumetrics = true
+            }
+            graph.addPass("volumetricComposite", reads: [volumetricScatterResource, volumetricDepthResource], writes: [sceneColorResource]) { [self] in
+                guard pipelineFailure == nil else { return }
+                guard let graphVolumetricScatter, let graphVolumetricDepth, let graphSceneColor else { return }
+                reducedResolutionCompositePass?.encode(
+                    source: graphVolumetricScatter,
+                    sourceDepth: graphVolumetricDepth,
+                    fullDepth: volumetricFullDepth,
+                    target: graphSceneColor,
+                    filter: volumetricSettings.upsampleFilter,
+                    depthSigma: 0.01,
+                    commandBuffer: cmd
+                )
             }
         }
 
@@ -1815,6 +1906,8 @@ public final class MetalRenderer: @MainActor Renderer {
             graphRefraction = resolve(refractionResource)
             graphReducedColor = resolve(reducedColorResource)
             graphReducedDepth = resolve(reducedDepthResource)
+            graphVolumetricScatter = resolve(volumetricScatterResource)
+            graphVolumetricDepth = resolve(volumetricDepthResource)
             if let accumulation = resolve(oitAccumulationResource),
                let revealage = resolve(oitRevealageResource) {
                 graphOITTargets = MetalRasterPostProcessPass.WeightedOITTargets(

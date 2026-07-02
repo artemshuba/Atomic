@@ -370,6 +370,34 @@ final class ShaderAlignmentTests: XCTestCase {
         XCTAssertTrue(source.contains("shaded = apply_fog(shaded, worldPos, frame)"))
     }
 
+    /// The inline forward path and the deferred reduced-resolution pass must evaluate one shared
+    /// integrator (`integrate_volumetric_medium`) with the same per-pixel jittered step offset, so
+    /// deferred and inline output agree and `jitterStrength = 0` reproduces centered sampling.
+    func testVolumetricIntegratorIsSharedAndJittered() throws {
+        let source = try forwardShadingSource()
+        XCTAssertTrue(source.contains("static float4 integrate_volumetric_medium("))
+        XCTAssertTrue(source.contains("float travel = (float(i) + stepOffset01) * stepLength"))
+        XCTAssertTrue(source.contains("static inline float interleaved_gradient_noise("))
+        XCTAssertTrue(source.contains("mix(0.5, interleaved_gradient_noise(pixel), strength)"))
+        // The inline wrapper delegates to the shared integrator (no second march).
+        XCTAssertTrue(source.contains("return linearColor * medium.a + medium.rgb"))
+        // Both shade_surface applications derive their offset from the fragment coordinate.
+        XCTAssertTrue(source.contains("volumetric_step_offset(fragCoord.xy, frame)"))
+
+        let shadersURL = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .appendingPathComponent("../../../Sources/Metal/Shaders.metal")
+            .standardizedFileURL
+        let shaders = try String(contentsOf: shadersURL, encoding: .utf8)
+        // The deferred pass marches the same integral against the resolved opaque depth, writing
+        // premultiplied in-scatter + coverage; sky pixels (depth >= 1) stay untouched.
+        XCTAssertTrue(shaders.contains("fragment VolumetricFragmentOut f_volumetric("))
+        XCTAssertTrue(shaders.contains("integrate_volumetric_medium(worldPos,"))
+        XCTAssertTrue(shaders.contains("volumetric_step_offset(in.position.xy, frame)"))
+        XCTAssertTrue(shaders.contains("if (depth >= 1.0 || frame.volumetricParams.x < 0.5)"))
+        XCTAssertTrue(shaders.contains("float4(medium.rgb, saturate(1.0 - medium.a))"))
+    }
+
     func testForwardShaderAppliesSpecularAntialiasingToBaseAndClearcoatLobes() throws {
         let source = try forwardShadingSource()
 
@@ -435,8 +463,8 @@ final class ShaderAlignmentTests: XCTestCase {
     }
 
     func testRasterFrameUniformsAlignment() {
-        XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.size, 944)
-        XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.stride, 944)
+        XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.size, 960)
+        XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.stride, 960)
         XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.alignment, 16)
 
         XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.offset(of: \.viewProj), 0)
@@ -471,6 +499,7 @@ final class ShaderAlignmentTests: XCTestCase {
         XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.offset(of: \.atmosphereRayleigh), 896)
         XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.offset(of: \.atmosphereMie), 912)
         XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.offset(of: \.atmospherePlanetCenter), 928)
+        XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.offset(of: \.volumetricRender), 944)
 
         // The mirror must stay byte-identical to the real GPU struct for this test to mean anything.
         XCTAssertEqual(MemoryLayout<GPUFrameUniforms>.stride, MemoryLayout<RasterFrameUniformsLayout>.stride)
@@ -708,6 +737,7 @@ private struct RasterFrameUniformsLayout {
     var atmosphereRayleigh: SIMD4<Float>
     var atmosphereMie: SIMD4<Float>
     var atmospherePlanetCenter: SIMD4<Float>
+    var volumetricRender: SIMD4<Float>
 }
 
 /// Mirror of the public `ShaderMaterialFrame` (AtomicShaderMaterial.h). The engine binds the full
@@ -730,6 +760,7 @@ private struct ShaderMaterialFrameLayout {
     var atmosphereRayleigh: SIMD4<Float>
     var atmosphereMie: SIMD4<Float>
     var atmospherePlanetCenter: SIMD4<Float>
+    var volumetricRender: SIMD4<Float>
 }
 
 private struct RasterDrawUniformsLayout {

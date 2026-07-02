@@ -388,7 +388,8 @@ final class MetalForwardRenderPass: @unchecked Sendable {
             atmosphereEnabledRadii: options.atmosphere.gpuEnabledRadii,
             atmosphereRayleigh: options.atmosphere.gpuRayleigh,
             atmosphereMie: options.atmosphere.gpuMie,
-            atmospherePlanetCenter: options.atmosphere.gpuPlanetCenter
+            atmospherePlanetCenter: options.atmosphere.gpuPlanetCenter,
+            volumetricRender: options.volumetric.gpuRender
         )
     }
 
@@ -902,6 +903,28 @@ final class MetalForwardRenderPass: @unchecked Sendable {
     }
 
     typealias ForwardLightTileBindings = MetalForwardLightTiling.Bindings
+
+    /// Packs the frame's forward lights with their shadow slice assignments and uploads them into
+    /// `frameSlot`'s light ring — byte-identical to what every forward encode of the same frame
+    /// uploads — so the deferred volumetric pass marches against the same light + shadow data the
+    /// inline path would see.
+    func makeVolumetricLightBuffer(
+        snapshot: RenderFrameSnapshot,
+        shadows: ShadowBindings,
+        frameSlot: Int
+    ) -> MTLBuffer? {
+        let shaderLights = snapshot.lights.prefix(MetalRenderer.maxRasterForwardLights)
+        let gpuLights = shaderLights.isEmpty
+            ? [GPULight.empty]
+            : shaderLights.enumerated().map { index, light in
+                gpuLight(
+                    from: light,
+                    pointShadowSlice: shadows.pointShadowSlices.indices.contains(index) ? shadows.pointShadowSlices[index] : -1,
+                    spotShadowSlice: shadows.spotShadowSlices.indices.contains(index) ? shadows.spotShadowSlices[index] : -1
+                )
+            }
+        return lightTiling.uploadLights(gpuLights, frameSlot: frameSlot)
+    }
 
     private enum ShaderPipelineMode {
         case opaque

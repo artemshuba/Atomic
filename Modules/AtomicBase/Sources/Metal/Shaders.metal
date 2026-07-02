@@ -704,6 +704,84 @@ fragment float4 f_atomic_test_shader_material(VSOut in [[stage_in]],
     return color;
 }
 
+// --- Deferred reduced-resolution volumetrics ---
+//
+// Evaluates the single-scattering volumetric integral in its own fullscreen pass at
+// `RendererVolumetricSettings.resolutionScale x native` instead of per forward fragment, using the
+// resolved opaque scene depth to reconstruct each pixel's march endpoint. The march start is jittered
+// per pixel with interleaved gradient noise (frame.volumetricRender.x) so the few steps dither instead
+// of banding. Outputs are consumed by `f_reduced_resolution_composite` (PostProcess.metal), which
+// composites color(0) source-over (premultiplied) into the HDR scene color before the transparent
+// pass, SSR, and tone mapping:
+//   color(0) rgba16Float: rgb = premultiplied in-scattered radiance, a = 1 - transmittance
+//   color(1) r32Float:    device depth the pixel marched to (depth-aware upsample weights)
+// Sky/background pixels (device depth >= 1) write (0, 0, 0, 0), matching the inline path where the
+// sky is never volumetric-fogged. The integral itself is `integrate_volumetric_medium` — the same
+// function the inline forward path applies — so deferred and inline output agree per pixel.
+
+struct VolumetricVSOut {
+    float4 position [[position]];
+    float2 uv;
+};
+
+vertex VolumetricVSOut v_volumetric(uint vertexID [[vertex_id]]) {
+    float2 positions[3] = { float2(-1.0, -1.0), float2(3.0, -1.0), float2(-1.0, 3.0) };
+    VolumetricVSOut out;
+    out.position = float4(positions[vertexID], 0.0, 1.0);
+    // Clip xy -> uv (top-left origin), matching the depth texture's sampling convention.
+    out.uv = float2(positions[vertexID].x * 0.5 + 0.5, 1.0 - (positions[vertexID].y * 0.5 + 0.5));
+    return out;
+}
+
+struct VolumetricPassUniforms {
+    float4x4 invViewProj; // clip -> world, for reconstructing march endpoints from device depth
+};
+
+struct VolumetricFragmentOut {
+    float4 scatterAndCoverage [[color(0)]];
+    float marchedDepth [[color(1)]];
+};
+
+fragment VolumetricFragmentOut f_volumetric(VolumetricVSOut in [[stage_in]],
+                                            depth2d<float> sceneDepth [[texture(0)]],
+                                            depth2d_array<float> shadowTexture [[texture(1)]],
+                                            texturecube_array<float> pointShadowTexture [[texture(2)]],
+                                            depth2d_array<float> spotShadowTexture [[texture(3)]],
+                                            constant VolumetricPassUniforms& U [[buffer(0)]],
+                                            constant FrameUniforms& frame [[buffer(1)]],
+                                            constant SceneLight* lights [[buffer(2)]],
+                                            sampler textureSampler [[sampler(0)]],
+                                            sampler shadowSampler [[sampler(1)]]) {
+    constexpr sampler pointSampler(coord::normalized, address::clamp_to_edge, filter::nearest);
+
+    VolumetricFragmentOut out;
+    float depth = sceneDepth.sample(pointSampler, in.uv);
+    out.marchedDepth = depth;
+    out.scatterAndCoverage = float4(0.0);
+    if (depth >= 1.0 || frame.volumetricParams.x < 0.5) {
+        return out;
+    }
+
+    float2 ndc = float2(in.uv.x * 2.0 - 1.0, 1.0 - in.uv.y * 2.0);
+    float4 world = U.invViewProj * float4(ndc, depth, 1.0);
+    if (abs(world.w) <= 0.0000001) {
+        return out;
+    }
+    float3 worldPos = world.xyz / world.w;
+
+    float4 medium = integrate_volumetric_medium(worldPos,
+                                                volumetric_step_offset(in.position.xy, frame),
+                                                frame,
+                                                lights,
+                                                shadowTexture,
+                                                pointShadowTexture,
+                                                spotShadowTexture,
+                                                textureSampler,
+                                                shadowSampler);
+    out.scatterAndCoverage = float4(medium.rgb, saturate(1.0 - medium.a));
+    return out;
+}
+
 // GPU forward light culling. One thread per screen tile builds that tile's light index list from
 // per-light tile AABBs precomputed on the CPU (cheap, O(lights), identical projection math). This
 // replaces the CPU tile×light binning double-loop (countForwardLight/writeForwardLight), which

@@ -538,6 +538,22 @@ enum MetalPipelineFactory {
         return try device.makeRenderPipelineState(descriptor: descriptor)
     }
 
+    /// The deferred reduced-resolution volumetric raymarch pipeline (`f_volumetric`): a fullscreen
+    /// triangle writing premultiplied in-scatter + coverage to an `rgba16Float` target and the marched
+    /// device depth to an `r32Float` target (no blending, no depth attachment). The result is
+    /// composited by ``makeReducedResolutionCompositePipelineState(device:library:colorPixelFormat:)``.
+    nonisolated static func makeVolumetricPipelineState(
+        device: MTLDevice,
+        library: MTLLibrary
+    ) throws -> MTLRenderPipelineState {
+        let descriptor = MTLRenderPipelineDescriptor()
+        descriptor.vertexFunction = library.makeFunction(name: "v_volumetric")
+        descriptor.fragmentFunction = library.makeFunction(name: "f_volumetric")
+        descriptor.colorAttachments[0].pixelFormat = .rgba16Float
+        descriptor.colorAttachments[1].pixelFormat = .r32Float
+        return try device.makeRenderPipelineState(descriptor: descriptor)
+    }
+
     /// A fullscreen `rgba16Float` pipeline for a mip-chain bloom pass. `additiveBlending` enables
     /// one-to-one additive blend (used by the upsample-accumulate pass).
     static func makeBloomMipPipelineState(

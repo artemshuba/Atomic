@@ -142,24 +142,40 @@ static float3 volumetric_light_radiance(float3 samplePosition,
         * phase;
 }
 
-static float3 apply_volumetric_medium(float3 linearColor,
-                                      float3 worldPos,
-                                      constant FrameUniforms& frame,
-                                      constant SceneLight* lights,
-                                      depth2d_array<float> shadowTexture,
-                                      texturecube_array<float> pointShadowTexture,
-                                      depth2d_array<float> spotShadowTexture,
-                                      sampler textureSampler,
-                                      sampler shadowSampler) {
-    if (frame.volumetricParams.x < 0.5) {
-        return linearColor;
-    }
+// Interleaved gradient noise (Jimenez 2014): a per-pixel value in [0,1) with high neighbor
+// contrast, used to jitter the volumetric march start so its few steps dither into unstructured
+// noise instead of aliasing into visible layer bands.
+static inline float interleaved_gradient_noise(float2 pixel) {
+    return fract(52.9829189 * fract(dot(pixel, float2(0.06711056, 0.00583715))));
+}
 
+// Volumetric march-start offset within one step, in [0,1): 0.5 = centered (the original unjittered
+// behavior), otherwise interleaved gradient noise blended in by `frame.volumetricRender.x`.
+static inline float volumetric_step_offset(float2 pixel, constant FrameUniforms& frame) {
+    float strength = clamp(frame.volumetricRender.x, 0.0, 1.0);
+    return mix(0.5, interleaved_gradient_noise(pixel), strength);
+}
+
+// Single-scattering volumetric integral along camera -> worldPos: Beer-style extinction, constant
+// ambient in-scatter, per-light phase/shadowed injection, optional exponential height falloff.
+// `stepOffset01` places each sample within its step (0.5 = centered; see volumetric_step_offset).
+// Returns float4(in-scattered radiance, surface transmittance). Shared by the inline forward path
+// (`apply_volumetric_medium`) and the deferred reduced-resolution pass (`f_volumetric`), so both
+// evaluate the identical integral.
+static float4 integrate_volumetric_medium(float3 worldPos,
+                                          float stepOffset01,
+                                          constant FrameUniforms& frame,
+                                          constant SceneLight* lights,
+                                          depth2d_array<float> shadowTexture,
+                                          texturecube_array<float> pointShadowTexture,
+                                          depth2d_array<float> spotShadowTexture,
+                                          sampler textureSampler,
+                                          sampler shadowSampler) {
     float3 cameraPosition = frame.cameraPositionAndTime.xyz;
     float3 ray = worldPos - cameraPosition;
     float surfaceDistance = length(ray);
     if (surfaceDistance <= 0.0001) {
-        return linearColor;
+        return float4(0.0, 0.0, 0.0, 1.0);
     }
 
     float3 rayDirection = ray / surfaceDistance;
@@ -170,7 +186,7 @@ static float3 apply_volumetric_medium(float3 linearColor,
     float absorption = max(frame.volumetricParams.z, 0.0);
     float extinction = scattering + absorption;
     if (extinction <= 0.0 || stepLength <= 0.0) {
-        return linearColor;
+        return float4(0.0, 0.0, 0.0, 1.0);
     }
 
     float opticalDepth = 0.0;
@@ -179,7 +195,7 @@ static float3 apply_volumetric_medium(float3 linearColor,
     uint lightCount = min((uint)frame.ambientColorAndLightCount.w, maxForwardLights);
 
     for (int i = 0; i < sampleCount; ++i) {
-        float travel = (float(i) + 0.5) * stepLength;
+        float travel = (float(i) + stepOffset01) * stepLength;
         float3 samplePosition = cameraPosition + rayDirection * travel;
         float density = volumetric_density_at(samplePosition, frame);
         if (density <= 0.00001) {
@@ -206,7 +222,33 @@ static float3 apply_volumetric_medium(float3 linearColor,
     }
 
     float surfaceTransmittance = exp(-extinction * opticalDepth);
-    return linearColor * surfaceTransmittance + inScatter;
+    return float4(inScatter, surfaceTransmittance);
+}
+
+static float3 apply_volumetric_medium(float3 linearColor,
+                                      float3 worldPos,
+                                      float stepOffset01,
+                                      constant FrameUniforms& frame,
+                                      constant SceneLight* lights,
+                                      depth2d_array<float> shadowTexture,
+                                      texturecube_array<float> pointShadowTexture,
+                                      depth2d_array<float> spotShadowTexture,
+                                      sampler textureSampler,
+                                      sampler shadowSampler) {
+    if (frame.volumetricParams.x < 0.5) {
+        return linearColor;
+    }
+
+    float4 medium = integrate_volumetric_medium(worldPos,
+                                                stepOffset01,
+                                                frame,
+                                                lights,
+                                                shadowTexture,
+                                                pointShadowTexture,
+                                                spotShadowTexture,
+                                                textureSampler,
+                                                shadowSampler);
+    return linearColor * medium.a + medium.rgb;
 }
 
 float distribution_ggx_anisotropic(float3 N, float3 H, float3 T, float3 B, float roughness, float anisotropy) {
@@ -508,6 +550,7 @@ static float4 shade_surface(ForwardSurface surface,
         }
         float3 emissiveShaded = apply_volumetric_medium(baseColor.rgb + explicitEmission,
                                                         worldPos,
+                                                        volumetric_step_offset(fragCoord.xy, frame),
                                                         frame,
                                                         lights,
                                                         shadowTexture,
@@ -730,6 +773,7 @@ static float4 shade_surface(ForwardSurface surface,
     // behind glass is sampled from an already-fogged scene texture, so it needs no extra fog here.
     float3 shaded = apply_volumetric_medium(litColor + explicitEmission,
                                             worldPos,
+                                            volumetric_step_offset(fragCoord.xy, frame),
                                             frame,
                                             lights,
                                             shadowTexture,
