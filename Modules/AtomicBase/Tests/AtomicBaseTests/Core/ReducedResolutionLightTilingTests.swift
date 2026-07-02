@@ -525,11 +525,7 @@ final class ReducedResolutionLightTilingTests: XCTestCase {
     /// A minimal transparent shader-material fragment (`f_reduced_shell`) built against Atomic's
     /// shader-material ABI header, matching `ReducedResolutionRenderTests`.
     private func makeShellLibrary(_ device: MTLDevice) throws -> MTLLibrary {
-        let headerURL = URL(fileURLWithPath: #filePath)
-            .deletingLastPathComponent()
-            .appendingPathComponent("../../../Sources/Metal/AtomicShaderMaterial.h")
-            .standardizedFileURL
-        let header = try String(contentsOf: headerURL, encoding: .utf8)
+        let header = try ShaderMaterialABISource.header()
         let source = header + """
 
         fragment float4 f_reduced_shell(ShaderMaterialVertex in [[stage_in]],
