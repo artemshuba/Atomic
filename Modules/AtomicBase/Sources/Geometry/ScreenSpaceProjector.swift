@@ -5,7 +5,7 @@ import simd
 /// screen rect an object covers plus its nearest depth in Atomic's Metal NDC convention (`0` near …
 /// `1` far, pixel-space y growing downward). Depth and visibility candidates must be projected through
 /// the same view/projection and viewport size so their pixel coordinates and depths are comparable.
-struct ScreenSpaceProjector {
+public struct ScreenSpaceProjector {
     /// View-projection (clip) transform, captured as SIMD once — applied per corner on the hot path.
     private let clip: simd_float4x4
     private let width: Float
@@ -14,7 +14,15 @@ struct ScreenSpaceProjector {
     /// perspective divide flips sign and can't be trusted.
     private let nearPlaneEpsilon: Float
 
-    init(viewProjectionMatrix: Matrix4x4, width: Int, height: Int, nearPlaneEpsilon: Float = 1e-4) {
+    /// Creates a projector for a given view-projection and pixel viewport.
+    ///
+    /// - Parameters:
+    ///   - viewProjectionMatrix: the combined `projection * view` (clip) transform to project through.
+    ///   - width: viewport width in pixels (clamped to at least 1).
+    ///   - height: viewport height in pixels (clamped to at least 1).
+    ///   - nearPlaneEpsilon: clip-space `w` at or below which a point is treated as at/behind the near
+    ///     plane and rejected.
+    public init(viewProjectionMatrix: Matrix4x4, width: Int, height: Int, nearPlaneEpsilon: Float = 1e-4) {
         self.clip = viewProjectionMatrix.simdMatrix
         self.width = Float(Swift.max(1, width))
         self.height = Float(Swift.max(1, height))
@@ -23,7 +31,7 @@ struct ScreenSpaceProjector {
 
     /// A world point in pixel space as `(x, y, depth)` with depth the NDC z (`0…1`), or `nil` if the
     /// point is at or behind the near plane (clip w ≤ epsilon).
-    func project(_ p: Vector3) -> SIMD3<Float>? {
+    public func project(_ p: Vector3) -> SIMD3<Float>? {
         let c = clip * SIMD4<Float>(p.x, p.y, p.z, 1)
         guard c.w > nearPlaneEpsilon else { return nil }
         let inv = 1 / c.w
@@ -33,12 +41,21 @@ struct ScreenSpaceProjector {
     }
 
     /// The pixel-space screen rect a world AABB covers plus its nearest (closest-to-camera) depth.
-    struct ProjectedBounds: Equatable {
-        var minX: Float
-        var minY: Float
-        var maxX: Float
-        var maxY: Float
-        var nearestDepth: Float
+    public struct ProjectedBounds: Equatable {
+        public var minX: Float
+        public var minY: Float
+        public var maxX: Float
+        public var maxY: Float
+        public var nearestDepth: Float
+
+        /// Creates a projected-bounds rectangle in pixel space.
+        public init(minX: Float, minY: Float, maxX: Float, maxY: Float, nearestDepth: Float) {
+            self.minX = minX
+            self.minY = minY
+            self.maxX = maxX
+            self.maxY = maxY
+            self.nearestDepth = nearestDepth
+        }
     }
 
     /// Projects a world AABB to a screen rect + nearest depth. Returns `nil` when any corner is at or
@@ -46,7 +63,7 @@ struct ScreenSpaceProjector {
     /// — callers treat `nil` as "keep" (don't occlude it; don't use it as an occluder). Off-screen
     /// boxes are *not* rejected here (the rect simply falls outside the buffer); the occlusion query
     /// handles those. Corners are expanded inline (no per-call allocation) like ``Frustum``.
-    func projectBounds(_ box: AxisAlignedBoundingBox) -> ProjectedBounds? {
+    public func projectBounds(_ box: AxisAlignedBoundingBox) -> ProjectedBounds? {
         let lo = box.min, hi = box.max
         var minX = Float.greatestFiniteMagnitude, minY = Float.greatestFiniteMagnitude
         var maxX = -Float.greatestFiniteMagnitude, maxY = -Float.greatestFiniteMagnitude
