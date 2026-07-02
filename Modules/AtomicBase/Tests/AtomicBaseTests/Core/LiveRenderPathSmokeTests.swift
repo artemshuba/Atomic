@@ -181,6 +181,42 @@ final class LiveRenderPathSmokeTests: XCTestCase {
         XCTAssertTrue(stats.usedDeferredVolumetrics)
     }
 
+    // MARK: - SSR + transparent items share scene color (render-graph RMW ordering)
+
+    /// SSR enabled together with raster-transparent main items makes both the `transparent` and the
+    /// `ssr` graph passes read-modify-write scene color. The render-graph compiler used to see that
+    /// pair as a dependency cycle and fail the whole frame with `.failedRenderGraphCompile`; the
+    /// combination must render like any other frame.
+    func testSSRWithTransparentItemsRendersFrame() throws {
+        let view = try makeHostedView(size: 256)
+        let renderer = try MetalRenderer()
+        try renderer.attachTo(view: view)
+        renderer.updateDrawableSize(to: view.drawableSize)
+        renderer.screenSpaceReflection.isEnabled = true
+        let driver = DrawDriver()
+        view.delegate = driver
+
+        let scene = makeStaticScene(meshCount: 2)
+        let glass = BasicMaterial(color: Vector3(0.8, 0.9, 1.0))
+        glass.transmission = 0.9
+        glass.roughness = 0.05
+        scene.addMesh(
+            name: "Glass",
+            mesh: Primitives.sphere(radius: 0.5),
+            material: glass,
+            position: Vector3(0, 0.5, 1.5)
+        )
+
+        for frame in 0..<3 {
+            let stats = renderFrame(renderer: renderer, scene: scene, view: view, driver: driver)
+            XCTAssertEqual(
+                stats.frameStatus, .rendered,
+                "SSR + transparent frame \(frame) status: \(stats.frameStatus)"
+            )
+            XCTAssertTrue(stats.didRenderFrame)
+        }
+    }
+
     // MARK: - Resize mid-run
 
     func testLiveFramePathSurvivesDrawableResize() throws {
