@@ -2389,7 +2389,8 @@ public final class MetalRenderer: @MainActor Renderer {
                 scene: scene,
                 camera: cameraNode,
                 size: size,
-                supersampleFactor: options.supersampleFactor
+                options: options,
+                onSampleProgress: nil
             )
         }
 
@@ -2644,21 +2645,28 @@ public final class MetalRenderer: @MainActor Renderer {
         }
     }
 
-    private func renderPathTracerImage(
+    /// Progressive path-tracer still (see the ``Renderer`` protocol requirement). For a non-path-tracer
+    /// ``renderMode`` this falls back to the raster still and never invokes `onSampleProgress`.
+    public func renderPathTracerImage(
         scene: Scene,
         camera cameraNode: Node,
         size: CGSize,
-        supersampleFactor: Int
+        options: RenderImageOptions,
+        onSampleProgress: (@MainActor (PathTracerStillProgress) -> Bool)?
     ) -> RenderedImage? {
+        guard renderMode == .pathTracer else {
+            return renderImage(scene: scene, camera: cameraNode, size: size, options: options)
+        }
         guard let camera = cameraNode.getComponent(CameraComponent.self) else {
             return nil
         }
 
         let targetWidth = max(1, Int(size.width.rounded()))
         let targetHeight = max(1, Int(size.height.rounded()))
-        let factor = max(1, min(supersampleFactor, 4))
+        let factor = max(1, min(options.supersampleFactor, 4))
         let renderWidth = targetWidth * factor
         let renderHeight = targetHeight * factor
+        let stillToneMappingMode = options.toneMappingMode ?? toneMappingMode
 
         let savedAspect = camera.aspect
         camera.setAspect(width: Float(renderWidth), height: Float(renderHeight))
@@ -2678,10 +2686,11 @@ public final class MetalRenderer: @MainActor Renderer {
                targetHeight: targetHeight,
                supersampleFactor: factor,
                exposure: exposure,
-               toneMappingMode: toneMappingMode,
+               toneMappingMode: stillToneMappingMode,
                qualitySettings: pathTracerSettings,
                library: library,
-               resourceCache: resourceCache
+               resourceCache: resourceCache,
+               onSampleProgress: onSampleProgress
            ) {
             return gpuImage
         }

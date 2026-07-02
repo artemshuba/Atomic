@@ -1785,6 +1785,34 @@ public struct RenderImageOptions: Sendable, Equatable {
     }
 }
 
+/// Progress reported between path-tracer still samples by the progressive still API
+/// (``Renderer/renderPathTracerImage(scene:camera:size:options:onSampleProgress:)``).
+///
+/// The renderer accumulates one sample per GPU command buffer and reports this value from the calling
+/// (main) actor after each sample lands, so a host can drive a determinate progress bar (sample N of M)
+/// and cancel between samples.
+public struct PathTracerStillProgress: Equatable, Sendable {
+    /// Accumulated samples so far. Inside a progress callback this is `>= 1` — the sample that just
+    /// landed.
+    public var sampleCount: Int
+    /// Target sample count the budget converges to, for a determinate fraction. `nil` for
+    /// ``RendererSamplingBudget/timeBudget(milliseconds:)``, which stops by wall-clock rather than a
+    /// sample count, so hosts should show indeterminate progress in that case.
+    public var targetSamples: Int?
+
+    /// Creates a progress value.
+    public init(sampleCount: Int, targetSamples: Int?) {
+        self.sampleCount = sampleCount
+        self.targetSamples = targetSamples
+    }
+
+    /// Completion fraction in `0...1` when a ``targetSamples`` is known, else `nil` (indeterminate).
+    public var fraction: Double? {
+        guard let targetSamples, targetSamples > 0 else { return nil }
+        return min(1, max(0, Double(sampleCount) / Double(targetSamples)))
+    }
+}
+
 /// Renderer-owned state for prepared HDR image-based lighting data.
 public enum RendererEnvironmentIBLPreparationState: Sendable, Equatable {
     /// No HDR environment is selected.
@@ -1930,6 +1958,40 @@ public protocol Renderer: AnyObject {
     /// QA parity. The legacy `supersampleFactor` overload remains source-compatible and keeps the
     /// historical no-post output by default.
     func renderImage(scene: Scene, camera: Node, size: CGSize, options: RenderImageOptions) -> RenderedImage?
+
+    /// Renders a **progressive** path-traced still from `camera`, accumulating to the sampling budget
+    /// one sample per GPU command buffer and reporting progress between samples so a host can show a
+    /// determinate progress bar and cancel mid-render.
+    ///
+    /// This is the sliced/progressive analog of ``renderImage(scene:camera:size:options:)`` for
+    /// ``RendererMode/pathTracer``. It produces byte-identical output to the one-shot `renderImage`
+    /// call at the same budget/scene (same seeds, sample order, convergence clock, and
+    /// hardware→compute fallback) — the only addition is the per-sample seam.
+    ///
+    /// - Parameters:
+    ///   - options: still-render options. Only ``RenderImageOptions/supersampleFactor`` and
+    ///     ``RenderImageOptions/toneMappingMode`` apply to the path-tracer path (post-processing and
+    ///     overlays are raster-only); the sample budget/bounces come from the renderer's
+    ///     ``Renderer/pathTracerSettings``.
+    ///   - onSampleProgress: invoked on the calling (main) actor **after each sample lands**, with the
+    ///     accumulated ``PathTracerStillProgress``. Return `true` to keep accumulating, or `false` to
+    ///     cancel: cancellation stops before the next sample and returns the current-accumulation image
+    ///     (a noisier but valid partial), or `nil` if not even one sample completed. Pass `nil` to run
+    ///     to the budget without a callback (equivalent to `renderImage` for the PT path).
+    /// - Returns: the accumulated image, or `nil` if the backend cannot produce one. For a non-path-
+    ///   tracer ``Renderer/renderMode`` this falls back to ``renderImage(scene:camera:size:options:)``
+    ///   and never invokes `onSampleProgress` (raster stills are a single submission).
+    /// - Performance: synchronous and potentially expensive (it blocks the caller for the whole
+    ///   render). The GPU wait is per-sample, so a host that wants a responsive UI should call this from
+    ///   a main-actor task and yield the run loop from within `onSampleProgress` observation, or drive
+    ///   accumulation itself; do not call it every frame.
+    func renderPathTracerImage(
+        scene: Scene,
+        camera: Node,
+        size: CGSize,
+        options: RenderImageOptions,
+        onSampleProgress: (@MainActor (PathTracerStillProgress) -> Bool)?
+    ) -> RenderedImage?
 }
 
 public extension Renderer {
@@ -1952,6 +2014,19 @@ public extension Renderer {
     /// Default offscreen image rendering is unsupported.
     func renderImage(scene: Scene, camera: Node, size: CGSize, options: RenderImageOptions) -> RenderedImage? {
         nil
+    }
+
+    /// Default progressive path-tracer still: no per-sample seam — render in one shot via
+    /// ``renderImage(scene:camera:size:options:)``. Backends with a progressive path-tracer (e.g.
+    /// ``MetalRenderer``) override this to accumulate per sample and invoke `onSampleProgress`.
+    func renderPathTracerImage(
+        scene: Scene,
+        camera: Node,
+        size: CGSize,
+        options: RenderImageOptions,
+        onSampleProgress: (@MainActor (PathTracerStillProgress) -> Bool)?
+    ) -> RenderedImage? {
+        renderImage(scene: scene, camera: camera, size: size, options: options)
     }
 
     /// Default: no async render worker.
