@@ -471,14 +471,22 @@ final class RendererStatsTests: XCTestCase {
         }
 
         let methodSource = source[methodStart.lowerBound..<methodEnd.lowerBound]
-        // The chrome depth buffer is filled by a real depth-only raster pre-pass of the scene geometry
-        // (encodeDepthPrepass), so editor chrome occludes against rasterized depth like the raster path,
-        // rather than a depth reconstructed from ray hits. Selection outline + wire + viewport overlays are
-        // then composited through the shared `encodeEditorChrome` stage (the same one the raster path uses),
-        // rather than duplicated inline here.
-        XCTAssertTrue(methodSource.contains("encodeDepthPrepass("))
-        XCTAssertTrue(methodSource.contains("drawViewportGridOverlayIfNeeded"))
+        // The chrome depth buffer is filled by a real depth-only raster pre-pass of the scene geometry,
+        // so editor chrome occludes against rasterized depth like the raster path, rather than a depth
+        // reconstructed from ray hits. Since the item-2 extraction the prelude (depth pre-pass + grid)
+        // lives in `MetalPathTracerPreviewDriver.encodeChromeDepthPrelude`; the renderer facade must
+        // call it and then composite selection outline + wire + viewport overlays through the shared
+        // `encodeEditorChrome` stage (the same one the raster path uses), not duplicate either inline.
+        XCTAssertTrue(methodSource.contains("encodeChromeDepthPrelude("))
         XCTAssertTrue(methodSource.contains("encodeEditorChrome("))
+        XCTAssertFalse(methodSource.contains("encodeDepthPrepass("),
+                       "the depth prelude belongs to MetalPathTracerPreviewDriver, not the facade")
+
+        let driverURL = sourceURL.deletingLastPathComponent()
+            .appendingPathComponent("MetalPathTracerPreviewDriver.swift")
+        let driverSource = try String(contentsOf: driverURL, encoding: .utf8)
+        XCTAssertTrue(driverSource.contains("encodeDepthPrepass("))
+        XCTAssertTrue(driverSource.contains("drawViewportGridOverlayIfNeeded"))
     }
 
     func testPathTracerGridOverlayUsesSingleSampleDepthTestedPipeline() throws {
