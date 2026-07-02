@@ -73,6 +73,15 @@ struct GPURasterPostUniforms {
     var bloomParams: SIMD4<Float>
     /// x = bloom soft knee, yzw = reserved.
     var bloomOptions: SIMD4<Float>
+    /// x = AO radius-mode flag (0 = pixels, 1 = world), y = world radius in metres, z = projection
+    /// vertical scale (P11), w = reserved. Packed by
+    /// ``RendererAmbientOcclusionSettings/gpuWorldParams(projectionMatrix:)``. Appended slot —
+    /// never reorder (shared GPU-layout rule).
+    var aoWorldParams: SIMD4<Float> = SIMD4<Float>(0, 0.5, 1, 0)
+    /// x/y = perspective depth→view-distance terms A/B (`viewDistance = B / (depth + A)`), zw =
+    /// reserved. Packed by ``RendererAmbientOcclusionSettings/gpuDepthParams(projectionMatrix:)``.
+    /// Appended slot — never reorder.
+    var aoDepthParams: SIMD4<Float> = .zero
 
     static let identity = GPURasterPostUniforms(
         tintAndSaturation: SIMD4<Float>(1, 1, 1, 1),

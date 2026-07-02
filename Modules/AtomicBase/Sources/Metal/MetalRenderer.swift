@@ -1779,7 +1779,11 @@ public final class MetalRenderer: @MainActor Renderer {
                     gradeParams: rasterFrameSnapshot.settings.colorGrading.gpuParams,
                     aoParams: rasterFrameSnapshot.settings.ambientOcclusion.gpuParams,
                     bloomParams: rasterFrameSnapshot.settings.bloom.gpuParams,
-                    bloomOptions: rasterFrameSnapshot.settings.bloom.gpuOptions
+                    bloomOptions: rasterFrameSnapshot.settings.bloom.gpuOptions,
+                    aoWorldParams: rasterFrameSnapshot.settings.ambientOcclusion.gpuWorldParams(
+                        projectionMatrix: rasterFrameSnapshot.camera.projectionMatrix),
+                    aoDepthParams: rasterFrameSnapshot.settings.ambientOcclusion.gpuDepthParams(
+                        projectionMatrix: rasterFrameSnapshot.camera.projectionMatrix)
                 )
                 let bloomTexture = rasterFrameSnapshot.settings.bloom.usesMipChain
                     ? rasterPostProcessPass.encodeBloomMipChain(
@@ -2508,7 +2512,9 @@ public final class MetalRenderer: @MainActor Renderer {
             forwardDescriptor.depthAttachment.texture = target.depthTexture
             forwardDescriptor.depthAttachment.loadAction = .clear
             forwardDescriptor.depthAttachment.clearDepth = 1.0
-            forwardDescriptor.depthAttachment.storeAction = .dontCare
+            // The post pass samples this depth for SSAO; `.dontCare` here left stills with
+            // undefined depth, silently disabling AO in `renderImage` output.
+            forwardDescriptor.depthAttachment.storeAction = .store
 
             guard let forwardEncoder = commandBuffer.makeRenderCommandEncoder(descriptor: forwardDescriptor) else {
                 return false
@@ -2604,12 +2610,20 @@ public final class MetalRenderer: @MainActor Renderer {
             return true
         } encodePostProcessing: { [self] commandBuffer, sourceTexture, targetTexture, depthTexture in
             let postSettings = forwardRenderSettingsSnapshot()
+            // The still's aspect override has been restored by the scene-encode closure by now, but
+            // the world-radius AO terms only read aspect-independent projection entries (P11 and
+            // the depth column), so the live-aspect projection matrix is safe here.
+            let postProjectionMatrix = camera.projectionMatrix
             let postUniforms = GPURasterPostUniforms(
                 tintAndSaturation: postSettings.colorGrading.gpuTintAndSaturation,
                 gradeParams: postSettings.colorGrading.gpuParams,
                 aoParams: postSettings.ambientOcclusion.gpuParams,
                 bloomParams: postSettings.bloom.gpuParams,
-                bloomOptions: postSettings.bloom.gpuOptions
+                bloomOptions: postSettings.bloom.gpuOptions,
+                aoWorldParams: postSettings.ambientOcclusion.gpuWorldParams(
+                    projectionMatrix: postProjectionMatrix),
+                aoDepthParams: postSettings.ambientOcclusion.gpuDepthParams(
+                    projectionMatrix: postProjectionMatrix)
             )
             let bloomTexture = postSettings.bloom.usesMipChain
                 ? rasterPostProcessPass.encodeBloomMipChain(

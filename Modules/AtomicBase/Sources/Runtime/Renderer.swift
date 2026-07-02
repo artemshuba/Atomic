@@ -377,6 +377,21 @@ public struct RendererColorGradeSettings: Equatable, Sendable {
     }
 }
 
+/// How ``RendererAmbientOcclusionSettings`` interprets the sampling radius.
+public enum RendererAmbientOcclusionRadiusMode: Int, Sendable, Equatable {
+    /// ``RendererAmbientOcclusionSettings/radius`` is a fixed distance in output pixels
+    /// (historical behavior, byte-for-byte unchanged). Occlusion reach shrinks in world space as
+    /// output resolution grows or geometry recedes from the camera.
+    case pixels = 0
+    /// ``RendererAmbientOcclusionSettings/worldRadius`` is a distance in world units (metres),
+    /// projected to pixels per fragment from the resolved depth, so occlusion reach is
+    /// resolution- and distance-independent. Requires a perspective camera (the engine's
+    /// ``CameraComponent`` projection). Uses a paired-sample concavity estimator (per-pixel
+    /// rotated axes, two step distances, horizon-slope weighting), so flat surfaces at grazing
+    /// view angles do not self-occlude.
+    case world = 1
+}
+
 /// Screen-space ambient occlusion for the realtime raster path. This is a post-process contact
 /// shadow approximation that samples the resolved depth buffer after opaque raster rendering and
 /// before editor/host overlays. Offscreen stills apply AO only when
@@ -387,23 +402,41 @@ public struct RendererAmbientOcclusionSettings: Equatable, Sendable {
     public var isEnabled: Bool
     /// Multiplier for the darkening amount. Clamped to `0...2`.
     public var intensity: Float
-    /// Sampling radius in output pixels. Clamped to `1...24`.
+    /// Sampling radius in output pixels, used when ``radiusMode`` is
+    /// ``RendererAmbientOcclusionRadiusMode/pixels``. Clamped to `1...24`.
     public var radius: Float
     /// Minimum depth delta before a neighboring pixel can occlude the current pixel. Clamped to be
-    /// non-negative; larger values reduce halos and false contact shadows.
+    /// non-negative; larger values reduce halos and false contact shadows. In
+    /// ``RendererAmbientOcclusionRadiusMode/pixels`` mode this compares nonlinear device depth
+    /// (typical values ~0.002); in ``RendererAmbientOcclusionRadiusMode/world`` mode it is a
+    /// view-space distance in metres (typical values 0.005–0.05).
     public var bias: Float
+    /// How the sampling radius is interpreted. Defaults to
+    /// ``RendererAmbientOcclusionRadiusMode/pixels``, which preserves the historical output
+    /// exactly; ``RendererAmbientOcclusionRadiusMode/world`` reads ``worldRadius`` instead of
+    /// ``radius``.
+    public var radiusMode: RendererAmbientOcclusionRadiusMode
+    /// Sampling radius in world units (metres), used when ``radiusMode`` is
+    /// ``RendererAmbientOcclusionRadiusMode/world``. Clamped to `0.01...10`. The per-fragment
+    /// projected radius is bounded to a sane pixel range (1...64 px) so cost and cache behavior
+    /// stay bounded when geometry is very close to the camera.
+    public var worldRadius: Float
 
     /// Creates sanitized ambient-occlusion settings.
     public init(
         isEnabled: Bool = false,
         intensity: Float = 0.35,
         radius: Float = 4,
-        bias: Float = 0.002
+        bias: Float = 0.002,
+        radiusMode: RendererAmbientOcclusionRadiusMode = .pixels,
+        worldRadius: Float = 0.5
     ) {
         self.isEnabled = isEnabled
         self.intensity = max(0, min(2, intensity))
         self.radius = max(1, min(24, radius))
         self.bias = max(0, bias)
+        self.radiusMode = radiusMode
+        self.worldRadius = max(0.01, min(10, worldRadius))
     }
 
     /// Returns a sanitized copy of these settings.
@@ -412,7 +445,9 @@ public struct RendererAmbientOcclusionSettings: Equatable, Sendable {
             isEnabled: isEnabled,
             intensity: intensity,
             radius: radius,
-            bias: bias
+            bias: bias,
+            radiusMode: radiusMode,
+            worldRadius: worldRadius
         )
     }
 }
@@ -549,6 +584,26 @@ extension RendererAmbientOcclusionSettings {
             max(1, min(24, radius)),
             max(0, bias)
         )
+    }
+
+    /// `GPURasterPostUniforms.aoWorldParams`: x = radius-mode flag (0 = pixels, 1 = world),
+    /// y = world radius in metres, z = projection vertical scale (`P[1][1]`; pixels per metre at
+    /// 1 m view distance is `0.5 * P11 * outputHeight`), w = reserved.
+    func gpuWorldParams(projectionMatrix: Matrix4x4) -> SIMD4<Float> {
+        SIMD4<Float>(
+            radiusMode == .world ? 1 : 0,
+            max(0.01, min(10, worldRadius)),
+            projectionMatrix[1, 1],
+            0
+        )
+    }
+
+    /// `GPURasterPostUniforms.aoDepthParams`: x/y = the perspective projection's depth terms
+    /// `A = P[2][2]` and `B = P[2][3]`, which reconstruct positive view distance from sampled
+    /// device depth as `viewDistance = B / (depth + A)` (right-handed projection, NDC depth
+    /// 0 = near … 1 = far). zw = reserved.
+    func gpuDepthParams(projectionMatrix: Matrix4x4) -> SIMD4<Float> {
+        SIMD4<Float>(projectionMatrix[2, 2], projectionMatrix[2, 3], 0, 0)
     }
 }
 

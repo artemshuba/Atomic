@@ -420,6 +420,10 @@ final class ShaderAlignmentTests: XCTestCase {
         XCTAssertTrue(metalSource.contains("float raster_ssao_factor("))
         XCTAssertTrue(metalSource.contains("depth2d<float> sceneDepth [[texture(3)]]"))
         XCTAssertTrue(metalSource.contains("post.aoParams.x <= 0.5"))
+        // World-radius AO mode branches off the appended aoWorldParams flag and projects the
+        // metre radius through the depth terms in aoDepthParams.
+        XCTAssertTrue(metalSource.contains("post.aoWorldParams.x > 0.5"))
+        XCTAssertTrue(metalSource.contains("float raster_ssao_factor_world("))
         XCTAssertTrue(metalSource.contains("float3 apply_color_grade("))
         XCTAssertTrue(metalSource.contains("post.gradeParams.x > 0.5"))
         // AO is applied before the bloom-composited color is optionally graded.
@@ -598,14 +602,16 @@ final class ShaderAlignmentTests: XCTestCase {
     }
 
     func testRasterPostUniformsAlignment() {
-        XCTAssertEqual(MemoryLayout<GPURasterPostUniforms>.size, 80)
-        XCTAssertEqual(MemoryLayout<GPURasterPostUniforms>.stride, 80)
+        XCTAssertEqual(MemoryLayout<GPURasterPostUniforms>.size, 112)
+        XCTAssertEqual(MemoryLayout<GPURasterPostUniforms>.stride, 112)
         XCTAssertEqual(MemoryLayout<GPURasterPostUniforms>.alignment, 16)
         XCTAssertEqual(MemoryLayout<GPURasterPostUniforms>.offset(of: \.tintAndSaturation), 0)
         XCTAssertEqual(MemoryLayout<GPURasterPostUniforms>.offset(of: \.gradeParams), 16)
         XCTAssertEqual(MemoryLayout<GPURasterPostUniforms>.offset(of: \.aoParams), 32)
         XCTAssertEqual(MemoryLayout<GPURasterPostUniforms>.offset(of: \.bloomParams), 48)
         XCTAssertEqual(MemoryLayout<GPURasterPostUniforms>.offset(of: \.bloomOptions), 64)
+        XCTAssertEqual(MemoryLayout<GPURasterPostUniforms>.offset(of: \.aoWorldParams), 80)
+        XCTAssertEqual(MemoryLayout<GPURasterPostUniforms>.offset(of: \.aoDepthParams), 96)
     }
 
     func testViewportBillboardShaderLayouts() throws {

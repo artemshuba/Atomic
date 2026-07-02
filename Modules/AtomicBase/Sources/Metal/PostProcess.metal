@@ -13,6 +13,8 @@ struct RasterPostUniforms {
     float4 aoParams;          // x = enabled (0/1), y = intensity, z = radius pixels, w = depth bias
     float4 bloomParams;       // x = enabled (0/1), y = threshold, z = intensity, w = radius multiplier
     float4 bloomOptions;      // x = soft knee, yzw = reserved
+    float4 aoWorldParams;     // x = radius mode (0 pixels / 1 world), y = world radius (m), z = proj P11, w = reserved
+    float4 aoDepthParams;     // x/y = depth→view-distance terms A/B (viewDist = B / (depth + A)), zw = reserved
 };
 
 vertex RasterPostOut v_raster_post_fullscreen(uint vertexID [[vertex_id]]) {
@@ -68,6 +70,90 @@ static float3 composite_weighted_oit(float3 opaqueColor,
     return opaqueColor * revealage + transparentColor * (1.0 - revealage);
 }
 
+// World-radius SSAO (aoWorldParams.x > 0.5): a paired-sample concavity estimator over linearized
+// view distance. The world radius (metres) is projected to pixels per fragment from the resolved
+// depth (clamped to 1...64 px to bound cost), so occlusion reach is resolution- and
+// distance-independent — wide contact darkening survives Retina drawable sizes where a fixed pixel
+// radius collapses to a sliver. Each direction is sampled on both sides of the fragment and the
+// mean delta (local concavity) drives occlusion: a flat plane at a grazing view angle has
+// symmetric ± deltas that cancel, so — unlike a raw one-sided depth delta — slanted floors and
+// walls do not self-occlude without needing a normal buffer. Assumes a perspective projection
+// (aoDepthParams carries its depth terms).
+static float raster_ssao_factor_world(float2 uv,
+                                      float centerDepth,
+                                      depth2d<float> sceneDepth,
+                                      constant RasterPostUniforms& post) {
+    constexpr sampler depthSampler(coord::normalized, address::clamp_to_edge, filter::nearest);
+    float depthA = post.aoDepthParams.x;
+    float depthB = post.aoDepthParams.y;
+    float centerDistance = depthB / (centerDepth + depthA);
+    if (!isfinite(centerDistance) || centerDistance <= 0.0) {
+        return 1.0;
+    }
+
+    float2 dimensions = float2(sceneDepth.get_width(), sceneDepth.get_height());
+    float2 texelSize = 1.0 / dimensions;
+    float2 minUV = texelSize * 0.5;
+    float2 maxUV = float2(1.0) - minUV;
+
+    float worldRadius = max(post.aoWorldParams.y, 0.01);
+    // Pixels per metre at the fragment's view distance, from the projection's vertical scale.
+    float projScale = 0.5 * post.aoWorldParams.z * dimensions.y;
+    float radiusPixels = clamp(worldRadius * projScale / centerDistance, 1.0, 64.0);
+    float bias = max(post.aoParams.w, 0.0);
+
+    // Per-pixel rotation + step-length jitter (two decorrelated interleaved-gradient-noise reads)
+    // so the 4 fixed pair axes dither instead of banding along the sampling directions, and the
+    // two ring distances do not share iso-lines with the rotation pattern.
+    float2 pixel = uv * dimensions;
+    float noise = fract(52.9829189 * fract(dot(pixel, float2(0.06711056, 0.00583715))));
+    float angle = noise * 6.2831853;
+    float2 rotation = float2(cos(angle), sin(angle));
+    float stepJitter = 0.75 + 0.5 * fract(52.9829189 * fract(dot(pixel + 71.31, float2(0.00583715, 0.06711056))));
+
+    float2 axes[4] = {
+        float2(1.0, 0.0),
+        float2(0.0, 1.0),
+        float2( 0.7071, 0.7071),
+        float2(-0.7071, 0.7071)
+    };
+    float steps[2] = { 0.5, 1.0 };
+
+    float occlusion = 0.0;
+    for (uint i = 0; i < 4; ++i) {
+        float2 direction = float2(axes[i].x * rotation.x - axes[i].y * rotation.y,
+                                  axes[i].x * rotation.y + axes[i].y * rotation.x);
+        // Horizon-style: the strongest concavity along the axis dominates, instead of averaging
+        // both step distances, so a single nearby ledge reads as a full horizon.
+        float axisOcclusion = 0.0;
+        for (uint s = 0; s < 2; ++s) {
+            float stepScale = steps[s] * stepJitter;
+            float2 offset = direction * radiusPixels * stepScale * texelSize;
+            float2 positiveUV = clamp(uv + offset, minUV, maxUV);
+            float2 negativeUV = clamp(uv - offset, minUV, maxUV);
+            // View-space metres each sample sits in front of the fragment (positive = nearer).
+            float positiveDelta = centerDistance - depthB / (sceneDepth.sample(depthSampler, positiveUV) + depthA);
+            float negativeDelta = centerDistance - depthB / (sceneDepth.sample(depthSampler, negativeUV) + depthA);
+            // Mean of the opposite deltas = concavity; planar slope cancels.
+            float concavity = 0.5 * (positiveDelta + negativeDelta);
+            // Horizon slope: concavity relative to the lateral step distance approximates the
+            // tangent of the occluder's elevation above the surface, so occlusion scales with how
+            // high nearby geometry rises instead of saturating at the first depth contact. Fully
+            // occluded from ~27° elevation (slope 0.5) up.
+            float slope = (concavity - bias) / (stepScale * worldRadius);
+            float contact = smoothstep(0.05, 0.5, slope);
+            // Reject occluders sitting further in front than the world radius (foreground
+            // silhouettes and detached objects) so they do not halo the surfaces behind them —
+            // an occluder outside the radius hemisphere contributes nothing.
+            float range = 1.0 - smoothstep(0.7 * worldRadius, 1.2 * worldRadius, max(positiveDelta, negativeDelta));
+            axisOcclusion = max(axisOcclusion, contact * range);
+        }
+        occlusion += axisOcclusion;
+    }
+
+    return saturate(1.0 - occlusion * 0.25 * clamp(post.aoParams.y, 0.0, 2.0));
+}
+
 static float raster_ssao_factor(float2 uv,
                                 depth2d<float> sceneDepth,
                                 constant RasterPostUniforms& post) {
@@ -79,6 +165,10 @@ static float raster_ssao_factor(float2 uv,
     float centerDepth = sceneDepth.sample(depthSampler, uv);
     if (centerDepth >= 0.9999 || centerDepth <= 0.0) {
         return 1.0;
+    }
+
+    if (post.aoWorldParams.x > 0.5) {
+        return raster_ssao_factor_world(uv, centerDepth, sceneDepth, post);
     }
 
     float2 texelSize = 1.0 / float2(sceneDepth.get_width(), sceneDepth.get_height());

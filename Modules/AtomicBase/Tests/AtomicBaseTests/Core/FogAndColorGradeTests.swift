@@ -240,6 +240,60 @@ final class FogAndColorGradeTests: XCTestCase {
         XCTAssertEqual(ambientOcclusion.gpuParams, SIMD4<Float>(1, 2, 1, 0))
     }
 
+    func testAmbientOcclusionRadiusModeDefaultsToPixels() {
+        let ambientOcclusion = RendererAmbientOcclusionSettings()
+        XCTAssertEqual(ambientOcclusion.radiusMode, .pixels)
+        XCTAssertEqual(ambientOcclusion.worldRadius, 0.5)
+        // Pixel mode packs a zero mode flag so the shader takes the historical branch.
+        let projection = Matrix4x4.perspective(fovY: .pi / 2, aspect: 1, near: 0.1, far: 100)
+        XCTAssertEqual(ambientOcclusion.gpuWorldParams(projectionMatrix: projection).x, 0)
+    }
+
+    func testAmbientOcclusionWorldPackingCarriesModeRadiusAndProjectionScale() {
+        let ambientOcclusion = RendererAmbientOcclusionSettings(
+            isEnabled: true,
+            radiusMode: .world,
+            worldRadius: 0.75
+        )
+        // fovY 90° → P11 = 1/tan(45°) = 1.
+        let projection = Matrix4x4.perspective(fovY: .pi / 2, aspect: 1, near: 0.1, far: 100)
+        let worldParams = ambientOcclusion.gpuWorldParams(projectionMatrix: projection)
+        XCTAssertEqual(worldParams.x, 1)
+        XCTAssertEqual(worldParams.y, 0.75)
+        XCTAssertEqual(worldParams.z, 1, accuracy: 1e-5)
+    }
+
+    func testAmbientOcclusionDepthParamsReconstructViewDistance() {
+        let ambientOcclusion = RendererAmbientOcclusionSettings(radiusMode: .world)
+        let near: Float = 0.1
+        let far: Float = 100
+        let projection = Matrix4x4.perspective(fovY: .pi / 3, aspect: 1.5, near: near, far: far)
+        let depthParams = ambientOcclusion.gpuDepthParams(projectionMatrix: projection)
+
+        // Project a view-space point at distance 5 through the projection and reconstruct that
+        // distance from its NDC depth exactly as the shader does: viewDistance = B / (depth + A).
+        let viewDistance: Float = 5
+        let clip = projection * Vector4(0, 0, -viewDistance, 1)
+        let ndcDepth = clip.z / clip.w
+        let reconstructed = depthParams.y / (ndcDepth + depthParams.x)
+        XCTAssertEqual(reconstructed, viewDistance, accuracy: 1e-3)
+
+        // The depth terms map near → 0 and far → 1 in NDC (not reversed).
+        let nearClip = projection * Vector4(0, 0, -near, 1)
+        let farClip = projection * Vector4(0, 0, -far, 1)
+        XCTAssertEqual(nearClip.z / nearClip.w, 0, accuracy: 1e-5)
+        XCTAssertEqual(farClip.z / farClip.w, 1, accuracy: 1e-5)
+    }
+
+    func testAmbientOcclusionSanitizesWorldRadiusAndPreservesMode() {
+        let tooSmall = RendererAmbientOcclusionSettings(radiusMode: .world, worldRadius: 0)
+        XCTAssertEqual(tooSmall.worldRadius, 0.01)
+        let tooLarge = RendererAmbientOcclusionSettings(radiusMode: .world, worldRadius: 100)
+        XCTAssertEqual(tooLarge.worldRadius, 10)
+        XCTAssertEqual(tooLarge.sanitized().radiusMode, .world)
+        XCTAssertEqual(tooLarge.sanitized().worldRadius, 10)
+    }
+
     // MARK: - Specular AA settings + packing
 
     func testSpecularAADefaultsAreEnabledAndPackControls() {
