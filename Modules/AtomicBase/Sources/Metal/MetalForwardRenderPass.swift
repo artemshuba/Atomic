@@ -97,6 +97,13 @@ final class MetalForwardRenderPass: @unchecked Sendable {
     private var reducedResolutionMainItemSnapshots: [RasterRenderItemSnapshot] = []
     /// Per-tile light binning (CPU fallback + GPU compute) and the shared light/tile buffers.
     private let lightTiling: MetalForwardLightTiling
+    /// Tile binning for the reduced-resolution transparent pass, kept as a separate buffer
+    /// store from `lightTiling`: the reduced pass bins lights over the reduced target's pixel grid,
+    /// and rewriting that grid into the frame slot's full-resolution buffers mid-frame would corrupt
+    /// the bindings the frame's earlier forward/transparent encoders reference (CPU tile writes land
+    /// at encode time, before any of the frame's GPU work runs). A frame's bindings must stay
+    /// immutable per grid once computed.
+    private let reducedResolutionLightTiling: MetalForwardLightTiling
 
     /// - Parameter frameSlotCount: Independent per-frame slot count for the CPU-written light/tiling
     ///   buffers (see `MetalForwardLightTiling`): the renderer's frames-in-flight count plus one extra
@@ -104,6 +111,7 @@ final class MetalForwardRenderPass: @unchecked Sendable {
     init(device: MTLDevice, materialBinder: MetalMaterialBinder, resourceCache: MetalResourceCache, frameSlotCount: Int = 1) {
         self.device = device
         self.lightTiling = MetalForwardLightTiling(device: device, frameSlotCount: frameSlotCount)
+        self.reducedResolutionLightTiling = MetalForwardLightTiling(device: device, frameSlotCount: frameSlotCount)
         self.materialBinder = materialBinder
         self.resourceCache = resourceCache
     }
@@ -187,6 +195,7 @@ final class MetalForwardRenderPass: @unchecked Sendable {
         defaultSamplerState = MetalPipelineFactory.makeDefaultSamplerState(device: device)
         shadowSamplerState = MetalPipelineFactory.makeShadowSamplerState(device: device)
         try lightTiling.configure(library: library)
+        try reducedResolutionLightTiling.configure(library: library)
     }
 
     @MainActor
@@ -546,7 +555,8 @@ final class MetalForwardRenderPass: @unchecked Sendable {
         ))
         encoder.setTriangleFillMode(options.isWireframeModeEnabled ? .lines : .fill)
 
-        if let tileBindings = precomputedTileBindings ?? lightTiling.updateTiles(
+        if let tileBindings = precomputedTileBindings ?? updateForwardLightTilesCPU(
+            layerMode: layerMode,
             lights: snapshot.lights,
             viewProjection: frameUniforms.viewProj,
             viewportSize: viewportSize,
@@ -695,6 +705,49 @@ final class MetalForwardRenderPass: @unchecked Sendable {
             viewportSize: viewportSize,
             frameSlot: frameSlot,
             commandBuffer: commandBuffer
+        )
+    }
+
+    /// GPU tile binning for the reduced-resolution transparent pass: the same culling kernel
+    /// as `computeForwardLightTilesGPU`, but binned over the reduced target's pixel grid
+    /// (`viewportSize` = reduced size) and written into the dedicated reduced-grid buffer ring.
+    ///
+    /// The reduced pass must not reuse the frame's full-resolution bindings: its fragment
+    /// coordinates are reduced-space, so a full-resolution grid lookup indexes the wrong tiles. It
+    /// must not rebin into the full-resolution slot buffers either — that rewrites data the frame's
+    /// earlier encoders read (see `reducedResolutionLightTiling`).
+    func computeReducedResolutionLightTilesGPU(
+        snapshot: RenderFrameSnapshot,
+        viewProjection: simd_float4x4,
+        viewportSize: CGSize,
+        frameSlot: Int,
+        commandBuffer: MTLCommandBuffer
+    ) -> ForwardLightTileBindings? {
+        reducedResolutionLightTiling.computeTilesGPU(
+            lights: snapshot.lights,
+            viewProjection: viewProjection,
+            viewportSize: viewportSize,
+            frameSlot: frameSlot,
+            commandBuffer: commandBuffer
+        )
+    }
+
+    /// CPU-fallback tile binning for one forward pass encoding, routed to the grid the pass renders:
+    /// `.reducedResolutionOnly` bins over the dedicated reduced-grid buffer ring so the frame slot's
+    /// full-resolution bindings stay immutable once computed (see `reducedResolutionLightTiling`).
+    func updateForwardLightTilesCPU(
+        layerMode: LayerMode,
+        lights: [RenderLight],
+        viewProjection: simd_float4x4,
+        viewportSize: CGSize,
+        frameSlot: Int
+    ) -> ForwardLightTileBindings? {
+        let tiling = layerMode == .reducedResolutionOnly ? reducedResolutionLightTiling : lightTiling
+        return tiling.updateTiles(
+            lights: lights,
+            viewProjection: viewProjection,
+            viewportSize: viewportSize,
+            frameSlot: frameSlot
         )
     }
 

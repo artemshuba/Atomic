@@ -1258,8 +1258,10 @@ public final class MetalRenderer: @MainActor Renderer {
         var graphRefraction: MTLTexture?
         var graphReducedColor: MTLTexture?
         var graphReducedDepth: MTLTexture?
-        // GPU-built per-tile light lists (when useGPULightTiling); computed once in the forward
-        // node before its render encoder, reused by the transparent node. nil -> CPU tiling.
+        // GPU-built per-tile light lists for the full-resolution drawable grid (when
+        // useGPULightTiling); computed once in the forward node before its render encoder, reused by
+        // the transparent/foreground nodes. nil -> CPU tiling. The reduced-resolution node must
+        // NOT reuse these: it renders at reduced size, so it bins its own reduced-grid bindings.
         var graphLightTiles: MetalForwardRenderPass.ForwardLightTileBindings?
         var graphOITTargets: MetalRasterPostProcessPass.WeightedOITTargets?
 
@@ -1571,6 +1573,20 @@ public final class MetalRenderer: @MainActor Renderer {
                     pipelineFailure = .failedRenderEncoding
                     return
                 }
+                // Light tiling for the reduced pass: fragment coordinates here are reduced-space, so
+                // the full-resolution bindings (graphLightTiles) would index the wrong tiles. Bin the
+                // lights over the reduced grid instead (encoded on cmd before the render encoder),
+                // into the dedicated reduced-grid buffers so this frame slot's full-resolution
+                // bindings stay immutable. nil -> encodeForwardPass CPU-bins on the same reduced ring.
+                let reducedLightTiles = useGPULightTiling
+                    ? forwardPass.computeReducedResolutionLightTilesGPU(
+                        snapshot: rasterFrameSnapshot,
+                        viewProjection: vp,
+                        viewportSize: CGSize(width: reducedWidth, height: reducedHeight),
+                        frameSlot: frameSlot,
+                        commandBuffer: cmd
+                    )
+                    : nil
                 let rpd = MTLRenderPassDescriptor()
                 rpd.colorAttachments[0].texture = graphReducedColor
                 rpd.colorAttachments[0].loadAction = .clear
@@ -1601,7 +1617,7 @@ public final class MetalRenderer: @MainActor Renderer {
                     frameSlot: frameSlot,
                     layerMode: .reducedResolutionOnly,
                     refractionTexture: nil,
-                    precomputedTileBindings: graphLightTiles,
+                    precomputedTileBindings: reducedLightTiles,
                     sampleCount: 1,
                     usesWeightedOIT: false
                 )
