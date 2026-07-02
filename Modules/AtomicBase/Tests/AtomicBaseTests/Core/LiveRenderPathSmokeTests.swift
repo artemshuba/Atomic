@@ -143,6 +143,44 @@ final class LiveRenderPathSmokeTests: XCTestCase {
         }
     }
 
+    // MARK: - Deferred volumetrics engage on the live path
+
+    /// Reduced-resolution jittered volumetrics: a live frame with volumetrics
+    /// enabled must route them through the deferred reduced-resolution graph pass (the whole point
+    /// of the pass — the inline in-fragment march is the fallback, not the live default), and the
+    /// frame must still render. Debug views bypass the deferred pass because the inline path never
+    /// fogs them; disabled volumetrics never report the deferred path.
+    func testLiveFramePathUsesDeferredVolumetricsWhenEnabled() throws {
+        let view = try makeHostedView()
+        let renderer = try MetalRenderer()
+        try renderer.attachTo(view: view)
+        renderer.updateDrawableSize(to: view.drawableSize)
+        let driver = DrawDriver()
+        view.delegate = driver
+        let scene = makeStaticScene()
+
+        var stats = renderFrame(renderer: renderer, scene: scene, view: view, driver: driver)
+        XCTAssertEqual(stats.frameStatus, .rendered)
+        XCTAssertFalse(stats.usedDeferredVolumetrics, "disabled volumetrics must not run the deferred pass")
+
+        renderer.volumetric = RendererVolumetricSettings(
+            isEnabled: true, scattering: 0.05, ambientIntensity: 0.2, maxDistance: 40, sampleCount: 8
+        )
+        stats = renderFrame(renderer: renderer, scene: scene, view: view, driver: driver)
+        XCTAssertEqual(stats.frameStatus, .rendered)
+        XCTAssertTrue(stats.usedDeferredVolumetrics,
+                      "enabled volumetrics on the live path must evaluate in the deferred reduced-resolution pass")
+
+        renderer.debugViewMode = .normals
+        stats = renderFrame(renderer: renderer, scene: scene, view: view, driver: driver)
+        XCTAssertEqual(stats.frameStatus, .rendered)
+        XCTAssertFalse(stats.usedDeferredVolumetrics, "debug views must bypass the deferred volumetric pass")
+        renderer.debugViewMode = .shaded
+
+        stats = renderFrame(renderer: renderer, scene: scene, view: view, driver: driver)
+        XCTAssertTrue(stats.usedDeferredVolumetrics)
+    }
+
     // MARK: - Resize mid-run
 
     func testLiveFramePathSurvivesDrawableResize() throws {
