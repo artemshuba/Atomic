@@ -12,27 +12,38 @@ public enum ShaderMaterialSourceSupport {
         case headerMissing(String)
     }
 
-    /// `AtomicSurfaceShader.h` with its `#include`s (`AtomicShaderMaterial.h`,
-    /// `AtomicForwardShading.h`) inlined. Prepend to a surface-shader fragment
-    /// (one that fills `AtomicSurface` and returns `atomic_shade_surface`),
-    /// replacing the fragment's own `#include "AtomicSurfaceShader.h"` line.
+    /// `AtomicSurfaceShader.h` with every `#include "Atomic….h"` recursively
+    /// inlined (each bundled header once, in first-include order — the
+    /// headers use `#pragma once`, which string compilation ignores).
+    /// Prepend to a surface-shader fragment (one that fills `AtomicSurface`
+    /// and returns `atomic_shade_surface`), replacing the fragment's own
+    /// `#include "AtomicSurfaceShader.h"` line.
     public static func inlinedSurfaceShaderHeader() throws -> String {
-        var source = try header("AtomicSurfaceShader.h")
-        source = source.replacingOccurrences(
-            of: "#include \"AtomicShaderMaterial.h\"",
-            with: try header("AtomicShaderMaterial.h")
-        )
-        source = source.replacingOccurrences(
-            of: "#include \"AtomicForwardShading.h\"",
-            with: try header("AtomicForwardShading.h")
-        )
-        return source
+        var inlined: Set<String> = []
+        return try inlineIncludes(of: "AtomicSurfaceShader.h", alreadyInlined: &inlined)
     }
 
-    /// `AtomicShaderMaterial.h` alone, for lean final-color fragments that
-    /// don't use the engine's surface lighting.
+    /// `AtomicShaderMaterial.h` (includes inlined), for lean final-color
+    /// fragments that don't use the engine's surface lighting.
     public static func shaderMaterialHeader() throws -> String {
-        try header("AtomicShaderMaterial.h")
+        var inlined: Set<String> = []
+        return try inlineIncludes(of: "AtomicShaderMaterial.h", alreadyInlined: &inlined)
+    }
+
+    private static func inlineIncludes(of name: String, alreadyInlined: inout Set<String>) throws -> String {
+        guard alreadyInlined.insert(name).inserted else { return "" }
+        let source = try header(name)
+        var lines: [String] = []
+        for line in source.components(separatedBy: "\n") {
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            if trimmed.hasPrefix("#include \"Atomic"), trimmed.hasSuffix(".h\"") {
+                let included = String(trimmed.dropFirst("#include \"".count).dropLast(1))
+                lines.append(try inlineIncludes(of: included, alreadyInlined: &alreadyInlined))
+            } else {
+                lines.append(line)
+            }
+        }
+        return lines.joined(separator: "\n")
     }
 
     private static func header(_ name: String) throws -> String {

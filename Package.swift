@@ -32,7 +32,8 @@ let package = Package(
                 // inline them at runtime (ShaderMaterialSourceSupport).
                 .copy("Metal/AtomicShaderMaterial.h"),
                 .copy("Metal/AtomicSurfaceShader.h"),
-                .copy("Metal/AtomicForwardShading.h")
+                .copy("Metal/AtomicForwardShading.h"),
+                .copy("Metal/AtomicAerialPerspective.h")
             ]
         ),
         .testTarget(

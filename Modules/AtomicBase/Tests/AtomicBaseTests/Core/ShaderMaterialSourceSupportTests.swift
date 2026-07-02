@@ -9,8 +9,7 @@ import XCTest
 final class ShaderMaterialSourceSupportTests: XCTestCase {
     func testInlinedSurfaceHeaderIsSelfContained() throws {
         let header = try ShaderMaterialSourceSupport.inlinedSurfaceShaderHeader()
-        XCTAssertFalse(header.contains("#include \"AtomicShaderMaterial.h\""))
-        XCTAssertFalse(header.contains("#include \"AtomicForwardShading.h\""))
+        XCTAssertFalse(header.contains("#include \"Atomic"), "every engine header include must be inlined")
         XCTAssertTrue(header.contains("struct AtomicSurface"))
         XCTAssertTrue(header.contains("float4 atomic_shade_surface("))
     }
