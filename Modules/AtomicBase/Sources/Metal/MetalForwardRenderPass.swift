@@ -84,6 +84,7 @@ final class MetalForwardRenderPass: @unchecked Sendable {
     private var viewportGridPlanePipeline: MTLRenderPipelineState?
     private var singleSampleViewportGridPlanePipeline: MTLRenderPipelineState?
     private var skyboxPipeline: MTLRenderPipelineState?
+    private var lightVisualPipeline: MTLRenderPipelineState?
     private var depthState: MTLDepthStencilState?
     private(set) var depthReadOnlyState: MTLDepthStencilState?
     private(set) var depthAlwaysReadOnlyState: MTLDepthStencilState?
@@ -246,6 +247,12 @@ final class MetalForwardRenderPass: @unchecked Sendable {
             colorPixelFormat: configuration.colorPixelFormat,
             depthPixelFormat: .depth32Float
         )
+        lightVisualPipeline = try MetalPipelineFactory.makeLightVisualPipelineState(
+            device: device,
+            library: library,
+            colorPixelFormat: configuration.colorPixelFormat,
+            depthPixelFormat: .depth32Float
+        )
         depthState = MetalPipelineFactory.makeDepthState(device: device)
         depthReadOnlyState = MetalPipelineFactory.makeDepthReadOnlyState(device: device)
         depthAlwaysReadOnlyState = MetalPipelineFactory.makeDepthAlwaysReadOnlyState(device: device)
@@ -285,6 +292,13 @@ final class MetalForwardRenderPass: @unchecked Sendable {
             sampleCount: 1
         )
         skyboxPipeline = try MetalPipelineFactory.makeSkyboxPipelineState(device: device, library: library, view: view)
+        lightVisualPipeline = try MetalPipelineFactory.makeLightVisualPipelineState(
+            device: device,
+            library: library,
+            colorPixelFormat: view.colorPixelFormat,
+            depthPixelFormat: view.depthStencilPixelFormat,
+            sampleCount: sampleCount
+        )
     }
 
     func makeFrameUniforms(
@@ -478,6 +492,56 @@ final class MetalForwardRenderPass: @unchecked Sendable {
         encoder.setFragmentTexture(environment.equirectTexture ?? placeholderEnvironmentTexture(), index: 0)
         encoder.setFragmentTexture(environment.environmentCubeTexture ?? placeholderEnvironmentCubeTexture(), index: 1)
         encoder.setFragmentTexture(atmosphereTransmittanceLUT ?? placeholderEnvironmentTexture(), index: 2)
+        encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
+    }
+
+    /// Draws the light-source visual (disc + HDR glare) for the primary directional light, if
+    /// enabled. Runs after the opaque + sky rendering in the same encoder: a fullscreen triangle at the
+    /// far plane with a read-only `lessEqual` depth test, so scene geometry occludes the disc (clean
+    /// eclipse) while it still draws over the sky. HDR energy is left for the mip-chain bloom to feather.
+    ///
+    /// No-op when disabled, when there is no directional light, or when the light direction is behind the
+    /// camera (nothing would be visible).
+    func drawLightVisualIfNeeded(
+        settings: RendererLightVisualSettings,
+        lights: [RenderLight],
+        viewProjection: Matrix4x4,
+        cameraForward: Vector3,
+        encoder: MTLRenderCommandEncoder
+    ) {
+        guard settings.isEnabled,
+              let lightVisualPipeline,
+              let depthReadOnlyState,
+              let light = lights.first(where: { $0.type == .directional }) else {
+            return
+        }
+
+        // A directional light's `direction` is the travel direction (light -> scene); the disc sits along
+        // the direction *toward* the light.
+        let toLight = (light.direction * -1).normalized()
+
+        // Skip entirely when the light is behind the camera — nothing would be within the disc angle, and
+        // no draw is needed in that case.
+        if simd_dot(SIMD3<Float>(toLight.x, toLight.y, toLight.z),
+                    SIMD3<Float>(cameraForward.x, cameraForward.y, cameraForward.z)) <= 0 {
+            return
+        }
+
+        let cosRadius = cosf(settings.angularRadius)
+        let discColor = settings.discColor
+        let glareColor = discColor * settings.glareIntensity
+
+        var uniforms = GPULightVisualUniforms(
+            inverseViewProj: viewProjection.inverse.metalSIMD,
+            lightDirectionAndCosRadius: SIMD4<Float>(toLight.x, toLight.y, toLight.z, cosRadius),
+            discColorAndCosInner: SIMD4<Float>(discColor.x, discColor.y, discColor.z, 0),
+            glareColorAndFalloff: SIMD4<Float>(glareColor.x, glareColor.y, glareColor.z, settings.glareFalloff)
+        )
+
+        encoder.setRenderPipelineState(lightVisualPipeline)
+        encoder.setDepthStencilState(depthReadOnlyState)
+        encoder.setCullMode(.none)
+        encoder.setFragmentBytes(&uniforms, length: MemoryLayout<GPULightVisualUniforms>.stride, index: 0)
         encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
     }
 

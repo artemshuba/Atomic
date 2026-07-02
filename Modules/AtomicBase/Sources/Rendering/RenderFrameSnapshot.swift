@@ -270,6 +270,8 @@ public struct RenderFrameSettingsSnapshot: Sendable, Equatable {
     public var volumetric: RendererVolumetricSettings
     /// Atmosphere settings captured for this frame.
     public var atmosphere: RendererAtmosphereSettings
+    /// Light-source visual settings captured for this frame.
+    public var lightVisual: RendererLightVisualSettings
     /// Bloom settings captured for this frame.
     public var bloom: RendererBloomSettings
     /// Colour grading settings captured for this frame.
@@ -299,6 +301,7 @@ public struct RenderFrameSettingsSnapshot: Sendable, Equatable {
         fog: RendererFogSettings = RendererFogSettings(),
         volumetric: RendererVolumetricSettings = RendererVolumetricSettings(),
         atmosphere: RendererAtmosphereSettings = RendererAtmosphereSettings(),
+        lightVisual: RendererLightVisualSettings = RendererLightVisualSettings(),
         bloom: RendererBloomSettings = RendererBloomSettings(),
         colorGrading: RendererColorGradeSettings = RendererColorGradeSettings(),
         ambientOcclusion: RendererAmbientOcclusionSettings = RendererAmbientOcclusionSettings(),
@@ -316,6 +319,7 @@ public struct RenderFrameSettingsSnapshot: Sendable, Equatable {
         self.fog = fog.sanitized()
         self.volumetric = volumetric.sanitized()
         self.atmosphere = atmosphere.sanitized()
+        self.lightVisual = lightVisual.sanitized()
         self.bloom = bloom.sanitized()
         self.colorGrading = colorGrading.sanitized()
         self.ambientOcclusion = ambientOcclusion.sanitized()

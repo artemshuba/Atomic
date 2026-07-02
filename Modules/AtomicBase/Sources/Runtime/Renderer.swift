@@ -1210,6 +1210,8 @@ public struct RenderConfiguration {
     public var foregroundLayer: RendererForegroundLayerSettings
     /// Planetary atmospheric scattering (Rayleigh/Mie). Default disabled.
     public var atmosphere: RendererAtmosphereSettings
+    /// Light-source visual (disc + HDR glare) for the primary directional light. Default disabled.
+    public var lightVisual: RendererLightVisualSettings
 
     /// Creates renderer configuration, decoding clear colour and applying preset overrides.
     public init(
@@ -1232,7 +1234,8 @@ public struct RenderConfiguration {
         ambientOcclusion: RendererAmbientOcclusionSettings = RendererAmbientOcclusionSettings(),
         specularAntialiasing: RendererSpecularAntialiasingSettings = RendererSpecularAntialiasingSettings(),
         foregroundLayer: RendererForegroundLayerSettings = RendererForegroundLayerSettings(),
-        atmosphere: RendererAtmosphereSettings = RendererAtmosphereSettings()
+        atmosphere: RendererAtmosphereSettings = RendererAtmosphereSettings(),
+        lightVisual: RendererLightVisualSettings = RendererLightVisualSettings()
     ) {
         self.clearColor = clearColorEncoding.decodeToLinear(clearColor)
         self.colorPixelFormat = colorPixelFormat
@@ -1259,6 +1262,7 @@ public struct RenderConfiguration {
         self.specularAntialiasing = specularAntialiasing.sanitized()
         self.foregroundLayer = foregroundLayer
         self.atmosphere = atmosphere.sanitized()
+        self.lightVisual = lightVisual.sanitized()
     }
 }
 
@@ -1680,6 +1684,8 @@ public protocol Renderer: AnyObject {
     var foregroundLayer: RendererForegroundLayerSettings { get set }
     /// Planetary atmospheric scattering settings.
     var atmosphere: RendererAtmosphereSettings { get set }
+    /// Light-source visual (disc + glare) for the primary directional light.
+    var lightVisual: RendererLightVisualSettings { get set }
     /// Volumetric media settings.
     var volumetric: RendererVolumetricSettings { get set }
     /// Live raster bloom settings.
@@ -1911,6 +1917,12 @@ public extension Renderer {
     /// Default disabled atmosphere settings for simple/stub renderers.
     var atmosphere: RendererAtmosphereSettings {
         get { RendererAtmosphereSettings() }
+        set {}
+    }
+
+    /// Default disabled light-visual settings for simple/stub renderers.
+    var lightVisual: RendererLightVisualSettings {
+        get { RendererLightVisualSettings() }
         set {}
     }
 

@@ -80,6 +80,11 @@ public final class MetalRenderer: @MainActor Renderer {
     public var atmosphere: RendererAtmosphereSettings {
         didSet { atmosphere = atmosphere.sanitized() }
     }
+    /// Light-source visual (disc + glare) for the primary directional light. Sanitized on assignment;
+    /// default disabled.
+    public var lightVisual: RendererLightVisualSettings {
+        didSet { lightVisual = lightVisual.sanitized() }
+    }
     /// Live raster bloom controls. Sanitized on assignment; defaults preserve the historical bloom.
     public var bloom: RendererBloomSettings {
         didSet { bloom = bloom.sanitized() }
@@ -365,6 +370,7 @@ public final class MetalRenderer: @MainActor Renderer {
         self.fog = configuration.fog.sanitized()
         self.volumetric = configuration.volumetric.sanitized()
         self.atmosphere = configuration.atmosphere.sanitized()
+        self.lightVisual = configuration.lightVisual.sanitized()
         self.bloom = configuration.bloom.sanitized()
         self.colorGrading = configuration.colorGrading.sanitized()
         self.ambientOcclusion = configuration.ambientOcclusion.sanitized()
@@ -981,6 +987,7 @@ public final class MetalRenderer: @MainActor Renderer {
             fog: fog,
             volumetric: volumetric,
             atmosphere: atmosphere,
+            lightVisual: lightVisual,
             bloom: bloom,
             colorGrading: colorGrading,
             ambientOcclusion: ambientOcclusion,
@@ -1433,6 +1440,15 @@ public final class MetalRenderer: @MainActor Renderer {
                 sampleCount: useMSAA ? sampleCount : 1
             )
             frameU = forwardFrameU
+            // Light-source visual: disc + HDR glare for the primary directional light, drawn after
+            // opaque + sky so scene geometry occludes it, before bloom/tone mapping so the glare blooms.
+            forwardPass.drawLightVisualIfNeeded(
+                settings: rasterFrameSnapshot.settings.lightVisual,
+                lights: rasterFrameSnapshot.lights,
+                viewProjection: viewProjectionMatrix,
+                cameraForward: rasterFrameSnapshot.camera.forward,
+                encoder: enc
+            )
             particlePass.encode(
                 batches: rasterFrameSnapshot.particleBatches,
                 frameUniforms: forwardFrameU,
@@ -2395,6 +2411,15 @@ public final class MetalRenderer: @MainActor Renderer {
                 stats: &stats,
                 frameSlot: Self.offscreenFrameSlot,
                 sampleCount: 1
+            )
+            // Light-source visual (offscreen path): same insertion point as the live path so
+            // acceptance is testable offscreen.
+            forwardPass.drawLightVisualIfNeeded(
+                settings: rasterFrameSnapshot.settings.lightVisual,
+                lights: rasterFrameSnapshot.lights,
+                viewProjection: viewProjectionMatrix,
+                cameraForward: rasterFrameSnapshot.camera.forward,
+                encoder: forwardEncoder
             )
             particlePass.encode(
                 batches: rasterFrameSnapshot.particleBatches,

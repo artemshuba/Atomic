@@ -85,6 +85,21 @@ struct GPUDrawUniforms {
     var normalMatrix: simd_float3x3
 }
 
+/// Uniforms for the light-source visual pass (`f_light_visual`). Carries the
+/// inverse view-projection for per-pixel ray reconstruction, the world direction *toward* the light,
+/// and the disc/glare parameters. Angular sizes are cosines so the fragment shader compares against a
+/// dot product directly.
+struct GPULightVisualUniforms {
+    /// Inverse view-projection, matching the sky pass, for reconstructing the world ray per pixel.
+    var inverseViewProj: simd_float4x4
+    /// xyz = normalized world direction toward the light; w = cos(angular radius) (the disc edge).
+    var lightDirectionAndCosRadius: SIMD4<Float>
+    /// xyz = linear HDR disc color; w reserved (kept for 16-byte alignment).
+    var discColorAndCosInner: SIMD4<Float>
+    /// xyz = linear HDR glare color (discColor * glareIntensity); w = glare falloff exponent.
+    var glareColorAndFalloff: SIMD4<Float>
+}
+
 /// Per-mip parameters for the specular prefilter compute kernel (`ibl_prefilter`).
 struct GPUIBLPrefilterParams {
     var roughness: Float

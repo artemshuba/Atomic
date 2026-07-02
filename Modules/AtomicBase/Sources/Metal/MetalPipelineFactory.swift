@@ -127,6 +127,32 @@ enum MetalPipelineFactory {
         return try device.makeRenderPipelineState(descriptor: descriptor)
     }
 
+    /// Light-source visual: a fullscreen-triangle disc + HDR glare drawn into scene color with
+    /// a depth attachment (so a read-only depth test can occlude it behind geometry) and additive HDR
+    /// blending (so the glare accumulates over the scene and bloom feathers it).
+    static func makeLightVisualPipelineState(
+        device: MTLDevice,
+        library: MTLLibrary,
+        colorPixelFormat: MTLPixelFormat,
+        depthPixelFormat: MTLPixelFormat,
+        sampleCount: Int = 1
+    ) throws -> MTLRenderPipelineState {
+        let descriptor = MTLRenderPipelineDescriptor()
+        descriptor.vertexFunction = library.makeFunction(name: "v_light_visual")
+        descriptor.fragmentFunction = library.makeFunction(name: "f_light_visual")
+        descriptor.colorAttachments[0].pixelFormat = colorPixelFormat
+        descriptor.depthAttachmentPixelFormat = depthPixelFormat
+        descriptor.rasterSampleCount = sampleCount
+        descriptor.colorAttachments[0].isBlendingEnabled = true
+        descriptor.colorAttachments[0].rgbBlendOperation = .add
+        descriptor.colorAttachments[0].alphaBlendOperation = .add
+        descriptor.colorAttachments[0].sourceRGBBlendFactor = .one
+        descriptor.colorAttachments[0].sourceAlphaBlendFactor = .one
+        descriptor.colorAttachments[0].destinationRGBBlendFactor = .one
+        descriptor.colorAttachments[0].destinationAlphaBlendFactor = .one
+        return try device.makeRenderPipelineState(descriptor: descriptor)
+    }
+
     nonisolated static func makeShaderMaterialForwardPipelineState(
         device: MTLDevice,
         vertexLibrary: MTLLibrary,
