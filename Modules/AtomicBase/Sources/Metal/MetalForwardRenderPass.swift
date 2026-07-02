@@ -74,6 +74,13 @@ final class MetalForwardRenderPass: @unchecked Sendable {
     private var transparentPipeline: MTLRenderPipelineState?
     private var transparentMultisamplePipeline: MTLRenderPipelineState?
     private var transparentWeightedOITPipeline: MTLRenderPipelineState?
+    /// Stock alpha-blend transparent pipeline built for the reduced-resolution side
+    /// target's pixel format (RGBA16Float HDR), distinct from `transparentPipeline`, which is built
+    /// for the drawable format (BGRA8Unorm_sRGB in the live viewport). Lazily built and cached on
+    /// first reduced pass; rebuilt if the reduced target's format changes. Single sample, no OIT — the
+    /// reduced pass always encodes `usesWeightedOIT: false` at sampleCount 1.
+    private var reducedTargetTransparentPipeline: MTLRenderPipelineState?
+    private var reducedTargetTransparentPipelineColorFormat: MTLPixelFormat = .invalid
     private var viewportGridPlanePipeline: MTLRenderPipelineState?
     private var singleSampleViewportGridPlanePipeline: MTLRenderPipelineState?
     private var skyboxPipeline: MTLRenderPipelineState?
@@ -130,6 +137,56 @@ final class MetalForwardRenderPass: @unchecked Sendable {
 
     func transparentWeightedOITPipelineForRenderPass() -> MTLRenderPipelineState? {
         transparentWeightedOITPipeline
+    }
+
+    /// The stock alpha-blend transparent pipeline for the reduced-resolution side target.
+    ///
+    /// The reduced pass renders into an HDR side target (`RGBA16Float`) whose format differs from the
+    /// drawable format the instance's `transparentPipeline` was built for (`BGRA8Unorm_sRGB` in the
+    /// live viewport), so binding `transparentPipeline` there trips Metal's pipeline/framebuffer
+    /// format validation. When `colorFormat` already matches the configured `colorPixelFormat` (as in
+    /// the offscreen `renderImage` path), the existing `transparentPipeline` is reused unchanged.
+    /// Otherwise a format-matching variant is lazily built and cached, rebuilt only if the target
+    /// format changes. Single sample, no OIT — the reduced pass encodes `usesWeightedOIT: false` at
+    /// sampleCount 1.
+    func reducedTargetTransparentPipeline(colorFormat: MTLPixelFormat) -> MTLRenderPipelineState? {
+        guard colorFormat != colorPixelFormat else { return transparentPipeline }
+        if let cached = reducedTargetTransparentPipeline,
+           reducedTargetTransparentPipelineColorFormat == colorFormat {
+            return cached
+        }
+        guard let library = defaultLibrary else { return nil }
+        guard let pipeline = try? MetalPipelineFactory.makeForwardPipelineState(
+            device: device,
+            library: library,
+            colorPixelFormat: colorFormat,
+            depthPixelFormat: depthPixelFormat,
+            isBlendingEnabled: true
+        ) else {
+            return nil
+        }
+        reducedTargetTransparentPipeline = pipeline
+        reducedTargetTransparentPipelineColorFormat = colorFormat
+        return pipeline
+    }
+
+    /// Test seam: the registered-material alpha-blend pipeline the reduced pass would bind for
+    /// `shaderID` against a target of `colorFormat`. Mirrors the lookup in `applyShaderMaterialPipeline`
+    /// (`.alphaBlend`, sampleCount 1) so a test can assert the registry builds a variant matching the
+    /// reduced target's format instead of the configured drawable format. Not used on the render path.
+    func reducedTargetShaderMaterialPipelineForTesting(
+        shaderID: String,
+        colorFormat: MTLPixelFormat
+    ) -> MTLRenderPipelineState? {
+        shaderMaterialRegistry.pipeline(
+            for: shaderID,
+            device: device,
+            defaultLibrary: defaultLibrary,
+            colorPixelFormat: colorFormat,
+            depthPixelFormat: depthPixelFormat,
+            sampleCount: 1,
+            isBlendingEnabled: true
+        )
     }
 
     func registerShaderMaterial(_ definition: MetalShaderMaterialDefinition, defaultLibrary: MTLLibrary?) throws {
@@ -519,9 +576,29 @@ final class MetalForwardRenderPass: @unchecked Sendable {
         precomputedTileBindings: ForwardLightTileBindings? = nil,
         hiZCulledObjectIDs: Set<UInt64>? = nil,
         sampleCount: Int = 1,
-        usesWeightedOIT: Bool = false
+        usesWeightedOIT: Bool = false,
+        targetColorFormat: MTLPixelFormat? = nil
     ) {
-        encoder.setRenderPipelineState(pipeline)
+        // In the reduced-resolution pass the color attachment is the HDR side target, whose
+        // pixel format differs from the drawable-format `pipeline`/`transparentPipeline` the caller
+        // passes. Resolve format-matching variants once so every `setRenderPipelineState` below binds
+        // a pipeline whose color format matches the framebuffer (Metal validates this at bind time).
+        // For every other layer mode (and when `targetColorFormat` is nil or already matches) these
+        // resolve to the passed-in pipelines unchanged.
+        let reducedColorFormat = targetColorFormat ?? colorPixelFormat
+        let effectiveTransparentPipeline: MTLRenderPipelineState?
+        if layerMode == .reducedResolutionOnly, let targetColorFormat {
+            effectiveTransparentPipeline = reducedTargetTransparentPipeline(colorFormat: targetColorFormat)
+        } else {
+            effectiveTransparentPipeline = transparentPipeline
+        }
+        // The reduced pass only draws the transparent reduced layer, so its base bind uses the
+        // reduced-target transparent variant; all other modes keep the passed-in opaque `pipeline`.
+        let effectivePipeline = layerMode == .reducedResolutionOnly
+            ? (effectiveTransparentPipeline ?? pipeline)
+            : pipeline
+
+        encoder.setRenderPipelineState(effectivePipeline)
         encoder.setFrontFacing(.counterClockwise)
         encoder.setCullMode(.back)
 
@@ -632,7 +709,7 @@ final class MetalForwardRenderPass: @unchecked Sendable {
         }
 
         if !mainItems.isEmpty {
-            encoder.setRenderPipelineState(pipeline)
+            encoder.setRenderPipelineState(effectivePipeline)
             encoder.setTriangleFillMode(options.isWireframeModeEnabled ? .lines : .fill)
             encoder.setVertexBytes(&frameUniforms, length: MemoryLayout<GPUFrameUniforms>.stride, index: 1)
             encoder.setFragmentBytes(&frameUniforms, length: MemoryLayout<GPUFrameUniforms>.stride, index: 1)
@@ -670,11 +747,19 @@ final class MetalForwardRenderPass: @unchecked Sendable {
 
             // The reduced-resolution pass draws only the flagged shells (simple alpha blend) into the
             // reduced side target; the renderer composites the result back into scene color afterwards.
+            //
+            // That side target is HDR (RGBA16Float), a different format than the instance's
+            // `transparentPipeline`/registered-material pipelines (drawable format in the live
+            // viewport). Bind the reduced-target stock pipeline (resolved up front as
+            // `effectiveTransparentPipeline`) and build/look up registered-material pipelines against
+            // the target's format (`reducedColorFormat`), so Metal's pipeline/framebuffer format
+            // validation holds. Both fall back to the configured format when the caller supplies no
+            // target format (or it already matches).
             if drawsReducedLayer,
                !reducedResolutionMainItemSnapshots.isEmpty,
-               let transparentPipeline,
+               let effectiveTransparentPipeline,
                let depthReadOnlyState {
-                encoder.setRenderPipelineState(transparentPipeline)
+                encoder.setRenderPipelineState(effectiveTransparentPipeline)
                 encoder.setVertexBytes(&frameUniforms, length: MemoryLayout<GPUFrameUniforms>.stride, index: 1)
                 encoder.setFragmentBytes(&frameUniforms, length: MemoryLayout<GPUFrameUniforms>.stride, index: 1)
                 encoder.setDepthStencilState(depthReadOnlyState)
@@ -682,9 +767,10 @@ final class MetalForwardRenderPass: @unchecked Sendable {
                     reducedResolutionMainItemSnapshots,
                     encoder: encoder,
                     stats: &stats,
-                    basePipeline: transparentPipeline,
+                    basePipeline: effectiveTransparentPipeline,
                     shaderPipelineMode: .alphaBlend,
-                    sampleCount: 1
+                    sampleCount: 1,
+                    shaderColorFormat: reducedColorFormat
                 )
             }
         }
@@ -774,7 +860,8 @@ final class MetalForwardRenderPass: @unchecked Sendable {
                                          stats: inout RendererStats,
                                          basePipeline: MTLRenderPipelineState? = nil,
                                          shaderPipelineMode: ShaderPipelineMode = .opaque,
-                                         sampleCount: Int = 1) {
+                                         sampleCount: Int = 1,
+                                         shaderColorFormat: MTLPixelFormat? = nil) {
         for item in items {
             drawMesh(
                 item: item,
@@ -782,7 +869,8 @@ final class MetalForwardRenderPass: @unchecked Sendable {
                 stats: &stats,
                 basePipeline: basePipeline,
                 shaderPipelineMode: shaderPipelineMode,
-                sampleCount: sampleCount
+                sampleCount: sampleCount,
+                shaderColorFormat: shaderColorFormat
             )
         }
     }
@@ -792,7 +880,8 @@ final class MetalForwardRenderPass: @unchecked Sendable {
                                          stats: inout RendererStats,
                                          basePipeline: MTLRenderPipelineState? = nil,
                                          shaderPipelineMode: ShaderPipelineMode = .opaque,
-                                         sampleCount: Int = 1) {
+                                         sampleCount: Int = 1,
+                                         shaderColorFormat: MTLPixelFormat? = nil) {
         for item in items {
             drawMesh(
                 item: item,
@@ -800,7 +889,8 @@ final class MetalForwardRenderPass: @unchecked Sendable {
                 stats: &stats,
                 basePipeline: basePipeline,
                 shaderPipelineMode: shaderPipelineMode,
-                sampleCount: sampleCount
+                sampleCount: sampleCount,
+                shaderColorFormat: shaderColorFormat
             )
         }
     }
@@ -1013,7 +1103,8 @@ final class MetalForwardRenderPass: @unchecked Sendable {
         stats: inout RendererStats,
         basePipeline: MTLRenderPipelineState? = nil,
         shaderPipelineMode: ShaderPipelineMode = .opaque,
-        sampleCount: Int = 1
+        sampleCount: Int = 1,
+        shaderColorFormat: MTLPixelFormat? = nil
     ) {
         guard item.vertexCount > 0 else { return }
 
@@ -1025,6 +1116,7 @@ final class MetalForwardRenderPass: @unchecked Sendable {
             material: item.material,
             mode: shaderPipelineMode,
             sampleCount: sampleCount,
+            colorFormat: shaderColorFormat ?? colorPixelFormat,
             encoder: encoder
         )
         materialBinder.bind(item.material, encoder: encoder, stats: &stats)
@@ -1058,6 +1150,7 @@ final class MetalForwardRenderPass: @unchecked Sendable {
         material: RasterMaterialSnapshot,
         mode: ShaderPipelineMode,
         sampleCount: Int,
+        colorFormat: MTLPixelFormat,
         encoder: MTLRenderCommandEncoder
     ) {
         guard case .shader(let shaderMaterial) = material else { return }
@@ -1065,6 +1158,7 @@ final class MetalForwardRenderPass: @unchecked Sendable {
             shaderID: shaderMaterial.shaderID,
             mode: mode,
             sampleCount: sampleCount,
+            colorFormat: colorFormat,
             encoder: encoder
         )
     }
@@ -1073,6 +1167,7 @@ final class MetalForwardRenderPass: @unchecked Sendable {
         shaderID: String,
         mode: ShaderPipelineMode,
         sampleCount: Int,
+        colorFormat: MTLPixelFormat,
         encoder: MTLRenderCommandEncoder
     ) {
         switch mode {
@@ -1095,7 +1190,7 @@ final class MetalForwardRenderPass: @unchecked Sendable {
                 for: shaderID,
                 device: device,
                 defaultLibrary: defaultLibrary,
-                colorPixelFormat: colorPixelFormat,
+                colorPixelFormat: colorFormat,
                 depthPixelFormat: depthPixelFormat,
                 sampleCount: max(1, sampleCount),
                 isBlendingEnabled: mode.isBlendingEnabled

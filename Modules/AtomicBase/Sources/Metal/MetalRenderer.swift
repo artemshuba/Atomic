@@ -1601,6 +1601,11 @@ public final class MetalRenderer: @MainActor Renderer {
                     return
                 }
                 var reducedFrameU = frameU!
+                // The reduced side target is HDR (RGBA16Float), a different pixel format than
+                // the drawable `transparentPipeline` was built for. Hand the target's actual format to
+                // the forward pass so it binds format-matching stock and registered-material pipelines
+                // (avoids a Metal pipeline/framebuffer format mismatch). Derived from the texture, not
+                // hardcoded, so the target format is the single source of truth.
                 forwardPass.encodeForwardPass(
                     snapshot: rasterFrameSnapshot,
                     frameUniforms: &reducedFrameU,
@@ -1619,7 +1624,8 @@ public final class MetalRenderer: @MainActor Renderer {
                     refractionTexture: nil,
                     precomputedTileBindings: reducedLightTiles,
                     sampleCount: 1,
-                    usesWeightedOIT: false
+                    usesWeightedOIT: false,
+                    targetColorFormat: graphReducedColor.pixelFormat
                 )
                 reducedEncoder.endEncoding()
             }

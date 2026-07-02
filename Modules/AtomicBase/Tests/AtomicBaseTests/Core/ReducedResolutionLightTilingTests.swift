@@ -308,6 +308,238 @@ final class ReducedResolutionLightTilingTests: XCTestCase {
                        "the reduced node must not reuse the full-resolution tile bindings: reduced-space fragment coordinates index the wrong full-resolution tiles")
     }
 
+    // MARK: - Reduced-target pipeline pixel format (live-path drawable vs. HDR reduced target)
+
+    /// In the live viewport the forward pass is configured for the drawable format
+    /// (`BGRA8Unorm_sRGB`), but the reduced pass renders into an HDR side target
+    /// (`RGBA16Float`). The pass previously bound the drawable-format `transparentPipeline` — and
+    /// looked up registered-material pipelines against the drawable format — into the HDR target,
+    /// which trips Metal's pipeline/framebuffer format validation at `setRenderPipelineState`.
+    ///
+    /// The fix builds/caches format-matching stock and registered-material pipeline variants keyed by
+    /// the reduced target's format. This exercises the pipeline-selection seam directly (the live
+    /// render-graph path is not reachable headlessly) and encodes the reduced pass into an RGBA16Float
+    /// target with a registered reduced-resolution shader material to confirm it completes without a
+    /// format mismatch.
+    func testReducedResolutionSelectsPipelinesMatchingHDRTargetFormatOnLivePath() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal device unavailable") }
+        let queue = try XCTUnwrap(device.makeCommandQueue())
+        let resourceCache = MetalResourceCache(device: device)
+        let pass = MetalForwardRenderPass(
+            device: device,
+            materialBinder: MetalMaterialBinder(resourceCache: resourceCache),
+            resourceCache: resourceCache,
+            frameSlotCount: 3
+        )
+        // Configure the pass for the live viewport's drawable format (the default is already
+        // BGRA8Unorm_sRGB) — the reduced target below is RGBA16Float, so the formats intentionally
+        // differ, unlike the other tests here that reuse the configured format for the target.
+        let drawableFormat: MTLPixelFormat = .bgra8Unorm_srgb
+        let reducedFormat: MTLPixelFormat = .rgba16Float
+        try pass.configureCore(
+            library: makeAtomicBaseLibrary(device: device),
+            configuration: RenderConfiguration(colorPixelFormat: drawableFormat)
+        )
+
+        let shaderID = "atomic.test.reduced.shell"
+        try pass.registerShaderMaterial(
+            MetalShaderMaterialDefinition(
+                shaderID: shaderID,
+                fragmentFunctionName: "f_reduced_shell",
+                library: try makeShellLibrary(device)
+            ),
+            defaultLibrary: nil
+        )
+
+        // Stock transparent pipeline: the reduced-target variant must be a distinct pipeline from the
+        // drawable-format `transparentPipeline`, while a request for the configured format reuses it.
+        let drawableTransparent = try XCTUnwrap(pass.transparentPipelineForRenderPass(useMSAA: false))
+        let reducedTransparent = try XCTUnwrap(pass.reducedTargetTransparentPipeline(colorFormat: reducedFormat))
+        XCTAssertFalse(reducedTransparent === drawableTransparent,
+                       "the reduced HDR target needs its own stock transparent pipeline, not the drawable-format one")
+        XCTAssertTrue(pass.reducedTargetTransparentPipeline(colorFormat: drawableFormat) === drawableTransparent,
+                      "a reduced request for the configured format must reuse the existing transparent pipeline")
+        XCTAssertTrue(pass.reducedTargetTransparentPipeline(colorFormat: reducedFormat) === reducedTransparent,
+                      "the reduced-target transparent pipeline must be cached across calls")
+
+        // Registered-material pipeline: the reduced pass looks it up against the target format, so the
+        // reduced-format variant must differ from the drawable-format one (the registry keys its cache
+        // by color format — building a variant for RGBA16Float succeeds only because the fix threads
+        // the target format through).
+        let drawableMaterial = try XCTUnwrap(pass.reducedTargetShaderMaterialPipelineForTesting(
+            shaderID: shaderID, colorFormat: drawableFormat))
+        let reducedMaterial = try XCTUnwrap(pass.reducedTargetShaderMaterialPipelineForTesting(
+            shaderID: shaderID, colorFormat: reducedFormat))
+        XCTAssertFalse(reducedMaterial === drawableMaterial,
+                       "the reduced HDR target needs a registered-material pipeline built for its format")
+
+        // End-to-end: encode the reduced pass into an RGBA16Float target while the pass is configured
+        // for BGRA8Unorm_sRGB. Before the fix this aborts at `setRenderPipelineState` (pipeline
+        // BGRA8Unorm_sRGB vs framebuffer RGBA16Float); after it, the command buffer completes cleanly.
+        let scene = Scene(environment: SceneEnvironment(background: .color(.zero), ambientLight: .none))
+        let cameraNode = scene.addCamera(position: Vector3(0, 0, 4), lookAt: .zero, fov: 60)
+        let camera = try XCTUnwrap(cameraNode.getComponent(CameraComponent.self))
+        camera.setAspect(width: 64, height: 64)
+        let material = ShaderMaterial(
+            shaderID: shaderID,
+            parameters: ShaderMaterialParameters([SIMD4<Float>(0, 1, 0, 0.9)]),
+            fallbackSurface: SurfaceProperties(baseColor: Vector3(0, 1, 0), transmission: 0.5),
+            rasterBlendMode: .alphaBlend,
+            reducedResolution: RendererReducedResolutionSettings(scale: 0.5, upsample: .bilinear)
+        )
+        scene.addMesh(name: "Shell", mesh: Primitives.sphere(radius: 1.4), material: material)
+        let snapshot = RenderFrameSnapshot.make(scene: scene, camera: camera)
+
+        let error = try encodeReducedResolutionPass(
+            device: device,
+            queue: queue,
+            pass: pass,
+            snapshot: snapshot,
+            viewProjection: (camera.projectionMatrix * camera.viewMatrix).metalSIMD,
+            cameraPosition: Vector3(0, 0, 4),
+            reducedTargetFormat: reducedFormat
+        )
+        XCTAssertNil(error, "the reduced pass must encode into the HDR target without a pipeline-format mismatch")
+
+        withExtendedLifetime(pass) {}
+    }
+
+    /// Encodes `layerMode: .reducedResolutionOnly` into a `reducedTargetFormat` target the way the
+    /// renderer's `reducedResolutionTransparent` node does, passing the target's pixel format through
+    /// `targetColorFormat`. Returns the committed command buffer's error (nil on success).
+    private func encodeReducedResolutionPass(
+        device: MTLDevice,
+        queue: MTLCommandQueue,
+        pass: MetalForwardRenderPass,
+        snapshot: RenderFrameSnapshot,
+        viewProjection: simd_float4x4,
+        cameraPosition: Vector3,
+        reducedTargetFormat: MTLPixelFormat
+    ) throws -> Error? {
+        let transparentPipeline = try XCTUnwrap(pass.transparentPipelineForRenderPass(useMSAA: false))
+        let environment = MetalForwardRenderPass.EnvironmentBindings(
+            equirectTexture: nil,
+            environmentCubeTexture: nil,
+            environmentIsCube: false,
+            intensity: 1,
+            irradianceTexture: nil,
+            prefilteredTexture: nil,
+            brdfLUTTexture: nil,
+            hasDiffuseIBL: false,
+            hasSpecularIBL: false,
+            maxSpecularMip: 0,
+            atmosphereTransmittanceLUT: nil
+        )
+        let shadows = MetalForwardRenderPass.ShadowBindings(
+            directionalDepthTexture: nil,
+            pointShadowCubeArray: nil,
+            pointShadowSlices: [],
+            spotShadowDepthArray: nil,
+            spotShadowSlices: [],
+            spotShadowViewProjections: [],
+            spotShadowTexelSize: 0,
+            spotShadowNormalOffset: 0
+        )
+        let options = MetalForwardRenderPass.RenderOptions(
+            debugViewMode: .shaded,
+            exposure: 0,
+            toneMappingMode: .none,
+            fog: RendererFogSettings(),
+            volumetric: RendererVolumetricSettings(),
+            specularAntialiasing: RendererSpecularAntialiasingSettings(),
+            atmosphere: RendererAtmosphereSettings(),
+            foregroundLayer: RendererForegroundLayerSettings(),
+            shadowSettings: RendererShadowSettings(),
+            viewportGrid: nil,
+            isWireframeModeEnabled: false
+        )
+        var frameUniforms = pass.makeFrameUniforms(
+            snapshot: snapshot,
+            viewProjection: viewProjection,
+            cameraPosition: cameraPosition,
+            time: 0,
+            shadowFrame: .disabled,
+            environment: environment,
+            shadows: shadows,
+            options: options
+        )
+
+        let colorDescriptor = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: reducedTargetFormat,
+            width: Int(reducedViewport.width),
+            height: Int(reducedViewport.height),
+            mipmapped: false
+        )
+        colorDescriptor.usage = [.renderTarget]
+        colorDescriptor.storageMode = .private
+        let depthDescriptor = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: .depth32Float,
+            width: Int(reducedViewport.width),
+            height: Int(reducedViewport.height),
+            mipmapped: false
+        )
+        depthDescriptor.usage = [.renderTarget]
+        depthDescriptor.storageMode = .private
+        let colorTexture = try XCTUnwrap(device.makeTexture(descriptor: colorDescriptor))
+        let depthTexture = try XCTUnwrap(device.makeTexture(descriptor: depthDescriptor))
+
+        let rpd = MTLRenderPassDescriptor()
+        rpd.colorAttachments[0].texture = colorTexture
+        rpd.colorAttachments[0].loadAction = .clear
+        rpd.colorAttachments[0].storeAction = .store
+        rpd.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 0)
+        rpd.depthAttachment.texture = depthTexture
+        rpd.depthAttachment.loadAction = .clear
+        rpd.depthAttachment.storeAction = .dontCare
+        rpd.depthAttachment.clearDepth = 1.0
+
+        let commandBuffer = try XCTUnwrap(queue.makeCommandBuffer())
+        let encoder = try XCTUnwrap(commandBuffer.makeRenderCommandEncoder(descriptor: rpd))
+        var stats = RendererStats()
+        pass.encodeForwardPass(
+            snapshot: snapshot,
+            frameUniforms: &frameUniforms,
+            pipeline: transparentPipeline,
+            transparentPipeline: transparentPipeline,
+            viewportSize: reducedViewport,
+            drawsViewportGrid: false,
+            separateReducedResolution: true,
+            environment: environment,
+            shadows: shadows,
+            options: options,
+            encoder: encoder,
+            stats: &stats,
+            frameSlot: 0,
+            layerMode: .reducedResolutionOnly,
+            precomputedTileBindings: nil,
+            sampleCount: 1,
+            usesWeightedOIT: false,
+            targetColorFormat: reducedTargetFormat
+        )
+        encoder.endEncoding()
+        commandBuffer.commit()
+        commandBuffer.waitUntilCompleted()
+        return commandBuffer.error
+    }
+
+    /// A minimal transparent shader-material fragment (`f_reduced_shell`) built against Atomic's
+    /// shader-material ABI header, matching `ReducedResolutionRenderTests`.
+    private func makeShellLibrary(_ device: MTLDevice) throws -> MTLLibrary {
+        let headerURL = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .appendingPathComponent("../../../Sources/Metal/AtomicShaderMaterial.h")
+            .standardizedFileURL
+        let header = try String(contentsOf: headerURL, encoding: .utf8)
+        let source = header + """
+
+        fragment float4 f_reduced_shell(ShaderMaterialVertex in [[stage_in]],
+                                        constant ShaderMaterialParameters& params [[buffer(5)]]) {
+            return params.vector0;
+        }
+        """
+        return try device.makeLibrary(source: source, options: nil)
+    }
+
     private func makeAtomicBaseLibrary(device: MTLDevice) throws -> MTLLibrary {
         let testBundle = Bundle(for: ReducedResolutionLightTilingTests.self)
         for bundle in [testBundle, Bundle.main] {
