@@ -68,6 +68,10 @@ final class NodeTransformTests: XCTestCase {
         let child = Node(name: "Child")
         parent.addChild(child)
 
+        // Clean the subtree first: version propagation is only guaranteed for clean descendants
+        // (an already-dirty subtree is intentionally not re-walked on repeated parent writes).
+        _ = child.worldMatrix
+
         let initialParentVersion = parent.worldTransformVersion
         let initialChildVersion = child.worldTransformVersion
 
@@ -75,6 +79,54 @@ final class NodeTransformTests: XCTestCase {
 
         XCTAssertGreaterThan(parent.worldTransformVersion, initialParentVersion)
         XCTAssertGreaterThan(child.worldTransformVersion, initialChildVersion)
+    }
+
+    @MainActor
+    func testRepeatedParentWritesSkipDirtySubtreeButStayCorrect() {
+        let parent = Node(name: "Parent")
+        let child = Node(name: "Child")
+        parent.addChild(child)
+        _ = child.worldMatrix
+
+        // First write dirties the subtree and bumps the child.
+        parent.position = Vector3(1, 0, 0)
+        let childVersionAfterFirstWrite = child.worldTransformVersion
+
+        // Further writes while the subtree is still dirty must not re-walk it: the child's
+        // version stays put until someone reads a matrix again.
+        parent.position = Vector3(2, 0, 0)
+        parent.rotation = Vector3(0, .pi / 2, 0)
+        XCTAssertEqual(child.worldTransformVersion, childVersionAfterFirstWrite)
+
+        // Correctness: reading the child's world position reflects the *latest* parent state.
+        XCTAssertEqual(child.worldPosition.x, 2, accuracy: 0.001)
+
+        // After the read cleaned the chain, the next write propagates (and bumps) again.
+        let cleanChildVersion = child.worldTransformVersion
+        parent.position = Vector3(3, 0, 0)
+        XCTAssertGreaterThan(child.worldTransformVersion, cleanChildVersion)
+        XCTAssertEqual(child.worldPosition.x, 3, accuracy: 0.001)
+    }
+
+    @MainActor
+    func testWorldBoundsStayFreshAcrossCoalescedDirtyWrites() {
+        let parent = Node(name: "Parent")
+        let child = Node(name: "Child")
+        parent.addChild(child)
+        let meshComponent = MeshComponent(mesh: Primitives.cube(size: 1))
+        child.addComponent(meshComponent)
+
+        // Establish a cached bounds entry on a clean subtree.
+        parent.position = Vector3(1, 0, 0)
+        let firstBounds = meshComponent.worldBounds
+        XCTAssertEqual(firstBounds?.center.x ?? -1, 1, accuracy: 0.001)
+
+        // Two writes in a row: only the first re-walks the subtree, but cached bounds must
+        // still refresh to the latest transform on the next read.
+        parent.position = Vector3(4, 0, 0)
+        parent.position = Vector3(5, 0, 0)
+        let secondBounds = meshComponent.worldBounds
+        XCTAssertEqual(secondBounds?.center.x ?? -1, 5, accuracy: 0.001)
     }
 
     @MainActor

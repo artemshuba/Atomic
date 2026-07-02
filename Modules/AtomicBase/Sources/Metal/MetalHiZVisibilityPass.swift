@@ -71,7 +71,9 @@ final class MetalHiZVisibilityPass: @unchecked Sendable {
 
     @MainActor
     static func objectID(for node: Node) -> UInt64 {
-        UInt64(UInt(bitPattern: Unmanaged.passUnretained(node).toOpaque()))
+        // Never-reused serial (not the node's address): occlusion verdicts carry across frames
+        // keyed by this ID, and a reused address would hand a new node a stale verdict.
+        node.visibilityID
     }
 
     static func objectID(for item: RasterRenderItemSnapshot) -> UInt64 {

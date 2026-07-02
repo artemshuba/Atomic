@@ -7,6 +7,33 @@
 
 import Foundation
 
+/// Per-scene monotonic revision counters used by cached render structures (spatial index, Hi-Z
+/// reset gates) to detect scene changes in O(1) — without coupling unrelated scenes the way the
+/// legacy process-global `Node.contentRevision`/`Node.renderTransformRevision` statics do.
+///
+/// Nodes reach the clock through a weak back-pointer assigned when their subtree is attached
+/// under the scene's ``Scene/root``.
+@MainActor
+public final class SceneRevisionClock {
+    /// Bumped when scene *content* changes in a way a render index must react to — structure
+    /// (add/remove/reparent), component attach/detach, component render policy, and visibility —
+    /// but NOT node/camera transforms (those are tracked per node via `Node.worldTransformVersion`).
+    public private(set) var contentRevision: UInt64 = 0
+
+    /// Bumped when a *renderable* node (one carrying a mesh/light component) changes its world
+    /// transform. Camera-only movement does not bump it, so a cached spatial index survives
+    /// free-look navigation.
+    public private(set) var renderTransformRevision: UInt64 = 0
+
+    func bumpContentRevision() {
+        contentRevision &+= 1
+    }
+
+    func bumpRenderTransformRevision() {
+        renderTransformRevision &+= 1
+    }
+}
+
 /// A renderable scene: a transform hierarchy of ``Node``s rooted at ``root``, the camera to
 /// render through, and the surrounding ``SceneEnvironment`` (background and lighting).
 ///
@@ -14,8 +41,19 @@ import Foundation
 /// `addLight`) or load them from disk via `SceneRuntime.loadScene(at:)`.
 @MainActor
 public class Scene {
+    /// Monotonic change counters for this scene only. Cached render structures key on these
+    /// instead of the legacy process-global `Node` statics, so edits in one scene never
+    /// invalidate another scene's caches (multi-document editor, inspector previews).
+    public let revisions = SceneRevisionClock()
+
     /// The root of the node hierarchy. Everything rendered descends from here.
-    public var root: Node
+    public var root: Node {
+        didSet {
+            guard root !== oldValue else { return }
+            root.propagateRevisionClock(revisions)
+            revisions.bumpContentRevision()
+        }
+    }
     /// The node whose ``CameraComponent`` the loop renders through when no override is set.
     public var activeCamera: Node?
     /// Background and image-based/ambient lighting configuration for the scene.
@@ -28,7 +66,10 @@ public class Scene {
     /// earlier phase produced without the producer and consumer referencing each other.
     public private(set) var contactEvents: [ContactEvent] = []
 
-    private var simulationTime: Float = 0
+    // Accumulated in `Double`: `Float` accumulation visibly jitters after hours of fixed steps
+    // and stops advancing entirely once the value's ULP exceeds the step. Converted to `Float`
+    // only at the `SceneUpdateContext` boundary.
+    private var simulationTime: Double = 0
     private var simulationFrameIndex: UInt64 = 0
 
     /// Creates a scene with an empty root and the given environment.
@@ -42,6 +83,7 @@ public class Scene {
     ) {
         self.root = root
         self.environment = environment
+        root.propagateRevisionClock(revisions)
     }
 
     /// Adds a scene-wide fixed-step system if it is not already registered.
@@ -80,7 +122,7 @@ public class Scene {
         contactEvents.removeAll(keepingCapacity: true)
         let context = SceneUpdateContext(
             deltaTime: deltaTime,
-            simulationTime: simulationTime,
+            simulationTime: Float(simulationTime),
             frameIndex: simulationFrameIndex
         )
         for phase in SceneSystemPhase.allCases {
@@ -88,7 +130,7 @@ public class Scene {
                 system.update(scene: self, context: context)
             }
         }
-        simulationTime += deltaTime
+        simulationTime += Double(deltaTime)
         simulationFrameIndex &+= 1
 
         root.update(deltaTime: deltaTime)

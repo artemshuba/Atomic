@@ -546,9 +546,20 @@ final class RendererStatsTests: XCTestCase {
         let pyramidBlock = source[pyramidStart.lowerBound..<transparentStart.lowerBound]
         XCTAssertTrue(pyramidBlock.contains("hiZPyramidPass.build(source: hizDepth, commandBuffer: cmd)"))
         XCTAssertTrue(pyramidBlock.contains("if runsHiZVisibility {"))
-        XCTAssertTrue(pyramidBlock.contains("MetalHiZVisibilityPass.fillCandidates("))
-        XCTAssertTrue(pyramidBlock.contains("into: &hiZVisibilityCandidates"))
-        XCTAssertTrue(pyramidBlock.contains("hiZVisibilityPass.classify("))
+        // Classification lives in the coordinator now; the renderer must invoke it only inside
+        // the `runsHiZVisibility` branch, and the coordinator must own fill + classify.
+        XCTAssertTrue(pyramidBlock.contains("hiZCullingCoordinator.classifyAndRecord("))
+        XCTAssertFalse(pyramidBlock.contains("MetalHiZVisibilityPass.fillCandidates("))
+
+        let coordinatorURL = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent("Sources/Metal/MetalHiZCullingCoordinator.swift")
+        let coordinator = try String(contentsOf: coordinatorURL, encoding: .utf8)
+        XCTAssertTrue(coordinator.contains("MetalHiZVisibilityPass.fillCandidates("))
+        XCTAssertTrue(coordinator.contains("visibilityPass.classify("))
     }
 
     func testHiZCullingSignatureIsGatedByStage2EnableSourceGuard() throws {
@@ -560,25 +571,27 @@ final class RendererStatsTests: XCTestCase {
             .appendingPathComponent("Sources/Metal/MetalRenderer.swift")
         let source = try String(contentsOf: sourceURL, encoding: .utf8)
 
-        guard let drawableStart = source.range(of: "let drawableSize = view?.drawableSize ?? .zero"),
-              let gateStart = source.range(
-                of: "if usesHiZCullingThisFrame {",
-                range: drawableStart.upperBound..<source.endIndex
-              ),
-              let resetStart = source.range(
-                of: "if hiZCandidateCountsBySlot.indices.contains(frameSlot)",
-                range: gateStart.upperBound..<source.endIndex
-              ) else {
-            XCTFail("MetalRenderer Hi-Z culling signature block must stay visible to the source guard")
+        // The renderer itself must not build signatures inline anymore; the coordinator gates
+        // signature construction (a full-item hash) behind the culling enable flag.
+        XCTAssertFalse(source.contains("MetalHiZVisibilityCullingGate.makeSignature("))
+        XCTAssertTrue(source.contains("hiZCullingCoordinator.makeFrameDecision("))
+        XCTAssertTrue(source.contains("isEnabled: usesHiZCullingThisFrame"))
+
+        let coordinatorURL = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent("Sources/Metal/MetalHiZCullingCoordinator.swift")
+        let coordinator = try String(contentsOf: coordinatorURL, encoding: .utf8)
+        guard let enabledGuard = coordinator.range(of: "guard isEnabled else {"),
+              let signatureCall = coordinator.range(of: "MetalHiZVisibilityCullingGate.makeSignature(") else {
+            XCTFail("Coordinator must gate signature construction behind the enable flag")
             return
         }
-
-        let beforeGate = source[drawableStart.lowerBound..<gateStart.lowerBound]
-        let gatedSource = source[gateStart.lowerBound..<resetStart.lowerBound]
-        XCTAssertFalse(beforeGate.contains("MetalHiZVisibilityCullingGate.makeSignature("))
-        XCTAssertTrue(gatedSource.contains("MetalHiZVisibilityCullingGate.makeSignature("))
-        XCTAssertTrue(gatedSource.contains("hiZVisibilityPass.fillOccludedObjectIDs("))
-        XCTAssertTrue(gatedSource.contains("into: &hiZCulledObjectIDScratch"))
+        XCTAssertTrue(enabledGuard.lowerBound < signatureCall.lowerBound,
+                      "signature must be built only after the isEnabled guard")
+        XCTAssertTrue(coordinator.contains("visibilityPass.fillOccludedObjectIDs("))
     }
 
     func testLiveShadowStageConsumesPreparedFrameSnapshotSourceGuard() throws {
@@ -667,7 +680,7 @@ final class RendererStatsTests: XCTestCase {
             .appendingPathComponent("Sources/Metal/MetalRenderer.swift")
         let source = try String(contentsOf: sourceURL, encoding: .utf8)
 
-        XCTAssertTrue(source.contains("target: forwardRenderTargetSnapshot(drawableSize: drawableSize),\n            time: time"))
+        XCTAssertTrue(source.contains("target: forwardRenderTargetSnapshot(drawableSize: drawableSize),\n            time: Float(time)"))
         XCTAssertTrue(source.contains("time: rasterFrameSnapshot.time"))
     }
 

@@ -1258,13 +1258,22 @@ public extension ColorEncoding {
     }
 }
 
-/// The outcome of the most recent render tick: rendered, idle, or skipped (with the reason).
+/// The outcome of the most recent render tick: rendered, idle, skipped (with the reason), or
+/// failed mid-frame (with the failing stage).
 public enum RendererFrameStatus: Equatable, Sendable {
     case idle
     case rendered
     case skippedNoActiveCamera
+    /// The view had no drawable or render pass descriptor available this tick.
     case skippedDrawableUnavailable
     case skippedRendererNotReady
+    /// The frame's render graph failed to compile (declared pass reads/writes are inconsistent).
+    case failedRenderGraphCompile
+    /// The transient texture pool could not allocate the frame's intermediate render targets.
+    case failedTransientAllocation
+    /// A render pass failed while encoding: a required pipeline, intermediate texture, or command
+    /// encoder was unavailable mid-frame.
+    case failedRenderEncoding
 }
 
 /// Per-frame transient GPU/CPU-backed renderer memory that is not part of the stable mesh or texture caches.

@@ -77,16 +77,16 @@ public class MeshComponent: Component {
             cachedWorldBoundsNode = nil
             cachedWorldBoundsMeshID = nil
             cachedWorldBoundsTransformVersion = nil
-            Node.bumpContentRevision()
+            Node.bumpContentRevision(for: node)
         }
     }
     /// Surface material; `nil` falls back to the renderer's default material.
     public var material: Material? {
-        didSet { Node.bumpContentRevision() }
+        didSet { Node.bumpContentRevision(for: node) }
     }
     /// Whether viewport picking can select this mesh.
     public var isSelectable: Bool {
-        didSet { Node.bumpContentRevision() }
+        didSet { Node.bumpContentRevision(for: node) }
     }
     /// Draw-order bucket (see ``MeshRenderLayer``).
     public var renderLayer: MeshRenderLayer {
@@ -96,7 +96,7 @@ public class MeshComponent: Component {
                 castsShadows = false
                 contributesToPathTracing = false
             }
-            Node.bumpContentRevision()
+            Node.bumpContentRevision(for: node)
         }
     }
     /// Whether this mesh casts shadows. Receivers that never cast — large ground planes, floor
@@ -105,7 +105,7 @@ public class MeshComponent: Component {
     /// shadow fit tight to the real occluders, so a given bias stays small in world space instead
     /// of being stretched into peter-panning by a huge ground plane.
     public var castsShadows: Bool {
-        didSet { Node.bumpContentRevision() }
+        didSet { Node.bumpContentRevision(for: node) }
     }
     /// Whether this mesh contributes to non-raster scene geometry (path tracing / RT acceleration).
     ///
@@ -113,7 +113,7 @@ public class MeshComponent: Component {
     /// or enter world acceleration structures. Set this to `true` only for foreground geometry that
     /// should physically exist in ray-traced world queries.
     public var contributesToPathTracing: Bool {
-        didSet { Node.bumpContentRevision() }
+        didSet { Node.bumpContentRevision(for: node) }
     }
 
     /// Optional distance-based levels of detail, coarser than ``mesh``. When non-empty, the renderer
@@ -122,7 +122,7 @@ public class MeshComponent: Component {
     /// ``mesh`` is always drawn. Generic — works for any mesh (e.g. a `Primitives.cubeSphere` at
     /// decreasing subdivision counts). Distance is measured to the mesh's world-bounds center.
     public var levelsOfDetail: [MeshLODLevel] = [] {
-        didSet { Node.bumpContentRevision() }
+        didSet { Node.bumpContentRevision(for: node) }
     }
 
     /// The mesh to draw at `cameraDistance`: the coarsest level whose `minDistance <= cameraDistance`, or

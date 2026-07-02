@@ -280,7 +280,9 @@ public final class MetalRenderer: @MainActor Renderer {
 
     private weak var view: MTKView?
     private var library: MTLLibrary?
-    private var time: Float = 0.0
+    // Accumulated in `Double`: `Float` accumulation
+    // jitters after hours and freezes after days. Converted to `Float` at snapshot boundaries.
+    private var time: Double = 0.0
     private var lastFrameTimestamp: CFTimeInterval?
     private let sceneRenderCollector: SceneRenderCollector
     private let resourceCache: MetalResourceCache
@@ -301,11 +303,8 @@ public final class MetalRenderer: @MainActor Renderer {
     private let atmosphereLUTPass: MetalAtmosphereLUTPass
     private let hiZPyramidPass: MetalHiZPyramidPass
     private let hiZVisibilityPass: MetalHiZVisibilityPass
-    private var hiZCandidateCountsBySlot = Array(repeating: 0, count: MetalRenderer.maxFramesInFlight)
-    private var hiZCullingSignaturesBySlot: [MetalHiZVisibilityCullingSignature?] =
-        Array(repeating: nil, count: MetalRenderer.maxFramesInFlight)
-    private var hiZVisibilityCandidates: [GPUVisibilityCandidate] = []
-    private var hiZCulledObjectIDScratch = Set<UInt64>()
+    private let hiZCullingCoordinator = MetalHiZCullingCoordinator(
+        maxFramesInFlight: MetalRenderer.maxFramesInFlight)
     private let offscreenImageRenderer: MetalOffscreenImageRenderer
     private var environmentSourceURL: URL?
     private var environmentSourceTextureIdentifier: ObjectIdentifier?
@@ -319,6 +318,12 @@ public final class MetalRenderer: @MainActor Renderer {
     private let temporalUpscaler: MetalTemporalUpscaler
     private let pathTracerPreviewDriver: MetalPathTracerPreviewDriver
     private var frameTiming = MetalFrameTiming()
+    // Prune gating (M3): renderer caches are pruned only when they can actually contain stale
+    // entries — scene identity/content changed or something new was uploaded this frame — instead
+    // of filtering every cache every frame.
+    // Weak: a dead scene's reused heap address must not masquerade as "same scene".
+    private weak var lastPrunedScene: Scene?
+    private var lastPrunedSceneContentRevision: UInt64?
     private let gpuFrameTime = MetalGPUFrameTimeStore()
     /// Wall-clock (CACurrentMediaTime) when the current path-traced convergence produced its first
     /// sample. Used to pace `.timeBudget`; `nil` while no convergence is in flight.
@@ -681,6 +686,34 @@ public final class MetalRenderer: @MainActor Renderer {
         pathTracerConvergenceStartedAt = nil
     }
 
+    /// Prunes renderer-owned GPU caches against the frame's active sets, but only when a stale
+    /// entry is actually possible: the rendered scene changed identity, its content revision moved,
+    /// or this frame uploaded new mesh/texture resources (cache growth implies a possible
+    /// replacement). Static frames skip the O(cache) filters entirely.
+    ///
+    /// Known residual: mutating a live `Material` object so it stops referencing a texture (without
+    /// a component/material swap or any new upload) leaves the old texture cached until the next
+    /// qualifying change. Material-as-data removes that hole.
+    private func pruneRendererCachesIfNeeded(
+        scene: Scene,
+        submission: SceneRenderSubmission,
+        stats: inout RendererStats
+    ) {
+        let contentRevision = scene.revisions.contentRevision
+        let uploadedThisFrame = stats.meshUploadCount > 0 || stats.textureUploadCount > 0
+        guard uploadedThisFrame
+            || lastPrunedScene !== scene
+            || lastPrunedSceneContentRevision != contentRevision else {
+            return
+        }
+
+        resourceCache.pruneMeshBufferCache(retaining: submission.activeMeshIDs)
+        resourceCache.pruneTextureResourceCache(retaining: submission.activeTextureReferences, stats: &stats)
+        selectionWirePass.pruneBufferCache(retaining: submission.activeMeshIDs)
+        lastPrunedScene = scene
+        lastPrunedSceneContentRevision = contentRevision
+    }
+
     private func finalizeFrameStats(
         _ frameStats: inout RendererStats,
         previousStats: RendererStats,
@@ -1024,7 +1057,7 @@ public final class MetalRenderer: @MainActor Renderer {
 
         // Advance shader time by real elapsed time so it is frame-rate independent.
         if let lastFrameTimestamp {
-            time += Float(min(max(frameStart - lastFrameTimestamp, 0), 0.1))
+            time += min(max(frameStart - lastFrameTimestamp, 0), 0.1)
         }
         lastFrameTimestamp = frameStart
 
@@ -1044,15 +1077,25 @@ public final class MetalRenderer: @MainActor Renderer {
         frameStats.lightCount = submission.lights.count
 
         if renderMode == .pathTracer {
-            renderPathTracerPreview(submission: submission, camera: camera, stats: &frameStats)
+            renderPathTracerPreview(scene: scene, submission: submission, camera: camera, stats: &frameStats)
             return
         }
+
+        // Wait for a frame slot BEFORE touching the drawable pool: `currentDrawable` blocks on
+        // CoreAnimation's small drawable pool, and holding a drawable while also waiting on the
+        // frames-in-flight throttle stacks both stalls onto the main thread and extends drawable
+        // hold time (Apple guidance: acquire drawables as late as possible).
+        let frameThrottleStart = CACurrentMediaTime()
+        let frameSlot = framesInFlight.beginFrame()
+        frameStats.cpuFrameThrottleTimeSeconds += CACurrentMediaTime() - frameThrottleStart
 
         let drawableWaitStart = CACurrentMediaTime()
         guard let drawable = view?.currentDrawable,
               let rpd = view?.currentRenderPassDescriptor,
               let cmd = queue.makeCommandBuffer()
         else {
+            // Frame abandoned before any command buffer exists: release the slot directly.
+            framesInFlight.signalFrameCompleted()
             frameStats.frameStatus = .skippedDrawableUnavailable
             return
         }
@@ -1060,9 +1103,6 @@ public final class MetalRenderer: @MainActor Renderer {
 
         // Every path past this point must commit `cmd` so the completion handler
         // releases the acquired frame slot.
-        let frameThrottleStart = CACurrentMediaTime()
-        let frameSlot = framesInFlight.beginFrame()
-        frameStats.cpuFrameThrottleTimeSeconds += CACurrentMediaTime() - frameThrottleStart
         let framesInFlight = self.framesInFlight
         let gpuFrameTime = self.gpuFrameTime
         cmd.addCompletedHandler { completedBuffer in
@@ -1076,7 +1116,7 @@ public final class MetalRenderer: @MainActor Renderer {
             camera: camera,
             settings: forwardRenderSettingsSnapshot(),
             target: forwardRenderTargetSnapshot(drawableSize: drawableSize),
-            time: time
+            time: Float(time)
         )
         let usesHiZCullingThisFrame = usesHiZVisibilityCulling
         let workerFrame = renderWorker.beginFrame(MetalRenderWorker.FrameInput(
@@ -1095,45 +1135,15 @@ public final class MetalRenderer: @MainActor Renderer {
             spotLights: shadowStage.spotLights,
             shadowSettings: shadowStage.settings
         )
-        let hiZCullingSignature: MetalHiZVisibilityCullingSignature?
-        let hiZCulledObjectIDs: Set<UInt64>?
-        if usesHiZCullingThisFrame {
-            let currentHiZSignature = MetalHiZVisibilityCullingGate.makeSignature(
-                snapshot: rasterFrameSnapshot,
-                viewProjectionMatrix: viewProjectionMatrix
-            )
-            hiZCullingSignature = currentHiZSignature
-            let previousHiZCandidateCount = hiZCandidateCountsBySlot.indices.contains(frameSlot)
-                ? hiZCandidateCountsBySlot[frameSlot]
-                : 0
-            let previousHiZSignature = hiZCullingSignaturesBySlot.indices.contains(frameSlot)
-                ? hiZCullingSignaturesBySlot[frameSlot]
-                : nil
-            let canConsumeHiZCulling = MetalHiZVisibilityCullingGate.canConsumePreviousFrame(
-                isEnabled: true,
-                previousSignature: previousHiZSignature,
-                currentSignature: currentHiZSignature
-            )
-            if canConsumeHiZCulling && previousHiZCandidateCount > 0 {
-                hiZVisibilityPass.fillOccludedObjectIDs(
-                    frameSlot: frameSlot,
-                    candidateCount: previousHiZCandidateCount,
-                    into: &hiZCulledObjectIDScratch
-                )
-                hiZCulledObjectIDs = hiZCulledObjectIDScratch.isEmpty ? nil : hiZCulledObjectIDScratch
-            } else {
-                hiZCulledObjectIDScratch.removeAll(keepingCapacity: true)
-                hiZCulledObjectIDs = nil
-            }
-        } else {
-            hiZCullingSignature = nil
-            hiZCulledObjectIDScratch.removeAll(keepingCapacity: true)
-            hiZCulledObjectIDs = nil
-        }
-        if hiZCandidateCountsBySlot.indices.contains(frameSlot) {
-            hiZCandidateCountsBySlot[frameSlot] = 0
-            hiZCullingSignaturesBySlot[frameSlot] = nil
-        }
+        let hiZFrameDecision = hiZCullingCoordinator.makeFrameDecision(
+            frameSlot: frameSlot,
+            isEnabled: usesHiZCullingThisFrame,
+            snapshot: rasterFrameSnapshot,
+            viewProjectionMatrix: viewProjectionMatrix,
+            visibilityPass: hiZVisibilityPass
+        )
+        let hiZCullingSignature = hiZFrameDecision.signature
+        let hiZCulledObjectIDs = hiZFrameDecision.culledObjectIDs
         var meshUploadRequestKeys = Set<RenderMeshResourceKey>()
         var meshUploadRequests = frameResourcePreparer.prepareVisibleMeshes(
             submission: submission,
@@ -1357,7 +1367,7 @@ public final class MetalRenderer: @MainActor Renderer {
             }
             if sceneColorActive {
                 guard let graphSceneColor else {
-                    pipelineFailure = .skippedDrawableUnavailable
+                    pipelineFailure = .failedRenderEncoding
                     return
                 }
                 // Retarget the colour attachment from the classic post-pass texture (bound during
@@ -1372,7 +1382,7 @@ public final class MetalRenderer: @MainActor Renderer {
                 }
             }
             guard let enc = cmd.makeRenderCommandEncoder(descriptor: rpd) else {
-                pipelineFailure = .skippedDrawableUnavailable
+                pipelineFailure = .failedRenderEncoding
                 return
             }
             forwardPass.drawSkyIfNeeded(
@@ -1449,18 +1459,17 @@ public final class MetalRenderer: @MainActor Renderer {
                     let projector = ScreenSpaceProjector(
                         viewProjectionMatrix: viewProjectionMatrix,
                         width: hiZPyramidPass.width, height: hiZPyramidPass.height)
-                    MetalHiZVisibilityPass.fillCandidates(
-                        snapshot: rasterFrameSnapshot, projector: projector,
-                        width: hiZPyramidPass.width, height: hiZPyramidPass.height,
-                        into: &hiZVisibilityCandidates)
-                    hiZVisibilityPass.classify(
-                        candidates: hiZVisibilityCandidates, pyramid: pyramid,
-                        mip0Width: hiZPyramidPass.width, mip0Height: hiZPyramidPass.height,
-                        mipCount: hiZPyramidPass.mipCount, frameSlot: frameSlot, commandBuffer: cmd)
-                    if hiZCandidateCountsBySlot.indices.contains(frameSlot) {
-                        hiZCandidateCountsBySlot[frameSlot] = hiZVisibilityCandidates.count
-                        hiZCullingSignaturesBySlot[frameSlot] = hiZCullingSignature
-                    }
+                    hiZCullingCoordinator.classifyAndRecord(
+                        snapshot: rasterFrameSnapshot,
+                        projector: projector,
+                        visibilityPass: hiZVisibilityPass,
+                        pyramid: pyramid,
+                        mip0Width: hiZPyramidPass.width,
+                        mip0Height: hiZPyramidPass.height,
+                        mipCount: hiZPyramidPass.mipCount,
+                        frameSlot: frameSlot,
+                        signature: hiZCullingSignature,
+                        commandBuffer: cmd)
                     frameStats.hizVisibleCount = Int(hiZVisibilityPass.lastCounts.visible)
                     frameStats.hizOccludedCount = Int(hiZVisibilityPass.lastCounts.occluded)
                     frameStats.hizUnknownCount = Int(hiZVisibilityPass.lastCounts.unknown)
@@ -1487,7 +1496,7 @@ public final class MetalRenderer: @MainActor Renderer {
                 let transparentPipeline = usesWeightedOIT
                     ? forwardPass.transparentWeightedOITPipelineForRenderPass()
                     : forwardPass.transparentPipelineForRenderPass(useMSAA: false) else {
-                    pipelineFailure = .skippedDrawableUnavailable
+                    pipelineFailure = .failedRenderEncoding
                     return
                 }
 
@@ -1504,7 +1513,7 @@ public final class MetalRenderer: @MainActor Renderer {
                     )
                 }
                 guard let transparentEncoder = cmd.makeRenderCommandEncoder(descriptor: transparentDescriptor) else {
-                    pipelineFailure = .skippedDrawableUnavailable
+                    pipelineFailure = .failedRenderEncoding
                     return
                 }
 
@@ -1543,7 +1552,7 @@ public final class MetalRenderer: @MainActor Renderer {
                 guard pipelineFailure == nil else { return }
                 guard let graphReducedColor, let graphReducedDepth,
                       let transparentPipeline = forwardPass.transparentPipelineForRenderPass(useMSAA: false) else {
-                    pipelineFailure = .skippedDrawableUnavailable
+                    pipelineFailure = .failedRenderEncoding
                     return
                 }
                 let rpd = MTLRenderPassDescriptor()
@@ -1556,7 +1565,7 @@ public final class MetalRenderer: @MainActor Renderer {
                 rpd.depthAttachment.storeAction = .dontCare
                 rpd.depthAttachment.clearDepth = 1.0
                 guard let reducedEncoder = cmd.makeRenderCommandEncoder(descriptor: rpd) else {
-                    pipelineFailure = .skippedDrawableUnavailable
+                    pipelineFailure = .failedRenderEncoding
                     return
                 }
                 var reducedFrameU = frameU!
@@ -1627,7 +1636,7 @@ public final class MetalRenderer: @MainActor Renderer {
             graph.addPass("post", reads: postReads, writes: [drawableResource, worldColorCompleteResource]) { [self] in
                 guard pipelineFailure == nil else { return }
                 guard let graphSceneColor else {
-                    pipelineFailure = .skippedDrawableUnavailable
+                    pipelineFailure = .failedRenderEncoding
                     return
                 }
                 let postUniforms = GPURasterPostUniforms(
@@ -1654,7 +1663,7 @@ public final class MetalRenderer: @MainActor Renderer {
                     postUniforms: postUniforms,
                     commandBuffer: cmd
                 ) {
-                    pipelineFailure = .skippedDrawableUnavailable
+                    pipelineFailure = .failedRenderEncoding
                 }
             }
         }
@@ -1678,7 +1687,7 @@ public final class MetalRenderer: @MainActor Renderer {
                     commandBuffer: cmd,
                     stats: &frameStats
                 ) else {
-                    pipelineFailure = .skippedDrawableUnavailable
+                    pipelineFailure = .failedRenderEncoding
                     return
                 }
             }
@@ -1706,7 +1715,10 @@ public final class MetalRenderer: @MainActor Renderer {
             let plan = try graph.compile()
             let slotTextures = graphTransientPool.textures(for: plan.slotDescriptors)
             if !plan.slotDescriptors.isEmpty && slotTextures == nil {
-                frameStats.frameStatus = .skippedDrawableUnavailable
+                Self.logger.error(
+                    "Transient texture pool failed to allocate \(plan.slotDescriptors.count, privacy: .public) frame intermediates"
+                )
+                frameStats.frameStatus = .failedTransientAllocation
                 cmd.commit()
                 return
             }
@@ -1735,9 +1747,7 @@ public final class MetalRenderer: @MainActor Renderer {
                     return
                 }
 
-                resourceCache.pruneMeshBufferCache(retaining: submission.activeMeshIDs)
-                resourceCache.pruneTextureResourceCache(retaining: submission.activeTextureReferences, stats: &frameStats)
-                selectionWirePass.pruneBufferCache(retaining: submission.activeMeshIDs)
+                pruneRendererCachesIfNeeded(scene: scene, submission: submission, stats: &frameStats)
 
                 frameStats.usedRenderGraph = true
                 frameStats.didRenderFrame = true
@@ -1752,9 +1762,26 @@ public final class MetalRenderer: @MainActor Renderer {
                     {
                         self.resourceCache.uploadBuffers(for: meshUploadRequests, stats: &frameStats)
                         graph.execute(plan)
+                        // Present + commit directly from the worker (legal from any thread):
+                        // presentation latency must not depend on how busy the main run loop
+                        // is with SwiftUI work. Main-actor bookkeeping (prune, stats, observer
+                        // notification) still hops to the completion below.
+                        if pipelineFailure == nil {
+                            frameStats.usedRenderGraph = true
+                            frameStats.didRenderFrame = true
+                            frameStats.frameStatus = .rendered
+                            cmd.present(drawable)
+                            cmd.commit()
+                        } else {
+                            cmd.commit()
+                        }
                     },
                     completion: { [self] in
-                        finishGraphFrame()
+                        if let pipelineFailure {
+                            frameStats.frameStatus = pipelineFailure
+                        } else {
+                            pruneRendererCachesIfNeeded(scene: scene, submission: submission, stats: &frameStats)
+                        }
                         self.finalizeFrameStats(
                             &frameStats,
                             previousStats: previousStats,
@@ -1779,7 +1806,8 @@ public final class MetalRenderer: @MainActor Renderer {
             finishGraphFrame()
             return
         } catch {
-            pipelineFailure = .skippedDrawableUnavailable
+            Self.logger.error("Render graph compile failed: \(error, privacy: .public)")
+            pipelineFailure = .failedRenderGraphCompile
         }
 
         if let pipelineFailure {
@@ -1980,26 +2008,29 @@ public final class MetalRenderer: @MainActor Renderer {
     }
 
     private func renderPathTracerPreview(
+        scene: Scene,
         submission: SceneRenderSubmission,
         camera: CameraComponent,
         stats: inout RendererStats
     ) {
         guard let view, let downsamplePipeline else {
-            stats.frameStatus = .skippedDrawableUnavailable
+            stats.frameStatus = .skippedRendererNotReady
             return
         }
+
+        // Slot first, drawable second — same late-acquisition ordering as the raster path.
+        let frameThrottleStart = CACurrentMediaTime()
+        let frameSlot = framesInFlight.beginFrame()
+        stats.cpuFrameThrottleTimeSeconds += CACurrentMediaTime() - frameThrottleStart
 
         let drawableWaitStart = CACurrentMediaTime()
         guard let drawable = view.currentDrawable,
               let cmd = queue.makeCommandBuffer() else {
+            framesInFlight.signalFrameCompleted()
             stats.frameStatus = .skippedDrawableUnavailable
             return
         }
         stats.cpuDrawableWaitTimeSeconds += CACurrentMediaTime() - drawableWaitStart
-
-        let frameThrottleStart = CACurrentMediaTime()
-        let frameSlot = framesInFlight.beginFrame()
-        stats.cpuFrameThrottleTimeSeconds += CACurrentMediaTime() - frameThrottleStart
         let framesInFlight = self.framesInFlight
         let gpuFrameTime = self.gpuFrameTime
         cmd.addCompletedHandler { completedBuffer in
@@ -2030,7 +2061,7 @@ public final class MetalRenderer: @MainActor Renderer {
             commandBuffer: cmd,
             stats: &stats
         ) else {
-            stats.frameStatus = .skippedDrawableUnavailable
+            stats.frameStatus = .failedRenderEncoding
             cmd.commit()
             return
         }
@@ -2044,13 +2075,13 @@ public final class MetalRenderer: @MainActor Renderer {
             volumetric: volumetric,
             settings: forwardRenderSettingsSnapshot(),
             target: forwardRenderTargetSnapshot(drawableSize: drawableSize),
-            time: time
+            time: Float(time)
         )
         var chromeFrameUniforms = forwardPass.makeFrameUniforms(
             snapshot: rasterChromeSnapshot,
             viewProjection: snapshot.camera.viewProjectionMatrix.metalSIMD,
             cameraPosition: snapshot.camera.position,
-            time: time,
+            time: Float(time),
             shadowFrame: .disabled,
             environment: chromeEnvironment,
             shadows: forwardShadowBindings(),
@@ -2137,9 +2168,7 @@ public final class MetalRenderer: @MainActor Renderer {
 
         stats.drawnVertexCount = submission.sceneVertexCount
         stats.drawnTriangleCount = submission.sceneTriangleCount
-        resourceCache.pruneMeshBufferCache(retaining: submission.activeMeshIDs)
-        resourceCache.pruneTextureResourceCache(retaining: submission.activeTextureReferences, stats: &stats)
-        selectionWirePass.pruneBufferCache(retaining: submission.activeMeshIDs)
+        pruneRendererCachesIfNeeded(scene: scene, submission: submission, stats: &stats)
         stats.didRenderFrame = true
         stats.frameStatus = .rendered
         cmd.present(drawable)
@@ -2214,7 +2243,7 @@ public final class MetalRenderer: @MainActor Renderer {
                     colorPixelFormatRawValue: colorFormat.rawValue,
                     depthStencilPixelFormatRawValue: MTLPixelFormat.depth32Float.rawValue
                 ),
-                time: time
+                time: Float(time)
             )
             let shadowFrame = shadowPass.makeFrame(from: rasterFrameSnapshot)
             // Rebuild or restore the IBL maps if the HDR environment changed (cheap no-op otherwise).

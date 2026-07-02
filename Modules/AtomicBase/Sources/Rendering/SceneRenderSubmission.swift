@@ -332,8 +332,8 @@ public final class SceneRenderCollector {
             // order as the walk below), so the submission is identical bar `visitedNodeCount`.
             sceneRenderIndex.rebuildIfNeeded(
                 scene: scene,
-                contentRevision: Node.contentRevision,
-                renderTransformRevision: Node.renderTransformRevision)
+                contentRevision: scene.revisions.contentRevision,
+                renderTransformRevision: scene.revisions.renderTransformRevision)
             for entry in sceneRenderIndex.entries {
                 collectMesh(from: entry, frustum: frustum, cameraPosition: cameraPosition, submission: &reusableSubmission)
             }

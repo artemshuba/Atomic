@@ -54,7 +54,7 @@ public struct RasterRenderItemSnapshot: Sendable {
     @MainActor
     public init(item: RenderItem) {
         self.objectID = RendererObjectID(node: item.node)
-        self.visibilityObjectID = UInt64(UInt(bitPattern: Unmanaged.passUnretained(item.node).toOpaque()))
+        self.visibilityObjectID = item.node.visibilityID
         self.nodeName = item.node.name
         self.mesh = RenderMeshResourceKey(meshID: item.mesh.id, contentVersion: item.mesh.contentVersion)
         self.vertexCount = item.mesh.vertices.count
