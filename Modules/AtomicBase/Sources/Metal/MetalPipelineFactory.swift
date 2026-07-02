@@ -15,6 +15,10 @@ enum MetalPipelineFactory {
 
     /// Fullscreen procedural-sky background, drawn in the forward pass before geometry.
     /// Matches the view's colour/depth formats and MSAA sample count.
+    /// `@MainActor` like every `view:`-taking convenience below: reading `MTKView`'s isolated
+    /// format/sample properties requires the main actor; the format-parameter overloads stay
+    /// nonisolated for worker-side callers.
+    @MainActor
     static func makeSkyboxPipelineState(
         device: MTLDevice,
         library: MTLLibrary,
@@ -45,6 +49,7 @@ enum MetalPipelineFactory {
         return try device.makeRenderPipelineState(descriptor: descriptor)
     }
 
+    @MainActor
     static func makeForwardPipelineState(
         device: MTLDevice,
         library: MTLLibrary,
@@ -326,6 +331,7 @@ enum MetalPipelineFactory {
     /// pass: the grid draws in the multisampled forward pass (`view.sampleCount`), while the
     /// editor overlay lines draw into the resolved single-sample drawable (`1`). A pipeline
     /// whose `rasterSampleCount` does not match its render target trips a Metal assertion.
+    @MainActor
     static func makeViewportGridPipelineState(
         device: MTLDevice,
         library: MTLLibrary,
@@ -348,6 +354,7 @@ enum MetalPipelineFactory {
         return try device.makeRenderPipelineState(descriptor: descriptor)
     }
 
+    @MainActor
     static func makeViewportGridPlanePipelineState(
         device: MTLDevice,
         library: MTLLibrary,
@@ -370,6 +377,7 @@ enum MetalPipelineFactory {
         return try device.makeRenderPipelineState(descriptor: descriptor)
     }
 
+    @MainActor
     static func makeViewportIconPipelineState(
         device: MTLDevice,
         library: MTLLibrary,
@@ -390,6 +398,7 @@ enum MetalPipelineFactory {
         return try device.makeRenderPipelineState(descriptor: descriptor)
     }
 
+    @MainActor
     static func makeViewportIconInstancedPipelineState(
         device: MTLDevice,
         library: MTLLibrary,
@@ -410,6 +419,7 @@ enum MetalPipelineFactory {
         return try device.makeRenderPipelineState(descriptor: descriptor)
     }
 
+    @MainActor
     static func makeViewportBillboardPipelineState(
         device: MTLDevice,
         library: MTLLibrary,
