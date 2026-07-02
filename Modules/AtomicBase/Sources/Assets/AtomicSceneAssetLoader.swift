@@ -13,6 +13,33 @@ public enum AtomicSceneAssetLoaderError: Error, Equatable, Sendable {
     case unsupportedMaterialCullMode(path: String, mode: String, name: String?)
     case unsupportedProceduralType(path: String, type: String, name: String?)
     case loadedUnexpectedAssetKind(path: String, url: URL)
+    case referenceOutsideContainmentRoot(path: String, reference: String)
+}
+
+/// Task-scoped reference-containment policy for scene loads.
+///
+/// When a load request carries a `referenceContainmentRootURL`, the scene loaders bind it here for
+/// the duration of the load. Every URL resolved from a scene-file reference (meshes, materials,
+/// textures, environment cubemaps) must then stay inside that root, so an untrusted document
+/// cannot reach arbitrary filesystem paths via `../` or absolute references. A `nil` root
+/// preserves legacy unrestricted resolution.
+enum SceneAssetReferenceContainment {
+    @TaskLocal static var rootURL: URL?
+
+    /// Resolves `reference` against `baseURL` (absolute references stand alone) and enforces the
+    /// active containment root, if any.
+    static func resolveURL(reference: String, baseURL: URL, path: String) throws -> URL {
+        let resolved = URL(fileURLWithPath: reference, relativeTo: baseURL).standardizedFileURL
+        guard let root = rootURL else { return resolved }
+        let rootPath = root.standardizedFileURL.path
+        guard resolved.path == rootPath || resolved.path.hasPrefix(rootPath + "/") else {
+            throw AtomicSceneAssetLoaderError.referenceOutsideContainmentRoot(
+                path: path,
+                reference: reference
+            )
+        }
+        return resolved
+    }
 }
 
 /// Loads `.ascene` (and legacy `.hscene`) JSON scene documents into a ``SceneAsset``, resolving
@@ -36,6 +63,12 @@ public final class AtomicSceneAssetLoader: AssetLoader {
 
     /// Loads one `.ascene`/`.hscene` document into immutable scene asset data.
     public func load(_ request: AssetLoadRequest, context: AssetLoadingContext) async throws -> LoadedAsset {
+        try await SceneAssetReferenceContainment.$rootURL.withValue(request.referenceContainmentRootURL) {
+            try await loadContained(request, context: context)
+        }
+    }
+
+    private func loadContained(_ request: AssetLoadRequest, context: AssetLoadingContext) async throws -> LoadedAsset {
         let data = try Data(contentsOf: request.url)
         let file = try JSONDecoder().decode(SceneAssetFile.self, from: data)
         try file.validateVersion()
@@ -109,6 +142,15 @@ public final class AtomicSceneBuildProductLoader: SceneBuildProductLoader, @unch
         _ request: SceneBuildProductLoadRequest,
         reporter: SceneBuildProgressReporter
     ) async throws -> SceneBuildProduct {
+        try SceneAssetReferenceContainment.$rootURL.withValue(request.referenceContainmentRootURL) {
+            try loadContainedSceneBuildProduct(request, reporter: reporter)
+        }
+    }
+
+    private func loadContainedSceneBuildProduct(
+        _ request: SceneBuildProductLoadRequest,
+        reporter: SceneBuildProgressReporter
+    ) throws -> SceneBuildProduct {
         reporter.report(SceneBuildProgress(phase: .reading, message: request.url.lastPathComponent))
         let data = try Data(contentsOf: request.url)
         reporter.report(SceneBuildProgress(phase: .decoding, message: request.url.lastPathComponent))
@@ -342,7 +384,11 @@ private struct SceneBackgroundFile: Decodable {
                     path: "\(path).file", type: "cubemap requires a file path")
             }
             return try .cubemap(
-                url: URL(fileURLWithPath: file, relativeTo: baseURL),
+                url: SceneAssetReferenceContainment.resolveURL(
+                    reference: file,
+                    baseURL: baseURL,
+                    path: "\(path).file"
+                ),
                 colorEncoding: makeColorEncoding(path: "\(path).colorEncoding"))
         case let value:
             throw AtomicSceneAssetLoaderError.unsupportedBackgroundType(path: "\(path).type", type: value)
@@ -571,10 +617,12 @@ private struct SceneMeshFile: Decodable {
 
         switch (mesh, proceduralSource) {
         case (.some(let mesh), .none):
-            let meshURL = baseURL
-                .appendingPathComponent(mesh)
-                .standardizedFileURL
             do {
+                let meshURL = try SceneAssetReferenceContainment.resolveURL(
+                    reference: mesh,
+                    baseURL: baseURL,
+                    path: "\(path).mesh"
+                )
                 let asset = try await context.registry.load(
                     AssetLoadRequest(url: meshURL, requestedKind: .mesh),
                     context: context
@@ -586,8 +634,8 @@ private struct SceneMeshFile: Decodable {
 
                 return meshAsset
             } catch {
-                // Legacy flat mesh entries degrade by skipping the entry; the
-                // issue keeps the missing reference visible to the host.
+                // Legacy flat mesh entries degrade by skipping the entry (containment
+                // violations included); the issue keeps the bad reference visible to the host.
                 issues.record(SceneAssetIssue(
                     kind: .missingMeshFile,
                     path: "\(path).mesh",
@@ -798,10 +846,12 @@ private struct SceneNodeFile: Decodable {
 
         switch (mesh, proceduralSource) {
         case (.some(let mesh), .none):
-            let meshURL = baseURL
-                .appendingPathComponent(mesh)
-                .standardizedFileURL
             do {
+                let meshURL = try SceneAssetReferenceContainment.resolveURL(
+                    reference: mesh,
+                    baseURL: baseURL,
+                    path: "\(path).mesh"
+                )
                 let asset = try await context.registry.load(
                     AssetLoadRequest(url: meshURL, requestedKind: .mesh),
                     context: context
@@ -813,10 +863,10 @@ private struct SceneNodeFile: Decodable {
 
                 return meshAsset
             } catch {
-                // An unresolvable mesh-file reference must not fail the whole
-                // scene: the node keeps its transform/children without a mesh
-                // and the issue is reported. Procedural/authoring errors below
-                // stay strict because they are scene-file mistakes.
+                // An unresolvable mesh-file reference (containment violations included)
+                // must not fail the whole scene: the node keeps its transform/children
+                // without a mesh and the issue is reported. Procedural/authoring errors
+                // below stay strict because they are scene-file mistakes.
                 issues.record(SceneAssetIssue(
                     kind: .missingMeshFile,
                     path: "\(path).mesh",
@@ -1045,10 +1095,12 @@ private struct SceneMaterialFile: Decodable {
         issues: SceneAssetIssueCollector
     ) async throws -> MaterialAsset {
         if let asset {
-            let materialURL = baseURL
-                .appendingPathComponent(asset)
-                .standardizedFileURL
             do {
+                let materialURL = try SceneAssetReferenceContainment.resolveURL(
+                    reference: asset,
+                    baseURL: baseURL,
+                    path: "\(path).asset"
+                )
                 let loaded = try await context.registry.load(
                     AssetLoadRequest(url: materialURL, requestedKind: .material),
                     context: context
@@ -1156,20 +1208,20 @@ private struct SceneMaterialFile: Decodable {
             return try .textured(
                 TextureMaterialDescriptor(
                     color: color?.makeVector(path: "\(path).color") ?? Vector3(1, 1, 1),
-                    diffuseTexture: makeTextureReference(diffuseTexture, baseURL: baseURL, colorEncoding: .sRGB),
-                    specularTexture: makeTextureReference(specularTexture, baseURL: baseURL, colorEncoding: .linear),
-                    normalTexture: makeTextureReference(normalTexture, baseURL: baseURL, colorEncoding: .linear),
-                    roughnessTexture: makeTextureReference(roughnessTexture, baseURL: baseURL, colorEncoding: .linear),
-                    metallicTexture: makeTextureReference(metallicTexture, baseURL: baseURL, colorEncoding: .linear),
-                    ambientOcclusionTexture: makeTextureReference(ambientOcclusionTexture, baseURL: baseURL, colorEncoding: .linear),
-                    occlusionRoughnessMetallicTexture: makeTextureReference(
+                    diffuseTexture: try makeTextureReference(diffuseTexture, baseURL: baseURL, colorEncoding: .sRGB),
+                    specularTexture: try makeTextureReference(specularTexture, baseURL: baseURL, colorEncoding: .linear),
+                    normalTexture: try makeTextureReference(normalTexture, baseURL: baseURL, colorEncoding: .linear),
+                    roughnessTexture: try makeTextureReference(roughnessTexture, baseURL: baseURL, colorEncoding: .linear),
+                    metallicTexture: try makeTextureReference(metallicTexture, baseURL: baseURL, colorEncoding: .linear),
+                    ambientOcclusionTexture: try makeTextureReference(ambientOcclusionTexture, baseURL: baseURL, colorEncoding: .linear),
+                    occlusionRoughnessMetallicTexture: try makeTextureReference(
                         occlusionRoughnessMetallicTexture ?? ormTexture,
                         baseURL: baseURL,
                         colorEncoding: .linear
                     ),
-                    emissionTexture: makeTextureReference(emissionTexture, baseURL: baseURL, colorEncoding: .linear),
-                    lightmapTexture: makeTextureReference(lightmapTexture, baseURL: baseURL, colorEncoding: .linear),
-                    displacementTexture: makeTextureReference(displacementTexture, baseURL: baseURL, colorEncoding: .linear),
+                    emissionTexture: try makeTextureReference(emissionTexture, baseURL: baseURL, colorEncoding: .linear),
+                    lightmapTexture: try makeTextureReference(lightmapTexture, baseURL: baseURL, colorEncoding: .linear),
+                    displacementTexture: try makeTextureReference(displacementTexture, baseURL: baseURL, colorEncoding: .linear),
                     uvTransform: try uvTransform?.makeUVTransform(path: "\(path).uvTransform") ?? MaterialUVTransform(),
                     textureFactors: textureFactors?.makeTextureFactors() ?? MaterialTextureFactors(),
                     lightingEnabled: lightingEnabled ?? true,
@@ -1219,10 +1271,14 @@ private struct SceneMaterialFile: Decodable {
         return mode
     }
 
-    private func makeTextureReference(_ path: String?, baseURL: URL, colorEncoding: ColorEncoding) -> TextureReference? {
+    private func makeTextureReference(_ path: String?, baseURL: URL, colorEncoding: ColorEncoding) throws -> TextureReference? {
         guard let path else { return nil }
         return TextureReference(
-            url: baseURL.appendingPathComponent(path).standardizedFileURL,
+            url: try SceneAssetReferenceContainment.resolveURL(
+                reference: path,
+                baseURL: baseURL,
+                path: "texture reference"
+            ),
             colorEncoding: colorEncoding
         )
     }

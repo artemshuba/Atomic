@@ -6,14 +6,20 @@ public struct SceneBuildProductLoadRequest: Sendable, Hashable {
     public var url: URL
     /// Cache behavior for registry-backed loads.
     public var cachePolicy: AssetCachePolicy
+    /// Optional security boundary for references resolved *from* the loaded document. When set,
+    /// scene loaders reject any reference that resolves outside this directory. `nil` preserves
+    /// unrestricted resolution. See `AssetLoadRequest.referenceContainmentRootURL`.
+    public var referenceContainmentRootURL: URL?
 
     /// Creates a load request for one URL-backed scene-build product.
     public init(
         url: URL,
-        cachePolicy: AssetCachePolicy = .useCached
+        cachePolicy: AssetCachePolicy = .useCached,
+        referenceContainmentRootURL: URL? = nil
     ) {
         self.url = url
         self.cachePolicy = cachePolicy
+        self.referenceContainmentRootURL = referenceContainmentRootURL
     }
 
     /// The lowercased file extension, used by loaders to decide whether they can handle the request.
