@@ -67,6 +67,44 @@ final class GoldenImageRegressionTests: XCTestCase {
         try assertMatchesGolden(image, named: "procedural_sky_forward")
     }
 
+    // MARK: - Path-tracer goldens
+    //
+    // PT is Monte Carlo, so determinism requires pinning everything that affects sampling:
+    // a fixed sample budget (never `.timeBudget`), hash-based RNG keyed on (pixel, sample) —
+    // which the shader already uses — denoise off, native presentation (no MetalFX), and one
+    // backend (`.compute`, available on every Metal device; `.hardware` intersects with
+    // different arithmetic and would need its own references).
+
+    func testGoldenPathTracerKitchenSink() throws {
+        let renderer = try makePathTracerRenderer()
+        let (scene, camera) = makeKitchenSinkScene()
+        let image = try XCTUnwrap(renderer.renderImage(
+            scene: scene, camera: camera, size: CGSize(width: 192, height: 144), supersampleFactor: 1))
+        try assertMatchesGolden(image, named: "pt_kitchen_sink_compute")
+    }
+
+    func testGoldenPathTracerTransparencyAndEmission() throws {
+        let renderer = try makePathTracerRenderer()
+        let (scene, camera) = makeTransparencyEmissionScene()
+        let image = try XCTUnwrap(renderer.renderImage(
+            scene: scene, camera: camera, size: CGSize(width: 192, height: 144), supersampleFactor: 1))
+        try assertMatchesGolden(image, named: "pt_transparency_emission_compute")
+    }
+
+    private func makePathTracerRenderer() throws -> MetalRenderer {
+        let renderer = try makeRenderer()
+        renderer.renderMode = .pathTracer
+        renderer.pathTracerBackend = .compute
+        renderer.pathTracerSettings = RendererPathTracerSettings(
+            maxBounces: 4,
+            denoiseStrength: 0,
+            upscalerMode: .native,
+            samplingBudget: .fixedSamples(48),
+            lightSampling: .nee
+        )
+        return renderer
+    }
+
     // MARK: - Fixture scenes (deterministic: procedural content only, no file assets, time = 0)
 
     private func makeRenderer() throws -> MetalRenderer {
