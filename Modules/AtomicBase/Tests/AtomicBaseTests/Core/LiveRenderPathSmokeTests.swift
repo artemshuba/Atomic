@@ -1,0 +1,245 @@
+import AppKit
+import MetalKit
+import XCTest
+@testable import AtomicBase
+
+/// Automated coverage for the *live* frame path — `MetalRenderer.render(scene:)` against a real
+/// `MTKView` drawable, including the async render worker, frames-in-flight throttle, and
+/// present/commit — which previously only manual editor runs exercised.
+///
+/// The settle assertions encode the "Regression Triggers" contract
+/// as machine checks:
+///   - `Status` must be `rendered`;
+///   - `Uploads` / `Tex Uploads` must be 0 after warm-up on a static scene;
+///   - renderer cache counts must not grow on a static scene.
+///
+/// Frames are driven through an `MTKViewDelegate` inside `view.draw()` — the same call shape the
+/// editor's `SceneView` uses — with each frame's completion awaited before the next draw, so every
+/// asserted frame is a real (non-coalesced) frame.
+@MainActor
+final class LiveRenderPathSmokeTests: XCTestCase {
+    private final class DrawDriver: NSObject, MTKViewDelegate {
+        var onDraw: (() -> Void)?
+        func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {}
+        func draw(in view: MTKView) { onDraw?() }
+    }
+
+    private var window: NSWindow?
+
+    override func tearDown() {
+        window?.contentView = nil
+        window = nil
+        super.tearDown()
+    }
+
+    private func makeHostedView(size: CGFloat = 512) throws -> MTKView {
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            throw XCTSkip("Metal device unavailable")
+        }
+        let rect = NSRect(x: 0, y: 0, width: size, height: size)
+        let view = MTKView(frame: rect, device: device)
+        view.isPaused = true
+        view.enableSetNeedsDisplay = false
+        view.autoResizeDrawable = false
+        view.drawableSize = CGSize(width: size, height: size)
+        // Host in an (unshown) window so the layer has a proper backing context.
+        let host = NSWindow(contentRect: rect, styleMask: [.borderless], backing: .buffered, defer: false)
+        host.contentView = view
+        window = host
+        return view
+    }
+
+    private func makeStaticScene(meshCount: Int = 4) -> Scene {
+        let scene = Scene(environment: SceneEnvironment(
+            background: .color(Vector3(0.02, 0.03, 0.05)),
+            ambientLight: .color(Vector3(0.05, 0.05, 0.06))
+        ))
+        _ = scene.addCamera(position: Vector3(0, 1.5, 6), lookAt: Vector3(0, 0.4, 0), fov: 55)
+        scene.addLight(type: .directional, intensity: 1, rotation: Vector3(-0.9, 0.6, 0))
+        scene.addLight(type: .point, intensity: 0.6, range: 12, position: Vector3(2, 2, 2))
+
+        for index in 0..<meshCount {
+            let material = BasicMaterial(color: Vector3(0.6, 0.5 + 0.1 * Float(index % 3), 0.4))
+            material.roughness = 0.2 + 0.2 * Float(index % 4)
+            material.metallic = index.isMultiple(of: 2) ? 0.9 : 0.0
+            scene.addMesh(
+                name: "Mesh\(index)",
+                mesh: index.isMultiple(of: 2) ? Primitives.sphere(radius: 0.45) : Primitives.cube(size: 0.8),
+                material: material,
+                position: Vector3(Float(index) * 1.2 - Float(meshCount - 1) * 0.6, 0.4, 0)
+            )
+        }
+        scene.addMesh(
+            name: "Floor",
+            mesh: Primitives.cube(size: 1),
+            material: BasicMaterial(color: Vector3(0.35, 0.35, 0.38)),
+            position: Vector3(0, -0.55, 0),
+            scale: Vector3(10, 0.1, 10),
+            castsShadows: false
+        )
+        return scene
+    }
+
+    /// Renders exactly one real frame (completion awaited) and returns the published stats.
+    @discardableResult
+    private func renderFrame(
+        renderer: MetalRenderer,
+        scene: Scene,
+        view: MTKView,
+        driver: DrawDriver,
+        timeout: TimeInterval = 15
+    ) -> RendererStats {
+        let frameDone = expectation(description: "frame completion")
+        driver.onDraw = { [weak renderer] in
+            renderer?.render(scene: scene, cameraOverride: nil) {
+                frameDone.fulfill()
+            }
+        }
+        view.draw()
+        wait(for: [frameDone], timeout: timeout)
+        return renderer.stats
+    }
+
+    // MARK: - Static-scene settle contract (live raster path)
+
+    func testLiveRasterFramePathSettlesOnStaticScene() throws {
+        let view = try makeHostedView()
+        let renderer = try MetalRenderer()
+        try renderer.attachTo(view: view)
+        renderer.updateDrawableSize(to: view.drawableSize)
+        renderer.collectsDetailedStats = true
+        let driver = DrawDriver()
+        view.delegate = driver
+        let scene = makeStaticScene()
+
+        // Warm-up: resource uploads, pipeline/IBL fallbacks, Hi-Z gate settling.
+        for _ in 0..<8 {
+            renderFrame(renderer: renderer, scene: scene, view: view, driver: driver)
+        }
+
+        let settledCacheCount = renderer.stats.meshBufferCacheCount
+        XCTAssertGreaterThan(settledCacheCount, 0, "warm-up must have uploaded the scene meshes")
+
+        for frame in 0..<8 {
+            let stats = renderFrame(renderer: renderer, scene: scene, view: view, driver: driver)
+            XCTAssertEqual(stats.frameStatus, .rendered, "frame \(frame) status: \(stats.frameStatus)")
+            XCTAssertTrue(stats.didRenderFrame)
+            XCTAssertGreaterThan(stats.drawCallCount, 0)
+            // PERFORMANCE_BASELINES.md regression triggers: no uploads and no cache growth
+            // after warm-up on a static scene.
+            XCTAssertEqual(stats.meshUploadCount, 0, "static scene re-uploaded meshes on frame \(frame)")
+            XCTAssertEqual(stats.textureUploadCount, 0, "static scene re-uploaded textures on frame \(frame)")
+            XCTAssertEqual(stats.meshBufferCacheCount, settledCacheCount, "mesh cache grew on a static scene")
+        }
+
+        if ProcessInfo.processInfo.environment["ATOMIC_PERF_REPORT"] == "1" {
+            var cpuTimes: [Double] = []
+            for _ in 0..<30 {
+                cpuTimes.append(renderFrame(renderer: renderer, scene: scene, view: view, driver: driver).cpuFrameTimeSeconds)
+            }
+            let avgMs = cpuTimes.reduce(0, +) / Double(cpuTimes.count) * 1000
+            let maxMs = (cpuTimes.max() ?? 0) * 1000
+            print("PERF live raster 512x512 static scene: CPU avg \(String(format: "%.3f", avgMs)) ms, max \(String(format: "%.3f", maxMs)) ms over \(cpuTimes.count) frames")
+        }
+    }
+
+    // MARK: - Resize mid-run
+
+    func testLiveFramePathSurvivesDrawableResize() throws {
+        let view = try makeHostedView()
+        let renderer = try MetalRenderer()
+        try renderer.attachTo(view: view)
+        renderer.updateDrawableSize(to: view.drawableSize)
+        let driver = DrawDriver()
+        view.delegate = driver
+        let scene = makeStaticScene()
+
+        for _ in 0..<3 {
+            renderFrame(renderer: renderer, scene: scene, view: view, driver: driver)
+        }
+
+        for size in [CGSize(width: 768, height: 384), CGSize(width: 256, height: 640), CGSize(width: 512, height: 512)] {
+            view.drawableSize = size
+            renderer.updateDrawableSize(to: size)
+            for _ in 0..<2 {
+                let stats = renderFrame(renderer: renderer, scene: scene, view: view, driver: driver)
+                XCTAssertEqual(stats.frameStatus, .rendered, "resize to \(size) broke the frame path")
+            }
+        }
+    }
+
+    // MARK: - Burst submission (coalescing + frames-in-flight balance)
+
+    func testBurstDrawsDoNotDeadlockOrLeakFrameSlots() throws {
+        let view = try makeHostedView(size: 256)
+        let renderer = try MetalRenderer()
+        try renderer.attachTo(view: view)
+        renderer.updateDrawableSize(to: view.drawableSize)
+        let driver = DrawDriver()
+        view.delegate = driver
+        let scene = makeStaticScene(meshCount: 2)
+
+        // Fire a burst of draws without waiting for completions: the async worker must coalesce
+        // (not queue unboundedly), the frames-in-flight semaphore must not leak slots, and every
+        // completion must still arrive. A hang here fails via the expectation timeout.
+        let burst = 12
+        let allDone = expectation(description: "burst completions")
+        allDone.expectedFulfillmentCount = burst
+        driver.onDraw = { [weak renderer] in
+            renderer?.render(scene: scene, cameraOverride: nil) {
+                allDone.fulfill()
+            }
+        }
+        for _ in 0..<burst {
+            view.draw()
+        }
+        wait(for: [allDone], timeout: 30)
+
+        // The path must still be healthy afterwards: a serialized frame renders normally.
+        let stats = renderFrame(renderer: renderer, scene: scene, view: view, driver: driver)
+        XCTAssertEqual(stats.frameStatus, .rendered)
+    }
+
+    // MARK: - Scene swap prunes renderer caches
+
+    func testSceneSwapPrunesRendererCachesToNewScene() throws {
+        let view = try makeHostedView(size: 256)
+        let renderer = try MetalRenderer()
+        try renderer.attachTo(view: view)
+        renderer.updateDrawableSize(to: view.drawableSize)
+        renderer.collectsDetailedStats = true
+        let driver = DrawDriver()
+        view.delegate = driver
+
+        let bigScene = makeStaticScene(meshCount: 6)
+        for _ in 0..<4 {
+            renderFrame(renderer: renderer, scene: bigScene, view: view, driver: driver)
+        }
+        let bigCacheCount = renderer.stats.meshBufferCacheCount
+
+        let smallScene = makeStaticScene(meshCount: 1)
+        var smallCacheCount = Int.max
+        for _ in 0..<4 {
+            smallCacheCount = renderFrame(renderer: renderer, scene: smallScene, view: view, driver: driver).meshBufferCacheCount
+        }
+        XCTAssertLessThan(smallCacheCount, bigCacheCount, "renderer caches were not pruned after switching scenes")
+    }
+
+    // MARK: - Path-tracer preview smoke
+
+    func testPathTracerPreviewFramePathRenders() throws {
+        let view = try makeHostedView(size: 256)
+        let renderer = try MetalRenderer()
+        try renderer.attachTo(view: view)
+        renderer.updateDrawableSize(to: view.drawableSize)
+        renderer.renderMode = .pathTracer
+        let driver = DrawDriver()
+        view.delegate = driver
+        let scene = makeStaticScene(meshCount: 2)
+
+        for frame in 0..<3 {
+            let stats = renderFrame(renderer: renderer, scene: scene, view: view, driver: driver, timeout: 30)
+            XCTAssertEqual(stats.frameStatus, .rendered, "PT preview frame \(frame) status: \(stats.frameStatus)")
+        }
+    }
+}
