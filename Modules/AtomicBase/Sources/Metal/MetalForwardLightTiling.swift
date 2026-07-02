@@ -1,0 +1,398 @@
+import CoreGraphics
+import Foundation
+import Metal
+import simd
+
+/// Per-tile forward light binning: builds the screen-space tile -> light-index lists the forward
+/// fragment shader iterates, either on the CPU (fallback) or with the `forwardLightCulling`
+/// compute kernel, plus the shared GPU buffers for lights, tile headers, and tile indices.
+///
+/// `@unchecked Sendable` under the same discipline as `MetalForwardRenderPass`: all mutation
+/// happens on the frame encoding path (main thread or render worker, never both concurrently for
+/// one frame), and the buffers are per-frame-rewritten CPU-visible storage.
+final class MetalForwardLightTiling: @unchecked Sendable {
+    private static let tileSizePixels = 32
+    private static let maxLightsPerTile = 64
+
+    private let device: MTLDevice
+    private var forwardLightTileHeaders: [SIMD4<UInt32>] = []
+    private var forwardLightTileIndices: [UInt32] = []
+    private var forwardLightTileWriteCounts: [UInt32] = []
+    private var forwardLightTileHeaderBuffer: MTLBuffer?
+    private var forwardLightTileIndexBuffer: MTLBuffer?
+    private var forwardLightBuffer: MTLBuffer?
+    /// Per-light tile AABBs uploaded for the GPU light-culling compute pass.
+    private var forwardLightBoundsBuffer: MTLBuffer?
+    /// Compute pipeline that builds per-tile light index lists on the GPU.
+    private var forwardLightCullingPipeline: MTLComputePipelineState?
+
+    init(device: MTLDevice) {
+        self.device = device
+    }
+
+    /// Creates the GPU light-culling pipeline when the library provides the kernel.
+    func configure(library: MTLLibrary) throws {
+        if let cullingFunction = library.makeFunction(name: "forwardLightCulling") {
+            forwardLightCullingPipeline = try device.makeComputePipelineState(function: cullingFunction)
+        }
+    }
+
+    struct Bindings {
+        var headerBuffer: MTLBuffer
+        var indexBuffer: MTLBuffer
+        var options: SIMD4<Float>
+    }
+
+    /// Resets `array` to `count` copies of `value`, filling existing storage in place when the size
+    /// is unchanged and only reallocating when the tile grid resizes.
+    ///
+    /// - Performance: Replaces `append(contentsOf: repeatElement(...))`, whose generic `Sequence`
+    ///   copy (`_copySequenceContents` over `Repeated`) and metadata instantiation dominated the
+    ///   per-frame CPU cost of tiled-light binning at typical viewport tile counts.
+    private func resetTileArray<T>(_ array: inout [T], to value: T, count: Int) {
+        if array.count == count {
+            array.withUnsafeMutableBufferPointer { $0.update(repeating: value) }
+        } else {
+            array = [T](repeating: value, count: count)
+        }
+    }
+
+    func updateTiles(
+        lights: [RenderLight],
+        viewProjection: simd_float4x4,
+        viewportSize: CGSize
+    ) -> Bindings? {
+        let tileSize = Self.tileSizePixels
+        let maxLightsPerTile = Self.maxLightsPerTile
+        let lightCount = min(lights.count, MetalRenderer.maxRasterForwardLights)
+        let width = max(Int(ceil(Double(viewportSize.width))), 1)
+        let height = max(Int(ceil(Double(viewportSize.height))), 1)
+        let columns = max(1, (width + tileSize - 1) / tileSize)
+        let rows = max(1, (height + tileSize - 1) / tileSize)
+        let tileCount = max(1, columns * rows)
+
+        if lightCount == 0 || viewportSize.width <= 0 || viewportSize.height <= 0 {
+            resetTileArray(&forwardLightTileHeaders, to: .zero, count: 1)
+            resetTileArray(&forwardLightTileIndices, to: .max, count: 1)
+            guard let headerBuffer = uploadForwardLightTileHeaders(),
+                  let indexBuffer = uploadForwardLightTileIndices() else {
+                return nil
+            }
+            return Bindings(
+                headerBuffer: headerBuffer,
+                indexBuffer: indexBuffer,
+                options: .zero
+            )
+        }
+
+        resetTileArray(&forwardLightTileHeaders, to: .zero, count: tileCount)
+
+        for lightIndex in 0..<lightCount {
+            let light = lights[lightIndex]
+            guard light.intensity > 0 else { continue }
+            guard let bounds = tileBounds(
+                for: light,
+                viewProjection: viewProjection,
+                width: width,
+                height: height,
+                columns: columns,
+                rows: rows
+            ) else {
+                continue
+            }
+            var tileY = bounds.minY
+            while tileY <= bounds.maxY {
+                var tileX = bounds.minX
+                while tileX <= bounds.maxX {
+                    countForwardLight(tileX: tileX, tileY: tileY, columns: columns)
+                    tileX += 1
+                }
+                tileY += 1
+            }
+        }
+
+        var tileIndexOffset: UInt32 = 0
+        for tileIndex in forwardLightTileHeaders.indices {
+            let lightCount = min(forwardLightTileHeaders[tileIndex].y, UInt32(maxLightsPerTile))
+            forwardLightTileHeaders[tileIndex].x = tileIndexOffset
+            forwardLightTileHeaders[tileIndex].y = lightCount
+            tileIndexOffset += lightCount
+        }
+
+        let indexCount = max(Int(tileIndexOffset), 1)
+        resetTileArray(&forwardLightTileIndices, to: .max, count: indexCount)
+        resetTileArray(&forwardLightTileWriteCounts, to: 0, count: tileCount)
+
+        for lightIndex in 0..<lightCount {
+            let light = lights[lightIndex]
+            guard light.intensity > 0 else { continue }
+            guard let bounds = tileBounds(
+                for: light,
+                viewProjection: viewProjection,
+                width: width,
+                height: height,
+                columns: columns,
+                rows: rows
+            ) else {
+                continue
+            }
+            var tileY = bounds.minY
+            while tileY <= bounds.maxY {
+                var tileX = bounds.minX
+                while tileX <= bounds.maxX {
+                    writeForwardLight(lightIndex, tileX: tileX, tileY: tileY, columns: columns)
+                    tileX += 1
+                }
+                tileY += 1
+            }
+        }
+
+        guard let headerBuffer = uploadForwardLightTileHeaders(),
+              let indexBuffer = uploadForwardLightTileIndices() else {
+            return nil
+        }
+        return Bindings(
+            headerBuffer: headerBuffer,
+            indexBuffer: indexBuffer,
+            options: SIMD4<Float>(
+                Float(tileSize),
+                Float(columns),
+                Float(rows),
+                Float(maxLightsPerTile)
+            )
+        )
+    }
+
+    func computeTilesGPU(
+        lights: [RenderLight],
+        viewProjection: simd_float4x4,
+        viewportSize: CGSize,
+        commandBuffer: MTLCommandBuffer
+    ) -> Bindings? {
+        guard let pipeline = forwardLightCullingPipeline else { return nil }
+
+        let tileSize = Self.tileSizePixels
+        let maxLightsPerTile = Self.maxLightsPerTile
+        let lightCount = min(lights.count, MetalRenderer.maxRasterForwardLights)
+        let width = max(Int(ceil(Double(viewportSize.width))), 1)
+        let height = max(Int(ceil(Double(viewportSize.height))), 1)
+        let columns = max(1, (width + tileSize - 1) / tileSize)
+        let rows = max(1, (height + tileSize - 1) / tileSize)
+        let tileCount = max(1, columns * rows)
+
+        if lightCount == 0 || viewportSize.width <= 0 || viewportSize.height <= 0 {
+            resetTileArray(&forwardLightTileHeaders, to: .zero, count: 1)
+            resetTileArray(&forwardLightTileIndices, to: .max, count: 1)
+            guard let headerBuffer = uploadForwardLightTileHeaders(),
+                  let indexBuffer = uploadForwardLightTileIndices() else {
+                return nil
+            }
+            return Bindings(headerBuffer: headerBuffer, indexBuffer: indexBuffer, options: .zero)
+        }
+
+        // Per-light tile AABB: (minTileX, minTileY, maxTileX, maxTileY). x == .max marks a skipped
+        // light (zero intensity or fully off-screen) so the kernel's range test never matches it.
+        var bounds = [SIMD4<UInt32>](repeating: SIMD4<UInt32>(.max, 0, 0, 0), count: lightCount)
+        for lightIndex in 0..<lightCount {
+            let light = lights[lightIndex]
+            guard light.intensity > 0,
+                  let tile = tileBounds(
+                    for: light,
+                    viewProjection: viewProjection,
+                    width: width,
+                    height: height,
+                    columns: columns,
+                    rows: rows
+                  ) else {
+                continue
+            }
+            bounds[lightIndex] = SIMD4<UInt32>(
+                UInt32(tile.minX),
+                UInt32(tile.minY),
+                UInt32(tile.maxX),
+                UInt32(tile.maxY)
+            )
+        }
+
+        guard let boundsBuffer = uploadForwardValues(bounds, into: &forwardLightBoundsBuffer) else {
+            return nil
+        }
+
+        let headerByteCount = tileCount * MemoryLayout<SIMD4<UInt32>>.stride
+        let indexByteCount = tileCount * maxLightsPerTile * MemoryLayout<UInt32>.stride
+        guard let headerBuffer = ensureForwardBuffer(&forwardLightTileHeaderBuffer, byteCount: headerByteCount),
+              let indexBuffer = ensureForwardBuffer(&forwardLightTileIndexBuffer, byteCount: indexByteCount),
+              let encoder = commandBuffer.makeComputeCommandEncoder() else {
+            return nil
+        }
+
+        var params = SIMD4<UInt32>(UInt32(columns), UInt32(rows), UInt32(lightCount), UInt32(maxLightsPerTile))
+        encoder.setComputePipelineState(pipeline)
+        encoder.setBuffer(boundsBuffer, offset: 0, index: 0)
+        encoder.setBytes(&params, length: MemoryLayout<SIMD4<UInt32>>.stride, index: 1)
+        encoder.setBuffer(headerBuffer, offset: 0, index: 2)
+        encoder.setBuffer(indexBuffer, offset: 0, index: 3)
+        let threadgroupWidth = min(pipeline.maxTotalThreadsPerThreadgroup, 64)
+        encoder.dispatchThreads(
+            MTLSize(width: tileCount, height: 1, depth: 1),
+            threadsPerThreadgroup: MTLSize(width: threadgroupWidth, height: 1, depth: 1)
+        )
+        encoder.endEncoding()
+
+        return Bindings(
+            headerBuffer: headerBuffer,
+            indexBuffer: indexBuffer,
+            options: SIMD4<Float>(Float(tileSize), Float(columns), Float(rows), Float(maxLightsPerTile))
+        )
+    }
+
+    /// Ensures `buffer` exists and holds at least `byteCount` bytes, reallocating only when it must grow.
+    /// Shared storage so the same buffers serve both the CPU upload path and GPU compute writes.
+    private func ensureForwardBuffer(_ buffer: inout MTLBuffer?, byteCount: Int) -> MTLBuffer? {
+        let needed = max(byteCount, 1)
+        if buffer == nil || (buffer?.length ?? 0) < needed {
+            buffer = device.makeBuffer(length: needed, options: [])
+        }
+        return buffer
+    }
+
+    private func countForwardLight(tileX: Int, tileY: Int, columns: Int) {
+        let tileIndex = tileY * columns + tileX
+        let currentCount = forwardLightTileHeaders[tileIndex].y
+        guard currentCount < UInt32(Self.maxLightsPerTile) else { return }
+
+        forwardLightTileHeaders[tileIndex].y = currentCount + 1
+    }
+
+    private func writeForwardLight(_ lightIndex: Int, tileX: Int, tileY: Int, columns: Int) {
+        let tileIndex = tileY * columns + tileX
+        let writtenCount = forwardLightTileWriteCounts[tileIndex]
+        let tileLightCount = forwardLightTileHeaders[tileIndex].y
+        guard writtenCount < tileLightCount else { return }
+
+        let indexOffset = Int(forwardLightTileHeaders[tileIndex].x + writtenCount)
+        guard indexOffset < forwardLightTileIndices.count else { return }
+        forwardLightTileIndices[indexOffset] = UInt32(lightIndex)
+        forwardLightTileWriteCounts[tileIndex] = writtenCount + 1
+    }
+
+    private func tileBounds(
+        for light: RenderLight,
+        viewProjection: simd_float4x4,
+        width: Int,
+        height: Int,
+        columns: Int,
+        rows: Int
+    ) -> (minX: Int, maxX: Int, minY: Int, maxY: Int)? {
+        let allTiles = (minX: 0, maxX: columns - 1, minY: 0, maxY: rows - 1)
+        guard light.type != .directional else { return allTiles }
+
+        let radius = max(light.range, 0.001)
+        guard let pixelBounds = projectedPixelBounds(
+            center: light.position,
+            radius: radius,
+            viewProjection: viewProjection,
+            width: width,
+            height: height
+        ) else {
+            return allTiles
+        }
+
+        guard pixelBounds.maxX >= 0,
+              pixelBounds.minX < Float(width),
+              pixelBounds.maxY >= 0,
+              pixelBounds.minY < Float(height) else {
+            return nil
+        }
+
+        let tileSize = Float(Self.tileSizePixels)
+        let minTileX = max(0, min(columns - 1, Int(floor(pixelBounds.minX / tileSize))))
+        let maxTileX = max(0, min(columns - 1, Int(floor(pixelBounds.maxX / tileSize))))
+        let minTileY = max(0, min(rows - 1, Int(floor(pixelBounds.minY / tileSize))))
+        let maxTileY = max(0, min(rows - 1, Int(floor(pixelBounds.maxY / tileSize))))
+        return (minTileX, maxTileX, minTileY, maxTileY)
+    }
+
+    private func projectedPixelBounds(
+        center: Vector3,
+        radius: Float,
+        viewProjection: simd_float4x4,
+        width: Int,
+        height: Int
+    ) -> (minX: Float, maxX: Float, minY: Float, maxY: Float)? {
+        let samples = [
+            center,
+            center + Vector3(radius, 0, 0),
+            center - Vector3(radius, 0, 0),
+            center + Vector3(0, radius, 0),
+            center - Vector3(0, radius, 0),
+            center + Vector3(0, 0, radius),
+            center - Vector3(0, 0, radius)
+        ]
+
+        var minX = Float.greatestFiniteMagnitude
+        var maxX = -Float.greatestFiniteMagnitude
+        var minY = Float.greatestFiniteMagnitude
+        var maxY = -Float.greatestFiniteMagnitude
+
+        for sample in samples {
+            guard let pixel = projectToPixel(
+                sample,
+                viewProjection: viewProjection,
+                width: width,
+                height: height
+            ) else {
+                return nil
+            }
+            minX = min(minX, pixel.x)
+            maxX = max(maxX, pixel.x)
+            minY = min(minY, pixel.y)
+            maxY = max(maxY, pixel.y)
+        }
+
+        return (minX, maxX, minY, maxY)
+    }
+
+    private func projectToPixel(
+        _ point: Vector3,
+        viewProjection: simd_float4x4,
+        width: Int,
+        height: Int
+    ) -> SIMD2<Float>? {
+        let clip = viewProjection * SIMD4<Float>(point.x, point.y, point.z, 1)
+        guard clip.w.isFinite, clip.w > 0.0001 else { return nil }
+
+        let ndc = SIMD2<Float>(clip.x / clip.w, clip.y / clip.w)
+        guard ndc.x.isFinite, ndc.y.isFinite else { return nil }
+        return SIMD2<Float>(
+            (ndc.x * 0.5 + 0.5) * Float(width),
+            (0.5 - ndc.y * 0.5) * Float(height)
+        )
+    }
+
+    private func uploadForwardLightTileHeaders() -> MTLBuffer? {
+        uploadForwardValues(forwardLightTileHeaders, into: &forwardLightTileHeaderBuffer)
+    }
+
+    private func uploadForwardLightTileIndices() -> MTLBuffer? {
+        uploadForwardValues(forwardLightTileIndices, into: &forwardLightTileIndexBuffer)
+    }
+
+    func uploadLights(_ lights: [GPULight]) -> MTLBuffer? {
+        uploadForwardValues(lights, into: &forwardLightBuffer)
+    }
+
+    private func uploadForwardValues<T>(_ values: [T], into buffer: inout MTLBuffer?) -> MTLBuffer? {
+        let byteCount = max(values.count * MemoryLayout<T>.stride, 1)
+        if buffer == nil || (buffer?.length ?? 0) < byteCount {
+            buffer = device.makeBuffer(length: byteCount, options: [])
+        }
+        guard let buffer else { return nil }
+        values.withUnsafeBytes { bytes in
+            guard let source = bytes.baseAddress else { return }
+            memcpy(buffer.contents(), source, bytes.count)
+        }
+        return buffer
+    }
+
+}
