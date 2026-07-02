@@ -19,9 +19,12 @@ final class MetalSpotShadowPass: @unchecked Sendable {
         var slice: Int
     }
 
-    /// Maximum simultaneous spot-light shadows (one map slice each) — the public budget, see
-    /// ``RendererShadowSettings/maxSpotShadowLights`` for the oversubscription behavior.
-    static let maxLights = RendererShadowSettings.maxSpotShadowLights
+    /// Maximum simultaneous spot-light shadows (one map slice each) — the configured budget, fixed
+    /// at init because the depth array is allocated at this size and never above 4 (the shader's
+    /// `FrameUniforms.spotShadowViewProj[4]`). See
+    /// ``RendererShadowSettings/maxSpotShadowLights-swift.property`` for configuration and
+    /// oversubscription behavior.
+    let maxLights: Int
 
     private let device: MTLDevice
     private var mapSize: Int
@@ -40,9 +43,10 @@ final class MetalSpotShadowPass: @unchecked Sendable {
     /// Map resolution, for host shadow diagnostics.
     var mapResolution: Int { mapSize }
 
-    init(device: MTLDevice, mapSize: Int = 1024) {
+    init(device: MTLDevice, mapSize: Int = 1024, maxLights: Int = RendererShadowSettings.maxSpotShadowLights) {
         self.device = device
         self.mapSize = mapSize
+        self.maxLights = max(1, min(RendererShadowSettings.maxSpotShadowLights, maxLights))
     }
 
     @MainActor
@@ -70,7 +74,7 @@ final class MetalSpotShadowPass: @unchecked Sendable {
         descriptor.pixelFormat = .depth32Float
         descriptor.width = mapSize
         descriptor.height = mapSize
-        descriptor.arrayLength = Self.maxLights
+        descriptor.arrayLength = maxLights
         descriptor.mipmapLevelCount = 1
         descriptor.storageMode = .private
         descriptor.usage = [.renderTarget, .shaderRead]
@@ -92,9 +96,9 @@ final class MetalSpotShadowPass: @unchecked Sendable {
         ensureTextures()
         guard let depthArray else { sliceViewProjections = []; return }
 
-        var viewProjections = [Matrix4x4](repeating: .identity(), count: Self.maxLights)
+        var viewProjections = [Matrix4x4](repeating: .identity(), count: maxLights)
 
-        for light in lights where light.slice >= 0 && light.slice < Self.maxLights {
+        for light in lights where light.slice >= 0 && light.slice < maxLights {
             let viewProjection = viewProjection(for: light)
             viewProjections[light.slice] = viewProjection
 
@@ -140,9 +144,9 @@ final class MetalSpotShadowPass: @unchecked Sendable {
         ensureTextures()
         guard let depthArray else { sliceViewProjections = []; return }
 
-        var viewProjections = [Matrix4x4](repeating: .identity(), count: Self.maxLights)
+        var viewProjections = [Matrix4x4](repeating: .identity(), count: maxLights)
 
-        for light in lights where light.slice >= 0 && light.slice < Self.maxLights {
+        for light in lights where light.slice >= 0 && light.slice < maxLights {
             let viewProjection = viewProjection(for: light)
             viewProjections[light.slice] = viewProjection
 

@@ -895,14 +895,39 @@ public struct RendererShadowSettings: Equatable, Sendable {
     /// Resolution of each shadow-casting spot light's perspective shadow map. Separate from the
     /// directional `mapSize` so a quality preset can budget local-light shadows independently.
     public var spotShadowMapSize: Int
+    /// Budget of simultaneous shadow-casting point lights; each granted caster owns one slice of
+    /// the shared shadow cube array. Clamped to `1...16` on init.
+    ///
+    /// **Init-time:** the renderer allocates the cube array and slot-assignment state at this size
+    /// when it is created (`RenderConfiguration.shadowSettings`); assigning `shadowSettings` on a
+    /// live renderer keeps the budget it was created with (the setter normalizes this field back to
+    /// the active value). Quality presets carry no budget opinion and never change it.
+    ///
+    /// When a scene submits more opted-in casters than the budget, slices go to the strongest
+    /// candidates by camera-relative priority with sticky ownership and takeover hysteresis (see
+    /// ``maxPointShadowLights-swift.type.property`` for the oversubscription rule);
+    /// requested-vs-active counts are reported through ``ShadowDiagnostics``.
+    ///
+    /// - Important: GPU memory scales linearly with the budget. One cube slice at the fixed 1024²
+    ///   face resolution is 6 × 1024² × 4 bytes ≈ 24 MB, so a budget of 16 reserves ≈ 384 MB once
+    ///   the first shadow-casting point light appears (the array stays unallocated until then).
+    public var maxPointShadowLights: Int
+    /// Budget of simultaneous shadow-casting spot lights (one perspective shadow map each).
+    /// Clamped to `1...4` on init: the forward shader's `FrameUniforms.spotShadowViewProj[4]` —
+    /// part of the public append-only surface-shader ABI — caps the spot budget at 4, so raising it
+    /// is an ABI change, not a configuration change. Init-time and oversubscription semantics match
+    /// ``maxPointShadowLights-swift.property``.
+    public var maxSpotShadowLights: Int
 
     /// Hard cap on cascades — must match the array size in the shader's `FrameUniforms`.
     public static let maxCascades = 4
 
-    /// Hard cap on simultaneous shadow-casting point lights; each granted caster owns one slice of
-    /// the shared shadow cube array (allocated at this size, so the budget is fixed).
+    /// Default budget of simultaneous shadow-casting point lights — the value the per-instance
+    /// ``maxPointShadowLights-swift.property`` takes when not configured. Each granted caster owns
+    /// one slice of the shared shadow cube array (allocated at the configured budget when the
+    /// renderer is created).
     ///
-    /// When a scene submits more opted-in casters than this budget, the renderer grants slices to
+    /// When a scene submits more opted-in casters than the budget, the renderer grants slices to
     /// the strongest candidates by camera-relative priority (`intensity · maxChannel · range² /
     /// distance²`, the same shape as forward light selection) and keeps the assignment sticky: a
     /// light that owns a slice keeps it while it stays submitted and shadow-casting, and a stronger
@@ -911,8 +936,10 @@ public struct RendererShadowSettings: Equatable, Sendable {
     /// Requested-vs-active caster counts are reported through ``ShadowDiagnostics``.
     public static let maxPointShadowLights = 4
 
-    /// Hard cap on simultaneous shadow-casting spot lights (one perspective shadow map each).
-    /// Oversubscription behaves exactly like ``maxPointShadowLights``.
+    /// Default budget of simultaneous shadow-casting spot lights (one perspective shadow map each)
+    /// — the value the per-instance ``maxSpotShadowLights-swift.property`` takes when not
+    /// configured, and also its upper clamp (the shader ABI fixes 4 spot shadow matrices).
+    /// Oversubscription behaves exactly like ``maxPointShadowLights-swift.type.property``.
     public static let maxSpotShadowLights = 4
 
     /// Creates sanitized shadow settings.
@@ -925,7 +952,9 @@ public struct RendererShadowSettings: Equatable, Sendable {
         softness: Float = 6,
         cascadeCount: Int = 3,
         normalBias: Float = 2.0,
-        spotShadowMapSize: Int = 1024
+        spotShadowMapSize: Int = 1024,
+        maxPointShadowLights: Int = RendererShadowSettings.maxPointShadowLights,
+        maxSpotShadowLights: Int = RendererShadowSettings.maxSpotShadowLights
     ) {
         self.isEnabled = isEnabled
         self.mapSize = Self.clampedMapSize(mapSize)
@@ -936,6 +965,8 @@ public struct RendererShadowSettings: Equatable, Sendable {
         self.cascadeCount = max(1, min(Self.maxCascades, cascadeCount))
         self.normalBias = max(0, min(8, normalBias))
         self.spotShadowMapSize = Self.clampedSpotMapSize(spotShadowMapSize)
+        self.maxPointShadowLights = max(1, min(16, maxPointShadowLights))
+        self.maxSpotShadowLights = max(1, min(Self.maxSpotShadowLights, maxSpotShadowLights))
     }
 
     /// Returns a sanitized copy of these settings.
@@ -949,7 +980,9 @@ public struct RendererShadowSettings: Equatable, Sendable {
             softness: softness,
             cascadeCount: cascadeCount,
             normalBias: normalBias,
-            spotShadowMapSize: spotShadowMapSize
+            spotShadowMapSize: spotShadowMapSize,
+            maxPointShadowLights: maxPointShadowLights,
+            maxSpotShadowLights: maxSpotShadowLights
         )
     }
 
@@ -1249,8 +1282,13 @@ public struct RenderConfiguration {
         self.exposure = exposure
         self.toneMappingMode = toneMappingMode
         if let qualityPreset {
-            let settings = qualityPreset.settings
-            self.shadowSettings = settings.shadowSettings
+            // Presets override shadow quality but carry no budget opinion: the local-light shadow
+            // budgets are init-time allocation sizes, kept from the explicitly passed settings.
+            var presetShadowSettings = qualityPreset.settings.shadowSettings
+            let sanitizedSettings = shadowSettings.sanitized()
+            presetShadowSettings.maxPointShadowLights = sanitizedSettings.maxPointShadowLights
+            presetShadowSettings.maxSpotShadowLights = sanitizedSettings.maxSpotShadowLights
+            self.shadowSettings = presetShadowSettings
         } else {
             self.shadowSettings = shadowSettings.sanitized()
         }

@@ -4,8 +4,9 @@ import Foundation
 ///
 /// The forward light list is re-prioritized every frame by camera relevance, so which casters reach
 /// the shadow passes — and in which order — changes as the camera moves. Assigning slices by list
-/// order therefore reassigns them between frames when a scene submits more casters than
-/// `RendererShadowSettings.maxPointShadowLights`/`maxSpotShadowLights`: shadows pop in and out at the
+/// order therefore reassigns them between frames when a scene submits more casters than the
+/// configured point/spot shadow budget (`RendererShadowSettings.maxPointShadowLights`/
+/// `maxSpotShadowLights`): shadows pop in and out at the
 /// budget boundary, and every reassigned slice invalidates the point pass's static-shadow cache (a
 /// 6-face cube re-render per light per frame).
 ///

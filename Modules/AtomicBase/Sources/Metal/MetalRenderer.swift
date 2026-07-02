@@ -155,11 +155,19 @@ public final class MetalRenderer: @MainActor Renderer {
         didSet { screenSpaceReflection = screenSpaceReflection.sanitized() }
     }
     /// Shadow-map quality and enablement settings.
+    ///
+    /// The local-light shadow budgets (`maxPointShadowLights`/`maxSpotShadowLights`) are init-time:
+    /// the cube/spot shadow arrays and slot-assignment state were allocated at the budgets the
+    /// renderer was created with (`RenderConfiguration.shadowSettings`), so assignments here keep
+    /// those values (the setter normalizes the budget fields back to the active budgets).
     public var shadowSettings: RendererShadowSettings {
         didSet {
             let previousMapSize = oldValue.mapSize
             let previousSpotMapSize = oldValue.spotShadowMapSize
-            shadowSettings = shadowSettings.sanitized()
+            var sanitized = shadowSettings.sanitized()
+            sanitized.maxPointShadowLights = pointShadowPass.maxLights
+            sanitized.maxSpotShadowLights = spotShadowPass.maxLights
+            shadowSettings = sanitized
             if shadowSettings.mapSize != previousMapSize {
                 shadowPass.updateMapSize(shadowSettings.mapSize, cascadeCount: shadowSettings.cascadeCount)
             }
@@ -301,9 +309,10 @@ public final class MetalRenderer: @MainActor Renderer {
     private let shadowPass: MetalShadowPass
     private let pointShadowPass: MetalPointShadowPass
     private let spotShadowPass: MetalSpotShadowPass
-    /// Sticky per-frame owners of the point/spot shadow slices (see `MetalShadowSlotAssigner`).
-    private var pointShadowSlotAssigner = MetalShadowSlotAssigner(slotCount: MetalPointShadowPass.maxLights)
-    private var spotShadowSlotAssigner = MetalShadowSlotAssigner(slotCount: MetalSpotShadowPass.maxLights)
+    /// Sticky per-frame owners of the point/spot shadow slices (see `MetalShadowSlotAssigner`),
+    /// sized at init from the configured shadow budgets.
+    private var pointShadowSlotAssigner: MetalShadowSlotAssigner
+    private var spotShadowSlotAssigner: MetalShadowSlotAssigner
     /// Snapshot of the active shadow configuration, refreshed each rendered frame for host diagnostics.
     public private(set) var shadowDiagnostics = ShadowDiagnostics()
     private let selectionOutlinePass: MetalSelectionOutlinePass
@@ -394,8 +403,19 @@ public final class MetalRenderer: @MainActor Renderer {
             frameSlotCount: Self.maxFramesInFlight + 1
         )
         self.shadowPass = MetalShadowPass(device: device)
-        self.pointShadowPass = MetalPointShadowPass(device: device)
-        self.spotShadowPass = MetalSpotShadowPass(device: device, mapSize: self.shadowSettings.spotShadowMapSize)
+        // The local-light shadow budgets are init-time: the cube/spot arrays and the sticky
+        // slot-assigner state are allocated at the configured size and stay fixed for the
+        // renderer's lifetime (live `shadowSettings` assignments keep these budgets).
+        self.pointShadowPass = MetalPointShadowPass(
+            device: device, maxLights: self.shadowSettings.maxPointShadowLights
+        )
+        self.spotShadowPass = MetalSpotShadowPass(
+            device: device,
+            mapSize: self.shadowSettings.spotShadowMapSize,
+            maxLights: self.shadowSettings.maxSpotShadowLights
+        )
+        self.pointShadowSlotAssigner = MetalShadowSlotAssigner(slotCount: pointShadowPass.maxLights)
+        self.spotShadowSlotAssigner = MetalShadowSlotAssigner(slotCount: spotShadowPass.maxLights)
         self.selectionOutlinePass = MetalSelectionOutlinePass(device: device)
         self.selectionWirePass = MetalSelectionWirePass(device: device)
         self.particlePass = MetalParticlePass(device: device)

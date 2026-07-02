@@ -19,14 +19,16 @@ final class MetalPointShadowPass: @unchecked Sendable {
         var id: ObjectIdentifier?
     }
 
-    /// Maximum simultaneous point-light shadows (one cube-array slice each) — the public budget,
-    /// see ``RendererShadowSettings/maxPointShadowLights`` for the oversubscription behavior.
-    static let maxLights = RendererShadowSettings.maxPointShadowLights
+    /// Maximum simultaneous point-light shadows (one cube-array slice each) — the configured
+    /// budget, fixed at init because the cube array is allocated at this size. See
+    /// ``RendererShadowSettings/maxPointShadowLights-swift.property`` for configuration and
+    /// oversubscription behavior.
+    let maxLights: Int
 
     /// When true, a light's 6 cube faces are re-rendered only when its identity, position, range, or the
     /// shadow-caster set changed since the slice was last drawn (static lights then cost nothing).
     var cacheStaticShadows = false
-    private var sliceContent = [SliceContent?](repeating: nil, count: maxLights)
+    private var sliceContent: [SliceContent?]
 
     /// What a cube-array slice currently holds, for the static-shadow cache.
     private struct SliceContent: Equatable {
@@ -45,9 +47,11 @@ final class MetalPointShadowPass: @unchecked Sendable {
     private var depthTexture: MTLTexture?
     private(set) var cubeArray: MTLTexture?
 
-    init(device: MTLDevice, cubeSize: Int = 1024) {
+    init(device: MTLDevice, cubeSize: Int = 1024, maxLights: Int = RendererShadowSettings.maxPointShadowLights) {
         self.device = device
         self.cubeSize = cubeSize
+        self.maxLights = max(1, maxLights)
+        self.sliceContent = [SliceContent?](repeating: nil, count: self.maxLights)
     }
 
     @MainActor
@@ -66,7 +70,7 @@ final class MetalPointShadowPass: @unchecked Sendable {
         cube.pixelFormat = .r32Float
         cube.width = cubeSize
         cube.height = cubeSize
-        cube.arrayLength = Self.maxLights
+        cube.arrayLength = maxLights
         cube.storageMode = .private
         cube.usage = [.renderTarget, .shaderRead]
         cubeArray = device.makeTexture(descriptor: cube)
@@ -92,7 +96,7 @@ final class MetalPointShadowPass: @unchecked Sendable {
         ensureTextures()
         guard let cubeArray, let depthTexture else { return }
 
-        for light in lights where light.slice >= 0 && light.slice < Self.maxLights {
+        for light in lights where light.slice >= 0 && light.slice < maxLights {
             // Static-shadow cache: skip a light's 6 faces if its slice already holds the same light
             // (by node id), at the same position/range, with the same shadow-caster generation. The
             // private cube texture retains the previous content, so the forward pass samples it as-is.
@@ -158,7 +162,7 @@ final class MetalPointShadowPass: @unchecked Sendable {
         ensureTextures()
         guard let cubeArray, let depthTexture else { return }
 
-        for light in lights where light.slice >= 0 && light.slice < Self.maxLights {
+        for light in lights where light.slice >= 0 && light.slice < maxLights {
             // Static-shadow cache: skip a light's 6 faces if its slice already holds the same light
             // (by node id), at the same position/range, with the same shadow-caster generation. The
             // private cube texture retains the previous content, so the forward pass samples it as-is.
