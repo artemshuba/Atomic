@@ -98,9 +98,12 @@ final class MetalForwardRenderPass: @unchecked Sendable {
     /// Per-tile light binning (CPU fallback + GPU compute) and the shared light/tile buffers.
     private let lightTiling: MetalForwardLightTiling
 
-    init(device: MTLDevice, materialBinder: MetalMaterialBinder, resourceCache: MetalResourceCache) {
+    /// - Parameter frameSlotCount: Independent per-frame slot count for the CPU-written light/tiling
+    ///   buffers (see `MetalForwardLightTiling`): the renderer's frames-in-flight count plus one extra
+    ///   slot for synchronous offscreen renders that can overlap in-flight live frames.
+    init(device: MTLDevice, materialBinder: MetalMaterialBinder, resourceCache: MetalResourceCache, frameSlotCount: Int = 1) {
         self.device = device
-        self.lightTiling = MetalForwardLightTiling(device: device)
+        self.lightTiling = MetalForwardLightTiling(device: device, frameSlotCount: frameSlotCount)
         self.materialBinder = materialBinder
         self.resourceCache = resourceCache
     }
@@ -484,6 +487,10 @@ final class MetalForwardRenderPass: @unchecked Sendable {
     }
 
     /// Snapshot-backed forward pass used as the migration boundary for future off-main encoding.
+    ///
+    /// - Parameter frameSlot: Frames-in-flight slot whose per-frame light/tiling buffers this call
+    ///   may rewrite. Live frames pass the slot acquired from `MetalFramesInFlight`; synchronous
+    ///   offscreen renders pass a dedicated slot that no live frame uses.
     func encodeForwardPass(
         snapshot: RenderFrameSnapshot,
         frameUniforms: inout GPUFrameUniforms,
@@ -497,6 +504,7 @@ final class MetalForwardRenderPass: @unchecked Sendable {
         options: RenderOptions,
         encoder: MTLRenderCommandEncoder,
         stats: inout RendererStats,
+        frameSlot: Int,
         layerMode: LayerMode = .all,
         refractionTexture: MTLTexture? = nil,
         precomputedTileBindings: ForwardLightTileBindings? = nil,
@@ -541,7 +549,8 @@ final class MetalForwardRenderPass: @unchecked Sendable {
         if let tileBindings = precomputedTileBindings ?? lightTiling.updateTiles(
             lights: snapshot.lights,
             viewProjection: frameUniforms.viewProj,
-            viewportSize: viewportSize
+            viewportSize: viewportSize,
+            frameSlot: frameSlot
         ) {
             frameUniforms.forwardTileOptions = tileBindings.options
             encoder.setFragmentBuffer(tileBindings.headerBuffer, offset: 0, index: 3)
@@ -563,7 +572,7 @@ final class MetalForwardRenderPass: @unchecked Sendable {
                     spotShadowSlice: shadows.spotShadowSlices.indices.contains(index) ? shadows.spotShadowSlices[index] : -1
                 )
             }
-        if let lightBuffer = lightTiling.uploadLights(gpuLights) {
+        if let lightBuffer = lightTiling.uploadLights(gpuLights, frameSlot: frameSlot) {
             encoder.setFragmentBuffer(lightBuffer, offset: 0, index: 2)
         }
 
@@ -671,16 +680,20 @@ final class MetalForwardRenderPass: @unchecked Sendable {
         }
     }
 
+    /// - Parameter frameSlot: Frames-in-flight slot whose bounds/header/index buffers the culling
+    ///   pass rewrites (see `MetalForwardLightTiling.computeTilesGPU`).
     func computeForwardLightTilesGPU(
         snapshot: RenderFrameSnapshot,
         viewProjection: simd_float4x4,
         viewportSize: CGSize,
+        frameSlot: Int,
         commandBuffer: MTLCommandBuffer
     ) -> ForwardLightTileBindings? {
         lightTiling.computeTilesGPU(
             lights: snapshot.lights,
             viewProjection: viewProjection,
             viewportSize: viewportSize,
+            frameSlot: frameSlot,
             commandBuffer: commandBuffer
         )
     }

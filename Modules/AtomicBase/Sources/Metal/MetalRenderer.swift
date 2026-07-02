@@ -276,6 +276,11 @@ public final class MetalRenderer: @MainActor Renderer {
     /// all samples so `MetalHiZPyramidPass` can max-resolve them instead of relying on sample0 depth.
     private var hiZForwardDepthTexture: MTLTexture?
     private static let maxFramesInFlight = 3
+    /// Per-frame buffer slot reserved for synchronous offscreen renders (`renderImage`). Those encode
+    /// on the main actor while previously committed live frames may still be executing on the GPU, so
+    /// they must not rewrite a live frame's slot; they wait for completion before returning, so a
+    /// single extra slot is never rewritten while its own GPU work is in flight.
+    private static let offscreenFrameSlot = maxFramesInFlight
     private let framesInFlight = MetalFramesInFlight(maxFramesInFlight: MetalRenderer.maxFramesInFlight)
 
     private weak var view: MTKView?
@@ -374,10 +379,13 @@ public final class MetalRenderer: @MainActor Renderer {
         self.graphTransientPool = MetalTransientTexturePool(device: device)
         self.renderWorker = MetalRenderWorker(maxFramesInFlight: Self.maxFramesInFlight)
         self.materialBinder = MetalMaterialBinder(resourceCache: resourceCache)
+        // One slot per frame in flight, plus the dedicated slot for synchronous offscreen renders
+        // (`Self.offscreenFrameSlot`), which can encode while live frames are still executing.
         self.forwardPass = MetalForwardRenderPass(
             device: device,
             materialBinder: materialBinder,
-            resourceCache: resourceCache
+            resourceCache: resourceCache,
+            frameSlotCount: Self.maxFramesInFlight + 1
         )
         self.shadowPass = MetalShadowPass(device: device)
         self.pointShadowPass = MetalPointShadowPass(device: device)
@@ -898,6 +906,7 @@ public final class MetalRenderer: @MainActor Renderer {
         environment: MetalForwardRenderPass.EnvironmentBindings,
         shadows: MetalForwardRenderPass.ShadowBindings,
         options: MetalForwardRenderPass.RenderOptions,
+        frameSlot: Int,
         commandBuffer: MTLCommandBuffer,
         stats: inout RendererStats
     ) {
@@ -927,6 +936,7 @@ public final class MetalRenderer: @MainActor Renderer {
                 options: options,
                 encoder: gBufferEncoder,
                 stats: &stats,
+                frameSlot: frameSlot,
                 layerMode: .opaqueOnly,
                 sampleCount: 1)
             gBufferEncoder.endEncoding()
@@ -1364,6 +1374,7 @@ public final class MetalRenderer: @MainActor Renderer {
                     snapshot: rasterFrameSnapshot,
                     viewProjection: vp,
                     viewportSize: drawableSize,
+                    frameSlot: frameSlot,
                     commandBuffer: cmd
                 )
                 frameStats.usedGPULightTiling = graphLightTiles != nil
@@ -1413,6 +1424,7 @@ public final class MetalRenderer: @MainActor Renderer {
                 options: forwardOptions,
                 encoder: enc,
                 stats: &frameStats,
+                frameSlot: frameSlot,
                 layerMode: usesRefractionSplit ? .opaqueOnly : .all,
                 precomputedTileBindings: graphLightTiles,
                 hiZCulledObjectIDs: hiZCulledObjectIDs,
@@ -1534,6 +1546,7 @@ public final class MetalRenderer: @MainActor Renderer {
                     options: forwardOptions,
                     encoder: transparentEncoder,
                     stats: &frameStats,
+                    frameSlot: frameSlot,
                     layerMode: .transparentOnly,
                     refractionTexture: graphRefraction,
                     precomputedTileBindings: graphLightTiles,
@@ -1585,6 +1598,7 @@ public final class MetalRenderer: @MainActor Renderer {
                     options: forwardOptions,
                     encoder: reducedEncoder,
                     stats: &frameStats,
+                    frameSlot: frameSlot,
                     layerMode: .reducedResolutionOnly,
                     refractionTexture: nil,
                     precomputedTileBindings: graphLightTiles,
@@ -1629,6 +1643,7 @@ public final class MetalRenderer: @MainActor Renderer {
                         environment: forwardEnvironment,
                         shadows: forwardShadows,
                         options: forwardOptions,
+                        frameSlot: frameSlot,
                         commandBuffer: cmd,
                         stats: &frameStats)
                 }
@@ -1687,6 +1702,7 @@ public final class MetalRenderer: @MainActor Renderer {
                     shadows: forwardShadows,
                     options: forwardOptions,
                     precomputedTileBindings: graphLightTiles,
+                    frameSlot: frameSlot,
                     commandBuffer: cmd,
                     stats: &frameStats
                 ) else {
@@ -2355,6 +2371,7 @@ public final class MetalRenderer: @MainActor Renderer {
                 options: forwardOptions,
                 encoder: forwardEncoder,
                 stats: &stats,
+                frameSlot: Self.offscreenFrameSlot,
                 sampleCount: 1
             )
             particlePass.encode(
@@ -2382,6 +2399,7 @@ public final class MetalRenderer: @MainActor Renderer {
                 environment: forwardEnvironment,
                 shadows: forwardShadows,
                 options: forwardOptions,
+                frameSlot: Self.offscreenFrameSlot,
                 commandBuffer: commandBuffer,
                 stats: &stats
             )
@@ -2404,6 +2422,7 @@ public final class MetalRenderer: @MainActor Renderer {
                 shadows: forwardShadows,
                 options: forwardOptions,
                 precomputedTileBindings: nil,
+                frameSlot: Self.offscreenFrameSlot,
                 commandBuffer: commandBuffer,
                 stats: &stats
             ) else {
@@ -2562,6 +2581,7 @@ public final class MetalRenderer: @MainActor Renderer {
         shadows: MetalForwardRenderPass.ShadowBindings,
         options: MetalForwardRenderPass.RenderOptions,
         precomputedTileBindings: MetalForwardRenderPass.ForwardLightTileBindings?,
+        frameSlot: Int,
         commandBuffer: MTLCommandBuffer,
         stats: inout RendererStats
     ) -> Bool {
@@ -2592,6 +2612,7 @@ public final class MetalRenderer: @MainActor Renderer {
             options: options,
             encoder: encoder,
             stats: &stats,
+            frameSlot: frameSlot,
             layerMode: .foregroundOnly,
             precomputedTileBindings: precomputedTileBindings,
             sampleCount: 1

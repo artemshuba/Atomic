@@ -523,9 +523,9 @@ final class RendererStatsTests: XCTestCase {
             .deletingLastPathComponent()
             .appendingPathComponent("Sources/Metal/MetalForwardLightTiling.swift")
         let tiling = try String(contentsOf: tilingURL, encoding: .utf8)
-        XCTAssertTrue(tiling.contains("private var forwardLightBuffer: MTLBuffer?"))
+        XCTAssertTrue(tiling.contains("private var forwardLightBuffers: [MTLBuffer?]"))
         XCTAssertTrue(methodSource.contains("prefix(MetalRenderer.maxRasterForwardLights)"))
-        XCTAssertTrue(methodSource.contains("lightTiling.uploadLights(gpuLights)"))
+        XCTAssertTrue(methodSource.contains("lightTiling.uploadLights(gpuLights, frameSlot: frameSlot)"))
         XCTAssertTrue(methodSource.contains("encoder.setFragmentBuffer(lightBuffer, offset: 0, index: 2)"))
         XCTAssertFalse(methodSource.contains("encoder.setFragmentBytes(baseAddress, length: bytes.count, index: 2)"))
     }

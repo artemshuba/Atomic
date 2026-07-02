@@ -18,16 +18,40 @@ final class MetalForwardLightTiling: @unchecked Sendable {
     private var forwardLightTileHeaders: [SIMD4<UInt32>] = []
     private var forwardLightTileIndices: [UInt32] = []
     private var forwardLightTileWriteCounts: [UInt32] = []
-    private var forwardLightTileHeaderBuffer: MTLBuffer?
-    private var forwardLightTileIndexBuffer: MTLBuffer?
-    private var forwardLightBuffer: MTLBuffer?
-    /// Per-light tile AABBs uploaded for the GPU light-culling compute pass.
-    private var forwardLightBoundsBuffer: MTLBuffer?
+    /// Number of independent per-frame buffer slots (see `init(device:frameSlotCount:)`).
+    private let frameSlotCount: Int
+    /// Per-slot light/tile buffers, ringed across frames in flight. These are rewritten every frame
+    /// (CPU memcpy on the CPU tiling path and for the culling kernel's bounds input; GPU compute
+    /// writes for headers/indices on the GPU tiling path), so sharing one buffer across in-flight
+    /// frames lets a new frame's CPU writes race the GPU reads of an earlier frame — the cause of
+    /// tile-shaped lighting corruption during fast camera motion. Indexed by the caller's
+    /// frames-in-flight slot.
+    private var forwardLightTileHeaderBuffers: [MTLBuffer?]
+    private var forwardLightTileIndexBuffers: [MTLBuffer?]
+    private var forwardLightBuffers: [MTLBuffer?]
+    /// Per-light tile AABBs uploaded for the GPU light-culling compute pass (per slot; CPU-written).
+    private var forwardLightBoundsBuffers: [MTLBuffer?]
     /// Compute pipeline that builds per-tile light index lists on the GPU.
     private var forwardLightCullingPipeline: MTLComputePipelineState?
 
-    init(device: MTLDevice) {
+    /// - Parameter frameSlotCount: How many independent per-frame buffer slots to keep. Must cover
+    ///   every frame that can be encoding or executing concurrently (the renderer's frames-in-flight
+    ///   count, plus one extra slot for synchronous offscreen renders that can overlap in-flight live
+    ///   frames). Callers pass their acquired `MetalFramesInFlight` slot to `updateTiles` /
+    ///   `computeTilesGPU` / `uploadLights` so a slot is only rewritten after the GPU work that reads
+    ///   it has completed.
+    init(device: MTLDevice, frameSlotCount: Int = 1) {
         self.device = device
+        self.frameSlotCount = max(1, frameSlotCount)
+        self.forwardLightTileHeaderBuffers = Array(repeating: nil, count: self.frameSlotCount)
+        self.forwardLightTileIndexBuffers = Array(repeating: nil, count: self.frameSlotCount)
+        self.forwardLightBuffers = Array(repeating: nil, count: self.frameSlotCount)
+        self.forwardLightBoundsBuffers = Array(repeating: nil, count: self.frameSlotCount)
+    }
+
+    /// Maps any caller-provided slot into the ring (mirrors `MetalHiZVisibilityPass`).
+    private func clampedFrameSlot(_ frameSlot: Int) -> Int {
+        ((frameSlot % frameSlotCount) + frameSlotCount) % frameSlotCount
     }
 
     /// Creates the GPU light-culling pipeline when the library provides the kernel.
@@ -57,11 +81,18 @@ final class MetalForwardLightTiling: @unchecked Sendable {
         }
     }
 
+    /// CPU tiled-light binning: builds the per-tile light index lists on the CPU and uploads them
+    /// into `frameSlot`'s header/index buffers.
+    ///
+    /// - Parameter frameSlot: Frames-in-flight slot whose buffers are rewritten; must not be a slot
+    ///   the GPU may still read for an earlier in-flight frame.
     func updateTiles(
         lights: [RenderLight],
         viewProjection: simd_float4x4,
-        viewportSize: CGSize
+        viewportSize: CGSize,
+        frameSlot: Int
     ) -> Bindings? {
+        let slot = clampedFrameSlot(frameSlot)
         let tileSize = Self.tileSizePixels
         let maxLightsPerTile = Self.maxLightsPerTile
         let lightCount = min(lights.count, MetalRenderer.maxRasterForwardLights)
@@ -74,8 +105,8 @@ final class MetalForwardLightTiling: @unchecked Sendable {
         if lightCount == 0 || viewportSize.width <= 0 || viewportSize.height <= 0 {
             resetTileArray(&forwardLightTileHeaders, to: .zero, count: 1)
             resetTileArray(&forwardLightTileIndices, to: .max, count: 1)
-            guard let headerBuffer = uploadForwardLightTileHeaders(),
-                  let indexBuffer = uploadForwardLightTileIndices() else {
+            guard let headerBuffer = uploadForwardLightTileHeaders(slot: slot),
+                  let indexBuffer = uploadForwardLightTileIndices(slot: slot) else {
                 return nil
             }
             return Bindings(
@@ -147,8 +178,8 @@ final class MetalForwardLightTiling: @unchecked Sendable {
             }
         }
 
-        guard let headerBuffer = uploadForwardLightTileHeaders(),
-              let indexBuffer = uploadForwardLightTileIndices() else {
+        guard let headerBuffer = uploadForwardLightTileHeaders(slot: slot),
+              let indexBuffer = uploadForwardLightTileIndices(slot: slot) else {
             return nil
         }
         return Bindings(
@@ -163,14 +194,22 @@ final class MetalForwardLightTiling: @unchecked Sendable {
         )
     }
 
+    /// GPU tiled-light binning: uploads per-light tile AABBs and dispatches the `forwardLightCulling`
+    /// kernel to build `frameSlot`'s header/index buffers on `commandBuffer`.
+    ///
+    /// - Parameter frameSlot: Frames-in-flight slot whose bounds/header/index buffers are used. The
+    ///   bounds buffer is CPU-written here, so the slot must not be one an earlier in-flight frame's
+    ///   culling kernel may still read (the caller's `MetalFramesInFlight` slot guarantees that).
     func computeTilesGPU(
         lights: [RenderLight],
         viewProjection: simd_float4x4,
         viewportSize: CGSize,
+        frameSlot: Int,
         commandBuffer: MTLCommandBuffer
     ) -> Bindings? {
         guard let pipeline = forwardLightCullingPipeline else { return nil }
 
+        let slot = clampedFrameSlot(frameSlot)
         let tileSize = Self.tileSizePixels
         let maxLightsPerTile = Self.maxLightsPerTile
         let lightCount = min(lights.count, MetalRenderer.maxRasterForwardLights)
@@ -183,8 +222,8 @@ final class MetalForwardLightTiling: @unchecked Sendable {
         if lightCount == 0 || viewportSize.width <= 0 || viewportSize.height <= 0 {
             resetTileArray(&forwardLightTileHeaders, to: .zero, count: 1)
             resetTileArray(&forwardLightTileIndices, to: .max, count: 1)
-            guard let headerBuffer = uploadForwardLightTileHeaders(),
-                  let indexBuffer = uploadForwardLightTileIndices() else {
+            guard let headerBuffer = uploadForwardLightTileHeaders(slot: slot),
+                  let indexBuffer = uploadForwardLightTileIndices(slot: slot) else {
                 return nil
             }
             return Bindings(headerBuffer: headerBuffer, indexBuffer: indexBuffer, options: .zero)
@@ -214,14 +253,14 @@ final class MetalForwardLightTiling: @unchecked Sendable {
             )
         }
 
-        guard let boundsBuffer = uploadForwardValues(bounds, into: &forwardLightBoundsBuffer) else {
+        guard let boundsBuffer = uploadForwardValues(bounds, into: &forwardLightBoundsBuffers[slot]) else {
             return nil
         }
 
         let headerByteCount = tileCount * MemoryLayout<SIMD4<UInt32>>.stride
         let indexByteCount = tileCount * maxLightsPerTile * MemoryLayout<UInt32>.stride
-        guard let headerBuffer = ensureForwardBuffer(&forwardLightTileHeaderBuffer, byteCount: headerByteCount),
-              let indexBuffer = ensureForwardBuffer(&forwardLightTileIndexBuffer, byteCount: indexByteCount),
+        guard let headerBuffer = ensureForwardBuffer(&forwardLightTileHeaderBuffers[slot], byteCount: headerByteCount),
+              let indexBuffer = ensureForwardBuffer(&forwardLightTileIndexBuffers[slot], byteCount: indexByteCount),
               let encoder = commandBuffer.makeComputeCommandEncoder() else {
             return nil
         }
@@ -370,16 +409,23 @@ final class MetalForwardLightTiling: @unchecked Sendable {
         )
     }
 
-    private func uploadForwardLightTileHeaders() -> MTLBuffer? {
-        uploadForwardValues(forwardLightTileHeaders, into: &forwardLightTileHeaderBuffer)
+    private func uploadForwardLightTileHeaders(slot: Int) -> MTLBuffer? {
+        uploadForwardValues(forwardLightTileHeaders, into: &forwardLightTileHeaderBuffers[slot])
     }
 
-    private func uploadForwardLightTileIndices() -> MTLBuffer? {
-        uploadForwardValues(forwardLightTileIndices, into: &forwardLightTileIndexBuffer)
+    private func uploadForwardLightTileIndices(slot: Int) -> MTLBuffer? {
+        uploadForwardValues(forwardLightTileIndices, into: &forwardLightTileIndexBuffers[slot])
     }
 
-    func uploadLights(_ lights: [GPULight]) -> MTLBuffer? {
-        uploadForwardValues(lights, into: &forwardLightBuffer)
+    /// Uploads the frame's GPU light array into `frameSlot`'s light buffer (CPU-written per frame,
+    /// so it rings across frames in flight like the tile buffers).
+    func uploadLights(_ lights: [GPULight], frameSlot: Int) -> MTLBuffer? {
+        uploadForwardValues(lights, into: &forwardLightBuffers[clampedFrameSlot(frameSlot)])
+    }
+
+    /// Test hook: the per-slot bounds buffer the GPU culling kernel reads (CPU-written each frame).
+    func debugLightBoundsBuffer(frameSlot: Int) -> MTLBuffer? {
+        forwardLightBoundsBuffers[clampedFrameSlot(frameSlot)]
     }
 
     private func uploadForwardValues<T>(_ values: [T], into buffer: inout MTLBuffer?) -> MTLBuffer? {
