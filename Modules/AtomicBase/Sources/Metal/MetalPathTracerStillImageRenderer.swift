@@ -1,5 +1,6 @@
 import Foundation
 import Metal
+import QuartzCore
 
 @MainActor
 final class MetalPathTracerStillImageRenderer {
@@ -26,9 +27,6 @@ final class MetalPathTracerStillImageRenderer {
         let factor = max(1, min(supersampleFactor, 4))
         let renderWidth = max(1, targetWidth) * factor
         let renderHeight = max(1, targetHeight) * factor
-        guard let commandBuffer = queue.makeCommandBuffer() else {
-            return nil
-        }
 
         let pass = MetalPathTracerPass(
             device: device,
@@ -43,59 +41,98 @@ final class MetalPathTracerStillImageRenderer {
             return nil
         }
 
-        var stats = RendererStats()
-        func renderComputeFrame() -> MetalPathTracerFrame? {
-            pass.render(
-                snapshot: snapshot,
-                requestedWidth: renderWidth,
-                requestedHeight: renderHeight,
-                exposure: exposure,
-                toneMappingMode: toneMappingMode,
-                frameSlot: 0,
-                commandBuffer: commandBuffer,
-                resourceCache: resourceCache,
-                stats: &stats
-            )
-        }
+        // Hardware MetalRT when the backend allows it and the device supports it; the acceleration
+        // structure is built once (first submission) and reused for every sample. A hardware refusal
+        // before the first accumulated sample falls back to the compute kernel, matching the live
+        // preview's backend resolution.
+        let builder = backend == .compute ? nil : MetalRTAccelerationStructureBuilder(device: device)
+        var usesHardware = builder?.isSupported == true
+        var accelerationFrame: MetalRTAccelerationStructureFrame?
 
-        func renderHardwareFrame() -> MetalPathTracerFrame? {
-            let builder = MetalRTAccelerationStructureBuilder(device: device)
-            guard builder.isSupported else { return nil }
-            guard let accelerationFrame = builder.makeFrame(snapshot: snapshot, commandBuffer: commandBuffer) else {
+        // Progressive accumulation to the sampling budget — one sample per command buffer, the same
+        // cadence the live preview uses (`MetalPathTracerPass` accumulates across submissions). The
+        // still previously encoded exactly one sample and ignored the budget, which left
+        // `.fixedSamples`/`.convergeTo` stills at 1 spp noise. The cap bounds `.timeBudget` runs.
+        var stats = RendererStats()
+        var frame: MetalPathTracerFrame?
+        var convergenceStartedAt: CFTimeInterval?
+        let safetySampleCap = 4096
+        while stats.pathTracerSampleCount < safetySampleCap {
+            guard let commandBuffer = queue.makeCommandBuffer() else {
                 return nil
             }
-            return pass.renderMetalRT(
-                snapshot: snapshot,
-                requestedWidth: renderWidth,
-                requestedHeight: renderHeight,
-                exposure: exposure,
-                toneMappingMode: toneMappingMode,
-                frameSlot: 0,
-                commandBuffer: commandBuffer,
-                resourceCache: resourceCache,
-                accelerationFrame: accelerationFrame,
-                stats: &stats
-            )
-        }
-
-        let frame: MetalPathTracerFrame?
-        switch backend {
-        case .automatic:
-            frame = renderHardwareFrame() ?? renderComputeFrame()
-        case .compute:
-            frame = renderComputeFrame()
-        case .hardware:
-            frame = renderHardwareFrame() ?? renderComputeFrame()
+            if usesHardware, accelerationFrame == nil {
+                accelerationFrame = builder?.makeFrame(snapshot: snapshot, commandBuffer: commandBuffer)
+                if accelerationFrame == nil {
+                    usesHardware = false
+                }
+            }
+            let rendered: MetalPathTracerFrame?
+            if usesHardware, let accelerationFrame {
+                rendered = pass.renderMetalRT(
+                    snapshot: snapshot,
+                    requestedWidth: renderWidth,
+                    requestedHeight: renderHeight,
+                    exposure: exposure,
+                    toneMappingMode: toneMappingMode,
+                    frameSlot: 0,
+                    commandBuffer: commandBuffer,
+                    resourceCache: resourceCache,
+                    accelerationFrame: accelerationFrame,
+                    stats: &stats
+                )
+            } else {
+                rendered = pass.render(
+                    snapshot: snapshot,
+                    requestedWidth: renderWidth,
+                    requestedHeight: renderHeight,
+                    exposure: exposure,
+                    toneMappingMode: toneMappingMode,
+                    frameSlot: 0,
+                    commandBuffer: commandBuffer,
+                    resourceCache: resourceCache,
+                    stats: &stats
+                )
+            }
+            guard let rendered else {
+                if usesHardware, frame == nil {
+                    // Hardware refused before any sample accumulated — drop the uncommitted buffer
+                    // and retry the loop on the compute kernel.
+                    usesHardware = false
+                    accelerationFrame = nil
+                    continue
+                }
+                return nil
+            }
+            commandBuffer.commit()
+            commandBuffer.waitUntilCompleted()
+            guard commandBuffer.status == .completed, commandBuffer.error == nil else {
+                return nil
+            }
+            frame = rendered
+            // Convergence clock starts after the first sample lands, mirroring the live path's
+            // `pathTracerConvergenceStartedAt` semantics for `.timeBudget`.
+            let elapsedMilliseconds = convergenceStartedAt.map { (CACurrentMediaTime() - $0) * 1000 }
+            if convergenceStartedAt == nil {
+                convergenceStartedAt = CACurrentMediaTime()
+            }
+            guard qualitySettings.samplingBudget.wantsMoreSamples(
+                sampleCount: stats.pathTracerSampleCount,
+                convergenceElapsedMilliseconds: elapsedMilliseconds
+            ) else {
+                break
+            }
         }
 
         guard let frame,
-              let readbackBuffer = makeReadbackBuffer(for: frame.texture) else {
+              let readbackBuffer = makeReadbackBuffer(for: frame.texture),
+              let readbackCommandBuffer = queue.makeCommandBuffer() else {
             return nil
         }
-        encodeReadback(from: frame.texture, into: readbackBuffer, commandBuffer: commandBuffer)
-        commandBuffer.commit()
-        commandBuffer.waitUntilCompleted()
-        guard commandBuffer.status == .completed, commandBuffer.error == nil else {
+        encodeReadback(from: frame.texture, into: readbackBuffer, commandBuffer: readbackCommandBuffer)
+        readbackCommandBuffer.commit()
+        readbackCommandBuffer.waitUntilCompleted()
+        guard readbackCommandBuffer.status == .completed, readbackCommandBuffer.error == nil else {
             return nil
         }
 
