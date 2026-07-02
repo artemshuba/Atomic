@@ -253,7 +253,8 @@ static inline void atomic_volume_integrate_step(thread float3& color, thread flo
 /// `camPos` = `frame.cameraPositionAndTime.xyz`; `sunDir`/`sunRadiance` come from
 /// `atomic_primary_directional_light`. `transmittanceLUT` is bound at `texture(22)`. When the atmosphere is
 /// disabled this returns zero inscatter and transmittance 1, leaving `color` byte-identical.
-static inline float3 atomic_aerial_perspective(float3 camPos, float3 worldPos, ShaderMaterialFrame frame,
+static inline float3 atomic_aerial_perspective(float3 camPos, float3 worldPos,
+                                               constant ShaderMaterialFrame& frame,
                                                float3 sunDir, float3 sunRadiance,
                                                texture2d<float> transmittanceLUT,
                                                thread float3& outTransmittance) {

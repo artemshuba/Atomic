@@ -520,7 +520,7 @@ final class ShaderAlignmentTests: XCTestCase {
         XCTAssertTrue(abiHeader.contains("_reservedForwardBlock[49]"))
 
         // Public helper is declared and delegates to the shared core (no copy-pasted march).
-        XCTAssertTrue(abiHeader.contains("atomic_aerial_perspective(float3 camPos, float3 worldPos, ShaderMaterialFrame frame"))
+        XCTAssertTrue(abiHeader.contains("constant ShaderMaterialFrame& frame"))
         XCTAssertTrue(abiHeader.contains("atomic_aerial_perspective_core("))
         XCTAssertFalse(abiHeader.contains("for (int i = 0; i < kSteps"))
 
