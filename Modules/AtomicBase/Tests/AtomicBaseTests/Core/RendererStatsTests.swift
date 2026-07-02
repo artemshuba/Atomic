@@ -489,6 +489,44 @@ final class RendererStatsTests: XCTestCase {
         XCTAssertTrue(driverSource.contains("drawViewportGridOverlayIfNeeded"))
     }
 
+    /// The live PT preview routes its encoding through `MetalRenderWorker` like the raster
+    /// path — a synchronous `encodeFrame` slice plus the async `submitFrameIfIdle` branch (present +
+    /// commit from the worker, main-actor bookkeeping in the completion). Live chrome resource
+    /// preparation must stay ahead of the handoff (the worker contract is snapshot-only encoding).
+    func testPathTracerPreviewRoutesEncodingThroughRenderWorker() throws {
+        let sourceURL = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent("Sources/Metal/MetalRenderer.swift")
+        let source = try String(contentsOf: sourceURL, encoding: .utf8)
+
+        guard let methodStart = source.range(of: "private func renderPathTracerPreview("),
+              let methodEnd = source.range(
+                of: "public func renderImage",
+                range: methodStart.upperBound..<source.endIndex
+              ) else {
+            XCTFail("MetalRenderer path-tracer live path must stay visible to the source guard")
+            return
+        }
+        let methodSource = source[methodStart.lowerBound..<methodEnd.lowerBound]
+
+        XCTAssertTrue(methodSource.contains("renderWorker.beginFrame("))
+        XCTAssertTrue(methodSource.contains("renderWorker.submitFrameIfIdle("))
+        XCTAssertTrue(methodSource.contains("renderWorker.encodeFrame(for:"))
+        // Resource preparation precedes the worker handoff: the prepare calls must appear before the
+        // beginFrame handoff in the method body.
+        let prepareRange = methodSource.range(of: "prepareSelectionWireResources(")
+        let handoffRange = methodSource.range(of: "renderWorker.beginFrame(")
+        if let prepareRange, let handoffRange {
+            XCTAssertTrue(prepareRange.lowerBound < handoffRange.lowerBound,
+                          "live chrome resource prep must run before the worker handoff")
+        } else {
+            XCTFail("expected both chrome resource prep and the worker handoff in renderPathTracerPreview")
+        }
+    }
+
     func testPathTracerGridOverlayUsesSingleSampleDepthTestedPipeline() throws {
         let sourceURL = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent()

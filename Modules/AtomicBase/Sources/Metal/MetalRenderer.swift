@@ -1093,7 +1093,16 @@ public final class MetalRenderer: @MainActor Renderer {
         frameStats.lightCount = submission.lights.count
 
         if renderMode == .pathTracer {
-            renderPathTracerPreview(scene: scene, submission: submission, camera: camera, stats: &frameStats)
+            finishesAsynchronously = renderPathTracerPreview(
+                scene: scene,
+                submission: submission,
+                camera: camera,
+                usesAsyncWorkerSubmission: usesAsyncWorkerSubmission,
+                previousStats: previousStats,
+                frameStart: frameStart,
+                stats: &frameStats,
+                completion: completion
+            )
             return
         }
 
@@ -2164,15 +2173,22 @@ public final class MetalRenderer: @MainActor Renderer {
         }
     }
 
+    /// Live path-tracer preview frame. Returns `true` when the frame was scheduled asynchronously on
+    /// the render worker (the caller must then skip its synchronous finalize — the worker's completion
+    /// finalizes stats and calls `completion`), `false` when the frame finished synchronously.
     private func renderPathTracerPreview(
         scene: Scene,
         submission: SceneRenderSubmission,
         camera: CameraComponent,
-        stats: inout RendererStats
-    ) {
+        usesAsyncWorkerSubmission: Bool,
+        previousStats: RendererStats,
+        frameStart: CFTimeInterval,
+        stats: inout RendererStats,
+        completion: @MainActor @escaping () -> Void
+    ) -> Bool {
         guard let view, let downsamplePipeline else {
             stats.frameStatus = .skippedRendererNotReady
-            return
+            return false
         }
 
         // Slot first, drawable second — same late-acquisition ordering as the raster path.
@@ -2185,7 +2201,7 @@ public final class MetalRenderer: @MainActor Renderer {
               let cmd = queue.makeCommandBuffer() else {
             framesInFlight.signalFrameCompleted()
             stats.frameStatus = .skippedDrawableUnavailable
-            return
+            return false
         }
         stats.cpuDrawableWaitTimeSeconds += CACurrentMediaTime() - drawableWaitStart
         let framesInFlight = self.framesInFlight
@@ -2209,19 +2225,6 @@ public final class MetalRenderer: @MainActor Renderer {
             frameSlot: frameSlot,
             clearColor: clearColor(for: submission.environment.background)
         )
-        guard pathTracerPreviewDriver.encode(
-            snapshot: snapshot,
-            input: previewInput,
-            downsamplePipeline: downsamplePipeline,
-            targetTexture: drawable.texture,
-            resourceCache: resourceCache,
-            commandBuffer: cmd,
-            stats: &stats
-        ) else {
-            stats.frameStatus = .failedRenderEncoding
-            cmd.commit()
-            return
-        }
 
         let chromeEnvironment = forwardEnvironmentBindings()
         let rasterChromeSnapshot = RenderFrameSnapshot(
@@ -2243,20 +2246,9 @@ public final class MetalRenderer: @MainActor Renderer {
             options: forwardRenderOptions()
         )
 
-        // PT-specific chrome depth prelude (depth-only pre-pass + viewport grid) — owned by the
-        // driver; see `MetalPathTracerPreviewDriver.encodeChromeDepthPrelude` for the depth/z-fighting
-        // rationale. Returns the depth texture the shared chrome composite below depth-tests against.
-        let previewDepthTexture = pathTracerPreviewDriver.encodeChromeDepthPrelude(
-            chromeSnapshot: rasterChromeSnapshot,
-            frameUniforms: &chromeFrameUniforms,
-            viewportGrid: viewportGrid,
-            depthOnlyPipeline: forwardDepthOnlyPipeline,
-            drawableTexture: drawable.texture,
-            drawableSize: drawableSize,
-            commandBuffer: cmd,
-            stats: &stats
-        )
-
+        // Live chrome resource preparation stays on the caller thread, ahead of the worker handoff —
+        // the worker contract is "preload live GPU resources before entering the queue"; encoding then
+        // reads only the snapshot, the prepared caches, and the captured frame locals.
         if let targetIDs = objectOutlines?.targetIDs, !targetIDs.isEmpty {
             var chromeUploadRequestKeys = Set<RenderMeshResourceKey>()
             let chromeUploadRequests = frameResourcePreparer.prepareVisibleMeshes(
@@ -2274,30 +2266,124 @@ public final class MetalRenderer: @MainActor Renderer {
             submission: submission,
             snapshot: rasterChromeSnapshot
         )
-        // Selection outline + selection wire + viewport overlays, via the shared chrome stage the raster
-        // path already uses (this block previously duplicated it inline). The resource prep above stays —
-        // `encodeEditorChrome` composites but does not upload chrome resources. `rasterChromeSnapshot`
-        // carries the same `objectOutlines` / `viewportOverlays` the inline calls read live, since it is
-        // built from `forwardRenderSettingsSnapshot()`.
-        encodeEditorChrome(
+
+        // Worker handoff — mirrors the raster path. The frame record + plan carry only
+        // snapshot state; the PT-specific capabilities are all false (they gate raster-only stages).
+        let workerFrame = renderWorker.beginFrame(MetalRenderWorker.FrameInput(
             snapshot: rasterChromeSnapshot,
-            frameUniforms: chromeFrameUniforms,
-            viewProjectionMatrix: snapshot.camera.viewProjectionMatrix,
-            drawableTexture: drawable.texture,
-            depthTexture: previewDepthTexture,
-            drawableSize: drawableSize,
             frameSlot: frameSlot,
-            commandBuffer: cmd,
-            stats: &stats
+            buildsHiZPyramid: false,
+            usesHiZVisibilityCulling: false
+        ))
+        let framePlan = renderWorker.makeFramePlan(
+            for: workerFrame,
+            capabilities: MetalRenderWorker.FrameCapabilities(
+                postProcessReady: false,
+                hasRasterTransparentMainItems: false,
+                hasWeightedOITPipeline: false,
+                usesMSAA: false
+            )
         )
 
-        stats.drawnVertexCount = submission.sceneVertexCount
-        stats.drawnTriangleCount = submission.sceneTriangleCount
+        // Frame-local stats box: escaping worker closures cannot capture the `inout` parameter, so the
+        // body mutates this local copy (raster captures `renderFrame`'s local the same way). The sync
+        // path copies it back after the worker returns; the async completion finalizes it directly.
+        var ptStats = stats
+        var encodingFailed = false
+        let encodePreviewFrame = { [self] in
+            guard pathTracerPreviewDriver.encode(
+                snapshot: snapshot,
+                input: previewInput,
+                downsamplePipeline: downsamplePipeline,
+                targetTexture: drawable.texture,
+                resourceCache: resourceCache,
+                commandBuffer: cmd,
+                stats: &ptStats
+            ) else {
+                encodingFailed = true
+                return
+            }
+            // PT-specific chrome depth prelude (depth-only pre-pass + viewport grid) — owned by the
+            // driver; see `MetalPathTracerPreviewDriver.encodeChromeDepthPrelude`. Returns the depth
+            // texture the shared chrome composite depth-tests against.
+            let previewDepthTexture = pathTracerPreviewDriver.encodeChromeDepthPrelude(
+                chromeSnapshot: rasterChromeSnapshot,
+                frameUniforms: &chromeFrameUniforms,
+                viewportGrid: viewportGrid,
+                depthOnlyPipeline: forwardDepthOnlyPipeline,
+                drawableTexture: drawable.texture,
+                drawableSize: drawableSize,
+                commandBuffer: cmd,
+                stats: &ptStats
+            )
+            // Selection outline + wire + viewport overlays via the shared chrome stage the raster path
+            // uses; resource prep already ran on the caller thread (`encodeEditorChrome` composites but
+            // does not upload chrome resources).
+            encodeEditorChrome(
+                snapshot: rasterChromeSnapshot,
+                frameUniforms: chromeFrameUniforms,
+                viewProjectionMatrix: snapshot.camera.viewProjectionMatrix,
+                drawableTexture: drawable.texture,
+                depthTexture: previewDepthTexture,
+                drawableSize: drawableSize,
+                frameSlot: frameSlot,
+                commandBuffer: cmd,
+                stats: &ptStats
+            )
+            ptStats.drawnVertexCount = submission.sceneVertexCount
+            ptStats.drawnTriangleCount = submission.sceneTriangleCount
+        }
+
+        if usesAsyncWorkerSubmission {
+            let didSchedule = renderWorker.submitFrameIfIdle(
+                for: framePlan,
+                {
+                    encodePreviewFrame()
+                    // Present + commit directly from the worker (legal from any thread): presentation
+                    // latency must not depend on how busy the main run loop is — same rationale as the
+                    // raster async path. Main-actor bookkeeping hops to the completion below.
+                    if encodingFailed {
+                        ptStats.frameStatus = .failedRenderEncoding
+                        cmd.commit()
+                    } else {
+                        ptStats.didRenderFrame = true
+                        ptStats.frameStatus = .rendered
+                        cmd.present(drawable)
+                        cmd.commit()
+                    }
+                },
+                completion: { [self] in
+                    if !encodingFailed {
+                        pruneRendererCachesIfNeeded(scene: scene, submission: submission, stats: &ptStats)
+                    }
+                    finalizeFrameStats(&ptStats, previousStats: previousStats, frameStart: frameStart)
+                    completion()
+                }
+            )
+            guard didSchedule else {
+                // The renderFrame coalescing gate normally prevents this; losing the race just skips.
+                stats.frameStatus = .skippedRendererNotReady
+                cmd.commit()
+                return false
+            }
+            return true
+        }
+
+        renderWorker.encodeFrame(for: framePlan) {
+            encodePreviewFrame()
+        }
+        stats = ptStats
+        if encodingFailed {
+            stats.frameStatus = .failedRenderEncoding
+            cmd.commit()
+            return false
+        }
         pruneRendererCachesIfNeeded(scene: scene, submission: submission, stats: &stats)
         stats.didRenderFrame = true
         stats.frameStatus = .rendered
         cmd.present(drawable)
         cmd.commit()
+        return false
     }
 
     /// Renders a still image from `scene` using `cameraNode`.
