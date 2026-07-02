@@ -382,6 +382,63 @@ final class OffscreenRenderTests: XCTestCase {
         XCTAssertNotEqual(center.r, center.g)
     }
 
+    // MARK: - Offscreen GPU stats
+
+    /// `collectStats: true` reports a positive, plausible GPU time for a non-trivial offscreen render,
+    /// so the host can build perf baselines from true GPU ms instead of readback-tainted wall clock.
+    func testCollectStatsReportsPlausibleGPUTime() throws {
+        let renderer = try makeRenderer()
+
+        let scene = Scene(environment: SceneEnvironment(
+            background: .color(Vector3(0, 0, 0), colorEncoding: .linear)
+        ))
+        let cameraNode = scene.addCamera(position: Vector3(0, 0, 4), lookAt: Vector3(0, 0, 0), fov: 60)
+        scene.addMesh(
+            name: "Cube",
+            mesh: Primitives.cube(size: 1.4),
+            material: BasicMaterial(color: Vector3(1, 0, 0), isEmissive: true, lightingEnabled: false)
+        )
+
+        let image = try XCTUnwrap(renderer.renderImage(
+            scene: scene,
+            camera: cameraNode,
+            size: CGSize(width: 128, height: 128),
+            options: RenderImageOptions(supersampleFactor: 2, collectStats: true)
+        ))
+
+        let gpuTime = try XCTUnwrap(image.gpuTimeSeconds, "collectStats must report a GPU time")
+        XCTAssertGreaterThan(gpuTime, 0)
+        // Generous upper bound: a 256x256 emissive-cube still is milliseconds of GPU work, never seconds.
+        XCTAssertLessThan(gpuTime, 5)
+    }
+
+    /// Default options leave stats unreported and image output byte-for-byte unchanged: opting into
+    /// stats must not perturb the pixels or the historical no-stats behavior.
+    func testDefaultOptionsReportNoStatsAndUnchangedOutput() throws {
+        let renderer = try makeRenderer()
+
+        let scene = Scene(environment: SceneEnvironment(
+            background: .color(Vector3(0, 0, 0), colorEncoding: .linear)
+        ))
+        let cameraNode = scene.addCamera(position: Vector3(0, 0, 4), lookAt: Vector3(0, 0, 0), fov: 60)
+        scene.addMesh(
+            name: "Cube",
+            mesh: Primitives.cube(size: 1.4),
+            material: BasicMaterial(color: Vector3(1, 0, 0), isEmissive: true, lightingEnabled: false)
+        )
+        let size = CGSize(width: 64, height: 64)
+
+        let defaultImage = try XCTUnwrap(renderer.renderImage(
+            scene: scene, camera: cameraNode, size: size, options: RenderImageOptions(supersampleFactor: 2)))
+        let statsImage = try XCTUnwrap(renderer.renderImage(
+            scene: scene, camera: cameraNode, size: size,
+            options: RenderImageOptions(supersampleFactor: 2, collectStats: true)))
+
+        XCTAssertNil(defaultImage.gpuTimeSeconds, "stats stay nil unless collectStats is set")
+        XCTAssertEqual(statsImage.rgba8Pixels, defaultImage.rgba8Pixels,
+                       "collecting stats must not change the rendered pixels")
+    }
+
     // MARK: - Offscreen sky/environment parity
 
     /// The offscreen raster still must draw the same environment background as the live path: setting an

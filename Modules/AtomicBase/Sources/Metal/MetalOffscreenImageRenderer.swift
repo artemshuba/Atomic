@@ -99,11 +99,20 @@ final class MetalOffscreenImageRenderer {
         commandBuffer.commit()
         commandBuffer.waitUntilCompleted()
 
+        // The whole still render — content pass, optional raster post, and downsample — is encoded on
+        // this single command buffer; readback below is a CPU `getBytes` on a `.shared` texture, not a
+        // separate GPU buffer. So `gpuEndTime - gpuStartTime` is the render GPU time, comparable to the
+        // live path's per-frame GPU time, and excludes readback noise. Only measured when requested.
+        let gpuTimeSeconds: Double? = options.collectStats
+            ? max(0, commandBuffer.gpuEndTime - commandBuffer.gpuStartTime)
+            : nil
+
         return readImage(
             from: targetTexture,
             width: targetWidth,
             height: targetHeight,
-            format: colorPixelFormat
+            format: colorPixelFormat,
+            gpuTimeSeconds: gpuTimeSeconds
         )
     }
 
@@ -166,7 +175,13 @@ final class MetalOffscreenImageRenderer {
         return true
     }
 
-    private func readImage(from texture: MTLTexture, width: Int, height: Int, format: MTLPixelFormat) -> RenderedImage {
+    private func readImage(
+        from texture: MTLTexture,
+        width: Int,
+        height: Int,
+        format: MTLPixelFormat,
+        gpuTimeSeconds: Double?
+    ) -> RenderedImage {
         let bytesPerRow = width * 4
         var pixels = [UInt8](repeating: 0, count: bytesPerRow * height)
         pixels.withUnsafeMutableBytes { buffer in
@@ -188,6 +203,6 @@ final class MetalOffscreenImageRenderer {
             }
         }
 
-        return RenderedImage(width: width, height: height, rgba8Pixels: pixels)
+        return RenderedImage(width: width, height: height, rgba8Pixels: pixels, gpuTimeSeconds: gpuTimeSeconds)
     }
 }

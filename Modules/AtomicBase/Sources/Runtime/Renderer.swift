@@ -1594,12 +1594,21 @@ public struct RenderedImage: Sendable {
     public let height: Int
     /// Tightly packed RGBA8 pixels, row-major, top row first.
     public let rgba8Pixels: [UInt8]
+    /// GPU wall time for this still render, in seconds, or `nil` when stats were not requested
+    /// (``RenderImageOptions/collectStats`` was `false`) or the backend cannot measure it.
+    ///
+    /// When present this is `gpuEndTime - gpuStartTime` of the offscreen render command buffer,
+    /// which covers the forward/content pass, optional raster post processing, and the supersample
+    /// downsample — everything encoded on the GPU before readback. CPU-side texture readback is
+    /// excluded, so this is directly comparable to the live path's ``RendererStats/gpuFrameTimeSeconds``.
+    public let gpuTimeSeconds: Double?
 
     /// Creates a rendered-image value from tightly packed RGBA8 pixels.
-    public init(width: Int, height: Int, rgba8Pixels: [UInt8]) {
+    public init(width: Int, height: Int, rgba8Pixels: [UInt8], gpuTimeSeconds: Double? = nil) {
         self.width = width
         self.height = height
         self.rgba8Pixels = rgba8Pixels
+        self.gpuTimeSeconds = gpuTimeSeconds
     }
 }
 
@@ -1620,18 +1629,25 @@ public struct RenderImageOptions: Sendable, Equatable {
     /// Optional tone-mapping override for this still render. `nil` uses the renderer's current
     /// ``Renderer/toneMappingMode``.
     public var toneMappingMode: RendererToneMappingMode?
+    /// Whether the renderer should measure GPU wall time for this still render and report it via
+    /// ``RenderedImage/gpuTimeSeconds``. Default off: leaving it disabled keeps behavior and output
+    /// unchanged and reports `nil` stats. Backends that cannot measure GPU time report `nil` even when
+    /// this is `true`.
+    public var collectStats: Bool
 
     /// Creates offscreen render options.
     public init(
         supersampleFactor: Int = 1,
         includesPostProcessing: Bool = false,
         includesViewportOverlays: Bool = false,
-        toneMappingMode: RendererToneMappingMode? = nil
+        toneMappingMode: RendererToneMappingMode? = nil,
+        collectStats: Bool = false
     ) {
         self.supersampleFactor = max(1, min(supersampleFactor, 4))
         self.includesPostProcessing = includesPostProcessing
         self.includesViewportOverlays = includesViewportOverlays
         self.toneMappingMode = toneMappingMode
+        self.collectStats = collectStats
     }
 }
 
