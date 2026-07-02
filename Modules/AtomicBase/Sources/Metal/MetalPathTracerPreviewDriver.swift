@@ -33,6 +33,27 @@ final class MetalPathTracerPreviewDriver {
         self.forwardPass = forwardPass
     }
 
+    /// Sub-pixel jitter offset the megakernel applied for `sampleIndex`, fed to the MetalFX temporal
+    /// scaler so it can resolve sub-pixel detail. Mirrors `preview_pixel_jitter`/`preview_halton` in
+    /// PathTracer.metal exactly (Halton base 2/3, centered on the pixel) — keep the two in sync.
+    /// (Moved from `MetalRenderer` in the item-4 cleanup; the preview driver is its only render-path
+    /// caller.)
+    static func jitterOffset(sampleIndex: Int) -> SIMD2<Float> {
+        guard sampleIndex > 0 else { return .zero }
+        func halton(_ index: Int, _ base: Int) -> Float {
+            var result: Float = 0
+            var fraction = 1 / Float(base)
+            var value = index
+            while value > 0 {
+                result += Float(value % base) * fraction
+                value /= base
+                fraction /= Float(base)
+            }
+            return result
+        }
+        return SIMD2<Float>(halton(sampleIndex, 2) - 0.5, halton(sampleIndex, 3) - 0.5)
+    }
+
     /// Immutable per-frame inputs for the preview (snapshotted from the renderer's live settings).
     struct Input {
         var backend: RayTracingBackend
@@ -132,7 +153,7 @@ final class MetalPathTracerPreviewDriver {
                sourceHeight: sourceHeight,
                outputWidth: input.requestedWidth,
                outputHeight: input.requestedHeight,
-               jitterOffset: MetalRenderer.pathTracerJitterOffset(sampleIndex: Int(gpuPreviewFrame.jitterIndex)),
+               jitterOffset: Self.jitterOffset(sampleIndex: Int(gpuPreviewFrame.jitterIndex)),
                motionVectorScale: SIMD2<Float>(1, 1),
                resetHistory: gpuPreviewFrame.resetHistory,
                depthReversed: false,

@@ -235,24 +235,6 @@ public final class MetalRenderer: @MainActor Renderer {
     nonisolated static let maxShaderLights = 8
     nonisolated static let maxRasterForwardLights = 64
 
-    /// Sub-pixel jitter offset the megakernel applied for `sampleIndex`, fed to the MetalFX temporal
-    /// scaler so it can resolve sub-pixel detail. Mirrors `preview_pixel_jitter`/`preview_halton` in
-    /// PathTracer.metal exactly (Halton base 2/3, centered on the pixel) — keep the two in sync.
-    nonisolated static func pathTracerJitterOffset(sampleIndex: Int) -> SIMD2<Float> {
-        guard sampleIndex > 0 else { return .zero }
-        func halton(_ index: Int, _ base: Int) -> Float {
-            var result: Float = 0
-            var fraction = 1 / Float(base)
-            var value = index
-            while value > 0 {
-                result += Float(value % base) * fraction
-                value /= base
-                fraction /= Float(base)
-            }
-            return result
-        }
-        return SIMD2<Float>(halton(sampleIndex, 2) - 0.5, halton(sampleIndex, 3) - 0.5)
-    }
     private static let maxLights = maxRasterForwardLights
 
     private struct ShadowStagePlan {

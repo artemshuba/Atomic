@@ -1502,7 +1502,7 @@ final class MetalPathTracerPassTests: XCTestCase {
                 sourceHeight: frame.height,
                 outputWidth: frame.width * 4,
                 outputHeight: frame.height * 4,
-                jitterOffset: MetalRenderer.pathTracerJitterOffset(sampleIndex: max(0, stats.pathTracerSampleCount - 1)),
+                jitterOffset: MetalPathTracerPreviewDriver.jitterOffset(sampleIndex: max(0, stats.pathTracerSampleCount - 1)),
                 motionVectorScale: SIMD2<Float>(1, 1),
                 resetHistory: false,
                 depthReversed: false,
