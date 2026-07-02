@@ -158,8 +158,10 @@ static void apply_procedural_grid(thread float4& baseColor,
 
     float minor = grid_line_alpha(world / spacing, material.gridLineOptions.x) * material.gridMinorColorAlpha.a;
     float major = grid_line_alpha(world / (spacing * majorEvery), material.gridLineOptions.y) * material.gridMajorColorAlpha.a;
-    float xAxis = grid_line_alpha(world.y / spacing, material.gridLineOptions.z) * material.gridXAxisColorAlpha.a;
-    float zAxis = grid_line_alpha(world.x / spacing, material.gridLineOptions.z) * material.gridZAxisColorAlpha.a;
+    // Axis highlights use the non-periodic distance to the world origin (grid_axis_alpha), matching
+    // the viewport overlay grid: one X line at z == 0 and one Z line at x == 0, not every grid line.
+    float xAxis = grid_axis_alpha(world.y, material.gridLineOptions.z) * material.gridXAxisColorAlpha.a;
+    float zAxis = grid_axis_alpha(world.x, material.gridLineOptions.z) * material.gridZAxisColorAlpha.a;
 
     float4 gridSample = grid_layered_color_alpha(minor,
                                                  major,
