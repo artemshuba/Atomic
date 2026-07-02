@@ -2,6 +2,7 @@
 #define ATOMIC_FORWARD_SHADING_H
 
 #include <metal_stdlib>
+#include "AtomicAerialPerspective.h"
 using namespace metal;
 
 // =============================================================================
@@ -320,62 +321,13 @@ static float3 atmosphere_aerial_perspective(float3 camPos, float3 worldPos,
                                             float3 sunDir, float3 sunRadiance,
                                             texture2d<float> transmittanceLUT,
                                             thread float3& outTransmittance) {
-    outTransmittance = float3(1.0);
-    if (frame.atmosphereEnabledRadii.x < 0.5) { return float3(0.0); }
-    constexpr sampler lutSampler(coord::normalized, address::clamp_to_edge, filter::linear);
-    const int kSteps = 16;
-
-    float bottom = frame.atmosphereEnabledRadii.y;
-    float top = frame.atmosphereEnabledRadii.z;
-    float intensity = frame.atmosphereEnabledRadii.w;
-    float3 betaR = frame.atmosphereRayleigh.rgb;
-    float Hr = frame.atmosphereRayleigh.w;
-    float betaMScat = frame.atmosphereMie.x;
-    float Hm = frame.atmosphereMie.y;
-    float g = frame.atmosphereMie.z;
-    float betaMExt = frame.atmosphereMie.w;
-
-    float3 origin = camPos - frame.atmospherePlanetCenter.xyz;
-    float3 toFrag = worldPos - camPos;
-    float fragDist = length(toFrag);
-    if (fragDist < 1e-4) { return float3(0.0); }
-    float3 rayDir = toFrag / fragDist;
-
-    float b = dot(origin, rayDir);
-    float discTop = b * b - (dot(origin, origin) - top * top);
-    if (discTop <= 0.0) { return float3(0.0); }
-    float sq = sqrt(discTop);
-    float tEnter = max(0.0, -b - sq);
-    float tEnd = min(fragDist, -b + sq);
-    if (tEnd <= tEnter) { return float3(0.0); }
-
-    float segment = (tEnd - tEnter) / float(kSteps);
-    float mu = dot(rayDir, sunDir);
-    float phaseR = (3.0 / (16.0 * pi)) * (1.0 + mu * mu);
-    float denom = pow(max(1.0 + g * g - 2.0 * g * mu, 1e-4), 1.5);
-    float phaseM = (3.0 / (8.0 * pi)) * ((1.0 - g * g) * (1.0 + mu * mu)) / ((2.0 + g * g) * denom);
-
-    float3 inscatterR = float3(0.0);
-    float3 inscatterM = float3(0.0);
-    float3 od = float3(0.0);
-    for (int i = 0; i < kSteps; ++i) {
-        float t = tEnter + (float(i) + 0.5) * segment;
-        float3 p = origin + rayDir * t;
-        float radius = length(p);
-        float h = max(0.0, radius - bottom);
-        float dR = exp(-h / Hr) * segment;
-        float dM = exp(-h / Hm) * segment;
-        od += betaR * dR + float3(betaMExt) * dM;
-        float3 tv = exp(-od);
-        float muSun = dot(p / max(radius, 1e-4), sunDir);
-        float2 uv = float2(muSun * 0.5 + 0.5, saturate((radius - bottom) / max(top - bottom, 1e-4)));
-        float3 w = tv * transmittanceLUT.sample(lutSampler, uv).rgb;
-        inscatterR += dR * w;
-        inscatterM += dM * w;
-    }
-    outTransmittance = exp(-od);
-    float3 rad = (inscatterR * betaR * phaseR + inscatterM * betaMScat * phaseM) * sunRadiance * intensity;
-    return max(rad, float3(0.0));
+    // Delegates to the shared, struct-free integration in AtomicAerialPerspective.h so the engine forward
+    // path and the public ShaderMaterial ABI helper (`atomic_aerial_perspective`) stay bit-for-bit
+    // identical.
+    return atomic_aerial_perspective_core(camPos, worldPos,
+                                          frame.atmosphereEnabledRadii, frame.atmosphereRayleigh,
+                                          frame.atmosphereMie, frame.atmospherePlanetCenter.xyz,
+                                          sunDir, sunRadiance, transmittanceLUT, outTransmittance);
 }
 
 // Primary (first) directional light. Shared by aerial perspective and light-gated emission so they
@@ -548,7 +500,7 @@ static float4 shade_surface(ForwardSurface surface,
     if (debugViewMode == debugViewSpecular) {
         return float4(F0, baseColor.a);
     }
-    
+
     // If emissive or lighting disabled, return base color
     if (isEmissive || !lightingEnabled) {
         if (debugViewMode == debugViewLightingOnly) {
@@ -566,7 +518,7 @@ static float4 shade_surface(ForwardSurface surface,
         emissiveShaded = apply_fog(emissiveShaded, worldPos, frame);
         return float4(apply_view_transform(emissiveShaded, frame), baseColor.a);
     }
-    
+
     float3 anisotropicTangent = float3(1.0, 0.0, 0.0);
     float3 anisotropicBitangent = float3(0.0, 1.0, 0.0);
     if (anisotropyAmount > 0.0) {

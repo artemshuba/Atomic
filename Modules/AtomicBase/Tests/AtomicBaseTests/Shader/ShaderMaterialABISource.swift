@@ -1,0 +1,31 @@
+import Foundation
+import XCTest
+
+/// Test helper: the public `AtomicShaderMaterial.h` source, with its intra-package `#include`s inlined.
+///
+/// A build-time host resolves those includes from the header include path, but `device.makeLibrary(source:)`
+/// compiles a bare string with no search path, so tests that compile the header from a string must inline
+/// the sibling headers it pulls in (currently the shared `AtomicAerialPerspective.h`). Centralized here so
+/// every string-compile test stays in sync when the header's include set changes.
+enum ShaderMaterialABISource {
+    /// Absolute directory holding the engine's `.h`/`.metal` sources, relative to this test file.
+    static func metalDirectory(file: StaticString = #filePath) -> URL {
+        URL(fileURLWithPath: "\(file)")
+            .deletingLastPathComponent()
+            .appendingPathComponent("../../../Sources/Metal")
+            .standardizedFileURL
+    }
+
+    /// `AtomicShaderMaterial.h` with its sibling package includes inlined, ready to prepend to a host
+    /// fragment/kernel and hand to `device.makeLibrary(source:)`.
+    static func header(file: StaticString = #filePath) throws -> String {
+        let dir = metalDirectory(file: file)
+        func read(_ name: String) throws -> String {
+            try String(contentsOf: dir.appendingPathComponent(name), encoding: .utf8)
+        }
+        var source = try read("AtomicShaderMaterial.h")
+        source = source.replacingOccurrences(
+            of: "#include \"AtomicAerialPerspective.h\"", with: try read("AtomicAerialPerspective.h"))
+        return source
+    }
+}

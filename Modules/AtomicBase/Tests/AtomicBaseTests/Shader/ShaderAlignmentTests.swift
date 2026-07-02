@@ -476,6 +476,61 @@ final class ShaderAlignmentTests: XCTestCase {
         XCTAssertEqual(MemoryLayout<GPUFrameUniforms>.stride, MemoryLayout<RasterFrameUniformsLayout>.stride)
     }
 
+    func testShaderMaterialFrameABIAliasesFrameUniformsAtmosphereBlock() throws {
+        // The public `ShaderMaterialFrame` (buffer(1)) is a documented view of the *full* frame-uniform
+        // buffer the engine binds. Its leading header stays put, and the appended atmosphere block must alias
+        // the real `GPUFrameUniforms` atmosphere fields byte-for-byte so a custom transparent fragment can call
+        // `atomic_aerial_perspective` against buffer(1) directly.
+        XCTAssertEqual(MemoryLayout<ShaderMaterialFrameLayout>.stride, MemoryLayout<GPUFrameUniforms>.stride)
+        XCTAssertEqual(MemoryLayout<ShaderMaterialFrameLayout>.alignment, 16)
+
+        // Leading header, unchanged from the original 3-field ABI.
+        XCTAssertEqual(MemoryLayout<ShaderMaterialFrameLayout>.offset(of: \.viewProj), 0)
+        XCTAssertEqual(MemoryLayout<ShaderMaterialFrameLayout>.offset(of: \.cameraPositionAndTime), 64)
+        XCTAssertEqual(MemoryLayout<ShaderMaterialFrameLayout>.offset(of: \.ambientColorAndLightCount), 80)
+
+        // Appended atmosphere block, aliased at the true GPUFrameUniforms offsets.
+        XCTAssertEqual(MemoryLayout<ShaderMaterialFrameLayout>.offset(of: \.atmosphereEnabledRadii), 880)
+        XCTAssertEqual(MemoryLayout<ShaderMaterialFrameLayout>.offset(of: \.atmosphereRayleigh), 896)
+        XCTAssertEqual(MemoryLayout<ShaderMaterialFrameLayout>.offset(of: \.atmosphereMie), 912)
+        XCTAssertEqual(MemoryLayout<ShaderMaterialFrameLayout>.offset(of: \.atmospherePlanetCenter), 928)
+        XCTAssertEqual(
+            MemoryLayout<ShaderMaterialFrameLayout>.offset(of: \.atmosphereEnabledRadii),
+            MemoryLayout<RasterFrameUniformsLayout>.offset(of: \.atmosphereEnabledRadii)
+        )
+    }
+
+    func testShaderMaterialABIHeaderDeclaresAerialPerspectiveHelpers() throws {
+        let metalDirectory = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .appendingPathComponent("../../../Sources/Metal")
+            .standardizedFileURL
+        let abiHeader = try String(
+            contentsOf: metalDirectory.appendingPathComponent("AtomicShaderMaterial.h"), encoding: .utf8)
+        let sharedHeader = try String(
+            contentsOf: metalDirectory.appendingPathComponent("AtomicAerialPerspective.h"), encoding: .utf8)
+        let engineHeader = try String(
+            contentsOf: metalDirectory.appendingPathComponent("AtomicForwardShading.h"), encoding: .utf8)
+
+        // ShaderMaterialFrame carries the atmosphere block the helper needs.
+        XCTAssertTrue(abiHeader.contains("float4 atmosphereEnabledRadii"))
+        XCTAssertTrue(abiHeader.contains("float4 atmosphereRayleigh"))
+        XCTAssertTrue(abiHeader.contains("float4 atmosphereMie"))
+        XCTAssertTrue(abiHeader.contains("float4 atmospherePlanetCenter"))
+        XCTAssertTrue(abiHeader.contains("_reservedForwardBlock[49]"))
+
+        // Public helper is declared and delegates to the shared core (no copy-pasted march).
+        XCTAssertTrue(abiHeader.contains("atomic_aerial_perspective(float3 camPos, float3 worldPos, ShaderMaterialFrame frame"))
+        XCTAssertTrue(abiHeader.contains("atomic_aerial_perspective_core("))
+        XCTAssertFalse(abiHeader.contains("for (int i = 0; i < kSteps"))
+
+        // The march lives once, in the shared struct-free header, and the engine path delegates to it too.
+        XCTAssertTrue(sharedHeader.contains("atomic_aerial_perspective_core("))
+        XCTAssertTrue(sharedHeader.contains("for (int i = 0; i < kSteps"))
+        XCTAssertTrue(engineHeader.contains("return atomic_aerial_perspective_core("))
+        XCTAssertFalse(engineHeader.contains("float phaseR = (3.0 / (16.0 * pi))"))
+    }
+
     func testSkyUniformsAlignmentAndProceduralLayerShader() throws {
         XCTAssertEqual(MemoryLayout<GPUSkyUniforms>.size, 368)
         XCTAssertEqual(MemoryLayout<GPUSkyUniforms>.stride, 368)
@@ -649,6 +704,28 @@ private struct RasterFrameUniformsLayout {
     var volumetricAmbient: SIMD4<Float>
     var volumetricOptions: SIMD4<Float>
     var specularAAOptions: SIMD4<Float>
+    var atmosphereEnabledRadii: SIMD4<Float>
+    var atmosphereRayleigh: SIMD4<Float>
+    var atmosphereMie: SIMD4<Float>
+    var atmospherePlanetCenter: SIMD4<Float>
+}
+
+/// Mirror of the public `ShaderMaterialFrame` (AtomicShaderMaterial.h). The engine binds the full
+/// `GPUFrameUniforms` at buffer(1); this ABI view keeps the original leading header, then aliases the
+/// trailing atmosphere block at its true offsets via a reserved gap.
+private struct ShaderMaterialFrameLayout {
+    var viewProj: simd_float4x4
+    var cameraPositionAndTime: SIMD4<Float>
+    var ambientColorAndLightCount: SIMD4<Float>
+    var reservedForwardBlock: (
+        SIMD4<Float>, SIMD4<Float>, SIMD4<Float>, SIMD4<Float>, SIMD4<Float>, SIMD4<Float>, SIMD4<Float>,
+        SIMD4<Float>, SIMD4<Float>, SIMD4<Float>, SIMD4<Float>, SIMD4<Float>, SIMD4<Float>, SIMD4<Float>,
+        SIMD4<Float>, SIMD4<Float>, SIMD4<Float>, SIMD4<Float>, SIMD4<Float>, SIMD4<Float>, SIMD4<Float>,
+        SIMD4<Float>, SIMD4<Float>, SIMD4<Float>, SIMD4<Float>, SIMD4<Float>, SIMD4<Float>, SIMD4<Float>,
+        SIMD4<Float>, SIMD4<Float>, SIMD4<Float>, SIMD4<Float>, SIMD4<Float>, SIMD4<Float>, SIMD4<Float>,
+        SIMD4<Float>, SIMD4<Float>, SIMD4<Float>, SIMD4<Float>, SIMD4<Float>, SIMD4<Float>, SIMD4<Float>,
+        SIMD4<Float>, SIMD4<Float>, SIMD4<Float>, SIMD4<Float>, SIMD4<Float>, SIMD4<Float>, SIMD4<Float>
+    )
     var atmosphereEnabledRadii: SIMD4<Float>
     var atmosphereRayleigh: SIMD4<Float>
     var atmosphereMie: SIMD4<Float>

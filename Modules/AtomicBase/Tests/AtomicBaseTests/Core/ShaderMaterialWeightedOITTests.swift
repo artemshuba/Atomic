@@ -8,17 +8,10 @@ import XCTest
 /// shading. These tests use the public `registerShaderMaterial` API with a host-compiled library.
 @MainActor
 final class ShaderMaterialWeightedOITTests: XCTestCase {
-    private var headerURL: URL {
-        URL(fileURLWithPath: #filePath)
-            .deletingLastPathComponent()
-            .appendingPathComponent("../../../Sources/Metal/AtomicShaderMaterial.h")
-            .standardizedFileURL
-    }
-
     /// A host library with a forward fragment + a weighted-OIT fragment, both built from the public header
     /// — exactly how a consuming app ships an OIT-capable shader material.
     private func makeHostLibrary(_ device: MTLDevice) throws -> MTLLibrary {
-        let header = try String(contentsOf: headerURL, encoding: .utf8)
+        let header = try ShaderMaterialABISource.header()
         let source = header + """
 
         fragment float4 f_oit_test_forward(ShaderMaterialVertex in [[stage_in]],

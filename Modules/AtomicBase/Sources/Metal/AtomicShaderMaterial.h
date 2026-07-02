@@ -2,6 +2,7 @@
 #define ATOMIC_SHADER_MATERIAL_H
 
 #include <metal_stdlib>
+#include "AtomicAerialPerspective.h"
 using namespace metal;
 
 // =============================================================================
@@ -9,10 +10,11 @@ using namespace metal;
 //
 // Include this from a host raster `ShaderMaterial` fragment so you do not hand-mirror engine uniform
 // layouts. For every forward draw the engine binds:
-//   buffer(1)        ShaderMaterialFrame      — leading FrameUniforms fields (viewProj, camera+time, ambient+light count)
+//   buffer(1)        ShaderMaterialFrame      — leading FrameUniforms fields (viewProj, camera+time, ambient+light count) + atmosphere block
 //   buffer(2)        SceneLight[]             — scene lights; count = uint(frame.ambientColorAndLightCount.w)
 //   buffer(5)        ShaderMaterialParameters — your fixed parameters (8 float4)
 //   texture(18..21)  — your custom textures (ShaderMaterial.textureReferences, in order)
+//   texture(22)      — atmosphere transmittance LUT (for `atomic_aerial_perspective`; placeholder when off)
 //   sampler(0)       — a linear sampler
 // Your fragment receives `ShaderMaterialVertex` via [[stage_in]].
 //
@@ -34,6 +36,18 @@ struct ShaderMaterialFrame {
     float4x4 viewProj;
     float4 cameraPositionAndTime;     // xyz = camera world position, w = time (seconds)
     float4 ambientColorAndLightCount; // rgb = ambient color, w = active light count
+    // --- Atmosphere block (additive) ---
+    // The engine binds the *full* frame-uniform buffer at buffer(1); these fields alias the trailing
+    // atmosphere parameters at their real byte offsets. Everything between the header above and the
+    // atmosphere block is reserved padding you never read — it lets a custom transparent fragment call
+    // `atomic_aerial_perspective` (below) without hand-mirroring the entire engine uniform layout. When
+    // the atmosphere is disabled `atmosphereEnabledRadii.x < 0.5` and the helper is a no-op, so this
+    // block is inert for hosts that ignore it.
+    float4 _reservedForwardBlock[49]; // engine-internal fields (renderer/shadows/IBL/fog/volumetrics/…)
+    float4 atmosphereEnabledRadii;    // x=enabled, y=bottom radius, z=top radius, w=intensity
+    float4 atmosphereRayleigh;        // rgb=Rayleigh scattering, w=Rayleigh scale height
+    float4 atmosphereMie;             // x=Mie scattering, y=Mie scale height, z=anisotropy g, w=Mie extinction
+    float4 atmospherePlanetCenter;    // xyz=planet center (world), w unused
 };
 
 struct SceneLight {
@@ -223,6 +237,30 @@ static inline void atomic_volume_integrate_step(thread float3& color, thread flo
     float extinction = d * max(absorption, 0.0) * step;
     color += transmittance * emission * d * step;
     transmittance *= exp(-extinction);
+}
+
+// --- Aerial perspective (atmospheric in-scatter + extinction) ---
+// The integration itself lives in the shared, struct-free `AtomicAerialPerspective.h`
+// (`atomic_aerial_perspective_core`), which the engine forward path calls too — same math, no drift.
+
+/// Aerial perspective for a custom transparent / final-color fragment. Call it so
+/// a translucent layer above an atmosphere-bearing surface picks up the same limb hue-shift / extinction
+/// as the opaque surface beneath it, instead of reading as a crisp decal. Composite as:
+///   float3 transmittance;
+///   float3 inscatter = atomic_aerial_perspective(camPos, in.worldPos, frame,
+///                                                sunDir, sunRadiance, transmittanceLUT, transmittance);
+///   color.rgb = color.rgb * transmittance + inscatter;
+/// `camPos` = `frame.cameraPositionAndTime.xyz`; `sunDir`/`sunRadiance` come from
+/// `atomic_primary_directional_light`. `transmittanceLUT` is bound at `texture(22)`. When the atmosphere is
+/// disabled this returns zero inscatter and transmittance 1, leaving `color` byte-identical.
+static inline float3 atomic_aerial_perspective(float3 camPos, float3 worldPos, ShaderMaterialFrame frame,
+                                               float3 sunDir, float3 sunRadiance,
+                                               texture2d<float> transmittanceLUT,
+                                               thread float3& outTransmittance) {
+    return atomic_aerial_perspective_core(camPos, worldPos,
+                                          frame.atmosphereEnabledRadii, frame.atmosphereRayleigh,
+                                          frame.atmosphereMie, frame.atmospherePlanetCenter.xyz,
+                                          sunDir, sunRadiance, transmittanceLUT, outTransmittance);
 }
 
 // --- Weighted order-independent transparency (OIT) output ---

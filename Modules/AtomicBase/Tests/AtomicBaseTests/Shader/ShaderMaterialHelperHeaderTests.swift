@@ -22,7 +22,7 @@ final class ShaderMaterialHelperHeaderTests: XCTestCase {
 
     func testHeaderAndHelpersCompileAsAHostWould() throws {
         let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
-        let header = try String(contentsOf: headerURL, encoding: .utf8)
+        let header = try ShaderMaterialABISource.header()
         // A host water-style fragment: include the header, read the key light from buffer(2), use every
         // reusable helper. This is exactly the compile a consuming app performs.
         let source = header + """
