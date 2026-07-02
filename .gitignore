@@ -76,6 +76,10 @@ log/
 *.dSYM.zip
 *.dSYM
 
+# LLVM profiling artifacts (dropped by instrumented test/coverage runs)
+*.profraw
+*.profdata
+
 # =============================================================================
 # USER-SPECIFIC FILES
 # =============================================================================
