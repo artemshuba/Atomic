@@ -2100,7 +2100,7 @@ public final class MetalRenderer: @MainActor Renderer {
             depthDescriptor.depthAttachment.clearDepth = 1.0
             if let depthEncoder = cmd.makeRenderCommandEncoder(descriptor: depthDescriptor) {
                 forwardPass.encodeDepthPrepass(
-                    submission: submission,
+                    snapshot: rasterChromeSnapshot,
                     frameUniforms: &chromeFrameUniforms,
                     pipeline: forwardDepthOnlyPipeline,
                     viewportSize: drawableSize,

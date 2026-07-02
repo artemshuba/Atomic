@@ -425,9 +425,10 @@ final class SceneRenderCollectorTests: XCTestCase {
             .standardizedFileURL
         let source = try String(contentsOf: sourceURL, encoding: .utf8)
 
-        XCTAssertTrue(source.contains("opaqueMainItems.removeAll(keepingCapacity: true)"))
-        XCTAssertTrue(source.contains("transparentMainItems.removeAll(keepingCapacity: true)"))
-        XCTAssertTrue(source.contains("transparentMainItems.sort"))
+        // The forward pass is snapshot-only now; the reusable buckets are the snapshot ones.
+        XCTAssertTrue(source.contains("opaqueMainItemSnapshots.removeAll(keepingCapacity: true)"))
+        XCTAssertTrue(source.contains("transparentMainItemSnapshots.removeAll(keepingCapacity: true)"))
+        XCTAssertTrue(source.contains("transparentMainItemSnapshots.sort"))
         XCTAssertTrue(source.contains("depthReadOnlyState"))
         XCTAssertTrue(source.contains("transparentPipeline"))
     }
