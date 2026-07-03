@@ -20,6 +20,11 @@ public struct SceneRenderSnapshot: Sendable {
     public let environment: SceneEnvironment
     /// Ambient light fallback captured for this snapshot.
     public let ambientLight: Vector3
+    /// Section-cut clip plane captured for this snapshot (`nil` when the scene has no cut). Carried
+    /// so a future RT/preview path can adopt the same cut; v1 RT does not consume it.
+    public let clipPlane: ClipPlane?
+    /// Cap fill material captured for this snapshot, paired with ``clipPlane``.
+    public let clipCapMaterial: ClipCapMaterial
     /// Volumetric settings captured for this snapshot.
     public let volumetric: RendererVolumetricSettings
     /// Number of nodes visited while collecting this snapshot.
@@ -45,6 +50,8 @@ public struct SceneRenderSnapshot: Sendable {
         self.lights = submission.lights
         self.environment = submission.environment
         self.ambientLight = submission.ambientLight
+        self.clipPlane = submission.clipPlane
+        self.clipCapMaterial = submission.clipCapMaterial
         self.volumetric = volumetric.sanitized()
         self.visitedNodeCount = submission.visitedNodeCount
         self.culledMeshCount = submission.culledMeshCount
@@ -142,6 +149,9 @@ public struct RenderGeometrySnapshot: Sendable {
     public let traversalIndex: Int
     /// Render layer this geometry belongs to.
     public let renderLayer: MeshRenderLayer
+    /// Whether this geometry opts out of the scene clip plane (see ``MeshComponent/ignoresClipPlane``).
+    /// Carried for a future RT/preview clip path; v1 RT does not consume it.
+    public let ignoresClipPlane: Bool
     /// Value-type material snapshot for non-raster shading.
     public let material: RenderMaterialSnapshot
 
@@ -160,6 +170,7 @@ public struct RenderGeometrySnapshot: Sendable {
         self.normalMatrix = item.normalMatrix
         self.traversalIndex = item.traversalIndex
         self.renderLayer = item.renderLayer
+        self.ignoresClipPlane = item.ignoresClipPlane
         self.material = RenderMaterialSnapshot(material: item.material)
     }
 

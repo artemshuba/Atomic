@@ -47,6 +47,8 @@ public struct RasterRenderItemSnapshot: Sendable {
     public let traversalIndex: Int
     /// Render layer this item belongs to.
     public let renderLayer: MeshRenderLayer
+    /// Whether this item opts out of the scene clip plane (see ``MeshComponent/ignoresClipPlane``).
+    public let ignoresClipPlane: Bool
     /// Value-type material snapshot consumed by the raster path.
     public let material: RasterMaterialSnapshot
 
@@ -67,6 +69,7 @@ public struct RasterRenderItemSnapshot: Sendable {
         self.normalMatrix = item.normalMatrix
         self.traversalIndex = item.traversalIndex
         self.renderLayer = item.renderLayer
+        self.ignoresClipPlane = item.ignoresClipPlane
         self.material = RasterMaterialSnapshot(material: item.material)
     }
 }
@@ -391,6 +394,12 @@ public struct RenderFrameSnapshot: Sendable {
     public let environment: SceneEnvironment
     /// Ambient light fallback captured for this frame.
     public let ambientLight: Vector3
+    /// Section-cut clip plane captured for this frame (`nil` when the scene has no cut). Threaded so
+    /// off-main raster workers apply the same cut, and carried for future RT adoption.
+    public let clipPlane: ClipPlane?
+    /// Cap fill material captured for this frame, applied to sliced closed meshes when ``clipPlane``
+    /// is set.
+    public let clipCapMaterial: ClipCapMaterial
     /// Sanitized volumetric settings captured for this frame.
     public let volumetric: RendererVolumetricSettings
     /// Number of scene nodes visited while collecting this frame.
@@ -422,6 +431,8 @@ public struct RenderFrameSnapshot: Sendable {
         self.particleBatches = submission.particleBatches
         self.environment = submission.environment
         self.ambientLight = submission.ambientLight
+        self.clipPlane = submission.clipPlane
+        self.clipCapMaterial = submission.clipCapMaterial
         self.volumetric = self.settings.volumetric
         self.visitedNodeCount = submission.visitedNodeCount
         self.culledMeshCount = submission.culledMeshCount

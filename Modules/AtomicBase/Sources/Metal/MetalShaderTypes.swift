@@ -56,6 +56,14 @@ struct GPUFrameUniforms {
     /// x = volumetric raymarch jitter strength (0 = centered steps), yzw = reserved. Packed by
     /// ``RendererVolumetricSettings``. Appended slot — never reorder (shared GPU-layout rule).
     var volumetricRender: SIMD4<Float> = .zero
+    /// Section-cut clip plane equation `(nx, ny, nz, -distance)`: a fragment is kept when
+    /// `dot(clipPlane, float4(worldPos, 1)) >= 0` and discarded otherwise. `.zero` (default) disables
+    /// the cut (`w = 0` and a zero normal make the test always pass), so a scene with no clip plane is
+    /// byte-identical. Appended slot — never reorder (shared GPU-layout rule).
+    var clipPlane: SIMD4<Float> = .zero
+    /// Section-cut cap fill: rgb = linear cap color, w = cut enabled (1 when ``clipPlane`` is active,
+    /// 0 otherwise). Used by the cap draw to shade flattened back-faces. Appended slot.
+    var clipCapColorAndEnabled: SIMD4<Float> = .zero
 }
 
 /// Uniforms for the raster post pass (`f_raster_bloom_composite`). Carries the color-grade controls
@@ -95,6 +103,11 @@ struct GPURasterPostUniforms {
 struct GPUDrawUniforms {
     var model: simd_float4x4
     var normalMatrix: simd_float3x3
+    /// x = participates in the section-cut clip plane (1) or opts out / renders whole (0); y = cap
+    /// pass flag (1 = flatten back-faces onto the plane and shade with the cap color, 0 = normal
+    /// forward draw); zw = reserved. Appended slot — kept `.zero`-default so the stock forward path
+    /// (no clip) is unchanged. `setVertexBytes` per draw, so appending is layout-safe.
+    var clipControl: SIMD4<Float> = .zero
 }
 
 /// Uniforms for the light-source visual pass (`f_light_visual`). Carries the

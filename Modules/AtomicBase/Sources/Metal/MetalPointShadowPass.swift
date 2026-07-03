@@ -141,9 +141,18 @@ final class MetalPointShadowPass: @unchecked Sendable {
                 )
                 encoder.setVertexBytes(&faceUniforms, length: MemoryLayout<GPUPointShadowFaceUniforms>.stride, index: 1)
                 encoder.setFragmentBytes(&faceUniforms, length: MemoryLayout<GPUPointShadowFaceUniforms>.stride, index: 1)
+                var clipEquation = submission.clipPlane?.equation ?? .zero
+                encoder.setVertexBytes(&clipEquation, length: MemoryLayout<SIMD4<Float>>.stride, index: 3)
+                let hasClipPlane = submission.clipPlane != nil
 
                 for item in submission.shadowItems where castsShadow(item) {
-                    drawMesh(item: item, encoder: encoder, resourceCache: resourceCache, stats: &stats)
+                    drawMesh(
+                        item: item,
+                        participatesInClip: participatesInClip(item, hasClipPlane: hasClipPlane),
+                        encoder: encoder,
+                        resourceCache: resourceCache,
+                        stats: &stats
+                    )
                 }
                 encoder.endEncoding()
             }
@@ -207,9 +216,18 @@ final class MetalPointShadowPass: @unchecked Sendable {
                 )
                 encoder.setVertexBytes(&faceUniforms, length: MemoryLayout<GPUPointShadowFaceUniforms>.stride, index: 1)
                 encoder.setFragmentBytes(&faceUniforms, length: MemoryLayout<GPUPointShadowFaceUniforms>.stride, index: 1)
+                var clipEquation = snapshot.clipPlane?.equation ?? .zero
+                encoder.setVertexBytes(&clipEquation, length: MemoryLayout<SIMD4<Float>>.stride, index: 3)
+                let hasClipPlane = snapshot.clipPlane != nil
 
                 for item in snapshot.shadowItems where castsShadow(item) {
-                    drawMesh(item: item, encoder: encoder, resourceCache: resourceCache, stats: &stats)
+                    drawMesh(
+                        item: item,
+                        participatesInClip: participatesInClip(item, hasClipPlane: hasClipPlane),
+                        encoder: encoder,
+                        resourceCache: resourceCache,
+                        stats: &stats
+                    )
                 }
                 encoder.endEncoding()
             }
@@ -286,9 +304,20 @@ final class MetalPointShadowPass: @unchecked Sendable {
         return true
     }
 
+    /// Whether a caster is cut by the plane: a plane exists, the item is not opted out, and it is not
+    /// a background-layer mesh (background is excluded from the cut by default).
+    private func participatesInClip(_ item: RenderItem, hasClipPlane: Bool) -> Bool {
+        hasClipPlane && !item.ignoresClipPlane && item.renderLayer != .background
+    }
+
+    private func participatesInClip(_ item: RasterRenderItemSnapshot, hasClipPlane: Bool) -> Bool {
+        hasClipPlane && !item.ignoresClipPlane && item.renderLayer != .background
+    }
+
     @MainActor
     private func drawMesh(
         item: RenderItem,
+        participatesInClip: Bool,
         encoder: MTLRenderCommandEncoder,
         resourceCache: MetalResourceCache,
         stats: inout RendererStats
@@ -296,7 +325,11 @@ final class MetalPointShadowPass: @unchecked Sendable {
         let mesh = item.mesh
         guard !mesh.vertices.isEmpty else { return }
 
-        var drawUniforms = GPUDrawUniforms(model: item.worldMatrix.metalSIMD, normalMatrix: item.normalMatrix)
+        var drawUniforms = GPUDrawUniforms(
+            model: item.worldMatrix.metalSIMD,
+            normalMatrix: item.normalMatrix,
+            clipControl: SIMD4<Float>(participatesInClip ? 1 : 0, 0, 0, 0)
+        )
         encoder.setVertexBytes(&drawUniforms, length: MemoryLayout<GPUDrawUniforms>.stride, index: 2)
 
         guard let buffers = resourceCache.buffers(for: mesh, stats: &stats) else { return }
@@ -313,13 +346,18 @@ final class MetalPointShadowPass: @unchecked Sendable {
 
     private func drawMesh(
         item: RasterRenderItemSnapshot,
+        participatesInClip: Bool,
         encoder: MTLRenderCommandEncoder,
         resourceCache: MetalResourceCache,
         stats: inout RendererStats
     ) {
         guard item.vertexCount > 0 else { return }
 
-        var drawUniforms = GPUDrawUniforms(model: item.worldMatrix.metalSIMD, normalMatrix: item.normalMatrix)
+        var drawUniforms = GPUDrawUniforms(
+            model: item.worldMatrix.metalSIMD,
+            normalMatrix: item.normalMatrix,
+            clipControl: SIMD4<Float>(participatesInClip ? 1 : 0, 0, 0, 0)
+        )
         encoder.setVertexBytes(&drawUniforms, length: MemoryLayout<GPUDrawUniforms>.stride, index: 2)
 
         guard let buffers = resourceCache.cachedBuffers(for: item.mesh, stats: &stats) else { return }

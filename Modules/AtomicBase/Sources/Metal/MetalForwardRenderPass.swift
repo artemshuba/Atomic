@@ -81,6 +81,21 @@ final class MetalForwardRenderPass: @unchecked Sendable {
     /// reduced pass always encodes `usesWeightedOIT: false` at sampleCount 1.
     private var reducedTargetTransparentPipeline: MTLRenderPipelineState?
     private var reducedTargetTransparentPipelineColorFormat: MTLPixelFormat = .invalid
+    /// Section-cut cap pipeline (`v_clip_cap`/`f_clip_cap`), lazily built the first time a frame has a
+    /// clip plane and cached per `(colorFormat, depthFormat, sampleCount)` so the same target reuses
+    /// it. Clip-free scenes never build it, keeping the default path allocation-identical.
+    private var clipCapPipeline: MTLRenderPipelineState?
+    private var clipCapPipelineKey: ClipCapPipelineKey?
+    /// Opaque main items split by clip participation for the section-cut path (opted-out/background
+    /// meshes render whole). Reused across frames like the other split buffers.
+    private var clipParticipatingOpaqueItems: [RasterRenderItemSnapshot] = []
+    private var clipExemptOpaqueItems: [RasterRenderItemSnapshot] = []
+
+    private struct ClipCapPipelineKey: Equatable {
+        var colorFormat: MTLPixelFormat
+        var depthFormat: MTLPixelFormat
+        var sampleCount: Int
+    }
     private var viewportGridPlanePipeline: MTLRenderPipelineState?
     private var singleSampleViewportGridPlanePipeline: MTLRenderPipelineState?
     private var skyboxPipeline: MTLRenderPipelineState?
@@ -389,8 +404,19 @@ final class MetalForwardRenderPass: @unchecked Sendable {
             atmosphereRayleigh: options.atmosphere.gpuRayleigh,
             atmosphereMie: options.atmosphere.gpuMie,
             atmospherePlanetCenter: options.atmosphere.gpuPlanetCenter,
-            volumetricRender: options.volumetric.gpuRender
+            volumetricRender: options.volumetric.gpuRender,
+            clipPlane: snapshot.clipPlane?.equation ?? .zero,
+            clipCapColorAndEnabled: clipCapColorAndEnabled(snapshot)
         )
+    }
+
+    /// Packs the section-cut cap fill for the frame: rgb = linear cap color, w = 1 when a clip plane
+    /// is active (so the cap pass shades), 0 otherwise. Returns `.zero` with no cut, so a clip-free
+    /// scene is byte-identical (the forward shaders read this only via the additive cap pass).
+    private func clipCapColorAndEnabled(_ snapshot: RenderFrameSnapshot) -> SIMD4<Float> {
+        guard snapshot.clipPlane != nil else { return .zero }
+        let color = snapshot.clipCapMaterial.linearColor
+        return SIMD4<Float>(color.x, color.y, color.z, 1)
     }
 
     /// Draws the procedural gradient sky as a fullscreen triangle at the start of the forward
@@ -738,9 +764,13 @@ final class MetalForwardRenderPass: @unchecked Sendable {
         let drawsReducedLayer = layerMode == .reducedResolutionOnly
 
         if drawsForegroundLayer {
+            // Foreground meshes are camera-attached chrome/props already excluded from world picking
+            // and shadows, so the section cut never applies to them: draw with the clip plane zeroed.
+            var foregroundFrameUniforms = frameUniforms
+            foregroundFrameUniforms.clipPlane = .zero
             drawForegroundItemSnapshots(
                 foregroundItems,
-                frameUniforms: frameUniforms,
+                frameUniforms: foregroundFrameUniforms,
                 pipeline: pipeline,
                 transparentPipeline: transparentPipeline,
                 encoder: encoder,
@@ -752,8 +782,17 @@ final class MetalForwardRenderPass: @unchecked Sendable {
             return
         }
 
+        // Section cut: the plane goes into the fragment `clipPlane` slot the base bind above already
+        // uploaded. The background layer is excluded from the cut by default, so when a cut is active
+        // draw it with a clip-disabled frame uniform, then restore the cut for the main layer below.
+        let hasClipPlane = snapshot.clipPlane != nil
+        activeClipPlaneEquation = frameUniforms.clipPlane
+
         if drawsOpaqueLayers && !backgroundItems.isEmpty {
             encoder.setDepthStencilState(depthState)
+            if hasClipPlane {
+                bindClipPlane(enabled: false, into: &frameUniforms, encoder: encoder)
+            }
             drawRenderItemSnapshots(
                 backgroundItems,
                 encoder: encoder,
@@ -761,6 +800,9 @@ final class MetalForwardRenderPass: @unchecked Sendable {
                 basePipeline: pipeline,
                 sampleCount: sampleCount
             )
+            if hasClipPlane {
+                bindClipPlane(enabled: true, into: &frameUniforms, encoder: encoder)
+            }
         }
 
         if drawsOpaqueLayers && drawsViewportGrid {
@@ -781,7 +823,18 @@ final class MetalForwardRenderPass: @unchecked Sendable {
             encoder.setDepthStencilState(depthState)
             splitMainItemSnapshots(mainItems, cameraPosition: frameUniforms.cameraPositionAndTime,
                                    separateReducedResolution: separateReducedResolution)
-            if drawsOpaqueLayers {
+            if drawsOpaqueLayers && hasClipPlane {
+                // Draw opted-out opaque meshes (they render whole) with the cut disabled, the rest with
+                // the cut on, then fill the exposed cut faces of the clipped meshes with the cap pass.
+                encodeClippedOpaqueMainItems(
+                    frameUniforms: &frameUniforms,
+                    pipeline: pipeline,
+                    encoder: encoder,
+                    stats: &stats,
+                    sampleCount: sampleCount,
+                    hiZCulledObjectIDs: hiZCulledObjectIDs
+                )
+            } else if drawsOpaqueLayers {
                 drawOpaqueMainItemSnapshots(
                     opaqueMainItemSnapshots,
                     culledObjectIDs: hiZCulledObjectIDs,
@@ -1064,6 +1117,144 @@ final class MetalForwardRenderPass: @unchecked Sendable {
                 sampleCount: sampleCount
             )
         }
+    }
+
+    /// Section-cut opaque main layer: draws opted-out opaque meshes whole (clip disabled), the
+    /// remaining opaque meshes cut (clip enabled), then fills the exposed cut faces with the cap pass.
+    /// Only called when a clip plane is active; the no-clip path stays on the single-group draw above,
+    /// so a clip-free scene is byte-identical.
+    private func encodeClippedOpaqueMainItems(
+        frameUniforms: inout GPUFrameUniforms,
+        pipeline: MTLRenderPipelineState,
+        encoder: MTLRenderCommandEncoder,
+        stats: inout RendererStats,
+        sampleCount: Int,
+        hiZCulledObjectIDs: Set<UInt64>?
+    ) {
+        clipParticipatingOpaqueItems.removeAll(keepingCapacity: true)
+        clipExemptOpaqueItems.removeAll(keepingCapacity: true)
+        for item in opaqueMainItemSnapshots {
+            // Background never reaches the main layer, so only the per-node opt-out matters here.
+            if item.ignoresClipPlane {
+                clipExemptOpaqueItems.append(item)
+            } else {
+                clipParticipatingOpaqueItems.append(item)
+            }
+        }
+
+        // Cut geometry first, with the plane active (base bind already uploaded it).
+        drawOpaqueMainItemSnapshots(
+            clipParticipatingOpaqueItems,
+            culledObjectIDs: hiZCulledObjectIDs,
+            encoder: encoder,
+            stats: &stats,
+            basePipeline: pipeline,
+            sampleCount: sampleCount
+        )
+
+        // Opted-out meshes render whole: disable the cut for their draw, then restore it.
+        if !clipExemptOpaqueItems.isEmpty {
+            bindClipPlane(enabled: false, into: &frameUniforms, encoder: encoder)
+            encoder.setRenderPipelineState(pipeline)
+            drawOpaqueMainItemSnapshots(
+                clipExemptOpaqueItems,
+                culledObjectIDs: hiZCulledObjectIDs,
+                encoder: encoder,
+                stats: &stats,
+                basePipeline: pipeline,
+                sampleCount: sampleCount
+            )
+            bindClipPlane(enabled: true, into: &frameUniforms, encoder: encoder)
+        }
+
+        // Fill the exposed cut faces of the participating (closed) meshes.
+        encodeClipCapPass(
+            items: clipParticipatingOpaqueItems,
+            frameUniforms: frameUniforms,
+            encoder: encoder,
+            stats: &stats,
+            sampleCount: sampleCount,
+            hiZCulledObjectIDs: hiZCulledObjectIDs
+        )
+
+        // Restore the standard forward pipeline for any layers drawn after the opaque block.
+        encoder.setRenderPipelineState(pipeline)
+    }
+
+    /// Draws the cap fill for `items` with front-face culling and `f_clip_cap`, filling the interior
+    /// back-faces that the forward cut exposed so a sliced closed mesh reads as solid.
+    private func encodeClipCapPass(
+        items: [RasterRenderItemSnapshot],
+        frameUniforms: GPUFrameUniforms,
+        encoder: MTLRenderCommandEncoder,
+        stats: inout RendererStats,
+        sampleCount: Int,
+        hiZCulledObjectIDs: Set<UInt64>?
+    ) {
+        guard !items.isEmpty, let capPipeline = clipCapPipeline(sampleCount: sampleCount) else { return }
+        var frame = frameUniforms
+        encoder.setRenderPipelineState(capPipeline)
+        encoder.setCullMode(.front) // draw only interior back-faces; their fronts were cut away
+        encoder.setDepthStencilState(depthState)
+        encoder.setVertexBytes(&frame, length: MemoryLayout<GPUFrameUniforms>.stride, index: 1)
+        encoder.setFragmentBytes(&frame, length: MemoryLayout<GPUFrameUniforms>.stride, index: 1)
+
+        for item in items {
+            if let hiZCulledObjectIDs, hiZCulledObjectIDs.contains(item.visibilityObjectID) { continue }
+            guard item.vertexCount > 0,
+                  let buffers = resourceCache.cachedBuffers(for: item.mesh) else { continue }
+            var drawUniforms = GPUDrawUniforms(
+                model: item.worldMatrix.metalSIMD,
+                normalMatrix: item.normalMatrix,
+                clipControl: SIMD4<Float>(1, 1, 0, 0)
+            )
+            encoder.setVertexBytes(&drawUniforms, length: MemoryLayout<GPUDrawUniforms>.stride, index: 2)
+            encoder.setVertexBuffer(buffers.vertexBuffer, offset: 0, index: 0)
+            if let indexBuffer = buffers.indexBuffer {
+                encoder.drawIndexedPrimitives(
+                    type: .triangle, indexCount: buffers.indexCount, indexType: .uint32,
+                    indexBuffer: indexBuffer, indexBufferOffset: 0)
+            } else {
+                encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: buffers.vertexCount)
+            }
+            stats.drawCallCount += 1
+        }
+        encoder.setCullMode(.back)
+    }
+
+    /// Patches the frame uniform's section-cut plane on or off and rebinds it. `enabled == false`
+    /// zeroes the plane so the fragment keep-test always passes (the mesh renders whole); the cap flag
+    /// is preserved so it is not consulted here (the cap pass binds its own frame copy).
+    private func bindClipPlane(enabled: Bool, into frameUniforms: inout GPUFrameUniforms, encoder: MTLRenderCommandEncoder) {
+        frameUniforms.clipPlane = enabled ? activeClipPlaneEquation : .zero
+        encoder.setVertexBytes(&frameUniforms, length: MemoryLayout<GPUFrameUniforms>.stride, index: 1)
+        encoder.setFragmentBytes(&frameUniforms, length: MemoryLayout<GPUFrameUniforms>.stride, index: 1)
+    }
+
+    /// The plane equation captured at the start of the current forward pass, restored by
+    /// ``bindClipPlane(enabled:into:encoder:)`` when re-enabling the cut after a whole-mesh group.
+    private var activeClipPlaneEquation: SIMD4<Float> = .zero
+
+    /// Returns (lazily building) the cap pipeline matched to the current target format and sample
+    /// count. Built only when a clip plane is present, so clip-free scenes never allocate it.
+    private func clipCapPipeline(sampleCount: Int) -> MTLRenderPipelineState? {
+        guard let defaultLibrary else { return nil }
+        let key = ClipCapPipelineKey(
+            colorFormat: colorPixelFormat,
+            depthFormat: depthPixelFormat == .invalid ? .depth32Float : depthPixelFormat,
+            sampleCount: sampleCount
+        )
+        if let clipCapPipeline, clipCapPipelineKey == key { return clipCapPipeline }
+        let pipeline = try? MetalPipelineFactory.makeClipCapPipelineState(
+            device: device,
+            library: defaultLibrary,
+            colorPixelFormat: key.colorFormat,
+            depthPixelFormat: key.depthFormat,
+            sampleCount: key.sampleCount
+        )
+        clipCapPipeline = pipeline
+        clipCapPipelineKey = pipeline == nil ? nil : key
+        return pipeline
     }
 
     private func splitMainItemSnapshots(

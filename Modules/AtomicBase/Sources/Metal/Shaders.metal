@@ -593,6 +593,13 @@ fragment float4 f_main(VSOut in [[stage_in]],
                        constant SceneLight* lights [[buffer(2)]],
                        constant uint4* lightTileHeaders [[buffer(3)]],
                        constant uint* lightTileIndices [[buffer(4)]]) {
+    // Section-cut: discard fragments on the culled side of the clip plane. With no plane set
+    // (frame.clipPlane == 0) this distance is 0 for every fragment, so the branch never discards and
+    // the default (no-cut) forward output is unchanged. Opted-out and background draws bind a zeroed
+    // clip plane on the CPU, so they are never cut here.
+    if (clip_plane_signed_distance(in.worldPos, frame) < 0.0) {
+        discard_fragment();
+    }
     return shade_forward_main(
         in,
         frontFacing,
@@ -655,6 +662,10 @@ fragment OITFragmentOut f_main_oit(VSOut in [[stage_in]],
                                    constant SceneLight* lights [[buffer(2)]],
                                    constant uint4* lightTileHeaders [[buffer(3)]],
                                    constant uint* lightTileIndices [[buffer(4)]]) {
+    // Section-cut: discard transparent fragments on the culled side of the clip plane (see f_main).
+    if (clip_plane_signed_distance(in.worldPos, frame) < 0.0) {
+        discard_fragment();
+    }
     float4 shaded = shade_forward_main(
         in,
         frontFacing,
@@ -687,6 +698,46 @@ fragment OITFragmentOut f_main_oit(VSOut in [[stage_in]],
         lightTileIndices
     );
     return encode_weighted_oit(shaded, in.position.z);
+}
+
+// --- Section-cut cap pass ---
+//
+// Fills the exposed cut face of a closed mesh sliced by the clip plane so the cut reads as a solid
+// (a "capped" section), not a hollow shell — without a stencil buffer. Technique: draw the
+// clip-participating meshes a second time with FRONT-face culling (only back-faces survive) and the
+// same clip-plane discard as the forward pass. Where the forward pass removed a mesh's near/front
+// surface, the nearest surviving fragment is the mesh's interior back-face; shading it flat with the
+// cap color fills the opening. Depth-tested `less` against the already-drawn scene, so the cap only
+// appears inside the cut region of solid geometry. Reuses `v_main`'s VSOut so no vertex work changes.
+//
+// Runs only when `frame.clipCapColorAndEnabled.w >= 0.5` (a cut is active); the CPU skips the whole
+// pass when the scene has no clip plane, so the default path never binds this pipeline.
+struct ClipCapVSOut {
+    float4 position [[position]];
+    float3 worldPos;
+};
+
+vertex ClipCapVSOut v_clip_cap(VSIn in                  [[stage_in]],
+                               constant FrameUniforms& F [[buffer(1)]],
+                               constant DrawUniforms&  D [[buffer(2)]])
+{
+    ClipCapVSOut out;
+    float4 worldPos = D.model * float4(in.position, 1.0);
+    out.position = F.viewProj * worldPos;
+    out.worldPos = worldPos.xyz;
+    return out;
+}
+
+fragment float4 f_clip_cap(ClipCapVSOut in [[stage_in]],
+                           constant FrameUniforms& frame [[buffer(1)]])
+{
+    // Only fill the kept side; back-faces beyond the plane are cut away like the forward pass.
+    if (clip_plane_signed_distance(in.worldPos, frame) < 0.0) {
+        discard_fragment();
+    }
+    float3 capColor = frame.clipCapColorAndEnabled.rgb;
+    // Matte, unlit fill: tone-map only so the cap sits in the same display transform as shaded scene.
+    return float4(apply_view_transform(capColor, frame), 1.0);
 }
 
 // Test/diagnostic shader-material entry point used by Atomic unit tests and by hosts that want a

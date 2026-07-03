@@ -63,6 +63,7 @@ public extension Scene {
         castsShadows: Bool? = nil,
         renderLayer: MeshRenderLayer = .main,
         contributesToPathTracing: Bool? = nil,
+        ignoresClipPlane: Bool = false,
         parent: Node? = nil
     ) -> Node {
         let node = Node(name: name)
@@ -74,7 +75,8 @@ public extension Scene {
                                         isSelectable: isSelectable,
                                         castsShadows: castsShadows,
                                         renderLayer: renderLayer,
-                                        contributesToPathTracing: contributesToPathTracing))
+                                        contributesToPathTracing: contributesToPathTracing,
+                                        ignoresClipPlane: ignoresClipPlane))
         (parent ?? root).addChild(node)
         return node
     }
