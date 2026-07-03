@@ -282,6 +282,35 @@ enum MetalPipelineFactory {
         return try device.makeRenderPipelineState(descriptor: descriptor)
     }
 
+    /// Section-cut cap pipeline (`v_clip_cap` + `f_clip_cap`): fills the exposed cut faces of clipped
+    /// closed meshes with the scene cap color. Drawn with front-face culling and standard depth
+    /// (`less`, write) after the opaque forward items; the fragment discards the culled side of the
+    /// plane so only the interior back-faces at the cut fill in. Format/sample-count matched to the
+    /// forward target it composites into.
+    nonisolated static func makeClipCapPipelineState(
+        device: MTLDevice,
+        library: MTLLibrary,
+        colorPixelFormat: MTLPixelFormat,
+        depthPixelFormat: MTLPixelFormat,
+        sampleCount: Int = 1
+    ) throws -> MTLRenderPipelineState {
+        guard let vertexFunction = library.makeFunction(name: "v_clip_cap") else {
+            throw MetalRendererError.functionNotFound("v_clip_cap")
+        }
+        guard let fragmentFunction = library.makeFunction(name: "f_clip_cap") else {
+            throw MetalRendererError.functionNotFound("f_clip_cap")
+        }
+        let descriptor = MTLRenderPipelineDescriptor()
+        descriptor.vertexDescriptor = makeVertexDescriptor()
+        descriptor.vertexFunction = vertexFunction
+        descriptor.fragmentFunction = fragmentFunction
+        descriptor.colorAttachments[0].pixelFormat = colorPixelFormat
+        descriptor.colorAttachments[0].isBlendingEnabled = false
+        descriptor.depthAttachmentPixelFormat = depthPixelFormat
+        descriptor.rasterSampleCount = sampleCount
+        return try device.makeRenderPipelineState(descriptor: descriptor)
+    }
+
     /// Depth-only pre-pass pipeline: the forward vertex shader (`v_main`) with no fragment, writing
     /// scene-geometry depth. Used by the path-tracer viewport so editor chrome depth-tests against real
     /// rasterized depth — exactly as the raster path does — rather than a depth reconstructed from ray

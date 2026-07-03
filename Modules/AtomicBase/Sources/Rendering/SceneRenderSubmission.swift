@@ -71,6 +71,8 @@ public struct RenderItem {
     public var traversalIndex: Int
     /// Draw-order bucket.
     public var renderLayer: MeshRenderLayer
+    /// Whether this mesh opts out of the scene clip plane (see ``MeshComponent/ignoresClipPlane``).
+    public var ignoresClipPlane: Bool
     /// Precomputed render-state sort key, compared during sorting to avoid per-comparison work.
     var renderSortKey: RenderItemSortKey
 
@@ -83,7 +85,8 @@ public struct RenderItem {
         normalMatrix: simd_float3x3,
         worldBounds: AxisAlignedBoundingBox?,
         traversalIndex: Int = 0,
-        renderLayer: MeshRenderLayer = .main
+        renderLayer: MeshRenderLayer = .main,
+        ignoresClipPlane: Bool = false
     ) {
         self.node = node
         self.mesh = mesh
@@ -93,6 +96,7 @@ public struct RenderItem {
         self.worldBounds = worldBounds
         self.traversalIndex = traversalIndex
         self.renderLayer = renderLayer
+        self.ignoresClipPlane = ignoresClipPlane
         self.renderSortKey = .traversal(renderLayer: renderLayer, traversalIndex: traversalIndex)
     }
 }
@@ -182,6 +186,11 @@ public struct SceneRenderSubmission {
     public var environment: SceneEnvironment
     /// Ambient light captured from the scene or collector default.
     public var ambientLight: Vector3
+    /// Section-cut clip plane captured from the scene (`nil` when the scene has no cut).
+    public var clipPlane: ClipPlane?
+    /// Cap fill material captured from the scene, applied to sliced closed meshes when ``clipPlane``
+    /// is set.
+    public var clipCapMaterial: ClipCapMaterial
     /// Mesh identifiers referenced by this submission, used to prune GPU caches.
     public var activeMeshIDs: Set<UUID>
     /// Texture references referenced by this submission, used to prune texture caches.
@@ -204,6 +213,8 @@ public struct SceneRenderSubmission {
         particleBatches: [ParticleBatchSnapshot] = [],
         environment: SceneEnvironment = SceneEnvironment(),
         ambientLight: Vector3 = Vector3(0.08, 0.08, 0.08),
+        clipPlane: ClipPlane? = nil,
+        clipCapMaterial: ClipCapMaterial = .default,
         activeMeshIDs: Set<UUID> = [],
         activeTextureReferences: Set<TextureReference> = [],
         visitedNodeCount: Int = 0,
@@ -218,6 +229,8 @@ public struct SceneRenderSubmission {
         self.particleBatches = particleBatches
         self.environment = environment
         self.ambientLight = ambientLight
+        self.clipPlane = clipPlane
+        self.clipCapMaterial = clipCapMaterial
         self.activeMeshIDs = activeMeshIDs
         self.activeTextureReferences = activeTextureReferences
         self.visitedNodeCount = visitedNodeCount
@@ -226,7 +239,12 @@ public struct SceneRenderSubmission {
         self.sceneTriangleCount = sceneTriangleCount
     }
 
-    mutating func reset(environment: SceneEnvironment, ambientLight: Vector3) {
+    mutating func reset(
+        environment: SceneEnvironment,
+        ambientLight: Vector3,
+        clipPlane: ClipPlane?,
+        clipCapMaterial: ClipCapMaterial
+    ) {
         sceneItems.removeAll(keepingCapacity: true)
         renderItems.removeAll(keepingCapacity: true)
         shadowItems.removeAll(keepingCapacity: true)
@@ -236,6 +254,8 @@ public struct SceneRenderSubmission {
         activeTextureReferences.removeAll(keepingCapacity: true)
         self.environment = environment
         self.ambientLight = ambientLight
+        self.clipPlane = clipPlane
+        self.clipCapMaterial = clipCapMaterial
         visitedNodeCount = 0
         culledMeshCount = 0
         sceneVertexCount = 0
@@ -314,7 +334,9 @@ public final class SceneRenderCollector {
         let cameraPosition = camera.node?.worldPosition ?? Vector3(0, 0, 0)
         reusableSubmission.reset(
             environment: scene.environment,
-            ambientLight: scene.environment.ambientLight.resolved(rendererDefault: defaultAmbientLight)
+            ambientLight: scene.environment.ambientLight.resolved(rendererDefault: defaultAmbientLight),
+            clipPlane: scene.clipPlane,
+            clipCapMaterial: scene.clipCapMaterial
         )
         traversalStack.removeAll(keepingCapacity: true)
         traversalStack.append(scene.root)
@@ -423,6 +445,7 @@ public final class SceneRenderCollector {
             castsShadows: meshComponent.castsShadows,
             contributesToPathTracing: meshComponent.contributesToPathTracing,
             renderLayer: meshComponent.renderLayer,
+            ignoresClipPlane: meshComponent.ignoresClipPlane,
             frustum: frustum,
             submission: &submission
         )
@@ -460,6 +483,10 @@ public final class SceneRenderCollector {
             castsShadows: entry.castsShadows,
             contributesToPathTracing: entry.contributesToPathTracing,
             renderLayer: entry.renderLayer,
+            // Read live off the (live) mesh component, like LOD above: an opt-out toggle then repaints
+            // without a `SceneRenderIndex` rebuild (it bumps content revision, but even a stale index
+            // reflects the current flag because the entry holds the live component).
+            ignoresClipPlane: entry.meshComponent.ignoresClipPlane,
             frustum: frustum,
             submission: &submission
         )
@@ -478,6 +505,7 @@ public final class SceneRenderCollector {
         castsShadows: Bool,
         contributesToPathTracing: Bool,
         renderLayer: MeshRenderLayer,
+        ignoresClipPlane: Bool,
         frustum: Frustum,
         submission: inout SceneRenderSubmission
     ) {
@@ -496,7 +524,8 @@ public final class SceneRenderCollector {
             normalMatrix: normalMatrix,
             worldBounds: worldBounds,
             traversalIndex: traversalIndex,
-            renderLayer: renderLayer
+            renderLayer: renderLayer,
+            ignoresClipPlane: ignoresClipPlane
         )
         renderItem.renderSortKey = makeRenderSortKey(
             mesh: mesh,

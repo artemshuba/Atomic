@@ -467,8 +467,8 @@ final class ShaderAlignmentTests: XCTestCase {
     }
 
     func testRasterFrameUniformsAlignment() {
-        XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.size, 960)
-        XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.stride, 960)
+        XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.size, 992)
+        XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.stride, 992)
         XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.alignment, 16)
 
         XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.offset(of: \.viewProj), 0)
@@ -504,6 +504,9 @@ final class ShaderAlignmentTests: XCTestCase {
         XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.offset(of: \.atmosphereMie), 912)
         XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.offset(of: \.atmospherePlanetCenter), 928)
         XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.offset(of: \.volumetricRender), 944)
+        // Section-cut appended slots: after volumetricRender, never reordered.
+        XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.offset(of: \.clipPlane), 960)
+        XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.offset(of: \.clipCapColorAndEnabled), 976)
 
         // The mirror must stay byte-identical to the real GPU struct for this test to mean anything.
         XCTAssertEqual(MemoryLayout<GPUFrameUniforms>.stride, MemoryLayout<RasterFrameUniformsLayout>.stride)
@@ -641,9 +644,13 @@ final class ShaderAlignmentTests: XCTestCase {
     }
 
     func testRasterDrawUniformsAlignment() {
-        XCTAssertEqual(MemoryLayout<RasterDrawUniformsLayout>.size, 112)
-        XCTAssertEqual(MemoryLayout<RasterDrawUniformsLayout>.stride, 112)
+        // model (64) + normalMatrix (48) + clipControl (16) = 128. clipControl is an appended slot
+        // (`.zero` default), so the stock forward/shadow draw path is unchanged when there is no cut.
+        XCTAssertEqual(MemoryLayout<RasterDrawUniformsLayout>.size, 128)
+        XCTAssertEqual(MemoryLayout<RasterDrawUniformsLayout>.stride, 128)
         XCTAssertEqual(MemoryLayout<RasterDrawUniformsLayout>.alignment, 16)
+        XCTAssertEqual(MemoryLayout<RasterDrawUniformsLayout>.offset(of: \.clipControl), 112)
+        XCTAssertEqual(MemoryLayout<GPUDrawUniforms>.stride, MemoryLayout<RasterDrawUniformsLayout>.stride)
     }
 
 
@@ -744,6 +751,8 @@ private struct RasterFrameUniformsLayout {
     var atmosphereMie: SIMD4<Float>
     var atmospherePlanetCenter: SIMD4<Float>
     var volumetricRender: SIMD4<Float>
+    var clipPlane: SIMD4<Float>
+    var clipCapColorAndEnabled: SIMD4<Float>
 }
 
 /// Mirror of the public `ShaderMaterialFrame` (AtomicShaderMaterial.h). The engine binds the full
@@ -767,11 +776,14 @@ private struct ShaderMaterialFrameLayout {
     var atmosphereMie: SIMD4<Float>
     var atmospherePlanetCenter: SIMD4<Float>
     var volumetricRender: SIMD4<Float>
+    var clipPlane: SIMD4<Float>
+    var clipCapColorAndEnabled: SIMD4<Float>
 }
 
 private struct RasterDrawUniformsLayout {
     var model: simd_float4x4
     var normalMatrix: simd_float3x3
+    var clipControl: SIMD4<Float>
 }
 
 private struct SceneLightLayout {

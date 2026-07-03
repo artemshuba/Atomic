@@ -133,12 +133,23 @@ struct FrameUniforms {
     float4 atmosphereMie;            // x=Mie scattering, y=Mie scale height, z=anisotropy g, w=Mie extinction
     float4 atmospherePlanetCenter;   // xyz=planet center (world), w unused
     float4 volumetricRender;         // x=raymarch jitter strength (0=centered steps), yzw=reserved
+    float4 clipPlane;                // section cut equation (nx,ny,nz,-distance); keep if dot(clipPlane,float4(worldPos,1))>=0. .zero disables.
+    float4 clipCapColorAndEnabled;   // rgb=linear cap color, w=cut enabled (1/0)
 };
 
 struct DrawUniforms {
     float4x4 model;
     float3x3 normalMatrix;
+    float4 clipControl;              // x=participates in clip (1) / opts out (0); y=cap pass (1/0); zw=reserved
 };
+
+// Section-cut helper: signed distance of a world point to the frame's clip plane. `>= 0` keeps the
+// fragment (the plane normal points toward the kept half-space); `< 0` is cut away. With no plane set
+// (frame.clipPlane == 0) this is exactly 0 for every point, so the `>= 0` keep test always passes and
+// nothing is discarded — the default (no-cut) path is unaffected.
+static inline float clip_plane_signed_distance(float3 worldPos, constant FrameUniforms& frame) {
+    return dot(frame.clipPlane, float4(worldPos, 1.0));
+}
 
 // Public custom shader-material parameter ABI. Host fragment functions registered through
 // MetalRenderer use this exact layout at fragment buffer(5). Texture slots 18...21 are reserved for

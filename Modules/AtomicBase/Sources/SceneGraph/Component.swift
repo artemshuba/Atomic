@@ -116,6 +116,17 @@ public class MeshComponent: Component {
         didSet { Node.bumpContentRevision(for: node) }
     }
 
+    /// Whether this mesh ignores the scene's ``Scene/clipPlane`` and renders whole even when a cut is
+    /// active. Set `true` for presentation ground/podium, helper, or reference geometry that should not
+    /// be sliced. Default `false` (the mesh participates in the cut). The ``MeshRenderLayer/background``
+    /// layer is always excluded from the cut regardless of this flag.
+    ///
+    /// The flag is a generic opt-out with no domain meaning; it only affects the raster clip path and
+    /// is a no-op when the scene has no clip plane.
+    public var ignoresClipPlane: Bool {
+        didSet { Node.bumpContentRevision(for: node) }
+    }
+
     /// Optional distance-based levels of detail, coarser than ``mesh``. When non-empty, the renderer
     /// draws the level whose ``MeshLODLevel/minDistance`` is the largest not exceeding the camera
     /// distance, falling back to ``mesh`` (LOD0) when nearer than every level. Empty (default) means
@@ -173,7 +184,8 @@ public class MeshComponent: Component {
         isSelectable: Bool? = nil,
         castsShadows: Bool? = nil,
         renderLayer: MeshRenderLayer = .main,
-        contributesToPathTracing: Bool? = nil
+        contributesToPathTracing: Bool? = nil,
+        ignoresClipPlane: Bool = false
     ) {
         self.mesh = mesh
         self.material = material
@@ -181,6 +193,7 @@ public class MeshComponent: Component {
         self.isSelectable = isSelectable ?? (renderLayer != .foreground)
         self.castsShadows = castsShadows ?? (renderLayer != .foreground)
         self.contributesToPathTracing = contributesToPathTracing ?? (renderLayer != .foreground)
+        self.ignoresClipPlane = ignoresClipPlane
     }
 }
 

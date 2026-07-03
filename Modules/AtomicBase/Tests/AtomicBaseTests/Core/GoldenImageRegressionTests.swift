@@ -91,6 +91,187 @@ final class GoldenImageRegressionTests: XCTestCase {
         try assertMatchesGolden(image, named: "pt_transparency_emission_compute")
     }
 
+    // MARK: - Section-cut clip plane
+
+    /// The section-cut fixture rendered with no clip must be byte-identical to today's raster output —
+    /// the `clipPlane == nil` default parity guard, using the same golden infra as the other cases.
+    func testGoldenClipPlaneFixtureNoCut() throws {
+        let renderer = try makeRenderer()
+        let (scene, camera) = makeClipPlaneFixtureScene()
+        XCTAssertNil(scene.clipPlane)
+        let image = try XCTUnwrap(renderer.renderImage(
+            scene: scene, camera: camera, size: CGSize(width: 320, height: 240), supersampleFactor: 1))
+        try assertMatchesGolden(image, named: "clip_plane_fixture_no_cut")
+    }
+
+    /// The fixture cut by a horizontal plane: the closed box shows a filled cap face, the open-topped
+    /// box shows its interior (walls capped, floor visible), and the opted-out ground stays whole.
+    func testGoldenClipPlaneFixtureCut() throws {
+        let renderer = try makeRenderer()
+        let (scene, camera) = makeClipPlaneFixtureScene()
+        scene.clipPlane = ClipPlane(point: Vector3(0, 0.1, 0), normal: Vector3(0, -1, 0))
+        scene.clipCapMaterial = ClipCapMaterial(color: Vector3(0.85, 0.4, 0.35))
+        let image = try XCTUnwrap(renderer.renderImage(
+            scene: scene, camera: camera, size: CGSize(width: 320, height: 240), supersampleFactor: 1))
+        try assertMatchesGolden(image, named: "clip_plane_fixture_cut")
+    }
+
+    /// A cut scene whose only mesh opts out renders identically to the same scene with no clip plane:
+    /// the opt-out truly bypasses the cut (asserted pixel-for-pixel, not via a golden file).
+    func testClipPlaneOptOutRendersWholeMesh() throws {
+        let renderer = try makeRenderer()
+
+        func makeScene() -> (Scene, Node) {
+            let scene = Scene(environment: SceneEnvironment(
+                background: .color(Vector3(0.02, 0.03, 0.05)),
+                ambientLight: .color(Vector3(0.08, 0.08, 0.09))))
+            let camera = scene.addCamera(position: Vector3(0, 1.4, 4), lookAt: Vector3(0, 0.3, 0), fov: 55)
+            scene.addLight(type: .directional, intensity: 1, rotation: Vector3(-0.8, 0.5, 0))
+            scene.addMesh(name: "OptOut", mesh: Primitives.cube(size: 1),
+                          material: BasicMaterial(color: Vector3(0.7, 0.5, 0.4)),
+                          position: Vector3(0, 0.3, 0), ignoresClipPlane: true)
+            return (scene, camera)
+        }
+
+        let (whole, wholeCamera) = makeScene()
+        let wholeImage = try XCTUnwrap(renderer.renderImage(
+            scene: whole, camera: wholeCamera, size: CGSize(width: 200, height: 160), supersampleFactor: 1))
+
+        let (cut, cutCamera) = makeScene()
+        cut.clipPlane = ClipPlane(point: Vector3(0, 0.3, 0), normal: Vector3(0, -1, 0))
+        let cutImage = try XCTUnwrap(renderer.renderImage(
+            scene: cut, camera: cutCamera, size: CGSize(width: 200, height: 160), supersampleFactor: 1))
+
+        assertPixelIdentical(cutImage, wholeImage, context: "opt-out mesh under an active cut")
+    }
+
+    /// The cut visibly removes geometry: rendering the closed-box fixture with a cut must differ from
+    /// rendering it whole (guards against the plane silently doing nothing).
+    func testClipPlaneChangesOutput() throws {
+        let renderer = try makeRenderer()
+        let (whole, wholeCamera) = makeClipPlaneFixtureScene()
+        let wholeImage = try XCTUnwrap(renderer.renderImage(
+            scene: whole, camera: wholeCamera, size: CGSize(width: 200, height: 160), supersampleFactor: 1))
+
+        let (cut, cutCamera) = makeClipPlaneFixtureScene()
+        cut.clipPlane = ClipPlane(point: Vector3(0, 0.1, 0), normal: Vector3(0, -1, 0))
+        let cutImage = try XCTUnwrap(renderer.renderImage(
+            scene: cut, camera: cutCamera, size: CGSize(width: 200, height: 160), supersampleFactor: 1))
+
+        XCTAssertFalse(
+            pixelsEqual(cutImage, wholeImage),
+            "Cutting the fixture produced an identical image — the clip plane had no effect.")
+    }
+
+    /// Shadows respect the cut: a tall shadow-casting box over an opted-out ground, sliced low. The
+    /// removed upper portion must cast no shadow, so the ground shadow shrinks to the kept base.
+    func testGoldenClipPlaneShadowRespectsCut() throws {
+        let renderer = try makeRenderer()
+        let (scene, camera) = makeClipPlaneShadowScene()
+        scene.clipPlane = ClipPlane(point: Vector3(0, 0.0, 0), normal: Vector3(0, -1, 0))
+        let image = try XCTUnwrap(renderer.renderImage(
+            scene: scene, camera: camera, size: CGSize(width: 320, height: 240), supersampleFactor: 1))
+        try assertMatchesGolden(image, named: "clip_plane_shadow_cut")
+    }
+
+    /// Cutting the caster must change its cast shadow (guards the shadow-pass clip path from silently
+    /// casting the removed portion).
+    func testClipPlaneShadowChangesWhenCut() throws {
+        let renderer = try makeRenderer()
+
+        let (whole, wholeCamera) = makeClipPlaneShadowScene()
+        let wholeImage = try XCTUnwrap(renderer.renderImage(
+            scene: whole, camera: wholeCamera, size: CGSize(width: 200, height: 160), supersampleFactor: 1))
+
+        let (cut, cutCamera) = makeClipPlaneShadowScene()
+        cut.clipPlane = ClipPlane(point: Vector3(0, 0.0, 0), normal: Vector3(0, -1, 0))
+        let cutImage = try XCTUnwrap(renderer.renderImage(
+            scene: cut, camera: cutCamera, size: CGSize(width: 200, height: 160), supersampleFactor: 1))
+
+        XCTAssertFalse(
+            pixelsEqual(cutImage, wholeImage),
+            "Cutting the shadow caster produced an identical image — the shadow pass ignored the clip.")
+    }
+
+    /// A tall shadow caster on an opted-out ground under a directional light, angled so the caster's
+    /// shadow falls across the ground where the camera can see it.
+    private func makeClipPlaneShadowScene() -> (Scene, Node) {
+        let scene = Scene(environment: SceneEnvironment(
+            background: .color(Vector3(0.02, 0.03, 0.05)),
+            ambientLight: .color(Vector3(0.06, 0.06, 0.07))))
+        let camera = scene.addCamera(position: Vector3(2.4, 2.2, 3.6), lookAt: Vector3(0, 0.2, 0), fov: 55)
+        scene.addLight(type: .directional, intensity: 1.1, castsShadows: true, rotation: Vector3(-0.8, 0.7, 0))
+        scene.addMesh(
+            name: "Ground",
+            mesh: Primitives.cube(size: 1),
+            material: BasicMaterial(color: Vector3(0.34, 0.35, 0.38)),
+            position: Vector3(0, -0.55, 0),
+            scale: Vector3(8, 0.1, 8),
+            castsShadows: false,
+            ignoresClipPlane: true)
+        scene.addMesh(
+            name: "Tower",
+            mesh: Primitives.cube(size: 1),
+            material: BasicMaterial(color: Vector3(0.7, 0.5, 0.4)),
+            position: Vector3(0, 0.0, 0),
+            scale: Vector3(0.6, 2.0, 0.6))
+        return (scene, camera)
+    }
+
+    /// A closed box + an open-topped box + an opted-out ground, viewed from above so a horizontal cut
+    /// exposes the interiors. Deterministic (procedural only, time = 0).
+    private func makeClipPlaneFixtureScene() -> (Scene, Node) {
+        let scene = Scene(environment: SceneEnvironment(
+            background: .color(Vector3(0.02, 0.03, 0.05)),
+            ambientLight: .color(Vector3(0.09, 0.09, 0.10))))
+        let camera = scene.addCamera(position: Vector3(1.8, 2.6, 3.4), lookAt: Vector3(0, 0.1, 0), fov: 55)
+        scene.addLight(type: .directional, intensity: 1, rotation: Vector3(-1.0, 0.5, 0))
+
+        // Opted-out ground: never sliced (presentation floor / podium).
+        scene.addMesh(
+            name: "Ground",
+            mesh: Primitives.cube(size: 1),
+            material: BasicMaterial(color: Vector3(0.32, 0.33, 0.36)),
+            position: Vector3(0, -0.55, 0),
+            scale: Vector3(6, 0.1, 6),
+            castsShadows: false,
+            ignoresClipPlane: true)
+
+        // Closed box (watertight cube): the cut exposes a filled cap face.
+        scene.addMesh(
+            name: "ClosedBox",
+            mesh: Primitives.cube(size: 1),
+            material: BasicMaterial(color: Vector3(0.7, 0.5, 0.4)),
+            position: Vector3(-0.9, 0.0, 0))
+
+        // Open-topped box built from 4 walls + a floor (no roof), so the cut shows its interior; the
+        // sliced walls cap while the open interior stays open.
+        let openBox = Node(name: "OpenBox")
+        openBox.position = Vector3(0.9, 0.0, 0)
+        scene.root.addChild(openBox)
+        let wallMaterial = BasicMaterial(color: Vector3(0.45, 0.55, 0.7))
+        let wallThickness: Float = 0.08
+        let inner: Float = 0.5
+        // Floor.
+        scene.addMesh(name: "OpenBoxFloor", mesh: Primitives.cube(size: 1), material: wallMaterial,
+                      position: Vector3(0, -inner + wallThickness / 2, 0),
+                      scale: Vector3(2 * inner, wallThickness, 2 * inner), parent: openBox)
+        // Four walls (thin slabs), leaving the top open.
+        scene.addMesh(name: "OpenBoxWallN", mesh: Primitives.cube(size: 1), material: wallMaterial,
+                      position: Vector3(0, 0, -inner + wallThickness / 2),
+                      scale: Vector3(2 * inner, 2 * inner, wallThickness), parent: openBox)
+        scene.addMesh(name: "OpenBoxWallS", mesh: Primitives.cube(size: 1), material: wallMaterial,
+                      position: Vector3(0, 0, inner - wallThickness / 2),
+                      scale: Vector3(2 * inner, 2 * inner, wallThickness), parent: openBox)
+        scene.addMesh(name: "OpenBoxWallE", mesh: Primitives.cube(size: 1), material: wallMaterial,
+                      position: Vector3(inner - wallThickness / 2, 0, 0),
+                      scale: Vector3(wallThickness, 2 * inner, 2 * inner), parent: openBox)
+        scene.addMesh(name: "OpenBoxWallW", mesh: Primitives.cube(size: 1), material: wallMaterial,
+                      position: Vector3(-inner + wallThickness / 2, 0, 0),
+                      scale: Vector3(wallThickness, 2 * inner, 2 * inner), parent: openBox)
+        return (scene, camera)
+    }
+
     private func makePathTracerRenderer() throws -> MetalRenderer {
         let renderer = try makeRenderer()
         renderer.renderMode = .pathTracer
@@ -196,6 +377,30 @@ final class GoldenImageRegressionTests: XCTestCase {
             castsShadows: false
         )
         return (scene, camera)
+    }
+
+    // MARK: - Exact pixel comparison (clip opt-out / effect assertions)
+
+    /// Whether two same-size images are exactly equal in every RGBA byte.
+    private func pixelsEqual(_ a: RenderedImage, _ b: RenderedImage) -> Bool {
+        a.width == b.width && a.height == b.height && a.rgba8Pixels == b.rgba8Pixels
+    }
+
+    private func assertPixelIdentical(
+        _ actual: RenderedImage,
+        _ expected: RenderedImage,
+        context: String,
+        file: StaticString = #filePath,
+        line: UInt = #line
+    ) {
+        XCTAssertEqual(actual.width, expected.width, "\(context): width", file: file, line: line)
+        XCTAssertEqual(actual.height, expected.height, "\(context): height", file: file, line: line)
+        var differingBytes = 0
+        for index in 0..<min(actual.rgba8Pixels.count, expected.rgba8Pixels.count)
+        where actual.rgba8Pixels[index] != expected.rgba8Pixels[index] {
+            differingBytes += 1
+        }
+        XCTAssertEqual(differingBytes, 0, "\(context): \(differingBytes) bytes differ", file: file, line: line)
     }
 
     // MARK: - Golden comparison

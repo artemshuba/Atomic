@@ -49,6 +49,8 @@ struct ShaderMaterialFrame {
     float4 atmosphereMie;             // x=Mie scattering, y=Mie scale height, z=anisotropy g, w=Mie extinction
     float4 atmospherePlanetCenter;    // xyz=planet center (world), w unused
     float4 volumetricRender;          // x=volumetric raymarch jitter strength, yzw=reserved (appended)
+    float4 clipPlane;                 // section-cut plane (nx,ny,nz,-distance); .zero = no cut (appended, inert for hosts)
+    float4 clipCapColorAndEnabled;    // rgb=linear cap color, w=cut enabled (appended, inert for hosts)
 };
 
 struct SceneLight {

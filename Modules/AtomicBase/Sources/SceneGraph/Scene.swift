@@ -58,6 +58,25 @@ public class Scene {
     public var activeCamera: Node?
     /// Background and image-based/ambient lighting configuration for the scene.
     public var environment: SceneEnvironment
+
+    /// An optional world-space half-space that cuts scene geometry during raster rendering (a generic
+    /// "section cut"). `nil` (default) renders the scene whole — byte-for-byte identical to having no
+    /// clip. When set, geometry on the culled side of the plane is removed in the raster forward path,
+    /// and closed meshes sliced by the plane are filled at the cut with ``clipCapMaterial`` (so a sliced
+    /// solid reads as a filled face, not a hollow shell). Shadow casters respect the same cut.
+    ///
+    /// Meshes can opt out per node via ``MeshComponent/ignoresClipPlane`` (presentation ground/podium,
+    /// helpers); the ``MeshRenderLayer/background`` layer is excluded from the cut by default.
+    ///
+    /// - Note: Editing the plane is live and needs no scene rebuild: assign a new value and repaint
+    ///   (under `.onDemand`, request a render after the change). The engine attaches no domain meaning
+    ///   to the plane — the host decides what the cut represents.
+    public var clipPlane: ClipPlane?
+
+    /// The flat fill drawn over the exposed cut face of closed meshes sliced by ``clipPlane``. A matte
+    /// solid color is enough for v1; one scene-level cap covers every clipped mesh. Only consulted when
+    /// ``clipPlane`` is non-`nil`.
+    public var clipCapMaterial: ClipCapMaterial = .default
     /// Scene-wide fixed-step systems, run by phase before node components update.
     public private(set) var systems: [any SceneSystem] = []
     /// Contacts published by simulation systems during the current fixed step.

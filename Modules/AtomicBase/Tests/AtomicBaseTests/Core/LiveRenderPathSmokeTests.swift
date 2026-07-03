@@ -299,6 +299,48 @@ final class LiveRenderPathSmokeTests: XCTestCase {
         XCTAssertLessThan(smallCacheCount, bigCacheCount, "renderer caches were not pruned after switching scenes")
     }
 
+    // MARK: - Section-cut clip plane on the live MSAA path
+
+    /// A live frame with an active section-cut clip plane must render through the MSAA forward path
+    /// (distinct from the single-sample offscreen goldens): the cap pipeline builds for the live
+    /// target and the shadow passes bind the plane. Toggling the plane off mid-run must also render,
+    /// exercising the byte-identical no-clip branch on the same renderer instance.
+    func testLiveFramePathRendersWithSectionCut() throws {
+        let view = try makeHostedView(size: 256)
+        let renderer = try MetalRenderer()
+        try renderer.attachTo(view: view)
+        renderer.updateDrawableSize(to: view.drawableSize)
+        let driver = DrawDriver()
+        view.delegate = driver
+        let scene = makeStaticScene(meshCount: 3)
+
+        // No cut first: baseline live frame.
+        var stats = renderFrame(renderer: renderer, scene: scene, view: view, driver: driver)
+        XCTAssertEqual(stats.frameStatus, .rendered)
+
+        // Enable the cut (opting the floor out) and render — MSAA cap pipeline + shadow clip engage.
+        scene.clipPlane = ClipPlane(point: Vector3(0, 0.4, 0), normal: Vector3(0, -1, 0))
+        if let floor = scene.root.children.first(where: { $0.name == "Floor" }),
+           let mesh = floor.getComponent(MeshComponent.self) {
+            mesh.ignoresClipPlane = true
+        }
+        for frame in 0..<3 {
+            stats = renderFrame(renderer: renderer, scene: scene, view: view, driver: driver)
+            XCTAssertEqual(stats.frameStatus, .rendered, "cut live frame \(frame) status: \(stats.frameStatus)")
+            XCTAssertGreaterThan(stats.drawCallCount, 0)
+        }
+
+        // Live edit: move the plane (no scene rebuild) and confirm the frame still renders.
+        scene.clipPlane = ClipPlane(point: Vector3(0, 0.1, 0), normal: Vector3(0, -1, 0))
+        stats = renderFrame(renderer: renderer, scene: scene, view: view, driver: driver)
+        XCTAssertEqual(stats.frameStatus, .rendered)
+
+        // Disable the cut again on the same renderer: back on the no-clip branch.
+        scene.clipPlane = nil
+        stats = renderFrame(renderer: renderer, scene: scene, view: view, driver: driver)
+        XCTAssertEqual(stats.frameStatus, .rendered)
+    }
+
     // MARK: - Path-tracer preview smoke
 
     func testPathTracerPreviewFramePathRenders() throws {

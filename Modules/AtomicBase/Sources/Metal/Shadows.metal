@@ -4,11 +4,25 @@
 // vertex shader and the cascade-selecting soft-PCF sampling. sample_directional_shadow is
 // declared in ShaderCommon.h so the forward pass (f_main) can call it across files.
 
-vertex float4 v_shadow(VSIn in [[stage_in]],
-                       constant float4x4& cascadeViewProjection [[buffer(1)]],
-                       constant DrawUniforms& D [[buffer(2)]]) {
+// Depth-only shadow vertex output. `clipDistance` carries the section-cut half-space so the removed
+// portion of a cut mesh casts no shadow (a cut-open room isn't shadowed by its removed roof). The
+// GPU clips triangles where `clipDistance < 0`; a zeroed plane (no cut) makes it 0 everywhere, which
+// the rasterizer treats as "keep", so shadows are byte-identical when no clip plane is set. Per-draw
+// opt-out (`D.clipControl.x == 0`) forces the distance positive so the mesh casts its full shadow.
+struct ShadowVSOut {
+    float4 position [[position]];
+    float clipDistance [[clip_distance]];
+};
+
+vertex ShadowVSOut v_shadow(VSIn in [[stage_in]],
+                            constant float4x4& cascadeViewProjection [[buffer(1)]],
+                            constant DrawUniforms& D [[buffer(2)]],
+                            constant float4& clipPlane [[buffer(3)]]) {
     float4 worldPos = D.model * float4(in.position, 1.0);
-    return cascadeViewProjection * worldPos;
+    ShadowVSOut out;
+    out.position = cascadeViewProjection * worldPos;
+    out.clipDistance = D.clipControl.x < 0.5 ? 1.0 : dot(clipPlane, float4(worldPos.xyz, 1.0));
+    return out;
 }
 
 // 16-sample Poisson disk for soft-shadow PCF: smooth penumbra at a fixed tap count.
@@ -199,15 +213,19 @@ struct PointShadowFaceUniforms {
 struct PointShadowVSOut {
     float4 position [[position]];
     float3 worldPos;
+    // Section-cut half-space (see `v_shadow`): removed geometry casts no cube-map shadow either.
+    float clipDistance [[clip_distance]];
 };
 
 vertex PointShadowVSOut v_point_shadow(VSIn in [[stage_in]],
                                        constant PointShadowFaceUniforms& F [[buffer(1)]],
-                                       constant DrawUniforms& D [[buffer(2)]]) {
+                                       constant DrawUniforms& D [[buffer(2)]],
+                                       constant float4& clipPlane [[buffer(3)]]) {
     float4 worldPos = D.model * float4(in.position, 1.0);
     PointShadowVSOut out;
     out.position = F.viewProjection * worldPos;
     out.worldPos = worldPos.xyz;
+    out.clipDistance = D.clipControl.x < 0.5 ? 1.0 : dot(clipPlane, float4(worldPos.xyz, 1.0));
     return out;
 }
 
