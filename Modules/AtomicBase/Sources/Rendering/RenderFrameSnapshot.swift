@@ -291,6 +291,8 @@ public struct RenderFrameSettingsSnapshot: Sendable, Equatable {
     public var viewportGrid: RendererViewportGridSettings?
     /// Optional viewport overlay settings for editor chrome rendering.
     public var viewportOverlays: RendererViewportOverlaySettings?
+    /// Optional manipulation-handle set for editor chrome rendering (see ``HandleSet``).
+    public var handles: HandleSet?
     /// Optional object outline settings for selection rendering.
     public var objectOutlines: RendererObjectOutlineSettings?
     /// Whether the raster path should force wireframe rendering.
@@ -313,6 +315,7 @@ public struct RenderFrameSettingsSnapshot: Sendable, Equatable {
         shadowSettings: RendererShadowSettings = RendererShadowSettings(),
         viewportGrid: RendererViewportGridSettings? = nil,
         viewportOverlays: RendererViewportOverlaySettings? = nil,
+        handles: HandleSet? = nil,
         objectOutlines: RendererObjectOutlineSettings? = nil,
         isWireframeModeEnabled: Bool = false
     ) {
@@ -331,6 +334,7 @@ public struct RenderFrameSettingsSnapshot: Sendable, Equatable {
         self.shadowSettings = shadowSettings
         self.viewportGrid = viewportGrid
         self.viewportOverlays = viewportOverlays
+        self.handles = handles
         self.objectOutlines = objectOutlines
         self.isWireframeModeEnabled = isWireframeModeEnabled
     }

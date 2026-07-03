@@ -1872,6 +1872,8 @@ public protocol Renderer: AnyObject {
     var viewportGrid: RendererViewportGridSettings? { get set }
     /// Optional viewport overlay/chrome settings.
     var viewportOverlays: RendererViewportOverlaySettings? { get set }
+    /// Optional manipulation-handle set drawn as screen-space editor chrome (see ``HandleSet``).
+    var handles: HandleSet? { get set }
     /// Optional object outline settings.
     var objectOutlines: RendererObjectOutlineSettings? { get set }
     /// Active HDR environment texture.
@@ -2238,6 +2240,12 @@ public extension Renderer {
 
     /// Default viewport overlay settings for simple/stub renderers.
     var viewportOverlays: RendererViewportOverlaySettings? {
+        get { nil }
+        set {}
+    }
+
+    /// Default manipulation-handle set for simple/stub renderers.
+    var handles: HandleSet? {
         get { nil }
         set {}
     }

@@ -1,0 +1,260 @@
+import Foundation
+import simd
+
+/// Builds constant-size screen-space triangle geometry for a ``HandleSet`` in the renderer's
+/// `GPUViewportIconVertex` NDC + color format (the same buffer/pipeline the projected-quad and
+/// screen-line overlays use).
+///
+/// Pure and CPU-only: each handle projects to a pixel center via ``ScreenSpaceProjector`` and expands
+/// into filled triangles sized in **pixels** (so the marker holds a constant on-screen size regardless
+/// of camera distance). Handles whose anchor is behind the near plane project to `nil` and are skipped.
+/// Kept separate from the draw pass so shape emission and screen-sizing are unit-testable without Metal.
+enum HandleOverlayGeometry {
+    /// Emits the NDC + color triangle vertices for every visible handle in `handles`, in draw order
+    /// (earlier handles first, later handles composite on top — matching the pick "topmost wins" rule).
+    static func makeVertices(
+        handles: HandleSet,
+        projector: ScreenSpaceProjector,
+        drawableSize: SIMD2<Float>
+    ) -> [GPUViewportIconVertex] {
+        guard handles.isActive, drawableSize.x > 0, drawableSize.y > 0 else { return [] }
+
+        var vertices: [GPUViewportIconVertex] = []
+        vertices.reserveCapacity(handles.handles.count * 48)
+
+        for handle in handles.handles {
+            guard let projected = projector.project(handle.worldPosition) else { continue }
+            let center = SIMD2<Float>(projected.x, projected.y)
+            let renderColor = handles.renderColor(for: handle)
+            let color = SIMD4<Float>(renderColor.x, renderColor.y, renderColor.z, 0.95)
+            appendShape(
+                handle.shape,
+                center: center,
+                sizeInPixels: handle.screenSize,
+                color: color,
+                projector: projector,
+                anchor: handle.worldPosition,
+                drawableSize: drawableSize,
+                vertices: &vertices
+            )
+        }
+
+        return vertices
+    }
+
+    private static func appendShape(
+        _ shape: HandleShape,
+        center: SIMD2<Float>,
+        sizeInPixels: Float,
+        color: SIMD4<Float>,
+        projector: ScreenSpaceProjector,
+        anchor: Vector3,
+        drawableSize: SIMD2<Float>,
+        vertices: inout [GPUViewportIconVertex]
+    ) {
+        let half = max(2, sizeInPixels * 0.5)
+        switch shape {
+        case .dot:
+            appendDisc(center: center, radius: half, color: color, drawableSize: drawableSize, vertices: &vertices)
+        case .ring:
+            appendRing(
+                center: center,
+                outerRadius: half,
+                innerRadius: max(1, half * 0.6),
+                color: color,
+                drawableSize: drawableSize,
+                vertices: &vertices
+            )
+        case .axisArrow(let axis):
+            appendAxisArrow(
+                center: center,
+                sizeInPixels: sizeInPixels,
+                axis: axis,
+                color: color,
+                projector: projector,
+                anchor: anchor,
+                drawableSize: drawableSize,
+                vertices: &vertices
+            )
+        case .planeQuad(let normal):
+            appendPlaneQuad(
+                center: center,
+                sizeInPixels: sizeInPixels,
+                normal: normal,
+                color: color,
+                projector: projector,
+                anchor: anchor,
+                drawableSize: drawableSize,
+                vertices: &vertices
+            )
+        }
+    }
+
+    /// A filled disc (triangle fan) centered at `center` with pixel `radius`.
+    static func appendDisc(
+        center: SIMD2<Float>,
+        radius: Float,
+        color: SIMD4<Float>,
+        segments: Int = 24,
+        drawableSize: SIMD2<Float>,
+        vertices: inout [GPUViewportIconVertex]
+    ) {
+        guard segments >= 3, radius > 0 else { return }
+        for index in 0..<segments {
+            let a0 = Float(index) / Float(segments) * .pi * 2
+            let a1 = Float(index + 1) / Float(segments) * .pi * 2
+            let p0 = center + SIMD2<Float>(cos(a0), sin(a0)) * radius
+            let p1 = center + SIMD2<Float>(cos(a1), sin(a1)) * radius
+            appendTriangle(center, p0, p1, color: color, drawableSize: drawableSize, vertices: &vertices)
+        }
+    }
+
+    /// A filled ring (annulus) between `innerRadius` and `outerRadius`.
+    static func appendRing(
+        center: SIMD2<Float>,
+        outerRadius: Float,
+        innerRadius: Float,
+        color: SIMD4<Float>,
+        segments: Int = 28,
+        drawableSize: SIMD2<Float>,
+        vertices: inout [GPUViewportIconVertex]
+    ) {
+        guard segments >= 3, outerRadius > innerRadius, innerRadius >= 0 else { return }
+        for index in 0..<segments {
+            let a0 = Float(index) / Float(segments) * .pi * 2
+            let a1 = Float(index + 1) / Float(segments) * .pi * 2
+            let dir0 = SIMD2<Float>(cos(a0), sin(a0))
+            let dir1 = SIMD2<Float>(cos(a1), sin(a1))
+            let outer0 = center + dir0 * outerRadius
+            let outer1 = center + dir1 * outerRadius
+            let inner0 = center + dir0 * innerRadius
+            let inner1 = center + dir1 * innerRadius
+            appendTriangle(inner0, outer0, outer1, color: color, drawableSize: drawableSize, vertices: &vertices)
+            appendTriangle(inner0, outer1, inner1, color: color, drawableSize: drawableSize, vertices: &vertices)
+        }
+    }
+
+    /// A stem-plus-arrowhead pointing along the on-screen projection of `axis`, sized in pixels.
+    private static func appendAxisArrow(
+        center: SIMD2<Float>,
+        sizeInPixels: Float,
+        axis: Vector3,
+        color: SIMD4<Float>,
+        projector: ScreenSpaceProjector,
+        anchor: Vector3,
+        drawableSize: SIMD2<Float>,
+        vertices: inout [GPUViewportIconVertex]
+    ) {
+        let direction = screenDirection(of: axis, at: anchor, center: center, projector: projector)
+        let length = max(6, sizeInPixels)
+        let thickness = max(1.5, sizeInPixels * 0.12)
+        let perpendicular = SIMD2<Float>(-direction.y, direction.x)
+        let tip = center + direction * length
+        let headLength = length * 0.35
+        let headWidth = max(3, sizeInPixels * 0.28)
+        let stemEnd = tip - direction * headLength
+
+        // Stem as a thin quad.
+        let offset = perpendicular * (thickness * 0.5)
+        appendQuad(
+            center - offset,
+            center + offset,
+            stemEnd + offset,
+            stemEnd - offset,
+            color: color,
+            drawableSize: drawableSize,
+            vertices: &vertices
+        )
+        // Arrowhead triangle.
+        appendTriangle(
+            tip,
+            stemEnd + perpendicular * headWidth,
+            stemEnd - perpendicular * headWidth,
+            color: color,
+            drawableSize: drawableSize,
+            vertices: &vertices
+        )
+    }
+
+    /// A small filled square on the plane `normal`, oriented by the plane's on-screen basis, sized in
+    /// pixels.
+    private static func appendPlaneQuad(
+        center: SIMD2<Float>,
+        sizeInPixels: Float,
+        normal: Vector3,
+        color: SIMD4<Float>,
+        projector: ScreenSpaceProjector,
+        anchor: Vector3,
+        drawableSize: SIMD2<Float>,
+        vertices: inout [GPUViewportIconVertex]
+    ) {
+        let (u3, v3) = HandleInteractionController.planeBasis(for: normal)
+        var u = screenDirection(of: u3, at: anchor, center: center, projector: projector)
+        var v = screenDirection(of: v3, at: anchor, center: center, projector: projector)
+        // Fall back to axis-aligned screen directions if the plane is edge-on (projection degenerate).
+        if simd_length(u) < 1e-4 { u = SIMD2<Float>(1, 0) }
+        if simd_length(v) < 1e-4 { v = SIMD2<Float>(0, 1) }
+        let half = max(2, sizeInPixels * 0.5)
+        let p0 = center + (u + v) * half
+        let p1 = center + (u - v) * half
+        let p2 = center + (-u - v) * half
+        let p3 = center + (-u + v) * half
+        appendQuad(p0, p1, p2, p3, color: color, drawableSize: drawableSize, vertices: &vertices)
+    }
+
+    /// The unit screen-space direction that a world-space `axis` points in, computed by projecting a
+    /// short world step from `anchor` along the axis and taking the pixel-space difference. Falls back to
+    /// a unit +x if the projection is degenerate (axis pointing at/through the camera).
+    private static func screenDirection(
+        of axis: Vector3,
+        at anchor: Vector3,
+        center: SIMD2<Float>,
+        projector: ScreenSpaceProjector
+    ) -> SIMD2<Float> {
+        let normalized = axis.normalized()
+        guard normalized.length() > 1e-6 else { return SIMD2<Float>(1, 0) }
+        let tip = Vector3(
+            anchor.x + normalized.x,
+            anchor.y + normalized.y,
+            anchor.z + normalized.z
+        )
+        guard let projectedTip = projector.project(tip) else { return SIMD2<Float>(1, 0) }
+        let delta = SIMD2<Float>(projectedTip.x - center.x, projectedTip.y - center.y)
+        let length = simd_length(delta)
+        guard length > 1e-4 else { return SIMD2<Float>(1, 0) }
+        return delta / length
+    }
+
+    private static func appendQuad(
+        _ p0: SIMD2<Float>,
+        _ p1: SIMD2<Float>,
+        _ p2: SIMD2<Float>,
+        _ p3: SIMD2<Float>,
+        color: SIMD4<Float>,
+        drawableSize: SIMD2<Float>,
+        vertices: inout [GPUViewportIconVertex]
+    ) {
+        appendTriangle(p0, p1, p2, color: color, drawableSize: drawableSize, vertices: &vertices)
+        appendTriangle(p0, p2, p3, color: color, drawableSize: drawableSize, vertices: &vertices)
+    }
+
+    private static func appendTriangle(
+        _ a: SIMD2<Float>,
+        _ b: SIMD2<Float>,
+        _ c: SIMD2<Float>,
+        color: SIMD4<Float>,
+        drawableSize: SIMD2<Float>,
+        vertices: inout [GPUViewportIconVertex]
+    ) {
+        vertices.append(GPUViewportIconVertex(position: ndc(a, drawableSize: drawableSize), color: color))
+        vertices.append(GPUViewportIconVertex(position: ndc(b, drawableSize: drawableSize), color: color))
+        vertices.append(GPUViewportIconVertex(position: ndc(c, drawableSize: drawableSize), color: color))
+    }
+
+    private static func ndc(_ screenPosition: SIMD2<Float>, drawableSize: SIMD2<Float>) -> SIMD2<Float> {
+        SIMD2<Float>(
+            screenPosition.x / max(drawableSize.x, 1) * 2 - 1,
+            1 - screenPosition.y / max(drawableSize.y, 1) * 2
+        )
+    }
+}
