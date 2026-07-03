@@ -2657,7 +2657,37 @@ public final class MetalRenderer: @MainActor Renderer {
         guard renderMode == .pathTracer else {
             return renderImage(scene: scene, camera: cameraNode, size: size, options: options)
         }
-        guard let camera = cameraNode.getComponent(CameraComponent.self) else {
+        guard let still = beginPathTracerStillRender(
+            scene: scene, camera: cameraNode, size: size, options: options
+        ) else {
+            // The realistic still image is GPU-only (the legacy CPU path tracer has been removed); if
+            // the GPU still-image session is unavailable there is no fallback.
+            return nil
+        }
+        while still.wantsMoreSamples {
+            guard still.accumulateSample() else {
+                return nil
+            }
+            if let onSampleProgress, onSampleProgress(still.progress) == false {
+                // Caller cancelled between samples — yield the partial (current-accumulation) image.
+                return still.makeImage()
+            }
+        }
+        return still.makeImage()
+    }
+
+    /// Caller-driven progressive PT still (the primary form — see the `Renderer` protocol docs). The
+    /// scene/camera are snapshotted here; the camera aspect is matched to the render target for the
+    /// snapshot and restored immediately (per-sample submissions read only the snapshot).
+    public func beginPathTracerStillRender(
+        scene: Scene,
+        camera cameraNode: Node,
+        size: CGSize,
+        options: RenderImageOptions
+    ) -> PathTracerStillRender? {
+        guard renderMode == .pathTracer,
+              let camera = cameraNode.getComponent(CameraComponent.self),
+              let library = try? loadCoreResourcesIfNeeded() else {
             return nil
         }
 
@@ -2670,34 +2700,36 @@ public final class MetalRenderer: @MainActor Renderer {
 
         let savedAspect = camera.aspect
         camera.setAspect(width: Float(renderWidth), height: Float(renderHeight))
-        defer { camera.aspect = savedAspect }
-
         let snapshot = SceneRenderSnapshot.make(
             scene: scene,
             camera: camera,
             collector: sceneRenderCollector,
             volumetric: volumetric
         )
-        if let library = try? loadCoreResourcesIfNeeded(),
-           let gpuImage = MetalPathTracerStillImageRenderer(device: device, queue: queue).renderImage(
-               snapshot: snapshot,
-               backend: pathTracerBackend,
-               targetWidth: targetWidth,
-               targetHeight: targetHeight,
-               supersampleFactor: factor,
-               exposure: exposure,
-               toneMappingMode: stillToneMappingMode,
-               qualitySettings: pathTracerSettings,
-               library: library,
-               resourceCache: resourceCache,
-               onSampleProgress: onSampleProgress
-           ) {
-            return gpuImage
-        }
+        camera.aspect = savedAspect
 
-        // The realistic still image is GPU-only (the legacy CPU path tracer has been removed); if the GPU
-        // still-image renderer is unavailable there is no fallback.
-        return nil
+        guard let session = PathTracerStillSession(
+            device: device,
+            queue: queue,
+            snapshot: snapshot,
+            backend: pathTracerBackend,
+            targetWidth: targetWidth,
+            targetHeight: targetHeight,
+            supersampleFactor: factor,
+            exposure: exposure,
+            toneMappingMode: stillToneMappingMode,
+            qualitySettings: pathTracerSettings,
+            library: library,
+            resourceCache: resourceCache
+        ) else {
+            return nil
+        }
+        return PathTracerStillRender(
+            wantsMoreSamples: { session.wantsMoreSamples },
+            progress: { session.progress },
+            accumulateSample: { session.accumulateSample() == .accumulated },
+            makeImage: { session.makeImage() }
+        )
     }
 
     /// Test seam: runs the live path-tracer preview's image-production stage — the
