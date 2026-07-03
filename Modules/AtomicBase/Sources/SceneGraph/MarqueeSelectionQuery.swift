@@ -13,6 +13,20 @@ import Foundation
 /// is treated as *not* selectable by the marquee (consistent with the projector returning `nil`).
 @MainActor
 public enum MarqueeSelectionQuery {
+    /// How a marquee rectangle decides whether a node's projected bounds are a hit.
+    ///
+    /// - `intersect`: any overlap selects (Unity rubber-band semantics). Large background geometry such
+    ///   as a floor or wall behind the pointer *will* be caught — this is the default and expected.
+    /// - `enclose`: a node is selected only when its projected bounds are *fully* inside the rectangle
+    ///   (Unreal "strict box selection"). Lets a tight drag over foreground objects skip the big
+    ///   floor/wall bounds behind them.
+    public enum Mode: Sendable, Equatable {
+        /// Any overlap selects (rubber-band; the default).
+        case intersect
+        /// Only fully-enclosed bounds select (strict box selection).
+        case enclose
+    }
+
     /// A screen-space selection rectangle in pixel coordinates (origin top-left). Order-independent:
     /// ``normalized`` reorders the corners, so a drag in any direction works.
     public struct Rect: Equatable {
@@ -57,7 +71,24 @@ public enum MarqueeSelectionQuery {
             && rect.maxY >= bounds.minY
     }
 
-    /// Returns every selectable mesh node in `root` whose screen-projected world bounds intersect `rect`.
+    /// Whether a screen-space `rect` *fully contains* a projected screen `bounds` (strict enclosure test).
+    ///
+    /// The bounds must sit entirely inside the rectangle on every edge (inclusive `<=`/`>=`, so a box that
+    /// exactly fills the rect still counts). This is the pure core of ``Mode/enclose`` selection: a tight
+    /// drag over foreground objects selects them without grabbing the larger floor/wall bounds behind the
+    /// pointer, which only partially overlap the rectangle.
+    public static func rect(
+        _ rect: Rect,
+        fullyContains bounds: ScreenSpaceProjector.ProjectedBounds
+    ) -> Bool {
+        rect.minX <= bounds.minX
+            && rect.maxX >= bounds.maxX
+            && rect.minY <= bounds.minY
+            && rect.maxY >= bounds.maxY
+    }
+
+    /// Returns every selectable mesh node in `root` whose screen-projected world bounds are a hit for `rect`
+    /// under the given `mode` (intersect by default, enclose for strict box selection).
     ///
     /// Mirrors ``ScenePicker``'s selectability rules: hidden nodes, non-selectable nodes/meshes, and
     /// meshes without world bounds are skipped. Nodes whose bounds cross the near plane are skipped (they
@@ -68,11 +99,14 @@ public enum MarqueeSelectionQuery {
     ///   - rect: the selection rectangle in viewport pixel space (origin top-left).
     ///   - viewProjectionMatrix: the camera's `projection * view` (clip) transform.
     ///   - viewportSize: viewport size in the same pixel space as `rect`.
+    ///   - mode: hit rule — ``Mode/intersect`` (any overlap, the default) or ``Mode/enclose`` (bounds must
+    ///     be fully inside the rectangle).
     public static func nodes(
         inRoot root: Node,
         rect: Rect,
         viewProjectionMatrix: Matrix4x4,
-        viewportSize: Vector2
+        viewportSize: Vector2,
+        mode: Mode = .intersect
     ) -> [Node] {
         let width = Int(viewportSize.x.rounded())
         let height = Int(viewportSize.y.rounded())
@@ -96,7 +130,7 @@ public enum MarqueeSelectionQuery {
                mesh.isSelectable,
                let worldBounds = mesh.worldBounds,
                let projected = projector.projectBounds(worldBounds),
-               Self.rect(rect, intersects: projected) {
+               isHit(rect: rect, bounds: projected, mode: mode) {
                 result.append(node)
             }
 
@@ -105,5 +139,18 @@ public enum MarqueeSelectionQuery {
         }
 
         return result
+    }
+
+    private static func isHit(
+        rect: Rect,
+        bounds: ScreenSpaceProjector.ProjectedBounds,
+        mode: Mode
+    ) -> Bool {
+        switch mode {
+        case .intersect:
+            return Self.rect(rect, intersects: bounds)
+        case .enclose:
+            return Self.rect(rect, fullyContains: bounds)
+        }
     }
 }

@@ -53,6 +53,35 @@ final class MarqueeSelectionQueryTests: XCTestCase {
         XCTAssertTrue(MarqueeSelectionQuery.rect(rect, intersects: bounds(0, 0, 100, 100)))
     }
 
+    // MARK: Enclose (strict box) predicate
+
+    func testEncloseSelectsFullyContainedBounds() {
+        let rect = MarqueeSelectionQuery.Rect(minX: 0, minY: 0, maxX: 100, maxY: 100)
+        XCTAssertTrue(MarqueeSelectionQuery.rect(rect, fullyContains: bounds(20, 20, 80, 80)))
+    }
+
+    func testEncloseRejectsPartiallyOverlappingBounds() {
+        // Bounds spill past the rect's right/bottom edges: intersect yes, enclose no.
+        let rect = MarqueeSelectionQuery.Rect(minX: 0, minY: 0, maxX: 50, maxY: 50)
+        let straddling = bounds(40, 40, 90, 90)
+        XCTAssertTrue(MarqueeSelectionQuery.rect(rect, intersects: straddling))
+        XCTAssertFalse(MarqueeSelectionQuery.rect(rect, fullyContains: straddling))
+    }
+
+    func testEncloseRejectsBoundsLargerThanRect() {
+        // A big floor/wall bound that the rect sits *inside* is an intersect hit but never an enclose hit.
+        let rect = MarqueeSelectionQuery.Rect(minX: 45, minY: 45, maxX: 55, maxY: 55)
+        let large = bounds(0, 0, 100, 100)
+        XCTAssertTrue(MarqueeSelectionQuery.rect(rect, intersects: large))
+        XCTAssertFalse(MarqueeSelectionQuery.rect(rect, fullyContains: large))
+    }
+
+    func testEncloseAcceptsExactlyMatchingBounds() {
+        // A box that exactly fills the rect counts (inclusive edges).
+        let rect = MarqueeSelectionQuery.Rect(minX: 10, minY: 10, maxX: 60, maxY: 60)
+        XCTAssertTrue(MarqueeSelectionQuery.rect(rect, fullyContains: bounds(10, 10, 60, 60)))
+    }
+
     // MARK: Scene traversal
 
     private func sceneWithCamera() -> (Scene, Node, CameraComponent) {
@@ -123,6 +152,84 @@ final class MarqueeSelectionQueryTests: XCTestCase {
             inRoot: scene.root, rect: rect, viewProjectionMatrix: vp, viewportSize: Vector2(256, 256)
         )
         XCTAssertEqual(hits.map(\.name), [a.name, b.name])
+    }
+
+    /// A "floor" whose projected footprint is bigger than the viewport rect drawn over the small box, so
+    /// the rect can enclose the box while only partially overlapping the floor. Sized to stay in front of
+    /// the near plane for the shared 256×256 / z=10 camera.
+    private func addLargeFloor(to parent: Node, name: String) -> Node {
+        let floor = Node(name: name)
+        floor.addComponent(MeshComponent(mesh: Primitives.cube(size: 8)))
+        parent.addChild(floor)
+        return floor
+    }
+
+    /// The rect tightly enclosing `node`'s projected bounds (inset by `inset` px so it fully contains it).
+    private func tightRect(
+        for node: Node,
+        camera: CameraComponent,
+        viewportSize: Vector2,
+        inset: Float = -2
+    ) throws -> MarqueeSelectionQuery.Rect {
+        let projector = ScreenSpaceProjector(
+            viewProjectionMatrix: camera.projectionMatrix * camera.viewMatrix,
+            width: Int(viewportSize.x),
+            height: Int(viewportSize.y)
+        )
+        let worldBounds = try XCTUnwrap(node.getComponent(MeshComponent.self)?.worldBounds)
+        let projected = try XCTUnwrap(projector.projectBounds(worldBounds))
+        return MarqueeSelectionQuery.Rect(
+            minX: projected.minX + inset,
+            minY: projected.minY + inset,
+            maxX: projected.maxX - inset,
+            maxY: projected.maxY - inset
+        )
+    }
+
+    func testEncloseModeExcludesBackgroundBoundsIntersectModeIncludesThem() throws {
+        let (scene, _, camera) = sceneWithCamera()
+        let floor = addLargeFloor(to: scene.root, name: "Floor")
+        let box = addBox(to: scene.root, at: .zero, name: "Box")
+        let vp = camera.projectionMatrix * camera.viewMatrix
+        let viewportSize = Vector2(256, 256)
+
+        // A rect that fully encloses the small box but only partially overlaps the larger floor behind it.
+        let rect = try tightRect(for: box, camera: camera, viewportSize: viewportSize)
+
+        let intersectHits = MarqueeSelectionQuery.nodes(
+            inRoot: scene.root, rect: rect, viewProjectionMatrix: vp, viewportSize: viewportSize,
+            mode: .intersect
+        )
+        // Intersect (default): the big floor is caught too because the rect overlaps its bounds.
+        XCTAssertTrue(intersectHits.contains { $0.name == floor.name })
+        XCTAssertTrue(intersectHits.contains { $0.name == box.name })
+
+        let encloseHits = MarqueeSelectionQuery.nodes(
+            inRoot: scene.root, rect: rect, viewProjectionMatrix: vp, viewportSize: viewportSize,
+            mode: .enclose
+        )
+        // Enclose (strict): only the fully-contained foreground box, never the spilling floor.
+        XCTAssertEqual(encloseHits.map(\.name), [box.name])
+    }
+
+    func testNodesDefaultsToIntersectMode() throws {
+        let (scene, _, camera) = sceneWithCamera()
+        let floor = addLargeFloor(to: scene.root, name: "Floor")
+        let box = addBox(to: scene.root, at: .zero, name: "Box")
+        let vp = camera.projectionMatrix * camera.viewMatrix
+        let viewportSize = Vector2(256, 256)
+        let rect = try tightRect(for: box, camera: camera, viewportSize: viewportSize)
+
+        // Omitting `mode:` must match the explicit intersect call (backward compatibility).
+        let defaulted = MarqueeSelectionQuery.nodes(
+            inRoot: scene.root, rect: rect, viewProjectionMatrix: vp, viewportSize: viewportSize
+        )
+        let explicit = MarqueeSelectionQuery.nodes(
+            inRoot: scene.root, rect: rect, viewProjectionMatrix: vp, viewportSize: viewportSize,
+            mode: .intersect
+        )
+        XCTAssertEqual(defaulted.map(\.name), explicit.map(\.name))
+        XCTAssertTrue(defaulted.contains { $0.name == floor.name })
     }
 
     func testDegenerateViewportReturnsNothing() {
