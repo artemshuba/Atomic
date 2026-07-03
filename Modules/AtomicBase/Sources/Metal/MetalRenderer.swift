@@ -108,6 +108,9 @@ public final class MetalRenderer: @MainActor Renderer {
     public var viewportGrid: RendererViewportGridSettings?
     /// Optional editor/helper overlay settings composited over the scene.
     public var viewportOverlays: RendererViewportOverlaySettings?
+    /// Optional manipulation-handle set drawn as screen-space editor chrome (see ``HandleSet``). `nil`
+    /// (default) draws no handles and is byte-identical to the no-handle path.
+    public var handles: HandleSet?
     /// Optional selected-object outline settings.
     public var objectOutlines: RendererObjectOutlineSettings?
     /// Optional HDR environment texture. When set, it replaces the procedural sky as the background
@@ -371,6 +374,7 @@ public final class MetalRenderer: @MainActor Renderer {
         self.foregroundLayer = configuration.foregroundLayer
         self.viewportGrid = nil
         self.viewportOverlays = nil
+        self.handles = nil
         self.objectOutlines = nil
         self.shadowSettings = configuration.shadowSettings.sanitized()
         self.sceneRenderCollector = SceneRenderCollector(maxLights: Self.maxLights)
@@ -974,6 +978,7 @@ public final class MetalRenderer: @MainActor Renderer {
             shadowSettings: shadowSettings,
             viewportGrid: viewportGrid,
             viewportOverlays: viewportOverlays,
+            handles: handles,
             objectOutlines: objectOutlines,
             isWireframeModeEnabled: isWireframeModeEnabled
         )
@@ -2147,6 +2152,7 @@ public final class MetalRenderer: @MainActor Renderer {
         ) {
             viewportOverlayPass.render(
                 settings: snapshot.settings.viewportOverlays,
+                handles: snapshot.settings.handles,
                 frameUniforms: frameUniforms,
                 viewProjectionMatrix: viewProjectionMatrix,
                 drawableSize: drawableSize,

@@ -32,6 +32,7 @@ final class MetalViewportOverlayPass: @unchecked Sendable {
     private var billboardAlphaPipeline: MTLRenderPipelineState?
     private var billboardAdditivePipeline: MTLRenderPipelineState?
     private var iconVertexBuffers: [MTLBuffer?]
+    private var handleVertexBuffers: [MTLBuffer?]
     private var billboardTemplateBuffer: MTLBuffer?
     private let frameSlotCount: Int
 
@@ -57,6 +58,7 @@ final class MetalViewportOverlayPass: @unchecked Sendable {
         self.device = device
         self.frameSlotCount = frameSlotCount
         self.iconVertexBuffers = Array(repeating: nil, count: frameSlotCount)
+        self.handleVertexBuffers = Array(repeating: nil, count: frameSlotCount)
         for glyph in RendererOverlayIconGlyph.allCases {
             iconInstanceBuffers[glyph] = Array(repeating: nil, count: frameSlotCount)
         }
@@ -97,6 +99,7 @@ final class MetalViewportOverlayPass: @unchecked Sendable {
 
     func render(
         settings: RendererViewportOverlaySettings?,
+        handles: HandleSet?,
         frameUniforms: GPUFrameUniforms,
         viewProjectionMatrix: Matrix4x4,
         drawableSize: CGSize,
@@ -105,6 +108,17 @@ final class MetalViewportOverlayPass: @unchecked Sendable {
         depthAlwaysReadOnlyState: MTLDepthStencilState?,
         encoder: MTLRenderCommandEncoder
     ) {
+        // Manipulation handles are chrome in the same category as the overlays below; draw them even
+        // when `settings` is absent so a host can register handles without a full overlay settings block.
+        drawHandlesIfNeeded(
+            handles: handles,
+            viewProjectionMatrix: viewProjectionMatrix,
+            drawableSize: drawableSize,
+            frameSlot: frameSlot,
+            depthAlwaysReadOnlyState: depthAlwaysReadOnlyState,
+            encoder: encoder
+        )
+
         guard let settings, settings.isEnabled else {
             return
         }
@@ -225,6 +239,53 @@ final class MetalViewportOverlayPass: @unchecked Sendable {
         }
 
         return vertices
+    }
+
+    /// Draws manipulation handles as constant-size screen-space markers, always on top of the scene
+    /// (depth-always). Handle geometry is CPU-built into the same `GPUViewportIconVertex` NDC-triangle
+    /// buffer + alpha-blend `iconPipeline` the projected-quad/screen-line overlays use — no new pipeline.
+    private func drawHandlesIfNeeded(
+        handles: HandleSet?,
+        viewProjectionMatrix: Matrix4x4,
+        drawableSize: CGSize,
+        frameSlot: Int,
+        depthAlwaysReadOnlyState: MTLDepthStencilState?,
+        encoder: MTLRenderCommandEncoder
+    ) {
+        guard let handles, handles.isActive,
+              drawableSize.width > 0, drawableSize.height > 0,
+              let iconPipeline else {
+            return
+        }
+
+        let projector = ScreenSpaceProjector(
+            viewProjectionMatrix: viewProjectionMatrix,
+            width: max(1, Int(drawableSize.width.rounded())),
+            height: max(1, Int(drawableSize.height.rounded()))
+        )
+        let vertices = HandleOverlayGeometry.makeVertices(
+            handles: handles,
+            projector: projector,
+            drawableSize: SIMD2<Float>(Float(drawableSize.width), Float(drawableSize.height))
+        )
+        guard !vertices.isEmpty else { return }
+
+        let byteCount = vertices.count * MemoryLayout<GPUViewportIconVertex>.stride
+        guard let buffer = overlayVertexBuffer(in: &handleVertexBuffers, slot: frameSlot, byteCount: byteCount) else {
+            return
+        }
+        vertices.withUnsafeBytes { bytes in
+            if let source = bytes.baseAddress {
+                memcpy(buffer.contents(), source, byteCount)
+            }
+        }
+
+        encoder.setDepthStencilState(depthAlwaysReadOnlyState)
+        encoder.setCullMode(.none)
+        encoder.setTriangleFillMode(.fill)
+        encoder.setRenderPipelineState(iconPipeline)
+        encoder.setVertexBuffer(buffer, offset: 0, index: 0)
+        encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: vertices.count)
     }
 
     private func drawScreenPrimitivesIfNeeded(
