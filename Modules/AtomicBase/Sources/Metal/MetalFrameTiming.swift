@@ -47,6 +47,35 @@ final class MetalGPUFrameTimeStore: @unchecked Sendable {
     }
 }
 
+/// Thread-safe holder for the per-pass GPU timing buckets from the most recently completed command
+/// buffer, sitting beside ``MetalGPUFrameTimeStore``.
+///
+/// The realtime raster path (when a host opted into ``Renderer/collectsPassTimings`` and the device
+/// supports timestamp counter sampling) stamps a GPU timestamp between each render-graph pass; the
+/// command-buffer completion handler resolves those timestamps, converts them to per-pass milliseconds,
+/// and parks the buckets here. Like the whole-frame GPU time, they are read back by the next frame's
+/// stats on the main thread, so the published values are always one frame late. When sampling is off or
+/// unsupported the store stays empty and ``lastFramePassTimings`` returns `[]`.
+final class MetalGPUPassTimingStore: @unchecked Sendable {
+    private let lock = NSLock()
+    private var storedPassTimings: [RendererPassTiming] = []
+
+    /// The per-pass buckets from the most recently completed frame, or `[]` when none were sampled.
+    var lastFramePassTimings: [RendererPassTiming] {
+        lock.lock()
+        defer { lock.unlock() }
+        return storedPassTimings
+    }
+
+    /// Replaces the parked buckets with the ones resolved from a just-completed command buffer. Pass
+    /// `[]` to clear (e.g. a frame that sampled nothing) so a stale breakdown never lingers.
+    func record(passTimings: [RendererPassTiming]) {
+        lock.lock()
+        defer { lock.unlock() }
+        storedPassTimings = passTimings
+    }
+}
+
 struct MetalFrameTiming {
     private struct CPUFrameTimeAggregate {
         var average: Double

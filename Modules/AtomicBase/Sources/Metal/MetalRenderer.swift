@@ -204,6 +204,11 @@ public final class MetalRenderer: @MainActor Renderer {
     }
     /// Whether expensive per-frame memory/cache diagnostics are collected.
     public var collectsDetailedStats = false
+    /// Whether per-pass GPU timing is sampled for realtime raster frames
+    /// (``RendererStats/passTimingsMilliseconds``). Assigning `true` only samples when the device
+    /// actually supports timestamp counter sampling (``passTimingSampler`` is non-`nil`); otherwise it
+    /// is a no-op and the buckets stay empty. Off (the default) is byte-identical to before this feature.
+    public var collectsPassTimings = false
     public private(set) var stats = RendererStats()
     /// Encode live raster frames on the render worker when the host uses the completion-based render
     /// entry point (e.g. `SceneRuntime`/`RenderLoop`). Direct `render(scene:)` calls remain
@@ -393,6 +398,13 @@ public final class MetalRenderer: @MainActor Renderer {
     private var lastFeatureEdgeExtractionCount = 0
     private var lastIBLPrepareCount = 0
     private let gpuFrameTime = MetalGPUFrameTimeStore()
+    /// Parks the most recently completed realtime-raster frame's per-pass GPU timing buckets (one frame
+    /// late, resolved off-main in the completion handler); read into `stats` by `finalizeFrameStats`.
+    private let gpuPassTiming = MetalGPUPassTimingStore()
+    /// GPU-timestamp counter sampler for per-pass timing, or `nil` when the device does not support
+    /// counter sampling at a stage boundary. Created once at init; when `nil`, `collectsPassTimings` has
+    /// no effect and the pass-timing buckets stay empty.
+    private let passTimingSampler: MetalPassTimingSampler?
     /// Wall-clock (CACurrentMediaTime) when the current path-traced convergence produced its first
     /// sample. Used to pace `.timeBudget`; `nil` while no convergence is in flight.
     private var pathTracerConvergenceStartedAt: CFTimeInterval?
@@ -431,6 +443,10 @@ public final class MetalRenderer: @MainActor Renderer {
         // historical hardcoded behavior where supported.
         self.sampleCount = Self.supportedRasterSampleCount(configuration.rasterSampleCount, device: device)
         self.rasterResolutionScaleStorage = max(0.5, min(1, configuration.rasterResolutionScale))
+        // Per-pass GPU timing: create the timestamp-counter sampler once (nil when unsupported). The
+        // opt-in flag defaults from the configuration; sampling still only happens when the sampler exists.
+        self.passTimingSampler = MetalPassTimingSampler.make(device: device)
+        self.collectsPassTimings = configuration.collectsPassTimings
         let pathTracerMaximumDimension = max(32, configuration.pathTracerMaximumDimension)
         self.renderMode = configuration.renderMode
         self.pathTracerBackend = configuration.pathTracerBackend
@@ -912,6 +928,11 @@ public final class MetalRenderer: @MainActor Renderer {
         }
         frameTiming.updateCPUFrameTimeAggregate(for: &frameStats, previousStats: previousStats, at: frameEnd)
         frameStats.gpuFrameTimeSeconds = gpuFrameTime.lastFrameSeconds
+        // Per-pass GPU timing is resolved off-main in the completion handler and read back one frame late,
+        // like the whole-frame GPU time. Only surfaced while a host is opted in (so disabling collection
+        // stops publishing a stale breakdown, and a renderer that never opts in always reports `[]`);
+        // empty when unsupported.
+        frameStats.passTimingsMilliseconds = collectsPassTimings ? gpuPassTiming.lastFramePassTimings : []
         frameStats.meshBufferCacheCount = resourceCache.meshBufferCacheCount
         frameStats.textureResourceCacheCount = resourceCache.textureResourceCacheCount
         // Cache-effectiveness deltas for passes that expose cumulative totals (see `RendererStats`
@@ -2243,6 +2264,47 @@ public final class MetalRenderer: @MainActor Renderer {
                     revealageTexture: revealage
                 )
             }
+            // Per-pass GPU timing (opt-in, device-gated). Allocate one timestamp sample buffer sized to
+            // the executing pass count + 1 boundary; the graph's `boundary` hook stamps a timestamp
+            // before each pass and after the last, and records the executed pass names in order. The
+            // completion handler resolves the timestamps to per-pass milliseconds and parks them for the
+            // next frame's stats. When sampling is off/unsupported, `runGraph` is the plain execution
+            // loop (byte-identical) — no sample buffer, no blit encoders, no completion work.
+            let passTimingContext: MetalPassTimingSampler.PassTimingFrameContext? = {
+                guard collectsPassTimings,
+                      let sampler = passTimingSampler,
+                      let sampleBuffer = sampler.makeSampleBuffer(count: plan.order.count + 1),
+                      plan.order.count + 1 <= sampleBuffer.sampleCount else { return nil }
+                return MetalPassTimingSampler.PassTimingFrameContext(sampler: sampler, sampleBuffer: sampleBuffer)
+            }()
+            let runGraph: () -> Void = {
+                guard let ctx = passTimingContext else {
+                    graph.execute(plan)
+                    return
+                }
+                graph.execute(plan) { _, next in
+                    // A boundary is stamped before every pass and once after the last. `next` is the
+                    // pass about to run (nil at the trailing boundary); record it so bucket `i` maps to
+                    // the pass between sample `i` and `i + 1`.
+                    self.passTimingSampler?.sampleBoundary(
+                        into: cmd, sampleBuffer: ctx.sampleBuffer, index: ctx.sampleCount)
+                    if let next { ctx.passNames.append(next) }
+                    ctx.sampleCount += 1
+                }
+            }
+            if let ctx = passTimingContext {
+                let store = gpuPassTiming
+                cmd.addCompletedHandler { completedBuffer in
+                    let frameGPUSeconds = completedBuffer.gpuEndTime - completedBuffer.gpuStartTime
+                    store.record(passTimings: ctx.sampler.resolve(
+                        sampleBuffer: ctx.sampleBuffer,
+                        sampleCount: ctx.sampleCount,
+                        frameGPUSeconds: frameGPUSeconds,
+                        passNames: ctx.passNames
+                    ))
+                }
+            }
+
             func finishGraphFrame() {
                 if let pipelineFailure {
                     frameStats.frameStatus = pipelineFailure
@@ -2264,7 +2326,7 @@ public final class MetalRenderer: @MainActor Renderer {
                     for: framePlan,
                     {
                         self.resourceCache.uploadBuffers(for: meshUploadRequests, stats: &frameStats)
-                        graph.execute(plan)
+                        runGraph()
                         // Present + commit directly from the worker (legal from any thread):
                         // presentation latency must not depend on how busy the main run loop
                         // is with SwiftUI work. Main-actor bookkeeping (prune, stats, observer
@@ -2304,7 +2366,7 @@ public final class MetalRenderer: @MainActor Renderer {
 
             renderWorker.encodeFrame(for: framePlan) {
                 self.resourceCache.uploadBuffers(for: meshUploadRequests, stats: &frameStats)
-                graph.execute(plan)
+                runGraph()
             }
             finishGraphFrame()
             return

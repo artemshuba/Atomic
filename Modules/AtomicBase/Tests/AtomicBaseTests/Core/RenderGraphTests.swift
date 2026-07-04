@@ -232,4 +232,45 @@ final class RenderGraphTests: XCTestCase {
         XCTAssertEqual(lifetime.lowerBound, min(positionOfA, positionOfC))
         XCTAssertEqual(lifetime.upperBound, max(positionOfA, positionOfC))
     }
+
+    // MARK: - Per-pass timing boundary hook
+
+    /// The `boundary` hook must fire once before the first pass, between each pair, and once after the
+    /// last — interleaved with `execute` in execution order — so a backend can bracket per-pass GPU work
+    /// (stamp a timestamp). For N surviving passes that means N+1 boundaries, and the `(finished, next)`
+    /// pair identifies which pass each interval brackets.
+    func testExecuteBoundaryHookBracketsEachPassInOrder() throws {
+        let graph = RenderGraph()
+        let x = graph.declareTransient("X")
+        let output = graph.importResource("Drawable")
+        var log: [String] = []
+        // Added out of dependency order; execution order is "write" then "present".
+        graph.addPass("present", reads: [x], writes: [output]) { log.append("exec:present") }
+        graph.addPass("write", writes: [x]) { log.append("exec:write") }
+
+        let plan = try graph.compile()
+        var boundaries: [String] = []
+        graph.execute(plan) { finished, next in
+            boundaries.append("\(finished ?? "-")>\(next ?? "-")")
+        }
+
+        // Two passes -> three boundaries, interleaved with the two executes in execution order.
+        XCTAssertEqual(log, ["exec:write", "exec:present"])
+        XCTAssertEqual(boundaries, ["->write", "write>present", "present>-"])
+    }
+
+    /// The default (no hook) path must be behaviorally identical to the plain execution loop — same
+    /// executes, same order — so leaving per-pass timing off changes nothing.
+    func testExecuteWithoutBoundaryHookMatchesPlainLoop() throws {
+        let graph = RenderGraph()
+        let x = graph.declareTransient("X")
+        let output = graph.importResource("Drawable")
+        var log: [String] = []
+        graph.addPass("present", reads: [x], writes: [output]) { log.append("present") }
+        graph.addPass("write", writes: [x]) { log.append("write") }
+
+        let plan = try graph.compile()
+        graph.execute(plan)
+        XCTAssertEqual(log, ["write", "present"])
+    }
 }
