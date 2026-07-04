@@ -333,6 +333,13 @@ public final class MetalRenderer: @MainActor Renderer {
     // Weak: a dead scene's reused heap address must not masquerade as "same scene".
     private weak var lastPrunedScene: Scene?
     private var lastPrunedSceneContentRevision: UInt64?
+    /// Baselines for cache-effectiveness counters that passes expose cumulatively rather than
+    /// per-frame (the selection-wire and IBL passes). `finalizeFrameStats` diffs the pass's running
+    /// total against these to publish a per-frame recompute count on `RendererStats`, then advances
+    /// the baseline. Passes that already take `stats: inout` (mesh cache, point/spot shadows) increment
+    /// their per-frame field directly and are not diffed here.
+    private var lastFeatureEdgeExtractionCount = 0
+    private var lastIBLPrepareCount = 0
     private let gpuFrameTime = MetalGPUFrameTimeStore()
     /// Wall-clock (CACurrentMediaTime) when the current path-traced convergence produced its first
     /// sample. Used to pace `.timeBudget`; `nil` while no convergence is in flight.
@@ -732,6 +739,17 @@ public final class MetalRenderer: @MainActor Renderer {
         frameStats.gpuFrameTimeSeconds = gpuFrameTime.lastFrameSeconds
         frameStats.meshBufferCacheCount = resourceCache.meshBufferCacheCount
         frameStats.textureResourceCacheCount = resourceCache.textureResourceCacheCount
+        // Cache-effectiveness deltas for passes that expose cumulative totals (see `RendererStats`
+        // MARK: Cache-effectiveness counters). Diff the running total against the previous frame's
+        // baseline so the published counter is the per-frame recompute count; a settled static frame
+        // must report 0. The point/spot shadow and mesh-cache counters increment `stats` in place
+        // during the frame instead, so they need no diff here.
+        let featureEdgeTotal = selectionWirePass.featureEdgeExtractionCount
+        frameStats.featureEdgeExtractionCount = max(0, featureEdgeTotal - lastFeatureEdgeExtractionCount)
+        lastFeatureEdgeExtractionCount = featureEdgeTotal
+        let iblTotal = environmentIBLPass.preparedTextureBuildCount
+        frameStats.iblPrepareCount = max(0, iblTotal - lastIBLPrepareCount)
+        lastIBLPrepareCount = iblTotal
         if collectsDetailedStats {
             frameStats.meshBufferMemoryByteCount = resourceCache.meshBufferMemoryByteCount
                 + selectionWirePass.memoryByteCount

@@ -1616,6 +1616,37 @@ public struct RendererStats: Equatable, Sendable {
     /// Number of particle/billboard instances drawn this frame.
     public var particleInstanceCount: Int = 0
 
+    // MARK: Cache-effectiveness counters
+    //
+    // Additive, default-zero per-frame recompute counters for render caches whose miss is expensive
+    // *and* invisible to output (a 100%-miss cache produces byte-identical pixels, so correctness and
+    // golden tests are structurally blind to it). A static,
+    // settled frame must drive all of these to `0` after warm-up; a non-zero value on an unchanged scene
+    // is a silent per-frame recompute. Behavioral cache-hit tests and the `--self-check-held-selection`
+    // phase gate on these deterministically, without wall-clock timing.
+
+    /// Full feature-edge (selection-outline) adjacency extractions performed this frame. The
+    /// O(triangles) build runs on the main-thread render loop, so a held selection on a static mesh
+    /// must extract once and then stay at `0` every subsequent frame. A smooth mesh (no feature
+    /// creases) extracts an *empty* set — which still has to be cached, or it re-extracts every frame
+    /// invisibly. The counter makes that bug loud.
+    public var featureEdgeExtractionCount: Int = 0
+    /// Full image-based-lighting (split-sum) precomputes performed this frame. The GPU convolution
+    /// (equirect→cube, irradiance, prefilter) runs once per environment source; an unchanged
+    /// environment must reuse the built maps, so a settled frame stays at `0`. A non-zero value on a
+    /// static scene means the IBL source identity is churning and the convolution re-runs per frame.
+    public var iblPrepareCount: Int = 0
+    /// Static point-light cube-shadow slices re-rendered this frame (6 faces each). With
+    /// `Renderer.cacheStaticShadows` on, an unchanged light over an unchanged caster set must reuse
+    /// its retained cube slice, so a settled frame stays at `0`. Counts slices actually re-rendered,
+    /// not slices present.
+    public var pointShadowRerenderCount: Int = 0
+    /// Spot-light shadow-map slices re-rendered this frame. The spot pass has **no** static-shadow
+    /// cache yet (unlike the point pass), so every active spot slice re-renders every frame; this
+    /// counter surfaces that cost rather than hiding it. Kept as a real counter so a future spot
+    /// static-shadow cache is validated the same counter-based way as the point pass.
+    public var spotShadowRerenderCount: Int = 0
+
     /// Total durable + transient resource memory represented by this stats snapshot.
     public var totalResourceMemoryByteCount: Int {
         meshBufferMemoryByteCount + textureResourceMemoryByteCount + transientRenderMemoryByteCount
@@ -1718,7 +1749,7 @@ public struct RendererStats: Equatable, Sendable {
         self.lightCount = lightCount
     }
 }
- 
+
 /// Backend-neutral result of an offscreen still render. Pixels are tightly
 /// packed RGBA8, row-major, top row first; hosts encode their own image format.
 public struct RenderedImage: Sendable {
