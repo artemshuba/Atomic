@@ -421,6 +421,26 @@ public struct RendererAmbientOcclusionSettings: Equatable, Sendable {
     /// projected radius is bounded to a sane pixel range (1...64 px) so cost and cache behavior
     /// stay bounded when geometry is very close to the camera.
     public var worldRadius: Float
+    /// Resolution of the ambient-occlusion estimate relative to the native target, clamped to
+    /// `0.25...1`. When below `1`, the live raster path evaluates SSAO in its own reduced-resolution
+    /// pass (sampling the full-resolution resolved depth) and the post composite reconstructs the
+    /// full-resolution factor with a depth-aware bilateral upsample (``upsampleFilter``), so AO cost
+    /// scales with this knob instead of native (Retina) resolution. AO is low-frequency, so half
+    /// resolution is nearly lossless while the paired-sample world estimator — otherwise
+    /// resolution-bound — costs about a quarter as much.
+    ///
+    /// Default `1` — the historical full-resolution inline path, byte-for-byte unchanged (the
+    /// reduced pass is skipped entirely). When the frame has no HDR scene-color intermediate or no
+    /// shader-readable resolved depth, rendering falls back to the inline full-resolution estimate
+    /// regardless of this value. Offscreen stills (`renderImage`) always evaluate AO inline at full
+    /// resolution (quality path).
+    public var resolutionScale: Float
+    /// Filter used to reconstruct the full-resolution AO factor from the reduced-resolution pass.
+    /// Default ``RendererUpsampleFilter/depthAware``, which weights the reduced taps by resolved
+    /// depth so contact darkening stays crisp against silhouette edges; use
+    /// ``RendererUpsampleFilter/bilinear`` for a slightly cheaper, softer upsample. Only consulted
+    /// when ``resolutionScale`` is below `1`.
+    public var upsampleFilter: RendererUpsampleFilter
 
     /// Creates sanitized ambient-occlusion settings.
     public init(
@@ -429,7 +449,9 @@ public struct RendererAmbientOcclusionSettings: Equatable, Sendable {
         radius: Float = 4,
         bias: Float = 0.002,
         radiusMode: RendererAmbientOcclusionRadiusMode = .pixels,
-        worldRadius: Float = 0.5
+        worldRadius: Float = 0.5,
+        resolutionScale: Float = 1,
+        upsampleFilter: RendererUpsampleFilter = .depthAware
     ) {
         self.isEnabled = isEnabled
         self.intensity = max(0, min(2, intensity))
@@ -437,7 +459,14 @@ public struct RendererAmbientOcclusionSettings: Equatable, Sendable {
         self.bias = max(0, bias)
         self.radiusMode = radiusMode
         self.worldRadius = max(0.01, min(10, worldRadius))
+        self.resolutionScale = max(0.25, min(1, resolutionScale))
+        self.upsampleFilter = upsampleFilter
     }
+
+    /// Whether AO is evaluated in the reduced-resolution pass this frame (``resolutionScale`` below
+    /// `1`). At `resolutionScale == 1` the estimator runs inline in the post composite at full
+    /// resolution (the historical path).
+    public var usesReducedResolution: Bool { resolutionScale < 1 }
 
     /// Returns a sanitized copy of these settings.
     public func sanitized() -> RendererAmbientOcclusionSettings {
@@ -447,7 +476,9 @@ public struct RendererAmbientOcclusionSettings: Equatable, Sendable {
             radius: radius,
             bias: bias,
             radiusMode: radiusMode,
-            worldRadius: worldRadius
+            worldRadius: worldRadius,
+            resolutionScale: resolutionScale,
+            upsampleFilter: upsampleFilter
         )
     }
 }
@@ -604,6 +635,23 @@ extension RendererAmbientOcclusionSettings {
     /// 0 = near … 1 = far). zw = reserved.
     func gpuDepthParams(projectionMatrix: Matrix4x4) -> SIMD4<Float> {
         SIMD4<Float>(projectionMatrix[2, 2], projectionMatrix[2, 3], 0, 0)
+    }
+
+    /// `GPURasterPostUniforms.aoUpsampleParams`: x = post-composite AO source mode
+    /// (`0` inline full-resolution estimate, `1` reduced-resolution bilinear upsample,
+    /// `2` reduced-resolution depth-aware bilateral upsample), y = bilateral depth sigma in view
+    /// metres, zw = reserved.
+    ///
+    /// - Parameter reducedActive: Whether the renderer ran the reduced-resolution AO pass this
+    ///   frame. When `false`, mode is `0` and the composite estimates AO inline (historical path).
+    func gpuUpsampleParams(reducedActive: Bool) -> SIMD4<Float> {
+        let mode: Float
+        if reducedActive {
+            mode = upsampleFilter == .depthAware ? 2 : 1
+        } else {
+            mode = 0
+        }
+        return SIMD4<Float>(mode, 0.1, 0, 0)
     }
 }
 
@@ -1552,6 +1600,11 @@ public struct RendererStats: Equatable, Sendable {
     /// fell back to the inline in-fragment march (no post pass / no readable depth / debug view).
     /// Diagnostics only.
     public var usedDeferredVolumetrics = false
+    /// True when this frame evaluated SSAO in the reduced-resolution pass
+    /// (``RendererAmbientOcclusionSettings/resolutionScale`` below `1`); false when AO was disabled,
+    /// ran at full resolution, or fell back to the inline estimate (no post pass / no readable depth
+    /// / debug view / still). Diagnostics only.
+    public var usedReducedResolutionAmbientOcclusion = false
     /// Completed-frame rate reported by the renderer.
     public var framesPerSecond: Double
     /// CPU wall time for the current frame.

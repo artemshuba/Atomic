@@ -593,6 +593,20 @@ enum MetalPipelineFactory {
         return try device.makeRenderPipelineState(descriptor: descriptor)
     }
 
+    /// The reduced-resolution SSAO pipeline (`f_raster_ao_reduced`): a fullscreen triangle writing the
+    /// single-channel occlusion factor to an `r16Float` target (no blending, no depth attachment). The
+    /// factor is reconstructed to full resolution by `f_raster_bloom_composite`'s bilateral upsample.
+    nonisolated static func makeAmbientOcclusionReducedPipelineState(
+        device: MTLDevice,
+        library: MTLLibrary
+    ) throws -> MTLRenderPipelineState {
+        let descriptor = MTLRenderPipelineDescriptor()
+        descriptor.vertexFunction = library.makeFunction(name: "v_raster_post_fullscreen")
+        descriptor.fragmentFunction = library.makeFunction(name: "f_raster_ao_reduced")
+        descriptor.colorAttachments[0].pixelFormat = .r16Float
+        return try device.makeRenderPipelineState(descriptor: descriptor)
+    }
+
     /// A fullscreen `rgba16Float` pipeline for a mip-chain bloom pass. `additiveBlending` enables
     /// one-to-one additive blend (used by the upsample-accumulate pass).
     static func makeBloomMipPipelineState(
