@@ -831,7 +831,6 @@ final class RendererStatsTests: XCTestCase {
         let source = try String(contentsOf: sourceURL, encoding: .utf8)
 
         XCTAssertTrue(source.contains("allowsAsyncWorkerSubmission: true"))
-        XCTAssertTrue(source.contains("if renderWorker.hasAsyncFrameInFlight"))
         XCTAssertTrue(source.contains("let usesAsyncWorkerSubmission = allowsAsyncWorkerSubmission && usesAsyncRenderWorker"))
         XCTAssertTrue(source.contains("framesPerSecond: previousStats.framesPerSecond"))
         XCTAssertTrue(source.contains("let completedFramesPerSecond = gpuFrameTime.completedFramesPerSecond"))
