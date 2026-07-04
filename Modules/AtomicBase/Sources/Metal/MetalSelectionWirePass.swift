@@ -42,7 +42,9 @@ final class MetalSelectionWirePass: @unchecked Sendable {
     }
 
     private struct WireBuffers {
-        var vertexBuffer: MTLBuffer
+        /// `nil` when this mesh/angle has no feature edges. The entry is still cached so a smooth
+        /// selection stays a cache hit instead of re-extracting the O(triangles) adjacency each frame.
+        var vertexBuffer: MTLBuffer?
         var vertexCount: Int
         var memoryByteCount: Int
         var contentVersion: UInt64
@@ -65,8 +67,21 @@ final class MetalSelectionWirePass: @unchecked Sendable {
     private var depthAlwaysReadOnlyState: MTLDepthStencilState?
     private var bufferCache: [WireCacheKey: WireBuffers] = [:]
 
+    /// Test seam: counts how many times the O(triangles) feature-edge adjacency was extracted.
+    /// A static selection must hit the cache, so this stays constant across frames. Guarded by
+    /// `bufferCacheLock` because extraction happens inside the locked cache-miss path.
+    private var featureEdgeExtractionCountStorage = 0
+
     init(device: MTLDevice) {
         self.device = device
+    }
+
+    /// Number of full feature-edge extractions performed so far (see
+    /// `featureEdgeExtractionCountStorage`). Exposed for cache-hit regression tests.
+    var featureEdgeExtractionCount: Int {
+        bufferCacheLock.lock()
+        defer { bufferCacheLock.unlock() }
+        return featureEdgeExtractionCountStorage
     }
 
     var memoryByteCount: Int {
@@ -193,13 +208,15 @@ final class MetalSelectionWirePass: @unchecked Sendable {
         edgeStyle: RendererObjectEdgeStyle,
         encoder: MTLRenderCommandEncoder
     ) {
-        guard let buffers = cachedFeatureEdgeBuffers(for: item.mesh, edgeStyle: edgeStyle) else { return }
+        guard let buffers = cachedFeatureEdgeBuffers(for: item.mesh, edgeStyle: edgeStyle),
+              let vertexBuffer = buffers.vertexBuffer,
+              buffers.vertexCount > 0 else { return }
 
         var drawUniforms = GPUDrawUniforms(
             model: item.worldMatrix.metalSIMD,
             normalMatrix: item.normalMatrix
         )
-        encoder.setVertexBuffer(buffers.vertexBuffer, offset: 0, index: 0)
+        encoder.setVertexBuffer(vertexBuffer, offset: 0, index: 0)
         encoder.setVertexBytes(&drawUniforms, length: MemoryLayout<GPUDrawUniforms>.stride, index: 2)
         encoder.drawPrimitives(type: .line, vertexStart: 0, vertexCount: buffers.vertexCount)
     }
@@ -229,8 +246,17 @@ final class MetalSelectionWirePass: @unchecked Sendable {
             return cached
         }
 
+        featureEdgeExtractionCountStorage += 1
         let vertices = makeFeatureEdgeVertices(for: mesh, featureAngleDegrees: edgeStyle.featureAngleDegrees)
-        guard !vertices.isEmpty else { return nil }
+
+        // Cache the empty result too: a smooth mesh with no feature edges at this angle would
+        // otherwise re-run the O(triangles) adjacency build every frame on the main-thread render
+        // path, because nothing was ever stored to hit against.
+        guard !vertices.isEmpty else {
+            let empty = WireBuffers(vertexBuffer: nil, vertexCount: 0, memoryByteCount: 0, contentVersion: mesh.contentVersion)
+            bufferCache[cacheKey] = empty
+            return empty
+        }
 
         let byteCount = vertices.count * MemoryLayout<GPUSelectionWireVertex>.stride
         guard let buffer = device.makeBuffer(bytes: vertices, length: byteCount, options: .storageModeShared) else {
