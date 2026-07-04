@@ -181,6 +181,51 @@ final class LiveRenderPathSmokeTests: XCTestCase {
         XCTAssertTrue(stats.usedDeferredVolumetrics)
     }
 
+    // MARK: - Reduced-resolution SSAO engages on the live path
+
+    /// Reduced-resolution SSAO: a live frame with AO enabled and
+    /// `resolutionScale < 1` must route the estimator through the reduced-resolution graph pass (the
+    /// point of the pass — the inline full-resolution estimate is the fallback). Full-resolution AO
+    /// (`resolutionScale == 1`) and debug views keep the inline path; disabled AO never reports it.
+    func testLiveFramePathUsesReducedResolutionAmbientOcclusionWhenScaled() throws {
+        let view = try makeHostedView()
+        let renderer = try MetalRenderer()
+        try renderer.attachTo(view: view)
+        renderer.updateDrawableSize(to: view.drawableSize)
+        let driver = DrawDriver()
+        view.delegate = driver
+        let scene = makeStaticScene()
+
+        var stats = renderFrame(renderer: renderer, scene: scene, view: view, driver: driver)
+        XCTAssertEqual(stats.frameStatus, .rendered)
+        XCTAssertFalse(stats.usedReducedResolutionAmbientOcclusion, "disabled AO must not run the reduced pass")
+
+        // Enabled but full resolution → inline path, no reduced pass.
+        renderer.ambientOcclusion = RendererAmbientOcclusionSettings(
+            isEnabled: true, intensity: 1, radiusMode: .world, worldRadius: 0.5, resolutionScale: 1)
+        stats = renderFrame(renderer: renderer, scene: scene, view: view, driver: driver)
+        XCTAssertEqual(stats.frameStatus, .rendered)
+        XCTAssertFalse(stats.usedReducedResolutionAmbientOcclusion,
+                       "full-resolution AO must keep the inline estimate (byte-identical historical path)")
+
+        // Half resolution → reduced pass engages.
+        renderer.ambientOcclusion = RendererAmbientOcclusionSettings(
+            isEnabled: true, intensity: 1, radiusMode: .world, worldRadius: 0.5, resolutionScale: 0.5)
+        stats = renderFrame(renderer: renderer, scene: scene, view: view, driver: driver)
+        XCTAssertEqual(stats.frameStatus, .rendered)
+        XCTAssertTrue(stats.usedReducedResolutionAmbientOcclusion,
+                      "half-resolution AO on the live path must evaluate in the reduced-resolution pass")
+
+        renderer.debugViewMode = .normals
+        stats = renderFrame(renderer: renderer, scene: scene, view: view, driver: driver)
+        XCTAssertEqual(stats.frameStatus, .rendered)
+        XCTAssertFalse(stats.usedReducedResolutionAmbientOcclusion, "debug views must bypass the reduced AO pass")
+        renderer.debugViewMode = .shaded
+
+        stats = renderFrame(renderer: renderer, scene: scene, view: view, driver: driver)
+        XCTAssertTrue(stats.usedReducedResolutionAmbientOcclusion)
+    }
+
     // MARK: - SSR + transparent items share scene color (render-graph RMW ordering)
 
     /// SSR enabled together with raster-transparent main items makes both the `transparent` and the

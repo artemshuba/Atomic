@@ -428,6 +428,12 @@ final class ShaderAlignmentTests: XCTestCase {
         XCTAssertTrue(metalSource.contains("post.gradeParams.x > 0.5"))
         // AO is applied before the bloom-composited color is optionally graded.
         XCTAssertTrue(metalSource.contains("min(centerColor * ao + bloom, float3(1.0))"))
+        // Reduced-resolution AO: the composite upsamples the reduced factor when aoUpsampleParams
+        // selects it (mode > 0), otherwise it estimates AO inline at full resolution.
+        XCTAssertTrue(metalSource.contains("fragment float4 f_raster_ao_reduced("))
+        XCTAssertTrue(metalSource.contains("float raster_ssao_upsample("))
+        XCTAssertTrue(metalSource.contains("texture2d<float> aoTexture [[texture(5)]]"))
+        XCTAssertTrue(metalSource.contains("post.aoUpsampleParams.x > 0.5"))
     }
 
     func testMaterialUniformsEncodePortalBackdropLayers() {
@@ -605,8 +611,8 @@ final class ShaderAlignmentTests: XCTestCase {
     }
 
     func testRasterPostUniformsAlignment() {
-        XCTAssertEqual(MemoryLayout<GPURasterPostUniforms>.size, 112)
-        XCTAssertEqual(MemoryLayout<GPURasterPostUniforms>.stride, 112)
+        XCTAssertEqual(MemoryLayout<GPURasterPostUniforms>.size, 128)
+        XCTAssertEqual(MemoryLayout<GPURasterPostUniforms>.stride, 128)
         XCTAssertEqual(MemoryLayout<GPURasterPostUniforms>.alignment, 16)
         XCTAssertEqual(MemoryLayout<GPURasterPostUniforms>.offset(of: \.tintAndSaturation), 0)
         XCTAssertEqual(MemoryLayout<GPURasterPostUniforms>.offset(of: \.gradeParams), 16)
@@ -615,6 +621,7 @@ final class ShaderAlignmentTests: XCTestCase {
         XCTAssertEqual(MemoryLayout<GPURasterPostUniforms>.offset(of: \.bloomOptions), 64)
         XCTAssertEqual(MemoryLayout<GPURasterPostUniforms>.offset(of: \.aoWorldParams), 80)
         XCTAssertEqual(MemoryLayout<GPURasterPostUniforms>.offset(of: \.aoDepthParams), 96)
+        XCTAssertEqual(MemoryLayout<GPURasterPostUniforms>.offset(of: \.aoUpsampleParams), 112)
     }
 
     func testViewportBillboardShaderLayouts() throws {

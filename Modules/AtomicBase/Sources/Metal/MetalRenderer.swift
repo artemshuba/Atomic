@@ -306,6 +306,9 @@ public final class MetalRenderer: @MainActor Renderer {
     /// Deferred reduced-resolution volumetric raymarch; composited back through
     /// `reducedResolutionCompositePass`. `nil` until the shader library is configured.
     private var volumetricPass: MetalVolumetricPass?
+    /// Reduced-resolution SSAO estimate; reconstructed to full resolution by the post composite's
+    /// bilateral upsample. `nil` until the shader library is configured.
+    private var ambientOcclusionPass: MetalAmbientOcclusionPass?
     /// Depth-only raster pipeline that fills the chrome depth buffer with real scene-geometry depth in
     /// the path-tracer viewport, so editor chrome occludes against rasterized depth like the raster path.
     private var forwardDepthOnlyPipeline: MTLRenderPipelineState?
@@ -630,6 +633,7 @@ public final class MetalRenderer: @MainActor Renderer {
             colorPixelFormat: .rgba16Float
         )
         volumetricPass = try MetalVolumetricPass(device: device, library: lib)
+        ambientOcclusionPass = try MetalAmbientOcclusionPass(device: device, library: lib)
         forwardDepthOnlyPipeline = try MetalPipelineFactory.makeForwardDepthOnlyPipelineState(
             device: device,
             library: lib
@@ -1533,6 +1537,7 @@ public final class MetalRenderer: @MainActor Renderer {
         var graphReducedDepth: MTLTexture?
         var graphVolumetricScatter: MTLTexture?
         var graphVolumetricDepth: MTLTexture?
+        var graphAmbientOcclusion: MTLTexture?
         // GPU-built per-tile light lists for the full-resolution drawable grid (when
         // useGPULightTiling); computed once in the forward node before its render encoder, reused by
         // the transparent/foreground nodes. nil -> CPU tiling. The reduced-resolution node must
@@ -1634,6 +1639,27 @@ public final class MetalRenderer: @MainActor Renderer {
         let volumetricDepthResource: RenderGraph.ResourceHandle? = usesDeferredVolumetrics
             ? graph.declareTransient("volumetricDepth", descriptor: RenderGraph.RenderGraphTextureDescriptor(
                 width: volumetricWidth, height: volumetricHeight, format: MTLPixelFormat.r32Float.rawValue,
+                usage: MTLTextureUsage([.renderTarget, .shaderRead]).rawValue))
+            : nil
+        // Reduced-resolution SSAO: the estimator runs in its own pass at
+        // `ambientOcclusion.resolutionScale × native` against the resolved opaque depth, and the post
+        // composite reconstructs the full-resolution factor with a depth-aware bilateral upsample.
+        // Requires the HDR scene-color path (post pass) and a shader-readable resolved depth;
+        // otherwise the frame keeps the inline full-resolution estimate. Debug views bypass it (the
+        // inline estimator already no-ops there). At `resolutionScale == 1` the reduced pass is
+        // skipped entirely, so the historical full-resolution path is byte-for-byte unchanged.
+        let ambientOcclusionSettings = rasterFrameSnapshot.settings.ambientOcclusion
+        let usesReducedAO = ambientOcclusionSettings.isEnabled
+            && ambientOcclusionSettings.usesReducedResolution
+            && sceneColorActive
+            && ambientOcclusionPass != nil
+            && rasterFrameSnapshot.settings.debugViewMode == .shaded
+            && postForwardDepth?.usage.contains(.shaderRead) == true
+        let aoWidth = max(1, Int((Float(graphWidth) * ambientOcclusionSettings.resolutionScale).rounded()))
+        let aoHeight = max(1, Int((Float(graphHeight) * ambientOcclusionSettings.resolutionScale).rounded()))
+        let ambientOcclusionResource: RenderGraph.ResourceHandle? = usesReducedAO
+            ? graph.declareTransient("ambientOcclusion", descriptor: RenderGraph.RenderGraphTextureDescriptor(
+                width: aoWidth, height: aoHeight, format: MTLPixelFormat.r16Float.rawValue,
                 usage: MTLTextureUsage([.renderTarget, .shaderRead]).rawValue))
             : nil
         let forwardTarget = sceneColorResource ?? drawableResource
@@ -2027,6 +2053,38 @@ public final class MetalRenderer: @MainActor Renderer {
             }
         }
 
+        // Reduced-resolution SSAO: estimate occlusion at `ambientOcclusion.resolutionScale × native`
+        // against the resolved opaque depth. The post composite reads this factor and upsamples it,
+        // so it must be ordered before the post pass (the read edge below enforces that).
+        if usesReducedAO,
+           let ambientOcclusionResource,
+           let aoFullDepth = postForwardDepth {
+            graph.addPass("ambientOcclusion", reads: [forwardDepthResource], writes: [ambientOcclusionResource]) { [self] in
+                guard pipelineFailure == nil else { return }
+                guard let ambientOcclusionPass, let graphAmbientOcclusion else {
+                    pipelineFailure = .failedRenderEncoding
+                    return
+                }
+                let projection = rasterFrameSnapshot.camera.projectionMatrix
+                let aoUniforms = GPURasterPostUniforms(
+                    tintAndSaturation: SIMD4<Float>(1, 1, 1, 1),
+                    gradeParams: SIMD4<Float>(0, 1, 0, 0),
+                    aoParams: ambientOcclusionSettings.gpuParams,
+                    bloomParams: .zero,
+                    bloomOptions: .zero,
+                    aoWorldParams: ambientOcclusionSettings.gpuWorldParams(projectionMatrix: projection),
+                    aoDepthParams: ambientOcclusionSettings.gpuDepthParams(projectionMatrix: projection)
+                )
+                ambientOcclusionPass.encode(
+                    sceneDepth: aoFullDepth,
+                    target: graphAmbientOcclusion,
+                    postUniforms: aoUniforms,
+                    commandBuffer: cmd
+                )
+                frameStats.usedReducedResolutionAmbientOcclusion = true
+            }
+        }
+
         if let sceneColorResource {
             let rasterPostDepthTexture = postForwardDepth?.usage.contains(.shaderRead) == true
                 ? postForwardDepth
@@ -2055,7 +2113,7 @@ public final class MetalRenderer: @MainActor Renderer {
             }
 
             let postReads = [sceneColorResource]
-                + [oitAccumulationResource, oitRevealageResource].compactMap { $0 }
+                + [oitAccumulationResource, oitRevealageResource, ambientOcclusionResource].compactMap { $0 }
             // At full scale the post pass writes the drawable directly (and marks the world colour done).
             // Under render scale it writes the reduced-size drawable-format target instead, and a
             // following upscale pass magnifies it to the full-resolution drawable.
@@ -2084,7 +2142,11 @@ public final class MetalRenderer: @MainActor Renderer {
                     aoWorldParams: rasterFrameSnapshot.settings.ambientOcclusion.gpuWorldParams(
                         projectionMatrix: rasterFrameSnapshot.camera.projectionMatrix),
                     aoDepthParams: rasterFrameSnapshot.settings.ambientOcclusion.gpuDepthParams(
-                        projectionMatrix: rasterFrameSnapshot.camera.projectionMatrix)
+                        projectionMatrix: rasterFrameSnapshot.camera.projectionMatrix),
+                    // Reduced AO active this frame → composite upsamples the reduced factor; otherwise
+                    // mode 0 keeps the inline full-resolution estimate.
+                    aoUpsampleParams: rasterFrameSnapshot.settings.ambientOcclusion.gpuUpsampleParams(
+                        reducedActive: usesReducedAO)
                 )
                 let bloomTexture = rasterFrameSnapshot.settings.bloom.usesMipChain
                     ? rasterPostProcessPass.encodeBloomMipChain(
@@ -2100,6 +2162,7 @@ public final class MetalRenderer: @MainActor Renderer {
                     weightedOITTargets: usesWeightedOIT ? graphOITTargets : nil,
                     depthTexture: rasterPostDepthTexture,
                     bloomTexture: bloomTexture,
+                    ambientOcclusionTexture: usesReducedAO ? graphAmbientOcclusion : nil,
                     postUniforms: postUniforms,
                     commandBuffer: cmd
                 ) {
@@ -2257,6 +2320,7 @@ public final class MetalRenderer: @MainActor Renderer {
             graphReducedDepth = resolve(reducedDepthResource)
             graphVolumetricScatter = resolve(volumetricScatterResource)
             graphVolumetricDepth = resolve(volumetricDepthResource)
+            graphAmbientOcclusion = resolve(ambientOcclusionResource)
             if let accumulation = resolve(oitAccumulationResource),
                let revealage = resolve(oitRevealageResource) {
                 graphOITTargets = MetalRasterPostProcessPass.WeightedOITTargets(

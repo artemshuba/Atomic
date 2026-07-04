@@ -15,6 +15,7 @@ struct RasterPostUniforms {
     float4 bloomOptions;      // x = soft knee, yzw = reserved
     float4 aoWorldParams;     // x = radius mode (0 pixels / 1 world), y = world radius (m), z = proj P11, w = reserved
     float4 aoDepthParams;     // x/y = depth→view-distance terms A/B (viewDist = B / (depth + A)), zw = reserved
+    float4 aoUpsampleParams;  // x = AO source mode (0 inline / 1 reduced bilinear / 2 reduced depth-aware), y = depth sigma (m), zw = reserved
 };
 
 vertex RasterPostOut v_raster_post_fullscreen(uint vertexID [[vertex_id]]) {
@@ -201,6 +202,63 @@ static float raster_ssao_factor(float2 uv,
     return saturate(1.0 - averageOcclusion * clamp(post.aoParams.y, 0.0, 2.0));
 }
 
+// Reduced-resolution SSAO pass: evaluates `raster_ssao_factor` (the same estimator the inline post
+// path uses) at `RendererAmbientOcclusionSettings.resolutionScale × native`, sampling the
+// full-resolution resolved depth. The result is a single-channel occlusion factor (1 = unoccluded)
+// reconstructed to full resolution by `raster_ssao_upsample` in the composite. AO is low-frequency,
+// so a quarter of the fragment invocations is nearly lossless while the paired-sample world
+// estimator — otherwise resolution-bound at Retina sizes — costs about a quarter as much.
+fragment float4 f_raster_ao_reduced(RasterPostOut in [[stage_in]],
+                                    depth2d<float> sceneDepth [[texture(0)]],
+                                    constant RasterPostUniforms& post [[buffer(0)]]) {
+    return float4(raster_ssao_factor(in.uv, sceneDepth, post), 0.0, 0.0, 1.0);
+}
+
+// Reconstructs the full-resolution AO factor from the reduced-resolution pass (aoUpsampleParams.x:
+// 1 = bilinear, 2 = depth-aware bilateral). The bilateral weights the four nearest reduced texels by
+// how well their representative depth — the full-resolution depth at the reduced texel center, the
+// same depth the reduced pass estimated against — matches this pixel's depth, in view metres when
+// the projection depth terms are present, so contact darkening stays crisp against silhouette edges
+// instead of haloing across depth discontinuities.
+static float raster_ssao_upsample(float2 uv,
+                                  texture2d<float> aoTexture,
+                                  depth2d<float> sceneDepth,
+                                  constant RasterPostUniforms& post) {
+    constexpr sampler linearSampler(coord::normalized, address::clamp_to_edge, filter::linear);
+    if (post.aoUpsampleParams.x < 1.5) {
+        return aoTexture.sample(linearSampler, uv).r;
+    }
+
+    constexpr sampler pointSampler(coord::normalized, address::clamp_to_edge, filter::nearest);
+    float2 dims = float2(aoTexture.get_width(), aoTexture.get_height());
+    float2 texel = 1.0 / dims;
+    float depthA = post.aoDepthParams.x;
+    float depthB = post.aoDepthParams.y;
+    bool linear = depthB != 0.0;
+    float centerDepth = sceneDepth.sample(pointSampler, uv);
+    float centerMetric = linear ? depthB / (centerDepth + depthA) : centerDepth;
+    float sigma = max(post.aoUpsampleParams.y, 1e-4);
+
+    // Gather the 2x2 reduced-texel neighbourhood straddling the sample point.
+    float2 baseTexel = floor(uv * dims - 0.5);
+    float aoAccum = 0.0;
+    float weightSum = 0.0;
+    for (int oy = 0; oy <= 1; ++oy) {
+        for (int ox = 0; ox <= 1; ++ox) {
+            float2 tapUV = (baseTexel + float2(float(ox), float(oy)) + 0.5) * texel;
+            float tapDepth = sceneDepth.sample(pointSampler, tapUV);
+            float tapMetric = linear ? depthB / (tapDepth + depthA) : tapDepth;
+            float weight = exp(-abs(tapMetric - centerMetric) / sigma);
+            aoAccum += aoTexture.sample(pointSampler, tapUV).r * weight;
+            weightSum += weight;
+        }
+    }
+    if (weightSum < 1e-4) {
+        return aoTexture.sample(linearSampler, uv).r;
+    }
+    return aoAccum / weightSum;
+}
+
 // Final-image color grade applied after the bloom composite and tone mapping. Order: tint multiply,
 // contrast about mid-gray (0.5), saturation, then lift; result clamped to [0,1]. Identity params
 // (tint 1, contrast 1, saturation 1, lift 0) leave the input unchanged.
@@ -220,12 +278,17 @@ fragment float4 f_raster_bloom_composite(RasterPostOut in [[stage_in]],
                                          texture2d<float> oitRevealage [[texture(2)]],
                                          depth2d<float> sceneDepth [[texture(3)]],
                                          texture2d<float> bloomTexture [[texture(4)]],
+                                         texture2d<float> aoTexture [[texture(5)]],
                                          constant RasterPostUniforms& post [[buffer(0)]]) {
     constexpr sampler colorSampler(coord::normalized, address::clamp_to_edge, filter::linear);
     float2 texelSize = 1.0 / float2(sceneColor.get_width(), sceneColor.get_height());
     float3 centerColor = max(sceneColor.sample(colorSampler, in.uv).rgb, float3(0.0));
     centerColor = max(composite_weighted_oit(centerColor, in.uv, oitAccumulation, oitRevealage), float3(0.0));
-    float ao = raster_ssao_factor(in.uv, sceneDepth, post);
+    // aoUpsampleParams.x > 0 selects the reduced-resolution AO pass (bilinear/bilateral upsample);
+    // otherwise the estimator runs inline here at full resolution (the historical path).
+    float ao = post.aoUpsampleParams.x > 0.5
+        ? raster_ssao_upsample(in.uv, aoTexture, sceneDepth, post)
+        : raster_ssao_factor(in.uv, sceneDepth, post);
 
     float3 bloom;
     if (post.bloomOptions.y > 0.5) {
