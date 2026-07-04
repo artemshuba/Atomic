@@ -101,6 +101,10 @@ final class MetalSpotShadowPass: @unchecked Sendable {
         for light in lights where light.slice >= 0 && light.slice < maxLights {
             let viewProjection = viewProjection(for: light)
             viewProjections[light.slice] = viewProjection
+            // The spot pass has no static-shadow cache (unlike the point pass), so every active slice
+            // re-renders every frame; the counter surfaces that cost instead of hiding it. If a spot
+            // static-shadow cache is added later, guard this the same way the point pass does.
+            stats.spotShadowRerenderCount += 1
 
             let descriptor = MTLRenderPassDescriptor()
             descriptor.depthAttachment.texture = depthArray
@@ -158,6 +162,10 @@ final class MetalSpotShadowPass: @unchecked Sendable {
         for light in lights where light.slice >= 0 && light.slice < maxLights {
             let viewProjection = viewProjection(for: light)
             viewProjections[light.slice] = viewProjection
+            // The spot pass has no static-shadow cache (unlike the point pass), so every active slice
+            // re-renders every frame; the counter surfaces that cost instead of hiding it. If a spot
+            // static-shadow cache is added later, guard this the same way the point pass does.
+            stats.spotShadowRerenderCount += 1
 
             let descriptor = MTLRenderPassDescriptor()
             descriptor.depthAttachment.texture = depthArray

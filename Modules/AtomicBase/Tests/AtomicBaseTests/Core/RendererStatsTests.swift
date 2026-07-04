@@ -389,6 +389,13 @@ final class RendererStatsTests: XCTestCase {
         XCTAssertEqual(stats.pathTracerAccelerationPrimitiveCount, 0)
         XCTAssertEqual(stats.pathTracerAccelerationInstanceCount, 0)
         XCTAssertEqual(stats.totalResourceMemoryByteCount, 0)
+
+        // Cache-effectiveness counters default to zero — a stats snapshot with no rendered
+        // frame reports no recomputes. A settled static frame must hold these at zero after warm-up.
+        XCTAssertEqual(stats.featureEdgeExtractionCount, 0)
+        XCTAssertEqual(stats.iblPrepareCount, 0)
+        XCTAssertEqual(stats.pointShadowRerenderCount, 0)
+        XCTAssertEqual(stats.spotShadowRerenderCount, 0)
     }
 
     @MainActor

@@ -109,6 +109,10 @@ final class MetalPointShadowPass: @unchecked Sendable {
             if cacheStaticShadows, light.id != nil, sliceContent[light.slice] == content {
                 continue
             }
+            // Cache miss (or caching off): this slice's 6 faces are re-rasterized this frame. On a
+            // static scene with `cacheStaticShadows` on, an unchanged light must not reach here — a
+            // non-zero `pointShadowRerenderCount` on a settled frame is a silent per-frame recompute.
+            stats.pointShadowRerenderCount += 1
             sliceContent[light.slice] = content
             let faceViewProjections = faceViewProjections(lightPosition: light.position, range: light.range)
             for face in 0..<6 {
@@ -184,6 +188,10 @@ final class MetalPointShadowPass: @unchecked Sendable {
             if cacheStaticShadows, light.id != nil, sliceContent[light.slice] == content {
                 continue
             }
+            // Cache miss (or caching off): this slice's 6 faces are re-rasterized this frame. On a
+            // static scene with `cacheStaticShadows` on, an unchanged light must not reach here — a
+            // non-zero `pointShadowRerenderCount` on a settled frame is a silent per-frame recompute.
+            stats.pointShadowRerenderCount += 1
             sliceContent[light.slice] = content
             let faceViewProjections = faceViewProjections(lightPosition: light.position, range: light.range)
             for face in 0..<6 {
