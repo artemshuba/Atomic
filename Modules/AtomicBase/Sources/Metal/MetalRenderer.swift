@@ -243,10 +243,16 @@ public final class MetalRenderer: @MainActor Renderer {
     }
 
     /// Whether the renderer needs another frame even if the scene is otherwise unchanged.
+    ///
+    /// This must reflect *genuine pending work* (progressive/RT convergence, denoise/upscale), not the
+    /// mere existence of an in-flight async worker frame. `renderWorker.hasAsyncFrameInFlight` describes
+    /// the frame that *just ran* — and the async completion evaluates this flag while that frame is still
+    /// marked in flight (its `didFinishOnMain` clears the flag only after the completion returns). Reading
+    /// it here made every completion re-arm `RenderLoop`'s continuous-render window, so an on-demand
+    /// realtime viewport rendered forever at rest with `usesAsyncRenderWorker` on. The worker's
+    /// one-frame-in-flight coalescing is enforced separately by `renderFrame`'s in-flight guard, so it
+    /// does not need this signal to drain.
     public var wantsContinuousRendering: Bool {
-        if renderWorker.hasAsyncFrameInFlight {
-            return true
-        }
         guard renderMode == .pathTracer else { return false }
         // Keep driving frames while the progressive preview is still within its sampling budget (covers
         // denoise/upscale passes too). `.fixedSamples`/`.convergeTo` stop at a sample count; `.timeBudget`
@@ -3287,5 +3293,54 @@ public final class MetalRenderer: @MainActor Renderer {
             shadowCasterMeshCount: snapshot.shadowItems.count
         )
     }
+
+    #if DEBUG
+    /// Test seam: drives one no-op frame through the async render worker and reports whether
+    /// ``wantsContinuousRendering`` is true at the exact moment the worker completion runs on the main
+    /// thread — the same instant `RenderLoop.tick`'s completion evaluates it, while the worker still
+    /// marks the frame in flight. Used by the on-demand idle-settle regression test to reproduce the
+    /// self-perpetuating continuous-render loop without a live `MTKView` drawable.
+    ///
+    /// - Parameter snapshot: a frame snapshot to hand off (content is unused; the worker body is a
+    ///   no-op, so any valid snapshot works).
+    /// - Returns: `wantsContinuousRendering` sampled inside the in-flight completion, or `nil` if the
+    ///   worker rejected the submission (already busy).
+    func debugWantsContinuousRenderingWhileAsyncFrameInFlight(snapshot: RenderFrameSnapshot) -> Bool? {
+        let plan = renderWorker.makeFramePlan(
+            for: renderWorker.beginFrame(MetalRenderWorker.FrameInput(
+                snapshot: snapshot,
+                frameSlot: 0,
+                buildsHiZPyramid: false,
+                usesHiZVisibilityCulling: false
+            )),
+            capabilities: MetalRenderWorker.FrameCapabilities(
+                postProcessReady: false,
+                hasRasterTransparentMainItems: false,
+                hasWeightedOITPipeline: false,
+                usesMSAA: false
+            )
+        )
+        let finished = DispatchSemaphore(value: 0)
+        let sampleLock = NSLock()
+        var sampled: Bool?
+        let didSubmit = renderWorker.submitFrameIfIdle(for: plan) {
+            // Worker body: no encoding needed for the idle-signal check.
+        } completion: {
+            let value = self.wantsContinuousRendering
+            sampleLock.lock()
+            sampled = value
+            sampleLock.unlock()
+            finished.signal()
+        }
+        guard didSubmit else { return nil }
+        // The completion hops to the main queue; pump it so the semaphore is satisfied without deadlock.
+        while finished.wait(timeout: .now()) == .timedOut {
+            RunLoop.main.run(mode: .default, before: Date(timeIntervalSinceNow: 0.005))
+        }
+        sampleLock.lock()
+        defer { sampleLock.unlock() }
+        return sampled
+    }
+    #endif
 
 }
