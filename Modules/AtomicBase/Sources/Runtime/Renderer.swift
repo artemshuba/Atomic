@@ -1306,6 +1306,16 @@ public struct RenderConfiguration {
     /// Longest-side cap for the interactive path-tracer preview. Hosts can raise it
     /// for sharper inspection without changing the final render contract.
     public var pathTracerMaximumDimension: Int
+    /// Requested MSAA sample count for the **realtime raster** viewport (the offscreen still path is
+    /// always single-sample + supersampled and ignores this). The renderer clamps this to the nearest
+    /// device-supported value in `{1, 2, 4}` at creation. Default `4` matches the historical hardcoded
+    /// behavior where supported. See ``Renderer/rasterSampleCount``.
+    public var rasterSampleCount: Int
+    /// Requested realtime-raster render scale in `0.5...1`: the opaque/forward and raster post passes
+    /// render into a `scale × native` target and upscale to the drawable (editor chrome stays full
+    /// resolution). `1` (default) is byte-identical to native rendering. The offscreen still path
+    /// always renders full-resolution and ignores this. See ``Renderer/rasterResolutionScale``.
+    public var rasterResolutionScale: Float
     /// Initial path-tracer quality settings.
     public var pathTracerSettings: RendererPathTracerSettings
     /// Initial debug view mode.
@@ -1345,6 +1355,8 @@ public struct RenderConfiguration {
         renderMode: RendererMode = .realtime,
         pathTracerBackend: RayTracingBackend = .automatic,
         pathTracerMaximumDimension: Int = 720,
+        rasterSampleCount: Int = 4,
+        rasterResolutionScale: Float = 1,
         pathTracerSettings: RendererPathTracerSettings = RendererPathTracerSettings(),
         debugViewMode: RendererDebugViewMode = .shaded,
         qualityPreset: RendererQualityPreset? = nil,
@@ -1366,6 +1378,8 @@ public struct RenderConfiguration {
         self.renderMode = renderMode
         self.pathTracerBackend = pathTracerBackend
         self.pathTracerMaximumDimension = max(32, pathTracerMaximumDimension)
+        self.rasterSampleCount = rasterSampleCount
+        self.rasterResolutionScale = max(0.5, min(1, rasterResolutionScale))
         self.pathTracerSettings = qualityPreset?.settings.pathTracerSettings
             ?? pathTracerSettings.sanitized()
         self.debugViewMode = debugViewMode
@@ -1615,6 +1629,17 @@ public struct RendererStats: Equatable, Sendable {
     public var lightCount: Int
     /// Number of particle/billboard instances drawn this frame.
     public var particleInstanceCount: Int = 0
+    /// MSAA sample count the realtime raster path actually used this frame (`Renderer.rasterSampleCount`
+    /// after device clamping; `1` when MSAA is disabled or the frame was not a live raster frame).
+    /// Diagnostics only.
+    public var rasterSampleCount: Int = 1
+    /// Width in pixels the realtime raster scene+post passes rendered at this frame. Equals the drawable
+    /// width at ``rasterResolutionScale`` `1`; smaller when the render scale reduced the raster target
+    /// before the full-resolution upscale to the drawable. `0` when no live raster frame ran. Diagnostics only.
+    public var rasterRenderWidth: Int = 0
+    /// Height in pixels the realtime raster scene+post passes rendered at this frame. See
+    /// ``rasterRenderWidth``. Diagnostics only.
+    public var rasterRenderHeight: Int = 0
 
     // MARK: Cache-effectiveness counters
     //
@@ -1874,6 +1899,18 @@ public protocol Renderer: AnyObject {
     var pathTracerBackend: RayTracingBackend { get set }
     /// Longest-side cap for interactive path-tracer output.
     var pathTracerMaximumDimension: Int { get set }
+    /// MSAA sample count for the **realtime raster** viewport. Runtime-settable: assigning it clamps to
+    /// the nearest device-supported value in `{1, 2, 4}` and reconfigures the MSAA pipelines/targets
+    /// live (a resize-style reconfigure). The offscreen still (`renderImage`) path is unaffected — it is
+    /// always single-sample + supersampled. `4` (the default where supported) matches historical output.
+    /// A default (fixed `1`, no-op) is provided, so only backends with MSAA need to override.
+    var rasterSampleCount: Int { get set }
+    /// Realtime-raster render scale in `0.5...1`. When `< 1` the opaque/forward and raster post passes
+    /// render at `scale × native` and upscale to the drawable; editor chrome (grid/gizmo/selection/
+    /// overlays/handles) still draws at full drawable resolution on top. `1` (default) is byte-identical
+    /// to native rendering. The offscreen still path always renders full-resolution and ignores this.
+    /// A default (fixed `1`, no-op) is provided, so only backends with a render-scale path need to override.
+    var rasterResolutionScale: Float { get set }
     /// Quality settings for path-tracer output.
     var pathTracerSettings: RendererPathTracerSettings { get set }
     /// Current debug visualization mode.
@@ -2188,6 +2225,20 @@ public extension Renderer {
     /// Default path-tracer size cap for simple/stub renderers.
     var pathTracerMaximumDimension: Int {
         get { 720 }
+        set {}
+    }
+
+    /// Default: single-sample raster (no MSAA). Backends with an MSAA path override this with a stored
+    /// property that clamps to the device-supported set and reconfigures pipelines/targets.
+    var rasterSampleCount: Int {
+        get { 1 }
+        set {}
+    }
+
+    /// Default: full-resolution raster (no render scale). Backends with a render-scale path override
+    /// this with a stored property clamped to `0.5...1`.
+    var rasterResolutionScale: Float {
+        get { 1 }
         set {}
     }
 

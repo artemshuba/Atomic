@@ -45,6 +45,29 @@ public final class MetalRenderer: @MainActor Renderer {
             pathTracerCoordinator.setMaximumDimension(sanitizedDimension)
         }
     }
+    /// MSAA sample count for the realtime raster viewport. Runtime-settable: assigning it clamps to the
+    /// nearest device-supported value in `{1, 2, 4}` and reconfigures the MSAA pipelines/targets live (a
+    /// resize-style reconfigure — the forward pass's multisample pipelines are rebuilt and the resolved
+    /// depth target re-allocated). `4` (the default where supported) is byte-identical to the historical
+    /// hardcoded output. The offscreen still (`renderImage`) path is unaffected — it always renders
+    /// single-sample + supersampled.
+    ///
+    /// - Note: The getter returns the *active* (clamped) value, which may differ from a just-assigned
+    ///   unsupported value. Applied on the next live frame; assigning the current value is a no-op.
+    public var rasterSampleCount: Int {
+        get { sampleCount }
+        set { setRasterSampleCount(newValue) }
+    }
+    /// Realtime-raster render scale in `0.5...1`, clamped on assignment. When `< 1`, the opaque/forward
+    /// and raster post passes (depth/SSAO/fog/tonemap) render into a `scale × native` HDR target that is
+    /// then upscaled to the full-resolution drawable; editor chrome (grid/gizmo/selection/overlays/
+    /// handles) still draws at full drawable resolution on top, so it stays crisp. `1` (default) is
+    /// byte-identical to native rendering. The offscreen still (`renderImage`) path always renders
+    /// full-resolution and ignores this. Takes effect on the next live frame; no pipeline rebuild.
+    public var rasterResolutionScale: Float {
+        get { rasterResolutionScaleStorage }
+        set { rasterResolutionScaleStorage = max(0.5, min(1, newValue)) }
+    }
     /// Active debug visualization mode.
     public var debugViewMode: RendererDebugViewMode
     /// Optional quality preset applied to path-tracer and shadow settings when assigned.
@@ -257,7 +280,15 @@ public final class MetalRenderer: @MainActor Renderer {
     private let configuration: RenderConfiguration
     /// MSAA sample count for the live viewport (1 = disabled). The offscreen still render
     /// stays single-sample and relies on supersampling instead.
-    private let sampleCount: Int
+    ///
+    /// Backs the public ``rasterSampleCount``. Runtime-settable: assigning ``rasterSampleCount``
+    /// clamps to the nearest device-supported value in `{1, 2, 4}` and rebuilds the MSAA
+    /// pipelines/targets. Read only on the main actor (the live frame path).
+    private var sampleCount: Int
+    /// Backs the public ``rasterResolutionScale`` (clamped to `0.5...1`). `1` renders the raster
+    /// scene+post at native resolution (byte-identical to the historical path); `< 1` renders them at
+    /// `scale × native` and upscales the result to the full-resolution drawable.
+    private var rasterResolutionScaleStorage: Float
 
     private var downsamplePipeline: MTLRenderPipelineState?
     private var reducedResolutionCompositePass: MetalReducedResolutionCompositePass?
@@ -270,6 +301,21 @@ public final class MetalRenderer: @MainActor Renderer {
     /// Single-sample depth resolved from the MSAA forward pass, so the post-resolve passes
     /// (selection mask/outline, wire, overlays) keep their single-sample pipelines and depth.
     private var resolvedDepthTexture: MTLTexture?
+    /// Renderer-owned MSAA colour attachment used by the forward pass when the realtime render scale is
+    /// `< 1` (`rasterResolutionScale`). At full scale the view's own drawable-tied MSAA colour attachment
+    /// is used, so this stays `nil`. Reused across frames; re-allocated when the reduced size changes.
+    private var scaledForwardColorTexture: MTLTexture?
+    /// Renderer-owned reduced-size MSAA depth attachment for the render-scale path (paired with
+    /// ``scaledForwardColorTexture``). `nil` at full scale.
+    private var scaledForwardDepthTexture: MTLTexture?
+    /// Reduced-size single-sample depth the render-scale MSAA forward pass resolves into (the analog of
+    /// ``resolvedDepthTexture`` at the reduced size). `nil` at full scale or single-sample.
+    private var scaledResolvedDepthTexture: MTLTexture?
+    /// Full-drawable-size single-sample depth used only by the render-scale path so editor chrome
+    /// (foreground layer, selection outline/wire, overlays) depth-tests at full resolution over the
+    /// upscaled scene. Filled by a full-size depth-only pre-pass; `nil` at full scale (chrome then uses
+    /// the native forward depth directly). Mirrors the path-tracer preview's chrome-depth prelude.
+    private var scaledChromeDepthTexture: MTLTexture?
     /// Single-sample depth used only by the foreground layer after the world image is composed.
     private var foregroundDepthTexture: MTLTexture?
     /// Shader-readable forward depth target used as the conservative Hi-Z source. Under MSAA this keeps
@@ -351,6 +397,21 @@ public final class MetalRenderer: @MainActor Renderer {
     private let renderWorker: MetalRenderWorker
     private let frameResourcePreparer: MetalFrameResourcePreparer
 
+    /// The realtime-raster MSAA sample counts the renderer will select among, in descending order.
+    /// A requested value clamps down to the nearest of these that the device supports.
+    private static let supportedRasterSampleCounts = [4, 2, 1]
+
+    /// Clamps a requested realtime-raster MSAA sample count to the nearest device-supported value in
+    /// `{1, 2, 4}` (falling back downward: an unsupported/out-of-range request picks the largest
+    /// supported value `<=` the request, and never below `1`).
+    private static func supportedRasterSampleCount(_ requested: Int, device: MTLDevice) -> Int {
+        for candidate in supportedRasterSampleCounts
+        where candidate <= requested && device.supportsTextureSampleCount(candidate) {
+            return candidate
+        }
+        return 1
+    }
+
     /// Creates and configures a Metal renderer.
     public init(configuration: RenderConfiguration = RenderConfiguration()) throws {
         guard let device = MTLCreateSystemDefaultDevice(),
@@ -359,8 +420,11 @@ public final class MetalRenderer: @MainActor Renderer {
         self.device = device
         self.queue = commandQueue
         self.configuration = configuration
-        // 4x MSAA where supported (universal on Apple silicon); fall back to no MSAA.
-        self.sampleCount = device.supportsTextureSampleCount(4) ? 4 : 1
+        // Realtime raster MSAA: honor the requested `rasterSampleCount`, clamped to the nearest
+        // device-supported value in {1, 2, 4}. Default `4` (universal on Apple silicon) matches the
+        // historical hardcoded behavior where supported.
+        self.sampleCount = Self.supportedRasterSampleCount(configuration.rasterSampleCount, device: device)
+        self.rasterResolutionScaleStorage = max(0.5, min(1, configuration.rasterResolutionScale))
         let pathTracerMaximumDimension = max(32, configuration.pathTracerMaximumDimension)
         self.renderMode = configuration.renderMode
         self.pathTracerBackend = configuration.pathTracerBackend
@@ -571,12 +635,41 @@ public final class MetalRenderer: @MainActor Renderer {
         view.clearColor = configuration.clearColor
     }
 
+    /// Applies a runtime change to the realtime-raster MSAA sample count: clamps `requested` to the
+    /// nearest device-supported value in `{1, 2, 4}`, then (if it actually changed) does a resize-style
+    /// reconfigure — rebuilds the forward pass's sample-count-dependent pipelines, updates the attached
+    /// view's `sampleCount`, and re-allocates the resolved single-sample depth target. No-op when the
+    /// clamped value matches the active one or the core library is not configured yet (the pending value
+    /// is picked up by `attachTo`). Backs ``rasterSampleCount``.
+    private func setRasterSampleCount(_ requested: Int) {
+        let clamped = Self.supportedRasterSampleCount(requested, device: device)
+        guard clamped != sampleCount else { return }
+        sampleCount = clamped
+        // Rebuild the forward pass's MSAA-dependent pipelines against the new sample count. Requires the
+        // library + an attached view; if either is missing, `attachTo` applies the current sampleCount.
+        if let library, let view {
+            view.sampleCount = clamped
+            try? forwardPass.configureView(library: library, view: view, sampleCount: clamped)
+            // Resolved depth is only allocated under MSAA; re-allocate at the current drawable size so
+            // the post-resolve passes have a matching single-sample depth (or drop it at 1×).
+            resolvedDepthTexture = nil
+            updateResolvedDepthTexture(to: view.drawableSize)
+            hiZForwardDepthTexture = nil
+        }
+    }
+
     /// Notifies the renderer that the drawable size changed.
     public func updateDrawableSize(to size: CGSize) {
         selectionOutlinePass.updateDrawableSize(to: size)
         updateResolvedDepthTexture(to: size)
         updateForegroundDepthTexture(to: size)
         hiZForwardDepthTexture = nil
+        // The render-scale forward targets are sized from the drawable; drop them so they re-allocate at
+        // the new reduced size on the next scaled frame.
+        scaledForwardColorTexture = nil
+        scaledForwardDepthTexture = nil
+        scaledResolvedDepthTexture = nil
+        scaledChromeDepthTexture = nil
     }
 
     /// Allocates the single-sample depth target that the MSAA forward pass resolves into,
@@ -630,6 +723,82 @@ public final class MetalRenderer: @MainActor Renderer {
         foregroundDepthTexture = device.makeTexture(descriptor: descriptor)
         foregroundDepthTexture?.label = "Foreground Layer Depth"
         return foregroundDepthTexture
+    }
+
+    /// The renderer-owned forward-pass attachments the realtime render-scale path (`rasterResolutionScale
+    /// < 1`) renders into: a reduced-size colour attachment, its paired depth attachment, and (under
+    /// MSAA) the reduced single-sample resolved depth the post-resolve passes read.
+    private struct ScaledForwardTargets {
+        var color: MTLTexture
+        var depth: MTLTexture
+        /// The single-sample depth the post/chrome passes consume: the reduced resolved depth under MSAA,
+        /// else the reduced depth attachment itself.
+        var resolvedDepth: MTLTexture
+    }
+
+    /// Allocates (and caches) the reduced-size forward-pass attachments for the render-scale path at the
+    /// given `width`/`height` and `sampleCount`, matching the drawable colour format. Reuses the cached
+    /// textures when the size/sample count is unchanged; returns `nil` if allocation fails.
+    private func scaledForwardTargets(width: Int, height: Int, sampleCount: Int) -> ScaledForwardTargets? {
+        guard width > 0, height > 0 else { return nil }
+        let isMSAA = sampleCount > 1
+        let textureType: MTLTextureType = isMSAA ? .type2DMultisample : .type2D
+
+        if scaledForwardColorTexture?.width != width
+            || scaledForwardColorTexture?.height != height
+            || scaledForwardColorTexture?.sampleCount != sampleCount {
+            let colorDescriptor = MTLTextureDescriptor.texture2DDescriptor(
+                pixelFormat: configuration.colorPixelFormat, width: width, height: height, mipmapped: false)
+            colorDescriptor.textureType = textureType
+            colorDescriptor.sampleCount = sampleCount
+            colorDescriptor.storageMode = .private
+            colorDescriptor.usage = [.renderTarget]
+            scaledForwardColorTexture = device.makeTexture(descriptor: colorDescriptor)
+            scaledForwardColorTexture?.label = "Scaled Forward Color"
+
+            let depthDescriptor = MTLTextureDescriptor.texture2DDescriptor(
+                pixelFormat: .depth32Float, width: width, height: height, mipmapped: false)
+            depthDescriptor.textureType = textureType
+            depthDescriptor.sampleCount = sampleCount
+            depthDescriptor.storageMode = .private
+            // `.shaderRead` so the depth-aware volumetric/reduced composites and SSAO can sample it at the
+            // reduced size (single-sample only; MSAA depth resolves into `scaledResolvedDepthTexture`).
+            depthDescriptor.usage = isMSAA ? [.renderTarget] : [.renderTarget, .shaderRead]
+            scaledForwardDepthTexture = device.makeTexture(descriptor: depthDescriptor)
+            scaledForwardDepthTexture?.label = "Scaled Forward Depth"
+
+            if isMSAA {
+                let resolvedDescriptor = MTLTextureDescriptor.texture2DDescriptor(
+                    pixelFormat: .depth32Float, width: width, height: height, mipmapped: false)
+                resolvedDescriptor.storageMode = .private
+                resolvedDescriptor.usage = [.renderTarget, .shaderRead]
+                scaledResolvedDepthTexture = device.makeTexture(descriptor: resolvedDescriptor)
+                scaledResolvedDepthTexture?.label = "Scaled Forward Resolved Depth"
+            } else {
+                scaledResolvedDepthTexture = nil
+            }
+        }
+
+        guard let color = scaledForwardColorTexture, let depth = scaledForwardDepthTexture else { return nil }
+        let resolvedDepth = isMSAA ? scaledResolvedDepthTexture : depth
+        guard let resolvedDepth else { return nil }
+        return ScaledForwardTargets(color: color, depth: depth, resolvedDepth: resolvedDepth)
+    }
+
+    /// Allocates (and caches) the full-drawable-size single-sample depth target the render-scale path
+    /// uses for editor chrome + the foreground layer, so they depth-test at full resolution over the
+    /// upscaled scene. Single-sample (chrome/foreground draw single-sample). Returns `nil` on failure.
+    private func scaledChromeDepthTexture(width: Int, height: Int) -> MTLTexture? {
+        guard width > 0, height > 0 else { return nil }
+        if scaledChromeDepthTexture?.width != width || scaledChromeDepthTexture?.height != height {
+            let descriptor = MTLTextureDescriptor.texture2DDescriptor(
+                pixelFormat: .depth32Float, width: width, height: height, mipmapped: false)
+            descriptor.storageMode = .private
+            descriptor.usage = [.renderTarget]
+            scaledChromeDepthTexture = device.makeTexture(descriptor: descriptor)
+            scaledChromeDepthTexture?.label = "Scaled Chrome Depth"
+        }
+        return scaledChromeDepthTexture
     }
 
     /// Allocates a depth target that the forward pass can render into and the Hi-Z builder can read.
@@ -1214,7 +1383,64 @@ public final class MetalRenderer: @MainActor Renderer {
         // weighted-OIT accumulation/revealage) in the transient pool; nothing is allocated here.
         let usesRefractionSplit = framePlan.wantsRefractionSplit
         let usesWeightedOIT = framePlan.wantsWeightedOIT
+        let sceneColorActive = framePlan.sceneColorActive
 
+        // Realtime render scale (`rasterResolutionScale`): when `< 1`, the whole raster scene+post
+        // pipeline (forward + transparent/refraction/OIT + SSR + volumetrics + post) renders at
+        // `scale × native` into renderer-owned reduced targets, then a final upscale writes the
+        // full-resolution drawable; editor chrome (foreground + grid/gizmo/selection/overlays/handles)
+        // draws at full drawable resolution on top, so it stays crisp. Requires the HDR scene-color
+        // path (post ready) so the reduced scene color has somewhere to land before the upscale; at
+        // full scale (`1`) or without it, this is byte-identical to the native path. The reduced size
+        // is at least 1×1, and clamped so a rounded scale of 1 short-circuits to the native path.
+        let rasterScale = rasterResolutionScaleStorage
+        let drawableWidth = rasterFrameSnapshot.target.width
+        let drawableHeight = rasterFrameSnapshot.target.height
+        let scaledRenderWidth = max(1, Int((Float(drawableWidth) * rasterScale).rounded()))
+        let scaledRenderHeight = max(1, Int((Float(drawableHeight) * rasterScale).rounded()))
+        let scaledTargets: ScaledForwardTargets? = (
+            rasterScale < 1
+            && sceneColorActive
+            && reducedResolutionCompositePass != nil
+            && (scaledRenderWidth < drawableWidth || scaledRenderHeight < drawableHeight)
+        ) ? scaledForwardTargets(width: scaledRenderWidth, height: scaledRenderHeight, sampleCount: useMSAA ? sampleCount : 1)
+          : nil
+        let usesRasterRenderScale = scaledTargets != nil
+        if !usesRasterRenderScale {
+            // Release the reduced targets when the frame renders at native resolution.
+            scaledForwardColorTexture = nil
+            scaledForwardDepthTexture = nil
+            scaledResolvedDepthTexture = nil
+            scaledChromeDepthTexture = nil
+        }
+        // The scene+post passes render at this size; the drawable stays at native size and receives the
+        // upscaled result (render-scale) or is written directly (native path).
+        let renderWidth = usesRasterRenderScale ? scaledRenderWidth : drawableWidth
+        let renderHeight = usesRasterRenderScale ? scaledRenderHeight : drawableHeight
+        let renderViewportSize = usesRasterRenderScale
+            ? CGSize(width: renderWidth, height: renderHeight)
+            : drawableSize
+        // Diagnostics: the active MSAA sample count and the size the scene+post passes ran at (equals
+        // the drawable size at full scale, reduced under render scale before the upscale to the drawable).
+        frameStats.rasterSampleCount = useMSAA ? sampleCount : 1
+        frameStats.rasterRenderWidth = renderWidth
+        frameStats.rasterRenderHeight = renderHeight
+        // Under render scale, editor chrome (selection outline/wire, overlays) draws at full resolution
+        // over the upscaled scene, so it needs a full-drawable-size depth to test against — the reduced
+        // resolved depth would trip Metal's attachment-size validation. A full-size depth-only pre-pass
+        // (below) fills this; at full scale chrome uses the native forward depth directly.
+        let chromeDepthTexture: MTLTexture? = usesRasterRenderScale
+            ? scaledChromeDepthTexture(width: drawableWidth, height: drawableHeight)
+            : nil
+
+        // Under render scale the forward pass renders into the renderer-owned reduced colour/depth
+        // attachments instead of the view's drawable-tied MSAA attachments; the reduced resolved depth
+        // feeds the post-resolve passes. At full scale the view's attachments are used unchanged.
+        if let scaledTargets {
+            rpd.colorAttachments[0].texture = scaledTargets.color
+            rpd.colorAttachments[0].resolveTexture = nil
+            rpd.depthAttachment.texture = scaledTargets.depth
+        }
         rpd.colorAttachments[0].clearColor = clearColor(for: submission.environment.background)
 
         // MTKView gives an MSAA colour + depth attachment (auto-resolving colour to the
@@ -1225,6 +1451,9 @@ public final class MetalRenderer: @MainActor Renderer {
         let runsHiZPyramid = framePlan.runsHiZPyramid
         let runsHiZVisibility = framePlan.runsHiZVisibility
         let needsHiZDepthSource = framePlan.needsHiZDepthSource
+        // The single-sample depth the MSAA forward pass resolves into: the reduced resolved depth under
+        // render scale, else the renderer's native `resolvedDepthTexture`.
+        let forwardResolvedDepth = usesRasterRenderScale ? scaledTargets?.resolvedDepth : resolvedDepthTexture
         let hiZDepthSource: MTLTexture?
         if needsHiZDepthSource {
             let hiZForwardDepth = updateHiZForwardDepthTexture(
@@ -1241,12 +1470,12 @@ public final class MetalRenderer: @MainActor Renderer {
         }
         if useMSAA {
             rpd.depthAttachment.storeAction = .storeAndMultisampleResolve
-            rpd.depthAttachment.resolveTexture = resolvedDepthTexture
+            rpd.depthAttachment.resolveTexture = forwardResolvedDepth
             rpd.depthAttachment.depthResolveFilter = .sample0
         } else {
             rpd.depthAttachment.storeAction = .store
         }
-        let postForwardDepth = useMSAA ? resolvedDepthTexture : rpd.depthAttachment.texture
+        let postForwardDepth = useMSAA ? forwardResolvedDepth : rpd.depthAttachment.texture
         guard let forwardPipeline = forwardPass.pipelineForRenderPass(useMSAA: useMSAA) else {
             frameStats.frameStatus = .skippedRendererNotReady
             cmd.commit()
@@ -1270,8 +1499,8 @@ public final class MetalRenderer: @MainActor Renderer {
         // and the textures are bound before the pass closures run. In graph mode prep does not
         // allocate the raster post pass's own copies, so there is no double-allocation.
         var pipelineFailure: RendererFrameStatus?
-        let sceneColorActive = framePlan.sceneColorActive
         var graphSceneColor: MTLTexture?
+        var graphScaledPostOutput: MTLTexture?
         var graphRefraction: MTLTexture?
         var graphReducedColor: MTLTexture?
         var graphReducedDepth: MTLTexture?
@@ -1286,8 +1515,11 @@ public final class MetalRenderer: @MainActor Renderer {
 
         let graph = RenderGraph()
         let drawableResource = graph.importResource("drawable")
-        let graphWidth = rasterFrameSnapshot.target.width
-        let graphHeight = rasterFrameSnapshot.target.height
+        // The scene+post colour pipeline runs at the render (reduced) size; every graph transient
+        // (scene colour, refraction, OIT, SSR, volumetrics, reduced-res shells) derives from these, so
+        // sizing them here scales the whole raster pipeline. Equals the drawable size at full scale.
+        let graphWidth = renderWidth
+        let graphHeight = renderHeight
         let drawsForegroundLayer = Self.hasForegroundLayerItems(in: rasterFrameSnapshot)
         let foregroundForwardPass = forwardPass
         let foregroundPipeline = drawsForegroundLayer ? foregroundForwardPass.singleSamplePipeline : nil
@@ -1310,6 +1542,12 @@ public final class MetalRenderer: @MainActor Renderer {
         // accumulation/revealage targets are written by the transparent pass and read by post.
         let sceneColorResource: RenderGraph.ResourceHandle? = sceneColorActive
             ? graph.declareTransient("sceneColor", descriptor: transientDescriptor(configuration.colorPixelFormat, [.renderTarget, .shaderRead]))
+            : nil
+        // Render scale: the post pass writes into this reduced-size drawable-format target (instead of
+        // straight to the drawable), which a final upscale pass magnifies to the full-resolution drawable.
+        // Declared at the reduced graph size; `nil` at full scale (post writes the drawable directly).
+        let scaledPostOutputResource: RenderGraph.ResourceHandle? = usesRasterRenderScale
+            ? graph.declareTransient("rasterScaledColor", descriptor: transientDescriptor(configuration.colorPixelFormat, [.renderTarget, .shaderRead]))
             : nil
         let refractionResource: RenderGraph.ResourceHandle? = usesRefractionSplit
             ? graph.declareTransient("refractionSource", descriptor: transientDescriptor(configuration.colorPixelFormat, [.shaderRead]))
@@ -1424,7 +1662,7 @@ public final class MetalRenderer: @MainActor Renderer {
                 graphLightTiles = forwardPass.computeForwardLightTilesGPU(
                     snapshot: rasterFrameSnapshot,
                     viewProjection: vp,
-                    viewportSize: drawableSize,
+                    viewportSize: renderViewportSize,
                     frameSlot: frameSlot,
                     commandBuffer: cmd
                 )
@@ -1474,7 +1712,7 @@ public final class MetalRenderer: @MainActor Renderer {
                 frameUniforms: &forwardFrameU,
                 pipeline: forwardPipeline,
                 transparentPipeline: forwardPass.transparentPipelineForRenderPass(useMSAA: useMSAA),
-                viewportSize: drawableSize,
+                viewportSize: renderViewportSize,
                 drawsViewportGrid: true,
                 environment: forwardEnvironment,
                 shadows: forwardShadows,
@@ -1656,7 +1894,7 @@ public final class MetalRenderer: @MainActor Renderer {
                     frameUniforms: &transparentFrameU,
                     pipeline: usesWeightedOIT ? transparentPipeline : singleSamplePipeline,
                     transparentPipeline: transparentPipeline,
-                    viewportSize: drawableSize,
+                    viewportSize: renderViewportSize,
                     drawsViewportGrid: false,
                     separateReducedResolution: usesReducedResolution,
                     environment: forwardEnvironment,
@@ -1791,9 +2029,22 @@ public final class MetalRenderer: @MainActor Renderer {
 
             let postReads = [sceneColorResource]
                 + [oitAccumulationResource, oitRevealageResource].compactMap { $0 }
-            graph.addPass("post", reads: postReads, writes: [drawableResource, worldColorCompleteResource]) { [self] in
+            // At full scale the post pass writes the drawable directly (and marks the world colour done).
+            // Under render scale it writes the reduced-size drawable-format target instead, and a
+            // following upscale pass magnifies it to the full-resolution drawable.
+            let postWrites: [RenderGraph.ResourceHandle] = usesRasterRenderScale
+                ? [scaledPostOutputResource!]
+                : [drawableResource, worldColorCompleteResource]
+            graph.addPass("post", reads: postReads, writes: postWrites) { [self] in
                 guard pipelineFailure == nil else { return }
                 guard let graphSceneColor else {
+                    pipelineFailure = .failedRenderEncoding
+                    return
+                }
+                // The post pass writes at the render (reduced) size into the scaled target, or full size
+                // into the drawable; the upscale to the drawable is a separate pass under render scale.
+                let postTarget = usesRasterRenderScale ? graphScaledPostOutput : drawable.texture
+                guard let postTarget else {
                     pipelineFailure = .failedRenderEncoding
                     return
                 }
@@ -1812,13 +2063,13 @@ public final class MetalRenderer: @MainActor Renderer {
                     ? rasterPostProcessPass.encodeBloomMipChain(
                         sceneColorTexture: graphSceneColor,
                         weightedOITTargets: usesWeightedOIT ? graphOITTargets : nil,
-                        drawableSize: CGSize(width: drawable.texture.width, height: drawable.texture.height),
+                        drawableSize: CGSize(width: postTarget.width, height: postTarget.height),
                         postUniforms: postUniforms,
                         commandBuffer: cmd)
                     : nil
                 if !rasterPostProcessPass.render(
                     sceneColorTexture: graphSceneColor,
-                    drawableTexture: drawable.texture,
+                    drawableTexture: postTarget,
                     weightedOITTargets: usesWeightedOIT ? graphOITTargets : nil,
                     depthTexture: rasterPostDepthTexture,
                     bloomTexture: bloomTexture,
@@ -1826,6 +2077,44 @@ public final class MetalRenderer: @MainActor Renderer {
                     commandBuffer: cmd
                 ) {
                     pipelineFailure = .failedRenderEncoding
+                }
+            }
+
+            // Render scale: upscale the reduced post output to the full-resolution drawable. Reuses the
+            // Reduced-resolution composite (bilinear, source-over into the cleared drawable), which
+            // fills the whole drawable — so editor chrome (foreground + grid/gizmo/selection/overlays)
+            // then draws crisp at full resolution on top. This is the single scene/chrome resolution
+            // boundary: scene + post reduced, everything after it full-res.
+            if usesRasterRenderScale, let scaledPostOutputResource {
+                graph.addPass("rasterScaleUpscale", reads: [scaledPostOutputResource], writes: [drawableResource, worldColorCompleteResource]) { [self] in
+                    guard pipelineFailure == nil else { return }
+                    guard let graphScaledPostOutput else {
+                        pipelineFailure = .failedRenderEncoding
+                        return
+                    }
+                    // The drawable is cleared then composited source-over; the reduced output is opaque
+                    // (alpha 1 from the post pass), so a bilinear magnify fully covers the drawable.
+                    let upscaleDescriptor = MTLRenderPassDescriptor()
+                    upscaleDescriptor.colorAttachments[0].texture = drawable.texture
+                    upscaleDescriptor.colorAttachments[0].loadAction = .clear
+                    upscaleDescriptor.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 0)
+                    upscaleDescriptor.colorAttachments[0].storeAction = .store
+                    guard let clearEncoder = cmd.makeRenderCommandEncoder(descriptor: upscaleDescriptor) else {
+                        pipelineFailure = .failedRenderEncoding
+                        return
+                    }
+                    clearEncoder.endEncoding()
+                    // `.bilinear`: a plain magnify of the fully-covered reduced image (no depth edges to
+                    // preserve — the whole frame is the "shell"). Depth textures are unread for bilinear.
+                    reducedResolutionCompositePass?.encode(
+                        source: graphScaledPostOutput,
+                        sourceDepth: graphScaledPostOutput,
+                        fullDepth: graphScaledPostOutput,
+                        target: drawable.texture,
+                        filter: .bilinear,
+                        depthSigma: 0.01,
+                        commandBuffer: cmd
+                    )
                 }
             }
         }
@@ -1857,14 +2146,56 @@ public final class MetalRenderer: @MainActor Renderer {
         }
 
         let chromeInputResource = foregroundCompleteResource ?? worldColorCompleteResource
-        graph.addPass("editorChrome", reads: [chromeInputResource], writes: [drawableResource]) { [self] in
+
+        // Render scale: a full-drawable-size depth-only pre-pass so editor chrome depth-tests at full
+        // resolution over the upscaled scene (mirrors the path-tracer preview's chrome-depth prelude —
+        // the reduced scene depth would be the wrong size for the full-res chrome attachments). Runs
+        // after the upscale (reads worldColorComplete for ordering) and before editor chrome.
+        var chromeDepthResource: RenderGraph.ResourceHandle?
+        if usesRasterRenderScale, let chromeDepthTexture, let forwardDepthOnlyPipeline {
+            let resource = graph.declareTransient("chromeDepthPrepass")
+            chromeDepthResource = resource
+            graph.addPass("chromeDepthPrepass", reads: [worldColorCompleteResource], writes: [resource]) { [self] in
+                guard pipelineFailure == nil else { return }
+                let depthDescriptor = MTLRenderPassDescriptor()
+                depthDescriptor.depthAttachment.texture = chromeDepthTexture
+                depthDescriptor.depthAttachment.loadAction = .clear
+                depthDescriptor.depthAttachment.storeAction = .store
+                depthDescriptor.depthAttachment.clearDepth = 1.0
+                guard let depthEncoder = cmd.makeRenderCommandEncoder(descriptor: depthDescriptor) else {
+                    pipelineFailure = .failedRenderEncoding
+                    return
+                }
+                var depthPrepassFrameU = frameU!
+                forwardPass.encodeDepthPrepass(
+                    snapshot: rasterFrameSnapshot,
+                    frameUniforms: &depthPrepassFrameU,
+                    pipeline: forwardDepthOnlyPipeline,
+                    viewportSize: drawableSize,
+                    encoder: depthEncoder,
+                    stats: &frameStats
+                )
+                depthEncoder.endEncoding()
+            }
+        }
+
+        // Chrome depth-tests against the full-size prepass depth under render scale (only when the
+        // prepass actually ran — else draw chrome depth-less rather than against an unfilled texture),
+        // otherwise the native forward depth. Foreground keeps its own full-size cleared depth either way.
+        let chromeDepth = usesRasterRenderScale
+            ? (chromeDepthResource != nil ? chromeDepthTexture : nil)
+            : postForwardDepth
+        // Order chrome after the last drawable writer (foreground → upscale/post) for colour, and after
+        // the chrome-depth prepass (render scale) for its depth attachment.
+        let chromeReads = [chromeInputResource] + [chromeDepthResource].compactMap { $0 }
+        graph.addPass("editorChrome", reads: chromeReads, writes: [drawableResource]) { [self] in
             guard pipelineFailure == nil else { return }
             encodeEditorChrome(
                 snapshot: rasterFrameSnapshot,
                 frameUniforms: frameU,
                 viewProjectionMatrix: viewProjectionMatrix,
                 drawableTexture: drawable.texture,
-                depthTexture: postForwardDepth,
+                depthTexture: chromeDepth,
                 drawableSize: drawableSize,
                 frameSlot: frameSlot,
                 commandBuffer: cmd,
@@ -1893,6 +2224,7 @@ public final class MetalRenderer: @MainActor Renderer {
                 return slotTextures[slot]
             }
             graphSceneColor = resolve(sceneColorResource)
+            graphScaledPostOutput = resolve(scaledPostOutputResource)
             graphRefraction = resolve(refractionResource)
             graphReducedColor = resolve(reducedColorResource)
             graphReducedDepth = resolve(reducedDepthResource)
