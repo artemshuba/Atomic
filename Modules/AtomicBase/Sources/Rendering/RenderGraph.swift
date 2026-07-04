@@ -196,10 +196,29 @@ final class RenderGraph {
     /// Runs a previously `compile()`d plan's surviving passes in order. Use this when the caller needs
     /// to realise the plan between compilation and execution — e.g. allocate the transient textures
     /// described by `slotDescriptors` and bind them before the pass closures run.
-    func execute(_ plan: CompiledPlan) {
-        for passIndex in plan.order {
-            passes[passIndex].execute()
+    ///
+    /// `boundary`, when supplied, is invoked at every pass boundary in execution order — once before
+    /// the first pass, then between each pass, then after the last pass — with the name of the pass
+    /// that *just finished* (`nil` for the leading boundary) and the name of the pass *about to run*
+    /// (`nil` for the trailing boundary). A backend uses this to bracket per-pass GPU work (e.g. stamp
+    /// a timestamp counter between passes) without every pass closure needing to know about timing. The
+    /// hook stays backend-neutral: the graph only reports pass names and order, it does not sample
+    /// anything itself. Passing `nil` (the default) is byte-identical to the plain execution loop.
+    func execute(_ plan: CompiledPlan, boundary: ((_ finished: String?, _ next: String?) -> Void)? = nil) {
+        guard let boundary else {
+            for passIndex in plan.order {
+                passes[passIndex].execute()
+            }
+            return
         }
+        var finished: String? = nil
+        for passIndex in plan.order {
+            let name = passes[passIndex].name
+            boundary(finished, name)
+            passes[passIndex].execute()
+            finished = name
+        }
+        boundary(finished, nil)
     }
 
     // MARK: - Compilation steps

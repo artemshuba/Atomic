@@ -1316,6 +1316,10 @@ public struct RenderConfiguration {
     /// resolution). `1` (default) is byte-identical to native rendering. The offscreen still path
     /// always renders full-resolution and ignores this. See ``Renderer/rasterResolutionScale``.
     public var rasterResolutionScale: Float
+    /// Opt in to per-pass GPU timing for realtime raster frames at renderer creation
+    /// (``RendererStats/passTimingsMilliseconds``). Default `false` (no sampling, no cost). See
+    /// ``Renderer/collectsPassTimings``.
+    public var collectsPassTimings: Bool
     /// Initial path-tracer quality settings.
     public var pathTracerSettings: RendererPathTracerSettings
     /// Initial debug view mode.
@@ -1357,6 +1361,7 @@ public struct RenderConfiguration {
         pathTracerMaximumDimension: Int = 720,
         rasterSampleCount: Int = 4,
         rasterResolutionScale: Float = 1,
+        collectsPassTimings: Bool = false,
         pathTracerSettings: RendererPathTracerSettings = RendererPathTracerSettings(),
         debugViewMode: RendererDebugViewMode = .shaded,
         qualityPreset: RendererQualityPreset? = nil,
@@ -1380,6 +1385,7 @@ public struct RenderConfiguration {
         self.pathTracerMaximumDimension = max(32, pathTracerMaximumDimension)
         self.rasterSampleCount = rasterSampleCount
         self.rasterResolutionScale = max(0.5, min(1, rasterResolutionScale))
+        self.collectsPassTimings = collectsPassTimings
         self.pathTracerSettings = qualityPreset?.settings.pathTracerSettings
             ?? pathTracerSettings.sanitized()
         self.debugViewMode = debugViewMode
@@ -1501,6 +1507,28 @@ public struct RendererTransientMemoryStats: Equatable, Sendable {
         self.pathTracerMetalRTAccelerationStructureByteCount = pathTracerMetalRTAccelerationStructureByteCount
         self.pathTracerLightBufferByteCount = pathTracerLightBufferByteCount
         self.pathTracerFallbackTextureByteCount = pathTracerFallbackTextureByteCount
+    }
+}
+
+/// GPU wall time attributed to one named realtime-raster render-graph pass, in milliseconds.
+///
+/// One bucket of ``RendererStats/passTimingsMilliseconds``. ``name`` mirrors the render graph's own
+/// pass name (`shadows`, `forward`, `ssr`, `volumetrics`, `transparent`, `post`, `editorChrome`, …) so
+/// a host reads a pass's cost directly by name; it carries **no** domain meaning. ``gpuMilliseconds`` is
+/// the GPU-time span between the pass's start and the next pass's start, so consecutive buckets abut and
+/// their sum is the span the timing covers (see ``RendererStats/passTimingsMilliseconds`` for how that
+/// relates to the whole-frame GPU time). Populated one frame late, like ``RendererStats/gpuFrameTimeSeconds``.
+public struct RendererPassTiming: Equatable, Sendable {
+    /// The render-graph pass name this bucket measures (e.g. `shadows`, `forward`, `post`). Generic —
+    /// a renderer-pass identifier, never a host/domain concept.
+    public var name: String
+    /// GPU wall time attributed to the pass this frame, in milliseconds.
+    public var gpuMilliseconds: Double
+
+    /// Creates a per-pass GPU timing bucket.
+    public init(name: String, gpuMilliseconds: Double) {
+        self.name = name
+        self.gpuMilliseconds = gpuMilliseconds
     }
 }
 
@@ -1671,6 +1699,28 @@ public struct RendererStats: Equatable, Sendable {
     /// counter surfaces that cost rather than hiding it. Kept as a real counter so a future spot
     /// static-shadow cache is validated the same counter-based way as the point pass.
     public var spotShadowRerenderCount: Int = 0
+
+    // MARK: Per-pass GPU timing (realtime raster)
+
+    /// Per-pass GPU wall-time buckets for the most recently completed **realtime raster** frame, in
+    /// render-graph execution order. Each ``RendererPassTiming`` names one graph pass (`shadows`,
+    /// `forward`, `ssr`, `volumetrics`, `transparent`, `post`, `editorChrome`, …) and its GPU
+    /// milliseconds this frame, so a host can attribute frame cost to a specific pass and know what to
+    /// dial back (e.g. a heavy `post`/SSAO or a full-screen `editorChrome` selection outline).
+    ///
+    /// Empty (`[]`) unless a host opts in via ``Renderer/collectsPassTimings`` **and** the device
+    /// supports GPU-timestamp counter sampling at a pass boundary; on unsupported hardware or when the
+    /// flag is off it stays empty and nothing is sampled (no error, no overhead). Only the realtime
+    /// raster path populates it — the path-tracer / offscreen-still paths leave it empty.
+    ///
+    /// - Note: Buckets abut in execution order and their sum is the GPU span from the first pass's start
+    ///   to the last pass's end. That is slightly **less** than ``gpuFrameTimeSeconds`` × 1000 by the
+    ///   command-buffer setup before the first sampled pass and any teardown after the last (typically a
+    ///   fraction of a millisecond); it does **not** include any GPU idle *between* frames. Treat the
+    ///   sum as "≈ whole-frame GPU time" for attribution, not an exact partition.
+    /// - Note: Reported one frame late (resolved in the command-buffer completion handler), like
+    ///   ``gpuFrameTimeSeconds``.
+    public var passTimingsMilliseconds: [RendererPassTiming] = []
 
     /// Total durable + transient resource memory represented by this stats snapshot.
     public var totalResourceMemoryByteCount: Int {
@@ -1968,6 +2018,15 @@ public protocol Renderer: AnyObject {
     /// Keep this disabled unless a host is actively showing a diagnostics UI or
     /// recording a profiling sample; cheap counters in `stats` stay available.
     var collectsDetailedStats: Bool { get set }
+    /// Opt in to per-pass GPU timing for realtime raster frames (``RendererStats/passTimingsMilliseconds``).
+    ///
+    /// When on **and** the device supports GPU-timestamp counter sampling at a pass boundary, the
+    /// realtime raster path stamps a timestamp between each render-graph pass and resolves the buckets
+    /// in the frame's completion handler. When off (the default) or when the device lacks counter
+    /// support, nothing is sampled and the buckets stay empty — leaving it off is byte-identical to a
+    /// renderer without this feature. A default (off, no-op) is provided, so only backends with a
+    /// counter-sampling path need to override.
+    var collectsPassTimings: Bool { get set }
     /// The latest per-frame diagnostics (see ``RendererStats``).
     var stats: RendererStats { get }
     /// Encode live raster frames through an off-main worker when the host uses the completion-based
@@ -2369,6 +2428,13 @@ public extension Renderer {
 
     /// Default detailed-stats toggle for simple/stub renderers.
     var collectsDetailedStats: Bool {
+        get { false }
+        set {}
+    }
+
+    /// Default per-pass GPU timing toggle for simple/stub renderers (off, no-op): backends without a
+    /// counter-sampling path never populate ``RendererStats/passTimingsMilliseconds``.
+    var collectsPassTimings: Bool {
         get { false }
         set {}
     }
