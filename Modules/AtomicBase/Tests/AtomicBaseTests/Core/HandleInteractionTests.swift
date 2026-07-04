@@ -436,6 +436,65 @@ final class HandleInteractionTests: XCTestCase {
         XCTAssertFalse(coordinator.cancelDrag())
     }
 
+    // MARK: - Per-handle alpha (opacity)
+
+    /// The vertex alpha the overlay emits for a single handle (all emitted vertices share one alpha).
+    private func overlayAlpha(for handle: Handle, in set: HandleSet) throws -> Float {
+        let camera = try makeCamera()
+        let projector = ScreenSpaceProjector(viewProjectionMatrix: camera.viewProjection, width: 256, height: 128)
+        let vertices = HandleOverlayGeometry.makeVertices(
+            handles: set,
+            projector: projector,
+            drawableSize: SIMD2<Float>(256, 128)
+        )
+        let alphas = Set(vertices.map { $0.color.w })
+        XCTAssertEqual(alphas.count, 1, "a single handle emits one uniform vertex alpha")
+        return try XCTUnwrap(alphas.first)
+    }
+
+    func testDefaultAlphaMatchesPreviouslyHardcodedValue() throws {
+        // A handle built with the current API (no alpha specified) must be byte-identical to the value
+        // the geometry builder previously hardcoded (0.95), so no existing overlay changes appearance.
+        XCTAssertEqual(Handle.defaultAlpha, 0.95, accuracy: 0)
+        let handle = Handle(id: 1, worldPosition: .zero, screenSize: 20)
+        XCTAssertEqual(handle.alpha, 0.95, accuracy: 0, "default handle alpha")
+        let emitted = try overlayAlpha(for: handle, in: HandleSet(handles: [handle]))
+        XCTAssertEqual(emitted, 0.95, accuracy: 0, "emitted vertex alpha is byte-identical to the old 0.95")
+    }
+
+    func testCustomAlphaPropagatesToBuiltVertices() throws {
+        let handle = Handle(id: 1, worldPosition: .zero, screenSize: 20, alpha: 0.5)
+        XCTAssertEqual(handle.alpha, 0.5, accuracy: 0)
+        let emitted = try overlayAlpha(for: handle, in: HandleSet(handles: [handle]))
+        XCTAssertEqual(emitted, 0.5, accuracy: 0, "a translucent handle emits its own alpha")
+    }
+
+    func testAlphaClampsToUnitRange() throws {
+        XCTAssertEqual(Handle(id: 1, worldPosition: .zero, alpha: 1.7).alpha, 1, accuracy: 0, "above-range clamps to 1")
+        XCTAssertEqual(Handle(id: 1, worldPosition: .zero, alpha: -0.3).alpha, 0, accuracy: 0, "below-range clamps to 0")
+        // The setter clamps too.
+        var handle = Handle(id: 1, worldPosition: .zero)
+        handle.alpha = 2
+        XCTAssertEqual(handle.alpha, 1, accuracy: 0, "the setter clamps like the initializer")
+        handle.alpha = -1
+        XCTAssertEqual(handle.alpha, 0, accuracy: 0)
+    }
+
+    func testAlphaIsOrthogonalToBrighteningPolicy() throws {
+        // Brightening scales RGB; opacity is independent — a hovered/active handle keeps its own alpha,
+        // and the RGB is brightened as before.
+        let handle = Handle(id: 1, worldPosition: .zero, screenSize: 20, color: Vector3(0.4, 0.4, 0.4), alpha: 0.5)
+        let set = HandleSet(handles: [handle], hoverBrightness: 1.5, activeBrightness: 2, activeID: 1)
+        let camera = try makeCamera()
+        let projector = ScreenSpaceProjector(viewProjectionMatrix: camera.viewProjection, width: 256, height: 128)
+        let vertices = HandleOverlayGeometry.makeVertices(handles: set, projector: projector, drawableSize: SIMD2<Float>(256, 128))
+        let vertex = try XCTUnwrap(vertices.first)
+        // Alpha untouched by the ×2 active brightening.
+        XCTAssertEqual(vertex.color.w, 0.5, accuracy: 1e-6, "active brightening does not change opacity")
+        // RGB brightened ×2 (0.4 → 0.8) as the policy dictates.
+        XCTAssertEqual(vertex.color.x, 0.8, accuracy: 1e-5, "RGB is still brightened ×2 by the active policy")
+    }
+
     func testDotGeometryStaysConstantScreenSizeAcrossDistance() throws {
         // The same handle at two camera distances must emit the same on-screen extent (constant pixels).
         func dotExtent(cameraZ: Float) throws -> Float {

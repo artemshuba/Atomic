@@ -124,6 +124,16 @@ public struct Handle: Sendable, Equatable {
     public var screenSize: Float
     /// Linear RGB tint.
     public var color: Vector3
+    /// Per-handle opacity in `0...1`, clamped on assignment (`1` fully opaque, `0` fully transparent).
+    ///
+    /// Composites through the overlay's straight-alpha blend so a host can draw calm semi-transparent
+    /// markers that let the scene read through them. It is **orthogonal to** the hover/active brightening
+    /// policy (``HandleSet/renderColor(for:)`` scales RGB only); the two combine — a brightened handle
+    /// keeps its opacity. The default reproduces the fixed overlay alpha shipped before this field, so
+    /// handles built without setting it render identically to before.
+    public var alpha: Float {
+        didSet { alpha = Handle.clampAlpha(alpha) }
+    }
     /// The drag constraint that determines the reported ``HandleDelta``.
     public var constraint: HandleConstraint
     /// Depth compositing policy.
@@ -143,6 +153,10 @@ public struct Handle: Sendable, Equatable {
         }
     }
 
+    /// The opacity used when a handle does not specify one. Reproduces the fixed overlay alpha shipped
+    /// before per-handle opacity existed, so a handle built with the default renders byte-identically.
+    public static let defaultAlpha: Float = 0.95
+
     /// Creates a handle at a fixed world position.
     public init(
         id: Int,
@@ -150,6 +164,7 @@ public struct Handle: Sendable, Equatable {
         shape: HandleShape = .dot,
         screenSize: Float = 14,
         color: Vector3 = Vector3(0.95, 0.85, 0.2),
+        alpha: Float = Handle.defaultAlpha,
         constraint: HandleConstraint = .free,
         depthMode: HandleDepthMode = .onTop
     ) {
@@ -159,6 +174,7 @@ public struct Handle: Sendable, Equatable {
             shape: shape,
             screenSize: screenSize,
             color: color,
+            alpha: alpha,
             constraint: constraint,
             depthMode: depthMode
         )
@@ -171,6 +187,7 @@ public struct Handle: Sendable, Equatable {
         shape: HandleShape = .dot,
         screenSize: Float = 14,
         color: Vector3 = Vector3(0.95, 0.85, 0.2),
+        alpha: Float = Handle.defaultAlpha,
         constraint: HandleConstraint = .free,
         depthMode: HandleDepthMode = .onTop
     ) {
@@ -179,8 +196,14 @@ public struct Handle: Sendable, Equatable {
         self.shape = shape
         self.screenSize = max(4, screenSize)
         self.color = color
+        self.alpha = Handle.clampAlpha(alpha)
         self.constraint = constraint
         self.depthMode = depthMode
+    }
+
+    /// Clamps an opacity into the valid `0...1` range (used by the initializer and the `alpha` setter).
+    private static func clampAlpha(_ value: Float) -> Float {
+        min(1, max(0, value))
     }
 }
 

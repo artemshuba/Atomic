@@ -26,7 +26,10 @@ enum HandleOverlayGeometry {
             guard let projected = projector.project(handle.worldPosition) else { continue }
             let center = SIMD2<Float>(projected.x, projected.y)
             let renderColor = handles.renderColor(for: handle)
-            let color = SIMD4<Float>(renderColor.x, renderColor.y, renderColor.z, 0.95)
+            // RGB carries the hover/active brightening policy; the alpha channel is the per-handle
+            // opacity (orthogonal to brightening). `Handle.defaultAlpha` reproduces the previously
+            // hardcoded overlay alpha, so a handle built without an explicit alpha is byte-identical.
+            let color = SIMD4<Float>(renderColor.x, renderColor.y, renderColor.z, handle.alpha)
             appendShape(
                 handle.shape,
                 center: center,
