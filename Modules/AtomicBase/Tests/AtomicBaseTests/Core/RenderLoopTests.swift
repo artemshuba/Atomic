@@ -82,6 +82,93 @@ final class RenderLoopTests: XCTestCase {
     }
 
     @MainActor
+    func testDefaultFixedDeltaIsUnchangedSixtyHertz() throws {
+        let renderer = try RenderLoopSpyRenderer()
+        let renderLoop = RenderLoop(renderer: renderer)
+
+        XCTAssertEqual(renderLoop.fixedDelta, 1.0 / 60.0)
+        XCTAssertEqual(RenderLoop.defaultFixedDelta, 1.0 / 60.0)
+    }
+
+    @MainActor
+    func testCustomFixedDeltaProducesExpectedStepCountForElapsedTime() throws {
+        let renderer = try RenderLoopSpyRenderer()
+        let renderLoop = RenderLoop(renderer: renderer)
+        let step: Float = 1.0 / 30.0
+        renderLoop.fixedDelta = step
+        let scene = Scene()
+        let component = UpdateSpyComponent()
+        scene.root.addComponent(component)
+        renderLoop.setScene(scene)
+
+        // 90 ms elapsed (below `maxFrameDelta`) at a 1/30 s step drains exactly 2 whole steps
+        // and carries the remainder; a third tick of one step then fires exactly one more.
+        renderLoop.tick(0.09)
+        XCTAssertEqual(component.updateDeltas, [step, step])
+
+        renderLoop.tick(step)
+        XCTAssertEqual(component.updateDeltas, [step, step, step])
+        XCTAssertEqual(renderer.renderCallCount, 2)
+    }
+
+    @MainActor
+    func testFixedDeltaClampsToDocumentedRange() throws {
+        let renderer = try RenderLoopSpyRenderer()
+        let renderLoop = RenderLoop(renderer: renderer)
+
+        renderLoop.fixedDelta = 0
+        XCTAssertEqual(renderLoop.fixedDelta, RenderLoop.minimumFixedDelta)
+
+        renderLoop.fixedDelta = 10
+        XCTAssertEqual(renderLoop.fixedDelta, RenderLoop.maximumFixedDelta)
+    }
+
+    @MainActor
+    func testChangingFixedDeltaMidRunDoesNotCauseCatchUpBurst() throws {
+        let renderer = try RenderLoopSpyRenderer()
+        let renderLoop = RenderLoop(renderer: renderer)
+        let scene = Scene()
+        let component = UpdateSpyComponent()
+        scene.root.addComponent(component)
+        renderLoop.setScene(scene)
+
+        // Prime the accumulator with a sub-step remainder at the default 60 Hz step.
+        renderLoop.tick(1.0 / 120.0)
+        XCTAssertTrue(component.updateDeltas.isEmpty)
+
+        // Halve the rate mid-run. The carried remainder must not be re-quantized or replayed:
+        // switching the step must not synthesize a step that the elapsed time did not earn.
+        renderLoop.fixedDelta = 1.0 / 30.0
+        renderLoop.tick(0) // no new elapsed time
+
+        XCTAssertTrue(component.updateDeltas.isEmpty, "Mid-run rate change must not burst catch-up steps")
+    }
+
+    @MainActor
+    func testAccumulatorRemainderIsCarriedAcrossTicksNotDiscarded() throws {
+        let renderer = try RenderLoopSpyRenderer()
+        let renderLoop = RenderLoop(renderer: renderer)
+        let scene = Scene()
+        let component = UpdateSpyComponent()
+        scene.root.addComponent(component)
+        renderLoop.setScene(scene)
+
+        // Each tick is 0.9 of a fixed step. After the first no step fires (0.9 < 1);
+        // the 0.9 remainder is carried so the second tick (0.9 + 0.9 = 1.8) fires exactly
+        // one step and carries 0.8 forward — proving the remainder is not discarded.
+        let ninetyPercentStep: Float = (1.0 / 60.0) * 0.9
+        renderLoop.tick(ninetyPercentStep)
+        XCTAssertTrue(component.updateDeltas.isEmpty)
+
+        renderLoop.tick(ninetyPercentStep)
+        XCTAssertEqual(component.updateDeltas, [1.0 / 60.0])
+
+        // A third identical tick (0.8 + 0.9 = 1.7) again fires exactly one step.
+        renderLoop.tick(ninetyPercentStep)
+        XCTAssertEqual(component.updateDeltas, [1.0 / 60.0, 1.0 / 60.0])
+    }
+
+    @MainActor
     func testSetSceneClearsRendererCacheAndAppliesStoredDrawableSizeToCamera() throws {
         let renderer = try RenderLoopSpyRenderer()
         let renderLoop = RenderLoop(renderer: renderer)
