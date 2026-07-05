@@ -327,6 +327,19 @@ public final class MetalRenderer: @MainActor Renderer {
     /// Single-sample depth resolved from the MSAA forward pass, so the post-resolve passes
     /// (selection mask/outline, wire, overlays) keep their single-sample pipelines and depth.
     private var resolvedDepthTexture: MTLTexture?
+    /// Renderer-owned full-drawable-size forward colour attachment for the native (full-scale) live
+    /// raster path: the MSAA colour target the forward pass renders into (its
+    /// resolve target is the drawable), or — single-sample — the colour attachment when the frame writes
+    /// the drawable directly (in which case the drawable is the attachment texture, so this stays `nil`).
+    /// Owning it here severs the live path's dependency on `MTKView.currentRenderPassDescriptor`, which
+    /// bundled this attachment with the drawable and blocked worker-side `nextDrawable()`. Reused across
+    /// frames; re-allocated when the drawable size or sample count changes. The render-scale path uses
+    /// ``scaledForwardColorTexture`` instead.
+    private var forwardColorTexture: MTLTexture?
+    /// Renderer-owned full-drawable-size forward depth attachment for the native live raster path
+    /// (paired with ``forwardColorTexture``). Replaces the view's depth attachment. Reused across frames;
+    /// re-allocated when the drawable size or sample count changes.
+    private var forwardDepthTexture: MTLTexture?
     /// Renderer-owned MSAA colour attachment used by the forward pass when the realtime render scale is
     /// `< 1` (`rasterResolutionScale`). At full scale the view's own drawable-tied MSAA colour attachment
     /// is used, so this stays `nil`. Reused across frames; re-allocated when the reduced size changes.
@@ -673,6 +686,10 @@ public final class MetalRenderer: @MainActor Renderer {
             resolvedDepthTexture = nil
             updateResolvedDepthTexture(to: view.drawableSize)
             hiZForwardDepthTexture = nil
+            // The native forward attachments are sample-count-dependent; drop them so the next frame
+            // re-allocates against the new sample count.
+            forwardColorTexture = nil
+            forwardDepthTexture = nil
         }
     }
 
@@ -682,6 +699,10 @@ public final class MetalRenderer: @MainActor Renderer {
         updateResolvedDepthTexture(to: size)
         updateForegroundDepthTexture(to: size)
         hiZForwardDepthTexture = nil
+        // The renderer-owned native forward attachments are sized from the drawable; drop them so they
+        // re-allocate at the new size on the next full-scale frame.
+        forwardColorTexture = nil
+        forwardDepthTexture = nil
         // The render-scale forward targets are sized from the drawable; drop them so they re-allocate at
         // the new reduced size on the next scaled frame.
         scaledForwardColorTexture = nil
@@ -801,6 +822,102 @@ public final class MetalRenderer: @MainActor Renderer {
         let resolvedDepth = isMSAA ? scaledResolvedDepthTexture : depth
         guard let resolvedDepth else { return nil }
         return ScaledForwardTargets(color: color, depth: depth, resolvedDepth: resolvedDepth)
+    }
+
+    /// The renderer-owned forward attachments for the native (full-scale) live raster path.
+    private struct NativeForwardTargets {
+        /// The MSAA colour attachment the forward pass renders into (its resolve target is the drawable);
+        /// `nil` for the single-sample path, where the drawable is the colour attachment itself.
+        var color: MTLTexture?
+        /// The forward depth attachment (MSAA under MSAA, single-sample otherwise).
+        var depth: MTLTexture
+    }
+
+    /// Allocates (and caches) the renderer-owned forward colour + depth attachments for the native
+    /// (full-scale) live raster path at the given full-drawable `width`/`height` and `sampleCount`.
+    ///
+    /// Owning these here replaces `MTKView.currentRenderPassDescriptor`, which bundled the view's MSAA
+    /// colour + depth attachments *with* the drawable and so forced main-actor drawable acquisition. The
+    /// colour attachment is allocated only under MSAA (its resolve target is the drawable, bound late);
+    /// at single-sample the drawable is the colour attachment directly, so `color` is `nil`. Depth is
+    /// always renderer-owned. Byte-identical to the former view-owned attachments: same pixel formats
+    /// (`configuration.colorPixelFormat` / `.depth32Float`), sample count, and `.private` storage.
+    ///
+    /// Reuses the cached textures when size/sample count are unchanged; returns `nil` if allocation fails.
+    ///
+    /// - Performance: allocates only when the drawable size or sample count changes; reused every other
+    ///   frame. `updateDrawableSize`/`setRasterSampleCount` drop the cache so the next frame re-allocates.
+    private func nativeForwardTargets(width: Int, height: Int, sampleCount forwardSampleCount: Int) -> NativeForwardTargets? {
+        guard width > 0, height > 0 else { return nil }
+        let isMSAA = forwardSampleCount > 1
+
+        // MSAA colour attachment (nil at single-sample: the drawable is the attachment directly).
+        if isMSAA {
+            if forwardColorTexture?.width != width
+                || forwardColorTexture?.height != height
+                || forwardColorTexture?.sampleCount != forwardSampleCount {
+                let colorDescriptor = MTLTextureDescriptor.texture2DDescriptor(
+                    pixelFormat: configuration.colorPixelFormat, width: width, height: height, mipmapped: false)
+                colorDescriptor.textureType = .type2DMultisample
+                colorDescriptor.sampleCount = forwardSampleCount
+                colorDescriptor.storageMode = .private
+                colorDescriptor.usage = [.renderTarget]
+                forwardColorTexture = device.makeTexture(descriptor: colorDescriptor)
+                forwardColorTexture?.label = "Forward Color (MSAA)"
+            }
+        } else {
+            forwardColorTexture = nil
+        }
+
+        let textureType: MTLTextureType = isMSAA ? .type2DMultisample : .type2D
+        if forwardDepthTexture?.width != width
+            || forwardDepthTexture?.height != height
+            || forwardDepthTexture?.sampleCount != forwardSampleCount {
+            let depthDescriptor = MTLTextureDescriptor.texture2DDescriptor(
+                pixelFormat: .depth32Float, width: width, height: height, mipmapped: false)
+            depthDescriptor.textureType = textureType
+            depthDescriptor.sampleCount = forwardSampleCount
+            depthDescriptor.storageMode = .private
+            depthDescriptor.usage = [.renderTarget, .shaderRead]
+            forwardDepthTexture = device.makeTexture(descriptor: depthDescriptor)
+            forwardDepthTexture?.label = "Forward Depth"
+        }
+
+        if isMSAA, forwardColorTexture == nil { return nil }
+        guard let depth = forwardDepthTexture else { return nil }
+        return NativeForwardTargets(color: isMSAA ? forwardColorTexture : nil, depth: depth)
+    }
+
+    /// Builds the live raster path's forward render-pass descriptor from renderer-owned attachments,
+    /// with the drawable-tied slot left unbound.
+    ///
+    /// Replaces `MTKView.currentRenderPassDescriptor`. The descriptor is complete except for the single
+    /// drawable-dependent slot — the MSAA colour `resolveTexture` (MSAA) or the colour `texture`
+    /// (single-sample) — which stays `nil` here and is bound just before execution once the drawable is
+    /// acquired (main or worker). This lets the whole snapshot/plan/build stage run without a drawable.
+    /// Byte-identical load/store policy to the former view descriptor: colour `clear`→`store` (or
+    /// `multisampleResolve` under MSAA), depth `clear`→`store`, `clearDepth` 1.0.
+    private func makeLiveForwardRenderPassDescriptor(
+        targets: NativeForwardTargets,
+        useMSAA: Bool,
+        background: SceneBackground
+    ) -> MTLRenderPassDescriptor {
+        let descriptor = MTLRenderPassDescriptor()
+        descriptor.colorAttachments[0].loadAction = .clear
+        descriptor.colorAttachments[0].clearColor = clearColor(for: background)
+        if useMSAA, let color = targets.color {
+            descriptor.colorAttachments[0].texture = color
+            // Resolve target (the drawable) bound late.
+            descriptor.colorAttachments[0].storeAction = .multisampleResolve
+        } else {
+            // Colour attachment texture (the drawable) bound late.
+            descriptor.colorAttachments[0].storeAction = .store
+        }
+        descriptor.depthAttachment.texture = targets.depth
+        descriptor.depthAttachment.loadAction = .clear
+        descriptor.depthAttachment.clearDepth = 1.0
+        descriptor.depthAttachment.storeAction = .store
+        return descriptor
     }
 
     /// Allocates (and caches) the full-drawable-size single-sample depth target the render-scale path
@@ -1281,24 +1398,25 @@ public final class MetalRenderer: @MainActor Renderer {
         }
 
         // The drawable size comes from the view, not the drawable, so the snapshot/plan/build stages
-        // below need no drawable. Under late acquisition (``MetalFramePacer/usesLateDrawableAcquisition``,
-        // the default) the drawable + render-pass descriptor are requested only after those stages
-        // succeed — `acquireDrawable()`, called just before the graph's render-pass setup — so the
-        // scarce drawable is held for the shortest possible window. Under eager acquisition (fallback)
-        // they are requested up front here.
+        // below need no drawable. The render-pass descriptor is now built by the renderer from its own
+        // MSAA colour + depth attachments instead of
+        // `MTKView.currentRenderPassDescriptor`, which bundled those attachments with the drawable and
+        // forced main-actor acquisition. Only the single drawable-tied RPD slot (the MSAA resolve target,
+        // or the single-sample colour texture) depends on the drawable, and it is bound late — after the
+        // drawable is acquired. Under late acquisition (``MetalFramePacer/usesLateDrawableAcquisition``,
+        // the default) the drawable is requested only after snapshot/plan/build succeed, so the scarce
+        // drawable is held for the shortest possible window; under eager acquisition (fallback) it is
+        // requested up front here.
         let drawableSize = view?.drawableSize ?? .zero
         var acquiredDrawable: (any CAMetalDrawable)?
-        var acquiredRPD: MTLRenderPassDescriptor?
         var cpuDrawableWaitSeconds: CFTimeInterval = 0
         func acquireDrawable() -> Bool {
             let drawableWaitStart = CACurrentMediaTime()
             defer { cpuDrawableWaitSeconds += CACurrentMediaTime() - drawableWaitStart }
-            guard let drawable = view?.currentDrawable,
-                  let rpd = view?.currentRenderPassDescriptor else {
+            guard let drawable = view?.currentDrawable else {
                 return false
             }
             acquiredDrawable = drawable
-            acquiredRPD = rpd
             return true
         }
 
@@ -1439,11 +1557,51 @@ public final class MetalRenderer: @MainActor Renderer {
             ? scaledChromeDepthTexture(width: drawableWidth, height: drawableHeight)
             : nil
 
+        // Build the forward render-pass descriptor from renderer-owned attachments
+        // (native path) or the render-scale reduced targets, instead of `MTKView.currentRenderPassDescriptor`.
+        // At full scale the renderer owns the MSAA colour + depth attachments (`nativeForwardTargets`); the
+        // one drawable-dependent slot (MSAA resolve target / single-sample colour texture) is bound *after*
+        // the drawable is acquired below. This is what lets the whole snapshot/plan/build stage — and, with
+        // worker-side acquisition, the acquisition itself — run without depending on the view's RPD.
+        let rpd: MTLRenderPassDescriptor
+        let nativeForwardColor: MTLTexture?
+        if let scaledTargets {
+            // Render scale: forward renders into the renderer-owned reduced colour/depth attachments; the
+            // drawable receives only the final upscale (no drawable slot in this RPD).
+            rpd = MTLRenderPassDescriptor()
+            rpd.colorAttachments[0].texture = scaledTargets.color
+            rpd.colorAttachments[0].loadAction = .clear
+            rpd.colorAttachments[0].clearColor = clearColor(for: submission.environment.background)
+            rpd.colorAttachments[0].storeAction = .store
+            rpd.colorAttachments[0].resolveTexture = nil
+            rpd.depthAttachment.texture = scaledTargets.depth
+            rpd.depthAttachment.loadAction = .clear
+            rpd.depthAttachment.clearDepth = 1.0
+            rpd.depthAttachment.storeAction = .store
+            nativeForwardColor = nil
+        } else {
+            guard let targets = nativeForwardTargets(
+                width: drawableWidth,
+                height: drawableHeight,
+                sampleCount: useMSAA ? sampleCount : 1
+            ) else {
+                frameStats.frameStatus = .skippedRendererNotReady
+                cmd.commit()
+                return
+            }
+            rpd = makeLiveForwardRenderPassDescriptor(
+                targets: targets,
+                useMSAA: useMSAA,
+                background: submission.environment.background
+            )
+            nativeForwardColor = targets.color
+        }
+
         // Late drawable acquisition (default): every stage above needed only the view's size, so the
-        // scarce drawable is requested here — after snapshot/prepare/plan — immediately before the
-        // render-pass descriptor is configured for the drawable-writing passes. Under eager acquisition
-        // (fallback) it was already acquired at the top of the frame.
-        if framePacer.usesLateDrawableAcquisition, acquiredRPD == nil {
+        // scarce drawable is requested here — after snapshot/prepare/plan/build — immediately before its
+        // texture is bound into the drawable-writing RPD slot. Under eager acquisition (fallback) it was
+        // already acquired at the top of the frame.
+        if framePacer.usesLateDrawableAcquisition, acquiredDrawable == nil {
             guard acquireDrawable() else {
                 // `cmd` already carries the slot-completion handler, so committing it (empty) releases
                 // the frame slot; do not also `abandonSlot()`, which would double-release.
@@ -1454,27 +1612,29 @@ public final class MetalRenderer: @MainActor Renderer {
             }
         }
         frameStats.cpuDrawableWaitTimeSeconds += cpuDrawableWaitSeconds
-        guard let drawable = acquiredDrawable, let rpd = acquiredRPD else {
+        guard let drawable = acquiredDrawable else {
             frameStats.frameStatus = .skippedDrawableUnavailable
             cmd.commit()
             return
         }
 
-        // Under render scale the forward pass renders into the renderer-owned reduced colour/depth
-        // attachments instead of the view's drawable-tied MSAA attachments; the reduced resolved depth
-        // feeds the post-resolve passes. At full scale the view's attachments are used unchanged.
-        if let scaledTargets {
-            rpd.colorAttachments[0].texture = scaledTargets.color
-            rpd.colorAttachments[0].resolveTexture = nil
-            rpd.depthAttachment.texture = scaledTargets.depth
+        // Bind the drawable into the forward RPD's drawable-dependent slot (native path only). Under MSAA
+        // the drawable is the resolve target of the renderer-owned MSAA colour attachment; single-sample,
+        // it is the colour attachment texture itself. The forward node retargets this to the graph's
+        // scene-colour transient when the frame runs the HDR/post pipeline (`sceneColorActive`), so this
+        // drawable binding only takes effect when the forward pass writes the drawable directly.
+        if !usesRasterRenderScale {
+            if useMSAA, nativeForwardColor != nil {
+                rpd.colorAttachments[0].resolveTexture = drawable.texture
+            } else {
+                rpd.colorAttachments[0].texture = drawable.texture
+            }
         }
-        rpd.colorAttachments[0].clearColor = clearColor(for: submission.environment.background)
 
-        // MTKView gives an MSAA colour + depth attachment (auto-resolving colour to the
-        // drawable). We additionally resolve the depth into a single-sample texture so the
-        // post-resolve passes (raster bloom, selection mask/outline, wire, overlays) depth-test
-        // against a matching texture. Raster bloom resolves scene colour to an intermediate
-        // texture first, then composites into the drawable before editor chrome.
+        // The renderer owns the forward MSAA colour + depth attachments. We additionally resolve
+        // the depth into a single-sample texture so the post-resolve passes (raster bloom, selection
+        // mask/outline, wire, overlays) depth-test against a matching texture. Raster bloom resolves scene
+        // colour to an intermediate texture first, then composites into the drawable before editor chrome.
         let runsHiZPyramid = framePlan.runsHiZPyramid
         let runsHiZVisibility = framePlan.runsHiZVisibility
         let needsHiZDepthSource = framePlan.needsHiZDepthSource
