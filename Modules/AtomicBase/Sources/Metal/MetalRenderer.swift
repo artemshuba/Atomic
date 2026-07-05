@@ -146,31 +146,22 @@ public final class MetalRenderer: @MainActor Renderer {
     /// ``setEnvironmentCubemap(_:sourceURL:)`` for the cube case so the type is validated at the call
     /// site. `rgba16Float`/`rgba32Float` sources are accepted for HDR range.
     public var environmentTexture: MTLTexture? {
-        didSet {
-            let oldIdentifier = oldValue.map(ObjectIdentifier.init)
-            let newIdentifier = environmentTexture.map(ObjectIdentifier.init)
-            guard oldIdentifier != newIdentifier else { return }
-            if environmentTexture == nil {
-                environmentSourceURL = nil
-                environmentSourceTextureIdentifier = nil
-                environmentIBLPreparationState = .none
-            } else {
-                environmentIBLPreparationState = .preparing
-            }
-            environmentIBLPass.invalidatePreparedEnvironment()
-        }
+        get { environmentCoordinator.environmentTexture }
+        set { environmentCoordinator.environmentTexture = newValue }
     }
     /// Directory used to cache generated IBL textures for the current environment.
     public var environmentCacheDirectory: URL? {
-        didSet {
-            guard oldValue != environmentCacheDirectory, environmentTexture != nil else { return }
-            environmentIBLPreparationState = .preparing
-            environmentIBLPass.invalidatePreparedEnvironment()
-        }
+        get { environmentCoordinator.cacheDirectory }
+        set { environmentCoordinator.cacheDirectory = newValue }
     }
-    public private(set) var environmentIBLPreparationState: RendererEnvironmentIBLPreparationState = .none
+    public var environmentIBLPreparationState: RendererEnvironmentIBLPreparationState {
+        environmentCoordinator.preparationState
+    }
     /// Intensity multiplier for environment lighting and background contribution.
-    public var environmentIntensity: Float = 1.0
+    public var environmentIntensity: Float {
+        get { environmentCoordinator.intensity }
+        set { environmentCoordinator.intensity = newValue }
+    }
     /// Screen-space reflection settings for the live raster post pipeline. Disabled by default; enabling
     /// it adds a G-buffer prepass and a ray-march reflection pass.
     ///
@@ -374,20 +365,14 @@ public final class MetalRenderer: @MainActor Renderer {
     private let screenSpaceReflectionPass: MetalScreenSpaceReflectionPass
     private let viewportOverlayPass: MetalViewportOverlayPass
     private let rasterPostProcessPass: MetalRasterPostProcessPass
-    private let environmentIBLPass: MetalEnvironmentIBLPass
-    private let atmosphereLUTPass: MetalAtmosphereLUTPass
+    /// Owns environment texture identity, IBL/LUT preparation, and the scene-managed background
+    /// cubemap; the public `environment*` API forwards here.
+    private let environmentCoordinator: MetalEnvironmentCoordinator
     private let hiZPyramidPass: MetalHiZPyramidPass
     private let hiZVisibilityPass: MetalHiZVisibilityPass
     private let hiZCullingCoordinator = MetalHiZCullingCoordinator(
         maxFramesInFlight: MetalRenderer.maxFramesInFlight)
     private let offscreenImageRenderer: MetalOffscreenImageRenderer
-    private var environmentSourceURL: URL?
-    private var environmentSourceTextureIdentifier: ObjectIdentifier?
-    /// Loader for a `SceneBackground.cubemap` environment; created lazily on first use.
-    private lazy var backgroundTextureLoader = TextureLoader(device: device)
-    /// The `(url, encoding)` of the cubemap the renderer loaded from a `SceneBackground.cubemap` — so it
-    /// loads once per reference and only clears the environment it itself set (never an imperative one).
-    private var backgroundManagedCubemap: (url: URL, encoding: ColorEncoding)?
     private let pathTracerCoordinator: MetalPathTracerCoordinator
     private let spatialUpscaler: MetalSpatialUpscaler
     private let temporalUpscaler: MetalTemporalUpscaler
@@ -405,7 +390,6 @@ public final class MetalRenderer: @MainActor Renderer {
     /// the baseline. Passes that already take `stats: inout` (mesh cache, point/spot shadows) increment
     /// their per-frame field directly and are not diffed here.
     private var lastFeatureEdgeExtractionCount = 0
-    private var lastIBLPrepareCount = 0
     private let gpuFrameTime = MetalGPUFrameTimeStore()
     /// Parks the most recently completed realtime-raster frame's per-pass GPU timing buckets (one frame
     /// late, resolved off-main in the completion handler); read into `stats` by `finalizeFrameStats`.
@@ -512,8 +496,7 @@ public final class MetalRenderer: @MainActor Renderer {
         self.screenSpaceReflectionPass = MetalScreenSpaceReflectionPass(device: device)
         self.viewportOverlayPass = MetalViewportOverlayPass(device: device, frameSlotCount: Self.maxFramesInFlight)
         self.rasterPostProcessPass = MetalRasterPostProcessPass(device: device)
-        self.environmentIBLPass = MetalEnvironmentIBLPass(device: device)
-        self.atmosphereLUTPass = MetalAtmosphereLUTPass(device: device)
+        self.environmentCoordinator = MetalEnvironmentCoordinator(device: device)
         self.hiZPyramidPass = MetalHiZPyramidPass(device: device)
         self.hiZVisibilityPass = MetalHiZVisibilityPass(device: device, frameSlotCount: Self.maxFramesInFlight)
         self.frameResourcePreparer = MetalFrameResourcePreparer(
@@ -544,20 +527,7 @@ public final class MetalRenderer: @MainActor Renderer {
     /// `textureType` (see ``environmentTexture``). For an explicit, validated cube entry point use
     /// ``setEnvironmentCubemap(_:sourceURL:)``.
     public func setEnvironmentTexture(_ texture: MTLTexture?, sourceURL: URL?) {
-        let previousSourceURL = environmentSourceURL
-        let previousSourceTextureIdentifier = environmentSourceTextureIdentifier
-        let newSourceTextureIdentifier = texture.map(ObjectIdentifier.init)
-        environmentTexture = texture
-        environmentSourceURL = sourceURL
-        environmentSourceTextureIdentifier = newSourceTextureIdentifier
-        if texture == nil {
-            environmentIBLPreparationState = .none
-        } else if previousSourceTextureIdentifier != newSourceTextureIdentifier || previousSourceURL != sourceURL {
-            environmentIBLPreparationState = .preparing
-            if previousSourceTextureIdentifier == newSourceTextureIdentifier {
-                environmentIBLPass.invalidatePreparedEnvironment()
-            }
-        }
+        environmentCoordinator.setEnvironmentTexture(texture, sourceURL: sourceURL)
     }
 
     /// Sets a 6-face cubemap as the HDR environment, validating the texture type at the call site.
@@ -648,8 +618,7 @@ public final class MetalRenderer: @MainActor Renderer {
         try shadowPass.configure(library: lib)
         try pointShadowPass.configure(library: lib)
         try spotShadowPass.configure(library: lib)
-        try environmentIBLPass.configure(library: lib)
-        try atmosphereLUTPass.configure(library: lib)
+        try environmentCoordinator.configure(library: lib)
         particlePass.configure(library: lib)
         try screenSpaceReflectionPass.configure(library: lib, sceneColorPixelFormat: configuration.colorPixelFormat)
         try hiZPyramidPass.configure(library: lib)
@@ -953,9 +922,7 @@ public final class MetalRenderer: @MainActor Renderer {
         let featureEdgeTotal = selectionWirePass.featureEdgeExtractionCount
         frameStats.featureEdgeExtractionCount = max(0, featureEdgeTotal - lastFeatureEdgeExtractionCount)
         lastFeatureEdgeExtractionCount = featureEdgeTotal
-        let iblTotal = environmentIBLPass.preparedTextureBuildCount
-        frameStats.iblPrepareCount = max(0, iblTotal - lastIBLPrepareCount)
-        lastIBLPrepareCount = iblTotal
+        frameStats.iblPrepareCount = environmentCoordinator.consumeIBLPrepareDelta()
         if collectsDetailedStats {
             frameStats.meshBufferMemoryByteCount = resourceCache.meshBufferMemoryByteCount
                 + selectionWirePass.memoryByteCount
@@ -993,72 +960,31 @@ public final class MetalRenderer: @MainActor Renderer {
         // explicitly right after finalizing.
     }
 
-    /// Applies a `SceneBackground.cubemap` as the environment cubemap (skybox + IBL): loads the cube once
-    /// per `(url, encoding)` and sets it via ``setEnvironmentCubemap(_:sourceURL:)``. When the scene
-    /// switches away from a cubemap background the renderer previously loaded, it clears that environment —
-    /// but never an environment set imperatively by the host.
+    /// Applies a `SceneBackground.cubemap` as the environment cubemap (skybox + IBL) via the
+    /// environment coordinator: loads the cube once per `(url, encoding)` and routes it through the
+    /// validated cube entry point. When the scene switches away from a cubemap the renderer loaded,
+    /// the coordinator clears that environment — but never an environment set imperatively by the host.
     private func applySceneBackgroundEnvironment(_ background: SceneBackground) {
-        if case .cubemap(let url, let encoding) = background {
-            guard backgroundManagedCubemap?.url != url || backgroundManagedCubemap?.encoding != encoding else {
-                return
-            }
-            // Record the attempt before loading so a persistent failure does not retry every frame.
-            backgroundManagedCubemap = (url, encoding)
-            if let cube = try? backgroundTextureLoader.loadCubemap(from: url, colorEncoding: encoding) {
-                try? setEnvironmentCubemap(cube, sourceURL: url)
-            }
-        } else if backgroundManagedCubemap != nil {
-            backgroundManagedCubemap = nil
-            environmentTexture = nil
+        if let resolved = environmentCoordinator.resolveSceneBackground(background) {
+            try? setEnvironmentCubemap(resolved.texture, sourceURL: resolved.sourceURL)
         }
     }
 
     private func prepareEnvironmentIBLIfNeeded() {
-        let sourceURL: URL?
-        if let environmentTexture,
-           let environmentSourceTextureIdentifier,
-           ObjectIdentifier(environmentTexture) == environmentSourceTextureIdentifier {
-            sourceURL = environmentSourceURL
-        } else {
-            sourceURL = nil
-        }
-
-        environmentIBLPreparationState = environmentIBLPass.build(
-            from: environmentTexture,
-            sourceURL: sourceURL,
-            cacheDirectory: environmentCacheDirectory,
-            commandQueue: queue
-        )
+        environmentCoordinator.prepareIBLIfNeeded(commandQueue: queue)
     }
 
     /// Internal: the atmospheric transmittance LUT for the current profile, or nil when unbuilt.
-    var atmosphereTransmittanceLUT: MTLTexture? { atmosphereLUTPass.transmittanceLUT }
+    var atmosphereTransmittanceLUT: MTLTexture? { environmentCoordinator.transmittanceLUT }
 
     /// Builds the atmospheric transmittance LUT when atmosphere is enabled (revision-gated on the
     /// profile, so an unchanged profile reuses the cached LUT). Sky/scattering consumes it.
     private func prepareAtmosphereLUTIfNeeded() {
-        guard atmosphere.isEnabled else { return }
-        atmosphereLUTPass.build(profile: atmosphere.profile, commandQueue: queue)
+        environmentCoordinator.prepareAtmosphereLUTIfNeeded(settings: atmosphere, commandQueue: queue)
     }
 
     private func forwardEnvironmentBindings() -> MetalForwardRenderPass.EnvironmentBindings {
-        // A `.typeCube` environment is sampled directly by the sky pass; any other texture type is
-        // treated as an equirectangular lat-long source. IBL (irradiance/prefiltered) is built from
-        // either kind, so the lit-geometry bindings are identical regardless of source.
-        let isCube = environmentTexture?.textureType == .typeCube
-        return MetalForwardRenderPass.EnvironmentBindings(
-            equirectTexture: isCube ? nil : environmentTexture,
-            environmentCubeTexture: isCube ? environmentTexture : nil,
-            environmentIsCube: isCube,
-            intensity: environmentIntensity,
-            irradianceTexture: environmentIBLPass.irradianceTexture,
-            prefilteredTexture: environmentIBLPass.prefilteredTexture,
-            brdfLUTTexture: environmentIBLPass.brdfLUTTexture,
-            hasDiffuseIBL: environmentIBLPass.hasDiffuseIBL,
-            hasSpecularIBL: environmentIBLPass.hasSpecularIBL,
-            maxSpecularMip: environmentIBLPass.maxSpecularMip,
-            atmosphereTransmittanceLUT: atmosphereLUTPass.transmittanceLUT
-        )
+        environmentCoordinator.forwardEnvironmentBindings()
     }
 
     private func forwardShadowBindings(
@@ -1749,7 +1675,7 @@ public final class MetalRenderer: @MainActor Renderer {
                 viewProjection: viewProjectionMatrix,
                 cameraPosition: cameraPosition,
                 atmosphere: rasterFrameSnapshot.settings.atmosphere,
-                atmosphereTransmittanceLUT: atmosphereLUTPass.transmittanceLUT,
+                atmosphereTransmittanceLUT: environmentCoordinator.transmittanceLUT,
                 encoder: enc
             )
             // context.frameUniforms is an IUO assigned by the shadows node; take a local for the
@@ -3023,7 +2949,7 @@ public final class MetalRenderer: @MainActor Renderer {
                 viewProjection: viewProjectionMatrix,
                 cameraPosition: cameraPosition,
                 atmosphere: rasterFrameSnapshot.settings.atmosphere,
-                atmosphereTransmittanceLUT: atmosphereLUTPass.transmittanceLUT,
+                atmosphereTransmittanceLUT: environmentCoordinator.transmittanceLUT,
                 encoder: forwardEncoder
             )
             forwardPass.encodeForwardPass(
