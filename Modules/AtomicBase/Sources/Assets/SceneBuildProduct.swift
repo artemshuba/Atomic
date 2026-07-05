@@ -113,8 +113,12 @@ public extension Scene {
     ///
     /// This is the only phase that should create or mutate live ``Node``/``Component`` objects.
     @discardableResult
-    func commitSceneBuildProduct(_ product: SceneBuildProduct, parent: Node? = nil) -> [Node] {
-        addSceneAsset(product.sceneAsset, parent: parent)
+    func commitSceneBuildProduct(
+        _ product: SceneBuildProduct,
+        parent: Node? = nil,
+        componentBuilders: SceneComponentBuilderRegistry = SceneComponentBuilderRegistry()
+    ) -> [Node] {
+        addSceneAsset(product.sceneAsset, parent: parent, componentBuilders: componentBuilders)
     }
 
     /// Materializes a background-built scene product into the live scene graph in batches.
@@ -128,8 +132,15 @@ public extension Scene {
         _ product: SceneBuildProduct,
         parent: Node? = nil,
         options: SceneBuildCommitOptions,
+        componentBuilders: SceneComponentBuilderRegistry = SceneComponentBuilderRegistry(),
         progress: SceneBuildProgressHandler? = nil
     ) async -> [Node] {
-        await addSceneAsset(product.sceneAsset, parent: parent, commitOptions: options, progress: progress)
+        await addSceneAsset(
+            product.sceneAsset,
+            parent: parent,
+            commitOptions: options,
+            componentBuilders: componentBuilders,
+            progress: progress
+        )
     }
 }
