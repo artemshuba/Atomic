@@ -212,6 +212,19 @@ public final class MetalRenderer: @MainActor Renderer {
     /// synchronous for source-compatible host behavior. Enabled by default; disable as an escape hatch
     /// while validating off-main rendering on a host app.
     public var usesAsyncRenderWorker = true
+    /// Acquire the live drawable **late** — after the frame's snapshot, resource
+    /// preparation, plan, and graph build have succeeded — instead of eagerly at the top of the frame.
+    /// Enabled by default: it holds the scarce CoreAnimation drawable for the shortest possible window
+    /// (Apple's late-acquisition guidance), reducing main-thread stalls when the GPU falls behind. Set
+    /// false to restore the pre-step-3 eager acquisition as a fallback for one release.
+    ///
+    /// - Note: Both settings acquire the drawable on the main actor via the attached `MTKView`; the flag
+    ///   only changes *when*. Acquiring on the render worker additionally requires renderer-owned MSAA
+    ///   attachments — see the design notes R-plan step 3.
+    public var usesLateDrawableAcquisition: Bool {
+        get { framePacer.usesLateDrawableAcquisition }
+        set { framePacer.usesLateDrawableAcquisition = newValue }
+    }
     /// Build the forward per-tile light lists on the GPU (compute) — the default — instead of on the
     /// CPU; set false to fall back to CPU tiling. Validated visually identical to the CPU path with a
     /// large CPU saving on many-light scenes (e.g. ~21 ms → ~8 ms CPU, 40 → 60 fps at 59 lights).
@@ -340,7 +353,9 @@ public final class MetalRenderer: @MainActor Renderer {
     /// they must not rewrite a live frame's slot; they wait for completion before returning, so a
     /// single extra slot is never rewritten while its own GPU work is in flight.
     private static let offscreenFrameSlot = maxFramesInFlight
-    private let framesInFlight = MetalFramesInFlight(maxFramesInFlight: MetalRenderer.maxFramesInFlight)
+    /// Owns the frames-in-flight throttle, drawable-acquisition timing, and the live-frame submission
+    /// policy. The synchronous offscreen path bypasses it.
+    private let framePacer = MetalFramePacer(maxFramesInFlight: MetalRenderer.maxFramesInFlight)
 
     private weak var view: MTKView?
     private var library: MTLLibrary?
@@ -1255,31 +1270,52 @@ public final class MetalRenderer: @MainActor Renderer {
         // frames-in-flight throttle stacks both stalls onto the main thread and extends drawable
         // hold time (Apple guidance: acquire drawables as late as possible).
         let frameThrottleStart = CACurrentMediaTime()
-        let frameSlot = framesInFlight.beginFrame()
+        let frameSlot = framePacer.beginSlot()
         frameStats.cpuFrameThrottleTimeSeconds += CACurrentMediaTime() - frameThrottleStart
 
-        let drawableWaitStart = CACurrentMediaTime()
-        guard let drawable = view?.currentDrawable,
-              let rpd = view?.currentRenderPassDescriptor,
-              let cmd = queue.makeCommandBuffer()
-        else {
-            // Frame abandoned before any command buffer exists: release the slot directly.
-            framesInFlight.signalFrameCompleted()
+        guard let cmd = queue.makeCommandBuffer() else {
+            // No command buffer: release the slot directly (drawable not yet touched).
+            framePacer.abandonSlot()
             frameStats.frameStatus = .skippedDrawableUnavailable
             return
         }
-        frameStats.cpuDrawableWaitTimeSeconds += CACurrentMediaTime() - drawableWaitStart
+
+        // The drawable size comes from the view, not the drawable, so the snapshot/plan/build stages
+        // below need no drawable. Under late acquisition (``MetalFramePacer/usesLateDrawableAcquisition``,
+        // the default) the drawable + render-pass descriptor are requested only after those stages
+        // succeed — `acquireDrawable()`, called just before the graph's render-pass setup — so the
+        // scarce drawable is held for the shortest possible window. Under eager acquisition (fallback)
+        // they are requested up front here.
+        let drawableSize = view?.drawableSize ?? .zero
+        var acquiredDrawable: (any CAMetalDrawable)?
+        var acquiredRPD: MTLRenderPassDescriptor?
+        var cpuDrawableWaitSeconds: CFTimeInterval = 0
+        func acquireDrawable() -> Bool {
+            let drawableWaitStart = CACurrentMediaTime()
+            defer { cpuDrawableWaitSeconds += CACurrentMediaTime() - drawableWaitStart }
+            guard let drawable = view?.currentDrawable,
+                  let rpd = view?.currentRenderPassDescriptor else {
+                return false
+            }
+            acquiredDrawable = drawable
+            acquiredRPD = rpd
+            return true
+        }
+
+        if !framePacer.usesLateDrawableAcquisition {
+            guard acquireDrawable() else {
+                // Frame abandoned before the drawable existed: release the slot directly.
+                framePacer.abandonSlot()
+                frameStats.cpuDrawableWaitTimeSeconds += cpuDrawableWaitSeconds
+                frameStats.frameStatus = .skippedDrawableUnavailable
+                return
+            }
+        }
 
         // Every path past this point must commit `cmd` so the completion handler
         // releases the acquired frame slot.
-        let framesInFlight = self.framesInFlight
         let gpuFrameTime = self.gpuFrameTime
-        cmd.addCompletedHandler { completedBuffer in
-            gpuFrameTime.record(seconds: completedBuffer.gpuEndTime - completedBuffer.gpuStartTime)
-            framesInFlight.signalFrameCompleted()
-        }
-
-        let drawableSize = view?.drawableSize ?? .zero
+        framePacer.installSlotCompletionHandler(on: cmd, gpuFrameTime: gpuFrameTime)
         let capturedRasterFrameSnapshot = RenderFrameSnapshot(
             submission: submission,
             camera: camera,
@@ -1403,6 +1439,27 @@ public final class MetalRenderer: @MainActor Renderer {
             ? scaledChromeDepthTexture(width: drawableWidth, height: drawableHeight)
             : nil
 
+        // Late drawable acquisition (default): every stage above needed only the view's size, so the
+        // scarce drawable is requested here — after snapshot/prepare/plan — immediately before the
+        // render-pass descriptor is configured for the drawable-writing passes. Under eager acquisition
+        // (fallback) it was already acquired at the top of the frame.
+        if framePacer.usesLateDrawableAcquisition, acquiredRPD == nil {
+            guard acquireDrawable() else {
+                // `cmd` already carries the slot-completion handler, so committing it (empty) releases
+                // the frame slot; do not also `abandonSlot()`, which would double-release.
+                frameStats.cpuDrawableWaitTimeSeconds += cpuDrawableWaitSeconds
+                frameStats.frameStatus = .skippedDrawableUnavailable
+                cmd.commit()
+                return
+            }
+        }
+        frameStats.cpuDrawableWaitTimeSeconds += cpuDrawableWaitSeconds
+        guard let drawable = acquiredDrawable, let rpd = acquiredRPD else {
+            frameStats.frameStatus = .skippedDrawableUnavailable
+            cmd.commit()
+            return
+        }
+
         // Under render scale the forward pass renders into the renderer-owned reduced colour/depth
         // attachments instead of the view's drawable-tied MSAA attachments; the reduced resolved depth
         // feeds the post-resolve passes. At full scale the view's attachments are used unchanged.
@@ -1504,72 +1561,36 @@ public final class MetalRenderer: @MainActor Renderer {
             return
         }
 
-        let runGraph = compiledGraph.execute
-
-        func finishGraphFrame() {
-            if let pipelineFailure = context.pipelineFailure {
-                statsBox.stats.frameStatus = pipelineFailure
-                frameStats = statsBox.stats
-                cmd.commit()
-                return
-            }
-
-            pruneRendererCachesIfNeeded(scene: scene, submission: submission, stats: &statsBox.stats)
-
-            statsBox.stats.usedRenderGraph = true
-            statsBox.stats.didRenderFrame = true
-            statsBox.stats.frameStatus = .rendered
-            frameStats = statsBox.stats
-            cmd.present(drawable)
-            cmd.commit()
-        }
-
-        if usesAsyncWorkerSubmission {
-            let didSchedule = renderWorker.submitFrameIfIdle(
-                for: framePlan,
-                {
-                    self.resourceCache.uploadBuffers(for: meshUploadRequests, stats: &statsBox.stats)
-                    runGraph()
-                    // Present + commit directly from the worker (legal from any thread):
-                    // presentation latency must not depend on how busy the main run loop
-                    // is with SwiftUI work. Main-actor bookkeeping (prune, stats, observer
-                    // notification) still hops to the completion below.
-                    if context.pipelineFailure == nil {
-                        statsBox.stats.usedRenderGraph = true
-                        statsBox.stats.didRenderFrame = true
-                        statsBox.stats.frameStatus = .rendered
-                        cmd.present(drawable)
-                        cmd.commit()
-                    } else {
-                        cmd.commit()
-                    }
-                },
-                completion: { [self] in
-                    if let pipelineFailure = context.pipelineFailure {
-                        statsBox.stats.frameStatus = pipelineFailure
-                    } else {
-                        pruneRendererCachesIfNeeded(scene: scene, submission: submission, stats: &statsBox.stats)
-                    }
-                    statsRecording.finishFromAsyncCompletion(&statsBox.stats) { [self] frameStats, previousStats in
-                        finalizeFrameStats(&frameStats, previousStats: previousStats, frameStart: frameStart)
-                    }
-                    completion()
+        // Hand the built frame to the pacer, which owns the worker-vs-main submission policy and
+        // present/commit-on-worker. The renderer supplies only the frame-specific hooks (buffer upload,
+        // cache prune, async stats finalize) as closures; the pacer commits `cmd` exactly once.
+        let submitRequest = MetalFramePacer.SubmitRequest(
+            commandBuffer: cmd,
+            drawable: drawable,
+            statsBox: statsBox,
+            context: context,
+            framePlan: framePlan,
+            async: usesAsyncWorkerSubmission,
+            uploadBuffers: { self.resourceCache.uploadBuffers(for: meshUploadRequests, stats: &statsBox.stats) },
+            runGraph: compiledGraph.execute,
+            prune: { self.pruneRendererCachesIfNeeded(scene: scene, submission: submission, stats: &statsBox.stats) },
+            finalizeAsyncStats: {
+                statsRecording.finishFromAsyncCompletion(&statsBox.stats) { [self] frameStats, previousStats in
+                    finalizeFrameStats(&frameStats, previousStats: previousStats, frameStart: frameStart)
                 }
-            )
-            guard didSchedule else {
-                frameStats.frameStatus = .skippedRendererNotReady
-                cmd.commit()
-                return
-            }
+            },
+            completion: completion
+        )
+        switch framePacer.submit(submitRequest, renderWorker: renderWorker) {
+        case .submittedSynchronously:
+            // The synchronous path already committed; hand the accumulated stats back to the local so
+            // the `defer` finalizes+publishes them.
+            frameStats = statsBox.stats
+        case .submittedAsynchronously:
             statsRecording.deferToAsyncCompletion()
-            return
+        case .coalesced:
+            frameStats.frameStatus = .skippedRendererNotReady
         }
-
-        renderWorker.encodeFrame(for: framePlan) {
-            self.resourceCache.uploadBuffers(for: meshUploadRequests, stats: &statsBox.stats)
-            runGraph()
-        }
-        finishGraphFrame()
     }
 
 
@@ -2680,25 +2701,22 @@ public final class MetalRenderer: @MainActor Renderer {
             return false
         }
 
-        // Slot first, drawable second — same late-acquisition ordering as the raster path.
+        // Slot first, drawable second — same late-acquisition ordering as the raster path (the PT
+        // preview keeps eager drawable acquisition; its chrome depth prelude reads the drawable during
+        // build, so there is no separate deferral seam here).
         let frameThrottleStart = CACurrentMediaTime()
-        let frameSlot = framesInFlight.beginFrame()
+        let frameSlot = framePacer.beginSlot()
         stats.cpuFrameThrottleTimeSeconds += CACurrentMediaTime() - frameThrottleStart
 
         let drawableWaitStart = CACurrentMediaTime()
         guard let drawable = view.currentDrawable,
               let cmd = queue.makeCommandBuffer() else {
-            framesInFlight.signalFrameCompleted()
+            framePacer.abandonSlot()
             stats.frameStatus = .skippedDrawableUnavailable
             return false
         }
         stats.cpuDrawableWaitTimeSeconds += CACurrentMediaTime() - drawableWaitStart
-        let framesInFlight = self.framesInFlight
-        let gpuFrameTime = self.gpuFrameTime
-        cmd.addCompletedHandler { completedBuffer in
-            gpuFrameTime.record(seconds: completedBuffer.gpuEndTime - completedBuffer.gpuStartTime)
-            framesInFlight.signalFrameCompleted()
-        }
+        framePacer.installSlotCompletionHandler(on: cmd, gpuFrameTime: gpuFrameTime)
 
         let drawableSize = view.drawableSize
         let requestedWidth = max(1, Int(drawableSize.width.rounded()))

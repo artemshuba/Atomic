@@ -771,7 +771,15 @@ final class RendererStatsTests: XCTestCase {
         XCTAssertTrue(source.contains("graph.execute(plan)"))
         XCTAssertTrue(source.contains("let framePlan = renderWorker.makeFramePlan("))
         XCTAssertTrue(source.contains("capabilities: MetalRenderWorker.FrameCapabilities("))
-        XCTAssertTrue(source.contains("renderWorker.encodeFrame(for: framePlan)"))
+        // The raster path's synchronous worker encode moved into MetalFramePacer.submit.
+        let pacerURL = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent("Sources/Metal/MetalFramePacer.swift")
+        let pacer = try String(contentsOf: pacerURL, encoding: .utf8)
+        XCTAssertTrue(pacer.contains("renderWorker.encodeFrame(for: request.framePlan)"))
     }
 
     func testForegroundLayerWorkerPathUsesNonisolatedHelpersSourceGuard() throws {
@@ -838,7 +846,10 @@ final class RendererStatsTests: XCTestCase {
         XCTAssertTrue(source.contains("let completedFramesPerSecond = gpuFrameTime.completedFramesPerSecond"))
         XCTAssertTrue(source.contains("frameStats.framesPerSecond = completedFramesPerSecond > 0"))
         XCTAssertTrue(source.contains("guard !usesAsyncWorkerSubmission || !renderWorker.hasAsyncFrameInFlight else"))
-        XCTAssertTrue(source.contains("renderWorker.submitFrameIfIdle("))
+        // The raster loop now hands the built frame to MetalFramePacer, which owns the
+        // worker-vs-main submission policy (present/commit on the worker for async frames).
+        XCTAssertTrue(source.contains("framePacer.submit(submitRequest, renderWorker: renderWorker)"))
+        XCTAssertTrue(source.contains("async: usesAsyncWorkerSubmission"))
         // The `publishesFrameStats` / `finishesAsynchronously` + `defer` dance moved
         // into `MetalFrameStatsRecorder`. The renderer now seeds the frame + token from the recorder,
         // coalesces a busy frame via `skipPublish()`, and defers to the worker completion via
@@ -864,6 +875,20 @@ final class RendererStatsTests: XCTestCase {
         XCTAssertTrue(recorder.contains("framesPerSecond: previous.framesPerSecond"))
         XCTAssertTrue(recorder.contains("func begin() -> (stats: RendererStats, recording: FrameRecording)"))
         XCTAssertTrue(recorder.contains("guard publishesOnFinish else { return }"))
+
+        // The worker-side submission policy (async present/commit on the worker, sync
+        // present/commit on the caller) lives in MetalFramePacer, not inline in the render loop.
+        let pacerURL = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent("Sources/Metal/MetalFramePacer.swift")
+        let pacer = try String(contentsOf: pacerURL, encoding: .utf8)
+        XCTAssertTrue(pacer.contains("func submit(_ request: SubmitRequest, renderWorker: MetalRenderWorker) -> SubmitOutcome"))
+        XCTAssertTrue(pacer.contains("renderWorker.submitFrameIfIdle("))
+        XCTAssertTrue(pacer.contains("cmd.present(request.drawable)"))
+        XCTAssertTrue(pacer.contains("var usesLateDrawableAcquisition: Bool"))
     }
 
     @MainActor
