@@ -30,9 +30,13 @@ public enum MarqueeSelectionQuery {
     /// A screen-space selection rectangle in pixel coordinates (origin top-left). Order-independent:
     /// ``normalized`` reorders the corners, so a drag in any direction works.
     public struct Rect: Equatable {
+        /// Left edge, in pixels (origin top-left).
         public var minX: Float
+        /// Top edge, in pixels (origin top-left).
         public var minY: Float
+        /// Right edge, in pixels.
         public var maxX: Float
+        /// Bottom edge, in pixels.
         public var maxY: Float
 
         /// Creates a rectangle from explicit edges (does not reorder — see ``init(from:to:)``).

@@ -42,10 +42,15 @@ public struct ScreenSpaceProjector {
 
     /// The pixel-space screen rect a world AABB covers plus its nearest (closest-to-camera) depth.
     public struct ProjectedBounds: Equatable {
+        /// Left edge of the covered rect, in pixels.
         public var minX: Float
+        /// Top edge of the covered rect, in pixels.
         public var minY: Float
+        /// Right edge of the covered rect, in pixels.
         public var maxX: Float
+        /// Bottom edge of the covered rect, in pixels.
         public var maxY: Float
+        /// Closest-to-camera depth over the AABB (NDC/clip depth), for front-to-back ordering.
         public var nearestDepth: Float
 
         /// Creates a projected-bounds rectangle in pixel space.
