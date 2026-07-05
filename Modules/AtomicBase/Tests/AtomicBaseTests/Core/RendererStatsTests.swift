@@ -832,15 +832,33 @@ final class RendererStatsTests: XCTestCase {
 
         XCTAssertTrue(source.contains("allowsAsyncWorkerSubmission: true"))
         XCTAssertTrue(source.contains("let usesAsyncWorkerSubmission = allowsAsyncWorkerSubmission && usesAsyncRenderWorker"))
-        XCTAssertTrue(source.contains("framesPerSecond: previousStats.framesPerSecond"))
         XCTAssertTrue(source.contains("let completedFramesPerSecond = gpuFrameTime.completedFramesPerSecond"))
         XCTAssertTrue(source.contains("frameStats.framesPerSecond = completedFramesPerSecond > 0"))
         XCTAssertTrue(source.contains("guard !usesAsyncWorkerSubmission || !renderWorker.hasAsyncFrameInFlight else"))
-        XCTAssertTrue(source.contains("var publishesFrameStats = true"))
-        XCTAssertTrue(source.contains("publishesFrameStats = false\n            return"))
         XCTAssertTrue(source.contains("renderWorker.submitFrameIfIdle("))
-        XCTAssertTrue(source.contains("finishesAsynchronously = true"))
-        XCTAssertTrue(source.contains("if publishesFrameStats {\n                    finalizeFrameStats(&frameStats"))
+        // The `publishesFrameStats` / `finishesAsynchronously` + `defer` dance moved
+        // into `MetalFrameStatsRecorder`. The renderer now seeds the frame + token from the recorder,
+        // coalesces a busy frame via `skipPublish()`, and defers to the worker completion via
+        // `deferToAsyncCompletion()`; the `defer` finalizes+publishes only when the token still opts in.
+        XCTAssertTrue(source.contains("var (frameStats, statsRecording) = statsRecorder.begin()"))
+        XCTAssertTrue(source.contains("statsRecording.skipPublish()\n            return"))
+        XCTAssertTrue(source.contains("statsRecording.deferToAsyncCompletion()"))
+        XCTAssertTrue(source.contains("statsRecording.finish(&frameStats)"))
+        XCTAssertTrue(source.contains("statsRecording.finishFromAsyncCompletion(&frameStats)"))
+        XCTAssertFalse(source.contains("var publishesFrameStats = true"))
+        XCTAssertFalse(source.contains("var finishesAsynchronously = false"))
+
+        // The stats lifecycle transitions live in the recorder now.
+        let recorderURL = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent("Sources/Metal/MetalFrameStatsRecorder.swift")
+        let recorder = try String(contentsOf: recorderURL, encoding: .utf8)
+        XCTAssertTrue(recorder.contains("framesPerSecond: previous.framesPerSecond"))
+        XCTAssertTrue(recorder.contains("func begin() -> (stats: RendererStats, recording: FrameRecording)"))
+        XCTAssertTrue(recorder.contains("guard publishesOnFinish else { return }"))
     }
 
     @MainActor
