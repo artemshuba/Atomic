@@ -28,8 +28,18 @@ public extension Scene {
     /// Populates the scene from a loaded ``SceneAsset``: sets the environment, adds the cameras
     /// (selecting the active one), lights, top-level meshes, and the node hierarchy under `parent`
     /// (or ``Scene/root``). Returns the created top-level nodes.
+    ///
+    /// - Parameter componentBuilders: Host builders for the opaque per-node `components` bag. For
+    ///   every node payload whose namespace has a registered builder, the builder runs to attach a
+    ///   live component; unregistered namespaces are left untouched. The complete bag (registered or
+    ///   not) is retained on each node via ``SceneNodeComponentsComponent`` so a serializer can
+    ///   round-trip every entry. The default empty registry reproduces legacy behavior exactly.
     @discardableResult
-    func addSceneAsset(_ asset: SceneAsset, parent: Node? = nil) -> [Node] {
+    func addSceneAsset(
+        _ asset: SceneAsset,
+        parent: Node? = nil,
+        componentBuilders: SceneComponentBuilderRegistry = SceneComponentBuilderRegistry()
+    ) -> [Node] {
         environment = asset.environment
 
         let cameraNodes = asset.cameras.map { camera in
@@ -80,7 +90,7 @@ public extension Scene {
         }
 
         nodes.append(contentsOf: asset.nodes.map { entry in
-            addSceneNode(entry, parent: parent)
+            addSceneNode(entry, parent: parent, componentBuilders: componentBuilders)
         })
 
         return nodes
@@ -94,6 +104,7 @@ public extension Scene {
         _ asset: SceneAsset,
         parent: Node? = nil,
         commitOptions: SceneBuildCommitOptions,
+        componentBuilders: SceneComponentBuilderRegistry = SceneComponentBuilderRegistry(),
         progress: SceneBuildProgressHandler? = nil
     ) async -> [Node] {
         environment = asset.environment
@@ -161,6 +172,7 @@ public extension Scene {
             nodes.append(await addSceneNode(
                 entry,
                 parent: parent,
+                componentBuilders: componentBuilders,
                 commitState: commitState
             ))
         }
@@ -171,16 +183,26 @@ public extension Scene {
 
     /// Compatibility wrapper for callers that only need cooperative main-actor yielding.
     @discardableResult
-    func addSceneAssetYielding(_ asset: SceneAsset, parent: Node? = nil, yieldEvery: Int = 64) async -> [Node] {
+    func addSceneAssetYielding(
+        _ asset: SceneAsset,
+        parent: Node? = nil,
+        yieldEvery: Int = 64,
+        componentBuilders: SceneComponentBuilderRegistry = SceneComponentBuilderRegistry()
+    ) async -> [Node] {
         await addSceneAsset(
             asset,
             parent: parent,
-            commitOptions: SceneBuildCommitOptions(batchSize: yieldEvery)
+            commitOptions: SceneBuildCommitOptions(batchSize: yieldEvery),
+            componentBuilders: componentBuilders
         )
     }
 
     @discardableResult
-    private func addSceneNode(_ asset: SceneNodeAsset, parent: Node?) -> Node {
+    private func addSceneNode(
+        _ asset: SceneNodeAsset,
+        parent: Node?,
+        componentBuilders: SceneComponentBuilderRegistry
+    ) -> Node {
         let node = addNode(
             name: asset.name,
             position: asset.position,
@@ -219,8 +241,10 @@ public extension Scene {
             ))
         }
 
+        applySceneComponentBag(asset.components, to: node, componentBuilders: componentBuilders)
+
         for child in asset.children {
-            addSceneNode(child, parent: node)
+            addSceneNode(child, parent: node, componentBuilders: componentBuilders)
         }
 
         return node
@@ -230,6 +254,7 @@ public extension Scene {
     private func addSceneNode(
         _ asset: SceneNodeAsset,
         parent: Node?,
+        componentBuilders: SceneComponentBuilderRegistry,
         commitState: SceneAssetCommitState
     ) async -> Node {
         let node = addNode(
@@ -270,13 +295,50 @@ public extension Scene {
             ))
         }
 
+        applySceneComponentBag(asset.components, to: node, componentBuilders: componentBuilders)
+
         await commitState.didMaterializeUnit(message: "Committing hierarchy")
 
         for child in asset.children {
-            await addSceneNode(child, parent: node, commitState: commitState)
+            await addSceneNode(child, parent: node, componentBuilders: componentBuilders, commitState: commitState)
         }
 
         return node
+    }
+
+    /// Retains the node's opaque component bag for round-trip and runs any registered builders.
+    ///
+    /// The full bag (every namespace, registered or not) is attached first so an unclaimed entry
+    /// still survives a save. Registered builders then run per matching namespace; a builder that
+    /// throws is logged and skipped, leaving the payload preserved but its live component absent.
+    private func applySceneComponentBag(
+        _ bag: SceneNodeComponentBag,
+        to node: Node,
+        componentBuilders: SceneComponentBuilderRegistry
+    ) {
+        guard !bag.isEmpty else { return }
+        node.setSceneComponentBag(bag)
+
+        guard !componentBuilders.isEmpty else { return }
+        for namespace in bag.namespaces {
+            guard
+                let builder = componentBuilders.builder(for: namespace),
+                let payload = bag.payload(for: namespace)
+            else {
+                continue
+            }
+            do {
+                try builder(payload, node)
+            } catch {
+                AtomicLog.logger("SceneAsset").warning(
+                    """
+                    Component builder for namespace \(namespace, privacy: .public) failed on node \
+                    \(node.name, privacy: .public); payload preserved, component skipped: \
+                    \(String(describing: error), privacy: .public)
+                    """
+                )
+            }
+        }
     }
 }
 

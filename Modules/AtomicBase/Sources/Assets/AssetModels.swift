@@ -850,6 +850,11 @@ public struct SceneNodeAsset: Sendable {
     public var camera: SceneNodeCameraAsset?
     /// Optional light attached to this node.
     public var light: SceneNodeLightAsset?
+    /// Opaque, namespaced host component payloads preserved verbatim from the scene file. Empty
+    /// when the node declared no `components` field. The loader never interprets these; a host
+    /// reconstructs live components via a ``SceneComponentBuilderRegistry`` during assembly, and any
+    /// unclaimed namespace survives on the loaded node for round-trip.
+    public var components: SceneNodeComponentBag
     /// Child nodes.
     public var children: [SceneNodeAsset]
 
@@ -865,6 +870,7 @@ public struct SceneNodeAsset: Sendable {
         material: MaterialAsset? = nil,
         camera: SceneNodeCameraAsset? = nil,
         light: SceneNodeLightAsset? = nil,
+        components: SceneNodeComponentBag = SceneNodeComponentBag(),
         children: [SceneNodeAsset] = []
     ) {
         self.name = name
@@ -877,6 +883,7 @@ public struct SceneNodeAsset: Sendable {
         self.material = material
         self.camera = camera
         self.light = light
+        self.components = components
         self.children = children
     }
 }
