@@ -78,7 +78,7 @@ public final class DestructionSystem: SceneSystem {
 
         let parent = node.parent ?? scene.root
         let basePosition = node.position
-        let baseRotation = node.rotation
+        let baseOrientation = node.orientation
         let sourceBody = node.getComponent(RigidBodyComponent.self)
         let inheritedLinear = sourceBody?.linearVelocity ?? .zero
         let inheritedAngular = sourceBody?.angularVelocity ?? .zero
@@ -92,11 +92,11 @@ public final class DestructionSystem: SceneSystem {
         node.removeFromParent()
 
         for (index, chunk) in component.chunks.enumerated() {
-            let worldCenter = basePosition + rotate(chunk.localCenter, euler: baseRotation)
+            let worldCenter = basePosition + rotate(chunk.localCenter, by: baseOrientation)
 
             let shard = Node(name: "\(node.name) Shard \(index + 1)")
             shard.position = worldCenter
-            shard.rotation = baseRotation
+            shard.orientation = baseOrientation
             shard.addComponent(MeshComponent(mesh: chunk.mesh, material: renderMaterial))
 
             let mass = max(0.02, chunk.volume * component.profile.chunkDensity)
@@ -147,10 +147,10 @@ public final class DestructionSystem: SceneSystem {
         }
     }
 
-    /// Rotates a vector by an Euler (Z·Y·X) orientation, matching `Node.modelMatrix`.
-    private func rotate(_ vector: Vector3, euler: Vector3) -> Vector3 {
-        let rotation = Matrix4x4.rotationZ(euler.z) * Matrix4x4.rotationY(euler.y) * Matrix4x4.rotationX(euler.x)
-        let rotated = rotation * Vector4(vector.x, vector.y, vector.z, 0)
+    /// Rotates a vector by the source node's canonical orientation quaternion (destruction
+    /// copies the intact node's pose to shards without an Euler round-trip).
+    private func rotate(_ vector: Vector3, by orientation: Quaternion) -> Vector3 {
+        let rotated = orientation.matrix * Vector4(vector.x, vector.y, vector.z, 0)
         return Vector3(rotated.x, rotated.y, rotated.z)
     }
 }

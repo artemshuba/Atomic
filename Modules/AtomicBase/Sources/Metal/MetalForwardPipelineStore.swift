@@ -1,0 +1,331 @@
+import MetalKit
+import simd
+
+/// Owns the forward pass's pipeline/depth/sampler state objects and the shader-material pipeline
+/// registry: the `configureCore`/`configureView` builds, the lazily built format-matched variants
+/// (reduced-target transparent, section-cut cap), and the placeholder textures that satisfy the
+/// forward shader's fixed bind slots when a real resource is absent (extracted from
+/// `MetalForwardRenderPass`).
+///
+/// `@unchecked Sendable` under the same discipline as `MetalForwardRenderPass`: configuration runs
+/// on the main actor before encoding starts; the lazy pipeline/texture builds happen on the frame
+/// encoding path (main thread or render worker, never both concurrently for one frame).
+final class MetalForwardPipelineStore: @unchecked Sendable {
+    private let device: MTLDevice
+    private(set) var defaultLibrary: MTLLibrary?
+    private(set) var colorPixelFormat: MTLPixelFormat = .invalid
+    private(set) var depthPixelFormat: MTLPixelFormat = .invalid
+
+    private(set) var pipeline: MTLRenderPipelineState?
+    private(set) var multisamplePipeline: MTLRenderPipelineState?
+    private(set) var transparentPipeline: MTLRenderPipelineState?
+    private(set) var transparentMultisamplePipeline: MTLRenderPipelineState?
+    private(set) var transparentWeightedOITPipeline: MTLRenderPipelineState?
+    /// Stock alpha-blend transparent pipeline built for the reduced-resolution side
+    /// target's pixel format (RGBA16Float HDR), distinct from `transparentPipeline`, which is built
+    /// for the drawable format (BGRA8Unorm_sRGB in the live viewport). Lazily built and cached on
+    /// first reduced pass; rebuilt if the reduced target's format changes. Single sample, no OIT — the
+    /// reduced pass always encodes `usesWeightedOIT: false` at sampleCount 1.
+    private var reducedTargetTransparentPipeline: MTLRenderPipelineState?
+    private var reducedTargetTransparentPipelineColorFormat: MTLPixelFormat = .invalid
+    /// Section-cut cap pipeline (`v_clip_cap`/`f_clip_cap`), lazily built the first time a frame has a
+    /// clip plane and cached per `(colorFormat, depthFormat, sampleCount)` so the same target reuses
+    /// it. Clip-free scenes never build it, keeping the default path allocation-identical.
+    private var clipCapPipelineState: MTLRenderPipelineState?
+    private var clipCapPipelineKey: ClipCapPipelineKey?
+
+    private struct ClipCapPipelineKey: Equatable {
+        var colorFormat: MTLPixelFormat
+        var depthFormat: MTLPixelFormat
+        var sampleCount: Int
+    }
+
+    private(set) var viewportGridPlanePipeline: MTLRenderPipelineState?
+    private(set) var singleSampleViewportGridPlanePipeline: MTLRenderPipelineState?
+    private(set) var skyboxPipeline: MTLRenderPipelineState?
+    private(set) var lightVisualPipeline: MTLRenderPipelineState?
+    private(set) var depthState: MTLDepthStencilState?
+    private(set) var depthReadOnlyState: MTLDepthStencilState?
+    private(set) var depthAlwaysReadOnlyState: MTLDepthStencilState?
+    private(set) var defaultSamplerState: MTLSamplerState?
+    private(set) var shadowSamplerState: MTLSamplerState?
+
+    private let shaderMaterialRegistry = MetalShaderMaterialRegistry()
+
+    private var dummyEnvironmentTexture: MTLTexture?
+    private var dummyEnvironmentCubeTexture: MTLTexture?
+    private var dummyPointShadowCubeArray: MTLTexture?
+    private var dummySpotShadowArray: MTLTexture?
+
+    init(device: MTLDevice) {
+        self.device = device
+    }
+
+    var isReady: Bool { pipeline != nil }
+    var hasMultisamplePipeline: Bool { multisamplePipeline != nil }
+
+    func pipelineForRenderPass(useMSAA: Bool) -> MTLRenderPipelineState? {
+        useMSAA ? (multisamplePipeline ?? pipeline) : pipeline
+    }
+
+    func transparentPipelineForRenderPass(useMSAA: Bool) -> MTLRenderPipelineState? {
+        useMSAA ? (transparentMultisamplePipeline ?? transparentPipeline) : transparentPipeline
+    }
+
+    /// The stock alpha-blend transparent pipeline for the reduced-resolution side target.
+    ///
+    /// The reduced pass renders into an HDR side target (`RGBA16Float`) whose format differs from the
+    /// drawable format the instance's `transparentPipeline` was built for (`BGRA8Unorm_sRGB` in the
+    /// live viewport), so binding `transparentPipeline` there trips Metal's pipeline/framebuffer
+    /// format validation. When `colorFormat` already matches the configured `colorPixelFormat` (as in
+    /// the offscreen `renderImage` path), the existing `transparentPipeline` is reused unchanged.
+    /// Otherwise a format-matching variant is lazily built and cached, rebuilt only if the target
+    /// format changes. Single sample, no OIT — the reduced pass encodes `usesWeightedOIT: false` at
+    /// sampleCount 1.
+    func reducedTargetTransparentPipeline(colorFormat: MTLPixelFormat) -> MTLRenderPipelineState? {
+        guard colorFormat != colorPixelFormat else { return transparentPipeline }
+        if let cached = reducedTargetTransparentPipeline,
+           reducedTargetTransparentPipelineColorFormat == colorFormat {
+            return cached
+        }
+        guard let library = defaultLibrary else { return nil }
+        guard let pipeline = try? MetalPipelineFactory.makeForwardPipelineState(
+            device: device,
+            library: library,
+            colorPixelFormat: colorFormat,
+            depthPixelFormat: depthPixelFormat,
+            isBlendingEnabled: true
+        ) else {
+            return nil
+        }
+        reducedTargetTransparentPipeline = pipeline
+        reducedTargetTransparentPipelineColorFormat = colorFormat
+        return pipeline
+    }
+
+    /// Returns (lazily building) the cap pipeline matched to the current target format and sample
+    /// count. Built only when a clip plane is present, so clip-free scenes never allocate it.
+    func clipCapPipeline(sampleCount: Int) -> MTLRenderPipelineState? {
+        guard let defaultLibrary else { return nil }
+        let key = ClipCapPipelineKey(
+            colorFormat: colorPixelFormat,
+            depthFormat: depthPixelFormat == .invalid ? .depth32Float : depthPixelFormat,
+            sampleCount: sampleCount
+        )
+        if let clipCapPipelineState, clipCapPipelineKey == key { return clipCapPipelineState }
+        let pipeline = try? MetalPipelineFactory.makeClipCapPipelineState(
+            device: device,
+            library: defaultLibrary,
+            colorPixelFormat: key.colorFormat,
+            depthPixelFormat: key.depthFormat,
+            sampleCount: key.sampleCount
+        )
+        clipCapPipelineState = pipeline
+        clipCapPipelineKey = pipeline == nil ? nil : key
+        return pipeline
+    }
+
+    @MainActor
+    func configureCore(library: MTLLibrary, configuration: RenderConfiguration) throws {
+        defaultLibrary = library
+        colorPixelFormat = configuration.colorPixelFormat
+        depthPixelFormat = .depth32Float
+        pipeline = try MetalPipelineFactory.makeForwardPipelineState(
+            device: device,
+            library: library,
+            colorPixelFormat: configuration.colorPixelFormat,
+            depthPixelFormat: .depth32Float
+        )
+        transparentPipeline = try MetalPipelineFactory.makeForwardPipelineState(
+            device: device,
+            library: library,
+            colorPixelFormat: configuration.colorPixelFormat,
+            depthPixelFormat: .depth32Float,
+            isBlendingEnabled: true
+        )
+        transparentWeightedOITPipeline = try MetalPipelineFactory.makeForwardWeightedOITPipelineState(
+            device: device,
+            library: library,
+            depthPixelFormat: .depth32Float
+        )
+        skyboxPipeline = try MetalPipelineFactory.makeSkyboxPipelineState(
+            device: device,
+            library: library,
+            colorPixelFormat: configuration.colorPixelFormat,
+            depthPixelFormat: .depth32Float
+        )
+        lightVisualPipeline = try MetalPipelineFactory.makeLightVisualPipelineState(
+            device: device,
+            library: library,
+            colorPixelFormat: configuration.colorPixelFormat,
+            depthPixelFormat: .depth32Float
+        )
+        depthState = MetalPipelineFactory.makeDepthState(device: device)
+        depthReadOnlyState = MetalPipelineFactory.makeDepthReadOnlyState(device: device)
+        depthAlwaysReadOnlyState = MetalPipelineFactory.makeDepthAlwaysReadOnlyState(device: device)
+        defaultSamplerState = MetalPipelineFactory.makeDefaultSamplerState(device: device)
+        shadowSamplerState = MetalPipelineFactory.makeShadowSamplerState(device: device)
+    }
+
+    @MainActor
+    func configureView(library: MTLLibrary, view: MTKView, sampleCount: Int) throws {
+        defaultLibrary = library
+        colorPixelFormat = view.colorPixelFormat
+        depthPixelFormat = view.depthStencilPixelFormat
+        multisamplePipeline = sampleCount > 1
+            ? try MetalPipelineFactory.makeForwardPipelineState(device: device, library: library, view: view)
+            : nil
+        transparentMultisamplePipeline = sampleCount > 1
+            ? try MetalPipelineFactory.makeForwardPipelineState(
+                device: device,
+                library: library,
+                colorPixelFormat: view.colorPixelFormat,
+                depthPixelFormat: view.depthStencilPixelFormat,
+                sampleCount: sampleCount,
+                isBlendingEnabled: true
+            )
+            : nil
+        viewportGridPlanePipeline = try MetalPipelineFactory.makeViewportGridPlanePipelineState(
+            device: device,
+            library: library,
+            view: view
+        )
+        singleSampleViewportGridPlanePipeline = try MetalPipelineFactory.makeViewportGridPlanePipelineState(
+            device: device,
+            library: library,
+            view: view,
+            sampleCount: 1
+        )
+        skyboxPipeline = try MetalPipelineFactory.makeSkyboxPipelineState(device: device, library: library, view: view)
+        lightVisualPipeline = try MetalPipelineFactory.makeLightVisualPipelineState(
+            device: device,
+            library: library,
+            colorPixelFormat: view.colorPixelFormat,
+            depthPixelFormat: view.depthStencilPixelFormat,
+            sampleCount: sampleCount
+        )
+    }
+
+    // MARK: - Shader-material pipeline registry
+
+    func registerShaderMaterial(_ definition: MetalShaderMaterialDefinition, defaultLibrary: MTLLibrary?) throws {
+        try shaderMaterialRegistry.register(definition, defaultLibrary: defaultLibrary ?? self.defaultLibrary)
+    }
+
+    func unregisterShaderMaterial(shaderID: String) {
+        shaderMaterialRegistry.unregister(shaderID: shaderID)
+    }
+
+    /// Whether `shaderID` registered a weighted-OIT fragment variant.
+    func hasShaderMaterialOITFragment(shaderID: String) -> Bool {
+        shaderMaterialRegistry.hasOITFragment(shaderID: shaderID)
+    }
+
+    /// Registered-material pipeline for `shaderID` against `colorFormat` (built/cached by the registry).
+    func shaderMaterialPipeline(
+        shaderID: String,
+        colorFormat: MTLPixelFormat,
+        sampleCount: Int,
+        isBlendingEnabled: Bool
+    ) -> MTLRenderPipelineState? {
+        shaderMaterialRegistry.pipeline(
+            for: shaderID,
+            device: device,
+            defaultLibrary: defaultLibrary,
+            colorPixelFormat: colorFormat,
+            depthPixelFormat: depthPixelFormat,
+            sampleCount: sampleCount,
+            isBlendingEnabled: isBlendingEnabled
+        )
+    }
+
+    /// Registered weighted-OIT pipeline for `shaderID`, or `nil` if the host registered none.
+    func shaderMaterialOITPipeline(shaderID: String) -> MTLRenderPipelineState? {
+        shaderMaterialRegistry.oitPipeline(
+            for: shaderID,
+            device: device,
+            defaultLibrary: defaultLibrary,
+            depthPixelFormat: depthPixelFormat
+        )
+    }
+
+    // MARK: - Placeholder bind fixtures
+
+    /// 1x1 black RGBA16F texture bound where the forward shader expects an optional 2D texture.
+    func placeholderEnvironmentTexture() -> MTLTexture? {
+        if let dummyEnvironmentTexture { return dummyEnvironmentTexture }
+        let descriptor = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: .rgba16Float,
+            width: 1,
+            height: 1,
+            mipmapped: false
+        )
+        descriptor.usage = [.shaderRead]
+        let texture = device.makeTexture(descriptor: descriptor)
+        var pixel: [Float16] = [0, 0, 0, 1]
+        texture?.replace(
+            region: MTLRegionMake2D(0, 0, 1, 1),
+            mipmapLevel: 0,
+            withBytes: &pixel,
+            bytesPerRow: 4 * MemoryLayout<Float16>.size
+        )
+        dummyEnvironmentTexture = texture
+        return texture
+    }
+
+    /// 1x1 black RGBA16F cube bound where the forward shader expects an optional cube texture.
+    func placeholderEnvironmentCubeTexture() -> MTLTexture? {
+        if let dummyEnvironmentCubeTexture { return dummyEnvironmentCubeTexture }
+        let descriptor = MTLTextureDescriptor.textureCubeDescriptor(
+            pixelFormat: .rgba16Float,
+            size: 1,
+            mipmapped: false
+        )
+        descriptor.usage = [.shaderRead]
+        descriptor.storageMode = .shared
+        let texture = device.makeTexture(descriptor: descriptor)
+        var pixel: [Float16] = [0, 0, 0, 1]
+        for face in 0..<6 {
+            texture?.replace(
+                region: MTLRegionMake2D(0, 0, 1, 1),
+                mipmapLevel: 0,
+                slice: face,
+                withBytes: &pixel,
+                bytesPerRow: 4 * MemoryLayout<Float16>.size,
+                bytesPerImage: 4 * MemoryLayout<Float16>.size
+            )
+        }
+        dummyEnvironmentCubeTexture = texture
+        return texture
+    }
+
+    /// 1-slice cube-array stand-in for the point-shadow cube array bind slot.
+    func placeholderPointShadowCubeArray() -> MTLTexture? {
+        if let dummyPointShadowCubeArray { return dummyPointShadowCubeArray }
+        let descriptor = MTLTextureDescriptor()
+        descriptor.textureType = .typeCubeArray
+        descriptor.pixelFormat = .r32Float
+        descriptor.width = 1
+        descriptor.height = 1
+        descriptor.arrayLength = 1
+        descriptor.usage = [.shaderRead]
+        descriptor.storageMode = .private
+        dummyPointShadowCubeArray = device.makeTexture(descriptor: descriptor)
+        return dummyPointShadowCubeArray
+    }
+
+    /// 1-slice depth-array stand-in for the spot-shadow array bind slot.
+    func placeholderSpotShadowArray() -> MTLTexture? {
+        if let dummySpotShadowArray { return dummySpotShadowArray }
+        let descriptor = MTLTextureDescriptor()
+        descriptor.textureType = .type2DArray
+        descriptor.pixelFormat = .depth32Float
+        descriptor.width = 1
+        descriptor.height = 1
+        descriptor.arrayLength = 1
+        descriptor.usage = [.shaderRead]
+        descriptor.storageMode = .private
+        dummySpotShadowArray = device.makeTexture(descriptor: descriptor)
+        return dummySpotShadowArray
+    }
+}

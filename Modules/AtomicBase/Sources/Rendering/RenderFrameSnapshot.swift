@@ -47,6 +47,8 @@ public struct RasterRenderItemSnapshot: Sendable {
     public let traversalIndex: Int
     /// Render layer this item belongs to.
     public let renderLayer: MeshRenderLayer
+    /// Whether this item opts out of the scene clip plane (see ``MeshComponent/ignoresClipPlane``).
+    public let ignoresClipPlane: Bool
     /// Value-type material snapshot consumed by the raster path.
     public let material: RasterMaterialSnapshot
 
@@ -54,7 +56,7 @@ public struct RasterRenderItemSnapshot: Sendable {
     @MainActor
     public init(item: RenderItem) {
         self.objectID = RendererObjectID(node: item.node)
-        self.visibilityObjectID = UInt64(UInt(bitPattern: Unmanaged.passUnretained(item.node).toOpaque()))
+        self.visibilityObjectID = item.node.visibilityID
         self.nodeName = item.node.name
         self.mesh = RenderMeshResourceKey(meshID: item.mesh.id, contentVersion: item.mesh.contentVersion)
         self.vertexCount = item.mesh.vertices.count
@@ -67,6 +69,7 @@ public struct RasterRenderItemSnapshot: Sendable {
         self.normalMatrix = item.normalMatrix
         self.traversalIndex = item.traversalIndex
         self.renderLayer = item.renderLayer
+        self.ignoresClipPlane = item.ignoresClipPlane
         self.material = RasterMaterialSnapshot(material: item.material)
     }
 }
@@ -270,6 +273,8 @@ public struct RenderFrameSettingsSnapshot: Sendable, Equatable {
     public var volumetric: RendererVolumetricSettings
     /// Atmosphere settings captured for this frame.
     public var atmosphere: RendererAtmosphereSettings
+    /// Light-source visual settings captured for this frame.
+    public var lightVisual: RendererLightVisualSettings
     /// Bloom settings captured for this frame.
     public var bloom: RendererBloomSettings
     /// Colour grading settings captured for this frame.
@@ -286,6 +291,8 @@ public struct RenderFrameSettingsSnapshot: Sendable, Equatable {
     public var viewportGrid: RendererViewportGridSettings?
     /// Optional viewport overlay settings for editor chrome rendering.
     public var viewportOverlays: RendererViewportOverlaySettings?
+    /// Optional manipulation-handle set for editor chrome rendering (see ``HandleSet``).
+    public var handles: HandleSet?
     /// Optional object outline settings for selection rendering.
     public var objectOutlines: RendererObjectOutlineSettings?
     /// Whether the raster path should force wireframe rendering.
@@ -299,6 +306,7 @@ public struct RenderFrameSettingsSnapshot: Sendable, Equatable {
         fog: RendererFogSettings = RendererFogSettings(),
         volumetric: RendererVolumetricSettings = RendererVolumetricSettings(),
         atmosphere: RendererAtmosphereSettings = RendererAtmosphereSettings(),
+        lightVisual: RendererLightVisualSettings = RendererLightVisualSettings(),
         bloom: RendererBloomSettings = RendererBloomSettings(),
         colorGrading: RendererColorGradeSettings = RendererColorGradeSettings(),
         ambientOcclusion: RendererAmbientOcclusionSettings = RendererAmbientOcclusionSettings(),
@@ -307,6 +315,7 @@ public struct RenderFrameSettingsSnapshot: Sendable, Equatable {
         shadowSettings: RendererShadowSettings = RendererShadowSettings(),
         viewportGrid: RendererViewportGridSettings? = nil,
         viewportOverlays: RendererViewportOverlaySettings? = nil,
+        handles: HandleSet? = nil,
         objectOutlines: RendererObjectOutlineSettings? = nil,
         isWireframeModeEnabled: Bool = false
     ) {
@@ -316,6 +325,7 @@ public struct RenderFrameSettingsSnapshot: Sendable, Equatable {
         self.fog = fog.sanitized()
         self.volumetric = volumetric.sanitized()
         self.atmosphere = atmosphere.sanitized()
+        self.lightVisual = lightVisual.sanitized()
         self.bloom = bloom.sanitized()
         self.colorGrading = colorGrading.sanitized()
         self.ambientOcclusion = ambientOcclusion.sanitized()
@@ -324,6 +334,7 @@ public struct RenderFrameSettingsSnapshot: Sendable, Equatable {
         self.shadowSettings = shadowSettings
         self.viewportGrid = viewportGrid
         self.viewportOverlays = viewportOverlays
+        self.handles = handles
         self.objectOutlines = objectOutlines
         self.isWireframeModeEnabled = isWireframeModeEnabled
     }
@@ -387,6 +398,12 @@ public struct RenderFrameSnapshot: Sendable {
     public let environment: SceneEnvironment
     /// Ambient light fallback captured for this frame.
     public let ambientLight: Vector3
+    /// Section-cut clip plane captured for this frame (`nil` when the scene has no cut). Threaded so
+    /// off-main raster workers apply the same cut, and carried for future RT adoption.
+    public let clipPlane: ClipPlane?
+    /// Cap fill material captured for this frame, applied to sliced closed meshes when ``clipPlane``
+    /// is set.
+    public let clipCapMaterial: ClipCapMaterial
     /// Sanitized volumetric settings captured for this frame.
     public let volumetric: RendererVolumetricSettings
     /// Number of scene nodes visited while collecting this frame.
@@ -418,6 +435,8 @@ public struct RenderFrameSnapshot: Sendable {
         self.particleBatches = submission.particleBatches
         self.environment = submission.environment
         self.ambientLight = submission.ambientLight
+        self.clipPlane = submission.clipPlane
+        self.clipCapMaterial = submission.clipCapMaterial
         self.volumetric = self.settings.volumetric
         self.visitedNodeCount = submission.visitedNodeCount
         self.culledMeshCount = submission.culledMeshCount

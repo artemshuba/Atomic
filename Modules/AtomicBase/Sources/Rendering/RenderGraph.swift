@@ -5,7 +5,9 @@ import Foundation
 /// A frame is described as resources plus passes that declare which resources they read and write.
 /// `compile()` turns that declaration into an execution plan: dead passes are culled, the rest are
 /// ordered so every read happens after the write it depends on, and each resource's lifetime (first
-/// use … last use, in execution order) is computed for later transient-memory aliasing.
+/// use … last use, in execution order) is computed for later transient-memory aliasing. When several
+/// passes write one resource, their add order defines the write sequence and read-modify-write
+/// passes are legal — see ``addPass``.
 ///
 /// This layer is pure scheduling logic with no GPU dependency, so it is unit-tested without Metal.
 /// The Metal backend will realize the plan (allocate transient textures, encode each pass); for now
@@ -81,6 +83,12 @@ final class RenderGraph {
     }
 
     /// Adds a pass that reads `reads`, writes `writes`, and runs `execute` when the plan executes.
+    ///
+    /// A resource may have several writers; their **add order is the write sequence** — each later
+    /// writer modifies or replaces the earlier writers' result. Within that rule a pass may declare
+    /// the same resource in both `reads` and `writes` (read-modify-write): it reads the version left
+    /// by the previous writer in add order. A pass that only reads a resource observes its final
+    /// version and is ordered after all of its writers, regardless of add order.
     func addPass(
         _ name: String,
         reads: [ResourceHandle] = [],
@@ -188,10 +196,29 @@ final class RenderGraph {
     /// Runs a previously `compile()`d plan's surviving passes in order. Use this when the caller needs
     /// to realise the plan between compilation and execution — e.g. allocate the transient textures
     /// described by `slotDescriptors` and bind them before the pass closures run.
-    func execute(_ plan: CompiledPlan) {
-        for passIndex in plan.order {
-            passes[passIndex].execute()
+    ///
+    /// `boundary`, when supplied, is invoked at every pass boundary in execution order — once before
+    /// the first pass, then between each pass, then after the last pass — with the name of the pass
+    /// that *just finished* (`nil` for the leading boundary) and the name of the pass *about to run*
+    /// (`nil` for the trailing boundary). A backend uses this to bracket per-pass GPU work (e.g. stamp
+    /// a timestamp counter between passes) without every pass closure needing to know about timing. The
+    /// hook stays backend-neutral: the graph only reports pass names and order, it does not sample
+    /// anything itself. Passing `nil` (the default) is byte-identical to the plain execution loop.
+    func execute(_ plan: CompiledPlan, boundary: ((_ finished: String?, _ next: String?) -> Void)? = nil) {
+        guard let boundary else {
+            for passIndex in plan.order {
+                passes[passIndex].execute()
+            }
+            return
         }
+        var finished: String? = nil
+        for passIndex in plan.order {
+            let name = passes[passIndex].name
+            boundary(finished, name)
+            passes[passIndex].execute()
+            finished = name
+        }
+        boundary(finished, nil)
     }
 
     // MARK: - Compilation steps
@@ -217,8 +244,15 @@ final class RenderGraph {
         return live
     }
 
-    /// Kahn topological sort over the live passes (edge writer → reader), with original add order as
-    /// a stable tiebreak so independent passes keep a deterministic order.
+    /// Kahn topological sort over the live passes, with original add order as a stable tiebreak so
+    /// independent passes keep a deterministic order.
+    ///
+    /// Edges implement the write-sequence semantics documented on ``addPass``: a resource's live
+    /// writers are chained in add order (each later writer modifies or replaces the earlier result),
+    /// a read-modify-write pass reads the version produced by its chain predecessor (already ordered
+    /// by the chain itself), and a pure reader observes the final version, so it runs after every
+    /// writer. Treating every writer/reader pair as an edge instead would make any two
+    /// read-modify-write passes on the same resource a false cycle.
     private func topologicallyOrdered(
         live: Set<Int>,
         writers: [[Int]],
@@ -230,12 +264,21 @@ final class RenderGraph {
         for passIndex in livePasses { inDegree[passIndex] = 0 }
 
         var seenEdges = Set<[Int]>()
+        func addEdge(from: Int, to: Int) {
+            guard from != to, seenEdges.insert([from, to]).inserted else { return }
+            adjacency[from, default: []].append(to)
+            inDegree[to, default: 0] += 1
+        }
         for resourceIndex in resources.indices {
-            for writer in writers[resourceIndex] where live.contains(writer) {
-                for reader in readers[resourceIndex] where live.contains(reader) && reader != writer {
-                    guard seenEdges.insert([writer, reader]).inserted else { continue }
-                    adjacency[writer, default: []].append(reader)
-                    inDegree[reader, default: 0] += 1
+            // `writers` was filled by enumerating passes, so it is already in add order.
+            let liveWriters = writers[resourceIndex].filter { live.contains($0) }
+            for (earlier, later) in zip(liveWriters, liveWriters.dropFirst()) {
+                addEdge(from: earlier, to: later)
+            }
+            let writerSet = Set(liveWriters)
+            for reader in readers[resourceIndex] where live.contains(reader) && !writerSet.contains(reader) {
+                for writer in liveWriters {
+                    addEdge(from: writer, to: reader)
                 }
             }
         }

@@ -38,7 +38,14 @@ let package = Package(
                 .process("Metal/Sky.metal"),
                 .process("Metal/Shadows.metal"),
                 .process("Metal/PathTracer.metal"),
-                .process("Metal/PostProcess.metal")
+                .process("Metal/PostProcess.metal"),
+                // Public shader-material headers, bundled so hosts compiling a
+                // fragment from a source string (makeLibrary(source:)) can
+                // inline them at runtime (ShaderMaterialSourceSupport).
+                .copy("Metal/AtomicShaderMaterial.h"),
+                .copy("Metal/AtomicSurfaceShader.h"),
+                .copy("Metal/AtomicForwardShading.h"),
+                .copy("Metal/AtomicAerialPerspective.h")
             ]
         ),
         .target(

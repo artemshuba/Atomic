@@ -6,17 +6,10 @@ import XCTest
 /// header. Evaluated end-to-end through the public compute harness — exactly how a host compiles
 /// shader source — checking range, that the coverage parameter drives cloud density, and determinism.
 final class CloudNoiseHelpersTests: XCTestCase {
-    private var headerURL: URL {
-        URL(fileURLWithPath: #filePath)
-            .deletingLastPathComponent()
-            .appendingPathComponent("../../../Sources/Metal/AtomicShaderMaterial.h")
-            .standardizedFileURL
-    }
-
     func testCloudNoiseHelpersEvaluateThroughComputeHarness() throws {
         let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
         let harness = try XCTUnwrap(MetalComputeHarness(device: device))
-        let header = try String(contentsOf: headerURL, encoding: .utf8)
+        let header = try ShaderMaterialABISource.header()
         let source = header + """
 
         kernel void cloud_test(device float* out [[buffer(0)]],

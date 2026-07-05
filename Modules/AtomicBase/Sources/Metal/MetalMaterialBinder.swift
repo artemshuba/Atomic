@@ -35,7 +35,7 @@ final class MetalMaterialBinder: @unchecked Sendable {
         descriptor.usage = [.shaderRead]
         descriptor.storageMode = .shared
         guard let texture = device.makeTexture(descriptor: descriptor) else { return nil }
-        var white: [UInt8] = [255, 255, 255, 255]
+        let white: [UInt8] = [255, 255, 255, 255]
         white.withUnsafeBytes { bytes in
             texture.replace(region: MTLRegionMake2D(0, 0, 1, 1), mipmapLevel: 0,
                             withBytes: bytes.baseAddress!, bytesPerRow: 4)

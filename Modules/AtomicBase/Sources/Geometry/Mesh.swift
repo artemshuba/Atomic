@@ -12,16 +12,31 @@ import Foundation
 public struct Mesh {
     /// Stable identity used as the GPU buffer cache key.
     public let id: UUID
-    /// Vertex data. Mutating recomputes ``bounds`` and bumps ``contentVersion``.
+    /// Vertex data. Assigning a new array recomputes ``bounds`` and bumps ``contentVersion`` once.
+    ///
+    /// - Important: This `didSet` fires on *every* assignment, including element-wise writes such as
+    ///   `mesh.vertices[i] = v` (which Swift lowers to a full get/set of the array). Editing many
+    ///   vertices one at a time therefore recomputes the bounding box and bumps the content version —
+    ///   which invalidates the cached GPU buffers and forces a re-upload — for each element, making a
+    ///   loop of element writes O(n²) in bounds work and re-uploads. To edit several vertices in one
+    ///   pass, use ``mutateVertices(_:)`` so the bounds recompute, version bump, and GPU-upload
+    ///   invalidation happen exactly once after all edits.
     public var vertices: [Vertex] {
-        didSet {
-            bounds = AxisAlignedBoundingBox.enclosing(vertices: vertices)
-            contentVersion &+= 1
+        get { storedVertices }
+        set {
+            storedVertices = newValue
+            refreshAfterGeometryChange()
         }
     }
     /// Triangle indices into ``vertices``; empty means non-indexed (sequential triples).
+    ///
+    /// - Important: Like ``vertices``, this `didSet` fires on every assignment, including element-wise
+    ///   writes. To edit many indices in one pass without bumping ``contentVersion`` per element, use
+    ///   ``mutateIndices(_:)``.
     public var indices: [UInt32] {
-        didSet {
+        get { storedIndices }
+        set {
+            storedIndices = newValue
             contentVersion &+= 1
         }
     }
@@ -31,11 +46,65 @@ public struct Mesh {
     /// `contentVersion` changes whenever vertices or indices are mutated in place.
     public private(set) var contentVersion: UInt64 = 0
 
+    /// Backing storage for ``vertices``; edited directly by the batch API so element-wise mutation
+    /// does not run the ``vertices`` setter's recompute/bump per element.
+    private var storedVertices: [Vertex]
+    /// Backing storage for ``indices``; see ``storedVertices``.
+    private var storedIndices: [UInt32]
+
     /// Creates a mesh from vertices and optional `UInt32` indices.
     public init(id: UUID = UUID(), vertices: [Vertex], indices: [UInt32] = []) {
         self.id = id
-        self.vertices = vertices
-        self.indices = indices
+        self.storedVertices = vertices
+        self.storedIndices = indices
         self.bounds = AxisAlignedBoundingBox.enclosing(vertices: vertices)
+    }
+
+    /// Recomputes ``bounds`` from the current vertices and bumps ``contentVersion`` once.
+    private mutating func refreshAfterGeometryChange() {
+        bounds = AxisAlignedBoundingBox.enclosing(vertices: storedVertices)
+        contentVersion &+= 1
+    }
+
+    /// Edits the vertex array in one batch, recomputing ``bounds`` and bumping ``contentVersion``
+    /// exactly once after `body` returns — regardless of how many elements the closure touches.
+    ///
+    /// Semantically identical to reading ``vertices``, replacing it with a fully rebuilt array, and
+    /// assigning it back: the result is one bounds recompute, one content-version bump, and one GPU
+    /// buffer invalidation. The closure receives the vertices as `inout`, so element-wise writes,
+    /// `append`, `removeAll`, etc. all avoid the per-assignment `didSet` on ``vertices``.
+    ///
+    /// - Parameter body: A closure that mutates the vertex array in place. Its return value is
+    ///   forwarded to the caller.
+    /// - Returns: Whatever `body` returns.
+    /// - Performance: Prefer this over a loop of `mesh.vertices[i] = …` writes: each such write
+    ///   triggers the ``vertices`` `didSet`, so an element-wise loop is O(n²) in bounds work and
+    ///   re-uploads. This batch API keeps that work O(n).
+    @discardableResult
+    public mutating func mutateVertices<R>(_ body: (inout [Vertex]) throws -> R) rethrows -> R {
+        // Edit the backing store directly so the closure's element writes never run the `vertices`
+        // setter. Recompute bounds and bump the content version exactly once after `body` returns
+        // (including when it throws), matching a single whole-array assignment.
+        defer { refreshAfterGeometryChange() }
+        return try body(&storedVertices)
+    }
+
+    /// Edits the index array in one batch, bumping ``contentVersion`` exactly once after `body`
+    /// returns — regardless of how many elements the closure touches.
+    ///
+    /// Semantically identical to reading ``indices``, replacing it, and assigning it back: one
+    /// content-version bump and one GPU buffer invalidation. The closure receives the indices as
+    /// `inout`, so element-wise writes avoid the per-assignment `didSet` on ``indices``.
+    ///
+    /// - Parameter body: A closure that mutates the index array in place. Its return value is
+    ///   forwarded to the caller.
+    /// - Returns: Whatever `body` returns.
+    /// - Performance: Prefer this over a loop of `mesh.indices[i] = …` writes, each of which bumps
+    ///   ``contentVersion`` and invalidates the cached GPU index buffer.
+    @discardableResult
+    public mutating func mutateIndices<R>(_ body: (inout [UInt32]) throws -> R) rethrows -> R {
+        // Edit the backing store directly; bump the content version exactly once after `body` returns.
+        defer { contentVersion &+= 1 }
+        return try body(&storedIndices)
     }
 }

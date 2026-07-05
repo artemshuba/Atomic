@@ -158,8 +158,10 @@ static void apply_procedural_grid(thread float4& baseColor,
 
     float minor = grid_line_alpha(world / spacing, material.gridLineOptions.x) * material.gridMinorColorAlpha.a;
     float major = grid_line_alpha(world / (spacing * majorEvery), material.gridLineOptions.y) * material.gridMajorColorAlpha.a;
-    float xAxis = grid_line_alpha(world.y / spacing, material.gridLineOptions.z) * material.gridXAxisColorAlpha.a;
-    float zAxis = grid_line_alpha(world.x / spacing, material.gridLineOptions.z) * material.gridZAxisColorAlpha.a;
+    // Axis highlights use the non-periodic distance to the world origin (grid_axis_alpha), matching
+    // the viewport overlay grid: one X line at z == 0 and one Z line at x == 0, not every grid line.
+    float xAxis = grid_axis_alpha(world.y, material.gridLineOptions.z) * material.gridXAxisColorAlpha.a;
+    float zAxis = grid_axis_alpha(world.x, material.gridLineOptions.z) * material.gridZAxisColorAlpha.a;
 
     float4 gridSample = grid_layered_color_alpha(minor,
                                                  major,
@@ -591,6 +593,13 @@ fragment float4 f_main(VSOut in [[stage_in]],
                        constant SceneLight* lights [[buffer(2)]],
                        constant uint4* lightTileHeaders [[buffer(3)]],
                        constant uint* lightTileIndices [[buffer(4)]]) {
+    // Section-cut: discard fragments on the culled side of the clip plane. With no plane set
+    // (frame.clipPlane == 0) this distance is 0 for every fragment, so the branch never discards and
+    // the default (no-cut) forward output is unchanged. Opted-out and background draws bind a zeroed
+    // clip plane on the CPU, so they are never cut here.
+    if (clip_plane_signed_distance(in.worldPos, frame) < 0.0) {
+        discard_fragment();
+    }
     return shade_forward_main(
         in,
         frontFacing,
@@ -653,6 +662,10 @@ fragment OITFragmentOut f_main_oit(VSOut in [[stage_in]],
                                    constant SceneLight* lights [[buffer(2)]],
                                    constant uint4* lightTileHeaders [[buffer(3)]],
                                    constant uint* lightTileIndices [[buffer(4)]]) {
+    // Section-cut: discard transparent fragments on the culled side of the clip plane (see f_main).
+    if (clip_plane_signed_distance(in.worldPos, frame) < 0.0) {
+        discard_fragment();
+    }
     float4 shaded = shade_forward_main(
         in,
         frontFacing,
@@ -687,6 +700,46 @@ fragment OITFragmentOut f_main_oit(VSOut in [[stage_in]],
     return encode_weighted_oit(shaded, in.position.z);
 }
 
+// --- Section-cut cap pass ---
+//
+// Fills the exposed cut face of a closed mesh sliced by the clip plane so the cut reads as a solid
+// (a "capped" section), not a hollow shell — without a stencil buffer. Technique: draw the
+// clip-participating meshes a second time with FRONT-face culling (only back-faces survive) and the
+// same clip-plane discard as the forward pass. Where the forward pass removed a mesh's near/front
+// surface, the nearest surviving fragment is the mesh's interior back-face; shading it flat with the
+// cap color fills the opening. Depth-tested `less` against the already-drawn scene, so the cap only
+// appears inside the cut region of solid geometry. Reuses `v_main`'s VSOut so no vertex work changes.
+//
+// Runs only when `frame.clipCapColorAndEnabled.w >= 0.5` (a cut is active); the CPU skips the whole
+// pass when the scene has no clip plane, so the default path never binds this pipeline.
+struct ClipCapVSOut {
+    float4 position [[position]];
+    float3 worldPos;
+};
+
+vertex ClipCapVSOut v_clip_cap(VSIn in                  [[stage_in]],
+                               constant FrameUniforms& F [[buffer(1)]],
+                               constant DrawUniforms&  D [[buffer(2)]])
+{
+    ClipCapVSOut out;
+    float4 worldPos = D.model * float4(in.position, 1.0);
+    out.position = F.viewProj * worldPos;
+    out.worldPos = worldPos.xyz;
+    return out;
+}
+
+fragment float4 f_clip_cap(ClipCapVSOut in [[stage_in]],
+                           constant FrameUniforms& frame [[buffer(1)]])
+{
+    // Only fill the kept side; back-faces beyond the plane are cut away like the forward pass.
+    if (clip_plane_signed_distance(in.worldPos, frame) < 0.0) {
+        discard_fragment();
+    }
+    float3 capColor = frame.clipCapColorAndEnabled.rgb;
+    // Matte, unlit fill: tone-map only so the cap sits in the same display transform as shaded scene.
+    return float4(apply_view_transform(capColor, frame), 1.0);
+}
+
 // Test/diagnostic shader-material entry point used by Atomic unit tests and by hosts that want a
 // minimal ABI reference. Real host shaders should live in the host's metallib and be registered with
 // MetalRenderer; this function proves the engine-side custom-pipeline path without adding a product
@@ -702,6 +755,84 @@ fragment float4 f_atomic_test_shader_material(VSOut in [[stage_in]],
     float4 color = params.vector0;
     color.a = color.a > 0.0 ? color.a : 1.0;
     return color;
+}
+
+// --- Deferred reduced-resolution volumetrics ---
+//
+// Evaluates the single-scattering volumetric integral in its own fullscreen pass at
+// `RendererVolumetricSettings.resolutionScale x native` instead of per forward fragment, using the
+// resolved opaque scene depth to reconstruct each pixel's march endpoint. The march start is jittered
+// per pixel with interleaved gradient noise (frame.volumetricRender.x) so the few steps dither instead
+// of banding. Outputs are consumed by `f_reduced_resolution_composite` (PostProcess.metal), which
+// composites color(0) source-over (premultiplied) into the HDR scene color before the transparent
+// pass, SSR, and tone mapping:
+//   color(0) rgba16Float: rgb = premultiplied in-scattered radiance, a = 1 - transmittance
+//   color(1) r32Float:    device depth the pixel marched to (depth-aware upsample weights)
+// Sky/background pixels (device depth >= 1) write (0, 0, 0, 0), matching the inline path where the
+// sky is never volumetric-fogged. The integral itself is `integrate_volumetric_medium` — the same
+// function the inline forward path applies — so deferred and inline output agree per pixel.
+
+struct VolumetricVSOut {
+    float4 position [[position]];
+    float2 uv;
+};
+
+vertex VolumetricVSOut v_volumetric(uint vertexID [[vertex_id]]) {
+    float2 positions[3] = { float2(-1.0, -1.0), float2(3.0, -1.0), float2(-1.0, 3.0) };
+    VolumetricVSOut out;
+    out.position = float4(positions[vertexID], 0.0, 1.0);
+    // Clip xy -> uv (top-left origin), matching the depth texture's sampling convention.
+    out.uv = float2(positions[vertexID].x * 0.5 + 0.5, 1.0 - (positions[vertexID].y * 0.5 + 0.5));
+    return out;
+}
+
+struct VolumetricPassUniforms {
+    float4x4 invViewProj; // clip -> world, for reconstructing march endpoints from device depth
+};
+
+struct VolumetricFragmentOut {
+    float4 scatterAndCoverage [[color(0)]];
+    float marchedDepth [[color(1)]];
+};
+
+fragment VolumetricFragmentOut f_volumetric(VolumetricVSOut in [[stage_in]],
+                                            depth2d<float> sceneDepth [[texture(0)]],
+                                            depth2d_array<float> shadowTexture [[texture(1)]],
+                                            texturecube_array<float> pointShadowTexture [[texture(2)]],
+                                            depth2d_array<float> spotShadowTexture [[texture(3)]],
+                                            constant VolumetricPassUniforms& U [[buffer(0)]],
+                                            constant FrameUniforms& frame [[buffer(1)]],
+                                            constant SceneLight* lights [[buffer(2)]],
+                                            sampler textureSampler [[sampler(0)]],
+                                            sampler shadowSampler [[sampler(1)]]) {
+    constexpr sampler pointSampler(coord::normalized, address::clamp_to_edge, filter::nearest);
+
+    VolumetricFragmentOut out;
+    float depth = sceneDepth.sample(pointSampler, in.uv);
+    out.marchedDepth = depth;
+    out.scatterAndCoverage = float4(0.0);
+    if (depth >= 1.0 || frame.volumetricParams.x < 0.5) {
+        return out;
+    }
+
+    float2 ndc = float2(in.uv.x * 2.0 - 1.0, 1.0 - in.uv.y * 2.0);
+    float4 world = U.invViewProj * float4(ndc, depth, 1.0);
+    if (abs(world.w) <= 0.0000001) {
+        return out;
+    }
+    float3 worldPos = world.xyz / world.w;
+
+    float4 medium = integrate_volumetric_medium(worldPos,
+                                                volumetric_step_offset(in.position.xy, frame),
+                                                frame,
+                                                lights,
+                                                shadowTexture,
+                                                pointShadowTexture,
+                                                spotShadowTexture,
+                                                textureSampler,
+                                                shadowSampler);
+    out.scatterAndCoverage = float4(medium.rgb, saturate(1.0 - medium.a));
+    return out;
 }
 
 // GPU forward light culling. One thread per screen tile builds that tile's light index list from

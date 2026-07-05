@@ -16,15 +16,57 @@ public final class Node {
     /// Human-readable name, used for lookup, serialization, and the editor hierarchy.
     public var name: String
     /// Whether this node and its descendants participate in rendering and picking.
-    public var isVisible: Bool = true { didSet { if isVisible != oldValue { Node.bumpContentRevision() } } }
+    public var isVisible: Bool = true { didSet { if isVisible != oldValue { Node.bumpContentRevision(for: self) } } }
     /// Whether viewport picking and editor tools may select this node. Hierarchy selection can
     /// still inspect a non-selectable node so tools can re-enable it.
     public var isSelectable: Bool = true
 
     /// Local-space position relative to the parent.
     public var position: Vector3 = Vector3(0, 0, 0) { didSet { markLocalTransformDirty() } }
-    /// Local-space Euler rotation in **radians** (applied Z·Y·X).
-    public var rotation: Vector3 = Vector3(0, 0, 0) { didSet { markLocalTransformDirty() } }
+
+    /// Local-space orientation relative to the parent — the source of truth for this node's
+    /// rotation. Prefer this over ``rotation`` for interpolation, `lookAt` with roll, and any code
+    /// path that must avoid gimbal lock.
+    public var orientation: Quaternion = .identity {
+        didSet {
+            // A direct orientation write invalidates the authored Euler cache: `rotation` reads
+            // fall back to canonical extraction. (The `rotation` setter re-fills the cache after
+            // routing through this property.)
+            authoredEulerRotation = nil
+            markLocalTransformDirty()
+        }
+    }
+
+    /// The Euler angles most recently written through ``rotation``, returned verbatim by its
+    /// getter so that set→get round-trips exactly (the editor inspector re-reads values it just
+    /// wrote, and scene saves must not churn rotation floats across save/load cycles). Cleared by
+    /// any direct write to ``orientation``.
+    private var authoredEulerRotation: Vector3?
+
+    /// Local-space Euler rotation in **radians** (applied Z·Y·X), as a compatibility view over
+    /// ``orientation``.
+    ///
+    /// - Get: returns the exact value last written to this property — set→get round-trips
+    ///   bit-exactly, so scene load/save cycles and inspector edits do not drift. If
+    ///   ``orientation`` was written directly since, returns the canonical Z·Y·X extraction
+    ///   instead (pitch in `[-π/2, π/2]`); at the gimbal poles the X/Z split is not unique — see
+    ///   ``Quaternion/eulerZYX`` for the convention (roll folded into yaw, X set to 0). Extracted
+    ///   angles reproduce the same rotation, but may differ from angles authored at a pole.
+    /// - Set: converts to ``orientation`` via ``Quaternion/init(eulerZYX:)`` and caches the
+    ///   written value for exact readback.
+    ///
+    /// Setting `rotation` and setting the equivalent ``orientation`` produce identical world
+    /// matrices for all content the editor authors.
+    public var rotation: Vector3 {
+        get { authoredEulerRotation ?? orientation.eulerZYX }
+        set {
+            // Order matters: routing through `orientation` keeps dirty/version semantics identical
+            // to a direct orientation write, but its didSet clears the cache — fill it after.
+            orientation = Quaternion(eulerZYX: newValue)
+            authoredEulerRotation = newValue
+        }
+    }
+
     /// Local-space scale relative to the parent.
     public var scale: Vector3 = Vector3(1, 1, 1) { didSet { markLocalTransformDirty() } }
 
@@ -34,26 +76,46 @@ public final class Node {
     public private(set) var children: [Node] = []
     /// Components attached to this node (mesh, camera, light, behaviors).
     public private(set) var components: [Component] = []
-    /// Monotonic counter bumped whenever the world transform changes. Consumers cache derived
-    /// data (e.g. world bounds) keyed on this to detect staleness cheaply.
+    /// Monotonic counter bumped whenever this node's world transform changes. Consumers cache
+    /// derived data (e.g. world bounds) keyed on this to detect staleness cheaply; they must read
+    /// ``worldMatrix`` (which cleans the node) before sampling the version, because a descendant
+    /// of an already-dirty ancestor does not re-bump on repeated ancestor writes (see
+    /// `markWorldTransformDirty()`).
     public private(set) var worldTransformVersion: UInt64 = 0
 
-    /// Monotonic counter bumped when scene *content* changes in a way a render index must react to —
-    /// structure (add/remove/reparent), component attach/detach, and visibility — but NOT node/camera
-    /// transforms (those are tracked per node via ``worldTransformVersion``). Lets a cached spatial
-    /// index detect that it must rebuild in O(1) without re-walking the graph, and crucially without
-    /// invalidating every frame just because the camera moved.
+    /// Legacy process-global content revision. Prefer ``Scene/revisions`` — this static is shared
+    /// by every scene in the process, so reading it couples unrelated scenes (multi-document
+    /// editors, inspector previews) into one invalidation domain. It keeps bumping for backward
+    /// compatibility, but engine-internal consumers key on the per-scene clock instead.
     public private(set) static var contentRevision: UInt64 = 0
 
-    static func bumpContentRevision() {
+    /// Bumps the legacy global content revision and, when `node` belongs to a scene, that scene's
+    /// ``SceneRevisionClock/contentRevision``.
+    static func bumpContentRevision(for node: Node?) {
         contentRevision &+= 1
+        node?.revisionClock?.bumpContentRevision()
     }
 
-    /// Monotonic counter bumped when a *renderable* node (one carrying a mesh/light component) changes
-    /// its world transform. A spatial index that caches per-node world matrices/bounds keys on this to
-    /// rebuild in O(1) when an occluder/occludee moves — without invalidating on camera movement (the
-    /// camera carries no mesh/light component, so moving it does not bump this).
+    /// Legacy process-global render-transform revision. Prefer ``Scene/revisions`` (see
+    /// ``contentRevision`` for why). Bumped when a *renderable* node (one carrying a mesh/light
+    /// component) changes its world transform; camera-only movement does not bump it.
     public private(set) static var renderTransformRevision: UInt64 = 0
+
+    /// Per-scene revision sink, assigned when this node's subtree is attached under a
+    /// ``Scene``'s root (see ``Scene/revisions``). `nil` for detached graphs — their edits bump
+    /// only the legacy globals until they join a scene (joining itself bumps the target scene).
+    /// Intentionally not cleared on detach: a stale weak reference at worst over-invalidates the
+    /// old scene, and clearing would cost an extra subtree walk on every removal.
+    weak var revisionClock: SceneRevisionClock?
+
+    /// Assigns `clock` to this node and every descendant. Called when a subtree is (re)attached
+    /// under a scene root.
+    func propagateRevisionClock(_ clock: SceneRevisionClock?) {
+        revisionClock = clock
+        for child in children {
+            child.propagateRevisionClock(clock)
+        }
+    }
 
     /// Whether this node carries a component a render index tracks (mesh/light). Maintained on
     /// component add/remove so ``markWorldTransformDirty()`` can bump ``renderTransformRevision`` only
@@ -71,11 +133,9 @@ public final class Node {
     public var modelMatrix: Matrix4x4 {
         if isLocalTransformDirty {
             let t = Matrix4x4.translation(position)
-            let rX = Matrix4x4.rotationX(rotation.x)
-            let rY = Matrix4x4.rotationY(rotation.y)
-            let rZ = Matrix4x4.rotationZ(rotation.z)
+            let r = orientation.matrix
             let s = Matrix4x4.scale(scale)
-            cachedModelMatrix = t * (rZ * rY * rX) * s
+            cachedModelMatrix = t * r * s
             isLocalTransformDirty = false
         }
         return cachedModelMatrix
@@ -124,9 +184,19 @@ public final class Node {
         worldDirection(local: Vector3(0, 1, 0))
     }
 
+    /// Process-unique, never-reused identity for renderer visibility bookkeeping (Hi-Z occlusion
+    /// classification carries results across frames keyed by this). A monotonic serial rather than
+    /// the node's address: a deallocated node's address can be reused by a new node within a frame,
+    /// which would hand the newcomer a stale visibility verdict.
+    public let visibilityID: UInt64
+
+    private static var nextVisibilityID: UInt64 = 1
+
     /// Creates an unparented node with no components.
     public init(name: String = "Node") {
         self.name = name
+        self.visibilityID = Node.nextVisibilityID
+        Node.nextVisibilityID &+= 1
     }
 
     // MARK: - Hierarchy
@@ -154,8 +224,9 @@ public final class Node {
         }
         children.insert(node, at: insertionIndex)
         node.parent = self
+        node.propagateRevisionClock(revisionClock)
         node.markWorldTransformDirty()
-        Node.bumpContentRevision()
+        Node.bumpContentRevision(for: self)
     }
 
     /// Whether `node` can become a child without creating a cycle (not self, not an ancestor).
@@ -181,7 +252,7 @@ public final class Node {
             children.remove(at: index)
             node.parent = nil
             node.markWorldTransformDirty()
-            Node.bumpContentRevision()
+            Node.bumpContentRevision(for: self)
         }
     }
 
@@ -205,7 +276,7 @@ public final class Node {
         if component is MeshComponent || component is LightComponent {
             participatesInRenderIndex = true
         }
-        Node.bumpContentRevision()
+        Node.bumpContentRevision(for: self)
 
         if let attachable = component as? ComponentAttachable {
             attachable.onAttach()
@@ -226,7 +297,7 @@ public final class Node {
                 detachable.onDetach()
             }
             component.node = nil
-            Node.bumpContentRevision()
+            Node.bumpContentRevision(for: self)
         }
     }
     
@@ -250,14 +321,48 @@ public final class Node {
     }
     
     /// Rotates this unparented node so its local `-Z` axis points at `target` with zero roll.
+    ///
+    /// Default behavior is byte-identical to the previous Euler implementation: the node keeps zero
+    /// roll about the view direction. Pass `up` to control roll — see ``lookAt(target:up:)``.
     public func lookAt(target: Vector3) {
         let toTarget = target - position
         guard toTarget.length() > 0 else { return }
 
+        // Preserve the historical zero-roll result exactly: the old path set the Z·Y·X Euler
+        // rotation `(pitch, yaw, 0)`. Assigning through `rotation` routes the same angles through
+        // the quaternion and keeps the exact Euler readback callers observed before.
         let forward = toTarget.normalized()
         let yaw = atan2(-forward.x, -forward.z)
-        let pitch = asin(forward.y)
+        let pitch = asin(max(-1, min(1, forward.y)))
         self.rotation = Vector3(pitch, yaw, 0)
+    }
+
+    /// Rotates this unparented node so its local `-Z` axis points at `target`, using `up` as the
+    /// reference to control roll about the view direction.
+    ///
+    /// Unlike ``lookAt(target:)`` (which forces zero roll), this preserves the roll implied by
+    /// `up`: the node's local `+X` is placed perpendicular to both the view direction and `up`.
+    /// No-op if `target` coincides with the node's position or `up` is parallel to the view
+    /// direction.
+    public func lookAt(target: Vector3, up: Vector3) {
+        let toTarget = target - position
+        guard toTarget.length() > 0 else { return }
+
+        let forward = toTarget.normalized()
+        // Local -Z looks along `forward`; build a right-handed basis (right, newUp, -forward).
+        let right = Vector3.cross(forward, up)
+        guard right.length() > 0 else { return }
+        let r = right.normalized()
+        let u = Vector3.cross(r, forward)
+
+        // Rotation matrix whose columns are the world images of local +X/+Y/+Z.
+        let rot = Matrix4x4([
+            r.x, u.x, -forward.x, 0,
+            r.y, u.y, -forward.y, 0,
+            r.z, u.z, -forward.z, 0,
+            0,   0,    0,         1
+        ])
+        self.orientation = Quaternion(rotationMatrix: rot)
     }
 
     private func markLocalTransformDirty() {
@@ -267,10 +372,24 @@ public final class Node {
 
     private func markWorldTransformDirty() {
         worldTransformVersion &+= 1
-        isWorldTransformDirty = true
         if participatesInRenderIndex {
             Node.renderTransformRevision &+= 1
+            revisionClock?.bumpRenderTransformRevision()
         }
+
+        // Early-out on the recursion only: if this node is already world-dirty, its whole subtree
+        // is too (dirtying always recurses, and a node only becomes clean via a `worldMatrix`
+        // read, which cleans ancestors — never descendants). Skipping the walk keeps repeated
+        // transform writes O(1) instead of O(subtree) per assignment.
+        //
+        // Version semantics stay sound for consumers: a descendant's version can only miss a bump
+        // while that descendant is already dirty, and cached derivations (world bounds, render
+        // index, Hi-Z signatures) read `worldMatrix` — which cleans the node — before sampling the
+        // version, so no cache entry can be keyed to a version observed in a dirty state.
+        if isWorldTransformDirty {
+            return
+        }
+        isWorldTransformDirty = true
 
         for child in children {
             child.markWorldTransformDirty()

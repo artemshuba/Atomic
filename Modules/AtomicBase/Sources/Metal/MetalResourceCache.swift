@@ -22,6 +22,8 @@ struct MetalMeshBufferUploadRequest: Sendable {
 /// The renderer still keeps one off-main frame in flight, but the cache also serializes its
 /// dictionaries internally so async encoding cannot race with main-side cleanup.
 final class MetalResourceCache: @unchecked Sendable {
+    private static let logger = AtomicLog.logger("MetalResourceCache")
+
     let device: MTLDevice
     private let textureLoader: TextureLoader
     private let lock = NSLock()
@@ -72,23 +74,54 @@ final class MetalResourceCache: @unchecked Sendable {
     func resolveTexture(_ reference: TextureReference?, stats: inout RendererStats) -> MTLTexture? {
         guard let reference else { return nil }
         lock.lock()
-        defer { lock.unlock() }
-        guard !failedTextureReferences.contains(reference) else { return nil }
-
+        guard !failedTextureReferences.contains(reference) else {
+            lock.unlock()
+            return nil
+        }
         if let cached = textureResourceCache[reference] {
             stats.textureCacheHitCount += 1
+            lock.unlock()
             return cached
         }
+        lock.unlock()
 
+        // Load outside the lock: texture loading is disk I/O + decode, and holding the cache
+        // lock across it would stall every other cache client for the duration. Two threads may
+        // race to load the same reference; the double-checked insert below keeps one winner.
         stats.textureCacheMissCount += 1
-        guard let texture = try? textureLoader.loadTexture(reference) else {
-            failedTextureReferences.insert(reference)
+        let texture: MTLTexture
+        do {
+            texture = try textureLoader.loadTexture(reference)
+        } catch {
+            lock.lock()
+            let isFirstFailure = failedTextureReferences.insert(reference).inserted
+            lock.unlock()
+            if isFirstFailure {
+                Self.logger.error(
+                    "Texture load failed for \(Self.logName(for: reference), privacy: .public): \(error, privacy: .public)"
+                )
+            }
             return nil
         }
 
+        lock.lock()
+        if let cached = textureResourceCache[reference] {
+            lock.unlock()
+            return cached
+        }
         textureResourceCache[reference] = texture
+        lock.unlock()
         stats.textureUploadCount += 1
         return texture
+    }
+
+    private static func logName(for reference: TextureReference) -> String {
+        switch reference.source {
+        case .file(let url):
+            return url.path
+        case .generated:
+            return "generated texture"
+        }
     }
 
     func pruneTextureResourceCache(retaining activeTextureReferences: Set<TextureReference>, stats: inout RendererStats) {

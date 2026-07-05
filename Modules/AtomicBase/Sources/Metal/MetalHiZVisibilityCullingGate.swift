@@ -18,21 +18,6 @@ struct MetalHiZVisibilityCullingSignature: Equatable {
 @MainActor
 enum MetalHiZVisibilityCullingGate {
     static func makeSignature(
-        submission: SceneRenderSubmission,
-        viewProjectionMatrix: Matrix4x4,
-        drawableSize: CGSize
-    ) -> MetalHiZVisibilityCullingSignature {
-        let itemHash = renderItemPolicyHash(for: submission)
-        return makeSignature(
-            viewProjectionMatrix: viewProjectionMatrix,
-            drawableWidth: max(1, Int(drawableSize.width.rounded())),
-            drawableHeight: max(1, Int(drawableSize.height.rounded())),
-            contentRevision: Node.contentRevision,
-            renderItemPolicyHash: itemHash
-        )
-    }
-
-    static func makeSignature(
         snapshot: RenderFrameSnapshot,
         viewProjectionMatrix: Matrix4x4
     ) -> MetalHiZVisibilityCullingSignature {
@@ -65,24 +50,6 @@ enum MetalHiZVisibilityCullingGate {
             viewProjectionHash: viewHasher.finalize(),
             renderItemPolicyHash: renderItemPolicyHash
         )
-    }
-
-    private static func renderItemPolicyHash(for submission: SceneRenderSubmission) -> Int {
-        var itemHasher = Hasher()
-        itemHasher.combine(submission.renderItems.count)
-        for item in submission.renderItems {
-            itemHasher.combine(MetalHiZVisibilityPass.objectID(for: item.node))
-            itemHasher.combine(item.node.worldTransformVersion)
-            itemHasher.combine(item.mesh.id)
-            itemHasher.combine(item.mesh.contentVersion)
-            itemHasher.combine(item.renderLayer.rawValue)
-            itemHasher.combine(item.material?.cullMode.rawValue)
-            itemHasher.combine((item.material?.rasterTransmission ?? 0) > 0.001)
-            if let material = item.material {
-                itemHasher.combine(ObjectIdentifier(material as AnyObject))
-            }
-        }
-        return itemHasher.finalize()
     }
 
     private static func renderItemPolicyHash(for snapshot: RenderFrameSnapshot) -> Int {

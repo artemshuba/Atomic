@@ -123,6 +123,28 @@ public struct RendererVolumetricSettings: Equatable, Sendable {
     public var heightFalloff: Float
     /// Reference world-space height for ``heightFalloff``.
     public var height: Float
+    /// Resolution of the deferred volumetric pass relative to the native target, clamped to
+    /// `0.25...1`. The live raster path evaluates the volumetric integral in its own
+    /// reduced-resolution pass (reconstructing world positions from the resolved opaque depth) and
+    /// composites it back with ``upsampleFilter`` before the transparent pass and tone mapping, so
+    /// volumetric cost scales with this knob instead of native (Retina) resolution. When the frame
+    /// has no HDR scene-color intermediate or no shader-readable resolved depth, rendering falls
+    /// back to the previous inline in-fragment march at native resolution. Offscreen stills
+    /// (`renderImage`) always use the inline full-resolution march (quality path).
+    ///
+    /// Default `0.5` — a deliberate default migration from the original inline implementation; see
+    /// the release changelog. `1` keeps the deferred pass at full resolution.
+    public var resolutionScale: Float
+    /// Per-pixel jitter of the raymarch start in `0...1`, using interleaved gradient noise. `1`
+    /// (default) offsets each pixel's march start by up to one step length, replacing the visible
+    /// layer banding of the fixed step grid with unstructured noise; `0` restores centered,
+    /// unjittered steps (the original behavior). Applies to both the deferred pass and the inline
+    /// fallback/still paths.
+    public var jitterStrength: Float
+    /// Filter used to composite the reduced-resolution volumetric result back to full resolution.
+    /// Default ``RendererUpsampleFilter/depthAware``, which keeps opaque edges crisp; use
+    /// ``RendererUpsampleFilter/bilinear`` to trade edge fidelity for a slightly cheaper composite.
+    public var upsampleFilter: RendererUpsampleFilter
 
     /// Creates sanitized volumetric media settings.
     public init(
@@ -135,7 +157,10 @@ public struct RendererVolumetricSettings: Equatable, Sendable {
         maxDistance: Float = 60,
         sampleCount: Int = 8,
         heightFalloff: Float = 0,
-        height: Float = 0
+        height: Float = 0,
+        resolutionScale: Float = 0.5,
+        jitterStrength: Float = 1,
+        upsampleFilter: RendererUpsampleFilter = .depthAware
     ) {
         self.isEnabled = isEnabled
         self.scattering = max(0, scattering)
@@ -147,6 +172,9 @@ public struct RendererVolumetricSettings: Equatable, Sendable {
         self.sampleCount = max(1, min(32, sampleCount))
         self.heightFalloff = max(0, heightFalloff)
         self.height = height
+        self.resolutionScale = max(0.25, min(1, resolutionScale))
+        self.jitterStrength = max(0, min(1, jitterStrength))
+        self.upsampleFilter = upsampleFilter
     }
 
     /// Returns a sanitized copy of these settings.
@@ -161,7 +189,10 @@ public struct RendererVolumetricSettings: Equatable, Sendable {
             maxDistance: maxDistance,
             sampleCount: sampleCount,
             heightFalloff: heightFalloff,
-            height: height
+            height: height,
+            resolutionScale: resolutionScale,
+            jitterStrength: jitterStrength,
+            upsampleFilter: upsampleFilter
         )
     }
 }
@@ -180,6 +211,11 @@ extension RendererVolumetricSettings {
     /// `FrameUniforms.volumetricOptions`: x=max distance, y=sample count, z=height falloff, w=height.
     var gpuOptions: SIMD4<Float> {
         SIMD4<Float>(maxDistance, Float(sampleCount), heightFalloff, height)
+    }
+
+    /// `FrameUniforms.volumetricRender`: x=jitter strength, yzw=reserved.
+    var gpuRender: SIMD4<Float> {
+        SIMD4<Float>(max(0, min(1, jitterStrength)), 0, 0, 0)
     }
 }
 
@@ -341,6 +377,21 @@ public struct RendererColorGradeSettings: Equatable, Sendable {
     }
 }
 
+/// How ``RendererAmbientOcclusionSettings`` interprets the sampling radius.
+public enum RendererAmbientOcclusionRadiusMode: Int, Sendable, Equatable {
+    /// ``RendererAmbientOcclusionSettings/radius`` is a fixed distance in output pixels
+    /// (historical behavior, byte-for-byte unchanged). Occlusion reach shrinks in world space as
+    /// output resolution grows or geometry recedes from the camera.
+    case pixels = 0
+    /// ``RendererAmbientOcclusionSettings/worldRadius`` is a distance in world units (metres),
+    /// projected to pixels per fragment from the resolved depth, so occlusion reach is
+    /// resolution- and distance-independent. Requires a perspective camera (the engine's
+    /// ``CameraComponent`` projection). Uses a paired-sample concavity estimator (per-pixel
+    /// rotated axes, two step distances, horizon-slope weighting), so flat surfaces at grazing
+    /// view angles do not self-occlude.
+    case world = 1
+}
+
 /// Screen-space ambient occlusion for the realtime raster path. This is a post-process contact
 /// shadow approximation that samples the resolved depth buffer after opaque raster rendering and
 /// before editor/host overlays. Offscreen stills apply AO only when
@@ -351,24 +402,71 @@ public struct RendererAmbientOcclusionSettings: Equatable, Sendable {
     public var isEnabled: Bool
     /// Multiplier for the darkening amount. Clamped to `0...2`.
     public var intensity: Float
-    /// Sampling radius in output pixels. Clamped to `1...24`.
+    /// Sampling radius in output pixels, used when ``radiusMode`` is
+    /// ``RendererAmbientOcclusionRadiusMode/pixels``. Clamped to `1...24`.
     public var radius: Float
     /// Minimum depth delta before a neighboring pixel can occlude the current pixel. Clamped to be
-    /// non-negative; larger values reduce halos and false contact shadows.
+    /// non-negative; larger values reduce halos and false contact shadows. In
+    /// ``RendererAmbientOcclusionRadiusMode/pixels`` mode this compares nonlinear device depth
+    /// (typical values ~0.002); in ``RendererAmbientOcclusionRadiusMode/world`` mode it is a
+    /// view-space distance in metres (typical values 0.005–0.05).
     public var bias: Float
+    /// How the sampling radius is interpreted. Defaults to
+    /// ``RendererAmbientOcclusionRadiusMode/pixels``, which preserves the historical output
+    /// exactly; ``RendererAmbientOcclusionRadiusMode/world`` reads ``worldRadius`` instead of
+    /// ``radius``.
+    public var radiusMode: RendererAmbientOcclusionRadiusMode
+    /// Sampling radius in world units (metres), used when ``radiusMode`` is
+    /// ``RendererAmbientOcclusionRadiusMode/world``. Clamped to `0.01...10`. The per-fragment
+    /// projected radius is bounded to a sane pixel range (1...64 px) so cost and cache behavior
+    /// stay bounded when geometry is very close to the camera.
+    public var worldRadius: Float
+    /// Resolution of the ambient-occlusion estimate relative to the native target, clamped to
+    /// `0.25...1`. When below `1`, the live raster path evaluates SSAO in its own reduced-resolution
+    /// pass (sampling the full-resolution resolved depth) and the post composite reconstructs the
+    /// full-resolution factor with a depth-aware bilateral upsample (``upsampleFilter``), so AO cost
+    /// scales with this knob instead of native (Retina) resolution. AO is low-frequency, so half
+    /// resolution is nearly lossless while the paired-sample world estimator — otherwise
+    /// resolution-bound — costs about a quarter as much.
+    ///
+    /// Default `1` — the historical full-resolution inline path, byte-for-byte unchanged (the
+    /// reduced pass is skipped entirely). When the frame has no HDR scene-color intermediate or no
+    /// shader-readable resolved depth, rendering falls back to the inline full-resolution estimate
+    /// regardless of this value. Offscreen stills (`renderImage`) always evaluate AO inline at full
+    /// resolution (quality path).
+    public var resolutionScale: Float
+    /// Filter used to reconstruct the full-resolution AO factor from the reduced-resolution pass.
+    /// Default ``RendererUpsampleFilter/depthAware``, which weights the reduced taps by resolved
+    /// depth so contact darkening stays crisp against silhouette edges; use
+    /// ``RendererUpsampleFilter/bilinear`` for a slightly cheaper, softer upsample. Only consulted
+    /// when ``resolutionScale`` is below `1`.
+    public var upsampleFilter: RendererUpsampleFilter
 
     /// Creates sanitized ambient-occlusion settings.
     public init(
         isEnabled: Bool = false,
         intensity: Float = 0.35,
         radius: Float = 4,
-        bias: Float = 0.002
+        bias: Float = 0.002,
+        radiusMode: RendererAmbientOcclusionRadiusMode = .pixels,
+        worldRadius: Float = 0.5,
+        resolutionScale: Float = 1,
+        upsampleFilter: RendererUpsampleFilter = .depthAware
     ) {
         self.isEnabled = isEnabled
         self.intensity = max(0, min(2, intensity))
         self.radius = max(1, min(24, radius))
         self.bias = max(0, bias)
+        self.radiusMode = radiusMode
+        self.worldRadius = max(0.01, min(10, worldRadius))
+        self.resolutionScale = max(0.25, min(1, resolutionScale))
+        self.upsampleFilter = upsampleFilter
     }
+
+    /// Whether AO is evaluated in the reduced-resolution pass this frame (``resolutionScale`` below
+    /// `1`). At `resolutionScale == 1` the estimator runs inline in the post composite at full
+    /// resolution (the historical path).
+    public var usesReducedResolution: Bool { resolutionScale < 1 }
 
     /// Returns a sanitized copy of these settings.
     public func sanitized() -> RendererAmbientOcclusionSettings {
@@ -376,7 +474,11 @@ public struct RendererAmbientOcclusionSettings: Equatable, Sendable {
             isEnabled: isEnabled,
             intensity: intensity,
             radius: radius,
-            bias: bias
+            bias: bias,
+            radiusMode: radiusMode,
+            worldRadius: worldRadius,
+            resolutionScale: resolutionScale,
+            upsampleFilter: upsampleFilter
         )
     }
 }
@@ -513,6 +615,43 @@ extension RendererAmbientOcclusionSettings {
             max(1, min(24, radius)),
             max(0, bias)
         )
+    }
+
+    /// `GPURasterPostUniforms.aoWorldParams`: x = radius-mode flag (0 = pixels, 1 = world),
+    /// y = world radius in metres, z = projection vertical scale (`P[1][1]`; pixels per metre at
+    /// 1 m view distance is `0.5 * P11 * outputHeight`), w = reserved.
+    func gpuWorldParams(projectionMatrix: Matrix4x4) -> SIMD4<Float> {
+        SIMD4<Float>(
+            radiusMode == .world ? 1 : 0,
+            max(0.01, min(10, worldRadius)),
+            projectionMatrix[1, 1],
+            0
+        )
+    }
+
+    /// `GPURasterPostUniforms.aoDepthParams`: x/y = the perspective projection's depth terms
+    /// `A = P[2][2]` and `B = P[2][3]`, which reconstruct positive view distance from sampled
+    /// device depth as `viewDistance = B / (depth + A)` (right-handed projection, NDC depth
+    /// 0 = near … 1 = far). zw = reserved.
+    func gpuDepthParams(projectionMatrix: Matrix4x4) -> SIMD4<Float> {
+        SIMD4<Float>(projectionMatrix[2, 2], projectionMatrix[2, 3], 0, 0)
+    }
+
+    /// `GPURasterPostUniforms.aoUpsampleParams`: x = post-composite AO source mode
+    /// (`0` inline full-resolution estimate, `1` reduced-resolution bilinear upsample,
+    /// `2` reduced-resolution depth-aware bilateral upsample), y = bilateral depth sigma in view
+    /// metres, zw = reserved.
+    ///
+    /// - Parameter reducedActive: Whether the renderer ran the reduced-resolution AO pass this
+    ///   frame. When `false`, mode is `0` and the composite estimates AO inline (historical path).
+    func gpuUpsampleParams(reducedActive: Bool) -> SIMD4<Float> {
+        let mode: Float
+        if reducedActive {
+            mode = upsampleFilter == .depthAware ? 2 : 1
+        } else {
+            mode = 0
+        }
+        return SIMD4<Float>(mode, 0.1, 0, 0)
     }
 }
 
@@ -895,9 +1034,52 @@ public struct RendererShadowSettings: Equatable, Sendable {
     /// Resolution of each shadow-casting spot light's perspective shadow map. Separate from the
     /// directional `mapSize` so a quality preset can budget local-light shadows independently.
     public var spotShadowMapSize: Int
+    /// Budget of simultaneous shadow-casting point lights; each granted caster owns one slice of
+    /// the shared shadow cube array. Clamped to `1...16` on init.
+    ///
+    /// **Init-time:** the renderer allocates the cube array and slot-assignment state at this size
+    /// when it is created (`RenderConfiguration.shadowSettings`); assigning `shadowSettings` on a
+    /// live renderer keeps the budget it was created with (the setter normalizes this field back to
+    /// the active value). Quality presets carry no budget opinion and never change it.
+    ///
+    /// When a scene submits more opted-in casters than the budget, slices go to the strongest
+    /// candidates by camera-relative priority with sticky ownership and takeover hysteresis (see
+    /// ``maxPointShadowLights-swift.type.property`` for the oversubscription rule);
+    /// requested-vs-active counts are reported through ``ShadowDiagnostics``.
+    ///
+    /// - Important: GPU memory scales linearly with the budget. One cube slice at the fixed 1024²
+    ///   face resolution is 6 × 1024² × 4 bytes ≈ 24 MB, so a budget of 16 reserves ≈ 384 MB once
+    ///   the first shadow-casting point light appears (the array stays unallocated until then).
+    public var maxPointShadowLights: Int
+    /// Budget of simultaneous shadow-casting spot lights (one perspective shadow map each).
+    /// Clamped to `1...4` on init: the forward shader's `FrameUniforms.spotShadowViewProj[4]` —
+    /// part of the public append-only surface-shader ABI — caps the spot budget at 4, so raising it
+    /// is an ABI change, not a configuration change. Init-time and oversubscription semantics match
+    /// ``maxPointShadowLights-swift.property``.
+    public var maxSpotShadowLights: Int
 
     /// Hard cap on cascades — must match the array size in the shader's `FrameUniforms`.
     public static let maxCascades = 4
+
+    /// Default budget of simultaneous shadow-casting point lights — the value the per-instance
+    /// ``maxPointShadowLights-swift.property`` takes when not configured. Each granted caster owns
+    /// one slice of the shared shadow cube array (allocated at the configured budget when the
+    /// renderer is created).
+    ///
+    /// When a scene submits more opted-in casters than the budget, the renderer grants slices to
+    /// the strongest candidates by camera-relative priority (`intensity · maxChannel · range² /
+    /// distance²`, the same shape as forward light selection) and keeps the assignment sticky: a
+    /// light that owns a slice keeps it while it stays submitted and shadow-casting, and a stronger
+    /// candidate must exceed the weakest owner's priority by ~2× to take its slice. Oversubscription
+    /// therefore degrades to a stable "most relevant casters shadow" instead of per-frame popping.
+    /// Requested-vs-active caster counts are reported through ``ShadowDiagnostics``.
+    public static let maxPointShadowLights = 4
+
+    /// Default budget of simultaneous shadow-casting spot lights (one perspective shadow map each)
+    /// — the value the per-instance ``maxSpotShadowLights-swift.property`` takes when not
+    /// configured, and also its upper clamp (the shader ABI fixes 4 spot shadow matrices).
+    /// Oversubscription behaves exactly like ``maxPointShadowLights-swift.type.property``.
+    public static let maxSpotShadowLights = 4
 
     /// Creates sanitized shadow settings.
     public init(
@@ -909,7 +1091,9 @@ public struct RendererShadowSettings: Equatable, Sendable {
         softness: Float = 6,
         cascadeCount: Int = 3,
         normalBias: Float = 2.0,
-        spotShadowMapSize: Int = 1024
+        spotShadowMapSize: Int = 1024,
+        maxPointShadowLights: Int = RendererShadowSettings.maxPointShadowLights,
+        maxSpotShadowLights: Int = RendererShadowSettings.maxSpotShadowLights
     ) {
         self.isEnabled = isEnabled
         self.mapSize = Self.clampedMapSize(mapSize)
@@ -920,6 +1104,8 @@ public struct RendererShadowSettings: Equatable, Sendable {
         self.cascadeCount = max(1, min(Self.maxCascades, cascadeCount))
         self.normalBias = max(0, min(8, normalBias))
         self.spotShadowMapSize = Self.clampedSpotMapSize(spotShadowMapSize)
+        self.maxPointShadowLights = max(1, min(16, maxPointShadowLights))
+        self.maxSpotShadowLights = max(1, min(Self.maxSpotShadowLights, maxSpotShadowLights))
     }
 
     /// Returns a sanitized copy of these settings.
@@ -933,7 +1119,9 @@ public struct RendererShadowSettings: Equatable, Sendable {
             softness: softness,
             cascadeCount: cascadeCount,
             normalBias: normalBias,
-            spotShadowMapSize: spotShadowMapSize
+            spotShadowMapSize: spotShadowMapSize,
+            maxPointShadowLights: maxPointShadowLights,
+            maxSpotShadowLights: maxSpotShadowLights
         )
     }
 
@@ -1166,6 +1354,20 @@ public struct RenderConfiguration {
     /// Longest-side cap for the interactive path-tracer preview. Hosts can raise it
     /// for sharper inspection without changing the final render contract.
     public var pathTracerMaximumDimension: Int
+    /// Requested MSAA sample count for the **realtime raster** viewport (the offscreen still path is
+    /// always single-sample + supersampled and ignores this). The renderer clamps this to the nearest
+    /// device-supported value in `{1, 2, 4}` at creation. Default `4` matches the historical hardcoded
+    /// behavior where supported. See ``Renderer/rasterSampleCount``.
+    public var rasterSampleCount: Int
+    /// Requested realtime-raster render scale in `0.5...1`: the opaque/forward and raster post passes
+    /// render into a `scale × native` target and upscale to the drawable (editor chrome stays full
+    /// resolution). `1` (default) is byte-identical to native rendering. The offscreen still path
+    /// always renders full-resolution and ignores this. See ``Renderer/rasterResolutionScale``.
+    public var rasterResolutionScale: Float
+    /// Opt in to per-pass GPU timing for realtime raster frames at renderer creation
+    /// (``RendererStats/passTimingsMilliseconds``). Default `false` (no sampling, no cost). See
+    /// ``Renderer/collectsPassTimings``.
+    public var collectsPassTimings: Bool
     /// Initial path-tracer quality settings.
     public var pathTracerSettings: RendererPathTracerSettings
     /// Initial debug view mode.
@@ -1194,6 +1396,8 @@ public struct RenderConfiguration {
     public var foregroundLayer: RendererForegroundLayerSettings
     /// Planetary atmospheric scattering (Rayleigh/Mie). Default disabled.
     public var atmosphere: RendererAtmosphereSettings
+    /// Light-source visual (disc + HDR glare) for the primary directional light. Default disabled.
+    public var lightVisual: RendererLightVisualSettings
 
     /// Creates renderer configuration, decoding clear colour and applying preset overrides.
     public init(
@@ -1203,6 +1407,9 @@ public struct RenderConfiguration {
         renderMode: RendererMode = .realtime,
         pathTracerBackend: RayTracingBackend = .automatic,
         pathTracerMaximumDimension: Int = 720,
+        rasterSampleCount: Int = 4,
+        rasterResolutionScale: Float = 1,
+        collectsPassTimings: Bool = false,
         pathTracerSettings: RendererPathTracerSettings = RendererPathTracerSettings(),
         debugViewMode: RendererDebugViewMode = .shaded,
         qualityPreset: RendererQualityPreset? = nil,
@@ -1216,13 +1423,17 @@ public struct RenderConfiguration {
         ambientOcclusion: RendererAmbientOcclusionSettings = RendererAmbientOcclusionSettings(),
         specularAntialiasing: RendererSpecularAntialiasingSettings = RendererSpecularAntialiasingSettings(),
         foregroundLayer: RendererForegroundLayerSettings = RendererForegroundLayerSettings(),
-        atmosphere: RendererAtmosphereSettings = RendererAtmosphereSettings()
+        atmosphere: RendererAtmosphereSettings = RendererAtmosphereSettings(),
+        lightVisual: RendererLightVisualSettings = RendererLightVisualSettings()
     ) {
         self.clearColor = clearColorEncoding.decodeToLinear(clearColor)
         self.colorPixelFormat = colorPixelFormat
         self.renderMode = renderMode
         self.pathTracerBackend = pathTracerBackend
         self.pathTracerMaximumDimension = max(32, pathTracerMaximumDimension)
+        self.rasterSampleCount = rasterSampleCount
+        self.rasterResolutionScale = max(0.5, min(1, rasterResolutionScale))
+        self.collectsPassTimings = collectsPassTimings
         self.pathTracerSettings = qualityPreset?.settings.pathTracerSettings
             ?? pathTracerSettings.sanitized()
         self.debugViewMode = debugViewMode
@@ -1230,8 +1441,13 @@ public struct RenderConfiguration {
         self.exposure = exposure
         self.toneMappingMode = toneMappingMode
         if let qualityPreset {
-            let settings = qualityPreset.settings
-            self.shadowSettings = settings.shadowSettings
+            // Presets override shadow quality but carry no budget opinion: the local-light shadow
+            // budgets are init-time allocation sizes, kept from the explicitly passed settings.
+            var presetShadowSettings = qualityPreset.settings.shadowSettings
+            let sanitizedSettings = shadowSettings.sanitized()
+            presetShadowSettings.maxPointShadowLights = sanitizedSettings.maxPointShadowLights
+            presetShadowSettings.maxSpotShadowLights = sanitizedSettings.maxSpotShadowLights
+            self.shadowSettings = presetShadowSettings
         } else {
             self.shadowSettings = shadowSettings.sanitized()
         }
@@ -1243,6 +1459,7 @@ public struct RenderConfiguration {
         self.specularAntialiasing = specularAntialiasing.sanitized()
         self.foregroundLayer = foregroundLayer
         self.atmosphere = atmosphere.sanitized()
+        self.lightVisual = lightVisual.sanitized()
     }
 }
 
@@ -1258,13 +1475,22 @@ public extension ColorEncoding {
     }
 }
 
-/// The outcome of the most recent render tick: rendered, idle, or skipped (with the reason).
+/// The outcome of the most recent render tick: rendered, idle, skipped (with the reason), or
+/// failed mid-frame (with the failing stage).
 public enum RendererFrameStatus: Equatable, Sendable {
     case idle
     case rendered
     case skippedNoActiveCamera
+    /// The view had no drawable or render pass descriptor available this tick.
     case skippedDrawableUnavailable
     case skippedRendererNotReady
+    /// The frame's render graph failed to compile (declared pass reads/writes are inconsistent).
+    case failedRenderGraphCompile
+    /// The transient texture pool could not allocate the frame's intermediate render targets.
+    case failedTransientAllocation
+    /// A render pass failed while encoding: a required pipeline, intermediate texture, or command
+    /// encoder was unavailable mid-frame.
+    case failedRenderEncoding
 }
 
 /// Per-frame transient GPU/CPU-backed renderer memory that is not part of the stable mesh or texture caches.
@@ -1332,6 +1558,28 @@ public struct RendererTransientMemoryStats: Equatable, Sendable {
     }
 }
 
+/// GPU wall time attributed to one named realtime-raster render-graph pass, in milliseconds.
+///
+/// One bucket of ``RendererStats/passTimingsMilliseconds``. ``name`` mirrors the render graph's own
+/// pass name (`shadows`, `forward`, `ssr`, `volumetrics`, `transparent`, `post`, `editorChrome`, …) so
+/// a host reads a pass's cost directly by name; it carries **no** domain meaning. ``gpuMilliseconds`` is
+/// the GPU-time span between the pass's start and the next pass's start, so consecutive buckets abut and
+/// their sum is the span the timing covers (see ``RendererStats/passTimingsMilliseconds`` for how that
+/// relates to the whole-frame GPU time). Populated one frame late, like ``RendererStats/gpuFrameTimeSeconds``.
+public struct RendererPassTiming: Equatable, Sendable {
+    /// The render-graph pass name this bucket measures (e.g. `shadows`, `forward`, `post`). Generic —
+    /// a renderer-pass identifier, never a host/domain concept.
+    public var name: String
+    /// GPU wall time attributed to the pass this frame, in milliseconds.
+    public var gpuMilliseconds: Double
+
+    /// Creates a per-pass GPU timing bucket.
+    public init(name: String, gpuMilliseconds: Double) {
+        self.name = name
+        self.gpuMilliseconds = gpuMilliseconds
+    }
+}
+
 /// Per-frame renderer diagnostics: timing (CPU/GPU), scene/draw counts, cache hit/miss/memory, and
 /// path-tracer state. Some memory fields are only populated when `collectsDetailedStats` is on.
 public struct RendererStats: Equatable, Sendable {
@@ -1347,6 +1595,16 @@ public struct RendererStats: Equatable, Sendable {
     /// True when this frame built its forward per-tile light lists on the GPU
     /// (`Renderer.useGPULightTiling`); false for the CPU path. Diagnostics only.
     public var usedGPULightTiling = false
+    /// True when this frame evaluated volumetrics in the deferred reduced-resolution pass
+    /// (``RendererVolumetricSettings/resolutionScale``); false when volumetrics were disabled or
+    /// fell back to the inline in-fragment march (no post pass / no readable depth / debug view).
+    /// Diagnostics only.
+    public var usedDeferredVolumetrics = false
+    /// True when this frame evaluated SSAO in the reduced-resolution pass
+    /// (``RendererAmbientOcclusionSettings/resolutionScale`` below `1`); false when AO was disabled,
+    /// ran at full resolution, or fell back to the inline estimate (no post pass / no readable depth
+    /// / debug view / still). Diagnostics only.
+    public var usedReducedResolutionAmbientOcclusion = false
     /// Completed-frame rate reported by the renderer.
     public var framesPerSecond: Double
     /// CPU wall time for the current frame.
@@ -1452,6 +1710,70 @@ public struct RendererStats: Equatable, Sendable {
     public var lightCount: Int
     /// Number of particle/billboard instances drawn this frame.
     public var particleInstanceCount: Int = 0
+    /// MSAA sample count the realtime raster path actually used this frame (`Renderer.rasterSampleCount`
+    /// after device clamping; `1` when MSAA is disabled or the frame was not a live raster frame).
+    /// Diagnostics only.
+    public var rasterSampleCount: Int = 1
+    /// Width in pixels the realtime raster scene+post passes rendered at this frame. Equals the drawable
+    /// width at ``rasterResolutionScale`` `1`; smaller when the render scale reduced the raster target
+    /// before the full-resolution upscale to the drawable. `0` when no live raster frame ran. Diagnostics only.
+    public var rasterRenderWidth: Int = 0
+    /// Height in pixels the realtime raster scene+post passes rendered at this frame. See
+    /// ``rasterRenderWidth``. Diagnostics only.
+    public var rasterRenderHeight: Int = 0
+
+    // MARK: Cache-effectiveness counters
+    //
+    // Additive, default-zero per-frame recompute counters for render caches whose miss is expensive
+    // *and* invisible to output (a 100%-miss cache produces byte-identical pixels, so correctness and
+    // golden tests are structurally blind to it). A static,
+    // settled frame must drive all of these to `0` after warm-up; a non-zero value on an unchanged scene
+    // is a silent per-frame recompute. Behavioral cache-hit tests and the `--self-check-held-selection`
+    // phase gate on these deterministically, without wall-clock timing.
+
+    /// Full feature-edge (selection-outline) adjacency extractions performed this frame. The
+    /// O(triangles) build runs on the main-thread render loop, so a held selection on a static mesh
+    /// must extract once and then stay at `0` every subsequent frame. A smooth mesh (no feature
+    /// creases) extracts an *empty* set — which still has to be cached, or it re-extracts every frame
+    /// invisibly. The counter makes that bug loud.
+    public var featureEdgeExtractionCount: Int = 0
+    /// Full image-based-lighting (split-sum) precomputes performed this frame. The GPU convolution
+    /// (equirect→cube, irradiance, prefilter) runs once per environment source; an unchanged
+    /// environment must reuse the built maps, so a settled frame stays at `0`. A non-zero value on a
+    /// static scene means the IBL source identity is churning and the convolution re-runs per frame.
+    public var iblPrepareCount: Int = 0
+    /// Static point-light cube-shadow slices re-rendered this frame (6 faces each). With
+    /// `Renderer.cacheStaticShadows` on, an unchanged light over an unchanged caster set must reuse
+    /// its retained cube slice, so a settled frame stays at `0`. Counts slices actually re-rendered,
+    /// not slices present.
+    public var pointShadowRerenderCount: Int = 0
+    /// Spot-light shadow-map slices re-rendered this frame. The spot pass has **no** static-shadow
+    /// cache yet (unlike the point pass), so every active spot slice re-renders every frame; this
+    /// counter surfaces that cost rather than hiding it. Kept as a real counter so a future spot
+    /// static-shadow cache is validated the same counter-based way as the point pass.
+    public var spotShadowRerenderCount: Int = 0
+
+    // MARK: Per-pass GPU timing (realtime raster)
+
+    /// Per-pass GPU wall-time buckets for the most recently completed **realtime raster** frame, in
+    /// render-graph execution order. Each ``RendererPassTiming`` names one graph pass (`shadows`,
+    /// `forward`, `ssr`, `volumetrics`, `transparent`, `post`, `editorChrome`, …) and its GPU
+    /// milliseconds this frame, so a host can attribute frame cost to a specific pass and know what to
+    /// dial back (e.g. a heavy `post`/SSAO or a full-screen `editorChrome` selection outline).
+    ///
+    /// Empty (`[]`) unless a host opts in via ``Renderer/collectsPassTimings`` **and** the device
+    /// supports GPU-timestamp counter sampling at a pass boundary; on unsupported hardware or when the
+    /// flag is off it stays empty and nothing is sampled (no error, no overhead). Only the realtime
+    /// raster path populates it — the path-tracer / offscreen-still paths leave it empty.
+    ///
+    /// - Note: Buckets abut in execution order and their sum is the GPU span from the first pass's start
+    ///   to the last pass's end. That is slightly **less** than ``gpuFrameTimeSeconds`` × 1000 by the
+    ///   command-buffer setup before the first sampled pass and any teardown after the last (typically a
+    ///   fraction of a millisecond); it does **not** include any GPU idle *between* frames. Treat the
+    ///   sum as "≈ whole-frame GPU time" for attribution, not an exact partition.
+    /// - Note: Reported one frame late (resolved in the command-buffer completion handler), like
+    ///   ``gpuFrameTimeSeconds``.
+    public var passTimingsMilliseconds: [RendererPassTiming] = []
 
     /// Total durable + transient resource memory represented by this stats snapshot.
     public var totalResourceMemoryByteCount: Int {
@@ -1555,7 +1877,7 @@ public struct RendererStats: Equatable, Sendable {
         self.lightCount = lightCount
     }
 }
- 
+
 /// Backend-neutral result of an offscreen still render. Pixels are tightly
 /// packed RGBA8, row-major, top row first; hosts encode their own image format.
 public struct RenderedImage: Sendable {
@@ -1565,12 +1887,21 @@ public struct RenderedImage: Sendable {
     public let height: Int
     /// Tightly packed RGBA8 pixels, row-major, top row first.
     public let rgba8Pixels: [UInt8]
+    /// GPU wall time for this still render, in seconds, or `nil` when stats were not requested
+    /// (``RenderImageOptions/collectStats`` was `false`) or the backend cannot measure it.
+    ///
+    /// When present this is `gpuEndTime - gpuStartTime` of the offscreen render command buffer,
+    /// which covers the forward/content pass, optional raster post processing, and the supersample
+    /// downsample — everything encoded on the GPU before readback. CPU-side texture readback is
+    /// excluded, so this is directly comparable to the live path's ``RendererStats/gpuFrameTimeSeconds``.
+    public let gpuTimeSeconds: Double?
 
     /// Creates a rendered-image value from tightly packed RGBA8 pixels.
-    public init(width: Int, height: Int, rgba8Pixels: [UInt8]) {
+    public init(width: Int, height: Int, rgba8Pixels: [UInt8], gpuTimeSeconds: Double? = nil) {
         self.width = width
         self.height = height
         self.rgba8Pixels = rgba8Pixels
+        self.gpuTimeSeconds = gpuTimeSeconds
     }
 }
 
@@ -1591,18 +1922,53 @@ public struct RenderImageOptions: Sendable, Equatable {
     /// Optional tone-mapping override for this still render. `nil` uses the renderer's current
     /// ``Renderer/toneMappingMode``.
     public var toneMappingMode: RendererToneMappingMode?
+    /// Whether the renderer should measure GPU wall time for this still render and report it via
+    /// ``RenderedImage/gpuTimeSeconds``. Default off: leaving it disabled keeps behavior and output
+    /// unchanged and reports `nil` stats. Backends that cannot measure GPU time report `nil` even when
+    /// this is `true`.
+    public var collectStats: Bool
 
     /// Creates offscreen render options.
     public init(
         supersampleFactor: Int = 1,
         includesPostProcessing: Bool = false,
         includesViewportOverlays: Bool = false,
-        toneMappingMode: RendererToneMappingMode? = nil
+        toneMappingMode: RendererToneMappingMode? = nil,
+        collectStats: Bool = false
     ) {
         self.supersampleFactor = max(1, min(supersampleFactor, 4))
         self.includesPostProcessing = includesPostProcessing
         self.includesViewportOverlays = includesViewportOverlays
         self.toneMappingMode = toneMappingMode
+        self.collectStats = collectStats
+    }
+}
+
+/// Progress reported between path-tracer still samples by the progressive still API
+/// (``Renderer/renderPathTracerImage(scene:camera:size:options:onSampleProgress:)``).
+///
+/// The renderer accumulates one sample per GPU command buffer and reports this value from the calling
+/// (main) actor after each sample lands, so a host can drive a determinate progress bar (sample N of M)
+/// and cancel between samples.
+public struct PathTracerStillProgress: Equatable, Sendable {
+    /// Accumulated samples so far. Inside a progress callback this is `>= 1` — the sample that just
+    /// landed.
+    public var sampleCount: Int
+    /// Target sample count the budget converges to, for a determinate fraction. `nil` for
+    /// ``RendererSamplingBudget/timeBudget(milliseconds:)``, which stops by wall-clock rather than a
+    /// sample count, so hosts should show indeterminate progress in that case.
+    public var targetSamples: Int?
+
+    /// Creates a progress value.
+    public init(sampleCount: Int, targetSamples: Int?) {
+        self.sampleCount = sampleCount
+        self.targetSamples = targetSamples
+    }
+
+    /// Completion fraction in `0...1` when a ``targetSamples`` is known, else `nil` (indeterminate).
+    public var fraction: Double? {
+        guard let targetSamples, targetSamples > 0 else { return nil }
+        return min(1, max(0, Double(sampleCount) / Double(targetSamples)))
     }
 }
 
@@ -1636,6 +2002,18 @@ public protocol Renderer: AnyObject {
     var pathTracerBackend: RayTracingBackend { get set }
     /// Longest-side cap for interactive path-tracer output.
     var pathTracerMaximumDimension: Int { get set }
+    /// MSAA sample count for the **realtime raster** viewport. Runtime-settable: assigning it clamps to
+    /// the nearest device-supported value in `{1, 2, 4}` and reconfigures the MSAA pipelines/targets
+    /// live (a resize-style reconfigure). The offscreen still (`renderImage`) path is unaffected — it is
+    /// always single-sample + supersampled. `4` (the default where supported) matches historical output.
+    /// A default (fixed `1`, no-op) is provided, so only backends with MSAA need to override.
+    var rasterSampleCount: Int { get set }
+    /// Realtime-raster render scale in `0.5...1`. When `< 1` the opaque/forward and raster post passes
+    /// render at `scale × native` and upscale to the drawable; editor chrome (grid/gizmo/selection/
+    /// overlays/handles) still draws at full drawable resolution on top. `1` (default) is byte-identical
+    /// to native rendering. The offscreen still path always renders full-resolution and ignores this.
+    /// A default (fixed `1`, no-op) is provided, so only backends with a render-scale path need to override.
+    var rasterResolutionScale: Float { get set }
     /// Quality settings for path-tracer output.
     var pathTracerSettings: RendererPathTracerSettings { get set }
     /// Current debug visualization mode.
@@ -1655,6 +2033,8 @@ public protocol Renderer: AnyObject {
     var foregroundLayer: RendererForegroundLayerSettings { get set }
     /// Planetary atmospheric scattering settings.
     var atmosphere: RendererAtmosphereSettings { get set }
+    /// Light-source visual (disc + glare) for the primary directional light.
+    var lightVisual: RendererLightVisualSettings { get set }
     /// Volumetric media settings.
     var volumetric: RendererVolumetricSettings { get set }
     /// Live raster bloom settings.
@@ -1663,6 +2043,8 @@ public protocol Renderer: AnyObject {
     var viewportGrid: RendererViewportGridSettings? { get set }
     /// Optional viewport overlay/chrome settings.
     var viewportOverlays: RendererViewportOverlaySettings? { get set }
+    /// Optional manipulation-handle set drawn as screen-space editor chrome (see ``HandleSet``).
+    var handles: HandleSet? { get set }
     /// Optional object outline settings.
     var objectOutlines: RendererObjectOutlineSettings? { get set }
     /// Active HDR environment texture.
@@ -1689,6 +2071,15 @@ public protocol Renderer: AnyObject {
     /// Keep this disabled unless a host is actively showing a diagnostics UI or
     /// recording a profiling sample; cheap counters in `stats` stay available.
     var collectsDetailedStats: Bool { get set }
+    /// Opt in to per-pass GPU timing for realtime raster frames (``RendererStats/passTimingsMilliseconds``).
+    ///
+    /// When on **and** the device supports GPU-timestamp counter sampling at a pass boundary, the
+    /// realtime raster path stamps a timestamp between each render-graph pass and resolves the buckets
+    /// in the frame's completion handler. When off (the default) or when the device lacks counter
+    /// support, nothing is sampled and the buckets stay empty — leaving it off is byte-identical to a
+    /// renderer without this feature. A default (off, no-op) is provided, so only backends with a
+    /// counter-sampling path need to override.
+    var collectsPassTimings: Bool { get set }
     /// The latest per-frame diagnostics (see ``RendererStats``).
     var stats: RendererStats { get }
     /// Encode live raster frames through an off-main worker when the host uses the completion-based
@@ -1749,6 +2140,96 @@ public protocol Renderer: AnyObject {
     /// QA parity. The legacy `supersampleFactor` overload remains source-compatible and keeps the
     /// historical no-post output by default.
     func renderImage(scene: Scene, camera: Node, size: CGSize, options: RenderImageOptions) -> RenderedImage?
+
+    /// Renders a **progressive** path-traced still from `camera`, accumulating to the sampling budget
+    /// one sample per GPU command buffer and reporting progress between samples so a host can show a
+    /// determinate progress bar and cancel mid-render.
+    ///
+    /// This is the sliced/progressive analog of ``renderImage(scene:camera:size:options:)`` for
+    /// ``RendererMode/pathTracer``. It produces byte-identical output to the one-shot `renderImage`
+    /// call at the same budget/scene (same seeds, sample order, convergence clock, and
+    /// hardware→compute fallback) — the only addition is the per-sample seam.
+    ///
+    /// - Parameters:
+    ///   - options: still-render options. Only ``RenderImageOptions/supersampleFactor`` and
+    ///     ``RenderImageOptions/toneMappingMode`` apply to the path-tracer path (post-processing and
+    ///     overlays are raster-only); the sample budget/bounces come from the renderer's
+    ///     ``Renderer/pathTracerSettings``.
+    ///   - onSampleProgress: invoked on the calling (main) actor **after each sample lands**, with the
+    ///     accumulated ``PathTracerStillProgress``. Return `true` to keep accumulating, or `false` to
+    ///     cancel: cancellation stops before the next sample and returns the current-accumulation image
+    ///     (a noisier but valid partial), or `nil` if not even one sample completed. Pass `nil` to run
+    ///     to the budget without a callback (equivalent to `renderImage` for the PT path).
+    /// - Returns: the accumulated image, or `nil` if the backend cannot produce one. For a non-path-
+    ///   tracer ``Renderer/renderMode`` this falls back to ``renderImage(scene:camera:size:options:)``
+    ///   and never invokes `onSampleProgress` (raster stills are a single submission).
+    /// - Performance: synchronous and potentially expensive (it blocks the caller for the whole
+    ///   render). UI hosts should prefer ``beginPathTracerStillRender(scene:camera:size:options:)``
+    ///   and drive the loop themselves with a real suspension point between samples — do **not** pump
+    ///   the run loop from inside `onSampleProgress` (nested pumping re-enters application lifecycle
+    ///   event handling).
+    func renderPathTracerImage(
+        scene: Scene,
+        camera: Node,
+        size: CGSize,
+        options: RenderImageOptions,
+        onSampleProgress: (@MainActor (PathTracerStillProgress) -> Bool)?
+    ) -> RenderedImage?
+
+    /// Begins a **caller-driven** progressive path-tracer still and returns its handle, or `nil` when
+    /// the renderer/backend cannot path-trace (or ``renderMode`` is not ``RendererMode/pathTracer``).
+    ///
+    /// This is the primary progressive form: the caller owns the loop, so a UI host can put a real
+    /// suspension point (`await Task.yield()`) between samples instead of pumping the run loop from
+    /// inside a callback — nested run-loop pumping re-enters application lifecycle event handling and
+    /// is not safe in general. ``renderPathTracerImage(scene:camera:size:options:onSampleProgress:)``
+    /// is a convenience wrapper over this handle for non-UI callers.
+    ///
+    /// The scene/camera state is snapshotted at `begin`; each ``PathTracerStillRender/accumulateSample()``
+    /// submits one sample (one command buffer, one GPU wait) with semantics identical to the one-shot
+    /// still (seeds, order, convergence clock, hardware→compute fallback, safety cap).
+    func beginPathTracerStillRender(
+        scene: Scene,
+        camera: Node,
+        size: CGSize,
+        options: RenderImageOptions
+    ) -> PathTracerStillRender?
+}
+
+/// A progressive path-tracer still render in flight (see
+/// ``Renderer/beginPathTracerStillRender(scene:camera:size:options:)``): the caller drives one GPU
+/// sample per ``accumulateSample()`` and may read a valid (partial) image at any point — enabling
+/// determinate progress, mid-render cancellation, and real `await` suspension points between samples.
+@MainActor
+public final class PathTracerStillRender {
+    private let wantsMore: () -> Bool
+    private let progressProvider: () -> PathTracerStillProgress
+    private let accumulate: () -> Bool
+    private let imageMaker: () -> RenderedImage?
+
+    /// Creates a handle from backend closures (called only on the main actor).
+    public init(
+        wantsMoreSamples: @escaping () -> Bool,
+        progress: @escaping () -> PathTracerStillProgress,
+        accumulateSample: @escaping () -> Bool,
+        makeImage: @escaping () -> RenderedImage?
+    ) {
+        self.wantsMore = wantsMoreSamples
+        self.progressProvider = progress
+        self.accumulate = accumulateSample
+        self.imageMaker = makeImage
+    }
+
+    /// Whether the sampling budget wants another sample (safety-capped).
+    public var wantsMoreSamples: Bool { wantsMore() }
+    /// Progress after the most recent sample (`fraction` is `nil` for `.timeBudget` budgets).
+    public var progress: PathTracerStillProgress { progressProvider() }
+    /// Accumulates one sample. Returns `false` when the GPU submission failed — the render cannot
+    /// continue (``makeImage()`` may still return the accumulation up to the failure).
+    public func accumulateSample() -> Bool { accumulate() }
+    /// Reads back the current accumulation: a valid partial before the budget completes, the final
+    /// image after; `nil` before the first sample or on readback failure.
+    public func makeImage() -> RenderedImage? { imageMaker() }
 }
 
 public extension Renderer {
@@ -1770,6 +2251,30 @@ public extension Renderer {
 
     /// Default offscreen image rendering is unsupported.
     func renderImage(scene: Scene, camera: Node, size: CGSize, options: RenderImageOptions) -> RenderedImage? {
+        nil
+    }
+
+    /// Default progressive path-tracer still: no per-sample seam — render in one shot via
+    /// ``renderImage(scene:camera:size:options:)``. Backends with a progressive path-tracer (e.g.
+    /// ``MetalRenderer``) override this to accumulate per sample and invoke `onSampleProgress`.
+    func renderPathTracerImage(
+        scene: Scene,
+        camera: Node,
+        size: CGSize,
+        options: RenderImageOptions,
+        onSampleProgress: (@MainActor (PathTracerStillProgress) -> Bool)?
+    ) -> RenderedImage? {
+        renderImage(scene: scene, camera: camera, size: size, options: options)
+    }
+
+    /// Default: no progressive path-tracer still — backends without one return `nil` and callers fall
+    /// back to the one-shot ``renderImage(scene:camera:size:options:)``.
+    func beginPathTracerStillRender(
+        scene: Scene,
+        camera: Node,
+        size: CGSize,
+        options: RenderImageOptions
+    ) -> PathTracerStillRender? {
         nil
     }
 
@@ -1835,6 +2340,20 @@ public extension Renderer {
         set {}
     }
 
+    /// Default: single-sample raster (no MSAA). Backends with an MSAA path override this with a stored
+    /// property that clamps to the device-supported set and reconfigures pipelines/targets.
+    var rasterSampleCount: Int {
+        get { 1 }
+        set {}
+    }
+
+    /// Default: full-resolution raster (no render scale). Backends with a render-scale path override
+    /// this with a stored property clamped to `0.5...1`.
+    var rasterResolutionScale: Float {
+        get { 1 }
+        set {}
+    }
+
     /// Default path-tracer settings for simple/stub renderers.
     var pathTracerSettings: RendererPathTracerSettings {
         get { RendererPathTracerSettings() }
@@ -1889,6 +2408,12 @@ public extension Renderer {
         set {}
     }
 
+    /// Default disabled light-visual settings for simple/stub renderers.
+    var lightVisual: RendererLightVisualSettings {
+        get { RendererLightVisualSettings() }
+        set {}
+    }
+
     /// Default disabled volumetric settings for simple/stub renderers.
     var volumetric: RendererVolumetricSettings {
         get { RendererVolumetricSettings() }
@@ -1909,6 +2434,12 @@ public extension Renderer {
 
     /// Default viewport overlay settings for simple/stub renderers.
     var viewportOverlays: RendererViewportOverlaySettings? {
+        get { nil }
+        set {}
+    }
+
+    /// Default manipulation-handle set for simple/stub renderers.
+    var handles: HandleSet? {
         get { nil }
         set {}
     }
@@ -1950,6 +2481,13 @@ public extension Renderer {
 
     /// Default detailed-stats toggle for simple/stub renderers.
     var collectsDetailedStats: Bool {
+        get { false }
+        set {}
+    }
+
+    /// Default per-pass GPU timing toggle for simple/stub renderers (off, no-op): backends without a
+    /// counter-sampling path never populate ``RendererStats/passTimingsMilliseconds``.
+    var collectsPassTimings: Bool {
         get { false }
         set {}
     }

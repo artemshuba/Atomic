@@ -56,6 +56,12 @@ final class MetalSelectionOutlinePass: @unchecked Sendable {
         maskTextureSize = size
     }
 
+    /// Encodes the selection mask + outline composite for the current selection.
+    ///
+    /// - Parameter forcesFullScreenScissor: test-only seam. When `true`, the scissor optimization is
+    ///   bypassed and both draws run over the full attachment (today's behavior), so a byte-identity
+    ///   test can compare the scissored path against the full-screen path with an identical mask.
+    ///   Not part of the public renderer surface.
     func render(
         settings: RendererObjectOutlineSettings?,
         snapshot: RenderFrameSnapshot,
@@ -65,7 +71,8 @@ final class MetalSelectionOutlinePass: @unchecked Sendable {
         drawableSize: CGSize,
         commandBuffer: MTLCommandBuffer,
         resourceCache: MetalResourceCache,
-        stats: inout RendererStats
+        stats: inout RendererStats,
+        forcesFullScreenScissor: Bool = false
     ) {
         guard let settings,
               settings.isEnabled,
@@ -86,6 +93,19 @@ final class MetalSelectionOutlinePass: @unchecked Sendable {
         }
         guard !outlineItems.isEmpty else { return }
 
+        // Fill-cost optimization: the mask draws only the target meshes, so every outline pixel lies
+        // within the selection's projected screen rect inflated by the dilation radius. Scissoring the
+        // composite (and the mask) to that rect skips the full-drawable neighborhood sampling over the
+        // empty region — which produces no outline anyway, keeping output byte-identical. A `nil` rect
+        // (near-plane straddle, missing bound, or empty intersection with the drawable) falls back to
+        // the full attachment, preserving today's behavior. See `outlineScissorRect`.
+        let scissorRect = forcesFullScreenScissor ? nil : outlineScissorRect(
+            items: outlineItems,
+            frameUniforms: frameUniforms,
+            drawableSize: drawableSize,
+            thicknessInPixels: settings.thicknessInPixels
+        )
+
         renderMask(
             items: outlineItems,
             maskTexture: maskTexture,
@@ -97,6 +117,7 @@ final class MetalSelectionOutlinePass: @unchecked Sendable {
                 depthAlwaysReadOnlyState: depthAlwaysReadOnlyState
             ),
             frameUniforms: frameUniforms,
+            scissorRect: scissorRect,
             commandBuffer: commandBuffer,
             resourceCache: resourceCache,
             stats: &stats
@@ -108,7 +129,37 @@ final class MetalSelectionOutlinePass: @unchecked Sendable {
             drawableTexture: drawableTexture,
             pipeline: outlinePipeline,
             drawableSize: drawableSize,
+            scissorRect: scissorRect,
             commandBuffer: commandBuffer
+        )
+    }
+
+    /// The inflated, clamped scissor rect covering the selection's projected screen footprint, or
+    /// `nil` when the pass must fall back to the full drawable (any item missing a world bound, any
+    /// item straddling the near plane, or an empty intersection with the drawable).
+    ///
+    /// The mask rasterizes only the target meshes, whose pixels all lie inside the union of the items'
+    /// projected world-space AABBs; the composite dilates that mask by `ceil(thicknessInPixels)`
+    /// pixels. Inflating the union by `ceil(thicknessInPixels) + 1` (one extra pixel of safety margin)
+    /// therefore covers every pixel the composite can write, so restricting the pass to this rect is
+    /// byte-identical to the full-screen composite.
+    private func outlineScissorRect(
+        items: [RasterRenderItemSnapshot],
+        frameUniforms: GPUFrameUniforms,
+        drawableSize: CGSize,
+        thicknessInPixels: Float
+    ) -> MTLScissorRect? {
+        let width = Int(drawableSize.width)
+        let height = Int(drawableSize.height)
+        guard width > 0, height > 0 else { return nil }
+
+        let inflatePixels = ceil(thicknessInPixels) + 1
+        return ScreenProjectedBounds.selectionScissorRect(
+            forAABBs: items.map(\.worldBounds),
+            viewProjection: frameUniforms.viewProj,
+            inflatePixels: inflatePixels,
+            width: width,
+            height: height
         )
     }
 
@@ -132,6 +183,7 @@ final class MetalSelectionOutlinePass: @unchecked Sendable {
         pipeline: MTLRenderPipelineState,
         depthState: MTLDepthStencilState,
         frameUniforms: GPUFrameUniforms,
+        scissorRect: MTLScissorRect?,
         commandBuffer: MTLCommandBuffer,
         resourceCache: MetalResourceCache,
         stats: inout RendererStats
@@ -158,6 +210,11 @@ final class MetalSelectionOutlinePass: @unchecked Sendable {
             znear: 0,
             zfar: 1
         ))
+        // The mask only ever writes inside the selection rect, so scissoring it is a free raster
+        // narrowing; a `nil` rect keeps the default full-attachment scissor (today's behavior).
+        if let scissorRect {
+            encoder.setScissorRect(scissorRect)
+        }
 
         var frameUniforms = frameUniforms
         encoder.setVertexBytes(&frameUniforms, length: MemoryLayout<GPUFrameUniforms>.stride, index: 1)
@@ -206,6 +263,7 @@ final class MetalSelectionOutlinePass: @unchecked Sendable {
         drawableTexture: MTLTexture,
         pipeline: MTLRenderPipelineState,
         drawableSize: CGSize,
+        scissorRect: MTLScissorRect?,
         commandBuffer: MTLCommandBuffer
     ) {
         let descriptor = MTLRenderPassDescriptor()
@@ -224,6 +282,12 @@ final class MetalSelectionOutlinePass: @unchecked Sendable {
             znear: 0,
             zfar: 1
         ))
+        // The full-screen triangle rasterizes only inside the scissor rect: the outline can only
+        // appear within the selection's inflated screen footprint, so the skipped region would sample
+        // an empty mask and emit nothing. A `nil` rect keeps the default full-drawable scissor.
+        if let scissorRect {
+            encoder.setScissorRect(scissorRect)
+        }
         encoder.setFragmentTexture(maskTexture, index: 0)
 
         var uniforms = GPUSelectionOutlineUniforms(

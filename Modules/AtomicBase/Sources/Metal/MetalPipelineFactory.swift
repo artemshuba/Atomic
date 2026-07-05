@@ -15,6 +15,10 @@ enum MetalPipelineFactory {
 
     /// Fullscreen procedural-sky background, drawn in the forward pass before geometry.
     /// Matches the view's colour/depth formats and MSAA sample count.
+    /// `@MainActor` like every `view:`-taking convenience below: reading `MTKView`'s isolated
+    /// format/sample properties requires the main actor; the format-parameter overloads stay
+    /// nonisolated for worker-side callers.
+    @MainActor
     static func makeSkyboxPipelineState(
         device: MTLDevice,
         library: MTLLibrary,
@@ -45,6 +49,7 @@ enum MetalPipelineFactory {
         return try device.makeRenderPipelineState(descriptor: descriptor)
     }
 
+    @MainActor
     static func makeForwardPipelineState(
         device: MTLDevice,
         library: MTLLibrary,
@@ -117,6 +122,32 @@ enum MetalPipelineFactory {
         descriptor.vertexFunction = library.makeFunction(name: "v_ssr")
         descriptor.fragmentFunction = library.makeFunction(name: "f_ssr")
         descriptor.colorAttachments[0].pixelFormat = colorPixelFormat
+        descriptor.colorAttachments[0].isBlendingEnabled = true
+        descriptor.colorAttachments[0].rgbBlendOperation = .add
+        descriptor.colorAttachments[0].alphaBlendOperation = .add
+        descriptor.colorAttachments[0].sourceRGBBlendFactor = .one
+        descriptor.colorAttachments[0].sourceAlphaBlendFactor = .one
+        descriptor.colorAttachments[0].destinationRGBBlendFactor = .one
+        descriptor.colorAttachments[0].destinationAlphaBlendFactor = .one
+        return try device.makeRenderPipelineState(descriptor: descriptor)
+    }
+
+    /// Light-source visual: a fullscreen-triangle disc + HDR glare drawn into scene color with
+    /// a depth attachment (so a read-only depth test can occlude it behind geometry) and additive HDR
+    /// blending (so the glare accumulates over the scene and bloom feathers it).
+    static func makeLightVisualPipelineState(
+        device: MTLDevice,
+        library: MTLLibrary,
+        colorPixelFormat: MTLPixelFormat,
+        depthPixelFormat: MTLPixelFormat,
+        sampleCount: Int = 1
+    ) throws -> MTLRenderPipelineState {
+        let descriptor = MTLRenderPipelineDescriptor()
+        descriptor.vertexFunction = library.makeFunction(name: "v_light_visual")
+        descriptor.fragmentFunction = library.makeFunction(name: "f_light_visual")
+        descriptor.colorAttachments[0].pixelFormat = colorPixelFormat
+        descriptor.depthAttachmentPixelFormat = depthPixelFormat
+        descriptor.rasterSampleCount = sampleCount
         descriptor.colorAttachments[0].isBlendingEnabled = true
         descriptor.colorAttachments[0].rgbBlendOperation = .add
         descriptor.colorAttachments[0].alphaBlendOperation = .add
@@ -251,6 +282,35 @@ enum MetalPipelineFactory {
         return try device.makeRenderPipelineState(descriptor: descriptor)
     }
 
+    /// Section-cut cap pipeline (`v_clip_cap` + `f_clip_cap`): fills the exposed cut faces of clipped
+    /// closed meshes with the scene cap color. Drawn with front-face culling and standard depth
+    /// (`less`, write) after the opaque forward items; the fragment discards the culled side of the
+    /// plane so only the interior back-faces at the cut fill in. Format/sample-count matched to the
+    /// forward target it composites into.
+    nonisolated static func makeClipCapPipelineState(
+        device: MTLDevice,
+        library: MTLLibrary,
+        colorPixelFormat: MTLPixelFormat,
+        depthPixelFormat: MTLPixelFormat,
+        sampleCount: Int = 1
+    ) throws -> MTLRenderPipelineState {
+        guard let vertexFunction = library.makeFunction(name: "v_clip_cap") else {
+            throw MetalRendererError.functionNotFound("v_clip_cap")
+        }
+        guard let fragmentFunction = library.makeFunction(name: "f_clip_cap") else {
+            throw MetalRendererError.functionNotFound("f_clip_cap")
+        }
+        let descriptor = MTLRenderPipelineDescriptor()
+        descriptor.vertexDescriptor = makeVertexDescriptor()
+        descriptor.vertexFunction = vertexFunction
+        descriptor.fragmentFunction = fragmentFunction
+        descriptor.colorAttachments[0].pixelFormat = colorPixelFormat
+        descriptor.colorAttachments[0].isBlendingEnabled = false
+        descriptor.depthAttachmentPixelFormat = depthPixelFormat
+        descriptor.rasterSampleCount = sampleCount
+        return try device.makeRenderPipelineState(descriptor: descriptor)
+    }
+
     /// Depth-only pre-pass pipeline: the forward vertex shader (`v_main`) with no fragment, writing
     /// scene-geometry depth. Used by the path-tracer viewport so editor chrome depth-tests against real
     /// rasterized depth — exactly as the raster path does — rather than a depth reconstructed from ray
@@ -300,6 +360,7 @@ enum MetalPipelineFactory {
     /// pass: the grid draws in the multisampled forward pass (`view.sampleCount`), while the
     /// editor overlay lines draw into the resolved single-sample drawable (`1`). A pipeline
     /// whose `rasterSampleCount` does not match its render target trips a Metal assertion.
+    @MainActor
     static func makeViewportGridPipelineState(
         device: MTLDevice,
         library: MTLLibrary,
@@ -322,6 +383,7 @@ enum MetalPipelineFactory {
         return try device.makeRenderPipelineState(descriptor: descriptor)
     }
 
+    @MainActor
     static func makeViewportGridPlanePipelineState(
         device: MTLDevice,
         library: MTLLibrary,
@@ -344,6 +406,7 @@ enum MetalPipelineFactory {
         return try device.makeRenderPipelineState(descriptor: descriptor)
     }
 
+    @MainActor
     static func makeViewportIconPipelineState(
         device: MTLDevice,
         library: MTLLibrary,
@@ -364,6 +427,7 @@ enum MetalPipelineFactory {
         return try device.makeRenderPipelineState(descriptor: descriptor)
     }
 
+    @MainActor
     static func makeViewportIconInstancedPipelineState(
         device: MTLDevice,
         library: MTLLibrary,
@@ -384,6 +448,7 @@ enum MetalPipelineFactory {
         return try device.makeRenderPipelineState(descriptor: descriptor)
     }
 
+    @MainActor
     static func makeViewportBillboardPipelineState(
         device: MTLDevice,
         library: MTLLibrary,
@@ -509,6 +574,36 @@ enum MetalPipelineFactory {
         descriptor.colorAttachments[0].sourceAlphaBlendFactor = .one
         descriptor.colorAttachments[0].destinationRGBBlendFactor = .oneMinusSourceAlpha
         descriptor.colorAttachments[0].destinationAlphaBlendFactor = .oneMinusSourceAlpha
+        return try device.makeRenderPipelineState(descriptor: descriptor)
+    }
+
+    /// The deferred reduced-resolution volumetric raymarch pipeline (`f_volumetric`): a fullscreen
+    /// triangle writing premultiplied in-scatter + coverage to an `rgba16Float` target and the marched
+    /// device depth to an `r32Float` target (no blending, no depth attachment). The result is
+    /// composited by ``makeReducedResolutionCompositePipelineState(device:library:colorPixelFormat:)``.
+    nonisolated static func makeVolumetricPipelineState(
+        device: MTLDevice,
+        library: MTLLibrary
+    ) throws -> MTLRenderPipelineState {
+        let descriptor = MTLRenderPipelineDescriptor()
+        descriptor.vertexFunction = library.makeFunction(name: "v_volumetric")
+        descriptor.fragmentFunction = library.makeFunction(name: "f_volumetric")
+        descriptor.colorAttachments[0].pixelFormat = .rgba16Float
+        descriptor.colorAttachments[1].pixelFormat = .r32Float
+        return try device.makeRenderPipelineState(descriptor: descriptor)
+    }
+
+    /// The reduced-resolution SSAO pipeline (`f_raster_ao_reduced`): a fullscreen triangle writing the
+    /// single-channel occlusion factor to an `r16Float` target (no blending, no depth attachment). The
+    /// factor is reconstructed to full resolution by `f_raster_bloom_composite`'s bilateral upsample.
+    nonisolated static func makeAmbientOcclusionReducedPipelineState(
+        device: MTLDevice,
+        library: MTLLibrary
+    ) throws -> MTLRenderPipelineState {
+        let descriptor = MTLRenderPipelineDescriptor()
+        descriptor.vertexFunction = library.makeFunction(name: "v_raster_post_fullscreen")
+        descriptor.fragmentFunction = library.makeFunction(name: "f_raster_ao_reduced")
+        descriptor.colorAttachments[0].pixelFormat = .r16Float
         return try device.makeRenderPipelineState(descriptor: descriptor)
     }
 

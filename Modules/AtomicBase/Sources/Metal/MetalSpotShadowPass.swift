@@ -19,8 +19,12 @@ final class MetalSpotShadowPass: @unchecked Sendable {
         var slice: Int
     }
 
-    /// Maximum simultaneous spot-light shadows (one map slice each).
-    static let maxLights = 4
+    /// Maximum simultaneous spot-light shadows (one map slice each) — the configured budget, fixed
+    /// at init because the depth array is allocated at this size and never above 4 (the shader's
+    /// `FrameUniforms.spotShadowViewProj[4]`). See
+    /// ``RendererShadowSettings/maxSpotShadowLights-swift.property`` for configuration and
+    /// oversubscription behavior.
+    let maxLights: Int
 
     private let device: MTLDevice
     private var mapSize: Int
@@ -39,9 +43,10 @@ final class MetalSpotShadowPass: @unchecked Sendable {
     /// Map resolution, for host shadow diagnostics.
     var mapResolution: Int { mapSize }
 
-    init(device: MTLDevice, mapSize: Int = 1024) {
+    init(device: MTLDevice, mapSize: Int = 1024, maxLights: Int = RendererShadowSettings.maxSpotShadowLights) {
         self.device = device
         self.mapSize = mapSize
+        self.maxLights = max(1, min(RendererShadowSettings.maxSpotShadowLights, maxLights))
     }
 
     @MainActor
@@ -69,7 +74,7 @@ final class MetalSpotShadowPass: @unchecked Sendable {
         descriptor.pixelFormat = .depth32Float
         descriptor.width = mapSize
         descriptor.height = mapSize
-        descriptor.arrayLength = Self.maxLights
+        descriptor.arrayLength = maxLights
         descriptor.mipmapLevelCount = 1
         descriptor.storageMode = .private
         descriptor.usage = [.renderTarget, .shaderRead]
@@ -91,11 +96,15 @@ final class MetalSpotShadowPass: @unchecked Sendable {
         ensureTextures()
         guard let depthArray else { sliceViewProjections = []; return }
 
-        var viewProjections = [Matrix4x4](repeating: .identity(), count: Self.maxLights)
+        var viewProjections = [Matrix4x4](repeating: .identity(), count: maxLights)
 
-        for light in lights where light.slice >= 0 && light.slice < Self.maxLights {
+        for light in lights where light.slice >= 0 && light.slice < maxLights {
             let viewProjection = viewProjection(for: light)
             viewProjections[light.slice] = viewProjection
+            // The spot pass has no static-shadow cache (unlike the point pass), so every active slice
+            // re-renders every frame; the counter surfaces that cost instead of hiding it. If a spot
+            // static-shadow cache is added later, guard this the same way the point pass does.
+            stats.spotShadowRerenderCount += 1
 
             let descriptor = MTLRenderPassDescriptor()
             descriptor.depthAttachment.texture = depthArray
@@ -115,9 +124,18 @@ final class MetalSpotShadowPass: @unchecked Sendable {
 
             var lightViewProjection = viewProjection.metalSIMD
             encoder.setVertexBytes(&lightViewProjection, length: MemoryLayout<simd_float4x4>.stride, index: 1)
+            var clipEquation = submission.clipPlane?.equation ?? .zero
+            encoder.setVertexBytes(&clipEquation, length: MemoryLayout<SIMD4<Float>>.stride, index: 3)
+            let hasClipPlane = submission.clipPlane != nil
 
             for item in submission.shadowItems where castsShadow(item) {
-                drawMesh(item: item, encoder: encoder, resourceCache: resourceCache, stats: &stats)
+                drawMesh(
+                    item: item,
+                    participatesInClip: participatesInClip(item, hasClipPlane: hasClipPlane),
+                    encoder: encoder,
+                    resourceCache: resourceCache,
+                    stats: &stats
+                )
             }
             encoder.endEncoding()
         }
@@ -139,11 +157,15 @@ final class MetalSpotShadowPass: @unchecked Sendable {
         ensureTextures()
         guard let depthArray else { sliceViewProjections = []; return }
 
-        var viewProjections = [Matrix4x4](repeating: .identity(), count: Self.maxLights)
+        var viewProjections = [Matrix4x4](repeating: .identity(), count: maxLights)
 
-        for light in lights where light.slice >= 0 && light.slice < Self.maxLights {
+        for light in lights where light.slice >= 0 && light.slice < maxLights {
             let viewProjection = viewProjection(for: light)
             viewProjections[light.slice] = viewProjection
+            // The spot pass has no static-shadow cache (unlike the point pass), so every active slice
+            // re-renders every frame; the counter surfaces that cost instead of hiding it. If a spot
+            // static-shadow cache is added later, guard this the same way the point pass does.
+            stats.spotShadowRerenderCount += 1
 
             let descriptor = MTLRenderPassDescriptor()
             descriptor.depthAttachment.texture = depthArray
@@ -163,9 +185,18 @@ final class MetalSpotShadowPass: @unchecked Sendable {
 
             var lightViewProjection = viewProjection.metalSIMD
             encoder.setVertexBytes(&lightViewProjection, length: MemoryLayout<simd_float4x4>.stride, index: 1)
+            var clipEquation = snapshot.clipPlane?.equation ?? .zero
+            encoder.setVertexBytes(&clipEquation, length: MemoryLayout<SIMD4<Float>>.stride, index: 3)
+            let hasClipPlane = snapshot.clipPlane != nil
 
             for item in snapshot.shadowItems where castsShadow(item) {
-                drawMesh(item: item, encoder: encoder, resourceCache: resourceCache, stats: &stats)
+                drawMesh(
+                    item: item,
+                    participatesInClip: participatesInClip(item, hasClipPlane: hasClipPlane),
+                    encoder: encoder,
+                    resourceCache: resourceCache,
+                    stats: &stats
+                )
             }
             encoder.endEncoding()
         }
@@ -258,9 +289,20 @@ final class MetalSpotShadowPass: @unchecked Sendable {
         }
     }
 
+    /// Whether a caster is cut by the plane: a plane exists, the item is not opted out, and it is not
+    /// a background-layer mesh (background is excluded from the cut by default).
+    private func participatesInClip(_ item: RenderItem, hasClipPlane: Bool) -> Bool {
+        hasClipPlane && !item.ignoresClipPlane && item.renderLayer != .background
+    }
+
+    private func participatesInClip(_ item: RasterRenderItemSnapshot, hasClipPlane: Bool) -> Bool {
+        hasClipPlane && !item.ignoresClipPlane && item.renderLayer != .background
+    }
+
     @MainActor
     private func drawMesh(
         item: RenderItem,
+        participatesInClip: Bool,
         encoder: MTLRenderCommandEncoder,
         resourceCache: MetalResourceCache,
         stats: inout RendererStats
@@ -268,7 +310,11 @@ final class MetalSpotShadowPass: @unchecked Sendable {
         let mesh = item.mesh
         guard !mesh.vertices.isEmpty else { return }
 
-        var drawUniforms = GPUDrawUniforms(model: item.worldMatrix.metalSIMD, normalMatrix: item.normalMatrix)
+        var drawUniforms = GPUDrawUniforms(
+            model: item.worldMatrix.metalSIMD,
+            normalMatrix: item.normalMatrix,
+            clipControl: SIMD4<Float>(participatesInClip ? 1 : 0, 0, 0, 0)
+        )
         encoder.setVertexBytes(&drawUniforms, length: MemoryLayout<GPUDrawUniforms>.stride, index: 2)
 
         guard let buffers = resourceCache.buffers(for: mesh, stats: &stats) else { return }
@@ -285,13 +331,18 @@ final class MetalSpotShadowPass: @unchecked Sendable {
 
     private func drawMesh(
         item: RasterRenderItemSnapshot,
+        participatesInClip: Bool,
         encoder: MTLRenderCommandEncoder,
         resourceCache: MetalResourceCache,
         stats: inout RendererStats
     ) {
         guard item.vertexCount > 0 else { return }
 
-        var drawUniforms = GPUDrawUniforms(model: item.worldMatrix.metalSIMD, normalMatrix: item.normalMatrix)
+        var drawUniforms = GPUDrawUniforms(
+            model: item.worldMatrix.metalSIMD,
+            normalMatrix: item.normalMatrix,
+            clipControl: SIMD4<Float>(participatesInClip ? 1 : 0, 0, 0, 0)
+        )
         encoder.setVertexBytes(&drawUniforms, length: MemoryLayout<GPUDrawUniforms>.stride, index: 2)
 
         guard let buffers = resourceCache.cachedBuffers(for: item.mesh, stats: &stats) else { return }

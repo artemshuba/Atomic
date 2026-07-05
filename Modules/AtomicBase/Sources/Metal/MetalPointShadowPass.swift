@@ -19,13 +19,16 @@ final class MetalPointShadowPass: @unchecked Sendable {
         var id: ObjectIdentifier?
     }
 
-    /// Maximum simultaneous point-light shadows (one cube-array slice each).
-    static let maxLights = 4
+    /// Maximum simultaneous point-light shadows (one cube-array slice each) — the configured
+    /// budget, fixed at init because the cube array is allocated at this size. See
+    /// ``RendererShadowSettings/maxPointShadowLights-swift.property`` for configuration and
+    /// oversubscription behavior.
+    let maxLights: Int
 
     /// When true, a light's 6 cube faces are re-rendered only when its identity, position, range, or the
     /// shadow-caster set changed since the slice was last drawn (static lights then cost nothing).
     var cacheStaticShadows = false
-    private var sliceContent = [SliceContent?](repeating: nil, count: maxLights)
+    private var sliceContent: [SliceContent?]
 
     /// What a cube-array slice currently holds, for the static-shadow cache.
     private struct SliceContent: Equatable {
@@ -44,9 +47,11 @@ final class MetalPointShadowPass: @unchecked Sendable {
     private var depthTexture: MTLTexture?
     private(set) var cubeArray: MTLTexture?
 
-    init(device: MTLDevice, cubeSize: Int = 1024) {
+    init(device: MTLDevice, cubeSize: Int = 1024, maxLights: Int = RendererShadowSettings.maxPointShadowLights) {
         self.device = device
         self.cubeSize = cubeSize
+        self.maxLights = max(1, maxLights)
+        self.sliceContent = [SliceContent?](repeating: nil, count: self.maxLights)
     }
 
     @MainActor
@@ -65,7 +70,7 @@ final class MetalPointShadowPass: @unchecked Sendable {
         cube.pixelFormat = .r32Float
         cube.width = cubeSize
         cube.height = cubeSize
-        cube.arrayLength = Self.maxLights
+        cube.arrayLength = maxLights
         cube.storageMode = .private
         cube.usage = [.renderTarget, .shaderRead]
         cubeArray = device.makeTexture(descriptor: cube)
@@ -91,7 +96,7 @@ final class MetalPointShadowPass: @unchecked Sendable {
         ensureTextures()
         guard let cubeArray, let depthTexture else { return }
 
-        for light in lights where light.slice >= 0 && light.slice < Self.maxLights {
+        for light in lights where light.slice >= 0 && light.slice < maxLights {
             // Static-shadow cache: skip a light's 6 faces if its slice already holds the same light
             // (by node id), at the same position/range, with the same shadow-caster generation. The
             // private cube texture retains the previous content, so the forward pass samples it as-is.
@@ -104,6 +109,10 @@ final class MetalPointShadowPass: @unchecked Sendable {
             if cacheStaticShadows, light.id != nil, sliceContent[light.slice] == content {
                 continue
             }
+            // Cache miss (or caching off): this slice's 6 faces are re-rasterized this frame. On a
+            // static scene with `cacheStaticShadows` on, an unchanged light must not reach here — a
+            // non-zero `pointShadowRerenderCount` on a settled frame is a silent per-frame recompute.
+            stats.pointShadowRerenderCount += 1
             sliceContent[light.slice] = content
             let faceViewProjections = faceViewProjections(lightPosition: light.position, range: light.range)
             for face in 0..<6 {
@@ -136,9 +145,18 @@ final class MetalPointShadowPass: @unchecked Sendable {
                 )
                 encoder.setVertexBytes(&faceUniforms, length: MemoryLayout<GPUPointShadowFaceUniforms>.stride, index: 1)
                 encoder.setFragmentBytes(&faceUniforms, length: MemoryLayout<GPUPointShadowFaceUniforms>.stride, index: 1)
+                var clipEquation = submission.clipPlane?.equation ?? .zero
+                encoder.setVertexBytes(&clipEquation, length: MemoryLayout<SIMD4<Float>>.stride, index: 3)
+                let hasClipPlane = submission.clipPlane != nil
 
                 for item in submission.shadowItems where castsShadow(item) {
-                    drawMesh(item: item, encoder: encoder, resourceCache: resourceCache, stats: &stats)
+                    drawMesh(
+                        item: item,
+                        participatesInClip: participatesInClip(item, hasClipPlane: hasClipPlane),
+                        encoder: encoder,
+                        resourceCache: resourceCache,
+                        stats: &stats
+                    )
                 }
                 encoder.endEncoding()
             }
@@ -157,7 +175,7 @@ final class MetalPointShadowPass: @unchecked Sendable {
         ensureTextures()
         guard let cubeArray, let depthTexture else { return }
 
-        for light in lights where light.slice >= 0 && light.slice < Self.maxLights {
+        for light in lights where light.slice >= 0 && light.slice < maxLights {
             // Static-shadow cache: skip a light's 6 faces if its slice already holds the same light
             // (by node id), at the same position/range, with the same shadow-caster generation. The
             // private cube texture retains the previous content, so the forward pass samples it as-is.
@@ -170,6 +188,10 @@ final class MetalPointShadowPass: @unchecked Sendable {
             if cacheStaticShadows, light.id != nil, sliceContent[light.slice] == content {
                 continue
             }
+            // Cache miss (or caching off): this slice's 6 faces are re-rasterized this frame. On a
+            // static scene with `cacheStaticShadows` on, an unchanged light must not reach here — a
+            // non-zero `pointShadowRerenderCount` on a settled frame is a silent per-frame recompute.
+            stats.pointShadowRerenderCount += 1
             sliceContent[light.slice] = content
             let faceViewProjections = faceViewProjections(lightPosition: light.position, range: light.range)
             for face in 0..<6 {
@@ -202,9 +224,18 @@ final class MetalPointShadowPass: @unchecked Sendable {
                 )
                 encoder.setVertexBytes(&faceUniforms, length: MemoryLayout<GPUPointShadowFaceUniforms>.stride, index: 1)
                 encoder.setFragmentBytes(&faceUniforms, length: MemoryLayout<GPUPointShadowFaceUniforms>.stride, index: 1)
+                var clipEquation = snapshot.clipPlane?.equation ?? .zero
+                encoder.setVertexBytes(&clipEquation, length: MemoryLayout<SIMD4<Float>>.stride, index: 3)
+                let hasClipPlane = snapshot.clipPlane != nil
 
                 for item in snapshot.shadowItems where castsShadow(item) {
-                    drawMesh(item: item, encoder: encoder, resourceCache: resourceCache, stats: &stats)
+                    drawMesh(
+                        item: item,
+                        participatesInClip: participatesInClip(item, hasClipPlane: hasClipPlane),
+                        encoder: encoder,
+                        resourceCache: resourceCache,
+                        stats: &stats
+                    )
                 }
                 encoder.endEncoding()
             }
@@ -281,9 +312,20 @@ final class MetalPointShadowPass: @unchecked Sendable {
         return true
     }
 
+    /// Whether a caster is cut by the plane: a plane exists, the item is not opted out, and it is not
+    /// a background-layer mesh (background is excluded from the cut by default).
+    private func participatesInClip(_ item: RenderItem, hasClipPlane: Bool) -> Bool {
+        hasClipPlane && !item.ignoresClipPlane && item.renderLayer != .background
+    }
+
+    private func participatesInClip(_ item: RasterRenderItemSnapshot, hasClipPlane: Bool) -> Bool {
+        hasClipPlane && !item.ignoresClipPlane && item.renderLayer != .background
+    }
+
     @MainActor
     private func drawMesh(
         item: RenderItem,
+        participatesInClip: Bool,
         encoder: MTLRenderCommandEncoder,
         resourceCache: MetalResourceCache,
         stats: inout RendererStats
@@ -291,7 +333,11 @@ final class MetalPointShadowPass: @unchecked Sendable {
         let mesh = item.mesh
         guard !mesh.vertices.isEmpty else { return }
 
-        var drawUniforms = GPUDrawUniforms(model: item.worldMatrix.metalSIMD, normalMatrix: item.normalMatrix)
+        var drawUniforms = GPUDrawUniforms(
+            model: item.worldMatrix.metalSIMD,
+            normalMatrix: item.normalMatrix,
+            clipControl: SIMD4<Float>(participatesInClip ? 1 : 0, 0, 0, 0)
+        )
         encoder.setVertexBytes(&drawUniforms, length: MemoryLayout<GPUDrawUniforms>.stride, index: 2)
 
         guard let buffers = resourceCache.buffers(for: mesh, stats: &stats) else { return }
@@ -308,13 +354,18 @@ final class MetalPointShadowPass: @unchecked Sendable {
 
     private func drawMesh(
         item: RasterRenderItemSnapshot,
+        participatesInClip: Bool,
         encoder: MTLRenderCommandEncoder,
         resourceCache: MetalResourceCache,
         stats: inout RendererStats
     ) {
         guard item.vertexCount > 0 else { return }
 
-        var drawUniforms = GPUDrawUniforms(model: item.worldMatrix.metalSIMD, normalMatrix: item.normalMatrix)
+        var drawUniforms = GPUDrawUniforms(
+            model: item.worldMatrix.metalSIMD,
+            normalMatrix: item.normalMatrix,
+            clipControl: SIMD4<Float>(participatesInClip ? 1 : 0, 0, 0, 0)
+        )
         encoder.setVertexBytes(&drawUniforms, length: MemoryLayout<GPUDrawUniforms>.stride, index: 2)
 
         guard let buffers = resourceCache.cachedBuffers(for: item.mesh, stats: &stats) else { return }

@@ -389,6 +389,13 @@ final class RendererStatsTests: XCTestCase {
         XCTAssertEqual(stats.pathTracerAccelerationPrimitiveCount, 0)
         XCTAssertEqual(stats.pathTracerAccelerationInstanceCount, 0)
         XCTAssertEqual(stats.totalResourceMemoryByteCount, 0)
+
+        // Cache-effectiveness counters default to zero — a stats snapshot with no rendered
+        // frame reports no recomputes. A settled static frame must hold these at zero after warm-up.
+        XCTAssertEqual(stats.featureEdgeExtractionCount, 0)
+        XCTAssertEqual(stats.iblPrepareCount, 0)
+        XCTAssertEqual(stats.pointShadowRerenderCount, 0)
+        XCTAssertEqual(stats.spotShadowRerenderCount, 0)
     }
 
     @MainActor
@@ -471,14 +478,60 @@ final class RendererStatsTests: XCTestCase {
         }
 
         let methodSource = source[methodStart.lowerBound..<methodEnd.lowerBound]
-        // The chrome depth buffer is filled by a real depth-only raster pre-pass of the scene geometry
-        // (encodeDepthPrepass), so editor chrome occludes against rasterized depth like the raster path,
-        // rather than a depth reconstructed from ray hits. Selection outline + wire + viewport overlays are
-        // then composited through the shared `encodeEditorChrome` stage (the same one the raster path uses),
-        // rather than duplicated inline here.
-        XCTAssertTrue(methodSource.contains("encodeDepthPrepass("))
-        XCTAssertTrue(methodSource.contains("drawViewportGridOverlayIfNeeded"))
+        // The chrome depth buffer is filled by a real depth-only raster pre-pass of the scene geometry,
+        // so editor chrome occludes against rasterized depth like the raster path, rather than a depth
+        // reconstructed from ray hits. Since the item-2 extraction the prelude (depth pre-pass + grid)
+        // lives in `MetalPathTracerPreviewDriver.encodeChromeDepthPrelude`; the renderer facade must
+        // call it and then composite selection outline + wire + viewport overlays through the shared
+        // `encodeEditorChrome` stage (the same one the raster path uses), not duplicate either inline.
+        XCTAssertTrue(methodSource.contains("encodeChromeDepthPrelude("))
         XCTAssertTrue(methodSource.contains("encodeEditorChrome("))
+        XCTAssertFalse(methodSource.contains("encodeDepthPrepass("),
+                       "the depth prelude belongs to MetalPathTracerPreviewDriver, not the facade")
+
+        let driverURL = sourceURL.deletingLastPathComponent()
+            .appendingPathComponent("MetalPathTracerPreviewDriver.swift")
+        let driverSource = try String(contentsOf: driverURL, encoding: .utf8)
+        XCTAssertTrue(driverSource.contains("encodeDepthPrepass("))
+        XCTAssertTrue(driverSource.contains("drawViewportGridOverlayIfNeeded"))
+    }
+
+    /// The live PT preview routes its encoding through `MetalRenderWorker` like the raster
+    /// path — a synchronous `encodeFrame` slice plus the async `submitFrameIfIdle` branch (present +
+    /// commit from the worker, main-actor bookkeeping in the completion). Live chrome resource
+    /// preparation must stay ahead of the handoff (the worker contract is snapshot-only encoding).
+    func testPathTracerPreviewRoutesEncodingThroughRenderWorker() throws {
+        let sourceURL = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent("Sources/Metal/MetalRenderer.swift")
+        let source = try String(contentsOf: sourceURL, encoding: .utf8)
+
+        guard let methodStart = source.range(of: "private func renderPathTracerPreview("),
+              let methodEnd = source.range(
+                of: "public func renderImage",
+                range: methodStart.upperBound..<source.endIndex
+              ) else {
+            XCTFail("MetalRenderer path-tracer live path must stay visible to the source guard")
+            return
+        }
+        let methodSource = source[methodStart.lowerBound..<methodEnd.lowerBound]
+
+        XCTAssertTrue(methodSource.contains("renderWorker.beginFrame("))
+        XCTAssertTrue(methodSource.contains("renderWorker.submitFrameIfIdle("))
+        XCTAssertTrue(methodSource.contains("renderWorker.encodeFrame(for:"))
+        // Resource preparation precedes the worker handoff: the prepare calls must appear before the
+        // beginFrame handoff in the method body.
+        let prepareRange = methodSource.range(of: "prepareSelectionWireResources(")
+        let handoffRange = methodSource.range(of: "renderWorker.beginFrame(")
+        if let prepareRange, let handoffRange {
+            XCTAssertTrue(prepareRange.lowerBound < handoffRange.lowerBound,
+                          "live chrome resource prep must run before the worker handoff")
+        } else {
+            XCTFail("expected both chrome resource prep and the worker handoff in renderPathTracerPreview")
+        }
     }
 
     func testPathTracerGridOverlayUsesSingleSampleDepthTestedPipeline() throws {
@@ -515,9 +568,17 @@ final class RendererStatsTests: XCTestCase {
         }
 
         let methodSource = source[methodStart.lowerBound..<methodEnd.lowerBound]
-        XCTAssertTrue(source.contains("private var forwardLightBuffer: MTLBuffer?"))
+        // The reusable light buffer lives in MetalForwardLightTiling now.
+        let tilingURL = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent("Sources/Metal/MetalForwardLightTiling.swift")
+        let tiling = try String(contentsOf: tilingURL, encoding: .utf8)
+        XCTAssertTrue(tiling.contains("private var forwardLightBuffers: [MTLBuffer?]"))
         XCTAssertTrue(methodSource.contains("prefix(MetalRenderer.maxRasterForwardLights)"))
-        XCTAssertTrue(methodSource.contains("uploadForwardLights(gpuLights)"))
+        XCTAssertTrue(methodSource.contains("lightTiling.uploadLights(gpuLights, frameSlot: frameSlot)"))
         XCTAssertTrue(methodSource.contains("encoder.setFragmentBuffer(lightBuffer, offset: 0, index: 2)"))
         XCTAssertFalse(methodSource.contains("encoder.setFragmentBytes(baseAddress, length: bytes.count, index: 2)"))
     }
@@ -546,9 +607,20 @@ final class RendererStatsTests: XCTestCase {
         let pyramidBlock = source[pyramidStart.lowerBound..<transparentStart.lowerBound]
         XCTAssertTrue(pyramidBlock.contains("hiZPyramidPass.build(source: hizDepth, commandBuffer: cmd)"))
         XCTAssertTrue(pyramidBlock.contains("if runsHiZVisibility {"))
-        XCTAssertTrue(pyramidBlock.contains("MetalHiZVisibilityPass.fillCandidates("))
-        XCTAssertTrue(pyramidBlock.contains("into: &hiZVisibilityCandidates"))
-        XCTAssertTrue(pyramidBlock.contains("hiZVisibilityPass.classify("))
+        // Classification lives in the coordinator now; the renderer must invoke it only inside
+        // the `runsHiZVisibility` branch, and the coordinator must own fill + classify.
+        XCTAssertTrue(pyramidBlock.contains("hiZCullingCoordinator.classifyAndRecord("))
+        XCTAssertFalse(pyramidBlock.contains("MetalHiZVisibilityPass.fillCandidates("))
+
+        let coordinatorURL = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent("Sources/Metal/MetalHiZCullingCoordinator.swift")
+        let coordinator = try String(contentsOf: coordinatorURL, encoding: .utf8)
+        XCTAssertTrue(coordinator.contains("MetalHiZVisibilityPass.fillCandidates("))
+        XCTAssertTrue(coordinator.contains("visibilityPass.classify("))
     }
 
     func testHiZCullingSignatureIsGatedByStage2EnableSourceGuard() throws {
@@ -560,25 +632,27 @@ final class RendererStatsTests: XCTestCase {
             .appendingPathComponent("Sources/Metal/MetalRenderer.swift")
         let source = try String(contentsOf: sourceURL, encoding: .utf8)
 
-        guard let drawableStart = source.range(of: "let drawableSize = view?.drawableSize ?? .zero"),
-              let gateStart = source.range(
-                of: "if usesHiZCullingThisFrame {",
-                range: drawableStart.upperBound..<source.endIndex
-              ),
-              let resetStart = source.range(
-                of: "if hiZCandidateCountsBySlot.indices.contains(frameSlot)",
-                range: gateStart.upperBound..<source.endIndex
-              ) else {
-            XCTFail("MetalRenderer Hi-Z culling signature block must stay visible to the source guard")
+        // The renderer itself must not build signatures inline anymore; the coordinator gates
+        // signature construction (a full-item hash) behind the culling enable flag.
+        XCTAssertFalse(source.contains("MetalHiZVisibilityCullingGate.makeSignature("))
+        XCTAssertTrue(source.contains("hiZCullingCoordinator.makeFrameDecision("))
+        XCTAssertTrue(source.contains("isEnabled: usesHiZCullingThisFrame"))
+
+        let coordinatorURL = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent("Sources/Metal/MetalHiZCullingCoordinator.swift")
+        let coordinator = try String(contentsOf: coordinatorURL, encoding: .utf8)
+        guard let enabledGuard = coordinator.range(of: "guard isEnabled else {"),
+              let signatureCall = coordinator.range(of: "MetalHiZVisibilityCullingGate.makeSignature(") else {
+            XCTFail("Coordinator must gate signature construction behind the enable flag")
             return
         }
-
-        let beforeGate = source[drawableStart.lowerBound..<gateStart.lowerBound]
-        let gatedSource = source[gateStart.lowerBound..<resetStart.lowerBound]
-        XCTAssertFalse(beforeGate.contains("MetalHiZVisibilityCullingGate.makeSignature("))
-        XCTAssertTrue(gatedSource.contains("MetalHiZVisibilityCullingGate.makeSignature("))
-        XCTAssertTrue(gatedSource.contains("hiZVisibilityPass.fillOccludedObjectIDs("))
-        XCTAssertTrue(gatedSource.contains("into: &hiZCulledObjectIDScratch"))
+        XCTAssertTrue(enabledGuard.lowerBound < signatureCall.lowerBound,
+                      "signature must be built only after the isEnabled guard")
+        XCTAssertTrue(coordinator.contains("visibilityPass.fillOccludedObjectIDs("))
     }
 
     func testLiveShadowStageConsumesPreparedFrameSnapshotSourceGuard() throws {
@@ -667,7 +741,7 @@ final class RendererStatsTests: XCTestCase {
             .appendingPathComponent("Sources/Metal/MetalRenderer.swift")
         let source = try String(contentsOf: sourceURL, encoding: .utf8)
 
-        XCTAssertTrue(source.contains("target: forwardRenderTargetSnapshot(drawableSize: drawableSize),\n            time: time"))
+        XCTAssertTrue(source.contains("target: forwardRenderTargetSnapshot(drawableSize: drawableSize),\n            time: Float(time)"))
         XCTAssertTrue(source.contains("time: rasterFrameSnapshot.time"))
     }
 
@@ -690,11 +764,22 @@ final class RendererStatsTests: XCTestCase {
         XCTAssertTrue(source.contains("let rasterFrameSnapshot = workerFrame.input.snapshot"))
         XCTAssertTrue(source.contains("var meshUploadRequests = frameResourcePreparer.prepareVisibleMeshes("))
         XCTAssertTrue(source.contains("requestedKeys: &meshUploadRequestKeys"))
-        XCTAssertTrue(source.contains("self.resourceCache.uploadBuffers(for: meshUploadRequests, stats: &frameStats)"))
+        // The worker-side mesh upload now accumulates into the shared frame stats box
+        // (the graph pass closures, which live in MetalFrameGraphBuilder, cannot capture renderFrame's
+        // `inout` stats). `graph.execute` moved into `assembleFrameGraph` — still in MetalRenderer.swift.
+        XCTAssertTrue(source.contains("self.resourceCache.uploadBuffers(for: meshUploadRequests, stats: &statsBox.stats)"))
         XCTAssertTrue(source.contains("graph.execute(plan)"))
         XCTAssertTrue(source.contains("let framePlan = renderWorker.makeFramePlan("))
         XCTAssertTrue(source.contains("capabilities: MetalRenderWorker.FrameCapabilities("))
-        XCTAssertTrue(source.contains("renderWorker.encodeFrame(for: framePlan)"))
+        // The raster path's synchronous worker encode moved into MetalFramePacer.submit.
+        let pacerURL = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent("Sources/Metal/MetalFramePacer.swift")
+        let pacer = try String(contentsOf: pacerURL, encoding: .utf8)
+        XCTAssertTrue(pacer.contains("renderWorker.encodeFrame(for: request.framePlan)"))
     }
 
     func testForegroundLayerWorkerPathUsesNonisolatedHelpersSourceGuard() throws {
@@ -757,17 +842,53 @@ final class RendererStatsTests: XCTestCase {
         let source = try String(contentsOf: sourceURL, encoding: .utf8)
 
         XCTAssertTrue(source.contains("allowsAsyncWorkerSubmission: true"))
-        XCTAssertTrue(source.contains("if renderWorker.hasAsyncFrameInFlight"))
         XCTAssertTrue(source.contains("let usesAsyncWorkerSubmission = allowsAsyncWorkerSubmission && usesAsyncRenderWorker"))
-        XCTAssertTrue(source.contains("framesPerSecond: previousStats.framesPerSecond"))
         XCTAssertTrue(source.contains("let completedFramesPerSecond = gpuFrameTime.completedFramesPerSecond"))
         XCTAssertTrue(source.contains("frameStats.framesPerSecond = completedFramesPerSecond > 0"))
         XCTAssertTrue(source.contains("guard !usesAsyncWorkerSubmission || !renderWorker.hasAsyncFrameInFlight else"))
-        XCTAssertTrue(source.contains("var publishesFrameStats = true"))
-        XCTAssertTrue(source.contains("publishesFrameStats = false\n            return"))
-        XCTAssertTrue(source.contains("renderWorker.submitFrameIfIdle("))
-        XCTAssertTrue(source.contains("finishesAsynchronously = true"))
-        XCTAssertTrue(source.contains("if publishesFrameStats {\n                    finalizeFrameStats(&frameStats"))
+        // The raster loop now hands the built frame to MetalFramePacer, which owns the
+        // worker-vs-main submission policy (present/commit on the worker for async frames).
+        XCTAssertTrue(source.contains("framePacer.submit(submitRequest, renderWorker: renderWorker)"))
+        XCTAssertTrue(source.contains("async: usesAsyncWorkerSubmission"))
+        // The `publishesFrameStats` / `finishesAsynchronously` + `defer` dance moved
+        // into `MetalFrameStatsRecorder`. The renderer now seeds the frame + token from the recorder,
+        // coalesces a busy frame via `skipPublish()`, and defers to the worker completion via
+        // `deferToAsyncCompletion()`; the `defer` finalizes+publishes only when the token still opts in.
+        XCTAssertTrue(source.contains("var (frameStats, statsRecording) = statsRecorder.begin()"))
+        XCTAssertTrue(source.contains("statsRecording.skipPublish()\n            return"))
+        XCTAssertTrue(source.contains("statsRecording.deferToAsyncCompletion()"))
+        XCTAssertTrue(source.contains("statsRecording.finish(&frameStats)"))
+        // The async completion finalizes the shared frame stats box (the graph pass
+        // closures accumulate into `statsBox`, not renderFrame's `inout frameStats`).
+        XCTAssertTrue(source.contains("statsRecording.finishFromAsyncCompletion(&statsBox.stats)"))
+        XCTAssertFalse(source.contains("var publishesFrameStats = true"))
+        XCTAssertFalse(source.contains("var finishesAsynchronously = false"))
+
+        // The stats lifecycle transitions live in the recorder now.
+        let recorderURL = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent("Sources/Metal/MetalFrameStatsRecorder.swift")
+        let recorder = try String(contentsOf: recorderURL, encoding: .utf8)
+        XCTAssertTrue(recorder.contains("framesPerSecond: previous.framesPerSecond"))
+        XCTAssertTrue(recorder.contains("func begin() -> (stats: RendererStats, recording: FrameRecording)"))
+        XCTAssertTrue(recorder.contains("guard publishesOnFinish else { return }"))
+
+        // The worker-side submission policy (async present/commit on the worker, sync
+        // present/commit on the caller) lives in MetalFramePacer, not inline in the render loop.
+        let pacerURL = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent("Sources/Metal/MetalFramePacer.swift")
+        let pacer = try String(contentsOf: pacerURL, encoding: .utf8)
+        XCTAssertTrue(pacer.contains("func submit(_ request: SubmitRequest, renderWorker: MetalRenderWorker) -> SubmitOutcome"))
+        XCTAssertTrue(pacer.contains("renderWorker.submitFrameIfIdle("))
+        XCTAssertTrue(pacer.contains("cmd.present(request.drawable)"))
+        XCTAssertTrue(pacer.contains("var usesLateDrawableAcquisition: Bool"))
     }
 
     @MainActor

@@ -13,7 +13,8 @@ final class CubemapBackgroundTests: XCTestCase {
         try? FileManager.default.createDirectory(at: d, withIntermediateDirectories: true)
         return d
     }()
-    override func tearDown() { try? FileManager.default.removeItem(at: dir); super.tearDown() }
+    // `async` so the override inherits the class's `@MainActor` isolation and can touch `dir`.
+    override func tearDown() async throws { try? FileManager.default.removeItem(at: dir); try await super.tearDown() }
 
     private func cubeStrip(_ rgb: (CGFloat, CGFloat, CGFloat)) throws -> URL {
         let url = dir.appendingPathComponent("bg_\(UUID().uuidString).png")

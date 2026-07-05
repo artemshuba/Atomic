@@ -81,19 +81,22 @@ public final class ClothComponent: Component {
     // Last owning-node transform the cloth solved against; a change wakes it so a gizmo move/rotate
     // (the only interaction wired so far) re-drapes the cloth even from rest.
     private var lastNodePosition: Vector3?
-    private var lastNodeRotation: Vector3?
+    private var lastNodeOrientation: Quaternion?
     private var lastNodeScale: Vector3?
 
     /// Wakes the cloth if the owning `node`'s transform changed since the last step, so moving or
     /// rotating the node makes the sheet re-settle in its new pose. Particles live in the node's local
     /// frame, so the render follows the node automatically; this just re-arms the solver.
+    ///
+    /// Orientation is compared against ``Node/orientation`` (the canonical quaternion), not the derived
+    /// Euler ``Node/rotation`` accessor, so equivalent poses near gimbal lock do not spuriously wake it.
     public func syncToNode(_ node: Node) {
         guard lastNodePosition != node.position
-            || lastNodeRotation != node.rotation
+            || lastNodeOrientation != node.orientation
             || lastNodeScale != node.scale else { return }
         wake()
         lastNodePosition = node.position
-        lastNodeRotation = node.rotation
+        lastNodeOrientation = node.orientation
         lastNodeScale = node.scale
     }
 

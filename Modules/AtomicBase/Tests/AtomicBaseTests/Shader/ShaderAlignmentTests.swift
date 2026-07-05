@@ -320,9 +320,11 @@ final class ShaderAlignmentTests: XCTestCase {
             .standardizedFileURL
         let rendererSource = try String(contentsOf: rendererSourceURL, encoding: .utf8)
 
-        XCTAssertTrue(rendererSource.contains("graphOITTargets = MetalRasterPostProcessPass.WeightedOITTargets("))
+        // The pool-resolved weighted-OIT targets and the failure/binding state the graph closures
+        // share now live on `MetalFrameContext`, so the guard tracks `context.oitTargets`.
+        XCTAssertTrue(rendererSource.contains("context.oitTargets = MetalRasterPostProcessPass.WeightedOITTargets("))
         XCTAssertTrue(rendererSource.contains("makeWeightedOITRenderPassDescriptor"))
-        XCTAssertTrue(rendererSource.contains("weightedOITTargets: usesWeightedOIT ? graphOITTargets : nil"))
+        XCTAssertTrue(rendererSource.contains("weightedOITTargets: usesWeightedOIT ? context.oitTargets : nil"))
     }
 
     func testRasterPostProcessUsesConservativeBloomBeforeEditorOverlays() throws {
@@ -370,6 +372,34 @@ final class ShaderAlignmentTests: XCTestCase {
         XCTAssertTrue(source.contains("shaded = apply_fog(shaded, worldPos, frame)"))
     }
 
+    /// The inline forward path and the deferred reduced-resolution pass must evaluate one shared
+    /// integrator (`integrate_volumetric_medium`) with the same per-pixel jittered step offset, so
+    /// deferred and inline output agree and `jitterStrength = 0` reproduces centered sampling.
+    func testVolumetricIntegratorIsSharedAndJittered() throws {
+        let source = try forwardShadingSource()
+        XCTAssertTrue(source.contains("static float4 integrate_volumetric_medium("))
+        XCTAssertTrue(source.contains("float travel = (float(i) + stepOffset01) * stepLength"))
+        XCTAssertTrue(source.contains("static inline float interleaved_gradient_noise("))
+        XCTAssertTrue(source.contains("mix(0.5, interleaved_gradient_noise(pixel), strength)"))
+        // The inline wrapper delegates to the shared integrator (no second march).
+        XCTAssertTrue(source.contains("return linearColor * medium.a + medium.rgb"))
+        // Both shade_surface applications derive their offset from the fragment coordinate.
+        XCTAssertTrue(source.contains("volumetric_step_offset(fragCoord.xy, frame)"))
+
+        let shadersURL = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .appendingPathComponent("../../../Sources/Metal/Shaders.metal")
+            .standardizedFileURL
+        let shaders = try String(contentsOf: shadersURL, encoding: .utf8)
+        // The deferred pass marches the same integral against the resolved opaque depth, writing
+        // premultiplied in-scatter + coverage; sky pixels (depth >= 1) stay untouched.
+        XCTAssertTrue(shaders.contains("fragment VolumetricFragmentOut f_volumetric("))
+        XCTAssertTrue(shaders.contains("integrate_volumetric_medium(worldPos,"))
+        XCTAssertTrue(shaders.contains("volumetric_step_offset(in.position.xy, frame)"))
+        XCTAssertTrue(shaders.contains("if (depth >= 1.0 || frame.volumetricParams.x < 0.5)"))
+        XCTAssertTrue(shaders.contains("float4(medium.rgb, saturate(1.0 - medium.a))"))
+    }
+
     func testForwardShaderAppliesSpecularAntialiasingToBaseAndClearcoatLobes() throws {
         let source = try forwardShadingSource()
 
@@ -392,10 +422,20 @@ final class ShaderAlignmentTests: XCTestCase {
         XCTAssertTrue(metalSource.contains("float raster_ssao_factor("))
         XCTAssertTrue(metalSource.contains("depth2d<float> sceneDepth [[texture(3)]]"))
         XCTAssertTrue(metalSource.contains("post.aoParams.x <= 0.5"))
+        // World-radius AO mode branches off the appended aoWorldParams flag and projects the
+        // metre radius through the depth terms in aoDepthParams.
+        XCTAssertTrue(metalSource.contains("post.aoWorldParams.x > 0.5"))
+        XCTAssertTrue(metalSource.contains("float raster_ssao_factor_world("))
         XCTAssertTrue(metalSource.contains("float3 apply_color_grade("))
         XCTAssertTrue(metalSource.contains("post.gradeParams.x > 0.5"))
         // AO is applied before the bloom-composited color is optionally graded.
         XCTAssertTrue(metalSource.contains("min(centerColor * ao + bloom, float3(1.0))"))
+        // Reduced-resolution AO: the composite upsamples the reduced factor when aoUpsampleParams
+        // selects it (mode > 0), otherwise it estimates AO inline at full resolution.
+        XCTAssertTrue(metalSource.contains("fragment float4 f_raster_ao_reduced("))
+        XCTAssertTrue(metalSource.contains("float raster_ssao_upsample("))
+        XCTAssertTrue(metalSource.contains("texture2d<float> aoTexture [[texture(5)]]"))
+        XCTAssertTrue(metalSource.contains("post.aoUpsampleParams.x > 0.5"))
     }
 
     func testMaterialUniformsEncodePortalBackdropLayers() {
@@ -435,8 +475,8 @@ final class ShaderAlignmentTests: XCTestCase {
     }
 
     func testRasterFrameUniformsAlignment() {
-        XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.size, 944)
-        XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.stride, 944)
+        XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.size, 992)
+        XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.stride, 992)
         XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.alignment, 16)
 
         XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.offset(of: \.viewProj), 0)
@@ -471,9 +511,68 @@ final class ShaderAlignmentTests: XCTestCase {
         XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.offset(of: \.atmosphereRayleigh), 896)
         XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.offset(of: \.atmosphereMie), 912)
         XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.offset(of: \.atmospherePlanetCenter), 928)
+        XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.offset(of: \.volumetricRender), 944)
+        // Section-cut appended slots: after volumetricRender, never reordered.
+        XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.offset(of: \.clipPlane), 960)
+        XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.offset(of: \.clipCapColorAndEnabled), 976)
 
         // The mirror must stay byte-identical to the real GPU struct for this test to mean anything.
         XCTAssertEqual(MemoryLayout<GPUFrameUniforms>.stride, MemoryLayout<RasterFrameUniformsLayout>.stride)
+    }
+
+    func testShaderMaterialFrameABIAliasesFrameUniformsAtmosphereBlock() throws {
+        // The public `ShaderMaterialFrame` (buffer(1)) is a documented view of the *full* frame-uniform
+        // buffer the engine binds. Its leading header stays put, and the appended atmosphere block must alias
+        // the real `GPUFrameUniforms` atmosphere fields byte-for-byte so a custom transparent fragment can call
+        // `atomic_aerial_perspective` against buffer(1) directly.
+        XCTAssertEqual(MemoryLayout<ShaderMaterialFrameLayout>.stride, MemoryLayout<GPUFrameUniforms>.stride)
+        XCTAssertEqual(MemoryLayout<ShaderMaterialFrameLayout>.alignment, 16)
+
+        // Leading header, unchanged from the original 3-field ABI.
+        XCTAssertEqual(MemoryLayout<ShaderMaterialFrameLayout>.offset(of: \.viewProj), 0)
+        XCTAssertEqual(MemoryLayout<ShaderMaterialFrameLayout>.offset(of: \.cameraPositionAndTime), 64)
+        XCTAssertEqual(MemoryLayout<ShaderMaterialFrameLayout>.offset(of: \.ambientColorAndLightCount), 80)
+
+        // Appended atmosphere block, aliased at the true GPUFrameUniforms offsets.
+        XCTAssertEqual(MemoryLayout<ShaderMaterialFrameLayout>.offset(of: \.atmosphereEnabledRadii), 880)
+        XCTAssertEqual(MemoryLayout<ShaderMaterialFrameLayout>.offset(of: \.atmosphereRayleigh), 896)
+        XCTAssertEqual(MemoryLayout<ShaderMaterialFrameLayout>.offset(of: \.atmosphereMie), 912)
+        XCTAssertEqual(MemoryLayout<ShaderMaterialFrameLayout>.offset(of: \.atmospherePlanetCenter), 928)
+        XCTAssertEqual(
+            MemoryLayout<ShaderMaterialFrameLayout>.offset(of: \.atmosphereEnabledRadii),
+            MemoryLayout<RasterFrameUniformsLayout>.offset(of: \.atmosphereEnabledRadii)
+        )
+    }
+
+    func testShaderMaterialABIHeaderDeclaresAerialPerspectiveHelpers() throws {
+        let metalDirectory = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .appendingPathComponent("../../../Sources/Metal")
+            .standardizedFileURL
+        let abiHeader = try String(
+            contentsOf: metalDirectory.appendingPathComponent("AtomicShaderMaterial.h"), encoding: .utf8)
+        let sharedHeader = try String(
+            contentsOf: metalDirectory.appendingPathComponent("AtomicAerialPerspective.h"), encoding: .utf8)
+        let engineHeader = try String(
+            contentsOf: metalDirectory.appendingPathComponent("AtomicForwardShading.h"), encoding: .utf8)
+
+        // ShaderMaterialFrame carries the atmosphere block the helper needs.
+        XCTAssertTrue(abiHeader.contains("float4 atmosphereEnabledRadii"))
+        XCTAssertTrue(abiHeader.contains("float4 atmosphereRayleigh"))
+        XCTAssertTrue(abiHeader.contains("float4 atmosphereMie"))
+        XCTAssertTrue(abiHeader.contains("float4 atmospherePlanetCenter"))
+        XCTAssertTrue(abiHeader.contains("_reservedForwardBlock[49]"))
+
+        // Public helper is declared and delegates to the shared core (no copy-pasted march).
+        XCTAssertTrue(abiHeader.contains("constant ShaderMaterialFrame& frame"))
+        XCTAssertTrue(abiHeader.contains("atomic_aerial_perspective_core("))
+        XCTAssertFalse(abiHeader.contains("for (int i = 0; i < kSteps"))
+
+        // The march lives once, in the shared struct-free header, and the engine path delegates to it too.
+        XCTAssertTrue(sharedHeader.contains("atomic_aerial_perspective_core("))
+        XCTAssertTrue(sharedHeader.contains("for (int i = 0; i < kSteps"))
+        XCTAssertTrue(engineHeader.contains("return atomic_aerial_perspective_core("))
+        XCTAssertFalse(engineHeader.contains("float phaseR = (3.0 / (16.0 * pi))"))
     }
 
     func testSkyUniformsAlignmentAndProceduralLayerShader() throws {
@@ -514,14 +613,17 @@ final class ShaderAlignmentTests: XCTestCase {
     }
 
     func testRasterPostUniformsAlignment() {
-        XCTAssertEqual(MemoryLayout<GPURasterPostUniforms>.size, 80)
-        XCTAssertEqual(MemoryLayout<GPURasterPostUniforms>.stride, 80)
+        XCTAssertEqual(MemoryLayout<GPURasterPostUniforms>.size, 128)
+        XCTAssertEqual(MemoryLayout<GPURasterPostUniforms>.stride, 128)
         XCTAssertEqual(MemoryLayout<GPURasterPostUniforms>.alignment, 16)
         XCTAssertEqual(MemoryLayout<GPURasterPostUniforms>.offset(of: \.tintAndSaturation), 0)
         XCTAssertEqual(MemoryLayout<GPURasterPostUniforms>.offset(of: \.gradeParams), 16)
         XCTAssertEqual(MemoryLayout<GPURasterPostUniforms>.offset(of: \.aoParams), 32)
         XCTAssertEqual(MemoryLayout<GPURasterPostUniforms>.offset(of: \.bloomParams), 48)
         XCTAssertEqual(MemoryLayout<GPURasterPostUniforms>.offset(of: \.bloomOptions), 64)
+        XCTAssertEqual(MemoryLayout<GPURasterPostUniforms>.offset(of: \.aoWorldParams), 80)
+        XCTAssertEqual(MemoryLayout<GPURasterPostUniforms>.offset(of: \.aoDepthParams), 96)
+        XCTAssertEqual(MemoryLayout<GPURasterPostUniforms>.offset(of: \.aoUpsampleParams), 112)
     }
 
     func testViewportBillboardShaderLayouts() throws {
@@ -551,9 +653,13 @@ final class ShaderAlignmentTests: XCTestCase {
     }
 
     func testRasterDrawUniformsAlignment() {
-        XCTAssertEqual(MemoryLayout<RasterDrawUniformsLayout>.size, 112)
-        XCTAssertEqual(MemoryLayout<RasterDrawUniformsLayout>.stride, 112)
+        // model (64) + normalMatrix (48) + clipControl (16) = 128. clipControl is an appended slot
+        // (`.zero` default), so the stock forward/shadow draw path is unchanged when there is no cut.
+        XCTAssertEqual(MemoryLayout<RasterDrawUniformsLayout>.size, 128)
+        XCTAssertEqual(MemoryLayout<RasterDrawUniformsLayout>.stride, 128)
         XCTAssertEqual(MemoryLayout<RasterDrawUniformsLayout>.alignment, 16)
+        XCTAssertEqual(MemoryLayout<RasterDrawUniformsLayout>.offset(of: \.clipControl), 112)
+        XCTAssertEqual(MemoryLayout<GPUDrawUniforms>.stride, MemoryLayout<RasterDrawUniformsLayout>.stride)
     }
 
 
@@ -653,11 +759,40 @@ private struct RasterFrameUniformsLayout {
     var atmosphereRayleigh: SIMD4<Float>
     var atmosphereMie: SIMD4<Float>
     var atmospherePlanetCenter: SIMD4<Float>
+    var volumetricRender: SIMD4<Float>
+    var clipPlane: SIMD4<Float>
+    var clipCapColorAndEnabled: SIMD4<Float>
+}
+
+/// Mirror of the public `ShaderMaterialFrame` (AtomicShaderMaterial.h). The engine binds the full
+/// `GPUFrameUniforms` at buffer(1); this ABI view keeps the original leading header, then aliases the
+/// trailing atmosphere block at its true offsets via a reserved gap.
+private struct ShaderMaterialFrameLayout {
+    var viewProj: simd_float4x4
+    var cameraPositionAndTime: SIMD4<Float>
+    var ambientColorAndLightCount: SIMD4<Float>
+    var reservedForwardBlock: (
+        SIMD4<Float>, SIMD4<Float>, SIMD4<Float>, SIMD4<Float>, SIMD4<Float>, SIMD4<Float>, SIMD4<Float>,
+        SIMD4<Float>, SIMD4<Float>, SIMD4<Float>, SIMD4<Float>, SIMD4<Float>, SIMD4<Float>, SIMD4<Float>,
+        SIMD4<Float>, SIMD4<Float>, SIMD4<Float>, SIMD4<Float>, SIMD4<Float>, SIMD4<Float>, SIMD4<Float>,
+        SIMD4<Float>, SIMD4<Float>, SIMD4<Float>, SIMD4<Float>, SIMD4<Float>, SIMD4<Float>, SIMD4<Float>,
+        SIMD4<Float>, SIMD4<Float>, SIMD4<Float>, SIMD4<Float>, SIMD4<Float>, SIMD4<Float>, SIMD4<Float>,
+        SIMD4<Float>, SIMD4<Float>, SIMD4<Float>, SIMD4<Float>, SIMD4<Float>, SIMD4<Float>, SIMD4<Float>,
+        SIMD4<Float>, SIMD4<Float>, SIMD4<Float>, SIMD4<Float>, SIMD4<Float>, SIMD4<Float>, SIMD4<Float>
+    )
+    var atmosphereEnabledRadii: SIMD4<Float>
+    var atmosphereRayleigh: SIMD4<Float>
+    var atmosphereMie: SIMD4<Float>
+    var atmospherePlanetCenter: SIMD4<Float>
+    var volumetricRender: SIMD4<Float>
+    var clipPlane: SIMD4<Float>
+    var clipCapColorAndEnabled: SIMD4<Float>
 }
 
 private struct RasterDrawUniformsLayout {
     var model: simd_float4x4
     var normalMatrix: simd_float3x3
+    var clipControl: SIMD4<Float>
 }
 
 private struct SceneLightLayout {

@@ -47,23 +47,32 @@ final class SceneRenderIndex {
 
     private var builtContentRevision: UInt64 = 0
     private var builtRenderTransformRevision: UInt64 = 0
+    // Weak on purpose: an `ObjectIdentifier` is not enough — a deallocated scene's heap address
+    // can be reused by the next scene, which (with per-scene revision clocks that restart per
+    // scene) would validate this cache against a brand-new scene. A weak reference goes `nil`
+    // when the built scene dies, so a same-address newcomer never matches.
+    private weak var builtScene: Scene?
     private var hasBuilt = false
 
-    /// Whether the cached snapshot still matches the scene. Two O(1) signals must both match:
+    /// Whether the cached snapshot still matches `scene`. The scene must be the *same live object*
+    /// the cache was built from (per-scene revision clocks are only monotonic *within* one scene,
+    /// so two identically-built scenes can share revision numbers), and two O(1) signals must both
+    /// match:
     /// `contentRevision` (structure / visibility / components) and `renderTransformRevision` (a
     /// renderable node moved). The collector now builds render items from the cached per-entry
     /// matrices/bounds, so a moved occluder/occludee *does* require a rebuild — but camera movement
     /// (no mesh/light component) bumps neither signal, so a static scene viewed by a moving camera
     /// still reuses the snapshot every frame.
-    func isValid(contentRevision: UInt64, renderTransformRevision: UInt64) -> Bool {
+    func isValid(scene: Scene, contentRevision: UInt64, renderTransformRevision: UInt64) -> Bool {
         hasBuilt
+            && builtScene === scene
             && builtContentRevision == contentRevision
             && builtRenderTransformRevision == renderTransformRevision
     }
 
     /// Rebuilds the snapshot + BVH only if the cache is stale.
     func rebuildIfNeeded(scene: Scene, contentRevision: UInt64, renderTransformRevision: UInt64) {
-        guard !isValid(contentRevision: contentRevision, renderTransformRevision: renderTransformRevision) else { return }
+        guard !isValid(scene: scene, contentRevision: contentRevision, renderTransformRevision: renderTransformRevision) else { return }
         rebuild(scene: scene, contentRevision: contentRevision, renderTransformRevision: renderTransformRevision)
     }
 
@@ -116,6 +125,7 @@ final class SceneRenderIndex {
         bvh = BoundingVolumeHierarchy(bounds: bounds)
         builtContentRevision = contentRevision
         builtRenderTransformRevision = renderTransformRevision
+        builtScene = scene
         hasBuilt = true
     }
 

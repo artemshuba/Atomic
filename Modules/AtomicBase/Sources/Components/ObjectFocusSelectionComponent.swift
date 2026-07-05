@@ -1,9 +1,25 @@
 import Foundation
 
+/// The outcome a custom viewport picker can return: fall back to the default picker, select an
+/// explicit hit, or clear selection with no fallback.
+///
+/// This lets a host resolve a click itself — including a deliberate *miss* that clears selection —
+/// without leaking selection logic into app code via sentinel nodes. See
+/// ``ObjectFocusSelectionComponent/viewportPickOverrideHandler``. Not `Sendable`: ``hit`` carries a
+/// ``ScenePickResult`` (which references a `Node`), so it stays on the main actor.
+public enum ViewportPickOverride {
+    /// Let the built-in ``ScenePicker`` resolve the click (the default behavior).
+    case useDefault
+    /// Select this pick result; no default picking runs.
+    case hit(ScenePickResult)
+    /// Clear selection; no default picking runs (an explicit empty-space click).
+    case miss
+}
+
 /// A click-to-select behavior for a camera node: on a primary click it ray-picks the scene (or
-/// defers to ``viewportPickHandler``), highlights the hit (bounds outline and/or material tint),
-/// and can focus the orbit camera on it. Attach it to the camera node alongside an
-/// ``OrbitCameraControllerComponent``.
+/// defers to ``viewportPickOverrideHandler`` / ``viewportPickHandler``), highlights the hit (bounds
+/// outline and/or material tint), and can focus the orbit camera on it. Attach it to the camera node
+/// alongside an ``OrbitCameraControllerComponent``.
 @MainActor
 public final class ObjectFocusSelectionComponent: Component {
     /// How the selected object's material is highlighted.
@@ -41,7 +57,18 @@ public final class ObjectFocusSelectionComponent: Component {
     /// Direct callers can still override focus per call with `select(node:focusCamera:)`.
     public var focusesCameraOnSelection: Bool
     /// Optional custom pick: given the click and camera node, return the node to select (or `nil`).
+    ///
+    /// A `nil` return falls back to the default ``ScenePicker``, so this handler cannot express an
+    /// explicit "clear selection, do not fall back". For that, adopt ``viewportPickOverrideHandler``,
+    /// which takes precedence over this handler when both are set.
     public var viewportPickHandler: ((PointerClick, Node) -> Node?)?
+    /// Optional tri-state custom pick: given the click and camera node, return ``ViewportPickOverride``
+    /// to select an explicit hit, clear selection with no fallback (``ViewportPickOverride/miss``), or
+    /// defer to the default ``ScenePicker`` (``ViewportPickOverride/useDefault``).
+    ///
+    /// When set, this handler wins over ``viewportPickHandler``; the older handler is consulted only if
+    /// this one is `nil` or returns ``ViewportPickOverride/useDefault``.
+    public var viewportPickOverrideHandler: ((PointerClick, Node) -> ViewportPickOverride)?
     /// Called whenever the selection changes (including to `nil`).
     public var onSelectedNodeChange: ((Node?) -> Void)?
 
@@ -83,6 +110,20 @@ public final class ObjectFocusSelectionComponent: Component {
         guard let cameraNode = node,
               let sceneRoot else {
             return
+        }
+
+        // Tri-state override wins over the legacy `viewportPickHandler`: `.hit` selects, `.miss`
+        // clears with no fallback, `.useDefault` (or an absent handler) falls through to default
+        // picking.
+        switch viewportPickOverrideHandler?(click, cameraNode) ?? .useDefault {
+        case .hit(let pick):
+            select(pick, focusCamera: focusesCameraOnSelection)
+            return
+        case .miss:
+            clearSelection()
+            return
+        case .useDefault:
+            break
         }
 
         if let pickedNode = viewportPickHandler?(click, cameraNode) {

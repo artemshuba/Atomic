@@ -7,17 +7,10 @@ import XCTest
 /// range, ray-box intersection, and front-to-back emission/absorption integration (transmittance falls,
 /// emission accumulates). A host builds the nebula as a `ShaderMaterial` on a bounding volume from these.
 final class NebulaRaymarchHelpersTests: XCTestCase {
-    private var headerURL: URL {
-        URL(fileURLWithPath: #filePath)
-            .deletingLastPathComponent()
-            .appendingPathComponent("../../../Sources/Metal/AtomicShaderMaterial.h")
-            .standardizedFileURL
-    }
-
     func testVolumeHelpersEvaluateThroughComputeHarness() throws {
         let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
         let harness = try XCTUnwrap(MetalComputeHarness(device: device))
-        let header = try String(contentsOf: headerURL, encoding: .utf8)
+        let header = try ShaderMaterialABISource.header()
         let source = header + """
 
         kernel void nebula_test(device float* out [[buffer(0)]], uint i [[thread_position_in_grid]]) {

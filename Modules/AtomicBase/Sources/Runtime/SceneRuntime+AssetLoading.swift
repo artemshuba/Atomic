@@ -11,13 +11,15 @@ public extension SceneRuntime {
     func loadAsset(
         at url: URL,
         requestedKind: LoadedAsset.Kind? = nil,
-        cachePolicy: AssetCachePolicy = .useCached
+        cachePolicy: AssetCachePolicy = .useCached,
+        referenceContainmentRootURL: URL? = nil
     ) async throws -> LoadedAsset {
         try await loadAsset(
             AssetLoadRequest(
                 url: url,
                 requestedKind: requestedKind,
-                cachePolicy: cachePolicy
+                cachePolicy: cachePolicy,
+                referenceContainmentRootURL: referenceContainmentRootURL
             )
         )
     }
@@ -35,9 +37,15 @@ public extension SceneRuntime {
 
     func loadSceneAsset(
         at url: URL,
-        cachePolicy: AssetCachePolicy = .useCached
+        cachePolicy: AssetCachePolicy = .useCached,
+        referenceContainmentRootURL: URL? = nil
     ) async throws -> SceneAsset {
-        let asset = try await loadAsset(at: url, requestedKind: .scene, cachePolicy: cachePolicy)
+        let asset = try await loadAsset(
+            at: url,
+            requestedKind: .scene,
+            cachePolicy: cachePolicy,
+            referenceContainmentRootURL: referenceContainmentRootURL
+        )
         guard case .scene(let scene) = asset else {
             throw AssetRegistryError.loadedUnexpectedKind(expected: .scene, actual: asset.kind)
         }
@@ -54,13 +62,22 @@ public extension SceneRuntime {
     func loadSceneBuildProduct(
         at url: URL,
         cachePolicy: AssetCachePolicy = .useCached,
+        referenceContainmentRootURL: URL? = nil,
         progress: SceneBuildProgressHandler? = nil
     ) async throws -> SceneBuildProduct {
         progress?(SceneBuildProgress(phase: .queued, message: "Queued scene load"))
 
-        let request = SceneBuildProductLoadRequest(url: url, cachePolicy: cachePolicy)
+        let request = SceneBuildProductLoadRequest(
+            url: url,
+            cachePolicy: cachePolicy,
+            referenceContainmentRootURL: referenceContainmentRootURL
+        )
         if await sceneBuildProducts.loader(for: request) != nil {
-            let job = buildSceneProduct(at: url, cachePolicy: cachePolicy)
+            let job = buildSceneProduct(
+                at: url,
+                cachePolicy: cachePolicy,
+                referenceContainmentRootURL: referenceContainmentRootURL
+            )
             let progressTask = Task { @MainActor in
                 for await update in job.progress {
                     progress?(update)
@@ -87,6 +104,7 @@ public extension SceneRuntime {
         return try await loadSceneBuildProductThroughAssetRegistry(
             at: url,
             cachePolicy: cachePolicy,
+            referenceContainmentRootURL: referenceContainmentRootURL,
             progress: progress
         )
     }
@@ -94,10 +112,15 @@ public extension SceneRuntime {
     private func loadSceneBuildProductThroughAssetRegistry(
         at url: URL,
         cachePolicy: AssetCachePolicy,
+        referenceContainmentRootURL: URL?,
         progress: SceneBuildProgressHandler?
     ) async throws -> SceneBuildProduct {
         progress?(SceneBuildProgress(phase: .reading, message: url.lastPathComponent))
-        let sceneAsset = try await loadSceneAsset(at: url, cachePolicy: cachePolicy)
+        let sceneAsset = try await loadSceneAsset(
+            at: url,
+            cachePolicy: cachePolicy,
+            referenceContainmentRootURL: referenceContainmentRootURL
+        )
         let totalUnits = sceneAsset.nodeCountIncludingDescendants
             + sceneAsset.meshes.count
             + sceneAsset.materialReferenceCount
@@ -148,11 +171,17 @@ public extension SceneRuntime {
     func loadScene(
         at url: URL,
         cachePolicy: AssetCachePolicy = .useCached,
+        referenceContainmentRootURL: URL? = nil,
         commitOptions: SceneBuildCommitOptions = .responsive,
         configure: LoadedSceneConfigurator? = nil,
         progress: SceneBuildProgressHandler? = nil
     ) async throws -> Scene {
-        let product = try await loadSceneBuildProduct(at: url, cachePolicy: cachePolicy, progress: progress)
+        let product = try await loadSceneBuildProduct(
+            at: url,
+            cachePolicy: cachePolicy,
+            referenceContainmentRootURL: referenceContainmentRootURL,
+            progress: progress
+        )
         return try await makeScene(
             from: product,
             commitOptions: commitOptions,
@@ -181,10 +210,15 @@ public extension SceneRuntime {
     func buildSceneProduct(
         at url: URL,
         cachePolicy: AssetCachePolicy = .useCached,
+        referenceContainmentRootURL: URL? = nil,
         priority: TaskPriority? = .userInitiated
     ) -> SceneBuildJob {
         let registry = sceneBuildProducts
-        let request = SceneBuildProductLoadRequest(url: url, cachePolicy: cachePolicy)
+        let request = SceneBuildProductLoadRequest(
+            url: url,
+            cachePolicy: cachePolicy,
+            referenceContainmentRootURL: referenceContainmentRootURL
+        )
         return buildSceneProduct(priority: priority) { reporter in
             try await registry.load(request, reporter: reporter)
         }
@@ -237,13 +271,18 @@ public extension SceneRuntime {
     func buildAndSetScene(
         at url: URL,
         cachePolicy: AssetCachePolicy = .useCached,
+        referenceContainmentRootURL: URL? = nil,
         priority: TaskPriority? = .userInitiated,
         commitOptions: SceneBuildCommitOptions = .responsive,
         configure: LoadedSceneConfigurator? = nil,
         progress: SceneBuildProgressHandler? = nil
     ) async throws -> Scene {
         let registry = sceneBuildProducts
-        let request = SceneBuildProductLoadRequest(url: url, cachePolicy: cachePolicy)
+        let request = SceneBuildProductLoadRequest(
+            url: url,
+            cachePolicy: cachePolicy,
+            referenceContainmentRootURL: referenceContainmentRootURL
+        )
         return try await buildAndSetScene(
             priority: priority,
             commitOptions: commitOptions,
@@ -258,6 +297,7 @@ public extension SceneRuntime {
     func loadAndSetScene(
         at url: URL,
         cachePolicy: AssetCachePolicy = .useCached,
+        referenceContainmentRootURL: URL? = nil,
         commitOptions: SceneBuildCommitOptions = .responsive,
         configure: LoadedSceneConfigurator? = nil,
         progress: SceneBuildProgressHandler? = nil
@@ -265,6 +305,7 @@ public extension SceneRuntime {
         let scene = try await loadScene(
             at: url,
             cachePolicy: cachePolicy,
+            referenceContainmentRootURL: referenceContainmentRootURL,
             commitOptions: commitOptions,
             configure: configure,
             progress: progress

@@ -36,6 +36,45 @@ final class ReducedResolutionCompositePassTests: XCTestCase {
         XCTAssertEqual(a, 1.0, accuracy: 0.05)
     }
 
+    /// follow-up: in the live viewport the composite's target (scene color) has the *configured*
+    /// color format (`BGRA8Unorm_sRGB`), not the reduced source's `RGBA16Float` the pass was
+    /// constructed for. The pass must rebuild a format-matching pipeline from the actual target format
+    /// (binding the RGBA16Float pipeline there trips Metal's pipeline/framebuffer format validation)
+    /// and still composite source-over correctly.
+    func testCompositeIntoDrawableFormatTargetRebuildsFormatMatchingPipeline() throws {
+        let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
+        let library = try makeAtomicBaseLibrary(device: device)
+        let queue = try XCTUnwrap(device.makeCommandQueue())
+        // Constructed for the HDR reduced format, exactly like `MetalRenderer.loadCoreResourcesIfNeeded`.
+        let pass = try MetalReducedResolutionCompositePass(device: device, library: library, colorPixelFormat: .rgba16Float)
+
+        let source = makeFilled(device, 2, 2, (0, 0.5, 0, 0.5), usage: [.shaderRead])
+        let d = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm, width: 8, height: 8, mipmapped: false)
+        d.usage = [.renderTarget, .shaderRead]
+        let target = try XCTUnwrap(device.makeTexture(descriptor: d))
+
+        let cmd = try XCTUnwrap(queue.makeCommandBuffer())
+        let clear = MTLRenderPassDescriptor()
+        clear.colorAttachments[0].texture = target
+        clear.colorAttachments[0].loadAction = .clear
+        clear.colorAttachments[0].storeAction = .store
+        clear.colorAttachments[0].clearColor = MTLClearColor(red: 1, green: 0, blue: 0, alpha: 1)
+        try XCTUnwrap(cmd.makeRenderCommandEncoder(descriptor: clear)).endEncoding()
+
+        pass.encode(source: source, sourceDepth: source, fullDepth: source, target: target,
+                    filter: .bilinear, depthSigma: 0.1, commandBuffer: cmd)
+        cmd.commit()
+        cmd.waitUntilCompleted()
+
+        XCTAssertEqual(pass.pipelineColorFormatForTesting, .bgra8Unorm,
+                       "encode must bind a pipeline matching the target's format, not the constructed one")
+        let (r, g, b, a) = readPixelBGRA8(target, 4, 4, device: device, queue: queue)
+        XCTAssertEqual(r, 0.5, accuracy: 0.05, "red background shows through at 1 - srcAlpha")
+        XCTAssertEqual(g, 0.5, accuracy: 0.05, "premultiplied green source adds on top")
+        XCTAssertLessThan(b, 0.05)
+        XCTAssertEqual(a, 1.0, accuracy: 0.05)
+    }
+
     // MARK: - helpers
 
     private func makeFilled(_ device: MTLDevice, _ w: Int, _ h: Int,
@@ -70,6 +109,25 @@ final class ReducedResolutionCompositePassTests: XCTestCase {
         let ptr = buffer.contents().bindMemory(to: Float16.self, capacity: tex.width * tex.height * 4)
         let i = (y * tex.width + x) * 4
         return (Float(ptr[i]), Float(ptr[i + 1]), Float(ptr[i + 2]), Float(ptr[i + 3]))
+    }
+
+    private func readPixelBGRA8(_ tex: MTLTexture, _ x: Int, _ y: Int,
+                                device: MTLDevice, queue: MTLCommandQueue) -> (Float, Float, Float, Float) {
+        let bytesPerRow = tex.width * 4
+        let buffer = device.makeBuffer(length: bytesPerRow * tex.height, options: .storageModeShared)!
+        let cmd = queue.makeCommandBuffer()!
+        let blit = cmd.makeBlitCommandEncoder()!
+        blit.copy(from: tex, sourceSlice: 0, sourceLevel: 0, sourceOrigin: MTLOrigin(x: 0, y: 0, z: 0),
+                  sourceSize: MTLSize(width: tex.width, height: tex.height, depth: 1),
+                  to: buffer, destinationOffset: 0, destinationBytesPerRow: bytesPerRow,
+                  destinationBytesPerImage: bytesPerRow * tex.height)
+        blit.endEncoding()
+        cmd.commit()
+        cmd.waitUntilCompleted()
+        let ptr = buffer.contents().bindMemory(to: UInt8.self, capacity: tex.width * tex.height * 4)
+        let i = (y * tex.width + x) * 4
+        // BGRA byte order.
+        return (Float(ptr[i + 2]) / 255, Float(ptr[i + 1]) / 255, Float(ptr[i]) / 255, Float(ptr[i + 3]) / 255)
     }
 
     private func makeAtomicBaseLibrary(device: MTLDevice) throws -> MTLLibrary {

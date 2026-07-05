@@ -224,8 +224,8 @@ public final class PhysicsWorld {
         entry.body.angularVelocity = entry.body.angularVelocity * angularDampingFactor
         clampVelocities(entry.body)
         entry.node.position = entry.node.position + entry.body.linearVelocity * deltaTime
-        entry.node.rotation = integrateOrientation(
-            euler: entry.node.rotation,
+        entry.node.orientation = integrateOrientation(
+            orientation: entry.node.orientation,
             angularVelocity: entry.body.angularVelocity,
             deltaTime: deltaTime
         )
@@ -731,7 +731,7 @@ public final class PhysicsWorld {
     private func worldInverseInertia(_ entry: DynamicBodyEntry) -> simd_float3x3 {
         let diagonal = inverseInertia(for: entry.body, collider: entry.collider)
         guard diagonal != .zero else { return simd_float3x3(diagonal: simd_float3(0, 0, 0)) }
-        let rotation = simd_float3x3(quaternionFromEulerZYX(entry.node.rotation))
+        let rotation = simd_float3x3(simdQuat(entry.node.orientation))
         let inverseLocal = simd_float3x3(diagonal: simd_float3(diagonal.x, diagonal.y, diagonal.z))
         return rotation * inverseLocal * rotation.transpose
     }
@@ -1626,53 +1626,32 @@ private func nonZeroDirection(_ direction: Vector3, fallback: Vector3) -> Vector
 
 // MARK: - Orientation integration
 
-/// Integrates an Euler (Z·Y·X) orientation by a world-frame angular velocity over `deltaTime`.
+/// Bridges ``Quaternion`` (the canonical `Node.orientation` type on `AtomicBase`) to `simd_quatf`
+/// for solver math. `simd_quatf` stores `(ix, iy, iz, r)`; `Quaternion` stores `(x, y, z, w)`.
+private func simdQuat(_ q: Quaternion) -> simd_quatf {
+    simd_quatf(ix: q.x, iy: q.y, iz: q.z, r: q.w)
+}
+
+/// Bridges a `simd_quatf` back to ``Quaternion`` for writing `Node.orientation`.
+private func quaternion(_ q: simd_quatf) -> Quaternion {
+    Quaternion(q.imag.x, q.imag.y, q.imag.z, q.real)
+}
+
+/// Integrates a body's orientation quaternion by a world-frame angular velocity over `deltaTime`.
 ///
-/// The rotation is composed as a quaternion so the body actually rotates about the world axis its
-/// angular-velocity vector names, instead of the rate being added straight into Euler components
-/// (which couples the axes and is only ~valid for infinitesimal rotations).
-private func integrateOrientation(euler: Vector3, angularVelocity: Vector3, deltaTime: Float) -> Vector3 {
+/// `Node.orientation` is the canonical rigid-body orientation (the solver is quaternion-
+/// native and never round-trips through the Euler `Node.rotation` accessor, which would couple axes
+/// near gimbal lock and accumulate conversion error). The incremental world-frame rotation is applied
+/// on the left so the body rotates about the world axis its angular-velocity vector names.
+private func integrateOrientation(orientation: Quaternion, angularVelocity: Vector3, deltaTime: Float) -> Quaternion {
     let speed = angularVelocity.length()
     let angle = speed * deltaTime
-    guard angle > 1e-7 else { return euler }
+    guard angle > 1e-7 else { return orientation }
 
     let axis = simd_float3(angularVelocity.x, angularVelocity.y, angularVelocity.z) / speed
     let delta = simd_quatf(angle: angle, axis: axis)
-    let updated = simd_normalize(delta * quaternionFromEulerZYX(euler)) // world-frame rotation on the left
-    return eulerZYXFromQuaternion(updated)
-}
-
-/// Builds the orientation quaternion for an Euler (Z·Y·X) rotation, matching `Node.modelMatrix`'s
-/// `Rz · Ry · Rx` composition.
-private func quaternionFromEulerZYX(_ euler: Vector3) -> simd_quatf {
-    let qx = simd_quatf(angle: euler.x, axis: simd_float3(1, 0, 0))
-    let qy = simd_quatf(angle: euler.y, axis: simd_float3(0, 1, 0))
-    let qz = simd_quatf(angle: euler.z, axis: simd_float3(0, 0, 1))
-    return qz * qy * qx
-}
-
-/// Extracts Euler (Z·Y·X) angles from a quaternion so the result round-trips through
-/// `Node.modelMatrix`'s `Rz · Ry · Rx` composition.
-private func eulerZYXFromQuaternion(_ quaternion: simd_quatf) -> Vector3 {
-    let m = simd_float3x3(quaternion)
-    // simd matrices are column-major, so the math-row/col element R[row][col] is m[col][row].
-    let r00 = m[0][0]
-    let r10 = m[0][1]
-    let r20 = m[0][2]
-    let r21 = m[1][2]
-    let r22 = m[2][2]
-
-    let sinBeta = clamp(-r20, -1, 1)
-    let beta = asin(sinBeta)
-    let cosBeta = sqrt(max(0, 1 - sinBeta * sinBeta))
-    if cosBeta > 1e-5 {
-        return Vector3(atan2(r21, r22), beta, atan2(r10, r00))
-    }
-
-    // Gimbal lock (|pitch| ≈ 90°): X and Z rotate about the same world axis, so fold them onto X.
-    let r01 = m[1][0]
-    let r02 = m[2][0]
-    return Vector3(atan2(sinBeta * r01, sinBeta * r02), beta, 0)
+    let updated = simd_normalize(delta * simdQuat(orientation)) // world-frame rotation on the left
+    return quaternion(updated)
 }
 
 private func project(_ point: Vector3, ontoPlaneNormal normal: Vector3, planeOffset: Float) -> Vector3 {

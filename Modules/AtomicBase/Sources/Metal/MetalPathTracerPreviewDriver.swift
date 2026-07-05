@@ -2,22 +2,56 @@ import Metal
 
 /// Produces the live path-traced preview image: it drives ``MetalPathTracerCoordinator`` (hardware
 /// MetalRT or the compute fallback), applies the requested MetalFX temporal/spatial upscaler, and blits
-/// the result into the drawable target. Extracted from `MetalRenderer.renderPathTracerPreview` so the
-/// renderer facade no longer holds the ray-traced-image production inline (it keeps only drawable
-/// acquisition, the editor-chrome composite, and present). Behavior-preserving.
+/// the result into the drawable target. It also owns the PT-specific *chrome depth prelude*
+/// (``encodeChromeDepthPrelude(...)``): PT does not render through the forward pass, so — unlike
+/// raster — it gets neither a depth buffer nor the viewport grid "for free"; the driver rasterizes a
+/// depth-only pre-pass into its own depth texture and draws the grid over the traced image. Extracted
+/// from `MetalRenderer.renderPathTracerPreview` so the renderer facade no longer holds any PT-specific
+/// encoding inline (it keeps only drawable acquisition, the shared editor-chrome composite, and
+/// present). Behavior-preserving.
 final class MetalPathTracerPreviewDriver {
+    private let device: MTLDevice
     private let coordinator: MetalPathTracerCoordinator
     private let temporalUpscaler: MetalTemporalUpscaler
     private let spatialUpscaler: MetalSpatialUpscaler
+    private let forwardPass: MetalForwardRenderPass
+    /// Depth target for the chrome prelude, cached across frames and reallocated on drawable resize
+    /// (moved from `MetalRenderer.pathTracerDepthTexture`).
+    private var chromeDepthTexture: MTLTexture?
 
     init(
+        device: MTLDevice,
         coordinator: MetalPathTracerCoordinator,
         temporalUpscaler: MetalTemporalUpscaler,
-        spatialUpscaler: MetalSpatialUpscaler
+        spatialUpscaler: MetalSpatialUpscaler,
+        forwardPass: MetalForwardRenderPass
     ) {
+        self.device = device
         self.coordinator = coordinator
         self.temporalUpscaler = temporalUpscaler
         self.spatialUpscaler = spatialUpscaler
+        self.forwardPass = forwardPass
+    }
+
+    /// Sub-pixel jitter offset the megakernel applied for `sampleIndex`, fed to the MetalFX temporal
+    /// scaler so it can resolve sub-pixel detail. Mirrors `preview_pixel_jitter`/`preview_halton` in
+    /// PathTracer.metal exactly (Halton base 2/3, centered on the pixel) — keep the two in sync.
+    /// (Moved from `MetalRenderer` in the item-4 cleanup; the preview driver is its only render-path
+    /// caller.)
+    static func jitterOffset(sampleIndex: Int) -> SIMD2<Float> {
+        guard sampleIndex > 0 else { return .zero }
+        func halton(_ index: Int, _ base: Int) -> Float {
+            var result: Float = 0
+            var fraction = 1 / Float(base)
+            var value = index
+            while value > 0 {
+                result += Float(value % base) * fraction
+                value /= base
+                fraction /= Float(base)
+            }
+            return result
+        }
+        return SIMD2<Float>(halton(sampleIndex, 2) - 0.5, halton(sampleIndex, 3) - 0.5)
     }
 
     /// Immutable per-frame inputs for the preview (snapshotted from the renderer's live settings).
@@ -119,7 +153,7 @@ final class MetalPathTracerPreviewDriver {
                sourceHeight: sourceHeight,
                outputWidth: input.requestedWidth,
                outputHeight: input.requestedHeight,
-               jitterOffset: MetalRenderer.pathTracerJitterOffset(sampleIndex: Int(gpuPreviewFrame.jitterIndex)),
+               jitterOffset: Self.jitterOffset(sampleIndex: Int(gpuPreviewFrame.jitterIndex)),
                motionVectorScale: SIMD2<Float>(1, 1),
                resetHistory: gpuPreviewFrame.resetHistory,
                depthReversed: false,
@@ -173,5 +207,106 @@ final class MetalPathTracerPreviewDriver {
         }
         encoder.endEncoding()
         return true
+    }
+
+    /// The PT-specific chrome depth prelude (phase 2 of the old inline preview): rasterizes a
+    /// depth-only pre-pass of the scene into the driver's cached depth texture — so editor chrome
+    /// (grid, gizmos, selection) depth-tests against the same rasterized depth the raster path uses,
+    /// instead of ray-hit-reconstructed depth (which z-fought the grid and wobbled per sample) — then
+    /// draws the viewport grid over the already-blitted traced image. Returns the depth texture for
+    /// the caller's shared `encodeEditorChrome` composite; `nil` when the drawable size is degenerate.
+    ///
+    /// Kept separate from ``encode(...)`` (not folded into one call) so the headless test seam
+    /// (`renderPathTracerPreviewImageForTesting`) keeps exercising image production without chrome.
+    /// `@MainActor` because `encodeDepthPrepass` still is — the chrome prelude runs on main until
+    /// preview submission moves to the render worker (image production stays nonisolated).
+    @MainActor
+    func encodeChromeDepthPrelude(
+        chromeSnapshot: RenderFrameSnapshot,
+        frameUniforms: inout GPUFrameUniforms,
+        viewportGrid: RendererViewportGridSettings?,
+        depthOnlyPipeline: MTLRenderPipelineState?,
+        drawableTexture: MTLTexture,
+        drawableSize: CGSize,
+        commandBuffer cmd: MTLCommandBuffer,
+        stats: inout RendererStats
+    ) -> MTLTexture? {
+        let depthTexture = updateChromeDepthTexture(to: drawableSize)
+
+        if let depthTexture, let depthOnlyPipeline {
+            let depthDescriptor = MTLRenderPassDescriptor()
+            depthDescriptor.depthAttachment.texture = depthTexture
+            depthDescriptor.depthAttachment.loadAction = .clear
+            depthDescriptor.depthAttachment.storeAction = .store
+            depthDescriptor.depthAttachment.clearDepth = 1.0
+            if let depthEncoder = cmd.makeRenderCommandEncoder(descriptor: depthDescriptor) {
+                forwardPass.encodeDepthPrepass(
+                    snapshot: chromeSnapshot,
+                    frameUniforms: &frameUniforms,
+                    pipeline: depthOnlyPipeline,
+                    viewportSize: drawableSize,
+                    encoder: depthEncoder,
+                    stats: &stats
+                )
+                depthEncoder.endEncoding()
+            }
+        }
+
+        if let depthTexture {
+            let gridDescriptor = MTLRenderPassDescriptor()
+            gridDescriptor.colorAttachments[0].texture = drawableTexture
+            gridDescriptor.colorAttachments[0].loadAction = .load
+            gridDescriptor.colorAttachments[0].storeAction = .store
+            gridDescriptor.depthAttachment.texture = depthTexture
+            gridDescriptor.depthAttachment.loadAction = .load
+            gridDescriptor.depthAttachment.storeAction = .store
+            if let gridEncoder = cmd.makeRenderCommandEncoder(descriptor: gridDescriptor) {
+                // The editor ground grid is coplanar with floor meshes at y=0. A separate-pass depth
+                // test cannot resolve coplanar surfaces, so apply a slope-scaled polygon offset that
+                // pushes the grid behind coplanar geometry (the standard editor-grid technique). The
+                // slope scale covers grazing angles toward the horizon, where the depth gradient — and
+                // the z-fighting — is largest. Raster avoids this entirely by drawing the grid before
+                // opaque geometry in one pass (painter's order), which the path-tracer composite
+                // cannot reuse. Bias is tunable.
+                gridEncoder.setDepthBias(8.0, slopeScale: 2.0, clamp: 0.0)
+                forwardPass.drawViewportGridOverlayIfNeeded(
+                    settings: viewportGrid,
+                    frameUniforms: frameUniforms,
+                    encoder: gridEncoder
+                )
+                gridEncoder.endEncoding()
+            }
+        }
+
+        return depthTexture
+    }
+
+    @discardableResult
+    private func updateChromeDepthTexture(to size: CGSize) -> MTLTexture? {
+        guard size.width > 0, size.height > 0 else {
+            chromeDepthTexture = nil
+            return nil
+        }
+
+        let width = Int(size.width.rounded())
+        let height = Int(size.height.rounded())
+        guard width > 0, height > 0 else {
+            chromeDepthTexture = nil
+            return nil
+        }
+        guard chromeDepthTexture?.width != width || chromeDepthTexture?.height != height else {
+            return chromeDepthTexture
+        }
+
+        let descriptor = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: .depth32Float,
+            width: width,
+            height: height,
+            mipmapped: false
+        )
+        descriptor.storageMode = .private
+        descriptor.usage = [.renderTarget]
+        chromeDepthTexture = device.makeTexture(descriptor: descriptor)
+        return chromeDepthTexture
     }
 }

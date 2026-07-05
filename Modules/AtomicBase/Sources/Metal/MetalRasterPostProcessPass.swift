@@ -24,6 +24,7 @@ final class MetalRasterPostProcessPass: @unchecked Sendable {
     private var emptyOITRevealageTexture: MTLTexture?
     private var emptyDepthTexture: MTLTexture?
     private var emptyBloomTexture: MTLTexture?
+    private var emptyAmbientOcclusionTexture: MTLTexture?
 
     init(device: MTLDevice) {
         self.device = device
@@ -56,6 +57,7 @@ final class MetalRasterPostProcessPass: @unchecked Sendable {
         emptyOITRevealageTexture = nil
         emptyDepthTexture = nil
         emptyBloomTexture = nil
+        emptyAmbientOcclusionTexture = nil
     }
 
     func sceneColorTarget(to size: CGSize, pixelFormat: MTLPixelFormat) -> MTLTexture? {
@@ -313,6 +315,7 @@ final class MetalRasterPostProcessPass: @unchecked Sendable {
         weightedOITTargets: WeightedOITTargets? = nil,
         depthTexture: MTLTexture? = nil,
         bloomTexture: MTLTexture? = nil,
+        ambientOcclusionTexture: MTLTexture? = nil,
         postUniforms: GPURasterPostUniforms,
         commandBuffer: MTLCommandBuffer
     ) -> Bool {
@@ -339,6 +342,7 @@ final class MetalRasterPostProcessPass: @unchecked Sendable {
         encoder.setFragmentTexture(revealageTexture, index: 2)
         encoder.setFragmentTexture(depthTexture, index: 3)
         encoder.setFragmentTexture(bloomTexture ?? emptyBloom(), index: 4)
+        encoder.setFragmentTexture(ambientOcclusionTexture ?? emptyAmbientOcclusion(), index: 5)
         var uniforms = postUniforms
         encoder.setFragmentBytes(&uniforms, length: MemoryLayout<GPURasterPostUniforms>.stride, index: 0)
         encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
@@ -382,6 +386,24 @@ final class MetalRasterPostProcessPass: @unchecked Sendable {
         }
         emptyBloomTexture = makeBloomMip(width: 1, height: 1)
         return emptyBloomTexture
+    }
+
+    /// A 1x1 placeholder bound to the composite's AO slot when the reduced-resolution AO pass is
+    /// inactive (the inline-AO branch never samples it, but the binding must be present).
+    private func emptyAmbientOcclusion() -> MTLTexture? {
+        if let emptyAmbientOcclusionTexture {
+            return emptyAmbientOcclusionTexture
+        }
+        let descriptor = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: .r16Float,
+            width: 1,
+            height: 1,
+            mipmapped: false
+        )
+        descriptor.storageMode = .private
+        descriptor.usage = [.shaderRead]
+        emptyAmbientOcclusionTexture = device.makeTexture(descriptor: descriptor)
+        return emptyAmbientOcclusionTexture
     }
 
     private func emptyRasterDepthTexture() -> MTLTexture? {

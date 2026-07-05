@@ -97,6 +97,66 @@ final class RenderGraphTests: XCTestCase {
         XCTAssertEqual(recorder.order, ["Source", "Output"]) // Dead culled, Source before Output
     }
 
+    // MARK: - Read-modify-write ordering
+
+    /// Two read-modify-write passes on the same resource (the live frame's `transparent` and `ssr`
+    /// passes both RMW scene color) must compile in add order, not report a false cycle: under plain
+    /// writer→reader edges each pass is both a writer and a reader of the other, so edges point both
+    /// ways and compilation used to throw `cycleDetected`, failing the whole frame.
+    func testTwoReadModifyWritePassesOnSameResourceCompileInAddOrder() throws {
+        let graph = RenderGraph()
+        let sceneColor = graph.declareTransient("SceneColor")
+        let output = graph.importResource("Drawable")
+        graph.addPass("Forward", writes: [sceneColor])                           // 0
+        graph.addPass("Transparent", reads: [sceneColor], writes: [sceneColor]) // 1: RMW
+        graph.addPass("SSR", reads: [sceneColor], writes: [sceneColor])         // 2: RMW
+        graph.addPass("Post", reads: [sceneColor], writes: [output])            // 3
+
+        let plan = try graph.compile()
+
+        XCTAssertEqual(plan.culled, [])
+        XCTAssertEqual(plan.order, [0, 1, 2, 3])
+    }
+
+    /// A write-only pass that composites into an already-read-modify-written resource
+    /// (`reducedResolutionComposite`-shaped) must stay at its add-order position in the write
+    /// sequence — not get hoisted before the earlier RMW pass by that pass's read edge.
+    func testWriteOnlyCompositeAfterReadModifyWriteKeepsAddOrder() throws {
+        let graph = RenderGraph()
+        let sceneColor = graph.declareTransient("SceneColor")
+        let reduced = graph.declareTransient("Reduced")
+        let output = graph.importResource("Drawable")
+        graph.addPass("Forward", writes: [sceneColor])                                // 0
+        graph.addPass("Transparent", reads: [sceneColor], writes: [sceneColor])      // 1: RMW
+        graph.addPass("ReducedDraw", writes: [reduced])                               // 2
+        graph.addPass("ReducedComposite", reads: [reduced], writes: [sceneColor])     // 3
+        graph.addPass("Post", reads: [sceneColor], writes: [output])                  // 4
+
+        let plan = try graph.compile()
+        let position = Dictionary(uniqueKeysWithValues: plan.order.enumerated().map { ($1, $0) })
+
+        XCTAssertEqual(plan.culled, [])
+        XCTAssertLessThan(position[0]!, position[1]!) // Forward before Transparent
+        XCTAssertLessThan(position[1]!, position[3]!) // Transparent before ReducedComposite
+        XCTAssertLessThan(position[2]!, position[3]!) // ReducedDraw before ReducedComposite
+        XCTAssertLessThan(position[3]!, position[4]!) // ReducedComposite before Post
+    }
+
+    /// Genuine cycles across two resources must still be detected once same-resource RMW is legal.
+    func testCrossResourceCycleStillThrows() {
+        let graph = RenderGraph()
+        let x = graph.declareTransient("X")
+        let y = graph.declareTransient("Y")
+        let output = graph.importResource("Drawable")
+        graph.addPass("A", reads: [y], writes: [x])
+        graph.addPass("B", reads: [x], writes: [y])
+        graph.addPass("C", reads: [x, y], writes: [output])
+
+        XCTAssertThrowsError(try graph.compile()) { error in
+            XCTAssertEqual(error as? RenderGraph.RenderGraphError, .cycleDetected)
+        }
+    }
+
     // MARK: - Transient aliasing
 
     private func descriptor(_ format: UInt) -> RenderGraph.RenderGraphTextureDescriptor {
@@ -171,5 +231,46 @@ final class RenderGraphTests: XCTestCase {
         let positionOfC = try XCTUnwrap(plan.order.firstIndex(of: 2))
         XCTAssertEqual(lifetime.lowerBound, min(positionOfA, positionOfC))
         XCTAssertEqual(lifetime.upperBound, max(positionOfA, positionOfC))
+    }
+
+    // MARK: - Per-pass timing boundary hook
+
+    /// The `boundary` hook must fire once before the first pass, between each pair, and once after the
+    /// last — interleaved with `execute` in execution order — so a backend can bracket per-pass GPU work
+    /// (stamp a timestamp). For N surviving passes that means N+1 boundaries, and the `(finished, next)`
+    /// pair identifies which pass each interval brackets.
+    func testExecuteBoundaryHookBracketsEachPassInOrder() throws {
+        let graph = RenderGraph()
+        let x = graph.declareTransient("X")
+        let output = graph.importResource("Drawable")
+        var log: [String] = []
+        // Added out of dependency order; execution order is "write" then "present".
+        graph.addPass("present", reads: [x], writes: [output]) { log.append("exec:present") }
+        graph.addPass("write", writes: [x]) { log.append("exec:write") }
+
+        let plan = try graph.compile()
+        var boundaries: [String] = []
+        graph.execute(plan) { finished, next in
+            boundaries.append("\(finished ?? "-")>\(next ?? "-")")
+        }
+
+        // Two passes -> three boundaries, interleaved with the two executes in execution order.
+        XCTAssertEqual(log, ["exec:write", "exec:present"])
+        XCTAssertEqual(boundaries, ["->write", "write>present", "present>-"])
+    }
+
+    /// The default (no hook) path must be behaviorally identical to the plain execution loop — same
+    /// executes, same order — so leaving per-pass timing off changes nothing.
+    func testExecuteWithoutBoundaryHookMatchesPlainLoop() throws {
+        let graph = RenderGraph()
+        let x = graph.declareTransient("X")
+        let output = graph.importResource("Drawable")
+        var log: [String] = []
+        graph.addPass("present", reads: [x], writes: [output]) { log.append("present") }
+        graph.addPass("write", writes: [x]) { log.append("write") }
+
+        let plan = try graph.compile()
+        graph.execute(plan)
+        XCTAssertEqual(log, ["write", "present"])
     }
 }

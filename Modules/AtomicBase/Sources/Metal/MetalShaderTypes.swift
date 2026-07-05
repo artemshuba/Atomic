@@ -53,6 +53,17 @@ struct GPUFrameUniforms {
     var atmosphereRayleigh: SIMD4<Float> = .zero
     var atmosphereMie: SIMD4<Float> = .zero
     var atmospherePlanetCenter: SIMD4<Float> = .zero
+    /// x = volumetric raymarch jitter strength (0 = centered steps), yzw = reserved. Packed by
+    /// ``RendererVolumetricSettings``. Appended slot — never reorder (shared GPU-layout rule).
+    var volumetricRender: SIMD4<Float> = .zero
+    /// Section-cut clip plane equation `(nx, ny, nz, -distance)`: a fragment is kept when
+    /// `dot(clipPlane, float4(worldPos, 1)) >= 0` and discarded otherwise. `.zero` (default) disables
+    /// the cut (`w = 0` and a zero normal make the test always pass), so a scene with no clip plane is
+    /// byte-identical. Appended slot — never reorder (shared GPU-layout rule).
+    var clipPlane: SIMD4<Float> = .zero
+    /// Section-cut cap fill: rgb = linear cap color, w = cut enabled (1 when ``clipPlane`` is active,
+    /// 0 otherwise). Used by the cap draw to shade flattened back-faces. Appended slot.
+    var clipCapColorAndEnabled: SIMD4<Float> = .zero
 }
 
 /// Uniforms for the raster post pass (`f_raster_bloom_composite`). Carries the color-grade controls
@@ -70,6 +81,22 @@ struct GPURasterPostUniforms {
     var bloomParams: SIMD4<Float>
     /// x = bloom soft knee, yzw = reserved.
     var bloomOptions: SIMD4<Float>
+    /// x = AO radius-mode flag (0 = pixels, 1 = world), y = world radius in metres, z = projection
+    /// vertical scale (P11), w = reserved. Packed by
+    /// ``RendererAmbientOcclusionSettings/gpuWorldParams(projectionMatrix:)``. Appended slot —
+    /// never reorder (shared GPU-layout rule).
+    var aoWorldParams: SIMD4<Float> = SIMD4<Float>(0, 0.5, 1, 0)
+    /// x/y = perspective depth→view-distance terms A/B (`viewDistance = B / (depth + A)`), zw =
+    /// reserved. Packed by ``RendererAmbientOcclusionSettings/gpuDepthParams(projectionMatrix:)``.
+    /// Appended slot — never reorder.
+    var aoDepthParams: SIMD4<Float> = .zero
+    /// x = post-composite AO source mode (`0` inline full-resolution estimate, `1` reduced-resolution
+    /// bilinear upsample, `2` reduced-resolution depth-aware bilateral upsample), y = bilateral depth
+    /// sigma in view metres, zw = reserved. Packed by
+    /// ``RendererAmbientOcclusionSettings/gpuUpsampleParams(reducedActive:)``. When mode is `0` the
+    /// composite estimates AO inline and never samples the reduced AO texture. Appended slot — never
+    /// reorder (shared GPU-layout rule).
+    var aoUpsampleParams: SIMD4<Float> = .zero
 
     static let identity = GPURasterPostUniforms(
         tintAndSaturation: SIMD4<Float>(1, 1, 1, 1),
@@ -83,6 +110,26 @@ struct GPURasterPostUniforms {
 struct GPUDrawUniforms {
     var model: simd_float4x4
     var normalMatrix: simd_float3x3
+    /// x = participates in the section-cut clip plane (1) or opts out / renders whole (0); y = cap
+    /// pass flag (1 = flatten back-faces onto the plane and shade with the cap color, 0 = normal
+    /// forward draw); zw = reserved. Appended slot — kept `.zero`-default so the stock forward path
+    /// (no clip) is unchanged. `setVertexBytes` per draw, so appending is layout-safe.
+    var clipControl: SIMD4<Float> = .zero
+}
+
+/// Uniforms for the light-source visual pass (`f_light_visual`). Carries the
+/// inverse view-projection for per-pixel ray reconstruction, the world direction *toward* the light,
+/// and the disc/glare parameters. Angular sizes are cosines so the fragment shader compares against a
+/// dot product directly.
+struct GPULightVisualUniforms {
+    /// Inverse view-projection, matching the sky pass, for reconstructing the world ray per pixel.
+    var inverseViewProj: simd_float4x4
+    /// xyz = normalized world direction toward the light; w = cos(angular radius) (the disc edge).
+    var lightDirectionAndCosRadius: SIMD4<Float>
+    /// xyz = linear HDR disc color; w reserved (kept for 16-byte alignment).
+    var discColorAndCosInner: SIMD4<Float>
+    /// xyz = linear HDR glare color (discColor * glareIntensity); w = glare falloff exponent.
+    var glareColorAndFalloff: SIMD4<Float>
 }
 
 /// Per-mip parameters for the specular prefilter compute kernel (`ibl_prefilter`).

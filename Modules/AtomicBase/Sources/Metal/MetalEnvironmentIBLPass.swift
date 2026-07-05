@@ -38,6 +38,12 @@ final class MetalEnvironmentIBLPass {
     private let prefilteredMipCount = 6
     private let brdfLUTSize = 256
 
+    /// Cumulative count of full split-sum precomputes (the expensive GPU convolution in
+    /// ``buildPreparedTextures(from:source:commandQueue:)``). The renderer diffs this across frames
+    /// into ``RendererStats/iblPrepareCount`` so a settled scene can be asserted to run it zero times
+    /// per frame — the same cache-effectiveness guard the other caches have. Read on the main actor.
+    private(set) var preparedTextureBuildCount = 0
+
     init(device: MTLDevice) {
         self.device = device
     }
@@ -126,6 +132,9 @@ final class MetalEnvironmentIBLPass {
     private func buildPreparedTextures(from environmentSource: MTLTexture,
                                        source: ObjectIdentifier,
                                        commandQueue: MTLCommandQueue) -> RendererEnvironmentIBLPreparationState {
+        // Count every entry into the expensive convolution path; `build(...)` only reaches here on a
+        // real cache miss (source changed and no disk-cached maps), so a static scene must not.
+        preparedTextureBuildCount += 1
         let sourceIsCube = environmentSource.textureType == .typeCube
         guard let equirectToCubePipeline,
               let cubeToEnvPipeline,

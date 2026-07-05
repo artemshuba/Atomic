@@ -9,16 +9,24 @@ public struct AssetLoadRequest: Sendable {
     public var requestedKind: LoadedAsset.Kind?
     /// Cache behavior for this load.
     public var cachePolicy: AssetCachePolicy
+    /// Optional security boundary for references resolved *from* the loaded document. When set,
+    /// loaders that resolve relative references (currently the `.ascene`/`.hscene` scene loaders)
+    /// reject any mesh/material/texture/cubemap reference that resolves outside this directory,
+    /// so an untrusted document cannot reach arbitrary filesystem paths. `nil` preserves
+    /// unrestricted resolution.
+    public var referenceContainmentRootURL: URL?
 
     /// Creates an asset load request.
     public init(
         url: URL,
         requestedKind: LoadedAsset.Kind? = nil,
-        cachePolicy: AssetCachePolicy = .useCached
+        cachePolicy: AssetCachePolicy = .useCached,
+        referenceContainmentRootURL: URL? = nil
     ) {
         self.url = url
         self.requestedKind = requestedKind
         self.cachePolicy = cachePolicy
+        self.referenceContainmentRootURL = referenceContainmentRootURL
     }
 
     /// The lowercased file extension, used by loaders to decide if they can handle the request.

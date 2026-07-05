@@ -220,9 +220,17 @@ final class MetalShadowPass: @unchecked Sendable {
 
             var cascadeVP = cascadeViewProjection.metalSIMD
             encoder.setVertexBytes(&cascadeVP, length: MemoryLayout<simd_float4x4>.stride, index: 1)
+            var clipEquation = clipPlaneEquation(submission.clipPlane)
+            encoder.setVertexBytes(&clipEquation, length: MemoryLayout<SIMD4<Float>>.stride, index: 3)
 
             for item in submission.shadowItems where castsShadow(item) {
-                drawShadowMesh(item: item, encoder: encoder, resourceCache: resourceCache, stats: &stats)
+                drawShadowMesh(
+                    item: item,
+                    participatesInClip: shadowItemParticipatesInClip(item, hasClipPlane: submission.clipPlane != nil),
+                    encoder: encoder,
+                    resourceCache: resourceCache,
+                    stats: &stats
+                )
             }
 
             encoder.endEncoding()
@@ -272,13 +280,37 @@ final class MetalShadowPass: @unchecked Sendable {
 
             var cascadeVP = cascadeViewProjection.metalSIMD
             encoder.setVertexBytes(&cascadeVP, length: MemoryLayout<simd_float4x4>.stride, index: 1)
+            var clipEquation = clipPlaneEquation(snapshot.clipPlane)
+            encoder.setVertexBytes(&clipEquation, length: MemoryLayout<SIMD4<Float>>.stride, index: 3)
 
             for item in snapshot.shadowItems where castsShadow(item) {
-                drawShadowMesh(item: item, encoder: encoder, resourceCache: resourceCache, stats: &stats)
+                drawShadowMesh(
+                    item: item,
+                    participatesInClip: shadowItemParticipatesInClip(item, hasClipPlane: snapshot.clipPlane != nil),
+                    encoder: encoder,
+                    resourceCache: resourceCache,
+                    stats: &stats
+                )
             }
 
             encoder.endEncoding()
         }
+    }
+
+    /// Plane equation `(nx, ny, nz, -distance)` to bind for the shadow vertex's `clip_distance`, or
+    /// `.zero` when no cut is active (the rasterizer then keeps every triangle).
+    private func clipPlaneEquation(_ clipPlane: ClipPlane?) -> SIMD4<Float> {
+        clipPlane?.equation ?? .zero
+    }
+
+    /// Whether a shadow caster is cut by the plane: only when a plane exists, the item is not opted
+    /// out, and it is not a background-layer mesh (background is excluded from the cut by default).
+    private func shadowItemParticipatesInClip(_ item: RenderItem, hasClipPlane: Bool) -> Bool {
+        hasClipPlane && !item.ignoresClipPlane && item.renderLayer != .background
+    }
+
+    private func shadowItemParticipatesInClip(_ item: RasterRenderItemSnapshot, hasClipPlane: Bool) -> Bool {
+        hasClipPlane && !item.ignoresClipPlane && item.renderLayer != .background
     }
 
     private func transformPoint(_ point: Vector3, by matrix: Matrix4x4) -> Vector3 {
@@ -294,6 +326,7 @@ final class MetalShadowPass: @unchecked Sendable {
     @MainActor
     private func drawShadowMesh(
         item: RenderItem,
+        participatesInClip: Bool,
         encoder: MTLRenderCommandEncoder,
         resourceCache: MetalResourceCache,
         stats: inout RendererStats
@@ -304,7 +337,8 @@ final class MetalShadowPass: @unchecked Sendable {
         encoder.setCullMode(.none) // Two-sided: thin walls would peter-pan under front-face culling.
         var drawUniforms = GPUDrawUniforms(
             model: item.worldMatrix.metalSIMD,
-            normalMatrix: item.normalMatrix
+            normalMatrix: item.normalMatrix,
+            clipControl: SIMD4<Float>(participatesInClip ? 1 : 0, 0, 0, 0)
         )
         encoder.setVertexBytes(&drawUniforms, length: MemoryLayout<GPUDrawUniforms>.stride, index: 2)
 
@@ -326,6 +360,7 @@ final class MetalShadowPass: @unchecked Sendable {
 
     private func drawShadowMesh(
         item: RasterRenderItemSnapshot,
+        participatesInClip: Bool,
         encoder: MTLRenderCommandEncoder,
         resourceCache: MetalResourceCache,
         stats: inout RendererStats
@@ -335,7 +370,8 @@ final class MetalShadowPass: @unchecked Sendable {
         encoder.setCullMode(.none) // Two-sided: thin walls would peter-pan under front-face culling.
         var drawUniforms = GPUDrawUniforms(
             model: item.worldMatrix.metalSIMD,
-            normalMatrix: item.normalMatrix
+            normalMatrix: item.normalMatrix,
+            clipControl: SIMD4<Float>(participatesInClip ? 1 : 0, 0, 0, 0)
         )
         encoder.setVertexBytes(&drawUniforms, length: MemoryLayout<GPUDrawUniforms>.stride, index: 2)
 

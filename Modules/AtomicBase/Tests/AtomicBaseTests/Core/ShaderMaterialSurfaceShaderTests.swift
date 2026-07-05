@@ -26,6 +26,9 @@ final class ShaderMaterialSurfaceShaderTests: XCTestCase {
         var source = try read("AtomicSurfaceShader.h")
         source = source.replacingOccurrences(of: "#include \"AtomicShaderMaterial.h\"", with: try read("AtomicShaderMaterial.h"))
         source = source.replacingOccurrences(of: "#include \"AtomicForwardShading.h\"", with: try read("AtomicForwardShading.h"))
+        // Both of the above pull in the shared aerial-perspective header; inline it too (the include guard
+        // makes the second textual inclusion a no-op).
+        source = source.replacingOccurrences(of: "#include \"AtomicAerialPerspective.h\"", with: try read("AtomicAerialPerspective.h"))
         return source + "\n" + fragmentBody
     }
 
