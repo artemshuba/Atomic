@@ -7,6 +7,13 @@ public enum AtomicMeshAssetLoaderError: Error, Equatable, Sendable {
 }
 
 /// Loads `.amesh` (and legacy `.hmesh`) geometry documents into a ``MeshAsset``.
+///
+/// The `.amesh` extension carries two on-disk forms behind one loader: the JSON debug/interchange
+/// document (one object per vertex) and the ``BinaryMeshContainer`` performance form (versioned
+/// header + raw vertex/index blobs). The form is chosen by peeking the file magic, so scene
+/// references and the editor's generated-mesh filenames are identical for both.
+/// Binary files load without a
+/// per-vertex parse; JSON files are byte-for-byte unchanged.
 public final class AtomicMeshAssetLoader: AssetLoader {
     /// File extensions handled by this loader, without leading dots.
     public let supportedFileExtensions: Set<String>
@@ -18,9 +25,15 @@ public final class AtomicMeshAssetLoader: AssetLoader {
         self.supportedFileExtensions = supportedFileExtensions
     }
 
-    /// Loads an Atomic mesh document.
+    /// Loads an Atomic mesh document (JSON or binary, detected by content).
     public func load(_ request: AssetLoadRequest, context: AssetLoadingContext) async throws -> LoadedAsset {
         let data = try Data(contentsOf: request.url)
+
+        if BinaryMeshContainer.hasBinaryMagic(data) {
+            let decoded = try BinaryMeshContainer.decode(data)
+            return .mesh(MeshAsset(id: decoded.id, vertices: decoded.vertices, indices: decoded.indices))
+        }
+
         let file = try JSONDecoder().decode(MeshAssetFile.self, from: data)
         let vertices = try file.vertices.map { try $0.makeVertex() }
         let indices = file.indices ?? []
@@ -38,6 +51,20 @@ public final class AtomicMeshAssetLoader: AssetLoader {
         for index in indices where Int(index) >= vertexCount {
             throw AtomicMeshAssetLoaderError.indexOutOfBounds(index: index, vertexCount: vertexCount)
         }
+    }
+}
+
+public extension MeshAsset {
+    /// Encodes this mesh into a ``BinaryMeshContainer`` `.amesh` document.
+    ///
+    /// The result loads back through ``AtomicMeshAssetLoader`` (or ``BinaryMeshContainer/decode(_:)``)
+    /// to a ``MeshAsset`` equal to this one in id, all vertex fields, and indices. Write it to a
+    /// `.amesh` file for import pipelines and tests; the JSON form stays the human-readable variant.
+    ///
+    /// - Returns: Little-endian binary container bytes.
+    /// - Performance: Bulk vertex/index copies; no per-vertex allocation.
+    func encodedAsBinaryContainer() -> Data {
+        BinaryMeshContainer.encode(vertices: vertices, indices: indices, id: id)
     }
 }
 
