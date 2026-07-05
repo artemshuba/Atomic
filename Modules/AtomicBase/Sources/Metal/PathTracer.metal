@@ -54,11 +54,24 @@ struct PathTracerLight {
 // One emissive triangle for next-event estimation (P2). World-space and self-contained so it is
 // independent of acceleration-structure triangle ordering (shared by both PT backends).
 struct PathTracerEmissiveLight {
-    float4 v0;              // xyz: world-space triangle vertex 0; w: power CDF upper bound (selection scan)
+    float4 v0;              // xyz: world-space triangle vertex 0; w: power CDF upper bound (fallback scan)
     float4 v1;              // xyz: world-space triangle vertex 1; w: selection pdf (power / totalPower)
     float4 v2;              // xyz: world-space triangle vertex 2; w: total emissive power (all emitters)
     float4 emissionAndArea; // rgb: emitted radiance (colour * strength), w: triangle area
+    float4 aliasData;       // x: alias emitter index; y: accept threshold q in [0,1]; zw: reserved (Walker)
 };
+
+// Walker alias-table sample: O(1) power-proportional emitter selection. Draw a bucket uniformly, then a
+// second uniform decides whether to keep the bucket's emitter or jump to its alias. `count` must be > 0.
+static uint pt_sample_emitter_alias(constant PathTracerEmissiveLight* emissiveLights,
+                                    uint count, float u0, float u1) {
+    uint bucket = min((uint)(u0 * (float)count), count - 1u);
+    float threshold = emissiveLights[bucket].aliasData.y;
+    if (u1 < threshold) {
+        return bucket;
+    }
+    return min((uint)(emissiveLights[bucket].aliasData.x), count - 1u);
+}
 
 // Per-pixel ReSTIR DI reservoir (temporal reuse). Mirrors `GPUReservoir` (MetalShaderTypes.swift).
 struct PathTracerReservoir {
@@ -93,7 +106,9 @@ struct PathTracerUniforms {
     // Sampling-quality knobs (appended, GPU-struct append-only). x: MIS mode for the single-sample-NEE
     // vs BSDF-hit emitter pair (0 = binary lobe-split, 1 = balance heuristic). y: total emissive power
     // (sum of luminance(radiance)*area over all emitters) — lets a BSDF continuation that hits an emitter
-    // reconstruct that emitter's NEE selection pdf without the emitter-buffer index. zw: reserved.
+    // reconstruct that emitter's NEE selection pdf without the emitter-buffer index. z: environment
+    // importance sampling (0/1). w: diagnostic — force UNIFORM emitter selection instead of the
+    // power-weighted alias table (0 = alias/importance, 1 = uniform); test-only A/B baseline.
     float4 samplingParams;
 };
 
@@ -1415,6 +1430,20 @@ static float pt_emitter_bsdf_mis_weight(float3 emitterRadiance,
     return denom > 1e-8 ? (prevDiffuseBsdfPdf / denom) : 1.0;
 }
 
+// Environment (analytic-gradient background) importance sampling for a diffuse surface. The PT background
+// is the zenith/horizon/ground gradient (`preview_background`), not an HDR texture, so a diffuse surface's
+// best importance strategy for it is cosine-weighted hemisphere sampling: the sampling pdf `cos/pi` already
+// matches the diffuse BRDF*cos integrand, so a full luminance alias table over such a smooth analytic
+// gradient adds no meaningful variance reduction for diffuse shading (an HDR environment map — not yet
+// bound to the PT kernel — is where an alias table pays off; see the GI design doc's env-IS note).
+// Returns the sampled direction and its solid-angle pdf; the caller evaluates `preview_background(wi)`,
+// shadow-checks, and MIS-combines with the background-miss BSDF partner.
+static float3 pt_sample_environment_direction(float3 normal, uint sampleIndex, uint seed, thread float& pdf) {
+    float3 wi = preview_cosine_weighted_hemisphere_direction(normal, sampleIndex, seed);
+    pdf = max(dot(normal, wi), 0.0) * (1.0 / 3.14159265);
+    return wi;
+}
+
 // P0 path-state foundation: trace one full light path for a pixel sample. A bounded loop with
 // throughput tracking and Russian roulette replaces the former fixed 1-bounce gather, so diffuse
 // interreflection becomes real multi-bounce transport instead of an artistic constant. Per vertex it
@@ -1456,6 +1485,10 @@ static float3 pt_trace_path(float3 origin,
     // current hit. Cosine-weighted diffuse gives p_bsdf(wi) = pDiffuse * cos(theta_out) / pi. Only the
     // diffuse lobe is next-event-sampled, so only its pdf enters the MIS weight; other lobes carry 0.
     float prevDiffuseBsdfPdf = 0.0;
+    // The raw cosine pdf cos(theta_out)/pi of the diffuse continuation (WITHOUT the lobe-selection factor).
+    // This equals the environment-sampling pdf for the same direction, so a diffuse continuation that
+    // misses into the background is MIS-combined with the environment NEE using this as p_env.
+    float prevDiffuseCosinePdf = 0.0;
     float3 rayOrigin = origin;
     float3 rayDir = normalize(direction);
     outPrimaryNormal = float3(0.0);
@@ -1477,10 +1510,25 @@ static float3 pt_trace_path(float3 origin,
         russianRouletteStart = 2u;
     }
 
+    bool envImportanceSampling = uniforms.samplingParams.z > 0.5;
     for (uint bounce = 0u; bounce < maxBounces; ++bounce) {
         PreviewHit hit = scene.closestHit(rayOrigin, rayDir, INFINITY);
         if (!hit.didHit) {
-            radiance += throughput * preview_background(rayDir, uniforms);
+            // Background (analytic environment). A diffuse continuation that misses is the BSDF-sampling
+            // partner of the environment NEE below; balance-MIS combine them. The camera ray (bounce 0) and
+            // specular continuations have no env-NEE partner and keep full weight.
+            float envMisWeight = 1.0;
+            if (envImportanceSampling && prevBounceWasDiffuse && prevDiffuseCosinePdf > 0.0) {
+                if (uniforms.samplingParams.x > 0.5) {
+                    // Balance heuristic: w_bsdf = p_bsdf / (p_bsdf + p_env), both solid-angle.
+                    float denom = prevDiffuseBsdfPdf + prevDiffuseCosinePdf;
+                    envMisWeight = denom > 1e-8 ? (prevDiffuseBsdfPdf / denom) : 1.0;
+                } else {
+                    // Binary lobe-split: environment NEE owns the diffuse env term; suppress the BSDF miss.
+                    envMisWeight = 0.0;
+                }
+            }
+            radiance += throughput * envMisWeight * preview_background(rayDir, uniforms);
             break;
         }
 
@@ -1651,11 +1699,10 @@ static float3 pt_trace_path(float3 origin,
             float selectedSu = 0.0, selectedB1 = 0.0;
             for (uint c = 0u; c < risCandidates; ++c) {
                 uint cseed = vertexSeed * 9176u + c * 2654435761u + 13u;
-                float pick = preview_hash_unit(cseed * 2246822539u + 31u);
-                uint li = emissiveCount - 1u;
-                for (uint e = 0u; e < emissiveCount; ++e) {
-                    if (pick < emissiveLights[e].v0.w) { li = e; break; }
-                }
+                // O(1) power-proportional selection via the Walker alias table (variance-identical to the
+                // O(n) CDF scan; scales to many-emitter scenes).
+                float2 aliasXi = preview_hash2(cseed * 2246822539u + 31u);
+                uint li = pt_sample_emitter_alias(emissiveLights, emissiveCount, aliasXi.x, aliasXi.y);
                 PathTracerEmissiveLight light = emissiveLights[li];
                 float selectionPdf = max(light.v1.w, 1e-8);
                 float2 bu = preview_hash2(cseed * 2654435789u + 37u);
@@ -1755,12 +1802,20 @@ static float3 pt_trace_path(float3 origin,
                 currentReservoir[pixelCoord.y * frameWidth + pixelCoord.x] = outReservoir;
             }
         } else if (emissiveCount > 0u && risCandidates == 0u) {
-            // Power-weighted selection (A2-lite): scan the CDF in v0.w instead of picking uniformly, so
-            // brighter/larger emitters are chosen more often.
-            float emitterPick = preview_hash_unit(vertexSeed * 2246822539u + 31u);
-            uint li = emissiveCount - 1u; // default to the last bucket (guards the pick -> 1 edge)
-            for (uint e = 0u; e < emissiveCount; ++e) {
-                if (emitterPick < emissiveLights[e].v0.w) { li = e; break; }
+            // Emitter selection. Default: O(1) power-weighted Walker alias table (variance-identical to the
+            // O(n) CDF scan in v0.w, retained as a documented fallback), so brighter/larger emitters are
+            // chosen more often and selection scales to many-emitter scenes. The `samplingParams.w`
+            // diagnostic forces UNIFORM selection (test-only A/B baseline for the importance-sampling win).
+            bool uniformSelection = uniforms.samplingParams.w > 0.5;
+            float2 aliasXi = preview_hash2(vertexSeed * 2246822539u + 31u);
+            uint li;
+            float selectionPdfChosen;
+            if (uniformSelection) {
+                li = min((uint)(aliasXi.x * (float)emissiveCount), emissiveCount - 1u);
+                selectionPdfChosen = 1.0 / (float)emissiveCount;
+            } else {
+                li = pt_sample_emitter_alias(emissiveLights, emissiveCount, aliasXi.x, aliasXi.y);
+                selectionPdfChosen = max(emissiveLights[li].v1.w, 1e-8);
             }
             PathTracerEmissiveLight light = emissiveLights[li];
             float2 bu = preview_hash2(vertexSeed * 2654435789u + 37u);
@@ -1777,9 +1832,8 @@ static float3 pt_trace_path(float3 origin,
             float area = max(light.emissionAndArea.w, 1e-8);
             if (cosSurface > 1e-4 && cosLight > 1e-4 &&
                 scene.visibility(hit.position, normal, wi, dist - 0.002) > 0.5) {
-                // Power-weighted area sampling -> solid-angle pdf: selectionPdf * dist^2 / (cosLight * area).
-                float selectionPdf = max(light.v1.w, 1e-8);
-                float pdfLight = selectionPdf * dist2 / (cosLight * area);
+                // Area sampling -> solid-angle pdf: selectionPdf * dist^2 / (cosLight * area).
+                float pdfLight = selectionPdfChosen * dist2 / (cosLight * area);
                 // MIS weight for this NEE sample. Balance heuristic: w_nee = p_light / (p_light + p_bsdf),
                 // where p_bsdf is the diffuse BSDF-sampling pdf for the same direction (cosine lobe scaled
                 // by the diffuse lobe-selection probability), both in the solid-angle measure. Binary
@@ -1793,6 +1847,30 @@ static float3 pt_trace_path(float3 origin,
                 }
                 radiance += throughput * neeMisWeight * diffuseBRDF * cosSurface * light.emissionAndArea.rgb
                     / max(pdfLight, 1e-6);
+            }
+        }
+
+        // Environment next-event estimation: explicitly sample the analytic background for the diffuse lobe
+        // (cosine-importance-sampled — the right strategy for the smooth gradient environment; see
+        // pt_sample_environment_direction). MIS-combined with the background-miss BSDF partner above so the
+        // two are not double counted. Skipped for the BSDF-only diagnostic (no NEE).
+        if (envImportanceSampling && !bsdfOnly) {
+            float pdfEnv = 0.0;
+            float3 wiEnv = pt_sample_environment_direction(normal, sampleIndex, vertexSeed * 6151u + 71u, pdfEnv);
+            float cosEnv = dot(normal, wiEnv);
+            if (cosEnv > 1e-4 && pdfEnv > 1e-6 &&
+                scene.visibility(hit.position, normal, wiEnv, 1e16) > 0.5) {
+                float3 envRadiance = preview_background(wiEnv, uniforms);
+                // Balance MIS: w_env = p_env / (p_env + p_bsdf), p_bsdf = pDiffuseSelect * p_env for the
+                // sampled direction (both solid-angle). Binary lobe-split takes the full env term (w = 1)
+                // and the background-miss partner is suppressed (envImportanceSampling gates that path too).
+                float envNeeMisWeight = 1.0;
+                if (balanceMisEnabled) {
+                    float pBsdfEnv = pDiffuseSelect * pdfEnv;
+                    float denom = pdfEnv + pBsdfEnv;
+                    envNeeMisWeight = denom > 1e-8 ? (pdfEnv / denom) : 1.0;
+                }
+                radiance += throughput * envNeeMisWeight * diffuseBRDF * cosEnv * envRadiance / pdfEnv;
             }
         }
 
@@ -1839,10 +1917,11 @@ static float3 pt_trace_path(float3 origin,
         float surfaceBias = 0.001;
         prevBounceWasDiffuse = (lobeXi < pDiffuse); // lobe-split MIS bookkeeping for the next vertex's emission
 
-        // Balance-heuristic MIS bookkeeping: only the diffuse lobe is next-event-sampled, so only a
-        // diffuse continuation has a light-sampling partner. Reset the carried pdf; the diffuse branch
-        // sets it to the solid-angle pdf (lobe-selection prob * cosine-lobe pdf) of the chosen direction.
+        // Balance-heuristic MIS bookkeeping: only the diffuse lobe is next-event-sampled (emitters + env),
+        // so only a diffuse continuation has a light-sampling partner. Reset the carried pdfs; the diffuse
+        // branch sets them to the chosen direction's solid-angle pdf.
         prevDiffuseBsdfPdf = 0.0;
+        prevDiffuseCosinePdf = 0.0;
 
         if (lobeXi < pDiffuse) {
             // Cosine-weighted diffuse: BRDF*cos/pdf cancels to the albedo. Energy split — light reflected
@@ -1850,10 +1929,12 @@ static float3 pt_trace_path(float3 origin,
             nextDir = preview_cosine_weighted_hemisphere_direction(normal, sampleIndex, vertexSeed);
             nextOrigin = hit.position + normal * surfaceBias;
             throughput *= diffuseAlbedo * (float3(1.0) - fresnel) * baseAtten / max(pDiffuse, 1e-4);
-            // p_bsdf(nextDir) = pDiffuse * cos(theta_next) / pi, in the solid-angle measure — the partner
-            // pdf the next vertex's emissive hit uses for the balance weight.
+            // p_bsdf(nextDir) = pDiffuse * cos(theta_next) / pi; p_env(nextDir) = cos(theta_next) / pi (the
+            // env NEE cosine-samples the same distribution). Both in the solid-angle measure — the partner
+            // pdfs the next vertex's emissive hit / background miss use for their balance weights.
             float cosNext = max(dot(normal, nextDir), 0.0);
-            prevDiffuseBsdfPdf = pDiffuse * cosNext * (1.0 / 3.14159265);
+            prevDiffuseCosinePdf = cosNext * (1.0 / 3.14159265);
+            prevDiffuseBsdfPdf = pDiffuse * prevDiffuseCosinePdf;
         } else if (lobeXi < pDiffuse + pSpecular) {
             // GGX microfacet reflection via VNDF importance sampling: sample a visible half-vector,
             // reflect the ray about it; the BRDF*cos/pdf weight reduces to F * G2(V,L) / G1(V).

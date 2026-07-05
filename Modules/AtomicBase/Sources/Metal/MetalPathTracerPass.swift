@@ -102,6 +102,10 @@ final class MetalPathTracerPass {
     /// Broadcast into every emitter's `v2.w`, but also needed as a uniform so a BSDF continuation that hits
     /// an emitter can reconstruct its NEE selection pdf for the balance-MIS weight without the buffer index.
     private var totalEmissivePower: Float = 0
+    /// Content hash of the emissive-relevant scene state (which items emit, their transforms, mesh
+    /// versions, and emission). The emissive light list + alias table are rebuilt only when this changes,
+    /// so a static many-emitter scene (`lights512` shape) does not pay the O(n) build every frame.
+    private var emissiveLightsRevision: UInt64?
     private var textureReferences: [TextureReference] = []
     private let materialTextureAtlas: MetalPathTracerTextureAtlas
     private var materialTextureAtlasContentRevision: UInt64 = 0
@@ -209,6 +213,7 @@ final class MetalPathTracerPass {
         emissiveLightsBuffer = nil
         emissiveLightsCount = 0
         totalEmissivePower = 0
+        emissiveLightsRevision = nil
         textureReferences = []
         materialTextureAtlas.reset()
         materialTextureAtlasContentRevision = 0
@@ -830,11 +835,17 @@ final class MetalPathTracerPass {
         lightsBuffer = makeBuffer(from: gpuLights)
     }
 
-    /// Rebuilds the emissive triangle light list for next-event estimation. Rebuilt each frame so live
-    /// emission/geometry edits take effect immediately (caching by geometry+material revision is a
-    /// later refinement). Keeps a 1-element dummy buffer bound when there are no emitters so buffer(8)
-    /// is never unbound; the shader skips NEE when the count is zero.
+    /// Rebuilds the emissive triangle light list + Walker alias table for next-event estimation, but only
+    /// when the emissive-relevant scene state changed (a content hash over which items emit, their
+    /// transforms, mesh versions, and emission). A static many-emitter scene therefore does NOT rebuild
+    /// the O(n) list + table every frame; live emission/geometry edits still take effect immediately (the
+    /// hash changes). Keeps a 1-element dummy buffer bound when there are no emitters so buffer(8) is never
+    /// unbound; the shader skips NEE when the count is zero.
     private func updateEmissiveLights(_ snapshot: SceneRenderSnapshot) {
+        let revision = Self.emissiveContentHash(from: snapshot)
+        if emissiveLightsRevision == revision, emissiveLightsBuffer != nil {
+            return
+        }
         let lights = Self.packEmissiveLights(from: snapshot)
         emissiveLightsCount = lights.count
         // `v2.w` is the total emissive power broadcast to every emitter (see assignEmissiveImportanceSampling).
@@ -843,6 +854,25 @@ final class MetalPathTracerPass {
             ? [GPUPathTracerEmissiveLight(v0: .zero, v1: .zero, v2: .zero, emissionAndArea: .zero)]
             : lights
         emissiveLightsBuffer = makeBuffer(from: payload)
+        emissiveLightsRevision = revision
+    }
+
+    /// Hashes the emissive-relevant fields of the snapshot: for each item that carries emission, its object
+    /// identity, mesh content version, world transform, and emission colour*strength. Two frames with the
+    /// same hash produce the same emissive light list + alias table, so the rebuild can be skipped.
+    static func emissiveContentHash(from snapshot: SceneRenderSnapshot) -> UInt64 {
+        var hasher = Hasher()
+        for item in snapshot.items {
+            let emission = emissionColorAndStrength(for: item.material)
+            let radiance = SIMD3<Float>(emission.x, emission.y, emission.z) * emission.w
+            guard max(radiance.x, max(radiance.y, radiance.z)) > 1e-4 else { continue }
+            hasher.combine(item.objectID)
+            hasher.combine(item.meshID)
+            hasher.combine(item.meshContentVersion)
+            for value in item.worldMatrix.m { hasher.combine(value) }
+            hasher.combine(emission)
+        }
+        return UInt64(bitPattern: Int64(hasher.finalize()))
     }
 
     private func makeMaterialSamplerState() -> MTLSamplerState? {
@@ -933,8 +963,8 @@ final class MetalPathTracerPass {
             samplingParams: SIMD4<Float>(
                 qualitySettings.misMode == .balance ? 1 : 0,
                 totalEmissivePower,
-                0,
-                0
+                qualitySettings.environmentImportanceSampling ? 1 : 0,
+                qualitySettings.debugUniformEmitterSelection ? 1 : 0
             )
         )
     }
@@ -1038,14 +1068,17 @@ final class MetalPathTracerPass {
         return lights
     }
 
-    /// A2-lite emissive importance sampling: weight emitter selection by power (luminance(radiance) *
-    /// area) instead of uniformly, so a few bright/large emitters are not drowned out by many dim ones.
-    /// The spare `.w` slots carry the sampling data (no extra buffer):
-    ///   v0.w = CDF upper bound (prefix sum of normalized power; last clamped to 1) — the selection scan,
-    ///   v1.w = this emitter's selection pdf (power / totalPower) — the NEE pdf factor,
-    ///   v2.w = total emissive power — lets the BSDF-hit MIS weight recompute any emitter's pdf.
-    /// A Walker alias table would make GPU selection O(1) for many-emitter scenes; the CDF scan is
-    /// equivalent in variance and fine for the low-emitter showcase target (alias is a perf follow-up).
+    /// Emissive importance sampling: weight emitter selection by power (luminance(radiance) * area)
+    /// instead of uniformly, so a few bright/large emitters are not drowned out by many dim ones. The
+    /// spare `.w` slots + the appended `aliasData` carry the sampling data (no extra buffer):
+    ///   v0.w        = CDF upper bound (prefix sum of normalized power; last clamped to 1) — kept as a
+    ///                 documented fallback selection scan,
+    ///   v1.w        = this emitter's selection pdf (power / totalPower) — the NEE / MIS pdf factor,
+    ///   v2.w        = total emissive power — lets the BSDF-hit MIS weight recompute any emitter's pdf,
+    ///   aliasData.x = alias emitter index, aliasData.y = accept threshold q — the Walker alias table the
+    ///                 GPU uses for O(1) selection on many-emitter scenes (the CDF scan is O(n) per pick).
+    /// The alias table is variance-equivalent to the CDF scan; it only removes the linear scan cost so the
+    /// many-emitter (`lights512`-shape) case scales. Built once per emissive-list rebuild.
     static func assignEmissiveImportanceSampling(to lights: inout [GPUPathTracerEmissiveLight]) {
         let powers = lights.map {
             relativeLuminance($0.emissionAndArea.x, $0.emissionAndArea.y, $0.emissionAndArea.z)
@@ -1060,6 +1093,42 @@ final class MetalPathTracerPass {
             lights[index].v0.w = index == lights.count - 1 ? 1 : cumulative
             lights[index].v1.w = selectionPdf
             lights[index].v2.w = totalPower
+        }
+        assignEmissiveAliasTable(to: &lights, selectionPdfs: lights.map { $0.v1.w })
+    }
+
+    /// Builds a Walker alias table over the emitters from their selection pdfs (which sum to 1). O(n)
+    /// build, O(1) GPU sampling. `aliasData.x` is the alias index, `aliasData.y` the accept threshold q_i:
+    /// on the GPU, draw a bucket `i` uniformly and a second uniform `v`; keep `i` if `v < q_i`, else jump
+    /// to the alias. This reproduces the exact per-emitter selection pdf (`v1.w`), so it is a drop-in,
+    /// variance-identical replacement for the CDF scan — it only removes the linear per-pick cost.
+    static func assignEmissiveAliasTable(
+        to lights: inout [GPUPathTracerEmissiveLight],
+        selectionPdfs: [Float]
+    ) {
+        let n = lights.count
+        guard n > 0 else { return }
+        // Scaled probabilities (mean 1). Vose's algorithm: partition into "small" (< 1) and "large" (>= 1).
+        var scaled = selectionPdfs.map { $0 * Float(n) }
+        var alias = [Int](repeating: 0, count: n)
+        var prob = [Float](repeating: 1, count: n)
+        var small: [Int] = []
+        var large: [Int] = []
+        for i in 0..<n {
+            if scaled[i] < 1 { small.append(i) } else { large.append(i) }
+        }
+        while let s = small.popLast(), let l = large.popLast() {
+            prob[s] = scaled[s]
+            alias[s] = l
+            scaled[l] = (scaled[l] + scaled[s]) - 1
+            if scaled[l] < 1 { small.append(l) } else { large.append(l) }
+        }
+        // Remaining buckets (floating-point residue) accept themselves with probability 1.
+        for l in large { prob[l] = 1; alias[l] = l }
+        for s in small { prob[s] = 1; alias[s] = s }
+        for i in 0..<n {
+            lights[i].aliasData.x = Float(alias[i])
+            lights[i].aliasData.y = min(max(prob[i], 0), 1)
         }
     }
 

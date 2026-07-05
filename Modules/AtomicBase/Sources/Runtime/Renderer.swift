@@ -837,6 +837,17 @@ public struct RendererPathTracerSettings: Equatable, Sendable {
     /// MIS weighting for the single-sample NEE / BSDF-hit emitter pair (see ``RendererMISMode``). Default
     /// `.balance` — lower glossy-emissive variance. Only affects `lightSampling == .nee`.
     public var misMode: RendererMISMode
+    /// Explicitly next-event-sample the environment (background) for diffuse surfaces, MIS-combined with the
+    /// background-miss BSDF partner — converges diffuse-under-sky lighting faster than relying on
+    /// continuation rays to randomly hit the background. The environment is the analytic zenith/horizon/
+    /// ground gradient (the PT has no HDR environment texture bound), which cosine sampling importance-
+    /// samples well; a luminance alias table over an HDR environment map is a follow-up once such a map is
+    /// bound to the path tracer. Default `true`. Unbiased; deterministic under a fixed seed.
+    public var environmentImportanceSampling: Bool
+    /// Diagnostic (not public API surface — no init parameter): force uniform emitter selection instead of
+    /// the power-weighted alias table. Used only by the convergence probe to A/B the importance-sampling
+    /// win against a uniform baseline; leave `false` in production.
+    var debugUniformEmitterSelection: Bool = false
 
     /// Upper bound for `temporalSamplesPerFrame`.
     public static let maximumTemporalSamplesPerFrame = 16
@@ -855,7 +866,8 @@ public struct RendererPathTracerSettings: Equatable, Sendable {
         lightSampling: RendererLightSampling = .nee,
         restirCandidateCount: Int = 8,
         restirTemporalReuse: Bool = true,
-        misMode: RendererMISMode = .balance
+        misMode: RendererMISMode = .balance,
+        environmentImportanceSampling: Bool = true
     ) {
         self.maxBounces = min(max(maxBounces, 1), RendererPathTracerSettings.maximumBounces)
         self.denoiseStrength = min(max(denoiseStrength, 0), 1)
@@ -877,11 +889,12 @@ public struct RendererPathTracerSettings: Equatable, Sendable {
         )
         self.restirTemporalReuse = restirTemporalReuse
         self.misMode = misMode
+        self.environmentImportanceSampling = environmentImportanceSampling
     }
 
     /// Returns a sanitized copy of these settings.
     public func sanitized() -> RendererPathTracerSettings {
-        RendererPathTracerSettings(
+        var sanitizedCopy = RendererPathTracerSettings(
             maxBounces: maxBounces,
             denoiseStrength: denoiseStrength,
             materialTextureBindingLimit: materialTextureBindingLimit,
@@ -892,8 +905,11 @@ public struct RendererPathTracerSettings: Equatable, Sendable {
             lightSampling: lightSampling,
             restirCandidateCount: restirCandidateCount,
             restirTemporalReuse: restirTemporalReuse,
-            misMode: misMode
+            misMode: misMode,
+            environmentImportanceSampling: environmentImportanceSampling
         )
+        sanitizedCopy.debugUniformEmitterSelection = debugUniformEmitterSelection
+        return sanitizedCopy
     }
 
     // MARK: - Presets

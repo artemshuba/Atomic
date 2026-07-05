@@ -400,6 +400,27 @@ struct GPUPathTracerEmissiveLight {
     var v2: SIMD4<Float>
     /// rgb = emitted radiance (emission colour * strength), w = triangle area.
     var emissionAndArea: SIMD4<Float>
+    /// Walker alias table for O(1) power-proportional emitter selection on many-emitter scenes (appended,
+    /// GPU-struct append-only). x = alias emitter index (as float), y = accept threshold q in [0,1]:
+    /// draw a bucket `i = floor(u * n)` and a second uniform `v`; keep emitter `i` if `v < q_i`, else its
+    /// alias `x`. The per-emitter selection pdf stays `v1.w` (used for the NEE / MIS pdf math). zw reserved.
+    /// A one-element identity table is written when the alias build is skipped (empty / zero-power lists),
+    /// so the GPU can always take the alias path. The CDF in `v0.w` is retained as a documented fallback.
+    var aliasData: SIMD4<Float>
+
+    init(
+        v0: SIMD4<Float>,
+        v1: SIMD4<Float>,
+        v2: SIMD4<Float>,
+        emissionAndArea: SIMD4<Float>,
+        aliasData: SIMD4<Float> = .zero
+    ) {
+        self.v0 = v0
+        self.v1 = v1
+        self.v2 = v2
+        self.emissionAndArea = emissionAndArea
+        self.aliasData = aliasData
+    }
 }
 
 /// Per-pixel ReSTIR DI reservoir (temporal reuse). Stores the *selected light sample* (so its target pdf
