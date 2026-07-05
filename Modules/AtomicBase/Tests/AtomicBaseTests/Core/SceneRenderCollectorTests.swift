@@ -402,26 +402,32 @@ final class SceneRenderCollectorTests: XCTestCase {
     }
 
     func testMetalForwardRenderPassDoesNotAllocateLayerFilterArrays() throws {
-        let sourceURL = URL(fileURLWithPath: #filePath)
-            .deletingLastPathComponent()
-            .appendingPathComponent("../../../Sources/Metal/MetalForwardRenderPass.swift")
-            .standardizedFileURL
-        let source = try String(contentsOf: sourceURL, encoding: .utf8)
+        // The forward pass split moved draw submission into
+        // MetalForwardDrawEncoder; guard both the facade and the encoder against per-frame filters.
+        for fileName in ["MetalForwardRenderPass.swift", "MetalForwardDrawEncoder.swift"] {
+            let sourceURL = URL(fileURLWithPath: #filePath)
+                .deletingLastPathComponent()
+                .appendingPathComponent("../../../Sources/Metal/\(fileName)")
+                .standardizedFileURL
+            let source = try String(contentsOf: sourceURL, encoding: .utf8)
 
-        XCTAssertFalse(
-            source.contains("renderItems.filter"),
-            "Per-frame layer array filters reintroduced in MetalForwardRenderPass"
-        )
-        XCTAssertFalse(
-            source.contains("mainItems.filter"),
-            "Per-frame main-item filters reintroduced in MetalForwardRenderPass"
-        )
+            XCTAssertFalse(
+                source.contains("renderItems.filter"),
+                "Per-frame layer array filters reintroduced in \(fileName)"
+            )
+            XCTAssertFalse(
+                source.contains("mainItems.filter"),
+                "Per-frame main-item filters reintroduced in \(fileName)"
+            )
+        }
     }
 
     func testMetalForwardRenderPassUsesReusableTransparentBuckets() throws {
+        // The reusable split buckets moved to MetalForwardDrawEncoder with the forward-pass split;
+        // the assertion intent is unchanged.
         let sourceURL = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent()
-            .appendingPathComponent("../../../Sources/Metal/MetalForwardRenderPass.swift")
+            .appendingPathComponent("../../../Sources/Metal/MetalForwardDrawEncoder.swift")
             .standardizedFileURL
         let source = try String(contentsOf: sourceURL, encoding: .utf8)
 
