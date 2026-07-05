@@ -35,6 +35,151 @@ final class MeshContentVersionTests: XCTestCase {
 
         XCTAssertEqual(mesh.id, id)
     }
+
+    // MARK: - Batch mutation API (M9)
+
+    func testMutateVerticesBumpsContentVersionExactlyOnce() {
+        var mesh = Primitives.cube(size: 1)
+        let initialVersion = mesh.contentVersion
+
+        mesh.mutateVertices { vertices in
+            for index in vertices.indices {
+                vertices[index].position = vertices[index].position * 2
+            }
+        }
+
+        // One bump for the whole batch, not one per touched element — the O(n²) footgun the batch
+        // API exists to avoid. `cube` has 24 vertices; a per-element path would bump by 24.
+        XCTAssertEqual(mesh.contentVersion, initialVersion &+ 1)
+    }
+
+    func testMutateVerticesMatchesWholeArrayAssignmentBoundsAndVersion() {
+        var batchMesh = Primitives.cube(size: 1)
+        var assignMesh = Primitives.cube(size: 1)
+        XCTAssertEqual(batchMesh.contentVersion, assignMesh.contentVersion)
+
+        // Batch: scale every vertex by 2 in place.
+        batchMesh.mutateVertices { vertices in
+            for index in vertices.indices {
+                vertices[index].position = vertices[index].position * 2
+            }
+        }
+        // Whole-array assignment producing the identical geometry.
+        assignMesh.vertices = assignMesh.vertices.map { vertex in
+            var scaled = vertex
+            scaled.position = scaled.position * 2
+            return scaled
+        }
+
+        XCTAssertEqual(batchMesh.contentVersion, assignMesh.contentVersion)
+        XCTAssertEqual(batchMesh.bounds?.min, assignMesh.bounds?.min)
+        XCTAssertEqual(batchMesh.bounds?.max, assignMesh.bounds?.max)
+        // Bounds must reflect the new geometry (half-extent 1.0 after scaling cube(size: 1)).
+        XCTAssertEqual(batchMesh.bounds?.max.x, 1.0)
+        XCTAssertEqual(batchMesh.bounds?.min.x, -1.0)
+    }
+
+    func testMutateVerticesRecomputesBoundsAfterAppend() {
+        var mesh = Primitives.cube(size: 1)
+        let initialVersion = mesh.contentVersion
+        var farVertex = mesh.vertices[0]
+        farVertex.position = Vector3(10, 0, 0)
+
+        mesh.mutateVertices { $0.append(farVertex) }
+
+        XCTAssertEqual(mesh.contentVersion, initialVersion &+ 1)
+        XCTAssertEqual(mesh.bounds?.max.x, 10.0)
+    }
+
+    func testMutateVerticesForwardsReturnValue() {
+        var mesh = Primitives.cube(size: 1)
+        let count = mesh.mutateVertices { vertices -> Int in
+            vertices.removeLast()
+            return vertices.count
+        }
+        XCTAssertEqual(count, mesh.vertices.count)
+    }
+
+    func testMutateVerticesRefreshesEvenWhenClosureThrows() {
+        struct EditError: Error {}
+        var mesh = Primitives.cube(size: 1)
+        let initialVersion = mesh.contentVersion
+
+        XCTAssertThrowsError(
+            try mesh.mutateVertices { vertices in
+                vertices.removeAll()
+                throw EditError()
+            }
+        )
+
+        // Partial edits made before the throw are kept and bookkeeping still runs once.
+        XCTAssertTrue(mesh.vertices.isEmpty)
+        XCTAssertNil(mesh.bounds)
+        XCTAssertEqual(mesh.contentVersion, initialVersion &+ 1)
+    }
+
+    func testMutateIndicesBumpsContentVersionExactlyOnce() {
+        var mesh = Primitives.cube(size: 1)
+        let initialVersion = mesh.contentVersion
+
+        mesh.mutateIndices { indices in
+            indices.reverse()
+        }
+
+        XCTAssertEqual(mesh.contentVersion, initialVersion &+ 1)
+    }
+
+    func testMutateIndicesMatchesWholeArrayAssignmentVersion() {
+        var batchMesh = Primitives.cube(size: 1)
+        var assignMesh = Primitives.cube(size: 1)
+
+        batchMesh.mutateIndices { $0.reverse() }
+        assignMesh.indices = Array(assignMesh.indices.reversed())
+
+        XCTAssertEqual(batchMesh.contentVersion, assignMesh.contentVersion)
+        XCTAssertEqual(batchMesh.indices, assignMesh.indices)
+    }
+}
+
+@MainActor
+final class MeshBatchMutationUploadTests: XCTestCase {
+    /// A per-element edit loop through the `vertices` setter re-uploads once per element, while the
+    /// batch API re-uploads exactly once — the behavioral proxy for the O(n²) footgun.
+    func testBatchMutationCausesSingleReuploadVersusPerElementLoop() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            throw XCTSkip("No Metal device available")
+        }
+
+        // Per-element path: each `vertices[i] = …` write bumps the content version and forces a
+        // fresh upload on the next `buffers(for:)`.
+        let perElementCache = MetalResourceCache(device: device)
+        var perElementStats = RendererStats()
+        var perElementMesh = Primitives.cube(size: 1)
+        _ = try XCTUnwrap(perElementCache.buffers(for: perElementMesh, stats: &perElementStats))
+        let uploadsAfterInitial = perElementStats.meshUploadCount
+        for index in perElementMesh.vertices.indices {
+            perElementMesh.vertices[index].position = perElementMesh.vertices[index].position * 2
+            _ = try XCTUnwrap(perElementCache.buffers(for: perElementMesh, stats: &perElementStats))
+        }
+        let perElementUploads = perElementStats.meshUploadCount - uploadsAfterInitial
+        XCTAssertEqual(perElementUploads, perElementMesh.vertices.count)
+
+        // Batch path: the same logical edit invalidates the cache once.
+        let batchCache = MetalResourceCache(device: device)
+        var batchStats = RendererStats()
+        var batchMesh = Primitives.cube(size: 1)
+        _ = try XCTUnwrap(batchCache.buffers(for: batchMesh, stats: &batchStats))
+        let batchUploadsAfterInitial = batchStats.meshUploadCount
+        batchMesh.mutateVertices { vertices in
+            for index in vertices.indices {
+                vertices[index].position = vertices[index].position * 2
+            }
+        }
+        _ = try XCTUnwrap(batchCache.buffers(for: batchMesh, stats: &batchStats))
+        let batchUploads = batchStats.meshUploadCount - batchUploadsAfterInitial
+        XCTAssertEqual(batchUploads, 1)
+        XCTAssertLessThan(batchUploads, perElementUploads)
+    }
 }
 
 @MainActor
