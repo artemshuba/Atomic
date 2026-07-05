@@ -22,32 +22,33 @@ final class CubemapBackgroundTests: XCTestCase {
         return url
     }
 
-    func testCubemapBackgroundLoadsAsEnvironment() throws {
+    func testCubemapBackgroundLoadsAsEnvironment() async throws {
         let renderer = try MetalRenderer()
         let scene = Scene(environment: SceneEnvironment(background: .cubemap(url: try cubeStrip((0, 0.8, 0.9)))))
         let camera = scene.addCamera(position: Vector3(0, 0, 3), lookAt: .zero, fov: 60)
-        _ = renderer.renderImage(scene: scene, camera: camera, size: CGSize(width: 8, height: 8), supersampleFactor: 1)
+        _ = await renderer.renderImage(scene: scene, camera: camera, size: CGSize(width: 8, height: 8), supersampleFactor: 1)
         XCTAssertEqual(renderer.environmentTexture?.textureType, .typeCube)
     }
 
-    func testSwitchingAwayFromCubemapClearsEnvironment() throws {
+    func testSwitchingAwayFromCubemapClearsEnvironment() async throws {
         let renderer = try MetalRenderer()
         let scene = Scene(environment: SceneEnvironment(background: .cubemap(url: try cubeStrip((0, 0.8, 0.9)))))
         let camera = scene.addCamera(position: Vector3(0, 0, 3), lookAt: .zero, fov: 60)
-        _ = renderer.renderImage(scene: scene, camera: camera, size: CGSize(width: 8, height: 8), supersampleFactor: 1)
+        _ = await renderer.renderImage(scene: scene, camera: camera, size: CGSize(width: 8, height: 8), supersampleFactor: 1)
         XCTAssertNotNil(renderer.environmentTexture)
 
         scene.environment.background = .color(Vector3(0, 0, 0))
-        _ = renderer.renderImage(scene: scene, camera: camera, size: CGSize(width: 8, height: 8), supersampleFactor: 1)
+        _ = await renderer.renderImage(scene: scene, camera: camera, size: CGSize(width: 8, height: 8), supersampleFactor: 1)
         XCTAssertNil(renderer.environmentTexture, "switching away from a renderer-loaded cubemap clears it")
     }
 
-    func testCubemapBackgroundRendersAsSky() throws {
+    func testCubemapBackgroundRendersAsSky() async throws {
         let renderer = try MetalRenderer()
         // Solid-cyan cube: every view direction samples cyan → the background fills with cyan.
         let scene = Scene(environment: SceneEnvironment(background: .cubemap(url: try cubeStrip((0.0, 0.85, 0.95)))))
         let camera = scene.addCamera(position: Vector3(0, 0, 3), lookAt: .zero, fov: 60)
-        let image = try XCTUnwrap(renderer.renderImage(scene: scene, camera: camera, size: CGSize(width: 48, height: 48), supersampleFactor: 1))
+        let __pt1 = await renderer.renderImage(scene: scene, camera: camera, size: CGSize(width: 48, height: 48), supersampleFactor: 1)
+        let image = try XCTUnwrap(__pt1)
         // A corner pixel is uncovered background → the cube's cyan.
         let idx = ((2 * image.width) + 2) * 4
         let r = Int(image.rgba8Pixels[idx]), g = Int(image.rgba8Pixels[idx + 1]), b = Int(image.rgba8Pixels[idx + 2])

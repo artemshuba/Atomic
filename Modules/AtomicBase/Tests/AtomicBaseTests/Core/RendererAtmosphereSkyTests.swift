@@ -38,17 +38,19 @@ final class RendererAtmosphereSkyTests: XCTestCase {
             intensity: 1)
     }
 
-    func testEnablingAtmosphereAddsBlueLimbGlow() throws {
+    func testEnablingAtmosphereAddsBlueLimbGlow() async throws {
         let renderer = try MetalRenderer()
         let setup = spaceScene()
         let size = CGSize(width: 64, height: 64)
 
         renderer.atmosphere = RendererAtmosphereSettings(isEnabled: false, profile: testProfile())
-        let off = try XCTUnwrap(renderer.renderImage(scene: setup.scene, camera: setup.camera,
-                                                     size: size, supersampleFactor: 1))
+        let __pt66 = await renderer.renderImage(scene: setup.scene, camera: setup.camera,
+                                                     size: size, supersampleFactor: 1)
+        let off = try XCTUnwrap(__pt66)
         renderer.atmosphere = RendererAtmosphereSettings(isEnabled: true, profile: testProfile())
-        let on = try XCTUnwrap(renderer.renderImage(scene: setup.scene, camera: setup.camera,
-                                                    size: size, supersampleFactor: 1))
+        let __pt67 = await renderer.renderImage(scene: setup.scene, camera: setup.camera,
+                                                    size: size, supersampleFactor: 1)
+        let on = try XCTUnwrap(__pt67)
 
         XCTAssertEqual(off.width, on.width)
         XCTAssertNotEqual(off.rgba8Pixels, on.rgba8Pixels, "enabling the atmosphere must change the image")
@@ -79,19 +81,21 @@ final class RendererAtmosphereSkyTests: XCTestCase {
                                     "the strongest atmosphere contribution is blue-dominant vs green")
     }
 
-    func testDisabledAtmosphereLeavesSkyUnchanged() throws {
+    func testDisabledAtmosphereLeavesSkyUnchanged() async throws {
         // With atmosphere off, the LUT path is skipped and the sky is byte-identical to a renderer
         // that never had atmosphere configured.
         let setup = spaceScene()
         let size = CGSize(width: 32, height: 32)
 
         let plain = try MetalRenderer()
-        let plainImage = try XCTUnwrap(plain.renderImage(scene: setup.scene, camera: setup.camera,
-                                                         size: size, supersampleFactor: 1))
+        let __pt68 = await plain.renderImage(scene: setup.scene, camera: setup.camera,
+                                                         size: size, supersampleFactor: 1)
+        let plainImage = try XCTUnwrap(__pt68)
         let configured = try MetalRenderer()
         configured.atmosphere = RendererAtmosphereSettings(isEnabled: false, profile: testProfile())
-        let configuredImage = try XCTUnwrap(configured.renderImage(scene: setup.scene, camera: setup.camera,
-                                                                  size: size, supersampleFactor: 1))
+        let __pt69 = await configured.renderImage(scene: setup.scene, camera: setup.camera,
+                                                                  size: size, supersampleFactor: 1)
+        let configuredImage = try XCTUnwrap(__pt69)
         XCTAssertEqual(plainImage.rgba8Pixels, configuredImage.rgba8Pixels,
                        "a disabled atmosphere must not change the rendered sky")
     }

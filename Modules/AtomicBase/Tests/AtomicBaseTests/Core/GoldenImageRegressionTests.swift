@@ -22,33 +22,36 @@ import XCTest
 final class GoldenImageRegressionTests: XCTestCase {
     // MARK: - Cases
 
-    func testGoldenKitchenSinkForward() throws {
+    func testGoldenKitchenSinkForward() async throws {
         let renderer = try makeRenderer()
         let (scene, camera) = makeKitchenSinkScene()
-        let image = try XCTUnwrap(renderer.renderImage(
-            scene: scene, camera: camera, size: CGSize(width: 320, height: 240), supersampleFactor: 1))
+        let __pt7 = await renderer.renderImage(
+            scene: scene, camera: camera, size: CGSize(width: 320, height: 240), supersampleFactor: 1)
+        let image = try XCTUnwrap(__pt7)
         try assertMatchesGolden(image, named: "kitchen_sink_forward")
     }
 
-    func testGoldenKitchenSinkPostProcessed() throws {
+    func testGoldenKitchenSinkPostProcessed() async throws {
         let renderer = try makeRenderer()
         renderer.bloom.isEnabled = true
         let (scene, camera) = makeKitchenSinkScene()
-        let image = try XCTUnwrap(renderer.renderImage(
+        let __pt8 = await renderer.renderImage(
             scene: scene, camera: camera, size: CGSize(width: 320, height: 240),
-            options: RenderImageOptions(supersampleFactor: 1, includesPostProcessing: true)))
+            options: RenderImageOptions(supersampleFactor: 1, includesPostProcessing: true))
+        let image = try XCTUnwrap(__pt8)
         try assertMatchesGolden(image, named: "kitchen_sink_post")
     }
 
-    func testGoldenTransparencyAndEmission() throws {
+    func testGoldenTransparencyAndEmission() async throws {
         let renderer = try makeRenderer()
         let (scene, camera) = makeTransparencyEmissionScene()
-        let image = try XCTUnwrap(renderer.renderImage(
-            scene: scene, camera: camera, size: CGSize(width: 320, height: 240), supersampleFactor: 1))
+        let __pt9 = await renderer.renderImage(
+            scene: scene, camera: camera, size: CGSize(width: 320, height: 240), supersampleFactor: 1)
+        let image = try XCTUnwrap(__pt9)
         try assertMatchesGolden(image, named: "transparency_emission_forward")
     }
 
-    func testGoldenProceduralSkyBackground() throws {
+    func testGoldenProceduralSkyBackground() async throws {
         let renderer = try makeRenderer()
         let scene = Scene(environment: SceneEnvironment(
             background: .proceduralSky(ProceduralSky()),
@@ -62,8 +65,9 @@ final class GoldenImageRegressionTests: XCTestCase {
             material: BasicMaterial(color: Vector3(0.7, 0.7, 0.72)),
             position: Vector3(0, 0.2, 0)
         )
-        let image = try XCTUnwrap(renderer.renderImage(
-            scene: scene, camera: camera, size: CGSize(width: 320, height: 240), supersampleFactor: 1))
+        let __pt10 = await renderer.renderImage(
+            scene: scene, camera: camera, size: CGSize(width: 320, height: 240), supersampleFactor: 1)
+        let image = try XCTUnwrap(__pt10)
         try assertMatchesGolden(image, named: "procedural_sky_forward")
     }
 
@@ -75,19 +79,21 @@ final class GoldenImageRegressionTests: XCTestCase {
     // backend (`.compute`, available on every Metal device; `.hardware` intersects with
     // different arithmetic and would need its own references).
 
-    func testGoldenPathTracerKitchenSink() throws {
+    func testGoldenPathTracerKitchenSink() async throws {
         let renderer = try makePathTracerRenderer()
         let (scene, camera) = makeKitchenSinkScene()
-        let image = try XCTUnwrap(renderer.renderImage(
-            scene: scene, camera: camera, size: CGSize(width: 192, height: 144), supersampleFactor: 1))
+        let __pt11 = await renderer.renderImage(
+            scene: scene, camera: camera, size: CGSize(width: 192, height: 144), supersampleFactor: 1)
+        let image = try XCTUnwrap(__pt11)
         try assertMatchesGolden(image, named: "pt_kitchen_sink_compute")
     }
 
-    func testGoldenPathTracerTransparencyAndEmission() throws {
+    func testGoldenPathTracerTransparencyAndEmission() async throws {
         let renderer = try makePathTracerRenderer()
         let (scene, camera) = makeTransparencyEmissionScene()
-        let image = try XCTUnwrap(renderer.renderImage(
-            scene: scene, camera: camera, size: CGSize(width: 192, height: 144), supersampleFactor: 1))
+        let __pt12 = await renderer.renderImage(
+            scene: scene, camera: camera, size: CGSize(width: 192, height: 144), supersampleFactor: 1)
+        let image = try XCTUnwrap(__pt12)
         try assertMatchesGolden(image, named: "pt_transparency_emission_compute")
     }
 
@@ -95,30 +101,32 @@ final class GoldenImageRegressionTests: XCTestCase {
 
     /// The section-cut fixture rendered with no clip must be byte-identical to today's raster output —
     /// the `clipPlane == nil` default parity guard, using the same golden infra as the other cases.
-    func testGoldenClipPlaneFixtureNoCut() throws {
+    func testGoldenClipPlaneFixtureNoCut() async throws {
         let renderer = try makeRenderer()
         let (scene, camera) = makeClipPlaneFixtureScene()
         XCTAssertNil(scene.clipPlane)
-        let image = try XCTUnwrap(renderer.renderImage(
-            scene: scene, camera: camera, size: CGSize(width: 320, height: 240), supersampleFactor: 1))
+        let __pt13 = await renderer.renderImage(
+            scene: scene, camera: camera, size: CGSize(width: 320, height: 240), supersampleFactor: 1)
+        let image = try XCTUnwrap(__pt13)
         try assertMatchesGolden(image, named: "clip_plane_fixture_no_cut")
     }
 
     /// The fixture cut by a horizontal plane: the closed box shows a filled cap face, the open-topped
     /// box shows its interior (walls capped, floor visible), and the opted-out ground stays whole.
-    func testGoldenClipPlaneFixtureCut() throws {
+    func testGoldenClipPlaneFixtureCut() async throws {
         let renderer = try makeRenderer()
         let (scene, camera) = makeClipPlaneFixtureScene()
         scene.clipPlane = ClipPlane(point: Vector3(0, 0.1, 0), normal: Vector3(0, -1, 0))
         scene.clipCapMaterial = ClipCapMaterial(color: Vector3(0.85, 0.4, 0.35))
-        let image = try XCTUnwrap(renderer.renderImage(
-            scene: scene, camera: camera, size: CGSize(width: 320, height: 240), supersampleFactor: 1))
+        let __pt14 = await renderer.renderImage(
+            scene: scene, camera: camera, size: CGSize(width: 320, height: 240), supersampleFactor: 1)
+        let image = try XCTUnwrap(__pt14)
         try assertMatchesGolden(image, named: "clip_plane_fixture_cut")
     }
 
     /// A cut scene whose only mesh opts out renders identically to the same scene with no clip plane:
     /// the opt-out truly bypasses the cut (asserted pixel-for-pixel, not via a golden file).
-    func testClipPlaneOptOutRendersWholeMesh() throws {
+    func testClipPlaneOptOutRendersWholeMesh() async throws {
         let renderer = try makeRenderer()
 
         func makeScene() -> (Scene, Node) {
@@ -134,29 +142,33 @@ final class GoldenImageRegressionTests: XCTestCase {
         }
 
         let (whole, wholeCamera) = makeScene()
-        let wholeImage = try XCTUnwrap(renderer.renderImage(
-            scene: whole, camera: wholeCamera, size: CGSize(width: 200, height: 160), supersampleFactor: 1))
+        let __pt15 = await renderer.renderImage(
+            scene: whole, camera: wholeCamera, size: CGSize(width: 200, height: 160), supersampleFactor: 1)
+        let wholeImage = try XCTUnwrap(__pt15)
 
         let (cut, cutCamera) = makeScene()
         cut.clipPlane = ClipPlane(point: Vector3(0, 0.3, 0), normal: Vector3(0, -1, 0))
-        let cutImage = try XCTUnwrap(renderer.renderImage(
-            scene: cut, camera: cutCamera, size: CGSize(width: 200, height: 160), supersampleFactor: 1))
+        let __pt16 = await renderer.renderImage(
+            scene: cut, camera: cutCamera, size: CGSize(width: 200, height: 160), supersampleFactor: 1)
+        let cutImage = try XCTUnwrap(__pt16)
 
         assertPixelIdentical(cutImage, wholeImage, context: "opt-out mesh under an active cut")
     }
 
     /// The cut visibly removes geometry: rendering the closed-box fixture with a cut must differ from
     /// rendering it whole (guards against the plane silently doing nothing).
-    func testClipPlaneChangesOutput() throws {
+    func testClipPlaneChangesOutput() async throws {
         let renderer = try makeRenderer()
         let (whole, wholeCamera) = makeClipPlaneFixtureScene()
-        let wholeImage = try XCTUnwrap(renderer.renderImage(
-            scene: whole, camera: wholeCamera, size: CGSize(width: 200, height: 160), supersampleFactor: 1))
+        let __pt17 = await renderer.renderImage(
+            scene: whole, camera: wholeCamera, size: CGSize(width: 200, height: 160), supersampleFactor: 1)
+        let wholeImage = try XCTUnwrap(__pt17)
 
         let (cut, cutCamera) = makeClipPlaneFixtureScene()
         cut.clipPlane = ClipPlane(point: Vector3(0, 0.1, 0), normal: Vector3(0, -1, 0))
-        let cutImage = try XCTUnwrap(renderer.renderImage(
-            scene: cut, camera: cutCamera, size: CGSize(width: 200, height: 160), supersampleFactor: 1))
+        let __pt18 = await renderer.renderImage(
+            scene: cut, camera: cutCamera, size: CGSize(width: 200, height: 160), supersampleFactor: 1)
+        let cutImage = try XCTUnwrap(__pt18)
 
         XCTAssertFalse(
             pixelsEqual(cutImage, wholeImage),
@@ -165,28 +177,31 @@ final class GoldenImageRegressionTests: XCTestCase {
 
     /// Shadows respect the cut: a tall shadow-casting box over an opted-out ground, sliced low. The
     /// removed upper portion must cast no shadow, so the ground shadow shrinks to the kept base.
-    func testGoldenClipPlaneShadowRespectsCut() throws {
+    func testGoldenClipPlaneShadowRespectsCut() async throws {
         let renderer = try makeRenderer()
         let (scene, camera) = makeClipPlaneShadowScene()
         scene.clipPlane = ClipPlane(point: Vector3(0, 0.0, 0), normal: Vector3(0, -1, 0))
-        let image = try XCTUnwrap(renderer.renderImage(
-            scene: scene, camera: camera, size: CGSize(width: 320, height: 240), supersampleFactor: 1))
+        let __pt19 = await renderer.renderImage(
+            scene: scene, camera: camera, size: CGSize(width: 320, height: 240), supersampleFactor: 1)
+        let image = try XCTUnwrap(__pt19)
         try assertMatchesGolden(image, named: "clip_plane_shadow_cut")
     }
 
     /// Cutting the caster must change its cast shadow (guards the shadow-pass clip path from silently
     /// casting the removed portion).
-    func testClipPlaneShadowChangesWhenCut() throws {
+    func testClipPlaneShadowChangesWhenCut() async throws {
         let renderer = try makeRenderer()
 
         let (whole, wholeCamera) = makeClipPlaneShadowScene()
-        let wholeImage = try XCTUnwrap(renderer.renderImage(
-            scene: whole, camera: wholeCamera, size: CGSize(width: 200, height: 160), supersampleFactor: 1))
+        let __pt20 = await renderer.renderImage(
+            scene: whole, camera: wholeCamera, size: CGSize(width: 200, height: 160), supersampleFactor: 1)
+        let wholeImage = try XCTUnwrap(__pt20)
 
         let (cut, cutCamera) = makeClipPlaneShadowScene()
         cut.clipPlane = ClipPlane(point: Vector3(0, 0.0, 0), normal: Vector3(0, -1, 0))
-        let cutImage = try XCTUnwrap(renderer.renderImage(
-            scene: cut, camera: cutCamera, size: CGSize(width: 200, height: 160), supersampleFactor: 1))
+        let __pt21 = await renderer.renderImage(
+            scene: cut, camera: cutCamera, size: CGSize(width: 200, height: 160), supersampleFactor: 1)
+        let cutImage = try XCTUnwrap(__pt21)
 
         XCTAssertFalse(
             pixelsEqual(cutImage, wholeImage),

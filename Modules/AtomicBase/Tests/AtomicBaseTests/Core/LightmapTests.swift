@@ -12,7 +12,7 @@ final class LightmapTests: XCTestCase {
 
     /// A lightmap multiplies the surface albedo: an unlit white surface with a solid red lightmap
     /// renders red. This is the baked-lit path (e.g. Quake BSP) using the secondary UV.
-    func testLightmapMultipliesAlbedoIntoOutput() throws {
+    func testLightmapMultipliesAlbedoIntoOutput() async throws {
         let renderer = try MetalRenderer()
         let scene = Scene(environment: SceneEnvironment(
             background: .color(Vector3(0, 0, 0), colorEncoding: .linear)))
@@ -22,9 +22,10 @@ final class LightmapTests: XCTestCase {
             mesh: Primitives.cube(size: 2),
             material: TextureMaterial(lightmapTexture: redLightmap(), lightingEnabled: false))
 
-        let image = try XCTUnwrap(renderer.renderImage(
+        let __pt24 = await renderer.renderImage(
             scene: scene, camera: cameraNode,
-            size: CGSize(width: 48, height: 48), supersampleFactor: 1))
+            size: CGSize(width: 48, height: 48), supersampleFactor: 1)
+        let image = try XCTUnwrap(__pt24)
 
         let index = (24 * 48 + 24) * 4
         let r = Int(image.rgba8Pixels[index])

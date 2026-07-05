@@ -48,7 +48,7 @@ final class ShaderMaterialWeightedOITTests: XCTestCase {
             "registering a missing OIT fragment must fail rather than silently drop OIT support")
     }
 
-    func testTransparentOITShaderMaterialRendersThroughCustomFragment() throws {
+    func testTransparentOITShaderMaterialRendersThroughCustomFragment() async throws {
         let renderer = try MetalRenderer()
         let library = try makeHostLibrary(renderer.device)
         try renderer.registerShaderMaterial(MetalShaderMaterialDefinition(
@@ -69,11 +69,12 @@ final class ShaderMaterialWeightedOITTests: XCTestCase {
                 fallbackSurface: SurfaceProperties(baseColor: Vector3(1, 0, 0), transmission: 0.5),
                 rasterBlendMode: .alphaBlend))
 
-        let image = try XCTUnwrap(renderer.renderImage(
+        let __pt78 = await renderer.renderImage(
             scene: scene,
             camera: cameraNode,
             size: CGSize(width: 64, height: 64),
-            supersampleFactor: 1))
+            supersampleFactor: 1)
+        let image = try XCTUnwrap(__pt78)
 
         // The transparent custom fragment must contribute its green over the black background — whether the
         // frame resolves through weighted OIT (custom OIT fragment) or the simple transparent pass.

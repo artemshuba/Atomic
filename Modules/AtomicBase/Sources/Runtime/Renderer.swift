@@ -2137,16 +2137,18 @@ public protocol Renderer: AnyObject {
     /// chrome (grid/overlays/selection). Returns `nil` if the backend cannot
     /// produce the image. Does not require an attached view.
     ///
-    /// - Performance: This is a synchronous, supersampled still render — potentially expensive for
-    ///   large sizes or factors. Call it off the live render path (e.g. for export/thumbnails), not
-    ///   every frame.
-    func renderImage(scene: Scene, camera: Node, size: CGSize, supersampleFactor: Int) -> RenderedImage?
+    /// - Performance: A supersampled still render — potentially expensive for large sizes or factors.
+    ///   Call it off the live render path (e.g. for export/thumbnails), not every frame.
+    /// - Note: `async` since the render-actor migration — the path-tracer still runs off the main
+    ///   thread. Raster stills complete in one hop. Migration: add `await` at the call site.
+    func renderImage(scene: Scene, camera: Node, size: CGSize, supersampleFactor: Int) async -> RenderedImage?
     /// Renders `scene` from `camera` to an offscreen RGBA8 image with explicit still-render options.
     ///
     /// `RenderImageOptions.includesPostProcessing` opts into the live raster post stack for visual
-    /// QA parity. The legacy `supersampleFactor` overload remains source-compatible and keeps the
-    /// historical no-post output by default.
-    func renderImage(scene: Scene, camera: Node, size: CGSize, options: RenderImageOptions) -> RenderedImage?
+    /// QA parity. The legacy `supersampleFactor` overload keeps the historical no-post output by default.
+    ///
+    /// - Note: `async` since the render-actor migration; migration: add `await` at the call site.
+    func renderImage(scene: Scene, camera: Node, size: CGSize, options: RenderImageOptions) async -> RenderedImage?
 
     /// Renders a **progressive** path-traced still from `camera`, accumulating to the sampling budget
     /// one sample per GPU command buffer and reporting progress between samples so a host can show a
@@ -2170,18 +2172,19 @@ public protocol Renderer: AnyObject {
     /// - Returns: the accumulated image, or `nil` if the backend cannot produce one. For a non-path-
     ///   tracer ``Renderer/renderMode`` this falls back to ``renderImage(scene:camera:size:options:)``
     ///   and never invokes `onSampleProgress` (raster stills are a single submission).
-    /// - Performance: synchronous and potentially expensive (it blocks the caller for the whole
-    ///   render). UI hosts should prefer ``beginPathTracerStillRender(scene:camera:size:options:)``
-    ///   and drive the loop themselves with a real suspension point between samples — do **not** pump
-    ///   the run loop from inside `onSampleProgress` (nested pumping re-enters application lifecycle
-    ///   event handling).
+    /// - Performance: potentially expensive (it runs to the sampling budget). UI hosts should prefer
+    ///   ``beginPathTracerStillRender(scene:camera:size:options:)`` and drive the loop themselves with a
+    ///   real suspension point between samples — do **not** pump the run loop from inside
+    ///   `onSampleProgress` (nested pumping re-enters application lifecycle event handling).
+    /// - Note: `async` since the render-actor migration (the still runs off the main thread);
+    ///   `onSampleProgress` is invoked on the main actor between samples. Migration: add `await`.
     func renderPathTracerImage(
         scene: Scene,
         camera: Node,
         size: CGSize,
         options: RenderImageOptions,
         onSampleProgress: (@MainActor (PathTracerStillProgress) -> Bool)?
-    ) -> RenderedImage?
+    ) async -> RenderedImage?
 
     /// Begins a **caller-driven** progressive path-tracer still and returns its handle, or `nil` when
     /// the renderer/backend cannot path-trace (or ``renderMode`` is not ``RendererMode/pathTracer``).
@@ -2195,31 +2198,36 @@ public protocol Renderer: AnyObject {
     /// The scene/camera state is snapshotted at `begin`; each ``PathTracerStillRender/accumulateSample()``
     /// submits one sample (one command buffer, one GPU wait) with semantics identical to the one-shot
     /// still (seeds, order, convergence clock, hardware→compute fallback, safety cap).
+    /// - Note: `async` since the render-actor migration — the returned handle's accessors hop to the
+    ///   engine's render actor. Migration: add `await`.
     func beginPathTracerStillRender(
         scene: Scene,
         camera: Node,
         size: CGSize,
         options: RenderImageOptions
-    ) -> PathTracerStillRender?
+    ) async -> PathTracerStillRender?
 }
 
 /// A progressive path-tracer still render in flight (see
 /// ``Renderer/beginPathTracerStillRender(scene:camera:size:options:)``): the caller drives one GPU
 /// sample per ``accumulateSample()`` and may read a valid (partial) image at any point — enabling
 /// determinate progress, mid-render cancellation, and real `await` suspension points between samples.
-@MainActor
-public final class PathTracerStillRender {
-    private let wantsMore: () -> Bool
-    private let progressProvider: () -> PathTracerStillProgress
-    private let accumulate: () -> Bool
-    private let imageMaker: () -> RenderedImage?
+/// - Note: The accessors are `async` because the backend path-tracer session is isolated to the
+///   engine's render actor (off the main thread). Callers `await` each one; a natural suspension point
+///   between samples (e.g. `await Task.yield()`) keeps the UI responsive during a long still. This is
+///   the counterpart to `renderImage` becoming `async` in the render-actor migration.
+public final class PathTracerStillRender: Sendable {
+    private let wantsMore: @Sendable () async -> Bool
+    private let progressProvider: @Sendable () async -> PathTracerStillProgress
+    private let accumulate: @Sendable () async -> Bool
+    private let imageMaker: @Sendable () async -> RenderedImage?
 
-    /// Creates a handle from backend closures (called only on the main actor).
+    /// Creates a handle from backend closures that hop to the render actor.
     public init(
-        wantsMoreSamples: @escaping () -> Bool,
-        progress: @escaping () -> PathTracerStillProgress,
-        accumulateSample: @escaping () -> Bool,
-        makeImage: @escaping () -> RenderedImage?
+        wantsMoreSamples: @escaping @Sendable () async -> Bool,
+        progress: @escaping @Sendable () async -> PathTracerStillProgress,
+        accumulateSample: @escaping @Sendable () async -> Bool,
+        makeImage: @escaping @Sendable () async -> RenderedImage?
     ) {
         self.wantsMore = wantsMoreSamples
         self.progressProvider = progress
@@ -2228,15 +2236,15 @@ public final class PathTracerStillRender {
     }
 
     /// Whether the sampling budget wants another sample (safety-capped).
-    public var wantsMoreSamples: Bool { wantsMore() }
+    public var wantsMoreSamples: Bool { get async { await wantsMore() } }
     /// Progress after the most recent sample (`fraction` is `nil` for `.timeBudget` budgets).
-    public var progress: PathTracerStillProgress { progressProvider() }
+    public var progress: PathTracerStillProgress { get async { await progressProvider() } }
     /// Accumulates one sample. Returns `false` when the GPU submission failed — the render cannot
     /// continue (``makeImage()`` may still return the accumulation up to the failure).
-    public func accumulateSample() -> Bool { accumulate() }
+    public func accumulateSample() async -> Bool { await accumulate() }
     /// Reads back the current accumulation: a valid partial before the budget completes, the final
     /// image after; `nil` before the first sample or on readback failure.
-    public func makeImage() -> RenderedImage? { imageMaker() }
+    public func makeImage() async -> RenderedImage? { await imageMaker() }
 }
 
 public extension Renderer {
@@ -2247,8 +2255,8 @@ public extension Renderer {
     }
 
     /// Default offscreen image rendering is unsupported.
-    func renderImage(scene: Scene, camera: Node, size: CGSize, supersampleFactor: Int) -> RenderedImage? {
-        renderImage(
+    func renderImage(scene: Scene, camera: Node, size: CGSize, supersampleFactor: Int) async -> RenderedImage? {
+        await renderImage(
             scene: scene,
             camera: camera,
             size: size,
@@ -2257,7 +2265,7 @@ public extension Renderer {
     }
 
     /// Default offscreen image rendering is unsupported.
-    func renderImage(scene: Scene, camera: Node, size: CGSize, options: RenderImageOptions) -> RenderedImage? {
+    func renderImage(scene: Scene, camera: Node, size: CGSize, options: RenderImageOptions) async -> RenderedImage? {
         nil
     }
 
@@ -2270,8 +2278,8 @@ public extension Renderer {
         size: CGSize,
         options: RenderImageOptions,
         onSampleProgress: (@MainActor (PathTracerStillProgress) -> Bool)?
-    ) -> RenderedImage? {
-        renderImage(scene: scene, camera: camera, size: size, options: options)
+    ) async -> RenderedImage? {
+        await renderImage(scene: scene, camera: camera, size: size, options: options)
     }
 
     /// Default: no progressive path-tracer still — backends without one return `nil` and callers fall
@@ -2281,7 +2289,7 @@ public extension Renderer {
         camera: Node,
         size: CGSize,
         options: RenderImageOptions
-    ) -> PathTracerStillRender? {
+    ) async -> PathTracerStillRender? {
         nil
     }
 

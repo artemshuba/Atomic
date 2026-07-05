@@ -23,7 +23,7 @@ final class ReducedResolutionRenderTests: XCTestCase {
         return try device.makeLibrary(source: source, options: nil)
     }
 
-    private func greenAtCenter(reducedScale: Float?) throws -> (r: Int, g: Int, b: Int) {
+    private func greenAtCenter(reducedScale: Float?) async throws -> (r: Int, g: Int, b: Int) {
         let renderer = try MetalRenderer()
         renderer.bloom.isEnabled = true // force the HDR scene-color path (sceneColorActive)
         let library = try makeShellLibrary(renderer.device)
@@ -42,21 +42,22 @@ final class ReducedResolutionRenderTests: XCTestCase {
             reducedResolution: reducedScale.map { RendererReducedResolutionSettings(scale: $0, upsample: .bilinear) })
         scene.addMesh(name: "Shell", mesh: Primitives.sphere(radius: 1.4), material: material)
 
-        let image = try XCTUnwrap(renderer.renderImage(
-            scene: scene, camera: camera, size: CGSize(width: 96, height: 96), supersampleFactor: 1))
+        let __pt61 = await renderer.renderImage(
+            scene: scene, camera: camera, size: CGSize(width: 96, height: 96), supersampleFactor: 1)
+        let image = try XCTUnwrap(__pt61)
         let idx = (48 * image.width + 48) * 4
         return (Int(image.rgba8Pixels[idx]), Int(image.rgba8Pixels[idx + 1]), Int(image.rgba8Pixels[idx + 2]))
     }
 
-    func testReducedResolutionShellStillCompositesIntoScene() throws {
-        let reduced = try greenAtCenter(reducedScale: 0.5)
+    func testReducedResolutionShellStillCompositesIntoScene() async throws {
+        let reduced = try await greenAtCenter(reducedScale: 0.5)
         XCTAssertGreaterThan(reduced.g, 40, "the reduced-resolution shell must still composite into the scene")
         XCTAssertGreaterThan(reduced.g, reduced.r, "green shell dominates")
         XCTAssertGreaterThan(reduced.g, reduced.b, "green shell dominates")
 
         // A full-resolution shell (no flag) renders the same content — the flag must not change *whether*
         // the shell appears, only how it is sampled.
-        let full = try greenAtCenter(reducedScale: nil)
+        let full = try await greenAtCenter(reducedScale: nil)
         XCTAssertGreaterThan(full.g, 40, "the unflagged shell composites (control)")
     }
 }

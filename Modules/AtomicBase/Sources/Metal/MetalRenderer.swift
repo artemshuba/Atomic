@@ -3143,8 +3143,8 @@ public final class MetalRenderer: @MainActor Renderer {
     }
 
     /// Renders a still image from `scene` using `cameraNode`.
-    public func renderImage(scene: Scene, camera cameraNode: Node, size: CGSize, supersampleFactor: Int) -> RenderedImage? {
-        renderImage(
+    public func renderImage(scene: Scene, camera cameraNode: Node, size: CGSize, supersampleFactor: Int) async -> RenderedImage? {
+        await renderImage(
             scene: scene,
             camera: cameraNode,
             size: size,
@@ -3153,9 +3153,9 @@ public final class MetalRenderer: @MainActor Renderer {
     }
 
     /// Renders a still image from `scene` using `cameraNode` and explicit still-render options.
-    public func renderImage(scene: Scene, camera cameraNode: Node, size: CGSize, options: RenderImageOptions) -> RenderedImage? {
+    public func renderImage(scene: Scene, camera cameraNode: Node, size: CGSize, options: RenderImageOptions) async -> RenderedImage? {
         if renderMode == .pathTracer {
-            return renderPathTracerImage(
+            return await renderPathTracerImage(
                 scene: scene,
                 camera: cameraNode,
                 size: size,
@@ -3423,27 +3423,27 @@ public final class MetalRenderer: @MainActor Renderer {
         size: CGSize,
         options: RenderImageOptions,
         onSampleProgress: (@MainActor (PathTracerStillProgress) -> Bool)?
-    ) -> RenderedImage? {
+    ) async -> RenderedImage? {
         guard renderMode == .pathTracer else {
-            return renderImage(scene: scene, camera: cameraNode, size: size, options: options)
+            return await renderImage(scene: scene, camera: cameraNode, size: size, options: options)
         }
-        guard let still = beginPathTracerStillRender(
+        guard let still = await beginPathTracerStillRender(
             scene: scene, camera: cameraNode, size: size, options: options
         ) else {
             // The realistic still image is GPU-only (the legacy CPU path tracer has been removed); if
             // the GPU still-image session is unavailable there is no fallback.
             return nil
         }
-        while still.wantsMoreSamples {
-            guard still.accumulateSample() else {
+        while await still.wantsMoreSamples {
+            guard await still.accumulateSample() else {
                 return nil
             }
-            if let onSampleProgress, onSampleProgress(still.progress) == false {
+            if let onSampleProgress, await onSampleProgress(still.progress) == false {
                 // Caller cancelled between samples — yield the partial (current-accumulation) image.
-                return still.makeImage()
+                return await still.makeImage()
             }
         }
-        return still.makeImage()
+        return await still.makeImage()
     }
 
     /// Caller-driven progressive PT still (the primary form — see the `Renderer` protocol docs). The
@@ -3454,7 +3454,7 @@ public final class MetalRenderer: @MainActor Renderer {
         camera cameraNode: Node,
         size: CGSize,
         options: RenderImageOptions
-    ) -> PathTracerStillRender? {
+    ) async -> PathTracerStillRender? {
         guard renderMode == .pathTracer,
               let camera = cameraNode.getComponent(CameraComponent.self),
               let library = try? loadCoreResourcesIfNeeded() else {
@@ -3468,6 +3468,10 @@ public final class MetalRenderer: @MainActor Renderer {
         let renderHeight = targetHeight * factor
         let stillToneMappingMode = options.toneMappingMode ?? toneMappingMode
 
+        // The scene/camera snapshot is built on the main actor (it reads live scene state); the
+        // per-sample session — which owns non-`Sendable` PT resources — is created and driven on the
+        // render actor. The captured values (`snapshot`, `device`/`queue`, settings, `resourceCache`,
+        // `library`) all cross the boundary safely.
         let savedAspect = camera.aspect
         camera.setAspect(width: Float(renderWidth), height: Float(renderHeight))
         let snapshot = SceneRenderSnapshot.make(
@@ -3478,27 +3482,37 @@ public final class MetalRenderer: @MainActor Renderer {
         )
         camera.aspect = savedAspect
 
-        guard let session = PathTracerStillSession(
-            device: device,
-            queue: queue,
-            snapshot: snapshot,
-            backend: pathTracerBackend,
-            targetWidth: targetWidth,
-            targetHeight: targetHeight,
-            supersampleFactor: factor,
-            exposure: exposure,
-            toneMappingMode: stillToneMappingMode,
-            qualitySettings: pathTracerSettings,
-            library: library,
-            resourceCache: resourceCache
-        ) else {
+        let backend = pathTracerBackend
+        let exposure = self.exposure
+        let quality = pathTracerSettings
+        let cache = resourceCache
+        let device = self.device
+        let queue = self.queue
+
+        let session = await RenderActor.shared.run {
+            PathTracerStillSession(
+                device: device,
+                queue: queue,
+                snapshot: snapshot,
+                backend: backend,
+                targetWidth: targetWidth,
+                targetHeight: targetHeight,
+                supersampleFactor: factor,
+                exposure: exposure,
+                toneMappingMode: stillToneMappingMode,
+                qualitySettings: quality,
+                library: library,
+                resourceCache: cache
+            )
+        }
+        guard let session else {
             return nil
         }
         return PathTracerStillRender(
-            wantsMoreSamples: { session.wantsMoreSamples },
-            progress: { session.progress },
-            accumulateSample: { session.accumulateSample() == .accumulated },
-            makeImage: { session.makeImage() }
+            wantsMoreSamples: { await session.wantsMoreSamples },
+            progress: { await session.progress },
+            accumulateSample: { await session.accumulateSample() == .accumulated },
+            makeImage: { await session.makeImage() }
         )
     }
 
