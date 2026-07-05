@@ -1427,6 +1427,12 @@ public final class MetalRenderer: @MainActor Renderer {
         // acquisition on, the drawable is born on the render worker via `CAMetalLayer.nextDrawable()`
         // (bound below), never on main — so it never crosses a thread boundary. Otherwise it is acquired
         // on the main actor via the `MTKView` (eager up front, or late just before submission).
+        //
+        // The **synchronous** live path (`allowsAsyncWorkerSubmission == false`, e.g. the completionless
+        // `render(scene:)`, or the async worker disabled) always acquires on the caller thread: there is
+        // no worker frame to acquire inside, `usesAsyncWorkerSubmission` is false, and the pacer's sync
+        // branch presents from the caller thread. Acquiring on main is correct there. The offscreen
+        // `renderImage` path never goes through this method (no drawable, no pacer) and is unchanged.
         let usesWorkerDrawableAcquisition = usesAsyncWorkerSubmission
             && framePacer.usesLateDrawableAcquisition
             && framePacer.usesWorkerDrawableAcquisition
