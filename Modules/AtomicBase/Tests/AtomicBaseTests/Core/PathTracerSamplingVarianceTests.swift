@@ -14,17 +14,17 @@ final class PathTracerSamplingVarianceTests: XCTestCase {
 
     // MARK: - Balance-heuristic MIS vs binary lobe-split
 
-    func testBalanceMISLowersGlossyEmissiveVariance() throws {
+    func testBalanceMISLowersGlossyEmissiveVariance() async throws {
         guard MTLCreateSystemDefaultDevice() != nil else { throw XCTSkip("Metal device unavailable") }
         let (scene, camera) = makeGlossyEmissiveScene()
         let size = CGSize(width: 128, height: 96)
 
         // Converged reference: balance MIS is unbiased, so a high-spp balance render is the ground truth.
-        let reference = try render(scene: scene, camera: camera, size: size,
+        let reference = try await render(scene: scene, camera: camera, size: size,
                                    samples: 1024, mis: .balance, lightSampling: .nee)
-        let binary = try render(scene: scene, camera: camera, size: size,
+        let binary = try await render(scene: scene, camera: camera, size: size,
                                 samples: 16, mis: .binaryLobeSplit, lightSampling: .nee)
-        let balance = try render(scene: scene, camera: camera, size: size,
+        let balance = try await render(scene: scene, camera: camera, size: size,
                                  samples: 16, mis: .balance, lightSampling: .nee)
 
         let mseBinary = meanSquaredError(binary, reference)
@@ -48,13 +48,13 @@ final class PathTracerSamplingVarianceTests: XCTestCase {
     /// Energy conservation: balance MIS and the binary lobe-split are both unbiased, so at high spp their
     /// mean image brightness must agree. This is the guard the earlier (reverted) attempt failed — it
     /// converged ~20% dark because it dropped the diffuse lobe-selection probability from the BSDF pdf.
-    func testBalanceMISConservesEnergyVsBinarySplit() throws {
+    func testBalanceMISConservesEnergyVsBinarySplit() async throws {
         guard MTLCreateSystemDefaultDevice() != nil else { throw XCTSkip("Metal device unavailable") }
         let (scene, camera) = makeGlossyEmissiveScene()
         let size = CGSize(width: 128, height: 96)
-        let binary = try render(scene: scene, camera: camera, size: size,
+        let binary = try await render(scene: scene, camera: camera, size: size,
                                 samples: 1024, mis: .binaryLobeSplit, lightSampling: .nee)
-        let balance = try render(scene: scene, camera: camera, size: size,
+        let balance = try await render(scene: scene, camera: camera, size: size,
                                  samples: 1024, mis: .balance, lightSampling: .nee)
         let meanBinary = meanBrightness(binary)
         let meanBalance = meanBrightness(balance)
@@ -74,7 +74,7 @@ final class PathTracerSamplingVarianceTests: XCTestCase {
     /// share of the direct term). This is the regression the earlier attempt failed and the case the
     /// initial fix missed — a reflective surface carrying emission (not flagged `isEmissive`) is still in
     /// the NEE list, so its self-emission reached via a diffuse continuation must be MIS-combined too.
-    func testBalanceMISConservesEnergyOnLargeEmitter() throws {
+    func testBalanceMISConservesEnergyOnLargeEmitter() async throws {
         guard MTLCreateSystemDefaultDevice() != nil else { throw XCTSkip("Metal device unavailable") }
         let scene = Scene(environment: SceneEnvironment(
             background: .color(Vector3(0, 0, 0), colorEncoding: .linear), ambientLight: .none))
@@ -94,20 +94,20 @@ final class PathTracerSamplingVarianceTests: XCTestCase {
         ])
         scene.addMesh(name: "Emitter", mesh: emitterMesh, material: emitter)
         let size = CGSize(width: 48, height: 48)
-        let binary = try render(scene: scene, camera: camera, size: size, samples: 512, mis: .binaryLobeSplit, lightSampling: .nee)
-        let balance = try render(scene: scene, camera: camera, size: size, samples: 512, mis: .balance, lightSampling: .nee)
+        let binary = try await render(scene: scene, camera: camera, size: size, samples: 512, mis: .binaryLobeSplit, lightSampling: .nee)
+        let balance = try await render(scene: scene, camera: camera, size: size, samples: 512, mis: .balance, lightSampling: .nee)
         let ratio = meanBrightness(balance) / meanBrightness(binary)
         print("[PT-VARIANCE] large-emitter energy parity (512 spp): binary=\(String(format: "%.3f", meanBrightness(binary))) balance=\(String(format: "%.3f", meanBrightness(balance))) ratio=\(String(format: "%.4f", ratio))")
         XCTAssertEqual(ratio, 1.0, accuracy: 0.02, "balance MIS must conserve energy on a large emitter")
     }
 
     /// Determinism contract: the same seed/settings must produce a byte-identical image.
-    func testBalanceMISDeterministic() throws {
+    func testBalanceMISDeterministic() async throws {
         guard MTLCreateSystemDefaultDevice() != nil else { throw XCTSkip("Metal device unavailable") }
         let (scene, camera) = makeGlossyEmissiveScene()
         let size = CGSize(width: 96, height: 72)
-        let a = try render(scene: scene, camera: camera, size: size, samples: 32, mis: .balance, lightSampling: .nee)
-        let b = try render(scene: scene, camera: camera, size: size, samples: 32, mis: .balance, lightSampling: .nee)
+        let a = try await render(scene: scene, camera: camera, size: size, samples: 32, mis: .balance, lightSampling: .nee)
+        let b = try await render(scene: scene, camera: camera, size: size, samples: 32, mis: .balance, lightSampling: .nee)
         XCTAssertEqual(a.rgba8Pixels, b.rgba8Pixels, "balance MIS must be deterministic under a fixed seed")
     }
 
@@ -116,17 +116,17 @@ final class PathTracerSamplingVarianceTests: XCTestCase {
     /// Many small emitters of widely varying power: power-proportional selection (the alias table) should
     /// converge faster than uniform selection at a fixed spp, since a uniform pick wastes most samples on
     /// dim emitters. MSE vs a high-spp importance-sampled reference; print + assert the improvement.
-    func testEmissiveImportanceSamplingConvergesFasterThanUniform() throws {
+    func testEmissiveImportanceSamplingConvergesFasterThanUniform() async throws {
         guard MTLCreateSystemDefaultDevice() != nil else { throw XCTSkip("Metal device unavailable") }
         let (scene, camera) = makeManyEmitterScene()
         let size = CGSize(width: 128, height: 96)
 
         // Reference: importance sampling is unbiased, so a high-spp importance render is the ground truth.
-        let reference = try render(scene: scene, camera: camera, size: size, samples: 1024,
+        let reference = try await render(scene: scene, camera: camera, size: size, samples: 1024,
                                    mis: .balance, lightSampling: .nee)
-        let importance = try render(scene: scene, camera: camera, size: size, samples: 16,
+        let importance = try await render(scene: scene, camera: camera, size: size, samples: 16,
                                     mis: .balance, lightSampling: .nee, uniformEmitterSelection: false)
-        let uniform = try render(scene: scene, camera: camera, size: size, samples: 16,
+        let uniform = try await render(scene: scene, camera: camera, size: size, samples: 16,
                                  mis: .balance, lightSampling: .nee, uniformEmitterSelection: true)
 
         let mseImportance = meanSquaredError(importance, reference)
@@ -144,12 +144,12 @@ final class PathTracerSamplingVarianceTests: XCTestCase {
 
     /// Determinism + O(1) selection at scale: a many-emitter scene renders deterministically (the alias
     /// table produces a stable sample sequence under a fixed seed).
-    func testManyEmitterSelectionDeterministic() throws {
+    func testManyEmitterSelectionDeterministic() async throws {
         guard MTLCreateSystemDefaultDevice() != nil else { throw XCTSkip("Metal device unavailable") }
         let (scene, camera) = makeManyEmitterScene()
         let size = CGSize(width: 96, height: 72)
-        let a = try render(scene: scene, camera: camera, size: size, samples: 24, mis: .balance, lightSampling: .nee)
-        let b = try render(scene: scene, camera: camera, size: size, samples: 24, mis: .balance, lightSampling: .nee)
+        let a = try await render(scene: scene, camera: camera, size: size, samples: 24, mis: .balance, lightSampling: .nee)
+        let b = try await render(scene: scene, camera: camera, size: size, samples: 24, mis: .balance, lightSampling: .nee)
         XCTAssertEqual(a.rgba8Pixels, b.rgba8Pixels, "many-emitter alias selection must be deterministic")
     }
 
@@ -157,17 +157,17 @@ final class PathTracerSamplingVarianceTests: XCTestCase {
 
     /// A diffuse surface lit only by a bright analytic sky gradient: explicit environment NEE should
     /// converge faster than relying on continuation rays to randomly hit the background.
-    func testEnvironmentImportanceSamplingConvergesFaster() throws {
+    func testEnvironmentImportanceSamplingConvergesFaster() async throws {
         guard MTLCreateSystemDefaultDevice() != nil else { throw XCTSkip("Metal device unavailable") }
         let (scene, camera) = makeSkyLitScene()
         let size = CGSize(width: 128, height: 96)
 
         // Reference: env NEE is unbiased, so a high-spp env-IS render is the ground truth.
-        let reference = try render(scene: scene, camera: camera, size: size, samples: 1024,
+        let reference = try await render(scene: scene, camera: camera, size: size, samples: 1024,
                                    mis: .balance, lightSampling: .nee, environmentImportanceSampling: true)
-        let envOn = try render(scene: scene, camera: camera, size: size, samples: 16,
+        let envOn = try await render(scene: scene, camera: camera, size: size, samples: 16,
                                mis: .balance, lightSampling: .nee, environmentImportanceSampling: true)
-        let envOff = try render(scene: scene, camera: camera, size: size, samples: 16,
+        let envOff = try await render(scene: scene, camera: camera, size: size, samples: 16,
                                 mis: .balance, lightSampling: .nee, environmentImportanceSampling: false)
 
         let mseOn = meanSquaredError(envOn, reference)
@@ -186,13 +186,13 @@ final class PathTracerSamplingVarianceTests: XCTestCase {
     }
 
     /// Environment NEE must not change converged energy (unbiased): env-IS on vs off at high spp agree.
-    func testEnvironmentImportanceSamplingConservesEnergy() throws {
+    func testEnvironmentImportanceSamplingConservesEnergy() async throws {
         guard MTLCreateSystemDefaultDevice() != nil else { throw XCTSkip("Metal device unavailable") }
         let (scene, camera) = makeSkyLitScene()
         let size = CGSize(width: 96, height: 72)
-        let on = try render(scene: scene, camera: camera, size: size, samples: 768,
+        let on = try await render(scene: scene, camera: camera, size: size, samples: 768,
                             mis: .balance, lightSampling: .nee, environmentImportanceSampling: true)
-        let off = try render(scene: scene, camera: camera, size: size, samples: 768,
+        let off = try await render(scene: scene, camera: camera, size: size, samples: 768,
                              mis: .balance, lightSampling: .nee, environmentImportanceSampling: false)
         let ratio = meanBrightness(off) > 0 ? meanBrightness(on) / meanBrightness(off) : 1
         print("[PT-VARIANCE] env-IS energy parity (768 spp): on=\(String(format: "%.3f", meanBrightness(on))) off=\(String(format: "%.3f", meanBrightness(off))) ratio=\(String(format: "%.4f", ratio))")
@@ -210,7 +210,7 @@ final class PathTracerSamplingVarianceTests: XCTestCase {
         lightSampling: RendererLightSampling,
         environmentImportanceSampling: Bool = true,
         uniformEmitterSelection: Bool = false
-    ) throws -> RenderedImage {
+    ) async throws -> RenderedImage {
         let renderer = try MetalRenderer()
         renderer.renderMode = .pathTracer
         renderer.pathTracerBackend = .compute
@@ -225,7 +225,9 @@ final class PathTracerSamplingVarianceTests: XCTestCase {
         )
         settings.debugUniformEmitterSelection = uniformEmitterSelection
         renderer.pathTracerSettings = settings
-        return try XCTUnwrap(renderer.renderImage(scene: scene, camera: camera, size: size, supersampleFactor: 1))
+        // `renderImage` is async since the render-actor migration.
+        let image = await renderer.renderImage(scene: scene, camera: camera, size: size, supersampleFactor: 1)
+        return try XCTUnwrap(image)
     }
 
     /// Mean squared error per RGB channel (alpha ignored), in the 0-255 squared scale.
