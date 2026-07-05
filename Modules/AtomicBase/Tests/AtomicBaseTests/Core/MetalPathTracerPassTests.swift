@@ -1190,7 +1190,8 @@ final class MetalPathTracerPassTests: XCTestCase {
             volumetricParams: .zero,
             volumetricAmbient: .zero,
             volumetricOptions: .zero,
-            previousViewProjection: matrix_identity_float4x4
+            previousViewProjection: matrix_identity_float4x4,
+            samplingParams: .zero
         )
 
         let descriptor = MTLRenderPassDescriptor()

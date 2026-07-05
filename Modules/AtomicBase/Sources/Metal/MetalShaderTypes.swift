@@ -378,6 +378,11 @@ struct GPUPathTracerUniforms {
     /// Previous frame's view-projection matrix, used to reproject hits into the prior frame for the
     /// screen-space motion-vector AOV (temporal reprojection / MetalFX temporal denoised upscaler).
     var previousViewProjection: simd_float4x4
+    /// Sampling-quality knobs (appended — GPU-struct append-only). x = MIS mode for the single-sample-NEE
+    /// vs BSDF-hit emitter pair (0 = binary lobe-split, 1 = balance heuristic). y = total emissive power
+    /// (sum of `luminance(radiance) * area` over all emitters), so a BSDF continuation that hits an emitter
+    /// can reconstruct that emitter's NEE selection pdf without the emitter-buffer index. zw = reserved.
+    var samplingParams: SIMD4<Float>
 }
 
 struct GPUSelectionWireVertex {

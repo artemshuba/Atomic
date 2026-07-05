@@ -98,6 +98,10 @@ final class MetalPathTracerPass {
     private var lightsBufferKey: [RenderLight]?
     private var emissiveLightsBuffer: MTLBuffer?
     private var emissiveLightsCount = 0
+    /// Sum of `luminance(radiance) * area` over all emitters (the emitter-selection CDF's normalizer).
+    /// Broadcast into every emitter's `v2.w`, but also needed as a uniform so a BSDF continuation that hits
+    /// an emitter can reconstruct its NEE selection pdf for the balance-MIS weight without the buffer index.
+    private var totalEmissivePower: Float = 0
     private var textureReferences: [TextureReference] = []
     private let materialTextureAtlas: MetalPathTracerTextureAtlas
     private var materialTextureAtlasContentRevision: UInt64 = 0
@@ -204,6 +208,7 @@ final class MetalPathTracerPass {
         lightsBufferKey = nil
         emissiveLightsBuffer = nil
         emissiveLightsCount = 0
+        totalEmissivePower = 0
         textureReferences = []
         materialTextureAtlas.reset()
         materialTextureAtlasContentRevision = 0
@@ -832,6 +837,8 @@ final class MetalPathTracerPass {
     private func updateEmissiveLights(_ snapshot: SceneRenderSnapshot) {
         let lights = Self.packEmissiveLights(from: snapshot)
         emissiveLightsCount = lights.count
+        // `v2.w` is the total emissive power broadcast to every emitter (see assignEmissiveImportanceSampling).
+        totalEmissivePower = lights.first?.v2.w ?? 0
         let payload = lights.isEmpty
             ? [GPUPathTracerEmissiveLight(v0: .zero, v1: .zero, v2: .zero, emissionAndArea: .zero)]
             : lights
@@ -922,7 +929,13 @@ final class MetalPathTracerPass {
             volumetricParams: snapshot.volumetric.gpuParams,
             volumetricAmbient: snapshot.volumetric.gpuAmbient,
             volumetricOptions: snapshot.volumetric.gpuOptions,
-            previousViewProjection: previousViewProjection
+            previousViewProjection: previousViewProjection,
+            samplingParams: SIMD4<Float>(
+                qualitySettings.misMode == .balance ? 1 : 0,
+                totalEmissivePower,
+                0,
+                0
+            )
         )
     }
 

@@ -694,10 +694,12 @@ final class ShaderAlignmentTests: XCTestCase {
         XCTAssertEqual(MemoryLayout<GPUPathTracerBVHNode>.offset(of: \.boundsMax), 16)
         XCTAssertEqual(MemoryLayout<GPUPathTracerBVHNode>.offset(of: \.data), 32)
 
-        XCTAssertEqual(MemoryLayout<GPUPathTracerUniforms>.size, 384)
-        XCTAssertEqual(MemoryLayout<GPUPathTracerUniforms>.stride, 384)
+        XCTAssertEqual(MemoryLayout<GPUPathTracerUniforms>.size, 400)
+        XCTAssertEqual(MemoryLayout<GPUPathTracerUniforms>.stride, 400)
         XCTAssertEqual(MemoryLayout<GPUPathTracerUniforms>.alignment, 16)
         XCTAssertEqual(MemoryLayout<GPUPathTracerUniforms>.offset(of: \.previousViewProjection), 320)
+        // Appended (GPU-struct append-only) for the balance-heuristic MIS knob + total emissive power.
+        XCTAssertEqual(MemoryLayout<GPUPathTracerUniforms>.offset(of: \.samplingParams), 384)
         XCTAssertEqual(MemoryLayout<GPUPathTracerUniforms>.offset(of: \.cameraPosition), 0)
         XCTAssertEqual(MemoryLayout<GPUPathTracerUniforms>.offset(of: \.cameraForward), 16)
         XCTAssertEqual(MemoryLayout<GPUPathTracerUniforms>.offset(of: \.cameraRight), 32)

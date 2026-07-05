@@ -781,6 +781,18 @@ public enum RendererLightSampling: String, Codable, CaseIterable, Sendable, Equa
     case bsdfOnly
 }
 
+/// Multiple-importance-sampling weighting for the path tracer's single-sample next-event estimation and
+/// its BSDF-sampling partner (a diffuse continuation that hits an emitter). Applies only to
+/// ``RendererLightSampling/nee``; ReSTIR keeps the binary lobe-split its reservoir derivation assumes.
+public enum RendererMISMode: String, Codable, CaseIterable, Sendable, Equatable {
+    /// Binary lobe-split: NEE takes the whole diffuse direct-emissive term and the BSDF-sampled emissive
+    /// hit is fully suppressed. Provably unbiased, but higher variance on glossy/emissive interplay.
+    case binaryLobeSplit
+    /// Balance heuristic: NEE and the BSDF-sampled emissive hit are combined with weights
+    /// `p_i / (p_nee + p_bsdf)` in the solid-angle measure. Lower glossy-emissive variance. The default.
+    case balance
+}
+
 /// Quality knobs for the path-tracer preview path. Values are clamped on init.
 public struct RendererPathTracerSettings: Equatable, Sendable {
     /// Maximum number of material texture bindings accepted by the preview atlas.
@@ -822,6 +834,9 @@ public struct RendererPathTracerSettings: Equatable, Sendable {
     /// unbiased (validated NEE ≡ RIS ≡ RIS+temporal on the energy guard). Ignored for `.nee`. Turn off to
     /// isolate the per-frame RIS.
     public var restirTemporalReuse: Bool
+    /// MIS weighting for the single-sample NEE / BSDF-hit emitter pair (see ``RendererMISMode``). Default
+    /// `.balance` — lower glossy-emissive variance. Only affects `lightSampling == .nee`.
+    public var misMode: RendererMISMode
 
     /// Upper bound for `temporalSamplesPerFrame`.
     public static let maximumTemporalSamplesPerFrame = 16
@@ -839,7 +854,8 @@ public struct RendererPathTracerSettings: Equatable, Sendable {
         temporalSamplesPerFrame: Int = 1,
         lightSampling: RendererLightSampling = .nee,
         restirCandidateCount: Int = 8,
-        restirTemporalReuse: Bool = true
+        restirTemporalReuse: Bool = true,
+        misMode: RendererMISMode = .balance
     ) {
         self.maxBounces = min(max(maxBounces, 1), RendererPathTracerSettings.maximumBounces)
         self.denoiseStrength = min(max(denoiseStrength, 0), 1)
@@ -860,6 +876,7 @@ public struct RendererPathTracerSettings: Equatable, Sendable {
             RendererPathTracerSettings.maximumRestirCandidateCount
         )
         self.restirTemporalReuse = restirTemporalReuse
+        self.misMode = misMode
     }
 
     /// Returns a sanitized copy of these settings.
@@ -874,7 +891,8 @@ public struct RendererPathTracerSettings: Equatable, Sendable {
             temporalSamplesPerFrame: temporalSamplesPerFrame,
             lightSampling: lightSampling,
             restirCandidateCount: restirCandidateCount,
-            restirTemporalReuse: restirTemporalReuse
+            restirTemporalReuse: restirTemporalReuse,
+            misMode: misMode
         )
     }
 
