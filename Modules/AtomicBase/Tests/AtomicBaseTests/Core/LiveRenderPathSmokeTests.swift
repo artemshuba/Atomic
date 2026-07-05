@@ -147,16 +147,37 @@ final class LiveRenderPathSmokeTests: XCTestCase {
 
     // MARK: - Drawable-acquisition flag permutations
 
-    /// The static-scene settle contract must hold under both drawable-acquisition orderings: the
-    /// default late acquisition (ON) and the eager fallback (OFF). The fallback exists precisely so a
-    /// host can bisect/disable the step-3 pacing change, so it must stay a fully usable render path.
-    func testLiveRasterFramePathSettlesUnderBothDrawableAcquisitionModes() throws {
-        for lateAcquisition in [true, false] {
+    /// The three drawable-acquisition modes the pacer supports, spanning *when* × *where*.
+    private enum DrawableAcquisitionMode: CaseIterable {
+        /// Late acquisition on the render worker via `CAMetalLayer.nextDrawable()` (the default).
+        case lateWorker
+        /// Late acquisition on the main actor (item-7 fallback: where-change disabled).
+        case lateMain
+        /// Eager acquisition on the main actor up front (the fallback).
+        case eagerMain
+
+        var lateAcquisition: Bool { self != .eagerMain }
+        var workerAcquisition: Bool { self == .lateWorker }
+    }
+
+    private func configure(_ renderer: MetalRenderer, for mode: DrawableAcquisitionMode) {
+        renderer.usesLateDrawableAcquisition = mode.lateAcquisition
+        renderer.usesWorkerDrawableAcquisition = mode.workerAcquisition
+    }
+
+    /// The static-scene settle contract must hold under every drawable-acquisition mode: the default
+    /// late worker-side acquisition, late main-actor acquisition (the fallback),
+    /// and eager main-actor acquisition (the step-3 when-fallback). Each fallback exists precisely so a
+    /// host can bisect/disable the pacing change, so each must stay a fully usable render path — and a
+    /// drawable resize must survive in every mode (the worker path acquires the resized drawable on the
+    /// worker after the snapshot; the main paths acquire it on main).
+    func testLiveRasterFramePathSettlesUnderAllDrawableAcquisitionModes() throws {
+        for mode in DrawableAcquisitionMode.allCases {
             let view = try makeHostedView()
             let renderer = try MetalRenderer()
             try renderer.attachTo(view: view)
             renderer.updateDrawableSize(to: view.drawableSize)
-            renderer.usesLateDrawableAcquisition = lateAcquisition
+            configure(renderer, for: mode)
             renderer.collectsDetailedStats = true
             let driver = DrawDriver()
             view.delegate = driver
@@ -166,30 +187,60 @@ final class LiveRenderPathSmokeTests: XCTestCase {
                 renderFrame(renderer: renderer, scene: scene, view: view, driver: driver)
             }
             let settledCacheCount = renderer.stats.meshBufferCacheCount
-            XCTAssertGreaterThan(settledCacheCount, 0, "warm-up must have uploaded the scene meshes (late=\(lateAcquisition))")
+            XCTAssertGreaterThan(settledCacheCount, 0, "warm-up must have uploaded the scene meshes (\(mode))")
 
             for frame in 0..<6 {
                 let stats = renderFrame(renderer: renderer, scene: scene, view: view, driver: driver)
-                XCTAssertEqual(stats.frameStatus, .rendered, "late=\(lateAcquisition) frame \(frame) status: \(stats.frameStatus)")
+                XCTAssertEqual(stats.frameStatus, .rendered, "\(mode) frame \(frame) status: \(stats.frameStatus)")
                 XCTAssertTrue(stats.didRenderFrame)
                 XCTAssertGreaterThan(stats.drawCallCount, 0)
-                XCTAssertEqual(stats.meshUploadCount, 0, "static scene re-uploaded meshes (late=\(lateAcquisition), frame \(frame))")
-                XCTAssertEqual(stats.textureUploadCount, 0, "static scene re-uploaded textures (late=\(lateAcquisition), frame \(frame))")
-                XCTAssertEqual(stats.meshBufferCacheCount, settledCacheCount, "mesh cache grew on a static scene (late=\(lateAcquisition))")
+                XCTAssertEqual(stats.meshUploadCount, 0, "static scene re-uploaded meshes (\(mode), frame \(frame))")
+                XCTAssertEqual(stats.textureUploadCount, 0, "static scene re-uploaded textures (\(mode), frame \(frame))")
+                XCTAssertEqual(stats.meshBufferCacheCount, settledCacheCount, "mesh cache grew on a static scene (\(mode))")
             }
 
-            // A drawable resize must survive on both orderings (the late path acquires the resized
-            // drawable after the snapshot; the eager path before it).
+            // A drawable resize must survive in every mode.
             for size in [CGSize(width: 640, height: 480), CGSize(width: 512, height: 512)] {
                 view.drawableSize = size
                 renderer.updateDrawableSize(to: size)
                 let stats = renderFrame(renderer: renderer, scene: scene, view: view, driver: driver)
-                XCTAssertEqual(stats.frameStatus, .rendered, "resize to \(size) broke late=\(lateAcquisition)")
+                XCTAssertEqual(stats.frameStatus, .rendered, "resize to \(size) broke \(mode)")
             }
 
             window?.contentView = nil
             window = nil
         }
+    }
+
+    /// A burst of un-awaited draws must not deadlock or leak frame slots in the default worker-side
+    /// acquisition mode: the drawable is acquired on the worker via `nextDrawable()` inside the same
+    /// serial job that coalescing gates, so a burst must still balance the frames-in-flight slots and
+    /// eventually settle to a rendered frame.
+    func testBurstSurvivesWorkerDrawableAcquisition() throws {
+        let view = try makeHostedView(size: 256)
+        let renderer = try MetalRenderer()
+        try renderer.attachTo(view: view)
+        renderer.updateDrawableSize(to: view.drawableSize)
+        configure(renderer, for: .lateWorker)
+        let driver = DrawDriver()
+        view.delegate = driver
+        let scene = makeStaticScene(meshCount: 2)
+
+        let burst = 12
+        let allDone = expectation(description: "burst completions (worker acquisition)")
+        allDone.expectedFulfillmentCount = burst
+        driver.onDraw = { [weak renderer] in
+            renderer?.render(scene: scene, cameraOverride: nil) {
+                allDone.fulfill()
+            }
+        }
+        for _ in 0..<burst {
+            view.draw()
+        }
+        wait(for: [allDone], timeout: 30)
+
+        let stats = renderFrame(renderer: renderer, scene: scene, view: view, driver: driver)
+        XCTAssertEqual(stats.frameStatus, .rendered)
     }
 
     /// A burst of un-awaited draws must not deadlock or leak frame slots under the eager-acquisition
@@ -200,7 +251,7 @@ final class LiveRenderPathSmokeTests: XCTestCase {
         let renderer = try MetalRenderer()
         try renderer.attachTo(view: view)
         renderer.updateDrawableSize(to: view.drawableSize)
-        renderer.usesLateDrawableAcquisition = false
+        configure(renderer, for: .eagerMain)
         let driver = DrawDriver()
         view.delegate = driver
         let scene = makeStaticScene(meshCount: 2)

@@ -876,8 +876,9 @@ final class RendererStatsTests: XCTestCase {
         XCTAssertTrue(recorder.contains("func begin() -> (stats: RendererStats, recording: FrameRecording)"))
         XCTAssertTrue(recorder.contains("guard publishesOnFinish else { return }"))
 
-        // The worker-side submission policy (async present/commit on the worker, sync
-        // present/commit on the caller) lives in MetalFramePacer, not inline in the render loop.
+        // The worker-side submission policy (async present/commit on the worker,
+        // sync present/commit on the caller) and worker-side drawable acquisition live in MetalFramePacer,
+        // not inline in the render loop.
         let pacerURL = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent()
             .deletingLastPathComponent()
@@ -887,8 +888,11 @@ final class RendererStatsTests: XCTestCase {
         let pacer = try String(contentsOf: pacerURL, encoding: .utf8)
         XCTAssertTrue(pacer.contains("func submit(_ request: SubmitRequest, renderWorker: MetalRenderWorker) -> SubmitOutcome"))
         XCTAssertTrue(pacer.contains("renderWorker.submitFrameIfIdle("))
-        XCTAssertTrue(pacer.contains("cmd.present(request.drawable)"))
+        // Present the drawable that was acquired on the worker (or main), never crossing threads.
+        XCTAssertTrue(pacer.contains("cmd.present(presentable)"))
+        XCTAssertTrue(pacer.contains("let acquireDrawableOnWorker: (() -> (any CAMetalDrawable)?)?"))
         XCTAssertTrue(pacer.contains("var usesLateDrawableAcquisition: Bool"))
+        XCTAssertTrue(pacer.contains("var usesWorkerDrawableAcquisition: Bool"))
     }
 
     @MainActor
@@ -903,6 +907,9 @@ final class RendererStatsTests: XCTestCase {
         XCTAssertTrue(renderer.useSpatialIndex)
         XCTAssertTrue(renderer.buildsHiZPyramid)
         XCTAssertTrue(renderer.usesHiZVisibilityCulling)
+        // Late + worker-side drawable acquisition are the production defaults.
+        XCTAssertTrue(renderer.usesLateDrawableAcquisition)
+        XCTAssertTrue(renderer.usesWorkerDrawableAcquisition)
     }
 
     @MainActor

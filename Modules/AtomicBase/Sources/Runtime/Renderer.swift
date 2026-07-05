@@ -1615,7 +1615,14 @@ public struct RendererStats: Equatable, Sendable {
     public var cpuMinimumFrameTimeSeconds: Double
     /// Rolling maximum CPU frame time.
     public var cpuMaximumFrameTimeSeconds: Double
-    /// CPU time spent waiting for the drawable and command-buffer setup in the current frame.
+    /// **Main-thread** time spent acquiring the drawable in the current frame.
+    ///
+    /// Measures only the drawable acquisition that happens on the main actor: eager acquisition (up
+    /// front) or late-main acquisition (just before submission). With worker-side drawable acquisition
+    /// (the default async path, `MetalRenderer.usesWorkerDrawableAcquisition`), the `CAMetalLayer`
+    /// `nextDrawable()` wait happens on the render worker instead, so this is `0` for those frames — the
+    /// main thread no longer blocks on the drawable pool, which is the point of moving acquisition
+    /// off-main. It stays an honest measure of *main-thread* drawable stall in every mode.
     public var cpuDrawableWaitTimeSeconds: Double
     /// CPU time spent waiting for the renderer frame-in-flight semaphore in the current frame.
     public var cpuFrameThrottleTimeSeconds: Double

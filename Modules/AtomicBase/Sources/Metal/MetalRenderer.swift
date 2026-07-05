@@ -218,12 +218,27 @@ public final class MetalRenderer: @MainActor Renderer {
     /// (Apple's late-acquisition guidance), reducing main-thread stalls when the GPU falls behind. Set
     /// false to restore the pre-step-3 eager acquisition as a fallback for one release.
     ///
-    /// - Note: Both settings acquire the drawable on the main actor via the attached `MTKView`; the flag
-    ///   only changes *when*. Acquiring on the render worker additionally requires renderer-owned MSAA
-    ///   attachments — see the design notes R-plan step 3.
+    /// - Note: This flag governs *when* the drawable is acquired. ``usesWorkerDrawableAcquisition``
+    ///   governs *where* (main actor vs. render worker).
     public var usesLateDrawableAcquisition: Bool {
         get { framePacer.usesLateDrawableAcquisition }
         set { framePacer.usesLateDrawableAcquisition = newValue }
+    }
+    /// Acquire the live drawable **on the render worker** via
+    /// `CAMetalLayer.nextDrawable()`, immediately before the drawable-writing passes, so it is born on
+    /// the worker and never crosses a thread boundary. Enabled by default. Applies only to async live
+    /// raster frames (``usesAsyncRenderWorker``) rendered with ``usesLateDrawableAcquisition`` on; the
+    /// synchronous live path and the offscreen still path always acquire on the caller thread.
+    ///
+    /// Set false to restore main-actor acquisition (the drawable is acquired on main before the worker
+    /// body runs, then presented on the worker) as a one-release fallback if a host hits a
+    /// layer-thread-affinity regression on a beta OS.
+    ///
+    /// - Note: Worker-side acquisition is only reachable with ``usesLateDrawableAcquisition`` on; with it
+    ///   off the drawable is acquired eagerly on main regardless of this flag.
+    public var usesWorkerDrawableAcquisition: Bool {
+        get { framePacer.usesWorkerDrawableAcquisition }
+        set { framePacer.usesWorkerDrawableAcquisition = newValue }
     }
     /// Build the forward per-tile light lists on the GPU (compute) — the default — instead of on the
     /// CPU; set false to fall back to CPU tiling. Validated visually identical to the CPU path with a
@@ -1408,6 +1423,17 @@ public final class MetalRenderer: @MainActor Renderer {
         // drawable is held for the shortest possible window; under eager acquisition (fallback) it is
         // requested up front here.
         let drawableSize = view?.drawableSize ?? .zero
+        // Worker-side acquisition: for async frames with late + worker
+        // acquisition on, the drawable is born on the render worker via `CAMetalLayer.nextDrawable()`
+        // (bound below), never on main — so it never crosses a thread boundary. Otherwise it is acquired
+        // on the main actor via the `MTKView` (eager up front, or late just before submission).
+        let usesWorkerDrawableAcquisition = usesAsyncWorkerSubmission
+            && framePacer.usesLateDrawableAcquisition
+            && framePacer.usesWorkerDrawableAcquisition
+        let drawableLayer = usesWorkerDrawableAcquisition ? (view?.layer as? CAMetalLayer) : nil
+        // If worker acquisition was requested but the view has no `CAMetalLayer`, fall back to main-actor
+        // acquisition rather than failing the frame (defensive; MTKView always backs onto one).
+        let acquiresDrawableOnWorker = usesWorkerDrawableAcquisition && drawableLayer != nil
         var acquiredDrawable: (any CAMetalDrawable)?
         var cpuDrawableWaitSeconds: CFTimeInterval = 0
         func acquireDrawable() -> Bool {
@@ -1597,39 +1623,51 @@ public final class MetalRenderer: @MainActor Renderer {
             nativeForwardColor = targets.color
         }
 
-        // Late drawable acquisition (default): every stage above needed only the view's size, so the
-        // scarce drawable is requested here — after snapshot/prepare/plan/build — immediately before its
-        // texture is bound into the drawable-writing RPD slot. Under eager acquisition (fallback) it was
-        // already acquired at the top of the frame.
-        if framePacer.usesLateDrawableAcquisition, acquiredDrawable == nil {
-            guard acquireDrawable() else {
-                // `cmd` already carries the slot-completion handler, so committing it (empty) releases
-                // the frame slot; do not also `abandonSlot()`, which would double-release.
+        // Binds the drawable's texture into the two frame-graph sites that depend on it: the forward
+        // RPD's drawable-dependent colour slot (native path only) and `context.drawableTexture` (read by
+        // the drawable-writing post/upscale/foreground/chrome nodes). Runs either on the main actor now
+        // (eager/late-main acquisition) or on the render worker immediately after `nextDrawable()`
+        // (worker acquisition). Under MSAA the drawable is the resolve target of the renderer-owned MSAA
+        // colour attachment; single-sample, it is the colour attachment texture itself. The forward node
+        // retargets the colour attachment to the graph's scene-colour transient when the frame runs the
+        // HDR/post pipeline (`sceneColorActive`), so the drawable colour binding only takes effect when
+        // the forward pass writes the drawable directly.
+        let context = MetalFrameContext()
+        func bindDrawableTexture(_ drawableTexture: MTLTexture) {
+            if !usesRasterRenderScale {
+                if useMSAA, nativeForwardColor != nil {
+                    rpd.colorAttachments[0].resolveTexture = drawableTexture
+                } else {
+                    rpd.colorAttachments[0].texture = drawableTexture
+                }
+            }
+            context.drawableTexture = drawableTexture
+        }
+
+        // Main-actor acquisition (eager fallback, late-main fallback): request the drawable here — after
+        // snapshot/prepare/plan/build under late acquisition, up front under eager — and bind its texture
+        // now. Worker acquisition skips this: the drawable is acquired + bound inside the worker body so
+        // it never crosses a thread (`acquireDrawableOnWorker` below).
+        if !acquiresDrawableOnWorker {
+            if framePacer.usesLateDrawableAcquisition, acquiredDrawable == nil {
+                guard acquireDrawable() else {
+                    // `cmd` already carries the slot-completion handler, so committing it (empty) releases
+                    // the frame slot; do not also `abandonSlot()`, which would double-release.
+                    frameStats.cpuDrawableWaitTimeSeconds += cpuDrawableWaitSeconds
+                    frameStats.frameStatus = .skippedDrawableUnavailable
+                    cmd.commit()
+                    return
+                }
+            }
+            guard let drawable = acquiredDrawable else {
                 frameStats.cpuDrawableWaitTimeSeconds += cpuDrawableWaitSeconds
                 frameStats.frameStatus = .skippedDrawableUnavailable
                 cmd.commit()
                 return
             }
+            bindDrawableTexture(drawable.texture)
         }
         frameStats.cpuDrawableWaitTimeSeconds += cpuDrawableWaitSeconds
-        guard let drawable = acquiredDrawable else {
-            frameStats.frameStatus = .skippedDrawableUnavailable
-            cmd.commit()
-            return
-        }
-
-        // Bind the drawable into the forward RPD's drawable-dependent slot (native path only). Under MSAA
-        // the drawable is the resolve target of the renderer-owned MSAA colour attachment; single-sample,
-        // it is the colour attachment texture itself. The forward node retargets this to the graph's
-        // scene-colour transient when the frame runs the HDR/post pipeline (`sceneColorActive`), so this
-        // drawable binding only takes effect when the forward pass writes the drawable directly.
-        if !usesRasterRenderScale {
-            if useMSAA, nativeForwardColor != nil {
-                rpd.colorAttachments[0].resolveTexture = drawable.texture
-            } else {
-                rpd.colorAttachments[0].texture = drawable.texture
-            }
-        }
 
         // The renderer owns the forward MSAA colour + depth attachments. We additionally resolve
         // the depth into a single-sample texture so the post-resolve passes (raster bloom, selection
@@ -1679,9 +1717,9 @@ public final class MetalRenderer: @MainActor Renderer {
         // former inline passes; they share the frame's mutable state through `context` (a reference
         // type) and accumulate stats into `statsBox` (escaping node closures cannot capture the
         // `renderFrame`-local `frameStats`). The drawable-writing nodes read `context.drawableTexture`,
-        // which is bound just before execution — the seam the pacer uses for late acquisition.
-        let context = MetalFrameContext()
-        context.drawableTexture = drawable.texture
+        // which is bound just before execution — the seam the pacer uses for late/worker acquisition.
+        // (`context` was created above so `bindDrawableTexture` can target it; it is drawable-bound on
+        // main here, or on the worker just before the graph executes.)
         let statsBox = MetalFrameStatsBox(frameStats)
 
         let graphInputs = MetalFrameGraphBuilder.FrameGraphInputs(
@@ -1721,12 +1759,32 @@ public final class MetalRenderer: @MainActor Renderer {
             return
         }
 
+        // Worker-side acquisition closure: runs on the render worker, acquires the drawable via
+        // `CAMetalLayer.nextDrawable()` (may block; may return nil when the pool is exhausted), and binds
+        // its texture into the RPD colour slot + `context` — the two frame-graph sites that need it. The
+        // drawable it creates is used (bound), rendered into, and presented entirely inside the worker
+        // body (see `MetalFramePacer.submit`), so it never crosses a thread boundary. Returns nil on a nil
+        // `nextDrawable()`, which the pacer maps to a `.skippedDrawableUnavailable` frame. `nil` closure ⇒
+        // the drawable was acquired + bound on main above.
+        let acquireDrawableOnWorker: (() -> (any CAMetalDrawable)?)?
+        if acquiresDrawableOnWorker, let drawableLayer {
+            acquireDrawableOnWorker = {
+                guard let workerDrawable = drawableLayer.nextDrawable() else { return nil }
+                bindDrawableTexture(workerDrawable.texture)
+                return workerDrawable
+            }
+        } else {
+            acquireDrawableOnWorker = nil
+        }
+
         // Hand the built frame to the pacer, which owns the worker-vs-main submission policy and
         // present/commit-on-worker. The renderer supplies only the frame-specific hooks (buffer upload,
-        // cache prune, async stats finalize) as closures; the pacer commits `cmd` exactly once.
+        // drawable acquisition, cache prune, async stats finalize) as closures; the pacer commits `cmd`
+        // exactly once.
         let submitRequest = MetalFramePacer.SubmitRequest(
             commandBuffer: cmd,
-            drawable: drawable,
+            drawable: acquiresDrawableOnWorker ? nil : acquiredDrawable,
+            acquireDrawableOnWorker: acquireDrawableOnWorker,
             statsBox: statsBox,
             context: context,
             framePlan: framePlan,
