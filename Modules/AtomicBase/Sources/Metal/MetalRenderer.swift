@@ -2709,13 +2709,21 @@ public final class MetalRenderer: @MainActor Renderer {
         stats.cpuFrameThrottleTimeSeconds += CACurrentMediaTime() - frameThrottleStart
 
         let drawableWaitStart = CACurrentMediaTime()
+        // Two command buffers (render-actor step 2a): the heavy path-traced image encodes into its own
+        // `ptCommandBuffer` (committed first) and the editor chrome + present into `cmd` (committed
+        // second). Two GPU submissions ordered by commit (PT image, then chrome over it) are visually
+        // identical to one shared buffer; the split isolates the heavy PT encode so step 3 can move only
+        // that command buffer's encode onto `RenderActor` while chrome stays on the main actor.
         guard let drawable = view.currentDrawable,
+              let ptCommandBuffer = queue.makeCommandBuffer(),
               let cmd = queue.makeCommandBuffer() else {
             framePacer.abandonSlot()
             stats.frameStatus = .skippedDrawableUnavailable
             return false
         }
         stats.cpuDrawableWaitTimeSeconds += CACurrentMediaTime() - drawableWaitStart
+        // The slot-completion handler (GPU frame time + frames-in-flight release) rides the chrome buffer,
+        // the last one committed, so the slot is released only after the full frame's GPU work completes.
         framePacer.installSlotCompletionHandler(on: cmd, gpuFrameTime: gpuFrameTime)
 
         let drawableSize = view.drawableSize
@@ -2797,19 +2805,25 @@ public final class MetalRenderer: @MainActor Renderer {
         // path copies it back after the worker returns; the async completion finalizes it directly.
         var ptStats = stats
         var encodingFailed = false
-        let encodePreviewFrame = { [self] in
-            guard pathTracerPreviewDriver.encode(
+        // Path-traced image into its own command buffer, committed before chrome so the drawable writes
+        // stay GPU-ordered (PT image first, chrome composited over it).
+        let encodePathTracedImage = { [self] in
+            let encoded = pathTracerPreviewDriver.encode(
                 snapshot: snapshot,
                 input: previewInput,
                 downsamplePipeline: downsamplePipeline,
                 targetTexture: drawable.texture,
                 resourceCache: resourceCache,
-                commandBuffer: cmd,
+                commandBuffer: ptCommandBuffer,
                 stats: &ptStats
-            ) else {
+            )
+            if !encoded {
                 encodingFailed = true
-                return
             }
+        }
+        let encodePreviewFrame = { [self] in
+            encodePathTracedImage()
+            guard !encodingFailed else { return }
             // PT-specific chrome depth prelude (depth-only pre-pass + viewport grid) — owned by the
             // driver; see `MetalPathTracerPreviewDriver.encodeChromeDepthPrelude`. Returns the depth
             // texture the shared chrome composite depth-tests against.
@@ -2846,6 +2860,8 @@ public final class MetalRenderer: @MainActor Renderer {
                 for: framePlan,
                 {
                     encodePreviewFrame()
+                    // Commit the PT-image buffer first so its drawable writes precede the chrome buffer's.
+                    ptCommandBuffer.commit()
                     // Present + commit directly from the worker (legal from any thread): presentation
                     // latency must not depend on how busy the main run loop is — same rationale as the
                     // raster async path. Main-actor bookkeeping hops to the completion below.
@@ -2873,7 +2889,10 @@ public final class MetalRenderer: @MainActor Renderer {
             )
             guard didSchedule else {
                 // The renderFrame coalescing gate normally prevents this; losing the race just skips.
+                // Nothing was encoded (the closure never ran), so commit both empty buffers to release
+                // GPU resources; the PT buffer commits first to keep the ordering invariant.
                 stats.frameStatus = .skippedRendererNotReady
+                ptCommandBuffer.commit()
                 cmd.commit()
                 return false
             }
@@ -2884,6 +2903,8 @@ public final class MetalRenderer: @MainActor Renderer {
             encodePreviewFrame()
         }
         stats = ptStats
+        // Commit the PT-image buffer first so its drawable writes precede the chrome buffer's.
+        ptCommandBuffer.commit()
         if encodingFailed {
             stats.frameStatus = .failedRenderEncoding
             cmd.commit()
