@@ -41,9 +41,42 @@ public final class RenderLoop {
     /// Default temporary continuous rendering window for interaction/easing.
     public static let defaultContinuousRenderDuration: TimeInterval = 0.5
 
+    /// Default fixed simulation step in seconds (60 Hz). Hosts that do not set
+    /// ``fixedDelta`` get this exact value, preserving pre-0.8 timing byte-for-byte.
+    public static let defaultFixedDelta: Float = 1.0 / 60.0
+    /// Smallest permitted fixed step in seconds (1000 Hz). Steps below this risk starving
+    /// rendering under the per-frame catch-up loop, so ``fixedDelta`` clamps up to it.
+    public static let minimumFixedDelta: Float = 1.0 / 1000.0
+    /// Largest permitted fixed step in seconds (10 Hz). Steps above this make component
+    /// motion visibly coarse, so ``fixedDelta`` clamps down to it.
+    public static let maximumFixedDelta: Float = 1.0 / 10.0
+
     private let renderer: Renderer
-    
-    private let fixedDelta: Float = 1.0 / 60.0
+
+    private var _fixedDelta: Float = RenderLoop.defaultFixedDelta
+
+    /// Fixed simulation step in seconds used to advance the scene. Defaults to
+    /// ``defaultFixedDelta`` (60 Hz). See ``ENGINE_CONTRACTS`` "Tick Contract" for the full
+    /// semantics; the essentials:
+    ///
+    /// - The scene advances in whole steps of this size; ``tick(_:)`` accumulates elapsed
+    ///   real time and drains it one fixed step at a time. Rendering always shows the latest
+    ///   completed simulation state — there is no render-state interpolation in 0.8.
+    /// - The value is clamped to the range ``minimumFixedDelta`` … ``maximumFixedDelta``
+    ///   (1000 Hz … 10 Hz) on assignment. Reads return the clamped value.
+    /// - Assigning mid-run is safe: only the step size changes. The accumulator (elapsed but
+    ///   un-simulated time) is left untouched, so there is no time jump and no burst of
+    ///   catch-up steps — the next ``tick(_:)`` simply drains the accumulator at the new step.
+    ///
+    /// - Important: On displays refreshing faster than `1 / fixedDelta`, component-driven
+    ///   motion advances unevenly (e.g. 2-1-2-1 steps per frame at 120 Hz for a 60 Hz step),
+    ///   because rendering shows the latest state without interpolation. This is the documented
+    ///   0.8 tradeoff; render-state interpolation is deferred (audit F8 / Scalability Phase IV).
+    public var fixedDelta: Float {
+        get { _fixedDelta }
+        set { _fixedDelta = min(max(newValue, Self.minimumFixedDelta), Self.maximumFixedDelta) }
+    }
+
     private var deltaAccumulator: Float = 0
     private var maxFrameDelta: Float = 1.0 / 10.0
     
@@ -126,11 +159,17 @@ public final class RenderLoop {
         guard let scene = scene else { return }
 
         // --- Update (fixed step) ---
+        // Accumulate elapsed real time and drain it one fixed step at a time. The remainder
+        // (less than one step) is carried in `deltaAccumulator` to the next tick — never
+        // discarded — so long-run simulation time stays accurate. Rendering below shows the
+        // latest completed state without interpolating by that remainder (audit F8 tradeoff,
+        // documented in `fixedDelta` and ENGINE_CONTRACTS "Tick Contract").
+        let step = _fixedDelta
         let clampedDelta = min(deltaTime, maxFrameDelta)
         deltaAccumulator += clampedDelta
-        while deltaAccumulator >= fixedDelta {
-            scene.update(fixedDelta)
-            deltaAccumulator -= fixedDelta
+        while deltaAccumulator >= step {
+            scene.update(step)
+            deltaAccumulator -= step
         }
         renderCameraOverride?.update(deltaTime: clampedDelta)
 
