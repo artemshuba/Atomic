@@ -27,7 +27,10 @@ public final class MaterialThumbnailRenderer {
 
     /// Returns a cached thumbnail for `material`, rendering one on a cache miss. `size` is in
     /// points and `scale` maps it to backing pixels. Returns nil if the backend cannot render.
-    public func thumbnail(for material: any Material, size: CGSize, scale: CGFloat = 2) -> CGImage? {
+    ///
+    /// - Note: `async` since the render-actor migration — it `await`s ``Renderer/renderImage`` (a raster
+    ///   still here, one hop). Migration: add `await` at the call site.
+    public func thumbnail(for material: any Material, size: CGSize, scale: CGFloat = 2) async -> CGImage? {
         let pixelWidth = max(1, Int((size.width * scale).rounded()))
         let pixelHeight = max(1, Int((size.height * scale).rounded()))
         let key = Key(signature: Self.signature(for: material), width: pixelWidth, height: pixelHeight)
@@ -37,7 +40,7 @@ public final class MaterialThumbnailRenderer {
             return cached
         }
 
-        guard let image = render(material: material, pixelWidth: pixelWidth, pixelHeight: pixelHeight) else {
+        guard let image = await render(material: material, pixelWidth: pixelWidth, pixelHeight: pixelHeight) else {
             return nil
         }
         store(key, image)
@@ -50,10 +53,10 @@ public final class MaterialThumbnailRenderer {
         lruOrder.removeAll()
     }
 
-    private func render(material: any Material, pixelWidth: Int, pixelHeight: Int) -> CGImage? {
+    private func render(material: any Material, pixelWidth: Int, pixelHeight: Int) async -> CGImage? {
         let scene = Self.makeScene(material: material)
         guard let cameraNode = scene.activeCamera,
-              let rendered = runtime.renderer.renderImage(
+              let rendered = await runtime.renderer.renderImage(
                 scene: scene,
                 camera: cameraNode,
                 size: CGSize(width: pixelWidth, height: pixelHeight),

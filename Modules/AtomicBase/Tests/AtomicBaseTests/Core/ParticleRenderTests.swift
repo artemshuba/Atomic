@@ -99,7 +99,7 @@ final class ParticleRenderTests: XCTestCase {
     /// A colored billboard is rasterized as a camera-facing quad: it fills the image center and leaves
     /// the corners at the cleared background. This exercises the full path component -> collector ->
     /// snapshot -> particle pass -> pixels in the offscreen renderer.
-    func testColoredBillboardRendersOverBackground() throws {
+    func testColoredBillboardRendersOverBackground() async throws {
         let renderer = try makeRenderer()
         let scene = Scene(environment: SceneEnvironment(
             background: .color(Vector3(0, 0, 0), colorEncoding: .linear)
@@ -114,12 +114,13 @@ final class ParticleRenderTests: XCTestCase {
             shape: .texturedQuad
         ))
 
-        let image = try XCTUnwrap(renderer.renderImage(
+        let __pt52 = await renderer.renderImage(
             scene: scene,
             camera: cameraNode,
             size: CGSize(width: 64, height: 64),
             supersampleFactor: 1
-        ))
+        )
+        let image = try XCTUnwrap(__pt52)
 
         let center = pixel(in: image, x: 32, y: 32)
         XCTAssertGreaterThan(center.r, 120, "billboard center should be lit red")
@@ -131,9 +132,9 @@ final class ParticleRenderTests: XCTestCase {
     }
 
     /// A transparent billboard does not change the rendered image.
-    func testTransparentBillboardLeavesBackgroundUnchanged() throws {
+    func testTransparentBillboardLeavesBackgroundUnchanged() async throws {
         let renderer = try makeRenderer()
-        func render(addBillboard: Bool) throws -> RenderedImage {
+        func render(addBillboard: Bool) async throws -> RenderedImage {
             let scene = Scene(environment: SceneEnvironment(
                 background: .color(Vector3(0, 0, 0), colorEncoding: .linear)
             ))
@@ -142,10 +143,13 @@ final class ParticleRenderTests: XCTestCase {
                 let node = scene.addNode(name: "Billboard", position: .zero)
                 node.addComponent(BillboardComponent(size: 3, color: Vector3(1, 0, 0), alpha: 0))
             }
-            return try XCTUnwrap(renderer.renderImage(
+            let __pt53 = await renderer.renderImage(
                 scene: scene, camera: cameraNode,
-                size: CGSize(width: 32, height: 32), supersampleFactor: 1))
+                size: CGSize(width: 32, height: 32), supersampleFactor: 1)
+            return try XCTUnwrap(__pt53)
         }
-        XCTAssertEqual(try render(addBillboard: true).rgba8Pixels, try render(addBillboard: false).rgba8Pixels)
+        let withBillboard = try await render(addBillboard: true)
+        let withoutBillboard = try await render(addBillboard: false)
+        XCTAssertEqual(withBillboard.rgba8Pixels, withoutBillboard.rgba8Pixels)
     }
 }

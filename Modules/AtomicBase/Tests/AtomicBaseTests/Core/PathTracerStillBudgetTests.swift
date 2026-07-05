@@ -15,14 +15,16 @@ import XCTest
 final class PathTracerStillBudgetTests: XCTestCase {
     // MARK: - Determinism
 
-    func testFixedBudgetIsDeterministicAcrossRenders() throws {
+    func testFixedBudgetIsDeterministicAcrossRenders() async throws {
         let (scene, camera) = try makeScene()
         let renderer = try makeRenderer(samples: 8)
 
-        let first = try XCTUnwrap(renderer.renderImage(
-            scene: scene, camera: camera, size: size, supersampleFactor: 1))
-        let second = try XCTUnwrap(renderer.renderImage(
-            scene: scene, camera: camera, size: size, supersampleFactor: 1))
+        let __pt54 = await renderer.renderImage(
+            scene: scene, camera: camera, size: size, supersampleFactor: 1)
+        let first = try XCTUnwrap(__pt54)
+        let __pt55 = await renderer.renderImage(
+            scene: scene, camera: camera, size: size, supersampleFactor: 1)
+        let second = try XCTUnwrap(__pt55)
 
         XCTAssertEqual(first.width, second.width)
         XCTAssertEqual(first.height, second.height)
@@ -32,13 +34,17 @@ final class PathTracerStillBudgetTests: XCTestCase {
 
     // MARK: - Budget efficacy (the 1-spp regression guard)
 
-    func testHigherBudgetChangesTheImage() throws {
+    func testHigherBudgetChangesTheImage() async throws {
         let (scene, camera) = try makeScene()
 
-        let oneSample = try XCTUnwrap(try makeRenderer(samples: 1).renderImage(
-            scene: scene, camera: camera, size: size, supersampleFactor: 1))
-        let eightSamples = try XCTUnwrap(try makeRenderer(samples: 8).renderImage(
-            scene: scene, camera: camera, size: size, supersampleFactor: 1))
+        let oneRenderer = try makeRenderer(samples: 1)
+        let oneSampleImage = await oneRenderer.renderImage(
+            scene: scene, camera: camera, size: size, supersampleFactor: 1)
+        let oneSample = try XCTUnwrap(oneSampleImage)
+        let eightRenderer = try makeRenderer(samples: 8)
+        let eightSamplesImage = await eightRenderer.renderImage(
+            scene: scene, camera: camera, size: size, supersampleFactor: 1)
+        let eightSamples = try XCTUnwrap(eightSamplesImage)
 
         XCTAssertEqual(oneSample.rgba8Pixels.count, eightSamples.rgba8Pixels.count)
         // The whole point of honoring the budget: 8 spp must differ from 1 spp. Equality here means the
@@ -54,14 +60,14 @@ final class PathTracerStillBudgetTests: XCTestCase {
 
     // MARK: - Progress callback
 
-    func testProgressCallbackFiresPerSampleWithMonotonicCounts() throws {
+    func testProgressCallbackFiresPerSampleWithMonotonicCounts() async throws {
         let (scene, camera) = try makeScene()
         let targetSamples = 6
         let renderer = try makeRenderer(samples: targetSamples)
 
         var counts: [Int] = []
         var targets: [Int?] = []
-        let image = renderer.renderPathTracerImage(
+        let image = await renderer.renderPathTracerImage(
             scene: scene, camera: camera, size: size, options: RenderImageOptions()
         ) { progress in
             counts.append(progress.sampleCount)
@@ -76,12 +82,12 @@ final class PathTracerStillBudgetTests: XCTestCase {
         XCTAssertEqual(targets, Array(repeating: targetSamples, count: targetSamples))
     }
 
-    func testProgressFractionReachesOne() throws {
+    func testProgressFractionReachesOne() async throws {
         let (scene, camera) = try makeScene()
         let renderer = try makeRenderer(samples: 4)
 
         var lastFraction: Double?
-        _ = renderer.renderPathTracerImage(
+        _ = await renderer.renderPathTracerImage(
             scene: scene, camera: camera, size: size, options: RenderImageOptions()
         ) { progress in
             lastFraction = progress.fraction
@@ -92,13 +98,13 @@ final class PathTracerStillBudgetTests: XCTestCase {
 
     // MARK: - Cancellation
 
-    func testCancellationStopsEarlyAndReturnsPartialImage() throws {
+    func testCancellationStopsEarlyAndReturnsPartialImage() async throws {
         let (scene, camera) = try makeScene()
         let renderer = try makeRenderer(samples: 32)
 
         var observed: [Int] = []
         let cancelAfter = 3
-        let image = renderer.renderPathTracerImage(
+        let image = await renderer.renderPathTracerImage(
             scene: scene, camera: camera, size: size, options: RenderImageOptions()
         ) { progress in
             observed.append(progress.sampleCount)
@@ -115,14 +121,14 @@ final class PathTracerStillBudgetTests: XCTestCase {
         XCTAssertEqual(partial.height, Int(size.height))
     }
 
-    func testCancellationBeforeFirstSampleReturnsNil() throws {
+    func testCancellationBeforeFirstSampleReturnsNil() async throws {
         let (scene, camera) = try makeScene()
         let renderer = try makeRenderer(samples: 8)
 
         // Cancelling on the very first callback still yields the first accumulated sample (the callback
         // fires *after* the sample lands), so the image is the 1-spp partial — never nil for a valid
         // scene. This documents that at least one sample always completes before a cancel is observed.
-        let image = renderer.renderPathTracerImage(
+        let image = await renderer.renderPathTracerImage(
             scene: scene, camera: camera, size: size, options: RenderImageOptions()
         ) { _ in false }
         XCTAssertNotNil(image)
@@ -130,13 +136,13 @@ final class PathTracerStillBudgetTests: XCTestCase {
 
     // MARK: - Fallback
 
-    func testNonPathTracerModeFallsBackToRasterAndSkipsCallback() throws {
+    func testNonPathTracerModeFallsBackToRasterAndSkipsCallback() async throws {
         let (scene, camera) = try makeScene()
         let renderer = try makeRenderer(samples: 8)
         renderer.renderMode = .realtime
 
         var callbackFired = false
-        let image = renderer.renderPathTracerImage(
+        let image = await renderer.renderPathTracerImage(
             scene: scene, camera: camera, size: size, options: RenderImageOptions()
         ) { _ in
             callbackFired = true

@@ -74,7 +74,7 @@ final class ScreenSpaceReflectionTests: XCTestCase {
         return sum
     }
 
-    private func renderReflectiveFloor(ssrEnabled: Bool) throws -> RenderedImage {
+    private func renderReflectiveFloor(ssrEnabled: Bool) async throws -> RenderedImage {
         let renderer = try MetalRenderer()
         renderer.screenSpaceReflection = RendererScreenSpaceReflectionSettings(
             isEnabled: ssrEnabled,
@@ -103,16 +103,17 @@ final class ScreenSpaceReflectionTests: XCTestCase {
             material: BasicMaterial(color: Vector3(1, 0, 0), isEmissive: true, lightingEnabled: false))
         red.position = Vector3(0, 2, -2)
 
-        return try XCTUnwrap(renderer.renderImage(
+        let __pt70 = await renderer.renderImage(
             scene: scene, camera: cameraNode,
-            size: CGSize(width: 96, height: 96), supersampleFactor: 1))
+            size: CGSize(width: 96, height: 96), supersampleFactor: 1)
+        return try XCTUnwrap(__pt70)
     }
 
     /// Enabling SSR makes the metal floor reflect the red object, adding red the disabled render lacks.
     /// (The red object itself renders identically in both, so the difference isolates the reflection.)
-    func testReflectiveFloorReflectsObjectWhenEnabled() throws {
-        let withoutSSR = try renderReflectiveFloor(ssrEnabled: false)
-        let withSSR = try renderReflectiveFloor(ssrEnabled: true)
+    func testReflectiveFloorReflectsObjectWhenEnabled() async throws {
+        let withoutSSR = try await renderReflectiveFloor(ssrEnabled: false)
+        let withSSR = try await renderReflectiveFloor(ssrEnabled: true)
         XCTAssertGreaterThan(
             totalRed(withSSR), totalRed(withoutSSR) + 500,
             "SSR should add the red reflection of the object in the floor")

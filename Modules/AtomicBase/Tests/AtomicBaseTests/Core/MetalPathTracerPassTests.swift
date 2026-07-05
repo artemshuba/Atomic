@@ -342,15 +342,17 @@ final class MetalPathTracerPassTests: XCTestCase {
     }
 
     @MainActor
-    func testGPUPathTracerStillImageRendererProducesRGBA8Image() throws {
+    func testGPUPathTracerStillImageRendererProducesRGBA8Image() async throws {
         guard let device = MTLCreateSystemDefaultDevice() else {
             throw XCTSkip("Metal device unavailable")
         }
         let queue = try XCTUnwrap(device.makeCommandQueue())
         let library = try makeAtomicBaseLibrary(device: device)
         let snapshot = try makePreviewParitySnapshot()
-        let renderer = MetalPathTracerStillImageRenderer(device: device, queue: queue)
-        let image = try XCTUnwrap(renderer.renderImage(
+        let renderer = await RenderActor.shared.run {
+            MetalPathTracerStillImageRenderer(device: device, queue: queue)
+        }
+        let __pt29 = await renderer.renderImage(
             snapshot: snapshot,
             backend: .compute,
             targetWidth: 12,
@@ -361,7 +363,8 @@ final class MetalPathTracerPassTests: XCTestCase {
             qualitySettings: RendererPathTracerSettings(),
             library: library,
             resourceCache: MetalResourceCache(device: device)
-        ))
+        )
+        let image = try XCTUnwrap(__pt29)
 
         XCTAssertEqual(image.width, 12)
         XCTAssertEqual(image.height, 8)
@@ -372,7 +375,7 @@ final class MetalPathTracerPassTests: XCTestCase {
     }
 
     @MainActor
-    func testGPUPathTracerStillImageRendererUsesMaterialTextureAtlas() throws {
+    func testGPUPathTracerStillImageRendererUsesMaterialTextureAtlas() async throws {
         guard let device = MTLCreateSystemDefaultDevice() else {
             throw XCTSkip("Metal device unavailable")
         }
@@ -396,8 +399,10 @@ final class MetalPathTracerPassTests: XCTestCase {
         let snapshot = try makeUnlitTexturedSnapshot(
             textureReference: TextureReference.file(textureURL, colorEncoding: .linear)
         )
-        let renderer = MetalPathTracerStillImageRenderer(device: device, queue: queue)
-        let image = try XCTUnwrap(renderer.renderImage(
+        let renderer = await RenderActor.shared.run {
+            MetalPathTracerStillImageRenderer(device: device, queue: queue)
+        }
+        let __pt30 = await renderer.renderImage(
             snapshot: snapshot,
             backend: .compute,
             targetWidth: 16,
@@ -408,7 +413,8 @@ final class MetalPathTracerPassTests: XCTestCase {
             qualitySettings: RendererPathTracerSettings(),
             library: library,
             resourceCache: MetalResourceCache(device: device)
-        ))
+        )
+        let image = try XCTUnwrap(__pt30)
 
         let center = normalizedPixel(in: image, x: 8, y: 8)
         XCTAssertGreaterThan(center.x, 0.75)

@@ -128,7 +128,7 @@ final class ParticleEmitterTests: XCTestCase {
     // MARK: - Rendering
 
     /// A burst of large additive particles renders visible pixels through the offscreen renderer.
-    func testEmitterBurstRendersVisiblePixels() throws {
+    func testEmitterBurstRendersVisiblePixels() async throws {
         let renderer = try MetalRenderer()
         let scene = Scene(environment: SceneEnvironment(
             background: .color(Vector3(0, 0, 0), colorEncoding: .linear)))
@@ -140,9 +140,10 @@ final class ParticleEmitterTests: XCTestCase {
         scene.addNode(name: "Emitter").addComponent(emitter)
         emitter.emitBurst(8)
 
-        let image = try XCTUnwrap(renderer.renderImage(
+        let __pt51 = await renderer.renderImage(
             scene: scene, camera: cameraNode,
-            size: CGSize(width: 64, height: 64), supersampleFactor: 1))
+            size: CGSize(width: 64, height: 64), supersampleFactor: 1)
+        let image = try XCTUnwrap(__pt51)
 
         let center = image.rgba8Pixels
         let centerIndex = (32 * 64 + 32) * 4

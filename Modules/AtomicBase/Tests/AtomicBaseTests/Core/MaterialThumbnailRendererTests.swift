@@ -4,33 +4,37 @@ import Metal
 
 final class MaterialThumbnailRendererTests: XCTestCase {
     @MainActor
-    func testRendersBasicMaterialThumbnailAtBackingPixelSize() throws {
+    func testRendersBasicMaterialThumbnailAtBackingPixelSize() async throws {
         try XCTSkipIf(MTLCreateSystemDefaultDevice() == nil, "Requires a Metal device")
         let renderer = try MaterialThumbnailRenderer()
 
-        let image = try XCTUnwrap(renderer.thumbnail(
+        let __pt25 = await renderer.thumbnail(
             for: BasicMaterial(color: Vector3(0.8, 0.2, 0.2)),
             size: CGSize(width: 64, height: 64),
             scale: 2
-        ))
+        )
+        let image = try XCTUnwrap(__pt25)
 
         XCTAssertEqual(image.width, 128)
         XCTAssertEqual(image.height, 128)
     }
 
     @MainActor
-    func testReturnsCachedImageForIdenticalMaterialAndDistinctForChangedContent() throws {
+    func testReturnsCachedImageForIdenticalMaterialAndDistinctForChangedContent() async throws {
         try XCTSkipIf(MTLCreateSystemDefaultDevice() == nil, "Requires a Metal device")
         let renderer = try MaterialThumbnailRenderer()
         let size = CGSize(width: 48, height: 48)
 
         let red = BasicMaterial(color: Vector3(0.8, 0.2, 0.2))
-        let first = try XCTUnwrap(renderer.thumbnail(for: red, size: size))
-        let second = try XCTUnwrap(renderer.thumbnail(for: red, size: size))
+        let __pt26 = await renderer.thumbnail(for: red, size: size)
+        let first = try XCTUnwrap(__pt26)
+        let __pt27 = await renderer.thumbnail(for: red, size: size)
+        let second = try XCTUnwrap(__pt27)
         XCTAssertTrue(first === second, "Identical material content should hit the cache")
 
         let blue = BasicMaterial(color: Vector3(0.2, 0.3, 0.8))
-        let other = try XCTUnwrap(renderer.thumbnail(for: blue, size: size))
+        let __pt28 = await renderer.thumbnail(for: blue, size: size)
+        let other = try XCTUnwrap(__pt28)
         XCTAssertFalse(first === other, "Changed material content should produce a new thumbnail")
     }
 

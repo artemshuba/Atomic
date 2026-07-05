@@ -37,18 +37,20 @@ final class RendererAtmosphereAerialPerspectiveTests: XCTestCase {
         return (scene, camera)
     }
 
-    func testAerialPerspectiveChangesLitGeometry() throws {
+    func testAerialPerspectiveChangesLitGeometry() async throws {
         let renderer = try MetalRenderer()
         let size = CGSize(width: 64, height: 64)
 
         let off = litScene()
         renderer.atmosphere = RendererAtmosphereSettings(isEnabled: false, profile: profile())
-        let offImage = try XCTUnwrap(renderer.renderImage(scene: off.scene, camera: off.camera,
-                                                          size: size, supersampleFactor: 1))
+        let __pt62 = await renderer.renderImage(scene: off.scene, camera: off.camera,
+                                                          size: size, supersampleFactor: 1)
+        let offImage = try XCTUnwrap(__pt62)
         let on = litScene()
         renderer.atmosphere = RendererAtmosphereSettings(isEnabled: true, profile: profile())
-        let onImage = try XCTUnwrap(renderer.renderImage(scene: on.scene, camera: on.camera,
-                                                        size: size, supersampleFactor: 1))
+        let __pt63 = await renderer.renderImage(scene: on.scene, camera: on.camera,
+                                                        size: size, supersampleFactor: 1)
+        let onImage = try XCTUnwrap(__pt63)
 
         XCTAssertNotEqual(offImage.rgba8Pixels, onImage.rgba8Pixels,
                           "aerial perspective must affect geometry the view ray reaches through the shell")
@@ -68,17 +70,19 @@ final class RendererAtmosphereAerialPerspectiveTests: XCTestCase {
                       "aerial perspective must add blue-dominant Rayleigh in-scatter somewhere")
     }
 
-    func testDisabledAerialPerspectiveIsNoOp() throws {
+    func testDisabledAerialPerspectiveIsNoOp() async throws {
         let size = CGSize(width: 48, height: 48)
         let plain = try MetalRenderer()
         let s1 = litScene()
-        let a = try XCTUnwrap(plain.renderImage(scene: s1.scene, camera: s1.camera,
-                                                size: size, supersampleFactor: 1))
+        let __pt64 = await plain.renderImage(scene: s1.scene, camera: s1.camera,
+                                                size: size, supersampleFactor: 1)
+        let a = try XCTUnwrap(__pt64)
         let configured = try MetalRenderer()
         configured.atmosphere = RendererAtmosphereSettings(isEnabled: false, profile: profile())
         let s2 = litScene()
-        let b = try XCTUnwrap(configured.renderImage(scene: s2.scene, camera: s2.camera,
-                                                     size: size, supersampleFactor: 1))
+        let __pt65 = await configured.renderImage(scene: s2.scene, camera: s2.camera,
+                                                     size: size, supersampleFactor: 1)
+        let b = try XCTUnwrap(__pt65)
         XCTAssertEqual(a.rgba8Pixels, b.rgba8Pixels, "a disabled atmosphere must not change lit geometry")
     }
 }

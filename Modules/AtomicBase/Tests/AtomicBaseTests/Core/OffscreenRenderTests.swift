@@ -11,7 +11,7 @@ final class OffscreenRenderTests: XCTestCase {
         return renderer
     }
 
-    func testRendersImageAtRequestedSizeWithKnownPixels() throws {
+    func testRendersImageAtRequestedSizeWithKnownPixels() async throws {
         let renderer = try makeRenderer()
 
         let scene = Scene(environment: SceneEnvironment(
@@ -25,12 +25,13 @@ final class OffscreenRenderTests: XCTestCase {
             material: BasicMaterial(color: Vector3(1, 0, 0), isEmissive: true, lightingEnabled: false)
         )
 
-        let image = try XCTUnwrap(renderer.renderImage(
+        let __pt32 = await renderer.renderImage(
             scene: scene,
             camera: cameraNode,
             size: CGSize(width: 64, height: 64),
             supersampleFactor: 2
-        ))
+        )
+        let image = try XCTUnwrap(__pt32)
 
         XCTAssertEqual(image.width, 64)
         XCTAssertEqual(image.height, 64)
@@ -49,7 +50,7 @@ final class OffscreenRenderTests: XCTestCase {
         XCTAssertLessThan(corner.b, 30)
     }
 
-    func testRegisteredShaderMaterialRendersThroughCustomFragment() throws {
+    func testRegisteredShaderMaterialRendersThroughCustomFragment() async throws {
         let renderer = try makeRenderer()
         try renderer.registerShaderMaterial(MetalShaderMaterialDefinition(
             shaderID: "atomic.test.solid",
@@ -72,12 +73,13 @@ final class OffscreenRenderTests: XCTestCase {
             )
         )
 
-        let image = try XCTUnwrap(renderer.renderImage(
+        let __pt33 = await renderer.renderImage(
             scene: scene,
             camera: cameraNode,
             size: CGSize(width: 64, height: 64),
             supersampleFactor: 1
-        ))
+        )
+        let image = try XCTUnwrap(__pt33)
 
         let center = pixel(in: image, x: 32, y: 32)
         XCTAssertGreaterThan(center.g, 180)
@@ -85,7 +87,7 @@ final class OffscreenRenderTests: XCTestCase {
         XCTAssertLessThan(center.b, 80)
     }
 
-    func testImageOrientationIsNotFlippedOrMirrored() throws {
+    func testImageOrientationIsNotFlippedOrMirrored() async throws {
         let renderer = try makeRenderer()
 
         let scene = Scene(environment: SceneEnvironment(
@@ -100,12 +102,13 @@ final class OffscreenRenderTests: XCTestCase {
             position: Vector3(1.4, 1.0, 0)
         )
 
-        let image = try XCTUnwrap(renderer.renderImage(
+        let __pt34 = await renderer.renderImage(
             scene: scene,
             camera: cameraNode,
             size: CGSize(width: 80, height: 80),
             supersampleFactor: 1
-        ))
+        )
+        let image = try XCTUnwrap(__pt34)
 
         // The marker is up-right in the world, so its bright pixels must fall in
         // the top-right quadrant of the image (row 0 = top). A vertical flip or
@@ -120,7 +123,7 @@ final class OffscreenRenderTests: XCTestCase {
         XCTAssertGreaterThan(topRight, bottomLeft)
     }
 
-    func testPathTracerModeRendersStillImageThroughComputePath() throws {
+    func testPathTracerModeRendersStillImageThroughComputePath() async throws {
         let renderer = try makeRenderer()
         renderer.renderMode = .pathTracer
         renderer.pathTracerBackend = .compute
@@ -135,12 +138,13 @@ final class OffscreenRenderTests: XCTestCase {
             material: BasicMaterial(color: Vector3(1, 0, 0), isEmissive: true, lightingEnabled: false)
         )
 
-        let image = try XCTUnwrap(renderer.renderImage(
+        let __pt35 = await renderer.renderImage(
             scene: scene,
             camera: cameraNode,
             size: CGSize(width: 64, height: 64),
             supersampleFactor: 2
-        ))
+        )
+        let image = try XCTUnwrap(__pt35)
 
         XCTAssertEqual(image.width, 64)
         XCTAssertEqual(image.height, 64)
@@ -151,7 +155,7 @@ final class OffscreenRenderTests: XCTestCase {
         XCTAssertLessThan(center.b, 60)
     }
 
-    func testPathTracerPreviewDriverRendersImageThroughComputePath() throws {
+    func testPathTracerPreviewDriverRendersImageThroughComputePath() async throws {
         let renderer = try makeRenderer()
         renderer.renderMode = .pathTracer
         renderer.pathTracerBackend = .compute
@@ -184,7 +188,7 @@ final class OffscreenRenderTests: XCTestCase {
         XCTAssertLessThan(center.b, 60)
     }
 
-    func testPortalBackdropMaterialRendersStableFallbackInRasterPath() throws {
+    func testPortalBackdropMaterialRendersStableFallbackInRasterPath() async throws {
         let renderer = try makeRenderer()
 
         let scene = Scene(environment: SceneEnvironment(
@@ -201,12 +205,13 @@ final class OffscreenRenderTests: XCTestCase {
             )
         )
 
-        let image = try XCTUnwrap(renderer.renderImage(
+        let __pt36 = await renderer.renderImage(
             scene: scene,
             camera: cameraNode,
             size: CGSize(width: 64, height: 64),
             supersampleFactor: 1
-        ))
+        )
+        let image = try XCTUnwrap(__pt36)
 
         let center = pixel(in: image, x: 32, y: 32)
         XCTAssertGreaterThan(center.b, center.r)
@@ -214,7 +219,7 @@ final class OffscreenRenderTests: XCTestCase {
         XCTAssertGreaterThan(center.b, 120)
     }
 
-    func testRenderImageOptionsDefaultPreservesLegacyNoPostOutput() throws {
+    func testRenderImageOptionsDefaultPreservesLegacyNoPostOutput() async throws {
         let renderer = try makeRenderer()
         renderer.colorGrading = RendererColorGradeSettings(
             isEnabled: true,
@@ -234,25 +239,27 @@ final class OffscreenRenderTests: XCTestCase {
             material: BasicMaterial(color: Vector3(1, 1, 1), isEmissive: true, lightingEnabled: false)
         )
 
-        let legacy = try XCTUnwrap(renderer.renderImage(
+        let __pt37 = await renderer.renderImage(
             scene: scene,
             camera: cameraNode,
             size: CGSize(width: 48, height: 48),
             supersampleFactor: 1
-        ))
-        let optioned = try XCTUnwrap(renderer.renderImage(
+        )
+        let legacy = try XCTUnwrap(__pt37)
+        let __pt38 = await renderer.renderImage(
             scene: scene,
             camera: cameraNode,
             size: CGSize(width: 48, height: 48),
             options: RenderImageOptions(supersampleFactor: 1)
-        ))
+        )
+        let optioned = try XCTUnwrap(__pt38)
 
         XCTAssertEqual(optioned.width, legacy.width)
         XCTAssertEqual(optioned.height, legacy.height)
         XCTAssertEqual(optioned.rgba8Pixels, legacy.rgba8Pixels)
     }
 
-    func testRenderImageOptionsCanOptIntoRasterPostColorGrade() throws {
+    func testRenderImageOptionsCanOptIntoRasterPostColorGrade() async throws {
         let renderer = try makeRenderer()
         renderer.colorGrading = RendererColorGradeSettings(
             isEnabled: true,
@@ -272,18 +279,20 @@ final class OffscreenRenderTests: XCTestCase {
             material: BasicMaterial(color: Vector3(1, 1, 1), isEmissive: true, lightingEnabled: false)
         )
 
-        let noPost = try XCTUnwrap(renderer.renderImage(
+        let __pt39 = await renderer.renderImage(
             scene: scene,
             camera: cameraNode,
             size: CGSize(width: 48, height: 48),
             options: RenderImageOptions(supersampleFactor: 1)
-        ))
-        let post = try XCTUnwrap(renderer.renderImage(
+        )
+        let noPost = try XCTUnwrap(__pt39)
+        let __pt40 = await renderer.renderImage(
             scene: scene,
             camera: cameraNode,
             size: CGSize(width: 48, height: 48),
             options: RenderImageOptions(supersampleFactor: 1, includesPostProcessing: true)
-        ))
+        )
+        let post = try XCTUnwrap(__pt40)
 
         let centerNoPost = pixel(in: noPost, x: 24, y: 24)
         XCTAssertGreaterThan(centerNoPost.r, 150)
@@ -296,7 +305,7 @@ final class OffscreenRenderTests: XCTestCase {
         XCTAssertLessThan(centerPost.b, 40)
     }
 
-    func testProceduralSkyStarsRenderWithoutTextureAssets() throws {
+    func testProceduralSkyStarsRenderWithoutTextureAssets() async throws {
         let renderer = try makeRenderer()
         let sky = ProceduralSky(
             zenithColor: .zero,
@@ -316,12 +325,13 @@ final class OffscreenRenderTests: XCTestCase {
         let scene = Scene(environment: SceneEnvironment(background: .proceduralSky(sky)))
         let cameraNode = scene.addCamera(position: Vector3(0, 0, 0), lookAt: Vector3(0, 0, -1), fov: 70)
 
-        let image = try XCTUnwrap(renderer.renderImage(
+        let __pt41 = await renderer.renderImage(
             scene: scene,
             camera: cameraNode,
             size: CGSize(width: 64, height: 64),
             supersampleFactor: 1
-        ))
+        )
+        let image = try XCTUnwrap(__pt41)
 
         var brightPixels = 0
         var index = 0
@@ -336,7 +346,7 @@ final class OffscreenRenderTests: XCTestCase {
         XCTAssertGreaterThan(brightPixels, 20)
     }
 
-    func testProceduralSkyNoiseLayersRenderWithoutTextureAssets() throws {
+    func testProceduralSkyNoiseLayersRenderWithoutTextureAssets() async throws {
         let renderer = try makeRenderer()
         let sky = ProceduralSky(
             zenithColor: .zero,
@@ -370,12 +380,13 @@ final class OffscreenRenderTests: XCTestCase {
         let scene = Scene(environment: SceneEnvironment(background: .proceduralSky(sky)))
         let cameraNode = scene.addCamera(position: Vector3(0, 0, 0), lookAt: Vector3(0, 0, -1), fov: 70)
 
-        let image = try XCTUnwrap(renderer.renderImage(
+        let __pt42 = await renderer.renderImage(
             scene: scene,
             camera: cameraNode,
             size: CGSize(width: 64, height: 64),
             supersampleFactor: 1
-        ))
+        )
+        let image = try XCTUnwrap(__pt42)
 
         let center = pixel(in: image, x: 32, y: 32)
         XCTAssertGreaterThan(brightness(of: center), 30)
@@ -386,7 +397,7 @@ final class OffscreenRenderTests: XCTestCase {
 
     /// `collectStats: true` reports a positive, plausible GPU time for a non-trivial offscreen render,
     /// so the host can build perf baselines from true GPU ms instead of readback-tainted wall clock.
-    func testCollectStatsReportsPlausibleGPUTime() throws {
+    func testCollectStatsReportsPlausibleGPUTime() async throws {
         let renderer = try makeRenderer()
 
         let scene = Scene(environment: SceneEnvironment(
@@ -399,12 +410,13 @@ final class OffscreenRenderTests: XCTestCase {
             material: BasicMaterial(color: Vector3(1, 0, 0), isEmissive: true, lightingEnabled: false)
         )
 
-        let image = try XCTUnwrap(renderer.renderImage(
+        let __pt43 = await renderer.renderImage(
             scene: scene,
             camera: cameraNode,
             size: CGSize(width: 128, height: 128),
             options: RenderImageOptions(supersampleFactor: 2, collectStats: true)
-        ))
+        )
+        let image = try XCTUnwrap(__pt43)
 
         let gpuTime = try XCTUnwrap(image.gpuTimeSeconds, "collectStats must report a GPU time")
         XCTAssertGreaterThan(gpuTime, 0)
@@ -414,7 +426,7 @@ final class OffscreenRenderTests: XCTestCase {
 
     /// Default options leave stats unreported and image output byte-for-byte unchanged: opting into
     /// stats must not perturb the pixels or the historical no-stats behavior.
-    func testDefaultOptionsReportNoStatsAndUnchangedOutput() throws {
+    func testDefaultOptionsReportNoStatsAndUnchangedOutput() async throws {
         let renderer = try makeRenderer()
 
         let scene = Scene(environment: SceneEnvironment(
@@ -428,11 +440,13 @@ final class OffscreenRenderTests: XCTestCase {
         )
         let size = CGSize(width: 64, height: 64)
 
-        let defaultImage = try XCTUnwrap(renderer.renderImage(
-            scene: scene, camera: cameraNode, size: size, options: RenderImageOptions(supersampleFactor: 2)))
-        let statsImage = try XCTUnwrap(renderer.renderImage(
+        let __pt44 = await renderer.renderImage(
+            scene: scene, camera: cameraNode, size: size, options: RenderImageOptions(supersampleFactor: 2))
+        let defaultImage = try XCTUnwrap(__pt44)
+        let __pt45 = await renderer.renderImage(
             scene: scene, camera: cameraNode, size: size,
-            options: RenderImageOptions(supersampleFactor: 2, collectStats: true)))
+            options: RenderImageOptions(supersampleFactor: 2, collectStats: true))
+        let statsImage = try XCTUnwrap(__pt45)
 
         XCTAssertNil(defaultImage.gpuTimeSeconds, "stats stay nil unless collectStats is set")
         XCTAssertEqual(statsImage.rgba8Pixels, defaultImage.rgba8Pixels,
@@ -444,22 +458,24 @@ final class OffscreenRenderTests: XCTestCase {
     /// The offscreen raster still must draw the same environment background as the live path: setting an
     /// `environmentTexture` has to change the returned image (the bug this fixes left offscreen stills
     /// showing only the cleared background, so environment regressions were invisible to headless smoke).
-    func testEnvironmentTextureChangesAreVisibleInOffscreenRasterImage() throws {
+    func testEnvironmentTextureChangesAreVisibleInOffscreenRasterImage() async throws {
         let renderer = try makeRenderer()
         let scene = Scene(environment: SceneEnvironment(background: .proceduralSky(ProceduralSky())))
         let cameraNode = scene.addCamera(position: Vector3(0, 0, 4), lookAt: Vector3(0, 0, 0), fov: 60)
         let size = CGSize(width: 48, height: 48)
 
         // Control: the default procedural sky background (no environment) is a blue/white gradient.
-        let baseline = try XCTUnwrap(renderer.renderImage(
-            scene: scene, camera: cameraNode, size: size, supersampleFactor: 1))
+        let __pt46 = await renderer.renderImage(
+            scene: scene, camera: cameraNode, size: size, supersampleFactor: 1)
+        let baseline = try XCTUnwrap(__pt46)
         let baselineCorner = pixel(in: baseline, x: 2, y: 2)
 
         // A solid-red equirect environment must replace that background with red in the offscreen image.
         let equirect = try makeSolidEquirectTexture(device: renderer.device, color: SIMD4<Float>(1, 0, 0, 1))
         renderer.setEnvironmentTexture(equirect, sourceURL: nil)
-        let withEnvironment = try XCTUnwrap(renderer.renderImage(
-            scene: scene, camera: cameraNode, size: size, supersampleFactor: 1))
+        let __pt47 = await renderer.renderImage(
+            scene: scene, camera: cameraNode, size: size, supersampleFactor: 1)
+        let withEnvironment = try XCTUnwrap(__pt47)
         let environmentCorner = pixel(in: withEnvironment, x: 2, y: 2)
 
         XCTAssertGreaterThan(Int(environmentCorner.r), Int(environmentCorner.g) + 40)
@@ -469,7 +485,7 @@ final class OffscreenRenderTests: XCTestCase {
     }
 
     /// `environmentIntensity` is applied in the offscreen path, matching live raster.
-    func testEnvironmentIntensityScalesOffscreenBackground() throws {
+    func testEnvironmentIntensityScalesOffscreenBackground() async throws {
         let renderer = try makeRenderer()
         let equirect = try makeSolidEquirectTexture(device: renderer.device, color: SIMD4<Float>(1, 1, 1, 1))
         renderer.setEnvironmentTexture(equirect, sourceURL: nil)
@@ -478,11 +494,13 @@ final class OffscreenRenderTests: XCTestCase {
         let size = CGSize(width: 32, height: 32)
 
         renderer.environmentIntensity = 1.0
-        let bright = try XCTUnwrap(renderer.renderImage(
-            scene: scene, camera: cameraNode, size: size, supersampleFactor: 1))
+        let __pt48 = await renderer.renderImage(
+            scene: scene, camera: cameraNode, size: size, supersampleFactor: 1)
+        let bright = try XCTUnwrap(__pt48)
         renderer.environmentIntensity = 0.0
-        let dark = try XCTUnwrap(renderer.renderImage(
-            scene: scene, camera: cameraNode, size: size, supersampleFactor: 1))
+        let __pt49 = await renderer.renderImage(
+            scene: scene, camera: cameraNode, size: size, supersampleFactor: 1)
+        let dark = try XCTUnwrap(__pt49)
 
         XCTAssertGreaterThan(Int(pixel(in: bright, x: 2, y: 2).r), Int(pixel(in: dark, x: 2, y: 2).r) + 40)
     }
@@ -526,10 +544,10 @@ final class OffscreenRenderTests: XCTestCase {
         return total
     }
 
-    func testSupersampleReducesEdgeAliasing() throws {
+    func testSupersampleReducesEdgeAliasing() async throws {
         let renderer = try makeRenderer()
 
-        func renderMarker(supersample: Int) throws -> RenderedImage {
+        func renderMarker(supersample: Int) async throws -> RenderedImage {
             let scene = Scene(environment: SceneEnvironment(
                 background: .color(Vector3(0, 0, 0), colorEncoding: .linear)
             ))
@@ -541,12 +559,13 @@ final class OffscreenRenderTests: XCTestCase {
                 material: BasicMaterial(color: Vector3(1, 1, 1), isEmissive: true, lightingEnabled: false),
                 rotation: Vector3(0, 0, 0.5)
             )
-            return try XCTUnwrap(renderer.renderImage(
+            let __pt50 = await renderer.renderImage(
                 scene: scene,
                 camera: cameraNode,
                 size: CGSize(width: 96, height: 96),
                 supersampleFactor: supersample
-            ))
+            )
+            return try XCTUnwrap(__pt50)
         }
 
         // Count intermediate (anti-aliased) pixels along edges: a supersampled
@@ -564,8 +583,8 @@ final class OffscreenRenderTests: XCTestCase {
             return count
         }
 
-        let aliased = try renderMarker(supersample: 1)
-        let supersampled = try renderMarker(supersample: 4)
+        let aliased = try await renderMarker(supersample: 1)
+        let supersampled = try await renderMarker(supersample: 4)
 
         XCTAssertGreaterThan(intermediatePixelCount(supersampled), intermediatePixelCount(aliased))
     }

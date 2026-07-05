@@ -26,15 +26,19 @@ actor RenderActor {
     static let shared = RenderActor()
 
     private init() {}
+}
 
-    /// Runs `body` on the render actor and returns its result.
+extension RenderActor {
+    /// Runs `body` with render-actor isolation and returns its result.
     ///
-    /// Bridges main-actor call sites to render-isolated work: `await` this to offload encoding without
-    /// blocking the caller, or to serialize access to render-isolated state from a nonisolated context.
+    /// Bridges main-actor (or nonisolated) call sites to render-isolated work: `await` this to offload
+    /// encoding without blocking the caller, or to serialize access to render-isolated state.
     ///
-    /// - Parameter body: work to run with render-actor isolation. It and its result are `Sendable` so
-    ///   nothing non-isolated leaks across the boundary.
-    func run<T: Sendable>(_ body: @Sendable () throws -> T) rethrows -> T {
+    /// Isolated to the `@RenderActor` global actor (rather than to the actor *instance*) so the `body`
+    /// closure — also `@RenderActor`-isolated — may construct/use render-actor-isolated types (e.g.
+    /// ``PathTracerStillSession``). The result is `Sendable`, so nothing non-isolated leaks back.
+    @RenderActor
+    func run<T: Sendable>(_ body: @RenderActor () throws -> T) rethrows -> T {
         try body()
     }
 }

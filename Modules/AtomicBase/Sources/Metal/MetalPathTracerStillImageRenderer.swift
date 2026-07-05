@@ -2,7 +2,9 @@ import Foundation
 import Metal
 import QuartzCore
 
-@MainActor
+/// Isolated to ``RenderActor``: the still path tracer owns non-`Sendable` Metal resources and runs its
+/// per-sample GPU submissions off the main thread, in step with the live preview's actor isolation.
+@RenderActor
 final class MetalPathTracerStillImageRenderer {
     private let device: MTLDevice
     private let queue: MTLCommandQueue
@@ -24,7 +26,7 @@ final class MetalPathTracerStillImageRenderer {
         library: MTLLibrary,
         resourceCache: MetalResourceCache,
         onSampleProgress: (@MainActor (PathTracerStillProgress) -> Bool)? = nil
-    ) -> RenderedImage? {
+    ) async -> RenderedImage? {
         guard let session = PathTracerStillSession(
             device: device,
             queue: queue,
@@ -50,7 +52,7 @@ final class MetalPathTracerStillImageRenderer {
             switch session.accumulateSample() {
             case .accumulated:
                 if let onSampleProgress,
-                   onSampleProgress(session.progress) == false {
+                   await onSampleProgress(session.progress) == false {
                     // Caller cancelled between samples — yield the partial (current-accumulation)
                     // image, or nil if not even one sample landed.
                     return session.makeImage()
@@ -69,7 +71,10 @@ final class MetalPathTracerStillImageRenderer {
 /// samples without any new threading in the engine (the GPU wait stays per-sample, exactly the cadence
 /// the one-shot `renderImage` loop uses). Accumulation semantics (seeds, order, convergence clock,
 /// hardware→compute fallback, 4096 safety cap) are identical to the one-shot path.
-@MainActor
+///
+/// Isolated to ``RenderActor``: its stored `MetalPathTracerPass`/acceleration state is non-`Sendable`,
+/// and the per-sample GPU submissions run off the main thread. The caller drives it with `await`.
+@RenderActor
 final class PathTracerStillSession {
     /// Result of accumulating one sample.
     enum SampleOutcome {

@@ -11,14 +11,14 @@ final class RendererAtmosphereTransmittanceLUTTests: XCTestCase {
         XCTAssertEqual(MemoryLayout<MetalAtmosphereLUTPass.AtmosphereLUTParams>.stride, 48)
     }
 
-    func testTransmittanceLUTIsPhysicallyPlausible() throws {
+    func testTransmittanceLUTIsPhysicallyPlausible() async throws {
         let renderer = try MetalRenderer()
         renderer.atmosphere = RendererAtmosphereSettings(isEnabled: true)
 
         // A render builds the LUT (revision-gated) during the per-frame prepare step.
         let scene = Scene(environment: SceneEnvironment(background: .proceduralSky(ProceduralSky())))
         let camera = scene.addCamera(position: Vector3(0, 0, 4), lookAt: Vector3(0, 0, 0), fov: 60)
-        _ = renderer.renderImage(scene: scene, camera: camera,
+        _ = await renderer.renderImage(scene: scene, camera: camera,
                                  size: CGSize(width: 16, height: 16), supersampleFactor: 1)
 
         let lut = try XCTUnwrap(renderer.atmosphereTransmittanceLUT,
@@ -56,16 +56,16 @@ final class RendererAtmosphereTransmittanceLUTTests: XCTestCase {
                              "Rayleigh removes blue more than red, so red transmittance exceeds blue")
     }
 
-    func testBuildIsRevisionGated() throws {
+    func testBuildIsRevisionGated() async throws {
         let renderer = try MetalRenderer()
         renderer.atmosphere = RendererAtmosphereSettings(isEnabled: true)
         let scene = Scene(environment: SceneEnvironment(background: .proceduralSky(ProceduralSky())))
         let camera = scene.addCamera(position: Vector3(0, 0, 4), lookAt: Vector3(0, 0, 0), fov: 60)
 
-        _ = renderer.renderImage(scene: scene, camera: camera,
+        _ = await renderer.renderImage(scene: scene, camera: camera,
                                  size: CGSize(width: 16, height: 16), supersampleFactor: 1)
         let first = try XCTUnwrap(renderer.atmosphereTransmittanceLUT)
-        _ = renderer.renderImage(scene: scene, camera: camera,
+        _ = await renderer.renderImage(scene: scene, camera: camera,
                                  size: CGSize(width: 16, height: 16), supersampleFactor: 1)
         XCTAssertTrue(renderer.atmosphereTransmittanceLUT === first,
                       "an unchanged profile must reuse the cached LUT texture")
