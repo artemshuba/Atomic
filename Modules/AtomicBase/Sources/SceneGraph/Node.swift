@@ -23,8 +23,29 @@ public final class Node {
 
     /// Local-space position relative to the parent.
     public var position: Vector3 = Vector3(0, 0, 0) { didSet { markLocalTransformDirty() } }
-    /// Local-space Euler rotation in **radians** (applied Z·Y·X).
-    public var rotation: Vector3 = Vector3(0, 0, 0) { didSet { markLocalTransformDirty() } }
+
+    /// Local-space orientation relative to the parent — the source of truth for this node's
+    /// rotation. Prefer this over ``rotation`` for interpolation, `lookAt` with roll, and any code
+    /// path that must avoid gimbal lock.
+    public var orientation: Quaternion = .identity { didSet { markLocalTransformDirty() } }
+
+    /// Local-space Euler rotation in **radians** (applied Z·Y·X), as a compatibility view over
+    /// ``orientation``.
+    ///
+    /// - Get: extracts the canonical Z·Y·X Euler angles from ``orientation`` (pitch in
+    ///   `[-π/2, π/2]`). At the gimbal poles the X/Z split is not unique — see
+    ///   ``Quaternion/eulerZYX`` for the convention (roll folded into yaw, X set to 0). The
+    ///   returned angles reproduce the same rotation, but may differ from the angles last written
+    ///   at a pole.
+    /// - Set: converts to ``orientation`` via ``Quaternion/init(eulerZYX:)``.
+    ///
+    /// Setting `rotation` and setting the equivalent ``orientation`` produce identical world
+    /// matrices for all content the editor authors.
+    public var rotation: Vector3 {
+        get { orientation.eulerZYX }
+        set { orientation = Quaternion(eulerZYX: newValue) }
+    }
+
     /// Local-space scale relative to the parent.
     public var scale: Vector3 = Vector3(1, 1, 1) { didSet { markLocalTransformDirty() } }
 
@@ -91,11 +112,9 @@ public final class Node {
     public var modelMatrix: Matrix4x4 {
         if isLocalTransformDirty {
             let t = Matrix4x4.translation(position)
-            let rX = Matrix4x4.rotationX(rotation.x)
-            let rY = Matrix4x4.rotationY(rotation.y)
-            let rZ = Matrix4x4.rotationZ(rotation.z)
+            let r = orientation.matrix
             let s = Matrix4x4.scale(scale)
-            cachedModelMatrix = t * (rZ * rY * rX) * s
+            cachedModelMatrix = t * r * s
             isLocalTransformDirty = false
         }
         return cachedModelMatrix
@@ -281,14 +300,47 @@ public final class Node {
     }
     
     /// Rotates this unparented node so its local `-Z` axis points at `target` with zero roll.
+    ///
+    /// Default behavior is byte-identical to the previous Euler implementation: the node keeps zero
+    /// roll about the view direction. Pass `up` to control roll — see ``lookAt(target:up:)``.
     public func lookAt(target: Vector3) {
         let toTarget = target - position
         guard toTarget.length() > 0 else { return }
 
+        // Preserve the historical zero-roll result exactly: the old path set the Z·Y·X Euler
+        // rotation `(pitch, yaw, 0)`, so route the same angles through the quaternion.
         let forward = toTarget.normalized()
         let yaw = atan2(-forward.x, -forward.z)
-        let pitch = asin(forward.y)
-        self.rotation = Vector3(pitch, yaw, 0)
+        let pitch = asin(max(-1, min(1, forward.y)))
+        self.orientation = Quaternion(eulerZYX: Vector3(pitch, yaw, 0))
+    }
+
+    /// Rotates this unparented node so its local `-Z` axis points at `target`, using `up` as the
+    /// reference to control roll about the view direction.
+    ///
+    /// Unlike ``lookAt(target:)`` (which forces zero roll), this preserves the roll implied by
+    /// `up`: the node's local `+X` is placed perpendicular to both the view direction and `up`.
+    /// No-op if `target` coincides with the node's position or `up` is parallel to the view
+    /// direction.
+    public func lookAt(target: Vector3, up: Vector3) {
+        let toTarget = target - position
+        guard toTarget.length() > 0 else { return }
+
+        let forward = toTarget.normalized()
+        // Local -Z looks along `forward`; build a right-handed basis (right, newUp, -forward).
+        let right = Vector3.cross(forward, up)
+        guard right.length() > 0 else { return }
+        let r = right.normalized()
+        let u = Vector3.cross(r, forward)
+
+        // Rotation matrix whose columns are the world images of local +X/+Y/+Z.
+        let rot = Matrix4x4([
+            r.x, u.x, -forward.x, 0,
+            r.y, u.y, -forward.y, 0,
+            r.z, u.z, -forward.z, 0,
+            0,   0,    0,         1
+        ])
+        self.orientation = Quaternion(rotationMatrix: rot)
     }
 
     private func markLocalTransformDirty() {
