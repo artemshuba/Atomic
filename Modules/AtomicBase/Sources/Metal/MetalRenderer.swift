@@ -1529,21 +1529,15 @@ public final class MetalRenderer: @MainActor Renderer {
         // transient with a descriptor, the graph is compiled, the pool realises the planned slots,
         // and the textures are bound before the pass closures run. In graph mode prep does not
         // allocate the raster post pass's own copies, so there is no double-allocation.
-        var pipelineFailure: RendererFrameStatus?
-        var graphSceneColor: MTLTexture?
-        var graphScaledPostOutput: MTLTexture?
-        var graphRefraction: MTLTexture?
-        var graphReducedColor: MTLTexture?
-        var graphReducedDepth: MTLTexture?
-        var graphVolumetricScatter: MTLTexture?
-        var graphVolumetricDepth: MTLTexture?
-        var graphAmbientOcclusion: MTLTexture?
-        // GPU-built per-tile light lists for the full-resolution drawable grid (when
-        // useGPULightTiling); computed once in the forward node before its render encoder, reused by
-        // the transparent/foreground nodes. nil -> CPU tiling. The reduced-resolution node must
-        // NOT reuse these: it renders at reduced size, so it bins its own reduced-grid bindings.
-        var graphLightTiles: MetalForwardRenderPass.ForwardLightTileBindings?
-        var graphOITTargets: MetalRasterPostProcessPass.WeightedOITTargets?
+        // Frame-scoped mutable state shared by the graph's pass closures (graph-owned transient
+        // textures resolved after compile, the forward bindings/uniforms the shadows node produces
+        // for the colour nodes, and the running pipeline-failure flag). Grouping these into one value
+        // — instead of ~20 ad-hoc captured locals — is R-plan step 1; the closures read/write
+        // `context.*` in place of the former locals, so the later builder/pacer split is mechanical.
+        // The full-resolution GPU light tiles (`context.lightTiles`) are computed once in the forward
+        // node and reused by the transparent/foreground nodes; the reduced-resolution node must
+        // NOT reuse them (it renders at reduced size and bins its own reduced-grid bindings).
+        var context = MetalFrameContext()
 
         let graph = RenderGraph()
         let drawableResource = graph.importResource("drawable")
@@ -1681,13 +1675,8 @@ public final class MetalRenderer: @MainActor Renderer {
         // builds the bindings + uniforms after rendering shadows. Declared uninitialised here only
         // so the colour nodes can capture them; the shadows node — which the graph orders first —
         // assigns them before any colour node runs, so there is no throwaway pre-computation.
-        var forwardEnvironment: MetalForwardRenderPass.EnvironmentBindings! = nil
-        var forwardShadows: MetalForwardRenderPass.ShadowBindings! = nil
-        var forwardOptions: MetalForwardRenderPass.RenderOptions! = nil
-        var frameU: GPUFrameUniforms! = nil
-
         graph.addPass("shadows", writes: [shadowMapsResource]) { [self] in
-            guard pipelineFailure == nil else { return }
+            guard context.pipelineFailure == nil else { return }
             encodeShadows(
                 snapshot: rasterFrameSnapshot,
                 shadowFrame: shadowFrame,
@@ -1695,35 +1684,36 @@ public final class MetalRenderer: @MainActor Renderer {
                 commandBuffer: cmd,
                 stats: &frameStats
             )
-            forwardEnvironment = forwardEnvironmentBindings()
-            forwardShadows = forwardShadowBindings(for: shadowStage)
-            forwardOptions = forwardRenderOptions(from: rasterFrameSnapshot.settings)
-            frameU = forwardPass.makeFrameUniforms(
+            context.forwardEnvironment = forwardEnvironmentBindings()
+            context.forwardShadows = forwardShadowBindings(for: shadowStage)
+            context.forwardOptions = forwardRenderOptions(from: rasterFrameSnapshot.settings)
+            context.frameUniforms = forwardPass.makeFrameUniforms(
                 snapshot: rasterFrameSnapshot, viewProjection: vp, cameraPosition: cameraPosition,
                 time: rasterFrameSnapshot.time,
-                shadowFrame: shadowFrame, environment: forwardEnvironment, shadows: forwardShadows, options: forwardOptions
+                shadowFrame: shadowFrame, environment: context.forwardEnvironment,
+                shadows: context.forwardShadows, options: context.forwardOptions
             )
         }
 
         let forwardWrites = [forwardTarget, forwardDepthResource]
             + (sceneColorResource == nil ? [worldColorCompleteResource] : [])
         graph.addPass("forward", reads: [shadowMapsResource], writes: forwardWrites) { [self] in
-            guard pipelineFailure == nil else { return }
+            guard context.pipelineFailure == nil else { return }
             // GPU light tiling (opt-in): build the per-tile light lists via a compute pass on cmd
             // before the forward render encoder; the transparent node reuses the same bindings.
-            if useGPULightTiling, graphLightTiles == nil {
-                graphLightTiles = forwardPass.computeForwardLightTilesGPU(
+            if useGPULightTiling, context.lightTiles == nil {
+                context.lightTiles = forwardPass.computeForwardLightTilesGPU(
                     snapshot: rasterFrameSnapshot,
                     viewProjection: vp,
                     viewportSize: renderViewportSize,
                     frameSlot: frameSlot,
                     commandBuffer: cmd
                 )
-                frameStats.usedGPULightTiling = graphLightTiles != nil
+                frameStats.usedGPULightTiling = context.lightTiles != nil
             }
             if sceneColorActive {
-                guard let graphSceneColor else {
-                    pipelineFailure = .failedRenderEncoding
+                guard let graphSceneColor = context.sceneColor else {
+                    context.pipelineFailure = .failedRenderEncoding
                     return
                 }
                 // Retarget the colour attachment from the classic post-pass texture (bound during
@@ -1738,22 +1728,22 @@ public final class MetalRenderer: @MainActor Renderer {
                 }
             }
             guard let enc = cmd.makeRenderCommandEncoder(descriptor: rpd) else {
-                pipelineFailure = .failedRenderEncoding
+                context.pipelineFailure = .failedRenderEncoding
                 return
             }
             forwardPass.drawSkyIfNeeded(
                 sceneEnvironment: submission.environment,
-                environment: forwardEnvironment,
-                frameUniforms: frameU,
+                environment: context.forwardEnvironment,
+                frameUniforms: context.frameUniforms,
                 viewProjection: viewProjectionMatrix,
                 cameraPosition: cameraPosition,
                 atmosphere: rasterFrameSnapshot.settings.atmosphere,
                 atmosphereTransmittanceLUT: atmosphereLUTPass.transmittanceLUT,
                 encoder: enc
             )
-            // frameU is an IUO captured var (assigned by the shadows node); take a local for the
+            // context.frameUniforms is an IUO assigned by the shadows node; take a local for the
             // inout call, then write it back so the transparent node sees this pass's mutations.
-            var forwardFrameU = frameU!
+            var forwardFrameU = context.frameUniforms!
             // Deferred volumetrics own the medium for opaque pixels — zero the inline flag for this
             // encode only. The write-back below restores it so the transparent pass still marches
             // inline for the medium in front of transparent surfaces.
@@ -1767,19 +1757,19 @@ public final class MetalRenderer: @MainActor Renderer {
                 transparentPipeline: forwardPass.transparentPipelineForRenderPass(useMSAA: useMSAA),
                 viewportSize: renderViewportSize,
                 drawsViewportGrid: true,
-                environment: forwardEnvironment,
-                shadows: forwardShadows,
-                options: forwardOptions,
+                environment: context.forwardEnvironment,
+                shadows: context.forwardShadows,
+                options: context.forwardOptions,
                 encoder: enc,
                 stats: &frameStats,
                 frameSlot: frameSlot,
                 layerMode: usesRefractionSplit ? .opaqueOnly : .all,
-                precomputedTileBindings: graphLightTiles,
+                precomputedTileBindings: context.lightTiles,
                 hiZCulledObjectIDs: hiZCulledObjectIDs,
                 sampleCount: useMSAA ? sampleCount : 1
             )
-            forwardFrameU.volumetricParams = frameU.volumetricParams
-            frameU = forwardFrameU
+            forwardFrameU.volumetricParams = context.frameUniforms.volumetricParams
+            context.frameUniforms = forwardFrameU
             // Light-source visual: disc + HDR glare for the primary directional light, drawn after
             // opaque + sky so scene geometry occludes it, before bloom/tone mapping so the glare blooms.
             forwardPass.drawLightVisualIfNeeded(
@@ -1814,7 +1804,7 @@ public final class MetalRenderer: @MainActor Renderer {
             // the pyramid is built without classification.
             let hizPyramidResource = graph.importResource("hizPyramid")
             graph.addPass("hizBuild", reads: [forwardDepthResource], writes: [hizPyramidResource]) { [self] in
-                guard pipelineFailure == nil else { return }
+                guard context.pipelineFailure == nil else { return }
                 hiZPyramidPass.build(source: hizDepth, commandBuffer: cmd)
                 frameStats.hizPyramidWidth = hiZPyramidPass.width
                 frameStats.hizPyramidHeight = hiZPyramidPass.height
@@ -1828,7 +1818,7 @@ public final class MetalRenderer: @MainActor Renderer {
                 // previous-frame visibility; standalone pyramid builds stay cheap otherwise.
                 let hizVisibilityResource = graph.importResource("hizVisibility")
                 graph.addPass("hizVisibility", reads: [hizPyramidResource], writes: [hizVisibilityResource]) { [self] in
-                    guard pipelineFailure == nil, let pyramid = hiZPyramidPass.pyramidTexture else { return }
+                    guard context.pipelineFailure == nil, let pyramid = hiZPyramidPass.pyramidTexture else { return }
                     let projector = ScreenSpaceProjector(
                         viewProjectionMatrix: viewProjectionMatrix,
                         width: hiZPyramidPass.width, height: hiZPyramidPass.height)
@@ -1860,25 +1850,25 @@ public final class MetalRenderer: @MainActor Renderer {
            let sceneColorResource,
            let volumetricFullDepth = postForwardDepth {
             graph.addPass("volumetrics", reads: [shadowMapsResource, forwardDepthResource], writes: [volumetricScatterResource, volumetricDepthResource]) { [self] in
-                guard pipelineFailure == nil else { return }
+                guard context.pipelineFailure == nil else { return }
                 guard let volumetricPass,
-                      let graphVolumetricScatter,
-                      let graphVolumetricDepth,
+                      let graphVolumetricScatter = context.volumetricScatter,
+                      let graphVolumetricDepth = context.volumetricDepth,
                       let lightBuffer = forwardPass.makeVolumetricLightBuffer(
                           snapshot: rasterFrameSnapshot,
-                          shadows: forwardShadows,
+                          shadows: context.forwardShadows,
                           frameSlot: frameSlot
                       ) else {
-                    pipelineFailure = .failedRenderEncoding
+                    context.pipelineFailure = .failedRenderEncoding
                     return
                 }
                 volumetricPass.encode(
                     sceneDepth: volumetricFullDepth,
-                    directionalShadowTexture: forwardShadows.directionalDepthTexture,
-                    pointShadowCubeArray: forwardShadows.pointShadowCubeArray,
-                    spotShadowDepthArray: forwardShadows.spotShadowDepthArray,
+                    directionalShadowTexture: context.forwardShadows.directionalDepthTexture,
+                    pointShadowCubeArray: context.forwardShadows.pointShadowCubeArray,
+                    spotShadowDepthArray: context.forwardShadows.spotShadowDepthArray,
                     lightBuffer: lightBuffer,
-                    frameUniforms: frameU,
+                    frameUniforms: context.frameUniforms,
                     inverseViewProjection: viewProjectionMatrix.inverse.metalSIMD,
                     colorTarget: graphVolumetricScatter,
                     depthTarget: graphVolumetricDepth,
@@ -1887,8 +1877,10 @@ public final class MetalRenderer: @MainActor Renderer {
                 frameStats.usedDeferredVolumetrics = true
             }
             graph.addPass("volumetricComposite", reads: [volumetricScatterResource, volumetricDepthResource], writes: [sceneColorResource]) { [self] in
-                guard pipelineFailure == nil else { return }
-                guard let graphVolumetricScatter, let graphVolumetricDepth, let graphSceneColor else { return }
+                guard context.pipelineFailure == nil else { return }
+                guard let graphVolumetricScatter = context.volumetricScatter,
+                      let graphVolumetricDepth = context.volumetricDepth,
+                      let graphSceneColor = context.sceneColor else { return }
                 reducedResolutionCompositePass?.encode(
                     source: graphVolumetricScatter,
                     sourceDepth: graphVolumetricDepth,
@@ -1907,9 +1899,9 @@ public final class MetalRenderer: @MainActor Renderer {
             let transparentWrites = [sceneColorResource, refractionResource]
                 + [oitAccumulationResource, oitRevealageResource].compactMap { $0 }
             graph.addPass("transparent", reads: [sceneColorResource], writes: transparentWrites) { [self] in
-                guard pipelineFailure == nil else { return }
-                guard let graphSceneColor,
-                let graphRefraction,
+                guard context.pipelineFailure == nil else { return }
+                guard let graphSceneColor = context.sceneColor,
+                let graphRefraction = context.refraction,
                 rasterPostProcessPass.copySceneColorToRefractionSource(
                     sceneColorTexture: graphSceneColor,
                     refractionSourceTexture: graphRefraction,
@@ -1920,12 +1912,12 @@ public final class MetalRenderer: @MainActor Renderer {
                 let transparentPipeline = usesWeightedOIT
                     ? forwardPass.transparentWeightedOITPipelineForRenderPass()
                     : forwardPass.transparentPipelineForRenderPass(useMSAA: false) else {
-                    pipelineFailure = .failedRenderEncoding
+                    context.pipelineFailure = .failedRenderEncoding
                     return
                 }
 
                 let transparentDescriptor: MTLRenderPassDescriptor
-                if usesWeightedOIT, let graphOITTargets {
+                if usesWeightedOIT, let graphOITTargets = context.oitTargets {
                     transparentDescriptor = rasterPostProcessPass.makeWeightedOITRenderPassDescriptor(
                         targets: graphOITTargets,
                         depthTexture: postForwardDepth
@@ -1937,11 +1929,11 @@ public final class MetalRenderer: @MainActor Renderer {
                     )
                 }
                 guard let transparentEncoder = cmd.makeRenderCommandEncoder(descriptor: transparentDescriptor) else {
-                    pipelineFailure = .failedRenderEncoding
+                    context.pipelineFailure = .failedRenderEncoding
                     return
                 }
 
-                var transparentFrameU = frameU!
+                var transparentFrameU = context.frameUniforms!
                 forwardPass.encodeForwardPass(
                     snapshot: rasterFrameSnapshot,
                     frameUniforms: &transparentFrameU,
@@ -1950,19 +1942,19 @@ public final class MetalRenderer: @MainActor Renderer {
                     viewportSize: renderViewportSize,
                     drawsViewportGrid: false,
                     separateReducedResolution: usesReducedResolution,
-                    environment: forwardEnvironment,
-                    shadows: forwardShadows,
-                    options: forwardOptions,
+                    environment: context.forwardEnvironment,
+                    shadows: context.forwardShadows,
+                    options: context.forwardOptions,
                     encoder: transparentEncoder,
                     stats: &frameStats,
                     frameSlot: frameSlot,
                     layerMode: .transparentOnly,
-                    refractionTexture: graphRefraction,
-                    precomputedTileBindings: graphLightTiles,
+                    refractionTexture: context.refraction,
+                    precomputedTileBindings: context.lightTiles,
                     sampleCount: 1,
                     usesWeightedOIT: usesWeightedOIT
                 )
-                frameU = transparentFrameU
+                context.frameUniforms = transparentFrameU
                 transparentEncoder.endEncoding()
             }
         }
@@ -1974,14 +1966,15 @@ public final class MetalRenderer: @MainActor Renderer {
            let reducedDepthResource,
            let sceneColorResource {
             graph.addPass("reducedResolutionTransparent", writes: [reducedColorResource, reducedDepthResource]) { [self] in
-                guard pipelineFailure == nil else { return }
-                guard let graphReducedColor, let graphReducedDepth,
+                guard context.pipelineFailure == nil else { return }
+                guard let graphReducedColor = context.reducedColor,
+                      let graphReducedDepth = context.reducedDepth,
                       let transparentPipeline = forwardPass.transparentPipelineForRenderPass(useMSAA: false) else {
-                    pipelineFailure = .failedRenderEncoding
+                    context.pipelineFailure = .failedRenderEncoding
                     return
                 }
                 // Light tiling for the reduced pass: fragment coordinates here are reduced-space, so
-                // the full-resolution bindings (graphLightTiles) would index the wrong tiles. Bin the
+                // the full-resolution bindings (context.lightTiles) would index the wrong tiles. Bin the
                 // lights over the reduced grid instead (encoded on cmd before the render encoder),
                 // into the dedicated reduced-grid buffers so this frame slot's full-resolution
                 // bindings stay immutable. nil -> encodeForwardPass CPU-bins on the same reduced ring.
@@ -2006,10 +1999,10 @@ public final class MetalRenderer: @MainActor Renderer {
                 rpd.depthAttachment.storeAction = reducedUpsampleFilter == .depthAware ? .store : .dontCare
                 rpd.depthAttachment.clearDepth = 1.0
                 guard let reducedEncoder = cmd.makeRenderCommandEncoder(descriptor: rpd) else {
-                    pipelineFailure = .failedRenderEncoding
+                    context.pipelineFailure = .failedRenderEncoding
                     return
                 }
-                var reducedFrameU = frameU!
+                var reducedFrameU = context.frameUniforms!
                 // The reduced side target is HDR (RGBA16Float), a different pixel format than
                 // the drawable `transparentPipeline` was built for. Hand the target's actual format to
                 // the forward pass so it binds format-matching stock and registered-material pipelines
@@ -2023,9 +2016,9 @@ public final class MetalRenderer: @MainActor Renderer {
                     viewportSize: CGSize(width: reducedWidth, height: reducedHeight),
                     drawsViewportGrid: false,
                     separateReducedResolution: true,
-                    environment: forwardEnvironment,
-                    shadows: forwardShadows,
-                    options: forwardOptions,
+                    environment: context.forwardEnvironment,
+                    shadows: context.forwardShadows,
+                    options: context.forwardOptions,
                     encoder: reducedEncoder,
                     stats: &frameStats,
                     frameSlot: frameSlot,
@@ -2039,8 +2032,10 @@ public final class MetalRenderer: @MainActor Renderer {
                 reducedEncoder.endEncoding()
             }
             graph.addPass("reducedResolutionComposite", reads: [reducedColorResource], writes: [sceneColorResource]) { [self] in
-                guard pipelineFailure == nil else { return }
-                guard let graphReducedColor, let graphReducedDepth, let graphSceneColor else { return }
+                guard context.pipelineFailure == nil else { return }
+                guard let graphReducedColor = context.reducedColor,
+                      let graphReducedDepth = context.reducedDepth,
+                      let graphSceneColor = context.sceneColor else { return }
                 reducedResolutionCompositePass?.encode(
                     source: graphReducedColor,
                     sourceDepth: graphReducedDepth,
@@ -2060,9 +2055,9 @@ public final class MetalRenderer: @MainActor Renderer {
            let ambientOcclusionResource,
            let aoFullDepth = postForwardDepth {
             graph.addPass("ambientOcclusion", reads: [forwardDepthResource], writes: [ambientOcclusionResource]) { [self] in
-                guard pipelineFailure == nil else { return }
-                guard let ambientOcclusionPass, let graphAmbientOcclusion else {
-                    pipelineFailure = .failedRenderEncoding
+                guard context.pipelineFailure == nil else { return }
+                guard let ambientOcclusionPass, let graphAmbientOcclusion = context.ambientOcclusion else {
+                    context.pipelineFailure = .failedRenderEncoding
                     return
                 }
                 let projection = rasterFrameSnapshot.camera.projectionMatrix
@@ -2093,8 +2088,8 @@ public final class MetalRenderer: @MainActor Renderer {
                 // Reflect the resolved opaque scene color before post/bloom. RMW of the scene-color
                 // resource orders this after the forward/transparent writers and before the post read.
                 graph.addPass("ssr", reads: [sceneColorResource], writes: [sceneColorResource]) { [self] in
-                    guard pipelineFailure == nil, let graphSceneColor else { return }
-                    var ssrFrameUniforms = frameU!
+                    guard context.pipelineFailure == nil, let graphSceneColor = context.sceneColor else { return }
+                    var ssrFrameUniforms = context.frameUniforms!
                     encodeScreenSpaceReflections(
                         snapshot: rasterFrameSnapshot,
                         frameUniforms: &ssrFrameUniforms,
@@ -2103,9 +2098,9 @@ public final class MetalRenderer: @MainActor Renderer {
                         height: graphHeight,
                         viewProjection: viewProjectionMatrix,
                         cameraPosition: cameraPosition,
-                        environment: forwardEnvironment,
-                        shadows: forwardShadows,
-                        options: forwardOptions,
+                        environment: context.forwardEnvironment,
+                        shadows: context.forwardShadows,
+                        options: context.forwardOptions,
                         frameSlot: frameSlot,
                         commandBuffer: cmd,
                         stats: &frameStats)
@@ -2121,16 +2116,16 @@ public final class MetalRenderer: @MainActor Renderer {
                 ? [scaledPostOutputResource!]
                 : [drawableResource, worldColorCompleteResource]
             graph.addPass("post", reads: postReads, writes: postWrites) { [self] in
-                guard pipelineFailure == nil else { return }
-                guard let graphSceneColor else {
-                    pipelineFailure = .failedRenderEncoding
+                guard context.pipelineFailure == nil else { return }
+                guard let graphSceneColor = context.sceneColor else {
+                    context.pipelineFailure = .failedRenderEncoding
                     return
                 }
                 // The post pass writes at the render (reduced) size into the scaled target, or full size
                 // into the drawable; the upscale to the drawable is a separate pass under render scale.
-                let postTarget = usesRasterRenderScale ? graphScaledPostOutput : drawable.texture
+                let postTarget = usesRasterRenderScale ? context.scaledPostOutput : drawable.texture
                 guard let postTarget else {
-                    pipelineFailure = .failedRenderEncoding
+                    context.pipelineFailure = .failedRenderEncoding
                     return
                 }
                 let postUniforms = GPURasterPostUniforms(
@@ -2151,7 +2146,7 @@ public final class MetalRenderer: @MainActor Renderer {
                 let bloomTexture = rasterFrameSnapshot.settings.bloom.usesMipChain
                     ? rasterPostProcessPass.encodeBloomMipChain(
                         sceneColorTexture: graphSceneColor,
-                        weightedOITTargets: usesWeightedOIT ? graphOITTargets : nil,
+                        weightedOITTargets: usesWeightedOIT ? context.oitTargets : nil,
                         drawableSize: CGSize(width: postTarget.width, height: postTarget.height),
                         postUniforms: postUniforms,
                         commandBuffer: cmd)
@@ -2159,14 +2154,14 @@ public final class MetalRenderer: @MainActor Renderer {
                 if !rasterPostProcessPass.render(
                     sceneColorTexture: graphSceneColor,
                     drawableTexture: postTarget,
-                    weightedOITTargets: usesWeightedOIT ? graphOITTargets : nil,
+                    weightedOITTargets: usesWeightedOIT ? context.oitTargets : nil,
                     depthTexture: rasterPostDepthTexture,
                     bloomTexture: bloomTexture,
-                    ambientOcclusionTexture: usesReducedAO ? graphAmbientOcclusion : nil,
+                    ambientOcclusionTexture: usesReducedAO ? context.ambientOcclusion : nil,
                     postUniforms: postUniforms,
                     commandBuffer: cmd
                 ) {
-                    pipelineFailure = .failedRenderEncoding
+                    context.pipelineFailure = .failedRenderEncoding
                 }
             }
 
@@ -2177,9 +2172,9 @@ public final class MetalRenderer: @MainActor Renderer {
             // boundary: scene + post reduced, everything after it full-res.
             if usesRasterRenderScale, let scaledPostOutputResource {
                 graph.addPass("rasterScaleUpscale", reads: [scaledPostOutputResource], writes: [drawableResource, worldColorCompleteResource]) { [self] in
-                    guard pipelineFailure == nil else { return }
-                    guard let graphScaledPostOutput else {
-                        pipelineFailure = .failedRenderEncoding
+                    guard context.pipelineFailure == nil else { return }
+                    guard let graphScaledPostOutput = context.scaledPostOutput else {
+                        context.pipelineFailure = .failedRenderEncoding
                         return
                     }
                     // The drawable is cleared then composited source-over; the reduced output is opaque
@@ -2190,7 +2185,7 @@ public final class MetalRenderer: @MainActor Renderer {
                     upscaleDescriptor.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 0)
                     upscaleDescriptor.colorAttachments[0].storeAction = .store
                     guard let clearEncoder = cmd.makeRenderCommandEncoder(descriptor: upscaleDescriptor) else {
-                        pipelineFailure = .failedRenderEncoding
+                        context.pipelineFailure = .failedRenderEncoding
                         return
                     }
                     clearEncoder.endEncoding()
@@ -2211,25 +2206,25 @@ public final class MetalRenderer: @MainActor Renderer {
 
         if drawsForegroundLayer, let foregroundCompleteResource {
             graph.addPass("foreground", reads: [worldColorCompleteResource], writes: [drawableResource, foregroundCompleteResource]) {
-                guard pipelineFailure == nil else { return }
+                guard context.pipelineFailure == nil else { return }
                 guard Self.encodeForegroundLayer(
                     snapshot: rasterFrameSnapshot,
-                    frameUniforms: frameU,
+                    frameUniforms: context.frameUniforms,
                     drawableTexture: drawable.texture,
                     drawableSize: drawableSize,
                     depthTexture: foregroundDepthTexture,
                     forwardPass: foregroundForwardPass,
                     pipeline: foregroundPipeline,
                     transparentPipeline: foregroundTransparentPipeline,
-                    environment: forwardEnvironment,
-                    shadows: forwardShadows,
-                    options: forwardOptions,
-                    precomputedTileBindings: graphLightTiles,
+                    environment: context.forwardEnvironment,
+                    shadows: context.forwardShadows,
+                    options: context.forwardOptions,
+                    precomputedTileBindings: context.lightTiles,
                     frameSlot: frameSlot,
                     commandBuffer: cmd,
                     stats: &frameStats
                 ) else {
-                    pipelineFailure = .failedRenderEncoding
+                    context.pipelineFailure = .failedRenderEncoding
                     return
                 }
             }
@@ -2246,17 +2241,17 @@ public final class MetalRenderer: @MainActor Renderer {
             let resource = graph.declareTransient("chromeDepthPrepass")
             chromeDepthResource = resource
             graph.addPass("chromeDepthPrepass", reads: [worldColorCompleteResource], writes: [resource]) { [self] in
-                guard pipelineFailure == nil else { return }
+                guard context.pipelineFailure == nil else { return }
                 let depthDescriptor = MTLRenderPassDescriptor()
                 depthDescriptor.depthAttachment.texture = chromeDepthTexture
                 depthDescriptor.depthAttachment.loadAction = .clear
                 depthDescriptor.depthAttachment.storeAction = .store
                 depthDescriptor.depthAttachment.clearDepth = 1.0
                 guard let depthEncoder = cmd.makeRenderCommandEncoder(descriptor: depthDescriptor) else {
-                    pipelineFailure = .failedRenderEncoding
+                    context.pipelineFailure = .failedRenderEncoding
                     return
                 }
-                var depthPrepassFrameU = frameU!
+                var depthPrepassFrameU = context.frameUniforms!
                 forwardPass.encodeDepthPrepass(
                     snapshot: rasterFrameSnapshot,
                     frameUniforms: &depthPrepassFrameU,
@@ -2279,10 +2274,10 @@ public final class MetalRenderer: @MainActor Renderer {
         // the chrome-depth prepass (render scale) for its depth attachment.
         let chromeReads = [chromeInputResource] + [chromeDepthResource].compactMap { $0 }
         graph.addPass("editorChrome", reads: chromeReads, writes: [drawableResource]) { [self] in
-            guard pipelineFailure == nil else { return }
+            guard context.pipelineFailure == nil else { return }
             encodeEditorChrome(
                 snapshot: rasterFrameSnapshot,
-                frameUniforms: frameU,
+                frameUniforms: context.frameUniforms,
                 viewProjectionMatrix: viewProjectionMatrix,
                 drawableTexture: drawable.texture,
                 depthTexture: chromeDepth,
@@ -2313,17 +2308,17 @@ public final class MetalRenderer: @MainActor Renderer {
                       slot < slotTextures.count else { return nil }
                 return slotTextures[slot]
             }
-            graphSceneColor = resolve(sceneColorResource)
-            graphScaledPostOutput = resolve(scaledPostOutputResource)
-            graphRefraction = resolve(refractionResource)
-            graphReducedColor = resolve(reducedColorResource)
-            graphReducedDepth = resolve(reducedDepthResource)
-            graphVolumetricScatter = resolve(volumetricScatterResource)
-            graphVolumetricDepth = resolve(volumetricDepthResource)
-            graphAmbientOcclusion = resolve(ambientOcclusionResource)
+            context.sceneColor = resolve(sceneColorResource)
+            context.scaledPostOutput = resolve(scaledPostOutputResource)
+            context.refraction = resolve(refractionResource)
+            context.reducedColor = resolve(reducedColorResource)
+            context.reducedDepth = resolve(reducedDepthResource)
+            context.volumetricScatter = resolve(volumetricScatterResource)
+            context.volumetricDepth = resolve(volumetricDepthResource)
+            context.ambientOcclusion = resolve(ambientOcclusionResource)
             if let accumulation = resolve(oitAccumulationResource),
                let revealage = resolve(oitRevealageResource) {
-                graphOITTargets = MetalRasterPostProcessPass.WeightedOITTargets(
+                context.oitTargets = MetalRasterPostProcessPass.WeightedOITTargets(
                     accumulationTexture: accumulation,
                     revealageTexture: revealage
                 )
@@ -2370,7 +2365,7 @@ public final class MetalRenderer: @MainActor Renderer {
             }
 
             func finishGraphFrame() {
-                if let pipelineFailure {
+                if let pipelineFailure = context.pipelineFailure {
                     frameStats.frameStatus = pipelineFailure
                     cmd.commit()
                     return
@@ -2395,7 +2390,7 @@ public final class MetalRenderer: @MainActor Renderer {
                         // presentation latency must not depend on how busy the main run loop
                         // is with SwiftUI work. Main-actor bookkeeping (prune, stats, observer
                         // notification) still hops to the completion below.
-                        if pipelineFailure == nil {
+                        if context.pipelineFailure == nil {
                             frameStats.usedRenderGraph = true
                             frameStats.didRenderFrame = true
                             frameStats.frameStatus = .rendered
@@ -2406,7 +2401,7 @@ public final class MetalRenderer: @MainActor Renderer {
                         }
                     },
                     completion: { [self] in
-                        if let pipelineFailure {
+                        if let pipelineFailure = context.pipelineFailure {
                             frameStats.frameStatus = pipelineFailure
                         } else {
                             pruneRendererCachesIfNeeded(scene: scene, submission: submission, stats: &frameStats)
@@ -2436,10 +2431,10 @@ public final class MetalRenderer: @MainActor Renderer {
             return
         } catch {
             Self.logger.error("Render graph compile failed: \(error, privacy: .public)")
-            pipelineFailure = .failedRenderGraphCompile
+            context.pipelineFailure = .failedRenderGraphCompile
         }
 
-        if let pipelineFailure {
+        if let pipelineFailure = context.pipelineFailure {
             frameStats.frameStatus = pipelineFailure
             cmd.commit()
         }

@@ -320,9 +320,11 @@ final class ShaderAlignmentTests: XCTestCase {
             .standardizedFileURL
         let rendererSource = try String(contentsOf: rendererSourceURL, encoding: .utf8)
 
-        XCTAssertTrue(rendererSource.contains("graphOITTargets = MetalRasterPostProcessPass.WeightedOITTargets("))
+        // The pool-resolved weighted-OIT targets and the failure/binding state the graph closures
+        // share now live on `MetalFrameContext`, so the guard tracks `context.oitTargets`.
+        XCTAssertTrue(rendererSource.contains("context.oitTargets = MetalRasterPostProcessPass.WeightedOITTargets("))
         XCTAssertTrue(rendererSource.contains("makeWeightedOITRenderPassDescriptor"))
-        XCTAssertTrue(rendererSource.contains("weightedOITTargets: usesWeightedOIT ? graphOITTargets : nil"))
+        XCTAssertTrue(rendererSource.contains("weightedOITTargets: usesWeightedOIT ? context.oitTargets : nil"))
     }
 
     func testRasterPostProcessUsesConservativeBloomBeforeEditorOverlays() throws {
