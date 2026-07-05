@@ -209,7 +209,13 @@ public final class MetalRenderer: @MainActor Renderer {
     /// actually supports timestamp counter sampling (``passTimingSampler`` is non-`nil`); otherwise it
     /// is a no-op and the buckets stay empty. Off (the default) is byte-identical to before this feature.
     public var collectsPassTimings = false
-    public private(set) var stats = RendererStats()
+    /// Live frame statistics from the most recently published frame. Backed by
+    /// ``MetalFrameStatsRecorder``, which owns the per-frame begin/skip/finalize/publish transitions.
+    public var stats: RendererStats {
+        get { statsRecorder.stats }
+        set { statsRecorder.publish(newValue) }
+    }
+    private let statsRecorder = MetalFrameStatsRecorder()
     /// Encode live raster frames on the render worker when the host uses the completion-based render
     /// entry point (e.g. `SceneRuntime`/`RenderLoop`). Direct `render(scene:)` calls remain
     /// synchronous for source-compatible host behavior. Enabled by default; disable as an escape hatch
@@ -981,7 +987,10 @@ public final class MetalRenderer: @MainActor Renderer {
         if frameStats.pathTracerSampleCount <= 1 {
             pathTracerConvergenceStartedAt = frameStats.pathTracerSampleCount == 1 ? frameEnd : nil
         }
-        stats = frameStats
+        // Publishing is owned by `MetalFrameStatsRecorder`: `finalizeFrameStats` only
+        // fills the numeric fields; the recorder's `finish`/`finishFromAsyncCompletion` publishes the
+        // finalized row. The one non-token call site (the path-tracer async completion) publishes
+        // explicitly right after finalizing.
     }
 
     /// Applies a `SceneBackground.cubemap` as the environment cubemap (skybox + IBL): loads the cube once
@@ -1236,18 +1245,17 @@ public final class MetalRenderer: @MainActor Renderer {
         applySceneBackgroundEnvironment(scene.environment.background)
         let usesAsyncWorkerSubmission = allowsAsyncWorkerSubmission && usesAsyncRenderWorker
         let frameStart = CACurrentMediaTime()
-        let previousStats = stats
-        var frameStats = RendererStats(
-            frameIndex: stats.frameIndex + 1,
-            framesPerSecond: previousStats.framesPerSecond
-        )
-        var finishesAsynchronously = false
-        var publishesFrameStats = true
+        // The stats recorder owns the begin/skip/finalize/publish transitions. It
+        // seeds this frame's row from the last published one (advancing the index, carrying fps) and
+        // hands back a lifecycle token: the `defer` finalizes+publishes unless the token opted out
+        // (coalesced frame → `skipPublish`, worker-submitted frame → `deferToAsyncCompletion`).
+        var (frameStats, statsRecording) = statsRecorder.begin()
+        let previousStats = statsRecording.previousStats
         defer {
-            if !finishesAsynchronously {
-                if publishesFrameStats {
-                    finalizeFrameStats(&frameStats, previousStats: previousStats, frameStart: frameStart)
-                }
+            statsRecording.finish(&frameStats) { [self] frameStats, previousStats in
+                finalizeFrameStats(&frameStats, previousStats: previousStats, frameStart: frameStart)
+            }
+            if !statsRecording.finishedAsynchronously {
                 completion()
             }
         }
@@ -1272,7 +1280,7 @@ public final class MetalRenderer: @MainActor Renderer {
             // The render loop may tick again while the previous async frame is still encoding.
             // Coalesce that request without publishing a synthetic "not ready" frame: replacing the
             // last real stats row makes diagnostics flicker and can cause SwiftUI overlay churn.
-            publishesFrameStats = false
+            statsRecording.skipPublish()
             return
         }
 
@@ -1298,7 +1306,7 @@ public final class MetalRenderer: @MainActor Renderer {
         frameStats.lightCount = submission.lights.count
 
         if renderMode == .pathTracer {
-            finishesAsynchronously = renderPathTracerPreview(
+            let scheduledAsynchronously = renderPathTracerPreview(
                 scene: scene,
                 submission: submission,
                 camera: camera,
@@ -1308,6 +1316,9 @@ public final class MetalRenderer: @MainActor Renderer {
                 stats: &frameStats,
                 completion: completion
             )
+            if scheduledAsynchronously {
+                statsRecording.deferToAsyncCompletion()
+            }
             return
         }
 
@@ -2406,11 +2417,9 @@ public final class MetalRenderer: @MainActor Renderer {
                         } else {
                             pruneRendererCachesIfNeeded(scene: scene, submission: submission, stats: &frameStats)
                         }
-                        self.finalizeFrameStats(
-                            &frameStats,
-                            previousStats: previousStats,
-                            frameStart: frameStart
-                        )
+                        statsRecording.finishFromAsyncCompletion(&frameStats) { [self] frameStats, previousStats in
+                            finalizeFrameStats(&frameStats, previousStats: previousStats, frameStart: frameStart)
+                        }
                         completion()
                     }
                 )
@@ -2419,7 +2428,7 @@ public final class MetalRenderer: @MainActor Renderer {
                     cmd.commit()
                     return
                 }
-                finishesAsynchronously = true
+                statsRecording.deferToAsyncCompletion()
                 return
             }
 
@@ -2825,7 +2834,11 @@ public final class MetalRenderer: @MainActor Renderer {
                     if !encodingFailed {
                         pruneRendererCachesIfNeeded(scene: scene, submission: submission, stats: &ptStats)
                     }
+                    // The path-tracer async frame is submitted after `renderFrame` deferred its token
+                    // to this completion, so it publishes explicitly (the recorder token stays with the
+                    // synchronous raster path).
                     finalizeFrameStats(&ptStats, previousStats: previousStats, frameStart: frameStart)
+                    statsRecorder.publish(ptStats)
                     completion()
                 }
             )
