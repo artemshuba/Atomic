@@ -21,13 +21,12 @@ final class PassTimingDiagnosticsTests: XCTestCase {
 
     private var window: NSWindow?
 
-    // Matches the `LiveRenderPathSmokeTests` / `RasterSampleCountAndScaleTests` hosted-view idiom; the
-    // main-actor-isolation warning on this nonisolated `tearDown` is a pre-existing test-target pattern
-    // (the `--clean` gate builds the library only, not the tests, so it is not gated on).
-    override func tearDown() {
+    // Matches the `LiveRenderPathSmokeTests` hosted-view idiom. `async` so the override inherits the
+    // class's `@MainActor` isolation and can touch the main-actor-isolated `window`.
+    override func tearDown() async throws {
         window?.contentView = nil
         window = nil
-        super.tearDown()
+        try await super.tearDown()
     }
 
     // MARK: - Shape + defaults (deterministic, no GPU work required beyond a device to build)

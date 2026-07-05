@@ -26,10 +26,12 @@ final class LiveRenderPathSmokeTests: XCTestCase {
 
     private var window: NSWindow?
 
-    override func tearDown() {
+    // `async` so the override inherits the class's `@MainActor` isolation (a sync `tearDown` override is
+    // nonisolated and can't touch the main-actor-isolated `window`).
+    override func tearDown() async throws {
         window?.contentView = nil
         window = nil
-        super.tearDown()
+        try await super.tearDown()
     }
 
     private func makeHostedView(size: CGFloat = 512) throws -> MTKView {
