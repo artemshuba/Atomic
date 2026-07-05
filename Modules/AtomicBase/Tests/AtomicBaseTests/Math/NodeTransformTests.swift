@@ -213,6 +213,69 @@ final class NodeTransformTests: XCTestCase {
         assertEqual(node.forward, Vector3(0, 1, 0))
     }
 
+    @MainActor
+    func testSetRotationMatchesSetEquivalentOrientation() {
+        let euler = Vector3(0.3, -0.7, 1.1)
+
+        let viaRotation = Node(name: "R")
+        viaRotation.position = Vector3(1, 2, 3)
+        viaRotation.scale = Vector3(2, 0.5, 1.5)
+        viaRotation.rotation = euler
+
+        let viaOrientation = Node(name: "O")
+        viaOrientation.position = Vector3(1, 2, 3)
+        viaOrientation.scale = Vector3(2, 0.5, 1.5)
+        viaOrientation.orientation = Quaternion(eulerZYX: euler)
+
+        let a = viaRotation.worldMatrix
+        let b = viaOrientation.worldMatrix
+        for i in 0..<16 {
+            XCTAssertEqual(a[i], b[i], accuracy: 1e-5, "world matrix element \(i)")
+        }
+    }
+
+    @MainActor
+    func testRotationAccessorRoundTripsThroughOrientation() {
+        let node = Node(name: "N")
+        let euler = Vector3(0.2, 1.0, -0.5)
+        node.rotation = euler
+        let back = node.rotation
+        assertEqual(back, euler, accuracy: 1e-4)
+    }
+
+    @MainActor
+    func testLookAtProducesSameMatrixAsLegacyEuler() {
+        // The legacy implementation set rotation = (pitch, yaw, 0) via ZYX Euler matrices.
+        let node = Node(name: "Camera")
+        node.position = Vector3(1, 2, 3)
+        let target = Vector3(5, 4, -2)
+
+        node.lookAt(target: target)
+
+        let toTarget = (target - node.position).normalized()
+        let yaw = atan2(-toTarget.x, -toTarget.z)
+        let pitch = asin(max(-1, min(1, toTarget.y)))
+        let legacy = Matrix4x4.translation(node.position)
+            * (Matrix4x4.rotationZ(0) * Matrix4x4.rotationY(yaw) * Matrix4x4.rotationX(pitch))
+
+        let actual = node.worldMatrix
+        for i in 0..<16 {
+            XCTAssertEqual(actual[i], legacy[i], accuracy: 1e-5, "lookAt matrix element \(i)")
+        }
+    }
+
+    @MainActor
+    func testLookAtWithUpControlsRoll() {
+        let node = Node(name: "Camera")
+        node.position = .zero
+        // Roll the reference up 90° about the view axis: local +X should follow it.
+        node.lookAt(target: Vector3(0, 0, -1), up: Vector3(1, 0, 0))
+
+        assertEqual(node.forward, Vector3(0, 0, -1))
+        // With up = +X, the camera's right (+X) should point to -Y.
+        assertEqual(node.right, Vector3(0, -1, 0))
+    }
+
     private func assertEqual(_ actual: Vector3, _ expected: Vector3, accuracy: Float = 0.001, file: StaticString = #filePath, line: UInt = #line) {
         XCTAssertEqual(actual.x, expected.x, accuracy: accuracy, file: file, line: line)
         XCTAssertEqual(actual.y, expected.y, accuracy: accuracy, file: file, line: line)
