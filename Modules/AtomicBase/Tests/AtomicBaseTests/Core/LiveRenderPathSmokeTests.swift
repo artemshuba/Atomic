@@ -145,6 +145,83 @@ final class LiveRenderPathSmokeTests: XCTestCase {
         }
     }
 
+    // MARK: - Drawable-acquisition flag permutations
+
+    /// The static-scene settle contract must hold under both drawable-acquisition orderings: the
+    /// default late acquisition (ON) and the eager fallback (OFF). The fallback exists precisely so a
+    /// host can bisect/disable the step-3 pacing change, so it must stay a fully usable render path.
+    func testLiveRasterFramePathSettlesUnderBothDrawableAcquisitionModes() throws {
+        for lateAcquisition in [true, false] {
+            let view = try makeHostedView()
+            let renderer = try MetalRenderer()
+            try renderer.attachTo(view: view)
+            renderer.updateDrawableSize(to: view.drawableSize)
+            renderer.usesLateDrawableAcquisition = lateAcquisition
+            renderer.collectsDetailedStats = true
+            let driver = DrawDriver()
+            view.delegate = driver
+            let scene = makeStaticScene()
+
+            for _ in 0..<8 {
+                renderFrame(renderer: renderer, scene: scene, view: view, driver: driver)
+            }
+            let settledCacheCount = renderer.stats.meshBufferCacheCount
+            XCTAssertGreaterThan(settledCacheCount, 0, "warm-up must have uploaded the scene meshes (late=\(lateAcquisition))")
+
+            for frame in 0..<6 {
+                let stats = renderFrame(renderer: renderer, scene: scene, view: view, driver: driver)
+                XCTAssertEqual(stats.frameStatus, .rendered, "late=\(lateAcquisition) frame \(frame) status: \(stats.frameStatus)")
+                XCTAssertTrue(stats.didRenderFrame)
+                XCTAssertGreaterThan(stats.drawCallCount, 0)
+                XCTAssertEqual(stats.meshUploadCount, 0, "static scene re-uploaded meshes (late=\(lateAcquisition), frame \(frame))")
+                XCTAssertEqual(stats.textureUploadCount, 0, "static scene re-uploaded textures (late=\(lateAcquisition), frame \(frame))")
+                XCTAssertEqual(stats.meshBufferCacheCount, settledCacheCount, "mesh cache grew on a static scene (late=\(lateAcquisition))")
+            }
+
+            // A drawable resize must survive on both orderings (the late path acquires the resized
+            // drawable after the snapshot; the eager path before it).
+            for size in [CGSize(width: 640, height: 480), CGSize(width: 512, height: 512)] {
+                view.drawableSize = size
+                renderer.updateDrawableSize(to: size)
+                let stats = renderFrame(renderer: renderer, scene: scene, view: view, driver: driver)
+                XCTAssertEqual(stats.frameStatus, .rendered, "resize to \(size) broke late=\(lateAcquisition)")
+            }
+
+            window?.contentView = nil
+            window = nil
+        }
+    }
+
+    /// A burst of un-awaited draws must not deadlock or leak frame slots under the eager-acquisition
+    /// fallback either (coalescing + frames-in-flight balance are pacer-owned; the flag must not change
+    /// that guarantee).
+    func testBurstSurvivesEagerDrawableAcquisitionFallback() throws {
+        let view = try makeHostedView(size: 256)
+        let renderer = try MetalRenderer()
+        try renderer.attachTo(view: view)
+        renderer.updateDrawableSize(to: view.drawableSize)
+        renderer.usesLateDrawableAcquisition = false
+        let driver = DrawDriver()
+        view.delegate = driver
+        let scene = makeStaticScene(meshCount: 2)
+
+        let burst = 12
+        let allDone = expectation(description: "burst completions (eager)")
+        allDone.expectedFulfillmentCount = burst
+        driver.onDraw = { [weak renderer] in
+            renderer?.render(scene: scene, cameraOverride: nil) {
+                allDone.fulfill()
+            }
+        }
+        for _ in 0..<burst {
+            view.draw()
+        }
+        wait(for: [allDone], timeout: 30)
+
+        let stats = renderFrame(renderer: renderer, scene: scene, view: view, driver: driver)
+        XCTAssertEqual(stats.frameStatus, .rendered)
+    }
+
     // MARK: - Deferred volumetrics engage on the live path
 
     /// Reduced-resolution jittered volumetrics: a live frame with volumetrics
