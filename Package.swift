@@ -13,18 +13,6 @@ let package = Package(
             name: "AtomicBase",
             type: .dynamic,
             targets: ["AtomicBase"]
-        ),
-        .library(
-            name: "AtomicGravity",
-            targets: ["AtomicGravity"]
-        ),
-        .library(
-            name: "AtomicDestruction",
-            targets: ["AtomicDestruction"]
-        ),
-        .library(
-            name: "AtomicCloth",
-            targets: ["AtomicCloth"]
         )
     ],
     targets: [
@@ -48,21 +36,6 @@ let package = Package(
                 .copy("Metal/AtomicAerialPerspective.h")
             ]
         ),
-        .target(
-            name: "AtomicGravity",
-            dependencies: ["AtomicBase"],
-            path: "Modules/AtomicGravity/Sources"
-        ),
-        .target(
-            name: "AtomicDestruction",
-            dependencies: ["AtomicBase", "AtomicGravity"],
-            path: "Modules/AtomicDestruction/Sources"
-        ),
-        .target(
-            name: "AtomicCloth",
-            dependencies: ["AtomicBase"],
-            path: "Modules/AtomicCloth/Sources"
-        ),
         .testTarget(
             name: "AtomicBaseTests",
             dependencies: ["AtomicBase"],
@@ -70,21 +43,6 @@ let package = Package(
             resources: [
                 .process("Resources")
             ]
-        ),
-        .testTarget(
-            name: "AtomicGravityTests",
-            dependencies: ["AtomicGravity"],
-            path: "Modules/AtomicGravity/Tests/AtomicGravityTests"
-        ),
-        .testTarget(
-            name: "AtomicDestructionTests",
-            dependencies: ["AtomicDestruction"],
-            path: "Modules/AtomicDestruction/Tests/AtomicDestructionTests"
-        ),
-        .testTarget(
-            name: "AtomicClothTests",
-            dependencies: ["AtomicCloth"],
-            path: "Modules/AtomicCloth/Tests/AtomicClothTests"
         )
     ]
 )
