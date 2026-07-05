@@ -244,6 +244,58 @@ final class NodeTransformTests: XCTestCase {
     }
 
     @MainActor
+    func testRotationSetGetRoundTripsExactly() {
+        // Exact (bit-level) equality, not accuracy-based: the editor inspector re-reads values it
+        // just wrote, and scene save/load must not churn rotation floats (see
+        // EditorSceneSerializerTests round-trip assertions).
+        let node = Node(name: "N")
+        let euler = Vector3(0.25, 0.5, 0.75)
+        node.rotation = euler
+        XCTAssertEqual(node.rotation, euler)
+
+        // Component mutation is get-mutate-set and must round-trip exactly too.
+        node.rotation.y = 1.5
+        XCTAssertEqual(node.rotation, Vector3(0.25, 1.5, 0.75))
+
+        // The cached readback must not short-circuit the transform: the world matrix reflects the
+        // authored angles.
+        let expected = Matrix4x4.rotationZ(0.75) * Matrix4x4.rotationY(1.5) * Matrix4x4.rotationX(0.25)
+        let actual = node.worldMatrix
+        for i in 0..<16 {
+            XCTAssertEqual(actual[i], expected[i], accuracy: 1e-5, "world matrix element \(i)")
+        }
+    }
+
+    @MainActor
+    func testDirectOrientationWriteInvalidatesAuthoredEulerCache() {
+        let node = Node(name: "N")
+        node.rotation = Vector3(0.25, 0.5, 0.75)
+
+        // Direct orientation write: `rotation` must return the fresh canonical extraction for the
+        // new orientation, not the stale authored value.
+        let q = Quaternion(axis: Vector3(0, 1, 0), angle: 1.2)
+        node.orientation = q
+        assertEqual(node.rotation, q.eulerZYX, accuracy: 1e-6)
+    }
+
+    @MainActor
+    func testRotationWriteMarksTransformDirtyLikeOrientationWrite() {
+        // The exact-readback cache must not alter dirty/version semantics: every rotation write
+        // still bumps the world-transform version exactly like an orientation write.
+        let node = Node(name: "N")
+        _ = node.worldMatrix
+        let before = node.worldTransformVersion
+
+        node.rotation = Vector3(0.1, 0.2, 0.3)
+        XCTAssertGreaterThan(node.worldTransformVersion, before)
+
+        _ = node.worldMatrix
+        let afterClean = node.worldTransformVersion
+        node.rotation.y = 0.9
+        XCTAssertGreaterThan(node.worldTransformVersion, afterClean)
+    }
+
+    @MainActor
     func testLookAtProducesSameMatrixAsLegacyEuler() {
         // The legacy implementation set rotation = (pitch, yaw, 0) via ZYX Euler matrices.
         let node = Node(name: "Camera")

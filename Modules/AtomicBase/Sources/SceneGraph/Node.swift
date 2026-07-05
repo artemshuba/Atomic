@@ -27,23 +27,44 @@ public final class Node {
     /// Local-space orientation relative to the parent — the source of truth for this node's
     /// rotation. Prefer this over ``rotation`` for interpolation, `lookAt` with roll, and any code
     /// path that must avoid gimbal lock.
-    public var orientation: Quaternion = .identity { didSet { markLocalTransformDirty() } }
+    public var orientation: Quaternion = .identity {
+        didSet {
+            // A direct orientation write invalidates the authored Euler cache: `rotation` reads
+            // fall back to canonical extraction. (The `rotation` setter re-fills the cache after
+            // routing through this property.)
+            authoredEulerRotation = nil
+            markLocalTransformDirty()
+        }
+    }
+
+    /// The Euler angles most recently written through ``rotation``, returned verbatim by its
+    /// getter so that set→get round-trips exactly (the editor inspector re-reads values it just
+    /// wrote, and scene saves must not churn rotation floats across save/load cycles). Cleared by
+    /// any direct write to ``orientation``.
+    private var authoredEulerRotation: Vector3?
 
     /// Local-space Euler rotation in **radians** (applied Z·Y·X), as a compatibility view over
     /// ``orientation``.
     ///
-    /// - Get: extracts the canonical Z·Y·X Euler angles from ``orientation`` (pitch in
-    ///   `[-π/2, π/2]`). At the gimbal poles the X/Z split is not unique — see
-    ///   ``Quaternion/eulerZYX`` for the convention (roll folded into yaw, X set to 0). The
-    ///   returned angles reproduce the same rotation, but may differ from the angles last written
-    ///   at a pole.
-    /// - Set: converts to ``orientation`` via ``Quaternion/init(eulerZYX:)``.
+    /// - Get: returns the exact value last written to this property — set→get round-trips
+    ///   bit-exactly, so scene load/save cycles and inspector edits do not drift. If
+    ///   ``orientation`` was written directly since, returns the canonical Z·Y·X extraction
+    ///   instead (pitch in `[-π/2, π/2]`); at the gimbal poles the X/Z split is not unique — see
+    ///   ``Quaternion/eulerZYX`` for the convention (roll folded into yaw, X set to 0). Extracted
+    ///   angles reproduce the same rotation, but may differ from angles authored at a pole.
+    /// - Set: converts to ``orientation`` via ``Quaternion/init(eulerZYX:)`` and caches the
+    ///   written value for exact readback.
     ///
     /// Setting `rotation` and setting the equivalent ``orientation`` produce identical world
     /// matrices for all content the editor authors.
     public var rotation: Vector3 {
-        get { orientation.eulerZYX }
-        set { orientation = Quaternion(eulerZYX: newValue) }
+        get { authoredEulerRotation ?? orientation.eulerZYX }
+        set {
+            // Order matters: routing through `orientation` keeps dirty/version semantics identical
+            // to a direct orientation write, but its didSet clears the cache — fill it after.
+            orientation = Quaternion(eulerZYX: newValue)
+            authoredEulerRotation = newValue
+        }
     }
 
     /// Local-space scale relative to the parent.
@@ -308,11 +329,12 @@ public final class Node {
         guard toTarget.length() > 0 else { return }
 
         // Preserve the historical zero-roll result exactly: the old path set the Z·Y·X Euler
-        // rotation `(pitch, yaw, 0)`, so route the same angles through the quaternion.
+        // rotation `(pitch, yaw, 0)`. Assigning through `rotation` routes the same angles through
+        // the quaternion and keeps the exact Euler readback callers observed before.
         let forward = toTarget.normalized()
         let yaw = atan2(-forward.x, -forward.z)
         let pitch = asin(max(-1, min(1, forward.y)))
-        self.orientation = Quaternion(eulerZYX: Vector3(pitch, yaw, 0))
+        self.rotation = Vector3(pitch, yaw, 0)
     }
 
     /// Rotates this unparented node so its local `-Z` axis points at `target`, using `up` as the
