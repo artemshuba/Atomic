@@ -764,7 +764,10 @@ final class RendererStatsTests: XCTestCase {
         XCTAssertTrue(source.contains("let rasterFrameSnapshot = workerFrame.input.snapshot"))
         XCTAssertTrue(source.contains("var meshUploadRequests = frameResourcePreparer.prepareVisibleMeshes("))
         XCTAssertTrue(source.contains("requestedKeys: &meshUploadRequestKeys"))
-        XCTAssertTrue(source.contains("self.resourceCache.uploadBuffers(for: meshUploadRequests, stats: &frameStats)"))
+        // The worker-side mesh upload now accumulates into the shared frame stats box
+        // (the graph pass closures, which live in MetalFrameGraphBuilder, cannot capture renderFrame's
+        // `inout` stats). `graph.execute` moved into `assembleFrameGraph` — still in MetalRenderer.swift.
+        XCTAssertTrue(source.contains("self.resourceCache.uploadBuffers(for: meshUploadRequests, stats: &statsBox.stats)"))
         XCTAssertTrue(source.contains("graph.execute(plan)"))
         XCTAssertTrue(source.contains("let framePlan = renderWorker.makeFramePlan("))
         XCTAssertTrue(source.contains("capabilities: MetalRenderWorker.FrameCapabilities("))
@@ -844,7 +847,9 @@ final class RendererStatsTests: XCTestCase {
         XCTAssertTrue(source.contains("statsRecording.skipPublish()\n            return"))
         XCTAssertTrue(source.contains("statsRecording.deferToAsyncCompletion()"))
         XCTAssertTrue(source.contains("statsRecording.finish(&frameStats)"))
-        XCTAssertTrue(source.contains("statsRecording.finishFromAsyncCompletion(&frameStats)"))
+        // The async completion finalizes the shared frame stats box (the graph pass
+        // closures accumulate into `statsBox`, not renderFrame's `inout frameStats`).
+        XCTAssertTrue(source.contains("statsRecording.finishFromAsyncCompletion(&statsBox.stats)"))
         XCTAssertFalse(source.contains("var publishesFrameStats = true"))
         XCTAssertFalse(source.contains("var finishesAsynchronously = false"))
 
