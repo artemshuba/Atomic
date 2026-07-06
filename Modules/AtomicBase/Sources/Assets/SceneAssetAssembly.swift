@@ -71,6 +71,9 @@ public extension Scene {
                 castsShadows: light.castsShadows,
                 innerConeAngle: light.innerConeAngle,
                 outerConeAngle: light.outerConeAngle,
+                areaWidth: light.areaWidth,
+                areaHeight: light.areaHeight,
+                isTwoSided: light.isTwoSided,
                 position: light.position,
                 rotation: light.rotation,
                 parent: parent
@@ -146,6 +149,9 @@ public extension Scene {
                 castsShadows: light.castsShadows,
                 innerConeAngle: light.innerConeAngle,
                 outerConeAngle: light.outerConeAngle,
+                areaWidth: light.areaWidth,
+                areaHeight: light.areaHeight,
+                isTwoSided: light.isTwoSided,
                 position: light.position,
                 rotation: light.rotation,
                 parent: parent
@@ -237,7 +243,10 @@ public extension Scene {
                 sourceRadius: light.sourceRadius,
                 castsShadows: light.castsShadows,
                 innerConeAngle: light.innerConeAngle,
-                outerConeAngle: light.outerConeAngle
+                outerConeAngle: light.outerConeAngle,
+                areaWidth: light.areaWidth,
+                areaHeight: light.areaHeight,
+                isTwoSided: light.isTwoSided
             ))
         }
 
@@ -291,7 +300,10 @@ public extension Scene {
                 sourceRadius: light.sourceRadius,
                 castsShadows: light.castsShadows,
                 innerConeAngle: light.innerConeAngle,
-                outerConeAngle: light.outerConeAngle
+                outerConeAngle: light.outerConeAngle,
+                areaWidth: light.areaWidth,
+                areaHeight: light.areaHeight,
+                isTwoSided: light.isTwoSided
             ))
         }
 

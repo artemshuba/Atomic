@@ -82,6 +82,31 @@ final class RayTracedShadowTests: XCTestCase {
         XCTAssertEqual(plan.layerForLightIndex[0], 0)
     }
 
+    func testGPURTShadowLightPacksAreaRectBasisAndExtents() {
+        // Area entry stores the rect center, its in-plane basis, and half-extents so the trace
+        // kernel can sample shadow-ray targets across the rect (type 3).
+        let plan = makeRenderer()?.planRayTracedShadows(
+            lights: [RenderLight(
+                type: .area, position: Vector3(0, 2, 0), direction: Vector3(0, -1, 0),
+                color: Vector3(1, 1, 1), intensity: 1, range: 10, castsShadows: true,
+                shadowTechnique: .rayTraced,
+                areaWidth: 2, areaHeight: 1, areaTangent: Vector3(1, 0, 0)
+            )],
+            settings: RendererShadowSettings()
+        )
+        guard let plan, plan.isActive else { return }
+        XCTAssertEqual(plan.lights.count, 1)
+        let entry = plan.lights[0]
+        XCTAssertEqual(entry.positionOrDirectionAndType.w, 3) // area rect
+        XCTAssertEqual(entry.positionOrDirectionAndType.y, 2, accuracy: 1e-5) // center
+        XCTAssertEqual(entry.areaTangentAndHalfWidth.x, 1, accuracy: 1e-5)    // tangent +X
+        XCTAssertEqual(entry.areaTangentAndHalfWidth.w, 1, accuracy: 1e-5)    // half-width
+        // bitangent = cross(tangent (1,0,0), forward (0,-1,0)) = (0,0,-1)
+        XCTAssertEqual(entry.areaBitangentAndHalfHeight.z, -1, accuracy: 1e-5)
+        XCTAssertEqual(entry.areaBitangentAndHalfHeight.w, 0.5, accuracy: 1e-5) // half-height
+        XCTAssertEqual(plan.layerForLightIndex[0], 0)
+    }
+
     // MARK: - Plan: activation & fallback
 
     func testPlanIsInactiveWhenMasterEnableOff() throws {

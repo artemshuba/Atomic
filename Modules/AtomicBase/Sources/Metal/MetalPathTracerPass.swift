@@ -1558,7 +1558,14 @@ final class MetalPathTracerPass {
                     cos(light.innerConeAngle),
                     cos(light.outerConeAngle)
                 ),
-                volumetricData: SIMD4<Float>(light.participatesInVolumetrics ? 1 : 0, 0, 0, 0)
+                volumetricData: SIMD4<Float>(light.participatesInVolumetrics ? 1 : 0, 0, 0, 0),
+                areaTangentAndHalfWidth: light.type == .area
+                    ? SIMD4<Float>(light.areaTangent.x, light.areaTangent.y, light.areaTangent.z,
+                                   max(light.areaWidth * 0.5, 0.0001))
+                    : .zero,
+                areaData: light.type == .area
+                    ? SIMD4<Float>(max(light.areaHeight * 0.5, 0.0001), light.isTwoSided ? 1 : 0, 0, 0)
+                    : .zero
             )
         }
         return result
@@ -1570,6 +1577,9 @@ final class MetalPathTracerPass {
         case .directional: return 1
         case .spot: return 2
         case .ambient: return 3
+        // The path tracer's own type encoding (3 = ambient, unlike the forward SceneLight where
+        // 3 = area). Rect area lights are 4; kernels without a rect branch skip types > 2.5.
+        case .area: return 4
         }
     }
 

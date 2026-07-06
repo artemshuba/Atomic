@@ -357,6 +357,12 @@ public final class MetalRenderer: @MainActor Renderer {
     }
     nonisolated static let maxShaderLights = 8
     nonisolated static let maxRasterForwardLights = 64
+    /// Half-angle (radians) of the spot-like perspective projection an `.area` light's shadow-map
+    /// fallback renders from the rect center (~69°). Wide enough to shadow the softbox's main
+    /// throw; the rect's full emitting hemisphere cannot fit one perspective map, so geometry
+    /// outside this cone is unshadowed by the fallback (documented approximation — `.rayTraced`
+    /// is the accurate soft-shadow path for area lights).
+    nonisolated static let areaShadowProjectionHalfAngle: Float = 1.2
 
     private static let maxLights = maxRasterForwardLights
 
@@ -3000,19 +3006,26 @@ public final class MetalRenderer: @MainActor Renderer {
                 )
             }
 
+            // Area lights share the spot budget: their shadow-map fallback is a spot-like
+            // perspective projection from the rect center along its forward axis (documented
+            // approximation — the map cannot cover the rect's full emitting hemisphere, so
+            // geometry outside the wide cone below receives no shadow from this light).
             let spotAssignments = updatesShadowSlotOwners
                 ? spotShadowSlotAssigner.assign(
-                    ofType: .spot, in: snapshot.lights, cameraPosition: snapshot.camera.position
+                    ofTypes: [.spot, .area], in: snapshot.lights, cameraPosition: snapshot.camera.position
                 )
                 : MetalShadowSlotAssigner.assignment(
-                    ofType: .spot, in: snapshot.lights,
+                    ofTypes: [.spot, .area], in: snapshot.lights,
                     owners: spotShadowSlotAssigner.owners, cameraPosition: snapshot.camera.position
                 )
             var maxWorldPerTexel: Float = 0
             spotLights = spotAssignments.map { lightIndex, slice in
                 spotShadowSlices[lightIndex] = slice
                 let light = snapshot.lights[lightIndex]
-                let coneTangent = tan(min(max(light.outerConeAngle, 0.05), 1.39))
+                let outerConeAngle = light.type == .area
+                    ? Self.areaShadowProjectionHalfAngle
+                    : light.outerConeAngle
+                let coneTangent = tan(min(max(outerConeAngle, 0.05), 1.39))
                 maxWorldPerTexel = max(
                     maxWorldPerTexel,
                     2 * max(light.range, 0.001) * coneTangent * spotShadowPass.texelSize
@@ -3021,7 +3034,7 @@ public final class MetalRenderer: @MainActor Renderer {
                     position: light.position,
                     direction: light.direction,
                     range: light.range,
-                    outerConeAngle: light.outerConeAngle,
+                    outerConeAngle: outerConeAngle,
                     slice: slice
                 )
             }
@@ -3987,7 +4000,8 @@ public final class MetalRenderer: @MainActor Renderer {
         shadowSettings: RendererShadowSettings
     ) {
         let pointRequested = snapshot.lights.reduce(0) { $0 + ($1.type == .point && $1.castsShadows ? 1 : 0) }
-        let spotRequested = snapshot.lights.reduce(0) { $0 + ($1.type == .spot && $1.castsShadows ? 1 : 0) }
+        // Area lights share the spot budget (spot-like fallback projection), so count them here.
+        let spotRequested = snapshot.lights.reduce(0) { $0 + (($1.type == .spot || $1.type == .area) && $1.castsShadows ? 1 : 0) }
         shadowDiagnostics = ShadowDiagnostics(
             isEnabled: shadowSettings.isEnabled,
             directionalShadowActive: shadowFrame.isEnabled && shadowSettings.isEnabled,

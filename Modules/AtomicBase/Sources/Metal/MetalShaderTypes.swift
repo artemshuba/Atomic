@@ -515,6 +515,14 @@ struct GPULight {
     /// shadow map, unchanged), yzw = reserved. Appended field, default -1 so a non-RT light is
     /// byte-identical. Never reorder (append-only GPU-layout rule).
     var rtShadowData: SIMD4<Float> = SIMD4<Float>(-1, 0, 0, 0)
+    /// Rect area light (type 3, LTC): xyz = world-space unit tangent (the axis the rect's width
+    /// spans; the bitangent is `cross(direction, tangent)`), w = half-width in meters. Appended
+    /// field, zero for non-area lights (never read for types 0-2). Never reorder (append-only
+    /// GPU-layout rule).
+    var areaTangentAndHalfWidth: SIMD4<Float> = .zero
+    /// Rect area light (type 3, LTC): x = half-height in meters, y = two-sided flag (0 one-sided /
+    /// 1 both faces emit), zw = reserved. Appended field, zero for non-area lights.
+    var areaData: SIMD4<Float> = .zero
 
     static let empty = GPULight(
         positionAndType: SIMD4<Float>(0, 0, 0, 0),
@@ -527,12 +535,19 @@ struct GPULight {
 
 /// One ray-traced light entry for ``MetalRTShadowPass`` — mirrors the MSL `RTShadowLight`.
 struct GPURTShadowLight {
-    /// xyz = world position (point/spot) or unit direction toward the light (directional),
-    /// w = type (0 point / 1 directional / 2 spot).
+    /// xyz = world position (point/spot/area rect center) or unit direction toward the light
+    /// (directional), w = type (0 point / 1 directional / 2 spot / 3 area rect).
     var positionOrDirectionAndType: SIMD4<Float>
     /// x = source radius (point/spot) or angular radius in radians (directional), y = range,
     /// z = mask layer index, w = reserved.
     var params: SIMD4<Float>
+    /// Area rect (type 3): xyz = world-space unit tangent (the rect's width axis), w = half-width
+    /// in meters. Appended field, zero for non-area lights (append-only GPU-layout rule).
+    var areaTangentAndHalfWidth: SIMD4<Float> = .zero
+    /// Area rect (type 3): xyz = world-space unit bitangent (`cross(tangent, forward)`, the rect's
+    /// height axis — same corner layout the LTC shading uses), w = half-height in meters. Appended
+    /// field, zero for non-area lights.
+    var areaBitangentAndHalfHeight: SIMD4<Float> = .zero
 }
 
 /// Uniforms for the ray-traced shadow trace/denoise kernels — mirrors the MSL `RTShadowUniforms`.

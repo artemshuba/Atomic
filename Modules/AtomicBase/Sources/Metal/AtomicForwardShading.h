@@ -396,6 +396,189 @@ static inline float directional_light_incidence(float NdotL) {
     return smoothstep(-0.1, 0.1, NdotL);
 }
 
+// =============================================================================
+// LTC rect area lights.
+//
+// Analytic polygonal-light shading with Linearly Transformed Cosines (Heitz et al., SIGGRAPH 2016),
+// the exact polygon-clipping variant: the rect's corners are transformed into the shading frame,
+// multiplied by the fitted inverse matrix `Minv` (which maps the GGX lobe to a clamped cosine),
+// clipped against the horizon plane z = 0 (Sutherland-Hodgman, 4 -> up to 5 vertices), and the
+// clamped-cosine integral is evaluated exactly with the analytic edge integral. Diffuse uses the
+// identity transform (pure clamped cosine); specular uses `Minv` from the 64x64 baked fit table
+// (x = perceptual roughness, y = view angle theta/(pi/2)) plus the fitted BRDF magnitude.
+// =============================================================================
+
+// Analytic clamped-cosine edge integral (vector z-component form). `v1`/`v2` are unit vectors from
+// the shading point to two adjacent polygon vertices in the shading frame.
+static inline float ltc_integrate_edge(float3 v1, float3 v2) {
+    float cosTheta = clamp(dot(v1, v2), -0.9999, 0.9999);
+    float theta = acos(cosTheta);
+    return cross(v1, v2).z * theta / sin(theta);
+}
+
+// Clips the transformed rect (L[0..3], shading-frame positions, not normalized) against the
+// horizon plane z = 0. Returns the clipped vertex count (0, 3, 4 or 5); L[4] holds the fifth
+// vertex when one corner is cut off. Standard LTC ClipQuadToHorizon (config enumeration).
+static uint ltc_clip_quad_to_horizon(thread float3* L) {
+    // Detect which corners are above the horizon.
+    uint config = 0;
+    if (L[0].z > 0.0) config += 1;
+    if (L[1].z > 0.0) config += 2;
+    if (L[2].z > 0.0) config += 4;
+    if (L[3].z > 0.0) config += 8;
+
+    uint n = 0;
+    switch (config) {
+    case 0: // clip all
+        break;
+    case 1: // V1 clip V2 V3 V4
+        n = 3;
+        L[1] = -L[1].z * L[0] + L[0].z * L[1];
+        L[2] = -L[3].z * L[0] + L[0].z * L[3];
+        break;
+    case 2: // V2 clip V1 V3 V4
+        n = 3;
+        L[0] = -L[0].z * L[1] + L[1].z * L[0];
+        L[2] = -L[2].z * L[1] + L[1].z * L[2];
+        break;
+    case 3: // V1 V2 clip V3 V4
+        n = 4;
+        L[2] = -L[2].z * L[1] + L[1].z * L[2];
+        L[3] = -L[3].z * L[0] + L[0].z * L[3];
+        break;
+    case 4: // V3 clip V1 V2 V4
+        n = 3;
+        L[0] = -L[3].z * L[2] + L[2].z * L[3];
+        L[1] = -L[1].z * L[2] + L[2].z * L[1];
+        break;
+    case 5: // V1 V3 (impossible)
+        n = 0;
+        break;
+    case 6: // V2 V3 clip V1 V4
+        n = 4;
+        L[0] = -L[0].z * L[1] + L[1].z * L[0];
+        L[3] = -L[3].z * L[2] + L[2].z * L[3];
+        break;
+    case 7: // V1 V2 V3 clip V4
+        n = 5;
+        L[4] = -L[3].z * L[0] + L[0].z * L[3];
+        L[3] = -L[3].z * L[2] + L[2].z * L[3];
+        break;
+    case 8: // V4 clip V1 V2 V3
+        n = 3;
+        L[0] = -L[0].z * L[3] + L[3].z * L[0];
+        L[1] = -L[2].z * L[3] + L[3].z * L[2];
+        L[2] = L[3];
+        break;
+    case 9: // V1 V4 clip V2 V3
+        n = 4;
+        L[1] = -L[1].z * L[0] + L[0].z * L[1];
+        L[2] = -L[2].z * L[3] + L[3].z * L[2];
+        break;
+    case 10: // V2 V4 (impossible)
+        n = 0;
+        break;
+    case 11: // V1 V2 V4 clip V3
+        n = 5;
+        L[4] = L[3];
+        L[3] = -L[2].z * L[3] + L[3].z * L[2];
+        L[2] = -L[2].z * L[1] + L[1].z * L[2];
+        break;
+    case 12: // V3 V4 clip V1 V2
+        n = 4;
+        L[1] = -L[1].z * L[2] + L[2].z * L[1];
+        L[0] = -L[0].z * L[3] + L[3].z * L[0];
+        break;
+    case 13: // V1 V3 V4 clip V2
+        n = 5;
+        L[4] = L[3];
+        L[3] = L[2];
+        L[2] = -L[1].z * L[2] + L[2].z * L[1];
+        L[1] = -L[1].z * L[0] + L[0].z * L[1];
+        break;
+    case 14: // V2 V3 V4 clip V1
+        n = 5;
+        L[4] = -L[0].z * L[3] + L[3].z * L[0];
+        L[0] = -L[0].z * L[1] + L[1].z * L[0];
+        break;
+    case 15: // V1 V2 V3 V4: no clipping needed
+        n = 4;
+        break;
+    }
+    if (n == 3) {
+        L[3] = L[0];
+    }
+    if (n == 4) {
+        L[4] = L[0];
+    }
+    return n;
+}
+
+// Evaluates the normalized clamped-cosine integral of the transformed rect: builds the shading
+// frame (T1 = view direction projected off N, T2 = N x T1), applies `Minv`, clips to the horizon,
+// and sums the analytic edge integrals. Returns the normalized irradiance-like scalar in [0, 1]
+// (the polygon's cosine-weighted solid angle / 2*pi). `points[4]` are the rect corners in world
+// space, counter-clockwise as seen from the emitting side.
+static float ltc_evaluate(float3 N,
+                          float3 V,
+                          float3 P,
+                          float3x3 Minv,
+                          thread const float3* points,
+                          bool twoSided) {
+    // Orthonormal frame around N aligned with the view direction. At normal incidence (V ~ N) the
+    // projection degenerates; any perpendicular axis is then valid (the LTC fit is isotropic there).
+    float3 T1 = V - N * dot(V, N);
+    float T1LengthSquared = dot(T1, T1);
+    T1 = T1LengthSquared > 1e-8 ? T1 * rsqrt(T1LengthSquared) : perpendicular_direction(N);
+    float3 T2 = cross(N, T1);
+
+    // Rows are the frame axes: transforms world -> shading frame, then applies Minv.
+    float3x3 frameTranspose = transpose(float3x3(T1, T2, N));
+    float3x3 M = Minv * frameTranspose;
+
+    float3 L[5];
+    L[0] = M * (points[0] - P);
+    L[1] = M * (points[1] - P);
+    L[2] = M * (points[2] - P);
+    L[3] = M * (points[3] - P);
+    L[4] = L[3];
+
+    uint n = ltc_clip_quad_to_horizon(L);
+    if (n == 0) {
+        return 0.0;
+    }
+
+    L[0] = normalize(L[0]);
+    L[1] = normalize(L[1]);
+    L[2] = normalize(L[2]);
+    L[3] = normalize(L[3]);
+    L[4] = normalize(L[4]);
+
+    float sum = 0.0;
+    sum += ltc_integrate_edge(L[0], L[1]);
+    sum += ltc_integrate_edge(L[1], L[2]);
+    sum += ltc_integrate_edge(L[2], L[3]);
+    if (n >= 4) {
+        sum += ltc_integrate_edge(L[3], L[4]);
+    }
+    if (n == 5) {
+        sum += ltc_integrate_edge(L[4], L[0]);
+    }
+
+    // One-sided rects emit only along their normal: the sign of the summed form factor encodes
+    // which face the shading point sees.
+    sum = twoSided ? abs(sum) : max(0.0, sum);
+    return sum * (0.5 / pi);
+}
+
+// LTC LUT coordinates for (perceptual roughness, view angle), with the 63/64 + half-texel
+// correction so cell centers are sampled exactly.
+static inline float2 ltc_lut_coords(float roughness, float NdotV) {
+    float theta = acos(clamp(NdotV, 0.0, 1.0));
+    float2 coords = float2(clamp(roughness, 0.0, 1.0), theta / (0.5 * pi));
+    return coords * (63.0 / 64.0) + (0.5 / 64.0);
+}
+
 // A fully gathered surface handed to the engine's forward PBR lighting (`shade_surface`). `shade_forward_main`
 // resolves textures/normal/parallax/debug-view state into these channels, then `shade_surface` applies
 // direct lights, shadows, IBL, atmosphere, fog and tone mapping. Splitting the two lets a host "surface
@@ -441,8 +624,12 @@ struct ForwardSurface {
 // so a host surface-shader fragment declares the same set and forwards them here:
 //   texture(1) specular  texture(3) directional-shadow  texture(8) irradiance  texture(9) prefiltered
 //   texture(10) BRDF LUT  texture(11) point-shadow cube  texture(12) spot-shadow  texture(16) refraction
-//   texture(22) atmosphere-transmittance LUT  sampler(0) texture  sampler(1) shadow
+//   texture(22) atmosphere-transmittance LUT  texture(24)/(25) LTC matrix/magnitude LUTs
+//   sampler(0) texture  sampler(1) shadow
 //   buffer(0) MaterialUniforms  buffer(1) FrameUniforms  buffer(2) lights  buffer(3)/(4) light tiles
+// `ltcTablesBound` gates analytic rect area lights: the engine forward pass binds the baked LTC fit
+// tables and passes true; a caller passing false (e.g. the pre-area-light host surface-shader ABI,
+// which hands in null textures) skips `.area` lights entirely so the LTC LUTs are never sampled.
 static float4 shade_surface(ForwardSurface surface,
                             float3 worldPos,
                             float4 fragCoord,
@@ -456,6 +643,9 @@ static float4 shade_surface(ForwardSurface surface,
                             texture2d<float> refractiveSceneTexture,
                             texture2d<float> atmosphereTransmittanceLUT,
                             texture2d_array<float> rtShadowMask,
+                            texture2d<float> ltcMatrixLUT,
+                            texture2d<float> ltcMagnitudeLUT,
+                            bool ltcTablesBound,
                             sampler textureSampler,
                             sampler shadowSampler,
                             constant MaterialUniforms& material,
@@ -674,9 +864,95 @@ static float4 shade_surface(ForwardSurface surface,
         }
 
         SceneLight light = lights[lightIndex];
-        float lightType = light.positionAndType.w; // 0 point, 1 directional, 2 spot
+        float lightType = light.positionAndType.w; // 0 point, 1 directional, 2 spot, 3 area rect
         bool isDirectional = lightType > 0.5 && lightType < 1.5;
-        bool isSpot = lightType > 1.5;
+        bool isSpot = lightType > 1.5 && lightType < 2.5;
+        bool isArea = lightType > 2.5;
+
+        if (isArea) {
+            // Analytic LTC rect area light: soft wrap diffuse + shape-correct stretched specular.
+            // Skipped entirely when the fit tables are not bound (pre-area-light host surface-shader
+            // ABI), so the LUTs below are provably never sampled on that path.
+            if (!ltcTablesBound) {
+                continue;
+            }
+            float3 rectCenter = light.positionAndType.xyz;
+            float3 rectNormal = normalize(light.directionAndRange.xyz);
+            float3 rectTangent = light.areaTangentAndHalfWidth.xyz;
+            float halfWidth = max(light.areaTangentAndHalfWidth.w, 1e-4);
+            float halfHeight = max(light.areaData.x, 1e-4);
+            bool rectTwoSided = light.areaData.y > 0.5;
+
+            // The LTC integral carries the physical solid-angle falloff; this smooth window only
+            // enforces the finite `range` culling contract (tiles beyond range never see the light,
+            // so shading must also reach zero there — no popping at tile borders).
+            float range = max(light.directionAndRange.w, 0.0001);
+            float rectDistance = length(rectCenter - worldPos);
+            float normalizedDistance = saturate(rectDistance / range);
+            float distanceWindow = 1.0 - normalizedDistance * normalizedDistance;
+            distanceWindow *= distanceWindow;
+
+            float3 rectRadiance = light.colorAndIntensity.rgb * light.colorAndIntensity.w * distanceWindow;
+            if (max(rectRadiance.r, max(rectRadiance.g, rectRadiance.b)) <= 0.0) {
+                continue;
+            }
+
+            // Shadows: a `.rayTraced` area light samples its traced mask (rect-area shadow-ray
+            // sampling — penumbra matches the LTC footprint); the shadow-map fallback samples the
+            // light's spot-like projection map rendered from the rect center (documented
+            // approximation). No slice assigned = unshadowed, like other light types.
+            float rectShadowVisibility = 1.0;
+            int rectRTLayer = rtShadowsActive ? int(light.rtShadowData.x) : -1;
+            if (rectRTLayer >= 0) {
+                rectShadowVisibility = rtShadowMask.read(uint2(fragCoord.xy), uint(rectRTLayer)).r;
+            } else if (light.shadowData.y >= 0.0) {
+                float3 toRectCenter = normalize(rectCenter - worldPos);
+                rectShadowVisibility = sample_spot_shadow(worldPos, N, toRectCenter, spotShadowTexture,
+                                                          shadowSampler, frame, uint(light.shadowData.y));
+            }
+            if (rectShadowVisibility <= 0.0) {
+                continue;
+            }
+            rectRadiance *= rectShadowVisibility;
+
+            // Corners counter-clockwise as seen from the emitting side (`bitangent = tangent x
+            // normal` makes the one-sided edge-integral sign positive for shading points the
+            // forward axis points toward).
+            float3 du = rectTangent * halfWidth;
+            float3 dv = cross(rectTangent, rectNormal) * halfHeight;
+            float3 rectCorners[4];
+            rectCorners[0] = rectCenter - du - dv;
+            rectCorners[1] = rectCenter + du - dv;
+            rectCorners[2] = rectCenter + du + dv;
+            rectCorners[3] = rectCenter - du + dv;
+
+            float ltcDiffuse = ltc_evaluate(N, viewDir, worldPos,
+                                            float3x3(float3(1, 0, 0), float3(0, 1, 0), float3(0, 0, 1)),
+                                            rectCorners, rectTwoSided);
+
+            // The fit table's roughness axis is perceptual roughness (alpha = r^2); the engine's
+            // GGX treats material roughness as alpha directly, so index the LUT with sqrt(alpha).
+            constexpr sampler ltcSampler(filter::linear, address::clamp_to_edge);
+            float2 lutUV = ltc_lut_coords(sqrt(specularRoughness), NdotV);
+            float4 t1 = ltcMatrixLUT.sample(ltcSampler, lutUV);
+            float ltcMagnitude = ltcMagnitudeLUT.sample(ltcSampler, lutUV).x;
+            // Minv columns from the packed (m00, m02, m11, m20) texel — sparse
+            // [[m00, 0, m02], [0, m11, 0], [m20, 0, 1]].
+            float3x3 ltcMinv = float3x3(
+                float3(t1.x, 0.0, t1.w),
+                float3(0.0, t1.z, 0.0),
+                float3(t1.y, 0.0, 1.0));
+            float ltcSpecular = ltc_evaluate(N, viewDir, worldPos, ltcMinv, rectCorners, rectTwoSided);
+
+            float3 F = fresnel_schlick(NdotV, F0);
+            float3 kD = (1.0 - F) * (1.0 - metallic);
+            float3 contribution = kD * baseColor.rgb * rectRadiance * ltcDiffuse
+                + F * rectRadiance * (ltcSpecular * ltcMagnitude);
+
+            litColor += contribution;
+            lightingOnlyColor += contribution;
+            continue;
+        }
 
         float3 lightDir;
         float attenuation = 1.0;

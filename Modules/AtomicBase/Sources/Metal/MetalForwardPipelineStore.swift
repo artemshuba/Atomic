@@ -58,6 +58,12 @@ final class MetalForwardPipelineStore: @unchecked Sendable {
     private var dummySpotShadowArray: MTLTexture?
     private var dummyRTShadowMaskArray: MTLTexture?
 
+    /// Baked LTC (Linearly Transformed Cosines) fit tables for analytic area lights. Loaded once
+    /// on first use and reused for the store's lifetime; `nil` if the assets are missing (area lights
+    /// then contribute nothing, byte-identical to a scene without `.area` lights).
+    private var ltcTablesLoaded = false
+    private var cachedLTCTables: LTCLightTables?
+
     init(device: MTLDevice) {
         self.device = device
     }
@@ -248,6 +254,17 @@ final class MetalForwardPipelineStore: @unchecked Sendable {
             defaultLibrary: defaultLibrary,
             depthPixelFormat: depthPixelFormat
         )
+    }
+
+    // MARK: - LTC area-light tables
+
+    /// The baked LTC fit tables (matrix + magnitude), loaded lazily once. `nil` when the assets are
+    /// unavailable; the forward pass then binds placeholders and area lights contribute nothing.
+    func ltcTables() -> LTCLightTables? {
+        if ltcTablesLoaded { return cachedLTCTables }
+        ltcTablesLoaded = true
+        cachedLTCTables = LTCLightTables(device: device)
+        return cachedLTCTables
     }
 
     // MARK: - Placeholder bind fixtures

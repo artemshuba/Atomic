@@ -17,6 +17,13 @@ public enum LightType: Equatable, Sendable {
     case spot
     /// Uniform fill light with no position or direction; contributes to the scene's ambient term.
     case ambient
+    /// Rectangular area light. The rect is centered on the node's position, emits along the node's
+    /// forward axis, and spans ``LightComponent/areaWidth`` × ``LightComponent/areaHeight`` along the
+    /// node's right/up axes. Realtime raster shades it analytically with the baked LTC (Linearly
+    /// Transformed Cosines) fit — soft wrap diffuse plus a shape-correct stretched specular
+    /// highlight. One-sided by default (``LightComponent/isTwoSided``); attenuated over
+    /// ``LightComponent/range`` for culling with a smooth distance window.
+    case area
 }
 
 /// How a shadow-casting ``LightComponent`` computes its shadow. Technique-neutral and generic.
@@ -70,6 +77,16 @@ public class LightComponent: Component {
     public var innerConeAngle: Float
     /// Outer spot cone half-angle in radians.
     public var outerConeAngle: Float
+    /// Width in meters of an ``LightType/area`` rect along the node's right axis (ignored by other
+    /// light types). Clamped to a small positive minimum when the light is submitted.
+    public var areaWidth: Float
+    /// Height in meters of an ``LightType/area`` rect along the node's up axis (ignored by other
+    /// light types).
+    public var areaHeight: Float
+    /// Whether an ``LightType/area`` rect emits from both faces. Default `false`: it emits only
+    /// along the node's forward axis (the studio-softbox look); surfaces behind the rect receive
+    /// nothing. Ignored by other light types.
+    public var isTwoSided: Bool
 
     /// Sensible default spot cone (≈25° inner / ≈35° outer half-angles). `nonisolated` so they can
     /// be referenced as default argument values from nonisolated initializers (`RenderLight`, etc.).
@@ -78,6 +95,8 @@ public class LightComponent: Component {
     public nonisolated static let defaultOuterConeAngle: Float = 35.0 * .pi / 180.0
     /// Default source radius for finite lights.
     public nonisolated static let defaultSourceRadius: Float = 0.0
+    /// Default edge length in meters for an ``LightType/area`` rect.
+    public nonisolated static let defaultAreaExtent: Float = 1.0
 
     /// Creates a light. Defaults make a white point light that does not cast shadows.
     public init(type: LightType = .point,
@@ -90,7 +109,10 @@ public class LightComponent: Component {
                 angularRadius: Float = 0,
                 participatesInVolumetrics: Bool = true,
                 innerConeAngle: Float = LightComponent.defaultInnerConeAngle,
-                outerConeAngle: Float = LightComponent.defaultOuterConeAngle) {
+                outerConeAngle: Float = LightComponent.defaultOuterConeAngle,
+                areaWidth: Float = LightComponent.defaultAreaExtent,
+                areaHeight: Float = LightComponent.defaultAreaExtent,
+                isTwoSided: Bool = false) {
         self.type = type
         self.color = color
         self.intensity = intensity
@@ -102,5 +124,8 @@ public class LightComponent: Component {
         self.participatesInVolumetrics = participatesInVolumetrics
         self.innerConeAngle = innerConeAngle
         self.outerConeAngle = outerConeAngle
+        self.areaWidth = max(0, areaWidth)
+        self.areaHeight = max(0, areaHeight)
+        self.isTwoSided = isTwoSided
     }
 }

@@ -42,8 +42,19 @@ struct MetalShadowSlotAssigner {
         in lights: [RenderLight],
         cameraPosition: Vector3
     ) -> [(lightIndex: Int, slice: Int)] {
+        assign(ofTypes: [type], in: lights, cameraPosition: cameraPosition)
+    }
+
+    /// Multi-type variant: one slice pool shared by several light types. The spot pass uses this to
+    /// serve `.spot` and `.area` casters from the same budget (area lights fall back to a spot-like
+    /// projection map).
+    mutating func assign(
+        ofTypes types: Set<LightType>,
+        in lights: [RenderLight],
+        cameraPosition: Vector3
+    ) -> [(lightIndex: Int, slice: Int)] {
         let assignments = Self.assignment(
-            ofType: type, in: lights, owners: owners, cameraPosition: cameraPosition
+            ofTypes: types, in: lights, owners: owners, cameraPosition: cameraPosition
         )
         for slice in owners.indices {
             owners[slice] = nil
@@ -62,6 +73,16 @@ struct MetalShadowSlotAssigner {
         owners: [ObjectIdentifier?],
         cameraPosition: Vector3
     ) -> [(lightIndex: Int, slice: Int)] {
+        assignment(ofTypes: [type], in: lights, owners: owners, cameraPosition: cameraPosition)
+    }
+
+    /// Multi-type pure assignment (see `assign(ofTypes:in:cameraPosition:)`).
+    static func assignment(
+        ofTypes types: Set<LightType>,
+        in lights: [RenderLight],
+        owners: [ObjectIdentifier?],
+        cameraPosition: Vector3
+    ) -> [(lightIndex: Int, slice: Int)] {
         guard !owners.isEmpty else { return [] }
 
         struct Candidate {
@@ -70,7 +91,7 @@ struct MetalShadowSlotAssigner {
             var priority: Float
         }
         var candidates: [Candidate] = []
-        for (index, light) in lights.enumerated() where light.type == type && light.castsShadows {
+        for (index, light) in lights.enumerated() where types.contains(light.type) && light.castsShadows {
             candidates.append(Candidate(
                 lightIndex: index,
                 id: light.nodeID,
