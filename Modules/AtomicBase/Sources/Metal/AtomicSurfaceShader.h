@@ -454,19 +454,17 @@ static inline float4 atomic_shade_surface(thread const AtomicSurface& surface,
     // is unchanged.
     texture2d<float> nullLTCMatrixLUT;
     texture2d<float> nullLTCMagnitudeLUT;
+    // The public surface-shader ABI carries neither the SSGI injection (texture 26) nor the LTC
+    // tables (24/25), so this path opts out of both — host surfaces keep ambient/IBL and skip
+    // analytic area lights (documented residuals). The refraction texture stands in for the
+    // never-sampled `ssgiTexture` argument.
+    s.allowsScreenSpaceGI = false;
     return shade_surface(s, in.worldPos, in.position,
                          specularTexture, shadowTexture, irradianceTexture, prefilteredTexture,
                          brdfLUT, pointShadowTexture, spotShadowTexture, refractiveSceneTexture,
                          atmosphereTransmittanceLUT, rtShadowMask,
                          nullLTCMatrixLUT, nullLTCMagnitudeLUT, /*ltcTablesBound=*/false,
-    // The public surface-shader ABI carries no SSGI binding (texture 24), so this path opts out of
-    // the screen-space GI injection — host surfaces keep ambient/IBL (documented residual). The
-    // refraction texture stands in for the never-sampled `ssgiTexture` argument.
-    s.allowsScreenSpaceGI = false;
-    return shade_surface(s, in.worldPos, in.position,
-                         specularTexture, shadowTexture, irradianceTexture, prefilteredTexture,
-                         brdfLUT, pointShadowTexture, spotShadowTexture, refractiveSceneTexture,
-                         atmosphereTransmittanceLUT, rtShadowMask, refractiveSceneTexture,
+                         refractiveSceneTexture,
                          textureSampler, shadowSampler,
                          material, frame, lights, lightTileHeaders, lightTileIndices);
 }
