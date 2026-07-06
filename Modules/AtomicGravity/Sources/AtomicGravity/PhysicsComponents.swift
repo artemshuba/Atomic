@@ -55,6 +55,33 @@ public struct ConvexHull: Sendable, Equatable {
     }
 }
 
+/// One convex child of a ``CollisionShape/compound(children:)`` body.
+///
+/// A compound body is a single rigid body — one store slot, one pose, one velocity — whose collision
+/// geometry is several convex shapes at fixed local offsets. Each child carries its own convex
+/// ``shape`` and a ``center`` offset in the collider's local space (relative to
+/// ``ColliderComponent/center``).
+///
+/// - Important: `shape` must be a **convex primitive** — `sphere`, `box`, or `convexHull`. A nested
+///   `compound` or an infinite `plane` is unsupported and is **ignored** (skipped) by mass
+///   aggregation, broadphase, and narrowphase; do not author them. This keeps the child set flat so
+///   Phase B3 (bond-graph destruction) can reference children by a stable index.
+/// - Note: There is **no per-child rotation** in this slice. Fracture chunks bake their orientation
+///   into their hull vertices, so a child's orientation is the body's orientation and its only local
+///   degree of freedom is the ``center`` translation. Per-child rotation is out of scope for B1.
+public struct CompoundChild: Sendable, Equatable {
+    /// The child's convex collision shape (`sphere` / `box` / `convexHull`). Nested `compound` and
+    /// `plane` are ignored — see the type's discussion.
+    public var shape: CollisionShape
+    /// The child's local-space center, relative to ``ColliderComponent/center``.
+    public var center: Vector3
+
+    public init(shape: CollisionShape, center: Vector3 = .zero) {
+        self.shape = shape
+        self.center = center
+    }
+}
+
 /// Collision geometry for the first rigid-body slice.
 public enum CollisionShape: Sendable, Equatable {
     /// A sphere centered on the owning node plus ``ColliderComponent/center``.
@@ -65,6 +92,26 @@ public enum CollisionShape: Sendable, Equatable {
     case plane(normal: Vector3 = Vector3(0, 1, 0), offset: Float = 0)
     /// A convex polyhedron centered on the owning node plus ``ColliderComponent/center``.
     case convexHull(ConvexHull)
+    /// A single rigid body whose geometry is **several convex children at local offsets** — one store
+    /// slot, one pose, one velocity, and volume-weighted aggregated mass/inertia (Phase B1).
+    ///
+    /// This is the substrate for bonded destruction (Phase B3): a fractured-but-holding object is one
+    /// compound body of chunk hulls, and children keep **stable indices** so B3 can reference them.
+    ///
+    /// Behaviour and approximations:
+    /// - Broadphase bounds are the union of the children's world AABBs.
+    /// - Narrowphase expands a compound to per-child sub-pairs (compound×simple → one sub-pair per
+    ///   child; compound×compound → the cross product, each with an AABB pre-cull), and every colliding
+    ///   sub-pair produces its own contact constraint distinguished in the warm-start cache by child
+    ///   index.
+    /// - Mass aggregation: child volumes (sphere/box exact, convex hull via its local AABB volume —
+    ///   consistent with the existing hull-inertia approximation) distribute the authored body mass by
+    ///   volume share; the inverse inertia is each child's box-approx tensor about its own center,
+    ///   parallel-axis shifted to the compound centre of mass, summed. The body's pose is still the
+    ///   node origin (rotation is about the node origin, not the centre of mass) — the COM only affects
+    ///   the inertia composition; this is a documented approximation.
+    /// - Children whose `shape` is a nested `compound` or a `plane` are ignored.
+    case compound(children: [CompoundChild])
 }
 
 /// Attaches collision geometry to a scene node.

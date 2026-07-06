@@ -192,6 +192,12 @@ public final class PhysicsWorld {
     }
 
     /// Advances all supported rigid bodies in `scene` by one fixed step.
+    /// The number of live body store slots (test/diagnostic hook). A compound body occupies exactly one
+    /// slot regardless of its child count.
+    var bodySlotCount: Int {
+        (0..<store.count).reduce(0) { $0 + (store.isAlive($1) ? 1 : 0) }
+    }
+
     public func step(scene: Scene, context: SceneUpdateContext) {
         contactEvents.removeAll(keepingCapacity: true)
 
@@ -395,12 +401,19 @@ public final class PhysicsWorld {
             store.inverseMass[slot] = 1 / max(body.mass, 0.0001)
             let localDiagonal = localInverseInertia(mass: body.mass, shape: collider.shape)
             store.localInverseInertiaDiagonal[slot] = localDiagonal
+            let massProps = massProperties(mass: body.mass, shape: collider.shape, colliderCenter: collider.center)
+            store.localInverseInertia[slot] = massProps.inverseInertia
+            store.centerOfMassOffset[slot] = massProps.centerOfMassOffset
 
             // Drain external force/impulse into the store but do NOT integrate here: the TGS substep
             // loop integrates velocity and position, splitting gravity across substeps (§3a). The
             // instantaneous impulse is a one-shot velocity delta applied up front (it is not per-substep
             // continuous like force); the continuous force/torque and gravity are applied each substep.
-            let drained = body.drainAccumulators(inverseInertia: localDiagonal)
+            // The angular inverse inertia used to convert authored torque/angular-impulse is the local
+            // tensor diagonal (identical to `localDiagonal` for simple shapes; the compound approximation
+            // drops off-diagonal coupling for authored-torque only — contact torque uses the full tensor).
+            let angularInverseInertia = diagonalOf(massProps.inverseInertia)
+            let drained = body.drainAccumulators(inverseInertia: angularInverseInertia)
             store.gravityScale[slot] = body.gravityScale
             store.linearAcceleration[slot] = drained.linearAcceleration
             store.angularAcceleration[slot] = drained.angularAcceleration
@@ -417,6 +430,8 @@ public final class PhysicsWorld {
             }
             store.inverseMass[slot] = 0
             store.localInverseInertiaDiagonal[slot] = .zero
+            store.localInverseInertia[slot] = zeroInertia
+            store.centerOfMassOffset[slot] = .zero
             store.gravityScale[slot] = 0
             store.linearAcceleration[slot] = .zero
             store.angularAcceleration[slot] = .zero
@@ -429,7 +444,7 @@ public final class PhysicsWorld {
         }
 
         store.worldInverseInertia[slot] = worldInverseInertia(
-            localDiagonal: store.localInverseInertiaDiagonal[slot],
+            local: store.localInverseInertia[slot],
             orientation: store.orientation[slot]
         )
         return slot
@@ -455,6 +470,8 @@ public final class PhysicsWorld {
         store.angularVelocity[slot] = .zero
         store.inverseMass[slot] = 0
         store.localInverseInertiaDiagonal[slot] = .zero
+        store.localInverseInertia[slot] = zeroInertia
+        store.centerOfMassOffset[slot] = .zero
         store.worldInverseInertia[slot] = zeroInertia
         return slot
     }
@@ -584,12 +601,11 @@ public final class PhysicsWorld {
             guard case let .plane(normal, offset) = store.shape[staticSlot] else { continue }
             let planeNormal = normal.normalized()
             for slot in dynamicSlots where isSolvable(slot) {
-                if let constraint = makePlaneConstraint(
+                emitPlaneConstraints(
                     slot, normal: planeNormal, offset: offset, staticSlot: staticSlot,
+                    into: &constraints,
                     contactedSlots: &contactedSlots, stableRestingSlots: &stableRestingSlots
-                ) {
-                    constraints.append(constraint)
-                }
+                )
             }
         }
 
@@ -667,27 +683,23 @@ public final class PhysicsWorld {
         let secondDynamic = store.flags[second].contains(.dynamic)
 
         if firstDynamic, secondDynamic {
-            if let constraint = makeDynamicConstraint(
-                first, second,
+            let madeContact = emitDynamicConstraints(
+                first, second, into: &constraints,
                 contactedSlots: &contactedSlots, stableRestingSlots: &stableRestingSlots
-            ) {
-                // A confirmed dynamic-dynamic contact unions the two bodies into one island (§6).
-                islands.union(first, second)
-                constraints.append(constraint)
-            }
+            )
+            // A confirmed dynamic-dynamic contact unions the two bodies into one island (§6).
+            if madeContact { islands.union(first, second) }
         } else {
             // Exactly one side is dynamic (static-static pairs are dropped upstream). The dynamic slot
             // must be `a` so the static stays an immovable body B in the narrowphase.
             let dynamicSlot = firstDynamic ? first : second
             let staticSlot = firstDynamic ? second : first
             guard isSolvable(dynamicSlot), !store.flags[staticSlot].contains(.trigger) else { return }
-            if let constraint = makeStaticConstraint(
-                dynamicSlot, staticSlot,
+            // Dynamic-vs-static does NOT union: the static is an anchor, not an island mate (§6).
+            emitStaticConstraints(
+                dynamicSlot, staticSlot, into: &constraints,
                 contactedSlots: &contactedSlots, stableRestingSlots: &stableRestingSlots
-            ) {
-                // Dynamic-vs-static does NOT union: the static is an anchor, not an island mate (§6).
-                constraints.append(constraint)
-            }
+            )
         }
     }
 
@@ -900,25 +912,81 @@ public final class PhysicsWorld {
         }
     }
 
-    /// World-space axis-aligned bounds of a collider, for broadphase culling.
+    /// World-space axis-aligned bounds of a collider, for broadphase culling. A compound's bounds are
+    /// the **union** of its children's world AABBs (Phase B1 §3).
     private func worldBounds(_ slot: Int) -> (min: Vector3, max: Vector3) {
-        let center = colliderWorldCenter(slot)
-        switch store.shape[slot] {
+        if case let .compound(children) = store.shape[slot] {
+            let center = colliderWorldCenter(slot)
+            let axes = boxAxes(slot)
+            var union: (min: Vector3, max: Vector3)?
+            for child in children where isConvexChildShape(child.shape) {
+                let childCenter = center + axes.x * child.center.x + axes.y * child.center.y + axes.z * child.center.z
+                let bounds = childShapeBounds(child.shape, center: childCenter, axes: axes)
+                union = union.map { unionBounds($0, bounds) } ?? bounds
+            }
+            return union ?? (center, center)
+        }
+        return childShapeBounds(store.shape[slot], center: colliderWorldCenter(slot), axes: boxAxes(slot))
+    }
+
+    /// World-space AABB of a single convex shape placed at `center` with world basis `axes`. Shared by
+    /// the whole-body broadphase and the per-child compound bounds. Plane/compound return a point bound
+    /// (they never reach here as a compound child).
+    private func childShapeBounds(
+        _ shape: CollisionShape,
+        center: Vector3,
+        axes: (x: Vector3, y: Vector3, z: Vector3)
+    ) -> (min: Vector3, max: Vector3) {
+        switch shape {
         case let .sphere(radius):
             let r = max(0, radius)
             return (center - Vector3(r, r, r), center + Vector3(r, r, r))
-        case .box, .convexHull:
-            var minimum = center
-            var maximum = center
-            var seeded = false
-            for vertex in worldVertices(slot) {
-                if !seeded { minimum = vertex; maximum = vertex; seeded = true; continue }
-                minimum = Vector3(min(minimum.x, vertex.x), min(minimum.y, vertex.y), min(minimum.z, vertex.z))
-                maximum = Vector3(max(maximum.x, vertex.x), max(maximum.y, vertex.y), max(maximum.z, vertex.z))
+        case let .box(size):
+            let half = absVector(size) * 0.5
+            return orientedBoxBounds(center: center, halfExtents: half, axes: axes)
+        case let .convexHull(hull):
+            var union: (min: Vector3, max: Vector3)?
+            for vertex in hull.vertices {
+                let world = center + axes.x * vertex.x + axes.y * vertex.y + axes.z * vertex.z
+                let point = (min: world, max: world)
+                union = union.map { unionBounds($0, point) } ?? point
             }
-            return (minimum, maximum)
-        case .plane:
+            return union ?? (center, center)
+        case .plane, .compound:
             return (center, center)
+        }
+    }
+
+    /// World AABB of an oriented box (center + half-extents projected along each world axis).
+    private func orientedBoxBounds(
+        center: Vector3,
+        halfExtents: Vector3,
+        axes: (x: Vector3, y: Vector3, z: Vector3)
+    ) -> (min: Vector3, max: Vector3) {
+        let extent = Vector3(
+            abs(axes.x.x) * halfExtents.x + abs(axes.y.x) * halfExtents.y + abs(axes.z.x) * halfExtents.z,
+            abs(axes.x.y) * halfExtents.x + abs(axes.y.y) * halfExtents.y + abs(axes.z.y) * halfExtents.z,
+            abs(axes.x.z) * halfExtents.x + abs(axes.y.z) * halfExtents.y + abs(axes.z.z) * halfExtents.z
+        )
+        return (center - extent, center + extent)
+    }
+
+    private func unionBounds(
+        _ a: (min: Vector3, max: Vector3),
+        _ b: (min: Vector3, max: Vector3)
+    ) -> (min: Vector3, max: Vector3) {
+        (
+            Vector3(min(a.min.x, b.min.x), min(a.min.y, b.min.y), min(a.min.z, b.min.z)),
+            Vector3(max(a.max.x, b.max.x), max(a.max.y, b.max.y), max(a.max.z, b.max.z))
+        )
+    }
+
+    /// Whether a compound child shape is a supported convex primitive (nested compound and plane are
+    /// ignored per ``CompoundChild``).
+    private func isConvexChildShape(_ shape: CollisionShape) -> Bool {
+        switch shape {
+        case .sphere, .box, .convexHull: return true
+        case .plane, .compound: return false
         }
     }
 
@@ -928,17 +996,51 @@ public final class PhysicsWorld {
             && a.min.z <= b.max.z && a.max.z >= b.min.z
     }
 
-    private func makePlaneConstraint(
+    /// Builds this dynamic-vs-infinite-plane contact constraint(s) and appends them to `constraints`.
+    /// A compound expands to one plane sub-contact per child that penetrates the plane, each keyed by
+    /// its child index (Phase B1 §4–5); a simple body emits a single constraint (unchanged behaviour).
+    private func emitPlaneConstraints(
         _ slot: Int,
         normal: Vector3,
         offset: Float,
         staticSlot: Int,
+        into constraints: inout [ContactConstraint],
         contactedSlots: inout Set<Int>,
         stableRestingSlots: inout Set<Int>
-    ) -> ContactConstraint? {
-        guard normal.length() > 0,
-              let contact = planeContact(for: slot, normal: normal, offset: offset) else { return nil }
+    ) {
+        guard normal.length() > 0 else { return }
 
+        if case .compound = store.shape[slot] {
+            for child in subColliders(slot) {
+                guard let contact = planeContact(for: child, normal: normal, offset: offset) else { continue }
+                appendPlaneSubContact(
+                    slot: slot, staticSlot: staticSlot, childIndex: child.childIndex,
+                    normal: normal, offset: offset, contact: contact, into: &constraints,
+                    contactedSlots: &contactedSlots, stableRestingSlots: &stableRestingSlots
+                )
+            }
+            return
+        }
+
+        guard let contact = planeContact(for: slot, normal: normal, offset: offset) else { return }
+        appendPlaneSubContact(
+            slot: slot, staticSlot: staticSlot, childIndex: -1,
+            normal: normal, offset: offset, contact: contact, into: &constraints,
+            contactedSlots: &contactedSlots, stableRestingSlots: &stableRestingSlots
+        )
+    }
+
+    private func appendPlaneSubContact(
+        slot: Int,
+        staticSlot: Int,
+        childIndex: Int32,
+        normal: Vector3,
+        offset: Float,
+        contact: PlaneContact,
+        into constraints: inout [ContactConstraint],
+        contactedSlots: inout Set<Int>,
+        stableRestingSlots: inout Set<Int>
+    ) {
         contactedSlots.insert(slot)
         if contact.isStableRestingContact {
             stableRestingSlots.insert(slot)
@@ -953,9 +1055,9 @@ public final class PhysicsWorld {
             aInverseMass: inverseMassA, bInverseMass: 0,
             aInverseInertia: inverseInertiaA, bInverseInertia: zeroInertia
         )
-        return ContactConstraint(
+        constraints.append(ContactConstraint(
             a: slot, b: nil,
-            key: ContactKey(a: handle(slot), b: handle(staticSlot)),
+            key: ContactKey(a: handle(slot), b: handle(staticSlot), childA: childIndex, childB: -1),
             normal: normal, friction: material.friction,
             aInverseMass: inverseMassA, bInverseMass: 0,
             aInverseInertia: inverseInertiaA, bInverseInertia: zeroInertia,
@@ -963,7 +1065,7 @@ public final class PhysicsWorld {
             points: points, separation: .plane(offset: offset),
             eventOtherSlot: staticSlot,
             eventPoint: contact.point, eventPenetration: contact.penetration
-        )
+        ))
     }
 
     /// Precomputes the per-point TGS solver data for a manifold: fixed anchors, effective normal mass,
@@ -1077,22 +1179,67 @@ public final class PhysicsWorld {
     /// from any direction (side hits included). The constraint keeps `b == nil` so the solver never
     /// tries to move the static; the static slot is carried in the separation and event fields for
     /// penetration recompute and contact publishing.
-    private func makeStaticConstraint(
+    /// Builds this dynamic-vs-static contact constraint(s) and appends them to `constraints`. When
+    /// either side is a **compound**, expands to per-child sub-pairs with an AABB pre-cull (a static
+    /// compound routes through the same path as any static, Phase B1 §6). Each colliding sub-pair emits
+    /// one constraint distinguished by child indices in the warm-start key.
+    private func emitStaticConstraints(
         _ slot: Int,
         _ staticSlot: Int,
+        into constraints: inout [ContactConstraint],
         contactedSlots: inout Set<Int>,
         stableRestingSlots: inout Set<Int>
-    ) -> ContactConstraint? {
-        // `dynamicPairContact` returns a normal pointing from the first slot (A, dynamic) toward the
-        // second (B, static).
-        guard let contact = dynamicPairContact(slot, staticSlot) else { return nil }
+    ) {
+        // Fast path: neither side compound → single whole-body static contact (unchanged behaviour).
+        if !isCompound(slot), !isCompound(staticSlot) {
+            guard let contact = dynamicPairContact(slot, staticSlot) else { return }
+            appendStaticSubContact(
+                slot: slot, staticSlot: staticSlot, childA: -1, childB: -1,
+                stableAligned: isStableStaticRestingContact(
+                    aligned: isSlotAlignedWithSupport(slot, normal: -contact.normal),
+                    firstToSecondNormal: contact.normal, points: contact.points
+                ),
+                contact: contact, into: &constraints,
+                contactedSlots: &contactedSlots, stableRestingSlots: &stableRestingSlots
+            )
+            return
+        }
 
+        let childrenA = subColliders(slot)
+        let childrenB = subColliders(staticSlot)
+        for childA in childrenA {
+            for childB in childrenB where boundsOverlap(childA.worldBounds, childB.worldBounds) {
+                guard let contact = subPairContact(childA, childB) else { continue }
+                appendStaticSubContact(
+                    slot: slot, staticSlot: staticSlot, childA: childA.childIndex, childB: childB.childIndex,
+                    stableAligned: isStableStaticRestingContact(
+                        aligned: isChildAlignedWithSupport(childA, normal: -contact.normal),
+                        firstToSecondNormal: contact.normal, points: contact.points
+                    ),
+                    contact: contact, into: &constraints,
+                    contactedSlots: &contactedSlots, stableRestingSlots: &stableRestingSlots
+                )
+            }
+        }
+    }
+
+    private func appendStaticSubContact(
+        slot: Int,
+        staticSlot: Int,
+        childA: Int32,
+        childB: Int32,
+        stableAligned: Bool,
+        contact: (normal: Vector3, penetration: Float, points: [Vector3]),
+        into constraints: inout [ContactConstraint],
+        contactedSlots: inout Set<Int>,
+        stableRestingSlots: inout Set<Int>
+    ) {
         contactedSlots.insert(slot)
         // Unlike the old top-face-only path (which always parked the body as a stable rest), the unified
         // path only marks a support-like contact: the normal must push the body up, the box/hull must be
         // face-aligned with it, and there must be a real (≥3-point) manifold — a body scraping a wall
         // (normal.y ≈ 0) is contacted but never parked, so it stays awake.
-        if isStableStaticRestingContact(slot: slot, firstToSecondNormal: contact.normal, points: contact.points) {
+        if stableAligned {
             stableRestingSlots.insert(slot)
         }
 
@@ -1107,9 +1254,9 @@ public final class PhysicsWorld {
             aInverseMass: inverseMassA, bInverseMass: 0,
             aInverseInertia: inverseInertiaA, bInverseInertia: zeroInertia
         )
-        return ContactConstraint(
+        constraints.append(ContactConstraint(
             a: slot, b: nil,
-            key: ContactKey(a: handle(slot), b: handle(staticSlot)),
+            key: ContactKey(a: handle(slot), b: handle(staticSlot), childA: childA, childB: childB),
             normal: normal, friction: material.friction,
             aInverseMass: inverseMassA, bInverseMass: 0,
             aInverseInertia: inverseInertiaA, bInverseInertia: zeroInertia,
@@ -1117,22 +1264,43 @@ public final class PhysicsWorld {
             points: points, separation: .pair(other: staticSlot),
             eventOtherSlot: staticSlot,
             eventPoint: average(contact.points), eventPenetration: contact.penetration
-        )
+        ))
     }
 
     /// Support-like test for parking a dynamic body resting on a static collider, mirroring the
     /// box-plane/dynamic-pair criteria: the push-A-out normal points upward (`normal.y > 0.5`), the
-    /// body is face-aligned with that normal, and the manifold has ≥3 points. `firstToSecondNormal`
-    /// points from the dynamic body toward the static (A→B), so the push-A-out normal is its negation.
+    /// body (or the resting compound child) is face-aligned with that normal, and the manifold has ≥3
+    /// points. `firstToSecondNormal` points from the dynamic body toward the static (A→B). `aligned` is
+    /// the caller's face-alignment result (slot-level for a simple body, child-level for a compound).
     private func isStableStaticRestingContact(
-        slot: Int,
+        aligned: Bool,
         firstToSecondNormal: Vector3,
         points: [Vector3]
     ) -> Bool {
         guard points.count >= 3 else { return false }
-        let pushOutNormal = -firstToSecondNormal
-        guard pushOutNormal.y > 0.5 else { return false }
-        return isSlotAlignedWithSupport(slot, normal: pushOutNormal)
+        guard (-firstToSecondNormal).y > 0.5 else { return false }
+        return aligned
+    }
+
+    /// Whether a compound sub-collider's face is aligned (within tolerance) with `normal` (box axes for
+    /// a box child, hull face normals for a hull child; a sphere child has no face to align).
+    private func isChildAlignedWithSupport(_ child: ChildCollider, normal: Vector3) -> Bool {
+        switch child.shape {
+        case .box:
+            guard let frame = boxFrame(for: child) else { return false }
+            return isBoxAlignedWithSupport(frame: frame, normal: normal)
+        case let .convexHull(hull):
+            let axes = child.axes
+            return hull.faces.contains { face in
+                let worldNormal = nonZeroDirection(
+                    axes.x * face.normal.x + axes.y * face.normal.y + axes.z * face.normal.z,
+                    fallback: Vector3(0, 1, 0)
+                )
+                return abs(Vector3.dot(worldNormal, normal)) >= settings.stableRestingAxisAlignment
+            }
+        case .sphere, .plane, .compound:
+            return false
+        }
     }
 
     /// Whether one of the dynamic slot's face normals is aligned (within tolerance) with `normal`. Uses
@@ -1148,30 +1316,80 @@ public final class PhysicsWorld {
             return frame.faceNormals.contains { faceNormal in
                 abs(Vector3.dot(faceNormal, normal)) >= settings.stableRestingAxisAlignment
             }
-        case .sphere, .plane:
+        case .sphere, .plane, .compound:
+            // Compounds mark stable rest per resting child via `isChildAlignedWithSupport`; the whole
+            // slot has no single face to align.
             return false
         }
     }
 
-    private func makeDynamicConstraint(
+    /// Builds this pair's dynamic-dynamic contact constraint(s) and appends them to `constraints`.
+    ///
+    /// For a simple pair this is one constraint. When either side is a **compound**, the pair expands to
+    /// per-child sub-pairs (compound×simple → one sub-pair per child; compound×compound → the cross
+    /// product) each pre-culled by its child-AABB overlap, and every colliding sub-pair produces its own
+    /// constraint distinguished by child indices in the warm-start key (Phase B1 §4–5). The TGS solver
+    /// already handles multiple constraints between one body pair. Returns whether any contact was made
+    /// (so the caller can union the island).
+    @discardableResult
+    private func emitDynamicConstraints(
         _ a: Int,
         _ b: Int,
+        into constraints: inout [ContactConstraint],
         contactedSlots: inout Set<Int>,
         stableRestingSlots: inout Set<Int>
-    ) -> ContactConstraint? {
-        guard !store.flags[a].contains(.trigger), !store.flags[b].contains(.trigger) else { return nil }
+    ) -> Bool {
+        guard !store.flags[a].contains(.trigger), !store.flags[b].contains(.trigger) else { return false }
         // Cheap pre-cull before the expensive narrowphase: two resting (sleeping/immovable) bodies can
         // neither move nor wake each other, so skip them entirely. A moving body vs a sleeper still
         // runs, so impacts continue to wake sleepers. This keeps a settled debris pile near-free.
-        guard isSolvable(a) || isSolvable(b) else { return nil }
-        guard let contact = dynamicPairContact(a, b) else { return nil }
-
-        let wakeContact = BoxBoxContact(normal: contact.normal, penetration: contact.penetration, points: contact.points)
-        wakeSleepingBodiesForContact(a, b, contact: wakeContact)
+        guard isSolvable(a) || isSolvable(b) else { return false }
 
         let inverseMassA = store.inverseMass[a]
         let inverseMassB = store.inverseMass[b]
-        guard inverseMassA + inverseMassB > 0 else { return nil }
+        guard inverseMassA + inverseMassB > 0 else { return false }
+
+        // Fast path: neither side is compound → single whole-body contact (unchanged behaviour).
+        if !isCompound(a), !isCompound(b) {
+            guard let contact = dynamicPairContact(a, b) else { return false }
+            appendDynamicSubContact(
+                a: a, b: b, childA: -1, childB: -1, contact: contact,
+                into: &constraints, contactedSlots: &contactedSlots, stableRestingSlots: &stableRestingSlots
+            )
+            return true
+        }
+
+        // Compound expansion: cross-product of sub-colliders with a per-child AABB pre-cull.
+        let childrenA = subColliders(a)
+        let childrenB = subColliders(b)
+        var madeContact = false
+        for childA in childrenA {
+            for childB in childrenB where boundsOverlap(childA.worldBounds, childB.worldBounds) {
+                guard let contact = subPairContact(childA, childB) else { continue }
+                appendDynamicSubContact(
+                    a: a, b: b, childA: childA.childIndex, childB: childB.childIndex, contact: contact,
+                    into: &constraints, contactedSlots: &contactedSlots, stableRestingSlots: &stableRestingSlots
+                )
+                madeContact = true
+            }
+        }
+        return madeContact
+    }
+
+    /// Appends one dynamic-dynamic sub-contact constraint (child indices `-1` for a non-compound side)
+    /// and folds its wake/contacted/stable-resting bookkeeping into the shared sets.
+    private func appendDynamicSubContact(
+        a: Int,
+        b: Int,
+        childA: Int32,
+        childB: Int32,
+        contact: (normal: Vector3, penetration: Float, points: [Vector3]),
+        into constraints: inout [ContactConstraint],
+        contactedSlots: inout Set<Int>,
+        stableRestingSlots: inout Set<Int>
+    ) {
+        let wakeContact = BoxBoxContact(normal: contact.normal, penetration: contact.penetration, points: contact.points)
+        wakeSleepingBodiesForContact(a, b, contact: wakeContact)
 
         contactedSlots.insert(a)
         contactedSlots.insert(b)
@@ -1180,6 +1398,8 @@ public final class PhysicsWorld {
         // `contact.normal` points first(A)→second(B); the constraint normal pushes A out, away from B.
         let normal = -contact.normal
         let material = combinedMaterial(store.material[a], store.material[b])
+        let inverseMassA = store.inverseMass[a]
+        let inverseMassB = store.inverseMass[b]
         let inverseInertiaA = store.worldInverseInertia[a]
         let inverseInertiaB = store.worldInverseInertia[b]
         let points = makePointStates(
@@ -1188,9 +1408,9 @@ public final class PhysicsWorld {
             aInverseMass: inverseMassA, bInverseMass: inverseMassB,
             aInverseInertia: inverseInertiaA, bInverseInertia: inverseInertiaB
         )
-        return ContactConstraint(
+        constraints.append(ContactConstraint(
             a: a, b: b,
-            key: ContactKey(a: handle(a), b: handle(b)),
+            key: ContactKey(a: handle(a), b: handle(b), childA: childA, childB: childB),
             normal: normal, friction: material.friction,
             aInverseMass: inverseMassA, bInverseMass: inverseMassB,
             aInverseInertia: inverseInertiaA, bInverseInertia: inverseInertiaB,
@@ -1198,7 +1418,7 @@ public final class PhysicsWorld {
             points: points, separation: .pair(other: b),
             eventOtherSlot: b,
             eventPoint: average(contact.points), eventPenetration: contact.penetration
-        )
+        ))
     }
 
     /// Narrow-phase for a dynamic pair: oriented SAT for box/box, AABB fallback otherwise. The
@@ -1243,6 +1463,217 @@ public final class PhysicsWorld {
 
     private func colliderWorldCenter(_ slot: Int) -> Vector3 {
         store.worldPosition[slot] + rotatedLocalOffset(store.colliderCenterOffset[slot], slot: slot)
+    }
+
+    // MARK: - Compound narrowphase (sub-pair expansion)
+
+    /// One sub-collider of a body for narrowphase: either the whole (non-compound) collider
+    /// (`childIndex == -1`) or a specific compound child. Carries the world-space center, the body's
+    /// world basis, and the convex shape, so a sub-pair's contact is computed with the same math as a
+    /// whole-body pair. A child's world center = the body's collider world center + the body basis
+    /// applied to the child's local `center` (no per-child rotation in B1).
+    private struct ChildCollider {
+        let slot: Int
+        let childIndex: Int32
+        let center: Vector3
+        let axes: (x: Vector3, y: Vector3, z: Vector3)
+        let shape: CollisionShape
+        let worldBounds: (min: Vector3, max: Vector3)
+    }
+
+    /// The sub-colliders of a slot for narrowphase expansion: one entry per convex compound child, or a
+    /// single whole-collider entry (`childIndex == -1`) for a non-compound shape.
+    private func subColliders(_ slot: Int) -> [ChildCollider] {
+        let axes = boxAxes(slot)
+        let center = colliderWorldCenter(slot)
+        guard case let .compound(children) = store.shape[slot] else {
+            return [ChildCollider(
+                slot: slot, childIndex: -1, center: center, axes: axes,
+                shape: store.shape[slot], worldBounds: childShapeBounds(store.shape[slot], center: center, axes: axes)
+            )]
+        }
+        var result: [ChildCollider] = []
+        result.reserveCapacity(children.count)
+        for index in children.indices where isConvexChildShape(children[index].shape) {
+            let child = children[index]
+            let childCenter = center + axes.x * child.center.x + axes.y * child.center.y + axes.z * child.center.z
+            result.append(ChildCollider(
+                slot: slot, childIndex: Int32(index), center: childCenter, axes: axes,
+                shape: child.shape, worldBounds: childShapeBounds(child.shape, center: childCenter, axes: axes)
+            ))
+        }
+        return result
+    }
+
+    private func isCompound(_ slot: Int) -> Bool {
+        if case .compound = store.shape[slot] { return true }
+        return false
+    }
+
+    /// Narrowphase between two sub-colliders. The returned normal points from `first` toward `second`
+    /// (the whole-body convention). Mirrors ``dynamicPairContact`` but on explicit child frames.
+    private func subPairContact(
+        _ first: ChildCollider,
+        _ second: ChildCollider
+    ) -> (normal: Vector3, penetration: Float, points: [Vector3])? {
+        if isBox(first.shape), isBox(second.shape) {
+            guard let a = boxFrame(for: first), let b = boxFrame(for: second),
+                  let contact = boxBoxContact(first: a, second: b) else { return nil }
+            return (contact.normal, contact.penetration, contact.points)
+        }
+
+        if isPolyhedron(first.shape), isPolyhedron(second.shape),
+           let frameA = polyhedronFrame(for: first),
+           let frameB = polyhedronFrame(for: second) {
+            return convexConvexContact(frameA, frameB)
+        }
+
+        // AABB fallback for pairs involving a sphere.
+        let halfA = halfExtents(for: first.shape)
+        let halfB = halfExtents(for: second.shape)
+        guard hasVolume(halfA), hasVolume(halfB) else { return nil }
+        let delta = second.center - first.center
+        let overlap = Vector3(
+            halfA.x + halfB.x - abs(delta.x),
+            halfA.y + halfB.y - abs(delta.y),
+            halfA.z + halfB.z - abs(delta.z)
+        )
+        guard overlap.x > 0, overlap.y > 0, overlap.z > 0 else { return nil }
+        let contact = minimumPenetrationContact(delta: delta, overlap: overlap)
+        let point = contactPointBetweenAABBs(
+            firstCenter: first.center, firstHalf: halfA,
+            secondCenter: second.center, secondHalf: halfB, normal: contact.normal
+        )
+        return (contact.normal, contact.penetration, [point])
+    }
+
+    /// A box frame for a sub-collider (world center + body axes). `nil` if the shape is not a box.
+    private func boxFrame(for child: ChildCollider) -> BoxFrame? {
+        guard case let .box(size) = child.shape else { return nil }
+        return BoxFrame(
+            center: child.center, halfExtents: absVector(size) * 0.5,
+            xAxis: child.axes.x, yAxis: child.axes.y, zAxis: child.axes.z
+        )
+    }
+
+    /// A world-space polyhedron frame for a box/convex-hull sub-collider (world center + body axes).
+    private func polyhedronFrame(for child: ChildCollider) -> PolyhedronFrame? {
+        let center = child.center
+        let axes = child.axes
+        switch child.shape {
+        case let .box(size):
+            let half = absVector(size) * 0.5
+            let frame = BoxFrame(center: center, halfExtents: half, xAxis: axes.x, yAxis: axes.y, zAxis: axes.z)
+            return PolyhedronFrame(
+                center: center,
+                vertices: frame.vertices,
+                faceNormals: [axes.x, -axes.x, axes.y, -axes.y, axes.z, -axes.z],
+                facePoints: [
+                    center + axes.x * half.x, center - axes.x * half.x,
+                    center + axes.y * half.y, center - axes.y * half.y,
+                    center + axes.z * half.z, center - axes.z * half.z
+                ],
+                edges: [axes.x, axes.y, axes.z]
+            )
+        case let .convexHull(hull):
+            let vertices = hull.vertices.map { center + axes.x * $0.x + axes.y * $0.y + axes.z * $0.z }
+            var faceNormals: [Vector3] = []
+            var facePoints: [Vector3] = []
+            var edges: [Vector3] = []
+            for face in hull.faces {
+                faceNormals.append(nonZeroDirection(
+                    axes.x * face.normal.x + axes.y * face.normal.y + axes.z * face.normal.z,
+                    fallback: Vector3(0, 1, 0)
+                ))
+                if let firstIndex = face.indices.first, firstIndex < vertices.count { facePoints.append(vertices[firstIndex]) }
+                for index in face.indices.indices {
+                    let start = face.indices[index]
+                    let end = face.indices[(index + 1) % face.indices.count]
+                    if start < vertices.count, end < vertices.count {
+                        let edge = vertices[end] - vertices[start]
+                        if edge.length() > 1e-5 { edges.append(edge) }
+                    }
+                }
+            }
+            guard faceNormals.count == facePoints.count, !vertices.isEmpty else { return nil }
+            return PolyhedronFrame(
+                center: center, vertices: vertices, faceNormals: faceNormals,
+                facePoints: facePoints, edges: dedupedDirections(edges)
+            )
+        case .sphere, .plane, .compound:
+            return nil
+        }
+    }
+
+    /// Plane contact for a single sub-collider (world center + body axes), mirroring ``planeContact``
+    /// but on an explicit child frame. Used when a compound child rests on / hits an infinite plane.
+    private func planeContact(
+        for child: ChildCollider,
+        normal: Vector3,
+        offset: Float
+    ) -> PlaneContact? {
+        switch child.shape {
+        case .box:
+            guard let frame = boxFrame(for: child) else { return nil }
+            return planeContactForVertices(
+                frame.vertices, normal: normal, offset: offset,
+                isAlignedWithSupport: isBoxAlignedWithSupport(frame: frame, normal: normal),
+                fallbackSupport: { frame.supportPoint(along: -normal) }
+            )
+        case let .sphere(radius):
+            let support = child.center - normal * max(0, radius)
+            let signedDistance = Vector3.dot(normal, support) - offset
+            guard signedDistance < 0 else { return nil }
+            return PlaneContact(
+                penetration: -signedDistance,
+                points: [support - normal * signedDistance],
+                isStableRestingContact: normal.y > 0.5
+            )
+        case let .convexHull(hull):
+            let vertices = hull.vertices.map { child.center + child.axes.x * $0.x + child.axes.y * $0.y + child.axes.z * $0.z }
+            let faceNormals = hull.faces.map { face in
+                nonZeroDirection(
+                    child.axes.x * face.normal.x + child.axes.y * face.normal.y + child.axes.z * face.normal.z,
+                    fallback: Vector3(0, 1, 0)
+                )
+            }
+            let aligned = faceNormals.contains { abs(Vector3.dot($0, normal)) >= settings.stableRestingAxisAlignment }
+            return planeContactForVertices(
+                vertices, normal: normal, offset: offset, isAlignedWithSupport: aligned,
+                fallbackSupport: { ConvexFrame(vertices: vertices, faceNormals: faceNormals).supportPoint(along: -normal) }
+            )
+        case .plane, .compound:
+            return nil
+        }
+    }
+
+    /// Shared vertex→plane manifold builder used by both box and convex-hull plane contacts (whole-body
+    /// and per-child): deepest vertices within the adaptive tolerance projected onto the plane.
+    private func planeContactForVertices(
+        _ vertices: [Vector3],
+        normal: Vector3,
+        offset: Float,
+        isAlignedWithSupport: Bool,
+        fallbackSupport: () -> Vector3
+    ) -> PlaneContact? {
+        let vertexDistances = vertices.map { (vertex: $0, distance: Vector3.dot(normal, $0) - offset) }
+        guard let minimumDistance = vertexDistances.map(\.distance).min(), minimumDistance < 0 else { return nil }
+        let contactTolerance = isAlignedWithSupport
+            ? settings.stableRestingContactTolerance
+            : settings.activeContactTolerance
+        let contactPoints = uniqueContactPoints(vertexDistances
+            .filter { $0.distance <= minimumDistance + contactTolerance }
+            .map { project($0.vertex, ontoPlaneNormal: normal, planeOffset: offset) })
+        let points = contactPoints.isEmpty
+            ? [project(fallbackSupport(), ontoPlaneNormal: normal, planeOffset: offset)]
+            : reduceContactPoints(contactPoints, maximumCount: 4)
+        return PlaneContact(
+            penetration: -minimumDistance,
+            points: points,
+            isStableRestingContact: isStableBoxPlaneRest(
+                normal: normal, isAlignedWithSupport: isAlignedWithSupport, contactPointCount: points.count
+            )
+        )
     }
 
     // MARK: - TGS soft-constraint substepping solve
@@ -1516,14 +1947,15 @@ public final class PhysicsWorld {
         warmStartCache = cache
     }
 
-    /// World-space vertices of a box or convex-hull collider (empty for other shapes).
+    /// World-space vertices of a box or convex-hull collider (empty for other shapes; compounds bound
+    /// via their per-child union in ``worldBounds(_:)`` and never reach here).
     private func worldVertices(_ slot: Int) -> [Vector3] {
         switch store.shape[slot] {
         case .box:
             return boxFrame(slot)?.vertices ?? []
         case let .convexHull(hull):
             return convexFrame(slot, hull: hull).vertices
-        case .sphere, .plane:
+        case .sphere, .plane, .compound:
             return []
         }
     }
@@ -1536,9 +1968,17 @@ public final class PhysicsWorld {
     /// For the isotropic shapes used today (cubes, spheres) this equals the local diagonal, but it is
     /// required for any non-cubic box once the body is rotated.
     private func worldInverseInertia(localDiagonal diagonal: Vector3, orientation: Quaternion) -> simd_float3x3 {
-        guard diagonal != .zero else { return simd_float3x3(diagonal: simd_float3(0, 0, 0)) }
-        let rotation = simd_float3x3(simdQuat(orientation))
         let inverseLocal = simd_float3x3(diagonal: simd_float3(diagonal.x, diagonal.y, diagonal.z))
+        return worldInverseInertia(local: inverseLocal, orientation: orientation)
+    }
+
+    /// World-space inverse inertia tensor `R · I⁻¹_local · Rᵀ` from a full local inverse-inertia tensor
+    /// and orientation. Used for compounds, whose parallel-axis composition is not diagonal in general.
+    private func worldInverseInertia(local inverseLocal: simd_float3x3, orientation: Quaternion) -> simd_float3x3 {
+        guard inverseLocal != simd_float3x3(diagonal: simd_float3(0, 0, 0)) else {
+            return simd_float3x3(diagonal: simd_float3(0, 0, 0))
+        }
+        let rotation = simd_float3x3(simdQuat(orientation))
         return rotation * inverseLocal * rotation.transpose
     }
 
@@ -1641,7 +2081,10 @@ public final class PhysicsWorld {
                 )
             )
 
-        case .plane:
+        case .plane, .compound:
+            // A compound-vs-plane contact is expanded to per-child plane sub-contacts in
+            // `emitPlaneConstraints` (via the child-frame `planeContact(for:normal:offset:)`), so the
+            // whole-slot path never resolves a compound directly.
             return nil
         }
     }
@@ -1660,7 +2103,7 @@ public final class PhysicsWorld {
             return frame.supportPoint(along: direction)
         case let .convexHull(hull):
             return convexFrame(slot, hull: hull).supportPoint(along: direction)
-        case .plane:
+        case .plane, .compound:
             return center
         }
     }
@@ -1688,7 +2131,9 @@ public final class PhysicsWorld {
             return absVector(size) * 0.5
         case let .convexHull(hull):
             return convexLocalHalfExtents(hull)
-        case .plane:
+        case .plane, .compound:
+            // A compound has no single half-extent; the AABB-fallback narrowphase never sees one (it is
+            // expanded to per-child sub-pairs first).
             return .zero
         }
     }
@@ -1747,7 +2192,15 @@ public final class PhysicsWorld {
               let secondFrame = boxFrame(second) else {
             return nil
         }
+        return boxBoxContact(first: firstFrame, second: secondFrame)
+    }
 
+    /// Frame-based box/box SAT core, shared by the slot-keyed whole-body path and the compound
+    /// per-child sub-pair path (which builds `BoxFrame`s from child world centres + body axes).
+    private func boxBoxContact(
+        first firstFrame: BoxFrame,
+        second secondFrame: BoxFrame
+    ) -> BoxBoxContact? {
         var bestNormal = Vector3.zero
         var bestPenetration = Float.greatestFiniteMagnitude
         let axes = boxBoxAxes(first: firstFrame, second: secondFrame)
@@ -1872,7 +2325,7 @@ public final class PhysicsWorld {
     private func isPolyhedron(_ shape: CollisionShape) -> Bool {
         switch shape {
         case .box, .convexHull: return true
-        case .sphere, .plane: return false
+        case .sphere, .plane, .compound: return false
         }
     }
 
@@ -1928,7 +2381,8 @@ public final class PhysicsWorld {
                 center: center, vertices: vertices, faceNormals: faceNormals,
                 facePoints: facePoints, edges: dedupedDirections(edges)
             )
-        case .sphere, .plane:
+        case .sphere, .plane, .compound:
+            // A compound is expanded to per-child frames in the narrowphase, never built as one hull.
             return nil
         }
     }
@@ -2143,8 +2597,13 @@ public final class PhysicsWorld {
         store.sleepCandidateFrames[slot] = 0
         store.inverseMass[slot] = 1 / max(store.mass[slot], 0.0001)
         store.localInverseInertiaDiagonal[slot] = localInverseInertia(mass: store.mass[slot], shape: store.shape[slot])
+        let massProps = massProperties(
+            mass: store.mass[slot], shape: store.shape[slot], colliderCenter: store.colliderCenterOffset[slot]
+        )
+        store.localInverseInertia[slot] = massProps.inverseInertia
+        store.centerOfMassOffset[slot] = massProps.centerOfMassOffset
         store.worldInverseInertia[slot] = worldInverseInertia(
-            localDiagonal: store.localInverseInertiaDiagonal[slot],
+            local: store.localInverseInertia[slot],
             orientation: store.orientation[slot]
         )
     }
@@ -2179,9 +2638,148 @@ public final class PhysicsWorld {
                 safeInverse(mass * (xSquared + zSquared) / 12),
                 safeInverse(mass * (xSquared + ySquared) / 12)
             )
-        case .plane:
+        case .plane, .compound:
+            // Compounds use the full-tensor `massProperties` path (their parallel-axis composition is
+            // not diagonal); the diagonal is left zero for them. Planes have no inertia.
             return .zero
         }
+    }
+
+    // MARK: - Compound mass aggregation
+
+    /// The body's aggregated mass properties in the collider's local frame: the **full** local inverse
+    /// inertia tensor and the centre-of-mass offset relative to the node origin (i.e. relative to the
+    /// collider's own `center`).
+    ///
+    /// - Simple shapes: the diagonal box/sphere/hull tensor about their own centre, no COM offset (the
+    ///   node origin is the centre of mass), matching the prior behaviour bit-for-bit.
+    /// - Compound: child volumes (sphere/box exact, hull via local-AABB volume) distribute `mass` by
+    ///   volume share; each child's box-approx inertia about its own centre is parallel-axis shifted to
+    ///   the volume-weighted compound COM and summed, then inverted. The returned COM offset is the
+    ///   child-volume-weighted centre plus the collider `center`, expressed relative to the node origin.
+    private func massProperties(
+        mass: Float,
+        shape: CollisionShape,
+        colliderCenter: Vector3
+    ) -> (inverseInertia: simd_float3x3, centerOfMassOffset: Vector3) {
+        guard case let .compound(children) = shape else {
+            let diagonal = localInverseInertia(mass: mass, shape: shape)
+            return (simd_float3x3(diagonal: simd3(diagonal)), .zero)
+        }
+        return compoundMassProperties(mass: mass, children: children, colliderCenter: colliderCenter)
+    }
+
+    private func compoundMassProperties(
+        mass: Float,
+        children: [CompoundChild],
+        colliderCenter: Vector3
+    ) -> (inverseInertia: simd_float3x3, centerOfMassOffset: Vector3) {
+        let bodyMass = max(mass, 0.0001)
+        // Volume per child (nested compound / plane ignored). Zero-volume children are skipped.
+        var volumes: [Float] = []
+        volumes.reserveCapacity(children.count)
+        var totalVolume: Float = 0
+        for child in children {
+            let volume = childVolume(child.shape)
+            volumes.append(volume)
+            totalVolume += volume
+        }
+        guard totalVolume > 0 else {
+            // Degenerate compound (all children ignored/zero volume): fall back to a point mass.
+            return (simd_float3x3(diagonal: simd_float3(0, 0, 0)), colliderCenter)
+        }
+
+        // Volume-weighted compound centre of mass in local (collider) space.
+        var com = Vector3.zero
+        for index in children.indices where volumes[index] > 0 {
+            com = com + children[index].center * (volumes[index] / totalVolume)
+        }
+
+        // Sum each child's inertia tensor about the compound COM (parallel axis), mass-weighted by
+        // volume share, into a full 3×3, then invert.
+        var inertia = simd_float3x3(diagonal: simd_float3(0, 0, 0))
+        for index in children.indices where volumes[index] > 0 {
+            let childMass = bodyMass * (volumes[index] / totalVolume)
+            let childInertia = childBoxApproxInertia(mass: childMass, shape: children[index].shape)
+            let shift = children[index].center - com
+            inertia += parallelAxisShifted(inertia: childInertia, mass: childMass, shift: shift)
+        }
+
+        let inverseInertia = invertSymmetric(inertia)
+        return (inverseInertia, com + colliderCenter)
+    }
+
+    /// A child's volume for mass distribution: sphere/box exact, convex hull via its local-AABB volume
+    /// (consistent with the existing hull-inertia AABB approximation). Nested compound and plane are
+    /// ignored (zero volume).
+    private func childVolume(_ shape: CollisionShape) -> Float {
+        switch shape {
+        case let .sphere(radius):
+            let r = max(0, radius)
+            return (4.0 / 3.0) * Float.pi * r * r * r
+        case let .box(size):
+            let s = absVector(size)
+            return s.x * s.y * s.z
+        case let .convexHull(hull):
+            let s = convexLocalHalfExtents(hull) * 2
+            return s.x * s.y * s.z
+        case .plane, .compound:
+            return 0
+        }
+    }
+
+    /// A child's inertia tensor (not inverted) about its own centre, as a diagonal 3×3. Box/hull use
+    /// the solid-box formula; sphere uses the solid-sphere formula. This is the box-approx tensor the
+    /// compound sums via parallel axis.
+    private func childBoxApproxInertia(mass: Float, shape: CollisionShape) -> simd_float3x3 {
+        let m = max(mass, 0.0001)
+        switch shape {
+        case let .sphere(radius):
+            let r = max(0, radius)
+            let moment = 0.4 * m * r * r
+            return simd_float3x3(diagonal: simd_float3(moment, moment, moment))
+        case let .box(size):
+            return boxInertiaDiagonal(mass: m, size: absVector(size))
+        case let .convexHull(hull):
+            return boxInertiaDiagonal(mass: m, size: convexLocalHalfExtents(hull) * 2)
+        case .plane, .compound:
+            return simd_float3x3(diagonal: simd_float3(0, 0, 0))
+        }
+    }
+
+    private func boxInertiaDiagonal(mass: Float, size: Vector3) -> simd_float3x3 {
+        let x2 = size.x * size.x
+        let y2 = size.y * size.y
+        let z2 = size.z * size.z
+        return simd_float3x3(diagonal: simd_float3(
+            mass * (y2 + z2) / 12,
+            mass * (x2 + z2) / 12,
+            mass * (x2 + y2) / 12
+        ))
+    }
+
+    /// Parallel-axis theorem for a rigid body of `mass` whose inertia `inertia` is about its own
+    /// centre: the inertia about a point offset by `shift` is `inertia + mass·(|d|²·E − d·dᵀ)`.
+    private func parallelAxisShifted(inertia: simd_float3x3, mass: Float, shift d: Vector3) -> simd_float3x3 {
+        let dSquared = Vector3.dot(d, d)
+        let identity = simd_float3x3(diagonal: simd_float3(dSquared, dSquared, dSquared))
+        let outer = simd_float3x3(
+            simd_float3(d.x * d.x, d.y * d.x, d.z * d.x),
+            simd_float3(d.x * d.y, d.y * d.y, d.z * d.y),
+            simd_float3(d.x * d.z, d.y * d.z, d.z * d.z)
+        )
+        return inertia + (identity - outer) * mass
+    }
+
+    /// Inverts a symmetric positive-definite 3×3 inertia tensor. Falls back to a zero tensor for a
+    /// singular/degenerate input (a compound collapsed onto a line/plane) so the body simply stops
+    /// responding to torque rather than producing NaNs.
+    private func invertSymmetric(_ matrix: simd_float3x3) -> simd_float3x3 {
+        let determinant = matrix.determinant
+        guard determinant.isFinite, abs(determinant) > 1e-12 else {
+            return simd_float3x3(diagonal: simd_float3(0, 0, 0))
+        }
+        return matrix.inverse
     }
 
     private func hasVolume(_ halfExtents: Vector3) -> Bool {
@@ -2336,9 +2934,24 @@ private struct ContactConstraint {
 /// Identifies a contact pair across frames for warm-starting: the dynamic body handle and either a
 /// static collider handle or the other dynamic body handle. Uses generational body handles so a slot
 /// reused by a different body does not inherit a stale warm-start.
+///
+/// For compound bodies the pair is a **sub-pair** — a specific child on each side — so `childA` and
+/// `childB` carry the child indices (`-1` for a non-compound side, Phase B1 §5). Without them, every
+/// sub-contact of one body pair would collide in the warm-start cache under a single key, and the
+/// impulse of one child would seed another; a resting compound then jitters. They are part of the hash
+/// so each sub-contact warm-starts from its own history.
 private struct ContactKey: Hashable {
     let a: BodyHandle
     let b: BodyHandle
+    let childA: Int32
+    let childB: Int32
+
+    init(a: BodyHandle, b: BodyHandle, childA: Int32 = -1, childB: Int32 = -1) {
+        self.a = a
+        self.b = b
+        self.childA = childA
+        self.childB = childB
+    }
 }
 
 /// A contact point's accumulated impulses carried to the next frame, matched by proximity. Both
@@ -2527,6 +3140,12 @@ private func simd3(_ value: Vector3) -> simd_float3 {
 
 private func vector3(_ value: simd_float3) -> Vector3 {
     Vector3(value.x, value.y, value.z)
+}
+
+/// The diagonal of a 3×3 as a ``Vector3`` (used to feed a full inverse-inertia tensor into the
+/// component-wise `drainAccumulators` diagonal path for authored torque/angular impulse).
+private func diagonalOf(_ matrix: simd_float3x3) -> Vector3 {
+    Vector3(matrix[0][0], matrix[1][1], matrix[2][2])
 }
 
 private func average(_ points: [Vector3]) -> Vector3 {

@@ -80,8 +80,21 @@ struct BodyStore {
     // Mass / inertia.
     var mass: [Float] = []
     var inverseMass: [Float] = []
+    /// The body's local-space inverse inertia. For simple shapes this is a diagonal tensor (kept as a
+    /// `Vector3` for the isotropic/box math); a compound body's parallel-axis-composed inverse inertia
+    /// is a full symmetric 3×3 and lives in ``localInverseInertia`` instead — this diagonal is left
+    /// zero for compounds and the full tensor is authoritative. Both feed ``worldInverseInertia``.
     var localInverseInertiaDiagonal: [Vector3] = []
+    /// The body's local-space inverse inertia as a full 3×3, authoritative for every shape (simple
+    /// shapes seed it from ``localInverseInertiaDiagonal``; compounds seed it from their parallel-axis
+    /// composition). ``worldInverseInertia`` is `R · localInverseInertia · Rᵀ`.
+    var localInverseInertia: [simd_float3x3] = []
     var worldInverseInertia: [simd_float3x3] = []
+    /// Local-space centre-of-mass offset relative to the node origin (i.e. relative to the collider's
+    /// own ``ColliderComponent/center`` offset). Nonzero only for asymmetric compounds; the body pose
+    /// stays the node origin and this offset only participates in the inertia composition (documented
+    /// approximation — rotation is about the node origin, not the COM).
+    var centerOfMassOffset: [Vector3] = []
 
     // Shape / material.
     var shape: [CollisionShape] = []
@@ -147,7 +160,9 @@ struct BodyStore {
         mass.append(1)
         inverseMass.append(0)
         localInverseInertiaDiagonal.append(.zero)
+        localInverseInertia.append(simd_float3x3(diagonal: simd_float3(0, 0, 0)))
         worldInverseInertia.append(simd_float3x3(diagonal: simd_float3(0, 0, 0)))
+        centerOfMassOffset.append(.zero)
         shape.append(.plane())
         colliderCenterOffset.append(.zero)
         material.append(PhysicsMaterial())
