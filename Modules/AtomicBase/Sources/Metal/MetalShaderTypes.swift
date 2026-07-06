@@ -393,8 +393,13 @@ struct GPUPathTracerUniforms {
     /// Sampling-quality knobs (appended — GPU-struct append-only). x = MIS mode for the single-sample-NEE
     /// vs BSDF-hit emitter pair (0 = binary lobe-split, 1 = balance heuristic). y = total emissive power
     /// (sum of `luminance(radiance) * area` over all emitters), so a BSDF continuation that hits an emitter
-    /// can reconstruct that emitter's NEE selection pdf without the emitter-buffer index. zw = reserved.
+    /// can reconstruct that emitter's NEE selection pdf without the emitter-buffer index. z = environment
+    /// importance sampling (0/1). w = diagnostic force-uniform emitter selection (0/1).
     var samplingParams: SIMD4<Float>
+    /// ReSTIR reuse knobs (appended — GPU-struct append-only). x = spatial reuse enabled (0/1); the kernel
+    /// merges neighbouring pixels' previous-frame reservoirs when this and the temporal reservoir state are
+    /// both active. y = spatial tap count, z = spatial radius in pixels, w = reserved.
+    var restirReuse: SIMD4<Float>
 }
 
 struct GPUSelectionWireVertex {
@@ -435,8 +440,10 @@ struct GPUPathTracerEmissiveLight {
     }
 }
 
-/// Per-pixel ReSTIR DI reservoir (temporal reuse). Stores the *selected light sample* (so its target pdf
-/// can be re-evaluated at the reusing pixel), not shaded colour. 32 bytes, 16-byte aligned.
+/// Per-pixel ReSTIR DI reservoir (temporal + spatial reuse). Stores the *selected light sample* (so its
+/// target pdf can be re-evaluated at the reusing pixel), not shaded colour, plus the store-time surface
+/// geometry so a spatial-reuse neighbour can be rejected across depth/normal discontinuities. 48 bytes,
+/// 16-byte aligned.
 struct GPUReservoir {
     /// x = selected emitter index (as float; emitter counts are small so exactly representable),
     /// y/z = barycentric (u, v) of the sample point on that emitter, w = M (effective sample count).
@@ -444,10 +451,16 @@ struct GPUReservoir {
     /// x = W (unbiased contribution weight), y = target pdf of the selected sample at store time,
     /// z = valid (0/1), w = reserved.
     var weight: SIMD4<Float>
+    /// Store-time surface geometry, for the spatial-reuse validity guard (appended —
+    /// GPU-struct append-only). xyz = world-space shading normal at the storing pixel's primary hit,
+    /// w = primary-hit distance (view depth proxy). Spatial reuse compares a neighbour's geometry against
+    /// the current pixel's and rejects the tap on a normal or depth discontinuity (avoids bias across edges).
+    var geometry: SIMD4<Float>
 
     init() {
         self.sample = .zero
         self.weight = .zero
+        self.geometry = .zero
     }
 }
 

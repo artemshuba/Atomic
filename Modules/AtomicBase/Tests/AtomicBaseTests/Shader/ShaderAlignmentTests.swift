@@ -701,12 +701,14 @@ final class ShaderAlignmentTests: XCTestCase {
         XCTAssertEqual(MemoryLayout<GPUPathTracerBVHNode>.offset(of: \.boundsMax), 16)
         XCTAssertEqual(MemoryLayout<GPUPathTracerBVHNode>.offset(of: \.data), 32)
 
-        XCTAssertEqual(MemoryLayout<GPUPathTracerUniforms>.size, 400)
-        XCTAssertEqual(MemoryLayout<GPUPathTracerUniforms>.stride, 400)
+        XCTAssertEqual(MemoryLayout<GPUPathTracerUniforms>.size, 416)
+        XCTAssertEqual(MemoryLayout<GPUPathTracerUniforms>.stride, 416)
         XCTAssertEqual(MemoryLayout<GPUPathTracerUniforms>.alignment, 16)
         XCTAssertEqual(MemoryLayout<GPUPathTracerUniforms>.offset(of: \.previousViewProjection), 320)
         // Appended (GPU-struct append-only) for the balance-heuristic MIS knob + total emissive power.
         XCTAssertEqual(MemoryLayout<GPUPathTracerUniforms>.offset(of: \.samplingParams), 384)
+        // Appended (GPU-struct append-only) for the ReSTIR spatial-reuse enable/tap/radius.
+        XCTAssertEqual(MemoryLayout<GPUPathTracerUniforms>.offset(of: \.restirReuse), 400)
         XCTAssertEqual(MemoryLayout<GPUPathTracerUniforms>.offset(of: \.cameraPosition), 0)
         XCTAssertEqual(MemoryLayout<GPUPathTracerUniforms>.offset(of: \.cameraForward), 16)
         XCTAssertEqual(MemoryLayout<GPUPathTracerUniforms>.offset(of: \.cameraRight), 32)
@@ -724,6 +726,18 @@ final class ShaderAlignmentTests: XCTestCase {
         XCTAssertEqual(MemoryLayout<GPUPathTracerUniforms>.offset(of: \.volumetricParams), 272)
         XCTAssertEqual(MemoryLayout<GPUPathTracerUniforms>.offset(of: \.volumetricAmbient), 288)
         XCTAssertEqual(MemoryLayout<GPUPathTracerUniforms>.offset(of: \.volumetricOptions), 304)
+    }
+
+    /// The ReSTIR DI reservoir mirrors `PathTracerReservoir` in `PathTracer.metal`; the ping-pong buffers are
+    /// sized by `MemoryLayout<GPUReservoir>.stride`, so a drift here silently corrupts reuse. 48 bytes since
+    /// the format gained the store-time geometry (`geometry`) for the spatial-reuse validity guard.
+    func testPathTracerReservoirLayout() {
+        XCTAssertEqual(MemoryLayout<GPUReservoir>.size, 48)
+        XCTAssertEqual(MemoryLayout<GPUReservoir>.stride, 48)
+        XCTAssertEqual(MemoryLayout<GPUReservoir>.alignment, 16)
+        XCTAssertEqual(MemoryLayout<GPUReservoir>.offset(of: \.sample), 0)
+        XCTAssertEqual(MemoryLayout<GPUReservoir>.offset(of: \.weight), 16)
+        XCTAssertEqual(MemoryLayout<GPUReservoir>.offset(of: \.geometry), 32)
     }
 
     func testSceneLightShaderLayout() {

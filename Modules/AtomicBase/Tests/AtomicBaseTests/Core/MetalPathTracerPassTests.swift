@@ -1232,7 +1232,8 @@ final class MetalPathTracerPassTests: XCTestCase {
             volumetricAmbient: .zero,
             volumetricOptions: .zero,
             previousViewProjection: matrix_identity_float4x4,
-            samplingParams: .zero
+            samplingParams: .zero,
+            restirReuse: .zero
         )
 
         let descriptor = MTLRenderPassDescriptor()
@@ -1899,8 +1900,10 @@ final class MetalPathTracerPassTests: XCTestCase {
         let temporal = try renderAccumulatedPixels(
             backend: .compute, snapshot: snapshot, width: w, height: h, samples: 256,
             device: device, library: library,
+            // Spatial reuse off: this test is a focused guard on the temporal reprojection (unbiased). The
+            // biased-clamped spatial-reuse residual is bounded separately by the item-21 energy probe.
             settings: RendererPathTracerSettings(lightSampling: .restir, restirCandidateCount: 1,
-                                                  restirTemporalReuse: true))
+                                                  restirTemporalReuse: true, restirSpatialReuse: false))
 
         var neeFloor: Float = 0, tmpFloor: Float = 0, floorCount = 0
         var neeBright: Float = 0, tmpBright: Float = 0, brightCount = 0

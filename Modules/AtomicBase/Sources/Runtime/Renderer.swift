@@ -793,6 +793,23 @@ public enum RendererMISMode: String, Codable, CaseIterable, Sendable, Equatable 
     case balance
 }
 
+/// Denoiser applied to the path-tracer preview color before presentation (Axis B, B2). This is the
+/// *fallback* selector for when the MetalFX temporal upscaler/denoiser is off or unavailable (e.g. the
+/// macOS-27-beta neural-scaler crash) — under `upscalerMode == .temporal` MetalFX carries reconstruction
+/// and this stage is skipped regardless of the value.
+public enum RendererPathTracerDenoiser: String, Codable, CaseIterable, Sendable, Equatable {
+    /// The historical normal/depth-aware resolve filter only (a single-pass still-preview spatial blur,
+    /// blended by ``RendererPathTracerSettings/denoiseStrength``). Default — stills converge and do not need
+    /// spatiotemporal filtering, so the `pt_*` goldens stay byte-identical.
+    case resolveFilter
+    /// SVGF-class edge-aware spatiotemporal fallback: temporal accumulation with per-object-motion
+    /// reprojection + history clamping (anti-ghosting), then variance-guided à-trous wavelet spatial passes
+    /// guided by the albedo/normal/depth AOVs. For the real-time preview when MetalFX is unavailable; keeps
+    /// a moving 1-spp image usable instead of resetting to visible noise. Not the full SVGF variance
+    /// estimator.
+    case svgfFallback
+}
+
 /// Quality knobs for the path-tracer preview path. Values are clamped on init.
 public struct RendererPathTracerSettings: Equatable, Sendable {
     /// Maximum number of material texture bindings accepted by the preview atlas.
@@ -803,8 +820,15 @@ public struct RendererPathTracerSettings: Equatable, Sendable {
     /// Maximum number of path vertices traced per sample (primary hit plus bounces). Higher values
     /// capture more indirect light at higher cost. Clamped to `1...maximumBounces`.
     public var maxBounces: Int
-    /// Blend amount for the normal/depth-aware resolve filter. `0` disables it, `1` keeps full filtering.
+    /// Blend amount for the denoise stage. `0` disables it, `1` keeps full filtering. For the historical
+    /// `.resolveFilter` denoiser this blends the resolve spatial filter; for the `.svgfFallback` denoiser it
+    /// blends the SVGF-class temporal-accumulated + à-trous-filtered result over the raw color (so the same
+    /// knob keeps meaning "how much denoising"). See ``denoiser``.
     public var denoiseStrength: Float
+    /// Denoiser applied to the preview color when the MetalFX temporal upscaler is off/unavailable (see
+    /// ``RendererPathTracerDenoiser``). Default `.resolveFilter` (unchanged behavior; stills stay
+    /// byte-identical). Set `.svgfFallback` for the spatiotemporal fallback on the moving real-time preview.
+    public var denoiser: RendererPathTracerDenoiser
     /// Upper bound for material textures packed into the path-tracer atlas.
     public var materialTextureBindingLimit: Int
     /// Presentation upscaler for the path-tracer result.
@@ -834,6 +858,15 @@ public struct RendererPathTracerSettings: Equatable, Sendable {
     /// unbiased (validated NEE ≡ RIS ≡ RIS+temporal on the energy guard). Ignored for `.nee`. Turn off to
     /// isolate the per-frame RIS.
     public var restirTemporalReuse: Bool
+    /// When `lightSampling == .restir`, merge a small deterministic set of neighbouring pixels' reservoirs
+    /// into this pixel's — ReSTIR's *spatial* reuse (Increment 3). Neighbours are taken from the previous
+    /// frame's reservoir buffer (fully written, no in-kernel race) at deterministic per-seed offsets within
+    /// a small radius, gated by a depth/normal validity check so samples are not combined across geometry
+    /// edges. Uses the biased-but-clamped combination (M-normalised, no per-sample MIS `Z`) — see the GI
+    /// design doc's Increment-3 note for the variant choice and its residual-bias tradeoff. Default `true`
+    /// (the numbers justify it — it lowers many-emitter direct-lighting MSE materially at a small cost).
+    /// Ignored for `.nee`; deterministic under a fixed seed. Turn off to isolate temporal-only reuse.
+    public var restirSpatialReuse: Bool
     /// MIS weighting for the single-sample NEE / BSDF-hit emitter pair (see ``RendererMISMode``). Default
     /// `.balance` — lower glossy-emissive variance. Only affects `lightSampling == .nee`.
     public var misMode: RendererMISMode
@@ -858,6 +891,7 @@ public struct RendererPathTracerSettings: Equatable, Sendable {
     public init(
         maxBounces: Int = 4,
         denoiseStrength: Float = 1,
+        denoiser: RendererPathTracerDenoiser = .resolveFilter,
         materialTextureBindingLimit: Int = RendererPathTracerSettings.maximumMaterialTextureBindings,
         upscalerMode: RendererUpscalerMode = .native,
         samplingBudget: RendererSamplingBudget = .convergeTo(samples: 256),
@@ -866,11 +900,13 @@ public struct RendererPathTracerSettings: Equatable, Sendable {
         lightSampling: RendererLightSampling = .nee,
         restirCandidateCount: Int = 8,
         restirTemporalReuse: Bool = true,
+        restirSpatialReuse: Bool = true,
         misMode: RendererMISMode = .balance,
         environmentImportanceSampling: Bool = true
     ) {
         self.maxBounces = min(max(maxBounces, 1), RendererPathTracerSettings.maximumBounces)
         self.denoiseStrength = min(max(denoiseStrength, 0), 1)
+        self.denoiser = denoiser
         self.materialTextureBindingLimit = min(
             max(materialTextureBindingLimit, 1),
             RendererPathTracerSettings.maximumMaterialTextureBindings
@@ -888,6 +924,7 @@ public struct RendererPathTracerSettings: Equatable, Sendable {
             RendererPathTracerSettings.maximumRestirCandidateCount
         )
         self.restirTemporalReuse = restirTemporalReuse
+        self.restirSpatialReuse = restirSpatialReuse
         self.misMode = misMode
         self.environmentImportanceSampling = environmentImportanceSampling
     }
@@ -897,6 +934,7 @@ public struct RendererPathTracerSettings: Equatable, Sendable {
         var sanitizedCopy = RendererPathTracerSettings(
             maxBounces: maxBounces,
             denoiseStrength: denoiseStrength,
+            denoiser: denoiser,
             materialTextureBindingLimit: materialTextureBindingLimit,
             upscalerMode: upscalerMode,
             samplingBudget: samplingBudget,
@@ -905,6 +943,7 @@ public struct RendererPathTracerSettings: Equatable, Sendable {
             lightSampling: lightSampling,
             restirCandidateCount: restirCandidateCount,
             restirTemporalReuse: restirTemporalReuse,
+            restirSpatialReuse: restirSpatialReuse,
             misMode: misMode,
             environmentImportanceSampling: environmentImportanceSampling
         )

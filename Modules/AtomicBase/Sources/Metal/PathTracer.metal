@@ -91,10 +91,11 @@ static uint pt_sample_emitter_alias(constant PathTracerEmissiveLight* emissiveLi
     return min((uint)(emissiveLights[bucket].aliasData.x), count - 1u);
 }
 
-// Per-pixel ReSTIR DI reservoir (temporal reuse). Mirrors `GPUReservoir` (MetalShaderTypes.swift).
+// Per-pixel ReSTIR DI reservoir (temporal + spatial reuse). Mirrors `GPUReservoir` (MetalShaderTypes.swift).
 struct PathTracerReservoir {
-    float4 sample; // x: emitter index (float), yz: barycentric (su, b1) sample params, w: M (sample count)
-    float4 weight; // x: W (contribution weight), y: target pdf at store time, z: valid (0/1), w: reserved
+    float4 sample;   // x: emitter index (float), yz: barycentric (su, b1) sample params, w: M (sample count)
+    float4 weight;   // x: W (contribution weight), y: target pdf at store time, z: valid (0/1), w: reserved
+    float4 geometry; // xyz: store-time world shading normal, w: primary-hit distance (spatial-reuse guard)
 };
 
 struct PathTracerTextureRegion {
@@ -128,6 +129,9 @@ struct PathTracerUniforms {
     // importance sampling (0/1). w: diagnostic — force UNIFORM emitter selection instead of the
     // power-weighted alias table (0 = alias/importance, 1 = uniform); test-only A/B baseline.
     float4 samplingParams;
+    // ReSTIR reuse knobs (appended, GPU-struct append-only). x: spatial reuse enabled (0/1). y: spatial tap
+    // count. z: spatial radius (pixels). w: reserved.
+    float4 restirReuse;
 };
 
 struct PathTracerDepthIn {
@@ -1295,10 +1299,178 @@ static uint2 preview_clamped_coord(uint2 coord, int2 offset, uint width, uint he
 
 // Resolve one accumulated HDR sample buffer into display output. The filter keeps edges stable by
 // rejecting neighbours whose packed normal/depth attributes do not match the center pixel closely.
+// --- SVGF-class temporal + à-trous denoise fallback -----------------------------------------
+//
+// The fallback denoise path used when the MetalFX temporal upscaler/denoiser is off or unavailable
+// (`RendererPathTracerDenoiser.svgfFallback`). It is a SCOPED SVGF: temporal accumulation with per-object
+// motion reprojection + history clamping (the anti-ghosting mechanism), a luminance-variance estimate
+// carried in the moments buffer, and 3 variance-guided edge-aware à-trous wavelet iterations. It is NOT the
+// full SVGF variance estimator (no spatial 7x7 variance fallback for short histories, no separate
+// disocclusion pass).
+//
+// Denoise runs on demodulated *irradiance* is the textbook SVGF choice; here we denoise the composited HDR
+// radiance directly (the demodulation albedo AOV exists but the megakernel accumulates modulated colour),
+// which is the documented simplification. Determinism: every stage is a pure function of the AOVs + history
+// (no RNG), so a fixed seed still yields a byte-identical image.
+
+// Temporal accumulation for the fallback denoiser. Reprojects the previous denoised colour + luminance
+// moments via the motion AOV, clamps the reprojected colour to the current pixel's 3x3 neighbourhood
+// (mean +/- k*stddev — the SVGF/TAA anti-ghosting clamp), then blends. Also integrates the luminance first
+// and second moments so the à-trous pass can steer by variance. `accumulation` is the raw HDR frame;
+// `historyColor`/`historyMoments` are the previous denoised outputs (reprojected). Writes the accumulated
+// colour + updated moments + history length (packed in moments.w).
+kernel void path_tracer_denoise_temporal(
+    texture2d<float, access::read> accumulation [[texture(0)]],
+    texture2d<float, access::read> attributes [[texture(1)]],
+    texture2d<float, access::read> motion [[texture(2)]],
+    texture2d<float, access::read> historyColor [[texture(3)]],
+    texture2d<float, access::read> historyMoments [[texture(4)]],
+    texture2d<float, access::write> outColor [[texture(5)]],
+    texture2d<float, access::write> outMoments [[texture(6)]],
+    constant PathTracerUniforms& uniforms [[buffer(0)]],
+    uint2 tid [[thread_position_in_grid]]) {
+    uint width = accumulation.get_width();
+    uint height = accumulation.get_height();
+    if (tid.x >= width || tid.y >= height) { return; }
+
+    float3 current = max(accumulation.read(tid).rgb, float3(0.0));
+    float curLuma = preview_luminance(current);
+    float4 centerAttr = attributes.read(tid);
+    float centerDepth = centerAttr.w;
+
+    // Current-frame 3x3 colour moments for the neighbourhood clamp.
+    float3 m1 = float3(0.0);
+    float3 m2 = float3(0.0);
+    float count = 0.0;
+    for (int dy = -1; dy <= 1; ++dy) {
+        for (int dx = -1; dx <= 1; ++dx) {
+            uint2 c = preview_clamped_coord(tid, int2(dx, dy), width, height);
+            float3 s = max(accumulation.read(c).rgb, float3(0.0));
+            m1 += s; m2 += s * s; count += 1.0;
+        }
+    }
+    float3 mean = m1 / count;
+    float3 var3 = max(m2 / count - mean * mean, float3(0.0));
+    float3 sigma = sqrt(var3);
+
+    // Reproject the previous denoised colour: motion.xy = prevPixel - curPixel (top-left pixels).
+    float2 mv = motion.read(tid).xy;
+    float2 prevPixelF = float2(tid) + mv;
+    int px = int(floor(prevPixelF.x + 0.5));
+    int py = int(floor(prevPixelF.y + 0.5));
+
+    // `denoiseFallbackReset` (restirReuse.w on this pass) drops history on a content discontinuity.
+    bool reset = uniforms.restirReuse.w > 0.5;
+    bool historyValid = !reset && centerDepth >= 0.0
+        && px >= 0 && px < int(width) && py >= 0 && py < int(height);
+
+    float3 blended = current;
+    float2 outLumaMoments = float2(curLuma, curLuma * curLuma);
+    float historyLength = 1.0;
+    if (historyValid) {
+        uint2 pc = uint2(uint(px), uint(py));
+        float3 histColor = max(historyColor.read(pc).rgb, float3(0.0));
+        float4 histM = historyMoments.read(pc);
+        // History clamp — the anti-ghosting mechanism. A reprojected colour outside the current
+        // neighbourhood's mean +/- k*stddev is a disocclusion/edge; clamp it so it cannot ghost.
+        float kClamp = 1.5;
+        float3 lo = mean - kClamp * sigma;
+        float3 hi = mean + kClamp * sigma;
+        float3 clampedHist = clamp(histColor, lo, hi);
+        float clampDelta = length(histColor - clampedHist);
+        // Reset history weight when the clamp had to move the colour a lot (disocclusion), so a freshly
+        // revealed surface converges from the current frame instead of dragging stale colour.
+        historyLength = min(histM.w, 32.0) + 1.0;
+        float disoccl = saturate(clampDelta / (length(sigma) + 1e-3));
+        float effHist = mix(historyLength, 1.0, disoccl);
+        float alpha = 1.0 / max(effHist, 1.0); // running mean over the (clamped) history
+        blended = mix(clampedHist, current, alpha);
+        float histLuma = mix(preview_luminance(clampedHist), curLuma, alpha);
+        float histLuma2 = mix(histM.y, curLuma * curLuma, alpha);
+        outLumaMoments = float2(histLuma, histLuma2);
+        historyLength = effHist;
+    }
+
+    outColor.write(float4(blended, 1.0), tid);
+    outMoments.write(float4(outLumaMoments.x, outLumaMoments.y, 0.0, historyLength), tid);
+}
+
+// One edge-aware à-trous wavelet iteration for the fallback denoiser. Uses a 5-tap (per axis) B3-spline
+// kernel at stride `2^iteration`, with SVGF edge-stopping weights on depth, world normal, and luminance
+// (the luminance weight is scaled by the estimated variance from the moments buffer — high-variance pixels
+// trust neighbours more). `stepSize` is 1/2/4 over the three iterations.
+kernel void path_tracer_denoise_atrous(
+    texture2d<float, access::read> inColor [[texture(0)]],
+    texture2d<float, access::read> attributes [[texture(1)]],
+    texture2d<float, access::read> moments [[texture(2)]],
+    texture2d<float, access::write> outColor [[texture(3)]],
+    constant PathTracerUniforms& uniforms [[buffer(0)]],
+    constant uint& stepSize [[buffer(1)]],
+    uint2 tid [[thread_position_in_grid]]) {
+    uint width = inColor.get_width();
+    uint height = inColor.get_height();
+    if (tid.x >= width || tid.y >= height) { return; }
+
+    float3 centerColor = max(inColor.read(tid).rgb, float3(0.0));
+    float4 centerAttr = attributes.read(tid);
+    float3 centerNormal = centerAttr.xyz;
+    float centerDepth = centerAttr.w;
+    float centerLuma = preview_luminance(centerColor);
+    if (centerDepth < 0.0) {
+        // Background: pass through unfiltered (no geometry to steer by).
+        outColor.write(float4(centerColor, 1.0), tid);
+        return;
+    }
+
+    // Variance from the temporal moments (E[L^2] - E[L]^2), the luminance edge-stopping denominator.
+    float4 mo = moments.read(tid);
+    float lumaVariance = max(mo.y - mo.x * mo.x, 0.0);
+    float sigmaL = sqrt(lumaVariance) + 1e-2;
+
+    // B3-spline row weights {1/16, 1/4, 3/8, 1/4, 1/16} (2D = outer product).
+    const float kernelWeights[3] = { 3.0 / 8.0, 1.0 / 4.0, 1.0 / 16.0 };
+    const float sigmaDepth = 1.0;
+    const float sigmaNormal = 128.0;
+
+    float3 sum = float3(0.0);
+    float weightSum = 0.0;
+    for (int dy = -2; dy <= 2; ++dy) {
+        for (int dx = -2; dx <= 2; ++dx) {
+            int2 offset = int2(dx, dy) * int(stepSize);
+            uint2 c = preview_clamped_coord(tid, offset, width, height);
+            float4 sAttr = attributes.read(c);
+            if (sAttr.w < 0.0) { continue; } // skip background neighbours
+            float3 sColor = max(inColor.read(c).rgb, float3(0.0));
+
+            float kernelW = kernelWeights[abs(dx)] * kernelWeights[abs(dy)];
+            // Depth edge stopping (relative).
+            float depthDelta = abs(sAttr.w - centerDepth) / (sigmaDepth * max(centerDepth, 1e-3) + 1e-4);
+            float wDepth = exp(-depthDelta);
+            // Normal edge stopping.
+            float nDot = max(dot(centerNormal, sAttr.xyz), 0.0);
+            float wNormal = pow(nDot, sigmaNormal);
+            // Luminance edge stopping, scaled by the variance estimate.
+            float lumaDelta = abs(preview_luminance(sColor) - centerLuma) / (4.0 * sigmaL);
+            float wLuma = exp(-lumaDelta);
+
+            float w = kernelW * wDepth * wNormal * wLuma;
+            sum += sColor * w;
+            weightSum += w;
+        }
+    }
+
+    float3 filtered = weightSum > 1e-5 ? sum / weightSum : centerColor;
+    outColor.write(float4(filtered, 1.0), tid);
+}
+
 kernel void path_tracer_resolve(texture2d<float, access::write> output [[texture(0)]],
                                       texture2d<float, access::read> accumulation [[texture(1)]],
                                       texture2d<float, access::read> attributes [[texture(2)]],
                                       constant PathTracerUniforms& uniforms [[buffer(0)]],
+                                      // 1 when the SVGF-class fallback denoiser already filtered the input
+                                      // colour (à-trous output bound to texture(1)); the resolve then skips
+                                      // its own spatial filter and does tone-map + bloom only. 0 = legacy.
+                                      constant uint& denoiseAlreadyApplied [[buffer(1)]],
                                       uint2 tid [[thread_position_in_grid]]) {
     uint width = output.get_width();
     uint height = output.get_height();
@@ -1313,7 +1485,8 @@ kernel void path_tracer_resolve(texture2d<float, access::write> output [[texture
     float3 resolvedColor = centerColor;
     uint sampleIndex = uniforms.accumulation.x;
     float denoiseStrength = saturate(uniforms.viewOptions.z);
-    if (sampleIndex > 0u && sampleIndex < 96u && centerDepth >= 0.0 && denoiseStrength > 0.0) {
+    if (denoiseAlreadyApplied == 0u
+        && sampleIndex > 0u && sampleIndex < 96u && centerDepth >= 0.0 && denoiseStrength > 0.0) {
         float centerLuminance = preview_luminance(centerColor);
         float colorSigma = mix(0.22, 0.08, saturate(float(sampleIndex) / 64.0));
         float depthSigma = max(centerDepth * 0.015, 0.02);
@@ -1464,6 +1637,61 @@ static float3 pt_sample_environment_direction(float3 normal, uint sampleIndex, u
     float3 wi = preview_cosine_weighted_hemisphere_direction(normal, sampleIndex, seed);
     pdf = max(dot(normal, wi), 0.0) * (1.0 / 3.14159265);
     return wi;
+}
+
+// Re-evaluation of a neighbour/history reservoir's stored light sample at the CURRENT shading point — the
+// shared core of ReSTIR temporal and spatial reuse. The stored sample (emitter + barycentric) is fixed;
+// its target pdf p̂ and geometric terms are recomputed here so combining stays correct at the reusing pixel
+// (a sample that is backfacing or edge-on at this point yields `valid == false` and contributes nothing).
+struct PathTracerReuseSample {
+    bool valid;
+    float3 integrand; // f(x) = diffuseBRDF * cos * Le, unshadowed
+    float target;     // p̂(x) = luminance(f(x)) at the current shading point
+    float3 wi;
+    float dist;
+    uint light;
+    float su, b1;
+};
+
+static PathTracerReuseSample pt_evaluate_reuse_sample(
+    PathTracerReservoir res,
+    constant PathTracerEmissiveLight* emissiveLights,
+    uint emissiveCount,
+    float3 shadingPoint,
+    float3 normal,
+    float3 diffuseBRDF) {
+    PathTracerReuseSample out;
+    out.valid = false;
+    out.integrand = float3(0.0);
+    out.target = 0.0;
+    out.wi = float3(0.0);
+    out.dist = 0.0;
+    out.light = 0u;
+    out.su = 0.0;
+    out.b1 = 0.0;
+    if (res.weight.z <= 0.5 || emissiveCount == 0u) { return out; }
+    uint li = min(uint(round(res.sample.x)), emissiveCount - 1u);
+    float su = res.sample.y, b1 = res.sample.z;
+    PathTracerEmissiveLight light = emissiveLights[li];
+    float3 lp = light.v0.xyz * (1.0 - su) + light.v1.xyz * b1 + light.v2.xyz * (su - b1);
+    float3 toL = lp - shadingPoint;
+    float dist = sqrt(max(dot(toL, toL), 1e-8));
+    float3 wi = toL / dist;
+    float cosS = dot(normal, wi);
+    float3 ln = normalize(cross(light.v1.xyz - light.v0.xyz, light.v2.xyz - light.v0.xyz));
+    float cosL = abs(dot(ln, wi));
+    float3 integrand = diffuseBRDF * max(cosS, 0.0) * light.emissionAndArea.rgb;
+    float target = preview_luminance(integrand);
+    if (cosS <= 1e-4 || cosL <= 1e-4 || target <= 0.0) { return out; }
+    out.valid = true;
+    out.integrand = integrand;
+    out.target = target;
+    out.wi = wi;
+    out.dist = dist;
+    out.light = li;
+    out.su = su;
+    out.b1 = b1;
+    return out;
 }
 
 // P0 path-state foundation: trace one full light path for a pixel sample. A bounded loop with
@@ -1770,6 +1998,8 @@ static float3 pt_trace_path(float3 origin,
             // Temporal reuse — primary hit only (the reservoir is screen-space, indexed by pixel). Reproject
             // this hit into the previous frame, read that reservoir, re-evaluate its sample's target pdf at
             // THIS shading point (so reuse stays correct), and WRS-combine. M is capped to bound history.
+            // `centerPixel` (the reprojected previous-frame pixel of this hit) also anchors spatial reuse.
+            int centerPixel = -1;
             if (bounce == 0u && reservoirState > 1.5 && selectedTarget > 0.0) {
                 float4 prevClip = uniforms.previousViewProjection * float4(hit.position, 1.0);
                 if (prevClip.w > 1e-6) {
@@ -1782,32 +2012,70 @@ static float3 pt_trace_path(float3 origin,
                     int px = int(floor((pndc.x * 0.5 + 0.5) * float(frameWidth)));
                     int py = int(floor((0.5 - pndc.y * 0.5) * float(frameHeight)));
                     if (px >= 0 && px < int(frameWidth) && py >= 0 && py < int(frameHeight)) {
-                        PathTracerReservoir prev = prevReservoir[uint(py) * frameWidth + uint(px)];
+                        centerPixel = py * int(frameWidth) + px;
+                        PathTracerReservoir prev = prevReservoir[uint(centerPixel)];
                         float prevM = min(prev.sample.w, 20.0); // M cap bounds temporal history length
-                        if (prev.weight.z > 0.5 && prevM > 0.0) {
-                            uint pli = min(uint(round(prev.sample.x)), emissiveCount - 1u);
-                            float psu = prev.sample.y, pb1 = prev.sample.z;
-                            PathTracerEmissiveLight pl = emissiveLights[pli];
-                            float3 plp = pl.v0.xyz * (1.0 - psu) + pl.v1.xyz * pb1 + pl.v2.xyz * (psu - pb1);
-                            float3 ptoL = plp - hit.position;
-                            float pdist = sqrt(max(dot(ptoL, ptoL), 1e-8));
-                            float3 pwi = ptoL / pdist;
-                            float pcosS = dot(normal, pwi);
-                            float3 pln = normalize(cross(pl.v1.xyz - pl.v0.xyz, pl.v2.xyz - pl.v0.xyz));
-                            float pcosL = abs(dot(pln, pwi));
-                            float3 pintegrand = diffuseBRDF * max(pcosS, 0.0) * pl.emissionAndArea.rgb;
-                            float ptarget = preview_luminance(pintegrand); // re-evaluated at the current pixel
-                            if (pcosS > 1e-4 && pcosL > 1e-4 && ptarget > 0.0) {
-                                float prevContribution = ptarget * prev.weight.x * prevM;
-                                wSum += prevContribution;
-                                reservoirM += prevM;
-                                if (preview_hash_unit(vertexSeed * 40543u + 101u) * wSum < prevContribution) {
-                                    selectedIntegrand = pintegrand; selectedTarget = ptarget;
-                                    selectedWi = pwi; selectedDist = pdist;
-                                    selectedLight = pli; selectedSu = psu; selectedB1 = pb1;
-                                }
+                        PathTracerReuseSample ev = pt_evaluate_reuse_sample(
+                            prev, emissiveLights, emissiveCount, hit.position, normal, diffuseBRDF);
+                        if (ev.valid && prevM > 0.0) {
+                            float prevContribution = ev.target * prev.weight.x * prevM;
+                            wSum += prevContribution;
+                            reservoirM += prevM;
+                            if (preview_hash_unit(vertexSeed * 40543u + 101u) * wSum < prevContribution) {
+                                selectedIntegrand = ev.integrand; selectedTarget = ev.target;
+                                selectedWi = ev.wi; selectedDist = ev.dist;
+                                selectedLight = ev.light; selectedSu = ev.su; selectedB1 = ev.b1;
                             }
                         }
+                    }
+                }
+            }
+
+            // Spatial reuse (Increment 3) — primary hit only. Merge a small deterministic neighbour set from
+            // the PREVIOUS frame's reservoir buffer (fully written last frame → no in-kernel race, and it
+            // keeps the single-megakernel invariant: no separate wavefront pass). Each neighbour is gated by a
+            // depth/normal validity check against its store-time geometry (rejecting taps across geometry
+            // edges), then re-evaluated + WRS-combined at THIS shading point. Combination is the
+            // biased-but-clamped variant (M-normalised, no per-sample MIS `Z`): a small, bounded residual bias
+            // in exchange for a stable, cheap combine on the existing reservoir layout — see the GI doc's
+            // Increment-3 note for the tradeoff. Anchored at `centerPixel` (this hit's previous-frame pixel).
+            bool spatialReuse = uniforms.restirReuse.x > 0.5;
+            if (bounce == 0u && reservoirState > 1.5 && spatialReuse && centerPixel >= 0 && selectedTarget > 0.0) {
+                uint tapCount = uint(max(uniforms.restirReuse.y, 0.0));
+                float radius = max(uniforms.restirReuse.z, 1.0);
+                int cx = centerPixel % int(frameWidth);
+                int cy = centerPixel / int(frameWidth);
+                float centerDepth = hit.distance; // primary-hit distance (view-depth proxy)
+                for (uint t = 0u; t < tapCount; ++t) {
+                    // Deterministic per-pixel disk offset (fixed seed → identical image). Concentric-ish:
+                    // sqrt(u) radius keeps taps from clustering at the centre.
+                    uint tseed = vertexSeed * 2246822519u + t * 3266489917u + 71u;
+                    float2 xi = preview_hash2(tseed);
+                    float r = sqrt(xi.x) * radius;
+                    float ang = xi.y * 6.28318530718;
+                    int nx = cx + int(round(cos(ang) * r));
+                    int ny = cy + int(round(sin(ang) * r));
+                    if (nx == cx && ny == cy) { continue; }
+                    if (nx < 0 || nx >= int(frameWidth) || ny < 0 || ny >= int(frameHeight)) { continue; }
+                    PathTracerReservoir nb = prevReservoir[uint(ny) * frameWidth + uint(nx)];
+                    if (nb.weight.z <= 0.5) { continue; }
+                    // Geometry validity: reject across a normal or depth discontinuity (standard practice —
+                    // avoids combining reservoirs from different surfaces, the main source of spatial bias).
+                    float3 nbNormal = nb.geometry.xyz;
+                    float nbDepth = nb.geometry.w;
+                    if (dot(nbNormal, normal) < 0.906) { continue; }              // ~< 25° normal agreement
+                    if (abs(nbDepth - centerDepth) > 0.1 * max(centerDepth, 1e-3)) { continue; } // 10% depth
+                    float nbM = min(nb.sample.w, 20.0);
+                    PathTracerReuseSample ev = pt_evaluate_reuse_sample(
+                        nb, emissiveLights, emissiveCount, hit.position, normal, diffuseBRDF);
+                    if (!ev.valid || nbM <= 0.0) { continue; }
+                    float contribution = ev.target * nb.weight.x * nbM;
+                    wSum += contribution;
+                    reservoirM += nbM;
+                    if (preview_hash_unit(tseed * 2654435761u + 97u) * wSum < contribution) {
+                        selectedIntegrand = ev.integrand; selectedTarget = ev.target;
+                        selectedWi = ev.wi; selectedDist = ev.dist;
+                        selectedLight = ev.light; selectedSu = ev.su; selectedB1 = ev.b1;
                     }
                 }
             }
@@ -1826,6 +2094,8 @@ static float3 pt_trace_path(float3 origin,
                 PathTracerReservoir outReservoir;
                 outReservoir.sample = float4(float(selectedLight), selectedSu, selectedB1, reservoirM);
                 outReservoir.weight = float4(reservoirW, selectedTarget, selectedTarget > 0.0 ? 1.0 : 0.0, 0.0);
+                // Store-time geometry for next frame's spatial-reuse validity guard (normal + primary depth).
+                outReservoir.geometry = float4(normal, hit.distance);
                 currentReservoir[pixelCoord.y * frameWidth + pixelCoord.x] = outReservoir;
             }
         } else if (emissiveCount > 0u && risCandidates == 0u) {

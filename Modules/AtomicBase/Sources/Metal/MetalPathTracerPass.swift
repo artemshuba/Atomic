@@ -62,6 +62,20 @@ final class MetalPathTracerPass {
     private var pipeline: MTLComputePipelineState?
     private var metalRTPipeline: MTLComputePipelineState?
     private var resolvePipeline: MTLComputePipelineState?
+    /// SVGF-class fallback denoiser: temporal accumulation + à-trous pipelines, and the
+    /// ping-pong HDR + moments history textures. Lazily created on first `.svgfFallback` frame.
+    private var denoiseTemporalPipeline: MTLComputePipelineState?
+    private var denoiseAtrousPipeline: MTLComputePipelineState?
+    /// Denoised-colour history (reprojected each frame) and its luminance-moments history, ping-pong.
+    private var denoiseHistoryColor: [MTLTexture?] = [nil, nil]
+    private var denoiseHistoryMoments: [MTLTexture?] = [nil, nil]
+    /// À-trous ping-pong scratch (HDR).
+    private var denoiseAtrousScratch: [MTLTexture?] = [nil, nil]
+    private var denoiseWriteIndex = 0
+    private var denoiseAllocatedSize = (width: 0, height: 0)
+    private var denoiseHistoryValid = false
+    /// Number of edge-aware à-trous iterations (3 is enough for an SVGF-class filter). Step sizes 1/2/4.
+    static let denoiseAtrousIterations = 3
     private var outputTextures: [MTLTexture?]
     private var attributeTexture: MTLTexture?
     private var motionTexture: MTLTexture?
@@ -82,6 +96,13 @@ final class MetalPathTracerPass {
     /// History persists across camera motion (reprojected via the motion AOV in the kernel); it is reset
     /// only on resize / first frame / `reset()`. A 1-element dummy is bound when `.restir` is inactive.
     private var reservoirBuffers: [MTLBuffer?] = [nil, nil]
+    /// ReSTIR spatial-reuse tap count: neighbouring pixels whose previous-frame reservoirs are merged into a
+    /// pixel's own before shading (Increment 3). 5 taps balance the variance win against the cost + residual
+    /// bias of the M-normalised (biased-but-clamped) combination; see the GI doc's Increment-3 note.
+    static let restirSpatialTapCount = 5
+    /// ReSTIR spatial-reuse sampling radius in pixels. Neighbour offsets are drawn deterministically inside a
+    /// disk of this radius from the deterministic per-pixel RNG stream (fixed seed → identical image).
+    static let restirSpatialRadius = 8
     private var reservoirDummyBuffer: MTLBuffer?
     private var reservoirWriteIndex = 0
     private var reservoirAllocatedSize = (width: 0, height: 0)
@@ -163,6 +184,16 @@ final class MetalPathTracerPass {
             library: library,
             function: "path_tracer_resolve"
         )
+        denoiseTemporalPipeline = try MetalPipelineFactory.makeComputePipelineState(
+            device: device,
+            library: library,
+            function: "path_tracer_denoise_temporal"
+        )
+        denoiseAtrousPipeline = try MetalPipelineFactory.makeComputePipelineState(
+            device: device,
+            library: library,
+            function: "path_tracer_denoise_atrous"
+        )
     }
 
     func setMaximumDimension(_ dimension: Int) {
@@ -233,6 +264,11 @@ final class MetalPathTracerPass {
         reservoirBuffers = [nil, nil]
         reservoirAllocatedSize = (0, 0)
         reservoirHistoryValid = false
+        denoiseHistoryColor = [nil, nil]
+        denoiseHistoryMoments = [nil, nil]
+        denoiseAtrousScratch = [nil, nil]
+        denoiseAllocatedSize = (0, 0)
+        denoiseHistoryValid = false
     }
 
     private func resetSizeDependentTextures() {
@@ -249,6 +285,11 @@ final class MetalPathTracerPass {
         reservoirBuffers = [nil, nil]
         reservoirAllocatedSize = (0, 0)
         reservoirHistoryValid = false
+        denoiseHistoryColor = [nil, nil]
+        denoiseHistoryMoments = [nil, nil]
+        denoiseAtrousScratch = [nil, nil]
+        denoiseAllocatedSize = (0, 0)
+        denoiseHistoryValid = false
     }
 
     /// Ensures the reservoir ping-pong buffers exist at `width*height`; reallocates (and invalidates the
@@ -420,6 +461,7 @@ final class MetalPathTracerPass {
         }
         if historyDidReset {
             reservoirHistoryValid = false // drop stale ReSTIR reservoirs across a content cut
+            denoiseHistoryValid = false   // and stale denoise history (temporal accumulation resets)
         }
         updateLights(snapshot.lights)
         updateEmissiveLights(snapshot)
@@ -535,12 +577,37 @@ final class MetalPathTracerPass {
         guard let resolveAccumulation = accumulation[resolveAccumulationIndex],
               var uniforms = savedUniforms else { return nil }
 
+        // SVGF-class fallback denoise: active only when explicitly selected and the MetalFX
+        // temporal scaler is NOT carrying reconstruction (upscalerMode != .temporal), and denoiseStrength > 0.
+        // Runs on the HDR accumulation, producing a denoised HDR buffer the resolve reads instead of the raw
+        // accumulation (the resolve then skips its own spatial filter and does tone-map + bloom only).
+        var resolveInput = resolveAccumulation
+        var denoiseAlreadyApplied: UInt32 = 0
+        let fallbackActive = qualitySettings.denoiser == .svgfFallback
+            && qualitySettings.upscalerMode != .temporal
+            && qualitySettings.denoiseStrength > 0
+        if fallbackActive,
+           let denoised = encodeFallbackDenoise(
+               accumulation: resolveAccumulation,
+               attributes: attributes,
+               motion: motion,
+               width: size.width,
+               height: size.height,
+               historyDidReset: historyDidReset,
+               uniforms: uniforms,
+               commandBuffer: commandBuffer
+        ) {
+            resolveInput = denoised
+            denoiseAlreadyApplied = 1
+        }
+
         guard let resolveEncoder = commandBuffer.makeComputeCommandEncoder() else { return nil }
         resolveEncoder.setComputePipelineState(resolvePipeline)
         resolveEncoder.setTexture(output, index: 0)
-        resolveEncoder.setTexture(resolveAccumulation, index: 1)
+        resolveEncoder.setTexture(resolveInput, index: 1)
         resolveEncoder.setTexture(attributes, index: 2)
         resolveEncoder.setBytes(&uniforms, length: MemoryLayout<GPUPathTracerUniforms>.stride, index: 0)
+        resolveEncoder.setBytes(&denoiseAlreadyApplied, length: MemoryLayout<UInt32>.stride, index: 1)
         let resolveThreadsWide = resolvePipeline.threadExecutionWidth
         let resolveThreadsHigh = max(1, resolvePipeline.maxTotalThreadsPerThreadgroup / max(resolveThreadsWide, 1))
         resolveEncoder.dispatchThreads(
@@ -642,6 +709,41 @@ final class MetalPathTracerPass {
         accumulationTextures = [first, second]
         accumulationSampleCount = 0
         return accumulationTextures
+    }
+
+    /// Allocates (or reuses) the SVGF-class fallback denoiser's HDR history + moments + à-trous scratch
+    /// textures at `width`x`height`. Reallocation invalidates the denoise history (freshly-allocated
+    /// textures hold garbage). Returns `nil` on allocation failure.
+    private func ensureDenoiseTextures(width: Int, height: Int) -> Bool {
+        if denoiseAllocatedSize == (width, height)
+            && !denoiseHistoryColor.contains(where: { $0 == nil })
+            && !denoiseHistoryMoments.contains(where: { $0 == nil })
+            && !denoiseAtrousScratch.contains(where: { $0 == nil }) {
+            return true
+        }
+        func makeHDR() -> MTLTexture? {
+            let d = MTLTextureDescriptor.texture2DDescriptor(
+                pixelFormat: .rgba32Float, width: width, height: height, mipmapped: false)
+            d.storageMode = .private
+            d.usage = [.shaderRead, .shaderWrite]
+            return device.makeTexture(descriptor: d)
+        }
+        let hc = [makeHDR(), makeHDR()]
+        let hm = [makeHDR(), makeHDR()]
+        let sc = [makeHDR(), makeHDR()]
+        guard !hc.contains(where: { $0 == nil }),
+              !hm.contains(where: { $0 == nil }),
+              !sc.contains(where: { $0 == nil }) else {
+            denoiseHistoryColor = [nil, nil]; denoiseHistoryMoments = [nil, nil]; denoiseAtrousScratch = [nil, nil]
+            denoiseAllocatedSize = (0, 0)
+            return false
+        }
+        denoiseHistoryColor = hc
+        denoiseHistoryMoments = hm
+        denoiseAtrousScratch = sc
+        denoiseAllocatedSize = (width, height)
+        denoiseHistoryValid = false
+        return true
     }
 
     private func outputTexture(width: Int, height: Int, frameSlot: Int) -> MTLTexture? {
@@ -944,6 +1046,103 @@ final class MetalPathTracerPass {
         }
     }
 
+    /// Encodes the SVGF-class fallback denoiser: temporal accumulation (motion-reprojected + history-clamped)
+    /// then `denoiseAtrousIterations` edge-aware à-trous iterations. Returns the final denoised HDR texture,
+    /// or `nil` if pipelines/textures are unavailable (caller falls back to the raw accumulation). Swaps the
+    /// history ping-pong and marks history valid on success. Deterministic: every stage is a pure function of
+    /// the AOVs + history (no RNG), so a fixed seed still yields a byte-identical image.
+    private func encodeFallbackDenoise(
+        accumulation: MTLTexture,
+        attributes: MTLTexture,
+        motion: MTLTexture,
+        width: Int,
+        height: Int,
+        historyDidReset: Bool,
+        uniforms: GPUPathTracerUniforms,
+        commandBuffer: MTLCommandBuffer
+    ) -> MTLTexture? {
+        guard let temporalPipeline = denoiseTemporalPipeline,
+              let atrousPipeline = denoiseAtrousPipeline,
+              ensureDenoiseTextures(width: width, height: height),
+              let historyColorRead = denoiseHistoryColor[1 - denoiseWriteIndex],
+              let momentsRead = denoiseHistoryMoments[1 - denoiseWriteIndex],
+              let temporalColor = denoiseHistoryColor[denoiseWriteIndex],
+              let temporalMoments = denoiseHistoryMoments[denoiseWriteIndex],
+              let scratchA = denoiseAtrousScratch[0],
+              let scratchB = denoiseAtrousScratch[1] else {
+            return nil
+        }
+
+        // Reset temporal accumulation on a content cut OR the first frame after (re)allocation.
+        var resetUniforms = uniforms
+        let reset = historyDidReset || !denoiseHistoryValid
+        resetUniforms.restirReuse.w = reset ? 1 : 0
+
+        let tgWide = temporalPipeline.threadExecutionWidth
+        let tgHigh = max(1, temporalPipeline.maxTotalThreadsPerThreadgroup / max(tgWide, 1))
+        let grid = MTLSize(width: width, height: height, depth: 1)
+        let threadgroup = MTLSize(width: tgWide, height: tgHigh, depth: 1)
+
+        // Stage 1 — temporal accumulation into `temporalColor` (+ moments).
+        guard let tEnc = commandBuffer.makeComputeCommandEncoder() else { return nil }
+        tEnc.setComputePipelineState(temporalPipeline)
+        tEnc.setTexture(accumulation, index: 0)
+        tEnc.setTexture(attributes, index: 1)
+        tEnc.setTexture(motion, index: 2)
+        tEnc.setTexture(historyColorRead, index: 3)
+        tEnc.setTexture(momentsRead, index: 4)
+        tEnc.setTexture(temporalColor, index: 5)
+        tEnc.setTexture(temporalMoments, index: 6)
+        tEnc.setBytes(&resetUniforms, length: MemoryLayout<GPUPathTracerUniforms>.stride, index: 0)
+        tEnc.dispatchThreads(grid, threadsPerThreadgroup: threadgroup)
+        tEnc.endEncoding()
+
+        // Stage 2 — N edge-aware à-trous iterations. Ping-pong over the two scratch buffers, reading the
+        // temporal-accumulated colour first. SVGF feeds the 1-step à-trous result back as next frame's colour
+        // history (not the raw accumulation — keeps the history spatially stable), so we snapshot iteration
+        // 0's output into `temporalColor` (free after the temporal stage read it) before it is overwritten.
+        var readTex = temporalColor
+        var writeTex = scratchA
+        var muniforms = uniforms
+        let aWide = atrousPipeline.threadExecutionWidth
+        let aHigh = max(1, atrousPipeline.maxTotalThreadsPerThreadgroup / max(aWide, 1))
+        let aThreadgroup = MTLSize(width: aWide, height: aHigh, depth: 1)
+        for iteration in 0..<Self.denoiseAtrousIterations {
+            guard let aEnc = commandBuffer.makeComputeCommandEncoder() else { return nil }
+            aEnc.setComputePipelineState(atrousPipeline)
+            aEnc.setTexture(readTex, index: 0)
+            aEnc.setTexture(attributes, index: 1)
+            aEnc.setTexture(temporalMoments, index: 2)
+            aEnc.setTexture(writeTex, index: 3)
+            aEnc.setBytes(&muniforms, length: MemoryLayout<GPUPathTracerUniforms>.stride, index: 0)
+            var stepSize = UInt32(1 << iteration)
+            aEnc.setBytes(&stepSize, length: MemoryLayout<UInt32>.stride, index: 1)
+            aEnc.dispatchThreads(grid, threadsPerThreadgroup: aThreadgroup)
+            aEnc.endEncoding()
+
+            if iteration == 0, let blit = commandBuffer.makeBlitCommandEncoder() {
+                // Feed the 1-step à-trous result back as next frame's colour history. `temporalColor` is this
+                // frame's write-slot history texture, already read by iteration 0, so it is free to reuse.
+                blit.copy(from: writeTex, sourceSlice: 0, sourceLevel: 0,
+                          sourceOrigin: MTLOrigin(x: 0, y: 0, z: 0),
+                          sourceSize: MTLSize(width: width, height: height, depth: 1),
+                          to: temporalColor, destinationSlice: 0, destinationLevel: 0,
+                          destinationOrigin: MTLOrigin(x: 0, y: 0, z: 0))
+                blit.endEncoding()
+            }
+            // After iteration 0, temporalColor holds the history feedback; ping-pong strictly between the two
+            // scratch buffers so it is not clobbered.
+            let nextRead = writeTex
+            let nextWrite: MTLTexture = (writeTex === scratchA) ? scratchB : scratchA
+            readTex = nextRead
+            writeTex = nextWrite
+        }
+
+        denoiseHistoryValid = true
+        denoiseWriteIndex = 1 - denoiseWriteIndex
+        return readTex
+    }
+
     private func makeUniforms(
         snapshot: SceneRenderSnapshot,
         width: Int,
@@ -1016,6 +1215,16 @@ final class MetalPathTracerPass {
                 totalEmissivePower,
                 qualitySettings.environmentImportanceSampling ? 1 : 0,
                 qualitySettings.debugUniformEmitterSelection ? 1 : 0
+            ),
+            // Spatial reuse only makes sense once temporal reuse is active (reservoir state 1/2) — it taps the
+            // previous frame's reservoir buffer, which is only allocated + written under `.restir` + temporal.
+            restirReuse: SIMD4<Float>(
+                (qualitySettings.lightSampling == .restir
+                    && qualitySettings.restirTemporalReuse
+                    && qualitySettings.restirSpatialReuse) ? 1 : 0,
+                Float(Self.restirSpatialTapCount),
+                Float(Self.restirSpatialRadius),
+                0
             )
         )
     }

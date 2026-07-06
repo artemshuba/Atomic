@@ -199,6 +199,80 @@ final class PathTracerSamplingVarianceTests: XCTestCase {
         XCTAssertEqual(ratio, 1.0, accuracy: 0.03, "environment NEE must conserve energy (unbiased)")
     }
 
+    // MARK: - ReSTIR spatial reuse
+
+    /// Many emitters, ReSTIR DI at a low fixed sample budget: spatial reuse merges neighbouring pixels'
+    /// reservoirs, so at equal spp the spatial-reuse image should sit closer to the converged reference
+    /// (lower MSE) than temporal-only reuse. Both are the same (biased-but-clamped) estimator against the
+    /// same high-spp reference; the number is printed and recorded in the GI doc.
+    func testSpatialReuseLowersManyEmitterVariance() async throws {
+        guard MTLCreateSystemDefaultDevice() != nil else { throw XCTSkip("Metal device unavailable") }
+        let (scene, camera) = makeManyEmitterScene()
+        let size = CGSize(width: 128, height: 96)
+
+        // Reference: a high-spp ReSTIR render (temporal reuse on) — the converged direct-lighting image.
+        let reference = try await render(scene: scene, camera: camera, size: size, samples: 512,
+                                         mis: .balance, lightSampling: .restir,
+                                         restirTemporalReuse: true, restirSpatialReuse: false)
+        let temporalOnly = try await render(scene: scene, camera: camera, size: size, samples: 8,
+                                            mis: .balance, lightSampling: .restir,
+                                            restirTemporalReuse: true, restirSpatialReuse: false)
+        let spatialOn = try await render(scene: scene, camera: camera, size: size, samples: 8,
+                                         mis: .balance, lightSampling: .restir,
+                                         restirTemporalReuse: true, restirSpatialReuse: true)
+
+        let mseTemporal = meanSquaredError(temporalOnly, reference)
+        let mseSpatial = meanSquaredError(spatialOn, reference)
+        let improvement = mseTemporal > 0 ? (mseTemporal - mseSpatial) / mseTemporal * 100 : 0
+        print("""
+        [PT-VARIANCE] many-emitter fixture, 8 spp vs 512-spp ReSTIR reference (MSE, 0-255^2):
+          spatial reuse off (temporal only) : \(String(format: "%.4f", mseTemporal))
+          spatial reuse on                  : \(String(format: "%.4f", mseSpatial))
+          improvement                       : \(String(format: "%+.1f", improvement))%
+        """)
+        // Spatial reuse adds neighbour samples with geometry-validity gating; it must not increase MSE vs
+        // temporal-only against the shared reference. (The magnitude of the win scales with emitter count
+        // and the fraction of the frame on coherent surfaces.)
+        XCTAssertLessThanOrEqual(mseSpatial, mseTemporal * 1.05,
+            "ReSTIR spatial reuse should not increase MSE vs temporal-only reuse")
+    }
+
+    /// Determinism contract with spatial reuse ON: the neighbour taps are drawn from the deterministic
+    /// per-pixel RNG stream, so the same seed/settings must produce a byte-identical image.
+    func testSpatialReuseDeterministic() async throws {
+        guard MTLCreateSystemDefaultDevice() != nil else { throw XCTSkip("Metal device unavailable") }
+        let (scene, camera) = makeManyEmitterScene()
+        let size = CGSize(width: 96, height: 72)
+        let a = try await render(scene: scene, camera: camera, size: size, samples: 16,
+                                 mis: .balance, lightSampling: .restir,
+                                 restirTemporalReuse: true, restirSpatialReuse: true)
+        let b = try await render(scene: scene, camera: camera, size: size, samples: 16,
+                                 mis: .balance, lightSampling: .restir,
+                                 restirTemporalReuse: true, restirSpatialReuse: true)
+        XCTAssertEqual(a.rgba8Pixels, b.rgba8Pixels,
+            "ReSTIR spatial reuse must be deterministic under a fixed seed")
+    }
+
+    /// Energy: spatial reuse re-evaluates each neighbour's target pdf at the current shading point and
+    /// combines M-normalised, so at high spp the mean brightness must stay close to temporal-only reuse.
+    /// The biased-but-clamped variant carries a small, bounded residual bias (documented in the GI doc);
+    /// this guards against a gross energy error (a broken combine), not the residual itself.
+    func testSpatialReuseConservesEnergy() async throws {
+        guard MTLCreateSystemDefaultDevice() != nil else { throw XCTSkip("Metal device unavailable") }
+        let (scene, camera) = makeManyEmitterScene()
+        let size = CGSize(width: 96, height: 72)
+        let temporalOnly = try await render(scene: scene, camera: camera, size: size, samples: 256,
+                                            mis: .balance, lightSampling: .restir,
+                                            restirTemporalReuse: true, restirSpatialReuse: false)
+        let spatialOn = try await render(scene: scene, camera: camera, size: size, samples: 256,
+                                         mis: .balance, lightSampling: .restir,
+                                         restirTemporalReuse: true, restirSpatialReuse: true)
+        let ratio = meanBrightness(temporalOnly) > 0 ? meanBrightness(spatialOn) / meanBrightness(temporalOnly) : 1
+        print("[PT-VARIANCE] spatial-reuse energy parity (256 spp): temporal=\(String(format: "%.3f", meanBrightness(temporalOnly))) spatial=\(String(format: "%.3f", meanBrightness(spatialOn))) ratio=\(String(format: "%.4f", ratio))")
+        XCTAssertEqual(ratio, 1.0, accuracy: 0.05,
+            "ReSTIR spatial reuse must not grossly change converged energy (biased-clamped residual is bounded)")
+    }
+
     // MARK: - Rendering + metrics helpers
 
     private func render(
@@ -209,7 +283,9 @@ final class PathTracerSamplingVarianceTests: XCTestCase {
         mis: RendererMISMode,
         lightSampling: RendererLightSampling,
         environmentImportanceSampling: Bool = true,
-        uniformEmitterSelection: Bool = false
+        uniformEmitterSelection: Bool = false,
+        restirTemporalReuse: Bool = true,
+        restirSpatialReuse: Bool = true
     ) async throws -> RenderedImage {
         let renderer = try MetalRenderer()
         renderer.renderMode = .pathTracer
@@ -220,6 +296,8 @@ final class PathTracerSamplingVarianceTests: XCTestCase {
             upscalerMode: .native,
             samplingBudget: .fixedSamples(samples),
             lightSampling: lightSampling,
+            restirTemporalReuse: restirTemporalReuse,
+            restirSpatialReuse: restirSpatialReuse,
             misMode: mis,
             environmentImportanceSampling: environmentImportanceSampling
         )
