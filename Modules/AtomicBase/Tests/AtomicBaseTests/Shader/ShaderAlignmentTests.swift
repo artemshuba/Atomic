@@ -615,8 +615,10 @@ final class ShaderAlignmentTests: XCTestCase {
     }
 
     func testRasterPostUniformsAlignment() {
-        XCTAssertEqual(MemoryLayout<GPURasterPostUniforms>.size, 128)
-        XCTAssertEqual(MemoryLayout<GPURasterPostUniforms>.stride, 128)
+        // 128 → 144: `aoTechniqueParams` appended (never reordered) for the SSAO/GTAO
+        // technique selector; `.zero` default keeps pre-item-25 callers byte-identical.
+        XCTAssertEqual(MemoryLayout<GPURasterPostUniforms>.size, 144)
+        XCTAssertEqual(MemoryLayout<GPURasterPostUniforms>.stride, 144)
         XCTAssertEqual(MemoryLayout<GPURasterPostUniforms>.alignment, 16)
         XCTAssertEqual(MemoryLayout<GPURasterPostUniforms>.offset(of: \.tintAndSaturation), 0)
         XCTAssertEqual(MemoryLayout<GPURasterPostUniforms>.offset(of: \.gradeParams), 16)
@@ -626,6 +628,7 @@ final class ShaderAlignmentTests: XCTestCase {
         XCTAssertEqual(MemoryLayout<GPURasterPostUniforms>.offset(of: \.aoWorldParams), 80)
         XCTAssertEqual(MemoryLayout<GPURasterPostUniforms>.offset(of: \.aoDepthParams), 96)
         XCTAssertEqual(MemoryLayout<GPURasterPostUniforms>.offset(of: \.aoUpsampleParams), 112)
+        XCTAssertEqual(MemoryLayout<GPURasterPostUniforms>.offset(of: \.aoTechniqueParams), 128)
     }
 
     func testViewportBillboardShaderLayouts() throws {

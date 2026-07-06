@@ -392,6 +392,36 @@ public enum RendererAmbientOcclusionRadiusMode: Int, Sendable, Equatable {
     case world = 1
 }
 
+/// The estimator the screen-space ambient occlusion evaluates.
+public enum RendererAmbientOcclusionTechnique: Int, Sendable, Equatable {
+    /// The historical paired-sample concavity estimator (pixel- or world-radius mode) —
+    /// byte-for-byte the pre-item-25 output. Default this release; GTAO promotion is a later,
+    /// separate decision.
+    case ssao = 0
+    /// Ground-truth-based ambient occlusion: horizon-slice sampling around the view vector with
+    /// cosine-weighted visibility integration over a depth-reconstructed normal, plus a thin-
+    /// occluder (thickness) heuristic. Always world-radius (reads ``RendererAmbientOcclusionSettings/worldRadius``
+    /// regardless of ``RendererAmbientOcclusionSettings/radiusMode``); requires a perspective
+    /// camera. Deliberately different (more physical) darkening than ``ssao`` — grazing surfaces
+    /// stop self-occluding and creases integrate the actual unoccluded arc. With TAA on
+    /// (``RendererAntiAliasingMode/temporal``) the per-pixel sampling noise accumulates over the
+    /// TAA history for free; standalone it dithers like the SSAO slot does today.
+    case gtao = 1
+}
+
+/// Quality tier for ``RendererAmbientOcclusionTechnique/gtao`` (slice/step budget per pixel).
+public enum RendererAmbientOcclusionQuality: Int, Sendable, Equatable {
+    /// 2 horizon slices × 4 steps per side (16 depth taps) — the reduced-resolution default.
+    case balanced = 0
+    /// 3 horizon slices × 6 steps per side (36 depth taps) — for stills or full-resolution AO.
+    case high = 1
+
+    /// GTAO slice count for this tier.
+    var sliceCount: Int { self == .high ? 3 : 2 }
+    /// GTAO horizon-march steps per side for this tier.
+    var stepsPerSide: Int { self == .high ? 6 : 4 }
+}
+
 /// Screen-space ambient occlusion for the realtime raster path. This is a post-process contact
 /// shadow approximation that samples the resolved depth buffer after opaque raster rendering and
 /// before editor/host overlays. Offscreen stills apply AO only when
@@ -441,6 +471,13 @@ public struct RendererAmbientOcclusionSettings: Equatable, Sendable {
     /// ``RendererUpsampleFilter/bilinear`` for a slightly cheaper, softer upsample. Only consulted
     /// when ``resolutionScale`` is below `1`.
     public var upsampleFilter: RendererUpsampleFilter
+    /// The occlusion estimator. Default ``RendererAmbientOcclusionTechnique/ssao`` preserves the
+    /// historical output byte-for-byte; ``RendererAmbientOcclusionTechnique/gtao`` upgrades the
+    /// kernel to horizon-slice sampling with cosine-weighted visibility and reuses the
+    /// same intensity/world-radius/reduced-resolution/upsample plumbing.
+    public var technique: RendererAmbientOcclusionTechnique
+    /// GTAO slice/step budget (``technique`` == `.gtao` only). Default `.balanced`.
+    public var quality: RendererAmbientOcclusionQuality
 
     /// Creates sanitized ambient-occlusion settings.
     public init(
@@ -451,7 +488,9 @@ public struct RendererAmbientOcclusionSettings: Equatable, Sendable {
         radiusMode: RendererAmbientOcclusionRadiusMode = .pixels,
         worldRadius: Float = 0.5,
         resolutionScale: Float = 1,
-        upsampleFilter: RendererUpsampleFilter = .depthAware
+        upsampleFilter: RendererUpsampleFilter = .depthAware,
+        technique: RendererAmbientOcclusionTechnique = .ssao,
+        quality: RendererAmbientOcclusionQuality = .balanced
     ) {
         self.isEnabled = isEnabled
         self.intensity = max(0, min(2, intensity))
@@ -461,6 +500,8 @@ public struct RendererAmbientOcclusionSettings: Equatable, Sendable {
         self.worldRadius = max(0.01, min(10, worldRadius))
         self.resolutionScale = max(0.25, min(1, resolutionScale))
         self.upsampleFilter = upsampleFilter
+        self.technique = technique
+        self.quality = quality
     }
 
     /// Whether AO is evaluated in the reduced-resolution pass this frame (``resolutionScale`` below
@@ -478,7 +519,9 @@ public struct RendererAmbientOcclusionSettings: Equatable, Sendable {
             radiusMode: radiusMode,
             worldRadius: worldRadius,
             resolutionScale: resolutionScale,
-            upsampleFilter: upsampleFilter
+            upsampleFilter: upsampleFilter,
+            technique: technique,
+            quality: quality
         )
     }
 }
@@ -724,6 +767,18 @@ extension RendererAmbientOcclusionSettings {
             mode = 0
         }
         return SIMD4<Float>(mode, 0.1, 0, 0)
+    }
+
+    /// `GPURasterPostUniforms.aoTechniqueParams`: x = technique (0 SSAO / 1 GTAO), y = GTAO slice
+    /// count, z = GTAO steps per horizon side, w = reserved. `.zero` (the appended-slot default)
+    /// selects SSAO, keeping every pre-item-25 caller byte-identical.
+    var gpuTechniqueParams: SIMD4<Float> {
+        SIMD4<Float>(
+            Float(technique.rawValue),
+            Float(quality.sliceCount),
+            Float(quality.stepsPerSide),
+            0
+        )
     }
 }
 

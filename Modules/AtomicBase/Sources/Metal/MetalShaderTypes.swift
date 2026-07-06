@@ -101,6 +101,11 @@ struct GPURasterPostUniforms {
     /// composite estimates AO inline and never samples the reduced AO texture. Appended slot — never
     /// reorder (shared GPU-layout rule).
     var aoUpsampleParams: SIMD4<Float> = .zero
+    /// x = AO technique (0 = SSAO paired-sample estimator, 1 = GTAO horizon-slice),
+    /// y = GTAO slice count, z = GTAO steps per horizon side, w = reserved. Packed by
+    /// ``RendererAmbientOcclusionSettings/gpuTechniqueParams``. `.zero` default keeps SSAO, so
+    /// pre-item-25 callers are byte-identical. Appended slot — never reorder (shared GPU-layout rule).
+    var aoTechniqueParams: SIMD4<Float> = .zero
 
     static let identity = GPURasterPostUniforms(
         tintAndSaturation: SIMD4<Float>(1, 1, 1, 1),

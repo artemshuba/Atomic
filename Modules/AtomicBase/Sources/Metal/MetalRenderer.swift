@@ -2607,7 +2607,8 @@ public final class MetalRenderer: @MainActor Renderer {
                     bloomParams: .zero,
                     bloomOptions: .zero,
                     aoWorldParams: ambientOcclusionSettings.gpuWorldParams(projectionMatrix: projection),
-                    aoDepthParams: ambientOcclusionSettings.gpuDepthParams(projectionMatrix: projection)
+                    aoDepthParams: ambientOcclusionSettings.gpuDepthParams(projectionMatrix: projection),
+                    aoTechniqueParams: ambientOcclusionSettings.gpuTechniqueParams
                 )
                 ambientOcclusionPass.encode(
                     sceneDepth: aoFullDepth,
@@ -2725,7 +2726,8 @@ public final class MetalRenderer: @MainActor Renderer {
                     // Reduced AO active this frame → composite upsamples the reduced factor; otherwise
                     // mode 0 keeps the inline full-resolution estimate.
                     aoUpsampleParams: rasterFrameSnapshot.settings.ambientOcclusion.gpuUpsampleParams(
-                        reducedActive: usesReducedAO)
+                        reducedActive: usesReducedAO),
+                    aoTechniqueParams: rasterFrameSnapshot.settings.ambientOcclusion.gpuTechniqueParams
                 )
                 let bloomTexture = rasterFrameSnapshot.settings.bloom.usesMipChain
                     ? rasterPostProcessPass.encodeBloomMipChain(
@@ -3674,7 +3676,8 @@ public final class MetalRenderer: @MainActor Renderer {
                 aoWorldParams: postSettings.ambientOcclusion.gpuWorldParams(
                     projectionMatrix: postProjectionMatrix),
                 aoDepthParams: postSettings.ambientOcclusion.gpuDepthParams(
-                    projectionMatrix: postProjectionMatrix)
+                    projectionMatrix: postProjectionMatrix),
+                aoTechniqueParams: postSettings.ambientOcclusion.gpuTechniqueParams
             )
             let bloomTexture = postSettings.bloom.usesMipChain
                 ? rasterPostProcessPass.encodeBloomMipChain(

@@ -179,6 +179,60 @@ final class GoldenImageRegressionTests: XCTestCase {
         try assertMatchesGolden(image, named: "rt_shadow_soft")
     }
 
+    // MARK: - Ambient-occlusion techniques (SSAO vs GTAO comparison pair)
+
+    /// Corner-room fixture (floor, back wall, sphere at the corner) with world-radius AO — the
+    /// comparison pair for the item-25 AO upgrade. `ao_ssao_world` pins the historical estimator
+    /// (the `.ssao` default this release); `ao_gtao_world` pins the opt-in GTAO look: no grazing
+    /// self-occlusion on the floor/wall, cosine-weighted corner/contact darkening.
+    private func makeAmbientOcclusionScene() -> (Scene, Node) {
+        let scene = Scene(environment: SceneEnvironment(
+            background: .color(Vector3(0.02, 0.03, 0.05)),
+            ambientLight: .color(Vector3(0.35, 0.35, 0.38))
+        ))
+        let camera = scene.addCamera(position: Vector3(0.6, 1.2, 3.2), lookAt: Vector3(0, 0.4, 0), fov: 55)
+        scene.addLight(type: .directional, intensity: 0.5, rotation: Vector3(-0.8, 0.4, 0))
+        let grey = BasicMaterial(color: Vector3(0.62, 0.62, 0.64))
+        scene.addMesh(
+            name: "Floor", mesh: Primitives.cube(size: 1), material: grey,
+            position: Vector3(0, -0.05, 0), scale: Vector3(8, 0.1, 8))
+        scene.addMesh(
+            name: "Wall", mesh: Primitives.cube(size: 1), material: grey,
+            position: Vector3(0, 1.5, -1.5), scale: Vector3(8, 3, 0.1))
+        scene.addMesh(
+            name: "Sphere",
+            mesh: Primitives.sphere(radius: 0.45),
+            material: BasicMaterial(color: Vector3(0.7, 0.55, 0.45)),
+            position: Vector3(-0.2, 0.45, -0.7))
+        return (scene, camera)
+    }
+
+    private func renderAmbientOcclusionGolden(technique: RendererAmbientOcclusionTechnique) async throws -> RenderedImage {
+        let renderer = try makeRenderer()
+        renderer.ambientOcclusion = RendererAmbientOcclusionSettings(
+            isEnabled: true,
+            intensity: 1,
+            radiusMode: .world,
+            worldRadius: 0.5,
+            technique: technique
+        )
+        let (scene, camera) = makeAmbientOcclusionScene()
+        let rendered = await renderer.renderImage(
+            scene: scene, camera: camera, size: CGSize(width: 320, height: 240),
+            options: RenderImageOptions(supersampleFactor: 1, includesPostProcessing: true))
+        return try XCTUnwrap(rendered)
+    }
+
+    func testGoldenAmbientOcclusionSSAO() async throws {
+        let image = try await renderAmbientOcclusionGolden(technique: .ssao)
+        try assertMatchesGolden(image, named: "ao_ssao_world")
+    }
+
+    func testGoldenAmbientOcclusionGTAO() async throws {
+        let image = try await renderAmbientOcclusionGolden(technique: .gtao)
+        try assertMatchesGolden(image, named: "ao_gtao_world")
+    }
+
     // MARK: - Section-cut clip plane
 
     /// The section-cut fixture rendered with no clip must be byte-identical to today's raster output —
