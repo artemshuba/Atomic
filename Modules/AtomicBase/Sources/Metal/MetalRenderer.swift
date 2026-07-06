@@ -3217,7 +3217,9 @@ public final class MetalRenderer: @MainActor Renderer {
             backend: pathTracerBackend,
             pathTracerSettings: pathTracerSettings,
             exposure: exposure,
-            toneMappingMode: toneMappingMode,
+            // Path-tracer live preview resolves through the path-tracer display transform (host-set, or the
+            // engine filmic default when unset), independent of the raster-driving `toneMappingMode`.
+            toneMappingMode: pathTracerSettings.resolvedDisplayTransform,
             requestedWidth: requestedWidth,
             requestedHeight: requestedHeight,
             frameSlot: frameSlot,
@@ -3748,7 +3750,10 @@ public final class MetalRenderer: @MainActor Renderer {
         let factor = max(1, min(options.supersampleFactor, 4))
         let renderWidth = targetWidth * factor
         let renderHeight = targetHeight * factor
-        let stillToneMappingMode = options.toneMappingMode ?? toneMappingMode
+        // Path-tracer display transform precedence: an explicit per-still override wins, otherwise the
+        // path-tracer's own display transform (host-set, or the engine filmic default when unset). This is
+        // independent of the renderer-wide `toneMappingMode`, which drives the raster path.
+        let stillToneMappingMode = options.toneMappingMode ?? pathTracerSettings.resolvedDisplayTransform
 
         // The scene/camera snapshot is built on the main actor (it reads live scene state); the
         // per-sample session — which owns non-`Sendable` PT resources — is created and driven on the
@@ -3826,7 +3831,7 @@ public final class MetalRenderer: @MainActor Renderer {
                 backend: pathTracerBackend,
                 pathTracerSettings: pathTracerSettings,
                 exposure: exposure,
-                toneMappingMode: toneMappingMode,
+                toneMappingMode: pathTracerSettings.resolvedDisplayTransform,
                 requestedWidth: target.renderWidth,
                 requestedHeight: target.renderHeight,
                 frameSlot: 0,
