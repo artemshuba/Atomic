@@ -1793,6 +1793,24 @@ public struct RendererStats: Equatable, Sendable {
     /// counter surfaces that cost rather than hiding it. Kept as a real counter so a future spot
     /// static-shadow cache is validated the same counter-based way as the point pass.
     public var spotShadowRerenderCount: Int = 0
+    /// Path-tracer bottom-level acceleration structures (BLAS) built this frame on the hardware
+    /// (Metal RT) backend — new meshes or meshes whose vertex content changed (deformed/animated). A
+    /// static world with only a moving camera or rigidly moving objects stays at `0` after warm-up:
+    /// moving an object is a top-level instance-transform update, not a BLAS rebuild. A non-zero value
+    /// on a scene with no geometry edits means a mesh's `contentVersion` is churning and its (possibly
+    /// large) BLAS re-encodes every frame. Always `0` on the compute backend, which builds a single
+    /// flat world-space BVH per changed frame and has no bottom-level partition (see the
+    /// ENGINE_CONTRACTS "Path Tracer Static/Dynamic Geometry Partitioning" entry).
+    public var pathTracerBottomLevelBuildCount: Int = 0
+    /// Path-tracer bottom-level structures reused from cache this frame on the hardware backend
+    /// (unchanged geometry, whether or not the object moved). With `built` this proves the partition:
+    /// per-frame BLAS cost is proportional to the deformed set, and rigid movers add only a top-level
+    /// rebuild. `0` on the compute backend.
+    public var pathTracerBottomLevelReuseCount: Int = 0
+    /// True when the hardware-backend path tracer rebuilt only its top level this frame while reusing
+    /// every bottom-level structure — the "something moved rigidly, nothing deformed" fast path
+    /// (`bottomLevelBuildCount == 0` and the frame was not fully reused). Diagnostics only.
+    public var pathTracerTopLevelOnlyRebuild: Bool = false
 
     // MARK: Per-pass GPU timing (realtime raster)
 
