@@ -15,6 +15,15 @@ public enum ParticleBillboardShape: Int, Sendable, Equatable {
     case texturedQuad
     /// A soft-edged circular falloff. Use this for cheap untextured glows/sparks.
     case softCircle
+    /// A plain flat-colored square with no texture bind and no per-fragment falloff — the cheapest
+    /// shape. Use it for the thousands of tiny, 1-texel-style particles a bursty effect spawns
+    /// (dust, blood, explosion ramps): every instance is a solid tinted quad, so the pass skips the
+    /// texture binding entirely and the fragment shader does no sampling or `smoothstep`.
+    ///
+    /// A batch using this shape ignores ``ParticleBatchSnapshot/texture`` and
+    /// ``ParticleBatchSnapshot/spriteSheet`` (untextured by definition). Visually equal to a
+    /// ``texturedQuad`` batch with no texture, but it is the placeholder-free fast path.
+    case square
 }
 
 /// A regular grid of animation frames packed into one texture.
