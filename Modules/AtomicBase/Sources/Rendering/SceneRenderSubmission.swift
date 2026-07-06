@@ -658,6 +658,9 @@ public final class SceneRenderCollector {
         }
         if let lightmapTexture = material.lightmapTexture {
             references.insert(lightmapTexture)
+            for layerTexture in material.lightmapLayerTextures {
+                references.insert(layerTexture)
+            }
         }
         if let displacementTexture = material.displacementTexture {
             references.insert(displacementTexture)

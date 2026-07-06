@@ -27,8 +27,8 @@ final class ShaderAlignmentTests: XCTestCase {
     }
 
     func testMaterialUniformsAlignment() {
-        XCTAssertEqual(MemoryLayout<MaterialUniforms>.size, 432)
-        XCTAssertEqual(MemoryLayout<MaterialUniforms>.stride, 432)
+        XCTAssertEqual(MemoryLayout<MaterialUniforms>.size, 448)
+        XCTAssertEqual(MemoryLayout<MaterialUniforms>.stride, 448)
         XCTAssertEqual(MemoryLayout<MaterialUniforms>.alignment, 16)
 
         XCTAssertEqual(MemoryLayout<MaterialUniforms>.offset(of: \.color), 0)
@@ -58,6 +58,7 @@ final class ShaderAlignmentTests: XCTestCase {
         XCTAssertEqual(MemoryLayout<MaterialUniforms>.offset(of: \.backdropLayer1Transform), 384)
         XCTAssertEqual(MemoryLayout<MaterialUniforms>.offset(of: \.backdropLayer1ScrollOpacity), 400)
         XCTAssertEqual(MemoryLayout<MaterialUniforms>.offset(of: \.emissionTextureOptions), 416)
+        XCTAssertEqual(MemoryLayout<MaterialUniforms>.offset(of: \.lightLayerWeights), 432)
     }
 
     func testShaderMaterialParametersAlignment() {

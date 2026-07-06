@@ -317,6 +317,9 @@ static float4 shade_forward_main(VSOut in,
                                  texture2d<float> refractiveSceneTexture,
                                  texture2d<float> emissionTexture,
                                  texture2d<float> lightmapTexture,
+                                 texture2d<float> lightmapLayer1Texture,
+                                 texture2d<float> lightmapLayer2Texture,
+                                 texture2d<float> lightmapLayer3Texture,
                                  texture2d<float> atmosphereTransmittanceLUT,
                                  sampler textureSampler,
                                  sampler shadowSampler,
@@ -385,11 +388,25 @@ static float4 shade_forward_main(VSOut in,
         baseColor *= float4(srgb_to_linear(in.color), 1.0);
     }
 
-    // Lightmap: precomputed irradiance modulating the surface albedo, sampled by the secondary UV.
-    // With lighting disabled (e.g. baked-lit Quake BSP) this yields albedo x lightmap directly.
-    bool hasLightmap = material.emissionTextureOptions.y > 0.5;
-    if (hasLightmap) {
-        baseColor.rgb *= lightmapTexture.sample(textureSampler, in.uv1).rgb;
+    // Baked-lighting layers: up to 4 precomputed lighting layers sampled by the secondary UV, each
+    // scaled by its per-material weight, summed, then modulating the surface albedo. With lighting
+    // disabled this yields albedo x (weighted baked lighting) directly. A single layer with weight 1
+    // reduces to `albedo x layer0`, matching the pre-layers behaviour byte-for-byte. The weights are a
+    // cheap per-frame uniform (see MaterialUniforms.lightLayerWeights); changing them touches no
+    // texture and no scene identity.
+    int lightLayerCount = (int)round(material.emissionTextureOptions.y);
+    if (lightLayerCount > 0) {
+        float3 bakedLighting = material.lightLayerWeights.x * lightmapTexture.sample(textureSampler, in.uv1).rgb;
+        if (lightLayerCount > 1) {
+            bakedLighting += material.lightLayerWeights.y * lightmapLayer1Texture.sample(textureSampler, in.uv1).rgb;
+        }
+        if (lightLayerCount > 2) {
+            bakedLighting += material.lightLayerWeights.z * lightmapLayer2Texture.sample(textureSampler, in.uv1).rgb;
+        }
+        if (lightLayerCount > 3) {
+            bakedLighting += material.lightLayerWeights.w * lightmapLayer3Texture.sample(textureSampler, in.uv1).rgb;
+        }
+        baseColor.rgb *= bakedLighting;
     }
 
     if (isPortalBackdrop) {
@@ -585,6 +602,9 @@ fragment float4 f_main(VSOut in [[stage_in]],
                        texture2d<float> refractiveSceneTexture [[texture(16)]],
                        texture2d<float> emissionTexture [[texture(17)]],
                        texture2d<float> lightmapTexture [[texture(18)]],
+                       texture2d<float> lightmapLayer1Texture [[texture(19)]],
+                       texture2d<float> lightmapLayer2Texture [[texture(20)]],
+                       texture2d<float> lightmapLayer3Texture [[texture(21)]],
                        texture2d<float> atmosphereTransmittanceLUT [[texture(22)]],
                        sampler textureSampler [[sampler(0)]],
                        sampler shadowSampler [[sampler(1)]],
@@ -622,6 +642,9 @@ fragment float4 f_main(VSOut in [[stage_in]],
         refractiveSceneTexture,
         emissionTexture,
         lightmapTexture,
+        lightmapLayer1Texture,
+        lightmapLayer2Texture,
+        lightmapLayer3Texture,
         atmosphereTransmittanceLUT,
         textureSampler,
         shadowSampler,
@@ -654,6 +677,9 @@ fragment OITFragmentOut f_main_oit(VSOut in [[stage_in]],
                                    texture2d<float> refractiveSceneTexture [[texture(16)]],
                                    texture2d<float> emissionTexture [[texture(17)]],
                                    texture2d<float> lightmapTexture [[texture(18)]],
+                       texture2d<float> lightmapLayer1Texture [[texture(19)]],
+                       texture2d<float> lightmapLayer2Texture [[texture(20)]],
+                       texture2d<float> lightmapLayer3Texture [[texture(21)]],
                        texture2d<float> atmosphereTransmittanceLUT [[texture(22)]],
                                    sampler textureSampler [[sampler(0)]],
                                    sampler shadowSampler [[sampler(1)]],
@@ -688,6 +714,9 @@ fragment OITFragmentOut f_main_oit(VSOut in [[stage_in]],
         refractiveSceneTexture,
         emissionTexture,
         lightmapTexture,
+        lightmapLayer1Texture,
+        lightmapLayer2Texture,
+        lightmapLayer3Texture,
         atmosphereTransmittanceLUT,
         textureSampler,
         shadowSampler,

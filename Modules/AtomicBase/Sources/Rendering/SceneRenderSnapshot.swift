@@ -333,8 +333,17 @@ public struct RenderTextureMaterialSnapshot: Sendable, Equatable {
     public let occlusionRoughnessMetallicTexture: TextureReference?
     /// Emission texture.
     public let emissionTexture: TextureReference?
-    /// Lightmap texture sampled by the secondary UV and multiplied into the albedo.
+    /// Baked-lighting layer 0, sampled by the secondary UV and composed onto the albedo.
     public let lightmapTexture: TextureReference?
+    /// Additional baked-lighting layers (1…3), sampled by the same secondary UV as ``lightmapTexture``.
+    public let lightmapLayerTextures: [TextureReference]
+    /// Per-layer scalar weights for the baked-lighting stack (`x`=layer0 … `w`=layer3). Snapshotting
+    /// this each frame is what makes an in-place weight mutation flow to the GPU without a material
+    /// reassignment (no content-revision bump, no render-index rebuild).
+    public let lightLayerWeights: SIMD4<Float>
+    /// Number of active baked-lighting layers in `[0, `` MaterialUniforms.maximumLightLayerCount`` `]`;
+    /// 0 when layer 0 is absent (lightmapping disabled).
+    public let lightmapLayerCount: Int
     /// Height/displacement texture.
     public let displacementTexture: TextureReference?
     /// UV transform applied to texture lookups.
@@ -360,6 +369,10 @@ public struct RenderTextureMaterialSnapshot: Sendable, Equatable {
         self.occlusionRoughnessMetallicTexture = material.occlusionRoughnessMetallicTexture
         self.emissionTexture = material.emissionTexture
         self.lightmapTexture = material.lightmapTexture
+        let resolvedLayers = material.resolvedLightLayers()
+        self.lightmapLayerTextures = resolvedLayers.extraTextures
+        self.lightLayerWeights = resolvedLayers.weights
+        self.lightmapLayerCount = resolvedLayers.count
         self.displacementTexture = material.displacementTexture
         self.uvTransform = material.uvTransform
         self.textureFactors = material.textureFactors

@@ -102,7 +102,8 @@ struct MaterialUniforms {
     float4 backdropLayer0ScrollOpacity; // xy=scroll velocity, z=opacity, w=has texture
     float4 backdropLayer1Transform; // xy=offset, zw=scale
     float4 backdropLayer1ScrollOpacity; // xy=scroll velocity, z=opacity, w=has texture
-    float4 emissionTextureOptions; // x=has emission texture, y=has lightmap, z=emission daylight suppression, w=reserved
+    float4 emissionTextureOptions; // x=has emission texture, y=baked-lighting layer count [0,4], z=emission daylight suppression, w=reserved
+    float4 lightLayerWeights; // per-layer scalar weights for the baked-lighting layers (x=layer0 … w=layer3)
 };
 
 struct FrameUniforms {
