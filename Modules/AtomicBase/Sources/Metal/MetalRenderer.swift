@@ -3356,6 +3356,50 @@ public final class MetalRenderer: @MainActor Renderer {
         }
     }
 
+    /// Composites particle batches over the already-blitted path-traced image in the RT preview's
+    /// chrome command buffer, depth-tested against the chrome depth prelude's rasterized primary-hit
+    /// depth (`MetalPathTracerPreviewDriver.encodeChromeDepthPrelude`).
+    ///
+    /// The particles are drawn — not path-traced — so full transport is not represented; this is a
+    /// depth-correct post-composite (occlude/occluded against scene geometry, per-batch alpha/additive
+    /// blend), matching how transient effects layer in other RT renderers. Critically it runs entirely
+    /// in the chrome buffer and never reads or writes the traced image's accumulation state, so an
+    /// animating burst does not reset progressive accumulation.
+    private func encodePathTracerParticleComposite(
+        batches: [ParticleBatchSnapshot],
+        frameUniforms: GPUFrameUniforms,
+        cameraRight: Vector3,
+        cameraUp: Vector3,
+        drawableTexture: MTLTexture,
+        depthTexture: MTLTexture?,
+        commandBuffer: MTLCommandBuffer,
+        stats: inout RendererStats
+    ) {
+        // Depth-aware compositing needs the prelude depth; if it is unavailable (degenerate drawable)
+        // the whole preview frame is already degenerate, so skip rather than draw depth-untested.
+        guard !batches.isEmpty, let depthTexture else { return }
+        guard let encoder = makeDrawableLoadRenderCommandEncoder(
+            drawableTexture: drawableTexture,
+            depthTexture: depthTexture,
+            commandBuffer: commandBuffer
+        ) else {
+            return
+        }
+        particlePass.encode(
+            batches: batches,
+            frameUniforms: frameUniforms,
+            cameraRight: cameraRight,
+            cameraUp: cameraUp,
+            colorFormat: drawableTexture.pixelFormat,
+            depthFormat: depthTexture.pixelFormat,
+            sampleCount: 1,
+            resourceCache: resourceCache,
+            stats: &stats,
+            encoder: encoder
+        )
+        encoder.endEncoding()
+    }
+
     /// Live path-tracer preview frame. Returns `true` when the frame was scheduled asynchronously on
     /// the render worker (the caller must then skip its synchronous finalize — the worker's completion
     /// finalizes stats and calls `completion`), `false` when the frame finished synchronously.
@@ -3439,13 +3483,22 @@ public final class MetalRenderer: @MainActor Renderer {
         // Live chrome resource preparation stays on the caller thread, ahead of the worker handoff —
         // the worker contract is "preload live GPU resources before entering the queue"; encoding then
         // reads only the snapshot, the prepared caches, and the captured frame locals.
-        if let targetIDs = objectOutlines?.targetIDs, !targetIDs.isEmpty {
+        // Particle compositing depth-tests against the chrome depth prelude's rasterized scene depth,
+        // so when particle batches are present *all* visible meshes need raster buffers resident — in a
+        // PT-only session they were never uploaded (the PT image path has its own resource pipeline)
+        // and the depth prepass would silently rasterize nothing, leaving particles un-occluded.
+        // Without particles the prelude only needs the outline targets (the grid tolerates missing
+        // depth), preserving the previous upload behavior. Uploads are cached, so the steady-state
+        // per-frame cost is a cache sweep.
+        let outlineTargetIDs = objectOutlines?.targetIDs
+        let particleCompositeNeedsSceneDepth = !rasterChromeSnapshot.particleBatches.isEmpty
+        if particleCompositeNeedsSceneDepth || !(outlineTargetIDs?.isEmpty ?? true) {
             var chromeUploadRequestKeys = Set<RenderMeshResourceKey>()
             let chromeUploadRequests = frameResourcePreparer.prepareVisibleMeshes(
                 submission: submission,
                 snapshot: rasterChromeSnapshot,
                 culledObjectIDs: nil,
-                targetIDs: targetIDs,
+                targetIDs: particleCompositeNeedsSceneDepth ? nil : outlineTargetIDs,
                 requestedKeys: &chromeUploadRequestKeys,
                 stats: &stats
             )
@@ -3509,6 +3562,21 @@ public final class MetalRenderer: @MainActor Renderer {
                 depthOnlyPipeline: forwardDepthOnlyPipeline,
                 drawableTexture: drawable.texture,
                 drawableSize: drawableSize,
+                commandBuffer: cmd,
+                stats: &ptStats
+            )
+            // Particle batches composite over the traced image in this same chrome command buffer,
+            // depth-tested against the prelude's rasterized primary-hit depth — so particles occlude
+            // and are occluded correctly against scene geometry. They never touch the PT image or its
+            // accumulation (that lives in the already-committed `ptCommandBuffer`), so an animating
+            // burst cannot reset progressive accumulation.
+            encodePathTracerParticleComposite(
+                batches: rasterChromeSnapshot.particleBatches,
+                frameUniforms: chromeFrameUniforms,
+                cameraRight: snapshot.camera.right,
+                cameraUp: snapshot.camera.up,
+                drawableTexture: drawable.texture,
+                depthTexture: previewDepthTexture,
                 commandBuffer: cmd,
                 stats: &ptStats
             )
