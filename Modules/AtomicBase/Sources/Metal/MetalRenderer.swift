@@ -1455,7 +1455,6 @@ public final class MetalRenderer: @MainActor Renderer {
         lastFrameTimestamp = frameStart
 
         let viewProjectionMatrix = camera.projectionMatrix * camera.viewMatrix
-        let vp = viewProjectionMatrix.metalSIMD
         let cameraPosition = cameraNode.worldPosition
         sceneRenderCollector.cullsLightsOutsideFrustum = cullsLightsOutsideFrustum
         sceneRenderCollector.useSpatialIndex = useSpatialIndex
