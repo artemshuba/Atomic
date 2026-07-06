@@ -542,6 +542,12 @@ final class MetalForwardRenderPass: @unchecked Sendable {
         encoder.setFragmentTexture(pipelines.placeholderEnvironmentTexture(), index: 14)
         encoder.setFragmentTexture(pipelines.placeholderEnvironmentTexture(), index: 15)
         encoder.setFragmentTexture(refractionTexture ?? pipelines.placeholderEnvironmentTexture(), index: 16)
+        // LTC (Linearly Transformed Cosines) fit tables for analytic rect area lights. Bound
+        // every draw; the shader only samples them for `.area` lights, so scenes without any area
+        // light are byte-identical (the placeholder is a harmless 1x1 when the assets are missing).
+        let ltcTables = pipelines.ltcTables()
+        encoder.setFragmentTexture(ltcTables?.matrixTexture ?? pipelines.placeholderEnvironmentTexture(), index: 24)
+        encoder.setFragmentTexture(ltcTables?.magnitudeTexture ?? pipelines.placeholderEnvironmentTexture(), index: 25)
 
         encoder.setViewport(MTLViewport(
             originX: 0,

@@ -441,8 +441,12 @@ struct ForwardSurface {
 // so a host surface-shader fragment declares the same set and forwards them here:
 //   texture(1) specular  texture(3) directional-shadow  texture(8) irradiance  texture(9) prefiltered
 //   texture(10) BRDF LUT  texture(11) point-shadow cube  texture(12) spot-shadow  texture(16) refraction
-//   texture(22) atmosphere-transmittance LUT  sampler(0) texture  sampler(1) shadow
+//   texture(22) atmosphere-transmittance LUT  texture(24)/(25) LTC matrix/magnitude LUTs
+//   sampler(0) texture  sampler(1) shadow
 //   buffer(0) MaterialUniforms  buffer(1) FrameUniforms  buffer(2) lights  buffer(3)/(4) light tiles
+// `ltcTablesBound` gates analytic rect area lights: the engine forward pass binds the baked LTC fit
+// tables and passes true; a caller passing false (e.g. the pre-area-light host surface-shader ABI,
+// which hands in null textures) skips `.area` lights entirely so the LTC LUTs are never sampled.
 static float4 shade_surface(ForwardSurface surface,
                             float3 worldPos,
                             float4 fragCoord,
@@ -456,6 +460,9 @@ static float4 shade_surface(ForwardSurface surface,
                             texture2d<float> refractiveSceneTexture,
                             texture2d<float> atmosphereTransmittanceLUT,
                             texture2d_array<float> rtShadowMask,
+                            texture2d<float> ltcMatrixLUT,
+                            texture2d<float> ltcMagnitudeLUT,
+                            bool ltcTablesBound,
                             sampler textureSampler,
                             sampler shadowSampler,
                             constant MaterialUniforms& material,

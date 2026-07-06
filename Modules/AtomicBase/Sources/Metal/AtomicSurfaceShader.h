@@ -439,10 +439,19 @@ static inline float4 atomic_shade_surface(thread const AtomicSurface& surface,
     s.isEmissive = false;
     s.lightingEnabled = true;
     s.hasSpecular = false;
+    // LTC area-light tables are not part of this ABI revision: hosts keep the pre-area-light
+    // signature, so null textures are passed and `shade_surface` skips analytic area lights on
+    // this path (they are never sampled). Host surface shaders therefore receive no direct
+    // rect-area-light term until a table-carrying overload is introduced; every other light type
+    // is unchanged.
+    texture2d<float> nullLTCMatrixLUT;
+    texture2d<float> nullLTCMagnitudeLUT;
     return shade_surface(s, in.worldPos, in.position,
                          specularTexture, shadowTexture, irradianceTexture, prefilteredTexture,
                          brdfLUT, pointShadowTexture, spotShadowTexture, refractiveSceneTexture,
-                         atmosphereTransmittanceLUT, rtShadowMask, textureSampler, shadowSampler,
+                         atmosphereTransmittanceLUT, rtShadowMask,
+                         nullLTCMatrixLUT, nullLTCMagnitudeLUT, /*ltcTablesBound=*/false,
+                         textureSampler, shadowSampler,
                          material, frame, lights, lightTileHeaders, lightTileIndices);
 }
 

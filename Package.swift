@@ -33,7 +33,13 @@ let package = Package(
                 .copy("Metal/AtomicShaderMaterial.h"),
                 .copy("Metal/AtomicSurfaceShader.h"),
                 .copy("Metal/AtomicForwardShading.h"),
-                .copy("Metal/AtomicAerialPerspective.h")
+                .copy("Metal/AtomicAerialPerspective.h"),
+                // Baked Heitz LTC (Linearly Transformed Cosines) fit tables for
+                // analytic area lights. 64x64 RGBA float32 each: the Minv
+                // inverse-transform matrix table and the magnitude/Fresnel table.
+                // Committed binary assets (offline BRDF fit; see LTCLightTables).
+                .copy("Metal/Resources/ltc_matrix.f32"),
+                .copy("Metal/Resources/ltc_magnitude.f32")
             ]
         ),
         .testTarget(
