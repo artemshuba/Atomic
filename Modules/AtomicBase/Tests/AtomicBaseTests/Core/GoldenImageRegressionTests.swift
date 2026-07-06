@@ -179,6 +179,82 @@ final class GoldenImageRegressionTests: XCTestCase {
         try assertMatchesGolden(image, named: "rt_shadow_soft")
     }
 
+    // MARK: - LTC rect area lights
+
+    /// The studio-softbox look: a wide rect area light hovering above-behind a sphere on a glossy
+    /// floor, camera low across the floor. The LTC signature this pins: soft wrap lighting around
+    /// the sphere's terminator (no hard point-light falloff) and the rect's *stretched* specular
+    /// streak along the glossy floor toward the camera — exactly what a point/spot light cannot
+    /// produce. Deterministic (analytic light, procedural geometry, no post).
+    private func makeAreaLightSoftboxScene() -> (Scene, Node) {
+        let scene = Scene(environment: SceneEnvironment(
+            background: .color(Vector3(0.015, 0.018, 0.024)),
+            ambientLight: .color(Vector3(0.03, 0.03, 0.035))
+        ))
+        let camera = scene.addCamera(position: Vector3(0, 0.75, 4.4), lookAt: Vector3(0, 0.45, 0), fov: 50)
+        // Wide softbox hanging overhead, slightly camera-side of the sphere, facing straight down:
+        // the subject gets soft top-front wrap and the glossy floor reflects the rect as a long
+        // streak toward the low camera.
+        scene.addLight(
+            type: .area,
+            color: Vector3(1.0, 0.97, 0.92),
+            intensity: 7,
+            range: 25,
+            areaWidth: 3,
+            areaHeight: 1,
+            position: Vector3(0, 2.5, 0.9),
+            rotation: Vector3(-.pi / 2, 0, 0)
+        )
+        scene.addMesh(
+            name: "Subject",
+            mesh: Primitives.sphere(radius: 0.55),
+            material: BasicMaterial(color: Vector3(0.72, 0.5, 0.42), roughness: 0.5),
+            position: Vector3(0, 0.55, 0)
+        )
+        scene.addMesh(
+            name: "Floor",
+            mesh: Primitives.cube(size: 1),
+            material: BasicMaterial(
+                color: Vector3(0.35, 0.36, 0.38),
+                specularStrength: 1.0,
+                roughness: 0.22,
+                metallic: 0.0
+            ),
+            position: Vector3(0, -0.05, 0),
+            scale: Vector3(14, 0.1, 14)
+        )
+        return (scene, camera)
+    }
+
+    func testGoldenAreaLightSoftbox() async throws {
+        let renderer = try makeRenderer()
+        let (scene, camera) = makeAreaLightSoftboxScene()
+        let rendered = await renderer.renderImage(
+            scene: scene, camera: camera, size: CGSize(width: 320, height: 240), supersampleFactor: 1)
+        let image = try XCTUnwrap(rendered)
+        try assertMatchesGolden(image, named: "area_light_softbox")
+    }
+
+    /// The same softbox with `.rayTraced` shadows: the sphere's shadow on the floor is soft with a
+    /// penumbra shaped by the rect (wide along the rect's width) — rect-sampled shadow rays pairing
+    /// with the LTC shading. Requires hardware ray tracing; skipped otherwise.
+    func testGoldenAreaLightSoftboxRayTracedShadow() async throws {
+        let renderer = try makeRenderer()
+        guard renderer.device.supportsRaytracing else {
+            throw XCTSkip("Device does not support hardware ray tracing")
+        }
+        let (scene, camera) = makeAreaLightSoftboxScene()
+        if let lightNode = scene.root.children.first(where: { $0.getComponent(LightComponent.self) != nil }),
+           let light = lightNode.getComponent(LightComponent.self) {
+            light.castsShadows = true
+            light.shadowTechnique = .rayTraced
+        }
+        let rendered = await renderer.renderImage(
+            scene: scene, camera: camera, size: CGSize(width: 320, height: 240), supersampleFactor: 1)
+        let image = try XCTUnwrap(rendered)
+        try assertMatchesGolden(image, named: "area_light_softbox_rt_shadow")
+    }
+
     // MARK: - Ambient-occlusion techniques (SSAO vs GTAO comparison pair)
 
     /// Corner-room fixture (floor, back wall, sphere at the corner) with world-radius AO — the
