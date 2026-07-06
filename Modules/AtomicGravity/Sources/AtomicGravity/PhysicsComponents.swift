@@ -271,6 +271,29 @@ public final class RigidBodyComponent: Component {
         }
     }
 
+    /// Drains the accumulated force/torque/impulse for this step and returns them, without integrating
+    /// velocity. Used by the TGS solver, which applies the continuous force/torque per substep and the
+    /// instantaneous impulses once. Gravity is added by the solver (scaled per body), so it is not
+    /// included here.
+    ///
+    /// Returned tuple: `linearAcceleration` = force / mass; `angularAcceleration` = torque · I⁻¹;
+    /// `linearImpulse` = impulse / mass (a one-shot velocity delta); `angularImpulse` = angular
+    /// impulse · I⁻¹ (a one-shot angular-velocity delta).
+    func drainAccumulators(inverseInertia: Vector3) -> (
+        linearAcceleration: Vector3, angularAcceleration: Vector3,
+        linearImpulse: Vector3, angularImpulse: Vector3
+    ) {
+        let linearAcceleration = accumulatedForce / mass
+        let angularAcceleration = componentMultiply(accumulatedTorque, inverseInertia)
+        let linearImpulse = accumulatedImpulse / mass
+        let angularImpulse = componentMultiply(accumulatedAngularImpulse, inverseInertia)
+        accumulatedForce = .zero
+        accumulatedTorque = .zero
+        accumulatedImpulse = .zero
+        accumulatedAngularImpulse = .zero
+        return (linearAcceleration, angularAcceleration, linearImpulse, angularImpulse)
+    }
+
     func integrateVelocity(gravity: Vector3, inverseInertia: Vector3, deltaTime: Float) {
         let acceleration = gravity * gravityScale + accumulatedForce / mass
         linearVelocity = linearVelocity + acceleration * deltaTime + accumulatedImpulse / mass

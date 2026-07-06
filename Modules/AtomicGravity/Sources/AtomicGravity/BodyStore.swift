@@ -60,6 +60,23 @@ struct BodyStore {
     var linearVelocity: [Vector3] = []
     var angularVelocity: [Vector3] = []
 
+    // TGS substep integration inputs (drained from the component once at sync-in, then applied per
+    // substep). `linearAcceleration`/`angularAcceleration` are the continuous force/torque terms;
+    // gravity is added separately at solve time (scaled per body). Damping is a per-step rate.
+    var gravityScale: [Float] = []
+    var linearAcceleration: [Vector3] = []
+    var angularAcceleration: [Vector3] = []
+    var linearDamping: [Float] = []
+    var angularDamping: [Float] = []
+
+    // TGS position deltas accumulated across substeps (Box2D v3 `deltaPosition`/`deltaRotation`).
+    // Reset at the start of the solve; the contact anchors track separation against these so no
+    // re-detection is needed mid-step. Composed back onto pose at sync-out.
+    var basePosition: [Vector3] = []
+    var baseOrientation: [Quaternion] = []
+    var deltaPosition: [Vector3] = []
+    var deltaRotation: [Quaternion] = []
+
     // Mass / inertia.
     var mass: [Float] = []
     var inverseMass: [Float] = []
@@ -118,6 +135,15 @@ struct BodyStore {
         orientation.append(.identity)
         linearVelocity.append(.zero)
         angularVelocity.append(.zero)
+        gravityScale.append(1)
+        linearAcceleration.append(.zero)
+        angularAcceleration.append(.zero)
+        linearDamping.append(0)
+        angularDamping.append(0)
+        basePosition.append(.zero)
+        baseOrientation.append(.identity)
+        deltaPosition.append(.zero)
+        deltaRotation.append(.identity)
         mass.append(1)
         inverseMass.append(0)
         localInverseInertiaDiagonal.append(.zero)

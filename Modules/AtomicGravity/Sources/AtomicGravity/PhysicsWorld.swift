@@ -6,13 +6,33 @@ import AtomicBase
 public struct PhysicsWorldSettings: Sendable, Equatable {
     /// Contact normal speed below which a resting contact is clamped instead of bouncing forever.
     public var restingVelocityThreshold: Float
-    /// Number of accumulated-impulse velocity passes (and positional-correction passes) per step.
-    /// Impulses persist across these passes, so more passes converge coupled stacks better — which is
-    /// what removes the slow resting creep — at higher cost.
-    public var solverIterations: Int
-    /// Allowed overlap before positional correction starts.
+    /// Number of TGS substeps the fixed step `h` is split into (Box2D v3 "Soft Step" style). The one
+    /// detection per step is reused across every substep — separation is re-evaluated analytically per
+    /// substep from tracked contact anchors, not re-detected. More substeps converge coupled stacks and
+    /// high mass ratios better at higher integration cost. Default 4 matches Box2D v3.
+    public var substepCount: Int
+    /// Deprecated alias for the old "N velocity iterations + N positional passes" solver. The TGS
+    /// substepping solver has no separate iteration count; this maps to nothing and is retained only so
+    /// existing call sites keep compiling. Use ``substepCount`` instead.
+    @available(*, deprecated, message: "The TGS substepping solver has no iteration count; use substepCount.")
+    public var solverIterations: Int {
+        get { substepCount }
+        set { substepCount = max(1, newValue) }
+    }
+    /// Contact constraint natural frequency in Hertz for the soft-constraint bias (Box2D v3 default
+    /// 30 Hz). Internally clamped to at most `1/4` of the substep rate (Nyquist) so it can never
+    /// oscillate. Static contacts use twice this hertz (stiffer) to keep bodies off the ground.
+    public var contactHertz: Float
+    /// Contact constraint damping ratio for the soft-constraint bias (Box2D v3 default 10; ζ = 1 is
+    /// critical damping). Higher values dissipate the soft-pushout oscillation faster.
+    public var contactDampingRatio: Float
+    /// Allowed overlap the soft bias tolerates before it starts pushing bodies apart. Feeds the
+    /// separation fed to the bias (a small negative "slop" so resting contacts do not jitter).
     public var penetrationSlop: Float
-    /// Maximum positional correction applied by one contact in one solver pass.
+    /// Maximum magnitude of the soft-constraint bias velocity (the pushout speed cap). Replaces the old
+    /// per-pass positional-correction cap; the positional-correction loop itself is gone (soft bias +
+    /// relax pass replace it). Kept under the old name so existing call sites compile; think of it as
+    /// `maxBiasVelocity` (Box2D v3's contact push speed, default 3 m/s).
     public var maximumPositionCorrection: Float
     /// Maximum linear speed used as a guardrail for the experimental solver.
     public var maximumLinearSpeed: Float
@@ -41,9 +61,11 @@ public struct PhysicsWorldSettings: Sendable, Equatable {
 
     public init(
         restingVelocityThreshold: Float = 0.5,
-        solverIterations: Int = 8,
-        penetrationSlop: Float = 0,
-        maximumPositionCorrection: Float = 0.25,
+        substepCount: Int = 4,
+        contactHertz: Float = 30,
+        contactDampingRatio: Float = 10,
+        penetrationSlop: Float = 0.001,
+        maximumPositionCorrection: Float = 3,
         maximumLinearSpeed: Float = 80,
         maximumAngularSpeed: Float = 8,
         sleepLinearVelocityThreshold: Float = 0.08,
@@ -56,7 +78,9 @@ public struct PhysicsWorldSettings: Sendable, Equatable {
         broadphaseCellSize: Float = 0
     ) {
         self.restingVelocityThreshold = max(0, restingVelocityThreshold)
-        self.solverIterations = max(1, solverIterations)
+        self.substepCount = max(1, substepCount)
+        self.contactHertz = max(0, contactHertz)
+        self.contactDampingRatio = max(0, contactDampingRatio)
         self.penetrationSlop = max(0, penetrationSlop)
         self.maximumPositionCorrection = max(0, maximumPositionCorrection)
         self.maximumLinearSpeed = max(0, maximumLinearSpeed)
@@ -153,6 +177,12 @@ public final class PhysicsWorld {
     private var cellRange: [Int64: Range<Int>] = [:]
     private var candidateList: [SlotPair] = []
 
+    /// This step's soft-constraint parameters, derived from `contactHertz`/`contactDampingRatio` and
+    /// the substep `h` in ``step(scene:context:)`` before constraints are built. `staticSoftness` is
+    /// stiffer (2× hertz) so bodies do not sink into the ground.
+    private var contactSoftness = Softness.rigid
+    private var staticSoftness = Softness.rigid
+
     public init(
         gravity: Vector3 = Vector3(0, -9.81, 0),
         settings: PhysicsWorldSettings = PhysicsWorldSettings()
@@ -187,15 +217,29 @@ public final class PhysicsWorld {
         // are built this step, so the whole group integrates and re-solves together (§8).
         wakePreviousIslands(of: externallyWoken)
 
+        // Derive this step's soft-constraint parameters from the substep timestep. Hertz is clamped to
+        // at most 1/4 of the substep rate (Nyquist) so the soft bias can never oscillate; static
+        // contacts use twice the hertz (stiffer) like Box2D v3.
+        let substepCount = max(1, settings.substepCount)
+        let h = context.deltaTime / Float(substepCount)
+        let contactHertz = h > 0
+            ? min(settings.contactHertz, 0.25 / h)
+            : settings.contactHertz
+        contactSoftness = makeSoft(hertz: contactHertz, dampingRatio: settings.contactDampingRatio, h: h)
+        staticSoftness = makeSoft(hertz: 2 * contactHertz, dampingRatio: settings.contactDampingRatio, h: h)
+
         var contactedSlots = Set<Int>()
         var stableRestingSlots = Set<Int>()
         // Union-find over dynamic slots, unioned by dynamic-dynamic contacts confirmed this step, so
         // sleeping/waking is group-correct (§6–9). Seeded to every dynamic slot as its own singleton.
         var islands = IslandForest(dynamicSlots: dynamicSlots)
 
-        // Detect every contact once, then drive an accumulated-impulse velocity solve. Carrying the
-        // impulses across iterations (warm-starting within the step) is what lets a coupled stack
-        // converge each frame, which removes the residual velocity that otherwise leaks out as creep.
+        // Detect every contact once, then drive a TGS soft-constraint substepping solve (Box2D v3
+        // "Soft Step"). One detection is reused across every substep — each contact point tracks its
+        // anchor offsets on both bodies at detection, so its current separation is re-evaluated
+        // analytically per substep (base separation + relative anchor motion along the normal) with no
+        // re-detection. This converges coupled stacks and high mass ratios far better than the old
+        // "N velocity iterations + N positional passes" loop, which is deleted.
         var constraints = buildConstraints(
             dynamicSlots: dynamicSlots,
             staticSlots: staticSlots,
@@ -210,30 +254,9 @@ public final class PhysicsWorld {
         // island last step, cheaply (no narrowphase), so a parked pile keeps its island for wake (§8).
         preserveSleepingIslands(dynamicSlots: dynamicSlots, islands: &islands)
 
-        // Seed each contact with last step's accumulated impulse and apply it up front, so a resting
-        // contact starts already supporting the load and the iterations only refine it.
-        for index in constraints.indices {
-            seedWarmStart(&constraints[index])
-            warmStart(constraints[index])
-        }
-
-        for _ in 0..<settings.solverIterations {
-            for index in constraints.indices {
-                solveVelocityConstraint(&constraints[index])
-            }
-            clampVelocities(dynamicSlots)
-        }
+        solveTGS(&constraints, dynamicSlots: dynamicSlots, deltaTime: context.deltaTime)
 
         storeWarmStart(constraints)
-
-        // Positional correction reuses the contacts found above (pairing + normal fixed for the step)
-        // and only recomputes the current penetration from the corrected store positions — no
-        // re-detection — so deep overlaps still resolve over several capped passes, cheaply.
-        for _ in 0..<settings.solverIterations {
-            for constraint in constraints {
-                correctPosition(constraint)
-            }
-        }
 
         updateSleepState(
             dynamicSlots,
@@ -373,30 +396,32 @@ public final class PhysicsWorld {
             let localDiagonal = localInverseInertia(mass: body.mass, shape: collider.shape)
             store.localInverseInertiaDiagonal[slot] = localDiagonal
 
-            // Integrate on the component (drains accumulators), then carry the resulting velocity and
-            // integrated pose into the store. Order matches the prior `integrate(_:deltaTime:)`.
-            body.integrateVelocity(gravity: gravity, inverseInertia: localDiagonal, deltaTime: deltaTime)
-            let dampingFactor = max(0, 1 - body.linearDamping * deltaTime)
-            let angularDampingFactor = max(0, 1 - body.angularDamping * deltaTime)
-            body.linearVelocity = body.linearVelocity * dampingFactor
-            body.angularVelocity = body.angularVelocity * angularDampingFactor
-            body.linearVelocity = clamped(body.linearVelocity, maximumLength: settings.maximumLinearSpeed)
-            body.angularVelocity = clamped(body.angularVelocity, maximumLength: settings.maximumAngularSpeed)
+            // Drain external force/impulse into the store but do NOT integrate here: the TGS substep
+            // loop integrates velocity and position, splitting gravity across substeps (§3a). The
+            // instantaneous impulse is a one-shot velocity delta applied up front (it is not per-substep
+            // continuous like force); the continuous force/torque and gravity are applied each substep.
+            let drained = body.drainAccumulators(inverseInertia: localDiagonal)
+            store.gravityScale[slot] = body.gravityScale
+            store.linearAcceleration[slot] = drained.linearAcceleration
+            store.angularAcceleration[slot] = drained.angularAcceleration
+            store.linearDamping[slot] = body.linearDamping
+            store.angularDamping[slot] = body.angularDamping
 
-            store.linearVelocity[slot] = body.linearVelocity
-            store.angularVelocity[slot] = body.angularVelocity
-            store.worldPosition[slot] = node.position + body.linearVelocity * deltaTime
-            store.orientation[slot] = integrateOrientation(
-                orientation: node.orientation,
-                angularVelocity: body.angularVelocity,
-                deltaTime: deltaTime
-            )
+            store.linearVelocity[slot] = body.linearVelocity + drained.linearImpulse
+            store.angularVelocity[slot] = body.angularVelocity + drained.angularImpulse
+            store.worldPosition[slot] = node.position
+            store.orientation[slot] = node.orientation
         } else {
             if body.isManualTransformActive {
                 body.updateManualTransform()
             }
             store.inverseMass[slot] = 0
             store.localInverseInertiaDiagonal[slot] = .zero
+            store.gravityScale[slot] = 0
+            store.linearAcceleration[slot] = .zero
+            store.angularAcceleration[slot] = .zero
+            store.linearDamping[slot] = 0
+            store.angularDamping[slot] = 0
             store.linearVelocity[slot] = body.linearVelocity
             store.angularVelocity[slot] = body.angularVelocity
             store.worldPosition[slot] = node.position
@@ -508,8 +533,10 @@ public final class PhysicsWorld {
             ))
 
             // Publish to the scene's contact channel so decoupled consumers (e.g. destructibility)
-            // can react without depending on the physics module.
-            let impulse = constraint.points.reduce(Float(0)) { $0 + $1.normalImpulse }
+            // can react without depending on the physics module. The impact strength is the total normal
+            // impulse the contact delivered across all substeps (Box2D v3 `totalNormalImpulse`), not the
+            // final resting impulse — a hard hit stopped over the step reads its full magnitude.
+            let impulse = constraint.points.reduce(Float(0)) { $0 + $1.totalNormalImpulse }
             scene.publishContact(ContactEvent(
                 nodeA: nodeA,
                 nodeB: nodeB,
@@ -922,9 +949,9 @@ public final class PhysicsWorld {
         let material = combinedMaterial(store.material[slot], store.material[staticSlot])
         let points = makePointStates(
             a: slot, b: nil, normal: normal, points: contact.points,
+            penetration: contact.penetration,
             aInverseMass: inverseMassA, bInverseMass: 0,
-            aInverseInertia: inverseInertiaA, bInverseInertia: zeroInertia,
-            restitution: material.restitution
+            aInverseInertia: inverseInertiaA, bInverseInertia: zeroInertia
         )
         return ContactConstraint(
             a: slot, b: nil,
@@ -932,59 +959,116 @@ public final class PhysicsWorld {
             normal: normal, friction: material.friction,
             aInverseMass: inverseMassA, bInverseMass: 0,
             aInverseInertia: inverseInertiaA, bInverseInertia: zeroInertia,
+            restitution: material.restitution, softness: staticSoftness,
             points: points, separation: .plane(offset: offset),
             eventOtherSlot: staticSlot,
             eventPoint: contact.point, eventPenetration: contact.penetration
         )
     }
 
-    /// Precomputes the per-point solver data (radii, effective masses, friction tangent, restitution
-    /// bias) for a manifold. `normal` points toward body A (the push-A-out direction); for static
-    /// contacts `b` is nil and the second body is treated as immovable.
+    /// Precomputes the per-point TGS solver data for a manifold: fixed anchors, effective normal mass,
+    /// a stable two-axis friction basis, the base separation for anchor-tracked bias, and the pre-step
+    /// approach speed for restitution. `normal` points toward body A (the push-A-out direction); for
+    /// static contacts `b` is nil and the second body is treated as immovable. `penetration` is the
+    /// contact's overlap depth (shared by every manifold point on the contact plane), so the base
+    /// separation is `-penetration` with the anchor projection removed.
     private func makePointStates(
         a: Int,
         b: Int?,
         normal: Vector3,
         points: [Vector3],
+        penetration: Float,
         aInverseMass: Float,
         bInverseMass: Float,
         aInverseInertia: simd_float3x3,
-        bInverseInertia: simd_float3x3,
-        restitution: Float
+        bInverseInertia: simd_float3x3
     ) -> [ContactPointState] {
         let centerA = colliderWorldCenter(a)
         let centerB = b.map { colliderWorldCenter($0) }
+        // Stable orthonormal tangent basis derived from the normal (smallest-component axis trick), not
+        // from the contact's relative velocity — so it has a consistent cross-frame direction that both
+        // warm-started friction impulses can carry along.
+        let (tangent1, tangent2) = tangentBasis(for: normal)
         var states: [ContactPointState] = []
         states.reserveCapacity(points.count)
 
         for point in points {
             let radiusA = point - centerA
             let radiusB = centerB.map { point - $0 } ?? .zero
-            let normalMass = aInverseMass + bInverseMass
-                + angularContactMass(aInverseInertia, radius: radiusA, direction: normal)
-                + angularContactMass(bInverseInertia, radius: radiusB, direction: normal)
+            let normalMass = invertedEffectiveMass(
+                aInverseMass, bInverseMass, aInverseInertia, bInverseInertia,
+                radiusA: radiusA, radiusB: radiusB, direction: normal
+            )
 
             let velocityA = contactVelocity(a, radius: radiusA)
             let velocityB = b.map { contactVelocity($0, radius: radiusB) } ?? .zero
             let relative = velocityA - velocityB
             let approachSpeed = Vector3.dot(relative, normal)
-            let effectiveRestitution = -approachSpeed > settings.restingVelocityThreshold ? restitution : 0
 
-            let tangentVelocity = relative - normal * approachSpeed
-            let tangentSpeed = tangentVelocity.length()
-            let tangent = tangentSpeed > 1e-6 ? tangentVelocity / tangentSpeed : .zero
-            let tangentMass = tangent == .zero ? 0 : aInverseMass + bInverseMass
-                + angularContactMass(aInverseInertia, radius: radiusA, direction: tangent)
-                + angularContactMass(bInverseInertia, radius: radiusB, direction: tangent)
+            let tangentMass1 = invertedEffectiveMass(
+                aInverseMass, bInverseMass, aInverseInertia, bInverseInertia,
+                radiusA: radiusA, radiusB: radiusB, direction: tangent1
+            )
+            let tangentMass2 = invertedEffectiveMass(
+                aInverseMass, bInverseMass, aInverseInertia, bInverseInertia,
+                radiusA: radiusA, radiusB: radiusB, direction: tangent2
+            )
+
+            // baseSeparation removes the anchor projection so the substep loop can add back the current
+            // (rotated) anchor offset to recover the live separation without re-detection.
+            let baseSeparation = -penetration - Vector3.dot(radiusB - radiusA, normal)
 
             states.append(ContactPointState(
                 point: point, radiusA: radiusA, radiusB: radiusB,
-                normalMass: normalMass, tangent: tangent, tangentMass: tangentMass,
-                restitutionBias: effectiveRestitution * approachSpeed
+                baseSeparation: baseSeparation, normalMass: normalMass,
+                tangent1: tangent1, tangent2: tangent2,
+                tangentMass1: tangentMass1, tangentMass2: tangentMass2,
+                relativeVelocity: approachSpeed
             ))
         }
 
         return states
+    }
+
+    /// Effective constraint mass along `direction`, already inverted for the impulse solve:
+    /// `1 / (mA + mB + angular terms)` (Box2D v3 `cp->normalMass`). `0` when the K value is degenerate
+    /// (two immovable bodies), so the point contributes no impulse.
+    private func invertedEffectiveMass(
+        _ aInverseMass: Float, _ bInverseMass: Float,
+        _ aInverseInertia: simd_float3x3, _ bInverseInertia: simd_float3x3,
+        radiusA: Vector3, radiusB: Vector3, direction: Vector3
+    ) -> Float {
+        let k = aInverseMass + bInverseMass
+            + angularContactMass(aInverseInertia, radius: radiusA, direction: direction)
+            + angularContactMass(bInverseInertia, radius: radiusB, direction: direction)
+        return k > 0 ? 1 / k : 0
+    }
+
+    /// A stable orthonormal tangent basis `(t1, t2)` spanning the plane perpendicular to `normal`.
+    /// Uses the smallest-normal-component axis to seed the first tangent (no velocity dependence), so
+    /// the basis is reproducible frame to frame and both friction impulses warm-start cleanly.
+    private func tangentBasis(for normal: Vector3) -> (Vector3, Vector3) {
+        let n = normal.normalized()
+        let seed: Vector3 = abs(n.x) <= abs(n.y) && abs(n.x) <= abs(n.z)
+            ? Vector3(1, 0, 0)
+            : (abs(n.y) <= abs(n.z) ? Vector3(0, 1, 0) : Vector3(0, 0, 1))
+        var t1 = Vector3.cross(n, seed)
+        let length = t1.length()
+        t1 = length > 1e-6 ? t1 / length : Vector3(1, 0, 0)
+        let t2 = Vector3.cross(n, t1)
+        return (t1, t2)
+    }
+
+    /// Box2D v3 `b2MakeSoft(hertz, zeta, h)`: soft-constraint bias rate, mass scale, and impulse scale.
+    /// `omega = 2π·hertz`; `biasRate = omega / (2ζ + h·omega)`; with `a2 = h·omega·(2ζ + h·omega)` and
+    /// `a3 = 1/(1+a2)`, `massScale = a2·a3` and `impulseScale = a3` (so massScale + impulseScale == 1).
+    private func makeSoft(hertz: Float, dampingRatio zeta: Float, h: Float) -> Softness {
+        guard hertz > 0, h > 0 else { return Softness.rigid }
+        let omega = 2 * Float.pi * hertz
+        let a1 = 2 * zeta + h * omega
+        let a2 = h * omega * a1
+        let a3 = 1 / (1 + a2)
+        return Softness(biasRate: omega / a1, massScale: a2 * a3, impulseScale: a3)
     }
 
     /// Unified dynamic-vs-static-collider contact for box, convex-hull, and sphere statics. The static
@@ -1019,9 +1103,9 @@ public final class PhysicsWorld {
         let material = combinedMaterial(store.material[slot], store.material[staticSlot])
         let points = makePointStates(
             a: slot, b: nil, normal: normal, points: contact.points,
+            penetration: contact.penetration,
             aInverseMass: inverseMassA, bInverseMass: 0,
-            aInverseInertia: inverseInertiaA, bInverseInertia: zeroInertia,
-            restitution: material.restitution
+            aInverseInertia: inverseInertiaA, bInverseInertia: zeroInertia
         )
         return ContactConstraint(
             a: slot, b: nil,
@@ -1029,6 +1113,7 @@ public final class PhysicsWorld {
             normal: normal, friction: material.friction,
             aInverseMass: inverseMassA, bInverseMass: 0,
             aInverseInertia: inverseInertiaA, bInverseInertia: zeroInertia,
+            restitution: material.restitution, softness: staticSoftness,
             points: points, separation: .pair(other: staticSlot),
             eventOtherSlot: staticSlot,
             eventPoint: average(contact.points), eventPenetration: contact.penetration
@@ -1099,9 +1184,9 @@ public final class PhysicsWorld {
         let inverseInertiaB = store.worldInverseInertia[b]
         let points = makePointStates(
             a: a, b: b, normal: normal, points: contact.points,
+            penetration: contact.penetration,
             aInverseMass: inverseMassA, bInverseMass: inverseMassB,
-            aInverseInertia: inverseInertiaA, bInverseInertia: inverseInertiaB,
-            restitution: material.restitution
+            aInverseInertia: inverseInertiaA, bInverseInertia: inverseInertiaB
         )
         return ContactConstraint(
             a: a, b: b,
@@ -1109,6 +1194,7 @@ public final class PhysicsWorld {
             normal: normal, friction: material.friction,
             aInverseMass: inverseMassA, bInverseMass: inverseMassB,
             aInverseInertia: inverseInertiaA, bInverseInertia: inverseInertiaB,
+            restitution: material.restitution, softness: contactSoftness,
             points: points, separation: .pair(other: b),
             eventOtherSlot: b,
             eventPoint: average(contact.points), eventPenetration: contact.penetration
@@ -1159,31 +1245,195 @@ public final class PhysicsWorld {
         store.worldPosition[slot] + rotatedLocalOffset(store.colliderCenterOffset[slot], slot: slot)
     }
 
-    /// One accumulated sequential-impulse pass over a manifold: clamp the per-point normal impulse to
-    /// stay non-negative, then bound friction by the Coulomb cone of the accumulated normal impulse.
-    private func solveVelocityConstraint(_ constraint: inout ContactConstraint) {
+    // MARK: - TGS soft-constraint substepping solve
+
+    /// Box2D v3 "Soft Step" substepping solve, reusing this step's single detection across every
+    /// substep. Per substep: integrate velocity (gravity/force/damping split by `h`), warm-start with
+    /// the accumulated impulses, solve the normal constraint with the soft bias against the analytically
+    /// re-evaluated separation, integrate position deltas, then a relax pass (bias off) to remove the
+    /// soft-pushout energy. A single restitution pass at the end bounces points whose pre-step approach
+    /// speed exceeded the resting threshold. Two-axis friction is warm-started and solved in the relax
+    /// pass (Box2D solves friction bias-free so it never fights the soft pushout).
+    /// Box2D v3 runs 1 bias iteration + 1 relax iteration per substep. We run a couple extra Gauss-
+    /// Seidel sweeps per substep so the manifold's normal impulses redistribute against friction torque
+    /// within the substep (single-sweep left a shoved resting box mildly under-converged near zero
+    /// tangential speed). Cheap relative to the narrowphase and keeps stacks/friction stable.
+    private var biasIterations: Int { 4 }
+    private var relaxIterations: Int { 2 }
+
+    private func solveTGS(_ constraints: inout [ContactConstraint], dynamicSlots: [Int], deltaTime: Float) {
+        let substepCount = max(1, settings.substepCount)
+        let h = deltaTime / Float(substepCount)
+        let invH = h > 0 ? 1 / h : 0
+
+        // Seed warm-start impulses from last step and reset the per-body substep position deltas.
+        for index in constraints.indices { seedWarmStart(&constraints[index]) }
+        for slot in dynamicSlots {
+            store.deltaPosition[slot] = .zero
+            store.deltaRotation[slot] = .identity
+        }
+
+        for _ in 0..<substepCount {
+            integrateVelocitiesSubstep(dynamicSlots, h: h)
+            for index in constraints.indices { warmStartSubstep(&constraints[index]) }
+            for _ in 0..<biasIterations {
+                for index in constraints.indices {
+                    solveContactSubstep(&constraints[index], useBias: true, invH: invH)
+                }
+            }
+            integratePositionsSubstep(dynamicSlots, h: h)
+            for _ in 0..<relaxIterations {
+                for index in constraints.indices {
+                    solveContactSubstep(&constraints[index], useBias: false, invH: invH)
+                }
+            }
+        }
+
+        for index in constraints.indices { applyRestitution(&constraints[index]) }
+
+        // Fold the accumulated substep deltas back onto the store pose (single write, no per-substep
+        // node touch), then clamp final velocities to the guardrail.
+        for slot in dynamicSlots where isSolvable(slot) {
+            store.worldPosition[slot] = store.worldPosition[slot] + store.deltaPosition[slot]
+            store.orientation[slot] = normalizedComposition(store.deltaRotation[slot], store.orientation[slot])
+            clampVelocities(slot)
+        }
+    }
+
+    /// Substep velocity integration (§3a): apply gravity/force over `h` and Pade-approximated damping,
+    /// matching Box2D v3's `b2IntegrateVelocitiesTask`.
+    private func integrateVelocitiesSubstep(_ slots: [Int], h: Float) {
+        for slot in slots where isSolvable(slot) {
+            let linearDamping: Float = 1 / (1 + h * store.linearDamping[slot])
+            let angularDamping: Float = 1 / (1 + h * store.angularDamping[slot])
+            let linearDelta = store.linearAcceleration[slot] * h + gravity * (store.gravityScale[slot] * h)
+            let angularDelta = store.angularAcceleration[slot] * h
+            store.linearVelocity[slot] = (store.linearVelocity[slot] + linearDelta) * linearDamping
+            store.angularVelocity[slot] = (store.angularVelocity[slot] + angularDelta) * angularDamping
+        }
+    }
+
+    /// Substep position integration (§3d): clamp velocity to the guardrail (Box2D v3 clamps here, as a
+    /// final constraint), then advance the accumulated position/rotation deltas by that velocity. Poses
+    /// are not touched here — the anchors track separation against these deltas.
+    private func integratePositionsSubstep(_ slots: [Int], h: Float) {
+        for slot in slots where isSolvable(slot) {
+            clampVelocities(slot)
+            store.deltaPosition[slot] = store.deltaPosition[slot] + store.linearVelocity[slot] * h
+            store.deltaRotation[slot] = integrateOrientation(
+                orientation: store.deltaRotation[slot],
+                angularVelocity: store.angularVelocity[slot],
+                deltaTime: h
+            )
+        }
+    }
+
+    /// One TGS contact solve pass. With `useBias`, the normal constraint uses the soft bias against the
+    /// analytically re-evaluated separation and friction is skipped; without bias (the relax pass) the
+    /// normal constraint is rigid and the two-axis friction cone is solved. Friction solving only in the
+    /// bias-free pass keeps it from fighting the soft pushout (Box2D v3 structure).
+    private func solveContactSubstep(_ constraint: inout ContactConstraint, useBias: Bool, invH: Float) {
+        let normal = constraint.normal
+        let softness = constraint.softness
+        let deltaP = relativeDeltaPosition(constraint)
+
         for index in constraint.points.indices where constraint.points[index].normalMass > 1e-9 {
             let point = constraint.points[index]
-            let normalSpeed = Vector3.dot(relativeVelocity(constraint, point), constraint.normal)
-            var delta = -(normalSpeed + point.restitutionBias) / point.normalMass
+
+            // Current separation from the fixed anchors (rotated by each body's substep deltaRotation).
+            // The raw geometric separation is used directly (Box2D v3): a resting contact sits at
+            // separation ≈ 0 and the soft constraint finds equilibrium at a tiny penetration where the
+            // bias balances gravity — that natural sag is the effective slop, so no offset is added here.
+            let rotatedA = rotate(store.deltaRotation[constraint.a], point.radiusA)
+            let rotatedB = constraint.b.map { rotate(store.deltaRotation[$0], point.radiusB) } ?? point.radiusB
+            let separation = point.baseSeparation
+                + Vector3.dot(deltaP + rotatedB - rotatedA, normal)
+
+            var bias: Float = 0
+            var massScale: Float = 1
+            var impulseScale: Float = 0
+            let normalSpeed = Vector3.dot(relativeVelocity(constraint, point), normal)
+            if separation > 0 {
+                // Speculative: bodies are still apart this substep — bias removes the closing gap only.
+                bias = separation * invH
+            } else if useBias {
+                // Only push out the penetration that exceeds the slop (`penetrationSlop` is the allowed
+                // resting overlap), clamped to the max bias/pushout speed. This keeps a resting stack
+                // from jittering on the last fraction of a millimetre of overlap.
+                let correctable = min(0, separation + settings.penetrationSlop)
+                bias = max(softness.massScale * softness.biasRate * correctable, -settings.maximumPositionCorrection)
+                massScale = softness.massScale
+                impulseScale = softness.impulseScale
+            }
+
+            // `normal` points toward A (push-A-out); a closing contact has normalSpeed < 0, so the
+            // impulse magnitude is `-(massScale·vn + bias)·mass` minus the decayed accumulated impulse.
+            var delta = -point.normalMass * (massScale * normalSpeed + bias) - impulseScale * point.normalImpulse
             let updated = max(0, point.normalImpulse + delta)
             delta = updated - point.normalImpulse
             constraint.points[index].normalImpulse = updated
-            applyConstraintImpulse(constraint, point, constraint.normal * delta)
+            // Accumulate every applied increment across substeps (Box2D v3 `totalNormalImpulse`): this is
+            // the true impulse the contact delivered over the whole step (the impact magnitude published
+            // to contact consumers and used as the restitution budget), not just the final resting value.
+            constraint.points[index].totalNormalImpulse += delta
+            applyConstraintImpulse(constraint, point, normal * delta)
         }
 
-        guard constraint.friction > 0 else { return }
+        guard !useBias, constraint.friction > 0 else { return }
 
-        for index in constraint.points.indices where constraint.points[index].tangentMass > 1e-9 {
+        // Two-axis Coulomb friction (relax pass only), each axis clamped to the accumulated normal cone.
+        for index in constraint.points.indices {
             let point = constraint.points[index]
-            let tangentSpeed = Vector3.dot(relativeVelocity(constraint, point), point.tangent)
-            var delta = -tangentSpeed / point.tangentMass
-            let limit = constraint.friction * constraint.points[index].normalImpulse
-            let updated = clamp(point.tangentImpulse + delta, -limit, limit)
-            delta = updated - point.tangentImpulse
-            constraint.points[index].tangentImpulse = updated
-            applyConstraintImpulse(constraint, point, point.tangent * delta)
+            let limit = constraint.friction * point.normalImpulse
+            guard limit > 0 else { continue }
+
+            if point.tangentMass1 > 1e-9 {
+                let speed = Vector3.dot(relativeVelocity(constraint, point), point.tangent1)
+                var delta = -speed * point.tangentMass1
+                let updated = clamp(point.tangentImpulse1 + delta, -limit, limit)
+                delta = updated - point.tangentImpulse1
+                constraint.points[index].tangentImpulse1 = updated
+                applyConstraintImpulse(constraint, point, point.tangent1 * delta)
+            }
+            if point.tangentMass2 > 1e-9 {
+                let speed = Vector3.dot(relativeVelocity(constraint, point), point.tangent2)
+                var delta = -speed * point.tangentMass2
+                let updated = clamp(point.tangentImpulse2 + delta, -limit, limit)
+                delta = updated - point.tangentImpulse2
+                constraint.points[index].tangentImpulse2 = updated
+                applyConstraintImpulse(constraint, point, point.tangent2 * delta)
+            }
         }
+    }
+
+    /// Final restitution pass (§4): for each point whose pre-step approach speed exceeded the resting
+    /// threshold and that actually carried a normal impulse, add the impulse that reflects the incoming
+    /// normal velocity by the restitution coefficient. Budgeted by the accumulated normal impulse.
+    private func applyRestitution(_ constraint: inout ContactConstraint) {
+        guard constraint.restitution > 0 else { return }
+        let normal = constraint.normal
+        let threshold = settings.restingVelocityThreshold
+        for index in constraint.points.indices {
+            let point = constraint.points[index]
+            // `relativeVelocity` is the approach speed (negative when closing); a resting/separating
+            // point or one that never carried an impulse does not bounce.
+            guard -point.relativeVelocity > threshold, point.totalNormalImpulse > 0, point.normalMass > 1e-9 else { continue }
+            let normalSpeed = Vector3.dot(relativeVelocity(constraint, point), normal)
+            var delta = -point.normalMass * (normalSpeed + constraint.restitution * point.relativeVelocity)
+            let updated = max(0, point.normalImpulse + delta)
+            delta = updated - point.normalImpulse
+            constraint.points[index].normalImpulse = updated
+            applyConstraintImpulse(constraint, point, normal * delta)
+        }
+    }
+
+    /// Relative accumulated substep position delta `deltaP_A − deltaP_B` used to re-evaluate separation.
+    /// Note the separation formula is `baseSeparation + dot(dp + rotatedB − rotatedA, normal)`, where
+    /// `dp = deltaP_B − deltaP_A`; we return that B−A delta.
+    private func relativeDeltaPosition(_ constraint: ContactConstraint) -> Vector3 {
+        let deltaA = store.deltaPosition[constraint.a]
+        let deltaB = constraint.b.map { store.deltaPosition[$0] } ?? .zero
+        return deltaB - deltaA
     }
 
     /// Contact-point velocity of A relative to B (B is at rest for static contacts).
@@ -1209,10 +1459,10 @@ public final class PhysicsWorld {
             - vector3(constraint.bInverseInertia * simd3(Vector3.cross(point.radiusB, impulse)))
     }
 
-    /// Seeds each contact point's accumulated normal impulse from the nearest point cached last step
-    /// (matched by proximity). Only the normal impulse is warm-started: the friction tangent here is
-    /// derived from the contact's instantaneous velocity, so it has no stable cross-frame direction to
-    /// carry an impulse along. Unmatched points start cold at zero.
+    /// Seeds each contact point's accumulated normal and both tangent impulses from the nearest point
+    /// cached last step (matched by proximity). Both friction impulses are warm-started now that the
+    /// tangent basis is stable (normal-derived, not velocity-derived).
+    /// Unmatched points start cold at zero.
     private func seedWarmStart(_ constraint: inout ContactConstraint) {
         guard let stored = warmStartCache[constraint.key], !stored.isEmpty else { return }
         let matchDistanceSquared: Float = 0.0025 // (0.05 m)^2
@@ -1230,90 +1480,40 @@ public final class PhysicsWorld {
             }
             if let match {
                 constraint.points[index].normalImpulse = match.normalImpulse
+                constraint.points[index].tangentImpulse1 = match.tangentImpulse1
+                constraint.points[index].tangentImpulse2 = match.tangentImpulse2
             }
         }
     }
 
-    /// Applies a constraint's seeded normal impulses to the bodies before the iteration loop.
-    private func warmStart(_ constraint: ContactConstraint) {
-        for point in constraint.points where point.normalImpulse != 0 {
-            applyConstraintImpulse(constraint, point, constraint.normal * point.normalImpulse)
+    /// Re-applies a constraint's accumulated impulses (normal + both tangents) at the start of each
+    /// substep — the TGS warm-start that carries the load already supported into the substep.
+    private func warmStartSubstep(_ constraint: inout ContactConstraint) {
+        for index in constraint.points.indices {
+            let point = constraint.points[index]
+            let impulse = constraint.normal * point.normalImpulse
+                + point.tangent1 * point.tangentImpulse1
+                + point.tangent2 * point.tangentImpulse2
+            guard impulse != .zero else { continue }
+            constraint.points[index].totalNormalImpulse += point.normalImpulse
+            applyConstraintImpulse(constraint, point, impulse)
         }
     }
 
-    /// Caches this step's solved normal impulses for next step's warm start, dropping contacts that ended.
+    /// Caches this step's solved normal and both tangent impulses for next step's warm start, dropping
+    /// contacts that ended.
     private func storeWarmStart(_ constraints: [ContactConstraint]) {
         var cache: [ContactKey: [StoredImpulse]] = [:]
         cache.reserveCapacity(constraints.count)
         for constraint in constraints {
             cache[constraint.key] = constraint.points.map {
-                StoredImpulse(point: $0.point, normalImpulse: $0.normalImpulse, tangentImpulse: 0)
+                StoredImpulse(
+                    point: $0.point, normalImpulse: $0.normalImpulse,
+                    tangentImpulse1: $0.tangentImpulse1, tangentImpulse2: $0.tangentImpulse2
+                )
             }
         }
         warmStartCache = cache
-    }
-
-    /// One positional-correction pass for a single contact: recompute the current penetration along
-    /// the fixed normal and push the bodies apart, capped, weighted by inverse mass.
-    ///
-    /// - Important: correction mutates *store* positions, never `node.position`. Writing node
-    ///   transforms from inside the correction loop was the audit's core Finding-1 cost (each write
-    ///   invalidates world transforms); nodes are updated once at sync-out.
-    private func correctPosition(_ constraint: ContactConstraint) {
-        let inverseMassSum = constraint.aInverseMass + constraint.bInverseMass
-        guard inverseMassSum > 0 else { return }
-
-        let depth = positionalCorrectionDepth(for: currentPenetration(constraint))
-        guard depth > 0 else { return }
-
-        // `normal` points toward A (push-A-out): move A along it, B against it.
-        let correction = constraint.normal * (depth / inverseMassSum)
-        if constraint.aInverseMass > 0 {
-            store.worldPosition[constraint.a] = store.worldPosition[constraint.a] + correction * constraint.aInverseMass
-        }
-        if let b = constraint.b, constraint.bInverseMass > 0 {
-            store.worldPosition[b] = store.worldPosition[b] - correction * constraint.bInverseMass
-        }
-    }
-
-    /// Current penetration of a contact from the live store transforms, without re-running detection.
-    private func currentPenetration(_ constraint: ContactConstraint) -> Float {
-        switch constraint.separation {
-        case let .plane(offset):
-            // Deepest vertex below the plane: penetration = offset − min(dot(vertex, normal)).
-            return offset - projectionInterval(constraint.a, along: constraint.normal).min
-        case let .pair(other):
-            // `normal` points toward A (push-A-out); the first→second axis is its negation. A's max and
-            // the other slot's min along that axis bound the overlap. The other slot may be a static
-            // (immovable) or dynamic partner — either has a live store transform.
-            let firstToSecond = -constraint.normal
-            let aMax = projectionInterval(constraint.a, along: firstToSecond).max
-            let otherMin = projectionInterval(other, along: firstToSecond).min
-            return aMax - otherMin
-        }
-    }
-
-    /// Projection interval `[min, max]` of a collider onto `axis` from its live store transform.
-    private func projectionInterval(_ slot: Int, along axis: Vector3) -> (min: Float, max: Float) {
-        let center = colliderWorldCenter(slot)
-        switch store.shape[slot] {
-        case let .sphere(radius):
-            let centerDistance = Vector3.dot(center, axis)
-            let safeRadius = max(0, radius)
-            return (centerDistance - safeRadius, centerDistance + safeRadius)
-        case .plane:
-            let centerDistance = Vector3.dot(center, axis)
-            return (centerDistance, centerDistance)
-        case .box, .convexHull:
-            var minimum = Float.greatestFiniteMagnitude
-            var maximum = -Float.greatestFiniteMagnitude
-            for vertex in worldVertices(slot) {
-                let distance = Vector3.dot(vertex, axis)
-                minimum = min(minimum, distance)
-                maximum = max(maximum, distance)
-            }
-            return minimum <= maximum ? (minimum, maximum) : (Vector3.dot(center, axis), Vector3.dot(center, axis))
-        }
     }
 
     /// World-space vertices of a box or convex-hull collider (empty for other shapes).
@@ -1797,18 +1997,6 @@ public final class PhysicsWorld {
         return result
     }
 
-    private func positionalCorrectionDepth(for penetration: Float) -> Float {
-        let correctedDepth = max(0, penetration - settings.penetrationSlop)
-        guard settings.maximumPositionCorrection > 0 else { return correctedDepth }
-        return min(correctedDepth, settings.maximumPositionCorrection)
-    }
-
-    private func clampVelocities(_ slots: [Int]) {
-        for slot in slots {
-            clampVelocities(slot)
-        }
-    }
-
     private func clampVelocities(_ slot: Int) {
         store.linearVelocity[slot] = clamped(store.linearVelocity[slot], maximumLength: settings.maximumLinearSpeed)
         store.angularVelocity[slot] = clamped(store.angularVelocity[slot], maximumLength: settings.maximumAngularSpeed)
@@ -2131,6 +2319,11 @@ private struct ContactConstraint {
     let bInverseMass: Float
     let aInverseInertia: simd_float3x3
     let bInverseInertia: simd_float3x3
+    /// Restitution coefficient for the final restitution pass (combined material bounciness).
+    let restitution: Float
+    /// Soft-constraint parameters (biasRate/massScale/impulseScale) for this contact; static contacts
+    /// use the stiffer static softness.
+    let softness: Softness
     var points: [ContactPointState]
     let separation: Separation
     /// The other participant's slot for the published event: the static collider for a static contact
@@ -2148,25 +2341,54 @@ private struct ContactKey: Hashable {
     let b: BodyHandle
 }
 
-/// A contact point's accumulated impulses carried to the next frame, matched by proximity.
+/// A contact point's accumulated impulses carried to the next frame, matched by proximity. Both
+/// two-axis friction impulses are warm-started, not only along a single frozen
+/// tangent.
 private struct StoredImpulse {
     let point: Vector3
     let normalImpulse: Float
-    let tangentImpulse: Float
+    let tangentImpulse1: Float
+    let tangentImpulse2: Float
 }
 
-/// Per-contact-point solver state: cached radii/effective masses plus the accumulated impulses that
-/// carry across solver iterations.
+/// Soft-constraint parameters, Box2D v3's `b2MakeSoft(hertz, zeta, h)`. See `PhysicsWorld.makeSoft`.
+private struct Softness {
+    var biasRate: Float
+    var massScale: Float
+    var impulseScale: Float
+
+    /// A rigid constraint (bias off): pure velocity solve, used by the relax pass.
+    static let rigid = Softness(biasRate: 0, massScale: 1, impulseScale: 0)
+}
+
+/// Per-contact-point solver state for the TGS soft-constraint solve.
+///
+/// The anchors (`radiusA`/`radiusB`) are fixed at detection: the current separation each substep is
+/// `baseSeparation + dot(deltaP + rotated(anchorB) − rotated(anchorA), normal)`, where the rotations
+/// come from each body's accumulated substep `deltaRotation` (TGS: no re-detection). Friction is
+/// two-axis (t1, t2) with a stable normal-derived basis, and both tangent impulses are warm-started
+/// across steps. `relativeVelocity` is the pre-step approach speed recorded at detection, used by the
+/// final restitution pass.
 private struct ContactPointState {
     let point: Vector3
     let radiusA: Vector3
     let radiusB: Vector3
+    /// Separation with the anchor term removed: `separation − dot(radiusB − radiusA, normal)`. Adding
+    /// back the current (rotated) anchor projection recovers the live separation each substep.
+    let baseSeparation: Float
     let normalMass: Float
-    let tangent: Vector3
-    let tangentMass: Float
-    let restitutionBias: Float
+    let tangent1: Vector3
+    let tangent2: Vector3
+    let tangentMass1: Float
+    let tangentMass2: Float
+    /// Pre-step normal approach speed at this point (negative when closing), for the restitution pass.
+    let relativeVelocity: Float
     var normalImpulse: Float = 0
-    var tangentImpulse: Float = 0
+    var tangentImpulse1: Float = 0
+    var tangentImpulse2: Float = 0
+    /// Peak accumulated normal impulse across the substeps, used as the restitution budget (Box2D v3
+    /// `totalNormalImpulse`) so a point that only touched briefly can still bounce.
+    var totalNormalImpulse: Float = 0
 }
 
 private struct BoxFrame {
@@ -2362,6 +2584,19 @@ private func integrateOrientation(orientation: Quaternion, angularVelocity: Vect
     let delta = simd_quatf(angle: angle, axis: axis)
     let updated = simd_normalize(delta * simdQuat(orientation)) // world-frame rotation on the left
     return quaternion(updated)
+}
+
+/// Rotates a vector by a quaternion (used to rotate a fixed contact anchor by a body's accumulated
+/// substep `deltaRotation` when re-evaluating separation).
+private func rotate(_ q: Quaternion, _ v: Vector3) -> Vector3 {
+    let rotated = simdQuat(q).act(simd_float3(v.x, v.y, v.z))
+    return Vector3(rotated.x, rotated.y, rotated.z)
+}
+
+/// Composes an incremental substep rotation onto a base orientation (delta on the left, world-frame),
+/// normalized — mirrors `integrateOrientation`'s left-multiply convention.
+private func normalizedComposition(_ delta: Quaternion, _ base: Quaternion) -> Quaternion {
+    quaternion(simd_normalize(simdQuat(delta) * simdQuat(base)))
 }
 
 private func project(_ point: Vector3, ontoPlaneNormal normal: Vector3, planeOffset: Float) -> Vector3 {

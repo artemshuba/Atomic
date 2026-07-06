@@ -68,9 +68,11 @@ final class BodyStoreTests: XCTestCase {
         let world = PhysicsWorld()
         world.step(scene: scene, context: SceneUpdateContext(deltaTime: 1, simulationTime: 0, frameIndex: 0))
 
-        // Both fell one step under gravity.
-        XCTAssertEqual(stays.position.y, -9.81, accuracy: 0.001)
-        XCTAssertEqual(goes.position.y, -9.81, accuracy: 0.001)
+        // Both fell one step under gravity. With the TGS substepping solver the single-step position is
+        // the symplectic-Euler sum over substeps (Σ h·vᵢ = h²·g·Σi), not `v_final·dt`, so a dt=1 step of
+        // 4 substeps lands at -6.13 rather than -9.81; the end-of-step velocity is still -9.81.
+        XCTAssertEqual(stays.position.y, -6.1312504, accuracy: 0.001)
+        XCTAssertEqual(goes.position.y, -6.1312504, accuracy: 0.001)
 
         // Remove one node, capture the other's pose, then step again.
         goes.removeFromParent()
@@ -108,7 +110,8 @@ final class BodyStoreTests: XCTestCase {
         world.step(scene: scene, context: SceneUpdateContext(deltaTime: 1, simulationTime: 2, frameIndex: 2))
 
         XCTAssertEqual(body.linearVelocity.y, -9.81, accuracy: 0.001)
-        XCTAssertEqual(node.position.y, -9.81, accuracy: 0.001)
+        // Substepped single-step free-fall position (see testRemovedNodeStopsSimulatingAndSurvivorContinues).
+        XCTAssertEqual(node.position.y, -6.1312504, accuracy: 0.001)
     }
 
     // MARK: - Sleeping body skips sync-out
@@ -180,6 +183,8 @@ final class BodyStoreTests: XCTestCase {
         // Releasing manual control returns the body to the solver: it now falls (direction + value).
         body.endManualTransform()
         world.step(scene: scene, context: SceneUpdateContext(deltaTime: 1, simulationTime: 5, frameIndex: 5))
-        XCTAssertEqual(node.position.y, held.y - 9.81, accuracy: 0.001, "released body falls one gravity step")
+        // Substepped single-step free-fall drop (see testRemovedNodeStopsSimulatingAndSurvivorContinues):
+        // a dt=1 step from rest lands 6.13 below, not 9.81.
+        XCTAssertEqual(node.position.y, held.y - 6.1312504, accuracy: 0.001, "released body falls one gravity step")
     }
 }

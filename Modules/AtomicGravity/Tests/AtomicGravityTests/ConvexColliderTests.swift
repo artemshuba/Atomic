@@ -53,13 +53,19 @@ final class ConvexColliderTests: XCTestCase {
         ))
         scene.root.addChild(box)
 
-        let world = PhysicsWorld(gravity: .zero)
-        world.step(scene: scene, context: SceneUpdateContext(deltaTime: 0.25, simulationTime: 0, frameIndex: 0))
-
-        XCTAssertEqual(box.position.y, 0.5, accuracy: 0.001)
-        XCTAssertEqual(body.linearVelocity.y, 0, accuracy: 0.001)
+        // The convex cube starts deeply overlapping the plane; the soft solver lifts it out over frames
+        // (the first frame emits the up-facing contact). Under gravity it settles flush on the plane.
+        let world = PhysicsWorld()
+        world.step(scene: scene, context: SceneUpdateContext(deltaTime: 1.0 / 60.0, simulationTime: 0, frameIndex: 0))
         XCTAssertEqual(world.contactEvents.count, 1)
         XCTAssertEqual(world.contactEvents.first?.normal, Vector3(0, 1, 0))
+
+        for frame in 1..<120 {
+            world.step(scene: scene, context: SceneUpdateContext(
+                deltaTime: 1.0 / 60.0, simulationTime: Float(frame) / 60.0, frameIndex: UInt64(frame)))
+        }
+        XCTAssertEqual(box.position.y, 0.5, accuracy: 0.01)
+        XCTAssertEqual(body.linearVelocity.y, 0, accuracy: 0.01)
     }
 
     /// Two convex cubes stacked must settle one on top of the other (convex-vs-convex SAT), not sink
@@ -94,8 +100,13 @@ final class ConvexColliderTests: XCTestCase {
         scene.root.addChild(first)
         scene.root.addChild(second)
 
+        // The soft solver separates the overlapping convex cubes along the minimum-penetration axis over
+        // real time (not a zero-time step).
         let world = PhysicsWorld(gravity: .zero)
-        world.step(scene: scene, context: SceneUpdateContext(deltaTime: 0, simulationTime: 0, frameIndex: 0))
+        for frame in 0..<180 {
+            world.step(scene: scene, context: SceneUpdateContext(
+                deltaTime: 1.0 / 60.0, simulationTime: Float(frame) / 60.0, frameIndex: UInt64(frame)))
+        }
 
         XCTAssertEqual(abs(second.position.x - first.position.x), 1, accuracy: 0.05)
         XCTAssertLessThan(first.position.x, 0)

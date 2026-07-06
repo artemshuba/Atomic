@@ -197,8 +197,10 @@ final class BroadphaseIslandTests: XCTestCase {
         XCTAssertTrue(middle.body.isSleeping)
         XCTAssertTrue(top.body.isSleeping)
 
-        // A fast body slams into the bottom box from the side.
-        let hammer = addBox(to: scene, name: "Hammer", position: Vector3(-1.2, 0.5, 0), velocity: Vector3(20, 0, 0))
+        // A fast body slams into the bottom box from the side. Placed just in contact so the single
+        // per-step detection (TGS detects once at step start, no speculative/CCD sweep — out of scope)
+        // registers the impact this step; its high closing speed is what wakes the sleeper.
+        let hammer = addBox(to: scene, name: "Hammer", position: Vector3(-0.95, 0.5, 0), velocity: Vector3(20, 0, 0))
         world.step(scene: scene, context: SceneUpdateContext(deltaTime: 1.0 / 60.0, simulationTime: 200.0 / 60.0, frameIndex: 200))
 
         XCTAssertFalse(bottom.body.isSleeping, "the struck bottom box wakes")

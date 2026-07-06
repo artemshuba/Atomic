@@ -68,12 +68,18 @@ final class StaticNarrowphaseTests: XCTestCase {
         scene.root.addChild(box)
 
         let world = PhysicsWorld(gravity: .zero)
-        world.step(scene: scene, context: SceneUpdateContext(deltaTime: 0, simulationTime: 0, frameIndex: 0))
+        world.step(scene: scene, context: SceneUpdateContext(deltaTime: 1.0 / 60.0, simulationTime: 0, frameIndex: 0))
 
         let normal = try? XCTUnwrap(world.contactEvents.first?.normal)
         XCTAssertEqual(normal?.x ?? 0, -1, accuracy: 0.001, "normal pushes the body back toward -X")
         XCTAssertEqual(normal?.y ?? 1, 0, accuracy: 0.001)
         XCTAssertEqual(normal?.z ?? 1, 0, accuracy: 0.001)
+
+        // The soft solver pushes the overlapping box back out toward −X over frames.
+        for frame in 1..<60 {
+            world.step(scene: scene, context: SceneUpdateContext(
+                deltaTime: 1.0 / 60.0, simulationTime: Float(frame) / 60.0, frameIndex: UInt64(frame)))
+        }
         XCTAssertLessThan(box.position.x, 0, "body is pushed out toward -X")
     }
 
