@@ -1171,14 +1171,52 @@ static float3 preview_direct_lighting(PreviewHit hit,
         float lightType = light.positionAndType.w;
         bool isDirectional = lightType > 0.5 && lightType < 1.5;
         bool isSpot = lightType > 1.5 && lightType < 2.5;
-        if (lightType > 2.5) {
+        // PT type encoding: 3 = ambient (never submitted; skipped), 4 = analytic rect area light.
+        bool isAreaRect = lightType > 3.5;
+        if (lightType > 2.5 && !isAreaRect) {
             continue;
         }
 
         float3 L;
         float attenuation = 1.0;
         float shadowMaxDistance = 1.0e6;
-        if (isDirectional) {
+        if (isAreaRect) {
+            // Analytic rect emitter, next-event estimation: sample a target uniformly on the rect
+            // (pdf 1/area) and weight by the standard area-to-solid-angle factor
+            // cos(light) * area / d^2 — the same estimator emissive-quad geometry would give this
+            // direct term. Shadow rays toward the sampled point make the penumbra match the rect,
+            // and the raster path's smooth range window is applied for cross-renderer consistency.
+            float3 center = light.positionAndType.xyz;
+            float3 rectNormal = normalize(light.directionAndRange.xyz);
+            float3 tangent = light.areaTangentAndHalfWidth.xyz;
+            float halfWidth = max(light.areaTangentAndHalfWidth.w, 1.0e-4);
+            float halfHeight = max(light.areaData.x, 1.0e-4);
+            bool twoSided = light.areaData.y > 0.5;
+
+            float2 rotation = preview_hash2(pixelSeed + i * 197u);
+            float u = preview_fract(preview_halton(sampleIndex, 5u) + rotation.x) * 2.0 - 1.0;
+            float v = preview_fract(preview_halton(sampleIndex, 7u) + rotation.y) * 2.0 - 1.0;
+            float3 bitangent = cross(tangent, rectNormal);
+            float3 sampledPosition = center + tangent * (u * halfWidth) + bitangent * (v * halfHeight);
+
+            float3 toLight = sampledPosition - hit.position;
+            float distanceToLight = max(length(toLight), 1.0e-4);
+            L = toLight / distanceToLight;
+            float cosLight = dot(rectNormal, -L);
+            if (!twoSided && cosLight <= 0.0) {
+                continue;
+            }
+            cosLight = abs(cosLight);
+
+            float range = max(light.directionAndRange.w, 0.0001);
+            float normalizedDistance = saturate(length(center - hit.position) / range);
+            float window = 1.0 - normalizedDistance * normalizedDistance;
+            window *= window;
+
+            float rectArea = 4.0 * halfWidth * halfHeight;
+            attenuation = cosLight * rectArea / (distanceToLight * distanceToLight) * window;
+            shadowMaxDistance = max(distanceToLight - 0.002, 0.001);
+        } else if (isDirectional) {
             L = preview_sampled_directional_light_direction(-light.directionAndRange.xyz, sampleIndex, pixelSeed + i * 131u);
         } else {
             float3 centerToLight = light.positionAndType.xyz - hit.position;
