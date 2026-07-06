@@ -112,6 +112,17 @@ final class MetalPathTracerPass {
     /// Last frame's view-projection, fed to the next frame's uniforms as `previousViewProjection` so the
     /// megakernel can reproject hits for the screen-space motion-vector AOV. `nil` until the first frame.
     private var previousViewProjectionMatrix: matrix_float4x4?
+    /// Previous-frame per-object world transform + mesh content version, keyed by the stable
+    /// ``RendererObjectID`` (never reused). Feeds the per-object motion delta (`prevWorld * inverse(curWorld)`)
+    /// baked into each triangle so movers reproject instead of smearing. An object absent from the
+    /// map (first appearance, or after a `reset()`) reprojects onto itself → identity delta → camera-only
+    /// motion, matching the static path bit-for-bit. Rebuilt every frame the triangles are (re)packed.
+    private var previousObjectTransforms: [RendererObjectID: PreviousObjectMotion] = [:]
+    /// Per-object previous-frame motion state tracked across frames.
+    private struct PreviousObjectMotion {
+        var worldMatrix: Matrix4x4
+        var meshContentVersion: UInt64
+    }
     private let buildsMaterialTextureAtlasSynchronously: Bool
     private var materialSamplerState: MTLSamplerState?
     private var qualitySettings: RendererPathTracerSettings
@@ -218,6 +229,7 @@ final class MetalPathTracerPass {
         materialTextureAtlas.reset()
         materialTextureAtlasContentRevision = 0
         previousViewProjectionMatrix = nil
+        previousObjectTransforms = [:]
         reservoirBuffers = [nil, nil]
         reservoirAllocatedSize = (0, 0)
         reservoirHistoryValid = false
@@ -782,15 +794,54 @@ final class MetalPathTracerPass {
 
         guard triangleKey != triangleBufferKey || triangleBuffer == nil else { return }
 
+        let motionDeltas = perObjectMotionDeltas(snapshot: snapshot)
         let gpuAcceleration = Self.packAccelerationStructure(
             from: snapshot,
             accelerationStructure: acceleration,
-            materialTextureBindingLimit: qualitySettings.materialTextureBindingLimit
+            materialTextureBindingLimit: qualitySettings.materialTextureBindingLimit,
+            motionDeltas: motionDeltas
         )
         triangleCount = gpuAcceleration.triangleCount
         textureReferences = gpuAcceleration.textureReferences
         triangleBufferKey = triangleKey
         triangleBuffer = makeBuffer(from: gpuAcceleration.triangles.isEmpty ? [GPUPathTracerTriangle.empty] : gpuAcceleration.triangles)
+    }
+
+    /// Computes each item's per-object motion delta (`prevWorld * inverse(curWorld)`) from the tracked
+    /// previous-frame transforms, then advances the tracking to this frame's transforms. Called only when
+    /// the triangle buffer is (re)packed — i.e. when geometry or a transform changed — so a static scene
+    /// pays nothing and its deltas stay identity.
+    ///
+    /// Policy:
+    /// - New object (first appearance, or after `reset()`): identity delta → reprojects onto itself →
+    ///   camera-only motion, bit-identical to the static path.
+    /// - Rigid mover (same mesh content version, transform changed): `prevWorld * inverse(curWorld)` — the
+    ///   surface point reprojects to its previous-frame screen location, so it no longer smears.
+    /// - Deforming mesh (mesh content version changed): identity delta → camera-only motion for that
+    ///   object. A topology/vertex change has no meaningful per-vertex correspondence to reproject, so the
+    ///   standard practice is to fall back to camera-only motion and let history reject the stale samples.
+    ///   The accumulation/history-reset path already treats a content-version change as a discontinuity
+    ///   (see `isContentDiscontinuity`), which is that rejection.
+    private func perObjectMotionDeltas(snapshot: SceneRenderSnapshot) -> [Int: Matrix4x4] {
+        var deltas: [Int: Matrix4x4] = [:]
+        var nextTransforms: [RendererObjectID: PreviousObjectMotion] = [:]
+        nextTransforms.reserveCapacity(snapshot.items.count)
+        for (index, item) in snapshot.items.enumerated() {
+            let current = item.worldMatrix
+            if let previous = previousObjectTransforms[item.objectID],
+               previous.meshContentVersion == item.meshContentVersion,
+               previous.worldMatrix.m != current.m {
+                // Rigid mover: map a current world point back to its previous world position.
+                deltas[index] = previous.worldMatrix * current.inverse
+            }
+            // else: new object, unchanged transform, or deformer → identity (omitted → identity default).
+            nextTransforms[item.objectID] = PreviousObjectMotion(
+                worldMatrix: current,
+                meshContentVersion: item.meshContentVersion
+            )
+        }
+        previousObjectTransforms = nextTransforms
+        return deltas
     }
 
     private func updateMetalRTPrimitiveMapIfNeeded(
@@ -988,7 +1039,8 @@ final class MetalPathTracerPass {
     static func packAccelerationStructure(
         from snapshot: SceneRenderSnapshot,
         accelerationStructure: RenderAccelerationStructure,
-        materialTextureBindingLimit: Int = RendererPathTracerSettings.maximumMaterialTextureBindings
+        materialTextureBindingLimit: Int = RendererPathTracerSettings.maximumMaterialTextureBindings,
+        motionDeltas: [Int: Matrix4x4] = [:]
     ) -> GPUPathTracerAcceleration {
         let sanitizedTextureLimit = min(
             max(materialTextureBindingLimit, 1),
@@ -1005,7 +1057,8 @@ final class MetalPathTracerPass {
                 packTriangle(
                     $0,
                     material: material(for: $0, in: snapshot),
-                    textureSlotsByReference: textureSlotsByReference
+                    textureSlotsByReference: textureSlotsByReference,
+                    motionDelta: motionDeltas[$0.geometryIndex]
                 )
             },
             nodes: accelerationStructure.nodes.map(packNode),
@@ -1201,18 +1254,23 @@ final class MetalPathTracerPass {
             textureFactors: textureFactors(for: item.material),
             transmission: transmissionOptions(for: item.material),
             attenuationAndSubsurface: attenuationAndSubsurfaceOptions(for: item.material),
-            subsurfaceColorAndRadius: subsurfaceColorAndRadiusOptions(for: item.material)
+            subsurfaceColorAndRadius: subsurfaceColorAndRadiusOptions(for: item.material),
+            motionRow0: SIMD4<Float>(1, 0, 0, 0),
+            motionRow1: SIMD4<Float>(0, 1, 0, 0),
+            motionRow2: SIMD4<Float>(0, 0, 1, 0)
         ))
     }
 
     private static func packTriangle(
         _ triangle: RenderTriangle,
         material: RenderMaterialSnapshot,
-        textureSlotsByReference: [TextureReference: Float] = [:]
+        textureSlotsByReference: [TextureReference: Float] = [:],
+        motionDelta: Matrix4x4? = nil
     ) -> GPUPathTracerTriangle {
         let slots = textureSlots(for: material, in: textureSlotsByReference)
         let secondarySlots = secondaryTextureSlots(for: material, in: textureSlotsByReference)
         let tertiarySlots = tertiaryTextureSlots(for: material, in: textureSlotsByReference)
+        let motionRows = motionDeltaRows(motionDelta)
         return GPUPathTracerTriangle(
             v0: SIMD4<Float>(triangle.v0.x, triangle.v0.y, triangle.v0.z, 0),
             v1: SIMD4<Float>(triangle.v1.x, triangle.v1.y, triangle.v1.z, 0),
@@ -1237,7 +1295,31 @@ final class MetalPathTracerPass {
             textureFactors: textureFactors(for: material),
             transmission: transmissionOptions(for: material),
             attenuationAndSubsurface: attenuationAndSubsurfaceOptions(for: material),
-            subsurfaceColorAndRadius: subsurfaceColorAndRadiusOptions(for: material)
+            subsurfaceColorAndRadius: subsurfaceColorAndRadiusOptions(for: material),
+            motionRow0: motionRows.0,
+            motionRow1: motionRows.1,
+            motionRow2: motionRows.2
+        )
+    }
+
+    /// Packs the top three rows of a per-object motion delta (`prevWorld * inverse(curWorld)`) for the GPU
+    /// triangle, or the identity rows when there is no delta (static object / deformer). Row-major
+    /// `Matrix4x4` element `[r, c]` maps directly to `motionRow_r[c]`, so the shader's
+    /// `dot(motionRow_r, float4(point, 1))` evaluates row `r` of the delta against the world point.
+    private static func motionDeltaRows(
+        _ delta: Matrix4x4?
+    ) -> (SIMD4<Float>, SIMD4<Float>, SIMD4<Float>) {
+        guard let delta else {
+            return (
+                SIMD4<Float>(1, 0, 0, 0),
+                SIMD4<Float>(0, 1, 0, 0),
+                SIMD4<Float>(0, 0, 1, 0)
+            )
+        }
+        return (
+            SIMD4<Float>(delta[0, 0], delta[0, 1], delta[0, 2], delta[0, 3]),
+            SIMD4<Float>(delta[1, 0], delta[1, 1], delta[1, 2], delta[1, 3]),
+            SIMD4<Float>(delta[2, 0], delta[2, 1], delta[2, 2], delta[2, 3])
         )
     }
 
@@ -1579,7 +1661,10 @@ private extension GPUPathTracerTriangle {
         textureFactors: SIMD4<Float>(1, 1, 1, 0),
         transmission: SIMD4<Float>(0, 1.5, 0, .infinity),
         attenuationAndSubsurface: SIMD4<Float>(1, 1, 1, 0),
-        subsurfaceColorAndRadius: SIMD4<Float>(1, 1, 1, 0)
+        subsurfaceColorAndRadius: SIMD4<Float>(1, 1, 1, 0),
+        motionRow0: SIMD4<Float>(1, 0, 0, 0),
+        motionRow1: SIMD4<Float>(0, 1, 0, 0),
+        motionRow2: SIMD4<Float>(0, 0, 1, 0)
     )
 }
 
