@@ -18,15 +18,20 @@ final class PrimitiveWindingTests: XCTestCase {
         assertOutwardSphereWinding(sphere)
     }
 
-    func testPrimitiveWindingMatchesGeneratedNormals() {
-        let meshes: [(String, Mesh)] = [
+    func testPrimitiveWindingMatchesGeneratedNormals() throws {
+        let meshes: [(String, Mesh)] = try [
             ("triangle", Primitives.triangle()),
             ("quad", Primitives.quad(size: 2)),
             ("cube", Primitives.cube(size: 2)),
             ("plane", Primitives.plane(width: 2, depth: 3, segmentsX: 3, segmentsZ: 2)),
             ("sphere", Primitives.sphere(radius: 1, latitudeSegments: 12, longitudeSegments: 18)),
             ("grid", Primitives.grid(size: 2, divisions: 2, lineWidth: 0.05)),
-            ("bounds", Primitives.bounds(AxisAlignedBoundingBox(min: Vector3(-1, -2, -3), max: Vector3(1, 2, 3))))
+            ("bounds", Primitives.bounds(AxisAlignedBoundingBox(min: Vector3(-1, -2, -3), max: Vector3(1, 2, 3)))),
+            // Concave L-shape extrusion: exercises both caps (ear-clipped) and per-segment side faces.
+            ("extrude", Primitives.extrude(
+                profile: [Vector2(0, 0), Vector2(2, 0), Vector2(2, 1),
+                          Vector2(1, 1), Vector2(1, 2), Vector2(0, 2)],
+                depth: 1.5))
         ]
 
         for (name, mesh) in meshes {
