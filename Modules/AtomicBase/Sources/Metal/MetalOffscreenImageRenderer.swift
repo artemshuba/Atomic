@@ -25,6 +25,7 @@ final class MetalOffscreenImageRenderer {
         options: RenderImageOptions,
         colorPixelFormat: MTLPixelFormat,
         downsamplePipeline: MTLRenderPipelineState,
+        renderViewSurface: RenderViewSurface? = nil,
         encodeContent: (_ commandBuffer: MTLCommandBuffer, _ target: RenderTarget) -> Bool,
         encodePostProcessing: ((_ commandBuffer: MTLCommandBuffer, _ sourceTexture: MTLTexture, _ targetTexture: MTLTexture, _ depthTexture: MTLTexture) -> Bool)? = nil
     ) -> RenderedImage? {
@@ -33,6 +34,36 @@ final class MetalOffscreenImageRenderer {
         let factor = options.supersampleFactor
         let renderWidth = targetWidth * factor
         let renderHeight = targetHeight * factor
+
+        // Interactive render views keep one private color/depth pair and present it directly through
+        // the same command queue. They intentionally bypass supersampling, post processing, and CPU
+        // readback; those are still-image concerns and would defeat the low-latency surface contract.
+        if let renderViewSurface {
+            guard factor == 1,
+                  !options.includesPostProcessing,
+                  renderViewSurface.device === device,
+                  renderViewSurface.commandQueue === queue,
+                  renderViewSurface.width == targetWidth,
+                  renderViewSurface.height == targetHeight,
+                  renderViewSurface.colorTexture.pixelFormat == colorPixelFormat,
+                  renderViewSurface.canSubmitRender(),
+                  let commandBuffer = queue.makeCommandBuffer() else {
+                return nil
+            }
+            let target = RenderTarget(
+                targetWidth: targetWidth,
+                targetHeight: targetHeight,
+                renderWidth: targetWidth,
+                renderHeight: targetHeight,
+                colorTexture: renderViewSurface.colorTexture,
+                depthTexture: renderViewSurface.depthTexture
+            )
+            guard encodeContent(commandBuffer, target) else { return nil }
+            commandBuffer.label = "Atomic Render View"
+            commandBuffer.commit()
+            renderViewSurface.markRenderSubmitted(commandBuffer: commandBuffer)
+            return nil
+        }
 
         guard let supersampledColor = makeColorTexture(
             width: renderWidth,
@@ -113,6 +144,34 @@ final class MetalOffscreenImageRenderer {
             height: targetHeight,
             format: colorPixelFormat,
             gpuTimeSeconds: gpuTimeSeconds
+        )
+    }
+
+    func makeRenderViewSurface(
+        size: CGSize,
+        colorPixelFormat: MTLPixelFormat,
+        presentationPipeline: MTLRenderPipelineState
+    ) -> RenderViewSurface? {
+        let width = max(1, Int(size.width.rounded()))
+        let height = max(1, Int(size.height.rounded()))
+        guard let colorTexture = makeColorTexture(
+            width: width,
+            height: height,
+            format: colorPixelFormat,
+            storageMode: .private
+        ), let depthTexture = makeDepthTexture(width: width, height: height) else {
+            return nil
+        }
+        colorTexture.label = "Atomic Render View Color"
+        depthTexture.label = "Atomic Render View Depth"
+        return RenderViewSurface(
+            width: width,
+            height: height,
+            device: device,
+            commandQueue: queue,
+            colorTexture: colorTexture,
+            depthTexture: depthTexture,
+            presentationPipeline: presentationPipeline
         )
     }
 

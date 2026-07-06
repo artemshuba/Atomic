@@ -2323,6 +2323,71 @@ public struct RenderedImage: Sendable {
     }
 }
 
+/// Persistent GPU target for an interactive secondary camera view.
+///
+/// Unlike ``RenderedImage``, this surface never reads pixels back to the CPU. A renderer writes into
+/// its private color/depth textures and increments ``revision`` after submitting the command buffer;
+/// ``RenderViewSurfaceView`` then presents the latest color texture directly on the GPU.
+///
+/// Surfaces are renderer-owned: create one through ``Renderer/makeRenderViewSurface(size:)`` and only
+/// pass it back to that renderer. Width and height are physical pixels, not SwiftUI points.
+@MainActor
+public final class RenderViewSurface {
+    /// Physical texture width in pixels.
+    public let width: Int
+    /// Physical texture height in pixels.
+    public let height: Int
+    /// Increments after each successfully submitted render.
+    public private(set) var revision: UInt64 = 0
+
+    let device: MTLDevice
+    let commandQueue: MTLCommandQueue
+    let colorTexture: MTLTexture
+    let depthTexture: MTLTexture
+    let presentationPipeline: MTLRenderPipelineState
+    private var submittedCommandBuffer: MTLCommandBuffer?
+
+    /// Whether this surface currently owns the renderer's dedicated interactive offscreen slot.
+    public var isRenderInFlight: Bool {
+        guard let submittedCommandBuffer else { return false }
+        switch submittedCommandBuffer.status {
+        case .completed, .error:
+            return false
+        default:
+            return true
+        }
+    }
+
+    init(
+        width: Int,
+        height: Int,
+        device: MTLDevice,
+        commandQueue: MTLCommandQueue,
+        colorTexture: MTLTexture,
+        depthTexture: MTLTexture,
+        presentationPipeline: MTLRenderPipelineState
+    ) {
+        self.width = width
+        self.height = height
+        self.device = device
+        self.commandQueue = commandQueue
+        self.colorTexture = colorTexture
+        self.depthTexture = depthTexture
+        self.presentationPipeline = presentationPipeline
+    }
+
+    func canSubmitRender() -> Bool {
+        guard !isRenderInFlight else { return false }
+        submittedCommandBuffer = nil
+        return true
+    }
+
+    func markRenderSubmitted(commandBuffer: MTLCommandBuffer) {
+        submittedCommandBuffer = commandBuffer
+        revision &+= 1
+    }
+}
+
 /// Options for renderer-owned offscreen still rendering.
 ///
 /// The legacy `renderImage(..., supersampleFactor:)` API forwards to this contract with
@@ -2559,6 +2624,16 @@ public protocol Renderer: AnyObject {
     /// frame and published `stats`.
     func render(scene: Scene, cameraOverride: Node?, completion: @MainActor @escaping () -> Void)
 
+    /// Allocates a persistent GPU color/depth target for an interactive secondary camera view.
+    /// Returns `nil` when the backend does not support render-to-texture views.
+    func makeRenderViewSurface(size: CGSize) -> RenderViewSurface?
+
+    /// Submits a raster render of `scene` through `camera` into `surface` without CPU readback.
+    /// Returns after command-buffer submission, not GPU completion. The surface and its presenter use
+    /// the renderer's command queue, so a following presentation observes the completed write.
+    @discardableResult
+    func renderView(scene: Scene, camera: Node, to surface: RenderViewSurface) -> Bool
+
     /// Renders `scene` from `camera` to an offscreen RGBA8 image at `size`,
     /// supersampled by `supersampleFactor` and box-downsampled, with no editor
     /// chrome (grid/overlays/selection). Returns `nil` if the backend cannot
@@ -2686,6 +2761,13 @@ public extension Renderer {
         render(scene: scene, cameraOverride: cameraOverride)
         completion()
     }
+
+    /// Default renderers do not expose interactive render-to-texture views.
+    func makeRenderViewSurface(size: CGSize) -> RenderViewSurface? { nil }
+
+    /// Default renderers do not expose interactive render-to-texture views.
+    @discardableResult
+    func renderView(scene: Scene, camera: Node, to surface: RenderViewSurface) -> Bool { false }
 
     /// Default offscreen image rendering is unsupported.
     func renderImage(scene: Scene, camera: Node, size: CGSize, supersampleFactor: Int) async -> RenderedImage? {

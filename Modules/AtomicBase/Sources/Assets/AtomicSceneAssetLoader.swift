@@ -816,7 +816,7 @@ private struct SceneNodeFile: Decodable {
             )
         else {
             AtomicLog.logger("SceneAsset").warning(
-                "Ignoring malformed `components` bag on node \(name ?? "<unnamed>", privacy: .public): expected an object."
+                "Ignoring malformed `components` bag on node \(name ?? "<unnamed>"): expected an object."
             )
             return SceneNodeComponentBag()
         }
@@ -829,8 +829,8 @@ private struct SceneNodeFile: Decodable {
                 AtomicLog.logger("SceneAsset").warning(
                     """
                     Skipping malformed component payload for namespace \
-                    \(key.stringValue, privacy: .public) on node \(name ?? "<unnamed>", privacy: .public): \
-                    \(String(describing: error), privacy: .public)
+                    \(key.stringValue) on node \(name ?? "<unnamed>"): \
+                    \(String(describing: error))
                     """
                 )
             }

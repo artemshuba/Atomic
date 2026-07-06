@@ -1484,7 +1484,7 @@ public final class MetalRenderer: @MainActor Renderer {
               let camera = cameraNode.getComponent(CameraComponent.self) else {
             if previousStats.frameIndex.isMultiple(of: 120) {
                 Self.logger.warning(
-                    "Skipping frame without camera override='\(cameraOverride?.name ?? "nil", privacy: .public)' sceneActiveCamera='\(scene.activeCamera?.name ?? "nil", privacy: .public)'"
+                    "Skipping frame without camera override='\(cameraOverride?.name ?? "nil")' sceneActiveCamera='\(scene.activeCamera?.name ?? "nil")'"
                 )
             }
             frameStats.frameStatus = .skippedNoActiveCamera
@@ -3087,7 +3087,7 @@ public final class MetalRenderer: @MainActor Renderer {
             let slotTextures = graphTransientPool.textures(for: plan.slotDescriptors)
             if !plan.slotDescriptors.isEmpty && slotTextures == nil {
                 Self.logger.error(
-                    "Transient texture pool failed to allocate \(plan.slotDescriptors.count, privacy: .public) frame intermediates"
+                    "Transient texture pool failed to allocate \(plan.slotDescriptors.count) frame intermediates"
                 )
                 statsBox.stats.frameStatus = .failedTransientAllocation
                 return nil
@@ -3157,7 +3157,7 @@ public final class MetalRenderer: @MainActor Renderer {
 
             return MetalFrameGraphBuilder.CompiledFrameGraph(graph: graph, plan: plan, execute: runGraph)
         } catch {
-            Self.logger.error("Render graph compile failed: \(error, privacy: .public)")
+            Self.logger.error("Render graph compile failed: \(error)")
             context.pipelineFailure = .failedRenderGraphCompile
             return nil
         }
@@ -3698,6 +3698,45 @@ public final class MetalRenderer: @MainActor Renderer {
             )
         }
 
+        return renderRasterOutput(scene: scene, camera: cameraNode, size: size, options: options)
+    }
+
+    /// Allocates one persistent private color/depth pair for an interactive camera view.
+    public func makeRenderViewSurface(size: CGSize) -> RenderViewSurface? {
+        guard (try? loadCoreResourcesIfNeeded()) != nil,
+              let downsamplePipeline else {
+            return nil
+        }
+        return offscreenImageRenderer.makeRenderViewSurface(
+            size: size,
+            colorPixelFormat: configuration.colorPixelFormat,
+            presentationPipeline: downsamplePipeline
+        )
+    }
+
+    /// Renders an interactive view through the raster path regardless of the main viewport's active
+    /// render mode. The surface path commits but never waits or reads pixels back to the CPU.
+    @discardableResult
+    public func renderView(scene: Scene, camera cameraNode: Node, to surface: RenderViewSurface) -> Bool {
+        let previousRevision = surface.revision
+        _ = renderRasterOutput(
+            scene: scene,
+            camera: cameraNode,
+            size: CGSize(width: surface.width, height: surface.height),
+            options: RenderImageOptions(supersampleFactor: 1, includesPostProcessing: false),
+            renderViewSurface: surface
+        )
+        return surface.revision != previousRevision
+    }
+
+    private func renderRasterOutput(
+        scene: Scene,
+        camera cameraNode: Node,
+        size: CGSize,
+        options: RenderImageOptions,
+        renderViewSurface: RenderViewSurface? = nil
+    ) -> RenderedImage? {
+
         guard (try? loadCoreResourcesIfNeeded()) != nil,
               let pipeline = forwardPass.singleSamplePipeline,
               let downsamplePipeline,
@@ -3715,7 +3754,8 @@ public final class MetalRenderer: @MainActor Renderer {
             size: size,
             options: options,
             colorPixelFormat: colorFormat,
-            downsamplePipeline: downsamplePipeline
+            downsamplePipeline: downsamplePipeline,
+            renderViewSurface: renderViewSurface
         ) { [self] commandBuffer, target in
             // Match the projection aspect to the output image, then restore so the
             // live viewport camera is unaffected.

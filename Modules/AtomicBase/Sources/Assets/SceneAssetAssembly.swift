@@ -344,9 +344,9 @@ public extension Scene {
             } catch {
                 AtomicLog.logger("SceneAsset").warning(
                     """
-                    Component builder for namespace \(namespace, privacy: .public) failed on node \
-                    \(node.name, privacy: .public); payload preserved, component skipped: \
-                    \(String(describing: error), privacy: .public)
+                    Component builder for namespace \(namespace) failed on node \
+                    \(node.name); payload preserved, component skipped: \
+                    \(String(describing: error))
                     """
                 )
             }

@@ -86,7 +86,7 @@ public final class RenderLoop {
     public var renderCameraOverride: Node? {
         didSet {
             Self.logger.info(
-                "Render camera override set name='\(self.renderCameraOverride?.name ?? "nil", privacy: .public)' hasCamera=\(self.renderCameraOverride?.getComponent(CameraComponent.self) != nil, privacy: .public)"
+                "Render camera override set name='\(self.renderCameraOverride?.name ?? "nil")' hasCamera=\(self.renderCameraOverride?.getComponent(CameraComponent.self) != nil)"
             )
             applyDrawableSizeToRenderCamera()
             requestRender()
