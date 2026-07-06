@@ -132,6 +132,8 @@ final class GoldenImageRegressionTests: XCTestCase {
             lightingEnabled: false)
         scene.addMesh(name: "Wall", mesh: Primitives.cube(size: 1.6), material: material)
         return (scene, camera)
+    }
+
     // MARK: - Ray-traced shadows
 
     /// A directional light opted into `.rayTraced` with a sun-disk angular radius casts a soft
