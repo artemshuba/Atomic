@@ -101,6 +101,11 @@ struct GPURasterPostUniforms {
     /// composite estimates AO inline and never samples the reduced AO texture. Appended slot — never
     /// reorder (shared GPU-layout rule).
     var aoUpsampleParams: SIMD4<Float> = .zero
+    /// x = AO technique (0 = SSAO paired-sample estimator, 1 = GTAO horizon-slice),
+    /// y = GTAO slice count, z = GTAO steps per horizon side, w = reserved. Packed by
+    /// ``RendererAmbientOcclusionSettings/gpuTechniqueParams``. `.zero` default keeps SSAO, so
+    /// pre-item-25 callers are byte-identical. Appended slot — never reorder (shared GPU-layout rule).
+    var aoTechniqueParams: SIMD4<Float> = .zero
 
     static let identity = GPURasterPostUniforms(
         tintAndSaturation: SIMD4<Float>(1, 1, 1, 1),
@@ -119,6 +124,37 @@ struct GPUDrawUniforms {
     /// forward draw); zw = reserved. Appended slot — kept `.zero`-default so the stock forward path
     /// (no clip) is unchanged. `setVertexBytes` per draw, so appending is layout-safe.
     var clipControl: SIMD4<Float> = .zero
+}
+
+/// Frame uniforms for the raster velocity pass (`v_velocity`/`f_velocity`).
+///  Mirrors the MSL `VelocityFrameUniforms`. A dedicated struct — not an appended
+/// ``GPUFrameUniforms`` slot — so the shared forward layout is untouched by the velocity lane.
+struct GPUVelocityFrameUniforms {
+    /// Current view-projection, **jitter-free** — motion vectors stay jitter-free while TAA
+    /// jitters the color projection (the PT/MetalFX convention, test-locked on the PT side).
+    var viewProj: simd_float4x4
+    /// Previous frame's jitter-free view-projection.
+    var prevViewProj: simd_float4x4
+    /// xy = motion target size in pixels, zw = reserved.
+    var viewport: SIMD4<Float>
+}
+
+/// Per-draw uniforms for the raster velocity pass. Mirrors the MSL `VelocityDrawUniforms`.
+/// `setVertexBytes` per draw, so layout changes are append-only like every shared GPU struct.
+struct GPUVelocityDrawUniforms {
+    /// Current object-to-world transform.
+    var model: simd_float4x4
+    /// Previous-frame object-to-world transform — `model` unless the object is a tracked rigid
+    /// mover (see ``ObjectMotionTracker``), in which case `delta * model` reconstructs it.
+    var prevModel: simd_float4x4
+}
+
+/// Uniforms for the TAA resolve pass (`f_taa_resolve`). Mirrors the MSL
+/// `TAAUniforms`.
+struct GPUTemporalAAUniforms {
+    /// x = history feedback (`RendererAntiAliasingSettings/temporalFeedback`), y = history valid
+    /// (0 = output the current frame unblended and restart accumulation), zw = reserved.
+    var params: SIMD4<Float>
 }
 
 /// Uniforms for the light-source visual pass (`f_light_visual`). Carries the
