@@ -93,6 +93,9 @@ final class MetalTemporalAAPass: @unchecked Sendable {
     ///   - motionDepth: The velocity pass depth (for closest-depth velocity dilation).
     ///   - width:/height: Render size in pixels; a change invalidates history automatically.
     ///   - feedback: History blend factor (``RendererAntiAliasingSettings/temporalFeedback``).
+    ///   - hdrResolve: `true` when `sceneColor` carries scene-referred linear HDR (HDR
+    ///     ordering): the resolve then uses the Karis luminance-weighted blend for firefly
+    ///     control. `false` keeps the display-referred blend byte-identical.
     ///   - commandBuffer: The live frame's command buffer.
     /// - Returns: The resolved texture (the new history), or `nil` if the pass could not encode.
     func encode(
@@ -102,6 +105,7 @@ final class MetalTemporalAAPass: @unchecked Sendable {
         width: Int,
         height: Int,
         feedback: Float,
+        hdrResolve: Bool = false,
         commandBuffer: MTLCommandBuffer
     ) -> MTLTexture? {
         guard let pipeline, width > 0, height > 0 else { return nil }
@@ -123,7 +127,7 @@ final class MetalTemporalAAPass: @unchecked Sendable {
         encoder.setFragmentTexture(motion, index: 2)
         encoder.setFragmentTexture(motionDepth, index: 3)
         var uniforms = GPUTemporalAAUniforms(
-            params: SIMD4<Float>(feedback, historyValid ? 1 : 0, 0, 0)
+            params: SIMD4<Float>(feedback, historyValid ? 1 : 0, hdrResolve ? 1 : 0, 0)
         )
         encoder.setFragmentBytes(&uniforms, length: MemoryLayout<GPUTemporalAAUniforms>.stride, index: 0)
         encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)

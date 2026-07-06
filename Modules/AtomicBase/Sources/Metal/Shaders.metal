@@ -93,6 +93,15 @@ float3 aces_fitted_approximation(float3 color) {
 }
 
 float3 apply_view_transform(float3 linearColor, constant FrameUniforms& frame) {
+    // HDR render-space ordering: when the view transform is deferred to the post
+    // composite (frame.viewTransformOptions.x >= 0.5), world-content writers (forward, sky,
+    // particles, section-cut caps) emit scene-referred linear HDR unchanged. Exposure + tone
+    // mapping are then applied once, at the end of the post composite, after temporal (TAA) and
+    // screen-space GI accumulation and after weighted-OIT compose — so all of those happen in HDR.
+    // With the flag clear (the default) each writer tone-maps inline, byte-identical to before.
+    if (frame.viewTransformOptions.x >= 0.5) {
+        return max(linearColor, float3(0.0));
+    }
     uint toneMappingMode = (uint)round(frame.rendererOptions.z);
     float exposureMultiplier = exp2(clamp(frame.rendererOptions.y, -10.0, 10.0));
     float3 exposedColor = max(linearColor, float3(0.0)) * exposureMultiplier;

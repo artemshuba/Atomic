@@ -156,6 +156,10 @@ public final class MetalRenderer: @MainActor Renderer {
     /// Frames TAA needs to converge after a discontinuity: one full jitter cycle plus the
     /// ≈10-frame feedback time constant at the default 0.9.
     private static let taaSettleFrameCount = 12
+    /// HDR ordering: the scene-color transient's format while the HDR pipeline is active
+    /// (TAA/SSGI) — scene-referred linear HDR, precise enough for temporal accumulation. The
+    /// display-referred path keeps `configuration.colorPixelFormat` unchanged.
+    nonisolated static let hdrSceneColorFormat: MTLPixelFormat = .rgba16Float
     /// Previous frame's unjittered view-projection, for the settle logic's "did the camera move"
     /// check (compared before jitter so jitter itself never re-arms the window).
     private var taaPreviousViewProjection: Matrix4x4?
@@ -1833,6 +1837,18 @@ public final class MetalRenderer: @MainActor Renderer {
             && velocityPass.isReady
             && temporalAAPass.isReady
             && rasterFrameSnapshot.settings.debugViewMode == .shaded
+        // HDR ordering: while TAA is active the scene-color pipeline runs scene-referred HDR —
+        // the transient becomes `Self.hdrSceneColorFormat`, the forward/sky/particle writers defer
+        // exposure + tone mapping (frame-uniform flag), OIT composes into the HDR scene color
+        // before the resolve, TAA accumulates/clamps HDR, and the post composite tone-maps at the
+        // end. Requires the format-matched opaque pipeline variant; if that build fails
+        // (allocation), TAA still runs in the display-referred space for this frame.
+        var hdrOrderingActive = taaActive
+        var hdrForwardPipeline: MTLRenderPipelineState?
+        if hdrOrderingActive {
+            hdrForwardPipeline = forwardPass.formatMatchedOpaquePipeline(colorFormat: Self.hdrSceneColorFormat)
+            if hdrForwardPipeline == nil { hdrOrderingActive = false }
+        }
         var taaJitter = SIMD2<Float>.zero
         if taaRequested {
             /// Restarts accumulation and re-arms the bounded settle window.
@@ -1929,10 +1945,11 @@ public final class MetalRenderer: @MainActor Renderer {
             renderViewportSize: renderViewportSize,
             chromeDepthTexture: chromeDepthTexture,
             postForwardDepth: postForwardDepth,
-            forwardPipeline: forwardPipeline,
+            forwardPipeline: hdrForwardPipeline ?? forwardPipeline,
             taaActive: taaActive,
             taaFeedback: antiAliasingStorage.temporalFeedback,
-            unjitteredViewProjectionMatrix: viewProjectionMatrix
+            unjitteredViewProjectionMatrix: viewProjectionMatrix,
+            hdrOrderingActive: hdrOrderingActive
         )
         let graphBuilder = MetalFrameGraphBuilder(renderer: self, inputs: graphInputs)
         guard let compiledGraph = graphBuilder.build(context: context, statsBox: statsBox) else {
@@ -2068,8 +2085,13 @@ public final class MetalRenderer: @MainActor Renderer {
         // Declare the colour pipeline's intermediate targets as graph transients (realised from the
         // pool after compile). Refraction is a shader-read copy of the scene colour; the weighted-OIT
         // accumulation/revealage targets are written by the transparent pass and read by post.
+        // HDR ordering: while active, the scene color (and its refraction copy — a blit, so the
+        // formats must match) is the scene-referred HDR transient; the display-referred path keeps
+        // the drawable format byte-identical.
+        let hdrOrderingActive = inputs.hdrOrderingActive
+        let sceneColorFormat = hdrOrderingActive ? Self.hdrSceneColorFormat : configuration.colorPixelFormat
         let sceneColorResource: RenderGraph.ResourceHandle? = sceneColorActive
-            ? graph.declareTransient("sceneColor", descriptor: transientDescriptor(configuration.colorPixelFormat, [.renderTarget, .shaderRead]))
+            ? graph.declareTransient("sceneColor", descriptor: transientDescriptor(sceneColorFormat, [.renderTarget, .shaderRead]))
             : nil
         // Render scale: the post pass writes into this reduced-size drawable-format target (instead of
         // straight to the drawable), which a final upscale pass magnifies to the full-resolution drawable.
@@ -2078,7 +2100,7 @@ public final class MetalRenderer: @MainActor Renderer {
             ? graph.declareTransient("rasterScaledColor", descriptor: transientDescriptor(configuration.colorPixelFormat, [.renderTarget, .shaderRead]))
             : nil
         let refractionResource: RenderGraph.ResourceHandle? = usesRefractionSplit
-            ? graph.declareTransient("refractionSource", descriptor: transientDescriptor(configuration.colorPixelFormat, [.shaderRead]))
+            ? graph.declareTransient("refractionSource", descriptor: transientDescriptor(sceneColorFormat, [.shaderRead]))
             : nil
         let oitAccumulationResource: RenderGraph.ResourceHandle? = usesWeightedOIT
             ? graph.declareTransient("oitAccumulation", descriptor: transientDescriptor(.rgba16Float, [.renderTarget, .shaderRead]))
@@ -2206,6 +2228,12 @@ public final class MetalRenderer: @MainActor Renderer {
                 shadowFrame: shadowFrame, environment: context.forwardEnvironment,
                 shadows: context.forwardShadows, options: context.forwardOptions
             )
+            if hdrOrderingActive {
+                // HDR ordering: every world-content writer that shares these frame uniforms
+                // (forward, sky, particles, section-cut caps, transparents) emits scene-referred
+                // linear HDR; the post composite applies exposure + tone mapping at the end.
+                context.frameUniforms.viewTransformOptions = SIMD4<Float>(1, 0, 0, 0)
+            }
         }
 
         // RT shadow mask: an early depth prepass + a compute trace/denoise through the shared TLAS,
@@ -2277,7 +2305,8 @@ public final class MetalRenderer: @MainActor Renderer {
                 cameraPosition: cameraPosition,
                 atmosphere: rasterFrameSnapshot.settings.atmosphere,
                 atmosphereTransmittanceLUT: environmentCoordinator.transmittanceLUT,
-                encoder: enc
+                encoder: enc,
+                targetColorFormat: hdrOrderingActive ? sceneColorFormat : nil
             )
             // context.frameUniforms is an IUO assigned by the shadows node; take a local for the
             // inout call, then write it back so the transparent node sees this pass's mutations.
@@ -2288,11 +2317,16 @@ public final class MetalRenderer: @MainActor Renderer {
             if usesDeferredVolumetrics {
                 forwardFrameU.volumetricParams.x = 0
             }
+            // HDR ordering: every pipeline binding into the HDR scene color needs the
+            // format-matched variant (the passed-in `forwardPipeline` already is one).
+            let inlineTransparentPipeline = hdrOrderingActive
+                ? forwardPass.reducedTargetTransparentPipeline(colorFormat: sceneColorFormat)
+                : forwardPass.transparentPipelineForRenderPass(useMSAA: useMSAA)
             forwardPass.encodeForwardPass(
                 snapshot: rasterFrameSnapshot,
                 frameUniforms: &forwardFrameU,
                 pipeline: forwardPipeline,
-                transparentPipeline: forwardPass.transparentPipelineForRenderPass(useMSAA: useMSAA),
+                transparentPipeline: inlineTransparentPipeline,
                 viewportSize: renderViewportSize,
                 drawsViewportGrid: true,
                 environment: context.forwardEnvironment,
@@ -2304,7 +2338,8 @@ public final class MetalRenderer: @MainActor Renderer {
                 layerMode: usesRefractionSplit ? .opaqueOnly : .all,
                 precomputedTileBindings: context.lightTiles,
                 hiZCulledObjectIDs: hiZCulledObjectIDs,
-                sampleCount: useMSAA ? sampleCount : 1
+                sampleCount: useMSAA ? sampleCount : 1,
+                targetColorFormat: hdrOrderingActive ? sceneColorFormat : nil
             )
             forwardFrameU.volumetricParams = context.frameUniforms.volumetricParams
             context.frameUniforms = forwardFrameU
@@ -2315,14 +2350,15 @@ public final class MetalRenderer: @MainActor Renderer {
                 lights: rasterFrameSnapshot.lights,
                 viewProjection: viewProjectionMatrix,
                 cameraForward: rasterFrameSnapshot.camera.forward,
-                encoder: enc
+                encoder: enc,
+                targetColorFormat: hdrOrderingActive ? sceneColorFormat : nil
             )
             particlePass.encode(
                 batches: rasterFrameSnapshot.particleBatches,
                 frameUniforms: forwardFrameU,
                 cameraRight: rasterFrameSnapshot.camera.right,
                 cameraUp: rasterFrameSnapshot.camera.up,
-                colorFormat: configuration.colorPixelFormat,
+                colorFormat: sceneColorFormat,
                 depthFormat: .depth32Float,
                 sampleCount: useMSAA ? sampleCount : 1,
                 resourceCache: resourceCache,
@@ -2445,11 +2481,19 @@ public final class MetalRenderer: @MainActor Renderer {
                     refractionSourceTexture: graphRefraction,
                     commandBuffer: cmd
                 ),
-                let singleSamplePipeline = forwardPass.singleSamplePipeline,
+                // HDR ordering: the non-OIT transparent path renders into the HDR scene color, so
+                // both the base and transparent binds need format-matched variants. The weighted-OIT
+                // path renders into its own fixed-format accumulation/revealage targets, so its
+                // pipeline is format-independent and unchanged.
+                let singleSamplePipeline = hdrOrderingActive
+                    ? forwardPass.formatMatchedOpaquePipeline(colorFormat: sceneColorFormat)
+                    : forwardPass.singleSamplePipeline,
                 let postForwardDepth,
                 let transparentPipeline = usesWeightedOIT
                     ? forwardPass.transparentWeightedOITPipelineForRenderPass()
-                    : forwardPass.transparentPipelineForRenderPass(useMSAA: false) else {
+                    : (hdrOrderingActive
+                        ? forwardPass.reducedTargetTransparentPipeline(colorFormat: sceneColorFormat)
+                        : forwardPass.transparentPipelineForRenderPass(useMSAA: false)) else {
                     context.pipelineFailure = .failedRenderEncoding
                     return
                 }
@@ -2490,7 +2534,8 @@ public final class MetalRenderer: @MainActor Renderer {
                     refractionTexture: context.refraction,
                     precomputedTileBindings: context.lightTiles,
                     sampleCount: 1,
-                    usesWeightedOIT: usesWeightedOIT
+                    usesWeightedOIT: usesWeightedOIT,
+                    targetColorFormat: hdrOrderingActive && !usesWeightedOIT ? sceneColorFormat : nil
                 )
                 context.frameUniforms = transparentFrameU
                 transparentEncoder.endEncoding()
@@ -2646,12 +2691,34 @@ public final class MetalRenderer: @MainActor Renderer {
                 }
             }
 
+            // Weighted-OIT HDR compose (HDR ordering): fold the transparent layer into the HDR
+            // scene color *before* the TAA resolve — transparents get temporal history, and the
+            // compose happens in scene-referred HDR ahead of the deferred tone map (closing the
+            // "OIT composites after the resolve" residual on this path). Declared after SSR so
+            // reflections keep sampling the opaque-only scene color, matching the classic order.
+            // On success the post composite must skip its own OIT compose (`oitComposedIntoScene`);
+            // on failure the frame falls back to the classic in-composite compose, still correct.
+            if hdrOrderingActive, usesWeightedOIT,
+               let oitAccumulationResource, let oitRevealageResource {
+                graph.addPass("oitCompose", reads: [oitAccumulationResource, oitRevealageResource, sceneColorResource], writes: [sceneColorResource]) { [self] in
+                    guard context.pipelineFailure == nil,
+                          let graphSceneColor = context.sceneColor,
+                          let graphOITTargets = context.oitTargets else { return }
+                    context.oitComposedIntoScene = rasterPostProcessPass.encodeWeightedOITCompose(
+                        targets: graphOITTargets,
+                        into: graphSceneColor,
+                        commandBuffer: cmd
+                    )
+                }
+            }
+
             // TAA: velocity target + temporal resolve, after every world-content
-            // writer (forward/transparent/volumetrics/SSR) and before post. The resolve output
-            // (the new history) *becomes* the frame's scene color for the post chain — no copy.
-            // Weighted-OIT layers composite in the post pass and therefore bypass the resolve
-            // (documented residual; the non-OIT transparent path renders into scene color and is
-            // resolved). Both passes write renderer-owned render targets — never uploads.
+            // writer (forward/transparent/volumetrics/SSR/OIT-compose) and before post. The
+            // resolve output (the new history) *becomes* the frame's scene color for the post
+            // chain — no copy. With HDR ordering active the resolve runs on scene-referred HDR
+            // (luminance-weighted blend) and weighted OIT was composed into the scene color above;
+            // without it (display-referred fallback) OIT still composites in the post pass and
+            // bypasses the resolve. Both passes write renderer-owned render targets — never uploads.
             if inputs.taaActive {
                 // Abstract dependency token: orders taa after velocity without allocating.
                 let velocityMotionResource = graph.declareTransient("velocityMotion")
@@ -2680,6 +2747,7 @@ public final class MetalRenderer: @MainActor Renderer {
                               width: graphWidth,
                               height: graphHeight,
                               feedback: inputs.taaFeedback,
+                              hdrResolve: hdrOrderingActive,
                               commandBuffer: cmd
                           ) else {
                         // No resolve this frame (allocation failure): post reads the unresolved
@@ -2705,6 +2773,7 @@ public final class MetalRenderer: @MainActor Renderer {
                     context.pipelineFailure = .failedRenderEncoding
                     return
                 }
+                statsBox.stats.usedHDRSceneColor = hdrOrderingActive
                 // The post pass writes at the render (reduced) size into the scaled target, or full size
                 // into the drawable; the upscale to the drawable is a separate pass under render scale.
                 let postTarget = usesRasterRenderScale ? context.scaledPostOutput : context.drawableTexture
@@ -2726,12 +2795,28 @@ public final class MetalRenderer: @MainActor Renderer {
                     // mode 0 keeps the inline full-resolution estimate.
                     aoUpsampleParams: rasterFrameSnapshot.settings.ambientOcclusion.gpuUpsampleParams(
                         reducedActive: usesReducedAO),
-                    aoTechniqueParams: rasterFrameSnapshot.settings.ambientOcclusion.gpuTechniqueParams
+                    aoTechniqueParams: rasterFrameSnapshot.settings.ambientOcclusion.gpuTechniqueParams,
+                    // HDR ordering: the scene color is scene-referred HDR — the composite applies
+                    // exposure + tone mapping at the end (after AO/bloom, before grade). `.zero`
+                    // keeps the classic display-referred composite byte-identical.
+                    viewTransformParams: hdrOrderingActive
+                        ? SIMD4<Float>(1,
+                                       rasterFrameSnapshot.settings.exposure,
+                                       Float(rasterFrameSnapshot.settings.toneMappingMode.rawValue),
+                                       0)
+                        : .zero
                 )
+                // With HDR ordering, OIT was already composed into the scene color before the TAA
+                // resolve — hand the composite no OIT targets (it then samples inert placeholders)
+                // so the transparent layer is not composed twice. The display-referred path (and
+                // the fallback when the compose pass could not encode) keeps the classic compose.
+                let postOITTargets = usesWeightedOIT && !context.oitComposedIntoScene
+                    ? context.oitTargets
+                    : nil
                 let bloomTexture = rasterFrameSnapshot.settings.bloom.usesMipChain
                     ? rasterPostProcessPass.encodeBloomMipChain(
                         sceneColorTexture: graphSceneColor,
-                        weightedOITTargets: usesWeightedOIT ? context.oitTargets : nil,
+                        weightedOITTargets: postOITTargets,
                         drawableSize: CGSize(width: postTarget.width, height: postTarget.height),
                         postUniforms: postUniforms,
                         commandBuffer: cmd)
@@ -2739,7 +2824,7 @@ public final class MetalRenderer: @MainActor Renderer {
                 if !rasterPostProcessPass.render(
                     sceneColorTexture: graphSceneColor,
                     drawableTexture: postTarget,
-                    weightedOITTargets: usesWeightedOIT ? context.oitTargets : nil,
+                    weightedOITTargets: postOITTargets,
                     depthTexture: rasterPostDepthTexture,
                     bloomTexture: bloomTexture,
                     ambientOcclusionTexture: usesReducedAO ? context.ambientOcclusion : nil,
@@ -2797,9 +2882,14 @@ public final class MetalRenderer: @MainActor Renderer {
                     context.pipelineFailure = .failedRenderEncoding
                     return
                 }
+                // HDR ordering: the foreground layer draws into the display-referred drawable
+                // *after* the post tone map, so its writers must tone-map inline — clear the
+                // frame-uniform deferral flag for this encode only.
+                var foregroundFrameUniforms = context.frameUniforms!
+                foregroundFrameUniforms.viewTransformOptions = .zero
                 guard Self.encodeForegroundLayer(
                     snapshot: rasterFrameSnapshot,
-                    frameUniforms: context.frameUniforms,
+                    frameUniforms: foregroundFrameUniforms,
                     drawableTexture: drawableTexture,
                     drawableSize: drawableSize,
                     depthTexture: foregroundDepthTexture,

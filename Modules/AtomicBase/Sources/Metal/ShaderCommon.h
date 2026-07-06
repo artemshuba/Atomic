@@ -137,6 +137,7 @@ struct FrameUniforms {
     float4 clipPlane;                // section cut equation (nx,ny,nz,-distance); keep if dot(clipPlane,float4(worldPos,1))>=0. .zero disables.
     float4 clipCapColorAndEnabled;   // rgb=linear cap color, w=cut enabled (1/0)
     float4 rtShadowOptions;          // x=RT shadow mask active (0/1), y=mask layer count, zw=reserved
+    float4 viewTransformOptions;     // x=defer view transform to post (1=write scene-referred HDR, skip exposure+tonemap), yzw=reserved
 };
 
 struct DrawUniforms {

@@ -422,11 +422,30 @@ enum MetalPipelineFactory {
         view: MTKView,
         sampleCount: Int? = nil
     ) throws -> MTLRenderPipelineState {
+        try makeViewportGridPlanePipelineState(
+            device: device,
+            library: library,
+            colorPixelFormat: view.colorPixelFormat,
+            depthPixelFormat: view.depthStencilPixelFormat,
+            sampleCount: sampleCount ?? view.sampleCount
+        )
+    }
+
+    /// Format-parameterized viewport-grid-plane pipeline (HDR ordering): the HDR scene-color
+    /// path needs a variant targeting the `rgba16Float` transient instead of the view's drawable
+    /// format. Same shader and alpha-blend state as the view-based overload above.
+    static func makeViewportGridPlanePipelineState(
+        device: MTLDevice,
+        library: MTLLibrary,
+        colorPixelFormat: MTLPixelFormat,
+        depthPixelFormat: MTLPixelFormat,
+        sampleCount: Int = 1
+    ) throws -> MTLRenderPipelineState {
         let descriptor = MTLRenderPipelineDescriptor()
         descriptor.vertexFunction = library.makeFunction(name: "v_viewport_grid_plane")
         descriptor.fragmentFunction = library.makeFunction(name: "f_viewport_grid_plane")
-        descriptor.rasterSampleCount = sampleCount ?? view.sampleCount
-        descriptor.colorAttachments[0].pixelFormat = view.colorPixelFormat
+        descriptor.rasterSampleCount = sampleCount
+        descriptor.colorAttachments[0].pixelFormat = colorPixelFormat
         descriptor.colorAttachments[0].isBlendingEnabled = true
         descriptor.colorAttachments[0].rgbBlendOperation = .add
         descriptor.colorAttachments[0].alphaBlendOperation = .add
@@ -434,7 +453,7 @@ enum MetalPipelineFactory {
         descriptor.colorAttachments[0].sourceAlphaBlendFactor = .sourceAlpha
         descriptor.colorAttachments[0].destinationRGBBlendFactor = .oneMinusSourceAlpha
         descriptor.colorAttachments[0].destinationAlphaBlendFactor = .oneMinusSourceAlpha
-        descriptor.depthAttachmentPixelFormat = view.depthStencilPixelFormat
+        descriptor.depthAttachmentPixelFormat = depthPixelFormat
         return try device.makeRenderPipelineState(descriptor: descriptor)
     }
 
@@ -585,6 +604,29 @@ enum MetalPipelineFactory {
         descriptor.vertexFunction = library.makeFunction(name: "v_raster_post_fullscreen")
         descriptor.fragmentFunction = library.makeFunction(name: "f_raster_bloom_composite")
         descriptor.colorAttachments[0].pixelFormat = colorPixelFormat
+        return try device.makeRenderPipelineState(descriptor: descriptor)
+    }
+
+    /// HDR ordering: weighted-OIT HDR compose (`f_weighted_oit_compose`) — folds the transparent
+    /// layer into the HDR scene color before the TAA resolve. Blend `source * 1 + destination *
+    /// sourceAlpha` with the fragment emitting premultiplied `(transparent * (1 - revealage),
+    /// revealage)` reproduces the classic weighted-OIT compose exactly (see PostProcess.metal).
+    nonisolated static func makeWeightedOITComposePipelineState(
+        device: MTLDevice,
+        library: MTLLibrary,
+        colorPixelFormat: MTLPixelFormat
+    ) throws -> MTLRenderPipelineState {
+        let descriptor = MTLRenderPipelineDescriptor()
+        descriptor.vertexFunction = library.makeFunction(name: "v_raster_post_fullscreen")
+        descriptor.fragmentFunction = library.makeFunction(name: "f_weighted_oit_compose")
+        descriptor.colorAttachments[0].pixelFormat = colorPixelFormat
+        descriptor.colorAttachments[0].isBlendingEnabled = true
+        descriptor.colorAttachments[0].rgbBlendOperation = .add
+        descriptor.colorAttachments[0].alphaBlendOperation = .add
+        descriptor.colorAttachments[0].sourceRGBBlendFactor = .one
+        descriptor.colorAttachments[0].sourceAlphaBlendFactor = .one
+        descriptor.colorAttachments[0].destinationRGBBlendFactor = .sourceAlpha
+        descriptor.colorAttachments[0].destinationAlphaBlendFactor = .zero
         return try device.makeRenderPipelineState(descriptor: descriptor)
     }
 

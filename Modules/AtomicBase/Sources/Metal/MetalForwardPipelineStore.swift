@@ -28,6 +28,19 @@ final class MetalForwardPipelineStore: @unchecked Sendable {
     /// reduced pass always encodes `usesWeightedOIT: false` at sampleCount 1.
     private var reducedTargetTransparentPipeline: MTLRenderPipelineState?
     private var reducedTargetTransparentPipelineColorFormat: MTLPixelFormat = .invalid
+    /// HDR ordering: format-matched variants of every stock pipeline that renders into the scene
+    /// color while the HDR scene-color path is active (TAA/SSGI — the transient is then
+    /// `rgba16Float`, not the drawable format these instance pipelines were built for). Lazily built
+    /// on the first HDR frame and cached per format (rebuilt only if the target format changes);
+    /// the display-referred path never builds them, keeping the default frame allocation-identical.
+    private var formatMatchedOpaquePipeline: MTLRenderPipelineState?
+    private var formatMatchedOpaquePipelineColorFormat: MTLPixelFormat = .invalid
+    private var formatMatchedSkyboxPipeline: MTLRenderPipelineState?
+    private var formatMatchedSkyboxPipelineColorFormat: MTLPixelFormat = .invalid
+    private var formatMatchedGridPlanePipeline: MTLRenderPipelineState?
+    private var formatMatchedGridPlanePipelineColorFormat: MTLPixelFormat = .invalid
+    private var formatMatchedLightVisualPipeline: MTLRenderPipelineState?
+    private var formatMatchedLightVisualPipelineColorFormat: MTLPixelFormat = .invalid
     /// Section-cut cap pipeline (`v_clip_cap`/`f_clip_cap`), lazily built the first time a frame has a
     /// clip plane and cached per `(colorFormat, depthFormat, sampleCount)` so the same target reuses
     /// it. Clip-free scenes never build it, keeping the default path allocation-identical.
@@ -104,12 +117,104 @@ final class MetalForwardPipelineStore: @unchecked Sendable {
         return pipeline
     }
 
-    /// Returns (lazily building) the cap pipeline matched to the current target format and sample
-    /// count. Built only when a clip plane is present, so clip-free scenes never allocate it.
-    func clipCapPipeline(sampleCount: Int) -> MTLRenderPipelineState? {
+    /// HDR ordering: the stock **opaque** forward pipeline matched to `colorFormat` (single
+    /// sample — the HDR scene-color path replaces MSAA). Returns the instance pipeline unchanged
+    /// when the format already matches; otherwise lazily builds and caches the variant.
+    func formatMatchedOpaquePipeline(colorFormat: MTLPixelFormat) -> MTLRenderPipelineState? {
+        guard colorFormat != colorPixelFormat else { return pipeline }
+        if let cached = formatMatchedOpaquePipeline,
+           formatMatchedOpaquePipelineColorFormat == colorFormat {
+            return cached
+        }
+        guard let library = defaultLibrary,
+              let variant = try? MetalPipelineFactory.makeForwardPipelineState(
+                  device: device,
+                  library: library,
+                  colorPixelFormat: colorFormat,
+                  depthPixelFormat: depthPixelFormat == .invalid ? .depth32Float : depthPixelFormat
+              ) else {
+            return nil
+        }
+        formatMatchedOpaquePipeline = variant
+        formatMatchedOpaquePipelineColorFormat = colorFormat
+        return variant
+    }
+
+    /// HDR ordering: the skybox pipeline matched to `colorFormat` (single sample). Same
+    /// lazily-built-and-cached policy as ``formatMatchedOpaquePipeline(colorFormat:)``.
+    func formatMatchedSkyboxPipeline(colorFormat: MTLPixelFormat) -> MTLRenderPipelineState? {
+        guard colorFormat != colorPixelFormat else { return skyboxPipeline }
+        if let cached = formatMatchedSkyboxPipeline,
+           formatMatchedSkyboxPipelineColorFormat == colorFormat {
+            return cached
+        }
+        guard let library = defaultLibrary,
+              let variant = try? MetalPipelineFactory.makeSkyboxPipelineState(
+                  device: device,
+                  library: library,
+                  colorPixelFormat: colorFormat,
+                  depthPixelFormat: depthPixelFormat == .invalid ? .depth32Float : depthPixelFormat
+              ) else {
+            return nil
+        }
+        formatMatchedSkyboxPipeline = variant
+        formatMatchedSkyboxPipelineColorFormat = colorFormat
+        return variant
+    }
+
+    /// HDR ordering: the viewport-grid-plane pipeline matched to `colorFormat` (single sample).
+    /// Same lazily-built-and-cached policy as ``formatMatchedOpaquePipeline(colorFormat:)``.
+    func formatMatchedGridPlanePipeline(colorFormat: MTLPixelFormat) -> MTLRenderPipelineState? {
+        guard colorFormat != colorPixelFormat else { return viewportGridPlanePipeline }
+        if let cached = formatMatchedGridPlanePipeline,
+           formatMatchedGridPlanePipelineColorFormat == colorFormat {
+            return cached
+        }
+        guard let library = defaultLibrary,
+              let variant = try? MetalPipelineFactory.makeViewportGridPlanePipelineState(
+                  device: device,
+                  library: library,
+                  colorPixelFormat: colorFormat,
+                  depthPixelFormat: depthPixelFormat == .invalid ? .depth32Float : depthPixelFormat,
+                  sampleCount: 1
+              ) else {
+            return nil
+        }
+        formatMatchedGridPlanePipeline = variant
+        formatMatchedGridPlanePipelineColorFormat = colorFormat
+        return variant
+    }
+
+    /// HDR ordering: the light-visual pipeline matched to `colorFormat` (single sample).
+    /// Same lazily-built-and-cached policy as ``formatMatchedOpaquePipeline(colorFormat:)``.
+    func formatMatchedLightVisualPipeline(colorFormat: MTLPixelFormat) -> MTLRenderPipelineState? {
+        guard colorFormat != colorPixelFormat else { return lightVisualPipeline }
+        if let cached = formatMatchedLightVisualPipeline,
+           formatMatchedLightVisualPipelineColorFormat == colorFormat {
+            return cached
+        }
+        guard let library = defaultLibrary,
+              let variant = try? MetalPipelineFactory.makeLightVisualPipelineState(
+                  device: device,
+                  library: library,
+                  colorPixelFormat: colorFormat,
+                  depthPixelFormat: depthPixelFormat == .invalid ? .depth32Float : depthPixelFormat
+              ) else {
+            return nil
+        }
+        formatMatchedLightVisualPipeline = variant
+        formatMatchedLightVisualPipelineColorFormat = colorFormat
+        return variant
+    }
+
+    /// Returns (lazily building) the cap pipeline matched to the target format and sample count.
+    /// Built only when a clip plane is present, so clip-free scenes never allocate it.
+    /// `colorFormat` overrides the instance format for the HDR scene-color path; `nil` (every
+    /// display-referred caller) keeps the configured format.
+    func clipCapPipeline(sampleCount: Int, colorFormat: MTLPixelFormat? = nil) -> MTLRenderPipelineState? {
         guard let defaultLibrary else { return nil }
         let key = ClipCapPipelineKey(
-            colorFormat: colorPixelFormat,
+            colorFormat: colorFormat ?? colorPixelFormat,
             depthFormat: depthPixelFormat == .invalid ? .depth32Float : depthPixelFormat,
             sampleCount: sampleCount
         )

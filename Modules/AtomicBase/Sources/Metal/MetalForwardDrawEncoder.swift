@@ -231,14 +231,16 @@ final class MetalForwardDrawEncoder: @unchecked Sendable {
                                      encoder: MTLRenderCommandEncoder,
                                      stats: inout RendererStats,
                                      basePipeline: MTLRenderPipelineState,
-                                     sampleCount: Int) {
+                                     sampleCount: Int,
+                                     shaderColorFormat: MTLPixelFormat? = nil) {
         guard let culledObjectIDs, !culledObjectIDs.isEmpty else {
             drawRenderItemSnapshots(
                 items,
                 encoder: encoder,
                 stats: &stats,
                 basePipeline: basePipeline,
-                sampleCount: sampleCount
+                sampleCount: sampleCount,
+                shaderColorFormat: shaderColorFormat
             )
             return
         }
@@ -252,7 +254,8 @@ final class MetalForwardDrawEncoder: @unchecked Sendable {
                 encoder: encoder,
                 stats: &stats,
                 basePipeline: basePipeline,
-                sampleCount: sampleCount
+                sampleCount: sampleCount,
+                shaderColorFormat: shaderColorFormat
             )
         }
     }
@@ -267,7 +270,8 @@ final class MetalForwardDrawEncoder: @unchecked Sendable {
         encoder: MTLRenderCommandEncoder,
         stats: inout RendererStats,
         sampleCount: Int,
-        hiZCulledObjectIDs: Set<UInt64>?
+        hiZCulledObjectIDs: Set<UInt64>?,
+        shaderColorFormat: MTLPixelFormat? = nil
     ) {
         clipParticipatingOpaqueItems.removeAll(keepingCapacity: true)
         clipExemptOpaqueItems.removeAll(keepingCapacity: true)
@@ -287,7 +291,8 @@ final class MetalForwardDrawEncoder: @unchecked Sendable {
             encoder: encoder,
             stats: &stats,
             basePipeline: pipeline,
-            sampleCount: sampleCount
+            sampleCount: sampleCount,
+            shaderColorFormat: shaderColorFormat
         )
 
         // Opted-out meshes render whole: disable the cut for their draw, then restore it.
@@ -300,7 +305,8 @@ final class MetalForwardDrawEncoder: @unchecked Sendable {
                 encoder: encoder,
                 stats: &stats,
                 basePipeline: pipeline,
-                sampleCount: sampleCount
+                sampleCount: sampleCount,
+                shaderColorFormat: shaderColorFormat
             )
             bindClipPlane(enabled: true, into: &frameUniforms, encoder: encoder)
         }
@@ -312,7 +318,8 @@ final class MetalForwardDrawEncoder: @unchecked Sendable {
             encoder: encoder,
             stats: &stats,
             sampleCount: sampleCount,
-            hiZCulledObjectIDs: hiZCulledObjectIDs
+            hiZCulledObjectIDs: hiZCulledObjectIDs,
+            shaderColorFormat: shaderColorFormat
         )
 
         // Restore the standard forward pipeline for any layers drawn after the opaque block.
@@ -327,9 +334,11 @@ final class MetalForwardDrawEncoder: @unchecked Sendable {
         encoder: MTLRenderCommandEncoder,
         stats: inout RendererStats,
         sampleCount: Int,
-        hiZCulledObjectIDs: Set<UInt64>?
+        hiZCulledObjectIDs: Set<UInt64>?,
+        shaderColorFormat: MTLPixelFormat? = nil
     ) {
-        guard !items.isEmpty, let capPipeline = pipelines.clipCapPipeline(sampleCount: sampleCount) else { return }
+        guard !items.isEmpty,
+              let capPipeline = pipelines.clipCapPipeline(sampleCount: sampleCount, colorFormat: shaderColorFormat) else { return }
         var frame = frameUniforms
         encoder.setRenderPipelineState(capPipeline)
         encoder.setCullMode(.front) // draw only interior back-faces; their fronts were cut away

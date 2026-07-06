@@ -99,4 +99,9 @@ final class MetalFrameContext {
     var lightTiles: MetalForwardRenderPass.ForwardLightTileBindings? = nil
     /// Weighted-OIT accumulation/revealage targets bound by the transparent node and read by post.
     var oitTargets: MetalRasterPostProcessPass.WeightedOITTargets? = nil
+    /// HDR ordering: `true` once the `oitCompose` node folded the weighted-OIT layer into the
+    /// HDR scene color (before the TAA resolve); the post composite then skips its own OIT compose
+    /// so the transparent layer is not applied twice. Stays `false` on the display-referred path
+    /// and when the compose pass could not encode (post then composes OIT classically).
+    var oitComposedIntoScene = false
 }

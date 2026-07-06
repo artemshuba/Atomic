@@ -17,7 +17,33 @@ struct RasterPostUniforms {
     float4 aoDepthParams;     // x/y = depth→view-distance terms A/B (viewDist = B / (depth + A)), zw = reserved
     float4 aoUpsampleParams;  // x = AO source mode (0 inline / 1 reduced bilinear / 2 reduced depth-aware), y = depth sigma (m), zw = reserved
     float4 aoTechniqueParams; // x = technique (0 SSAO / 1 GTAO), y = GTAO slices, z = GTAO steps/side, w = reserved
+    float4 viewTransformParams; // x = view transform deferred here (0/1), y = exposure stops, z = tone-map mode (1 Reinhard / 2 ACES), w = reserved (HDR ordering)
 };
+
+// Deferred view transform (HDR ordering): exposure + tone mapping applied at the END of the post
+// composite when the forward writers emitted scene-referred linear HDR (viewTransformParams.x >= 0.5).
+// Mirrors `apply_view_transform` in Shaders.metal exactly (same exposure clamp, same Reinhard /
+// Narkowicz-ACES operators), so toggling the deferral moves *where* the transform runs, not *what* it
+// computes. In the linear (no tone map) mode the exposed color is clamped to [0,1] here, matching the
+// implicit store clamp of the display-referred 8-bit path.
+static float3 raster_post_apply_view_transform(float3 linearColor, constant RasterPostUniforms& post) {
+    uint toneMappingMode = (uint)round(post.viewTransformParams.z);
+    float exposureMultiplier = exp2(clamp(post.viewTransformParams.y, -10.0, 10.0));
+    float3 exposedColor = max(linearColor, float3(0.0)) * exposureMultiplier;
+
+    if (toneMappingMode == 1) { // Reinhard
+        return exposedColor / (exposedColor + float3(1.0));
+    }
+    if (toneMappingMode == 2) { // ACES approximation (Narkowicz 2015)
+        const float a = 2.51;
+        const float b = 0.03;
+        const float c = 2.43;
+        const float d = 0.59;
+        const float e = 0.14;
+        return saturate((exposedColor * (a * exposedColor + b)) / (exposedColor * (c * exposedColor + d) + e));
+    }
+    return min(exposedColor, float3(1.0));
+}
 
 vertex RasterPostOut v_raster_post_fullscreen(uint vertexID [[vertex_id]]) {
     float2 positions[3] = {
@@ -494,11 +520,41 @@ fragment float4 f_raster_bloom_composite(RasterPostOut in [[stage_in]],
         }
     }
 
-    float3 composited = min(centerColor * ao + bloom, float3(1.0));
+    // HDR ordering: with the view transform deferred here, AO/bloom composed above happened in
+    // scene-referred HDR; exposure + tone mapping run now, and grading stays display-referred (after
+    // the transform), matching its display-referred meaning on the classic path. With the deferral
+    // inactive (`viewTransformParams.x == 0`, every display-referred caller) the classic clamp is byte-identical.
+    float3 composited;
+    if (post.viewTransformParams.x >= 0.5) {
+        composited = raster_post_apply_view_transform(centerColor * ao + bloom, post);
+    } else {
+        composited = min(centerColor * ao + bloom, float3(1.0));
+    }
     if (post.gradeParams.x > 0.5) {
         composited = apply_color_grade(composited, post);
     }
     return float4(composited, 1.0);
+}
+
+// Weighted-OIT HDR compose (HDR ordering): folds the transparent layer into the scene color
+// *before* the TAA resolve — so the temporal history sees transparents — instead of inside the final
+// composite. Fullscreen pass over the OIT accumulation/revealage targets; the pipeline blends with
+// sourceFactor = one / destinationFactor = sourceAlpha, so writing premultiplied
+// `(transparent * (1 - revealage), revealage)` yields exactly the classic compose
+// `opaque * revealage + transparent * (1 - revealage)`. Pixels with no transparent coverage output
+// `(0, 0, 0, 1)`, leaving the destination untouched. Encoded only on the HDR-ordering path; the
+// classic display-referred path keeps composing OIT in `f_raster_bloom_composite`.
+fragment float4 f_weighted_oit_compose(RasterPostOut in [[stage_in]],
+                                       texture2d<float> oitAccumulation [[texture(0)]],
+                                       texture2d<float> oitRevealage [[texture(1)]]) {
+    constexpr sampler oitSampler(coord::normalized, address::clamp_to_edge, filter::nearest);
+    float4 accumulation = oitAccumulation.sample(oitSampler, in.uv);
+    float revealage = saturate(oitRevealage.sample(oitSampler, in.uv).r);
+    if (accumulation.a <= 0.00001 || revealage >= 0.9999) {
+        return float4(0.0, 0.0, 0.0, 1.0);
+    }
+    float3 transparentColor = accumulation.rgb / max(accumulation.a, 0.00001);
+    return float4(max(transparentColor, float3(0.0)) * (1.0 - revealage), revealage);
 }
 
 // --- Mip-chain bloom (dual-filter): prefilter → 13-tap downsample chain → 3x3-tent upsample-accumulate ---

@@ -92,6 +92,7 @@ struct FrameUniforms {
     float4 clipPlane;                // section-cut plane (nx,ny,nz,-distance); .zero = no cut
     float4 clipCapColorAndEnabled;   // rgb=linear cap color, w=cut enabled (1/0)
     float4 rtShadowOptions;          // x=RT shadow mask active (0/1), y=mask layer count, zw=reserved
+    float4 viewTransformOptions;     // x=defer view transform to post (1=write scene-referred HDR), yzw=reserved
 };
 
 // -- Leaf helpers: verbatim mirror of the engine forward pass (composition lives in AtomicForwardShading.h) --
@@ -129,6 +130,12 @@ static float3 aces_fitted_approximation(float3 color) {
 }
 
 static float3 apply_view_transform(float3 linearColor, constant FrameUniforms& frame) {
+    // HDR render-space ordering: when the view transform is deferred to the post
+    // composite, world-content writers emit scene-referred linear HDR unchanged (exposure + tone
+    // mapping are applied once, at the end of post, after TAA/SSGI accumulation and OIT compose).
+    if (frame.viewTransformOptions.x >= 0.5) {
+        return max(linearColor, float3(0.0));
+    }
     uint toneMappingMode = (uint)round(frame.rendererOptions.z);
     float exposureMultiplier = exp2(clamp(frame.rendererOptions.y, -10.0, 10.0));
     float3 exposedColor = max(linearColor, float3(0.0)) * exposureMultiplier;

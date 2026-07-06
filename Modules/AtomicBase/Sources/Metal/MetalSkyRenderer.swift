@@ -16,6 +16,8 @@ final class MetalSkyRenderer: @unchecked Sendable {
 
     /// Draws the procedural gradient sky as a fullscreen triangle at the start of the forward
     /// pass. Depth writes are off, so scene geometry drawn after it overwrites sky pixels.
+    /// `targetColorFormat` binds the format-matched skybox variant when the pass targets the HDR
+    /// scene color (HDR ordering); `nil` keeps the instance pipeline unchanged.
     func drawSkyIfNeeded(
         sceneEnvironment: SceneEnvironment,
         environment: MetalForwardRenderPass.EnvironmentBindings,
@@ -24,7 +26,8 @@ final class MetalSkyRenderer: @unchecked Sendable {
         cameraPosition: Vector3,
         atmosphere: RendererAtmosphereSettings,
         atmosphereTransmittanceLUT: MTLTexture?,
-        encoder: MTLRenderCommandEncoder
+        encoder: MTLRenderCommandEncoder,
+        targetColorFormat: MTLPixelFormat? = nil
     ) {
         // The skybox pass renders the procedural sky *or*, when the environment holds a cubemap, samples
         // that cube directly (`environmentIsCube == 1`, params ignored). A `.cubemap` scene background thus
@@ -38,7 +41,9 @@ final class MetalSkyRenderer: @unchecked Sendable {
         case .rendererDefault, .color, .cubemap:
             return
         }
-        guard let skyboxPipeline = pipelines.skyboxPipeline,
+        let resolvedPipeline = targetColorFormat.map { pipelines.formatMatchedSkyboxPipeline(colorFormat: $0) }
+            ?? pipelines.skyboxPipeline
+        guard let skyboxPipeline = resolvedPipeline,
               let depthAlwaysReadOnlyState = pipelines.depthAlwaysReadOnlyState else {
             return
         }

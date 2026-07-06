@@ -16,9 +16,13 @@ using namespace metal;
 // clamp this is the disocclusion rejection: history revealed from behind a mover falls outside
 // the disoccluded region's color bounds and is clamped away.
 //
-// Space: this pipeline's post chain is display-referred (scene color is the drawable format;
-// the R0 "deliberate HDR ordering" refactor is a documented follow-up), so the resolve blends
-// display-referred values — no Karis/luminance weighting needed while inputs are bounded [0,1].
+// Space (HDR ordering): with `params.z >= 0.5` the resolve runs on **scene-referred linear
+// HDR** — the forward writers defer exposure/tone mapping to the post composite while TAA is
+// active — so accumulation and the YCoCg clamp happen on HDR radiance and the tone map runs once,
+// afterwards. Firefly control in HDR: the current/history blend is luminance-weighted (Karis
+// anti-flicker average, weight `1 / (1 + luma)`), so one hot sample cannot dominate the running
+// mean; the neighborhood AABB clamp bounds the history side as before. With `params.z == 0`
+// (display-referred [0,1] inputs — the original behavior) the plain `mix` is kept byte-identical.
 //
 // History invalidation is driven from the Swift side (`historyValid` uniform): first frame,
 // resize, scene swap, camera teleport, AA-mode toggle → the pass outputs the current frame
@@ -31,7 +35,8 @@ struct TAAVertexOut {
 
 // Uniform layout mirrors the Swift `GPUTemporalAAUniforms`.
 struct TAAUniforms {
-    // x = history feedback (0.5...0.98), y = history valid (0/1), zw = reserved.
+    // x = history feedback (0.5...0.98), y = history valid (0/1),
+    // z = HDR resolve (scene-referred inputs, luminance-weighted blend), w = reserved.
     float4 params;
 };
 
@@ -118,6 +123,18 @@ fragment float4 f_taa_resolve(TAAVertexOut in [[stage_in]],
     history = taa_ycocg_to_rgb(historyYCoCg);
 
     float feedback = clamp(taa.params.x, 0.0, 0.98);
-    float3 resolved = mix(current, history, feedback);
+    float3 resolved;
+    if (taa.params.z >= 0.5) {
+        // HDR resolve: Karis anti-flicker weighted average — each side of the blend is
+        // weighted by 1/(1+luma), so an HDR firefly in the current sample (or one that survived
+        // the clamp in history) is averaged with proportionally less energy instead of flashing.
+        float currentWeight = (1.0 - feedback) / (1.0 + dot(current, float3(0.2126, 0.7152, 0.0722)));
+        float historyWeight = feedback / (1.0 + dot(history, float3(0.2126, 0.7152, 0.0722)));
+        resolved = (current * currentWeight + history * historyWeight)
+            / max(currentWeight + historyWeight, 1e-5);
+    } else {
+        // Display-referred resolve (the original behavior, byte-identical).
+        resolved = mix(current, history, feedback);
+    }
     return float4(resolved, 1.0);
 }

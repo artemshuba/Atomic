@@ -1855,6 +1855,11 @@ public struct RendererStats: Equatable, Sendable {
     /// ``RendererAntiAliasingMode/temporal``); false when MSAA/no-AA rendered the frame or TAA was
     /// bypassed (no scene-color intermediate / debug view / still). Diagnostics only.
     public var usedTemporalAntiAliasing = false
+    /// True when this frame ran the scene-color pipeline in scene-referred HDR (HDR ordering:
+    /// HDR transient, deferred exposure/tone map in the post composite, OIT composed before the
+    /// TAA resolve). False on the classic display-referred path — including the fallback when the
+    /// format-matched pipeline variants could not be built. Diagnostics only.
+    public var usedHDRSceneColor = false
     /// Completed-frame rate reported by the renderer.
     public var framesPerSecond: Double
     /// CPU wall time for the current frame.

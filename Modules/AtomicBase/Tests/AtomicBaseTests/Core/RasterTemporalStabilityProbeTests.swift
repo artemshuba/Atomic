@@ -333,6 +333,11 @@ final class RasterTemporalStabilityProbeTests: XCTestCase {
 
         XCTAssertEqual(stats.frameStatus, .rendered)
         XCTAssertTrue(stats.usedTemporalAntiAliasing)
+        // HDR ordering: a live TAA frame must actually run the scene-referred HDR pipeline
+        // (format-matched pipelines built, deferred view transform, HDR resolve) — not silently
+        // fall back to the display-referred path.
+        XCTAssertTrue(stats.usedHDRSceneColor,
+                      "TAA frames must run the scene-referred HDR pipeline (HDR ordering)")
         let names = Set(stats.passTimingsMilliseconds.map(\.name))
         XCTAssertTrue(names.contains("velocity"), "velocity pass must be visible in timings; got \(names)")
         XCTAssertTrue(names.contains("taa"), "taa pass must be visible in timings; got \(names)")

@@ -139,6 +139,12 @@ final class MetalForwardRenderPass: @unchecked Sendable {
         pipelines.reducedTargetTransparentPipeline(colorFormat: colorFormat)
     }
 
+    /// HDR ordering: the stock opaque forward pipeline matched to `colorFormat`
+    /// (see `MetalForwardPipelineStore.formatMatchedOpaquePipeline(colorFormat:)`).
+    func formatMatchedOpaquePipeline(colorFormat: MTLPixelFormat) -> MTLRenderPipelineState? {
+        pipelines.formatMatchedOpaquePipeline(colorFormat: colorFormat)
+    }
+
     /// Test seam: the registered-material alpha-blend pipeline the reduced pass would bind for
     /// `shaderID` against a target of `colorFormat`. Mirrors the draw encoder's lookup
     /// (`.alphaBlend`, sampleCount 1) so a test can assert the registry builds a variant matching the
@@ -370,7 +376,8 @@ final class MetalForwardRenderPass: @unchecked Sendable {
         cameraPosition: Vector3,
         atmosphere: RendererAtmosphereSettings,
         atmosphereTransmittanceLUT: MTLTexture?,
-        encoder: MTLRenderCommandEncoder
+        encoder: MTLRenderCommandEncoder,
+        targetColorFormat: MTLPixelFormat? = nil
     ) {
         skyRenderer.drawSkyIfNeeded(
             sceneEnvironment: sceneEnvironment,
@@ -380,7 +387,8 @@ final class MetalForwardRenderPass: @unchecked Sendable {
             cameraPosition: cameraPosition,
             atmosphere: atmosphere,
             atmosphereTransmittanceLUT: atmosphereTransmittanceLUT,
-            encoder: encoder
+            encoder: encoder,
+            targetColorFormat: targetColorFormat
         )
     }
 
@@ -396,10 +404,15 @@ final class MetalForwardRenderPass: @unchecked Sendable {
         lights: [RenderLight],
         viewProjection: Matrix4x4,
         cameraForward: Vector3,
-        encoder: MTLRenderCommandEncoder
+        encoder: MTLRenderCommandEncoder,
+        targetColorFormat: MTLPixelFormat? = nil
     ) {
+        // HDR ordering: bind the format-matched variant when the pass targets the HDR scene
+        // color; `nil` (every display-referred caller) keeps the instance pipeline unchanged.
+        let resolvedPipeline = targetColorFormat.map { pipelines.formatMatchedLightVisualPipeline(colorFormat: $0) }
+            ?? pipelines.lightVisualPipeline
         guard settings.isEnabled,
-              let lightVisualPipeline = pipelines.lightVisualPipeline,
+              let lightVisualPipeline = resolvedPipeline,
               let depthReadOnlyState,
               let light = lights.first(where: { $0.type == .directional }) else {
             return
@@ -629,7 +642,8 @@ final class MetalForwardRenderPass: @unchecked Sendable {
                 encoder: encoder,
                 stats: &stats,
                 basePipeline: pipeline,
-                sampleCount: sampleCount
+                sampleCount: sampleCount,
+                shaderColorFormat: targetColorFormat
             )
             if hasClipPlane {
                 drawEncoder.bindClipPlane(enabled: true, into: &frameUniforms, encoder: encoder)
@@ -637,10 +651,14 @@ final class MetalForwardRenderPass: @unchecked Sendable {
         }
 
         if drawsOpaqueLayers && drawsViewportGrid {
+            // HDR ordering: the grid alpha-blends into the scene color, so it needs the
+            // format-matched variant when the pass targets the HDR transient.
+            let gridPipeline = targetColorFormat.map { pipelines.formatMatchedGridPlanePipeline(colorFormat: $0) }
+                ?? pipelines.viewportGridPlanePipeline
             drawViewportGridIfNeeded(
                 settings: options.viewportGrid,
                 frameUniforms: frameUniforms,
-                pipeline: pipelines.viewportGridPlanePipeline,
+                pipeline: gridPipeline,
                 depthState: depthAlwaysReadOnlyState,
                 encoder: encoder
             )
@@ -663,7 +681,8 @@ final class MetalForwardRenderPass: @unchecked Sendable {
                     encoder: encoder,
                     stats: &stats,
                     sampleCount: sampleCount,
-                    hiZCulledObjectIDs: hiZCulledObjectIDs
+                    hiZCulledObjectIDs: hiZCulledObjectIDs,
+                    shaderColorFormat: targetColorFormat
                 )
             } else if drawsOpaqueLayers {
                 drawEncoder.drawOpaqueMainItemSnapshots(
@@ -672,7 +691,8 @@ final class MetalForwardRenderPass: @unchecked Sendable {
                     encoder: encoder,
                     stats: &stats,
                     basePipeline: pipeline,
-                    sampleCount: sampleCount
+                    sampleCount: sampleCount,
+                    shaderColorFormat: targetColorFormat
                 )
             }
 
@@ -690,7 +710,8 @@ final class MetalForwardRenderPass: @unchecked Sendable {
                     stats: &stats,
                     basePipeline: transparentPipeline,
                     shaderPipelineMode: usesWeightedOIT ? .weightedOIT : .alphaBlend,
-                    sampleCount: usesWeightedOIT ? 1 : sampleCount
+                    sampleCount: usesWeightedOIT ? 1 : sampleCount,
+                    shaderColorFormat: targetColorFormat
                 )
             }
 
