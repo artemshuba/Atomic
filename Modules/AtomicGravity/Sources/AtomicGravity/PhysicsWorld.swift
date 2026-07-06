@@ -483,21 +483,25 @@ public final class PhysicsWorld {
             for staticSlot in staticSlots where !store.flags[staticSlot].contains(.trigger) {
                 switch store.shape[staticSlot] {
                 case let .plane(normal, offset):
+                    // Infinite planes keep their dedicated path (correct and cheaper than SAT).
                     if let constraint = makePlaneConstraint(
                         slot, normal: normal.normalized(), offset: offset, staticSlot: staticSlot,
                         contactedSlots: &contactedSlots, stableRestingSlots: &stableRestingSlots
                     ) {
                         constraints.append(constraint)
                     }
-                case .box:
-                    if let constraint = makeStaticBoxConstraint(
+                case .box, .convexHull, .sphere:
+                    // Box/convex hit from ANY direction, and static spheres, all route through the same
+                    // narrowphase as a dynamic pair, treating the static slot as an infinite-mass body
+                    // (its `inverseMass`/inertia are already zero in the store). Spheres use the AABB
+                    // fallback in `dynamicPairContact`, the same pre-existing approximation dynamic
+                    // sphere pairs use — now consistent for statics rather than skipped.
+                    if let constraint = makeStaticConstraint(
                         slot, staticSlot,
                         contactedSlots: &contactedSlots, stableRestingSlots: &stableRestingSlots
                     ) {
                         constraints.append(constraint)
                     }
-                case .sphere, .convexHull:
-                    break
                 }
             }
         }
@@ -638,23 +642,38 @@ public final class PhysicsWorld {
         return states
     }
 
-    private func makeStaticBoxConstraint(
+    /// Unified dynamic-vs-static-collider contact for box, convex-hull, and sphere statics. The static
+    /// slot is treated as an infinite-mass body B (`bInverseMass`/inertia already zero in the store), so
+    /// the contact routes through the very same narrowphase used for dynamic pairs and therefore hits
+    /// from any direction (side hits included). The constraint keeps `b == nil` so the solver never
+    /// tries to move the static; the static slot is carried in the separation and event fields for
+    /// penetration recompute and contact publishing.
+    private func makeStaticConstraint(
         _ slot: Int,
         _ staticSlot: Int,
         contactedSlots: inout Set<Int>,
         stableRestingSlots: inout Set<Int>
     ) -> ContactConstraint? {
-        guard let contact = staticBoxContact(slot, staticSlot) else { return nil }
+        // `dynamicPairContact` returns a normal pointing from the first slot (A, dynamic) toward the
+        // second (B, static).
+        guard let contact = dynamicPairContact(slot, staticSlot) else { return nil }
 
         contactedSlots.insert(slot)
-        stableRestingSlots.insert(slot)
+        // Unlike the old top-face-only path (which always parked the body as a stable rest), the unified
+        // path only marks a support-like contact: the normal must push the body up, the box/hull must be
+        // face-aligned with it, and there must be a real (≥3-point) manifold — a body scraping a wall
+        // (normal.y ≈ 0) is contacted but never parked, so it stays awake.
+        if isStableStaticRestingContact(slot: slot, firstToSecondNormal: contact.normal, points: contact.points) {
+            stableRestingSlots.insert(slot)
+        }
 
         let inverseMassA = store.inverseMass[slot]
         let inverseInertiaA = store.worldInverseInertia[slot]
-        let normal = Vector3(0, 1, 0)
+        // `contact.normal` points A→B (dynamic→static); negate so the constraint normal pushes A out.
+        let normal = -contact.normal
         let material = combinedMaterial(store.material[slot], store.material[staticSlot])
         let points = makePointStates(
-            a: slot, b: nil, normal: normal, points: [contact.point],
+            a: slot, b: nil, normal: normal, points: contact.points,
             aInverseMass: inverseMassA, bInverseMass: 0,
             aInverseInertia: inverseInertiaA, bInverseInertia: zeroInertia,
             restitution: material.restitution
@@ -665,37 +684,43 @@ public final class PhysicsWorld {
             normal: normal, friction: material.friction,
             aInverseMass: inverseMassA, bInverseMass: 0,
             aInverseInertia: inverseInertiaA, bInverseInertia: zeroInertia,
-            points: points, separation: .staticBoxTop(top: contact.point.y),
+            points: points, separation: .pair(other: staticSlot),
             eventOtherSlot: staticSlot,
-            eventPoint: contact.point, eventPenetration: contact.penetration
+            eventPoint: average(contact.points), eventPenetration: contact.penetration
         )
     }
 
-    /// Single top-face contact of an axis-aligned dynamic box resting on a static box platform.
-    private func staticBoxContact(
-        _ slot: Int,
-        _ staticSlot: Int
-    ) -> (point: Vector3, penetration: Float)? {
-        guard case let .box(staticSize) = store.shape[staticSlot] else { return nil }
+    /// Support-like test for parking a dynamic body resting on a static collider, mirroring the
+    /// box-plane/dynamic-pair criteria: the push-A-out normal points upward (`normal.y > 0.5`), the
+    /// body is face-aligned with that normal, and the manifold has ≥3 points. `firstToSecondNormal`
+    /// points from the dynamic body toward the static (A→B), so the push-A-out normal is its negation.
+    private func isStableStaticRestingContact(
+        slot: Int,
+        firstToSecondNormal: Vector3,
+        points: [Vector3]
+    ) -> Bool {
+        guard points.count >= 3 else { return false }
+        let pushOutNormal = -firstToSecondNormal
+        guard pushOutNormal.y > 0.5 else { return false }
+        return isSlotAlignedWithSupport(slot, normal: pushOutNormal)
+    }
 
-        let dynamicCenter = colliderWorldCenter(slot)
-        let dynamicHalf = halfExtents(for: store.shape[slot])
-        let staticCenter = colliderWorldCenter(staticSlot)
-        let staticHalf = absVector(staticSize) * 0.5
-
-        guard abs(dynamicCenter.x - staticCenter.x) <= dynamicHalf.x + staticHalf.x,
-              abs(dynamicCenter.z - staticCenter.z) <= dynamicHalf.z + staticHalf.z else { return nil }
-
-        let staticTop = staticCenter.y + staticHalf.y
-        let dynamicBottom = dynamicCenter.y - dynamicHalf.y
-        guard dynamicBottom < staticTop, dynamicCenter.y >= staticCenter.y else { return nil }
-
-        let point = Vector3(
-            clamp(dynamicCenter.x, staticCenter.x - staticHalf.x, staticCenter.x + staticHalf.x),
-            staticTop,
-            clamp(dynamicCenter.z, staticCenter.z - staticHalf.z, staticCenter.z + staticHalf.z)
-        )
-        return (point, staticTop - dynamicBottom)
+    /// Whether one of the dynamic slot's face normals is aligned (within tolerance) with `normal`. Uses
+    /// the box axes for a box collider and the convex-hull face normals for a hull; other shapes (only
+    /// spheres reach here, which have no face to align) are never treated as aligned.
+    private func isSlotAlignedWithSupport(_ slot: Int, normal: Vector3) -> Bool {
+        switch store.shape[slot] {
+        case .box:
+            guard let frame = boxFrame(slot) else { return false }
+            return isBoxAlignedWithSupport(frame: frame, normal: normal)
+        case let .convexHull(hull):
+            let frame = convexFrame(slot, hull: hull)
+            return frame.faceNormals.contains { faceNormal in
+                abs(Vector3.dot(faceNormal, normal)) >= settings.stableRestingAxisAlignment
+            }
+        case .sphere, .plane:
+            return false
+        }
     }
 
     private func makeDynamicConstraint(
@@ -739,7 +764,7 @@ public final class PhysicsWorld {
             normal: normal, friction: material.friction,
             aInverseMass: inverseMassA, bInverseMass: inverseMassB,
             aInverseInertia: inverseInertiaA, bInverseInertia: inverseInertiaB,
-            points: points, separation: .dynamicPair,
+            points: points, separation: .pair(other: b),
             eventOtherSlot: b,
             eventPoint: average(contact.points), eventPenetration: contact.penetration
         )
@@ -912,15 +937,14 @@ public final class PhysicsWorld {
         case let .plane(offset):
             // Deepest vertex below the plane: penetration = offset − min(dot(vertex, normal)).
             return offset - projectionInterval(constraint.a, along: constraint.normal).min
-        case let .staticBoxTop(top):
-            let bottom = colliderWorldCenter(constraint.a).y - halfExtents(for: store.shape[constraint.a]).y
-            return top - bottom
-        case .dynamicPair:
-            guard let b = constraint.b else { return 0 }
+        case let .pair(other):
+            // `normal` points toward A (push-A-out); the first→second axis is its negation. A's max and
+            // the other slot's min along that axis bound the overlap. The other slot may be a static
+            // (immovable) or dynamic partner — either has a live store transform.
             let firstToSecond = -constraint.normal
             let aMax = projectionInterval(constraint.a, along: firstToSecond).max
-            let bMin = projectionInterval(b, along: firstToSecond).min
-            return aMax - bMin
+            let otherMin = projectionInterval(other, along: firstToSecond).min
+            return aMax - otherMin
         }
     }
 
@@ -1636,8 +1660,10 @@ private struct ContactConstraint {
     /// collision detection — the contact pairing and normal are fixed for the step.
     enum Separation {
         case plane(offset: Float)
-        case staticBoxTop(top: Float)
-        case dynamicPair
+        /// Convex-vs-convex penetration recompute from both slots' projection intervals. Covers a
+        /// dynamic pair (`other` is B) and a dynamic-vs-static polyhedron/AABB contact (`other` is the
+        /// static slot, even though the constraint's `b` is nil so the static stays immovable).
+        case pair(other: Int)
     }
 
     let a: Int

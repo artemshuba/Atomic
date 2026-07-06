@@ -559,7 +559,7 @@ final class AtomicGravityTests: XCTestCase {
     }
 
     @MainActor
-    func testOffCenterStaticBoxContactAddsAngularVelocity() {
+    func testOffCenterStaticBoxContactAddsAngularVelocity() throws {
         let scene = Scene()
         let platform = Node(name: "Platform")
         platform.addComponent(ColliderComponent(
@@ -587,7 +587,15 @@ final class AtomicGravityTests: XCTestCase {
 
         XCTAssertEqual(box.position.y, 1, accuracy: 0.001)
         XCTAssertLessThan(body.angularVelocity.z, -0.01)
-        XCTAssertEqual(world.contactEvents.first?.point, Vector3(0.5, 0.5, 0))
+        // Unified static narrowphase (Step 0c): the SAT manifold sits on the mid-penetration contact
+        // plane (box bottom 0.3 and static top 0.5 → y = 0.4), off-center in +x toward the overhanging
+        // box — that off-center push is what produces the negative z spin. The old hardcoded top-face
+        // path instead reported the clamped platform corner (0.5, 0.5, 0).
+        let contactPoint = try XCTUnwrap(world.contactEvents.first?.point)
+        XCTAssertEqual(contactPoint.y, 0.4, accuracy: 0.001, "manifold on the mid-penetration contact plane")
+        XCTAssertGreaterThan(contactPoint.x, 0, "contact is off-center toward the overhanging box")
+        XCTAssertLessThanOrEqual(contactPoint.x, 0.5, "contact stays within the static box top face")
+        XCTAssertEqual(contactPoint.z, 0, accuracy: 0.001)
     }
 
     @MainActor
