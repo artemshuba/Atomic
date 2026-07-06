@@ -91,7 +91,12 @@ final class MetalParticlePass: @unchecked Sendable {
                 continue
             }
 
-            let texture = resourceCache.resolveTexture(batch.texture, stats: &stats)
+            // `.square` is the placeholder-free fast path: a solid tinted quad that ignores any
+            // texture/sprite sheet, so it never resolves or binds a texture. Every other shape keeps
+            // its existing texture resolution.
+            let texture = batch.shape == .square
+                ? nil
+                : resourceCache.resolveTexture(batch.texture, stats: &stats)
             var uniforms = GPUParticleBatchUniforms(
                 cameraRight: SIMD4<Float>(cameraRight.x, cameraRight.y, cameraRight.z, 0),
                 cameraUp: SIMD4<Float>(cameraUp.x, cameraUp.y, cameraUp.z, 0),
@@ -107,7 +112,11 @@ final class MetalParticlePass: @unchecked Sendable {
             encoder.setDepthStencilState(batch.isDepthTested ? depthTestedState : depthAlwaysState)
             encoder.setVertexBuffer(instanceBuffer, offset: 0, index: 1)
             encoder.setVertexBytes(&uniforms, length: MemoryLayout<GPUParticleBatchUniforms>.stride, index: 3)
-            encoder.setFragmentTexture(texture ?? placeholderTexture, index: 0)
+            // Textured batches (and non-square untextured shapes) bind the resolved texture or the 1×1
+            // placeholder; `.square` batches sample nothing, so no texture is bound at all.
+            if let textureToBind = texture ?? (batch.shape == .square ? nil : placeholderTexture) {
+                encoder.setFragmentTexture(textureToBind, index: 0)
+            }
             encoder.drawPrimitives(
                 type: .triangle,
                 vertexStart: 0,

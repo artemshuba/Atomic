@@ -131,6 +131,37 @@ final class ParticleRenderTests: XCTestCase {
         XCTAssertLessThan(corner.r, 40, "corner should remain the cleared background")
     }
 
+    /// The `.square` fast-path shape renders a solid tinted quad without a texture bind: it fills the
+    /// center and leaves corners at the background, matching the untextured `texturedQuad` look.
+    func testSquareShapeRendersFlatColoredQuad() async throws {
+        let renderer = try makeRenderer()
+        let scene = Scene(environment: SceneEnvironment(
+            background: .color(Vector3(0, 0, 0), colorEncoding: .linear)
+        ))
+        let cameraNode = scene.addCamera(position: Vector3(0, 0, 4), lookAt: .zero, fov: 60)
+        let node = scene.addNode(name: "Square", position: .zero)
+        node.addComponent(BillboardComponent(
+            size: 3,
+            color: Vector3(0, 0, 1),
+            alpha: 1,
+            blendMode: .alpha,
+            shape: .square
+        ))
+
+        let rendered = await renderer.renderImage(
+            scene: scene, camera: cameraNode,
+            size: CGSize(width: 64, height: 64), supersampleFactor: 1)
+        let image = try XCTUnwrap(rendered)
+
+        let center = pixel(in: image, x: 32, y: 32)
+        XCTAssertGreaterThan(center.b, 120, "square center should be lit blue")
+        XCTAssertGreaterThan(center.b, center.r + 40)
+        XCTAssertGreaterThan(center.b, center.g + 40)
+
+        let corner = pixel(in: image, x: 2, y: 2)
+        XCTAssertLessThan(corner.b, 40, "corner should remain the cleared background")
+    }
+
     /// A transparent billboard does not change the rendered image.
     func testTransparentBillboardLeavesBackgroundUnchanged() async throws {
         let renderer = try makeRenderer()
