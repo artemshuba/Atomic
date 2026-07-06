@@ -82,6 +82,13 @@ final class MetalPathTracerPass {
     /// History persists across camera motion (reprojected via the motion AOV in the kernel); it is reset
     /// only on resize / first frame / `reset()`. A 1-element dummy is bound when `.restir` is inactive.
     private var reservoirBuffers: [MTLBuffer?] = [nil, nil]
+    /// ReSTIR spatial-reuse tap count: neighbouring pixels whose previous-frame reservoirs are merged into a
+    /// pixel's own before shading (Increment 3). 5 taps balance the variance win against the cost + residual
+    /// bias of the M-normalised (biased-but-clamped) combination; see the GI doc's Increment-3 note.
+    static let restirSpatialTapCount = 5
+    /// ReSTIR spatial-reuse sampling radius in pixels. Neighbour offsets are drawn deterministically inside a
+    /// disk of this radius from the deterministic per-pixel RNG stream (fixed seed → identical image).
+    static let restirSpatialRadius = 8
     private var reservoirDummyBuffer: MTLBuffer?
     private var reservoirWriteIndex = 0
     private var reservoirAllocatedSize = (width: 0, height: 0)
@@ -1016,6 +1023,16 @@ final class MetalPathTracerPass {
                 totalEmissivePower,
                 qualitySettings.environmentImportanceSampling ? 1 : 0,
                 qualitySettings.debugUniformEmitterSelection ? 1 : 0
+            ),
+            // Spatial reuse only makes sense once temporal reuse is active (reservoir state 1/2) — it taps the
+            // previous frame's reservoir buffer, which is only allocated + written under `.restir` + temporal.
+            restirReuse: SIMD4<Float>(
+                (qualitySettings.lightSampling == .restir
+                    && qualitySettings.restirTemporalReuse
+                    && qualitySettings.restirSpatialReuse) ? 1 : 0,
+                Float(Self.restirSpatialTapCount),
+                Float(Self.restirSpatialRadius),
+                0
             )
         )
     }

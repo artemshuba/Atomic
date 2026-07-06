@@ -90,10 +90,11 @@ static uint pt_sample_emitter_alias(constant PathTracerEmissiveLight* emissiveLi
     return min((uint)(emissiveLights[bucket].aliasData.x), count - 1u);
 }
 
-// Per-pixel ReSTIR DI reservoir (temporal reuse). Mirrors `GPUReservoir` (MetalShaderTypes.swift).
+// Per-pixel ReSTIR DI reservoir (temporal + spatial reuse). Mirrors `GPUReservoir` (MetalShaderTypes.swift).
 struct PathTracerReservoir {
-    float4 sample; // x: emitter index (float), yz: barycentric (su, b1) sample params, w: M (sample count)
-    float4 weight; // x: W (contribution weight), y: target pdf at store time, z: valid (0/1), w: reserved
+    float4 sample;   // x: emitter index (float), yz: barycentric (su, b1) sample params, w: M (sample count)
+    float4 weight;   // x: W (contribution weight), y: target pdf at store time, z: valid (0/1), w: reserved
+    float4 geometry; // xyz: store-time world shading normal, w: primary-hit distance (spatial-reuse guard)
 };
 
 struct PathTracerTextureRegion {
@@ -127,6 +128,9 @@ struct PathTracerUniforms {
     // importance sampling (0/1). w: diagnostic — force UNIFORM emitter selection instead of the
     // power-weighted alias table (0 = alias/importance, 1 = uniform); test-only A/B baseline.
     float4 samplingParams;
+    // ReSTIR reuse knobs (appended, GPU-struct append-only). x: spatial reuse enabled (0/1). y: spatial tap
+    // count. z: spatial radius (pixels). w: reserved.
+    float4 restirReuse;
 };
 
 struct PathTracerDepthIn {
@@ -1465,6 +1469,61 @@ static float3 pt_sample_environment_direction(float3 normal, uint sampleIndex, u
     return wi;
 }
 
+// Re-evaluation of a neighbour/history reservoir's stored light sample at the CURRENT shading point — the
+// shared core of ReSTIR temporal and spatial reuse. The stored sample (emitter + barycentric) is fixed;
+// its target pdf p̂ and geometric terms are recomputed here so combining stays correct at the reusing pixel
+// (a sample that is backfacing or edge-on at this point yields `valid == false` and contributes nothing).
+struct PathTracerReuseSample {
+    bool valid;
+    float3 integrand; // f(x) = diffuseBRDF * cos * Le, unshadowed
+    float target;     // p̂(x) = luminance(f(x)) at the current shading point
+    float3 wi;
+    float dist;
+    uint light;
+    float su, b1;
+};
+
+static PathTracerReuseSample pt_evaluate_reuse_sample(
+    PathTracerReservoir res,
+    constant PathTracerEmissiveLight* emissiveLights,
+    uint emissiveCount,
+    float3 shadingPoint,
+    float3 normal,
+    float3 diffuseBRDF) {
+    PathTracerReuseSample out;
+    out.valid = false;
+    out.integrand = float3(0.0);
+    out.target = 0.0;
+    out.wi = float3(0.0);
+    out.dist = 0.0;
+    out.light = 0u;
+    out.su = 0.0;
+    out.b1 = 0.0;
+    if (res.weight.z <= 0.5 || emissiveCount == 0u) { return out; }
+    uint li = min(uint(round(res.sample.x)), emissiveCount - 1u);
+    float su = res.sample.y, b1 = res.sample.z;
+    PathTracerEmissiveLight light = emissiveLights[li];
+    float3 lp = light.v0.xyz * (1.0 - su) + light.v1.xyz * b1 + light.v2.xyz * (su - b1);
+    float3 toL = lp - shadingPoint;
+    float dist = sqrt(max(dot(toL, toL), 1e-8));
+    float3 wi = toL / dist;
+    float cosS = dot(normal, wi);
+    float3 ln = normalize(cross(light.v1.xyz - light.v0.xyz, light.v2.xyz - light.v0.xyz));
+    float cosL = abs(dot(ln, wi));
+    float3 integrand = diffuseBRDF * max(cosS, 0.0) * light.emissionAndArea.rgb;
+    float target = preview_luminance(integrand);
+    if (cosS <= 1e-4 || cosL <= 1e-4 || target <= 0.0) { return out; }
+    out.valid = true;
+    out.integrand = integrand;
+    out.target = target;
+    out.wi = wi;
+    out.dist = dist;
+    out.light = li;
+    out.su = su;
+    out.b1 = b1;
+    return out;
+}
+
 // P0 path-state foundation: trace one full light path for a pixel sample. A bounded loop with
 // throughput tracking and Russian roulette replaces the former fixed 1-bounce gather, so diffuse
 // interreflection becomes real multi-bounce transport instead of an artistic constant. Per vertex it
@@ -1769,6 +1828,8 @@ static float3 pt_trace_path(float3 origin,
             // Temporal reuse — primary hit only (the reservoir is screen-space, indexed by pixel). Reproject
             // this hit into the previous frame, read that reservoir, re-evaluate its sample's target pdf at
             // THIS shading point (so reuse stays correct), and WRS-combine. M is capped to bound history.
+            // `centerPixel` (the reprojected previous-frame pixel of this hit) also anchors spatial reuse.
+            int centerPixel = -1;
             if (bounce == 0u && reservoirState > 1.5 && selectedTarget > 0.0) {
                 float4 prevClip = uniforms.previousViewProjection * float4(hit.position, 1.0);
                 if (prevClip.w > 1e-6) {
@@ -1781,32 +1842,70 @@ static float3 pt_trace_path(float3 origin,
                     int px = int(floor((pndc.x * 0.5 + 0.5) * float(frameWidth)));
                     int py = int(floor((0.5 - pndc.y * 0.5) * float(frameHeight)));
                     if (px >= 0 && px < int(frameWidth) && py >= 0 && py < int(frameHeight)) {
-                        PathTracerReservoir prev = prevReservoir[uint(py) * frameWidth + uint(px)];
+                        centerPixel = py * int(frameWidth) + px;
+                        PathTracerReservoir prev = prevReservoir[uint(centerPixel)];
                         float prevM = min(prev.sample.w, 20.0); // M cap bounds temporal history length
-                        if (prev.weight.z > 0.5 && prevM > 0.0) {
-                            uint pli = min(uint(round(prev.sample.x)), emissiveCount - 1u);
-                            float psu = prev.sample.y, pb1 = prev.sample.z;
-                            PathTracerEmissiveLight pl = emissiveLights[pli];
-                            float3 plp = pl.v0.xyz * (1.0 - psu) + pl.v1.xyz * pb1 + pl.v2.xyz * (psu - pb1);
-                            float3 ptoL = plp - hit.position;
-                            float pdist = sqrt(max(dot(ptoL, ptoL), 1e-8));
-                            float3 pwi = ptoL / pdist;
-                            float pcosS = dot(normal, pwi);
-                            float3 pln = normalize(cross(pl.v1.xyz - pl.v0.xyz, pl.v2.xyz - pl.v0.xyz));
-                            float pcosL = abs(dot(pln, pwi));
-                            float3 pintegrand = diffuseBRDF * max(pcosS, 0.0) * pl.emissionAndArea.rgb;
-                            float ptarget = preview_luminance(pintegrand); // re-evaluated at the current pixel
-                            if (pcosS > 1e-4 && pcosL > 1e-4 && ptarget > 0.0) {
-                                float prevContribution = ptarget * prev.weight.x * prevM;
-                                wSum += prevContribution;
-                                reservoirM += prevM;
-                                if (preview_hash_unit(vertexSeed * 40543u + 101u) * wSum < prevContribution) {
-                                    selectedIntegrand = pintegrand; selectedTarget = ptarget;
-                                    selectedWi = pwi; selectedDist = pdist;
-                                    selectedLight = pli; selectedSu = psu; selectedB1 = pb1;
-                                }
+                        PathTracerReuseSample ev = pt_evaluate_reuse_sample(
+                            prev, emissiveLights, emissiveCount, hit.position, normal, diffuseBRDF);
+                        if (ev.valid && prevM > 0.0) {
+                            float prevContribution = ev.target * prev.weight.x * prevM;
+                            wSum += prevContribution;
+                            reservoirM += prevM;
+                            if (preview_hash_unit(vertexSeed * 40543u + 101u) * wSum < prevContribution) {
+                                selectedIntegrand = ev.integrand; selectedTarget = ev.target;
+                                selectedWi = ev.wi; selectedDist = ev.dist;
+                                selectedLight = ev.light; selectedSu = ev.su; selectedB1 = ev.b1;
                             }
                         }
+                    }
+                }
+            }
+
+            // Spatial reuse (Increment 3) — primary hit only. Merge a small deterministic neighbour set from
+            // the PREVIOUS frame's reservoir buffer (fully written last frame → no in-kernel race, and it
+            // keeps the single-megakernel invariant: no separate wavefront pass). Each neighbour is gated by a
+            // depth/normal validity check against its store-time geometry (rejecting taps across geometry
+            // edges), then re-evaluated + WRS-combined at THIS shading point. Combination is the
+            // biased-but-clamped variant (M-normalised, no per-sample MIS `Z`): a small, bounded residual bias
+            // in exchange for a stable, cheap combine on the existing reservoir layout — see the GI doc's
+            // Increment-3 note for the tradeoff. Anchored at `centerPixel` (this hit's previous-frame pixel).
+            bool spatialReuse = uniforms.restirReuse.x > 0.5;
+            if (bounce == 0u && reservoirState > 1.5 && spatialReuse && centerPixel >= 0 && selectedTarget > 0.0) {
+                uint tapCount = uint(max(uniforms.restirReuse.y, 0.0));
+                float radius = max(uniforms.restirReuse.z, 1.0);
+                int cx = centerPixel % int(frameWidth);
+                int cy = centerPixel / int(frameWidth);
+                float centerDepth = hit.distance; // primary-hit distance (view-depth proxy)
+                for (uint t = 0u; t < tapCount; ++t) {
+                    // Deterministic per-pixel disk offset (fixed seed → identical image). Concentric-ish:
+                    // sqrt(u) radius keeps taps from clustering at the centre.
+                    uint tseed = vertexSeed * 2246822519u + t * 3266489917u + 71u;
+                    float2 xi = preview_hash2(tseed);
+                    float r = sqrt(xi.x) * radius;
+                    float ang = xi.y * 6.28318530718;
+                    int nx = cx + int(round(cos(ang) * r));
+                    int ny = cy + int(round(sin(ang) * r));
+                    if (nx == cx && ny == cy) { continue; }
+                    if (nx < 0 || nx >= int(frameWidth) || ny < 0 || ny >= int(frameHeight)) { continue; }
+                    PathTracerReservoir nb = prevReservoir[uint(ny) * frameWidth + uint(nx)];
+                    if (nb.weight.z <= 0.5) { continue; }
+                    // Geometry validity: reject across a normal or depth discontinuity (standard practice —
+                    // avoids combining reservoirs from different surfaces, the main source of spatial bias).
+                    float3 nbNormal = nb.geometry.xyz;
+                    float nbDepth = nb.geometry.w;
+                    if (dot(nbNormal, normal) < 0.906) { continue; }              // ~< 25° normal agreement
+                    if (abs(nbDepth - centerDepth) > 0.1 * max(centerDepth, 1e-3)) { continue; } // 10% depth
+                    float nbM = min(nb.sample.w, 20.0);
+                    PathTracerReuseSample ev = pt_evaluate_reuse_sample(
+                        nb, emissiveLights, emissiveCount, hit.position, normal, diffuseBRDF);
+                    if (!ev.valid || nbM <= 0.0) { continue; }
+                    float contribution = ev.target * nb.weight.x * nbM;
+                    wSum += contribution;
+                    reservoirM += nbM;
+                    if (preview_hash_unit(tseed * 2654435761u + 97u) * wSum < contribution) {
+                        selectedIntegrand = ev.integrand; selectedTarget = ev.target;
+                        selectedWi = ev.wi; selectedDist = ev.dist;
+                        selectedLight = ev.light; selectedSu = ev.su; selectedB1 = ev.b1;
                     }
                 }
             }
@@ -1825,6 +1924,8 @@ static float3 pt_trace_path(float3 origin,
                 PathTracerReservoir outReservoir;
                 outReservoir.sample = float4(float(selectedLight), selectedSu, selectedB1, reservoirM);
                 outReservoir.weight = float4(reservoirW, selectedTarget, selectedTarget > 0.0 ? 1.0 : 0.0, 0.0);
+                // Store-time geometry for next frame's spatial-reuse validity guard (normal + primary depth).
+                outReservoir.geometry = float4(normal, hit.distance);
                 currentReservoir[pixelCoord.y * frameWidth + pixelCoord.x] = outReservoir;
             }
         } else if (emissiveCount > 0u && risCandidates == 0u) {

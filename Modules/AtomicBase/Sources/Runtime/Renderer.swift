@@ -834,6 +834,15 @@ public struct RendererPathTracerSettings: Equatable, Sendable {
     /// unbiased (validated NEE ≡ RIS ≡ RIS+temporal on the energy guard). Ignored for `.nee`. Turn off to
     /// isolate the per-frame RIS.
     public var restirTemporalReuse: Bool
+    /// When `lightSampling == .restir`, merge a small deterministic set of neighbouring pixels' reservoirs
+    /// into this pixel's — ReSTIR's *spatial* reuse (Increment 3). Neighbours are taken from the previous
+    /// frame's reservoir buffer (fully written, no in-kernel race) at deterministic per-seed offsets within
+    /// a small radius, gated by a depth/normal validity check so samples are not combined across geometry
+    /// edges. Uses the biased-but-clamped combination (M-normalised, no per-sample MIS `Z`) — see the GI
+    /// design doc's Increment-3 note for the variant choice and its residual-bias tradeoff. Default `true`
+    /// (the numbers justify it — it lowers many-emitter direct-lighting MSE materially at a small cost).
+    /// Ignored for `.nee`; deterministic under a fixed seed. Turn off to isolate temporal-only reuse.
+    public var restirSpatialReuse: Bool
     /// MIS weighting for the single-sample NEE / BSDF-hit emitter pair (see ``RendererMISMode``). Default
     /// `.balance` — lower glossy-emissive variance. Only affects `lightSampling == .nee`.
     public var misMode: RendererMISMode
@@ -866,6 +875,7 @@ public struct RendererPathTracerSettings: Equatable, Sendable {
         lightSampling: RendererLightSampling = .nee,
         restirCandidateCount: Int = 8,
         restirTemporalReuse: Bool = true,
+        restirSpatialReuse: Bool = true,
         misMode: RendererMISMode = .balance,
         environmentImportanceSampling: Bool = true
     ) {
@@ -888,6 +898,7 @@ public struct RendererPathTracerSettings: Equatable, Sendable {
             RendererPathTracerSettings.maximumRestirCandidateCount
         )
         self.restirTemporalReuse = restirTemporalReuse
+        self.restirSpatialReuse = restirSpatialReuse
         self.misMode = misMode
         self.environmentImportanceSampling = environmentImportanceSampling
     }
@@ -905,6 +916,7 @@ public struct RendererPathTracerSettings: Equatable, Sendable {
             lightSampling: lightSampling,
             restirCandidateCount: restirCandidateCount,
             restirTemporalReuse: restirTemporalReuse,
+            restirSpatialReuse: restirSpatialReuse,
             misMode: misMode,
             environmentImportanceSampling: environmentImportanceSampling
         )
