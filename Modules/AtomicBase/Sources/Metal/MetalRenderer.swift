@@ -255,6 +255,10 @@ public final class MetalRenderer: @MainActor Renderer {
     /// content changes) instead of walking the scene graph every frame. Identical output to the graph
     /// walk; enabled by default for realtime renderer collection.
     public var useSpatialIndex = true
+    /// Test/diagnostic switch (see ``SceneRenderCollector``): when `false`, a transform-only frame
+    /// rebuilds the spatial index instead of incrementally updating + refitting it. Used by
+    /// `ScaleBaselineTests` for a same-session incremental-vs-rebuild A/B; production leaves it `true`.
+    var incrementalIndexUpdatesEnabled = true
     /// Build the GPU Hi-Z depth pyramid each frame. Requires the render-graph backend and supports
     /// conservative previous-frame visibility culling.
     public var buildsHiZPyramid = true
@@ -1370,12 +1374,16 @@ public final class MetalRenderer: @MainActor Renderer {
         let cameraPosition = cameraNode.worldPosition
         sceneRenderCollector.cullsLightsOutsideFrustum = cullsLightsOutsideFrustum
         sceneRenderCollector.useSpatialIndex = useSpatialIndex
+        sceneRenderCollector.incrementalIndexUpdatesEnabled = incrementalIndexUpdatesEnabled
         // Only the path-tracer path consumes `sceneItems`; the realtime raster path draws from
         // `renderItems`, so skip building the full pre-cull set otherwise (big per-frame ARC saving).
         sceneRenderCollector.collectsSceneItems = renderMode == .pathTracer
         let submission = sceneRenderCollector.collect(scene: scene, camera: camera)
         frameStats.visitedNodeCount = submission.visitedNodeCount
         frameStats.culledMeshCount = submission.culledMeshCount
+        frameStats.indexEntriesUpdatedCount = submission.indexEntriesUpdated
+        frameStats.indexRebuildCount = submission.indexRebuildCount
+        frameStats.indexRefitCount = submission.indexRefitCount
         frameStats.sceneVertexCount = submission.sceneVertexCount
         frameStats.sceneTriangleCount = submission.sceneTriangleCount
         frameStats.lightCount = submission.lights.count
