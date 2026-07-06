@@ -36,6 +36,7 @@ struct SceneLight {
     float4 shadowData;          // x=point cube slice (-1=none), y=spot map slice (-1=none),
                                 // z=cos(inner cone), w=cos(outer cone)
     float4 volumetricData;      // x=participates in volumetrics (0/1), yzw=reserved
+    float4 rtShadowData;        // x=RT shadow-mask layer (-1=none, uses shadow map), yzw=reserved
 };
 
 constant uint debugViewAlbedo = 1;
@@ -321,6 +322,7 @@ static float4 shade_forward_main(VSOut in,
                                  texture2d<float> lightmapLayer2Texture,
                                  texture2d<float> lightmapLayer3Texture,
                                  texture2d<float> atmosphereTransmittanceLUT,
+                                 texture2d_array<float> rtShadowMask,
                                  sampler textureSampler,
                                  sampler shadowSampler,
                                  constant MaterialUniforms& material,
@@ -328,7 +330,7 @@ static float4 shade_forward_main(VSOut in,
                                  constant SceneLight* lights,
                                  constant uint4* lightTileHeaders,
                                  constant uint* lightTileIndices) {
-    
+
     bool hasDiffuse  = material.flags.x > 0.5;
     bool hasSpecular = material.flags.y > 0.5;
     bool hasNormal   = material.flags.z > 0.5;
@@ -555,6 +557,7 @@ static float4 shade_forward_main(VSOut in,
                          spotShadowTexture,
                          refractiveSceneTexture,
                          atmosphereTransmittanceLUT,
+                         rtShadowMask,
                          textureSampler,
                          shadowSampler,
                          material,
@@ -606,6 +609,7 @@ fragment float4 f_main(VSOut in [[stage_in]],
                        texture2d<float> lightmapLayer2Texture [[texture(20)]],
                        texture2d<float> lightmapLayer3Texture [[texture(21)]],
                        texture2d<float> atmosphereTransmittanceLUT [[texture(22)]],
+                       texture2d_array<float> rtShadowMask [[texture(23)]],
                        sampler textureSampler [[sampler(0)]],
                        sampler shadowSampler [[sampler(1)]],
                        constant MaterialUniforms& material [[buffer(0)]],
@@ -646,6 +650,7 @@ fragment float4 f_main(VSOut in [[stage_in]],
         lightmapLayer2Texture,
         lightmapLayer3Texture,
         atmosphereTransmittanceLUT,
+        rtShadowMask,
         textureSampler,
         shadowSampler,
         material,
@@ -681,6 +686,7 @@ fragment OITFragmentOut f_main_oit(VSOut in [[stage_in]],
                        texture2d<float> lightmapLayer2Texture [[texture(20)]],
                        texture2d<float> lightmapLayer3Texture [[texture(21)]],
                        texture2d<float> atmosphereTransmittanceLUT [[texture(22)]],
+                                   texture2d_array<float> rtShadowMask [[texture(23)]],
                                    sampler textureSampler [[sampler(0)]],
                                    sampler shadowSampler [[sampler(1)]],
                                    constant MaterialUniforms& material [[buffer(0)]],
@@ -718,6 +724,7 @@ fragment OITFragmentOut f_main_oit(VSOut in [[stage_in]],
         lightmapLayer2Texture,
         lightmapLayer3Texture,
         atmosphereTransmittanceLUT,
+        rtShadowMask,
         textureSampler,
         shadowSampler,
         material,

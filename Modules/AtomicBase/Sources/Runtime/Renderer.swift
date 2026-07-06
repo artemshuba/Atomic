@@ -1092,8 +1092,29 @@ public struct RendererShadowSettings: Equatable, Sendable {
     /// ``maxPointShadowLights-swift.property``.
     public var maxSpotShadowLights: Int
 
+    /// Renderer/device master enable for ray-traced shadows. When `true`
+    /// and the device supports hardware ray tracing, a light opted into ``LightComponent/shadowTechnique``
+    /// `.rayTraced` traces its shadow through the shared acceleration structure instead of a shadow map.
+    /// When `false`, the device lacks ray tracing, or no `.rayTraced` light is present, every light falls
+    /// back to its shadow map (silent, documented fallback) and no acceleration structure is built.
+    /// Default `true`; the per-light flag is the actual switch, so this default changes no existing scene.
+    public var allowsRayTracedShadows: Bool
+    /// Occlusion rays traced per pixel per ray-traced light (`1...8`, default 2). Soft-shadow penumbra
+    /// width comes from the light's angular radius / source radius; more samples reduce penumbra noise at
+    /// linear cost. Denoised by ``rayTracedShadowDenoise`` when enabled.
+    public var rayTracedShadowSamplesPerLight: Int
+    /// Whether the ray-traced shadow mask is spatially denoised (a cheap edge-aware blur) before forward
+    /// shading samples it. Default `true`. Temporal accumulation is the documented upgrade path once a
+    /// history/TAA path exists; this slice is spatial-only.
+    public var rayTracedShadowDenoise: Bool
+
     /// Hard cap on cascades — must match the array size in the shader's `FrameUniforms`.
     public static let maxCascades = 4
+
+    /// Maximum number of local (point/spot) lights that can own a ray-traced shadow-mask layer in a
+    /// single frame. With the directional light this bounds the mask texture-array depth at
+    /// `maxRayTracedShadowLights + 1`. Local RT lights beyond the budget fall back to their shadow map.
+    public static let maxRayTracedShadowLights = 4
 
     /// Default budget of simultaneous shadow-casting point lights — the value the per-instance
     /// ``maxPointShadowLights-swift.property`` takes when not configured. Each granted caster owns
@@ -1127,7 +1148,10 @@ public struct RendererShadowSettings: Equatable, Sendable {
         normalBias: Float = 2.0,
         spotShadowMapSize: Int = 1024,
         maxPointShadowLights: Int = RendererShadowSettings.maxPointShadowLights,
-        maxSpotShadowLights: Int = RendererShadowSettings.maxSpotShadowLights
+        maxSpotShadowLights: Int = RendererShadowSettings.maxSpotShadowLights,
+        allowsRayTracedShadows: Bool = true,
+        rayTracedShadowSamplesPerLight: Int = 2,
+        rayTracedShadowDenoise: Bool = true
     ) {
         self.isEnabled = isEnabled
         self.mapSize = Self.clampedMapSize(mapSize)
@@ -1140,6 +1164,9 @@ public struct RendererShadowSettings: Equatable, Sendable {
         self.spotShadowMapSize = Self.clampedSpotMapSize(spotShadowMapSize)
         self.maxPointShadowLights = max(1, min(16, maxPointShadowLights))
         self.maxSpotShadowLights = max(1, min(Self.maxSpotShadowLights, maxSpotShadowLights))
+        self.allowsRayTracedShadows = allowsRayTracedShadows
+        self.rayTracedShadowSamplesPerLight = max(1, min(8, rayTracedShadowSamplesPerLight))
+        self.rayTracedShadowDenoise = rayTracedShadowDenoise
     }
 
     /// Returns a sanitized copy of these settings.
@@ -1155,7 +1182,10 @@ public struct RendererShadowSettings: Equatable, Sendable {
             normalBias: normalBias,
             spotShadowMapSize: spotShadowMapSize,
             maxPointShadowLights: maxPointShadowLights,
-            maxSpotShadowLights: maxSpotShadowLights
+            maxSpotShadowLights: maxSpotShadowLights,
+            allowsRayTracedShadows: allowsRayTracedShadows,
+            rayTracedShadowSamplesPerLight: rayTracedShadowSamplesPerLight,
+            rayTracedShadowDenoise: rayTracedShadowDenoise
         )
     }
 

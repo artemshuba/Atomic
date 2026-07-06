@@ -64,6 +64,10 @@ struct GPUFrameUniforms {
     /// Section-cut cap fill: rgb = linear cap color, w = cut enabled (1 when ``clipPlane`` is active,
     /// 0 otherwise). Used by the cap draw to shade flattened back-faces. Appended slot.
     var clipCapColorAndEnabled: SIMD4<Float> = .zero
+    /// Ray-traced shadows: x = RT shadow mask active (0/1), y = mask layer
+    /// count, zw = reserved. When x == 0 the forward path samples no RT mask and is byte-identical to
+    /// the shadow-map-only build. Appended slot — never reorder (shared GPU-layout rule).
+    var rtShadowOptions: SIMD4<Float> = .zero
 }
 
 /// Uniforms for the raster post pass (`f_raster_bloom_composite`). Carries the color-grade controls
@@ -458,6 +462,10 @@ struct GPULight {
     var shadowData: SIMD4<Float>
     /// x = participates in renderer volumetrics (0/1), yzw = reserved.
     var volumetricData: SIMD4<Float>
+    /// Ray-traced shadows: x = RT shadow-mask layer index (-1 = this light has no RT mask; it uses its
+    /// shadow map, unchanged), yzw = reserved. Appended field, default -1 so a non-RT light is
+    /// byte-identical. Never reorder (append-only GPU-layout rule).
+    var rtShadowData: SIMD4<Float> = SIMD4<Float>(-1, 0, 0, 0)
 
     static let empty = GPULight(
         positionAndType: SIMD4<Float>(0, 0, 0, 0),
@@ -466,6 +474,26 @@ struct GPULight {
         shadowData: SIMD4<Float>(-1, -1, 1, 1),
         volumetricData: .zero
     )
+}
+
+/// One ray-traced light entry for ``MetalRTShadowPass`` — mirrors the MSL `RTShadowLight`.
+struct GPURTShadowLight {
+    /// xyz = world position (point/spot) or unit direction toward the light (directional),
+    /// w = type (0 point / 1 directional / 2 spot).
+    var positionOrDirectionAndType: SIMD4<Float>
+    /// x = source radius (point/spot) or angular radius in radians (directional), y = range,
+    /// z = mask layer index, w = reserved.
+    var params: SIMD4<Float>
+}
+
+/// Uniforms for the ray-traced shadow trace/denoise kernels — mirrors the MSL `RTShadowUniforms`.
+struct GPURTShadowUniforms {
+    /// Clip → world, to reconstruct each pixel's world position from device depth.
+    var invViewProj: simd_float4x4
+    /// xyz = camera world position, w = ray-traced light count.
+    var cameraAndCounts: SIMD4<Float>
+    /// x = samples per light, y = mask width, z = mask height, w = frame seed.
+    var traceOptions: SIMD4<Float>
 }
 
 /// Per-face uniforms for the point-light cube shadow pass (`v_point_shadow` / `f_point_shadow`).

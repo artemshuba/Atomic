@@ -92,6 +92,8 @@ public extension Scene {
         range: Float = 10,
         sourceRadius: Float = LightComponent.defaultSourceRadius,
         castsShadows: Bool = false,
+        shadowTechnique: LightShadowTechnique = .shadowMap,
+        angularRadius: Float = 0,
         participatesInVolumetrics: Bool = true,
         innerConeAngle: Float = LightComponent.defaultInnerConeAngle,
         outerConeAngle: Float = LightComponent.defaultOuterConeAngle,
@@ -105,6 +107,8 @@ public extension Scene {
         node.addComponent(LightComponent(type: type, color: color, intensity: intensity, range: range,
                                          sourceRadius: sourceRadius,
                                          castsShadows: castsShadows,
+                                         shadowTechnique: shadowTechnique,
+                                         angularRadius: angularRadius,
                                          participatesInVolumetrics: participatesInVolumetrics,
                                          innerConeAngle: innerConeAngle, outerConeAngle: outerConeAngle))
         (parent ?? root).addChild(node)

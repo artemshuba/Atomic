@@ -132,6 +132,49 @@ final class GoldenImageRegressionTests: XCTestCase {
             lightingEnabled: false)
         scene.addMesh(name: "Wall", mesh: Primitives.cube(size: 1.6), material: material)
         return (scene, camera)
+    // MARK: - Ray-traced shadows
+
+    /// A directional light opted into `.rayTraced` with a sun-disk angular radius casts a soft
+    /// ray-traced shadow of a sphere onto the floor. Requires hardware ray tracing; skipped otherwise.
+    /// The soft penumbra (angular radius + multi-sample cone jitter + spatial denoise) is the intended
+    /// look, distinct from the hard-edged shadow-map result — this golden pins that appearance.
+    func testGoldenRayTracedSoftShadow() async throws {
+        let renderer = try makeRenderer()
+        guard renderer.device.supportsRaytracing else {
+            throw XCTSkip("Device does not support hardware ray tracing")
+        }
+        let scene = Scene(environment: SceneEnvironment(
+            background: .color(Vector3(0.02, 0.03, 0.05)),
+            ambientLight: .color(Vector3(0.06, 0.06, 0.07))
+        ))
+        let camera = scene.addCamera(position: Vector3(0, 1.8, 4.5), lookAt: Vector3(0, 0.3, 0), fov: 55)
+        // Sun disk (~2.4° half-angle here, exaggerated well past the real ~0.27° so the soft penumbra
+        // is clearly visible at the golden's 320x240 resolution).
+        scene.addLight(
+            type: .directional,
+            intensity: 1.1,
+            castsShadows: true,
+            shadowTechnique: .rayTraced,
+            angularRadius: 0.04,
+            rotation: Vector3(-0.85, 0.5, 0)
+        )
+        scene.addMesh(
+            name: "Caster",
+            mesh: Primitives.sphere(radius: 0.5),
+            material: BasicMaterial(color: Vector3(0.75, 0.5, 0.4)),
+            position: Vector3(0, 0.6, 0)
+        )
+        scene.addMesh(
+            name: "Floor",
+            mesh: Primitives.cube(size: 1),
+            material: BasicMaterial(color: Vector3(0.4, 0.4, 0.43)),
+            position: Vector3(0, -0.05, 0),
+            scale: Vector3(10, 0.1, 10)
+        )
+        let rendered = await renderer.renderImage(
+            scene: scene, camera: camera, size: CGSize(width: 320, height: 240), supersampleFactor: 1)
+        let image = try XCTUnwrap(rendered)
+        try assertMatchesGolden(image, named: "rt_shadow_soft")
     }
 
     // MARK: - Section-cut clip plane
