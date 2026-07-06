@@ -97,6 +97,18 @@ public struct PhysicsContactEvent: Equatable {
 ///
 /// This is intentionally not a production solver. It establishes the public world/system/component
 /// shape and supports enough primitive rigid-body response for editor sandboxing.
+///
+/// ## Body store & sync boundaries
+///
+/// The solver's hot state lives in a flat structure-of-arrays ``BodyStore`` keyed by generational
+/// body handles, not in the scene graph. Each step:
+/// 1. **sync-in** — `collect(from:)` walks the tree once, matches each node to its store slot via a
+///    persistent `[ObjectIdentifier: BodyHandle]` map, and copies pose/velocity/mass plus the drained
+///    force/impulse accumulators and sleep/manual flags node→store;
+/// 2. **solve** — integrate, constraint building, velocity iterations, and positional correction read
+///    and write only the store arrays (no `Node`, no `ObjectIdentifier` hashing inside iterations);
+/// 3. **sync-out** — pose, velocity, and sleep state are written store→node/component once, only for
+///    awake non-manual dynamic bodies.
 @MainActor
 public final class PhysicsWorld {
     /// Gravity acceleration applied to dynamic bodies.
@@ -106,16 +118,17 @@ public final class PhysicsWorld {
     /// Contacts produced by the most recent step.
     public private(set) var contactEvents: [PhysicsContactEvent] = []
 
+    /// Flat per-body simulation state. Owned here; solved in place; synced to/from nodes at the step
+    /// boundaries only.
+    private var store = BodyStore()
+    /// Persistent node→slot mapping maintained across steps. Touched once per body per step (during
+    /// `collect`), never inside solver iterations. Slots whose nodes disappear are freed (generation
+    /// bump).
+    private var handleForNode: [ObjectIdentifier: BodyHandle] = [:]
+
     /// Accumulated contact impulses from the previous step, keyed by contact pair. Re-applied as the
     /// initial guess each step (warm-starting) so resting contacts converge almost immediately.
     private var warmStartCache: [ContactKey: [StoredImpulse]] = [:]
-
-    /// Per-step memo of each node's world rotation basis. Rotation only changes in `integrate` (before
-    /// detection and positional correction), so this is valid for the whole step.
-    private var axesCache: [ObjectIdentifier: (x: Vector3, y: Vector3, z: Vector3)] = [:]
-    /// Per-step memo of convex/box SAT frames, valid only while positions are stable (during
-    /// `buildConstraints`); cleared before positional correction moves bodies.
-    private var polyhedronFrameCache: [ObjectIdentifier: PolyhedronFrame] = [:]
 
     public init(
         gravity: Vector3 = Vector3(0, -9.81, 0),
@@ -128,27 +141,32 @@ public final class PhysicsWorld {
     /// Advances all supported rigid bodies in `scene` by one fixed step.
     public func step(scene: Scene, context: SceneUpdateContext) {
         contactEvents.removeAll(keepingCapacity: true)
-        axesCache.removeAll(keepingCapacity: true)
-        polyhedronFrameCache.removeAll(keepingCapacity: true)
 
-        var dynamicBodies: [DynamicBodyEntry] = []
-        var staticColliders: [StaticColliderEntry] = []
-        var contactedBodies = Set<ObjectIdentifier>()
-        var stableRestingBodies = Set<ObjectIdentifier>()
-        collect(from: scene.root, dynamicBodies: &dynamicBodies, staticColliders: &staticColliders)
+        // Sync-in: populate/update the store from the scene graph, and resolve the dynamic/static
+        // slot partition for this step.
+        var dynamicSlots: [Int] = []
+        var staticSlots: [Int] = []
+        var nodeForSlot: [Int: Node] = [:]
+        syncIn(
+            scene: scene,
+            deltaTime: context.deltaTime,
+            dynamicSlots: &dynamicSlots,
+            staticSlots: &staticSlots,
+            nodeForSlot: &nodeForSlot
+        )
+        store.clearStepScratch()
 
-        for entry in dynamicBodies {
-            integrate(entry, deltaTime: context.deltaTime)
-        }
+        var contactedSlots = Set<Int>()
+        var stableRestingSlots = Set<Int>()
 
         // Detect every contact once, then drive an accumulated-impulse velocity solve. Carrying the
         // impulses across iterations (warm-starting within the step) is what lets a coupled stack
         // converge each frame, which removes the residual velocity that otherwise leaks out as creep.
         var constraints = buildConstraints(
-            dynamicBodies: dynamicBodies,
-            staticColliders: staticColliders,
-            contactedBodies: &contactedBodies,
-            stableRestingBodies: &stableRestingBodies
+            dynamicSlots: dynamicSlots,
+            staticSlots: staticSlots,
+            contactedSlots: &contactedSlots,
+            stableRestingSlots: &stableRestingSlots
         )
 
         // Seed each contact with last step's accumulated impulse and apply it up front, so a resting
@@ -162,14 +180,14 @@ public final class PhysicsWorld {
             for index in constraints.indices {
                 solveVelocityConstraint(&constraints[index])
             }
-            clampVelocities(dynamicBodies)
+            clampVelocities(dynamicSlots)
         }
 
         storeWarmStart(constraints)
 
         // Positional correction reuses the contacts found above (pairing + normal fixed for the step)
-        // and only recomputes the current penetration from the corrected transforms — no re-detection
-        // — so deep overlaps still resolve over several capped passes, cheaply.
+        // and only recomputes the current penetration from the corrected store positions — no
+        // re-detection — so deep overlaps still resolve over several capped passes, cheaply.
         for _ in 0..<settings.solverIterations {
             for constraint in constraints {
                 correctPosition(constraint)
@@ -177,15 +195,251 @@ public final class PhysicsWorld {
         }
 
         updateSleepState(
-            dynamicBodies,
-            contactedBodies: contactedBodies,
-            stableRestingBodies: stableRestingBodies
+            dynamicSlots,
+            contactedSlots: contactedSlots,
+            stableRestingSlots: stableRestingSlots
         )
 
+        // Sync-out: write solved pose/velocity/sleep state back to nodes/components (awake non-manual
+        // dynamic bodies only), then publish contact events mapping slots→nodes once.
+        syncOut(dynamicSlots: dynamicSlots, nodeForSlot: nodeForSlot)
+        publishContacts(constraints, nodeForSlot: nodeForSlot, scene: scene)
+    }
+
+    // MARK: - Sync boundaries
+
+    /// Populates/updates the store from the scene graph and returns the dynamic/static slot partition
+    /// for this step.
+    ///
+    /// Matches nodes to slots via ``handleForNode``: an existing node reuses its slot; a new node
+    /// allocates one. Slots whose nodes vanished since last step are freed (generation bump), which
+    /// invalidates any handle still holding the stale generation and drops the node's warm-start.
+    private func syncIn(
+        scene: Scene,
+        deltaTime: Float,
+        dynamicSlots: inout [Int],
+        staticSlots: inout [Int],
+        nodeForSlot: inout [Int: Node]
+    ) {
+        var seen = Set<ObjectIdentifier>()
+        collect(
+            from: scene.root,
+            deltaTime: deltaTime,
+            dynamicSlots: &dynamicSlots,
+            staticSlots: &staticSlots,
+            nodeForSlot: &nodeForSlot,
+            seen: &seen
+        )
+        pruneMissingBodies(seen: seen)
+    }
+
+    private func collect(
+        from node: Node,
+        deltaTime: Float,
+        dynamicSlots: inout [Int],
+        staticSlots: inout [Int],
+        nodeForSlot: inout [Int: Node],
+        seen: inout Set<ObjectIdentifier>
+    ) {
+        let body = node.getComponent(RigidBodyComponent.self)
+        let collider = node.getComponent(ColliderComponent.self)
+
+        if let body, let collider, body.bodyType == .dynamic {
+            let slot = syncBody(node: node, body: body, collider: collider, deltaTime: deltaTime, seen: &seen)
+            dynamicSlots.append(slot)
+            nodeForSlot[slot] = node
+        } else if let collider {
+            let slot = syncStatic(node: node, collider: collider, seen: &seen)
+            staticSlots.append(slot)
+            nodeForSlot[slot] = node
+        } else if let body, body.bodyType == .static {
+            // A static body without a collider is intentionally inert.
+        }
+
+        for child in node.children {
+            collect(
+                from: child,
+                deltaTime: deltaTime,
+                dynamicSlots: &dynamicSlots,
+                staticSlots: &staticSlots,
+                nodeForSlot: &nodeForSlot,
+                seen: &seen
+            )
+        }
+    }
+
+    /// Returns the store slot for `node`, copies dynamic-body authoring state node→store, and performs
+    /// this step's integration.
+    ///
+    /// The component stays the authoring copy: gravity/forces/impulses are drained through
+    /// ``RigidBodyComponent/integrateVelocity(gravity:inverseInertia:deltaTime:)`` (which mutates the
+    /// component velocity and clears its accumulators), damping and the velocity guardrail are applied,
+    /// and the resulting post-integration velocity plus the integrated pose are written into the store
+    /// so the solver runs entirely off the arrays. Sleeping, manual-transform, and simulation-disabled
+    /// bodies keep their authored pose and get zeroed inverse mass/inertia (immovable to the solver),
+    /// matching the prior per-entry `inverseMass(for:)`/`inverseInertia(for:)` guards. A manual-
+    /// transform body still refreshes its manual pose via `updateManualTransform()`.
+    private func syncBody(
+        node: Node,
+        body: RigidBodyComponent,
+        collider: ColliderComponent,
+        deltaTime: Float,
+        seen: inout Set<ObjectIdentifier>
+    ) -> Int {
+        let slot = slot(for: node, seen: &seen)
+
+        // Flags reflect the component's live authoring state for this step.
+        var flags: BodyFlags = [.dynamic]
+        if body.isSimulationEnabled { flags.insert(.simulationEnabled) }
+        if body.isSleeping { flags.insert(.sleeping) }
+        if body.isManualTransformActive { flags.insert(.manualTransform) }
+        if collider.isTrigger { flags.insert(.trigger) }
+        store.flags[slot] = flags
+
+        store.shape[slot] = collider.shape
+        store.colliderCenterOffset[slot] = collider.center
+        store.material[slot] = collider.material
+        store.mass[slot] = body.mass
+
+        let solvable = body.bodyType == .dynamic
+            && body.isSimulationEnabled
+            && !body.isManualTransformActive
+            && !body.isSleeping
+
+        if solvable {
+            store.inverseMass[slot] = 1 / max(body.mass, 0.0001)
+            let localDiagonal = localInverseInertia(mass: body.mass, shape: collider.shape)
+            store.localInverseInertiaDiagonal[slot] = localDiagonal
+
+            // Integrate on the component (drains accumulators), then carry the resulting velocity and
+            // integrated pose into the store. Order matches the prior `integrate(_:deltaTime:)`.
+            body.integrateVelocity(gravity: gravity, inverseInertia: localDiagonal, deltaTime: deltaTime)
+            let dampingFactor = max(0, 1 - body.linearDamping * deltaTime)
+            let angularDampingFactor = max(0, 1 - body.angularDamping * deltaTime)
+            body.linearVelocity = body.linearVelocity * dampingFactor
+            body.angularVelocity = body.angularVelocity * angularDampingFactor
+            body.linearVelocity = clamped(body.linearVelocity, maximumLength: settings.maximumLinearSpeed)
+            body.angularVelocity = clamped(body.angularVelocity, maximumLength: settings.maximumAngularSpeed)
+
+            store.linearVelocity[slot] = body.linearVelocity
+            store.angularVelocity[slot] = body.angularVelocity
+            store.worldPosition[slot] = node.position + body.linearVelocity * deltaTime
+            store.orientation[slot] = integrateOrientation(
+                orientation: node.orientation,
+                angularVelocity: body.angularVelocity,
+                deltaTime: deltaTime
+            )
+        } else {
+            if body.isManualTransformActive {
+                body.updateManualTransform()
+            }
+            store.inverseMass[slot] = 0
+            store.localInverseInertiaDiagonal[slot] = .zero
+            store.linearVelocity[slot] = body.linearVelocity
+            store.angularVelocity[slot] = body.angularVelocity
+            store.worldPosition[slot] = node.position
+            store.orientation[slot] = node.orientation
+        }
+
+        store.worldInverseInertia[slot] = worldInverseInertia(
+            localDiagonal: store.localInverseInertiaDiagonal[slot],
+            orientation: store.orientation[slot]
+        )
+        return slot
+    }
+
+    /// Returns the store slot for a static collider `node`, allocating one if needed, and copies its
+    /// pose/shape/material into the store with zeroed inverse mass (immovable).
+    private func syncStatic(
+        node: Node,
+        collider: ColliderComponent,
+        seen: inout Set<ObjectIdentifier>
+    ) -> Int {
+        let slot = slot(for: node, seen: &seen)
+        var flags: BodyFlags = [.simulationEnabled]
+        if collider.isTrigger { flags.insert(.trigger) }
+        store.flags[slot] = flags
+        store.worldPosition[slot] = node.position
+        store.orientation[slot] = node.orientation
+        store.shape[slot] = collider.shape
+        store.colliderCenterOffset[slot] = collider.center
+        store.material[slot] = collider.material
+        store.linearVelocity[slot] = .zero
+        store.angularVelocity[slot] = .zero
+        store.inverseMass[slot] = 0
+        store.localInverseInertiaDiagonal[slot] = .zero
+        store.worldInverseInertia[slot] = zeroInertia
+        return slot
+    }
+
+    private func slot(for node: Node, seen: inout Set<ObjectIdentifier>) -> Int {
+        let id = ObjectIdentifier(node)
+        seen.insert(id)
+        if let handle = handleForNode[id], store.isValid(handle) {
+            return Int(handle.index)
+        }
+        let handle = store.allocate()
+        handleForNode[id] = handle
+        return Int(handle.index)
+    }
+
+    /// Frees slots whose nodes did not appear this step and drops their node→handle mapping.
+    private func pruneMissingBodies(seen: Set<ObjectIdentifier>) {
+        var removedKeys: [ObjectIdentifier] = []
+        for (id, handle) in handleForNode where !seen.contains(id) {
+            if store.isValid(handle) {
+                store.free(Int(handle.index))
+            }
+            removedKeys.append(id)
+        }
+        for id in removedKeys {
+            handleForNode.removeValue(forKey: id)
+        }
+    }
+
+    /// Writes solved state store→node/component and reconciles sleep state.
+    ///
+    /// Pose and velocity are written back only for awake, non-manual, simulation-enabled dynamic
+    /// bodies — a sleeping/manual/disabled body's node transform was never moved by the solver, so it
+    /// stays as authored. Sleep transitions decided this step are pushed to the component via its
+    /// public `sleep()`/`wakeUp()` (which keep `isSleeping` and its zeroed transient motion consistent
+    /// for hosts and tests), matching the prior in-place component mutation.
+    private func syncOut(dynamicSlots: [Int], nodeForSlot: [Int: Node]) {
+        for slot in dynamicSlots {
+            guard let node = nodeForSlot[slot],
+                  let body = node.getComponent(RigidBodyComponent.self) else { continue }
+            let flags = store.flags[slot]
+            guard flags.contains(.dynamic) else { continue }
+
+            let storeSleeping = flags.contains(.sleeping)
+
+            // Reconcile sleep state first so `sleep()`'s velocity reset does not get overwritten below.
+            if storeSleeping, !body.isSleeping {
+                body.sleep()
+            } else if !storeSleeping, body.isSleeping {
+                body.wakeUp()
+            }
+
+            guard flags.contains(.simulationEnabled),
+                  !flags.contains(.manualTransform),
+                  !storeSleeping else { continue }
+
+            node.position = store.worldPosition[slot]
+            node.orientation = store.orientation[slot]
+            body.linearVelocity = store.linearVelocity[slot]
+            body.angularVelocity = store.angularVelocity[slot]
+        }
+    }
+
+    private func publishContacts(_ constraints: [ContactConstraint], nodeForSlot: [Int: Node], scene: Scene) {
         for constraint in constraints {
+            guard let nodeA = nodeForSlot[constraint.a] else { continue }
+            // The other participant is the dynamic partner or the static collider, mapped slot→node
+            // once here (never inside the solve). This matches the prior `b?.node ?? eventOtherNode`.
+            let nodeB = constraint.eventOtherSlot.flatMap { nodeForSlot[$0] }
             contactEvents.append(PhysicsContactEvent(
-                bodyNodeID: ObjectIdentifier(constraint.a.node),
-                otherNodeID: constraint.eventOtherNode.map(ObjectIdentifier.init),
+                bodyNodeID: ObjectIdentifier(nodeA),
+                otherNodeID: nodeB.map(ObjectIdentifier.init),
                 point: constraint.eventPoint,
                 normal: constraint.normal,
                 penetrationDepth: constraint.eventPenetration
@@ -195,8 +449,8 @@ public final class PhysicsWorld {
             // can react without depending on the physics module.
             let impulse = constraint.points.reduce(Float(0)) { $0 + $1.normalImpulse }
             scene.publishContact(ContactEvent(
-                nodeA: constraint.a.node,
-                nodeB: constraint.b?.node ?? constraint.eventOtherNode,
+                nodeA: nodeA,
+                nodeB: nodeB,
                 point: constraint.eventPoint,
                 normal: constraint.normal,
                 penetration: constraint.eventPenetration,
@@ -205,63 +459,40 @@ public final class PhysicsWorld {
         }
     }
 
-    private func integrate(_ entry: DynamicBodyEntry, deltaTime: Float) {
-        guard entry.body.isSimulationEnabled, entry.body.bodyType == .dynamic else { return }
-        guard !entry.body.isManualTransformActive else {
-            entry.body.updateManualTransform()
-            return
-        }
-        guard !entry.body.isSleeping else { return }
-
-        entry.body.integrateVelocity(
-            gravity: gravity,
-            inverseInertia: inverseInertia(for: entry.body, collider: entry.collider),
-            deltaTime: deltaTime
-        )
-        let dampingFactor = max(0, 1 - entry.body.linearDamping * deltaTime)
-        let angularDampingFactor = max(0, 1 - entry.body.angularDamping * deltaTime)
-        entry.body.linearVelocity = entry.body.linearVelocity * dampingFactor
-        entry.body.angularVelocity = entry.body.angularVelocity * angularDampingFactor
-        clampVelocities(entry.body)
-        entry.node.position = entry.node.position + entry.body.linearVelocity * deltaTime
-        entry.node.orientation = integrateOrientation(
-            orientation: entry.node.orientation,
-            angularVelocity: entry.body.angularVelocity,
-            deltaTime: deltaTime
-        )
-    }
-
     private var zeroInertia: simd_float3x3 { simd_float3x3(diagonal: simd_float3(0, 0, 0)) }
 
-    private func isSolvable(_ entry: DynamicBodyEntry) -> Bool {
-        entry.body.isSimulationEnabled
-            && entry.body.bodyType == .dynamic
-            && !entry.body.isManualTransformActive
-            && !entry.body.isSleeping
+    private func isSolvable(_ slot: Int) -> Bool {
+        let flags = store.flags[slot]
+        return flags.contains(.dynamic)
+            && flags.contains(.simulationEnabled)
+            && !flags.contains(.manualTransform)
+            && !flags.contains(.sleeping)
     }
 
+    // MARK: - Constraint building
+
     private func buildConstraints(
-        dynamicBodies: [DynamicBodyEntry],
-        staticColliders: [StaticColliderEntry],
-        contactedBodies: inout Set<ObjectIdentifier>,
-        stableRestingBodies: inout Set<ObjectIdentifier>
+        dynamicSlots: [Int],
+        staticSlots: [Int],
+        contactedSlots: inout Set<Int>,
+        stableRestingSlots: inout Set<Int>
     ) -> [ContactConstraint] {
         var constraints: [ContactConstraint] = []
 
-        for entry in dynamicBodies where isSolvable(entry) {
-            for staticCollider in staticColliders where !staticCollider.collider.isTrigger {
-                switch staticCollider.collider.shape {
+        for slot in dynamicSlots where isSolvable(slot) {
+            for staticSlot in staticSlots where !store.flags[staticSlot].contains(.trigger) {
+                switch store.shape[staticSlot] {
                 case let .plane(normal, offset):
                     if let constraint = makePlaneConstraint(
-                        entry, normal: normal.normalized(), offset: offset, staticCollider: staticCollider,
-                        contactedBodies: &contactedBodies, stableRestingBodies: &stableRestingBodies
+                        slot, normal: normal.normalized(), offset: offset, staticSlot: staticSlot,
+                        contactedSlots: &contactedSlots, stableRestingSlots: &stableRestingSlots
                     ) {
                         constraints.append(constraint)
                     }
                 case .box:
                     if let constraint = makeStaticBoxConstraint(
-                        entry, staticCollider,
-                        contactedBodies: &contactedBodies, stableRestingBodies: &stableRestingBodies
+                        slot, staticSlot,
+                        contactedSlots: &contactedSlots, stableRestingSlots: &stableRestingSlots
                     ) {
                         constraints.append(constraint)
                     }
@@ -271,15 +502,19 @@ public final class PhysicsWorld {
             }
         }
 
-        guard dynamicBodies.count > 1 else { return constraints }
+        guard dynamicSlots.count > 1 else { return constraints }
         // Broadphase: world AABBs computed once per body, so only overlapping pairs reach narrowphase.
-        let bounds = dynamicBodies.map { worldBounds($0) }
-        for firstIndex in 0..<dynamicBodies.count {
-            for secondIndex in (firstIndex + 1)..<dynamicBodies.count {
-                guard boundsOverlap(bounds[firstIndex], bounds[secondIndex]) else { continue }
+        for slot in dynamicSlots {
+            store.worldAABB[slot] = worldBounds(slot)
+        }
+        for firstIndex in 0..<dynamicSlots.count {
+            for secondIndex in (firstIndex + 1)..<dynamicSlots.count {
+                let a = dynamicSlots[firstIndex]
+                let b = dynamicSlots[secondIndex]
+                guard boundsOverlap(store.worldAABB[a], store.worldAABB[b]) else { continue }
                 if let constraint = makeDynamicConstraint(
-                    dynamicBodies[firstIndex], dynamicBodies[secondIndex],
-                    contactedBodies: &contactedBodies, stableRestingBodies: &stableRestingBodies
+                    a, b,
+                    contactedSlots: &contactedSlots, stableRestingSlots: &stableRestingSlots
                 ) {
                     constraints.append(constraint)
                 }
@@ -290,9 +525,9 @@ public final class PhysicsWorld {
     }
 
     /// World-space axis-aligned bounds of a collider, for broadphase culling.
-    private func worldBounds(_ entry: DynamicBodyEntry) -> (min: Vector3, max: Vector3) {
-        let center = colliderWorldCenter(entry)
-        switch entry.collider.shape {
+    private func worldBounds(_ slot: Int) -> (min: Vector3, max: Vector3) {
+        let center = colliderWorldCenter(slot)
+        switch store.shape[slot] {
         case let .sphere(radius):
             let r = max(0, radius)
             return (center - Vector3(r, r, r), center + Vector3(r, r, r))
@@ -300,7 +535,7 @@ public final class PhysicsWorld {
             var minimum = center
             var maximum = center
             var seeded = false
-            for vertex in worldVertices(entry) {
+            for vertex in worldVertices(slot) {
                 if !seeded { minimum = vertex; maximum = vertex; seeded = true; continue }
                 minimum = Vector3(min(minimum.x, vertex.x), min(minimum.y, vertex.y), min(minimum.z, vertex.z))
                 maximum = Vector3(max(maximum.x, vertex.x), max(maximum.y, vertex.y), max(maximum.z, vertex.z))
@@ -318,38 +553,38 @@ public final class PhysicsWorld {
     }
 
     private func makePlaneConstraint(
-        _ entry: DynamicBodyEntry,
+        _ slot: Int,
         normal: Vector3,
         offset: Float,
-        staticCollider: StaticColliderEntry,
-        contactedBodies: inout Set<ObjectIdentifier>,
-        stableRestingBodies: inout Set<ObjectIdentifier>
+        staticSlot: Int,
+        contactedSlots: inout Set<Int>,
+        stableRestingSlots: inout Set<Int>
     ) -> ContactConstraint? {
         guard normal.length() > 0,
-              let contact = planeContact(for: entry, normal: normal, offset: offset) else { return nil }
+              let contact = planeContact(for: slot, normal: normal, offset: offset) else { return nil }
 
-        let staticNode = staticCollider.node
-        markContacted(entry.body, contactedBodies: &contactedBodies)
+        contactedSlots.insert(slot)
         if contact.isStableRestingContact {
-            markStableResting(entry.body, stableRestingBodies: &stableRestingBodies)
+            stableRestingSlots.insert(slot)
         }
 
-        let inverseMassA = inverseMass(for: entry.body)
-        let inverseInertiaA = worldInverseInertia(entry)
-        let material = combinedMaterial(entry.collider, staticCollider.collider)
+        let inverseMassA = store.inverseMass[slot]
+        let inverseInertiaA = store.worldInverseInertia[slot]
+        let material = combinedMaterial(store.material[slot], store.material[staticSlot])
         let points = makePointStates(
-            a: entry, b: nil, normal: normal, points: contact.points,
+            a: slot, b: nil, normal: normal, points: contact.points,
             aInverseMass: inverseMassA, bInverseMass: 0,
             aInverseInertia: inverseInertiaA, bInverseInertia: zeroInertia,
             restitution: material.restitution
         )
         return ContactConstraint(
-            a: entry, b: nil,
-            key: ContactKey(a: ObjectIdentifier(entry.body), b: ObjectIdentifier(staticNode)),
+            a: slot, b: nil,
+            key: ContactKey(a: handle(slot), b: handle(staticSlot)),
             normal: normal, friction: material.friction,
             aInverseMass: inverseMassA, bInverseMass: 0,
             aInverseInertia: inverseInertiaA, bInverseInertia: zeroInertia,
-            points: points, separation: .plane(offset: offset), eventOtherNode: staticNode,
+            points: points, separation: .plane(offset: offset),
+            eventOtherSlot: staticSlot,
             eventPoint: contact.point, eventPenetration: contact.penetration
         )
     }
@@ -358,8 +593,8 @@ public final class PhysicsWorld {
     /// bias) for a manifold. `normal` points toward body A (the push-A-out direction); for static
     /// contacts `b` is nil and the second body is treated as immovable.
     private func makePointStates(
-        a: DynamicBodyEntry,
-        b: DynamicBodyEntry?,
+        a: Int,
+        b: Int?,
         normal: Vector3,
         points: [Vector3],
         aInverseMass: Float,
@@ -380,8 +615,8 @@ public final class PhysicsWorld {
                 + angularContactMass(aInverseInertia, radius: radiusA, direction: normal)
                 + angularContactMass(bInverseInertia, radius: radiusB, direction: normal)
 
-            let velocityA = contactVelocity(a.body, radius: radiusA)
-            let velocityB = b.map { contactVelocity($0.body, radius: radiusB) } ?? .zero
+            let velocityA = contactVelocity(a, radius: radiusA)
+            let velocityB = b.map { contactVelocity($0, radius: radiusB) } ?? .zero
             let relative = velocityA - velocityB
             let approachSpeed = Vector3.dot(relative, normal)
             let effectiveRestitution = -approachSpeed > settings.restingVelocityThreshold ? restitution : 0
@@ -404,47 +639,48 @@ public final class PhysicsWorld {
     }
 
     private func makeStaticBoxConstraint(
-        _ entry: DynamicBodyEntry,
-        _ staticCollider: StaticColliderEntry,
-        contactedBodies: inout Set<ObjectIdentifier>,
-        stableRestingBodies: inout Set<ObjectIdentifier>
+        _ slot: Int,
+        _ staticSlot: Int,
+        contactedSlots: inout Set<Int>,
+        stableRestingSlots: inout Set<Int>
     ) -> ContactConstraint? {
-        guard let contact = staticBoxContact(entry, staticCollider) else { return nil }
+        guard let contact = staticBoxContact(slot, staticSlot) else { return nil }
 
-        markContacted(entry.body, contactedBodies: &contactedBodies)
-        markStableResting(entry.body, stableRestingBodies: &stableRestingBodies)
+        contactedSlots.insert(slot)
+        stableRestingSlots.insert(slot)
 
-        let inverseMassA = inverseMass(for: entry.body)
-        let inverseInertiaA = worldInverseInertia(entry)
+        let inverseMassA = store.inverseMass[slot]
+        let inverseInertiaA = store.worldInverseInertia[slot]
         let normal = Vector3(0, 1, 0)
-        let material = combinedMaterial(entry.collider, staticCollider.collider)
+        let material = combinedMaterial(store.material[slot], store.material[staticSlot])
         let points = makePointStates(
-            a: entry, b: nil, normal: normal, points: [contact.point],
+            a: slot, b: nil, normal: normal, points: [contact.point],
             aInverseMass: inverseMassA, bInverseMass: 0,
             aInverseInertia: inverseInertiaA, bInverseInertia: zeroInertia,
             restitution: material.restitution
         )
         return ContactConstraint(
-            a: entry, b: nil,
-            key: ContactKey(a: ObjectIdentifier(entry.body), b: ObjectIdentifier(staticCollider.node)),
+            a: slot, b: nil,
+            key: ContactKey(a: handle(slot), b: handle(staticSlot)),
             normal: normal, friction: material.friction,
             aInverseMass: inverseMassA, bInverseMass: 0,
             aInverseInertia: inverseInertiaA, bInverseInertia: zeroInertia,
-            points: points, separation: .staticBoxTop(top: contact.point.y), eventOtherNode: staticCollider.node,
+            points: points, separation: .staticBoxTop(top: contact.point.y),
+            eventOtherSlot: staticSlot,
             eventPoint: contact.point, eventPenetration: contact.penetration
         )
     }
 
     /// Single top-face contact of an axis-aligned dynamic box resting on a static box platform.
     private func staticBoxContact(
-        _ entry: DynamicBodyEntry,
-        _ staticCollider: StaticColliderEntry
+        _ slot: Int,
+        _ staticSlot: Int
     ) -> (point: Vector3, penetration: Float)? {
-        guard case let .box(staticSize) = staticCollider.collider.shape else { return nil }
+        guard case let .box(staticSize) = store.shape[staticSlot] else { return nil }
 
-        let dynamicCenter = colliderWorldCenter(entry)
-        let dynamicHalf = halfExtents(for: entry.collider.shape)
-        let staticCenter = colliderWorldCenter(node: staticCollider.node, collider: staticCollider.collider)
+        let dynamicCenter = colliderWorldCenter(slot)
+        let dynamicHalf = halfExtents(for: store.shape[slot])
+        let staticCenter = colliderWorldCenter(staticSlot)
         let staticHalf = absVector(staticSize) * 0.5
 
         guard abs(dynamicCenter.x - staticCenter.x) <= dynamicHalf.x + staticHalf.x,
@@ -463,12 +699,12 @@ public final class PhysicsWorld {
     }
 
     private func makeDynamicConstraint(
-        _ a: DynamicBodyEntry,
-        _ b: DynamicBodyEntry,
-        contactedBodies: inout Set<ObjectIdentifier>,
-        stableRestingBodies: inout Set<ObjectIdentifier>
+        _ a: Int,
+        _ b: Int,
+        contactedSlots: inout Set<Int>,
+        stableRestingSlots: inout Set<Int>
     ) -> ContactConstraint? {
-        guard !a.collider.isTrigger, !b.collider.isTrigger else { return nil }
+        guard !store.flags[a].contains(.trigger), !store.flags[b].contains(.trigger) else { return nil }
         // Cheap pre-cull before the expensive narrowphase: two resting (sleeping/immovable) bodies can
         // neither move nor wake each other, so skip them entirely. A moving body vs a sleeper still
         // runs, so impacts continue to wake sleepers. This keeps a settled debris pile near-free.
@@ -478,19 +714,19 @@ public final class PhysicsWorld {
         let wakeContact = BoxBoxContact(normal: contact.normal, penetration: contact.penetration, points: contact.points)
         wakeSleepingBodiesForContact(a, b, contact: wakeContact)
 
-        let inverseMassA = inverseMass(for: a.body)
-        let inverseMassB = inverseMass(for: b.body)
+        let inverseMassA = store.inverseMass[a]
+        let inverseMassB = store.inverseMass[b]
         guard inverseMassA + inverseMassB > 0 else { return nil }
 
-        markContacted(a.body, contactedBodies: &contactedBodies)
-        markContacted(b.body, contactedBodies: &contactedBodies)
-        markStableDynamicRestingContacts(a, b, contact: wakeContact, stableRestingBodies: &stableRestingBodies)
+        contactedSlots.insert(a)
+        contactedSlots.insert(b)
+        markStableDynamicRestingContacts(a, b, contact: wakeContact, stableRestingSlots: &stableRestingSlots)
 
         // `contact.normal` points first(A)→second(B); the constraint normal pushes A out, away from B.
         let normal = -contact.normal
-        let material = combinedMaterial(a.collider, b.collider)
-        let inverseInertiaA = worldInverseInertia(a)
-        let inverseInertiaB = worldInverseInertia(b)
+        let material = combinedMaterial(store.material[a], store.material[b])
+        let inverseInertiaA = store.worldInverseInertia[a]
+        let inverseInertiaB = store.worldInverseInertia[b]
         let points = makePointStates(
             a: a, b: b, normal: normal, points: contact.points,
             aInverseMass: inverseMassA, bInverseMass: inverseMassB,
@@ -499,11 +735,12 @@ public final class PhysicsWorld {
         )
         return ContactConstraint(
             a: a, b: b,
-            key: ContactKey(a: ObjectIdentifier(a.body), b: ObjectIdentifier(b.body)),
+            key: ContactKey(a: handle(a), b: handle(b)),
             normal: normal, friction: material.friction,
             aInverseMass: inverseMassA, bInverseMass: inverseMassB,
             aInverseInertia: inverseInertiaA, bInverseInertia: inverseInertiaB,
-            points: points, separation: .dynamicPair, eventOtherNode: b.node,
+            points: points, separation: .dynamicPair,
+            eventOtherSlot: b,
             eventPoint: average(contact.points), eventPenetration: contact.penetration
         )
     }
@@ -511,26 +748,23 @@ public final class PhysicsWorld {
     /// Narrow-phase for a dynamic pair: oriented SAT for box/box, AABB fallback otherwise. The
     /// returned normal points first(A)→second(B).
     private func dynamicPairContact(
-        _ a: DynamicBodyEntry,
-        _ b: DynamicBodyEntry
+        _ a: Int,
+        _ b: Int
     ) -> (normal: Vector3, penetration: Float, points: [Vector3])? {
-        if isBox(a.collider.shape), isBox(b.collider.shape) {
-            guard let contact = boxBoxContact(
-                first: a.node, firstCollider: a.collider,
-                second: b.node, secondCollider: b.collider
-            ) else { return nil }
+        if isBox(store.shape[a]), isBox(store.shape[b]) {
+            guard let contact = boxBoxContact(first: a, second: b) else { return nil }
             return (contact.normal, contact.penetration, contact.points)
         }
 
         // Any other polyhedron pair (convex-vs-convex, convex-vs-box) uses general SAT.
-        if isPolyhedron(a.collider.shape), isPolyhedron(b.collider.shape),
-           let frameA = polyhedronFrame(node: a.node, collider: a.collider),
-           let frameB = polyhedronFrame(node: b.node, collider: b.collider) {
+        if isPolyhedron(store.shape[a]), isPolyhedron(store.shape[b]),
+           let frameA = polyhedronFrame(a),
+           let frameB = polyhedronFrame(b) {
             return convexConvexContact(frameA, frameB)
         }
 
-        let halfA = halfExtents(for: a.collider.shape)
-        let halfB = halfExtents(for: b.collider.shape)
+        let halfA = halfExtents(for: store.shape[a])
+        let halfB = halfExtents(for: store.shape[b])
         guard hasVolume(halfA), hasVolume(halfB) else { return nil }
 
         let centerA = colliderWorldCenter(a)
@@ -551,8 +785,8 @@ public final class PhysicsWorld {
         return (contact.normal, contact.penetration, [point])
     }
 
-    private func colliderWorldCenter(_ entry: DynamicBodyEntry) -> Vector3 {
-        colliderWorldCenter(node: entry.node, collider: entry.collider)
+    private func colliderWorldCenter(_ slot: Int) -> Vector3 {
+        store.worldPosition[slot] + rotatedLocalOffset(store.colliderCenterOffset[slot], slot: slot)
     }
 
     /// One accumulated sequential-impulse pass over a manifold: clamp the per-point normal impulse to
@@ -584,24 +818,24 @@ public final class PhysicsWorld {
 
     /// Contact-point velocity of A relative to B (B is at rest for static contacts).
     private func relativeVelocity(_ constraint: ContactConstraint, _ point: ContactPointState) -> Vector3 {
-        let velocityA = contactVelocity(constraint.a.body, radius: point.radiusA)
+        let velocityA = contactVelocity(constraint.a, radius: point.radiusA)
         guard let b = constraint.b else { return velocityA }
-        return velocityA - contactVelocity(b.body, radius: point.radiusB)
+        return velocityA - contactVelocity(b, radius: point.radiusB)
     }
 
     /// Applies `+impulse` to A and `-impulse` to B (when present), with their angular responses.
     private func applyConstraintImpulse(_ constraint: ContactConstraint, _ point: ContactPointState, _ impulse: Vector3) {
         if constraint.aInverseMass > 0 {
-            constraint.a.body.linearVelocity = constraint.a.body.linearVelocity + impulse * constraint.aInverseMass
+            store.linearVelocity[constraint.a] = store.linearVelocity[constraint.a] + impulse * constraint.aInverseMass
         }
-        constraint.a.body.angularVelocity = constraint.a.body.angularVelocity
+        store.angularVelocity[constraint.a] = store.angularVelocity[constraint.a]
             + vector3(constraint.aInverseInertia * simd3(Vector3.cross(point.radiusA, impulse)))
 
         guard let b = constraint.b else { return }
         if constraint.bInverseMass > 0 {
-            b.body.linearVelocity = b.body.linearVelocity - impulse * constraint.bInverseMass
+            store.linearVelocity[b] = store.linearVelocity[b] - impulse * constraint.bInverseMass
         }
-        b.body.angularVelocity = b.body.angularVelocity
+        store.angularVelocity[b] = store.angularVelocity[b]
             - vector3(constraint.bInverseInertia * simd3(Vector3.cross(point.radiusB, impulse)))
     }
 
@@ -651,6 +885,10 @@ public final class PhysicsWorld {
 
     /// One positional-correction pass for a single contact: recompute the current penetration along
     /// the fixed normal and push the bodies apart, capped, weighted by inverse mass.
+    ///
+    /// - Important: correction mutates *store* positions, never `node.position`. Writing node
+    ///   transforms from inside the correction loop was the audit's core Finding-1 cost (each write
+    ///   invalidates world transforms); nodes are updated once at sync-out.
     private func correctPosition(_ constraint: ContactConstraint) {
         let inverseMassSum = constraint.aInverseMass + constraint.bInverseMass
         guard inverseMassSum > 0 else { return }
@@ -661,21 +899,21 @@ public final class PhysicsWorld {
         // `normal` points toward A (push-A-out): move A along it, B against it.
         let correction = constraint.normal * (depth / inverseMassSum)
         if constraint.aInverseMass > 0 {
-            constraint.a.node.position = constraint.a.node.position + correction * constraint.aInverseMass
+            store.worldPosition[constraint.a] = store.worldPosition[constraint.a] + correction * constraint.aInverseMass
         }
         if let b = constraint.b, constraint.bInverseMass > 0 {
-            b.node.position = b.node.position - correction * constraint.bInverseMass
+            store.worldPosition[b] = store.worldPosition[b] - correction * constraint.bInverseMass
         }
     }
 
-    /// Current penetration of a contact from the live transforms, without re-running detection.
+    /// Current penetration of a contact from the live store transforms, without re-running detection.
     private func currentPenetration(_ constraint: ContactConstraint) -> Float {
         switch constraint.separation {
         case let .plane(offset):
             // Deepest vertex below the plane: penetration = offset − min(dot(vertex, normal)).
             return offset - projectionInterval(constraint.a, along: constraint.normal).min
         case let .staticBoxTop(top):
-            let bottom = colliderWorldCenter(constraint.a).y - halfExtents(for: constraint.a.collider.shape).y
+            let bottom = colliderWorldCenter(constraint.a).y - halfExtents(for: store.shape[constraint.a]).y
             return top - bottom
         case .dynamicPair:
             guard let b = constraint.b else { return 0 }
@@ -686,10 +924,10 @@ public final class PhysicsWorld {
         }
     }
 
-    /// Projection interval `[min, max]` of a collider onto `axis` from its live transform.
-    private func projectionInterval(_ entry: DynamicBodyEntry, along axis: Vector3) -> (min: Float, max: Float) {
-        let center = colliderWorldCenter(entry)
-        switch entry.collider.shape {
+    /// Projection interval `[min, max]` of a collider onto `axis` from its live store transform.
+    private func projectionInterval(_ slot: Int, along axis: Vector3) -> (min: Float, max: Float) {
+        let center = colliderWorldCenter(slot)
+        switch store.shape[slot] {
         case let .sphere(radius):
             let centerDistance = Vector3.dot(center, axis)
             let safeRadius = max(0, radius)
@@ -700,7 +938,7 @@ public final class PhysicsWorld {
         case .box, .convexHull:
             var minimum = Float.greatestFiniteMagnitude
             var maximum = -Float.greatestFiniteMagnitude
-            for vertex in worldVertices(entry) {
+            for vertex in worldVertices(slot) {
                 let distance = Vector3.dot(vertex, axis)
                 minimum = min(minimum, distance)
                 maximum = max(maximum, distance)
@@ -710,28 +948,27 @@ public final class PhysicsWorld {
     }
 
     /// World-space vertices of a box or convex-hull collider (empty for other shapes).
-    private func worldVertices(_ entry: DynamicBodyEntry) -> [Vector3] {
-        switch entry.collider.shape {
+    private func worldVertices(_ slot: Int) -> [Vector3] {
+        switch store.shape[slot] {
         case .box:
-            return boxFrame(node: entry.node, collider: entry.collider)?.vertices ?? []
+            return boxFrame(slot)?.vertices ?? []
         case let .convexHull(hull):
-            return convexFrame(node: entry.node, collider: entry.collider, hull: hull).vertices
+            return convexFrame(slot, hull: hull).vertices
         case .sphere, .plane:
             return []
         }
     }
 
-    private func contactVelocity(_ body: RigidBodyComponent, radius: Vector3) -> Vector3 {
-        body.linearVelocity + Vector3.cross(body.angularVelocity, radius)
+    private func contactVelocity(_ slot: Int, radius: Vector3) -> Vector3 {
+        store.linearVelocity[slot] + Vector3.cross(store.angularVelocity[slot], radius)
     }
 
-    /// World-space inverse inertia tensor `R · I⁻¹_local · Rᵀ`. For the isotropic shapes used today
-    /// (cubes, spheres) this equals the local diagonal, but it is required for any non-cubic box once
-    /// the body is rotated.
-    private func worldInverseInertia(_ entry: DynamicBodyEntry) -> simd_float3x3 {
-        let diagonal = inverseInertia(for: entry.body, collider: entry.collider)
+    /// World-space inverse inertia tensor `R · I⁻¹_local · Rᵀ` from a local diagonal and orientation.
+    /// For the isotropic shapes used today (cubes, spheres) this equals the local diagonal, but it is
+    /// required for any non-cubic box once the body is rotated.
+    private func worldInverseInertia(localDiagonal diagonal: Vector3, orientation: Quaternion) -> simd_float3x3 {
         guard diagonal != .zero else { return simd_float3x3(diagonal: simd_float3(0, 0, 0)) }
-        let rotation = simd_float3x3(simdQuat(entry.node.orientation))
+        let rotation = simd_float3x3(simdQuat(orientation))
         let inverseLocal = simd_float3x3(diagonal: simd_float3(diagonal.x, diagonal.y, diagonal.z))
         return rotation * inverseLocal * rotation.transpose
     }
@@ -747,22 +984,22 @@ public final class PhysicsWorld {
 
     /// Contact material of a collider pair: averaged friction, bounciest restitution. Density is not a
     /// contact property (it only feeds mass-from-shape helpers), so it is passed through untouched.
-    private func combinedMaterial(_ first: ColliderComponent, _ second: ColliderComponent) -> PhysicsMaterial {
+    private func combinedMaterial(_ first: PhysicsMaterial, _ second: PhysicsMaterial) -> PhysicsMaterial {
         PhysicsMaterial(
-            friction: (first.material.friction + second.material.friction) * 0.5,
-            restitution: max(first.material.restitution, second.material.restitution),
-            density: first.material.density
+            friction: (first.friction + second.friction) * 0.5,
+            restitution: max(first.restitution, second.restitution),
+            density: first.density
         )
     }
 
     private func planeContact(
-        for entry: DynamicBodyEntry,
+        for slot: Int,
         normal: Vector3,
         offset: Float
     ) -> PlaneContact? {
-        switch entry.collider.shape {
+        switch store.shape[slot] {
         case .box:
-            guard let frame = boxFrame(node: entry.node, collider: entry.collider) else { return nil }
+            guard let frame = boxFrame(slot) else { return nil }
             let vertexDistances = frame.vertices.map { vertex in
                 (vertex: vertex, distance: Vector3.dot(normal, vertex) - offset)
             }
@@ -779,7 +1016,7 @@ public final class PhysicsWorld {
                 .filter { $0.distance <= minimumDistance + contactTolerance }
                 .map { project($0.vertex, ontoPlaneNormal: normal, planeOffset: offset) })
             let points = contactPoints.isEmpty
-                ? [project(supportPoint(for: entry, against: -normal), ontoPlaneNormal: normal, planeOffset: offset)]
+                ? [project(supportPoint(for: slot, against: -normal), ontoPlaneNormal: normal, planeOffset: offset)]
                 : reduceContactPoints(contactPoints, maximumCount: 4)
 
             return PlaneContact(
@@ -793,7 +1030,7 @@ public final class PhysicsWorld {
             )
 
         case .sphere:
-            let supportPoint = supportPoint(for: entry, against: -normal)
+            let supportPoint = supportPoint(for: slot, against: -normal)
             let signedDistance = Vector3.dot(normal, supportPoint) - offset
             guard signedDistance < 0 else { return nil }
             return PlaneContact(
@@ -803,7 +1040,7 @@ public final class PhysicsWorld {
             )
 
         case let .convexHull(hull):
-            let frame = convexFrame(node: entry.node, collider: entry.collider, hull: hull)
+            let frame = convexFrame(slot, hull: hull)
             let vertexDistances = frame.vertices.map { vertex in
                 (vertex: vertex, distance: Vector3.dot(normal, vertex) - offset)
             }
@@ -840,20 +1077,20 @@ public final class PhysicsWorld {
         }
     }
 
-    private func supportPoint(for entry: DynamicBodyEntry, against direction: Vector3) -> Vector3 {
-        let center = colliderWorldCenter(node: entry.node, collider: entry.collider)
+    private func supportPoint(for slot: Int, against direction: Vector3) -> Vector3 {
+        let center = colliderWorldCenter(slot)
         guard direction.length() > 0 else { return center }
 
-        switch entry.collider.shape {
+        switch store.shape[slot] {
         case let .sphere(radius):
             return center + direction.normalized() * max(0, radius)
         case .box:
-            guard let frame = boxFrame(node: entry.node, collider: entry.collider) else {
+            guard let frame = boxFrame(slot) else {
                 return center
             }
             return frame.supportPoint(along: direction)
         case let .convexHull(hull):
-            return convexFrame(node: entry.node, collider: entry.collider, hull: hull).supportPoint(along: direction)
+            return convexFrame(slot, hull: hull).supportPoint(along: direction)
         case .plane:
             return center
         }
@@ -887,10 +1124,10 @@ public final class PhysicsWorld {
         }
     }
 
-    /// World-space hull frame (rotated vertices and face normals) for the node's current transform.
-    private func convexFrame(node: Node, collider: ColliderComponent, hull: ConvexHull) -> ConvexFrame {
-        let center = colliderWorldCenter(node: node, collider: collider)
-        let axes = boxAxes(for: node)
+    /// World-space hull frame (rotated vertices and face normals) for the slot's current transform.
+    private func convexFrame(_ slot: Int, hull: ConvexHull) -> ConvexFrame {
+        let center = colliderWorldCenter(slot)
+        let axes = boxAxes(slot)
         let vertices = hull.vertices.map { vertex in
             center + axes.x * vertex.x + axes.y * vertex.y + axes.z * vertex.z
         }
@@ -914,22 +1151,18 @@ public final class PhysicsWorld {
         return (hi - lo) * 0.5
     }
 
-    private func colliderWorldCenter(node: Node, collider: ColliderComponent) -> Vector3 {
-        node.position + rotatedLocalOffset(collider.center, node: node)
-    }
-
-    private func rotatedLocalOffset(_ offset: Vector3, node: Node) -> Vector3 {
+    private func rotatedLocalOffset(_ offset: Vector3, slot: Int) -> Vector3 {
         guard offset != .zero else { return .zero }
-        let axes = boxAxes(for: node)
+        let axes = boxAxes(slot)
         return axes.x * offset.x + axes.y * offset.y + axes.z * offset.z
     }
 
-    private func boxFrame(node: Node, collider: ColliderComponent) -> BoxFrame? {
-        guard case let .box(size) = collider.shape else { return nil }
+    private func boxFrame(_ slot: Int) -> BoxFrame? {
+        guard case let .box(size) = store.shape[slot] else { return nil }
 
-        let axes = boxAxes(for: node)
+        let axes = boxAxes(slot)
         return BoxFrame(
-            center: colliderWorldCenter(node: node, collider: collider),
+            center: colliderWorldCenter(slot),
             halfExtents: absVector(size) * 0.5,
             xAxis: axes.x,
             yAxis: axes.y,
@@ -938,13 +1171,11 @@ public final class PhysicsWorld {
     }
 
     private func boxBoxContact(
-        first: Node,
-        firstCollider: ColliderComponent,
-        second: Node,
-        secondCollider: ColliderComponent
+        first: Int,
+        second: Int
     ) -> BoxBoxContact? {
-        guard let firstFrame = boxFrame(node: first, collider: firstCollider),
-              let secondFrame = boxFrame(node: second, collider: secondCollider) else {
+        guard let firstFrame = boxFrame(first),
+              let secondFrame = boxFrame(second) else {
             return nil
         }
 
@@ -1035,16 +1266,31 @@ public final class PhysicsWorld {
         return (centerDistance >= 0 ? axis : -axis, penetration)
     }
 
-    private func boxAxes(for node: Node) -> (x: Vector3, y: Vector3, z: Vector3) {
-        let id = ObjectIdentifier(node)
-        if let cached = axesCache[id] { return cached }
+    /// Per-step world rotation basis of a body slot, memoized on the store scratch. Rotation only
+    /// changes during integration (before detection and positional correction), so this is valid for
+    /// the whole step once refilled.
+    ///
+    /// Derived from the stored orientation through the same `Quaternion.matrix` path the scene graph's
+    /// `Node.worldDirection` uses, so a rotated body's oriented SAT axes are bit-identical to the prior
+    /// node-driven implementation (physics bodies are unparented and unit-scaled, so local orientation
+    /// equals world rotation here).
+    private func boxAxes(_ slot: Int) -> (x: Vector3, y: Vector3, z: Vector3) {
+        if let cached = store.axes[slot] { return cached }
+        let matrix = store.orientation[slot].matrix
         let axes = (
-            x: nonZeroDirection(node.worldDirection(local: Vector3(1, 0, 0)), fallback: Vector3(1, 0, 0)),
-            y: nonZeroDirection(node.worldDirection(local: Vector3(0, 1, 0)), fallback: Vector3(0, 1, 0)),
-            z: nonZeroDirection(node.worldDirection(local: Vector3(0, 0, 1)), fallback: Vector3(0, 0, 1))
+            x: nonZeroDirection(rotatedDirection(matrix, Vector3(1, 0, 0)), fallback: Vector3(1, 0, 0)),
+            y: nonZeroDirection(rotatedDirection(matrix, Vector3(0, 1, 0)), fallback: Vector3(0, 1, 0)),
+            z: nonZeroDirection(rotatedDirection(matrix, Vector3(0, 0, 1)), fallback: Vector3(0, 0, 1))
         )
-        axesCache[id] = axes
+        store.axes[slot] = axes
         return axes
+    }
+
+    /// A local direction transformed by `matrix` (translation ignored), matching `Node.worldDirection`
+    /// before normalization.
+    private func rotatedDirection(_ matrix: Matrix4x4, _ direction: Vector3) -> Vector3 {
+        let transformed = matrix * Vector4(direction.x, direction.y, direction.z, 0)
+        return Vector3(transformed.x, transformed.y, transformed.z)
     }
 
     private func isBox(_ shape: CollisionShape) -> Bool {
@@ -1062,19 +1308,18 @@ public final class PhysicsWorld {
     }
 
     /// World-space polyhedron frame (vertices, face planes, edge directions) for a box or convex-hull
-    /// collider, for general convex-vs-convex SAT. Memoized per node for the detection pass.
-    private func polyhedronFrame(node: Node, collider: ColliderComponent) -> PolyhedronFrame? {
-        let id = ObjectIdentifier(node)
-        if let cached = polyhedronFrameCache[id] { return cached }
-        guard let frame = buildPolyhedronFrame(node: node, collider: collider) else { return nil }
-        polyhedronFrameCache[id] = frame
+    /// collider, for general convex-vs-convex SAT. Memoized per slot for the detection pass.
+    private func polyhedronFrame(_ slot: Int) -> PolyhedronFrame? {
+        if case let .some(cached) = store.polyhedronFrame[slot] { return cached }
+        let frame = buildPolyhedronFrame(slot)
+        store.polyhedronFrame[slot] = .some(frame)
         return frame
     }
 
-    private func buildPolyhedronFrame(node: Node, collider: ColliderComponent) -> PolyhedronFrame? {
-        let center = colliderWorldCenter(node: node, collider: collider)
-        let axes = boxAxes(for: node)
-        switch collider.shape {
+    private func buildPolyhedronFrame(_ slot: Int) -> PolyhedronFrame? {
+        let center = colliderWorldCenter(slot)
+        let axes = boxAxes(slot)
+        switch store.shape[slot] {
         case let .box(size):
             let half = absVector(size) * 0.5
             let frame = BoxFrame(center: center, halfExtents: half, xAxis: axes.x, yAxis: axes.y, zAxis: axes.z)
@@ -1189,102 +1434,112 @@ public final class PhysicsWorld {
         return min(correctedDepth, settings.maximumPositionCorrection)
     }
 
-    private func clampVelocities(_ entries: [DynamicBodyEntry]) {
-        for entry in entries {
-            clampVelocities(entry.body)
+    private func clampVelocities(_ slots: [Int]) {
+        for slot in slots {
+            clampVelocities(slot)
         }
     }
 
-    private func clampVelocities(_ body: RigidBodyComponent) {
-        body.linearVelocity = clamped(body.linearVelocity, maximumLength: settings.maximumLinearSpeed)
-        body.angularVelocity = clamped(body.angularVelocity, maximumLength: settings.maximumAngularSpeed)
+    private func clampVelocities(_ slot: Int) {
+        store.linearVelocity[slot] = clamped(store.linearVelocity[slot], maximumLength: settings.maximumLinearSpeed)
+        store.angularVelocity[slot] = clamped(store.angularVelocity[slot], maximumLength: settings.maximumAngularSpeed)
     }
 
     private func updateSleepState(
-        _ entries: [DynamicBodyEntry],
-        contactedBodies: Set<ObjectIdentifier>,
-        stableRestingBodies: Set<ObjectIdentifier>
+        _ slots: [Int],
+        contactedSlots: Set<Int>,
+        stableRestingSlots: Set<Int>
     ) {
-        for entry in entries {
-            entry.body.updateSleepState(
-                wasContacted: contactedBodies.contains(ObjectIdentifier(entry.body)),
-                hadStableRestingContact: stableRestingBodies.contains(ObjectIdentifier(entry.body)),
-                linearVelocityThreshold: settings.sleepLinearVelocityThreshold,
-                angularVelocityThreshold: settings.sleepAngularVelocityThreshold,
-                delayFrames: settings.sleepDelayFrames
+        for slot in slots {
+            updateSleepState(
+                slot,
+                wasContacted: contactedSlots.contains(slot),
+                hadStableRestingContact: stableRestingSlots.contains(slot)
             )
         }
     }
 
-    private func markContacted(
-        _ body: RigidBodyComponent,
-        contactedBodies: inout Set<ObjectIdentifier>
-    ) {
-        contactedBodies.insert(ObjectIdentifier(body))
-    }
+    /// Store-side sleep-state update, mirroring the prior ``RigidBodyComponent/updateSleepState``: a
+    /// contacted, slow, stably-resting dynamic body accrues quiet frames and parks after the delay;
+    /// anything else resets the counter. Sleep/wake are reflected in the store flags and zero the
+    /// stored velocity so sync-out and next-step sync-in agree.
+    private func updateSleepState(_ slot: Int, wasContacted: Bool, hadStableRestingContact: Bool) {
+        let flags = store.flags[slot]
+        guard flags.contains(.dynamic), flags.contains(.simulationEnabled), !flags.contains(.manualTransform) else {
+            store.flags[slot].remove(.sleeping)
+            store.sleepCandidateFrames[slot] = 0
+            return
+        }
+        if flags.contains(.sleeping) { return }
 
-    private func markStableResting(
-        _ body: RigidBodyComponent,
-        stableRestingBodies: inout Set<ObjectIdentifier>
-    ) {
-        stableRestingBodies.insert(ObjectIdentifier(body))
+        guard wasContacted,
+              hadStableRestingContact,
+              store.linearVelocity[slot].length() <= settings.sleepLinearVelocityThreshold,
+              store.angularVelocity[slot].length() <= settings.sleepAngularVelocityThreshold else {
+            store.sleepCandidateFrames[slot] = 0
+            return
+        }
+
+        store.linearVelocity[slot] = .zero
+        store.angularVelocity[slot] = .zero
+        store.sleepCandidateFrames[slot] += 1
+        if store.sleepCandidateFrames[slot] >= max(1, settings.sleepDelayFrames) {
+            store.flags[slot].insert(.sleeping)
+            store.sleepCandidateFrames[slot] = 0
+        }
     }
 
     private func markStableDynamicRestingContacts(
-        _ first: DynamicBodyEntry,
-        _ second: DynamicBodyEntry,
+        _ first: Int,
+        _ second: Int,
         contact: BoxBoxContact,
-        stableRestingBodies: inout Set<ObjectIdentifier>
+        stableRestingSlots: inout Set<Int>
     ) {
         guard contact.points.count >= 3 else { return }
 
         if contact.normal.y > 0.5 {
-            markStableResting(second.body, stableRestingBodies: &stableRestingBodies)
+            stableRestingSlots.insert(second)
         } else if contact.normal.y < -0.5 {
-            markStableResting(first.body, stableRestingBodies: &stableRestingBodies)
+            stableRestingSlots.insert(first)
         }
     }
 
     private func wakeSleepingBodiesForContact(
-        _ first: DynamicBodyEntry,
-        _ second: DynamicBodyEntry,
+        _ first: Int,
+        _ second: Int,
         contact: BoxBoxContact
     ) {
-        guard first.body.isSleeping || second.body.isSleeping else { return }
+        let firstSleeping = store.flags[first].contains(.sleeping)
+        let secondSleeping = store.flags[second].contains(.sleeping)
+        guard firstSleeping || secondSleeping else { return }
 
-        let relativeVelocity = second.body.linearVelocity - first.body.linearVelocity
+        let relativeVelocity = store.linearVelocity[second] - store.linearVelocity[first]
         let normalSpeed = abs(Vector3.dot(relativeVelocity, contact.normal))
         guard normalSpeed >= settings.sleepWakeVelocityThreshold else { return }
 
-        if first.body.isSleeping {
-            first.body.wakeUp()
-        }
-        if second.body.isSleeping {
-            second.body.wakeUp()
-        }
+        if firstSleeping { wake(first) }
+        if secondSleeping { wake(second) }
     }
 
-    private func inverseMass(for body: RigidBodyComponent) -> Float {
-        guard body.bodyType == .dynamic,
-              body.isSimulationEnabled,
-              !body.isManualTransformActive,
-              !body.isSleeping else {
-            return 0
-        }
-
-        return 1 / max(body.mass, 0.0001)
+    /// Wakes a sleeping slot mid-step: clears the flag and restores a solvable inverse mass/inertia so
+    /// the impact it just received can move it (matching the prior mid-step `wakeUp()` on the
+    /// component, whose `inverseMass(for:)`/`worldInverseInertia(_:)` then returned nonzero for the
+    /// remaining constraint math). The velocity stays at zero — a body woken this step was not
+    /// integrated, exactly as before; it integrates normally next step.
+    private func wake(_ slot: Int) {
+        store.flags[slot].remove(.sleeping)
+        store.sleepCandidateFrames[slot] = 0
+        store.inverseMass[slot] = 1 / max(store.mass[slot], 0.0001)
+        store.localInverseInertiaDiagonal[slot] = localInverseInertia(mass: store.mass[slot], shape: store.shape[slot])
+        store.worldInverseInertia[slot] = worldInverseInertia(
+            localDiagonal: store.localInverseInertiaDiagonal[slot],
+            orientation: store.orientation[slot]
+        )
     }
 
-    private func inverseInertia(for body: RigidBodyComponent, collider: ColliderComponent) -> Vector3 {
-        guard body.bodyType == .dynamic,
-              body.isSimulationEnabled,
-              !body.isManualTransformActive,
-              !body.isSleeping else {
-            return .zero
-        }
-
-        let mass = max(body.mass, 0.0001)
-        switch collider.shape {
+    private func localInverseInertia(mass: Float, shape: CollisionShape) -> Vector3 {
+        let mass = max(mass, 0.0001)
+        switch shape {
         case let .box(size):
             let safeSize = absVector(size)
             let xSquared = safeSize.x * safeSize.x
@@ -1367,45 +1622,15 @@ public final class PhysicsWorld {
         return (normal, penetration)
     }
 
-    private func collect(
-        from node: Node,
-        dynamicBodies: inout [DynamicBodyEntry],
-        staticColliders: inout [StaticColliderEntry]
-    ) {
-        let body = node.getComponent(RigidBodyComponent.self)
-        let collider = node.getComponent(ColliderComponent.self)
-
-        if let body, let collider, body.bodyType == .dynamic {
-            dynamicBodies.append(DynamicBodyEntry(node: node, body: body, collider: collider))
-        } else if let collider {
-            staticColliders.append(StaticColliderEntry(node: node, collider: collider))
-        } else if let body, body.bodyType == .static {
-            // A static body without a collider is intentionally inert.
-        }
-
-        for child in node.children {
-            collect(from: child, dynamicBodies: &dynamicBodies, staticColliders: &staticColliders)
-        }
+    private func handle(_ slot: Int) -> BodyHandle {
+        store.handle(at: slot) ?? BodyHandle(index: Int32(slot), generation: -1)
     }
 }
 
-@MainActor
-private struct DynamicBodyEntry {
-    let node: Node
-    let body: RigidBodyComponent
-    let collider: ColliderComponent
-}
-
-@MainActor
-private struct StaticColliderEntry {
-    let node: Node
-    let collider: ColliderComponent
-}
-
-/// A persistent (within a step) contact between dynamic body `a` and either a static support
-/// (`b == nil`) or another dynamic body `b`. `normal` points toward `a` — the direction a positive
-/// impulse pushes `a` out of the contact.
-@MainActor
+/// A persistent (within a step) contact between dynamic body slot `a` and either a static support
+/// (`b == nil`) or another dynamic body slot `b`. `normal` points toward `a` — the direction a
+/// positive impulse pushes `a` out of the contact. Bodies are referenced by store slot; no `Node` is
+/// held.
 private struct ContactConstraint {
     /// How to recompute the current penetration during positional correction, without re-running
     /// collision detection — the contact pairing and normal are fixed for the step.
@@ -1415,8 +1640,8 @@ private struct ContactConstraint {
         case dynamicPair
     }
 
-    let a: DynamicBodyEntry
-    let b: DynamicBodyEntry?
+    let a: Int
+    let b: Int?
     let key: ContactKey
     let normal: Vector3
     let friction: Float
@@ -1426,16 +1651,19 @@ private struct ContactConstraint {
     let bInverseInertia: simd_float3x3
     var points: [ContactPointState]
     let separation: Separation
-    let eventOtherNode: Node?
+    /// The other participant's slot for the published event: the static collider for a static contact
+    /// (where `b == nil`), or `b` for a dynamic pair. Mapped slot→node once at publish time.
+    let eventOtherSlot: Int?
     let eventPoint: Vector3
     let eventPenetration: Float
 }
 
-/// Identifies a contact pair across frames for warm-starting: the dynamic body and either a static
-/// collider node or the other dynamic body.
+/// Identifies a contact pair across frames for warm-starting: the dynamic body handle and either a
+/// static collider handle or the other dynamic body handle. Uses generational body handles so a slot
+/// reused by a different body does not inherit a stale warm-start.
 private struct ContactKey: Hashable {
-    let a: ObjectIdentifier
-    let b: ObjectIdentifier
+    let a: BodyHandle
+    let b: BodyHandle
 }
 
 /// A contact point's accumulated impulses carried to the next frame, matched by proximity.
@@ -1536,7 +1764,7 @@ private struct ConvexFrame {
 }
 
 /// World-space convex polyhedron used for general SAT collision.
-private struct PolyhedronFrame {
+struct PolyhedronFrame {
     let center: Vector3
     let vertices: [Vector3]
     let faceNormals: [Vector3]
