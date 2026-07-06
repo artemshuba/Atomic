@@ -15,12 +15,16 @@ using namespace raytracing;
 
 // One entry per ray-traced light. Packed on the CPU by MetalRTShadowPass.
 struct RTShadowLight {
-    // xyz = world position (point/spot) or normalized direction toward the light (directional),
-    // w = type (0 point / 1 directional / 2 spot).
+    // xyz = world position (point/spot/area rect center) or normalized direction toward the light
+    // (directional), w = type (0 point / 1 directional / 2 spot / 3 area rect).
     float4 positionOrDirectionAndType;
     // x = source radius (point/spot, world units) or angular radius (directional, radians),
     // y = range (point/spot; unused for directional), z = mask layer index, w = reserved.
     float4 params;
+    // Area rect (type 3): xyz = unit tangent (width axis), w = half-width. Zero otherwise.
+    float4 areaTangentAndHalfWidth;
+    // Area rect (type 3): xyz = unit bitangent (height axis), w = half-height. Zero otherwise.
+    float4 areaBitangentAndHalfHeight;
 };
 
 struct RTShadowUniforms {
@@ -125,6 +129,36 @@ kernel void rt_shadow_trace(texture2d<float, access::read> sceneDepth [[texture(
         uint layer = uint(light.params.z);
         float lightType = light.positionOrDirectionAndType.w;
         bool isDirectional = lightType > 0.5 && lightType < 1.5;
+        bool isArea = lightType > 2.5 && lightType < 3.5;
+
+        if (isArea) {
+            // Rect area light: aim each shadow ray at a uniformly sampled point ON the rect, so
+            // the penumbra footprint matches the LTC shading's anisotropic softbox (a wide rect
+            // gives a wide penumbra along its width). Falls out of the same any-hit occlusion
+            // trace the cone-sampled lights use.
+            float3 center = light.positionOrDirectionAndType.xyz;
+            float3 du = light.areaTangentAndHalfWidth.xyz * light.areaTangentAndHalfWidth.w;
+            float3 dv = light.areaBitangentAndHalfHeight.xyz * light.areaBitangentAndHalfHeight.w;
+            uint state = baseSeed + i * 0x9e3779b9u;
+            float visible = 0.0;
+            for (uint s = 0; s < samples; ++s) {
+                float u1 = rt_shadow_rand(state) * 2.0 - 1.0;
+                float u2 = rt_shadow_rand(state) * 2.0 - 1.0;
+                float3 target = center + du * u1 + dv * u2;
+                float3 toTarget = target - worldPos;
+                float dist = length(toTarget);
+                if (dist <= 1.0e-4) {
+                    visible += 1.0;
+                    continue;
+                }
+                float3 dir = toTarget / dist;
+                float3 origin = worldPos + dir * 0.01;
+                bool occluded = rt_shadow_occluded(origin, dir, dist - 0.02, accelerationStructure);
+                visible += occluded ? 0.0 : 1.0;
+            }
+            shadowMask.write(float4(visible / float(samples)), gid, layer);
+            continue;
+        }
 
         float3 toLightDir;
         float maxDistance;

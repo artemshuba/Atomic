@@ -897,6 +897,24 @@ static float4 shade_surface(ForwardSurface surface,
                 continue;
             }
 
+            // Shadows: a `.rayTraced` area light samples its traced mask (rect-area shadow-ray
+            // sampling — penumbra matches the LTC footprint); the shadow-map fallback samples the
+            // light's spot-like projection map rendered from the rect center (documented
+            // approximation). No slice assigned = unshadowed, like other light types.
+            float rectShadowVisibility = 1.0;
+            int rectRTLayer = rtShadowsActive ? int(light.rtShadowData.x) : -1;
+            if (rectRTLayer >= 0) {
+                rectShadowVisibility = rtShadowMask.read(uint2(fragCoord.xy), uint(rectRTLayer)).r;
+            } else if (light.shadowData.y >= 0.0) {
+                float3 toRectCenter = normalize(rectCenter - worldPos);
+                rectShadowVisibility = sample_spot_shadow(worldPos, N, toRectCenter, spotShadowTexture,
+                                                          shadowSampler, frame, uint(light.shadowData.y));
+            }
+            if (rectShadowVisibility <= 0.0) {
+                continue;
+            }
+            rectRadiance *= rectShadowVisibility;
+
             // Corners counter-clockwise as seen from the emitting side (`bitangent = tangent x
             // normal` makes the one-sided edge-integral sign positive for shading points the
             // forward axis points toward).

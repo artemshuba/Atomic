@@ -93,6 +93,57 @@ final class AreaLightRenderTests: XCTestCase {
         XCTAssertEqual(outOfRange, dark, "the smooth range window must reach zero at the light's range")
     }
 
+    /// Shadow-map fallback: an `.area` caster is granted a spot-pool slice and its spot-like
+    /// projection from the rect center darkens the floor under an occluder (documented
+    /// approximation; `.rayTraced` is the accurate path).
+    func testAreaLightShadowMapFallbackDarkensOccludedFloor() async throws {
+        let renderer = try MetalRenderer()
+
+        func renderWithOccluder(castsShadows: Bool) async throws -> Int {
+            let scene = Scene(environment: SceneEnvironment(
+                background: .color(Vector3(0, 0, 0)),
+                ambientLight: .none))
+            let camera = scene.addCamera(position: Vector3(0, 3, 5), lookAt: .zero, fov: 50)
+            scene.addLight(
+                type: .area,
+                intensity: 4,
+                range: 20,
+                castsShadows: castsShadows,
+                areaWidth: 2,
+                areaHeight: 1,
+                position: Vector3(0, 2.5, 0),
+                rotation: Vector3(-.pi / 2, 0, 0)
+            )
+            scene.addMesh(
+                name: "Floor",
+                mesh: Primitives.plane(width: 8, depth: 8),
+                material: BasicMaterial(color: Vector3(0.6, 0.6, 0.6), roughness: 0.5)
+            )
+            scene.addMesh(
+                name: "Occluder",
+                mesh: Primitives.cube(size: 1.2),
+                material: BasicMaterial(color: Vector3(0.5, 0.5, 0.5)),
+                position: Vector3(0, 1.2, 0)
+            )
+            let rendered = await renderer.renderImage(
+                scene: scene,
+                camera: camera,
+                size: CGSize(width: 64, height: 64),
+                supersampleFactor: 1)
+            let image = try XCTUnwrap(rendered)
+            var total = 0
+            for i in stride(from: 0, to: image.rgba8Pixels.count, by: 4) {
+                total += Int(image.rgba8Pixels[i]) + Int(image.rgba8Pixels[i + 1]) + Int(image.rgba8Pixels[i + 2])
+            }
+            return total
+        }
+
+        let unshadowed = try await renderWithOccluder(castsShadows: false)
+        let shadowed = try await renderWithOccluder(castsShadows: true)
+        XCTAssertGreaterThan(unshadowed, shadowed,
+                             "the spot-like fallback projection must darken the floor under the occluder")
+    }
+
     func testCollectorCarriesAreaFieldsAndTangent() throws {
         let scene = Scene()
         let camera = scene.addCamera(position: Vector3(0, 0, 5), lookAt: .zero)

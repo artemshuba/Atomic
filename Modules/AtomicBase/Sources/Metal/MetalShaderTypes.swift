@@ -535,12 +535,19 @@ struct GPULight {
 
 /// One ray-traced light entry for ``MetalRTShadowPass`` — mirrors the MSL `RTShadowLight`.
 struct GPURTShadowLight {
-    /// xyz = world position (point/spot) or unit direction toward the light (directional),
-    /// w = type (0 point / 1 directional / 2 spot).
+    /// xyz = world position (point/spot/area rect center) or unit direction toward the light
+    /// (directional), w = type (0 point / 1 directional / 2 spot / 3 area rect).
     var positionOrDirectionAndType: SIMD4<Float>
     /// x = source radius (point/spot) or angular radius in radians (directional), y = range,
     /// z = mask layer index, w = reserved.
     var params: SIMD4<Float>
+    /// Area rect (type 3): xyz = world-space unit tangent (the rect's width axis), w = half-width
+    /// in meters. Appended field, zero for non-area lights (append-only GPU-layout rule).
+    var areaTangentAndHalfWidth: SIMD4<Float> = .zero
+    /// Area rect (type 3): xyz = world-space unit bitangent (`cross(tangent, forward)`, the rect's
+    /// height axis — same corner layout the LTC shading uses), w = half-height in meters. Appended
+    /// field, zero for non-area lights.
+    var areaBitangentAndHalfHeight: SIMD4<Float> = .zero
 }
 
 /// Uniforms for the ray-traced shadow trace/denoise kernels — mirrors the MSL `RTShadowUniforms`.
