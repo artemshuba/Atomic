@@ -29,6 +29,7 @@ final class InputCaptureViewContractTests: XCTestCase {
         var callbackObservedEscapePressed = false
         let view = InputCaptureNSView(
             onInputEvent: nil,
+            onNavigationInput: nil,
             onPointerMove: nil,
             onCancelGesture: {
                 cancelCount += 1
@@ -64,6 +65,7 @@ final class InputCaptureViewContractTests: XCTestCase {
         var observedKeyCodes: [UInt16] = []
         let view = InputCaptureNSView(
             onInputEvent: nil,
+            onNavigationInput: nil,
             onPointerMove: nil,
             onCancelGesture: { true },
             onSecondaryClick: nil,
@@ -91,6 +93,7 @@ final class InputCaptureViewContractTests: XCTestCase {
         defer { resetInputState() }
         let view = InputCaptureNSView(
             onInputEvent: nil,
+            onNavigationInput: nil,
             onPointerMove: nil,
             onCancelGesture: nil,
             onSecondaryClick: nil,
@@ -125,6 +128,7 @@ final class InputCaptureViewContractTests: XCTestCase {
             onInputEvent: {
                 inputEventCount += 1
             },
+            onNavigationInput: nil,
             onPointerMove: { hover in
                 observedHovers.append(hover)
                 return false
@@ -171,6 +175,24 @@ final class InputCaptureViewContractTests: XCTestCase {
         XCTAssertFalse(mouseMovedBody.contains("notifyInputEvent()"))
         XCTAssertTrue(mouseMovedBody.contains("event.deltaX"))
         XCTAssertTrue(mouseMovedBody.contains("event.deltaY"))
+    }
+
+    func testNavigationInputFiresExactlyWhereEventsFeedCameraInputTripwire() throws {
+        let source = try String(contentsOf: inputCaptureSourceURL(), encoding: .utf8)
+        let dragged = try XCTUnwrap(source.range(of: "override func mouseDragged"))
+        let rightDragged = try XCTUnwrap(source.range(of: "override func rightMouseDragged"))
+        let scroll = try XCTUnwrap(source.range(of: "override func scrollWheel"))
+        let magnify = try XCTUnwrap(source.range(of: "override func magnify"))
+        let draggedBody = String(source[dragged.lowerBound..<rightDragged.lowerBound])
+        let rightBody = String(source[rightDragged.lowerBound..<scroll.lowerBound])
+        let scrollBody = String(source[scroll.lowerBound..<magnify.lowerBound])
+
+        // The three paths that feed the shared camera-navigation input must notify the host; a
+        // captured primary drag is a gizmo/marquee gesture and must not.
+        XCTAssertTrue(draggedBody.contains("onNavigationInput?()"))
+        XCTAssertTrue(draggedBody.contains("if primaryDragIsCaptured"))
+        XCTAssertTrue(rightBody.contains("onNavigationInput?()"))
+        XCTAssertTrue(scrollBody.contains("onNavigationInput?()"))
     }
 
     private func keyEvent(
