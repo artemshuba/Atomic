@@ -653,6 +653,83 @@ public struct RendererAntiAliasingSettings: Equatable, Sendable {
     }
 }
 
+/// Quality tier for ``RendererScreenSpaceGISettings`` (ray/step budget per half-resolution pixel).
+public enum RendererScreenSpaceGIQuality: Int, Sendable, Equatable {
+    /// 4 hemisphere rays × 12 march steps — the realtime default.
+    case balanced = 0
+    /// 8 hemisphere rays × 16 march steps — for slower cameras or higher-end devices.
+    case high = 1
+
+    /// Hemisphere rays per pixel for this tier.
+    var rayCount: Int { self == .high ? 8 : 4 }
+    /// Screen-space march steps per ray for this tier.
+    var stepCount: Int { self == .high ? 16 : 12 }
+}
+
+/// Screen-space diffuse global illumination for the realtime raster viewport.
+///
+/// A half-resolution pass gathers one-bounce diffuse irradiance by marching hemisphere rays through
+/// the opaque depth buffer and sampling the **previous frame's TAA-resolved, scene-referred HDR
+/// scene color** where they hit; the result is temporally accumulated and clamped (its own history,
+/// invalidated with the TAA history), upsampled depth-aware to full resolution, and injected into
+/// the forward shader's indirect-diffuse term — where it has data (ray hits) it *replaces* the
+/// constant ambient / IBL irradiance for the occluded part of the hemisphere; on a miss or offscreen
+/// it falls back to ambient/IBL, so a scene with no nearby geometry is unchanged.
+///
+/// - Important: Requires ``RendererAntiAliasingMode/temporal`` — SSGI reads the TAA history and
+///   velocity target and is a no-op under MSAA. It is a **realtime approximation**: offscreen
+///   occluders and hidden emitters contribute nothing, and the injected bounce lags one frame
+///   (standard for forward SSGI; the temporal accumulation absorbs it). The offscreen still path
+///   (`renderImage`) ignores it. Default **off** — output is byte-identical until enabled.
+public struct RendererScreenSpaceGISettings: Equatable, Sendable {
+    /// Whether screen-space diffuse GI is gathered and injected. Default `false`.
+    public var isEnabled: Bool
+    /// Multiplier on the injected bounce irradiance. Clamped to `0...8`. Default `1` (energy from
+    /// the lit scene color, unscaled).
+    public var intensity: Float
+    /// Gather radius in world metres — how far a bounce ray may travel. Clamped to `0.1...100`.
+    /// Default `3` (room-scale bounce).
+    public var radius: Float
+    /// Ray/step budget per half-resolution pixel. Default ``RendererScreenSpaceGIQuality/balanced``.
+    public var quality: RendererScreenSpaceGIQuality
+
+    /// Creates sanitized screen-space GI settings.
+    public init(
+        isEnabled: Bool = false,
+        intensity: Float = 1,
+        radius: Float = 3,
+        quality: RendererScreenSpaceGIQuality = .balanced
+    ) {
+        self.isEnabled = isEnabled
+        self.intensity = max(0, min(8, intensity))
+        self.radius = max(0.1, min(100, radius))
+        self.quality = quality
+    }
+
+    /// Returns a sanitized copy of these settings.
+    public func sanitized() -> RendererScreenSpaceGISettings {
+        RendererScreenSpaceGISettings(isEnabled: isEnabled, intensity: intensity, radius: radius, quality: quality)
+    }
+}
+
+/// Global-illumination techniques for the realtime raster viewport.
+/// Groups the GI approximations that sit on the temporal
+/// foundation (TAA/velocity/HDR ordering); today that is screen-space diffuse GI.
+public struct RendererGlobalIlluminationSettings: Equatable, Sendable {
+    /// Screen-space diffuse GI. Default off.
+    public var screenSpaceGI: RendererScreenSpaceGISettings
+
+    /// Creates sanitized global-illumination settings.
+    public init(screenSpaceGI: RendererScreenSpaceGISettings = RendererScreenSpaceGISettings()) {
+        self.screenSpaceGI = screenSpaceGI.sanitized()
+    }
+
+    /// Returns a sanitized copy of these settings.
+    public func sanitized() -> RendererGlobalIlluminationSettings {
+        RendererGlobalIlluminationSettings(screenSpaceGI: screenSpaceGI)
+    }
+}
+
 /// Specular anti-aliasing for the realtime raster path.
 ///
 /// High-frequency normal maps can make GGX and clearcoat highlights sparkle under minification
@@ -1860,6 +1937,11 @@ public struct RendererStats: Equatable, Sendable {
     /// TAA resolve). False on the classic display-referred path — including the fallback when the
     /// format-matched pipeline variants could not be built. Diagnostics only.
     public var usedHDRSceneColor = false
+    /// True when this frame encoded the screen-space GI chain (gather + temporal + upsample —
+    /// ``RendererGlobalIlluminationSettings/screenSpaceGI``); false when SSGI is disabled, TAA is
+    /// not active (SSGI requires the temporal chain), or the pass could not encode. Diagnostics
+    /// only.
+    public var usedScreenSpaceGI = false
     /// Completed-frame rate reported by the renderer.
     public var framesPerSecond: Double
     /// CPU wall time for the current frame.
@@ -2308,6 +2390,11 @@ public protocol Renderer: AnyObject {
     /// ``rasterSampleCount``. The offscreen still path ignores both. A default (fixed `.msaa(1)`,
     /// no-op) is provided, so only backends with an anti-aliasing path need to override.
     var antiAliasing: RendererAntiAliasingSettings { get set }
+    /// Raster global-illumination approximations (Raster GI lane): today screen-space diffuse GI
+    /// (``RendererGlobalIlluminationSettings/screenSpaceGI``, default off; requires
+    /// ``RendererAntiAliasingMode/temporal``). The offscreen still path ignores it. A default
+    /// (all-off, no-op) is provided, so only backends with a raster GI path need to override.
+    var globalIllumination: RendererGlobalIlluminationSettings { get set }
     /// Realtime-raster render scale in `0.5...1`. When `< 1` the opaque/forward and raster post passes
     /// render at `scale × native` and upscale to the drawable; editor chrome (grid/gizmo/selection/
     /// overlays/handles) still draws at full drawable resolution on top. `1` (default) is byte-identical
@@ -2659,6 +2746,13 @@ public extension Renderer {
     /// with a stored property that reconfigures the live pipeline.
     var antiAliasing: RendererAntiAliasingSettings {
         get { RendererAntiAliasingSettings(mode: .msaa(1)) }
+        set {}
+    }
+
+    /// Default: no raster GI approximations. Backends with a raster GI path override this with a
+    /// stored property.
+    var globalIllumination: RendererGlobalIlluminationSettings {
+        get { RendererGlobalIlluminationSettings() }
         set {}
     }
 

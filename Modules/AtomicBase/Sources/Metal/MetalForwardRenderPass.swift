@@ -31,6 +31,11 @@ final class MetalForwardRenderPass: @unchecked Sendable {
         var maxSpecularMip: Float
         /// Atmospheric transmittance LUT for aerial perspective on lit geometry (nil = none).
         var atmosphereTransmittanceLUT: MTLTexture?
+        /// Screen-space GI injection texture: last frame's temporally accumulated,
+        /// full-resolution bounce irradiance + confidence, bound at fragment texture 24. `nil`
+        /// (SSGI off / no history yet) binds a transparent placeholder — with `ssgiOptions.x == 0`
+        /// the shader never samples it.
+        var ssgiTexture: MTLTexture? = nil
     }
 
     struct ShadowBindings {
@@ -552,6 +557,7 @@ final class MetalForwardRenderPass: @unchecked Sendable {
         encoder.setFragmentTexture(shadows.pointShadowCubeArray ?? pipelines.placeholderPointShadowCubeArray(), index: 11)
         encoder.setFragmentTexture(shadows.spotShadowDepthArray ?? pipelines.placeholderSpotShadowArray(), index: 12)
         encoder.setFragmentTexture(shadows.rtShadowMaskTexture ?? pipelines.placeholderRTShadowMaskArray(), index: 23)
+        encoder.setFragmentTexture(environment.ssgiTexture ?? pipelines.placeholderSSGITexture(), index: 24)
         encoder.setFragmentTexture(pipelines.placeholderEnvironmentTexture(), index: 14)
         encoder.setFragmentTexture(pipelines.placeholderEnvironmentTexture(), index: 15)
         encoder.setFragmentTexture(refractionTexture ?? pipelines.placeholderEnvironmentTexture(), index: 16)

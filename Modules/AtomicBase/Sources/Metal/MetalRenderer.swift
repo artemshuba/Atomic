@@ -145,6 +145,25 @@ public final class MetalRenderer: @MainActor Renderer {
         }
     }
     private var antiAliasingStorage: RendererAntiAliasingSettings
+    /// Raster global-illumination approximations. Sanitized on assignment.
+    /// ``RendererGlobalIlluminationSettings/screenSpaceGI`` gathers one-bounce diffuse GI from the
+    /// TAA-resolved HDR scene color and injects it into the forward indirect-diffuse term —
+    /// requires ``RendererAntiAliasingMode/temporal`` (no-op under MSAA; documented in the settings
+    /// type). Default all-off keeps output byte-identical. Toggling the SSGI enable invalidates its
+    /// history so a re-enable never reprojects stale bounce light. The offscreen still path
+    /// ignores this.
+    public var globalIllumination: RendererGlobalIlluminationSettings {
+        get { globalIlluminationStorage }
+        set {
+            let sanitized = newValue.sanitized()
+            let enableChanged = sanitized.screenSpaceGI.isEnabled != globalIlluminationStorage.screenSpaceGI.isEnabled
+            globalIlluminationStorage = sanitized
+            if enableChanged {
+                ssgiPass.invalidateHistory()
+            }
+        }
+    }
+    private var globalIlluminationStorage = RendererGlobalIlluminationSettings()
     /// Position in the TAA jitter sequence; advances once per live raster frame while TAA is on.
     private var taaFrameIndex: UInt32 = 0
     /// Bounded convergence window for the on-demand keepalive: re-armed to
@@ -178,6 +197,13 @@ public final class MetalRenderer: @MainActor Renderer {
     /// applied safely at the start of the next live frame.
     private func invalidateTemporalAAHistory() {
         taaHistoryInvalidationPending = true
+    }
+
+    /// Test seam: the current SSGI injection texture (last completed frame's accumulated,
+    /// full-resolution bounce irradiance + confidence), or `nil` when SSGI has produced no output
+    /// since the last invalidation. Not used on the render path.
+    func screenSpaceGIInjectionTextureForTesting() -> MTLTexture? {
+        ssgiPass.injectionTexture
     }
     /// Realtime raster foreground mesh layer settings.
     public var foregroundLayer: RendererForegroundLayerSettings
@@ -481,6 +507,7 @@ public final class MetalRenderer: @MainActor Renderer {
     private let screenSpaceReflectionPass: MetalScreenSpaceReflectionPass
     private let velocityPass: MetalVelocityPass
     private let temporalAAPass: MetalTemporalAAPass
+    private let ssgiPass: MetalScreenSpaceGIPass
     private let viewportOverlayPass: MetalViewportOverlayPass
     private let rasterPostProcessPass: MetalRasterPostProcessPass
     /// Owns environment texture identity, IBL/LUT preparation, and the scene-managed background
@@ -615,6 +642,7 @@ public final class MetalRenderer: @MainActor Renderer {
         self.screenSpaceReflectionPass = MetalScreenSpaceReflectionPass(device: device)
         self.velocityPass = MetalVelocityPass(device: device)
         self.temporalAAPass = MetalTemporalAAPass(device: device)
+        self.ssgiPass = MetalScreenSpaceGIPass(device: device)
         self.viewportOverlayPass = MetalViewportOverlayPass(device: device, frameSlotCount: Self.maxFramesInFlight)
         self.rasterPostProcessPass = MetalRasterPostProcessPass(device: device)
         self.environmentCoordinator = MetalEnvironmentCoordinator(device: device)
@@ -749,6 +777,7 @@ public final class MetalRenderer: @MainActor Renderer {
         try screenSpaceReflectionPass.configure(library: lib, sceneColorPixelFormat: configuration.colorPixelFormat)
         try velocityPass.configure(library: lib)
         try temporalAAPass.configure(library: lib)
+        try ssgiPass.configure(library: lib)
         try hiZPyramidPass.configure(library: lib)
         try hiZVisibilityPass.configure(library: lib)
         try pathTracerCoordinator.configure(library: lib)
@@ -1080,6 +1109,7 @@ public final class MetalRenderer: @MainActor Renderer {
         spatialUpscaler.reset()
         temporalUpscaler.reset()
         rasterPostProcessPass.reset()
+        ssgiPass.reset()
         selectionWirePass.clearCache()
         stats.meshBufferCacheCount = 0
         stats.meshBufferMemoryByteCount = 0
@@ -1369,6 +1399,7 @@ public final class MetalRenderer: @MainActor Renderer {
             colorGrading: colorGrading,
             ambientOcclusion: ambientOcclusion,
             specularAntialiasing: specularAntialiasing,
+            globalIllumination: globalIlluminationStorage,
             foregroundLayer: foregroundLayer,
             shadowSettings: shadowSettings,
             viewportGrid: viewportGrid,
@@ -1849,12 +1880,21 @@ public final class MetalRenderer: @MainActor Renderer {
             hdrForwardPipeline = forwardPass.formatMatchedOpaquePipeline(colorFormat: Self.hdrSceneColorFormat)
             if hdrForwardPipeline == nil { hdrOrderingActive = false }
         }
+        // SSGI: requires the full TAA chain — the velocity depth/motion targets and
+        // the HDR-resolved scene color are its inputs (see RendererScreenSpaceGISettings). An
+        // SSGI-off (or MSAA) frame adds no passes and no bindings — byte-identical.
+        let ssgiActive = taaActive
+            && hdrOrderingActive
+            && globalIlluminationStorage.screenSpaceGI.isEnabled
+            && ssgiPass.isReady
         var taaJitter = SIMD2<Float>.zero
         if taaRequested {
-            /// Restarts accumulation and re-arms the bounded settle window.
+            /// Restarts accumulation and re-arms the bounded settle window. SSGI shares the TAA
+            /// invalidation triggers (same discontinuities invalidate both histories).
             func restartTemporalHistory() {
                 velocityPass.invalidateHistory()
                 temporalAAPass.invalidateHistory()
+                ssgiPass.invalidateHistory()
                 taaPreviousViewProjection = nil
                 taaSettleFramesRemaining = Self.taaSettleFrameCount
             }
@@ -1893,9 +1933,11 @@ public final class MetalRenderer: @MainActor Renderer {
             taaSettleFramesRemaining = 0
             if taaWasActiveLastFrame {
                 // TAA bypassed this frame (mode switch, debug view, missing scene color): drop
-                // the history so a later frame never reprojects stale content.
+                // the history so a later frame never reprojects stale content. SSGI depends on
+                // the TAA chain, so its history (and injection output) drops with it.
                 velocityPass.invalidateHistory()
                 temporalAAPass.invalidateHistory()
+                ssgiPass.invalidateHistory()
                 taaPreviousViewProjection = nil
             }
         }
@@ -1949,7 +1991,8 @@ public final class MetalRenderer: @MainActor Renderer {
             taaActive: taaActive,
             taaFeedback: antiAliasingStorage.temporalFeedback,
             unjitteredViewProjectionMatrix: viewProjectionMatrix,
-            hdrOrderingActive: hdrOrderingActive
+            hdrOrderingActive: hdrOrderingActive,
+            ssgiActive: ssgiActive
         )
         let graphBuilder = MetalFrameGraphBuilder(renderer: self, inputs: graphInputs)
         guard let compiledGraph = graphBuilder.build(context: context, statsBox: statsBox) else {
@@ -2233,6 +2276,18 @@ public final class MetalRenderer: @MainActor Renderer {
                 // (forward, sky, particles, section-cut caps, transparents) emits scene-referred
                 // linear HDR; the post composite applies exposure + tone mapping at the end.
                 context.frameUniforms.viewTransformOptions = SIMD4<Float>(1, 0, 0, 0)
+            }
+            // SSGI injection: bind *last* frame's accumulated bounce (the `ssgi` node writes
+            // this frame's output after the TAA resolve, for the next frame). No output yet
+            // (first frame, post-invalidation) leaves the flag zero — ambient/IBL only.
+            if inputs.ssgiActive, let injection = ssgiPass.injectionTexture {
+                context.forwardEnvironment.ssgiTexture = injection
+                context.frameUniforms.ssgiOptions = SIMD4<Float>(
+                    1,
+                    rasterFrameSnapshot.settings.globalIllumination.screenSpaceGI.intensity,
+                    1 / Float(max(graphWidth, 1)),
+                    1 / Float(max(graphHeight, 1))
+                )
             }
         }
 
@@ -2756,6 +2811,38 @@ public final class MetalRenderer: @MainActor Renderer {
                     }
                     context.sceneColor = resolved
                     statsBox.stats.usedTemporalAntiAliasing = true
+                }
+
+                // SSGI: gather one-bounce diffuse GI from this frame's TAA-resolved
+                // scene-referred HDR color against the velocity pass's jitter-free opaque depth,
+                // accumulate temporally (own history, TAA invalidation triggers), and upsample
+                // depth-aware to the full-resolution injection texture the *next* frame's forward
+                // pass samples (one frame of latency — absorbed by the temporal chain; see
+                // SSGI.metal). Imported resource: nothing reads the output this frame, so the
+                // import keeps the compiler from culling the pass. Render targets only — never
+                // uploads (the zero-upload idle assertions hold).
+                if inputs.ssgiActive {
+                    let ssgiOutputResource = graph.importResource("ssgiOutput")
+                    graph.addPass("ssgi", reads: [sceneColorResource, velocityMotionResource], writes: [ssgiOutputResource]) { [self] in
+                        guard context.pipelineFailure == nil,
+                              let resolvedColor = context.sceneColor,
+                              let motion = velocityPass.motionTexture,
+                              let depth = velocityPass.depthTexture else { return }
+                        let encoded = ssgiPass.encode(
+                            resolvedSceneColor: resolvedColor,
+                            sceneDepth: depth,
+                            motion: motion,
+                            unjitteredViewProjection: inputs.unjitteredViewProjectionMatrix,
+                            cameraPosition: cameraPosition,
+                            projectionMatrix: rasterFrameSnapshot.camera.projectionMatrix,
+                            width: graphWidth,
+                            height: graphHeight,
+                            settings: rasterFrameSnapshot.settings.globalIllumination.screenSpaceGI,
+                            feedback: inputs.taaFeedback,
+                            commandBuffer: cmd
+                        )
+                        statsBox.stats.usedScreenSpaceGI = encoded
+                    }
                 }
             }
 

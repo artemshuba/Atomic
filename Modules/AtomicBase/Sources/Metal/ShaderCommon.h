@@ -138,6 +138,7 @@ struct FrameUniforms {
     float4 clipCapColorAndEnabled;   // rgb=linear cap color, w=cut enabled (1/0)
     float4 rtShadowOptions;          // x=RT shadow mask active (0/1), y=mask layer count, zw=reserved
     float4 viewTransformOptions;     // x=defer view transform to post (1=write scene-referred HDR, skip exposure+tonemap), yzw=reserved
+    float4 ssgiOptions;              // x=SSGI injection active (0/1), y=intensity, zw=1/viewport size px (texture(24) = irradiance+confidence)
 };
 
 struct DrawUniforms {

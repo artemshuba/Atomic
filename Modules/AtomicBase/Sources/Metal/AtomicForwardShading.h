@@ -430,6 +430,11 @@ struct ForwardSurface {
     bool isEmissive;
     bool lightingEnabled;
     bool hasSpecular;
+    // Screen-space GI injection opt-in: true on the engine's stock forward path (which binds
+    // the SSGI texture at slot 24); false on the host surface-shader path, whose public ABI does
+    // not carry the SSGI binding — those surfaces keep ambient/IBL (documented residual). Gates the
+    // `ssgiTexture` sample in `shade_surface`, so the host path may pass any bound texture there.
+    bool allowsScreenSpaceGI;
 };
 
 // Engine forward PBR lighting for a gathered `ForwardSurface`: clustered direct lights, directional/point/
@@ -456,6 +461,7 @@ static float4 shade_surface(ForwardSurface surface,
                             texture2d<float> refractiveSceneTexture,
                             texture2d<float> atmosphereTransmittanceLUT,
                             texture2d_array<float> rtShadowMask,
+                            texture2d<float> ssgiTexture,
                             sampler textureSampler,
                             sampler shadowSampler,
                             constant MaterialUniforms& material,
@@ -586,6 +592,20 @@ static float4 shade_surface(ForwardSurface surface,
     float3 diffuseIrradiance = frame.ambientColorAndLightCount.rgb + max(frame.environmentLighting.rgb, float3(0.0));
     if (frame.iblParameters.x > 0.5) {
         diffuseIrradiance += max(irradianceTexture.sample(iblSampler, N).rgb, float3(0.0)) * frame.iblParameters.w;
+    }
+
+    // Screen-space GI injection: where the SSGI gather has data (rays hit lit
+    // geometry — confidence in .a), that fraction of the hemisphere is occluded from the constant
+    // ambient / environment, so the measured bounce radiance *replaces* the ambient/IBL irradiance
+    // by confidence; misses/offscreen keep the ambient/IBL fallback (energy consistency). The
+    // injected value is last frame's temporally accumulated, depth-aware-upsampled gather (one
+    // frame of latency — absorbed by the temporal accumulation; see SSGI.metal). Skipped entirely
+    // (byte-identical) while `ssgiOptions.x == 0`.
+    if (frame.ssgiOptions.x > 0.5 && surface.allowsScreenSpaceGI) {
+        constexpr sampler ssgiSampler(coord::normalized, address::clamp_to_edge, filter::linear);
+        float4 ssgi = ssgiTexture.sample(ssgiSampler, fragCoord.xy * frame.ssgiOptions.zw);
+        float3 bounce = max(ssgi.rgb, float3(0.0)) * max(frame.ssgiOptions.y, 0.0);
+        diffuseIrradiance = mix(diffuseIrradiance, bounce, saturate(ssgi.a));
     }
 
     // Outgoing specular: prefiltered-environment split-sum when specular IBL is active, else

@@ -70,6 +70,7 @@ final class MetalForwardPipelineStore: @unchecked Sendable {
     private var dummyPointShadowCubeArray: MTLTexture?
     private var dummySpotShadowArray: MTLTexture?
     private var dummyRTShadowMaskArray: MTLTexture?
+    private var dummySSGITexture: MTLTexture?
 
     init(device: MTLDevice) {
         self.device = device
@@ -433,6 +434,30 @@ final class MetalForwardPipelineStore: @unchecked Sendable {
         descriptor.storageMode = .private
         dummySpotShadowArray = device.makeTexture(descriptor: descriptor)
         return dummySpotShadowArray
+    }
+
+    /// 1x1 fully transparent RGBA16F stand-in for the SSGI injection slot (texture 24), bound when
+    /// screen-space GI is inactive or has no history yet. Zero confidence (alpha 0) means even an
+    /// accidental sample injects nothing; with `ssgiOptions.x == 0` the shader skips the sample.
+    func placeholderSSGITexture() -> MTLTexture? {
+        if let dummySSGITexture { return dummySSGITexture }
+        let descriptor = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: .rgba16Float,
+            width: 1,
+            height: 1,
+            mipmapped: false
+        )
+        descriptor.usage = [.shaderRead]
+        let texture = device.makeTexture(descriptor: descriptor)
+        var pixel: [Float16] = [0, 0, 0, 0]
+        texture?.replace(
+            region: MTLRegionMake2D(0, 0, 1, 1),
+            mipmapLevel: 0,
+            withBytes: &pixel,
+            bytesPerRow: 4 * MemoryLayout<Float16>.size
+        )
+        dummySSGITexture = texture
+        return texture
     }
 
     /// 1-slice r8Unorm 2D-array stand-in for the ray-traced shadow-mask bind slot (texture 23), bound

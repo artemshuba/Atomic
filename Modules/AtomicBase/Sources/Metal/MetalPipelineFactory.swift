@@ -143,6 +143,20 @@ enum MetalPipelineFactory {
         return try device.makeRenderPipelineState(descriptor: descriptor)
     }
 
+    /// Screen-space GI pipelines: one fullscreen pass per stage (`f_ssgi_gather` /
+    /// `f_ssgi_temporal` / `f_ssgi_upsample`), all targeting the SSGI HDR irradiance format.
+    static func makeSSGIPipelineState(
+        device: MTLDevice,
+        library: MTLLibrary,
+        fragmentFunctionName: String
+    ) throws -> MTLRenderPipelineState {
+        let descriptor = MTLRenderPipelineDescriptor()
+        descriptor.vertexFunction = library.makeFunction(name: "v_ssgi_fullscreen")
+        descriptor.fragmentFunction = library.makeFunction(name: fragmentFunctionName)
+        descriptor.colorAttachments[0].pixelFormat = MetalScreenSpaceGIPass.pixelFormat
+        return try device.makeRenderPipelineState(descriptor: descriptor)
+    }
+
     /// Screen-space reflection ray-march pipeline: a fullscreen triangle (`v_ssr`) feeds `f_ssr`,
     /// whose reflected color is additively blended onto the resolved scene color.
     static func makeScreenSpaceReflectionPipelineState(

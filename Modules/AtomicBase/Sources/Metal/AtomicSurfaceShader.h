@@ -93,6 +93,7 @@ struct FrameUniforms {
     float4 clipCapColorAndEnabled;   // rgb=linear cap color, w=cut enabled (1/0)
     float4 rtShadowOptions;          // x=RT shadow mask active (0/1), y=mask layer count, zw=reserved
     float4 viewTransformOptions;     // x=defer view transform to post (1=write scene-referred HDR), yzw=reserved
+    float4 ssgiOptions;              // x=SSGI injection active, y=intensity, zw=1/viewport size px (engine forward path; inert in host surface shaders)
 };
 
 // -- Leaf helpers: verbatim mirror of the engine forward pass (composition lives in AtomicForwardShading.h) --
@@ -446,10 +447,15 @@ static inline float4 atomic_shade_surface(thread const AtomicSurface& surface,
     s.isEmissive = false;
     s.lightingEnabled = true;
     s.hasSpecular = false;
+    // The public surface-shader ABI carries no SSGI binding (texture 24), so this path opts out of
+    // the screen-space GI injection — host surfaces keep ambient/IBL (documented residual). The
+    // refraction texture stands in for the never-sampled `ssgiTexture` argument.
+    s.allowsScreenSpaceGI = false;
     return shade_surface(s, in.worldPos, in.position,
                          specularTexture, shadowTexture, irradianceTexture, prefilteredTexture,
                          brdfLUT, pointShadowTexture, spotShadowTexture, refractiveSceneTexture,
-                         atmosphereTransmittanceLUT, rtShadowMask, textureSampler, shadowSampler,
+                         atmosphereTransmittanceLUT, rtShadowMask, refractiveSceneTexture,
+                         textureSampler, shadowSampler,
                          material, frame, lights, lightTileHeaders, lightTileIndices);
 }
 
