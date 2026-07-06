@@ -125,6 +125,10 @@ final class MetalPathTracerCoordinator {
         let result = metalRTBuilder.makeFrameResult(snapshot: snapshot, commandBuffer: commandBuffer)
         stats.pathTracerAccelerationBuildTimeSeconds = result.buildTimeSeconds
         stats.pathTracerAccelerationDidReuse = result.didReuseCachedFrame
+        stats.pathTracerBottomLevelBuildCount = result.buildStats.bottomLevelBuilt
+        stats.pathTracerBottomLevelReuseCount = result.buildStats.bottomLevelReused
+        stats.pathTracerTopLevelOnlyRebuild =
+            result.buildStats.topLevelRebuilt && result.buildStats.bottomLevelBuilt == 0
         if let frame = result.frame {
             stats.pathTracerAccelerationPrimitiveCount = frame.primitiveCount
             stats.pathTracerAccelerationInstanceCount = frame.instanceCount
