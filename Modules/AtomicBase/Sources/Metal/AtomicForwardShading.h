@@ -455,6 +455,7 @@ static float4 shade_surface(ForwardSurface surface,
                             depth2d_array<float> spotShadowTexture,
                             texture2d<float> refractiveSceneTexture,
                             texture2d<float> atmosphereTransmittanceLUT,
+                            texture2d_array<float> rtShadowMask,
                             sampler textureSampler,
                             sampler shadowSampler,
                             constant MaterialUniforms& material,
@@ -463,6 +464,7 @@ static float4 shade_surface(ForwardSurface surface,
                             constant uint4* lightTileHeaders,
                             constant uint* lightTileIndices) {
     float4 baseColor = surface.baseColor;
+    bool rtShadowsActive = frame.rtShadowOptions.x > 0.5;
     float3 N = surface.N;
     float3 viewDir = surface.viewDir;
     float NdotV = surface.NdotV;
@@ -699,7 +701,14 @@ static float4 shade_surface(ForwardSurface surface,
         float NdotL = max(dot(N, lightDir), 0.0);
         float3 radiance = light.colorAndIntensity.rgb * light.colorAndIntensity.w * attenuation;
         float shadowVisibility = 1.0;
-        if (isDirectional) {
+        // Ray-traced shadows (Hybrid RT-on-raster): a light with a valid RT mask-layer index samples
+        // the traced mask (r8Unorm visibility) at this pixel instead of its shadow map. Every other
+        // light — and every light when RT shadows are inactive — keeps the shadow-map path unchanged.
+        int rtLayer = rtShadowsActive ? int(light.rtShadowData.x) : -1;
+        if (rtLayer >= 0) {
+            uint2 maskCoord = uint2(fragCoord.xy);
+            shadowVisibility = rtShadowMask.read(maskCoord, uint(rtLayer)).r;
+        } else if (isDirectional) {
             if (lightIndex == shadowedLightIndex) {
                 shadowVisibility = sample_directional_shadow(worldPos, shadowTexture, shadowSampler, frame, N, lightDir);
             }

@@ -475,8 +475,8 @@ final class ShaderAlignmentTests: XCTestCase {
     }
 
     func testRasterFrameUniformsAlignment() {
-        XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.size, 992)
-        XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.stride, 992)
+        XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.size, 1008)
+        XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.stride, 1008)
         XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.alignment, 16)
 
         XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.offset(of: \.viewProj), 0)
@@ -515,6 +515,7 @@ final class ShaderAlignmentTests: XCTestCase {
         // Section-cut appended slots: after volumetricRender, never reordered.
         XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.offset(of: \.clipPlane), 960)
         XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.offset(of: \.clipCapColorAndEnabled), 976)
+        XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.offset(of: \.rtShadowOptions), 992)
 
         // The mirror must stay byte-identical to the real GPU struct for this test to mean anything.
         XCTAssertEqual(MemoryLayout<GPUFrameUniforms>.stride, MemoryLayout<RasterFrameUniformsLayout>.stride)
@@ -720,8 +721,8 @@ final class ShaderAlignmentTests: XCTestCase {
     }
 
     func testSceneLightShaderLayout() {
-        XCTAssertEqual(MemoryLayout<SceneLightLayout>.size, 80)
-        XCTAssertEqual(MemoryLayout<SceneLightLayout>.stride, 80)
+        XCTAssertEqual(MemoryLayout<SceneLightLayout>.size, 96)
+        XCTAssertEqual(MemoryLayout<SceneLightLayout>.stride, 96)
         XCTAssertEqual(MemoryLayout<SceneLightLayout>.alignment, 16)
         // The mirror must stay byte-identical to the GPULight the renderer uploads.
         XCTAssertEqual(MemoryLayout<GPULight>.stride, MemoryLayout<SceneLightLayout>.stride)
@@ -764,6 +765,7 @@ private struct RasterFrameUniformsLayout {
     var volumetricRender: SIMD4<Float>
     var clipPlane: SIMD4<Float>
     var clipCapColorAndEnabled: SIMD4<Float>
+    var rtShadowOptions: SIMD4<Float>
 }
 
 /// Mirror of the public `ShaderMaterialFrame` (AtomicShaderMaterial.h). The engine binds the full
@@ -789,6 +791,7 @@ private struct ShaderMaterialFrameLayout {
     var volumetricRender: SIMD4<Float>
     var clipPlane: SIMD4<Float>
     var clipCapColorAndEnabled: SIMD4<Float>
+    var rtShadowOptions: SIMD4<Float>
 }
 
 private struct RasterDrawUniformsLayout {
@@ -803,4 +806,5 @@ private struct SceneLightLayout {
     var colorAndIntensity: SIMD4<Float>
     var shadowData: SIMD4<Float>
     var volumetricData: SIMD4<Float>
+    var rtShadowData: SIMD4<Float>
 }

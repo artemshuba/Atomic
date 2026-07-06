@@ -59,6 +59,31 @@ public struct SceneRenderSnapshot: Sendable {
         self.sceneTriangleCount = submission.sceneTriangleCount
     }
 
+    /// Captures a render submission using an already-captured camera snapshot. Lets the (main-actor)
+    /// raster frame-graph assembly build the geometry snapshot the RT-shadow acceleration builder
+    /// needs from a ``RenderFrameSnapshot``'s camera without a live ``CameraComponent``.
+    @MainActor
+    public init(
+        submission: SceneRenderSubmission,
+        camera: RenderCameraSnapshot,
+        volumetric: RendererVolumetricSettings = RendererVolumetricSettings()
+    ) {
+        self.camera = camera
+        self.items = submission.sceneItems.map(RenderGeometrySnapshot.init(item:))
+        self.visibleItems = submission.renderItems.map(RenderGeometrySnapshot.init(item:))
+        self.shadowItems = submission.shadowItems.map(RenderGeometrySnapshot.init(item:))
+        self.lights = submission.lights
+        self.environment = submission.environment
+        self.ambientLight = submission.ambientLight
+        self.clipPlane = submission.clipPlane
+        self.clipCapMaterial = submission.clipCapMaterial
+        self.volumetric = volumetric.sanitized()
+        self.visitedNodeCount = submission.visitedNodeCount
+        self.culledMeshCount = submission.culledMeshCount
+        self.sceneVertexCount = submission.sceneVertexCount
+        self.sceneTriangleCount = submission.sceneTriangleCount
+    }
+
     /// Collects a scene and captures the resulting non-raster scene snapshot.
     @MainActor
     public static func make(

@@ -42,6 +42,12 @@ final class MetalForwardRenderPass: @unchecked Sendable {
         var spotShadowViewProjections: [Matrix4x4]
         var spotShadowTexelSize: Float
         var spotShadowNormalOffset: Float
+        /// Ray-traced shadow-mask layer per light index (-1 = this light uses its shadow map). Empty
+        /// (default) when ray-traced shadows are inactive, keeping every light on the shadow-map path.
+        var rtShadowLayers: [Int] = []
+        /// Ray-traced shadow-mask texture array (one r8Unorm layer per ray-traced light), or `nil` when
+        /// inactive. Bound at fragment `texture(23)`; a placeholder is bound in its place when `nil`.
+        var rtShadowMaskTexture: MTLTexture? = nil
     }
 
     struct RenderOptions {
@@ -521,6 +527,7 @@ final class MetalForwardRenderPass: @unchecked Sendable {
         encoder.setFragmentTexture(environment.atmosphereTransmittanceLUT ?? pipelines.placeholderEnvironmentTexture(), index: 22)
         encoder.setFragmentTexture(shadows.pointShadowCubeArray ?? pipelines.placeholderPointShadowCubeArray(), index: 11)
         encoder.setFragmentTexture(shadows.spotShadowDepthArray ?? pipelines.placeholderSpotShadowArray(), index: 12)
+        encoder.setFragmentTexture(shadows.rtShadowMaskTexture ?? pipelines.placeholderRTShadowMaskArray(), index: 23)
         encoder.setFragmentTexture(pipelines.placeholderEnvironmentTexture(), index: 14)
         encoder.setFragmentTexture(pipelines.placeholderEnvironmentTexture(), index: 15)
         encoder.setFragmentTexture(refractionTexture ?? pipelines.placeholderEnvironmentTexture(), index: 16)
@@ -559,7 +566,8 @@ final class MetalForwardRenderPass: @unchecked Sendable {
                 gpuLight(
                     from: light,
                     pointShadowSlice: shadows.pointShadowSlices.indices.contains(index) ? shadows.pointShadowSlices[index] : -1,
-                    spotShadowSlice: shadows.spotShadowSlices.indices.contains(index) ? shadows.spotShadowSlices[index] : -1
+                    spotShadowSlice: shadows.spotShadowSlices.indices.contains(index) ? shadows.spotShadowSlices[index] : -1,
+                    rtShadowLayer: shadows.rtShadowLayers.indices.contains(index) ? shadows.rtShadowLayers[index] : -1
                 )
             }
         if let lightBuffer = lightTiling.uploadLights(gpuLights, frameSlot: frameSlot) {
@@ -787,7 +795,8 @@ final class MetalForwardRenderPass: @unchecked Sendable {
                 gpuLight(
                     from: light,
                     pointShadowSlice: shadows.pointShadowSlices.indices.contains(index) ? shadows.pointShadowSlices[index] : -1,
-                    spotShadowSlice: shadows.spotShadowSlices.indices.contains(index) ? shadows.spotShadowSlices[index] : -1
+                    spotShadowSlice: shadows.spotShadowSlices.indices.contains(index) ? shadows.spotShadowSlices[index] : -1,
+                    rtShadowLayer: shadows.rtShadowLayers.indices.contains(index) ? shadows.rtShadowLayers[index] : -1
                 )
             }
         return lightTiling.uploadLights(gpuLights, frameSlot: frameSlot)
@@ -946,7 +955,7 @@ final class MetalForwardRenderPass: @unchecked Sendable {
         return (radiance, radiance)
     }
 
-    private func gpuLight(from light: RenderLight, pointShadowSlice: Int, spotShadowSlice: Int) -> GPULight {
+    private func gpuLight(from light: RenderLight, pointShadowSlice: Int, spotShadowSlice: Int, rtShadowLayer: Int = -1) -> GPULight {
         let type: Float
         switch light.type {
         case .directional:
@@ -966,7 +975,8 @@ final class MetalForwardRenderPass: @unchecked Sendable {
             directionAndRange: SIMD4<Float>(light.direction.x, light.direction.y, light.direction.z, max(light.range, 0.001)),
             colorAndIntensity: SIMD4<Float>(light.color.x, light.color.y, light.color.z, light.intensity),
             shadowData: SIMD4<Float>(Float(pointShadowSlice), Float(spotShadowSlice), cosInner, cosOuter),
-            volumetricData: SIMD4<Float>(light.participatesInVolumetrics ? 1 : 0, 0, 0, 0)
+            volumetricData: SIMD4<Float>(light.participatesInVolumetrics ? 1 : 0, 0, 0, 0),
+            rtShadowData: SIMD4<Float>(Float(rtShadowLayer), 0, 0, 0)
         )
     }
 }

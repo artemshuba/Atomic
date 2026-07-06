@@ -49,6 +49,7 @@ struct PathTracerLight {
     float4 colorAndIntensity;
     float4 shadowData;
     float4 volumetricData;
+    float4 rtShadowData; // appended to match GPULight (raster RT-shadow layer); unused by the path tracer
 };
 
 // One emissive triangle for next-event estimation (P2). World-space and self-contained so it is

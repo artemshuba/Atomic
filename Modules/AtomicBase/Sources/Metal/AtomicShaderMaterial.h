@@ -51,6 +51,7 @@ struct ShaderMaterialFrame {
     float4 volumetricRender;          // x=volumetric raymarch jitter strength, yzw=reserved (appended)
     float4 clipPlane;                 // section-cut plane (nx,ny,nz,-distance); .zero = no cut (appended, inert for hosts)
     float4 clipCapColorAndEnabled;    // rgb=linear cap color, w=cut enabled (appended, inert for hosts)
+    float4 rtShadowOptions;           // x=RT shadow mask active (0/1), y=mask layer count, zw=reserved (appended, inert for hosts)
 };
 
 struct SceneLight {
@@ -59,6 +60,7 @@ struct SceneLight {
     float4 colorAndIntensity;   // rgb=color, w=intensity
     float4 shadowData;
     float4 volumetricData;
+    float4 rtShadowData;        // x=RT shadow-mask layer (-1=none), yzw=reserved (appended, inert for hosts)
 };
 
 struct ShaderMaterialParameters {

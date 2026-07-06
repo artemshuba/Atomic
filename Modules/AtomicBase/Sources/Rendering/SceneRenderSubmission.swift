@@ -120,6 +120,12 @@ public struct RenderLight: Sendable, Equatable {
     public var sourceRadius: Float
     /// Whether this light requests shadow rendering.
     public var castsShadows: Bool
+    /// How this light computes its shadow (rasterized map vs. hardware ray-traced). Mirrors
+    /// ``LightComponent/shadowTechnique``.
+    public var shadowTechnique: LightShadowTechnique
+    /// Directional source-disk angular radius in radians for ray-traced soft shadows. Mirrors
+    /// ``LightComponent/angularRadius``.
+    public var angularRadius: Float
     /// Whether this light contributes to participating media when renderer volumetrics are enabled.
     public var participatesInVolumetrics: Bool
     /// Spot cone half-angles in radians (only meaningful for `.spot`).
@@ -141,6 +147,8 @@ public struct RenderLight: Sendable, Equatable {
         range: Float,
         sourceRadius: Float = LightComponent.defaultSourceRadius,
         castsShadows: Bool = false,
+        shadowTechnique: LightShadowTechnique = .shadowMap,
+        angularRadius: Float = 0,
         participatesInVolumetrics: Bool = true,
         innerConeAngle: Float = LightComponent.defaultInnerConeAngle,
         outerConeAngle: Float = LightComponent.defaultOuterConeAngle,
@@ -154,6 +162,8 @@ public struct RenderLight: Sendable, Equatable {
         self.range = range
         self.sourceRadius = max(0, sourceRadius)
         self.castsShadows = castsShadows
+        self.shadowTechnique = shadowTechnique
+        self.angularRadius = max(0, angularRadius)
         self.participatesInVolumetrics = participatesInVolumetrics
         self.innerConeAngle = innerConeAngle
         self.outerConeAngle = outerConeAngle
@@ -701,6 +711,8 @@ public final class SceneRenderCollector {
                 range: lightComponent.range,
                 sourceRadius: lightComponent.sourceRadius,
                 castsShadows: lightComponent.castsShadows,
+                shadowTechnique: lightComponent.shadowTechnique,
+                angularRadius: lightComponent.angularRadius,
                 participatesInVolumetrics: lightComponent.participatesInVolumetrics,
                 innerConeAngle: lightComponent.innerConeAngle,
                 outerConeAngle: lightComponent.outerConeAngle,

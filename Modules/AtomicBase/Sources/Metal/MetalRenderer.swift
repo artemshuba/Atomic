@@ -340,9 +340,15 @@ public final class MetalRenderer: @MainActor Renderer {
     /// Reduced-resolution SSAO estimate; reconstructed to full resolution by the post composite's
     /// bilateral upsample. `nil` until the shader library is configured.
     private var ambientOcclusionPass: MetalAmbientOcclusionPass?
+    /// Ray-traced shadow mask pass. `nil` until the shader library is
+    /// configured or on a device without hardware ray tracing.
+    var rtShadowPass: MetalRTShadowPass?
+    /// RT-shadows depth prepass target (renderer-owned, resized on demand); scene depth the RT-shadow
+    /// compute pass reconstructs world position from. Built only when a ray-traced shadow light exists.
+    var rtShadowDepthTexture: MTLTexture?
     /// Depth-only raster pipeline that fills the chrome depth buffer with real scene-geometry depth in
     /// the path-tracer viewport, so editor chrome occludes against rasterized depth like the raster path.
-    private var forwardDepthOnlyPipeline: MTLRenderPipelineState?
+    var forwardDepthOnlyPipeline: MTLRenderPipelineState?
     /// Single-sample depth resolved from the MSAA forward pass, so the post-resolve passes
     /// (selection mask/outline, wire, overlays) keep their single-sample pipelines and depth.
     private var resolvedDepthTexture: MTLTexture?
@@ -398,7 +404,7 @@ public final class MetalRenderer: @MainActor Renderer {
     private let sceneRenderCollector: SceneRenderCollector
     private let resourceCache: MetalResourceCache
     private let materialBinder: MetalMaterialBinder
-    private let forwardPass: MetalForwardRenderPass
+    let forwardPass: MetalForwardRenderPass
     private let shadowPass: MetalShadowPass
     private let pointShadowPass: MetalPointShadowPass
     private let spotShadowPass: MetalSpotShadowPass
@@ -422,7 +428,7 @@ public final class MetalRenderer: @MainActor Renderer {
     private let hiZCullingCoordinator = MetalHiZCullingCoordinator(
         maxFramesInFlight: MetalRenderer.maxFramesInFlight)
     private let offscreenImageRenderer: MetalOffscreenImageRenderer
-    private let pathTracerCoordinator: MetalPathTracerCoordinator
+    let pathTracerCoordinator: MetalPathTracerCoordinator
     private let spatialUpscaler: MetalSpatialUpscaler
     private let temporalUpscaler: MetalTemporalUpscaler
     private let pathTracerPreviewDriver: MetalPathTracerPreviewDriver
@@ -659,6 +665,11 @@ public final class MetalRenderer: @MainActor Renderer {
         )
         volumetricPass = try MetalVolumetricPass(device: device, library: lib)
         ambientOcclusionPass = try MetalAmbientOcclusionPass(device: device, library: lib)
+        // Ray-traced shadows require hardware ray tracing; skip the pass entirely on unsupported
+        // devices so the feature silently falls back to shadow maps.
+        if device.supportsRaytracing {
+            rtShadowPass = try MetalRTShadowPass(device: device, library: lib)
+        }
         forwardDepthOnlyPipeline = try MetalPipelineFactory.makeForwardDepthOnlyPipelineState(
             device: device,
             library: lib
@@ -1136,14 +1147,16 @@ public final class MetalRenderer: @MainActor Renderer {
         environmentCoordinator.prepareAtmosphereLUTIfNeeded(settings: atmosphere, commandQueue: queue)
     }
 
-    private func forwardEnvironmentBindings() -> MetalForwardRenderPass.EnvironmentBindings {
+    func forwardEnvironmentBindings() -> MetalForwardRenderPass.EnvironmentBindings {
         environmentCoordinator.forwardEnvironmentBindings()
     }
 
-    private func forwardShadowBindings(
+    func forwardShadowBindings(
         pointShadowSlices: [Int] = [],
         spotShadowSlices: [Int] = [],
-        spotShadowNormalOffset: Float = 0
+        spotShadowNormalOffset: Float = 0,
+        rtShadowLayers: [Int] = [],
+        rtShadowMaskTexture: MTLTexture? = nil
     ) -> MetalForwardRenderPass.ShadowBindings {
         MetalForwardRenderPass.ShadowBindings(
             directionalDepthTexture: shadowPass.depthTexture,
@@ -1153,23 +1166,31 @@ public final class MetalRenderer: @MainActor Renderer {
             spotShadowSlices: spotShadowSlices,
             spotShadowViewProjections: spotShadowPass.sliceViewProjections,
             spotShadowTexelSize: spotShadowPass.texelSize,
-            spotShadowNormalOffset: spotShadowNormalOffset
+            spotShadowNormalOffset: spotShadowNormalOffset,
+            rtShadowLayers: rtShadowLayers,
+            rtShadowMaskTexture: rtShadowMaskTexture
         )
     }
 
-    private func forwardShadowBindings(for shadowStage: ShadowStagePlan) -> MetalForwardRenderPass.ShadowBindings {
+    func forwardShadowBindings(
+        for shadowStage: ShadowStagePlan,
+        rtShadowLayers: [Int] = [],
+        rtShadowMaskTexture: MTLTexture? = nil
+    ) -> MetalForwardRenderPass.ShadowBindings {
         forwardShadowBindings(
             pointShadowSlices: shadowStage.pointShadowSlices,
             spotShadowSlices: shadowStage.spotShadowSlices,
-            spotShadowNormalOffset: shadowStage.spotShadowNormalOffset
+            spotShadowNormalOffset: shadowStage.spotShadowNormalOffset,
+            rtShadowLayers: rtShadowLayers,
+            rtShadowMaskTexture: rtShadowMaskTexture
         )
     }
 
-    private func forwardRenderOptions() -> MetalForwardRenderPass.RenderOptions {
+    func forwardRenderOptions() -> MetalForwardRenderPass.RenderOptions {
         forwardRenderOptions(from: forwardRenderSettingsSnapshot())
     }
 
-    private func forwardRenderOptions(from settings: RenderFrameSettingsSnapshot) -> MetalForwardRenderPass.RenderOptions {
+    func forwardRenderOptions(from settings: RenderFrameSettingsSnapshot) -> MetalForwardRenderPass.RenderOptions {
         MetalForwardRenderPass.RenderOptions(
             debugViewMode: settings.debugViewMode,
             exposure: settings.exposure,
@@ -2009,6 +2030,10 @@ public final class MetalRenderer: @MainActor Renderer {
         // builds the bindings + uniforms after rendering shadows. Declared uninitialised here only
         // so the colour nodes can capture them; the shadows node — which the graph orders first —
         // assigns them before any colour node runs, so there is no throwaway pre-computation.
+        // Ray-traced shadows (Hybrid RT-on-raster): plan which lights trace this frame. Inactive
+        // (no `.rayTraced` light / unsupported device / master-off) keeps the shadow-map path, so the
+        // default frame is byte-identical. The mask itself is traced by the `rtShadows` node below.
+        let rtShadowMaskResource = graph.declareTransient("rtShadowMask")
         graph.addPass("shadows", writes: [shadowMapsResource]) { [self] in
             guard context.pipelineFailure == nil else { return }
             encodeShadows(
@@ -2018,8 +2043,15 @@ public final class MetalRenderer: @MainActor Renderer {
                 commandBuffer: cmd,
                 stats: &statsBox.stats
             )
+            context.rtShadowPlan = planRayTracedShadows(
+                lights: rasterFrameSnapshot.lights,
+                settings: rasterFrameSnapshot.settings.shadowSettings
+            )
             context.forwardEnvironment = forwardEnvironmentBindings()
-            context.forwardShadows = forwardShadowBindings(for: shadowStage)
+            context.forwardShadows = forwardShadowBindings(
+                for: shadowStage,
+                rtShadowLayers: context.rtShadowPlan.layerForLightIndex
+            )
             context.forwardOptions = forwardRenderOptions(from: rasterFrameSnapshot.settings)
             context.frameUniforms = forwardPass.makeFrameUniforms(
                 snapshot: rasterFrameSnapshot, viewProjection: vp, cameraPosition: cameraPosition,
@@ -2029,9 +2061,34 @@ public final class MetalRenderer: @MainActor Renderer {
             )
         }
 
+        // RT shadow mask: an early depth prepass + a compute trace/denoise through the shared TLAS,
+        // ordered before forward (writes the mask the forward node reads). Skipped entirely when the
+        // plan is inactive. On a per-frame failure (no accel structure / depth) the frame safely keeps
+        // the shadow-map path (mask layers stay -1, mask stays a placeholder).
+        graph.addPass("rtShadows", reads: [shadowMapsResource], writes: [rtShadowMaskResource]) { [self] in
+            guard context.pipelineFailure == nil, context.rtShadowPlan.isActive else { return }
+            guard let result = encodeRayTracedShadowMask(
+                plan: context.rtShadowPlan,
+                snapshot: rasterFrameSnapshot,
+                submission: submission,
+                viewProjection: vp,
+                width: graphWidth,
+                height: graphHeight,
+                commandBuffer: cmd,
+                stats: &statsBox.stats
+            ) else {
+                // Fallback: drop RT for this frame so forward samples shadow maps instead.
+                context.forwardShadows.rtShadowLayers = []
+                context.frameUniforms.rtShadowOptions = .zero
+                return
+            }
+            context.forwardShadows.rtShadowMaskTexture = result.mask
+            context.frameUniforms.rtShadowOptions = SIMD4<Float>(1, Float(result.layerCount), 0, 0)
+        }
+
         let forwardWrites = [forwardTarget, forwardDepthResource]
             + (sceneColorResource == nil ? [worldColorCompleteResource] : [])
-        graph.addPass("forward", reads: [shadowMapsResource], writes: forwardWrites) { [self] in
+        graph.addPass("forward", reads: [shadowMapsResource, rtShadowMaskResource], writes: forwardWrites) { [self] in
             guard context.pipelineFailure == nil else { return }
             // GPU light tiling (opt-in): build the per-tile light lists via a compute pass on cmd
             // before the forward render encoder; the transparent node reuses the same bindings.
@@ -3269,7 +3326,16 @@ public final class MetalRenderer: @MainActor Renderer {
                 shadowSettings: shadowStage.settings
             )
             let forwardEnvironment = forwardEnvironmentBindings()
-            let forwardShadows = forwardShadowBindings(for: shadowStage)
+            // Ray-traced shadows (offscreen still path): plan + trace the mask so goldens exercise the
+            // feature. Inactive (default) leaves every light on the shadow-map path, byte-identical.
+            let rtShadowPlan = planRayTracedShadows(
+                lights: rasterFrameSnapshot.lights,
+                settings: rasterFrameSnapshot.settings.shadowSettings
+            )
+            var forwardShadows = forwardShadowBindings(
+                for: shadowStage,
+                rtShadowLayers: rtShadowPlan.layerForLightIndex
+            )
             let forwardOptions = forwardRenderOptions(from: rasterFrameSnapshot.settings)
             var frameU = forwardPass.makeFrameUniforms(
                 snapshot: rasterFrameSnapshot,
@@ -3281,6 +3347,19 @@ public final class MetalRenderer: @MainActor Renderer {
                 shadows: forwardShadows,
                 options: forwardOptions
             )
+            if rtShadowPlan.isActive, let rtResult = encodeRayTracedShadowMask(
+                plan: rtShadowPlan,
+                snapshot: rasterFrameSnapshot,
+                submission: submission,
+                viewProjection: viewProjectionMatrix.metalSIMD,
+                width: target.renderWidth,
+                height: target.renderHeight,
+                commandBuffer: commandBuffer,
+                stats: &stats
+            ) {
+                forwardShadows.rtShadowMaskTexture = rtResult.mask
+                frameU.rtShadowOptions = SIMD4<Float>(1, Float(rtResult.layerCount), 0, 0)
+            }
 
             // Forward pass into the supersampled target, no editor chrome.
             let forwardDescriptor = MTLRenderPassDescriptor()

@@ -56,6 +56,27 @@ final class MetalPathTracerCoordinator {
         metalRTBuilder.reset()
     }
 
+    /// Whether the device supports hardware ray tracing (shared with the RT-shadow raster path).
+    var supportsHardwareRayTracing: Bool {
+        metalRTBuilder.isSupported
+    }
+
+    /// Builds (or reuses the cached) hardware acceleration frame for the raster ray-traced-shadow
+    /// path, using the *same* cached ``MetalRTAccelerationStructureBuilder`` as the path tracer so
+    /// the two paths never duplicate acceleration structures. Returns `nil` when the device lacks
+    /// ray tracing or the scene has no traceable geometry. Reuses the cache on an unchanged scene, so
+    /// a static scene with a moving camera pays nothing after the first build.
+    ///
+    /// - Note: The raster path and the path-tracer preview are mutually exclusive per frame, so a
+    ///   single shared builder is correct: whichever path is active this frame owns the cache.
+    func prepareRasterRTAccelerationIfNeeded(
+        snapshot: SceneRenderSnapshot,
+        commandBuffer: MTLCommandBuffer
+    ) -> MetalRTAccelerationStructureFrame? {
+        guard metalRTBuilder.isSupported else { return nil }
+        return metalRTBuilder.makeFrame(snapshot: snapshot, commandBuffer: commandBuffer)
+    }
+
     func shouldAttemptMetalRT(for backend: RayTracingBackend) -> Bool {
         Self.shouldAttemptMetalRTBackend(backend, deviceSupportsRaytracing: metalRTBuilder.isSupported)
     }
