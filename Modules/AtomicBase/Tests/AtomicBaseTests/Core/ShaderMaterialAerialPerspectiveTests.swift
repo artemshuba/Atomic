@@ -106,7 +106,7 @@ final class ShaderMaterialAerialPerspectiveTests: XCTestCase {
     /// in-scatter is blue-dominant, so "same tint direction" is: enabling the atmosphere pushes the shell's
     /// blue channel up relative to red, matching the direction the opaque surface shifts. A shell that
     /// ignored the helper would stay neutral white (a decal) and fail this.
-    func testTranslucentShellPicksUpAerialPerspectiveLikeOpaqueSurface() throws {
+    func testTranslucentShellPicksUpAerialPerspectiveLikeOpaqueSurface() async throws {
         let renderer = try MetalRenderer()
         try registerShell(renderer, shaderID: "atomic.test.aerial.shell")
         let size = CGSize(width: 64, height: 64)
@@ -114,13 +114,15 @@ final class ShaderMaterialAerialPerspectiveTests: XCTestCase {
         // --- Translucent shell: atmosphere off vs on ---
         let shellOff = shellScene(shellMaterial: whiteShell(shaderID: "atomic.test.aerial.shell"))
         renderer.atmosphere = RendererAtmosphereSettings(isEnabled: false, profile: profile())
-        let shellOffImage = try XCTUnwrap(renderer.renderImage(
-            scene: shellOff.scene, camera: shellOff.camera, size: size, supersampleFactor: 1))
+        let __pt71 = await renderer.renderImage(
+            scene: shellOff.scene, camera: shellOff.camera, size: size, supersampleFactor: 1)
+        let shellOffImage = try XCTUnwrap(__pt71)
 
         let shellOn = shellScene(shellMaterial: whiteShell(shaderID: "atomic.test.aerial.shell"))
         renderer.atmosphere = RendererAtmosphereSettings(isEnabled: true, profile: profile())
-        let shellOnImage = try XCTUnwrap(renderer.renderImage(
-            scene: shellOn.scene, camera: shellOn.camera, size: size, supersampleFactor: 1))
+        let __pt72 = await renderer.renderImage(
+            scene: shellOn.scene, camera: shellOn.camera, size: size, supersampleFactor: 1)
+        let shellOnImage = try XCTUnwrap(__pt72)
 
         XCTAssertNotEqual(shellOffImage.rgba8Pixels, shellOnImage.rgba8Pixels,
                           "aerial perspective must change the translucent shell the view ray reaches through the shell")
@@ -129,12 +131,14 @@ final class ShaderMaterialAerialPerspectiveTests: XCTestCase {
         let opaqueMaterial = { BasicMaterial(color: Vector3(1, 1, 1), colorEncoding: .linear) }
         let opaqueOff = shellScene(shellMaterial: opaqueMaterial())
         renderer.atmosphere = RendererAtmosphereSettings(isEnabled: false, profile: profile())
-        let opaqueOffImage = try XCTUnwrap(renderer.renderImage(
-            scene: opaqueOff.scene, camera: opaqueOff.camera, size: size, supersampleFactor: 1))
+        let __pt73 = await renderer.renderImage(
+            scene: opaqueOff.scene, camera: opaqueOff.camera, size: size, supersampleFactor: 1)
+        let opaqueOffImage = try XCTUnwrap(__pt73)
         let opaqueOn = shellScene(shellMaterial: opaqueMaterial())
         renderer.atmosphere = RendererAtmosphereSettings(isEnabled: true, profile: profile())
-        let opaqueOnImage = try XCTUnwrap(renderer.renderImage(
-            scene: opaqueOn.scene, camera: opaqueOn.camera, size: size, supersampleFactor: 1))
+        let __pt74 = await renderer.renderImage(
+            scene: opaqueOn.scene, camera: opaqueOn.camera, size: size, supersampleFactor: 1)
+        let opaqueOnImage = try XCTUnwrap(__pt74)
 
         // Tint shift = change in (blue - red) balance when the atmosphere is enabled. Blue-dominant
         // Rayleigh in-scatter makes this positive for the atmosphere-tinted surface.
@@ -154,21 +158,23 @@ final class ShaderMaterialAerialPerspectiveTests: XCTestCase {
     /// Default-off guarantee: with the atmosphere disabled the helper returns zero in-scatter and
     /// transmittance 1, so a shell that calls it composites byte-identically to a fresh renderer that never
     /// configured an atmosphere at all.
-    func testDisabledAtmosphereShellCompositeIsByteIdentical() throws {
+    func testDisabledAtmosphereShellCompositeIsByteIdentical() async throws {
         let size = CGSize(width: 48, height: 48)
 
         let plain = try MetalRenderer()
         try registerShell(plain, shaderID: "atomic.test.aerial.shell.plain")
         let plainScene = shellScene(shellMaterial: whiteShell(shaderID: "atomic.test.aerial.shell.plain"))
-        let plainImage = try XCTUnwrap(plain.renderImage(
-            scene: plainScene.scene, camera: plainScene.camera, size: size, supersampleFactor: 1))
+        let __pt75 = await plain.renderImage(
+            scene: plainScene.scene, camera: plainScene.camera, size: size, supersampleFactor: 1)
+        let plainImage = try XCTUnwrap(__pt75)
 
         let configured = try MetalRenderer()
         try registerShell(configured, shaderID: "atomic.test.aerial.shell.disabled")
         configured.atmosphere = RendererAtmosphereSettings(isEnabled: false, profile: profile())
         let disabledScene = shellScene(shellMaterial: whiteShell(shaderID: "atomic.test.aerial.shell.disabled"))
-        let disabledImage = try XCTUnwrap(configured.renderImage(
-            scene: disabledScene.scene, camera: disabledScene.camera, size: size, supersampleFactor: 1))
+        let __pt76 = await configured.renderImage(
+            scene: disabledScene.scene, camera: disabledScene.camera, size: size, supersampleFactor: 1)
+        let disabledImage = try XCTUnwrap(__pt76)
 
         XCTAssertEqual(plainImage.rgba8Pixels, disabledImage.rgba8Pixels,
                        "a disabled atmosphere must leave the translucent shell composite byte-identical")

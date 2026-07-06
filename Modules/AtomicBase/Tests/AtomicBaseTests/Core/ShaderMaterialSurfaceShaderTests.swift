@@ -51,6 +51,7 @@ final class ShaderMaterialSurfaceShaderTests: XCTestCase {
         depth2d_array<float> spotShadowTexture [[texture(12)]],
         texture2d<float> refractiveSceneTexture [[texture(16)]],
         texture2d<float> atmosphereTransmittanceLUT [[texture(22)]],
+        texture2d_array<float> rtShadowMask [[texture(23)]],
         sampler textureSampler [[sampler(0)]],
         sampler shadowSampler [[sampler(1)]]) {
         AtomicSurface s;
@@ -66,7 +67,7 @@ final class ShaderMaterialSurfaceShaderTests: XCTestCase {
         s.emission = float3(0.0);
         return atomic_shade_surface(s, in, specularTexture, shadowTexture, irradianceTexture,
             prefilteredTexture, brdfLUT, pointShadowTexture, spotShadowTexture, refractiveSceneTexture,
-            atmosphereTransmittanceLUT, textureSampler, shadowSampler, material, frame, lights,
+            atmosphereTransmittanceLUT, rtShadowMask, textureSampler, shadowSampler, material, frame, lights,
             lightTileHeaders, lightTileIndices);
     }
     """
@@ -87,10 +88,10 @@ final class ShaderMaterialSurfaceShaderTests: XCTestCase {
     /// with the same channels — rather than returning a flat host-authored color. A side directional light
     /// splits the sphere into a lit (+X) and a shadowed (-X) half; a flat fragment would render both halves
     /// equally, so `lit > dark` is exactly the "not a final-color fragment" assertion.
-    func testSurfaceShaderIsLitByTheEngineLikeABasicMaterial() throws {
+    func testSurfaceShaderIsLitByTheEngineLikeABasicMaterial() async throws {
         let renderer = try MetalRenderer()
         let source = try surfaceShaderSource(fragmentBody: Self.surfaceFragment)
-        let library = try renderer.device.makeLibrary(source: source, options: nil)
+        let library = try await renderer.device.makeLibrary(source: source, options: nil)
         try renderer.registerShaderMaterial(MetalShaderMaterialDefinition(
             shaderID: "atomic.test.surface.lit",
             fragmentFunctionName: "f_surface_test",
@@ -99,15 +100,16 @@ final class ShaderMaterialSurfaceShaderTests: XCTestCase {
         let albedo = Vector3(0.6, 0.6, 0.6)
         let roughness: Float = 0.5
 
-        func renderSphere(_ material: any Material) throws -> RenderedImage {
+        func renderSphere(_ material: any Material) async throws -> RenderedImage {
             let scene = Scene(environment: SceneEnvironment(
                 background: .color(Vector3(0, 0, 0)), ambientLight: .none))
             let camera = scene.addCamera(position: Vector3(0, 0, 4), lookAt: .zero, fov: 50)
             // Side light travelling toward -X lights the +X (right) hemisphere the camera sees.
             scene.addLight(type: .directional, intensity: 1, rotation: Vector3(0, .pi / 2, 0))
             scene.addMesh(name: "Sphere", mesh: Primitives.sphere(radius: 1), material: material)
-            return try XCTUnwrap(renderer.renderImage(
-                scene: scene, camera: camera, size: CGSize(width: 64, height: 64), supersampleFactor: 1))
+            let __pt77 = await renderer.renderImage(
+                scene: scene, camera: camera, size: CGSize(width: 64, height: 64), supersampleFactor: 1)
+            return try XCTUnwrap(__pt77)
         }
 
         // Half-image brightness sums (background is black, sphere centred).
@@ -132,7 +134,7 @@ final class ShaderMaterialSurfaceShaderTests: XCTestCase {
             fallbackSurface: SurfaceProperties(baseColor: albedo, roughness: roughness),
             rasterBlendMode: .opaque)
 
-        let surface = halfBrightness(try renderSphere(surfaceMaterial))
+        let surface = halfBrightness(try await renderSphere(surfaceMaterial))
         // Key-light response: the lit (+X) half must clearly outshine the shadowed (-X) half. A flat
         // final-color fragment (no engine lighting) would make these equal.
         XCTAssertGreaterThan(surface.right, surface.left * 2,
@@ -141,7 +143,7 @@ final class ShaderMaterialSurfaceShaderTests: XCTestCase {
         // Parity: lit like a BasicMaterial with the same channels (linear albedo, matched roughness/specular).
         let basic = BasicMaterial(color: albedo, colorEncoding: .linear,
                                   specularStrength: 1.0, roughness: roughness, metallic: 0)
-        let reference = halfBrightness(try renderSphere(basic))
+        let reference = halfBrightness(try await renderSphere(basic))
         XCTAssertGreaterThan(reference.total, 0, "reference BasicMaterial must render")
         let ratio = Double(surface.total) / Double(reference.total)
         XCTAssertEqual(ratio, 1.0, accuracy: 0.25,

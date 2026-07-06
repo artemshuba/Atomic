@@ -102,7 +102,8 @@ struct MaterialUniforms {
     float4 backdropLayer0ScrollOpacity; // xy=scroll velocity, z=opacity, w=has texture
     float4 backdropLayer1Transform; // xy=offset, zw=scale
     float4 backdropLayer1ScrollOpacity; // xy=scroll velocity, z=opacity, w=has texture
-    float4 emissionTextureOptions; // x=has emission texture, y=has lightmap, z=emission daylight suppression, w=reserved
+    float4 emissionTextureOptions; // x=has emission texture, y=baked-lighting layer count [0,4], z=emission daylight suppression, w=reserved
+    float4 lightLayerWeights; // per-layer scalar weights for the baked-lighting layers (x=layer0 … w=layer3)
 };
 
 struct FrameUniforms {
@@ -135,6 +136,7 @@ struct FrameUniforms {
     float4 volumetricRender;         // x=raymarch jitter strength (0=centered steps), yzw=reserved
     float4 clipPlane;                // section cut equation (nx,ny,nz,-distance); keep if dot(clipPlane,float4(worldPos,1))>=0. .zero disables.
     float4 clipCapColorAndEnabled;   // rgb=linear cap color, w=cut enabled (1/0)
+    float4 rtShadowOptions;          // x=RT shadow mask active (0/1), y=mask layer count, zw=reserved
 };
 
 struct DrawUniforms {

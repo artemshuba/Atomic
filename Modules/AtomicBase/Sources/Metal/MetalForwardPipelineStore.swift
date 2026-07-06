@@ -56,6 +56,7 @@ final class MetalForwardPipelineStore: @unchecked Sendable {
     private var dummyEnvironmentCubeTexture: MTLTexture?
     private var dummyPointShadowCubeArray: MTLTexture?
     private var dummySpotShadowArray: MTLTexture?
+    private var dummyRTShadowMaskArray: MTLTexture?
 
     init(device: MTLDevice) {
         self.device = device
@@ -327,5 +328,21 @@ final class MetalForwardPipelineStore: @unchecked Sendable {
         descriptor.storageMode = .private
         dummySpotShadowArray = device.makeTexture(descriptor: descriptor)
         return dummySpotShadowArray
+    }
+
+    /// 1-slice r8Unorm 2D-array stand-in for the ray-traced shadow-mask bind slot (texture 23), bound
+    /// when ray-traced shadows are inactive so the forward fragment always has a valid mask argument.
+    func placeholderRTShadowMaskArray() -> MTLTexture? {
+        if let dummyRTShadowMaskArray { return dummyRTShadowMaskArray }
+        let descriptor = MTLTextureDescriptor()
+        descriptor.textureType = .type2DArray
+        descriptor.pixelFormat = .r8Unorm
+        descriptor.width = 1
+        descriptor.height = 1
+        descriptor.arrayLength = 1
+        descriptor.usage = [.shaderRead]
+        descriptor.storageMode = .private
+        dummyRTShadowMaskArray = device.makeTexture(descriptor: descriptor)
+        return dummyRTShadowMaskArray
     }
 }

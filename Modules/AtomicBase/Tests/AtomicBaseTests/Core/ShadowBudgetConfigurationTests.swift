@@ -186,20 +186,22 @@ final class ShadowBudgetConfigurationTests: XCTestCase {
 
     /// With a budget of 8, a headless render grants all 6 requested point casters a cube slice —
     /// the same scene clamps to 4 active on a default-budget renderer.
-    func testHeadlessRenderActivatesMoreThanFourPointCastersWithLargerBudget() throws {
+    func testHeadlessRenderActivatesMoreThanFourPointCastersWithLargerBudget() async throws {
         let (scene, camera) = makeScene(pointCasters: 6)
         let size = CGSize(width: 64, height: 64)
 
         let configured = try MetalRenderer(configuration: RenderConfiguration(
             shadowSettings: RendererShadowSettings(maxPointShadowLights: 8)
         ))
-        _ = try XCTUnwrap(configured.renderImage(scene: scene, camera: camera, size: size, supersampleFactor: 1))
+        let __pt79 = await configured.renderImage(scene: scene, camera: camera, size: size, supersampleFactor: 1)
+        _ = try XCTUnwrap(__pt79)
         XCTAssertEqual(configured.shadowDiagnostics.pointShadowRequestedCount, 6)
         XCTAssertEqual(configured.shadowDiagnostics.pointShadowActiveCount, 6,
                        "a budget of 8 must shadow all 6 requested casters")
 
         let defaultBudget = try MetalRenderer()
-        _ = try XCTUnwrap(defaultBudget.renderImage(scene: scene, camera: camera, size: size, supersampleFactor: 1))
+        let __pt80 = await defaultBudget.renderImage(scene: scene, camera: camera, size: size, supersampleFactor: 1)
+        _ = try XCTUnwrap(__pt80)
         XCTAssertEqual(defaultBudget.shadowDiagnostics.pointShadowRequestedCount, 6)
         XCTAssertEqual(defaultBudget.shadowDiagnostics.pointShadowActiveCount, 4,
                        "the default budget still clamps to 4 active casters")

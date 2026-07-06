@@ -25,7 +25,7 @@ final class EnvironmentCubemapTests: XCTestCase {
         XCTAssertNil(renderer.environmentTexture, "a rejected non-cube texture must not be applied")
     }
 
-    func testCubemapEnvironmentBuildsIBLFromFaces() throws {
+    func testCubemapEnvironmentBuildsIBLFromFaces() async throws {
         let renderer = try MetalRenderer()
         let cube = try makeCubeTexture(
             device: renderer.device,
@@ -34,7 +34,7 @@ final class EnvironmentCubemapTests: XCTestCase {
             faceColors: Array(repeating: SIMD4<Float>(0.5, 0.5, 0.5, 1), count: 6))
         try renderer.setEnvironmentCubemap(cube, sourceURL: nil)
 
-        _ = renderer.renderImage(
+        _ = await renderer.renderImage(
             scene: skyScene(),
             camera: skyCamera(at: Vector3(0, 0, 4)).camera,
             size: CGSize(width: 32, height: 32),
@@ -45,7 +45,7 @@ final class EnvironmentCubemapTests: XCTestCase {
         XCTAssertEqual(renderer.environmentIBLPreparationState, .ready)
     }
 
-    func testCubemapBackgroundIsSampledPerViewDirection() throws {
+    func testCubemapBackgroundIsSampledPerViewDirection() async throws {
         let renderer = try MetalRenderer()
         // -Z face red, +Z face green, side faces dark. Red/green can only come from the cube — the
         // default procedural sky is a blue/white gradient — so a red/green background proves the cube
@@ -57,8 +57,8 @@ final class EnvironmentCubemapTests: XCTestCase {
             device: renderer.device, faceSize: 16, pixelFormat: .rgba16Float, faceColors: faces)
         try renderer.setEnvironmentCubemap(cube, sourceURL: nil)
 
-        let forward = try renderBackgroundCenter(renderer, cameraPosition: Vector3(0, 0, 4))
-        let backward = try renderBackgroundCenter(renderer, cameraPosition: Vector3(0, 0, -4))
+        let forward = try await renderBackgroundCenter(renderer, cameraPosition: Vector3(0, 0, 4))
+        let backward = try await renderBackgroundCenter(renderer, cameraPosition: Vector3(0, 0, -4))
 
         XCTAssertTrue(forward == .red || forward == .green,
                       "looking down -Z should sample a coloured cube face, got \(forward)")
@@ -68,7 +68,7 @@ final class EnvironmentCubemapTests: XCTestCase {
                           "opposite view directions must sample different cube faces")
     }
 
-    func testRgba32FloatCubemapIsAccepted() throws {
+    func testRgba32FloatCubemapIsAccepted() async throws {
         let renderer = try MetalRenderer()
         let cube = try makeCubeTexture(
             device: renderer.device,
@@ -77,7 +77,7 @@ final class EnvironmentCubemapTests: XCTestCase {
             faceColors: Array(repeating: SIMD4<Float>(0.3, 0.6, 0.9, 1), count: 6))
         try renderer.setEnvironmentCubemap(cube, sourceURL: nil)
 
-        _ = renderer.renderImage(
+        _ = await renderer.renderImage(
             scene: skyScene(),
             camera: skyCamera(at: Vector3(0, 0, 4)).camera,
             size: CGSize(width: 32, height: 32),
@@ -87,7 +87,7 @@ final class EnvironmentCubemapTests: XCTestCase {
                        "an rgba32Float cube must be a valid HDR environment source")
     }
 
-    func testProceduralSkyCubeEnvironmentWithUntexturedMaterialRendersWithoutSlotLeak() throws {
+    func testProceduralSkyCubeEnvironmentWithUntexturedMaterialRendersWithoutSlotLeak() async throws {
         // Regression (a host app, AtomicBase 0.6.0): the sky pass binds the environment cube at fragment
         // slot 1; a BasicMaterial draw left its material texture slots untouched, so `f_main` saw the
         // cube in `texture2d specularTexture [[texture(1)]]` and crashed under Metal API validation.
@@ -103,7 +103,7 @@ final class EnvironmentCubemapTests: XCTestCase {
         let cameraNode = scene.addCamera(position: Vector3(0, 0, 4), lookAt: Vector3(0, 0, 0), fov: 60)
         scene.addMesh(name: "Untextured", mesh: Primitives.cube(), material: BasicMaterial())
 
-        let image = renderer.renderImage(
+        let image = await renderer.renderImage(
             scene: scene,
             camera: cameraNode,
             size: CGSize(width: 48, height: 48),
@@ -127,14 +127,15 @@ final class EnvironmentCubemapTests: XCTestCase {
     }
 
     /// Renders the cube background and returns the dominant channel of the centre pixel.
-    private func renderBackgroundCenter(_ renderer: MetalRenderer, cameraPosition: Vector3) throws -> Channel {
+    private func renderBackgroundCenter(_ renderer: MetalRenderer, cameraPosition: Vector3) async throws -> Channel {
         let setup = skyCamera(at: cameraPosition)
         let size = 48
-        let image = try XCTUnwrap(renderer.renderImage(
+        let __pt4 = await renderer.renderImage(
             scene: setup.scene,
             camera: setup.camera,
             size: CGSize(width: size, height: size),
-            supersampleFactor: 1))
+            supersampleFactor: 1)
+        let image = try XCTUnwrap(__pt4)
         let idx = ((size / 2) * image.width + size / 2) * 4
         let r = Int(image.rgba8Pixels[idx])
         let g = Int(image.rgba8Pixels[idx + 1])

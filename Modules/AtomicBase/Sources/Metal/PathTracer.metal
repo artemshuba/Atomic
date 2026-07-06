@@ -35,7 +35,24 @@ struct PathTracerTriangle {
     float4 attenuationAndSubsurface;
     // rgb = linear subsurface color, w = subsurface radius.
     float4 subsurfaceColorAndRadius;
+    // Per-object motion delta = prevWorld * inverse(curWorld), the affine transform that maps this
+    // frame's world-space hit point to where that same surface point sat LAST frame in world space.
+    // Three rows of a 4x4; the affine bottom row is implicit [0,0,0,1]. Identity for a
+    // static object (and for deformers, which fall back to camera-only motion), so a moving-camera-only
+    // frame reprojects exactly as before → the motion-vector AOV stays bit-identical on static scenes.
+    float4 motionRow0;
+    float4 motionRow1;
+    float4 motionRow2;
 };
+
+// Maps a current-frame world-space point to its previous-frame world position via the per-triangle
+// motion delta (identity → returns `point` unchanged, the static / camera-only path).
+static float3 pt_previous_world_position(thread const PathTracerTriangle& triangle, float3 point) {
+    float4 p = float4(point, 1.0);
+    return float3(dot(triangle.motionRow0, p),
+                  dot(triangle.motionRow1, p),
+                  dot(triangle.motionRow2, p));
+}
 
 struct PathTracerBVHNode {
     float4 boundsMin;
@@ -49,21 +66,36 @@ struct PathTracerLight {
     float4 colorAndIntensity;
     float4 shadowData;
     float4 volumetricData;
+    float4 rtShadowData; // appended to match GPULight (raster RT-shadow layer); unused by the path tracer
 };
 
 // One emissive triangle for next-event estimation (P2). World-space and self-contained so it is
 // independent of acceleration-structure triangle ordering (shared by both PT backends).
 struct PathTracerEmissiveLight {
-    float4 v0;              // xyz: world-space triangle vertex 0; w: power CDF upper bound (selection scan)
+    float4 v0;              // xyz: world-space triangle vertex 0; w: power CDF upper bound (fallback scan)
     float4 v1;              // xyz: world-space triangle vertex 1; w: selection pdf (power / totalPower)
     float4 v2;              // xyz: world-space triangle vertex 2; w: total emissive power (all emitters)
     float4 emissionAndArea; // rgb: emitted radiance (colour * strength), w: triangle area
+    float4 aliasData;       // x: alias emitter index; y: accept threshold q in [0,1]; zw: reserved (Walker)
 };
 
-// Per-pixel ReSTIR DI reservoir (temporal reuse). Mirrors `GPUReservoir` (MetalShaderTypes.swift).
+// Walker alias-table sample: O(1) power-proportional emitter selection. Draw a bucket uniformly, then a
+// second uniform decides whether to keep the bucket's emitter or jump to its alias. `count` must be > 0.
+static uint pt_sample_emitter_alias(constant PathTracerEmissiveLight* emissiveLights,
+                                    uint count, float u0, float u1) {
+    uint bucket = min((uint)(u0 * (float)count), count - 1u);
+    float threshold = emissiveLights[bucket].aliasData.y;
+    if (u1 < threshold) {
+        return bucket;
+    }
+    return min((uint)(emissiveLights[bucket].aliasData.x), count - 1u);
+}
+
+// Per-pixel ReSTIR DI reservoir (temporal + spatial reuse). Mirrors `GPUReservoir` (MetalShaderTypes.swift).
 struct PathTracerReservoir {
-    float4 sample; // x: emitter index (float), yz: barycentric (su, b1) sample params, w: M (sample count)
-    float4 weight; // x: W (contribution weight), y: target pdf at store time, z: valid (0/1), w: reserved
+    float4 sample;   // x: emitter index (float), yz: barycentric (su, b1) sample params, w: M (sample count)
+    float4 weight;   // x: W (contribution weight), y: target pdf at store time, z: valid (0/1), w: reserved
+    float4 geometry; // xyz: store-time world shading normal, w: primary-hit distance (spatial-reuse guard)
 };
 
 struct PathTracerTextureRegion {
@@ -90,6 +122,16 @@ struct PathTracerUniforms {
     float4 volumetricAmbient;
     float4 volumetricOptions;
     float4x4 previousViewProjection;
+    // Sampling-quality knobs (appended, GPU-struct append-only). x: MIS mode for the single-sample-NEE
+    // vs BSDF-hit emitter pair (0 = binary lobe-split, 1 = balance heuristic). y: total emissive power
+    // (sum of luminance(radiance)*area over all emitters) — lets a BSDF continuation that hits an emitter
+    // reconstruct that emitter's NEE selection pdf without the emitter-buffer index. z: environment
+    // importance sampling (0/1). w: diagnostic — force UNIFORM emitter selection instead of the
+    // power-weighted alias table (0 = alias/importance, 1 = uniform); test-only A/B baseline.
+    float4 samplingParams;
+    // ReSTIR reuse knobs (appended, GPU-struct append-only). x: spatial reuse enabled (0/1). y: spatial tap
+    // count. z: spatial radius (pixels). w: reserved.
+    float4 restirReuse;
 };
 
 struct PathTracerDepthIn {
@@ -327,24 +369,28 @@ static float preview_fract(float value) {
     return value - floor(value);
 }
 
-// Screen-space motion vector + device depth for the temporal AOVs. `point` is a world-space surface hit
-// (`w = 1`) or a ray direction for the background (`w = 0`, a point at infinity → translation-invariant,
-// rotation still moves it). Both are reprojected through the current and previous view-projection
-// matrices; motion follows the MetalFX convention (points to the pixel's location in the PREVIOUS frame,
-// i.e. prevPixel - curPixel). Depth is clip.z/clip.w in [0,1], matching `f_path_tracer_depth`.
-static void preview_motion_and_depth(float3 point, float w,
+// Screen-space motion vector + device depth for the temporal AOVs. `curPoint` is the CURRENT-frame
+// world-space surface hit (`w = 1`) or a ray direction for the background (`w = 0`, a point at infinity →
+// translation-invariant, rotation still moves it). `prevPoint` is where that same surface point sat LAST
+// frame in world space: for a static object it equals `curPoint` (pure camera reprojection); for a mover
+// it is the current point pushed through the per-object motion delta (see `pt_previous_world_position`),
+// so the AOV captures BOTH camera and object motion. The current point is projected through the current
+// view-projection and the previous point through the previous view-projection; motion follows the MetalFX
+// convention (points to the pixel's location in the PREVIOUS frame, i.e. prevPixel - curPixel). Depth is
+// clip.z/clip.w in [0,1], matching `f_path_tracer_depth`.
+static void preview_motion_and_depth(float3 curPoint, float3 prevPoint, float w,
                                      constant PathTracerUniforms& uniforms,
                                      thread float2& outMotion, thread float& outDepth) {
     outMotion = float2(0.0);
     outDepth = 1.0;
-    float4 curClip = uniforms.viewProjection * float4(point, w);
+    float4 curClip = uniforms.viewProjection * float4(curPoint, w);
     if (fabs(curClip.w) < 1e-6) { return; }
     float2 curNdc = curClip.xy / curClip.w;
     float2 curPixel = float2((curNdc.x * 0.5 + 0.5) * uniforms.viewport.x,
                              (0.5 - curNdc.y * 0.5) * uniforms.viewport.y);
     outDepth = clamp(curClip.z / curClip.w, 0.0, 1.0);
 
-    float4 prevClip = uniforms.previousViewProjection * float4(point, w);
+    float4 prevClip = uniforms.previousViewProjection * float4(prevPoint, w);
     if (fabs(prevClip.w) < 1e-6) { return; }
     float2 prevNdc = prevClip.xy / prevClip.w;
     float2 prevPixel = float2((prevNdc.x * 0.5 + 0.5) * uniforms.viewport.x,
@@ -1253,10 +1299,178 @@ static uint2 preview_clamped_coord(uint2 coord, int2 offset, uint width, uint he
 
 // Resolve one accumulated HDR sample buffer into display output. The filter keeps edges stable by
 // rejecting neighbours whose packed normal/depth attributes do not match the center pixel closely.
+// --- SVGF-class temporal + à-trous denoise fallback -----------------------------------------
+//
+// The fallback denoise path used when the MetalFX temporal upscaler/denoiser is off or unavailable
+// (`RendererPathTracerDenoiser.svgfFallback`). It is a SCOPED SVGF: temporal accumulation with per-object
+// motion reprojection + history clamping (the anti-ghosting mechanism), a luminance-variance estimate
+// carried in the moments buffer, and 3 variance-guided edge-aware à-trous wavelet iterations. It is NOT the
+// full SVGF variance estimator (no spatial 7x7 variance fallback for short histories, no separate
+// disocclusion pass).
+//
+// Denoise runs on demodulated *irradiance* is the textbook SVGF choice; here we denoise the composited HDR
+// radiance directly (the demodulation albedo AOV exists but the megakernel accumulates modulated colour),
+// which is the documented simplification. Determinism: every stage is a pure function of the AOVs + history
+// (no RNG), so a fixed seed still yields a byte-identical image.
+
+// Temporal accumulation for the fallback denoiser. Reprojects the previous denoised colour + luminance
+// moments via the motion AOV, clamps the reprojected colour to the current pixel's 3x3 neighbourhood
+// (mean +/- k*stddev — the SVGF/TAA anti-ghosting clamp), then blends. Also integrates the luminance first
+// and second moments so the à-trous pass can steer by variance. `accumulation` is the raw HDR frame;
+// `historyColor`/`historyMoments` are the previous denoised outputs (reprojected). Writes the accumulated
+// colour + updated moments + history length (packed in moments.w).
+kernel void path_tracer_denoise_temporal(
+    texture2d<float, access::read> accumulation [[texture(0)]],
+    texture2d<float, access::read> attributes [[texture(1)]],
+    texture2d<float, access::read> motion [[texture(2)]],
+    texture2d<float, access::read> historyColor [[texture(3)]],
+    texture2d<float, access::read> historyMoments [[texture(4)]],
+    texture2d<float, access::write> outColor [[texture(5)]],
+    texture2d<float, access::write> outMoments [[texture(6)]],
+    constant PathTracerUniforms& uniforms [[buffer(0)]],
+    uint2 tid [[thread_position_in_grid]]) {
+    uint width = accumulation.get_width();
+    uint height = accumulation.get_height();
+    if (tid.x >= width || tid.y >= height) { return; }
+
+    float3 current = max(accumulation.read(tid).rgb, float3(0.0));
+    float curLuma = preview_luminance(current);
+    float4 centerAttr = attributes.read(tid);
+    float centerDepth = centerAttr.w;
+
+    // Current-frame 3x3 colour moments for the neighbourhood clamp.
+    float3 m1 = float3(0.0);
+    float3 m2 = float3(0.0);
+    float count = 0.0;
+    for (int dy = -1; dy <= 1; ++dy) {
+        for (int dx = -1; dx <= 1; ++dx) {
+            uint2 c = preview_clamped_coord(tid, int2(dx, dy), width, height);
+            float3 s = max(accumulation.read(c).rgb, float3(0.0));
+            m1 += s; m2 += s * s; count += 1.0;
+        }
+    }
+    float3 mean = m1 / count;
+    float3 var3 = max(m2 / count - mean * mean, float3(0.0));
+    float3 sigma = sqrt(var3);
+
+    // Reproject the previous denoised colour: motion.xy = prevPixel - curPixel (top-left pixels).
+    float2 mv = motion.read(tid).xy;
+    float2 prevPixelF = float2(tid) + mv;
+    int px = int(floor(prevPixelF.x + 0.5));
+    int py = int(floor(prevPixelF.y + 0.5));
+
+    // `denoiseFallbackReset` (restirReuse.w on this pass) drops history on a content discontinuity.
+    bool reset = uniforms.restirReuse.w > 0.5;
+    bool historyValid = !reset && centerDepth >= 0.0
+        && px >= 0 && px < int(width) && py >= 0 && py < int(height);
+
+    float3 blended = current;
+    float2 outLumaMoments = float2(curLuma, curLuma * curLuma);
+    float historyLength = 1.0;
+    if (historyValid) {
+        uint2 pc = uint2(uint(px), uint(py));
+        float3 histColor = max(historyColor.read(pc).rgb, float3(0.0));
+        float4 histM = historyMoments.read(pc);
+        // History clamp — the anti-ghosting mechanism. A reprojected colour outside the current
+        // neighbourhood's mean +/- k*stddev is a disocclusion/edge; clamp it so it cannot ghost.
+        float kClamp = 1.5;
+        float3 lo = mean - kClamp * sigma;
+        float3 hi = mean + kClamp * sigma;
+        float3 clampedHist = clamp(histColor, lo, hi);
+        float clampDelta = length(histColor - clampedHist);
+        // Reset history weight when the clamp had to move the colour a lot (disocclusion), so a freshly
+        // revealed surface converges from the current frame instead of dragging stale colour.
+        historyLength = min(histM.w, 32.0) + 1.0;
+        float disoccl = saturate(clampDelta / (length(sigma) + 1e-3));
+        float effHist = mix(historyLength, 1.0, disoccl);
+        float alpha = 1.0 / max(effHist, 1.0); // running mean over the (clamped) history
+        blended = mix(clampedHist, current, alpha);
+        float histLuma = mix(preview_luminance(clampedHist), curLuma, alpha);
+        float histLuma2 = mix(histM.y, curLuma * curLuma, alpha);
+        outLumaMoments = float2(histLuma, histLuma2);
+        historyLength = effHist;
+    }
+
+    outColor.write(float4(blended, 1.0), tid);
+    outMoments.write(float4(outLumaMoments.x, outLumaMoments.y, 0.0, historyLength), tid);
+}
+
+// One edge-aware à-trous wavelet iteration for the fallback denoiser. Uses a 5-tap (per axis) B3-spline
+// kernel at stride `2^iteration`, with SVGF edge-stopping weights on depth, world normal, and luminance
+// (the luminance weight is scaled by the estimated variance from the moments buffer — high-variance pixels
+// trust neighbours more). `stepSize` is 1/2/4 over the three iterations.
+kernel void path_tracer_denoise_atrous(
+    texture2d<float, access::read> inColor [[texture(0)]],
+    texture2d<float, access::read> attributes [[texture(1)]],
+    texture2d<float, access::read> moments [[texture(2)]],
+    texture2d<float, access::write> outColor [[texture(3)]],
+    constant PathTracerUniforms& uniforms [[buffer(0)]],
+    constant uint& stepSize [[buffer(1)]],
+    uint2 tid [[thread_position_in_grid]]) {
+    uint width = inColor.get_width();
+    uint height = inColor.get_height();
+    if (tid.x >= width || tid.y >= height) { return; }
+
+    float3 centerColor = max(inColor.read(tid).rgb, float3(0.0));
+    float4 centerAttr = attributes.read(tid);
+    float3 centerNormal = centerAttr.xyz;
+    float centerDepth = centerAttr.w;
+    float centerLuma = preview_luminance(centerColor);
+    if (centerDepth < 0.0) {
+        // Background: pass through unfiltered (no geometry to steer by).
+        outColor.write(float4(centerColor, 1.0), tid);
+        return;
+    }
+
+    // Variance from the temporal moments (E[L^2] - E[L]^2), the luminance edge-stopping denominator.
+    float4 mo = moments.read(tid);
+    float lumaVariance = max(mo.y - mo.x * mo.x, 0.0);
+    float sigmaL = sqrt(lumaVariance) + 1e-2;
+
+    // B3-spline row weights {1/16, 1/4, 3/8, 1/4, 1/16} (2D = outer product).
+    const float kernelWeights[3] = { 3.0 / 8.0, 1.0 / 4.0, 1.0 / 16.0 };
+    const float sigmaDepth = 1.0;
+    const float sigmaNormal = 128.0;
+
+    float3 sum = float3(0.0);
+    float weightSum = 0.0;
+    for (int dy = -2; dy <= 2; ++dy) {
+        for (int dx = -2; dx <= 2; ++dx) {
+            int2 offset = int2(dx, dy) * int(stepSize);
+            uint2 c = preview_clamped_coord(tid, offset, width, height);
+            float4 sAttr = attributes.read(c);
+            if (sAttr.w < 0.0) { continue; } // skip background neighbours
+            float3 sColor = max(inColor.read(c).rgb, float3(0.0));
+
+            float kernelW = kernelWeights[abs(dx)] * kernelWeights[abs(dy)];
+            // Depth edge stopping (relative).
+            float depthDelta = abs(sAttr.w - centerDepth) / (sigmaDepth * max(centerDepth, 1e-3) + 1e-4);
+            float wDepth = exp(-depthDelta);
+            // Normal edge stopping.
+            float nDot = max(dot(centerNormal, sAttr.xyz), 0.0);
+            float wNormal = pow(nDot, sigmaNormal);
+            // Luminance edge stopping, scaled by the variance estimate.
+            float lumaDelta = abs(preview_luminance(sColor) - centerLuma) / (4.0 * sigmaL);
+            float wLuma = exp(-lumaDelta);
+
+            float w = kernelW * wDepth * wNormal * wLuma;
+            sum += sColor * w;
+            weightSum += w;
+        }
+    }
+
+    float3 filtered = weightSum > 1e-5 ? sum / weightSum : centerColor;
+    outColor.write(float4(filtered, 1.0), tid);
+}
+
 kernel void path_tracer_resolve(texture2d<float, access::write> output [[texture(0)]],
                                       texture2d<float, access::read> accumulation [[texture(1)]],
                                       texture2d<float, access::read> attributes [[texture(2)]],
                                       constant PathTracerUniforms& uniforms [[buffer(0)]],
+                                      // 1 when the SVGF-class fallback denoiser already filtered the input
+                                      // colour (à-trous output bound to texture(1)); the resolve then skips
+                                      // its own spatial filter and does tone-map + bloom only. 0 = legacy.
+                                      constant uint& denoiseAlreadyApplied [[buffer(1)]],
                                       uint2 tid [[thread_position_in_grid]]) {
     uint width = output.get_width();
     uint height = output.get_height();
@@ -1271,7 +1485,8 @@ kernel void path_tracer_resolve(texture2d<float, access::write> output [[texture
     float3 resolvedColor = centerColor;
     uint sampleIndex = uniforms.accumulation.x;
     float denoiseStrength = saturate(uniforms.viewOptions.z);
-    if (sampleIndex > 0u && sampleIndex < 96u && centerDepth >= 0.0 && denoiseStrength > 0.0) {
+    if (denoiseAlreadyApplied == 0u
+        && sampleIndex > 0u && sampleIndex < 96u && centerDepth >= 0.0 && denoiseStrength > 0.0) {
         float centerLuminance = preview_luminance(centerColor);
         float colorSigma = mix(0.22, 0.08, saturate(float(sampleIndex) / 64.0));
         float depthSigma = max(centerDepth * 0.015, 0.02);
@@ -1379,6 +1594,106 @@ static float pt_dielectric_fresnel(float cosThetaI, float etaI, float etaT) {
     return 0.5 * (Rs * Rs + Rp * Rp);
 }
 
+// Balance-heuristic MIS weight for a BSDF-sampled ray that lands on an emitter triangle. Both the
+// forward light path (BSDF sampling) and the explicit next-event estimate sample this same emitter, so
+// their contributions are combined by the balance heuristic: w_bsdf = p_bsdf / (p_bsdf + p_light), with
+// both pdfs in the solid-angle measure at the PREVIOUS shading point.
+//   p_bsdf  — the diffuse continuation pdf carried forward (already scaled by the diffuse lobe-selection
+//             probability): pDiffuse * cos(theta_out) / pi. Passed in `prevDiffuseBsdfPdf`.
+//   p_light — the NEE pdf for THIS emitter triangle as it would have been sampled from the previous
+//             point: selectionPdf * dist^2 / (cosLight * area), where selectionPdf = power / totalPower
+//             is reconstructed from the hit triangle's luminance*area (matching the CPU-built CDF).
+// Folding the lobe-selection probability into p_bsdf is exactly what an earlier attempt omitted, which
+// under-counted emissive energy. `prevShadingPoint` is the previous vertex's position (the ray origin).
+static float pt_emitter_bsdf_mis_weight(float3 emitterRadiance,
+                                        float3 triV0, float3 triV1, float3 triV2,
+                                        float3 hitPosition,
+                                        float3 prevShadingPoint,
+                                        float prevDiffuseBsdfPdf,
+                                        float totalEmissivePower) {
+    float3 lightCross = cross(triV1 - triV0, triV2 - triV0);
+    float area = max(0.5 * length(lightCross), 1e-8);
+    float totalPower = max(totalEmissivePower, 1e-8);
+    float selectionPdf = clamp(preview_luminance(emitterRadiance) * area / totalPower, 0.0, 1.0);
+    float3 toLight = hitPosition - prevShadingPoint;
+    float dist2 = max(dot(toLight, toLight), 1e-8);
+    float3 wi = toLight * rsqrt(dist2);
+    float3 lightNormal = normalize(lightCross);
+    float cosLight = abs(dot(lightNormal, wi));
+    float pLight = (cosLight > 1e-4) ? selectionPdf * dist2 / (cosLight * area) : 0.0;
+    float denom = prevDiffuseBsdfPdf + pLight;
+    return denom > 1e-8 ? (prevDiffuseBsdfPdf / denom) : 1.0;
+}
+
+// Environment (analytic-gradient background) importance sampling for a diffuse surface. The PT background
+// is the zenith/horizon/ground gradient (`preview_background`), not an HDR texture, so a diffuse surface's
+// best importance strategy for it is cosine-weighted hemisphere sampling: the sampling pdf `cos/pi` already
+// matches the diffuse BRDF*cos integrand, so a full luminance alias table over such a smooth analytic
+// gradient adds no meaningful variance reduction for diffuse shading (an HDR environment map — not yet
+// bound to the PT kernel — is where an alias table pays off; see the GI design doc's env-IS note).
+// Returns the sampled direction and its solid-angle pdf; the caller evaluates `preview_background(wi)`,
+// shadow-checks, and MIS-combines with the background-miss BSDF partner.
+static float3 pt_sample_environment_direction(float3 normal, uint sampleIndex, uint seed, thread float& pdf) {
+    float3 wi = preview_cosine_weighted_hemisphere_direction(normal, sampleIndex, seed);
+    pdf = max(dot(normal, wi), 0.0) * (1.0 / 3.14159265);
+    return wi;
+}
+
+// Re-evaluation of a neighbour/history reservoir's stored light sample at the CURRENT shading point — the
+// shared core of ReSTIR temporal and spatial reuse. The stored sample (emitter + barycentric) is fixed;
+// its target pdf p̂ and geometric terms are recomputed here so combining stays correct at the reusing pixel
+// (a sample that is backfacing or edge-on at this point yields `valid == false` and contributes nothing).
+struct PathTracerReuseSample {
+    bool valid;
+    float3 integrand; // f(x) = diffuseBRDF * cos * Le, unshadowed
+    float target;     // p̂(x) = luminance(f(x)) at the current shading point
+    float3 wi;
+    float dist;
+    uint light;
+    float su, b1;
+};
+
+static PathTracerReuseSample pt_evaluate_reuse_sample(
+    PathTracerReservoir res,
+    constant PathTracerEmissiveLight* emissiveLights,
+    uint emissiveCount,
+    float3 shadingPoint,
+    float3 normal,
+    float3 diffuseBRDF) {
+    PathTracerReuseSample out;
+    out.valid = false;
+    out.integrand = float3(0.0);
+    out.target = 0.0;
+    out.wi = float3(0.0);
+    out.dist = 0.0;
+    out.light = 0u;
+    out.su = 0.0;
+    out.b1 = 0.0;
+    if (res.weight.z <= 0.5 || emissiveCount == 0u) { return out; }
+    uint li = min(uint(round(res.sample.x)), emissiveCount - 1u);
+    float su = res.sample.y, b1 = res.sample.z;
+    PathTracerEmissiveLight light = emissiveLights[li];
+    float3 lp = light.v0.xyz * (1.0 - su) + light.v1.xyz * b1 + light.v2.xyz * (su - b1);
+    float3 toL = lp - shadingPoint;
+    float dist = sqrt(max(dot(toL, toL), 1e-8));
+    float3 wi = toL / dist;
+    float cosS = dot(normal, wi);
+    float3 ln = normalize(cross(light.v1.xyz - light.v0.xyz, light.v2.xyz - light.v0.xyz));
+    float cosL = abs(dot(ln, wi));
+    float3 integrand = diffuseBRDF * max(cosS, 0.0) * light.emissionAndArea.rgb;
+    float target = preview_luminance(integrand);
+    if (cosS <= 1e-4 || cosL <= 1e-4 || target <= 0.0) { return out; }
+    out.valid = true;
+    out.integrand = integrand;
+    out.target = target;
+    out.wi = wi;
+    out.dist = dist;
+    out.light = li;
+    out.su = su;
+    out.b1 = b1;
+    return out;
+}
+
 // P0 path-state foundation: trace one full light path for a pixel sample. A bounded loop with
 // throughput tracking and Russian roulette replaces the former fixed 1-bounce gather, so diffuse
 // interreflection becomes real multi-bounce transport instead of an artistic constant. Per vertex it
@@ -1404,6 +1719,7 @@ static float3 pt_trace_path(float3 origin,
                             uint pixelSeed,
                             thread float3& outPrimaryNormal,
                             thread float& outPrimaryDistance,
+                            thread float3& outPrimaryPrevPosition,
                             thread float3& outPrimaryDiffuseAlbedo,
                             thread float3& outPrimarySpecularAlbedo,
                             thread float& outPrimaryRoughness,
@@ -1415,10 +1731,20 @@ static float3 pt_trace_path(float3 origin,
     float3 throughput = float3(1.0);
     float3 radiance = float3(0.0);
     bool prevBounceWasDiffuse = false; // lobe-split MIS: was the previous continuation the diffuse lobe?
+    // Balance-heuristic MIS: the solid-angle pdf (at the previous shading point, INCLUDING the diffuse
+    // lobe-selection probability pDiffuse) of having sampled the continuation direction that reached the
+    // current hit. Cosine-weighted diffuse gives p_bsdf(wi) = pDiffuse * cos(theta_out) / pi. Only the
+    // diffuse lobe is next-event-sampled, so only its pdf enters the MIS weight; other lobes carry 0.
+    float prevDiffuseBsdfPdf = 0.0;
+    // The raw cosine pdf cos(theta_out)/pi of the diffuse continuation (WITHOUT the lobe-selection factor).
+    // This equals the environment-sampling pdf for the same direction, so a diffuse continuation that
+    // misses into the background is MIS-combined with the environment NEE using this as p_env.
+    float prevDiffuseCosinePdf = 0.0;
     float3 rayOrigin = origin;
     float3 rayDir = normalize(direction);
     outPrimaryNormal = float3(0.0);
     outPrimaryDistance = -1.0;
+    outPrimaryPrevPosition = float3(0.0);
     // Demodulation albedo for the MetalFX denoiser. Neutral (diffuse 1, specular 0) for background / no
     // hit so the sky colour passes through unchanged.
     outPrimaryDiffuseAlbedo = float3(1.0);
@@ -1436,10 +1762,25 @@ static float3 pt_trace_path(float3 origin,
         russianRouletteStart = 2u;
     }
 
+    bool envImportanceSampling = uniforms.samplingParams.z > 0.5;
     for (uint bounce = 0u; bounce < maxBounces; ++bounce) {
         PreviewHit hit = scene.closestHit(rayOrigin, rayDir, INFINITY);
         if (!hit.didHit) {
-            radiance += throughput * preview_background(rayDir, uniforms);
+            // Background (analytic environment). A diffuse continuation that misses is the BSDF-sampling
+            // partner of the environment NEE below; balance-MIS combine them. The camera ray (bounce 0) and
+            // specular continuations have no env-NEE partner and keep full weight.
+            float envMisWeight = 1.0;
+            if (envImportanceSampling && prevBounceWasDiffuse && prevDiffuseCosinePdf > 0.0) {
+                if (uniforms.samplingParams.x > 0.5) {
+                    // Balance heuristic: w_bsdf = p_bsdf / (p_bsdf + p_env), both solid-angle.
+                    float denom = prevDiffuseBsdfPdf + prevDiffuseCosinePdf;
+                    envMisWeight = denom > 1e-8 ? (prevDiffuseBsdfPdf / denom) : 1.0;
+                } else {
+                    // Binary lobe-split: environment NEE owns the diffuse env term; suppress the BSDF miss.
+                    envMisWeight = 0.0;
+                }
+            }
+            radiance += throughput * envMisWeight * preview_background(rayDir, uniforms);
             break;
         }
 
@@ -1450,6 +1791,9 @@ static float3 pt_trace_path(float3 origin,
 
         if (bounce == 0u) {
             outPrimaryDistance = hit.distance;
+            // Per-object motion: map the primary hit's current world position back to where that same
+            // surface point sat last frame (identity delta → equals the hit position → camera-only motion).
+            outPrimaryPrevPosition = pt_previous_world_position(hit.triangle, hit.position);
             if (isEmissive || !lightingEnabled) {
                 outPrimaryNormal = normalize(hit.normal);
                 // Emissive/unlit surfaces carry their colour directly — neutral albedo so the denoiser's
@@ -1471,16 +1815,43 @@ static float3 pt_trace_path(float3 origin,
         // to avoid double counting (matches the additive-emission path below). Non-emissive unlit backdrops
         // are not in the NEE list, so they are never suppressed; the camera ray (bounce 0) always counts.
         if (isEmissive || !lightingEnabled) {
-            // Lobe-split MIS: a diffuse continuation that hits an emitter is already covered by NEE/RIS
-            // (which take the full diffuse direct-emissive term), so suppress it here to avoid double
-            // counting. The camera ray (bounce 0), specular continuations, non-emissive unlit backdrops, the
-            // no-NEE-emitter-list case, and the `.bsdfOnly` diagnostic (NEE disabled) all keep full emission.
-            // The binary split is provably unbiased — it matches full light sampling / RIS. (An earlier
-            // balance-heuristic attempt here under-counted emissive energy; a correct balance heuristic that
-            // lowers glossy-emissive variance can be revisited later.)
+            // A diffuse continuation that hits an emitter is the BSDF-sampling partner of the explicit
+            // next-event estimate on that emitter; the two must be combined by MIS to avoid double counting.
+            // The camera ray (bounce 0), specular continuations, non-emissive unlit backdrops, the
+            // no-NEE-emitter-list case, and the `.bsdfOnly` diagnostic (NEE disabled) always keep full
+            // emission (no NEE partner exists for them).
             uint emissiveCountForMis = uniforms.accumulation.w;
-            bool neeActive = emissiveCountForMis > 0u && uniforms.acceleration.w != 0xFFFFFFFFu;
-            float emissiveMisWeight = (isEmissive && prevBounceWasDiffuse && neeActive) ? 0.0 : 1.0;
+            uint risCandidatesForMis = uniforms.acceleration.w;
+            // MIS applies only to the single-sample-NEE path (risCandidates == 0). ReSTIR (RIS, > 0) keeps
+            // the binary lobe-split: its reservoir derivation assumes NEE takes the whole diffuse direct
+            // term, so it fully suppresses this partner (see the RIS block below). BSDF-only (0xFFFFFFFF)
+            // has no NEE and keeps full emission.
+            bool singleSampleNee = emissiveCountForMis > 0u && risCandidatesForMis == 0u;
+            bool restirNee = emissiveCountForMis > 0u && risCandidatesForMis > 0u &&
+                             risCandidatesForMis != 0xFFFFFFFFu;
+
+            float emissiveMisWeight = 1.0;
+            if (isEmissive && prevBounceWasDiffuse) {
+                if (restirNee) {
+                    // Binary lobe-split for ReSTIR: NEE owns the diffuse direct-emissive term.
+                    emissiveMisWeight = 0.0;
+                } else if (singleSampleNee) {
+                    bool balanceMis = uniforms.samplingParams.x > 0.5;
+                    if (!balanceMis) {
+                        // Binary lobe-split (legacy / probe A/B baseline): suppress the BSDF partner.
+                        emissiveMisWeight = 0.0;
+                    } else {
+                        // Balance-heuristic MIS: the diffuse continuation is the light path's BSDF-sampling
+                        // partner of the explicit NEE on this emitter — combine them (see the helper).
+                        float3 emitterRadiance = preview_unlit_surface_radiance(
+                            hit, materialTextureAtlas, materialTextureRegions,
+                            materialTextureRegionCount, materialSampler);
+                        emissiveMisWeight = pt_emitter_bsdf_mis_weight(
+                            emitterRadiance, hit.triangle.v0.xyz, hit.triangle.v1.xyz, hit.triangle.v2.xyz,
+                            hit.position, rayOrigin, prevDiffuseBsdfPdf, uniforms.samplingParams.y);
+                    }
+                }
+            }
             radiance += throughput * emissiveMisWeight * preview_unlit_surface_radiance(
                 hit, materialTextureAtlas, materialTextureRegions, materialTextureRegionCount, materialSampler);
             break;
@@ -1493,13 +1864,35 @@ static float3 pt_trace_path(float3 origin,
         // per pixel across samples and that Monte Carlo dimension never converges.
         uint vertexSeed = pixelSeed * 9781u + sampleIndex * 26699u + bounce * 6151u + 17u;
 
+        // NEE mode for this vertex (also reused by the explicit light sampling below). A reflective
+        // surface that carries emission is *also* in the NEE emitter list (packEmissiveLights includes any
+        // radiant surface, not just those flagged `isEmissive`), so its self-emission reached via a diffuse
+        // continuation is the BSDF-sampling partner of that NEE sample and must be MIS-combined too.
+        uint neeEmissiveCount = uniforms.accumulation.w;
+        uint neeRisCandidates = uniforms.acceleration.w;
+        bool singleSampleNeeVertex = neeEmissiveCount > 0u && neeRisCandidates == 0u;
+        bool restirNeeVertex = neeEmissiveCount > 0u && neeRisCandidates > 0u &&
+                               neeRisCandidates != 0xFFFFFFFFu;
+
         // Surface self-emission, then analytic direct lighting (with shadow rays). The transmissive
         // fraction passes through instead of reflecting, so scale reflected direct light by
         // (1 - transmission); the transmitted radiance arrives via the continuation ray below.
-        // Emission reached via a diffuse continuation is suppressed — NEE below already sampled it
-        // explicitly (lobe-split MIS, avoids double counting). The camera ray (bounce 0) and specular
-        // continuations keep their emission.
-        radiance += throughput * material.emission * (prevBounceWasDiffuse ? 0.0 : 1.0);
+        // Emission reached via a diffuse continuation is combined with its NEE partner (balance heuristic)
+        // or suppressed (binary lobe-split / ReSTIR). The camera ray (bounce 0) and specular continuations
+        // keep full emission (no NEE partner exists for them).
+        float selfEmissionMisWeight = 1.0;
+        if (prevBounceWasDiffuse) {
+            if (restirNeeVertex) {
+                selfEmissionMisWeight = 0.0; // binary lobe-split (ReSTIR owns the diffuse direct term)
+            } else if (singleSampleNeeVertex) {
+                selfEmissionMisWeight = (uniforms.samplingParams.x > 0.5)
+                    ? pt_emitter_bsdf_mis_weight(
+                        material.emission, hit.triangle.v0.xyz, hit.triangle.v1.xyz, hit.triangle.v2.xyz,
+                        hit.position, rayOrigin, prevDiffuseBsdfPdf, uniforms.samplingParams.y)
+                    : 0.0; // binary lobe-split
+            }
+        }
+        radiance += throughput * material.emission * selfEmissionMisWeight;
         radiance += throughput * (1.0 - transmission) * preview_direct_lighting(
             hit,
             material.baseColor, material.roughness, material.metallic, material.specularStrength,
@@ -1522,10 +1915,31 @@ static float3 pt_trace_path(float3 origin,
         // diffuse surfaces lit by small emitters converge without waiting for a continuation ray to hit
         // them. Specular emissive reflections stay with the continuation ray; the diffuse continuation's
         // emission is suppressed above to avoid double counting (lobe-split MIS).
-        uint emissiveCount = uniforms.accumulation.w;
-        uint risCandidates = uniforms.acceleration.w; // 0 -> single-sample NEE; 0xFFFFFFFF -> BSDF-only (no NEE)
+        uint emissiveCount = neeEmissiveCount;
+        uint risCandidates = neeRisCandidates; // 0 -> single-sample NEE; 0xFFFFFFFF -> BSDF-only (no NEE)
         bool bsdfOnly = risCandidates == 0xFFFFFFFFu;
         float3 diffuseBRDF = material.baseColor * (1.0 - material.metallic) * (1.0 / 3.14159265);
+
+        // Diffuse lobe-selection probability, computed here (before NEE) so both the balance-heuristic NEE
+        // weight and the continuation-lobe pick below share ONE value. It must match the lobe weighting
+        // used for continuation selection further down (kept in sync by construction). Balance MIS folds
+        // this factor into the BSDF-sampling pdf p_bsdf = pDiffuseSelect * cosSurface / pi.
+        bool balanceMisEnabled = uniforms.samplingParams.x > 0.5;
+        float pDiffuseSelect;
+        {
+            float3 nDiff = normalize(material.normal);
+            float NdotVsel = max(dot(nDiff, viewDir), 1e-4);
+            float3 F0sel = mix(float3(0.08 * material.specularStrength), material.baseColor, material.metallic);
+            float3 fresnelSel = fresnel_schlick(NdotVsel, F0sel);
+            float ccAmountSel = material.clearcoat;
+            float ccReflectSel = ccAmountSel > 0.0
+                ? fresnel_schlick(NdotVsel, float3(0.04)).x * ccAmountSel : 0.0;
+            float3 diffuseAlbedoSel = material.baseColor * (1.0 - material.metallic);
+            float wDiffuseSel = preview_luminance(diffuseAlbedoSel) * (1.0 - transmission);
+            float wSpecularSel = preview_luminance(fresnelSel) * (1.0 - transmission);
+            float wTotalSel = wDiffuseSel + wSpecularSel + transmission + ccReflectSel;
+            pDiffuseSelect = wTotalSel > 1e-4 ? (wDiffuseSel / wTotalSel) : 0.0;
+        }
         if (emissiveCount > 0u && risCandidates > 0u && !bsdfOnly) {
             // ReSTIR DI (RIS): stream `risCandidates` emissive samples and resample one with probability
             // proportional to its unshadowed contribution (weighted reservoir sampling), then shade the
@@ -1540,11 +1954,10 @@ static float3 pt_trace_path(float3 origin,
             float selectedSu = 0.0, selectedB1 = 0.0;
             for (uint c = 0u; c < risCandidates; ++c) {
                 uint cseed = vertexSeed * 9176u + c * 2654435761u + 13u;
-                float pick = preview_hash_unit(cseed * 2246822539u + 31u);
-                uint li = emissiveCount - 1u;
-                for (uint e = 0u; e < emissiveCount; ++e) {
-                    if (pick < emissiveLights[e].v0.w) { li = e; break; }
-                }
+                // O(1) power-proportional selection via the Walker alias table (variance-identical to the
+                // O(n) CDF scan; scales to many-emitter scenes).
+                float2 aliasXi = preview_hash2(cseed * 2246822539u + 31u);
+                uint li = pt_sample_emitter_alias(emissiveLights, emissiveCount, aliasXi.x, aliasXi.y);
                 PathTracerEmissiveLight light = emissiveLights[li];
                 float selectionPdf = max(light.v1.w, 1e-8);
                 float2 bu = preview_hash2(cseed * 2654435789u + 37u);
@@ -1585,6 +1998,8 @@ static float3 pt_trace_path(float3 origin,
             // Temporal reuse — primary hit only (the reservoir is screen-space, indexed by pixel). Reproject
             // this hit into the previous frame, read that reservoir, re-evaluate its sample's target pdf at
             // THIS shading point (so reuse stays correct), and WRS-combine. M is capped to bound history.
+            // `centerPixel` (the reprojected previous-frame pixel of this hit) also anchors spatial reuse.
+            int centerPixel = -1;
             if (bounce == 0u && reservoirState > 1.5 && selectedTarget > 0.0) {
                 float4 prevClip = uniforms.previousViewProjection * float4(hit.position, 1.0);
                 if (prevClip.w > 1e-6) {
@@ -1597,32 +2012,70 @@ static float3 pt_trace_path(float3 origin,
                     int px = int(floor((pndc.x * 0.5 + 0.5) * float(frameWidth)));
                     int py = int(floor((0.5 - pndc.y * 0.5) * float(frameHeight)));
                     if (px >= 0 && px < int(frameWidth) && py >= 0 && py < int(frameHeight)) {
-                        PathTracerReservoir prev = prevReservoir[uint(py) * frameWidth + uint(px)];
+                        centerPixel = py * int(frameWidth) + px;
+                        PathTracerReservoir prev = prevReservoir[uint(centerPixel)];
                         float prevM = min(prev.sample.w, 20.0); // M cap bounds temporal history length
-                        if (prev.weight.z > 0.5 && prevM > 0.0) {
-                            uint pli = min(uint(round(prev.sample.x)), emissiveCount - 1u);
-                            float psu = prev.sample.y, pb1 = prev.sample.z;
-                            PathTracerEmissiveLight pl = emissiveLights[pli];
-                            float3 plp = pl.v0.xyz * (1.0 - psu) + pl.v1.xyz * pb1 + pl.v2.xyz * (psu - pb1);
-                            float3 ptoL = plp - hit.position;
-                            float pdist = sqrt(max(dot(ptoL, ptoL), 1e-8));
-                            float3 pwi = ptoL / pdist;
-                            float pcosS = dot(normal, pwi);
-                            float3 pln = normalize(cross(pl.v1.xyz - pl.v0.xyz, pl.v2.xyz - pl.v0.xyz));
-                            float pcosL = abs(dot(pln, pwi));
-                            float3 pintegrand = diffuseBRDF * max(pcosS, 0.0) * pl.emissionAndArea.rgb;
-                            float ptarget = preview_luminance(pintegrand); // re-evaluated at the current pixel
-                            if (pcosS > 1e-4 && pcosL > 1e-4 && ptarget > 0.0) {
-                                float prevContribution = ptarget * prev.weight.x * prevM;
-                                wSum += prevContribution;
-                                reservoirM += prevM;
-                                if (preview_hash_unit(vertexSeed * 40543u + 101u) * wSum < prevContribution) {
-                                    selectedIntegrand = pintegrand; selectedTarget = ptarget;
-                                    selectedWi = pwi; selectedDist = pdist;
-                                    selectedLight = pli; selectedSu = psu; selectedB1 = pb1;
-                                }
+                        PathTracerReuseSample ev = pt_evaluate_reuse_sample(
+                            prev, emissiveLights, emissiveCount, hit.position, normal, diffuseBRDF);
+                        if (ev.valid && prevM > 0.0) {
+                            float prevContribution = ev.target * prev.weight.x * prevM;
+                            wSum += prevContribution;
+                            reservoirM += prevM;
+                            if (preview_hash_unit(vertexSeed * 40543u + 101u) * wSum < prevContribution) {
+                                selectedIntegrand = ev.integrand; selectedTarget = ev.target;
+                                selectedWi = ev.wi; selectedDist = ev.dist;
+                                selectedLight = ev.light; selectedSu = ev.su; selectedB1 = ev.b1;
                             }
                         }
+                    }
+                }
+            }
+
+            // Spatial reuse (Increment 3) — primary hit only. Merge a small deterministic neighbour set from
+            // the PREVIOUS frame's reservoir buffer (fully written last frame → no in-kernel race, and it
+            // keeps the single-megakernel invariant: no separate wavefront pass). Each neighbour is gated by a
+            // depth/normal validity check against its store-time geometry (rejecting taps across geometry
+            // edges), then re-evaluated + WRS-combined at THIS shading point. Combination is the
+            // biased-but-clamped variant (M-normalised, no per-sample MIS `Z`): a small, bounded residual bias
+            // in exchange for a stable, cheap combine on the existing reservoir layout — see the GI doc's
+            // Increment-3 note for the tradeoff. Anchored at `centerPixel` (this hit's previous-frame pixel).
+            bool spatialReuse = uniforms.restirReuse.x > 0.5;
+            if (bounce == 0u && reservoirState > 1.5 && spatialReuse && centerPixel >= 0 && selectedTarget > 0.0) {
+                uint tapCount = uint(max(uniforms.restirReuse.y, 0.0));
+                float radius = max(uniforms.restirReuse.z, 1.0);
+                int cx = centerPixel % int(frameWidth);
+                int cy = centerPixel / int(frameWidth);
+                float centerDepth = hit.distance; // primary-hit distance (view-depth proxy)
+                for (uint t = 0u; t < tapCount; ++t) {
+                    // Deterministic per-pixel disk offset (fixed seed → identical image). Concentric-ish:
+                    // sqrt(u) radius keeps taps from clustering at the centre.
+                    uint tseed = vertexSeed * 2246822519u + t * 3266489917u + 71u;
+                    float2 xi = preview_hash2(tseed);
+                    float r = sqrt(xi.x) * radius;
+                    float ang = xi.y * 6.28318530718;
+                    int nx = cx + int(round(cos(ang) * r));
+                    int ny = cy + int(round(sin(ang) * r));
+                    if (nx == cx && ny == cy) { continue; }
+                    if (nx < 0 || nx >= int(frameWidth) || ny < 0 || ny >= int(frameHeight)) { continue; }
+                    PathTracerReservoir nb = prevReservoir[uint(ny) * frameWidth + uint(nx)];
+                    if (nb.weight.z <= 0.5) { continue; }
+                    // Geometry validity: reject across a normal or depth discontinuity (standard practice —
+                    // avoids combining reservoirs from different surfaces, the main source of spatial bias).
+                    float3 nbNormal = nb.geometry.xyz;
+                    float nbDepth = nb.geometry.w;
+                    if (dot(nbNormal, normal) < 0.906) { continue; }              // ~< 25° normal agreement
+                    if (abs(nbDepth - centerDepth) > 0.1 * max(centerDepth, 1e-3)) { continue; } // 10% depth
+                    float nbM = min(nb.sample.w, 20.0);
+                    PathTracerReuseSample ev = pt_evaluate_reuse_sample(
+                        nb, emissiveLights, emissiveCount, hit.position, normal, diffuseBRDF);
+                    if (!ev.valid || nbM <= 0.0) { continue; }
+                    float contribution = ev.target * nb.weight.x * nbM;
+                    wSum += contribution;
+                    reservoirM += nbM;
+                    if (preview_hash_unit(tseed * 2654435761u + 97u) * wSum < contribution) {
+                        selectedIntegrand = ev.integrand; selectedTarget = ev.target;
+                        selectedWi = ev.wi; selectedDist = ev.dist;
+                        selectedLight = ev.light; selectedSu = ev.su; selectedB1 = ev.b1;
                     }
                 }
             }
@@ -1641,15 +2094,25 @@ static float3 pt_trace_path(float3 origin,
                 PathTracerReservoir outReservoir;
                 outReservoir.sample = float4(float(selectedLight), selectedSu, selectedB1, reservoirM);
                 outReservoir.weight = float4(reservoirW, selectedTarget, selectedTarget > 0.0 ? 1.0 : 0.0, 0.0);
+                // Store-time geometry for next frame's spatial-reuse validity guard (normal + primary depth).
+                outReservoir.geometry = float4(normal, hit.distance);
                 currentReservoir[pixelCoord.y * frameWidth + pixelCoord.x] = outReservoir;
             }
         } else if (emissiveCount > 0u && risCandidates == 0u) {
-            // Power-weighted selection (A2-lite): scan the CDF in v0.w instead of picking uniformly, so
-            // brighter/larger emitters are chosen more often.
-            float emitterPick = preview_hash_unit(vertexSeed * 2246822539u + 31u);
-            uint li = emissiveCount - 1u; // default to the last bucket (guards the pick -> 1 edge)
-            for (uint e = 0u; e < emissiveCount; ++e) {
-                if (emitterPick < emissiveLights[e].v0.w) { li = e; break; }
+            // Emitter selection. Default: O(1) power-weighted Walker alias table (variance-identical to the
+            // O(n) CDF scan in v0.w, retained as a documented fallback), so brighter/larger emitters are
+            // chosen more often and selection scales to many-emitter scenes. The `samplingParams.w`
+            // diagnostic forces UNIFORM selection (test-only A/B baseline for the importance-sampling win).
+            bool uniformSelection = uniforms.samplingParams.w > 0.5;
+            float2 aliasXi = preview_hash2(vertexSeed * 2246822539u + 31u);
+            uint li;
+            float selectionPdfChosen;
+            if (uniformSelection) {
+                li = min((uint)(aliasXi.x * (float)emissiveCount), emissiveCount - 1u);
+                selectionPdfChosen = 1.0 / (float)emissiveCount;
+            } else {
+                li = pt_sample_emitter_alias(emissiveLights, emissiveCount, aliasXi.x, aliasXi.y);
+                selectionPdfChosen = max(emissiveLights[li].v1.w, 1e-8);
             }
             PathTracerEmissiveLight light = emissiveLights[li];
             float2 bu = preview_hash2(vertexSeed * 2654435789u + 37u);
@@ -1666,13 +2129,45 @@ static float3 pt_trace_path(float3 origin,
             float area = max(light.emissionAndArea.w, 1e-8);
             if (cosSurface > 1e-4 && cosLight > 1e-4 &&
                 scene.visibility(hit.position, normal, wi, dist - 0.002) > 0.5) {
-                // Power-weighted area sampling -> solid-angle pdf: selectionPdf * dist^2 / (cosLight * area).
-                float selectionPdf = max(light.v1.w, 1e-8);
-                float pdfLight = selectionPdf * dist2 / (cosLight * area);
-                // Full-weight light sampling (lobe-split MIS): the BSDF's diffuse emissive hit is suppressed
-                // above, so NEE takes the entire diffuse direct-emissive term. Unbiased (matches RIS).
-                radiance += throughput * diffuseBRDF * cosSurface * light.emissionAndArea.rgb
+                // Area sampling -> solid-angle pdf: selectionPdf * dist^2 / (cosLight * area).
+                float pdfLight = selectionPdfChosen * dist2 / (cosLight * area);
+                // MIS weight for this NEE sample. Balance heuristic: w_nee = p_light / (p_light + p_bsdf),
+                // where p_bsdf is the diffuse BSDF-sampling pdf for the same direction (cosine lobe scaled
+                // by the diffuse lobe-selection probability), both in the solid-angle measure. Binary
+                // lobe-split (legacy): NEE takes the whole term (w_nee = 1) and the BSDF partner is
+                // suppressed at the emissive hit — provably unbiased, matches RIS.
+                float neeMisWeight = 1.0;
+                if (balanceMisEnabled) {
+                    float pBsdf = pDiffuseSelect * cosSurface * (1.0 / 3.14159265);
+                    float denom = pdfLight + pBsdf;
+                    neeMisWeight = denom > 1e-8 ? (pdfLight / denom) : 1.0;
+                }
+                radiance += throughput * neeMisWeight * diffuseBRDF * cosSurface * light.emissionAndArea.rgb
                     / max(pdfLight, 1e-6);
+            }
+        }
+
+        // Environment next-event estimation: explicitly sample the analytic background for the diffuse lobe
+        // (cosine-importance-sampled — the right strategy for the smooth gradient environment; see
+        // pt_sample_environment_direction). MIS-combined with the background-miss BSDF partner above so the
+        // two are not double counted. Skipped for the BSDF-only diagnostic (no NEE).
+        if (envImportanceSampling && !bsdfOnly) {
+            float pdfEnv = 0.0;
+            float3 wiEnv = pt_sample_environment_direction(normal, sampleIndex, vertexSeed * 6151u + 71u, pdfEnv);
+            float cosEnv = dot(normal, wiEnv);
+            if (cosEnv > 1e-4 && pdfEnv > 1e-6 &&
+                scene.visibility(hit.position, normal, wiEnv, 1e16) > 0.5) {
+                float3 envRadiance = preview_background(wiEnv, uniforms);
+                // Balance MIS: w_env = p_env / (p_env + p_bsdf), p_bsdf = pDiffuseSelect * p_env for the
+                // sampled direction (both solid-angle). Binary lobe-split takes the full env term (w = 1)
+                // and the background-miss partner is suppressed (envImportanceSampling gates that path too).
+                float envNeeMisWeight = 1.0;
+                if (balanceMisEnabled) {
+                    float pBsdfEnv = pDiffuseSelect * pdfEnv;
+                    float denom = pdfEnv + pBsdfEnv;
+                    envNeeMisWeight = denom > 1e-8 ? (pdfEnv / denom) : 1.0;
+                }
+                radiance += throughput * envNeeMisWeight * diffuseBRDF * cosEnv * envRadiance / pdfEnv;
             }
         }
 
@@ -1719,12 +2214,24 @@ static float3 pt_trace_path(float3 origin,
         float surfaceBias = 0.001;
         prevBounceWasDiffuse = (lobeXi < pDiffuse); // lobe-split MIS bookkeeping for the next vertex's emission
 
+        // Balance-heuristic MIS bookkeeping: only the diffuse lobe is next-event-sampled (emitters + env),
+        // so only a diffuse continuation has a light-sampling partner. Reset the carried pdfs; the diffuse
+        // branch sets them to the chosen direction's solid-angle pdf.
+        prevDiffuseBsdfPdf = 0.0;
+        prevDiffuseCosinePdf = 0.0;
+
         if (lobeXi < pDiffuse) {
             // Cosine-weighted diffuse: BRDF*cos/pdf cancels to the albedo. Energy split — light reflected
             // by the specular Fresnel and by the clearcoat doesn't reach the diffuse substrate.
             nextDir = preview_cosine_weighted_hemisphere_direction(normal, sampleIndex, vertexSeed);
             nextOrigin = hit.position + normal * surfaceBias;
             throughput *= diffuseAlbedo * (float3(1.0) - fresnel) * baseAtten / max(pDiffuse, 1e-4);
+            // p_bsdf(nextDir) = pDiffuse * cos(theta_next) / pi; p_env(nextDir) = cos(theta_next) / pi (the
+            // env NEE cosine-samples the same distribution). Both in the solid-angle measure — the partner
+            // pdfs the next vertex's emissive hit / background miss use for their balance weights.
+            float cosNext = max(dot(normal, nextDir), 0.0);
+            prevDiffuseCosinePdf = cosNext * (1.0 / 3.14159265);
+            prevDiffuseBsdfPdf = pDiffuse * prevDiffuseCosinePdf;
         } else if (lobeXi < pDiffuse + pSpecular) {
             // GGX microfacet reflection via VNDF importance sampling: sample a visible half-vector,
             // reflect the ray about it; the BRDF*cos/pdf weight reduces to F * G2(V,L) / G1(V).
@@ -1841,6 +2348,7 @@ static void preview_accumulate_pixel(thread const Scene& scene,
 
     float3 hitNormal = float3(0.0);
     float hitDistance = -1.0;
+    float3 hitPrevPosition = float3(0.0);
     float3 primaryDiffuseAlbedo = float3(1.0);
     float3 primarySpecularAlbedo = float3(0.0);
     float primaryRoughness = 1.0;
@@ -1852,7 +2360,7 @@ static void preview_accumulate_pixel(thread const Scene& scene,
             origin, direction, scene, lights, emissiveLights, uniforms,
             materialTextureAtlas, materialTextureRegions, materialTextureRegionCount, materialSampler,
             frameIndex, tid.x + tid.y * width,
-            hitNormal, hitDistance, primaryDiffuseAlbedo, primarySpecularAlbedo, primaryRoughness,
+            hitNormal, hitDistance, hitPrevPosition, primaryDiffuseAlbedo, primarySpecularAlbedo, primaryRoughness,
             prevReservoir, currentReservoir, tid, width, height);
     }
 
@@ -1870,15 +2378,17 @@ static void preview_accumulate_pixel(thread const Scene& scene,
     attributes.write(float4(hitNormal, hitDistance), tid);
 
     // Motion-vector + depth AOVs for temporal reprojection / the MetalFX temporal denoised upscaler.
-    // A surface hit reprojects its world position; the background reprojects the ray direction (sky moves
-    // under camera rotation only). Camera reprojection covers a moving camera over static geometry;
-    // per-object motion for movers is a later Tier-3 step.
+    // A surface hit reprojects its current world position through the current view-projection and its
+    // PREVIOUS world position (per-object motion delta) through the previous view-projection, so the AOV
+    // captures both camera AND object motion. The background reprojects the ray direction (sky
+    // moves under camera rotation only), with no object motion.
     float2 motionVector;
     float deviceDepth;
     if (hitDistance >= 0.0) {
-        preview_motion_and_depth(origin + direction * hitDistance, 1.0, uniforms, motionVector, deviceDepth);
+        float3 curPoint = origin + direction * hitDistance;
+        preview_motion_and_depth(curPoint, hitPrevPosition, 1.0, uniforms, motionVector, deviceDepth);
     } else {
-        preview_motion_and_depth(direction, 0.0, uniforms, motionVector, deviceDepth);
+        preview_motion_and_depth(direction, direction, 0.0, uniforms, motionVector, deviceDepth);
     }
     motion.write(float4(motionVector, 0.0, 0.0), tid);
     depth.write(float4(deviceDepth, 0.0, 0.0, 0.0), tid);

@@ -10,7 +10,7 @@ import CoreGraphics
 /// both renders, so the difference is exactly the shadow.
 @MainActor
 final class EmissiveShadowCastingTests: XCTestCase {
-    private func renderTotalBrightness(occluderCastsShadows: Bool, renderer: MetalRenderer) throws -> Int {
+    private func renderTotalBrightness(occluderCastsShadows: Bool, renderer: MetalRenderer) async throws -> Int {
         let scene = Scene(environment: SceneEnvironment(
             background: .color(Vector3(0, 0, 0)),
             ambientLight: .none))
@@ -27,11 +27,12 @@ final class EmissiveShadowCastingTests: XCTestCase {
             position: Vector3(0, 0.9, 0))
         occluder.getComponent(MeshComponent.self)?.castsShadows = occluderCastsShadows
 
-        let image = try XCTUnwrap(renderer.renderImage(
+        let __pt3 = await renderer.renderImage(
             scene: scene,
             camera: camera,
             size: CGSize(width: 96, height: 96),
-            supersampleFactor: 1))
+            supersampleFactor: 1)
+        let image = try XCTUnwrap(__pt3)
 
         var total = 0
         for i in stride(from: 0, to: image.rgba8Pixels.count, by: 4) {
@@ -40,10 +41,10 @@ final class EmissiveShadowCastingTests: XCTestCase {
         return total
     }
 
-    func testEmissiveOccluderCastsShadowWhenCastShadowsEnabled() throws {
+    func testEmissiveOccluderCastsShadowWhenCastShadowsEnabled() async throws {
         let renderer = try MetalRenderer()
-        let casting = try renderTotalBrightness(occluderCastsShadows: true, renderer: renderer)
-        let notCasting = try renderTotalBrightness(occluderCastsShadows: false, renderer: renderer)
+        let casting = try await renderTotalBrightness(occluderCastsShadows: true, renderer: renderer)
+        let notCasting = try await renderTotalBrightness(occluderCastsShadows: false, renderer: renderer)
         XCTAssertLessThan(
             casting, notCasting,
             "an emissive occluder with castsShadows must darken the ground with its shadow (raster/RT parity)")

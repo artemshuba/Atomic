@@ -19,6 +19,19 @@ public enum LightType: Equatable, Sendable {
     case ambient
 }
 
+/// How a shadow-casting ``LightComponent`` computes its shadow. Technique-neutral and generic.
+public enum LightShadowTechnique: Equatable, Sendable {
+    /// Rasterized shadow map (cascaded for directional, cube for point, perspective for spot). The
+    /// default; unchanged behavior for every existing scene.
+    case shadowMap
+    /// Hardware ray-traced soft shadow, traced through the renderer's shared acceleration structure.
+    /// Requires ``LightComponent/castsShadows`` and
+    /// ``RendererShadowSettings/allowsRayTracedShadows`` on an RT-capable device; otherwise the light
+    /// silently falls back to a shadow map. Penumbra width comes from ``LightComponent/angularRadius``
+    /// (directional) or ``LightComponent/sourceRadius`` (point/spot).
+    case rayTraced
+}
+
 /// Makes a node emit light. Position and direction come from the owning node's transform; the
 /// remaining properties shape intensity, falloff, shadows, and (for spots) the cone.
 public class LightComponent: Component {
@@ -38,6 +51,15 @@ public class LightComponent: Component {
     /// that opt in are given a shadow map (directional → cascaded map, point → cube map,
     /// spot → single perspective map).
     public var castsShadows: Bool
+    /// How this light computes its shadow when ``castsShadows`` is set. Default ``LightShadowTechnique/shadowMap``
+    /// keeps the rasterized shadow map. ``LightShadowTechnique/rayTraced`` opts the light into hardware
+    /// ray-traced soft shadows (falling back to a shadow map on non-RT devices or when the renderer's
+    /// ``RendererShadowSettings/allowsRayTracedShadows`` master enable is off).
+    public var shadowTechnique: LightShadowTechnique
+    /// Angular radius of a directional light's source disk, in radians (e.g. the sun subtends ≈0.0047 rad).
+    /// Softens a ray-traced directional shadow's penumbra; ignored by the shadow-map path and by
+    /// non-directional lights (which soften from ``sourceRadius``). Default 0 = a hard ray-traced edge.
+    public var angularRadius: Float
     /// Whether this light contributes to renderer-level participating media when volumetrics are
     /// enabled. Default `true` keeps direct lights visible in fog/light shafts; ambient lights are
     /// ignored by volumetric light injection regardless of this flag.
@@ -64,6 +86,8 @@ public class LightComponent: Component {
                 range: Float = 10.0,
                 sourceRadius: Float = LightComponent.defaultSourceRadius,
                 castsShadows: Bool = false,
+                shadowTechnique: LightShadowTechnique = .shadowMap,
+                angularRadius: Float = 0,
                 participatesInVolumetrics: Bool = true,
                 innerConeAngle: Float = LightComponent.defaultInnerConeAngle,
                 outerConeAngle: Float = LightComponent.defaultOuterConeAngle) {
@@ -73,6 +97,8 @@ public class LightComponent: Component {
         self.range = range
         self.sourceRadius = max(0, sourceRadius)
         self.castsShadows = castsShadows
+        self.shadowTechnique = shadowTechnique
+        self.angularRadius = max(0, angularRadius)
         self.participatesInVolumetrics = participatesInVolumetrics
         self.innerConeAngle = innerConeAngle
         self.outerConeAngle = outerConeAngle

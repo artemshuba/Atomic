@@ -14,7 +14,7 @@ final class GridMaterialAxisRenderTests: XCTestCase {
     /// the origin, so the world X = 0 line (blue Z axis) projects to the image's center column and
     /// the world Z = 0 line (red X axis) to the center row, while the neighboring grid lines at
     /// x/z = ±1, ±2 world units land ~22 px per unit away from center.
-    private func renderTopDownGrid(dimension: Int) throws -> RenderedImage {
+    private func renderTopDownGrid(dimension: Int) async throws -> RenderedImage {
         let scene = Scene(environment: SceneEnvironment(
             background: .color(Vector3(0, 0, 0), colorEncoding: .linear),
             ambientLight: .none))
@@ -40,11 +40,12 @@ final class GridMaterialAxisRenderTests: XCTestCase {
         let camera = scene.addCamera(position: Vector3(0, 10, 0.01), lookAt: Vector3(0, 0, 0), fov: 60)
 
         let renderer = try MetalRenderer()
-        return try XCTUnwrap(renderer.renderImage(
+        let __pt22 = await renderer.renderImage(
             scene: scene,
             camera: camera,
             size: CGSize(width: dimension, height: dimension),
-            options: RenderImageOptions(supersampleFactor: 1, includesPostProcessing: false)))
+            options: RenderImageOptions(supersampleFactor: 1, includesPostProcessing: false))
+        return try XCTUnwrap(__pt22)
     }
 
     /// Pixel coordinates whose color is dominated by the given channel (0 = red, 2 = blue) — the
@@ -68,9 +69,9 @@ final class GridMaterialAxisRenderTests: XCTestCase {
     /// image's center row (world Z = 0), every blue pixel hugs the center column (world X = 0). The
     /// grid lines one spacing away sit ~22 px from center, far outside the allowed band — with the
     /// periodic-axis bug every grid line is tinted and this fails.
-    func testAxisHighlightsAppearOnlyAtWorldOrigin() throws {
+    func testAxisHighlightsAppearOnlyAtWorldOrigin() async throws {
         let dimension = 256
-        let image = try renderTopDownGrid(dimension: dimension)
+        let image = try await renderTopDownGrid(dimension: dimension)
         let center = dimension / 2
         // Axis core (2 px line + AA edge) plus the sub-pixel camera offset stays well inside 6 px.
         let tolerance = 6

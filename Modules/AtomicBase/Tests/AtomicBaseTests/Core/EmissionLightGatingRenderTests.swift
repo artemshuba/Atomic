@@ -14,7 +14,7 @@ final class EmissionLightGatingRenderTests: XCTestCase {
         gating: EmissionLightGating,
         emissionStrength: Float,
         renderer: MetalRenderer
-    ) throws -> Int {
+    ) async throws -> Int {
         let scene = Scene(environment: SceneEnvironment(
             background: .color(Vector3(0, 0, 0)),
             ambientLight: .none))
@@ -30,11 +30,12 @@ final class EmissionLightGatingRenderTests: XCTestCase {
         material.surface.emissionLightGating = gating
         scene.addMesh(name: "Planet", mesh: Primitives.sphere(radius: 1), material: material)
 
-        let image = try XCTUnwrap(renderer.renderImage(
+        let __pt2 = await renderer.renderImage(
             scene: scene,
             camera: camera,
             size: CGSize(width: 64, height: 64),
-            supersampleFactor: 1))
+            supersampleFactor: 1)
+        let image = try XCTUnwrap(__pt2)
 
         var total = 0
         for i in stride(from: 0, to: image.rgba8Pixels.count, by: 4) {
@@ -43,11 +44,11 @@ final class EmissionLightGatingRenderTests: XCTestCase {
         return total
     }
 
-    func testKeyLightShadowedGatingSuppressesLitEmissionButKeepsShadowedSide() throws {
+    func testKeyLightShadowedGatingSuppressesLitEmissionButKeepsShadowedSide() async throws {
         let renderer = try MetalRenderer()
-        let baseline = try renderTotalBrightness(gating: .always, emissionStrength: 0, renderer: renderer)
-        let always = try renderTotalBrightness(gating: .always, emissionStrength: 3, renderer: renderer)
-        let shadowed = try renderTotalBrightness(gating: .keyLightShadowed, emissionStrength: 3, renderer: renderer)
+        let baseline = try await renderTotalBrightness(gating: .always, emissionStrength: 0, renderer: renderer)
+        let always = try await renderTotalBrightness(gating: .always, emissionStrength: 3, renderer: renderer)
+        let shadowed = try await renderTotalBrightness(gating: .keyLightShadowed, emissionStrength: 3, renderer: renderer)
 
         XCTAssertGreaterThan(always, baseline, "emission must brighten the disc")
         XCTAssertGreaterThan(always, shadowed, "gating suppresses emission where the key light hits")

@@ -345,10 +345,10 @@ final class FogAndColorGradeTests: XCTestCase {
 
     // MARK: - Behavioral: fog shifts distant surfaces toward the fog color
 
-    func testEnablingFogShiftsDistantSurfaceTowardFogColor() throws {
+    func testEnablingFogShiftsDistantSurfaceTowardFogColor() async throws {
         let renderer = try MetalRenderer()
 
-        func renderCenter(fog: RendererFogSettings) throws -> (r: UInt8, g: UInt8, b: UInt8) {
+        func renderCenter(fog: RendererFogSettings) async throws -> (r: UInt8, g: UInt8, b: UInt8) {
             renderer.fog = fog
             let scene = Scene(environment: SceneEnvironment(
                 background: .color(Vector3(0, 0, 0), colorEncoding: .linear)
@@ -360,18 +360,19 @@ final class FogAndColorGradeTests: XCTestCase {
                 mesh: Primitives.cube(size: 1.4),
                 material: BasicMaterial(color: Vector3(1, 0, 0), isEmissive: true, lightingEnabled: false)
             )
-            let image = try XCTUnwrap(renderer.renderImage(
+            let __pt5 = await renderer.renderImage(
                 scene: scene,
                 camera: cameraNode,
                 size: CGSize(width: 64, height: 64),
                 supersampleFactor: 1
-            ))
+            )
+            let image = try XCTUnwrap(__pt5)
             let index = (32 * image.width + 32) * 4
             return (image.rgba8Pixels[index], image.rgba8Pixels[index + 1], image.rgba8Pixels[index + 2])
         }
 
-        let baseline = try renderCenter(fog: RendererFogSettings())
-        let foggy = try renderCenter(fog: RendererFogSettings(
+        let baseline = try await renderCenter(fog: RendererFogSettings())
+        let foggy = try await renderCenter(fog: RendererFogSettings(
             isEnabled: true,
             color: Vector3(0, 0, 1), // linear blue, distinct from the red surface
             density: 0.6,
@@ -389,10 +390,10 @@ final class FogAndColorGradeTests: XCTestCase {
 
     // MARK: - Behavioral: volumetrics attenuate surfaces and add in-scatter
 
-    func testEnablingVolumetricsAddsAmbientInScatter() throws {
+    func testEnablingVolumetricsAddsAmbientInScatter() async throws {
         let renderer = try MetalRenderer()
 
-        func renderCenter(volumetric: RendererVolumetricSettings) throws -> (r: UInt8, g: UInt8, b: UInt8) {
+        func renderCenter(volumetric: RendererVolumetricSettings) async throws -> (r: UInt8, g: UInt8, b: UInt8) {
             renderer.volumetric = volumetric
             let scene = Scene(environment: SceneEnvironment(
                 background: .color(Vector3(0, 0, 0), colorEncoding: .linear)
@@ -403,18 +404,19 @@ final class FogAndColorGradeTests: XCTestCase {
                 mesh: Primitives.cube(size: 1.4),
                 material: BasicMaterial(color: Vector3(1, 0, 0), isEmissive: true, lightingEnabled: false)
             )
-            let image = try XCTUnwrap(renderer.renderImage(
+            let __pt6 = await renderer.renderImage(
                 scene: scene,
                 camera: cameraNode,
                 size: CGSize(width: 64, height: 64),
                 supersampleFactor: 1
-            ))
+            )
+            let image = try XCTUnwrap(__pt6)
             let index = (32 * image.width + 32) * 4
             return (image.rgba8Pixels[index], image.rgba8Pixels[index + 1], image.rgba8Pixels[index + 2])
         }
 
-        let baseline = try renderCenter(volumetric: RendererVolumetricSettings())
-        let hazy = try renderCenter(volumetric: RendererVolumetricSettings(
+        let baseline = try await renderCenter(volumetric: RendererVolumetricSettings())
+        let hazy = try await renderCenter(volumetric: RendererVolumetricSettings(
             isEnabled: true,
             scattering: 0.8,
             absorption: 0.05,

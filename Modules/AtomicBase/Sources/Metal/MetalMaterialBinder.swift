@@ -16,7 +16,12 @@ final class MetalMaterialBinder: @unchecked Sendable {
 
     /// Forward `texture2d` material slots. Excludes the IBL cubes (8/9), the BRDF LUT (10), and the
     /// refraction slot (16) — the forward pass always binds slot 16 to a 2D texture itself.
-    private static let standardMaterialTextureSlots = [0, 1, 2, 4, 5, 6, 7, 13, 17, 18]
+    private static let standardMaterialTextureSlots = [0, 1, 2, 4, 5, 6, 7, 13, 17, 18, 19, 20, 21]
+
+    /// Fragment texture slot of baked-lighting layer 0. Extra layers (1…) occupy the following slots.
+    /// These share the numeric range used by ``ShaderMaterial`` custom textures, which is safe because
+    /// the two material kinds are bound in separate draws and the sanitize pass resets the slots.
+    static let lightLayerTextureBaseSlot = 18
 
     /// Lays a 2D placeholder over every standard material texture slot so a texture a previous pass
     /// left bound (e.g. the sky's environment *cube* at slot 1) cannot leak into `f_main`/`f_main_oit`,
@@ -223,8 +228,20 @@ final class MetalMaterialBinder: @unchecked Sendable {
         if let emissionTexture {
             encoder.setFragmentTexture(emissionTexture, index: 17)
         }
+        // Baked-lighting layers: layer 0 is `lightmapTexture` at the base slot; extra layers follow.
+        // Absent layers keep the sanitize placeholder, which the shader never samples (the layer loop
+        // is bounded by `lightmapLayerCount`).
+        var boundLightLayerCount = 0
         if let lightmapTexture {
-            encoder.setFragmentTexture(lightmapTexture, index: 18)
+            encoder.setFragmentTexture(lightmapTexture, index: Self.lightLayerTextureBaseSlot)
+            boundLightLayerCount = 1
+            for (offset, layerReference) in material.lightmapLayerTextures.enumerated()
+            where boundLightLayerCount < MaterialUniforms.maximumLightLayerCount {
+                if let layerTexture = resourceCache.resolveTexture(layerReference, stats: &stats) {
+                    encoder.setFragmentTexture(layerTexture, index: Self.lightLayerTextureBaseSlot + 1 + offset)
+                    boundLightLayerCount += 1
+                }
+            }
         }
 
         var uniforms = MaterialUniforms.surface(
@@ -241,7 +258,8 @@ final class MetalMaterialBinder: @unchecked Sendable {
             hasOcclusionRoughnessMetallicTexture: occlusionRoughnessMetallicTexture != nil,
             hasDisplacementTexture: displacementTexture != nil,
             hasEmissionTexture: emissionTexture != nil,
-            hasLightmap: lightmapTexture != nil,
+            lightmapLayerCount: boundLightLayerCount,
+            lightLayerWeights: material.lightLayerWeights,
             uvTransform: material.uvTransform,
             textureFactors: material.textureFactors,
             lightingEnabled: material.lightingEnabled,

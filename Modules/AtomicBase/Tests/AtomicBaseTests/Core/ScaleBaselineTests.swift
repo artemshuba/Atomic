@@ -146,9 +146,94 @@ final class ScaleBaselineTests: XCTestCase {
         }
     }
 
+    // MARK: - Movers fixture (incremental SceneRenderIndex)
+
+    /// Drives `grid10kMovers` through the live path while re-positioning the mover subset each frame,
+    /// so the incremental `SceneRenderIndex` update path (not a full rebuild) runs every frame. Asserts
+    /// in both modes that per-frame index work is proportional to the mover count, not the
+    /// total scene size — via `RendererStats.indexEntriesUpdatedCount` / `indexRebuildCount`; under
+    /// `ATOMIC_PERF_REPORT` it also reports CPU frame time for the baselines doc.
+    private func runMoverFixture() throws {
+        let scale: StressSceneFactory.Scale = perfReportEnabled ? .full : .ci
+        let viewSize: CGFloat = perfReportEnabled ? 1440 : 256
+
+        let mover = StressSceneFactory.makeGrid10kMovers(scale: scale)
+        let scene = mover.fixture.scene
+        let info = mover.fixture.info
+        let movers = mover.movers
+
+        let view = try makeHostedView(size: viewSize)
+        let renderer = try MetalRenderer()
+        try renderer.attachTo(view: view)
+        renderer.updateDrawableSize(to: view.drawableSize)
+        renderer.collectsDetailedStats = true
+        if perfReportEnabled { renderer.collectsPassTimings = true }
+        let driver = DrawDriver()
+        view.delegate = driver
+
+        // Jitter every mover by a tiny per-frame offset so each frame is a genuine transform-only delta.
+        var tick = 0
+        func advanceMovers() {
+            tick += 1
+            let dy = sin(Float(tick) * 0.05) * 0.25
+            for node in movers {
+                var p = node.position
+                p.y += dy * 0.01
+                node.position = p
+            }
+        }
+
+        let warmupFrames = perfReportEnabled ? 12 : 4
+        for _ in 0..<warmupFrames {
+            advanceMovers()
+            renderFrame(renderer: renderer, scene: scene, view: view, driver: driver)
+        }
+
+        // Functional + acceptance-1 assertions (both modes). A warm index moving only the mover subset
+        // must update ≈ movers.count entries and never fall back to a full rebuild.
+        advanceMovers()
+        let stats = renderFrame(renderer: renderer, scene: scene, view: view, driver: driver)
+        XCTAssertEqual(stats.frameStatus, .rendered)
+        XCTAssertTrue(stats.didRenderFrame)
+        XCTAssertEqual(stats.indexRebuildCount, 0,
+                       "moving objects must not rebuild the whole index (movers \(movers.count) of \(info.meshInstances))")
+        XCTAssertEqual(stats.indexEntriesUpdatedCount, movers.count,
+                       "per-frame index work must track the mover count, not scene size")
+        XCTAssertLessThan(stats.indexEntriesUpdatedCount, info.meshInstances,
+                          "movers must be a small fraction of the scene (N << M)")
+
+        guard perfReportEnabled else { return }
+
+        // Interleaved same-session A/B:
+        // alternate the incremental update+refit path (A) against forced full-rebuild-per-frame (B, the
+        // pre-optimization behavior) on the same running renderer, so the only difference is the index
+        // update strategy under identical system load.
+        let measuredFrames = 40
+        var incrementalTimes: [Double] = []
+        var rebuildTimes: [Double] = []
+        for i in 0..<measuredFrames {
+            advanceMovers()
+            renderer.incrementalIndexUpdatesEnabled = (i % 2 == 0)
+            let frameStats = renderFrame(renderer: renderer, scene: scene, view: view, driver: driver)
+            if i % 2 == 0 {
+                incrementalTimes.append(frameStats.cpuFrameTimeSeconds)
+            } else {
+                rebuildTimes.append(frameStats.cpuFrameTimeSeconds)
+            }
+        }
+        renderer.incrementalIndexUpdatesEnabled = true
+        func avg(_ v: [Double]) -> Double { v.isEmpty ? 0 : v.reduce(0, +) / Double(v.count) * 1000 }
+        print("PERF fixture grid10kMovers @\(Int(viewSize))x\(Int(viewSize)) "
+            + "[instances \(info.meshInstances), movers \(movers.count), triangles \(info.triangles)]: "
+            + "A/B interleaved CPU frame time — incremental \(String(format: "%.3f", avg(incrementalTimes))) ms "
+            + "vs full-rebuild \(String(format: "%.3f", avg(rebuildTimes))) ms "
+            + "(incremental index: updated \(stats.indexEntriesUpdatedCount)/frame, rebuilds \(stats.indexRebuildCount))")
+    }
+
     // MARK: - Fixtures (T1, T2, T3, T4, T6)
 
     func testGrid10k() throws { try runFixture(.grid10k) }
+    func testGrid10kMovers() throws { try runMoverFixture() }
     func testTris5m() throws { try runFixture(.tris5m) }
     func testLights512() throws { try runFixture(.lights512) }
     func testFarfield10km() throws { try runFixture(.farfield10km) }

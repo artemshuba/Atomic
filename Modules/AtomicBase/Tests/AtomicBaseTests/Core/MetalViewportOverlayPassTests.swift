@@ -93,4 +93,24 @@ final class MetalViewportOverlayPassTests: XCTestCase {
         XCTAssertTrue(source.contains("instanceCount: batch.instances.count"))
         XCTAssertFalse(source.contains("settings.billboardBatches.flatMap"))
     }
+
+    /// The light gizmo draws a filled body (bulb + base) for viewport legibility (editor QA Batch B / B4).
+    /// Both the instanced-template path and the CPU fallback must emit the filled fans so the two renderers
+    /// stay in sync.
+    func testLightGizmoIconFillsBulbBodyOnBothPaths() throws {
+        let sourceURL = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent("Sources/Metal/MetalViewportOverlayPass.swift")
+        let source = try String(contentsOf: sourceURL, encoding: .utf8)
+
+        // Instanced-template path (authoritative fast path).
+        XCTAssertTrue(source.contains("appendTemplateFilledCircle(center: bulbCenter"))
+        XCTAssertTrue(source.contains("appendTemplateFilledPolygon(base"))
+        // CPU fallback path stays in sync.
+        XCTAssertTrue(source.contains("appendFilledCircle(center: bulbCenter"))
+        XCTAssertTrue(source.contains("appendFilledPolygon(base"))
+    }
 }

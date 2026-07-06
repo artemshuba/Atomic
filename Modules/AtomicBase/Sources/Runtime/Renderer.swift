@@ -781,6 +781,35 @@ public enum RendererLightSampling: String, Codable, CaseIterable, Sendable, Equa
     case bsdfOnly
 }
 
+/// Multiple-importance-sampling weighting for the path tracer's single-sample next-event estimation and
+/// its BSDF-sampling partner (a diffuse continuation that hits an emitter). Applies only to
+/// ``RendererLightSampling/nee``; ReSTIR keeps the binary lobe-split its reservoir derivation assumes.
+public enum RendererMISMode: String, Codable, CaseIterable, Sendable, Equatable {
+    /// Binary lobe-split: NEE takes the whole diffuse direct-emissive term and the BSDF-sampled emissive
+    /// hit is fully suppressed. Provably unbiased, but higher variance on glossy/emissive interplay.
+    case binaryLobeSplit
+    /// Balance heuristic: NEE and the BSDF-sampled emissive hit are combined with weights
+    /// `p_i / (p_nee + p_bsdf)` in the solid-angle measure. Lower glossy-emissive variance. The default.
+    case balance
+}
+
+/// Denoiser applied to the path-tracer preview color before presentation (Axis B, B2). This is the
+/// *fallback* selector for when the MetalFX temporal upscaler/denoiser is off or unavailable (e.g. the
+/// macOS-27-beta neural-scaler crash) — under `upscalerMode == .temporal` MetalFX carries reconstruction
+/// and this stage is skipped regardless of the value.
+public enum RendererPathTracerDenoiser: String, Codable, CaseIterable, Sendable, Equatable {
+    /// The historical normal/depth-aware resolve filter only (a single-pass still-preview spatial blur,
+    /// blended by ``RendererPathTracerSettings/denoiseStrength``). Default — stills converge and do not need
+    /// spatiotemporal filtering, so the `pt_*` goldens stay byte-identical.
+    case resolveFilter
+    /// SVGF-class edge-aware spatiotemporal fallback: temporal accumulation with per-object-motion
+    /// reprojection + history clamping (anti-ghosting), then variance-guided à-trous wavelet spatial passes
+    /// guided by the albedo/normal/depth AOVs. For the real-time preview when MetalFX is unavailable; keeps
+    /// a moving 1-spp image usable instead of resetting to visible noise. Not the full SVGF variance
+    /// estimator.
+    case svgfFallback
+}
+
 /// Quality knobs for the path-tracer preview path. Values are clamped on init.
 public struct RendererPathTracerSettings: Equatable, Sendable {
     /// Maximum number of material texture bindings accepted by the preview atlas.
@@ -791,8 +820,15 @@ public struct RendererPathTracerSettings: Equatable, Sendable {
     /// Maximum number of path vertices traced per sample (primary hit plus bounces). Higher values
     /// capture more indirect light at higher cost. Clamped to `1...maximumBounces`.
     public var maxBounces: Int
-    /// Blend amount for the normal/depth-aware resolve filter. `0` disables it, `1` keeps full filtering.
+    /// Blend amount for the denoise stage. `0` disables it, `1` keeps full filtering. For the historical
+    /// `.resolveFilter` denoiser this blends the resolve spatial filter; for the `.svgfFallback` denoiser it
+    /// blends the SVGF-class temporal-accumulated + à-trous-filtered result over the raw color (so the same
+    /// knob keeps meaning "how much denoising"). See ``denoiser``.
     public var denoiseStrength: Float
+    /// Denoiser applied to the preview color when the MetalFX temporal upscaler is off/unavailable (see
+    /// ``RendererPathTracerDenoiser``). Default `.resolveFilter` (unchanged behavior; stills stay
+    /// byte-identical). Set `.svgfFallback` for the spatiotemporal fallback on the moving real-time preview.
+    public var denoiser: RendererPathTracerDenoiser
     /// Upper bound for material textures packed into the path-tracer atlas.
     public var materialTextureBindingLimit: Int
     /// Presentation upscaler for the path-tracer result.
@@ -822,6 +858,29 @@ public struct RendererPathTracerSettings: Equatable, Sendable {
     /// unbiased (validated NEE ≡ RIS ≡ RIS+temporal on the energy guard). Ignored for `.nee`. Turn off to
     /// isolate the per-frame RIS.
     public var restirTemporalReuse: Bool
+    /// When `lightSampling == .restir`, merge a small deterministic set of neighbouring pixels' reservoirs
+    /// into this pixel's — ReSTIR's *spatial* reuse (Increment 3). Neighbours are taken from the previous
+    /// frame's reservoir buffer (fully written, no in-kernel race) at deterministic per-seed offsets within
+    /// a small radius, gated by a depth/normal validity check so samples are not combined across geometry
+    /// edges. Uses the biased-but-clamped combination (M-normalised, no per-sample MIS `Z`) — see the GI
+    /// design doc's Increment-3 note for the variant choice and its residual-bias tradeoff. Default `true`
+    /// (the numbers justify it — it lowers many-emitter direct-lighting MSE materially at a small cost).
+    /// Ignored for `.nee`; deterministic under a fixed seed. Turn off to isolate temporal-only reuse.
+    public var restirSpatialReuse: Bool
+    /// MIS weighting for the single-sample NEE / BSDF-hit emitter pair (see ``RendererMISMode``). Default
+    /// `.balance` — lower glossy-emissive variance. Only affects `lightSampling == .nee`.
+    public var misMode: RendererMISMode
+    /// Explicitly next-event-sample the environment (background) for diffuse surfaces, MIS-combined with the
+    /// background-miss BSDF partner — converges diffuse-under-sky lighting faster than relying on
+    /// continuation rays to randomly hit the background. The environment is the analytic zenith/horizon/
+    /// ground gradient (the PT has no HDR environment texture bound), which cosine sampling importance-
+    /// samples well; a luminance alias table over an HDR environment map is a follow-up once such a map is
+    /// bound to the path tracer. Default `true`. Unbiased; deterministic under a fixed seed.
+    public var environmentImportanceSampling: Bool
+    /// Diagnostic (not public API surface — no init parameter): force uniform emitter selection instead of
+    /// the power-weighted alias table. Used only by the convergence probe to A/B the importance-sampling
+    /// win against a uniform baseline; leave `false` in production.
+    var debugUniformEmitterSelection: Bool = false
 
     /// Upper bound for `temporalSamplesPerFrame`.
     public static let maximumTemporalSamplesPerFrame = 16
@@ -832,6 +891,7 @@ public struct RendererPathTracerSettings: Equatable, Sendable {
     public init(
         maxBounces: Int = 4,
         denoiseStrength: Float = 1,
+        denoiser: RendererPathTracerDenoiser = .resolveFilter,
         materialTextureBindingLimit: Int = RendererPathTracerSettings.maximumMaterialTextureBindings,
         upscalerMode: RendererUpscalerMode = .native,
         samplingBudget: RendererSamplingBudget = .convergeTo(samples: 256),
@@ -839,10 +899,14 @@ public struct RendererPathTracerSettings: Equatable, Sendable {
         temporalSamplesPerFrame: Int = 1,
         lightSampling: RendererLightSampling = .nee,
         restirCandidateCount: Int = 8,
-        restirTemporalReuse: Bool = true
+        restirTemporalReuse: Bool = true,
+        restirSpatialReuse: Bool = true,
+        misMode: RendererMISMode = .balance,
+        environmentImportanceSampling: Bool = true
     ) {
         self.maxBounces = min(max(maxBounces, 1), RendererPathTracerSettings.maximumBounces)
         self.denoiseStrength = min(max(denoiseStrength, 0), 1)
+        self.denoiser = denoiser
         self.materialTextureBindingLimit = min(
             max(materialTextureBindingLimit, 1),
             RendererPathTracerSettings.maximumMaterialTextureBindings
@@ -860,13 +924,17 @@ public struct RendererPathTracerSettings: Equatable, Sendable {
             RendererPathTracerSettings.maximumRestirCandidateCount
         )
         self.restirTemporalReuse = restirTemporalReuse
+        self.restirSpatialReuse = restirSpatialReuse
+        self.misMode = misMode
+        self.environmentImportanceSampling = environmentImportanceSampling
     }
 
     /// Returns a sanitized copy of these settings.
     public func sanitized() -> RendererPathTracerSettings {
-        RendererPathTracerSettings(
+        var sanitizedCopy = RendererPathTracerSettings(
             maxBounces: maxBounces,
             denoiseStrength: denoiseStrength,
+            denoiser: denoiser,
             materialTextureBindingLimit: materialTextureBindingLimit,
             upscalerMode: upscalerMode,
             samplingBudget: samplingBudget,
@@ -874,8 +942,13 @@ public struct RendererPathTracerSettings: Equatable, Sendable {
             temporalSamplesPerFrame: temporalSamplesPerFrame,
             lightSampling: lightSampling,
             restirCandidateCount: restirCandidateCount,
-            restirTemporalReuse: restirTemporalReuse
+            restirTemporalReuse: restirTemporalReuse,
+            restirSpatialReuse: restirSpatialReuse,
+            misMode: misMode,
+            environmentImportanceSampling: environmentImportanceSampling
         )
+        sanitizedCopy.debugUniformEmitterSelection = debugUniformEmitterSelection
+        return sanitizedCopy
     }
 
     // MARK: - Presets
@@ -1058,8 +1131,29 @@ public struct RendererShadowSettings: Equatable, Sendable {
     /// ``maxPointShadowLights-swift.property``.
     public var maxSpotShadowLights: Int
 
+    /// Renderer/device master enable for ray-traced shadows. When `true`
+    /// and the device supports hardware ray tracing, a light opted into ``LightComponent/shadowTechnique``
+    /// `.rayTraced` traces its shadow through the shared acceleration structure instead of a shadow map.
+    /// When `false`, the device lacks ray tracing, or no `.rayTraced` light is present, every light falls
+    /// back to its shadow map (silent, documented fallback) and no acceleration structure is built.
+    /// Default `true`; the per-light flag is the actual switch, so this default changes no existing scene.
+    public var allowsRayTracedShadows: Bool
+    /// Occlusion rays traced per pixel per ray-traced light (`1...8`, default 2). Soft-shadow penumbra
+    /// width comes from the light's angular radius / source radius; more samples reduce penumbra noise at
+    /// linear cost. Denoised by ``rayTracedShadowDenoise`` when enabled.
+    public var rayTracedShadowSamplesPerLight: Int
+    /// Whether the ray-traced shadow mask is spatially denoised (a cheap edge-aware blur) before forward
+    /// shading samples it. Default `true`. Temporal accumulation is the documented upgrade path once a
+    /// history/TAA path exists; this slice is spatial-only.
+    public var rayTracedShadowDenoise: Bool
+
     /// Hard cap on cascades — must match the array size in the shader's `FrameUniforms`.
     public static let maxCascades = 4
+
+    /// Maximum number of local (point/spot) lights that can own a ray-traced shadow-mask layer in a
+    /// single frame. With the directional light this bounds the mask texture-array depth at
+    /// `maxRayTracedShadowLights + 1`. Local RT lights beyond the budget fall back to their shadow map.
+    public static let maxRayTracedShadowLights = 4
 
     /// Default budget of simultaneous shadow-casting point lights — the value the per-instance
     /// ``maxPointShadowLights-swift.property`` takes when not configured. Each granted caster owns
@@ -1093,7 +1187,10 @@ public struct RendererShadowSettings: Equatable, Sendable {
         normalBias: Float = 2.0,
         spotShadowMapSize: Int = 1024,
         maxPointShadowLights: Int = RendererShadowSettings.maxPointShadowLights,
-        maxSpotShadowLights: Int = RendererShadowSettings.maxSpotShadowLights
+        maxSpotShadowLights: Int = RendererShadowSettings.maxSpotShadowLights,
+        allowsRayTracedShadows: Bool = true,
+        rayTracedShadowSamplesPerLight: Int = 2,
+        rayTracedShadowDenoise: Bool = true
     ) {
         self.isEnabled = isEnabled
         self.mapSize = Self.clampedMapSize(mapSize)
@@ -1106,6 +1203,9 @@ public struct RendererShadowSettings: Equatable, Sendable {
         self.spotShadowMapSize = Self.clampedSpotMapSize(spotShadowMapSize)
         self.maxPointShadowLights = max(1, min(16, maxPointShadowLights))
         self.maxSpotShadowLights = max(1, min(Self.maxSpotShadowLights, maxSpotShadowLights))
+        self.allowsRayTracedShadows = allowsRayTracedShadows
+        self.rayTracedShadowSamplesPerLight = max(1, min(8, rayTracedShadowSamplesPerLight))
+        self.rayTracedShadowDenoise = rayTracedShadowDenoise
     }
 
     /// Returns a sanitized copy of these settings.
@@ -1121,7 +1221,10 @@ public struct RendererShadowSettings: Equatable, Sendable {
             normalBias: normalBias,
             spotShadowMapSize: spotShadowMapSize,
             maxPointShadowLights: maxPointShadowLights,
-            maxSpotShadowLights: maxSpotShadowLights
+            maxSpotShadowLights: maxSpotShadowLights,
+            allowsRayTracedShadows: allowsRayTracedShadows,
+            rayTracedShadowSamplesPerLight: rayTracedShadowSamplesPerLight,
+            rayTracedShadowDenoise: rayTracedShadowDenoise
         )
     }
 
@@ -1615,7 +1718,14 @@ public struct RendererStats: Equatable, Sendable {
     public var cpuMinimumFrameTimeSeconds: Double
     /// Rolling maximum CPU frame time.
     public var cpuMaximumFrameTimeSeconds: Double
-    /// CPU time spent waiting for the drawable and command-buffer setup in the current frame.
+    /// **Main-thread** time spent acquiring the drawable in the current frame.
+    ///
+    /// Measures only the drawable acquisition that happens on the main actor: eager acquisition (up
+    /// front) or late-main acquisition (just before submission). With worker-side drawable acquisition
+    /// (the default async path, `MetalRenderer.usesWorkerDrawableAcquisition`), the `CAMetalLayer`
+    /// `nextDrawable()` wait happens on the render worker instead, so this is `0` for those frames — the
+    /// main thread no longer blocks on the drawable pool, which is the point of moving acquisition
+    /// off-main. It stays an honest measure of *main-thread* drawable stall in every mode.
     public var cpuDrawableWaitTimeSeconds: Double
     /// CPU time spent waiting for the renderer frame-in-flight semaphore in the current frame.
     public var cpuFrameThrottleTimeSeconds: Double
@@ -1752,6 +1862,38 @@ public struct RendererStats: Equatable, Sendable {
     /// counter surfaces that cost rather than hiding it. Kept as a real counter so a future spot
     /// static-shadow cache is validated the same counter-based way as the point pass.
     public var spotShadowRerenderCount: Int = 0
+    /// Path-tracer bottom-level acceleration structures (BLAS) built this frame on the hardware
+    /// (Metal RT) backend — new meshes or meshes whose vertex content changed (deformed/animated). A
+    /// static world with only a moving camera or rigidly moving objects stays at `0` after warm-up:
+    /// moving an object is a top-level instance-transform update, not a BLAS rebuild. A non-zero value
+    /// on a scene with no geometry edits means a mesh's `contentVersion` is churning and its (possibly
+    /// large) BLAS re-encodes every frame. Always `0` on the compute backend, which builds a single
+    /// flat world-space BVH per changed frame and has no bottom-level partition (see the
+    /// ENGINE_CONTRACTS "Path Tracer Static/Dynamic Geometry Partitioning" entry).
+    public var pathTracerBottomLevelBuildCount: Int = 0
+    /// Path-tracer bottom-level structures reused from cache this frame on the hardware backend
+    /// (unchanged geometry, whether or not the object moved). With `built` this proves the partition:
+    /// per-frame BLAS cost is proportional to the deformed set, and rigid movers add only a top-level
+    /// rebuild. `0` on the compute backend.
+    public var pathTracerBottomLevelReuseCount: Int = 0
+    /// True when the hardware-backend path tracer rebuilt only its top level this frame while reusing
+    /// every bottom-level structure — the "something moved rigidly, nothing deformed" fast path
+    /// (`bottomLevelBuildCount == 0` and the frame was not fully reused). Diagnostics only.
+    public var pathTracerTopLevelOnlyRebuild: Bool = false
+    /// Spatial-index (``SceneRenderIndex``) entries re-snapshotted this frame because their transform
+    /// advanced (a moved renderable). A scene with N movers in an M-entry world drives this to ≈N, not
+    /// M — the whole point of the incremental index: a static/camera-only frame stays at `0`. Only the
+    /// spatial-index collect path populates it. See host engine request `005-*`.
+    public var indexEntriesUpdatedCount: Int = 0
+    /// Full ``SceneRenderIndex`` rebuilds this frame (`0` or `1`). A warm index rebuilds only on a
+    /// *content* change (add/remove/visibility/component) or a rare refit-quality fallback; a
+    /// transform-only or static frame stays at `0`. A non-zero value while only objects *move* means
+    /// the incremental update path regressed to full rebuilds.
+    public var indexRebuildCount: Int = 0
+    /// Incremental BVH refits this frame (`0` or `1`): a transform-only delta updated the broad-phase
+    /// bounds in place instead of rebuilding the tree. Mutually exclusive with a same-frame rebuild
+    /// unless a refit tripped the quality fallback.
+    public var indexRefitCount: Int = 0
 
     // MARK: Per-pass GPU timing (realtime raster)
 
@@ -2130,16 +2272,18 @@ public protocol Renderer: AnyObject {
     /// chrome (grid/overlays/selection). Returns `nil` if the backend cannot
     /// produce the image. Does not require an attached view.
     ///
-    /// - Performance: This is a synchronous, supersampled still render — potentially expensive for
-    ///   large sizes or factors. Call it off the live render path (e.g. for export/thumbnails), not
-    ///   every frame.
-    func renderImage(scene: Scene, camera: Node, size: CGSize, supersampleFactor: Int) -> RenderedImage?
+    /// - Performance: A supersampled still render — potentially expensive for large sizes or factors.
+    ///   Call it off the live render path (e.g. for export/thumbnails), not every frame.
+    /// - Note: `async` since the render-actor migration — the path-tracer still runs off the main
+    ///   thread. Raster stills complete in one hop. Migration: add `await` at the call site.
+    func renderImage(scene: Scene, camera: Node, size: CGSize, supersampleFactor: Int) async -> RenderedImage?
     /// Renders `scene` from `camera` to an offscreen RGBA8 image with explicit still-render options.
     ///
     /// `RenderImageOptions.includesPostProcessing` opts into the live raster post stack for visual
-    /// QA parity. The legacy `supersampleFactor` overload remains source-compatible and keeps the
-    /// historical no-post output by default.
-    func renderImage(scene: Scene, camera: Node, size: CGSize, options: RenderImageOptions) -> RenderedImage?
+    /// QA parity. The legacy `supersampleFactor` overload keeps the historical no-post output by default.
+    ///
+    /// - Note: `async` since the render-actor migration; migration: add `await` at the call site.
+    func renderImage(scene: Scene, camera: Node, size: CGSize, options: RenderImageOptions) async -> RenderedImage?
 
     /// Renders a **progressive** path-traced still from `camera`, accumulating to the sampling budget
     /// one sample per GPU command buffer and reporting progress between samples so a host can show a
@@ -2163,18 +2307,19 @@ public protocol Renderer: AnyObject {
     /// - Returns: the accumulated image, or `nil` if the backend cannot produce one. For a non-path-
     ///   tracer ``Renderer/renderMode`` this falls back to ``renderImage(scene:camera:size:options:)``
     ///   and never invokes `onSampleProgress` (raster stills are a single submission).
-    /// - Performance: synchronous and potentially expensive (it blocks the caller for the whole
-    ///   render). UI hosts should prefer ``beginPathTracerStillRender(scene:camera:size:options:)``
-    ///   and drive the loop themselves with a real suspension point between samples — do **not** pump
-    ///   the run loop from inside `onSampleProgress` (nested pumping re-enters application lifecycle
-    ///   event handling).
+    /// - Performance: potentially expensive (it runs to the sampling budget). UI hosts should prefer
+    ///   ``beginPathTracerStillRender(scene:camera:size:options:)`` and drive the loop themselves with a
+    ///   real suspension point between samples — do **not** pump the run loop from inside
+    ///   `onSampleProgress` (nested pumping re-enters application lifecycle event handling).
+    /// - Note: `async` since the render-actor migration (the still runs off the main thread);
+    ///   `onSampleProgress` is invoked on the main actor between samples. Migration: add `await`.
     func renderPathTracerImage(
         scene: Scene,
         camera: Node,
         size: CGSize,
         options: RenderImageOptions,
         onSampleProgress: (@MainActor (PathTracerStillProgress) -> Bool)?
-    ) -> RenderedImage?
+    ) async -> RenderedImage?
 
     /// Begins a **caller-driven** progressive path-tracer still and returns its handle, or `nil` when
     /// the renderer/backend cannot path-trace (or ``renderMode`` is not ``RendererMode/pathTracer``).
@@ -2188,31 +2333,36 @@ public protocol Renderer: AnyObject {
     /// The scene/camera state is snapshotted at `begin`; each ``PathTracerStillRender/accumulateSample()``
     /// submits one sample (one command buffer, one GPU wait) with semantics identical to the one-shot
     /// still (seeds, order, convergence clock, hardware→compute fallback, safety cap).
+    /// - Note: `async` since the render-actor migration — the returned handle's accessors hop to the
+    ///   engine's render actor. Migration: add `await`.
     func beginPathTracerStillRender(
         scene: Scene,
         camera: Node,
         size: CGSize,
         options: RenderImageOptions
-    ) -> PathTracerStillRender?
+    ) async -> PathTracerStillRender?
 }
 
 /// A progressive path-tracer still render in flight (see
 /// ``Renderer/beginPathTracerStillRender(scene:camera:size:options:)``): the caller drives one GPU
 /// sample per ``accumulateSample()`` and may read a valid (partial) image at any point — enabling
 /// determinate progress, mid-render cancellation, and real `await` suspension points between samples.
-@MainActor
-public final class PathTracerStillRender {
-    private let wantsMore: () -> Bool
-    private let progressProvider: () -> PathTracerStillProgress
-    private let accumulate: () -> Bool
-    private let imageMaker: () -> RenderedImage?
+/// - Note: The accessors are `async` because the backend path-tracer session is isolated to the
+///   engine's render actor (off the main thread). Callers `await` each one; a natural suspension point
+///   between samples (e.g. `await Task.yield()`) keeps the UI responsive during a long still. This is
+///   the counterpart to `renderImage` becoming `async` in the render-actor migration.
+public final class PathTracerStillRender: Sendable {
+    private let wantsMore: @Sendable () async -> Bool
+    private let progressProvider: @Sendable () async -> PathTracerStillProgress
+    private let accumulate: @Sendable () async -> Bool
+    private let imageMaker: @Sendable () async -> RenderedImage?
 
-    /// Creates a handle from backend closures (called only on the main actor).
+    /// Creates a handle from backend closures that hop to the render actor.
     public init(
-        wantsMoreSamples: @escaping () -> Bool,
-        progress: @escaping () -> PathTracerStillProgress,
-        accumulateSample: @escaping () -> Bool,
-        makeImage: @escaping () -> RenderedImage?
+        wantsMoreSamples: @escaping @Sendable () async -> Bool,
+        progress: @escaping @Sendable () async -> PathTracerStillProgress,
+        accumulateSample: @escaping @Sendable () async -> Bool,
+        makeImage: @escaping @Sendable () async -> RenderedImage?
     ) {
         self.wantsMore = wantsMoreSamples
         self.progressProvider = progress
@@ -2221,15 +2371,15 @@ public final class PathTracerStillRender {
     }
 
     /// Whether the sampling budget wants another sample (safety-capped).
-    public var wantsMoreSamples: Bool { wantsMore() }
+    public var wantsMoreSamples: Bool { get async { await wantsMore() } }
     /// Progress after the most recent sample (`fraction` is `nil` for `.timeBudget` budgets).
-    public var progress: PathTracerStillProgress { progressProvider() }
+    public var progress: PathTracerStillProgress { get async { await progressProvider() } }
     /// Accumulates one sample. Returns `false` when the GPU submission failed — the render cannot
     /// continue (``makeImage()`` may still return the accumulation up to the failure).
-    public func accumulateSample() -> Bool { accumulate() }
+    public func accumulateSample() async -> Bool { await accumulate() }
     /// Reads back the current accumulation: a valid partial before the budget completes, the final
     /// image after; `nil` before the first sample or on readback failure.
-    public func makeImage() -> RenderedImage? { imageMaker() }
+    public func makeImage() async -> RenderedImage? { await imageMaker() }
 }
 
 public extension Renderer {
@@ -2240,8 +2390,8 @@ public extension Renderer {
     }
 
     /// Default offscreen image rendering is unsupported.
-    func renderImage(scene: Scene, camera: Node, size: CGSize, supersampleFactor: Int) -> RenderedImage? {
-        renderImage(
+    func renderImage(scene: Scene, camera: Node, size: CGSize, supersampleFactor: Int) async -> RenderedImage? {
+        await renderImage(
             scene: scene,
             camera: camera,
             size: size,
@@ -2250,7 +2400,7 @@ public extension Renderer {
     }
 
     /// Default offscreen image rendering is unsupported.
-    func renderImage(scene: Scene, camera: Node, size: CGSize, options: RenderImageOptions) -> RenderedImage? {
+    func renderImage(scene: Scene, camera: Node, size: CGSize, options: RenderImageOptions) async -> RenderedImage? {
         nil
     }
 
@@ -2263,8 +2413,8 @@ public extension Renderer {
         size: CGSize,
         options: RenderImageOptions,
         onSampleProgress: (@MainActor (PathTracerStillProgress) -> Bool)?
-    ) -> RenderedImage? {
-        renderImage(scene: scene, camera: camera, size: size, options: options)
+    ) async -> RenderedImage? {
+        await renderImage(scene: scene, camera: camera, size: size, options: options)
     }
 
     /// Default: no progressive path-tracer still — backends without one return `nil` and callers fall
@@ -2274,7 +2424,7 @@ public extension Renderer {
         camera: Node,
         size: CGSize,
         options: RenderImageOptions
-    ) -> PathTracerStillRender? {
+    ) async -> PathTracerStillRender? {
         nil
     }
 

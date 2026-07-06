@@ -64,6 +64,10 @@ struct GPUFrameUniforms {
     /// Section-cut cap fill: rgb = linear cap color, w = cut enabled (1 when ``clipPlane`` is active,
     /// 0 otherwise). Used by the cap draw to shade flattened back-faces. Appended slot.
     var clipCapColorAndEnabled: SIMD4<Float> = .zero
+    /// Ray-traced shadows: x = RT shadow mask active (0/1), y = mask layer
+    /// count, zw = reserved. When x == 0 the forward path samples no RT mask and is byte-identical to
+    /// the shadow-map-only build. Appended slot — never reorder (shared GPU-layout rule).
+    var rtShadowOptions: SIMD4<Float> = .zero
 }
 
 /// Uniforms for the raster post pass (`f_raster_bloom_composite`). Carries the color-grade controls
@@ -327,6 +331,14 @@ struct GPUPathTracerTriangle {
     var attenuationAndSubsurface: SIMD4<Float>
     /// rgb = linear subsurface color, w = subsurface radius.
     var subsurfaceColorAndRadius: SIMD4<Float>
+    /// Per-object motion delta `prevWorld * inverse(curWorld)` — the affine transform mapping this frame's
+    /// world-space hit point to that surface point's world position LAST frame (per-object motion
+    /// vectors). Stored as three rows of a 4x4; the affine bottom row is implicit `[0,0,0,1]`. Identity for
+    /// a static object and for deformers (camera-only fallback), so the motion AOV stays bit-identical to
+    /// the camera-only path on static scenes. Appended — GPU-struct layout is append-only.
+    var motionRow0: SIMD4<Float>
+    var motionRow1: SIMD4<Float>
+    var motionRow2: SIMD4<Float>
 }
 
 struct GPUPathTracerBVHNode {
@@ -378,6 +390,16 @@ struct GPUPathTracerUniforms {
     /// Previous frame's view-projection matrix, used to reproject hits into the prior frame for the
     /// screen-space motion-vector AOV (temporal reprojection / MetalFX temporal denoised upscaler).
     var previousViewProjection: simd_float4x4
+    /// Sampling-quality knobs (appended — GPU-struct append-only). x = MIS mode for the single-sample-NEE
+    /// vs BSDF-hit emitter pair (0 = binary lobe-split, 1 = balance heuristic). y = total emissive power
+    /// (sum of `luminance(radiance) * area` over all emitters), so a BSDF continuation that hits an emitter
+    /// can reconstruct that emitter's NEE selection pdf without the emitter-buffer index. z = environment
+    /// importance sampling (0/1). w = diagnostic force-uniform emitter selection (0/1).
+    var samplingParams: SIMD4<Float>
+    /// ReSTIR reuse knobs (appended — GPU-struct append-only). x = spatial reuse enabled (0/1); the kernel
+    /// merges neighbouring pixels' previous-frame reservoirs when this and the temporal reservoir state are
+    /// both active. y = spatial tap count, z = spatial radius in pixels, w = reserved.
+    var restirReuse: SIMD4<Float>
 }
 
 struct GPUSelectionWireVertex {
@@ -395,10 +417,33 @@ struct GPUPathTracerEmissiveLight {
     var v2: SIMD4<Float>
     /// rgb = emitted radiance (emission colour * strength), w = triangle area.
     var emissionAndArea: SIMD4<Float>
+    /// Walker alias table for O(1) power-proportional emitter selection on many-emitter scenes (appended,
+    /// GPU-struct append-only). x = alias emitter index (as float), y = accept threshold q in [0,1]:
+    /// draw a bucket `i = floor(u * n)` and a second uniform `v`; keep emitter `i` if `v < q_i`, else its
+    /// alias `x`. The per-emitter selection pdf stays `v1.w` (used for the NEE / MIS pdf math). zw reserved.
+    /// A one-element identity table is written when the alias build is skipped (empty / zero-power lists),
+    /// so the GPU can always take the alias path. The CDF in `v0.w` is retained as a documented fallback.
+    var aliasData: SIMD4<Float>
+
+    init(
+        v0: SIMD4<Float>,
+        v1: SIMD4<Float>,
+        v2: SIMD4<Float>,
+        emissionAndArea: SIMD4<Float>,
+        aliasData: SIMD4<Float> = .zero
+    ) {
+        self.v0 = v0
+        self.v1 = v1
+        self.v2 = v2
+        self.emissionAndArea = emissionAndArea
+        self.aliasData = aliasData
+    }
 }
 
-/// Per-pixel ReSTIR DI reservoir (temporal reuse). Stores the *selected light sample* (so its target pdf
-/// can be re-evaluated at the reusing pixel), not shaded colour. 32 bytes, 16-byte aligned.
+/// Per-pixel ReSTIR DI reservoir (temporal + spatial reuse). Stores the *selected light sample* (so its
+/// target pdf can be re-evaluated at the reusing pixel), not shaded colour, plus the store-time surface
+/// geometry so a spatial-reuse neighbour can be rejected across depth/normal discontinuities. 48 bytes,
+/// 16-byte aligned.
 struct GPUReservoir {
     /// x = selected emitter index (as float; emitter counts are small so exactly representable),
     /// y/z = barycentric (u, v) of the sample point on that emitter, w = M (effective sample count).
@@ -406,10 +451,16 @@ struct GPUReservoir {
     /// x = W (unbiased contribution weight), y = target pdf of the selected sample at store time,
     /// z = valid (0/1), w = reserved.
     var weight: SIMD4<Float>
+    /// Store-time surface geometry, for the spatial-reuse validity guard (appended —
+    /// GPU-struct append-only). xyz = world-space shading normal at the storing pixel's primary hit,
+    /// w = primary-hit distance (view depth proxy). Spatial reuse compares a neighbour's geometry against
+    /// the current pixel's and rejects the tap on a normal or depth discontinuity (avoids bias across edges).
+    var geometry: SIMD4<Float>
 
     init() {
         self.sample = .zero
         self.weight = .zero
+        self.geometry = .zero
     }
 }
 
@@ -424,6 +475,10 @@ struct GPULight {
     var shadowData: SIMD4<Float>
     /// x = participates in renderer volumetrics (0/1), yzw = reserved.
     var volumetricData: SIMD4<Float>
+    /// Ray-traced shadows: x = RT shadow-mask layer index (-1 = this light has no RT mask; it uses its
+    /// shadow map, unchanged), yzw = reserved. Appended field, default -1 so a non-RT light is
+    /// byte-identical. Never reorder (append-only GPU-layout rule).
+    var rtShadowData: SIMD4<Float> = SIMD4<Float>(-1, 0, 0, 0)
 
     static let empty = GPULight(
         positionAndType: SIMD4<Float>(0, 0, 0, 0),
@@ -432,6 +487,26 @@ struct GPULight {
         shadowData: SIMD4<Float>(-1, -1, 1, 1),
         volumetricData: .zero
     )
+}
+
+/// One ray-traced light entry for ``MetalRTShadowPass`` — mirrors the MSL `RTShadowLight`.
+struct GPURTShadowLight {
+    /// xyz = world position (point/spot) or unit direction toward the light (directional),
+    /// w = type (0 point / 1 directional / 2 spot).
+    var positionOrDirectionAndType: SIMD4<Float>
+    /// x = source radius (point/spot) or angular radius in radians (directional), y = range,
+    /// z = mask layer index, w = reserved.
+    var params: SIMD4<Float>
+}
+
+/// Uniforms for the ray-traced shadow trace/denoise kernels — mirrors the MSL `RTShadowUniforms`.
+struct GPURTShadowUniforms {
+    /// Clip → world, to reconstruct each pixel's world position from device depth.
+    var invViewProj: simd_float4x4
+    /// xyz = camera world position, w = ray-traced light count.
+    var cameraAndCounts: SIMD4<Float>
+    /// x = samples per light, y = mask width, z = mask height, w = frame seed.
+    var traceOptions: SIMD4<Float>
 }
 
 /// Per-face uniforms for the point-light cube shadow pass (`v_point_shadow` / `f_point_shadow`).

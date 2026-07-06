@@ -27,8 +27,8 @@ final class ShaderAlignmentTests: XCTestCase {
     }
 
     func testMaterialUniformsAlignment() {
-        XCTAssertEqual(MemoryLayout<MaterialUniforms>.size, 432)
-        XCTAssertEqual(MemoryLayout<MaterialUniforms>.stride, 432)
+        XCTAssertEqual(MemoryLayout<MaterialUniforms>.size, 448)
+        XCTAssertEqual(MemoryLayout<MaterialUniforms>.stride, 448)
         XCTAssertEqual(MemoryLayout<MaterialUniforms>.alignment, 16)
 
         XCTAssertEqual(MemoryLayout<MaterialUniforms>.offset(of: \.color), 0)
@@ -58,6 +58,7 @@ final class ShaderAlignmentTests: XCTestCase {
         XCTAssertEqual(MemoryLayout<MaterialUniforms>.offset(of: \.backdropLayer1Transform), 384)
         XCTAssertEqual(MemoryLayout<MaterialUniforms>.offset(of: \.backdropLayer1ScrollOpacity), 400)
         XCTAssertEqual(MemoryLayout<MaterialUniforms>.offset(of: \.emissionTextureOptions), 416)
+        XCTAssertEqual(MemoryLayout<MaterialUniforms>.offset(of: \.lightLayerWeights), 432)
     }
 
     func testShaderMaterialParametersAlignment() {
@@ -475,8 +476,8 @@ final class ShaderAlignmentTests: XCTestCase {
     }
 
     func testRasterFrameUniformsAlignment() {
-        XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.size, 992)
-        XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.stride, 992)
+        XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.size, 1008)
+        XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.stride, 1008)
         XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.alignment, 16)
 
         XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.offset(of: \.viewProj), 0)
@@ -515,6 +516,7 @@ final class ShaderAlignmentTests: XCTestCase {
         // Section-cut appended slots: after volumetricRender, never reordered.
         XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.offset(of: \.clipPlane), 960)
         XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.offset(of: \.clipCapColorAndEnabled), 976)
+        XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.offset(of: \.rtShadowOptions), 992)
 
         // The mirror must stay byte-identical to the real GPU struct for this test to mean anything.
         XCTAssertEqual(MemoryLayout<GPUFrameUniforms>.stride, MemoryLayout<RasterFrameUniformsLayout>.stride)
@@ -664,8 +666,9 @@ final class ShaderAlignmentTests: XCTestCase {
 
 
     func testPathTracerShaderLayouts() {
-        XCTAssertEqual(MemoryLayout<GPUPathTracerTriangle>.size, 304)
-        XCTAssertEqual(MemoryLayout<GPUPathTracerTriangle>.stride, 304)
+        // 19 float4 = 304; +3 float4 motion-delta rows (appended) = 352.
+        XCTAssertEqual(MemoryLayout<GPUPathTracerTriangle>.size, 352)
+        XCTAssertEqual(MemoryLayout<GPUPathTracerTriangle>.stride, 352)
         XCTAssertEqual(MemoryLayout<GPUPathTracerTriangle>.alignment, 16)
         XCTAssertEqual(MemoryLayout<GPUPathTracerTriangle>.offset(of: \.v0), 0)
         XCTAssertEqual(MemoryLayout<GPUPathTracerTriangle>.offset(of: \.v1), 16)
@@ -686,6 +689,10 @@ final class ShaderAlignmentTests: XCTestCase {
         XCTAssertEqual(MemoryLayout<GPUPathTracerTriangle>.offset(of: \.transmission), 256)
         XCTAssertEqual(MemoryLayout<GPUPathTracerTriangle>.offset(of: \.attenuationAndSubsurface), 272)
         XCTAssertEqual(MemoryLayout<GPUPathTracerTriangle>.offset(of: \.subsurfaceColorAndRadius), 288)
+        // Per-object motion delta rows (appended — GPU-struct append-only).
+        XCTAssertEqual(MemoryLayout<GPUPathTracerTriangle>.offset(of: \.motionRow0), 304)
+        XCTAssertEqual(MemoryLayout<GPUPathTracerTriangle>.offset(of: \.motionRow1), 320)
+        XCTAssertEqual(MemoryLayout<GPUPathTracerTriangle>.offset(of: \.motionRow2), 336)
 
         XCTAssertEqual(MemoryLayout<GPUPathTracerBVHNode>.size, 48)
         XCTAssertEqual(MemoryLayout<GPUPathTracerBVHNode>.stride, 48)
@@ -694,10 +701,14 @@ final class ShaderAlignmentTests: XCTestCase {
         XCTAssertEqual(MemoryLayout<GPUPathTracerBVHNode>.offset(of: \.boundsMax), 16)
         XCTAssertEqual(MemoryLayout<GPUPathTracerBVHNode>.offset(of: \.data), 32)
 
-        XCTAssertEqual(MemoryLayout<GPUPathTracerUniforms>.size, 384)
-        XCTAssertEqual(MemoryLayout<GPUPathTracerUniforms>.stride, 384)
+        XCTAssertEqual(MemoryLayout<GPUPathTracerUniforms>.size, 416)
+        XCTAssertEqual(MemoryLayout<GPUPathTracerUniforms>.stride, 416)
         XCTAssertEqual(MemoryLayout<GPUPathTracerUniforms>.alignment, 16)
         XCTAssertEqual(MemoryLayout<GPUPathTracerUniforms>.offset(of: \.previousViewProjection), 320)
+        // Appended (GPU-struct append-only) for the balance-heuristic MIS knob + total emissive power.
+        XCTAssertEqual(MemoryLayout<GPUPathTracerUniforms>.offset(of: \.samplingParams), 384)
+        // Appended (GPU-struct append-only) for the ReSTIR spatial-reuse enable/tap/radius.
+        XCTAssertEqual(MemoryLayout<GPUPathTracerUniforms>.offset(of: \.restirReuse), 400)
         XCTAssertEqual(MemoryLayout<GPUPathTracerUniforms>.offset(of: \.cameraPosition), 0)
         XCTAssertEqual(MemoryLayout<GPUPathTracerUniforms>.offset(of: \.cameraForward), 16)
         XCTAssertEqual(MemoryLayout<GPUPathTracerUniforms>.offset(of: \.cameraRight), 32)
@@ -717,9 +728,21 @@ final class ShaderAlignmentTests: XCTestCase {
         XCTAssertEqual(MemoryLayout<GPUPathTracerUniforms>.offset(of: \.volumetricOptions), 304)
     }
 
+    /// The ReSTIR DI reservoir mirrors `PathTracerReservoir` in `PathTracer.metal`; the ping-pong buffers are
+    /// sized by `MemoryLayout<GPUReservoir>.stride`, so a drift here silently corrupts reuse. 48 bytes since
+    /// the format gained the store-time geometry (`geometry`) for the spatial-reuse validity guard.
+    func testPathTracerReservoirLayout() {
+        XCTAssertEqual(MemoryLayout<GPUReservoir>.size, 48)
+        XCTAssertEqual(MemoryLayout<GPUReservoir>.stride, 48)
+        XCTAssertEqual(MemoryLayout<GPUReservoir>.alignment, 16)
+        XCTAssertEqual(MemoryLayout<GPUReservoir>.offset(of: \.sample), 0)
+        XCTAssertEqual(MemoryLayout<GPUReservoir>.offset(of: \.weight), 16)
+        XCTAssertEqual(MemoryLayout<GPUReservoir>.offset(of: \.geometry), 32)
+    }
+
     func testSceneLightShaderLayout() {
-        XCTAssertEqual(MemoryLayout<SceneLightLayout>.size, 80)
-        XCTAssertEqual(MemoryLayout<SceneLightLayout>.stride, 80)
+        XCTAssertEqual(MemoryLayout<SceneLightLayout>.size, 96)
+        XCTAssertEqual(MemoryLayout<SceneLightLayout>.stride, 96)
         XCTAssertEqual(MemoryLayout<SceneLightLayout>.alignment, 16)
         // The mirror must stay byte-identical to the GPULight the renderer uploads.
         XCTAssertEqual(MemoryLayout<GPULight>.stride, MemoryLayout<SceneLightLayout>.stride)
@@ -762,6 +785,7 @@ private struct RasterFrameUniformsLayout {
     var volumetricRender: SIMD4<Float>
     var clipPlane: SIMD4<Float>
     var clipCapColorAndEnabled: SIMD4<Float>
+    var rtShadowOptions: SIMD4<Float>
 }
 
 /// Mirror of the public `ShaderMaterialFrame` (AtomicShaderMaterial.h). The engine binds the full
@@ -787,6 +811,7 @@ private struct ShaderMaterialFrameLayout {
     var volumetricRender: SIMD4<Float>
     var clipPlane: SIMD4<Float>
     var clipCapColorAndEnabled: SIMD4<Float>
+    var rtShadowOptions: SIMD4<Float>
 }
 
 private struct RasterDrawUniformsLayout {
@@ -801,4 +826,5 @@ private struct SceneLightLayout {
     var colorAndIntensity: SIMD4<Float>
     var shadowData: SIMD4<Float>
     var volumetricData: SIMD4<Float>
+    var rtShadowData: SIMD4<Float>
 }

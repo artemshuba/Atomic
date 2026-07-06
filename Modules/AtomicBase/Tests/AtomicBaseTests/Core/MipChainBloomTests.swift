@@ -20,7 +20,7 @@ final class MipChainBloomTests: XCTestCase {
     }
 
     @MainActor
-    func testMipChainBloomIsWideAndRingFree() throws {
+    func testMipChainBloomIsWideAndRingFree() async throws {
         let renderer = try MetalRenderer()
         renderer.bloom = RendererBloomSettings(
             isEnabled: true, threshold: 0.4, intensity: 4, radius: 4, quality: .mipChain)
@@ -34,11 +34,12 @@ final class MipChainBloomTests: XCTestCase {
             color: Vector3(0, 0, 0), emissionColor: Vector3(1, 1, 1), emissionStrength: 8)
         scene.addMesh(name: "Emitter", mesh: Primitives.cube(size: 0.2), material: emitter)
 
-        let image = try XCTUnwrap(renderer.renderImage(
+        let __pt31 = await renderer.renderImage(
             scene: scene,
             camera: camera,
             size: CGSize(width: dimension, height: dimension),
-            options: RenderImageOptions(supersampleFactor: 1, includesPostProcessing: true)))
+            options: RenderImageOptions(supersampleFactor: 1, includesPostProcessing: true))
+        let image = try XCTUnwrap(__pt31)
 
         func luma(_ x: Int, _ y: Int) -> Int {
             let i = (y * image.width + x) * 4

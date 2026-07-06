@@ -62,6 +62,20 @@ final class MetalPathTracerPass {
     private var pipeline: MTLComputePipelineState?
     private var metalRTPipeline: MTLComputePipelineState?
     private var resolvePipeline: MTLComputePipelineState?
+    /// SVGF-class fallback denoiser: temporal accumulation + à-trous pipelines, and the
+    /// ping-pong HDR + moments history textures. Lazily created on first `.svgfFallback` frame.
+    private var denoiseTemporalPipeline: MTLComputePipelineState?
+    private var denoiseAtrousPipeline: MTLComputePipelineState?
+    /// Denoised-colour history (reprojected each frame) and its luminance-moments history, ping-pong.
+    private var denoiseHistoryColor: [MTLTexture?] = [nil, nil]
+    private var denoiseHistoryMoments: [MTLTexture?] = [nil, nil]
+    /// À-trous ping-pong scratch (HDR).
+    private var denoiseAtrousScratch: [MTLTexture?] = [nil, nil]
+    private var denoiseWriteIndex = 0
+    private var denoiseAllocatedSize = (width: 0, height: 0)
+    private var denoiseHistoryValid = false
+    /// Number of edge-aware à-trous iterations (3 is enough for an SVGF-class filter). Step sizes 1/2/4.
+    static let denoiseAtrousIterations = 3
     private var outputTextures: [MTLTexture?]
     private var attributeTexture: MTLTexture?
     private var motionTexture: MTLTexture?
@@ -82,6 +96,13 @@ final class MetalPathTracerPass {
     /// History persists across camera motion (reprojected via the motion AOV in the kernel); it is reset
     /// only on resize / first frame / `reset()`. A 1-element dummy is bound when `.restir` is inactive.
     private var reservoirBuffers: [MTLBuffer?] = [nil, nil]
+    /// ReSTIR spatial-reuse tap count: neighbouring pixels whose previous-frame reservoirs are merged into a
+    /// pixel's own before shading (Increment 3). 5 taps balance the variance win against the cost + residual
+    /// bias of the M-normalised (biased-but-clamped) combination; see the GI doc's Increment-3 note.
+    static let restirSpatialTapCount = 5
+    /// ReSTIR spatial-reuse sampling radius in pixels. Neighbour offsets are drawn deterministically inside a
+    /// disk of this radius from the deterministic per-pixel RNG stream (fixed seed → identical image).
+    static let restirSpatialRadius = 8
     private var reservoirDummyBuffer: MTLBuffer?
     private var reservoirWriteIndex = 0
     private var reservoirAllocatedSize = (width: 0, height: 0)
@@ -98,12 +119,31 @@ final class MetalPathTracerPass {
     private var lightsBufferKey: [RenderLight]?
     private var emissiveLightsBuffer: MTLBuffer?
     private var emissiveLightsCount = 0
+    /// Sum of `luminance(radiance) * area` over all emitters (the emitter-selection CDF's normalizer).
+    /// Broadcast into every emitter's `v2.w`, but also needed as a uniform so a BSDF continuation that hits
+    /// an emitter can reconstruct its NEE selection pdf for the balance-MIS weight without the buffer index.
+    private var totalEmissivePower: Float = 0
+    /// Content hash of the emissive-relevant scene state (which items emit, their transforms, mesh
+    /// versions, and emission). The emissive light list + alias table are rebuilt only when this changes,
+    /// so a static many-emitter scene (`lights512` shape) does not pay the O(n) build every frame.
+    private var emissiveLightsRevision: UInt64?
     private var textureReferences: [TextureReference] = []
     private let materialTextureAtlas: MetalPathTracerTextureAtlas
     private var materialTextureAtlasContentRevision: UInt64 = 0
     /// Last frame's view-projection, fed to the next frame's uniforms as `previousViewProjection` so the
     /// megakernel can reproject hits for the screen-space motion-vector AOV. `nil` until the first frame.
     private var previousViewProjectionMatrix: matrix_float4x4?
+    /// Previous-frame per-object world transform + mesh content version, keyed by the stable
+    /// ``RendererObjectID`` (never reused). Feeds the per-object motion delta (`prevWorld * inverse(curWorld)`)
+    /// baked into each triangle so movers reproject instead of smearing. An object absent from the
+    /// map (first appearance, or after a `reset()`) reprojects onto itself → identity delta → camera-only
+    /// motion, matching the static path bit-for-bit. Rebuilt every frame the triangles are (re)packed.
+    private var previousObjectTransforms: [RendererObjectID: PreviousObjectMotion] = [:]
+    /// Per-object previous-frame motion state tracked across frames.
+    private struct PreviousObjectMotion {
+        var worldMatrix: Matrix4x4
+        var meshContentVersion: UInt64
+    }
     private let buildsMaterialTextureAtlasSynchronously: Bool
     private var materialSamplerState: MTLSamplerState?
     private var qualitySettings: RendererPathTracerSettings
@@ -143,6 +183,16 @@ final class MetalPathTracerPass {
             device: device,
             library: library,
             function: "path_tracer_resolve"
+        )
+        denoiseTemporalPipeline = try MetalPipelineFactory.makeComputePipelineState(
+            device: device,
+            library: library,
+            function: "path_tracer_denoise_temporal"
+        )
+        denoiseAtrousPipeline = try MetalPipelineFactory.makeComputePipelineState(
+            device: device,
+            library: library,
+            function: "path_tracer_denoise_atrous"
         )
     }
 
@@ -204,13 +254,21 @@ final class MetalPathTracerPass {
         lightsBufferKey = nil
         emissiveLightsBuffer = nil
         emissiveLightsCount = 0
+        totalEmissivePower = 0
+        emissiveLightsRevision = nil
         textureReferences = []
         materialTextureAtlas.reset()
         materialTextureAtlasContentRevision = 0
         previousViewProjectionMatrix = nil
+        previousObjectTransforms = [:]
         reservoirBuffers = [nil, nil]
         reservoirAllocatedSize = (0, 0)
         reservoirHistoryValid = false
+        denoiseHistoryColor = [nil, nil]
+        denoiseHistoryMoments = [nil, nil]
+        denoiseAtrousScratch = [nil, nil]
+        denoiseAllocatedSize = (0, 0)
+        denoiseHistoryValid = false
     }
 
     private func resetSizeDependentTextures() {
@@ -227,6 +285,11 @@ final class MetalPathTracerPass {
         reservoirBuffers = [nil, nil]
         reservoirAllocatedSize = (0, 0)
         reservoirHistoryValid = false
+        denoiseHistoryColor = [nil, nil]
+        denoiseHistoryMoments = [nil, nil]
+        denoiseAtrousScratch = [nil, nil]
+        denoiseAllocatedSize = (0, 0)
+        denoiseHistoryValid = false
     }
 
     /// Ensures the reservoir ping-pong buffers exist at `width*height`; reallocates (and invalidates the
@@ -398,6 +461,7 @@ final class MetalPathTracerPass {
         }
         if historyDidReset {
             reservoirHistoryValid = false // drop stale ReSTIR reservoirs across a content cut
+            denoiseHistoryValid = false   // and stale denoise history (temporal accumulation resets)
         }
         updateLights(snapshot.lights)
         updateEmissiveLights(snapshot)
@@ -513,12 +577,37 @@ final class MetalPathTracerPass {
         guard let resolveAccumulation = accumulation[resolveAccumulationIndex],
               var uniforms = savedUniforms else { return nil }
 
+        // SVGF-class fallback denoise: active only when explicitly selected and the MetalFX
+        // temporal scaler is NOT carrying reconstruction (upscalerMode != .temporal), and denoiseStrength > 0.
+        // Runs on the HDR accumulation, producing a denoised HDR buffer the resolve reads instead of the raw
+        // accumulation (the resolve then skips its own spatial filter and does tone-map + bloom only).
+        var resolveInput = resolveAccumulation
+        var denoiseAlreadyApplied: UInt32 = 0
+        let fallbackActive = qualitySettings.denoiser == .svgfFallback
+            && qualitySettings.upscalerMode != .temporal
+            && qualitySettings.denoiseStrength > 0
+        if fallbackActive,
+           let denoised = encodeFallbackDenoise(
+               accumulation: resolveAccumulation,
+               attributes: attributes,
+               motion: motion,
+               width: size.width,
+               height: size.height,
+               historyDidReset: historyDidReset,
+               uniforms: uniforms,
+               commandBuffer: commandBuffer
+        ) {
+            resolveInput = denoised
+            denoiseAlreadyApplied = 1
+        }
+
         guard let resolveEncoder = commandBuffer.makeComputeCommandEncoder() else { return nil }
         resolveEncoder.setComputePipelineState(resolvePipeline)
         resolveEncoder.setTexture(output, index: 0)
-        resolveEncoder.setTexture(resolveAccumulation, index: 1)
+        resolveEncoder.setTexture(resolveInput, index: 1)
         resolveEncoder.setTexture(attributes, index: 2)
         resolveEncoder.setBytes(&uniforms, length: MemoryLayout<GPUPathTracerUniforms>.stride, index: 0)
+        resolveEncoder.setBytes(&denoiseAlreadyApplied, length: MemoryLayout<UInt32>.stride, index: 1)
         let resolveThreadsWide = resolvePipeline.threadExecutionWidth
         let resolveThreadsHigh = max(1, resolvePipeline.maxTotalThreadsPerThreadgroup / max(resolveThreadsWide, 1))
         resolveEncoder.dispatchThreads(
@@ -620,6 +709,41 @@ final class MetalPathTracerPass {
         accumulationTextures = [first, second]
         accumulationSampleCount = 0
         return accumulationTextures
+    }
+
+    /// Allocates (or reuses) the SVGF-class fallback denoiser's HDR history + moments + à-trous scratch
+    /// textures at `width`x`height`. Reallocation invalidates the denoise history (freshly-allocated
+    /// textures hold garbage). Returns `nil` on allocation failure.
+    private func ensureDenoiseTextures(width: Int, height: Int) -> Bool {
+        if denoiseAllocatedSize == (width, height)
+            && !denoiseHistoryColor.contains(where: { $0 == nil })
+            && !denoiseHistoryMoments.contains(where: { $0 == nil })
+            && !denoiseAtrousScratch.contains(where: { $0 == nil }) {
+            return true
+        }
+        func makeHDR() -> MTLTexture? {
+            let d = MTLTextureDescriptor.texture2DDescriptor(
+                pixelFormat: .rgba32Float, width: width, height: height, mipmapped: false)
+            d.storageMode = .private
+            d.usage = [.shaderRead, .shaderWrite]
+            return device.makeTexture(descriptor: d)
+        }
+        let hc = [makeHDR(), makeHDR()]
+        let hm = [makeHDR(), makeHDR()]
+        let sc = [makeHDR(), makeHDR()]
+        guard !hc.contains(where: { $0 == nil }),
+              !hm.contains(where: { $0 == nil }),
+              !sc.contains(where: { $0 == nil }) else {
+            denoiseHistoryColor = [nil, nil]; denoiseHistoryMoments = [nil, nil]; denoiseAtrousScratch = [nil, nil]
+            denoiseAllocatedSize = (0, 0)
+            return false
+        }
+        denoiseHistoryColor = hc
+        denoiseHistoryMoments = hm
+        denoiseAtrousScratch = sc
+        denoiseAllocatedSize = (width, height)
+        denoiseHistoryValid = false
+        return true
     }
 
     private func outputTexture(width: Int, height: Int, frameSlot: Int) -> MTLTexture? {
@@ -772,15 +896,54 @@ final class MetalPathTracerPass {
 
         guard triangleKey != triangleBufferKey || triangleBuffer == nil else { return }
 
+        let motionDeltas = perObjectMotionDeltas(snapshot: snapshot)
         let gpuAcceleration = Self.packAccelerationStructure(
             from: snapshot,
             accelerationStructure: acceleration,
-            materialTextureBindingLimit: qualitySettings.materialTextureBindingLimit
+            materialTextureBindingLimit: qualitySettings.materialTextureBindingLimit,
+            motionDeltas: motionDeltas
         )
         triangleCount = gpuAcceleration.triangleCount
         textureReferences = gpuAcceleration.textureReferences
         triangleBufferKey = triangleKey
         triangleBuffer = makeBuffer(from: gpuAcceleration.triangles.isEmpty ? [GPUPathTracerTriangle.empty] : gpuAcceleration.triangles)
+    }
+
+    /// Computes each item's per-object motion delta (`prevWorld * inverse(curWorld)`) from the tracked
+    /// previous-frame transforms, then advances the tracking to this frame's transforms. Called only when
+    /// the triangle buffer is (re)packed — i.e. when geometry or a transform changed — so a static scene
+    /// pays nothing and its deltas stay identity.
+    ///
+    /// Policy:
+    /// - New object (first appearance, or after `reset()`): identity delta → reprojects onto itself →
+    ///   camera-only motion, bit-identical to the static path.
+    /// - Rigid mover (same mesh content version, transform changed): `prevWorld * inverse(curWorld)` — the
+    ///   surface point reprojects to its previous-frame screen location, so it no longer smears.
+    /// - Deforming mesh (mesh content version changed): identity delta → camera-only motion for that
+    ///   object. A topology/vertex change has no meaningful per-vertex correspondence to reproject, so the
+    ///   standard practice is to fall back to camera-only motion and let history reject the stale samples.
+    ///   The accumulation/history-reset path already treats a content-version change as a discontinuity
+    ///   (see `isContentDiscontinuity`), which is that rejection.
+    private func perObjectMotionDeltas(snapshot: SceneRenderSnapshot) -> [Int: Matrix4x4] {
+        var deltas: [Int: Matrix4x4] = [:]
+        var nextTransforms: [RendererObjectID: PreviousObjectMotion] = [:]
+        nextTransforms.reserveCapacity(snapshot.items.count)
+        for (index, item) in snapshot.items.enumerated() {
+            let current = item.worldMatrix
+            if let previous = previousObjectTransforms[item.objectID],
+               previous.meshContentVersion == item.meshContentVersion,
+               previous.worldMatrix.m != current.m {
+                // Rigid mover: map a current world point back to its previous world position.
+                deltas[index] = previous.worldMatrix * current.inverse
+            }
+            // else: new object, unchanged transform, or deformer → identity (omitted → identity default).
+            nextTransforms[item.objectID] = PreviousObjectMotion(
+                worldMatrix: current,
+                meshContentVersion: item.meshContentVersion
+            )
+        }
+        previousObjectTransforms = nextTransforms
+        return deltas
     }
 
     private func updateMetalRTPrimitiveMapIfNeeded(
@@ -825,17 +988,44 @@ final class MetalPathTracerPass {
         lightsBuffer = makeBuffer(from: gpuLights)
     }
 
-    /// Rebuilds the emissive triangle light list for next-event estimation. Rebuilt each frame so live
-    /// emission/geometry edits take effect immediately (caching by geometry+material revision is a
-    /// later refinement). Keeps a 1-element dummy buffer bound when there are no emitters so buffer(8)
-    /// is never unbound; the shader skips NEE when the count is zero.
+    /// Rebuilds the emissive triangle light list + Walker alias table for next-event estimation, but only
+    /// when the emissive-relevant scene state changed (a content hash over which items emit, their
+    /// transforms, mesh versions, and emission). A static many-emitter scene therefore does NOT rebuild
+    /// the O(n) list + table every frame; live emission/geometry edits still take effect immediately (the
+    /// hash changes). Keeps a 1-element dummy buffer bound when there are no emitters so buffer(8) is never
+    /// unbound; the shader skips NEE when the count is zero.
     private func updateEmissiveLights(_ snapshot: SceneRenderSnapshot) {
+        let revision = Self.emissiveContentHash(from: snapshot)
+        if emissiveLightsRevision == revision, emissiveLightsBuffer != nil {
+            return
+        }
         let lights = Self.packEmissiveLights(from: snapshot)
         emissiveLightsCount = lights.count
+        // `v2.w` is the total emissive power broadcast to every emitter (see assignEmissiveImportanceSampling).
+        totalEmissivePower = lights.first?.v2.w ?? 0
         let payload = lights.isEmpty
             ? [GPUPathTracerEmissiveLight(v0: .zero, v1: .zero, v2: .zero, emissionAndArea: .zero)]
             : lights
         emissiveLightsBuffer = makeBuffer(from: payload)
+        emissiveLightsRevision = revision
+    }
+
+    /// Hashes the emissive-relevant fields of the snapshot: for each item that carries emission, its object
+    /// identity, mesh content version, world transform, and emission colour*strength. Two frames with the
+    /// same hash produce the same emissive light list + alias table, so the rebuild can be skipped.
+    static func emissiveContentHash(from snapshot: SceneRenderSnapshot) -> UInt64 {
+        var hasher = Hasher()
+        for item in snapshot.items {
+            let emission = emissionColorAndStrength(for: item.material)
+            let radiance = SIMD3<Float>(emission.x, emission.y, emission.z) * emission.w
+            guard max(radiance.x, max(radiance.y, radiance.z)) > 1e-4 else { continue }
+            hasher.combine(item.objectID)
+            hasher.combine(item.meshID)
+            hasher.combine(item.meshContentVersion)
+            for value in item.worldMatrix.m { hasher.combine(value) }
+            hasher.combine(emission)
+        }
+        return UInt64(bitPattern: Int64(hasher.finalize()))
     }
 
     private func makeMaterialSamplerState() -> MTLSamplerState? {
@@ -854,6 +1044,103 @@ final class MetalPathTracerPass {
             guard let baseAddress = bytes.baseAddress else { return nil }
             return device.makeBuffer(bytes: baseAddress, length: bytes.count, options: .storageModeShared)
         }
+    }
+
+    /// Encodes the SVGF-class fallback denoiser: temporal accumulation (motion-reprojected + history-clamped)
+    /// then `denoiseAtrousIterations` edge-aware à-trous iterations. Returns the final denoised HDR texture,
+    /// or `nil` if pipelines/textures are unavailable (caller falls back to the raw accumulation). Swaps the
+    /// history ping-pong and marks history valid on success. Deterministic: every stage is a pure function of
+    /// the AOVs + history (no RNG), so a fixed seed still yields a byte-identical image.
+    private func encodeFallbackDenoise(
+        accumulation: MTLTexture,
+        attributes: MTLTexture,
+        motion: MTLTexture,
+        width: Int,
+        height: Int,
+        historyDidReset: Bool,
+        uniforms: GPUPathTracerUniforms,
+        commandBuffer: MTLCommandBuffer
+    ) -> MTLTexture? {
+        guard let temporalPipeline = denoiseTemporalPipeline,
+              let atrousPipeline = denoiseAtrousPipeline,
+              ensureDenoiseTextures(width: width, height: height),
+              let historyColorRead = denoiseHistoryColor[1 - denoiseWriteIndex],
+              let momentsRead = denoiseHistoryMoments[1 - denoiseWriteIndex],
+              let temporalColor = denoiseHistoryColor[denoiseWriteIndex],
+              let temporalMoments = denoiseHistoryMoments[denoiseWriteIndex],
+              let scratchA = denoiseAtrousScratch[0],
+              let scratchB = denoiseAtrousScratch[1] else {
+            return nil
+        }
+
+        // Reset temporal accumulation on a content cut OR the first frame after (re)allocation.
+        var resetUniforms = uniforms
+        let reset = historyDidReset || !denoiseHistoryValid
+        resetUniforms.restirReuse.w = reset ? 1 : 0
+
+        let tgWide = temporalPipeline.threadExecutionWidth
+        let tgHigh = max(1, temporalPipeline.maxTotalThreadsPerThreadgroup / max(tgWide, 1))
+        let grid = MTLSize(width: width, height: height, depth: 1)
+        let threadgroup = MTLSize(width: tgWide, height: tgHigh, depth: 1)
+
+        // Stage 1 — temporal accumulation into `temporalColor` (+ moments).
+        guard let tEnc = commandBuffer.makeComputeCommandEncoder() else { return nil }
+        tEnc.setComputePipelineState(temporalPipeline)
+        tEnc.setTexture(accumulation, index: 0)
+        tEnc.setTexture(attributes, index: 1)
+        tEnc.setTexture(motion, index: 2)
+        tEnc.setTexture(historyColorRead, index: 3)
+        tEnc.setTexture(momentsRead, index: 4)
+        tEnc.setTexture(temporalColor, index: 5)
+        tEnc.setTexture(temporalMoments, index: 6)
+        tEnc.setBytes(&resetUniforms, length: MemoryLayout<GPUPathTracerUniforms>.stride, index: 0)
+        tEnc.dispatchThreads(grid, threadsPerThreadgroup: threadgroup)
+        tEnc.endEncoding()
+
+        // Stage 2 — N edge-aware à-trous iterations. Ping-pong over the two scratch buffers, reading the
+        // temporal-accumulated colour first. SVGF feeds the 1-step à-trous result back as next frame's colour
+        // history (not the raw accumulation — keeps the history spatially stable), so we snapshot iteration
+        // 0's output into `temporalColor` (free after the temporal stage read it) before it is overwritten.
+        var readTex = temporalColor
+        var writeTex = scratchA
+        var muniforms = uniforms
+        let aWide = atrousPipeline.threadExecutionWidth
+        let aHigh = max(1, atrousPipeline.maxTotalThreadsPerThreadgroup / max(aWide, 1))
+        let aThreadgroup = MTLSize(width: aWide, height: aHigh, depth: 1)
+        for iteration in 0..<Self.denoiseAtrousIterations {
+            guard let aEnc = commandBuffer.makeComputeCommandEncoder() else { return nil }
+            aEnc.setComputePipelineState(atrousPipeline)
+            aEnc.setTexture(readTex, index: 0)
+            aEnc.setTexture(attributes, index: 1)
+            aEnc.setTexture(temporalMoments, index: 2)
+            aEnc.setTexture(writeTex, index: 3)
+            aEnc.setBytes(&muniforms, length: MemoryLayout<GPUPathTracerUniforms>.stride, index: 0)
+            var stepSize = UInt32(1 << iteration)
+            aEnc.setBytes(&stepSize, length: MemoryLayout<UInt32>.stride, index: 1)
+            aEnc.dispatchThreads(grid, threadsPerThreadgroup: aThreadgroup)
+            aEnc.endEncoding()
+
+            if iteration == 0, let blit = commandBuffer.makeBlitCommandEncoder() {
+                // Feed the 1-step à-trous result back as next frame's colour history. `temporalColor` is this
+                // frame's write-slot history texture, already read by iteration 0, so it is free to reuse.
+                blit.copy(from: writeTex, sourceSlice: 0, sourceLevel: 0,
+                          sourceOrigin: MTLOrigin(x: 0, y: 0, z: 0),
+                          sourceSize: MTLSize(width: width, height: height, depth: 1),
+                          to: temporalColor, destinationSlice: 0, destinationLevel: 0,
+                          destinationOrigin: MTLOrigin(x: 0, y: 0, z: 0))
+                blit.endEncoding()
+            }
+            // After iteration 0, temporalColor holds the history feedback; ping-pong strictly between the two
+            // scratch buffers so it is not clobbered.
+            let nextRead = writeTex
+            let nextWrite: MTLTexture = (writeTex === scratchA) ? scratchB : scratchA
+            readTex = nextRead
+            writeTex = nextWrite
+        }
+
+        denoiseHistoryValid = true
+        denoiseWriteIndex = 1 - denoiseWriteIndex
+        return readTex
     }
 
     private func makeUniforms(
@@ -922,7 +1209,23 @@ final class MetalPathTracerPass {
             volumetricParams: snapshot.volumetric.gpuParams,
             volumetricAmbient: snapshot.volumetric.gpuAmbient,
             volumetricOptions: snapshot.volumetric.gpuOptions,
-            previousViewProjection: previousViewProjection
+            previousViewProjection: previousViewProjection,
+            samplingParams: SIMD4<Float>(
+                qualitySettings.misMode == .balance ? 1 : 0,
+                totalEmissivePower,
+                qualitySettings.environmentImportanceSampling ? 1 : 0,
+                qualitySettings.debugUniformEmitterSelection ? 1 : 0
+            ),
+            // Spatial reuse only makes sense once temporal reuse is active (reservoir state 1/2) — it taps the
+            // previous frame's reservoir buffer, which is only allocated + written under `.restir` + temporal.
+            restirReuse: SIMD4<Float>(
+                (qualitySettings.lightSampling == .restir
+                    && qualitySettings.restirTemporalReuse
+                    && qualitySettings.restirSpatialReuse) ? 1 : 0,
+                Float(Self.restirSpatialTapCount),
+                Float(Self.restirSpatialRadius),
+                0
+            )
         )
     }
 
@@ -945,7 +1248,8 @@ final class MetalPathTracerPass {
     static func packAccelerationStructure(
         from snapshot: SceneRenderSnapshot,
         accelerationStructure: RenderAccelerationStructure,
-        materialTextureBindingLimit: Int = RendererPathTracerSettings.maximumMaterialTextureBindings
+        materialTextureBindingLimit: Int = RendererPathTracerSettings.maximumMaterialTextureBindings,
+        motionDeltas: [Int: Matrix4x4] = [:]
     ) -> GPUPathTracerAcceleration {
         let sanitizedTextureLimit = min(
             max(materialTextureBindingLimit, 1),
@@ -962,7 +1266,8 @@ final class MetalPathTracerPass {
                 packTriangle(
                     $0,
                     material: material(for: $0, in: snapshot),
-                    textureSlotsByReference: textureSlotsByReference
+                    textureSlotsByReference: textureSlotsByReference,
+                    motionDelta: motionDeltas[$0.geometryIndex]
                 )
             },
             nodes: accelerationStructure.nodes.map(packNode),
@@ -1025,14 +1330,17 @@ final class MetalPathTracerPass {
         return lights
     }
 
-    /// A2-lite emissive importance sampling: weight emitter selection by power (luminance(radiance) *
-    /// area) instead of uniformly, so a few bright/large emitters are not drowned out by many dim ones.
-    /// The spare `.w` slots carry the sampling data (no extra buffer):
-    ///   v0.w = CDF upper bound (prefix sum of normalized power; last clamped to 1) — the selection scan,
-    ///   v1.w = this emitter's selection pdf (power / totalPower) — the NEE pdf factor,
-    ///   v2.w = total emissive power — lets the BSDF-hit MIS weight recompute any emitter's pdf.
-    /// A Walker alias table would make GPU selection O(1) for many-emitter scenes; the CDF scan is
-    /// equivalent in variance and fine for the low-emitter showcase target (alias is a perf follow-up).
+    /// Emissive importance sampling: weight emitter selection by power (luminance(radiance) * area)
+    /// instead of uniformly, so a few bright/large emitters are not drowned out by many dim ones. The
+    /// spare `.w` slots + the appended `aliasData` carry the sampling data (no extra buffer):
+    ///   v0.w        = CDF upper bound (prefix sum of normalized power; last clamped to 1) — kept as a
+    ///                 documented fallback selection scan,
+    ///   v1.w        = this emitter's selection pdf (power / totalPower) — the NEE / MIS pdf factor,
+    ///   v2.w        = total emissive power — lets the BSDF-hit MIS weight recompute any emitter's pdf,
+    ///   aliasData.x = alias emitter index, aliasData.y = accept threshold q — the Walker alias table the
+    ///                 GPU uses for O(1) selection on many-emitter scenes (the CDF scan is O(n) per pick).
+    /// The alias table is variance-equivalent to the CDF scan; it only removes the linear scan cost so the
+    /// many-emitter (`lights512`-shape) case scales. Built once per emissive-list rebuild.
     static func assignEmissiveImportanceSampling(to lights: inout [GPUPathTracerEmissiveLight]) {
         let powers = lights.map {
             relativeLuminance($0.emissionAndArea.x, $0.emissionAndArea.y, $0.emissionAndArea.z)
@@ -1047,6 +1355,42 @@ final class MetalPathTracerPass {
             lights[index].v0.w = index == lights.count - 1 ? 1 : cumulative
             lights[index].v1.w = selectionPdf
             lights[index].v2.w = totalPower
+        }
+        assignEmissiveAliasTable(to: &lights, selectionPdfs: lights.map { $0.v1.w })
+    }
+
+    /// Builds a Walker alias table over the emitters from their selection pdfs (which sum to 1). O(n)
+    /// build, O(1) GPU sampling. `aliasData.x` is the alias index, `aliasData.y` the accept threshold q_i:
+    /// on the GPU, draw a bucket `i` uniformly and a second uniform `v`; keep `i` if `v < q_i`, else jump
+    /// to the alias. This reproduces the exact per-emitter selection pdf (`v1.w`), so it is a drop-in,
+    /// variance-identical replacement for the CDF scan — it only removes the linear per-pick cost.
+    static func assignEmissiveAliasTable(
+        to lights: inout [GPUPathTracerEmissiveLight],
+        selectionPdfs: [Float]
+    ) {
+        let n = lights.count
+        guard n > 0 else { return }
+        // Scaled probabilities (mean 1). Vose's algorithm: partition into "small" (< 1) and "large" (>= 1).
+        var scaled = selectionPdfs.map { $0 * Float(n) }
+        var alias = [Int](repeating: 0, count: n)
+        var prob = [Float](repeating: 1, count: n)
+        var small: [Int] = []
+        var large: [Int] = []
+        for i in 0..<n {
+            if scaled[i] < 1 { small.append(i) } else { large.append(i) }
+        }
+        while let s = small.popLast(), let l = large.popLast() {
+            prob[s] = scaled[s]
+            alias[s] = l
+            scaled[l] = (scaled[l] + scaled[s]) - 1
+            if scaled[l] < 1 { small.append(l) } else { large.append(l) }
+        }
+        // Remaining buckets (floating-point residue) accept themselves with probability 1.
+        for l in large { prob[l] = 1; alias[l] = l }
+        for s in small { prob[s] = 1; alias[s] = s }
+        for i in 0..<n {
+            lights[i].aliasData.x = Float(alias[i])
+            lights[i].aliasData.y = min(max(prob[i], 0), 1)
         }
     }
 
@@ -1119,18 +1463,23 @@ final class MetalPathTracerPass {
             textureFactors: textureFactors(for: item.material),
             transmission: transmissionOptions(for: item.material),
             attenuationAndSubsurface: attenuationAndSubsurfaceOptions(for: item.material),
-            subsurfaceColorAndRadius: subsurfaceColorAndRadiusOptions(for: item.material)
+            subsurfaceColorAndRadius: subsurfaceColorAndRadiusOptions(for: item.material),
+            motionRow0: SIMD4<Float>(1, 0, 0, 0),
+            motionRow1: SIMD4<Float>(0, 1, 0, 0),
+            motionRow2: SIMD4<Float>(0, 0, 1, 0)
         ))
     }
 
     private static func packTriangle(
         _ triangle: RenderTriangle,
         material: RenderMaterialSnapshot,
-        textureSlotsByReference: [TextureReference: Float] = [:]
+        textureSlotsByReference: [TextureReference: Float] = [:],
+        motionDelta: Matrix4x4? = nil
     ) -> GPUPathTracerTriangle {
         let slots = textureSlots(for: material, in: textureSlotsByReference)
         let secondarySlots = secondaryTextureSlots(for: material, in: textureSlotsByReference)
         let tertiarySlots = tertiaryTextureSlots(for: material, in: textureSlotsByReference)
+        let motionRows = motionDeltaRows(motionDelta)
         return GPUPathTracerTriangle(
             v0: SIMD4<Float>(triangle.v0.x, triangle.v0.y, triangle.v0.z, 0),
             v1: SIMD4<Float>(triangle.v1.x, triangle.v1.y, triangle.v1.z, 0),
@@ -1155,7 +1504,31 @@ final class MetalPathTracerPass {
             textureFactors: textureFactors(for: material),
             transmission: transmissionOptions(for: material),
             attenuationAndSubsurface: attenuationAndSubsurfaceOptions(for: material),
-            subsurfaceColorAndRadius: subsurfaceColorAndRadiusOptions(for: material)
+            subsurfaceColorAndRadius: subsurfaceColorAndRadiusOptions(for: material),
+            motionRow0: motionRows.0,
+            motionRow1: motionRows.1,
+            motionRow2: motionRows.2
+        )
+    }
+
+    /// Packs the top three rows of a per-object motion delta (`prevWorld * inverse(curWorld)`) for the GPU
+    /// triangle, or the identity rows when there is no delta (static object / deformer). Row-major
+    /// `Matrix4x4` element `[r, c]` maps directly to `motionRow_r[c]`, so the shader's
+    /// `dot(motionRow_r, float4(point, 1))` evaluates row `r` of the delta against the world point.
+    private static func motionDeltaRows(
+        _ delta: Matrix4x4?
+    ) -> (SIMD4<Float>, SIMD4<Float>, SIMD4<Float>) {
+        guard let delta else {
+            return (
+                SIMD4<Float>(1, 0, 0, 0),
+                SIMD4<Float>(0, 1, 0, 0),
+                SIMD4<Float>(0, 0, 1, 0)
+            )
+        }
+        return (
+            SIMD4<Float>(delta[0, 0], delta[0, 1], delta[0, 2], delta[0, 3]),
+            SIMD4<Float>(delta[1, 0], delta[1, 1], delta[1, 2], delta[1, 3]),
+            SIMD4<Float>(delta[2, 0], delta[2, 1], delta[2, 2], delta[2, 3])
         )
     }
 
@@ -1497,7 +1870,10 @@ private extension GPUPathTracerTriangle {
         textureFactors: SIMD4<Float>(1, 1, 1, 0),
         transmission: SIMD4<Float>(0, 1.5, 0, .infinity),
         attenuationAndSubsurface: SIMD4<Float>(1, 1, 1, 0),
-        subsurfaceColorAndRadius: SIMD4<Float>(1, 1, 1, 0)
+        subsurfaceColorAndRadius: SIMD4<Float>(1, 1, 1, 0),
+        motionRow0: SIMD4<Float>(1, 0, 0, 0),
+        motionRow1: SIMD4<Float>(0, 1, 0, 0),
+        motionRow2: SIMD4<Float>(0, 0, 1, 0)
     )
 }
 

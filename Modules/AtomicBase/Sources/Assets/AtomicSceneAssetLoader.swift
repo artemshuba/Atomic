@@ -738,6 +738,20 @@ private struct SceneMeshFile: Decodable {
     }
 }
 
+/// A `CodingKey` for the arbitrary namespace strings inside a node's opaque `components` bag.
+private struct DynamicComponentKey: CodingKey {
+    var stringValue: String
+    var intValue: Int? { nil }
+
+    init(stringValue: String) {
+        self.stringValue = stringValue
+    }
+
+    init?(intValue: Int) {
+        nil
+    }
+}
+
 private struct SceneNodeFile: Decodable {
     var name: String?
     var visible: Bool?
@@ -751,7 +765,71 @@ private struct SceneNodeFile: Decodable {
     var position: Vector3Value?
     var rotation: Vector3Value?
     var scale: Vector3Value?
+    /// Opaque, namespaced host component payloads. Absent field decodes to an empty bag.
+    var components: SceneNodeComponentBag = SceneNodeComponentBag()
     var children: [SceneNodeFile]?
+
+    private enum CodingKeys: String, CodingKey {
+        case name, visible, selectable, mesh, primitive, procedural, material
+        case camera, light, position, rotation, scale, components, children
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        name = try container.decodeIfPresent(String.self, forKey: .name)
+        visible = try container.decodeIfPresent(Bool.self, forKey: .visible)
+        selectable = try container.decodeIfPresent(Bool.self, forKey: .selectable)
+        mesh = try container.decodeIfPresent(String.self, forKey: .mesh)
+        primitive = try container.decodeIfPresent(ProceduralMeshSource.self, forKey: .primitive)
+        procedural = try container.decodeIfPresent(ProceduralMeshSource.self, forKey: .procedural)
+        material = try container.decodeIfPresent(SceneMaterialFile.self, forKey: .material)
+        camera = try container.decodeIfPresent(SceneNodeCameraFile.self, forKey: .camera)
+        light = try container.decodeIfPresent(SceneNodeLightFile.self, forKey: .light)
+        position = try container.decodeIfPresent(Vector3Value.self, forKey: .position)
+        rotation = try container.decodeIfPresent(Vector3Value.self, forKey: .rotation)
+        scale = try container.decodeIfPresent(Vector3Value.self, forKey: .scale)
+        components = Self.decodeComponentBag(from: container, name: name)
+        children = try container.decodeIfPresent([SceneNodeFile].self, forKey: .children)
+    }
+
+    /// Decodes the opaque `components` bag, failing soft per entry: a namespace whose payload is not
+    /// a decodable JSON value is skipped and logged, never failing the whole scene load. An absent
+    /// or non-object `components` field yields an empty bag.
+    private static func decodeComponentBag(
+        from container: KeyedDecodingContainer<CodingKeys>,
+        name: String?
+    ) -> SceneNodeComponentBag {
+        guard container.contains(.components) else {
+            return SceneNodeComponentBag()
+        }
+        guard
+            let nested = try? container.nestedContainer(
+                keyedBy: DynamicComponentKey.self,
+                forKey: .components
+            )
+        else {
+            AtomicLog.logger("SceneAsset").warning(
+                "Ignoring malformed `components` bag on node \(name ?? "<unnamed>", privacy: .public): expected an object."
+            )
+            return SceneNodeComponentBag()
+        }
+
+        var entries: [String: JSONValue] = [:]
+        for key in nested.allKeys {
+            do {
+                entries[key.stringValue] = try nested.decode(JSONValue.self, forKey: key)
+            } catch {
+                AtomicLog.logger("SceneAsset").warning(
+                    """
+                    Skipping malformed component payload for namespace \
+                    \(key.stringValue, privacy: .public) on node \(name ?? "<unnamed>", privacy: .public): \
+                    \(String(describing: error), privacy: .public)
+                    """
+                )
+            }
+        }
+        return SceneNodeComponentBag(entries: entries)
+    }
 
     @MainActor
     func makeNode(
@@ -807,6 +885,7 @@ private struct SceneNodeFile: Decodable {
             material: materialAsset,
             camera: camera?.makeCamera(path: "\(path).camera"),
             light: light?.makeLight(path: "\(path).light", name: name),
+            components: components,
             children: childNodes
         )
     }
@@ -940,6 +1019,7 @@ private struct SceneNodeFile: Decodable {
             material: materialAsset,
             camera: camera?.makeCamera(path: "\(path).camera"),
             light: light?.makeLight(path: "\(path).light", name: name),
+            components: components,
             children: childNodes
         )
     }

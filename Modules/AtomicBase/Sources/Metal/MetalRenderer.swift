@@ -218,12 +218,27 @@ public final class MetalRenderer: @MainActor Renderer {
     /// (Apple's late-acquisition guidance), reducing main-thread stalls when the GPU falls behind. Set
     /// false to restore the pre-step-3 eager acquisition as a fallback for one release.
     ///
-    /// - Note: Both settings acquire the drawable on the main actor via the attached `MTKView`; the flag
-    ///   only changes *when*. Acquiring on the render worker additionally requires renderer-owned MSAA
-    ///   attachments — see the design notes R-plan step 3.
+    /// - Note: This flag governs *when* the drawable is acquired. ``usesWorkerDrawableAcquisition``
+    ///   governs *where* (main actor vs. render worker).
     public var usesLateDrawableAcquisition: Bool {
         get { framePacer.usesLateDrawableAcquisition }
         set { framePacer.usesLateDrawableAcquisition = newValue }
+    }
+    /// Acquire the live drawable **on the render worker** via
+    /// `CAMetalLayer.nextDrawable()`, immediately before the drawable-writing passes, so it is born on
+    /// the worker and never crosses a thread boundary. Enabled by default. Applies only to async live
+    /// raster frames (``usesAsyncRenderWorker``) rendered with ``usesLateDrawableAcquisition`` on; the
+    /// synchronous live path and the offscreen still path always acquire on the caller thread.
+    ///
+    /// Set false to restore main-actor acquisition (the drawable is acquired on main before the worker
+    /// body runs, then presented on the worker) as a one-release fallback if a host hits a
+    /// layer-thread-affinity regression on a beta OS.
+    ///
+    /// - Note: Worker-side acquisition is only reachable with ``usesLateDrawableAcquisition`` on; with it
+    ///   off the drawable is acquired eagerly on main regardless of this flag.
+    public var usesWorkerDrawableAcquisition: Bool {
+        get { framePacer.usesWorkerDrawableAcquisition }
+        set { framePacer.usesWorkerDrawableAcquisition = newValue }
     }
     /// Build the forward per-tile light lists on the GPU (compute) — the default — instead of on the
     /// CPU; set false to fall back to CPU tiling. Validated visually identical to the CPU path with a
@@ -240,6 +255,10 @@ public final class MetalRenderer: @MainActor Renderer {
     /// content changes) instead of walking the scene graph every frame. Identical output to the graph
     /// walk; enabled by default for realtime renderer collection.
     public var useSpatialIndex = true
+    /// Test/diagnostic switch (see ``SceneRenderCollector``): when `false`, a transform-only frame
+    /// rebuilds the spatial index instead of incrementally updating + refitting it. Used by
+    /// `ScaleBaselineTests` for a same-session incremental-vs-rebuild A/B; production leaves it `true`.
+    var incrementalIndexUpdatesEnabled = true
     /// Build the GPU Hi-Z depth pyramid each frame. Requires the render-graph backend and supports
     /// conservative previous-frame visibility culling.
     public var buildsHiZPyramid = true
@@ -321,12 +340,31 @@ public final class MetalRenderer: @MainActor Renderer {
     /// Reduced-resolution SSAO estimate; reconstructed to full resolution by the post composite's
     /// bilateral upsample. `nil` until the shader library is configured.
     private var ambientOcclusionPass: MetalAmbientOcclusionPass?
+    /// Ray-traced shadow mask pass. `nil` until the shader library is
+    /// configured or on a device without hardware ray tracing.
+    var rtShadowPass: MetalRTShadowPass?
+    /// RT-shadows depth prepass target (renderer-owned, resized on demand); scene depth the RT-shadow
+    /// compute pass reconstructs world position from. Built only when a ray-traced shadow light exists.
+    var rtShadowDepthTexture: MTLTexture?
     /// Depth-only raster pipeline that fills the chrome depth buffer with real scene-geometry depth in
     /// the path-tracer viewport, so editor chrome occludes against rasterized depth like the raster path.
-    private var forwardDepthOnlyPipeline: MTLRenderPipelineState?
+    var forwardDepthOnlyPipeline: MTLRenderPipelineState?
     /// Single-sample depth resolved from the MSAA forward pass, so the post-resolve passes
     /// (selection mask/outline, wire, overlays) keep their single-sample pipelines and depth.
     private var resolvedDepthTexture: MTLTexture?
+    /// Renderer-owned full-drawable-size forward colour attachment for the native (full-scale) live
+    /// raster path: the MSAA colour target the forward pass renders into (its
+    /// resolve target is the drawable), or — single-sample — the colour attachment when the frame writes
+    /// the drawable directly (in which case the drawable is the attachment texture, so this stays `nil`).
+    /// Owning it here severs the live path's dependency on `MTKView.currentRenderPassDescriptor`, which
+    /// bundled this attachment with the drawable and blocked worker-side `nextDrawable()`. Reused across
+    /// frames; re-allocated when the drawable size or sample count changes. The render-scale path uses
+    /// ``scaledForwardColorTexture`` instead.
+    private var forwardColorTexture: MTLTexture?
+    /// Renderer-owned full-drawable-size forward depth attachment for the native live raster path
+    /// (paired with ``forwardColorTexture``). Replaces the view's depth attachment. Reused across frames;
+    /// re-allocated when the drawable size or sample count changes.
+    private var forwardDepthTexture: MTLTexture?
     /// Renderer-owned MSAA colour attachment used by the forward pass when the realtime render scale is
     /// `< 1` (`rasterResolutionScale`). At full scale the view's own drawable-tied MSAA colour attachment
     /// is used, so this stays `nil`. Reused across frames; re-allocated when the reduced size changes.
@@ -366,7 +404,7 @@ public final class MetalRenderer: @MainActor Renderer {
     private let sceneRenderCollector: SceneRenderCollector
     private let resourceCache: MetalResourceCache
     private let materialBinder: MetalMaterialBinder
-    private let forwardPass: MetalForwardRenderPass
+    let forwardPass: MetalForwardRenderPass
     private let shadowPass: MetalShadowPass
     private let pointShadowPass: MetalPointShadowPass
     private let spotShadowPass: MetalSpotShadowPass
@@ -390,7 +428,7 @@ public final class MetalRenderer: @MainActor Renderer {
     private let hiZCullingCoordinator = MetalHiZCullingCoordinator(
         maxFramesInFlight: MetalRenderer.maxFramesInFlight)
     private let offscreenImageRenderer: MetalOffscreenImageRenderer
-    private let pathTracerCoordinator: MetalPathTracerCoordinator
+    let pathTracerCoordinator: MetalPathTracerCoordinator
     private let spatialUpscaler: MetalSpatialUpscaler
     private let temporalUpscaler: MetalTemporalUpscaler
     private let pathTracerPreviewDriver: MetalPathTracerPreviewDriver
@@ -627,6 +665,11 @@ public final class MetalRenderer: @MainActor Renderer {
         )
         volumetricPass = try MetalVolumetricPass(device: device, library: lib)
         ambientOcclusionPass = try MetalAmbientOcclusionPass(device: device, library: lib)
+        // Ray-traced shadows require hardware ray tracing; skip the pass entirely on unsupported
+        // devices so the feature silently falls back to shadow maps.
+        if device.supportsRaytracing {
+            rtShadowPass = try MetalRTShadowPass(device: device, library: lib)
+        }
         forwardDepthOnlyPipeline = try MetalPipelineFactory.makeForwardDepthOnlyPipelineState(
             device: device,
             library: lib
@@ -673,6 +716,10 @@ public final class MetalRenderer: @MainActor Renderer {
             resolvedDepthTexture = nil
             updateResolvedDepthTexture(to: view.drawableSize)
             hiZForwardDepthTexture = nil
+            // The native forward attachments are sample-count-dependent; drop them so the next frame
+            // re-allocates against the new sample count.
+            forwardColorTexture = nil
+            forwardDepthTexture = nil
         }
     }
 
@@ -682,6 +729,10 @@ public final class MetalRenderer: @MainActor Renderer {
         updateResolvedDepthTexture(to: size)
         updateForegroundDepthTexture(to: size)
         hiZForwardDepthTexture = nil
+        // The renderer-owned native forward attachments are sized from the drawable; drop them so they
+        // re-allocate at the new size on the next full-scale frame.
+        forwardColorTexture = nil
+        forwardDepthTexture = nil
         // The render-scale forward targets are sized from the drawable; drop them so they re-allocate at
         // the new reduced size on the next scaled frame.
         scaledForwardColorTexture = nil
@@ -801,6 +852,102 @@ public final class MetalRenderer: @MainActor Renderer {
         let resolvedDepth = isMSAA ? scaledResolvedDepthTexture : depth
         guard let resolvedDepth else { return nil }
         return ScaledForwardTargets(color: color, depth: depth, resolvedDepth: resolvedDepth)
+    }
+
+    /// The renderer-owned forward attachments for the native (full-scale) live raster path.
+    private struct NativeForwardTargets {
+        /// The MSAA colour attachment the forward pass renders into (its resolve target is the drawable);
+        /// `nil` for the single-sample path, where the drawable is the colour attachment itself.
+        var color: MTLTexture?
+        /// The forward depth attachment (MSAA under MSAA, single-sample otherwise).
+        var depth: MTLTexture
+    }
+
+    /// Allocates (and caches) the renderer-owned forward colour + depth attachments for the native
+    /// (full-scale) live raster path at the given full-drawable `width`/`height` and `sampleCount`.
+    ///
+    /// Owning these here replaces `MTKView.currentRenderPassDescriptor`, which bundled the view's MSAA
+    /// colour + depth attachments *with* the drawable and so forced main-actor drawable acquisition. The
+    /// colour attachment is allocated only under MSAA (its resolve target is the drawable, bound late);
+    /// at single-sample the drawable is the colour attachment directly, so `color` is `nil`. Depth is
+    /// always renderer-owned. Byte-identical to the former view-owned attachments: same pixel formats
+    /// (`configuration.colorPixelFormat` / `.depth32Float`), sample count, and `.private` storage.
+    ///
+    /// Reuses the cached textures when size/sample count are unchanged; returns `nil` if allocation fails.
+    ///
+    /// - Performance: allocates only when the drawable size or sample count changes; reused every other
+    ///   frame. `updateDrawableSize`/`setRasterSampleCount` drop the cache so the next frame re-allocates.
+    private func nativeForwardTargets(width: Int, height: Int, sampleCount forwardSampleCount: Int) -> NativeForwardTargets? {
+        guard width > 0, height > 0 else { return nil }
+        let isMSAA = forwardSampleCount > 1
+
+        // MSAA colour attachment (nil at single-sample: the drawable is the attachment directly).
+        if isMSAA {
+            if forwardColorTexture?.width != width
+                || forwardColorTexture?.height != height
+                || forwardColorTexture?.sampleCount != forwardSampleCount {
+                let colorDescriptor = MTLTextureDescriptor.texture2DDescriptor(
+                    pixelFormat: configuration.colorPixelFormat, width: width, height: height, mipmapped: false)
+                colorDescriptor.textureType = .type2DMultisample
+                colorDescriptor.sampleCount = forwardSampleCount
+                colorDescriptor.storageMode = .private
+                colorDescriptor.usage = [.renderTarget]
+                forwardColorTexture = device.makeTexture(descriptor: colorDescriptor)
+                forwardColorTexture?.label = "Forward Color (MSAA)"
+            }
+        } else {
+            forwardColorTexture = nil
+        }
+
+        let textureType: MTLTextureType = isMSAA ? .type2DMultisample : .type2D
+        if forwardDepthTexture?.width != width
+            || forwardDepthTexture?.height != height
+            || forwardDepthTexture?.sampleCount != forwardSampleCount {
+            let depthDescriptor = MTLTextureDescriptor.texture2DDescriptor(
+                pixelFormat: .depth32Float, width: width, height: height, mipmapped: false)
+            depthDescriptor.textureType = textureType
+            depthDescriptor.sampleCount = forwardSampleCount
+            depthDescriptor.storageMode = .private
+            depthDescriptor.usage = [.renderTarget, .shaderRead]
+            forwardDepthTexture = device.makeTexture(descriptor: depthDescriptor)
+            forwardDepthTexture?.label = "Forward Depth"
+        }
+
+        if isMSAA, forwardColorTexture == nil { return nil }
+        guard let depth = forwardDepthTexture else { return nil }
+        return NativeForwardTargets(color: isMSAA ? forwardColorTexture : nil, depth: depth)
+    }
+
+    /// Builds the live raster path's forward render-pass descriptor from renderer-owned attachments,
+    /// with the drawable-tied slot left unbound.
+    ///
+    /// Replaces `MTKView.currentRenderPassDescriptor`. The descriptor is complete except for the single
+    /// drawable-dependent slot — the MSAA colour `resolveTexture` (MSAA) or the colour `texture`
+    /// (single-sample) — which stays `nil` here and is bound just before execution once the drawable is
+    /// acquired (main or worker). This lets the whole snapshot/plan/build stage run without a drawable.
+    /// Byte-identical load/store policy to the former view descriptor: colour `clear`→`store` (or
+    /// `multisampleResolve` under MSAA), depth `clear`→`store`, `clearDepth` 1.0.
+    private func makeLiveForwardRenderPassDescriptor(
+        targets: NativeForwardTargets,
+        useMSAA: Bool,
+        background: SceneBackground
+    ) -> MTLRenderPassDescriptor {
+        let descriptor = MTLRenderPassDescriptor()
+        descriptor.colorAttachments[0].loadAction = .clear
+        descriptor.colorAttachments[0].clearColor = clearColor(for: background)
+        if useMSAA, let color = targets.color {
+            descriptor.colorAttachments[0].texture = color
+            // Resolve target (the drawable) bound late.
+            descriptor.colorAttachments[0].storeAction = .multisampleResolve
+        } else {
+            // Colour attachment texture (the drawable) bound late.
+            descriptor.colorAttachments[0].storeAction = .store
+        }
+        descriptor.depthAttachment.texture = targets.depth
+        descriptor.depthAttachment.loadAction = .clear
+        descriptor.depthAttachment.clearDepth = 1.0
+        descriptor.depthAttachment.storeAction = .store
+        return descriptor
     }
 
     /// Allocates (and caches) the full-drawable-size single-sample depth target the render-scale path
@@ -1000,14 +1147,16 @@ public final class MetalRenderer: @MainActor Renderer {
         environmentCoordinator.prepareAtmosphereLUTIfNeeded(settings: atmosphere, commandQueue: queue)
     }
 
-    private func forwardEnvironmentBindings() -> MetalForwardRenderPass.EnvironmentBindings {
+    func forwardEnvironmentBindings() -> MetalForwardRenderPass.EnvironmentBindings {
         environmentCoordinator.forwardEnvironmentBindings()
     }
 
-    private func forwardShadowBindings(
+    func forwardShadowBindings(
         pointShadowSlices: [Int] = [],
         spotShadowSlices: [Int] = [],
-        spotShadowNormalOffset: Float = 0
+        spotShadowNormalOffset: Float = 0,
+        rtShadowLayers: [Int] = [],
+        rtShadowMaskTexture: MTLTexture? = nil
     ) -> MetalForwardRenderPass.ShadowBindings {
         MetalForwardRenderPass.ShadowBindings(
             directionalDepthTexture: shadowPass.depthTexture,
@@ -1017,23 +1166,31 @@ public final class MetalRenderer: @MainActor Renderer {
             spotShadowSlices: spotShadowSlices,
             spotShadowViewProjections: spotShadowPass.sliceViewProjections,
             spotShadowTexelSize: spotShadowPass.texelSize,
-            spotShadowNormalOffset: spotShadowNormalOffset
+            spotShadowNormalOffset: spotShadowNormalOffset,
+            rtShadowLayers: rtShadowLayers,
+            rtShadowMaskTexture: rtShadowMaskTexture
         )
     }
 
-    private func forwardShadowBindings(for shadowStage: ShadowStagePlan) -> MetalForwardRenderPass.ShadowBindings {
+    func forwardShadowBindings(
+        for shadowStage: ShadowStagePlan,
+        rtShadowLayers: [Int] = [],
+        rtShadowMaskTexture: MTLTexture? = nil
+    ) -> MetalForwardRenderPass.ShadowBindings {
         forwardShadowBindings(
             pointShadowSlices: shadowStage.pointShadowSlices,
             spotShadowSlices: shadowStage.spotShadowSlices,
-            spotShadowNormalOffset: shadowStage.spotShadowNormalOffset
+            spotShadowNormalOffset: shadowStage.spotShadowNormalOffset,
+            rtShadowLayers: rtShadowLayers,
+            rtShadowMaskTexture: rtShadowMaskTexture
         )
     }
 
-    private func forwardRenderOptions() -> MetalForwardRenderPass.RenderOptions {
+    func forwardRenderOptions() -> MetalForwardRenderPass.RenderOptions {
         forwardRenderOptions(from: forwardRenderSettingsSnapshot())
     }
 
-    private func forwardRenderOptions(from settings: RenderFrameSettingsSnapshot) -> MetalForwardRenderPass.RenderOptions {
+    func forwardRenderOptions(from settings: RenderFrameSettingsSnapshot) -> MetalForwardRenderPass.RenderOptions {
         MetalForwardRenderPass.RenderOptions(
             debugViewMode: settings.debugViewMode,
             exposure: settings.exposure,
@@ -1238,12 +1395,16 @@ public final class MetalRenderer: @MainActor Renderer {
         let cameraPosition = cameraNode.worldPosition
         sceneRenderCollector.cullsLightsOutsideFrustum = cullsLightsOutsideFrustum
         sceneRenderCollector.useSpatialIndex = useSpatialIndex
+        sceneRenderCollector.incrementalIndexUpdatesEnabled = incrementalIndexUpdatesEnabled
         // Only the path-tracer path consumes `sceneItems`; the realtime raster path draws from
         // `renderItems`, so skip building the full pre-cull set otherwise (big per-frame ARC saving).
         sceneRenderCollector.collectsSceneItems = renderMode == .pathTracer
         let submission = sceneRenderCollector.collect(scene: scene, camera: camera)
         frameStats.visitedNodeCount = submission.visitedNodeCount
         frameStats.culledMeshCount = submission.culledMeshCount
+        frameStats.indexEntriesUpdatedCount = submission.indexEntriesUpdated
+        frameStats.indexRebuildCount = submission.indexRebuildCount
+        frameStats.indexRefitCount = submission.indexRefitCount
         frameStats.sceneVertexCount = submission.sceneVertexCount
         frameStats.sceneTriangleCount = submission.sceneTriangleCount
         frameStats.lightCount = submission.lights.count
@@ -1281,24 +1442,42 @@ public final class MetalRenderer: @MainActor Renderer {
         }
 
         // The drawable size comes from the view, not the drawable, so the snapshot/plan/build stages
-        // below need no drawable. Under late acquisition (``MetalFramePacer/usesLateDrawableAcquisition``,
-        // the default) the drawable + render-pass descriptor are requested only after those stages
-        // succeed — `acquireDrawable()`, called just before the graph's render-pass setup — so the
-        // scarce drawable is held for the shortest possible window. Under eager acquisition (fallback)
-        // they are requested up front here.
+        // below need no drawable. The render-pass descriptor is now built by the renderer from its own
+        // MSAA colour + depth attachments instead of
+        // `MTKView.currentRenderPassDescriptor`, which bundled those attachments with the drawable and
+        // forced main-actor acquisition. Only the single drawable-tied RPD slot (the MSAA resolve target,
+        // or the single-sample colour texture) depends on the drawable, and it is bound late — after the
+        // drawable is acquired. Under late acquisition (``MetalFramePacer/usesLateDrawableAcquisition``,
+        // the default) the drawable is requested only after snapshot/plan/build succeed, so the scarce
+        // drawable is held for the shortest possible window; under eager acquisition (fallback) it is
+        // requested up front here.
         let drawableSize = view?.drawableSize ?? .zero
+        // Worker-side acquisition: for async frames with late + worker
+        // acquisition on, the drawable is born on the render worker via `CAMetalLayer.nextDrawable()`
+        // (bound below), never on main — so it never crosses a thread boundary. Otherwise it is acquired
+        // on the main actor via the `MTKView` (eager up front, or late just before submission).
+        //
+        // The **synchronous** live path (`allowsAsyncWorkerSubmission == false`, e.g. the completionless
+        // `render(scene:)`, or the async worker disabled) always acquires on the caller thread: there is
+        // no worker frame to acquire inside, `usesAsyncWorkerSubmission` is false, and the pacer's sync
+        // branch presents from the caller thread. Acquiring on main is correct there. The offscreen
+        // `renderImage` path never goes through this method (no drawable, no pacer) and is unchanged.
+        let usesWorkerDrawableAcquisition = usesAsyncWorkerSubmission
+            && framePacer.usesLateDrawableAcquisition
+            && framePacer.usesWorkerDrawableAcquisition
+        let drawableLayer = usesWorkerDrawableAcquisition ? (view?.layer as? CAMetalLayer) : nil
+        // If worker acquisition was requested but the view has no `CAMetalLayer`, fall back to main-actor
+        // acquisition rather than failing the frame (defensive; MTKView always backs onto one).
+        let acquiresDrawableOnWorker = usesWorkerDrawableAcquisition && drawableLayer != nil
         var acquiredDrawable: (any CAMetalDrawable)?
-        var acquiredRPD: MTLRenderPassDescriptor?
         var cpuDrawableWaitSeconds: CFTimeInterval = 0
         func acquireDrawable() -> Bool {
             let drawableWaitStart = CACurrentMediaTime()
             defer { cpuDrawableWaitSeconds += CACurrentMediaTime() - drawableWaitStart }
-            guard let drawable = view?.currentDrawable,
-                  let rpd = view?.currentRenderPassDescriptor else {
+            guard let drawable = view?.currentDrawable else {
                 return false
             }
             acquiredDrawable = drawable
-            acquiredRPD = rpd
             return true
         }
 
@@ -1439,42 +1618,96 @@ public final class MetalRenderer: @MainActor Renderer {
             ? scaledChromeDepthTexture(width: drawableWidth, height: drawableHeight)
             : nil
 
-        // Late drawable acquisition (default): every stage above needed only the view's size, so the
-        // scarce drawable is requested here — after snapshot/prepare/plan — immediately before the
-        // render-pass descriptor is configured for the drawable-writing passes. Under eager acquisition
-        // (fallback) it was already acquired at the top of the frame.
-        if framePacer.usesLateDrawableAcquisition, acquiredRPD == nil {
-            guard acquireDrawable() else {
-                // `cmd` already carries the slot-completion handler, so committing it (empty) releases
-                // the frame slot; do not also `abandonSlot()`, which would double-release.
+        // Build the forward render-pass descriptor from renderer-owned attachments
+        // (native path) or the render-scale reduced targets, instead of `MTKView.currentRenderPassDescriptor`.
+        // At full scale the renderer owns the MSAA colour + depth attachments (`nativeForwardTargets`); the
+        // one drawable-dependent slot (MSAA resolve target / single-sample colour texture) is bound *after*
+        // the drawable is acquired below. This is what lets the whole snapshot/plan/build stage — and, with
+        // worker-side acquisition, the acquisition itself — run without depending on the view's RPD.
+        let rpd: MTLRenderPassDescriptor
+        let nativeForwardColor: MTLTexture?
+        if let scaledTargets {
+            // Render scale: forward renders into the renderer-owned reduced colour/depth attachments; the
+            // drawable receives only the final upscale (no drawable slot in this RPD).
+            rpd = MTLRenderPassDescriptor()
+            rpd.colorAttachments[0].texture = scaledTargets.color
+            rpd.colorAttachments[0].loadAction = .clear
+            rpd.colorAttachments[0].clearColor = clearColor(for: submission.environment.background)
+            rpd.colorAttachments[0].storeAction = .store
+            rpd.colorAttachments[0].resolveTexture = nil
+            rpd.depthAttachment.texture = scaledTargets.depth
+            rpd.depthAttachment.loadAction = .clear
+            rpd.depthAttachment.clearDepth = 1.0
+            rpd.depthAttachment.storeAction = .store
+            nativeForwardColor = nil
+        } else {
+            guard let targets = nativeForwardTargets(
+                width: drawableWidth,
+                height: drawableHeight,
+                sampleCount: useMSAA ? sampleCount : 1
+            ) else {
+                frameStats.frameStatus = .skippedRendererNotReady
+                cmd.commit()
+                return
+            }
+            rpd = makeLiveForwardRenderPassDescriptor(
+                targets: targets,
+                useMSAA: useMSAA,
+                background: submission.environment.background
+            )
+            nativeForwardColor = targets.color
+        }
+
+        // Binds the drawable's texture into the two frame-graph sites that depend on it: the forward
+        // RPD's drawable-dependent colour slot (native path only) and `context.drawableTexture` (read by
+        // the drawable-writing post/upscale/foreground/chrome nodes). Runs either on the main actor now
+        // (eager/late-main acquisition) or on the render worker immediately after `nextDrawable()`
+        // (worker acquisition). Under MSAA the drawable is the resolve target of the renderer-owned MSAA
+        // colour attachment; single-sample, it is the colour attachment texture itself. The forward node
+        // retargets the colour attachment to the graph's scene-colour transient when the frame runs the
+        // HDR/post pipeline (`sceneColorActive`), so the drawable colour binding only takes effect when
+        // the forward pass writes the drawable directly.
+        let context = MetalFrameContext()
+        func bindDrawableTexture(_ drawableTexture: MTLTexture) {
+            if !usesRasterRenderScale {
+                if useMSAA, nativeForwardColor != nil {
+                    rpd.colorAttachments[0].resolveTexture = drawableTexture
+                } else {
+                    rpd.colorAttachments[0].texture = drawableTexture
+                }
+            }
+            context.drawableTexture = drawableTexture
+        }
+
+        // Main-actor acquisition (eager fallback, late-main fallback): request the drawable here — after
+        // snapshot/prepare/plan/build under late acquisition, up front under eager — and bind its texture
+        // now. Worker acquisition skips this: the drawable is acquired + bound inside the worker body so
+        // it never crosses a thread (`acquireDrawableOnWorker` below).
+        if !acquiresDrawableOnWorker {
+            if framePacer.usesLateDrawableAcquisition, acquiredDrawable == nil {
+                guard acquireDrawable() else {
+                    // `cmd` already carries the slot-completion handler, so committing it (empty) releases
+                    // the frame slot; do not also `abandonSlot()`, which would double-release.
+                    frameStats.cpuDrawableWaitTimeSeconds += cpuDrawableWaitSeconds
+                    frameStats.frameStatus = .skippedDrawableUnavailable
+                    cmd.commit()
+                    return
+                }
+            }
+            guard let drawable = acquiredDrawable else {
                 frameStats.cpuDrawableWaitTimeSeconds += cpuDrawableWaitSeconds
                 frameStats.frameStatus = .skippedDrawableUnavailable
                 cmd.commit()
                 return
             }
+            bindDrawableTexture(drawable.texture)
         }
         frameStats.cpuDrawableWaitTimeSeconds += cpuDrawableWaitSeconds
-        guard let drawable = acquiredDrawable, let rpd = acquiredRPD else {
-            frameStats.frameStatus = .skippedDrawableUnavailable
-            cmd.commit()
-            return
-        }
 
-        // Under render scale the forward pass renders into the renderer-owned reduced colour/depth
-        // attachments instead of the view's drawable-tied MSAA attachments; the reduced resolved depth
-        // feeds the post-resolve passes. At full scale the view's attachments are used unchanged.
-        if let scaledTargets {
-            rpd.colorAttachments[0].texture = scaledTargets.color
-            rpd.colorAttachments[0].resolveTexture = nil
-            rpd.depthAttachment.texture = scaledTargets.depth
-        }
-        rpd.colorAttachments[0].clearColor = clearColor(for: submission.environment.background)
-
-        // MTKView gives an MSAA colour + depth attachment (auto-resolving colour to the
-        // drawable). We additionally resolve the depth into a single-sample texture so the
-        // post-resolve passes (raster bloom, selection mask/outline, wire, overlays) depth-test
-        // against a matching texture. Raster bloom resolves scene colour to an intermediate
-        // texture first, then composites into the drawable before editor chrome.
+        // The renderer owns the forward MSAA colour + depth attachments. We additionally resolve
+        // the depth into a single-sample texture so the post-resolve passes (raster bloom, selection
+        // mask/outline, wire, overlays) depth-test against a matching texture. Raster bloom resolves scene
+        // colour to an intermediate texture first, then composites into the drawable before editor chrome.
         let runsHiZPyramid = framePlan.runsHiZPyramid
         let runsHiZVisibility = framePlan.runsHiZVisibility
         let needsHiZDepthSource = framePlan.needsHiZDepthSource
@@ -1519,9 +1752,9 @@ public final class MetalRenderer: @MainActor Renderer {
         // former inline passes; they share the frame's mutable state through `context` (a reference
         // type) and accumulate stats into `statsBox` (escaping node closures cannot capture the
         // `renderFrame`-local `frameStats`). The drawable-writing nodes read `context.drawableTexture`,
-        // which is bound just before execution — the seam the pacer uses for late acquisition.
-        let context = MetalFrameContext()
-        context.drawableTexture = drawable.texture
+        // which is bound just before execution — the seam the pacer uses for late/worker acquisition.
+        // (`context` was created above so `bindDrawableTexture` can target it; it is drawable-bound on
+        // main here, or on the worker just before the graph executes.)
         let statsBox = MetalFrameStatsBox(frameStats)
 
         let graphInputs = MetalFrameGraphBuilder.FrameGraphInputs(
@@ -1561,12 +1794,32 @@ public final class MetalRenderer: @MainActor Renderer {
             return
         }
 
+        // Worker-side acquisition closure: runs on the render worker, acquires the drawable via
+        // `CAMetalLayer.nextDrawable()` (may block; may return nil when the pool is exhausted), and binds
+        // its texture into the RPD colour slot + `context` — the two frame-graph sites that need it. The
+        // drawable it creates is used (bound), rendered into, and presented entirely inside the worker
+        // body (see `MetalFramePacer.submit`), so it never crosses a thread boundary. Returns nil on a nil
+        // `nextDrawable()`, which the pacer maps to a `.skippedDrawableUnavailable` frame. `nil` closure ⇒
+        // the drawable was acquired + bound on main above.
+        let acquireDrawableOnWorker: (() -> (any CAMetalDrawable)?)?
+        if acquiresDrawableOnWorker, let drawableLayer {
+            acquireDrawableOnWorker = {
+                guard let workerDrawable = drawableLayer.nextDrawable() else { return nil }
+                bindDrawableTexture(workerDrawable.texture)
+                return workerDrawable
+            }
+        } else {
+            acquireDrawableOnWorker = nil
+        }
+
         // Hand the built frame to the pacer, which owns the worker-vs-main submission policy and
         // present/commit-on-worker. The renderer supplies only the frame-specific hooks (buffer upload,
-        // cache prune, async stats finalize) as closures; the pacer commits `cmd` exactly once.
+        // drawable acquisition, cache prune, async stats finalize) as closures; the pacer commits `cmd`
+        // exactly once.
         let submitRequest = MetalFramePacer.SubmitRequest(
             commandBuffer: cmd,
-            drawable: drawable,
+            drawable: acquiresDrawableOnWorker ? nil : acquiredDrawable,
+            acquireDrawableOnWorker: acquireDrawableOnWorker,
             statsBox: statsBox,
             context: context,
             framePlan: framePlan,
@@ -1777,6 +2030,10 @@ public final class MetalRenderer: @MainActor Renderer {
         // builds the bindings + uniforms after rendering shadows. Declared uninitialised here only
         // so the colour nodes can capture them; the shadows node — which the graph orders first —
         // assigns them before any colour node runs, so there is no throwaway pre-computation.
+        // Ray-traced shadows (Hybrid RT-on-raster): plan which lights trace this frame. Inactive
+        // (no `.rayTraced` light / unsupported device / master-off) keeps the shadow-map path, so the
+        // default frame is byte-identical. The mask itself is traced by the `rtShadows` node below.
+        let rtShadowMaskResource = graph.declareTransient("rtShadowMask")
         graph.addPass("shadows", writes: [shadowMapsResource]) { [self] in
             guard context.pipelineFailure == nil else { return }
             encodeShadows(
@@ -1786,8 +2043,15 @@ public final class MetalRenderer: @MainActor Renderer {
                 commandBuffer: cmd,
                 stats: &statsBox.stats
             )
+            context.rtShadowPlan = planRayTracedShadows(
+                lights: rasterFrameSnapshot.lights,
+                settings: rasterFrameSnapshot.settings.shadowSettings
+            )
             context.forwardEnvironment = forwardEnvironmentBindings()
-            context.forwardShadows = forwardShadowBindings(for: shadowStage)
+            context.forwardShadows = forwardShadowBindings(
+                for: shadowStage,
+                rtShadowLayers: context.rtShadowPlan.layerForLightIndex
+            )
             context.forwardOptions = forwardRenderOptions(from: rasterFrameSnapshot.settings)
             context.frameUniforms = forwardPass.makeFrameUniforms(
                 snapshot: rasterFrameSnapshot, viewProjection: vp, cameraPosition: cameraPosition,
@@ -1797,9 +2061,34 @@ public final class MetalRenderer: @MainActor Renderer {
             )
         }
 
+        // RT shadow mask: an early depth prepass + a compute trace/denoise through the shared TLAS,
+        // ordered before forward (writes the mask the forward node reads). Skipped entirely when the
+        // plan is inactive. On a per-frame failure (no accel structure / depth) the frame safely keeps
+        // the shadow-map path (mask layers stay -1, mask stays a placeholder).
+        graph.addPass("rtShadows", reads: [shadowMapsResource], writes: [rtShadowMaskResource]) { [self] in
+            guard context.pipelineFailure == nil, context.rtShadowPlan.isActive else { return }
+            guard let result = encodeRayTracedShadowMask(
+                plan: context.rtShadowPlan,
+                snapshot: rasterFrameSnapshot,
+                submission: submission,
+                viewProjection: vp,
+                width: graphWidth,
+                height: graphHeight,
+                commandBuffer: cmd,
+                stats: &statsBox.stats
+            ) else {
+                // Fallback: drop RT for this frame so forward samples shadow maps instead.
+                context.forwardShadows.rtShadowLayers = []
+                context.frameUniforms.rtShadowOptions = .zero
+                return
+            }
+            context.forwardShadows.rtShadowMaskTexture = result.mask
+            context.frameUniforms.rtShadowOptions = SIMD4<Float>(1, Float(result.layerCount), 0, 0)
+        }
+
         let forwardWrites = [forwardTarget, forwardDepthResource]
             + (sceneColorResource == nil ? [worldColorCompleteResource] : [])
-        graph.addPass("forward", reads: [shadowMapsResource], writes: forwardWrites) { [self] in
+        graph.addPass("forward", reads: [shadowMapsResource, rtShadowMaskResource], writes: forwardWrites) { [self] in
             guard context.pipelineFailure == nil else { return }
             // GPU light tiling (opt-in): build the per-tile light lists via a compute pass on cmd
             // before the forward render encoder; the transparent node reuses the same bindings.
@@ -2709,13 +2998,21 @@ public final class MetalRenderer: @MainActor Renderer {
         stats.cpuFrameThrottleTimeSeconds += CACurrentMediaTime() - frameThrottleStart
 
         let drawableWaitStart = CACurrentMediaTime()
+        // Two command buffers (render-actor step 2a): the heavy path-traced image encodes into its own
+        // `ptCommandBuffer` (committed first) and the editor chrome + present into `cmd` (committed
+        // second). Two GPU submissions ordered by commit (PT image, then chrome over it) are visually
+        // identical to one shared buffer; the split isolates the heavy PT encode so step 3 can move only
+        // that command buffer's encode onto `RenderActor` while chrome stays on the main actor.
         guard let drawable = view.currentDrawable,
+              let ptCommandBuffer = queue.makeCommandBuffer(),
               let cmd = queue.makeCommandBuffer() else {
             framePacer.abandonSlot()
             stats.frameStatus = .skippedDrawableUnavailable
             return false
         }
         stats.cpuDrawableWaitTimeSeconds += CACurrentMediaTime() - drawableWaitStart
+        // The slot-completion handler (GPU frame time + frames-in-flight release) rides the chrome buffer,
+        // the last one committed, so the slot is released only after the full frame's GPU work completes.
         framePacer.installSlotCompletionHandler(on: cmd, gpuFrameTime: gpuFrameTime)
 
         let drawableSize = view.drawableSize
@@ -2797,19 +3094,25 @@ public final class MetalRenderer: @MainActor Renderer {
         // path copies it back after the worker returns; the async completion finalizes it directly.
         var ptStats = stats
         var encodingFailed = false
-        let encodePreviewFrame = { [self] in
-            guard pathTracerPreviewDriver.encode(
+        // Path-traced image into its own command buffer, committed before chrome so the drawable writes
+        // stay GPU-ordered (PT image first, chrome composited over it).
+        let encodePathTracedImage = { [self] in
+            let encoded = pathTracerPreviewDriver.encode(
                 snapshot: snapshot,
                 input: previewInput,
                 downsamplePipeline: downsamplePipeline,
                 targetTexture: drawable.texture,
                 resourceCache: resourceCache,
-                commandBuffer: cmd,
+                commandBuffer: ptCommandBuffer,
                 stats: &ptStats
-            ) else {
+            )
+            if !encoded {
                 encodingFailed = true
-                return
             }
+        }
+        let encodePreviewFrame = { [self] in
+            encodePathTracedImage()
+            guard !encodingFailed else { return }
             // PT-specific chrome depth prelude (depth-only pre-pass + viewport grid) — owned by the
             // driver; see `MetalPathTracerPreviewDriver.encodeChromeDepthPrelude`. Returns the depth
             // texture the shared chrome composite depth-tests against.
@@ -2846,6 +3149,8 @@ public final class MetalRenderer: @MainActor Renderer {
                 for: framePlan,
                 {
                     encodePreviewFrame()
+                    // Commit the PT-image buffer first so its drawable writes precede the chrome buffer's.
+                    ptCommandBuffer.commit()
                     // Present + commit directly from the worker (legal from any thread): presentation
                     // latency must not depend on how busy the main run loop is — same rationale as the
                     // raster async path. Main-actor bookkeeping hops to the completion below.
@@ -2873,7 +3178,10 @@ public final class MetalRenderer: @MainActor Renderer {
             )
             guard didSchedule else {
                 // The renderFrame coalescing gate normally prevents this; losing the race just skips.
+                // Nothing was encoded (the closure never ran), so commit both empty buffers to release
+                // GPU resources; the PT buffer commits first to keep the ordering invariant.
                 stats.frameStatus = .skippedRendererNotReady
+                ptCommandBuffer.commit()
                 cmd.commit()
                 return false
             }
@@ -2884,6 +3192,8 @@ public final class MetalRenderer: @MainActor Renderer {
             encodePreviewFrame()
         }
         stats = ptStats
+        // Commit the PT-image buffer first so its drawable writes precede the chrome buffer's.
+        ptCommandBuffer.commit()
         if encodingFailed {
             stats.frameStatus = .failedRenderEncoding
             cmd.commit()
@@ -2898,8 +3208,8 @@ public final class MetalRenderer: @MainActor Renderer {
     }
 
     /// Renders a still image from `scene` using `cameraNode`.
-    public func renderImage(scene: Scene, camera cameraNode: Node, size: CGSize, supersampleFactor: Int) -> RenderedImage? {
-        renderImage(
+    public func renderImage(scene: Scene, camera cameraNode: Node, size: CGSize, supersampleFactor: Int) async -> RenderedImage? {
+        await renderImage(
             scene: scene,
             camera: cameraNode,
             size: size,
@@ -2908,9 +3218,9 @@ public final class MetalRenderer: @MainActor Renderer {
     }
 
     /// Renders a still image from `scene` using `cameraNode` and explicit still-render options.
-    public func renderImage(scene: Scene, camera cameraNode: Node, size: CGSize, options: RenderImageOptions) -> RenderedImage? {
+    public func renderImage(scene: Scene, camera cameraNode: Node, size: CGSize, options: RenderImageOptions) async -> RenderedImage? {
         if renderMode == .pathTracer {
-            return renderPathTracerImage(
+            return await renderPathTracerImage(
                 scene: scene,
                 camera: cameraNode,
                 size: size,
@@ -3016,7 +3326,16 @@ public final class MetalRenderer: @MainActor Renderer {
                 shadowSettings: shadowStage.settings
             )
             let forwardEnvironment = forwardEnvironmentBindings()
-            let forwardShadows = forwardShadowBindings(for: shadowStage)
+            // Ray-traced shadows (offscreen still path): plan + trace the mask so goldens exercise the
+            // feature. Inactive (default) leaves every light on the shadow-map path, byte-identical.
+            let rtShadowPlan = planRayTracedShadows(
+                lights: rasterFrameSnapshot.lights,
+                settings: rasterFrameSnapshot.settings.shadowSettings
+            )
+            var forwardShadows = forwardShadowBindings(
+                for: shadowStage,
+                rtShadowLayers: rtShadowPlan.layerForLightIndex
+            )
             let forwardOptions = forwardRenderOptions(from: rasterFrameSnapshot.settings)
             var frameU = forwardPass.makeFrameUniforms(
                 snapshot: rasterFrameSnapshot,
@@ -3028,6 +3347,19 @@ public final class MetalRenderer: @MainActor Renderer {
                 shadows: forwardShadows,
                 options: forwardOptions
             )
+            if rtShadowPlan.isActive, let rtResult = encodeRayTracedShadowMask(
+                plan: rtShadowPlan,
+                snapshot: rasterFrameSnapshot,
+                submission: submission,
+                viewProjection: viewProjectionMatrix.metalSIMD,
+                width: target.renderWidth,
+                height: target.renderHeight,
+                commandBuffer: commandBuffer,
+                stats: &stats
+            ) {
+                forwardShadows.rtShadowMaskTexture = rtResult.mask
+                frameU.rtShadowOptions = SIMD4<Float>(1, Float(rtResult.layerCount), 0, 0)
+            }
 
             // Forward pass into the supersampled target, no editor chrome.
             let forwardDescriptor = MTLRenderPassDescriptor()
@@ -3178,27 +3510,27 @@ public final class MetalRenderer: @MainActor Renderer {
         size: CGSize,
         options: RenderImageOptions,
         onSampleProgress: (@MainActor (PathTracerStillProgress) -> Bool)?
-    ) -> RenderedImage? {
+    ) async -> RenderedImage? {
         guard renderMode == .pathTracer else {
-            return renderImage(scene: scene, camera: cameraNode, size: size, options: options)
+            return await renderImage(scene: scene, camera: cameraNode, size: size, options: options)
         }
-        guard let still = beginPathTracerStillRender(
+        guard let still = await beginPathTracerStillRender(
             scene: scene, camera: cameraNode, size: size, options: options
         ) else {
             // The realistic still image is GPU-only (the legacy CPU path tracer has been removed); if
             // the GPU still-image session is unavailable there is no fallback.
             return nil
         }
-        while still.wantsMoreSamples {
-            guard still.accumulateSample() else {
+        while await still.wantsMoreSamples {
+            guard await still.accumulateSample() else {
                 return nil
             }
-            if let onSampleProgress, onSampleProgress(still.progress) == false {
+            if let onSampleProgress, await onSampleProgress(still.progress) == false {
                 // Caller cancelled between samples — yield the partial (current-accumulation) image.
-                return still.makeImage()
+                return await still.makeImage()
             }
         }
-        return still.makeImage()
+        return await still.makeImage()
     }
 
     /// Caller-driven progressive PT still (the primary form — see the `Renderer` protocol docs). The
@@ -3209,7 +3541,7 @@ public final class MetalRenderer: @MainActor Renderer {
         camera cameraNode: Node,
         size: CGSize,
         options: RenderImageOptions
-    ) -> PathTracerStillRender? {
+    ) async -> PathTracerStillRender? {
         guard renderMode == .pathTracer,
               let camera = cameraNode.getComponent(CameraComponent.self),
               let library = try? loadCoreResourcesIfNeeded() else {
@@ -3223,6 +3555,10 @@ public final class MetalRenderer: @MainActor Renderer {
         let renderHeight = targetHeight * factor
         let stillToneMappingMode = options.toneMappingMode ?? toneMappingMode
 
+        // The scene/camera snapshot is built on the main actor (it reads live scene state); the
+        // per-sample session — which owns non-`Sendable` PT resources — is created and driven on the
+        // render actor. The captured values (`snapshot`, `device`/`queue`, settings, `resourceCache`,
+        // `library`) all cross the boundary safely.
         let savedAspect = camera.aspect
         camera.setAspect(width: Float(renderWidth), height: Float(renderHeight))
         let snapshot = SceneRenderSnapshot.make(
@@ -3233,27 +3569,37 @@ public final class MetalRenderer: @MainActor Renderer {
         )
         camera.aspect = savedAspect
 
-        guard let session = PathTracerStillSession(
-            device: device,
-            queue: queue,
-            snapshot: snapshot,
-            backend: pathTracerBackend,
-            targetWidth: targetWidth,
-            targetHeight: targetHeight,
-            supersampleFactor: factor,
-            exposure: exposure,
-            toneMappingMode: stillToneMappingMode,
-            qualitySettings: pathTracerSettings,
-            library: library,
-            resourceCache: resourceCache
-        ) else {
+        let backend = pathTracerBackend
+        let exposure = self.exposure
+        let quality = pathTracerSettings
+        let cache = resourceCache
+        let device = self.device
+        let queue = self.queue
+
+        let session = await RenderActor.shared.run {
+            PathTracerStillSession(
+                device: device,
+                queue: queue,
+                snapshot: snapshot,
+                backend: backend,
+                targetWidth: targetWidth,
+                targetHeight: targetHeight,
+                supersampleFactor: factor,
+                exposure: exposure,
+                toneMappingMode: stillToneMappingMode,
+                qualitySettings: quality,
+                library: library,
+                resourceCache: cache
+            )
+        }
+        guard let session else {
             return nil
         }
         return PathTracerStillRender(
-            wantsMoreSamples: { session.wantsMoreSamples },
-            progress: { session.progress },
-            accumulateSample: { session.accumulateSample() == .accumulated },
-            makeImage: { session.makeImage() }
+            wantsMoreSamples: { await session.wantsMoreSamples },
+            progress: { await session.progress },
+            accumulateSample: { await session.accumulateSample() == .accumulated },
+            makeImage: { await session.makeImage() }
         )
     }
 

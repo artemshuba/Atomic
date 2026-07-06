@@ -33,21 +33,38 @@ final class MetalFramePacer {
     ///   frames-in-flight slot), the pre-step-3 ordering. Kept for one release as a fallback so the
     ///   behavioral change can be bisected/disabled if a host hits a regression.
     ///
-    /// - Important: Both settings acquire the drawable on the **main actor** via the attached
-    ///   `MTKView`. Acquiring it on the *worker* via the layer's `nextDrawable()` additionally requires
-    ///   the renderer to own its MSAA colour + depth attachments instead of
-    ///   `MTKView.currentRenderPassDescriptor` (which bundles the drawable with those view-owned
-    ///   attachments); that step is deferred — see the design notes R-plan step 3.
+    /// - Important: This flag governs *when*, not *where*. ``usesWorkerDrawableAcquisition`` governs
+    ///   *where* (main actor vs. render worker). Worker-side acquisition is only reachable with late
+    ///   acquisition on (the drawable must not be acquired on main before the worker body runs).
     var usesLateDrawableAcquisition: Bool
+
+    /// Selects **where** the live drawable is acquired for async frames.
+    ///
+    /// - `true` (default): the drawable is acquired on the **render worker** via the layer's
+    ///   `CAMetalLayer.nextDrawable()`, immediately before the drawable-writing passes execute — so it is
+    ///   born on the worker and never crosses a thread boundary. Requires
+    ///   ``usesLateDrawableAcquisition`` (the drawable is not touched on main).
+    /// - `false`: the drawable is acquired on the **main actor** via the attached `MTKView` before the
+    ///   worker body runs (the pre-item-7 behavior), then presented on the worker. Kept for one release as
+    ///   a fallback so the where-change can be bisected/disabled if a host hits a regression.
+    ///
+    /// This only affects the async live raster path. The synchronous live path and the offscreen path
+    /// always acquire on the caller thread (there is no worker frame to acquire inside).
+    var usesWorkerDrawableAcquisition: Bool
 
     private let framesInFlight: MetalFramesInFlight
 
     /// Slots the throttle keeps in flight; mirrors the renderer's `maxFramesInFlight`.
     var maxFramesInFlight: Int { framesInFlight.maxFramesInFlight }
 
-    init(maxFramesInFlight: Int, usesLateDrawableAcquisition: Bool = true) {
+    init(
+        maxFramesInFlight: Int,
+        usesLateDrawableAcquisition: Bool = true,
+        usesWorkerDrawableAcquisition: Bool = true
+    ) {
         self.framesInFlight = MetalFramesInFlight(maxFramesInFlight: maxFramesInFlight)
         self.usesLateDrawableAcquisition = usesLateDrawableAcquisition
+        self.usesWorkerDrawableAcquisition = usesWorkerDrawableAcquisition
     }
 
     // MARK: Frames-in-flight slot
@@ -77,12 +94,28 @@ final class MetalFramePacer {
     // MARK: Submission policy
 
     /// Everything the pacer needs to submit one live raster frame, with the renderer-specific steps
-    /// supplied as closures so the policy (worker-vs-main, present/commit-on-worker) lives here.
+    /// supplied as closures so the policy (worker-vs-main, present/commit-on-worker, drawable
+    /// acquisition) lives here.
     struct SubmitRequest {
         /// The frame's command buffer (already carrying the slot-completion handler).
         let commandBuffer: MTLCommandBuffer
-        /// The presentable drawable to `present` after a successful encode.
-        let drawable: any CAMetalDrawable
+        /// The drawable acquired on the **main actor** before submission, or `nil` when the drawable is
+        /// acquired on the worker (``acquireDrawableOnWorker``).
+        ///
+        /// - Important: A `CAMetalDrawable` is **not** `Sendable` on this SDK; it must never cross a
+        ///   thread boundary. When this is non-`nil` the drawable was acquired on main and is presented
+        ///   on the worker (legal — `present`/`commit` are thread-safe), but the drawable object itself
+        ///   is only *read* on the worker (its texture was already bound on main). When it is `nil` the
+        ///   drawable is both acquired and used entirely inside the worker body, so it never leaves the
+        ///   worker thread.
+        let drawable: (any CAMetalDrawable)?
+        /// Acquires the drawable **on the worker** via `CAMetalLayer.nextDrawable()`, immediately before
+        /// the drawable-writing passes, and binds its texture into the frame's render-pass descriptor +
+        /// context. Returns the acquired drawable to `present`, or `nil` if `nextDrawable()` returned nil
+        /// (the pool was exhausted / the layer had no drawable within its timeout). `nil` closure ⇒
+        /// main-actor acquisition (``drawable`` is set). Runs strictly on the worker; the drawable it
+        /// creates is used and presented in the same closure and never escapes the worker thread.
+        let acquireDrawableOnWorker: (() -> (any CAMetalDrawable)?)?
         /// Shared frame stats box the graph nodes accumulate into (read for `frameStatus`).
         let statsBox: MetalFrameStatsBox
         /// Shared frame context (read for `pipelineFailure`).
@@ -117,12 +150,16 @@ final class MetalFramePacer {
 
     /// Submits a fully-built live frame, applying the worker-vs-main policy.
     ///
-    /// - Async path: `renderWorker.submitFrameIfIdle` uploads buffers, runs the graph, and `present`s +
+    /// - Async path: `renderWorker.submitFrameIfIdle` uploads buffers, acquires the drawable on the
+    ///   worker (when ``SubmitRequest/acquireDrawableOnWorker`` is set), runs the graph, and `present`s +
     ///   `commit`s **on the worker** (presentation latency is independent of main-thread busyness); the
     ///   main-actor completion prunes + finalizes stats + calls `completion`. If the worker is busy the
-    ///   frame is coalesced.
+    ///   frame is coalesced. If worker-side `nextDrawable()` returns nil the frame is skipped: the empty
+    ///   command buffer is committed (releasing the slot via its completion handler) and the status is
+    ///   stamped `.skippedDrawableUnavailable`, exactly as the main path handles a nil drawable.
     /// - Sync path: the worker encodes the graph synchronously, then this method prunes, stamps
-    ///   `.rendered`, and `present`s + `commit`s from the caller thread.
+    ///   `.rendered`, and `present`s + `commit`s from the caller thread (the drawable is always
+    ///   main-acquired for the sync path).
     ///
     /// In every path the command buffer is committed exactly once, releasing the frame slot via its
     /// completion handler.
@@ -135,13 +172,29 @@ final class MetalFramePacer {
             let didSchedule = renderWorker.submitFrameIfIdle(
                 for: request.framePlan,
                 {
+                    // Acquire the drawable on the worker: `nextDrawable()` may
+                    // block and can return nil (pool exhausted). On nil, skip exactly like the main path —
+                    // commit the empty buffer (its completion handler releases the slot) and stamp the
+                    // status; no drawable ever crosses a thread. When acquired on main, `request.drawable`
+                    // is already set and the graph's drawable texture was bound on main.
+                    let presentable: (any CAMetalDrawable)?
+                    if let acquireOnWorker = request.acquireDrawableOnWorker {
+                        guard let workerDrawable = acquireOnWorker() else {
+                            statsBox.stats.frameStatus = .skippedDrawableUnavailable
+                            cmd.commit()
+                            return
+                        }
+                        presentable = workerDrawable
+                    } else {
+                        presentable = request.drawable
+                    }
                     request.uploadBuffers()
                     request.runGraph()
-                    if context.pipelineFailure == nil {
+                    if context.pipelineFailure == nil, let presentable {
                         statsBox.stats.usedRenderGraph = true
                         statsBox.stats.didRenderFrame = true
                         statsBox.stats.frameStatus = .rendered
-                        cmd.present(request.drawable)
+                        cmd.present(presentable)
                         cmd.commit()
                     } else {
                         cmd.commit()
@@ -150,6 +203,8 @@ final class MetalFramePacer {
                 completion: {
                     if let pipelineFailure = context.pipelineFailure {
                         statsBox.stats.frameStatus = pipelineFailure
+                    } else if statsBox.stats.frameStatus == .skippedDrawableUnavailable {
+                        // Worker-side acquisition failed; nothing to prune (no frame rendered).
                     } else {
                         request.prune()
                     }
@@ -173,11 +228,18 @@ final class MetalFramePacer {
             cmd.commit()
             return .submittedSynchronously
         }
+        guard let drawable = request.drawable else {
+            // The sync path always acquires the drawable on main; a nil here is a programmer error, but
+            // fail safe by committing the buffer (releasing the slot) rather than presenting nothing.
+            statsBox.stats.frameStatus = .skippedDrawableUnavailable
+            cmd.commit()
+            return .submittedSynchronously
+        }
         request.prune()
         statsBox.stats.usedRenderGraph = true
         statsBox.stats.didRenderFrame = true
         statsBox.stats.frameStatus = .rendered
-        cmd.present(request.drawable)
+        cmd.present(drawable)
         cmd.commit()
         return .submittedSynchronously
     }

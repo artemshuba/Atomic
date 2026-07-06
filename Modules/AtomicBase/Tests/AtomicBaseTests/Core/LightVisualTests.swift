@@ -64,14 +64,15 @@ final class LightVisualTests: XCTestCase {
         camera: Node,
         dimension: Int,
         settings: RendererLightVisualSettings
-    ) throws -> RenderedImage {
+    ) async throws -> RenderedImage {
         let renderer = try MetalRenderer()
         renderer.lightVisual = settings
-        return try XCTUnwrap(renderer.renderImage(
+        let __pt23 = await renderer.renderImage(
             scene: scene,
             camera: camera,
             size: CGSize(width: dimension, height: dimension),
-            options: RenderImageOptions(supersampleFactor: 1, includesPostProcessing: false)))
+            options: RenderImageOptions(supersampleFactor: 1, includesPostProcessing: false))
+        return try XCTUnwrap(__pt23)
     }
 
     /// Counts pixels whose green channel is at least `threshold` — the lit disc body (discColor white).
@@ -97,7 +98,7 @@ final class LightVisualTests: XCTestCase {
 
     /// A 0.53deg disc reads at the analytically-expected on-screen radius, at two different FOVs. The
     /// disc scales with FOV like a real angular size (narrower FOV -> larger on-screen disc).
-    func testDiscRadiusMatchesAnalyticAtTwoFOVs() throws {
+    func testDiscRadiusMatchesAnalyticAtTwoFOVs() async throws {
         let dimension = 256
         let angularDiameter: Float = 0.00925 // ~0.53 degrees
         // Only the disc contributes (no glare), so lit pixels are the disc area alone.
@@ -107,7 +108,7 @@ final class LightVisualTests: XCTestCase {
 
         for fov: Float in [30, 60] {
             let (scene, camera) = makeScene(fovDegrees: fov)
-            let image = try render(scene: scene, camera: camera, dimension: dimension, settings: settings)
+            let image = try await render(scene: scene, camera: camera, dimension: dimension, settings: settings)
             let measuredRadius = sqrtf(Float(litPixelCount(image)) / .pi)
             let expected = analyticRadiusPixels(
                 angularDiameter: angularDiameter, fovDegrees: fov, dimension: dimension)
@@ -121,7 +122,7 @@ final class LightVisualTests: XCTestCase {
 
     /// Occlusion: a sphere between the camera and the light direction carves a clean partial eclipse —
     /// disc pixels behind the sphere are gone, disc pixels beside it remain.
-    func testSpherePartiallyEclipsesDisc() throws {
+    func testSpherePartiallyEclipsesDisc() async throws {
         let dimension = 256
         // A larger disc so the geometry can eclipse part of it while leaving a visible crescent.
         let angularDiameter: Float = 0.2
@@ -130,7 +131,7 @@ final class LightVisualTests: XCTestCase {
             discColor: Vector3(1, 1, 1), glareIntensity: 0, glareFalloff: 3)
 
         let (scene, camera) = makeScene(fovDegrees: 60)
-        let full = try render(scene: scene, camera: camera, dimension: dimension, settings: settings)
+        let full = try await render(scene: scene, camera: camera, dimension: dimension, settings: settings)
         let fullLit = litPixelCount(full)
         XCTAssertGreaterThan(fullLit, 50, "unobstructed disc must be clearly visible")
 
@@ -141,7 +142,7 @@ final class LightVisualTests: XCTestCase {
             name: "Occluder", mesh: Primitives.sphere(radius: 0.25),
             material: occluder, position: Vector3(0.1, 0, -2))
 
-        let eclipsed = try render(scene: scene, camera: camera, dimension: dimension, settings: settings)
+        let eclipsed = try await render(scene: scene, camera: camera, dimension: dimension, settings: settings)
         let eclipsedLit = litPixelCount(eclipsed)
 
         // A partial eclipse: fewer disc pixels than unobstructed, but not all of them gone.
@@ -151,14 +152,14 @@ final class LightVisualTests: XCTestCase {
 
     /// Disabled (the default) is byte-identical to a scene rendered with no light visual: the pass must
     /// add nothing when off.
-    func testDisabledIsByteIdentical() throws {
+    func testDisabledIsByteIdentical() async throws {
         let dimension = 128
         let (scene, camera) = makeScene(fovDegrees: 60)
 
-        let baseline = try render(
+        let baseline = try await render(
             scene: scene, camera: camera, dimension: dimension,
             settings: RendererLightVisualSettings()) // default: disabled
-        let explicitDisabled = try render(
+        let explicitDisabled = try await render(
             scene: scene, camera: camera, dimension: dimension,
             settings: RendererLightVisualSettings(
                 isEnabled: false, angularDiameter: 0.2,
@@ -169,17 +170,17 @@ final class LightVisualTests: XCTestCase {
     }
 
     /// The glare halo extends the lit region beyond the bare disc and carries HDR energy for bloom.
-    func testGlareAddsHaloAroundDisc() throws {
+    func testGlareAddsHaloAroundDisc() async throws {
         let dimension = 256
         let angularDiameter: Float = 0.05
         let (scene, camera) = makeScene(fovDegrees: 60)
 
-        let discOnly = try render(
+        let discOnly = try await render(
             scene: scene, camera: camera, dimension: dimension,
             settings: RendererLightVisualSettings(
                 isEnabled: true, angularDiameter: angularDiameter,
                 discColor: Vector3(1, 1, 1), glareIntensity: 0, glareFalloff: 3))
-        let withGlare = try render(
+        let withGlare = try await render(
             scene: scene, camera: camera, dimension: dimension,
             settings: RendererLightVisualSettings(
                 isEnabled: true, angularDiameter: angularDiameter,

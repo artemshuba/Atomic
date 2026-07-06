@@ -57,7 +57,8 @@ struct MaterialUniforms {
     float4 backdropLayer0ScrollOpacity; // xy=scroll velocity, z=opacity, w=has texture
     float4 backdropLayer1Transform; // xy=offset, zw=scale
     float4 backdropLayer1ScrollOpacity; // xy=scroll velocity, z=opacity, w=has texture
-    float4 emissionTextureOptions; // x=has emission texture, y=has lightmap, z=emission daylight suppression, w=reserved
+    float4 emissionTextureOptions; // x=has emission texture, y=baked-lighting layer count [0,4], z=emission daylight suppression, w=reserved
+    float4 lightLayerWeights; // per-layer scalar weights for the baked-lighting layers (x=layer0 … w=layer3)
 };
 
 struct FrameUniforms {
@@ -88,6 +89,9 @@ struct FrameUniforms {
     float4 atmosphereMie;            // x=Mie scattering, y=Mie scale height, z=anisotropy g, w=Mie extinction
     float4 atmospherePlanetCenter;   // xyz=planet center (world), w unused
     float4 volumetricRender;         // x=raymarch jitter strength (0=centered steps), yzw=reserved
+    float4 clipPlane;                // section-cut plane (nx,ny,nz,-distance); .zero = no cut
+    float4 clipCapColorAndEnabled;   // rgb=linear cap color, w=cut enabled (1/0)
+    float4 rtShadowOptions;          // x=RT shadow mask active (0/1), y=mask layer count, zw=reserved
 };
 
 // -- Leaf helpers: verbatim mirror of the engine forward pass (composition lives in AtomicForwardShading.h) --
@@ -385,7 +389,7 @@ struct AtomicSurface {
 ///   buffer(0) MaterialUniforms  buffer(1) FrameUniforms  buffer(2) SceneLight[]  buffer(3)/(4) light tiles
 ///   texture(1) specular  texture(3) directional-shadow  texture(8) irradiance  texture(9) prefiltered
 ///   texture(10) BRDF LUT  texture(11) point-shadow cube  texture(12) spot-shadow  texture(16) refraction
-///   texture(22) atmosphere-transmittance LUT  sampler(0) texture  sampler(1) shadow
+///   texture(22) atmosphere-transmittance LUT  texture(23) ray-traced shadow mask  sampler(0) texture  sampler(1) shadow
 /// (Your custom ShaderMaterial params stay at buffer(5) and custom textures at 18..21.)
 static inline float4 atomic_shade_surface(thread const AtomicSurface& surface,
                                           ShaderMaterialVertex in,
@@ -398,6 +402,7 @@ static inline float4 atomic_shade_surface(thread const AtomicSurface& surface,
                                           depth2d_array<float> spotShadowTexture,
                                           texture2d<float> refractiveSceneTexture,
                                           texture2d<float> atmosphereTransmittanceLUT,
+                                          texture2d_array<float> rtShadowMask,
                                           sampler textureSampler,
                                           sampler shadowSampler,
                                           constant MaterialUniforms& material,
@@ -437,7 +442,7 @@ static inline float4 atomic_shade_surface(thread const AtomicSurface& surface,
     return shade_surface(s, in.worldPos, in.position,
                          specularTexture, shadowTexture, irradianceTexture, prefilteredTexture,
                          brdfLUT, pointShadowTexture, spotShadowTexture, refractiveSceneTexture,
-                         atmosphereTransmittanceLUT, textureSampler, shadowSampler,
+                         atmosphereTransmittanceLUT, rtShadowMask, textureSampler, shadowSampler,
                          material, frame, lights, lightTileHeaders, lightTileIndices);
 }
 

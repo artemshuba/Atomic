@@ -33,6 +33,7 @@ final class ShaderMaterialSourceSupportTests: XCTestCase {
             depth2d_array<float> spotShadowTexture [[texture(12)]],
             texture2d<float> refractiveSceneTexture [[texture(16)]],
             texture2d<float> atmosphereTransmittanceLUT [[texture(22)]],
+            texture2d_array<float> rtShadowMask [[texture(23)]],
             sampler textureSampler [[sampler(0)]],
             sampler shadowSampler [[sampler(1)]]) {
             AtomicSurface s;
@@ -48,7 +49,7 @@ final class ShaderMaterialSourceSupportTests: XCTestCase {
             s.emission = float3(0.0);
             return atomic_shade_surface(s, in, specularTexture, shadowTexture, irradianceTexture,
                 prefilteredTexture, brdfLUT, pointShadowTexture, spotShadowTexture, refractiveSceneTexture,
-                atmosphereTransmittanceLUT, textureSampler, shadowSampler, material, frame, lights,
+                atmosphereTransmittanceLUT, rtShadowMask, textureSampler, shadowSampler, material, frame, lights,
                 lightTileHeaders, lightTileIndices);
         }
         """

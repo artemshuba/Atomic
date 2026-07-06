@@ -136,7 +136,7 @@ final class ReducedResolutionAmbientOcclusionTests: XCTestCase {
     /// Offscreen stills always evaluate AO inline at full resolution (the quality path), so
     /// `resolutionScale` must not change their output — a still at 0.5 must be byte-identical to the
     /// same scene at 1.
-    func testStillsIgnoreResolutionScale() throws {
+    func testStillsIgnoreResolutionScale() async throws {
         let renderer = try MetalRenderer()
         let scene = Scene(environment: SceneEnvironment(
             background: .color(Vector3(0, 0, 0), colorEncoding: .linear),
@@ -151,10 +151,12 @@ final class ReducedResolutionAmbientOcclusionTests: XCTestCase {
 
         renderer.ambientOcclusion = RendererAmbientOcclusionSettings(
             isEnabled: true, intensity: 1, radiusMode: .world, worldRadius: 0.5, resolutionScale: 1)
-        let full = try XCTUnwrap(renderer.renderImage(scene: scene, camera: camera, size: size, options: options))
+        let __pt59 = await renderer.renderImage(scene: scene, camera: camera, size: size, options: options)
+        let full = try XCTUnwrap(__pt59)
         renderer.ambientOcclusion = RendererAmbientOcclusionSettings(
             isEnabled: true, intensity: 1, radiusMode: .world, worldRadius: 0.5, resolutionScale: 0.5)
-        let reduced = try XCTUnwrap(renderer.renderImage(scene: scene, camera: camera, size: size, options: options))
+        let __pt60 = await renderer.renderImage(scene: scene, camera: camera, size: size, options: options)
+        let reduced = try XCTUnwrap(__pt60)
 
         XCTAssertEqual(full.rgba8Pixels, reduced.rgba8Pixels,
                        "stills must stay on the inline full-resolution AO path regardless of resolutionScale")

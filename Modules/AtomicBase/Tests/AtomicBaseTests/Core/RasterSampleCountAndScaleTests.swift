@@ -251,7 +251,7 @@ final class RasterSampleCountAndScaleTests: XCTestCase {
 
     // MARK: - Offscreen still path is unaffected by the live knobs
 
-    func testOffscreenStillUnaffectedByLiveRasterKnobs() throws {
+    func testOffscreenStillUnaffectedByLiveRasterKnobs() async throws {
         let device = MTLCreateSystemDefaultDevice()
         try XCTSkipIf(device == nil, "Metal device unavailable")
         let (scene, camera) = makeStillScene()
@@ -259,16 +259,18 @@ final class RasterSampleCountAndScaleTests: XCTestCase {
 
         // Baseline still with default live knobs.
         let baselineRenderer = try MetalRenderer()
-        let baseline = try XCTUnwrap(baselineRenderer.renderImage(
-            scene: scene, camera: camera, size: size, supersampleFactor: 1))
+        let __pt56 = await baselineRenderer.renderImage(
+            scene: scene, camera: camera, size: size, supersampleFactor: 1)
+        let baseline = try XCTUnwrap(__pt56)
 
         // Same still with the live raster knobs pushed to their extremes. The still path uses its own
         // single-sample, full-resolution config, so its pixels must be byte-identical.
         let scaledRenderer = try MetalRenderer()
         scaledRenderer.rasterSampleCount = 1
         scaledRenderer.rasterResolutionScale = 0.5
-        let scaled = try XCTUnwrap(scaledRenderer.renderImage(
-            scene: scene, camera: camera, size: size, supersampleFactor: 1))
+        let __pt57 = await scaledRenderer.renderImage(
+            scene: scene, camera: camera, size: size, supersampleFactor: 1)
+        let scaled = try XCTUnwrap(__pt57)
 
         XCTAssertEqual(scaled.width, baseline.width)
         XCTAssertEqual(scaled.height, baseline.height)
@@ -278,8 +280,9 @@ final class RasterSampleCountAndScaleTests: XCTestCase {
         // And via the configuration path (init-time knobs) too.
         let configuredRenderer = try MetalRenderer(configuration: RenderConfiguration(
             rasterSampleCount: 1, rasterResolutionScale: 0.5))
-        let configured = try XCTUnwrap(configuredRenderer.renderImage(
-            scene: scene, camera: camera, size: size, supersampleFactor: 1))
+        let __pt58 = await configuredRenderer.renderImage(
+            scene: scene, camera: camera, size: size, supersampleFactor: 1)
+        let configured = try XCTUnwrap(__pt58)
         XCTAssertEqual(configured.rgba8Pixels, baseline.rgba8Pixels,
                        "configuration-set knobs must not change the still path either")
     }

@@ -120,6 +120,12 @@ public struct RenderLight: Sendable, Equatable {
     public var sourceRadius: Float
     /// Whether this light requests shadow rendering.
     public var castsShadows: Bool
+    /// How this light computes its shadow (rasterized map vs. hardware ray-traced). Mirrors
+    /// ``LightComponent/shadowTechnique``.
+    public var shadowTechnique: LightShadowTechnique
+    /// Directional source-disk angular radius in radians for ray-traced soft shadows. Mirrors
+    /// ``LightComponent/angularRadius``.
+    public var angularRadius: Float
     /// Whether this light contributes to participating media when renderer volumetrics are enabled.
     public var participatesInVolumetrics: Bool
     /// Spot cone half-angles in radians (only meaningful for `.spot`).
@@ -141,6 +147,8 @@ public struct RenderLight: Sendable, Equatable {
         range: Float,
         sourceRadius: Float = LightComponent.defaultSourceRadius,
         castsShadows: Bool = false,
+        shadowTechnique: LightShadowTechnique = .shadowMap,
+        angularRadius: Float = 0,
         participatesInVolumetrics: Bool = true,
         innerConeAngle: Float = LightComponent.defaultInnerConeAngle,
         outerConeAngle: Float = LightComponent.defaultOuterConeAngle,
@@ -154,6 +162,8 @@ public struct RenderLight: Sendable, Equatable {
         self.range = range
         self.sourceRadius = max(0, sourceRadius)
         self.castsShadows = castsShadows
+        self.shadowTechnique = shadowTechnique
+        self.angularRadius = max(0, angularRadius)
         self.participatesInVolumetrics = participatesInVolumetrics
         self.innerConeAngle = innerConeAngle
         self.outerConeAngle = outerConeAngle
@@ -199,6 +209,16 @@ public struct SceneRenderSubmission {
     public var visitedNodeCount: Int
     /// Number of mesh items rejected by camera frustum culling.
     public var culledMeshCount: Int
+    /// Spatial-index entries re-snapshotted this collect because their transform advanced (a moved
+    /// renderable). `0` on a static frame or when the graph-walk path is used. Proves the incremental
+    /// index update does work proportional to what moved, not to total scene size.
+    public var indexEntriesUpdated: Int
+    /// Full spatial-index rebuilds this collect (`0` or `1`): a content change or a refit-quality
+    /// fallback. `0` on a transform-only or static frame once the index is warm.
+    public var indexRebuildCount: Int
+    /// Incremental BVH refits this collect (`0` or `1`): a transform-only delta refit the broad phase
+    /// instead of rebuilding it.
+    public var indexRefitCount: Int
     /// Total vertex count in the collected scene.
     public var sceneVertexCount: Int
     /// Total triangle count in the collected scene.
@@ -219,6 +239,9 @@ public struct SceneRenderSubmission {
         activeTextureReferences: Set<TextureReference> = [],
         visitedNodeCount: Int = 0,
         culledMeshCount: Int = 0,
+        indexEntriesUpdated: Int = 0,
+        indexRebuildCount: Int = 0,
+        indexRefitCount: Int = 0,
         sceneVertexCount: Int = 0,
         sceneTriangleCount: Int = 0
     ) {
@@ -235,6 +258,9 @@ public struct SceneRenderSubmission {
         self.activeTextureReferences = activeTextureReferences
         self.visitedNodeCount = visitedNodeCount
         self.culledMeshCount = culledMeshCount
+        self.indexEntriesUpdated = indexEntriesUpdated
+        self.indexRebuildCount = indexRebuildCount
+        self.indexRefitCount = indexRefitCount
         self.sceneVertexCount = sceneVertexCount
         self.sceneTriangleCount = sceneTriangleCount
     }
@@ -258,6 +284,9 @@ public struct SceneRenderSubmission {
         self.clipCapMaterial = clipCapMaterial
         visitedNodeCount = 0
         culledMeshCount = 0
+        indexEntriesUpdated = 0
+        indexRebuildCount = 0
+        indexRefitCount = 0
         sceneVertexCount = 0
         sceneTriangleCount = 0
     }
@@ -281,6 +310,13 @@ public final class SceneRenderCollector {
     /// to the graph walk (it reuses `collectMesh`/`collectLight` over the same nodes in the same
     /// order); only `visitedNodeCount` differs. Default off.
     public var useSpatialIndex = false
+    /// Test/diagnostic switch forwarded to the persistent ``SceneRenderIndex``: when `false`, a
+    /// transform-only frame rebuilds the whole index instead of taking the incremental update+refit
+    /// path. Used only for the same-session A/B in `ScaleBaselineTests`; production stays `true`.
+    var incrementalIndexUpdatesEnabled: Bool {
+        get { sceneRenderIndex.incrementalUpdatesEnabled }
+        set { sceneRenderIndex.incrementalUpdatesEnabled = newValue }
+    }
     /// When false, skip building `sceneItems` (the full pre-cull scene set). Only the path-tracer
     /// snapshot consumes `sceneItems`; the realtime raster path draws from `renderItems`,
     /// so building ~all meshes into `sceneItems` every realtime frame is pure ARC/alloc waste. Default
@@ -352,10 +388,14 @@ public final class SceneRenderCollector {
         if useSpatialIndex {
             // Persistent-index path: reuse the same per-item logic over the cached nodes (same DFS
             // order as the walk below), so the submission is identical bar `visitedNodeCount`.
+            sceneRenderIndex.resetUpdateStats()
             sceneRenderIndex.rebuildIfNeeded(
                 scene: scene,
                 contentRevision: scene.revisions.contentRevision,
                 renderTransformRevision: scene.revisions.renderTransformRevision)
+            reusableSubmission.indexEntriesUpdated = sceneRenderIndex.updateStats.entriesUpdated
+            reusableSubmission.indexRebuildCount = sceneRenderIndex.updateStats.rebuildCount
+            reusableSubmission.indexRefitCount = sceneRenderIndex.updateStats.refitCount
             for entry in sceneRenderIndex.entries {
                 collectMesh(from: entry, frustum: frustum, cameraPosition: cameraPosition, submission: &reusableSubmission)
             }
@@ -628,6 +668,9 @@ public final class SceneRenderCollector {
         }
         if let lightmapTexture = material.lightmapTexture {
             references.insert(lightmapTexture)
+            for layerTexture in material.lightmapLayerTextures {
+                references.insert(layerTexture)
+            }
         }
         if let displacementTexture = material.displacementTexture {
             references.insert(displacementTexture)
@@ -671,6 +714,8 @@ public final class SceneRenderCollector {
                 range: lightComponent.range,
                 sourceRadius: lightComponent.sourceRadius,
                 castsShadows: lightComponent.castsShadows,
+                shadowTechnique: lightComponent.shadowTechnique,
+                angularRadius: lightComponent.angularRadius,
                 participatesInVolumetrics: lightComponent.participatesInVolumetrics,
                 innerConeAngle: lightComponent.innerConeAngle,
                 outerConeAngle: lightComponent.outerConeAngle,

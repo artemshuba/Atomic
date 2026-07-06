@@ -84,9 +84,26 @@ final class MetalTemporalUpscaler {
         return outputWidth >= sourceWidth && outputHeight >= sourceHeight
     }
 
-    /// Encodes one temporal upscale. `colorTexture` is the resolved HDR (`rgba16Float`) preview,
+    /// Encodes one temporal upscale. `colorTexture` is the resolved, tone-mapped (`rgba16Float`) preview,
     /// `depthTexture` the device-depth AOV, `motionTexture` the screen-space motion AOV (prev−cur pixels).
-    /// `jitterOffset` is the current frame's sub-pixel jitter; `resetHistory` is true on a camera cut.
+    /// `jitterOffset` is the current frame's sub-pixel jitter; `resetHistory` is true on a content cut.
+    ///
+    /// MetalFX input contract (checked against the macOS 27
+    /// `MTLFXTemporalScaler.h`):
+    /// - **Motion** (`motionVectorScale = (1,1)`): MetalFX expects each source-pixel motion vector to point
+    ///   to that pixel's location in the *previous* frame, in Metal device coordinates (`(0,0)` = top-left).
+    ///   Its spec example: an object moving down-right by 10px → motion `(-10,-10)`. The AOV writes exactly
+    ///   `prevPixel − curPixel` in top-left-origin pixels → matches with scale `(1,1)`.
+    /// - **Jitter** (`jitteredMotionVectorsEnabled = NO`, the default): MetalFX un-jitters the color itself
+    ///   using `jitterOffset`, and assumes the motion vectors are jitter-free. The megakernel jitters the
+    ///   *ray* (`tid + 0.5 + preview_pixel_jitter`) but computes motion from the *un-jittered* camera
+    ///   matrices, so the MVs are jitter-free as required; `jitterOffset` is that same sub-pixel offset.
+    /// - **Depth** (`depthReversed = false`): the depth AOV is `clip.z/clip.w` in `[0,1]` from the standard
+    ///   right-handed projection (near = 0, far = 1) — not reverse-Z.
+    /// - **Exposure**: unset (`preExposure = 1`, no exposure texture, auto-exposure off). The color texture
+    ///   is already exposed + tone-mapped by the resolve pass, so a second exposure would double-apply.
+    /// - **Reactive mask**: not wired (nil). Acceptable for the current scenes; a reactive mask would only
+    ///   help fast-moving transparents/particles favour the current frame — a documented follow-up.
     func encode(
         colorTexture: MTLTexture,
         depthTexture: MTLTexture,

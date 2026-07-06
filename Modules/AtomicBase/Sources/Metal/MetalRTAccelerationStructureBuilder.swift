@@ -12,10 +12,28 @@ struct MetalRTAccelerationStructureFrame {
     var memoryByteCount: Int
 }
 
+/// Per-frame acceleration-build accounting, proving the static/dynamic partition: a frame's cost is
+/// proportional to the moved/deformed set plus the (cheap) top level, never the whole scene.
+///
+/// Classification is inferred, needing no host API: a mesh whose `(meshID, meshContentVersion)` is
+/// already cached counts as `bottomLevelReused` (its geometry is unchanged, whether or not it moved);
+/// one whose version bumped or that is new counts as `bottomLevelBuilt` (deformed/added geometry). The
+/// top level is rebuilt whenever anything moved or the mesh set changed (`topLevelRebuilt`), and skipped
+/// entirely when the whole frame is reused (`didReuseCachedFrame`).
+struct MetalRTAccelerationStructureBuildStats: Equatable {
+    /// Bottom-level structures built this frame (new or version-changed/deformed meshes).
+    var bottomLevelBuilt: Int = 0
+    /// Bottom-level structures reused from cache this frame (unchanged geometry, moved or not).
+    var bottomLevelReused: Int = 0
+    /// Whether the top level was (re)built this frame. False only on a fully reused frame.
+    var topLevelRebuilt: Bool = false
+}
+
 struct MetalRTAccelerationStructureBuildResult {
     var frame: MetalRTAccelerationStructureFrame?
     var buildTimeSeconds: Double
     var didReuseCachedFrame: Bool
+    var buildStats: MetalRTAccelerationStructureBuildStats = MetalRTAccelerationStructureBuildStats()
 }
 
 final class MetalRTAccelerationStructureBuilder {
@@ -85,12 +103,14 @@ final class MetalRTAccelerationStructureBuilder {
 
         func result(
             frame: MetalRTAccelerationStructureFrame?,
-            didReuseCachedFrame: Bool = false
+            didReuseCachedFrame: Bool = false,
+            buildStats: MetalRTAccelerationStructureBuildStats = MetalRTAccelerationStructureBuildStats()
         ) -> MetalRTAccelerationStructureBuildResult {
             MetalRTAccelerationStructureBuildResult(
                 frame: frame,
                 buildTimeSeconds: CACurrentMediaTime() - buildStart,
-                didReuseCachedFrame: didReuseCachedFrame
+                didReuseCachedFrame: didReuseCachedFrame,
+                buildStats: buildStats
             )
         }
 
@@ -115,6 +135,7 @@ final class MetalRTAccelerationStructureBuilder {
         var instancePrimitiveOffsets: [UInt32] = []
         var instanceGeometryIndices: [Int] = []
         var newBLASCache: [UUID: CachedBLAS] = [:]
+        var buildStats = MetalRTAccelerationStructureBuildStats()
         var primitiveCount = 0
         var memoryByteCount = 0
         var primitiveStart = 0
@@ -134,6 +155,7 @@ final class MetalRTAccelerationStructureBuilder {
                 blasMemory = cached.structure.allocatedSize + cached.memoryByteCount
                 triangleCount = cached.triangleCount
                 newBLASCache[item.meshID] = cached
+                buildStats.bottomLevelReused += 1
             } else {
                 guard let buffers = makeGeometryBuffers(from: item) else { continue }
                 guard let built = encodeBottomLevelAccelerationStructure(
@@ -156,6 +178,7 @@ final class MetalRTAccelerationStructureBuilder {
                     triangleCount: buffers.triangleCount,
                     memoryByteCount: buffers.memoryByteCount
                 )
+                buildStats.bottomLevelBuilt += 1
             }
 
             bottomLevelAccelerationStructures.append(blas)
@@ -187,6 +210,10 @@ final class MetalRTAccelerationStructureBuilder {
         }
 
         encoder.endEncoding()
+        // The top level is always rebuilt on a non-reused frame — it references the (possibly reused)
+        // bottom-level set with this frame's instance transforms. Its cost is proportional to the
+        // instance count, not the triangle count, which is what makes moving geometry cheap.
+        buildStats.topLevelRebuilt = true
 
         memoryByteCount += topLevel.allocatedSize
         memoryByteCount += instanceBuffer.length
@@ -209,7 +236,7 @@ final class MetalRTAccelerationStructureBuilder {
             instancePrimitiveOffsetBuffer: instancePrimitiveOffsetBuffer,
             scratchBuffers: scratchBuffers
         )
-        return result(frame: frame)
+        return result(frame: frame, buildStats: buildStats)
     }
 
     private func makeGeometryBuffers(from item: RenderGeometrySnapshot) -> GeometryBuffers? {

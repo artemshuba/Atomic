@@ -342,15 +342,17 @@ final class MetalPathTracerPassTests: XCTestCase {
     }
 
     @MainActor
-    func testGPUPathTracerStillImageRendererProducesRGBA8Image() throws {
+    func testGPUPathTracerStillImageRendererProducesRGBA8Image() async throws {
         guard let device = MTLCreateSystemDefaultDevice() else {
             throw XCTSkip("Metal device unavailable")
         }
         let queue = try XCTUnwrap(device.makeCommandQueue())
         let library = try makeAtomicBaseLibrary(device: device)
         let snapshot = try makePreviewParitySnapshot()
-        let renderer = MetalPathTracerStillImageRenderer(device: device, queue: queue)
-        let image = try XCTUnwrap(renderer.renderImage(
+        let renderer = await RenderActor.shared.run {
+            MetalPathTracerStillImageRenderer(device: device, queue: queue)
+        }
+        let __pt29 = await renderer.renderImage(
             snapshot: snapshot,
             backend: .compute,
             targetWidth: 12,
@@ -361,7 +363,8 @@ final class MetalPathTracerPassTests: XCTestCase {
             qualitySettings: RendererPathTracerSettings(),
             library: library,
             resourceCache: MetalResourceCache(device: device)
-        ))
+        )
+        let image = try XCTUnwrap(__pt29)
 
         XCTAssertEqual(image.width, 12)
         XCTAssertEqual(image.height, 8)
@@ -372,7 +375,7 @@ final class MetalPathTracerPassTests: XCTestCase {
     }
 
     @MainActor
-    func testGPUPathTracerStillImageRendererUsesMaterialTextureAtlas() throws {
+    func testGPUPathTracerStillImageRendererUsesMaterialTextureAtlas() async throws {
         guard let device = MTLCreateSystemDefaultDevice() else {
             throw XCTSkip("Metal device unavailable")
         }
@@ -396,8 +399,10 @@ final class MetalPathTracerPassTests: XCTestCase {
         let snapshot = try makeUnlitTexturedSnapshot(
             textureReference: TextureReference.file(textureURL, colorEncoding: .linear)
         )
-        let renderer = MetalPathTracerStillImageRenderer(device: device, queue: queue)
-        let image = try XCTUnwrap(renderer.renderImage(
+        let renderer = await RenderActor.shared.run {
+            MetalPathTracerStillImageRenderer(device: device, queue: queue)
+        }
+        let __pt30 = await renderer.renderImage(
             snapshot: snapshot,
             backend: .compute,
             targetWidth: 16,
@@ -408,7 +413,8 @@ final class MetalPathTracerPassTests: XCTestCase {
             qualitySettings: RendererPathTracerSettings(),
             library: library,
             resourceCache: MetalResourceCache(device: device)
-        ))
+        )
+        let image = try XCTUnwrap(__pt30)
 
         let center = normalizedPixel(in: image, x: 8, y: 8)
         XCTAssertGreaterThan(center.x, 0.75)
@@ -1081,6 +1087,41 @@ final class MetalPathTracerPassTests: XCTestCase {
         XCTAssertEqual(lights[1].v2.w, total, accuracy: 1e-4)
     }
 
+    /// The Walker alias table (aliasData) must reproduce the exact per-emitter selection pdfs (v1.w) when
+    /// sampled with the same logic the GPU uses: bucket = floor(u0 * n); keep bucket if u1 < q, else alias.
+    /// This is the O(1) drop-in for the O(n) CDF scan — variance-identical, so the marginal selection
+    /// distribution must match to floating-point precision.
+    @MainActor
+    func testEmissiveAliasTableReproducesSelectionPdfs() {
+        func emitter(_ radiance: Float, area: Float) -> GPUPathTracerEmissiveLight {
+            GPUPathTracerEmissiveLight(
+                v0: .zero, v1: .zero, v2: .zero,
+                emissionAndArea: SIMD4<Float>(radiance, radiance, radiance, area))
+        }
+        // A skewed mix of emitter powers (the case an alias table must get exactly right).
+        var lights = [
+            emitter(20, area: 3), emitter(1, area: 0.2), emitter(5, area: 1),
+            emitter(0.5, area: 2), emitter(8, area: 0.7)
+        ]
+        MetalPathTracerPass.assignEmissiveImportanceSampling(to: &lights)
+        let n = lights.count
+
+        // Analytically integrate the GPU alias-sample probability of picking each emitter j:
+        //   P(j) = (1/n) * q_j  +  sum over buckets b whose alias is j of (1/n) * (1 - q_b).
+        var probability = [Float](repeating: 0, count: n)
+        for b in 0..<n {
+            let q = lights[b].aliasData.y
+            probability[b] += (1.0 / Float(n)) * q
+            let aliasIndex = Int(lights[b].aliasData.x)
+            probability[aliasIndex] += (1.0 / Float(n)) * (1 - q)
+        }
+        for j in 0..<n {
+            XCTAssertEqual(probability[j], lights[j].v1.w, accuracy: 1e-5,
+                "alias-table selection probability for emitter \(j) must equal its power-proportional pdf")
+        }
+        XCTAssertEqual(probability.reduce(0, +), 1, accuracy: 1e-5)
+    }
+
     func testPathTracerShaderUsesPowerWeightedEmissiveSelection() throws {
         let sourceURL = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent()
@@ -1090,9 +1131,9 @@ final class MetalPathTracerPassTests: XCTestCase {
             .appendingPathComponent("Sources/Metal/PathTracer.metal")
         let source = try String(contentsOf: sourceURL, encoding: .utf8)
 
-        // NEE must scan the power CDF (emissiveLights[e].v0.w) and weight by the stored selection pdf
-        // (light.v1.w) rather than picking uniformly.
-        XCTAssertTrue(source.contains("emissiveLights[e].v0.w"))
+        // NEE must select emitters power-proportionally: the O(1) Walker alias table
+        // (pt_sample_emitter_alias) and weight by the stored selection pdf (light.v1.w), not uniformly.
+        XCTAssertTrue(source.contains("pt_sample_emitter_alias"))
         XCTAssertTrue(source.contains("light.v1.w"))
     }
 
@@ -1190,7 +1231,9 @@ final class MetalPathTracerPassTests: XCTestCase {
             volumetricParams: .zero,
             volumetricAmbient: .zero,
             volumetricOptions: .zero,
-            previousViewProjection: matrix_identity_float4x4
+            previousViewProjection: matrix_identity_float4x4,
+            samplingParams: .zero,
+            restirReuse: .zero
         )
 
         let descriptor = MTLRenderPassDescriptor()
@@ -1857,8 +1900,10 @@ final class MetalPathTracerPassTests: XCTestCase {
         let temporal = try renderAccumulatedPixels(
             backend: .compute, snapshot: snapshot, width: w, height: h, samples: 256,
             device: device, library: library,
+            // Spatial reuse off: this test is a focused guard on the temporal reprojection (unbiased). The
+            // biased-clamped spatial-reuse residual is bounded separately by the item-21 energy probe.
             settings: RendererPathTracerSettings(lightSampling: .restir, restirCandidateCount: 1,
-                                                  restirTemporalReuse: true))
+                                                  restirTemporalReuse: true, restirSpatialReuse: false))
 
         var neeFloor: Float = 0, tmpFloor: Float = 0, floorCount = 0
         var neeBright: Float = 0, tmpBright: Float = 0, brightCount = 0

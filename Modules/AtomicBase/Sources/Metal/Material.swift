@@ -1303,7 +1303,8 @@ struct MaterialUniforms {
     var backdropLayer0ScrollOpacity: SIMD4<Float> // xy=scroll velocity, z=opacity, w=has texture
     var backdropLayer1Transform: SIMD4<Float> // xy=offset, zw=scale
     var backdropLayer1ScrollOpacity: SIMD4<Float> // xy=scroll velocity, z=opacity, w=has texture
-    var emissionTextureOptions: SIMD4<Float> // x=has emission texture, y=has lightmap, z=emission daylight suppression, w=reserved
+    var emissionTextureOptions: SIMD4<Float> // x=has emission texture, y=baked-lighting layer count [0,4], z=emission daylight suppression, w=reserved
+    var lightLayerWeights: SIMD4<Float> // per-layer scalar weights for the baked-lighting layers (x=layer0 … w=layer3)
 
     static func surface(
         color: Vector3 = Vector3(1, 1, 1),
@@ -1319,7 +1320,8 @@ struct MaterialUniforms {
         hasOcclusionRoughnessMetallicTexture: Bool = false,
         hasDisplacementTexture: Bool = false,
         hasEmissionTexture: Bool = false,
-        hasLightmap: Bool = false,
+        lightmapLayerCount: Int = 0,
+        lightLayerWeights: SIMD4<Float> = SIMD4<Float>(repeating: 1),
         uvTransform: MaterialUVTransform = MaterialUVTransform(),
         textureFactors: MaterialTextureFactors = MaterialTextureFactors(),
         lightingEnabled: Bool = true,
@@ -1492,12 +1494,18 @@ struct MaterialUniforms {
             backdropLayer1ScrollOpacity: .zero,
             emissionTextureOptions: SIMD4<Float>(
                 hasEmissionTexture ? 1 : 0,
-                hasLightmap ? 1 : 0,
+                Float(max(0, min(MaterialUniforms.maximumLightLayerCount, lightmapLayerCount))),
                 max(0, min(1, emissionKeyLightSuppression)),
                 0
-            )
+            ),
+            lightLayerWeights: lightLayerWeights
         )
     }
+
+    /// Maximum number of weighted baked-lighting layers a ``TextureMaterial`` composes over its base
+    /// colour. Fixed small constant so the weights fit one `float4` GPU register and the fragment
+    /// shader can unroll the layer loop.
+    static let maximumLightLayerCount = 4
 
     static func portalBackdrop(
         material: PortalBackdropMaterial,
@@ -1553,7 +1561,8 @@ struct MaterialUniforms {
             backdropLayer0ScrollOpacity: backdropScrollOpacity(layer0, hasTexture: hasLayer0Texture),
             backdropLayer1Transform: backdropTransform(layer1),
             backdropLayer1ScrollOpacity: backdropScrollOpacity(layer1, hasTexture: hasLayer1Texture),
-            emissionTextureOptions: .zero
+            emissionTextureOptions: .zero,
+            lightLayerWeights: SIMD4<Float>(repeating: 1)
         )
     }
 
@@ -1603,14 +1612,41 @@ public class TextureMaterial: Material {
     /// `emissionTexture.rgb * surface.emissionColor * surface.emissionStrength`; when nil, the
     /// multiplier is white and existing uniform emission behavior is preserved.
     public var emissionTexture: TextureReference?
-    /// Precomputed lightmap sampled by the mesh's secondary UV (`Vertex.uv1`) and multiplied into the
-    /// albedo. With lighting disabled this gives a baked-lit look (e.g. Quake BSP) without baking the
-    /// lightmap into the diffuse atlas. `nil` disables lightmapping.
+    /// Base baked-lighting layer (layer 0) sampled by the mesh's secondary UV (`Vertex.uv1`) and
+    /// composed onto the albedo. With lighting disabled this gives a baked-lit look (e.g. an imported
+    /// baked-lighting atlas) without baking the lighting into the diffuse atlas. `nil` disables all
+    /// baked-lighting layers.
     ///
-    /// - Note: Raster-only (the path tracer does not sample it). Round-trips through `.ascene`,
-    ///   `.amaterial`, and `.amesh` (with the second UV); ModelIO model import does not yet read a
-    ///   second UV set.
+    /// This is layer 0 of the weighted baked-lighting stack: the material composes up to
+    /// ``maximumLightLayerCount`` layers (this texture plus ``lightmapLayerTextures``), each scaled by
+    /// the matching entry of ``lightLayerWeights`` before the sum modulates the base colour. A single
+    /// layer with weight 1 is byte-identical to the pre-layers behaviour.
+    ///
+    /// - Note: Raster-only (the path tracer resolves the weighted layers at accumulation start; see
+    ///   ``lightLayerWeights``). Round-trips through `.ascene`, `.amaterial`, and `.amesh` (with the
+    ///   second UV); ModelIO model import does not yet read a second UV set.
     public var lightmapTexture: TextureReference?
+    /// Additional baked-lighting layers (layers 1…``maximumLightLayerCount``-1), sampled by the same
+    /// secondary UV as ``lightmapTexture`` and each scaled by the matching ``lightLayerWeights`` entry.
+    /// Entries past ``maximumLightLayerCount``-1 are ignored. Empty (default) means a single layer.
+    ///
+    /// - Note: Layers are only composed when ``lightmapTexture`` (layer 0) is set; a `nil` layer 0
+    ///   disables the whole stack regardless of this array.
+    /// - Note: Runtime-only. Layer 0 (``lightmapTexture``) round-trips through `.amaterial`/`.ascene`;
+    ///   these extra layers and ``lightLayerWeights`` are host-assigned at construction and animated at
+    ///   runtime, so they are not serialized.
+    public var lightmapLayerTextures: [TextureReference]
+    /// Per-layer scalar weights for the baked-lighting stack (`[0]`=layer0 … `[3]`=layer3). Each weight
+    /// multiplies its layer's sampled colour before the layers are summed and modulate the base colour.
+    ///
+    /// Mutating these weights on a live material is a cheap per-frame uniform update: it does **not**
+    /// reassign the material, so it does not bump the owning node's content revision, does not rebuild
+    /// the render index, and does not re-upload any texture. Fewer than ``maximumLightLayerCount``
+    /// entries leave the remaining layers at weight 1; extra entries are ignored.
+    ///
+    /// - Important: In the path tracer the weights are resolved at accumulation start; changing a weight
+    ///   is an explicit, bounded accumulation invalidation (a new frame key), not a silent no-op.
+    public var lightLayerWeights: [Float]
     /// Height/displacement map used by shader-only parallax/bump effects.
     public var displacementTexture: TextureReference?
     /// Tiling/offset applied to all texture lookups.
@@ -1775,6 +1811,8 @@ public class TextureMaterial: Material {
         occlusionRoughnessMetallicTexture: TextureReference? = nil,
         emissionTexture: TextureReference? = nil,
         lightmapTexture: TextureReference? = nil,
+        lightmapLayerTextures: [TextureReference] = [],
+        lightLayerWeights: [Float] = [],
         displacementTexture: TextureReference? = nil,
         uvTransform: MaterialUVTransform = MaterialUVTransform(),
         textureFactors: MaterialTextureFactors = MaterialTextureFactors(),
@@ -1838,11 +1876,36 @@ public class TextureMaterial: Material {
         self.occlusionRoughnessMetallicTexture = occlusionRoughnessMetallicTexture
         self.emissionTexture = emissionTexture
         self.lightmapTexture = lightmapTexture
+        self.lightmapLayerTextures = lightmapLayerTextures
+        self.lightLayerWeights = lightLayerWeights
         self.displacementTexture = displacementTexture
         self.uvTransform = uvTransform
         self.textureFactors = textureFactors
         self.lightingEnabled = lightingEnabled
         self.usesVertexColor = usesVertexColor
         self.cullMode = cullMode
+    }
+
+    /// Resolved baked-lighting layer stack for the renderer: the active layer count, the extra layer
+    /// textures (layers 1…), and the per-layer weights packed into a `float4`.
+    ///
+    /// Resolution rules (all clamped to ``MaterialUniforms/maximumLightLayerCount``):
+    /// - Layer 0 is ``lightmapTexture``; when it is `nil` the whole stack is disabled (count 0).
+    /// - Extra layers come from ``lightmapLayerTextures`` in order.
+    /// - ``lightLayerWeights`` fills the `float4` in order; missing entries default to weight 1, so a
+    ///   material with one layer and no explicit weights is byte-identical to the pre-layers path.
+    ///
+    /// - Performance: allocates a small array for the extra textures; called once per material per
+    ///   frame during snapshotting, not per draw.
+    func resolvedLightLayers() -> (count: Int, extraTextures: [TextureReference], weights: SIMD4<Float>) {
+        var weights = SIMD4<Float>(repeating: 1)
+        for index in 0..<MaterialUniforms.maximumLightLayerCount where index < lightLayerWeights.count {
+            weights[index] = lightLayerWeights[index]
+        }
+        guard lightmapTexture != nil else {
+            return (0, [], weights)
+        }
+        let extras = Array(lightmapLayerTextures.prefix(MaterialUniforms.maximumLightLayerCount - 1))
+        return (1 + extras.count, extras, weights)
     }
 }

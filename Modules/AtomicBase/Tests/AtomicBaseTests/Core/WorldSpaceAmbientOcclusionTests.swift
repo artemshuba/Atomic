@@ -65,26 +65,27 @@ final class WorldSpaceAmbientOcclusionTests: XCTestCase {
     @MainActor
     private func renderCorner(
         renderer: MetalRenderer, scene: Scene, dimension: Int
-    ) throws -> RenderedImage {
-        try XCTUnwrap(renderer.renderImage(
+    ) async throws -> RenderedImage {
+        let __pt81 = await renderer.renderImage(
             scene: scene,
             camera: try XCTUnwrap(scene.activeCamera),
             size: CGSize(width: dimension, height: dimension),
-            options: Self.imageOptions))
+            options: Self.imageOptions)
+        return try XCTUnwrap(__pt81)
     }
 
     @MainActor
-    func testWorldRadiusModeDarkensWallFloorJunction() throws {
+    func testWorldRadiusModeDarkensWallFloorJunction() async throws {
         let renderer = try MetalRenderer()
         let scene = makeCornerScene()
         let dimension = 128
 
         renderer.ambientOcclusion = RendererAmbientOcclusionSettings(isEnabled: false)
-        let baseline = try renderCorner(renderer: renderer, scene: scene, dimension: dimension)
+        let baseline = try await renderCorner(renderer: renderer, scene: scene, dimension: dimension)
 
         renderer.ambientOcclusion = RendererAmbientOcclusionSettings(
             isEnabled: true, intensity: 1, radiusMode: .world, worldRadius: 0.5)
-        let occluded = try renderCorner(renderer: renderer, scene: scene, dimension: dimension)
+        let occluded = try await renderCorner(renderer: renderer, scene: scene, dimension: dimension)
 
         let cameraNode = try XCTUnwrap(scene.activeCamera)
         // On the floor 0.15 m in front of the wall — inside the 0.5 m occlusion reach.
@@ -109,17 +110,17 @@ final class WorldSpaceAmbientOcclusionTests: XCTestCase {
     }
 
     @MainActor
-    func testWorldRadiusReachIsResolutionIndependent() throws {
+    func testWorldRadiusReachIsResolutionIndependent() async throws {
         let renderer = try MetalRenderer()
         let scene = makeCornerScene()
 
         var ratios: [Float] = []
         for dimension in [96, 192] {
             renderer.ambientOcclusion = RendererAmbientOcclusionSettings(isEnabled: false)
-            let baseline = try renderCorner(renderer: renderer, scene: scene, dimension: dimension)
+            let baseline = try await renderCorner(renderer: renderer, scene: scene, dimension: dimension)
             renderer.ambientOcclusion = RendererAmbientOcclusionSettings(
                 isEnabled: true, intensity: 1, radiusMode: .world, worldRadius: 0.5)
-            let occluded = try renderCorner(renderer: renderer, scene: scene, dimension: dimension)
+            let occluded = try await renderCorner(renderer: renderer, scene: scene, dimension: dimension)
 
             let junction = try pixel(
                 of: Vector3(0, 0, 0.15), camera: try XCTUnwrap(scene.activeCamera),
@@ -137,21 +138,21 @@ final class WorldSpaceAmbientOcclusionTests: XCTestCase {
     }
 
     @MainActor
-    func testPixelRadiusModeIgnoresWorldRadiusField() throws {
+    func testPixelRadiusModeIgnoresWorldRadiusField() async throws {
         let renderer = try MetalRenderer()
         let scene = makeCornerScene()
         let dimension = 96
 
         renderer.ambientOcclusion = RendererAmbientOcclusionSettings(isEnabled: false)
-        let baseline = try renderCorner(renderer: renderer, scene: scene, dimension: dimension)
+        let baseline = try await renderCorner(renderer: renderer, scene: scene, dimension: dimension)
 
         renderer.ambientOcclusion = RendererAmbientOcclusionSettings(
             isEnabled: true, intensity: 1, radius: 6)
-        let historical = try renderCorner(renderer: renderer, scene: scene, dimension: dimension)
+        let historical = try await renderCorner(renderer: renderer, scene: scene, dimension: dimension)
 
         renderer.ambientOcclusion = RendererAmbientOcclusionSettings(
             isEnabled: true, intensity: 1, radius: 6, radiusMode: .pixels, worldRadius: 3)
-        let withWorldField = try renderCorner(renderer: renderer, scene: scene, dimension: dimension)
+        let withWorldField = try await renderCorner(renderer: renderer, scene: scene, dimension: dimension)
 
         XCTAssertEqual(
             historical.rgba8Pixels, withWorldField.rgba8Pixels,
