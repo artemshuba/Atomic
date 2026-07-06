@@ -97,6 +97,43 @@ final class GoldenImageRegressionTests: XCTestCase {
         try assertMatchesGolden(image, named: "pt_transparency_emission_compute")
     }
 
+    // MARK: - Weighted baked-lighting layers
+
+    /// A quad lit by two baked-lighting layers on UV1: a warm layer at weight 1 and a cool layer at
+    /// weight 0.5, composed onto a mid-grey base with scene lighting disabled. The look is the warm
+    /// tone dominating with a cool wash — the visible proof that layers sum by weight rather than one
+    /// winning. Deterministic (procedural quad, generated 1x1 layer textures, time = 0).
+    func testGoldenLayeredLightmap() async throws {
+        let renderer = try makeRenderer()
+        let (scene, camera) = makeLayeredLightmapScene()
+        let __ptLayered = await renderer.renderImage(
+            scene: scene, camera: camera, size: CGSize(width: 192, height: 144), supersampleFactor: 1)
+        let image = try XCTUnwrap(__ptLayered)
+        try assertMatchesGolden(image, named: "layered_lightmap_forward")
+    }
+
+    /// Grey base + warm layer (1.0, 0.85, 0.6) at weight 1.0 + cool layer (0.4, 0.55, 1.0) at weight
+    /// 0.5, both on UV1, lighting disabled so the output is purely the weighted baked composition.
+    private func makeLayeredLightmapScene() -> (Scene, Node) {
+        func layer(_ r: UInt8, _ g: UInt8, _ b: UInt8) -> TextureReference {
+            TextureReference.generated(
+                TextureAsset.rgba8Unorm(id: UUID(), revision: 0, width: 1, height: 1, bytes: [r, g, b, 255]),
+                colorEncoding: .linear)
+        }
+        let scene = Scene(environment: SceneEnvironment(
+            background: .color(Vector3(0.02, 0.02, 0.03), colorEncoding: .linear)))
+        let camera = scene.addCamera(position: Vector3(0, 0, 3), lookAt: .zero, fov: 55)
+        let material = TextureMaterial(
+            color: Vector3(0.6, 0.6, 0.6),
+            colorEncoding: .linear,
+            lightmapTexture: layer(255, 217, 153),
+            lightmapLayerTextures: [layer(102, 140, 255)],
+            lightLayerWeights: [1.0, 0.5],
+            lightingEnabled: false)
+        scene.addMesh(name: "Wall", mesh: Primitives.cube(size: 1.6), material: material)
+        return (scene, camera)
+    }
+
     // MARK: - Section-cut clip plane
 
     /// The section-cut fixture rendered with no clip must be byte-identical to today's raster output —

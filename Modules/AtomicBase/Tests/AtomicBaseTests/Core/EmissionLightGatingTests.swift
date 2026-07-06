@@ -30,10 +30,10 @@ final class EmissionLightGatingTests: XCTestCase {
     func testGatingDoesNotDisturbTextureOrLightmapFlags() {
         let uniforms = MaterialUniforms.surface(
             hasEmissionTexture: true,
-            hasLightmap: true,
+            lightmapLayerCount: 1,
             emissionKeyLightSuppression: 0.5)
         XCTAssertEqual(uniforms.emissionTextureOptions.x, 1, "emission texture flag preserved")
-        XCTAssertEqual(uniforms.emissionTextureOptions.y, 1, "lightmap flag preserved")
+        XCTAssertEqual(uniforms.emissionTextureOptions.y, 1, "single baked-lighting layer preserved")
         XCTAssertEqual(uniforms.emissionTextureOptions.z, 0.5, accuracy: 1e-6)
     }
 }
