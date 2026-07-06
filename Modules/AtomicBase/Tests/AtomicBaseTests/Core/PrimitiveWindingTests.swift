@@ -31,7 +31,12 @@ final class PrimitiveWindingTests: XCTestCase {
             ("extrude", Primitives.extrude(
                 profile: [Vector2(0, 0), Vector2(2, 0), Vector2(2, 1),
                           Vector2(1, 1), Vector2(1, 2), Vector2(0, 2)],
-                depth: 1.5))
+                depth: 1.5)),
+            // L-turn road sweep: exercises mitered joints, along-path smoothing, and both end caps.
+            ("sweep", Primitives.sweep(
+                profile: [Vector2(-1, 0), Vector2(1, 0), Vector2(1, 0.2), Vector2(-1, 0.2)],
+                path: [Vector2(0, 0), Vector2(5, 0), Vector2(5, 5)],
+                smoothness: 2))
         ]
 
         for (name, mesh) in meshes {

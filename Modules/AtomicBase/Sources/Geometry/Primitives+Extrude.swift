@@ -78,24 +78,10 @@ extension Primitives {
         color: Vector3 = Vector3(0.72, 0.78, 0.86)
     ) throws -> Mesh {
         guard depth.isFinite, depth > 0 else { throw ExtrudeError.invalidDepth(depth) }
-        guard profile.count >= 3 else { throw ExtrudeError.tooFewPoints(profile.count) }
-        for (index, point) in profile.enumerated() where !(point.x.isFinite && point.y.isFinite) {
-            throw ExtrudeError.nonFinitePoint(index)
-        }
 
-        // Drop consecutive duplicate points (they create zero-length edges / degenerate ears) but keep
-        // the polygon otherwise intact.
-        var points = dedupedProfile(profile)
-        guard points.count >= 3 else { throw ExtrudeError.degenerate }
-
-        // Signed area determines winding and rejects degenerate (zero-area / collinear) profiles.
-        let signedArea = polygonSignedArea(points)
-        guard abs(signedArea) > 1e-8 else { throw ExtrudeError.degenerate }
-        // Normalize to CCW (positive signed area) so downstream winding is uniform.
-        if signedArea < 0 { points.reverse() }
-
-        // Triangulate the CCW profile once; reused (with reversed winding) for both caps.
-        let capTriangles = try earClip(points)
+        // Validate + condition the profile (dedupe, CCW-normalize, ear-clip caps) with the same
+        // rejection semantics the sweep generator shares.
+        let (points, capTriangles) = try conditionedProfile(profile)
 
         // Center the mesh: profile XY bbox center, and depth centered on z (±depth/2).
         let (minXY, maxXY) = profileBounds(points)
@@ -176,10 +162,40 @@ extension Primitives {
         return Mesh(vertices: vertices, indices: indices)
     }
 
+    /// Validates and conditions a 2D cross-section polygon shared by ``extrude(profile:depth:color:)``
+    /// and ``sweep(profile:path:color:smoothness:)``: rejects too-few / non-finite / degenerate /
+    /// self-intersecting profiles with the same ``ExtrudeError`` cases, normalizes winding to CCW, and
+    /// ear-clips the caps once.
+    ///
+    /// - Returns: The deduped, CCW-normalized profile points and the shared cap triangulation
+    ///   (index triples into those points).
+    /// - Throws: ``ExtrudeError`` — identical rejection semantics for both generators.
+    static func conditionedProfile(
+        _ profile: [Vector2]
+    ) throws -> (points: [Vector2], capTriangles: [(Int, Int, Int)]) {
+        guard profile.count >= 3 else { throw ExtrudeError.tooFewPoints(profile.count) }
+        for (index, point) in profile.enumerated() where !(point.x.isFinite && point.y.isFinite) {
+            throw ExtrudeError.nonFinitePoint(index)
+        }
+
+        var points = dedupedProfile(profile)
+        guard points.count >= 3 else { throw ExtrudeError.degenerate }
+
+        let signedArea = polygonSignedArea(points)
+        guard abs(signedArea) > 1e-8 else { throw ExtrudeError.degenerate }
+        if signedArea < 0 { points.reverse() }
+
+        let capTriangles = try earClip(points)
+        return (points, capTriangles)
+    }
+
     // MARK: - Profile helpers
 
     /// Drops consecutive duplicate points (within an epsilon) and a duplicate closing point.
-    private static func dedupedProfile(_ profile: [Vector2]) -> [Vector2] {
+    ///
+    /// - Note: `internal` (not `private`) so ``sweep(profile:path:color:smoothness:)`` reuses the exact
+    ///   same profile conditioning as ``extrude(profile:depth:color:)`` rather than duplicating it.
+    static func dedupedProfile(_ profile: [Vector2]) -> [Vector2] {
         var result: [Vector2] = []
         result.reserveCapacity(profile.count)
         for point in profile {
@@ -195,7 +211,8 @@ extension Primitives {
     }
 
     /// Twice the signed area of the polygon (positive when CCW in a Y-up XY plane).
-    private static func polygonSignedArea(_ points: [Vector2]) -> Float {
+    /// `internal` so ``sweep(profile:path:color:smoothness:)`` reuses the same winding test.
+    static func polygonSignedArea(_ points: [Vector2]) -> Float {
         var sum: Float = 0
         let n = points.count
         for i in 0..<n {
@@ -206,7 +223,8 @@ extension Primitives {
         return sum * 0.5
     }
 
-    private static func profileBounds(_ points: [Vector2]) -> (min: Vector2, max: Vector2) {
+    /// `internal` so the sweep generator reuses the same profile bounds computation.
+    static func profileBounds(_ points: [Vector2]) -> (min: Vector2, max: Vector2) {
         var minX = points[0].x, minY = points[0].y
         var maxX = points[0].x, maxY = points[0].y
         for p in points {
@@ -222,7 +240,8 @@ extension Primitives {
     ///
     /// Robust to concave polygons; throws ``ExtrudeError/selfIntersecting`` if no ear can be found
     /// (the classic symptom of a non-simple / self-intersecting polygon).
-    private static func earClip(_ points: [Vector2]) throws -> [(Int, Int, Int)] {
+    /// `internal` so the sweep generator triangulates its end caps with the same routine.
+    static func earClip(_ points: [Vector2]) throws -> [(Int, Int, Int)] {
         let n = points.count
         if n == 3 { return [(0, 1, 2)] }
 
