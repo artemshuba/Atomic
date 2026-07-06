@@ -87,9 +87,10 @@ enum StressSceneFactory {
         let info: FixtureInfo
     }
 
-    /// The five stress fixtures. `rawValue` is the row label used in `PERFORMANCE_BASELINES.md`.
+    /// The stress fixtures. `rawValue` is the row label used in `PERFORMANCE_BASELINES.md`.
     enum Kind: String, CaseIterable {
         case grid10k
+        case grid10kMovers
         case tris5m
         case lights512
         case farfield10km
@@ -100,11 +101,53 @@ enum StressSceneFactory {
     static func make(_ kind: Kind, scale: Scale) -> Fixture {
         switch kind {
         case .grid10k: return makeGrid10k(scale: scale)
+        case .grid10kMovers: return makeGrid10kMovers(scale: scale).fixture
         case .tris5m: return makeTris5m(scale: scale)
         case .lights512: return makeLights512(scale: scale)
         case .farfield10km: return makeFarfield10km(scale: scale)
         case .deepHierarchy50k: return makeDeepHierarchy50k(scale: scale)
         }
+    }
+
+    /// The default fraction of `grid10kMovers` instances that move each frame (a "handful of dynamic
+    /// objects in a large mostly-static world").
+    static let defaultMovingFraction = 0.02
+
+    /// A `grid10kMovers` build plus the specific nodes designated as per-frame movers, so a baseline
+    /// test can animate exactly the moving fraction and measure the incremental-index cost.
+    struct MoverFixture {
+        let fixture: Fixture
+        /// Nodes the test should re-position each frame (a fraction of the grid).
+        let movers: [Node]
+    }
+
+    /// `grid10k` (T1 layout) with a configurable fraction of instances marked as per-frame movers.
+    /// This is the workload the incremental `SceneRenderIndex` targets: N movers in an M-entry scene.
+    /// The scene itself is
+    /// identical in shape to `grid10k`; the mover set is just a deterministic subset by index.
+    static func makeGrid10kMovers(scale: Scale, movingFraction: Double = defaultMovingFraction) -> MoverFixture {
+        let built = makeGrid10k(scale: scale)
+        let scene = built.scene
+        // Collect mesh nodes in creation order, then pick an evenly-spaced subset as movers so they are
+        // spread across the grid (worst case for the BVH refit's ancestor-chain spread).
+        var meshNodes: [Node] = []
+        meshNodes.reserveCapacity(built.info.meshInstances)
+        var stack: [Node] = [scene.root]
+        while let node = stack.popLast() {
+            if node.getComponent(MeshComponent.self) != nil { meshNodes.append(node) }
+            stack.append(contentsOf: node.children)
+        }
+        // Sort by name suffix so the mover subset is deterministic regardless of traversal order.
+        meshNodes.sort { ($0.name) < ($1.name) }
+        let moverCount = max(1, Int((Double(meshNodes.count) * min(1, max(0, movingFraction))).rounded()))
+        let stride = max(1, meshNodes.count / moverCount)
+        var movers: [Node] = []
+        var i = 0
+        while i < meshNodes.count && movers.count < moverCount {
+            movers.append(meshNodes[i])
+            i += stride
+        }
+        return MoverFixture(fixture: built, movers: movers)
     }
 
     // MARK: grid10k (T1) — ~10,000 instances, ~100 unique meshes, mixed materials

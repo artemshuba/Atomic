@@ -1793,6 +1793,20 @@ public struct RendererStats: Equatable, Sendable {
     /// counter surfaces that cost rather than hiding it. Kept as a real counter so a future spot
     /// static-shadow cache is validated the same counter-based way as the point pass.
     public var spotShadowRerenderCount: Int = 0
+    /// Spatial-index (``SceneRenderIndex``) entries re-snapshotted this frame because their transform
+    /// advanced (a moved renderable). A scene with N movers in an M-entry world drives this to ≈N, not
+    /// M — the whole point of the incremental index: a static/camera-only frame stays at `0`. Only the
+    /// spatial-index collect path populates it. See host engine request `005-*`.
+    public var indexEntriesUpdatedCount: Int = 0
+    /// Full ``SceneRenderIndex`` rebuilds this frame (`0` or `1`). A warm index rebuilds only on a
+    /// *content* change (add/remove/visibility/component) or a rare refit-quality fallback; a
+    /// transform-only or static frame stays at `0`. A non-zero value while only objects *move* means
+    /// the incremental update path regressed to full rebuilds.
+    public var indexRebuildCount: Int = 0
+    /// Incremental BVH refits this frame (`0` or `1`): a transform-only delta updated the broad-phase
+    /// bounds in place instead of rebuilding the tree. Mutually exclusive with a same-frame rebuild
+    /// unless a refit tripped the quality fallback.
+    public var indexRefitCount: Int = 0
 
     // MARK: Per-pass GPU timing (realtime raster)
 
