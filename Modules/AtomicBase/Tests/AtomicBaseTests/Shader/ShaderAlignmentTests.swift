@@ -664,8 +664,9 @@ final class ShaderAlignmentTests: XCTestCase {
 
 
     func testPathTracerShaderLayouts() {
-        XCTAssertEqual(MemoryLayout<GPUPathTracerTriangle>.size, 304)
-        XCTAssertEqual(MemoryLayout<GPUPathTracerTriangle>.stride, 304)
+        // 19 float4 = 304; +3 float4 motion-delta rows (appended) = 352.
+        XCTAssertEqual(MemoryLayout<GPUPathTracerTriangle>.size, 352)
+        XCTAssertEqual(MemoryLayout<GPUPathTracerTriangle>.stride, 352)
         XCTAssertEqual(MemoryLayout<GPUPathTracerTriangle>.alignment, 16)
         XCTAssertEqual(MemoryLayout<GPUPathTracerTriangle>.offset(of: \.v0), 0)
         XCTAssertEqual(MemoryLayout<GPUPathTracerTriangle>.offset(of: \.v1), 16)
@@ -686,6 +687,10 @@ final class ShaderAlignmentTests: XCTestCase {
         XCTAssertEqual(MemoryLayout<GPUPathTracerTriangle>.offset(of: \.transmission), 256)
         XCTAssertEqual(MemoryLayout<GPUPathTracerTriangle>.offset(of: \.attenuationAndSubsurface), 272)
         XCTAssertEqual(MemoryLayout<GPUPathTracerTriangle>.offset(of: \.subsurfaceColorAndRadius), 288)
+        // Per-object motion delta rows (appended — GPU-struct append-only).
+        XCTAssertEqual(MemoryLayout<GPUPathTracerTriangle>.offset(of: \.motionRow0), 304)
+        XCTAssertEqual(MemoryLayout<GPUPathTracerTriangle>.offset(of: \.motionRow1), 320)
+        XCTAssertEqual(MemoryLayout<GPUPathTracerTriangle>.offset(of: \.motionRow2), 336)
 
         XCTAssertEqual(MemoryLayout<GPUPathTracerBVHNode>.size, 48)
         XCTAssertEqual(MemoryLayout<GPUPathTracerBVHNode>.stride, 48)
