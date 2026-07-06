@@ -97,6 +97,38 @@ public struct AtomicMaterialAssetDocument: Codable, Equatable, Sendable {
     public var uvTransform: TextureUVTransform?
     /// Optional per-map scalar factors.
     public var textureFactors: TextureFactors?
+    /// Optional node-graph authoring document for graph-authored materials, stored as an **opaque** JSON
+    /// object the editor's Material Graph reads and writes (a serialized `GraphDocument`).
+    ///
+    /// - Important: `AtomicBase` deliberately does **not** parse or depend on the graph vocabulary — the
+    ///   graph layer (`AtomicGraph`) must stay independent of the engine. The scalar/texture fields above
+    ///   remain the authoritative **material product** the engine loads and renders; the graph document is
+    ///   editor authoring metadata, round-tripped verbatim. Present only for materials authored in the
+    ///   Material Graph.
+    public var graphDocument: GraphAuthoringDocument?
+
+    /// Opaque wrapper around a serialized node-graph authoring document. Decodes and re-encodes the graph
+    /// JSON object verbatim (via `JSONValue`) so `AtomicBase` can carry it in `.amaterial` files without
+    /// knowing the graph schema. The editor decodes `json` into its `GraphDocument`.
+    public struct GraphAuthoringDocument: Codable, Equatable, Sendable {
+        /// The serialized graph document as an opaque JSON value tree.
+        public var json: JSONValue
+
+        /// Wraps an opaque graph-document JSON value.
+        public init(json: JSONValue) {
+            self.json = json
+        }
+
+        public init(from decoder: Decoder) throws {
+            let container = try decoder.singleValueContainer()
+            json = try container.decode(JSONValue.self)
+        }
+
+        public func encode(to encoder: Encoder) throws {
+            var container = encoder.singleValueContainer()
+            try container.encode(json)
+        }
+    }
 
     /// Serializable UV transform used by `.amaterial` texture references.
     public struct TextureUVTransform: Codable, Equatable, Sendable {
@@ -178,7 +210,8 @@ public struct AtomicMaterialAssetDocument: Codable, Equatable, Sendable {
         lightmapTexture: String? = nil,
         displacementTexture: String? = nil,
         uvTransform: TextureUVTransform? = nil,
-        textureFactors: TextureFactors? = nil
+        textureFactors: TextureFactors? = nil,
+        graphDocument: GraphAuthoringDocument? = nil
     ) {
         self.version = version
         self.type = type
@@ -220,6 +253,7 @@ public struct AtomicMaterialAssetDocument: Codable, Equatable, Sendable {
         self.displacementTexture = displacementTexture
         self.uvTransform = uvTransform
         self.textureFactors = textureFactors
+        self.graphDocument = graphDocument
     }
 
     /// Creates a document from a runtime material, preserving supported Atomic material families.

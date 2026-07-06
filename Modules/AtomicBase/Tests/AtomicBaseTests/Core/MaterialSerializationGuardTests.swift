@@ -5,13 +5,18 @@ import XCTest
 /// Class-level guards for material serialization, so a future material field can't be silently dropped
 /// by one of the mapping layers (the way the lightmap texture was).
 final class MaterialSerializationGuardTests: XCTestCase {
-    /// Tripwire: adding/removing a field on `AtomicMaterialAssetDocument` fails this. A new field must be
-    /// wired through ALL of: the document's `init` + Codable, `makeMaterialAsset` (-> MaterialDescriptor
-    /// -> live material), the editor `EditorSceneSerializer` (HSceneTexturedMaterial write) +
-    /// `AtomicSceneAssetLoader` (read), and the round-trip checks below. Then update this count.
+    /// Tripwire: adding/removing a field on `AtomicMaterialAssetDocument` fails this. A new *rendered*
+    /// field must be wired through ALL of: the document's `init` + Codable, `makeMaterialAsset` (->
+    /// MaterialDescriptor -> live material), the editor `EditorSceneSerializer` (HSceneTexturedMaterial
+    /// write) + `AtomicSceneAssetLoader` (read), and the round-trip checks below. Then update this count.
+    ///
+    /// Exempt from the descriptor/scene wiring: `graphDocument` is an **opaque editor-authoring** section
+    /// (material workflow) that AtomicBase round-trips verbatim and never renders — it only needs `init` +
+    /// Codable (asserted by `AtomicMaterialAssetLoaderTests.testGraphAuthoringDocumentRoundTrips`), not a
+    /// material-descriptor or `.ascene` mapping.
     func testMaterialDocumentFieldCountTripwire() {
         XCTAssertEqual(
-            Mirror(reflecting: AtomicMaterialAssetDocument()).children.count, 40,
+            Mirror(reflecting: AtomicMaterialAssetDocument()).children.count, 41,
             "AtomicMaterialAssetDocument field count changed — see the wiring checklist above")
     }
 

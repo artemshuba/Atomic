@@ -168,6 +168,29 @@ final class AtomicMaterialAssetLoaderTests: XCTestCase {
         XCTAssertEqual(descriptor.subsurfaceColor, descriptor.color)
         XCTAssertEqual(descriptor.subsurfaceRadius, 0)
     }
+
+    /// The opaque graph-authoring section (material workflow) round-trips
+    /// verbatim through the document without `AtomicBase` parsing it, and its absence is the default.
+    func testGraphAuthoringDocumentRoundTrips() throws {
+        let graphJSON: JSONValue = .object([
+            "formatVersion": .number(1),
+            "domainID": .string("material"),
+            "libraryVersion": .string("1"),
+            "nodes": .array([.object(["id": .string("n1")])])
+        ])
+        var document = AtomicMaterialAssetDocument(color: [0.5, 0.5, 0.5])
+        XCTAssertNil(document.graphDocument)   // default: no graph section
+
+        document.graphDocument = AtomicMaterialAssetDocument.GraphAuthoringDocument(json: graphJSON)
+        let data = try JSONEncoder().encode(document)
+        let decoded = try JSONDecoder().decode(AtomicMaterialAssetDocument.self, from: data)
+        XCTAssertEqual(decoded.graphDocument?.json, graphJSON)   // verbatim round-trip
+
+        // A legacy document with no graph section still decodes (backward compat).
+        let legacyData = try JSONEncoder().encode(AtomicMaterialAssetDocument(color: [0.2, 0.2, 0.2]))
+        let legacy = try JSONDecoder().decode(AtomicMaterialAssetDocument.self, from: legacyData)
+        XCTAssertNil(legacy.graphDocument)
+    }
 }
 
 private final class AtomicMaterialStubRenderer: Renderer {
