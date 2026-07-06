@@ -121,6 +121,29 @@ struct GPUDrawUniforms {
     var clipControl: SIMD4<Float> = .zero
 }
 
+/// Frame uniforms for the raster velocity pass (`v_velocity`/`f_velocity`).
+///  Mirrors the MSL `VelocityFrameUniforms`. A dedicated struct — not an appended
+/// ``GPUFrameUniforms`` slot — so the shared forward layout is untouched by the velocity lane.
+struct GPUVelocityFrameUniforms {
+    /// Current view-projection, **jitter-free** — motion vectors stay jitter-free while TAA
+    /// jitters the color projection (the PT/MetalFX convention, test-locked on the PT side).
+    var viewProj: simd_float4x4
+    /// Previous frame's jitter-free view-projection.
+    var prevViewProj: simd_float4x4
+    /// xy = motion target size in pixels, zw = reserved.
+    var viewport: SIMD4<Float>
+}
+
+/// Per-draw uniforms for the raster velocity pass. Mirrors the MSL `VelocityDrawUniforms`.
+/// `setVertexBytes` per draw, so layout changes are append-only like every shared GPU struct.
+struct GPUVelocityDrawUniforms {
+    /// Current object-to-world transform.
+    var model: simd_float4x4
+    /// Previous-frame object-to-world transform — `model` unless the object is a tracked rigid
+    /// mover (see ``ObjectMotionTracker``), in which case `delta * model` reconstructs it.
+    var prevModel: simd_float4x4
+}
+
 /// Uniforms for the light-source visual pass (`f_light_visual`). Carries the
 /// inverse view-projection for per-pixel ray reconstruction, the world direction *toward* the light,
 /// and the disc/glare parameters. Angular sizes are cosines so the fragment shader compares against a

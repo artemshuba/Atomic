@@ -112,17 +112,14 @@ final class MetalPathTracerPass {
     /// Last frame's view-projection, fed to the next frame's uniforms as `previousViewProjection` so the
     /// megakernel can reproject hits for the screen-space motion-vector AOV. `nil` until the first frame.
     private var previousViewProjectionMatrix: matrix_float4x4?
-    /// Previous-frame per-object world transform + mesh content version, keyed by the stable
-    /// ``RendererObjectID`` (never reused). Feeds the per-object motion delta (`prevWorld * inverse(curWorld)`)
-    /// baked into each triangle so movers reproject instead of smearing. An object absent from the
-    /// map (first appearance, or after a `reset()`) reprojects onto itself → identity delta → camera-only
-    /// motion, matching the static path bit-for-bit. Rebuilt every frame the triangles are (re)packed.
-    private var previousObjectTransforms: [RendererObjectID: PreviousObjectMotion] = [:]
-    /// Per-object previous-frame motion state tracked across frames.
-    private struct PreviousObjectMotion {
-        var worldMatrix: Matrix4x4
-        var meshContentVersion: UInt64
-    }
+    /// Previous-frame per-object world transforms keyed by the stable ``RendererObjectID`` (never
+    /// reused), via the shared ``ObjectMotionTracker`` policy (also used by the raster velocity
+    /// target). Feeds the per-object motion delta
+    /// (`prevWorld * inverse(curWorld)`) baked into each triangle so movers reproject instead of
+    /// smearing. An object the tracker has not seen (first appearance, or after a
+    /// `reset()`) reprojects onto itself → identity delta → camera-only motion, matching the
+    /// static path bit-for-bit. Advanced every frame the triangles are (re)packed.
+    private var objectMotionTracker = ObjectMotionTracker()
     private let buildsMaterialTextureAtlasSynchronously: Bool
     private var materialSamplerState: MTLSamplerState?
     private var qualitySettings: RendererPathTracerSettings
@@ -229,7 +226,7 @@ final class MetalPathTracerPass {
         materialTextureAtlas.reset()
         materialTextureAtlasContentRevision = 0
         previousViewProjectionMatrix = nil
-        previousObjectTransforms = [:]
+        objectMotionTracker.reset()
         reservoirBuffers = [nil, nil]
         reservoirAllocatedSize = (0, 0)
         reservoirHistoryValid = false
@@ -812,36 +809,20 @@ final class MetalPathTracerPass {
     /// the triangle buffer is (re)packed — i.e. when geometry or a transform changed — so a static scene
     /// pays nothing and its deltas stay identity.
     ///
-    /// Policy:
-    /// - New object (first appearance, or after `reset()`): identity delta → reprojects onto itself →
-    ///   camera-only motion, bit-identical to the static path.
-    /// - Rigid mover (same mesh content version, transform changed): `prevWorld * inverse(curWorld)` — the
-    ///   surface point reprojects to its previous-frame screen location, so it no longer smears.
-    /// - Deforming mesh (mesh content version changed): identity delta → camera-only motion for that
-    ///   object. A topology/vertex change has no meaningful per-vertex correspondence to reproject, so the
-    ///   standard practice is to fall back to camera-only motion and let history reject the stale samples.
-    ///   The accumulation/history-reset path already treats a content-version change as a discontinuity
-    ///   (see `isContentDiscontinuity`), which is that rejection.
+    /// The rigid-mover / new-object / deformer policy is the shared ``ObjectMotionTracker`` (one
+    /// policy for the PT motion AOV and the raster velocity target). The deformer
+    /// fallback (camera-only motion) pairs with the accumulation/history-reset path, which already
+    /// treats a mesh content-version change as a discontinuity (see `isContentDiscontinuity`) — that
+    /// is the history rejection the fallback relies on.
     private func perObjectMotionDeltas(snapshot: SceneRenderSnapshot) -> [Int: Matrix4x4] {
-        var deltas: [Int: Matrix4x4] = [:]
-        var nextTransforms: [RendererObjectID: PreviousObjectMotion] = [:]
-        nextTransforms.reserveCapacity(snapshot.items.count)
-        for (index, item) in snapshot.items.enumerated() {
-            let current = item.worldMatrix
-            if let previous = previousObjectTransforms[item.objectID],
-               previous.meshContentVersion == item.meshContentVersion,
-               previous.worldMatrix.m != current.m {
-                // Rigid mover: map a current world point back to its previous world position.
-                deltas[index] = previous.worldMatrix * current.inverse
-            }
-            // else: new object, unchanged transform, or deformer → identity (omitted → identity default).
-            nextTransforms[item.objectID] = PreviousObjectMotion(
-                worldMatrix: current,
+        objectMotionTracker.advanceAndComputeDeltas(itemCount: snapshot.items.count) { index in
+            let item = snapshot.items[index]
+            return ObjectMotionTracker.Item(
+                objectID: item.objectID,
+                worldMatrix: item.worldMatrix,
                 meshContentVersion: item.meshContentVersion
             )
         }
-        previousObjectTransforms = nextTransforms
-        return deltas
     }
 
     private func updateMetalRTPrimitiveMapIfNeeded(

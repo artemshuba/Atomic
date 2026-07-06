@@ -111,6 +111,24 @@ enum MetalPipelineFactory {
         return try device.makeRenderPipelineState(descriptor: descriptor)
     }
 
+    /// Raster velocity-pass pipeline: opaque geometry re-drawn by
+    /// `v_velocity`/`f_velocity` into an `rg16Float` motion target (screen-space pixel delta
+    /// current→previous) with a private single-sample depth buffer, independent of the
+    /// multisampled forward pass — the same structure as the SSR G-buffer prepass.
+    static func makeVelocityPipelineState(
+        device: MTLDevice,
+        library: MTLLibrary
+    ) throws -> MTLRenderPipelineState {
+        let descriptor = MTLRenderPipelineDescriptor()
+        descriptor.vertexDescriptor = makeVertexDescriptor()
+        descriptor.vertexFunction = library.makeFunction(name: "v_velocity")
+        descriptor.fragmentFunction = library.makeFunction(name: "f_velocity")
+        descriptor.colorAttachments[0].pixelFormat = MetalVelocityPass.motionPixelFormat
+        descriptor.depthAttachmentPixelFormat = MetalVelocityPass.depthPixelFormat
+        descriptor.rasterSampleCount = 1
+        return try device.makeRenderPipelineState(descriptor: descriptor)
+    }
+
     /// Screen-space reflection ray-march pipeline: a fullscreen triangle (`v_ssr`) feeds `f_ssr`,
     /// whose reflected color is additively blended onto the resolved scene color.
     static func makeScreenSpaceReflectionPipelineState(
