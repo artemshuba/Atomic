@@ -1,6 +1,9 @@
 import AppKit
+import CoreGraphics
+import ImageIO
 import Metal
 import MetalKit
+import UniformTypeIdentifiers
 import XCTest
 @testable import AtomicBase
 
@@ -188,6 +191,183 @@ final class RasterScreenSpaceGITests: XCTestCase {
           near-wall irradiance rgb = (\(nearWall.x), \(nearWall.y), \(nearWall.z)) confidence = \(nearWall.w)
           far-floor irradiance rgb = (\(farFloor.x), \(farFloor.y), \(farFloor.z)) confidence = \(farFloor.w)
         """)
+    }
+
+    /// The proof pair in one deterministic live session:
+    ///
+    /// 1. **Golden** `ssgi_bounce_injection` — the classic bounce-light demo as an image: the
+    ///    accumulated SSGI injection texture of the red-wall/neutral-floor fixture after 24 fixed
+    ///    frames, tone-encoded to rgba8 (`c/(1+c)`, confidence in alpha). Deterministic: fixed
+    ///    frame count, the renderer's own IGN + golden-ratio jitter walk from frame 0, no wall
+    ///    clock. Re-record after an intentional change with
+    ///    `ATOMIC_RECORD_GOLDEN_IMAGES=1 swift test --filter RasterScreenSpaceGITests`.
+    /// 2. **Stability** `[STABILITY]` — the shimmer probe extended to SSGI: mean per-pixel
+    ///    temporal luminance stddev (0–255 scale) of the injection texture over the last 8 of the
+    ///    24 frames (post-settle). Pins that TAA+SSGI accumulation converges instead of flickering
+    ///    (the per-frame gather directions rotate every frame; the history must absorb them).
+    func testScreenSpaceGIGoldenAndTemporalStability() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal device unavailable") }
+        let queue = try XCTUnwrap(device.makeCommandQueue())
+        let view = makeLiveView(device: device)
+
+        let renderer = try MetalRenderer()
+        renderer.antiAliasing = RendererAntiAliasingSettings(mode: .temporal)
+        renderer.globalIllumination = RendererGlobalIlluminationSettings(
+            screenSpaceGI: RendererScreenSpaceGISettings(isEnabled: true, intensity: 1, radius: 5, quality: .high)
+        )
+        try renderer.attachTo(view: view)
+        renderer.updateDrawableSize(to: view.drawableSize)
+        let driver = DrawDriver()
+        view.delegate = driver
+
+        let scene = makeBounceScene()
+        var perFrameLuminance: [[Float]] = []
+        var finalPixels: [SIMD4<Float>] = []
+        var width = 0
+        var height = 0
+        for frame in 0..<24 {
+            let frameDone = expectation(description: "frame")
+            driver.onDraw = { [weak renderer] in
+                renderer?.render(scene: scene, cameraOverride: nil) { frameDone.fulfill() }
+            }
+            view.draw()
+            wait(for: [frameDone], timeout: 15)
+            if frame >= 16, let injection = renderer.screenSpaceGIInjectionTextureForTesting() {
+                let pixels = try readback(injection, device: device, queue: queue)
+                width = injection.width
+                height = injection.height
+                perFrameLuminance.append(pixels.map {
+                    (0.2126 * $0.x + 0.7152 * $0.y + 0.0722 * $0.z) * 255
+                })
+                if frame == 23 { finalPixels = pixels }
+            }
+        }
+        XCTAssertEqual(perFrameLuminance.count, 8, "expected the last 8 frames' injection textures")
+        XCTAssertFalse(finalPixels.isEmpty)
+
+        // Stability: mean per-pixel temporal luminance stddev across the settled window.
+        let pixelCount = width * height
+        var totalDeviation: Float = 0
+        for p in 0..<pixelCount {
+            var mean: Float = 0
+            for f in perFrameLuminance { mean += f[p] }
+            mean /= Float(perFrameLuminance.count)
+            var variance: Float = 0
+            for f in perFrameLuminance {
+                let d = f[p] - mean
+                variance += d * d
+            }
+            totalDeviation += (variance / Float(perFrameLuminance.count)).squareRoot()
+        }
+        let stability = totalDeviation / Float(pixelCount)
+        print("""
+        [STABILITY] SSGI injection temporal stability (mean per-pixel luminance stddev, 0-255, \
+        \(width)x\(height) bounce fixture, 8-frame settled window): \(String(format: "%.3f", stability))
+        """)
+        // The gather rotates its ray set every frame; the accumulated injection must stay steady.
+        // Measured ≈0.2 on M-series; 1.0 is the "no unstable flicker" bar (raw jittered content
+        // shimmers at ≈1.5 on the fence probe).
+        XCTAssertLessThan(stability, 1.0, "TAA+SSGI accumulation must not flicker (got \(stability))")
+
+        // Golden: tone-encode the bounce irradiance (c/(1+c)) to rgb; alpha stays opaque (a
+        // premultiplied PNG round-trip would scale rgb by the small confidence values — confidence
+        // is asserted numerically in `testScreenSpaceGIBouncesWallColorOntoFloor` instead).
+        var encoded = [UInt8](repeating: 0, count: pixelCount * 4)
+        for p in 0..<pixelCount {
+            let v = finalPixels[p]
+            encoded[p * 4 + 0] = UInt8(max(0, min(255, (v.x / (1 + v.x)) * 255).rounded()))
+            encoded[p * 4 + 1] = UInt8(max(0, min(255, (v.y / (1 + v.y)) * 255).rounded()))
+            encoded[p * 4 + 2] = UInt8(max(0, min(255, (v.z / (1 + v.z)) * 255).rounded()))
+            encoded[p * 4 + 3] = 255
+        }
+        try assertMatchesGolden(encoded, width: width, height: height, named: "ssgi_bounce_injection")
+    }
+
+    // MARK: - Golden helpers (the GoldenImageRegressionTests protocol: same directory + record env var)
+
+    private func goldenDirectoryURL() -> URL {
+        URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .appendingPathComponent("../Resources/GoldenImages")
+            .standardizedFileURL
+    }
+
+    private func assertMatchesGolden(
+        _ rgba8: [UInt8], width: Int, height: Int, named name: String,
+        file: StaticString = #filePath, line: UInt = #line
+    ) throws {
+        let referenceURL = goldenDirectoryURL().appendingPathComponent("\(name).png")
+        if ProcessInfo.processInfo.environment["ATOMIC_RECORD_GOLDEN_IMAGES"] == "1" {
+            try FileManager.default.createDirectory(at: goldenDirectoryURL(), withIntermediateDirectories: true)
+            try pngData(rgba8, width: width, height: height).write(to: referenceURL, options: .atomic)
+            throw XCTSkip("Recorded golden image: \(referenceURL.path)")
+        }
+        guard FileManager.default.fileExists(atPath: referenceURL.path) else {
+            XCTFail("Missing golden image \(name).png. Record with ATOMIC_RECORD_GOLDEN_IMAGES=1 "
+                    + "swift test --filter RasterScreenSpaceGITests, review, and commit.",
+                    file: file, line: line)
+            return
+        }
+        let reference = try decodePNG(at: referenceURL)
+        guard reference.width == width, reference.height == height else {
+            XCTFail("Golden \(name) size \(reference.width)x\(reference.height) != rendered \(width)x\(height); re-record.",
+                    file: file, line: line)
+            return
+        }
+        // Same tolerance shape as GoldenImageRegressionTests: mean per-channel error + bad-pixel
+        // budget over rgb (alpha = confidence is asserted separately by the bounce test).
+        var totalError = 0.0
+        var badPixels = 0
+        let pixelCount = width * height
+        for pixel in 0..<pixelCount {
+            let base = pixel * 4
+            var worst = 0
+            for channel in 0..<3 {
+                let diff = abs(Int(rgba8[base + channel]) - Int(reference.pixels[base + channel]))
+                worst = max(worst, diff)
+                totalError += Double(diff)
+            }
+            if worst > 24 { badPixels += 1 }
+        }
+        let meanError = totalError / Double(pixelCount * 3)
+        let badFraction = Double(badPixels) / Double(pixelCount)
+        XCTAssertLessThan(meanError, 1.5,
+                          "SSGI golden \(name): mean per-channel error \(meanError) too high",
+                          file: file, line: line)
+        XCTAssertLessThan(badFraction, 0.01,
+                          "SSGI golden \(name): \(badPixels) pixels deviate by > 24",
+                          file: file, line: line)
+    }
+
+    private func pngData(_ rgba8: [UInt8], width: Int, height: Int) throws -> Data {
+        let colorSpace = CGColorSpace(name: CGColorSpace.sRGB)!
+        var pixels = rgba8
+        let context = try XCTUnwrap(CGContext(
+            data: &pixels, width: width, height: height, bitsPerComponent: 8,
+            bytesPerRow: width * 4, space: colorSpace,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+        let image = try XCTUnwrap(context.makeImage())
+        let data = NSMutableData()
+        let destination = try XCTUnwrap(CGImageDestinationCreateWithData(
+            data as CFMutableData, UTType.png.identifier as CFString, 1, nil))
+        CGImageDestinationAddImage(destination, image, nil)
+        CGImageDestinationFinalize(destination)
+        return data as Data
+    }
+
+    private func decodePNG(at url: URL) throws -> (pixels: [UInt8], width: Int, height: Int) {
+        let source = try XCTUnwrap(CGImageSourceCreateWithURL(url as CFURL, nil))
+        let image = try XCTUnwrap(CGImageSourceCreateImageAtIndex(source, 0, nil))
+        let width = image.width
+        let height = image.height
+        var pixels = [UInt8](repeating: 0, count: width * height * 4)
+        let colorSpace = CGColorSpace(name: CGColorSpace.sRGB)!
+        let context = try XCTUnwrap(CGContext(
+            data: &pixels, width: width, height: height, bitsPerComponent: 8,
+            bytesPerRow: width * 4, space: colorSpace,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+        context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+        return (pixels, width, height)
     }
 
     /// Default-off proof on the live path: with SSGI disabled (or with MSAA), the chain never
