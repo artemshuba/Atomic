@@ -704,25 +704,60 @@ final class MetalViewportOverlayPass: @unchecked Sendable {
         }
     }
 
+    /// A solid (filled) disc as a triangle fan. `normal` is zero so the instanced vertex shader leaves these
+    /// vertices at `base * size` with no constant-pixel offset (offsets are for stroke thickness only) — the
+    /// disc scales cleanly with the icon size. Used to give the light gizmo a filled body for viewport
+    /// legibility (B4).
+    private func appendTemplateFilledCircle(
+        center: SIMD2<Float>,
+        radius: Float,
+        segments: Int,
+        into vertices: inout [GPUViewportIconTemplateVertex]
+    ) {
+        guard segments >= 3 else { return }
+        let zero = SIMD2<Float>(0, 0)
+        for index in 0..<segments {
+            let a0 = Float(index) / Float(segments) * Float.pi * 2
+            let a1 = Float(index + 1) / Float(segments) * Float.pi * 2
+            vertices.append(GPUViewportIconTemplateVertex(base: center, normal: zero))
+            vertices.append(GPUViewportIconTemplateVertex(base: center + SIMD2<Float>(cos(a0), sin(a0)) * radius, normal: zero))
+            vertices.append(GPUViewportIconTemplateVertex(base: center + SIMD2<Float>(cos(a1), sin(a1)) * radius, normal: zero))
+        }
+    }
+
+    /// A solid (filled) convex polygon as a triangle fan around `points[0]`. Companion to
+    /// ``appendTemplateFilledCircle`` for the light gizmo's filled base (B4).
+    private func appendTemplateFilledPolygon(
+        _ points: [SIMD2<Float>],
+        into vertices: inout [GPUViewportIconTemplateVertex]
+    ) {
+        guard points.count >= 3 else { return }
+        let zero = SIMD2<Float>(0, 0)
+        for index in 1..<(points.count - 1) {
+            vertices.append(GPUViewportIconTemplateVertex(base: points[0], normal: zero))
+            vertices.append(GPUViewportIconTemplateVertex(base: points[index], normal: zero))
+            vertices.append(GPUViewportIconTemplateVertex(base: points[index + 1], normal: zero))
+        }
+    }
+
     private func appendLightbulbTemplate(into vertices: inout [GPUViewportIconTemplateVertex]) {
         let center = SIMD2<Float>(0, 0)
         let half: Float = 0.5 // unit size
-        appendTemplateCircle(
-            center: center + SIMD2<Float>(0, -half * 0.12),
-            radius: half * 0.42,
-            segments: 22,
-            into: &vertices
-        )
-        appendTemplatePolyline(
-            [
-                center + SIMD2<Float>(-half * 0.22, half * 0.28),
-                center + SIMD2<Float>(half * 0.22, half * 0.28),
-                center + SIMD2<Float>(half * 0.16, half * 0.56),
-                center + SIMD2<Float>(-half * 0.16, half * 0.56),
-                center + SIMD2<Float>(-half * 0.22, half * 0.28)
-            ],
-            into: &vertices
-        )
+        let bulbCenter = center + SIMD2<Float>(0, -half * 0.12)
+        let bulbRadius = half * 0.42
+        let base: [SIMD2<Float>] = [
+            center + SIMD2<Float>(-half * 0.22, half * 0.28),
+            center + SIMD2<Float>(half * 0.22, half * 0.28),
+            center + SIMD2<Float>(half * 0.16, half * 0.56),
+            center + SIMD2<Float>(-half * 0.16, half * 0.56),
+            center + SIMD2<Float>(-half * 0.22, half * 0.28)
+        ]
+        // Filled body first (B4): a solid bulb + base so the light gizmo reads as a filled glyph, with the
+        // outline + rays layered on top to keep the shape crisp against bright/busy viewports.
+        appendTemplateFilledCircle(center: bulbCenter, radius: bulbRadius, segments: 22, into: &vertices)
+        appendTemplateFilledPolygon(base, into: &vertices)
+        appendTemplateCircle(center: bulbCenter, radius: bulbRadius, segments: 22, into: &vertices)
+        appendTemplatePolyline(base, into: &vertices)
         let rayInner = half * 0.62
         let rayOuter = half * 0.86
         for angle in stride(from: Float.pi * 0.05, through: Float.pi * 0.95, by: Float.pi / 5) {
@@ -988,26 +1023,21 @@ final class MetalViewportOverlayPass: @unchecked Sendable {
         vertices: inout [GPUViewportIconVertex]
     ) {
         let half = size * 0.5
-        appendCircle(
-            center: center + SIMD2<Float>(0, -half * 0.12),
-            radius: half * 0.42,
-            segments: 22,
-            color: color,
-            drawableSize: drawableSize,
-            vertices: &vertices
-        )
-        appendPolyline(
-            [
-                center + SIMD2<Float>(-half * 0.22, half * 0.28),
-                center + SIMD2<Float>(half * 0.22, half * 0.28),
-                center + SIMD2<Float>(half * 0.16, half * 0.56),
-                center + SIMD2<Float>(-half * 0.16, half * 0.56),
-                center + SIMD2<Float>(-half * 0.22, half * 0.28)
-            ],
-            color: color,
-            drawableSize: drawableSize,
-            vertices: &vertices
-        )
+        let bulbCenter = center + SIMD2<Float>(0, -half * 0.12)
+        let bulbRadius = half * 0.42
+        let base: [SIMD2<Float>] = [
+            center + SIMD2<Float>(-half * 0.22, half * 0.28),
+            center + SIMD2<Float>(half * 0.22, half * 0.28),
+            center + SIMD2<Float>(half * 0.16, half * 0.56),
+            center + SIMD2<Float>(-half * 0.16, half * 0.56),
+            center + SIMD2<Float>(-half * 0.22, half * 0.28)
+        ]
+        // Filled body first (B4) — mirrors the instanced template path so both renderers draw the same
+        // filled light gizmo; the stroked outline + rays layer on top.
+        appendFilledCircle(center: bulbCenter, radius: bulbRadius, segments: 22, color: color, drawableSize: drawableSize, vertices: &vertices)
+        appendFilledPolygon(base, color: color, drawableSize: drawableSize, vertices: &vertices)
+        appendCircle(center: bulbCenter, radius: bulbRadius, segments: 22, color: color, drawableSize: drawableSize, vertices: &vertices)
+        appendPolyline(base, color: color, drawableSize: drawableSize, vertices: &vertices)
 
         let rayInner = half * 0.62
         let rayOuter = half * 0.86
@@ -1054,6 +1084,42 @@ final class MetalViewportOverlayPass: @unchecked Sendable {
         guard points.count >= 2 else { return }
         for index in 0..<(points.count - 1) {
             appendLine(from: points[index], to: points[index + 1], color: color, drawableSize: drawableSize, vertices: &vertices)
+        }
+    }
+
+    /// A solid (filled) disc as a triangle fan (CPU icon path). Companion to the stroked ``appendCircle``,
+    /// used for the light gizmo's filled body (B4).
+    private func appendFilledCircle(
+        center: SIMD2<Float>,
+        radius: Float,
+        segments: Int,
+        color: SIMD4<Float>,
+        drawableSize: CGSize,
+        vertices: inout [GPUViewportIconVertex]
+    ) {
+        guard segments >= 3 else { return }
+        for index in 0..<segments {
+            let a0 = Float(index) / Float(segments) * Float.pi * 2
+            let a1 = Float(index + 1) / Float(segments) * Float.pi * 2
+            vertices.append(GPUViewportIconVertex(position: normalizedDevicePosition(from: center, drawableSize: drawableSize), color: color))
+            vertices.append(GPUViewportIconVertex(position: normalizedDevicePosition(from: center + SIMD2<Float>(cos(a0), sin(a0)) * radius, drawableSize: drawableSize), color: color))
+            vertices.append(GPUViewportIconVertex(position: normalizedDevicePosition(from: center + SIMD2<Float>(cos(a1), sin(a1)) * radius, drawableSize: drawableSize), color: color))
+        }
+    }
+
+    /// A solid (filled) convex polygon as a triangle fan around `points[0]` (CPU icon path). Used for the
+    /// light gizmo's filled base (B4).
+    private func appendFilledPolygon(
+        _ points: [SIMD2<Float>],
+        color: SIMD4<Float>,
+        drawableSize: CGSize,
+        vertices: inout [GPUViewportIconVertex]
+    ) {
+        guard points.count >= 3 else { return }
+        for index in 1..<(points.count - 1) {
+            vertices.append(GPUViewportIconVertex(position: normalizedDevicePosition(from: points[0], drawableSize: drawableSize), color: color))
+            vertices.append(GPUViewportIconVertex(position: normalizedDevicePosition(from: points[index], drawableSize: drawableSize), color: color))
+            vertices.append(GPUViewportIconVertex(position: normalizedDevicePosition(from: points[index + 1], drawableSize: drawableSize), color: color))
         }
     }
 
