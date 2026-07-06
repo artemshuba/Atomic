@@ -13,6 +13,23 @@ import simd
 /// The pass is `nonisolated`/`@unchecked Sendable` so encoding can run on the render worker; it only
 /// touches the `Sendable` snapshot batches and the thread-safe ``MetalResourceCache``.
 final class MetalParticlePass: @unchecked Sendable {
+    /// Documented per-frame particle-instance budget. The pass draws at most this many instances per
+    /// frame across all batches; this comfortably covers the bursty worst case (a ~1024-instance
+    /// explosion plus concurrent trails and impacts, ~2–4k instances) with headroom.
+    ///
+    /// Overflow policy is **clamp, in batch-submission order**: batches are drawn in the order the
+    /// collector submitted them until the budget is reached; the instances that would exceed it are
+    /// dropped (later-submitted batches lose their tail first). This is deterministic and never
+    /// corrupts the frame — it degrades gracefully to a partial effect rather than crashing or
+    /// reading past a buffer. The count of dropped instances is reported in
+    /// ``RendererStats/particleDroppedInstanceCount``.
+    static let instanceBudgetPerFrame = 8192
+    /// Documented per-frame source (batch) budget. At most this many ``ParticleSource`` batches are
+    /// drawn per frame; batches beyond it are dropped whole (in submission order), which also removes
+    /// their instances from ``RendererStats/particleDroppedInstanceCount`` accounting since they never
+    /// enter the instance budget.
+    static let sourceBudgetPerFrame = 16
+
     private let device: MTLDevice
     private var library: MTLLibrary?
     private var depthTestedState: MTLDepthStencilState?
@@ -71,7 +88,23 @@ final class MetalParticlePass: @unchecked Sendable {
         encoder.setVertexBytes(&frame, length: MemoryLayout<GPUFrameUniforms>.stride, index: 2)
         encoder.setFragmentBytes(&frame, length: MemoryLayout<GPUFrameUniforms>.stride, index: 0)
 
+        // Per-frame capacity clamp (documented budgets; see `instanceBudgetPerFrame`/`sourceBudgetPerFrame`).
+        // Batches are drawn in submission order until the source and instance budgets are reached; any
+        // instances that would exceed the instance budget are dropped from the tail of the batch that
+        // crosses it, and later batches are skipped whole. This never corrupts the frame — it degrades
+        // to a partial effect. `particleDroppedInstanceCount` reports the shortfall.
+        var remainingInstanceBudget = Self.instanceBudgetPerFrame
+        var drawnBatchCount = 0
+        var droppedInstanceCount = 0
+
         for batch in batches where !batch.instances.isEmpty {
+            // Source-count clamp: drop whole batches past the budget. Their instances are considered
+            // out of scope (not counted as dropped instances), matching the documented policy.
+            guard drawnBatchCount < Self.sourceBudgetPerFrame else { break }
+            guard remainingInstanceBudget > 0 else {
+                droppedInstanceCount += batch.instances.count
+                continue
+            }
             guard let pipeline = pipeline(
                 colorFormat: colorFormat,
                 depthFormat: depthFormat,
@@ -81,7 +114,10 @@ final class MetalParticlePass: @unchecked Sendable {
                 continue
             }
 
-            var instances = batch.instances.map(Self.makeGPUInstance)
+            // Clamp this batch to the remaining budget, dropping its tail if it overflows.
+            let drawableCount = min(batch.instances.count, remainingInstanceBudget)
+            droppedInstanceCount += batch.instances.count - drawableCount
+            var instances = batch.instances.prefix(drawableCount).map(Self.makeGPUInstance)
             let instanceByteCount = instances.count * MemoryLayout<GPUParticleInstance>.stride
             guard let instanceBuffer = device.makeBuffer(
                 bytes: &instances,
@@ -126,7 +162,12 @@ final class MetalParticlePass: @unchecked Sendable {
 
             stats.drawCallCount += 1
             stats.particleInstanceCount += instances.count
+            remainingInstanceBudget -= instances.count
+            drawnBatchCount += 1
         }
+
+        stats.particleBatchCount += drawnBatchCount
+        stats.particleDroppedInstanceCount += droppedInstanceCount
     }
 
     private static func makeGPUInstance(_ instance: ParticleInstance) -> GPUParticleInstance {

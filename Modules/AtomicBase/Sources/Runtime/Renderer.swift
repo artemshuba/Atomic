@@ -2086,8 +2086,15 @@ public struct RendererStats: Equatable, Sendable {
     public var pathTracerAccelerationInstanceCount: Int
     /// Number of lights submitted to the renderer this frame.
     public var lightCount: Int
-    /// Number of particle/billboard instances drawn this frame.
+    /// Number of particle/billboard instances actually drawn this frame (after any capacity clamp).
     public var particleInstanceCount: Int = 0
+    /// Number of particle/billboard batches (GPU-instanced draws) submitted this frame, after the
+    /// per-frame source-count clamp. One ``ParticleSource`` contributes one batch.
+    public var particleBatchCount: Int = 0
+    /// Number of particle instances dropped this frame because the per-frame instance budget
+    /// (``MetalParticlePass/instanceBudgetPerFrame``) was exceeded. `0` when the frame stayed within
+    /// budget. Diagnostics only — a persistently non-zero value means an effect is over budget.
+    public var particleDroppedInstanceCount: Int = 0
     /// MSAA sample count the realtime raster path actually used this frame (`Renderer.rasterSampleCount`
     /// after device clamping; `1` when MSAA is disabled or the frame was not a live raster frame).
     /// Diagnostics only.
