@@ -97,6 +97,55 @@ final class GoldenImageRegressionTests: XCTestCase {
         try assertMatchesGolden(image, named: "pt_transparency_emission_compute")
     }
 
+    /// The engine's default PT display transform (filmic) applied to a brightly-lit enclosed interior with
+    /// **no** host-side tone-mapping/exposure override. Highlights must roll off into range
+    /// rather than clamping to white, so the walls retain shading instead of vanishing into the bright
+    /// background. This golden is recorded WITH the new default, unlike the pinned `.none` integrator
+    /// goldens above.
+    func testGoldenPathTracerBrightInteriorDefaultTransform() async throws {
+        let renderer = try makeBrightInteriorRenderer()
+        let (scene, camera) = makeBrightInteriorScene()
+        let __ptBright = await renderer.renderImage(
+            scene: scene, camera: camera, size: CGSize(width: 192, height: 144), supersampleFactor: 1)
+        let image = try XCTUnwrap(__ptBright)
+        try assertMatchesGolden(image, named: "pt_bright_interior_default_transform")
+    }
+
+    /// Clip-percentage probe (~19% → ~0%): the same
+    /// bright-interior fixture clips a large fraction of pixels to pure white under an explicit `.none`
+    /// resolve, and that fraction collapses to near zero under the engine's default filmic transform. This
+    /// asserts the behavioral win directly, independent of the golden reference.
+    func testPathTracerDefaultTransformEliminatesHighlightClipping() async throws {
+        let (scene, camera) = makeBrightInteriorScene()
+        let size = CGSize(width: 192, height: 144)
+
+        // Baseline: raw HDR resolve (host opts into `.none`) — the pre-0.7 default that clips.
+        let rawRenderer = try makeBrightInteriorRenderer()
+        rawRenderer.pathTracerSettings.pathTracerDisplayTransform = RendererToneMappingMode.none
+        let rawRendered = await rawRenderer.renderImage(
+            scene: scene, camera: camera, size: size, supersampleFactor: 1)
+        let rawImage = try XCTUnwrap(rawRendered)
+        let rawClip = clippedToWhiteFraction(rawImage)
+
+        // Engine default (filmic): no host override.
+        let defaultRenderer = try makeBrightInteriorRenderer()
+        let defaultRendered = await defaultRenderer.renderImage(
+            scene: scene, camera: camera, size: size, supersampleFactor: 1)
+        let defaultImage = try XCTUnwrap(defaultRendered)
+        let defaultClip = clippedToWhiteFraction(defaultImage)
+
+        // The raw resolve clips a substantial region; the default resolve nearly eliminates it.
+        XCTAssertGreaterThan(
+            rawClip, 0.10,
+            "Expected raw `.none` resolve to clip a large fraction to white (got \(rawClip * 100)%)")
+        XCTAssertLessThan(
+            defaultClip, 0.01,
+            "Expected default filmic resolve to nearly eliminate clipping (got \(defaultClip * 100)%)")
+        XCTAssertLessThan(
+            defaultClip, rawClip,
+            "Default transform must reduce clipping vs `.none`")
+    }
+
     // MARK: - Weighted baked-lighting layers
 
     /// A quad lit by two baked-lighting layers on UV1: a warm layer at weight 1 and a cool layer at
@@ -432,7 +481,11 @@ final class GoldenImageRegressionTests: XCTestCase {
             denoiseStrength: 0,
             upscalerMode: .native,
             samplingBudget: .fixedSamples(48),
-            lightSampling: .nee
+            lightSampling: .nee,
+            // These integrator goldens exercise sampling/transport math, not the display curve. Pin the
+            // display transform to `.none` so they keep testing the raw HDR resolve and stay byte-identical
+            // to their pinned references after the engine's default PT transform changed to filmic (0.7).
+            pathTracerDisplayTransform: RendererToneMappingMode.none
         )
         return renderer
     }
@@ -528,6 +581,81 @@ final class GoldenImageRegressionTests: XCTestCase {
             castsShadows: false
         )
         return (scene, camera)
+    }
+
+    /// An enclosed, brightly-lit interior: near-white diffuse walls/floor/ceiling forming a box open on
+    /// the camera side, lit by a strong directional light angled in through the opening. The direct sun on
+    /// the white surfaces drives interior radiance well past 1.0 — the exact regime the a host app FR reported,
+    /// where `.none` clamps a large region of wall to pure white and the walls "vanish" into the bright
+    /// background. Procedural + `time = 0`, so deterministic.
+    private func makeBrightInteriorScene() -> (Scene, Node) {
+        let scene = Scene(environment: SceneEnvironment(
+            // A warm-white background, like a studio backdrop, so clipped walls become
+            // indistinguishable from it under `.none`.
+            background: .color(Vector3(0.85, 0.83, 0.8)),
+            ambientLight: .color(Vector3(0.2, 0.2, 0.22))
+        ))
+        let camera = scene.addCamera(position: Vector3(0, 1.4, 4.2), lookAt: Vector3(0, 1.2, 0), fov: 60)
+        // Strong sun angled down and in through the open camera-facing side.
+        scene.addLight(type: .directional, intensity: 4.5, rotation: Vector3(-0.9, 0.35, 0))
+
+        let wall = BasicMaterial(color: Vector3(0.9, 0.89, 0.87))
+        wall.roughness = 0.9
+        // Back wall.
+        scene.addMesh(
+            name: "BackWall", mesh: Primitives.cube(size: 1), material: wall,
+            position: Vector3(0, 1.5, -1.6), scale: Vector3(6, 3, 0.2))
+        // Left wall.
+        scene.addMesh(
+            name: "LeftWall", mesh: Primitives.cube(size: 1), material: wall,
+            position: Vector3(-3, 1.5, 0), scale: Vector3(0.2, 3, 3.4))
+        // Right wall.
+        scene.addMesh(
+            name: "RightWall", mesh: Primitives.cube(size: 1), material: wall,
+            position: Vector3(3, 1.5, 0), scale: Vector3(0.2, 3, 3.4))
+        // Ceiling.
+        scene.addMesh(
+            name: "Ceiling", mesh: Primitives.cube(size: 1), material: wall,
+            position: Vector3(0, 3, 0), scale: Vector3(6, 0.2, 3.4))
+        // Floor.
+        scene.addMesh(
+            name: "Floor", mesh: Primitives.cube(size: 1),
+            material: BasicMaterial(color: Vector3(0.6, 0.58, 0.55)),
+            position: Vector3(0, 0, 0), scale: Vector3(6, 0.2, 3.4), castsShadows: false)
+        return (scene, camera)
+    }
+
+    /// Renderer configured for the bright-interior fixture, honoring the *engine default* PT display
+    /// transform (no host override). Deep-enough convergence for a stable golden.
+    private func makeBrightInteriorRenderer() throws -> MetalRenderer {
+        let renderer = try makeRenderer()
+        renderer.renderMode = .pathTracer
+        renderer.pathTracerBackend = .compute
+        renderer.pathTracerSettings = RendererPathTracerSettings(
+            maxBounces: 4,
+            denoiseStrength: 0,
+            upscalerMode: .native,
+            samplingBudget: .fixedSamples(48),
+            lightSampling: .nee
+            // pathTracerDisplayTransform left nil: exercise the engine default (filmic).
+        )
+        return renderer
+    }
+
+    /// Counts pixels whose R, G, and B are all fully saturated (`>= 254`), i.e. clipped to white.
+    private func clippedToWhiteFraction(_ image: RenderedImage) -> Double {
+        let pixelCount = image.width * image.height
+        guard pixelCount > 0 else { return 0 }
+        var clipped = 0
+        for pixel in 0..<pixelCount {
+            let base = pixel * 4
+            if image.rgba8Pixels[base] >= 254,
+               image.rgba8Pixels[base + 1] >= 254,
+               image.rgba8Pixels[base + 2] >= 254 {
+                clipped += 1
+            }
+        }
+        return Double(clipped) / Double(pixelCount)
     }
 
     // MARK: - Exact pixel comparison (clip opt-out / effect assertions)

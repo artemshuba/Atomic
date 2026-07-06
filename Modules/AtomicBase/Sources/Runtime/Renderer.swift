@@ -1004,6 +1004,26 @@ public struct RendererPathTracerSettings: Equatable, Sendable {
     /// samples well; a luminance alias table over an HDR environment map is a follow-up once such a map is
     /// bound to the path tracer. Default `true`. Unbiased; deterministic under a fixed seed.
     public var environmentImportanceSampling: Bool
+    /// Display transform applied when resolving the accumulated HDR path-tracer radiance to the display
+    /// target (both `renderImage` stills and the live preview). This is the *path-tracer* display curve;
+    /// it is independent of the renderer-wide ``Renderer/toneMappingMode``, which continues to drive the
+    /// raster path unchanged.
+    ///
+    /// - `nil` (default): the engine picks a sensible filmic default (``RendererToneMappingMode/acesApproximation``)
+    ///   so an untuned host does not get HDR clipped straight to white. The physically-based integrator
+    ///   produces radiance well past `1.0` in normally-lit interiors, and without a curve those highlights
+    ///   clamp to `(255,255,255)` and bright surfaces vanish into a bright background.
+    /// - Non-`nil`: the host has explicitly chosen the path-tracer display transform. Set
+    ///   ``RendererToneMappingMode/none`` to write raw clamped HDR (the pre-0.7 default), or any other
+    ///   operator to override the engine default.
+    ///
+    /// A per-still ``RenderImageOptions/toneMappingMode`` override still takes precedence for that one
+    /// render. Exposure is taken from ``Renderer/exposure`` (default `0` EV) as before.
+    ///
+    /// - Important: This changes the *default* path-tracer look versus pre-0.7 Atomic (which resolved with
+    ///   no tone mapping). Hosts that relied on raw HDR output must set this to
+    ///   ``RendererToneMappingMode/none`` explicitly. The raster path is unaffected.
+    public var pathTracerDisplayTransform: RendererToneMappingMode?
     /// Diagnostic (not public API surface — no init parameter): force uniform emitter selection instead of
     /// the power-weighted alias table. Used only by the convergence probe to A/B the importance-sampling
     /// win against a uniform baseline; leave `false` in production.
@@ -1029,7 +1049,8 @@ public struct RendererPathTracerSettings: Equatable, Sendable {
         restirTemporalReuse: Bool = true,
         restirSpatialReuse: Bool = true,
         misMode: RendererMISMode = .balance,
-        environmentImportanceSampling: Bool = true
+        environmentImportanceSampling: Bool = true,
+        pathTracerDisplayTransform: RendererToneMappingMode? = nil
     ) {
         self.maxBounces = min(max(maxBounces, 1), RendererPathTracerSettings.maximumBounces)
         self.denoiseStrength = min(max(denoiseStrength, 0), 1)
@@ -1054,6 +1075,18 @@ public struct RendererPathTracerSettings: Equatable, Sendable {
         self.restirSpatialReuse = restirSpatialReuse
         self.misMode = misMode
         self.environmentImportanceSampling = environmentImportanceSampling
+        self.pathTracerDisplayTransform = pathTracerDisplayTransform
+    }
+
+    /// The engine's default path-tracer display transform when the host has not set
+    /// ``pathTracerDisplayTransform``. A filmic curve so untuned hosts get highlight roll-off instead of
+    /// hard clipping to white.
+    public static let defaultDisplayTransform: RendererToneMappingMode = .acesApproximation
+
+    /// The path-tracer display transform to actually apply: the host's explicit
+    /// ``pathTracerDisplayTransform`` when set, otherwise ``defaultDisplayTransform``.
+    public var resolvedDisplayTransform: RendererToneMappingMode {
+        pathTracerDisplayTransform ?? RendererPathTracerSettings.defaultDisplayTransform
     }
 
     /// Returns a sanitized copy of these settings.
@@ -1072,7 +1105,8 @@ public struct RendererPathTracerSettings: Equatable, Sendable {
             restirTemporalReuse: restirTemporalReuse,
             restirSpatialReuse: restirSpatialReuse,
             misMode: misMode,
-            environmentImportanceSampling: environmentImportanceSampling
+            environmentImportanceSampling: environmentImportanceSampling,
+            pathTracerDisplayTransform: pathTracerDisplayTransform
         )
         sanitizedCopy.debugUniformEmitterSelection = debugUniformEmitterSelection
         return sanitizedCopy
