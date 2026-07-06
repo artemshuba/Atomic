@@ -142,6 +142,19 @@ public final class RenderLoop {
         requestRender()
     }
 
+    /// Releases the loop's references on host teardown (document/window close): drops the current scene,
+    /// the render-request handlers (which capture the host view coordinator), the camera override, and
+    /// every frame-rendered observer. Tells the renderer to release its resources too. After this the
+    /// loop is inert and must not be ticked again. Idempotent.
+    public func teardown() {
+        renderRequestHandler = nil
+        continuousRenderingRequestHandler = nil
+        renderCameraOverride = nil
+        scene = nil
+        frameRendered.removeAllObservers()
+        renderer.teardown()
+    }
+
     /// Requests one host-view redraw when the attached `SceneView` is in on-demand mode.
     /// Continuous `SceneView` instances ignore this because the display link is already active.
     public func requestRender() {

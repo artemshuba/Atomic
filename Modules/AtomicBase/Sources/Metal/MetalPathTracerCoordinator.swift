@@ -56,6 +56,14 @@ final class MetalPathTracerCoordinator {
         metalRTBuilder.reset()
     }
 
+    /// Releases everything for good on renderer teardown (document/window close): drops the pass's
+    /// compute pipeline states (the GPU compute context surfaced by `leaks`) and the acceleration
+    /// structures. After this the coordinator must be `configure`d again before use.
+    func teardown() {
+        pass.teardown()
+        metalRTBuilder.reset()
+    }
+
     /// Whether the device supports hardware ray tracing (shared with the RT-shadow raster path).
     var supportsHardwareRayTracing: Bool {
         metalRTBuilder.isSupported

@@ -1108,6 +1108,21 @@ public final class MetalRenderer: @MainActor Renderer {
         return texture
     }
 
+    /// Releases everything the renderer holds so it can deallocate on document/window close: drops the
+    /// GPU resource caches and transient pass state (via ``clearResourceCache()``), tears down the live
+    /// path-tracer stack, and detaches the bound view. Idempotent — safe to call more than once, and safe
+    /// on a renderer that never attached a view. After this the renderer must not be rendered again.
+    ///
+    /// Without this, a document's `MetalRenderer` kept its full resource cache (uploaded meshes/textures —
+    /// the bulk of the retained footprint) and its path-tracer pass (the compute pipelines behind the
+    /// leaked GPU compute context) alive until the renderer itself deallocated, which was blocked while
+    /// the document window's runtime chain outlived the close.
+    public func teardown() {
+        clearResourceCache()
+        pathTracerCoordinator.teardown()
+        view = nil
+    }
+
     /// Clears cached GPU resources and resets transient render state.
     public func clearResourceCache() {
         resourceCache.clear()
