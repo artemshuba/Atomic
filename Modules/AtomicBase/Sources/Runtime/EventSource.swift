@@ -48,6 +48,14 @@ final class EventSource<Value>: @unchecked Sendable {
         }
     }
 
+    /// Drops every registered observer. Outstanding ``EventSubscription`` handles become no-ops on
+    /// cancel. Used on host teardown to break any observer closures that captured a consumer strongly.
+    func removeAllObservers() {
+        lock.lock()
+        observers.removeAll()
+        lock.unlock()
+    }
+
     /// Number of live observers. Intended for tests and diagnostics.
     var observerCount: Int {
         lock.lock()

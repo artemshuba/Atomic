@@ -2539,6 +2539,11 @@ public protocol Renderer: AnyObject {
     func updateDrawableSize(to size: CGSize)
     /// Drops cached GPU resources (mesh buffers, textures); call when switching scenes.
     func clearResourceCache()
+    /// Releases everything the renderer holds for good — GPU resource caches, transient pass state, and
+    /// any bound view — in preparation for the renderer being deallocated (document/window close). After
+    /// this the renderer must not be used again. A default drops the resource caches; view-backed
+    /// renderers override to also detach the view. Idempotent.
+    func teardown()
     /// Sets the HDR environment texture directly, recording its source URL for IBL caching.
     func setEnvironmentTexture(_ texture: MTLTexture?, sourceURL: URL?)
     /// Loads and sets the HDR environment texture from `url`, caching prepared IBL maps under `cacheDirectory`.
@@ -2670,6 +2675,12 @@ public final class PathTracerStillRender: Sendable {
 }
 
 public extension Renderer {
+    /// Default teardown drops the GPU resource caches. View-backed renderers override to also detach the
+    /// bound view and release transient pass state.
+    func teardown() {
+        clearResourceCache()
+    }
+
     /// Default completion render path for synchronous renderers.
     func render(scene: Scene, cameraOverride: Node?, completion: @MainActor @escaping () -> Void) {
         render(scene: scene, cameraOverride: cameraOverride)

@@ -226,6 +226,20 @@ final class MetalPathTracerPass {
         }
     }
 
+    /// Releases everything the pass holds for good, including the compute pipeline states. Called on
+    /// renderer teardown (document/window close): `reset()` drops the transient buffers/textures, but the
+    /// pipeline states — which back the GPU compute context reported by `leaks` after close — persist for
+    /// the pass's lifetime, so drop them here too. After this the pass must be `configure`d again before use.
+    func teardown() {
+        reset()
+        pipeline = nil
+        metalRTPipeline = nil
+        resolvePipeline = nil
+        denoiseTemporalPipeline = nil
+        denoiseAtrousPipeline = nil
+        materialSamplerState = nil
+    }
+
     func reset() {
         outputTextures = Array(repeating: nil, count: outputTextures.count)
         attributeTexture = nil
