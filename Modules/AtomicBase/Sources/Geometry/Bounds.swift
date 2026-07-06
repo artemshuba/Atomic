@@ -73,6 +73,38 @@ public struct AxisAlignedBoundingBox: Sendable, Equatable {
         return AxisAlignedBoundingBox(min: minimum, max: maximum)
     }
 
+    /// The smallest box enclosing both this box and `other`.
+    ///
+    /// - Performance: A handful of scalar `min`/`max` operations, no allocation — safe on the
+    ///   per-frame culling / BVH-refit path.
+    public func union(_ other: AxisAlignedBoundingBox) -> AxisAlignedBoundingBox {
+        AxisAlignedBoundingBox(
+            min: Vector3(
+                Swift.min(min.x, other.min.x),
+                Swift.min(min.y, other.min.y),
+                Swift.min(min.z, other.min.z)
+            ),
+            max: Vector3(
+                Swift.max(max.x, other.max.x),
+                Swift.max(max.y, other.max.y),
+                Swift.max(max.z, other.max.z)
+            )
+        )
+    }
+
+    /// The box's surface area, used as the BVH-quality metric for the ``BoundingVolumeHierarchy`` refit
+    /// vs. rebuild decision (surface-area heuristic): a node whose refitted bounds have grown far beyond
+    /// their built area is a sign the tree's leaf partition no longer fits the geometry.
+    ///
+    /// - Performance: Three subtractions and a small polynomial; no allocation.
+    public var surfaceArea: Float {
+        let extent = max - min
+        let dx = Swift.max(0, extent.x)
+        let dy = Swift.max(0, extent.y)
+        let dz = Swift.max(0, extent.z)
+        return 2 * (dx * dy + dy * dz + dz * dx)
+    }
+
     /// The AABB enclosing this box's corners after applying `matrix` (a re-fitted, still
     /// axis-aligned box, generally larger than a true oriented transform).
     public func transformed(by matrix: Matrix4x4) -> AxisAlignedBoundingBox {

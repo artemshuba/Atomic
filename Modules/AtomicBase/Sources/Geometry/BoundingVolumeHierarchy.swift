@@ -12,6 +12,9 @@ public struct BoundingVolumeHierarchy {
     struct Node {
         var bounds: AxisAlignedBoundingBox
         var rightChild: Int32
+        /// Parent node index, or `-1` for the root. Stored so a bounds ``refit(_:)`` can walk from a
+        /// changed leaf up to the root without re-deriving the tree from the implicit-child layout.
+        var parent: Int32
         var entryStart: Int32
         var entryCount: Int32
         var isLeaf: Bool { entryCount > 0 }
@@ -20,11 +23,18 @@ public struct BoundingVolumeHierarchy {
     private var nodes: [Node] = []
     /// Caller entry indices, reordered so each leaf owns a contiguous range.
     public private(set) var orderedEntries: [Int] = []
+    /// Payload (caller entry index) → the flattened leaf node that owns it. Lets ``refit(_:)`` find, in
+    /// O(1), which leaf a moved entry lives in, so a transform-only delta refits O(moved-leaves + their
+    /// ancestor chains) instead of rebuilding the tree. Sized to the largest payload seen at build.
+    private var leafNodeForPayload: [Int32] = []
 
     /// Whether the hierarchy contains no nodes.
     public var isEmpty: Bool { nodes.isEmpty }
     /// Number of flattened nodes in the hierarchy.
     public var nodeCount: Int { nodes.count }
+    /// Bounds of the root node (encloses the whole hierarchy), or `nil` when empty. Used as the cheap
+    /// refit-quality metric: root-area growth after a refit signals the tree should be rebuilt.
+    public var rootBounds: AxisAlignedBoundingBox? { nodes.first?.bounds }
 
     private struct BuildEntry {
         var index: Int
@@ -40,32 +50,96 @@ public struct BoundingVolumeHierarchy {
             BuildEntry(index: $0.offset, bounds: $0.element, centroid: $0.element.center)
         }
         orderedEntries.reserveCapacity(bounds.count)
+        leafNodeForPayload = [Int32](repeating: -1, count: bounds.count)
         nodes.reserveCapacity(2 * (bounds.count / leafSize + 1))
-        _ = build(&entries, range: 0 ..< entries.count, maxLeafSize: leafSize)
+        _ = build(&entries, range: 0 ..< entries.count, maxLeafSize: leafSize, parent: -1)
     }
 
-    private mutating func build(_ entries: inout [BuildEntry], range: Range<Int>, maxLeafSize: Int) -> Int32 {
+    private mutating func build(_ entries: inout [BuildEntry], range: Range<Int>, maxLeafSize: Int, parent: Int32) -> Int32 {
         let nodeBounds = Self.union(of: entries, range: range)
         let nodeIndex = nodes.count
 
         if range.count <= maxLeafSize {
             let start = orderedEntries.count
-            for i in range { orderedEntries.append(entries[i].index) }
-            nodes.append(Node(bounds: nodeBounds, rightChild: 0,
+            for i in range {
+                let payload = entries[i].index
+                orderedEntries.append(payload)
+                leafNodeForPayload[payload] = Int32(nodeIndex)
+            }
+            nodes.append(Node(bounds: nodeBounds, rightChild: 0, parent: parent,
                               entryStart: Int32(start), entryCount: Int32(range.count)))
             return Int32(nodeIndex)
         }
 
         // Reserve this interior slot, then split by the median centroid on the widest axis.
-        nodes.append(Node(bounds: nodeBounds, rightChild: 0, entryStart: 0, entryCount: 0))
+        nodes.append(Node(bounds: nodeBounds, rightChild: 0, parent: parent, entryStart: 0, entryCount: 0))
         let axis = Self.widestCentroidAxis(of: entries, range: range)
         entries[range].sort { Self.component($0.centroid, axis) < Self.component($1.centroid, axis) }
         let mid = range.lowerBound + range.count / 2
 
-        _ = build(&entries, range: range.lowerBound ..< mid, maxLeafSize: maxLeafSize) // left = nodeIndex + 1
-        let rightChild = build(&entries, range: mid ..< range.upperBound, maxLeafSize: maxLeafSize)
+        _ = build(&entries, range: range.lowerBound ..< mid, maxLeafSize: maxLeafSize, parent: Int32(nodeIndex)) // left = nodeIndex + 1
+        let rightChild = build(&entries, range: mid ..< range.upperBound, maxLeafSize: maxLeafSize, parent: Int32(nodeIndex))
         nodes[nodeIndex].rightChild = rightChild
         return Int32(nodeIndex)
+    }
+
+    /// Refits node bounds in place after some entries' world bounds changed, keeping the tree topology.
+    ///
+    /// `currentBounds` provides the *new* world bounds for every payload (indexed by the original build
+    /// payload index); `changedPayloads` lists exactly which payloads moved. Each changed payload's
+    /// owning leaf is recomputed from `currentBounds`, then the union is propagated up its ancestor
+    /// chain to the root. Cost is O(changed leaves × leaf size + touched interior nodes), i.e.
+    /// proportional to how many entries moved — not the whole tree.
+    ///
+    /// - Important: This preserves the leaf partition chosen at build time. It stays *correct* (every
+    ///   node still encloses its subtree) but can degrade *quality* as objects drift far from their
+    ///   original clusters; the caller decides when to rebuild instead (see ``SceneRenderIndex``).
+    /// - Parameters:
+    ///   - changedPayloads: Payload indices whose bounds changed since the last build/refit.
+    ///   - currentBounds: Closure returning the current world bounds for a payload index.
+    mutating func refit(changedPayloads: [Int], currentBounds: (Int) -> AxisAlignedBoundingBox) {
+        guard !nodes.isEmpty else { return }
+        // Recompute each affected leaf once, then mark its parent chain dirty. A leaf can own several
+        // moved payloads, so dedup leaves before propagating to avoid redundant ancestor walks.
+        var dirtyLeaves: [Int32] = []
+        dirtyLeaves.reserveCapacity(changedPayloads.count)
+        for payload in changedPayloads {
+            guard payload >= 0, payload < leafNodeForPayload.count else { continue }
+            let leaf = leafNodeForPayload[payload]
+            guard leaf >= 0 else { continue }
+            if !dirtyLeaves.contains(leaf) {
+                dirtyLeaves.append(leaf)
+            }
+        }
+
+        // Recompute leaf bounds from the current entry bounds, then propagate unions upward. Interior
+        // nodes are recomputed from their two children (left = index + 1, right = stored `rightChild`),
+        // so an interior refit only needs its children already updated — guaranteed by walking strictly
+        // toward the root from each dirty leaf.
+        for leaf in dirtyLeaves {
+            let node = nodes[Int(leaf)]
+            let start = Int(node.entryStart)
+            let end = start + Int(node.entryCount)
+            var union = currentBounds(orderedEntries[start])
+            for i in (start + 1) ..< end {
+                union = union.union(currentBounds(orderedEntries[i]))
+            }
+            nodes[Int(leaf)].bounds = union
+            propagateUp(from: node.parent)
+        }
+    }
+
+    /// Recomputes each ancestor's bounds as the union of its two children, from `nodeIndex` up to the
+    /// root. Redundant when multiple dirty leaves share ancestors, but bounded by tree height and cheap.
+    private mutating func propagateUp(from nodeIndex: Int32) {
+        var current = nodeIndex
+        while current >= 0 {
+            let left = current + 1
+            let right = nodes[Int(current)].rightChild
+            let merged = nodes[Int(left)].bounds.union(nodes[Int(right)].bounds)
+            nodes[Int(current)].bounds = merged
+            current = nodes[Int(current)].parent
+        }
     }
 
     /// Visits each entry index whose leaf survives `accept` for the node and all its ancestors.
