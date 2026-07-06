@@ -18,6 +18,39 @@ public struct RendererObjectID: Hashable, Sendable, Equatable {
     }
 }
 
+/// How a selection outline reads on screen.
+///
+/// Both styles draw the same outer screen-space contour derived from the selection mask (the
+/// composite dilates the mask alpha by `thicknessInPixels`); they differ only in whether interior
+/// creases are additionally highlighted.
+///
+/// - `.featureEdges` layers a feature-edge (crease) overlay on top of the contour — the default,
+///   matching the historical look. Suited to simple objects where the creases read as structure.
+/// - `.silhouette` draws only the outer contour. On construction-heavy objects (parametric windows,
+///   multi-box stairs) the feature-edge overlay reads as a wireframe; the silhouette is a calm
+///   exterior contour instead. It performs no feature-edge extraction, so it is strictly cheaper
+///   than `.featureEdges` and multi-node selections merge into one contour naturally (they share the
+///   single selection mask).
+public enum RendererOutlineStyle: Sendable, Equatable {
+    /// Outer contour plus an interior feature-edge (crease) overlay. The default (current behavior).
+    case featureEdges(RendererObjectEdgeStyle = .featureEdges())
+    /// Outer screen-space contour only; no feature-edge extraction.
+    case silhouette
+
+    /// The feature-edge overlay this style resolves to, or `nil` for `.silhouette`.
+    ///
+    /// This is the single source of truth the render passes consume: a `nil` overlay skips the
+    /// feature-edge wire pass (and its O(triangles) extraction) entirely.
+    public var edgeStyle: RendererObjectEdgeStyle? {
+        switch self {
+        case .featureEdges(let style):
+            return style
+        case .silhouette:
+            return nil
+        }
+    }
+}
+
 /// Configures the selection/highlight outline drawn around chosen objects (e.g. the editor's
 /// current selection). Values are clamped on init.
 public struct RendererObjectOutlineSettings: Sendable, Equatable {
@@ -33,10 +66,21 @@ public struct RendererObjectOutlineSettings: Sendable, Equatable {
     public var thicknessInPixels: Float
     /// Whether the outline is hidden behind geometry or drawn through it.
     public var occlusionMode: RendererObjectOcclusionMode
-    /// Optional interior feature-edge overlay (creases); `nil` draws only the silhouette outline.
-    public var edgeStyle: RendererObjectEdgeStyle?
+    /// How the outline reads on screen: feature-edge overlay (default) or silhouette-only contour.
+    public var outlineStyle: RendererOutlineStyle
 
-    /// Creates object outline settings.
+    /// The interior feature-edge overlay for this outline, derived from ``outlineStyle``; `nil` for
+    /// `.silhouette` (contour only, no feature-edge extraction).
+    ///
+    /// Assigning drives ``outlineStyle``: a non-`nil` value selects `.featureEdges(_:)`, `nil`
+    /// selects `.silhouette`. Kept for source compatibility with hosts that toggled the overlay
+    /// directly before ``outlineStyle`` existed.
+    public var edgeStyle: RendererObjectEdgeStyle? {
+        get { outlineStyle.edgeStyle }
+        set { outlineStyle = newValue.map { .featureEdges($0) } ?? .silhouette }
+    }
+
+    /// Creates object outline settings with an explicit outline style.
     public init(
         isEnabled: Bool = true,
         targetIDs: Set<RendererObjectID> = [],
@@ -44,7 +88,7 @@ public struct RendererObjectOutlineSettings: Sendable, Equatable {
         alpha: Float = 1,
         thicknessInPixels: Float = 2,
         occlusionMode: RendererObjectOcclusionMode = .visibleThroughScene,
-        edgeStyle: RendererObjectEdgeStyle? = .featureEdges()
+        outlineStyle: RendererOutlineStyle = .featureEdges()
     ) {
         self.isEnabled = isEnabled
         self.targetIDs = targetIDs
@@ -52,7 +96,32 @@ public struct RendererObjectOutlineSettings: Sendable, Equatable {
         self.alpha = max(0, min(alpha, 1))
         self.thicknessInPixels = max(1, min(thicknessInPixels, 8))
         self.occlusionMode = occlusionMode
-        self.edgeStyle = edgeStyle
+        self.outlineStyle = outlineStyle
+    }
+
+    /// Creates object outline settings from a raw feature-edge overlay.
+    ///
+    /// Source-compatibility overload for hosts that predate ``outlineStyle``: `edgeStyle` maps to
+    /// `.featureEdges(_:)` and `nil` maps to `.silhouette`, so existing call sites keep their exact
+    /// behavior.
+    public init(
+        isEnabled: Bool = true,
+        targetIDs: Set<RendererObjectID> = [],
+        color: Vector3 = Vector3(1.0, 0.56, 0.16),
+        alpha: Float = 1,
+        thicknessInPixels: Float = 2,
+        occlusionMode: RendererObjectOcclusionMode = .visibleThroughScene,
+        edgeStyle: RendererObjectEdgeStyle?
+    ) {
+        self.init(
+            isEnabled: isEnabled,
+            targetIDs: targetIDs,
+            color: color,
+            alpha: alpha,
+            thicknessInPixels: thicknessInPixels,
+            occlusionMode: occlusionMode,
+            outlineStyle: edgeStyle.map { .featureEdges($0) } ?? .silhouette
+        )
     }
 }
 
