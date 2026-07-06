@@ -326,6 +326,27 @@ public final class OrbitCameraControllerComponent: Component {
         focusAnimation = nil
     }
 
+    /// Repositions the rig so the camera sits at `position` looking along `forward`, keeping the
+    /// current orbit distance plus all limits and sensitivities, and applies the pose to the node
+    /// immediately. Cancels in-flight momentum, zoom easing, and focus animation. Hosts use this to
+    /// hand the rig a pose authored elsewhere — e.g. another camera the view was looking through —
+    /// so the next drag continues from that view. A degenerate (near-zero) `forward` is ignored.
+    /// Note the pitch clamp still applies: a `forward` steeper than `minPitch`/`maxPitch` lands on
+    /// the nearest allowed pitch.
+    public func adoptPose(position: Vector3, forward: Vector3) {
+        let length = forward.length()
+        guard length > 0.0001 else { return }
+        resetMotion()
+        let direction = forward * (1 / length)
+        rig.target = position + direction * rig.distance
+        let offset = position - rig.target
+        let horizontal = max(sqrt(offset.x * offset.x + offset.z * offset.z), 0.0001)
+        rig.yaw = atan2(offset.x, offset.z)
+        rig.pitch = atan2(offset.y, horizontal)
+        rig.sanitize()
+        applyRigToNode()
+    }
+
     /// Orbits immediately by a screen-space delta (no inertia), e.g. from a keyboard/button nudge.
     public func orbit(byScreenDelta delta: Vector2) {
         guard delta != .zero else { return }
