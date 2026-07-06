@@ -129,6 +129,20 @@ enum MetalPipelineFactory {
         return try device.makeRenderPipelineState(descriptor: descriptor)
     }
 
+    /// TAA resolve pipeline: a fullscreen triangle (`v_taa_fullscreen`)
+    /// feeds `f_taa_resolve`, which blends the reprojected, YCoCg-clamped history with the current
+    /// scene color into the `rgba16Float` history target (no blending — the pass ping-pongs).
+    static func makeTemporalAAPipelineState(
+        device: MTLDevice,
+        library: MTLLibrary
+    ) throws -> MTLRenderPipelineState {
+        let descriptor = MTLRenderPipelineDescriptor()
+        descriptor.vertexFunction = library.makeFunction(name: "v_taa_fullscreen")
+        descriptor.fragmentFunction = library.makeFunction(name: "f_taa_resolve")
+        descriptor.colorAttachments[0].pixelFormat = MetalTemporalAAPass.historyPixelFormat
+        return try device.makeRenderPipelineState(descriptor: descriptor)
+    }
+
     /// Screen-space reflection ray-march pipeline: a fullscreen triangle (`v_ssr`) feeds `f_ssr`,
     /// whose reflected color is additively blended onto the resolved scene color.
     static func makeScreenSpaceReflectionPipelineState(

@@ -1,3 +1,4 @@
+import Foundation
 import Metal
 
 /// Raster velocity / motion-vector pass.
@@ -40,8 +41,12 @@ final class MetalVelocityPass: @unchecked Sendable {
     private var depthState: MTLDepthStencilState?
     /// The motion target written by the last ``encode`` (valid after a successful encode).
     private(set) var motionTexture: MTLTexture?
-    private var depthTexture: MTLTexture?
+    /// The velocity re-draw's depth (valid after a successful encode). TAA samples it for
+    /// closest-depth velocity dilation.
+    private(set) var depthTexture: MTLTexture?
     private var motionTracker = ObjectMotionTracker()
+    private let motionFlagLock = NSLock()
+    private var hadObjectMotionStorage = false
     /// Previous frame's (jitter-free) view-projection; `nil` until the first encoded frame — the
     /// first frame reprojects with the current matrix, i.e. zero camera motion.
     private var previousViewProjection: Matrix4x4?
@@ -75,6 +80,19 @@ final class MetalVelocityPass: @unchecked Sendable {
     func invalidateHistory() {
         motionTracker.reset()
         previousViewProjection = nil
+        motionFlagLock.lock()
+        hadObjectMotionStorage = false
+        motionFlagLock.unlock()
+    }
+
+    /// Whether the last encoded frame carried any per-object motion (a tracked rigid mover).
+    /// The renderer's TAA settle logic reads this on the main actor one frame later to keep the
+    /// on-demand viewport awake while movers leave unconverged history; the lock covers the
+    /// worker-write/main-read handoff (frames are already serialized one-in-flight).
+    var hadObjectMotionLastEncode: Bool {
+        motionFlagLock.lock()
+        defer { motionFlagLock.unlock() }
+        return hadObjectMotionStorage
     }
 
     /// Ensures the motion + depth targets exist at `width`×`height`. Returns `nil` on allocation
@@ -151,6 +169,9 @@ final class MetalVelocityPass: @unchecked Sendable {
         }
         let previous = previousViewProjection ?? viewProjection
         previousViewProjection = viewProjection
+        motionFlagLock.lock()
+        hadObjectMotionStorage = !deltas.isEmpty
+        motionFlagLock.unlock()
 
         let descriptor = MTLRenderPassDescriptor()
         descriptor.colorAttachments[0].texture = targets.motion

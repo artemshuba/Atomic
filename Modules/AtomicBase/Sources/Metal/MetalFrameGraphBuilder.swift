@@ -64,6 +64,17 @@ struct MetalFrameGraphBuilder {
         let chromeDepthTexture: MTLTexture?
         let postForwardDepth: MTLTexture?
         let forwardPipeline: MTLRenderPipelineState
+
+        // TAA
+        /// Whether this frame runs the velocity + TAA resolve nodes. Implies `useMSAA == false`
+        /// and `sceneColorActive == true` (TAA replaces MSAA and resolves the scene-color
+        /// intermediate). `viewProjectionMatrix`/`vp` carry the *jittered* projection when active.
+        let taaActive: Bool
+        /// History blend factor (``RendererAntiAliasingSettings/temporalFeedback``).
+        let taaFeedback: Float
+        /// The frame's unjittered view-projection — the velocity pass reprojects with it so
+        /// motion vectors stay jitter-free (PT/MetalFX convention).
+        let unjitteredViewProjectionMatrix: Matrix4x4
     }
 
     /// The compiled, ready-to-execute frame graph plus its execution wiring.

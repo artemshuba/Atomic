@@ -144,6 +144,14 @@ struct GPUVelocityDrawUniforms {
     var prevModel: simd_float4x4
 }
 
+/// Uniforms for the TAA resolve pass (`f_taa_resolve`). Mirrors the MSL
+/// `TAAUniforms`.
+struct GPUTemporalAAUniforms {
+    /// x = history feedback (`RendererAntiAliasingSettings/temporalFeedback`), y = history valid
+    /// (0 = output the current frame unblended and restart accumulation), zw = reserved.
+    var params: SIMD4<Float>
+}
+
 /// Uniforms for the light-source visual pass (`f_light_visual`). Carries the
 /// inverse view-projection for per-pixel ray reconstruction, the world direction *toward* the light,
 /// and the disc/glare parameters. Angular sizes are cosines so the fragment shader compares against a

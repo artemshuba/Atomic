@@ -187,6 +187,17 @@ final class MetalForwardRenderPass: @unchecked Sendable {
         return false
     }
 
+    /// The opaque world items the raster velocity pass re-draws: the background layer
+    /// plus the non-transparent main-layer items — the same set the forward opaque stage covers.
+    /// Foreground items are post-scene chrome (drawn after the TAA resolve) and transparent
+    /// surfaces have no single-layer motion, so both are excluded.
+    func velocityOpaqueItems(in snapshot: RenderFrameSnapshot) -> [RasterRenderItemSnapshot] {
+        let ranges = drawEncoder.layerRanges(for: snapshot.visibleItems)
+        var items = Array(snapshot.visibleItems[ranges.background])
+        items.append(contentsOf: snapshot.visibleItems[ranges.main].filter { !drawEncoder.isRasterTransparent($0) })
+        return items
+    }
+
     func hasRasterShaderAlphaBlendMainItems(in snapshot: RenderFrameSnapshot) -> Bool {
         let ranges = drawEncoder.layerRanges(for: snapshot.visibleItems)
         guard !ranges.main.isEmpty else { return false }

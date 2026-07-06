@@ -125,6 +125,56 @@ public final class MetalRenderer: @MainActor Renderer {
     public var specularAntialiasing: RendererSpecularAntialiasingSettings {
         didSet { specularAntialiasing = specularAntialiasing.sanitized() }
     }
+    /// Anti-aliasing technique for the realtime raster viewport. Sanitized on
+    /// assignment. `.msaa(n)` (default `4`) keeps the historical multisampled pipeline and routes
+    /// `n` through ``rasterSampleCount``; `.temporal` renders single-sample with a jittered
+    /// projection and resolves against reprojected history (TAA replaces MSAA while on).
+    /// Switching modes invalidates the temporal history. The offscreen still path ignores this.
+    public var antiAliasing: RendererAntiAliasingSettings {
+        get { antiAliasingStorage }
+        set {
+            let sanitized = newValue.sanitized()
+            let modeChanged = sanitized.mode != antiAliasingStorage.mode
+            antiAliasingStorage = sanitized
+            if case .msaa(let samples) = sanitized.mode, samples != sampleCount {
+                setRasterSampleCount(samples)
+            }
+            if modeChanged {
+                invalidateTemporalAAHistory()
+            }
+        }
+    }
+    private var antiAliasingStorage: RendererAntiAliasingSettings
+    /// Position in the TAA jitter sequence; advances once per live raster frame while TAA is on.
+    private var taaFrameIndex: UInt32 = 0
+    /// Bounded convergence window for the on-demand keepalive: re-armed to
+    /// ``taaSettleFrameCount`` whenever TAA history restarts converging (camera/content motion,
+    /// invalidation), decremented once per rendered static frame, and reported through
+    /// ``wantsContinuousRendering`` while nonzero — *genuine pending work*, never a bare
+    /// in-flight flag (the on-demand idle contract).
+    private var taaSettleFramesRemaining = 0
+    /// Frames TAA needs to converge after a discontinuity: one full jitter cycle plus the
+    /// ≈10-frame feedback time constant at the default 0.9.
+    private static let taaSettleFrameCount = 12
+    /// Previous frame's unjittered view-projection, for the settle logic's "did the camera move"
+    /// check (compared before jitter so jitter itself never re-arms the window).
+    private var taaPreviousViewProjection: Matrix4x4?
+    /// Previous frame's camera position, for the teleport heuristic.
+    private var taaPreviousCameraPosition: Vector3?
+    /// Scene identity of the last TAA frame; a different scene object invalidates history.
+    private var taaSceneIdentity: ObjectIdentifier?
+    /// Whether TAA actually encoded last frame (used to invalidate history when TAA is
+    /// temporarily bypassed, e.g. by a debug view, so stale history never reprojects).
+    private var taaWasActiveLastFrame = false
+    /// Deferred history invalidation, applied at the top of the next frame — the passes must not
+    /// be mutated from a setter while a worker frame may still be encoding them.
+    private var taaHistoryInvalidationPending = false
+
+    /// Requests a raster temporal-AA history restart (velocity tracking + resolve accumulation),
+    /// applied safely at the start of the next live frame.
+    private func invalidateTemporalAAHistory() {
+        taaHistoryInvalidationPending = true
+    }
     /// Realtime raster foreground mesh layer settings.
     public var foregroundLayer: RendererForegroundLayerSettings
     /// Optional shader-generated viewport grid settings.
@@ -287,7 +337,14 @@ public final class MetalRenderer: @MainActor Renderer {
     /// one-frame-in-flight coalescing is enforced separately by `renderFrame`'s in-flight guard, so it
     /// does not need this signal to drain.
     public var wantsContinuousRendering: Bool {
-        guard renderMode == .pathTracer else { return false }
+        guard renderMode == .pathTracer else {
+            // Realtime: TAA convergence is the one genuine realtime keepalive — a *bounded*
+            // settle window (`taaSettleFramesRemaining`, re-armed only by camera/content motion
+            // or a history invalidation, decremented per rendered static frame). Once converged
+            // it reads zero and the on-demand viewport idles; it is never derived from an
+            // in-flight worker frame (which would keep the viewport awake forever).
+            return antiAliasingStorage.isTemporal && taaSettleFramesRemaining > 0
+        }
         // Keep driving frames while the progressive preview is still within its sampling budget (covers
         // denoise/upscale passes too). `.fixedSamples`/`.convergeTo` stop at a sample count; `.timeBudget`
         // stops once the current convergence has run for its wall-clock budget. A sample count of 0 means
@@ -418,6 +475,8 @@ public final class MetalRenderer: @MainActor Renderer {
     private let selectionWirePass: MetalSelectionWirePass
     private let particlePass: MetalParticlePass
     private let screenSpaceReflectionPass: MetalScreenSpaceReflectionPass
+    private let velocityPass: MetalVelocityPass
+    private let temporalAAPass: MetalTemporalAAPass
     private let viewportOverlayPass: MetalViewportOverlayPass
     private let rasterPostProcessPass: MetalRasterPostProcessPass
     /// Owns environment texture identity, IBL/LUT preparation, and the scene-managed background
@@ -512,6 +571,7 @@ public final class MetalRenderer: @MainActor Renderer {
         self.colorGrading = configuration.colorGrading.sanitized()
         self.ambientOcclusion = configuration.ambientOcclusion.sanitized()
         self.specularAntialiasing = configuration.specularAntialiasing.sanitized()
+        self.antiAliasingStorage = configuration.antiAliasing.sanitized()
         self.foregroundLayer = configuration.foregroundLayer
         self.viewportGrid = nil
         self.viewportOverlays = nil
@@ -549,6 +609,8 @@ public final class MetalRenderer: @MainActor Renderer {
         self.selectionWirePass = MetalSelectionWirePass(device: device)
         self.particlePass = MetalParticlePass(device: device)
         self.screenSpaceReflectionPass = MetalScreenSpaceReflectionPass(device: device)
+        self.velocityPass = MetalVelocityPass(device: device)
+        self.temporalAAPass = MetalTemporalAAPass(device: device)
         self.viewportOverlayPass = MetalViewportOverlayPass(device: device, frameSlotCount: Self.maxFramesInFlight)
         self.rasterPostProcessPass = MetalRasterPostProcessPass(device: device)
         self.environmentCoordinator = MetalEnvironmentCoordinator(device: device)
@@ -681,6 +743,8 @@ public final class MetalRenderer: @MainActor Renderer {
         try environmentCoordinator.configure(library: lib)
         particlePass.configure(library: lib)
         try screenSpaceReflectionPass.configure(library: lib, sceneColorPixelFormat: configuration.colorPixelFormat)
+        try velocityPass.configure(library: lib)
+        try temporalAAPass.configure(library: lib)
         try hiZPyramidPass.configure(library: lib)
         try hiZVisibilityPass.configure(library: lib)
         try pathTracerCoordinator.configure(library: lib)
@@ -1554,7 +1618,10 @@ public final class MetalRenderer: @MainActor Renderer {
         let postProcessReady = rasterPostProcessPass.isReady
         let hasWeightedOITPipeline = !hasRasterShaderAlphaBlendMainItems
             && forwardPass.transparentWeightedOITPipelineForRenderPass() != nil
-        let useMSAA = sampleCount > 1 && forwardPass.hasMultisamplePipeline && resolvedDepthTexture != nil
+        // TAA replaces MSAA while requested: the frame renders single-sample with a
+        // jittered projection and the TAA resolve provides the anti-aliasing.
+        let taaRequested = antiAliasingStorage.isTemporal
+        let useMSAA = !taaRequested && sampleCount > 1 && forwardPass.hasMultisamplePipeline && resolvedDepthTexture != nil
         let framePlan = renderWorker.makeFramePlan(
             for: workerFrame,
             capabilities: MetalRenderWorker.FrameCapabilities(
@@ -1757,6 +1824,84 @@ public final class MetalRenderer: @MainActor Renderer {
         // main here, or on the worker just before the graph executes.)
         let statsBox = MetalFrameStatsBox(frameStats)
 
+        // MARK: TAA frame state
+        // Active when requested and the frame runs the HDR scene-color pipeline in the shaded
+        // view; the velocity + TAA resolve nodes are added by the graph assembly. Everything here
+        // is main-actor state, applied while no worker frame is in flight (the coalescing guard
+        // above), so the passes are never mutated mid-encode.
+        let taaActive = taaRequested
+            && sceneColorActive
+            && velocityPass.isReady
+            && temporalAAPass.isReady
+            && rasterFrameSnapshot.settings.debugViewMode == .shaded
+        var taaJitter = SIMD2<Float>.zero
+        if taaRequested {
+            /// Restarts accumulation and re-arms the bounded settle window.
+            func restartTemporalHistory() {
+                velocityPass.invalidateHistory()
+                temporalAAPass.invalidateHistory()
+                taaPreviousViewProjection = nil
+                taaSettleFramesRemaining = Self.taaSettleFrameCount
+            }
+            if taaHistoryInvalidationPending {
+                taaHistoryInvalidationPending = false
+                restartTemporalHistory()
+            }
+            // Content discontinuities: a different scene object or a camera teleport restarts
+            // accumulation instead of reprojecting across the cut (per-pixel off-screen rejection
+            // and the neighborhood clamp cover anything below the teleport threshold).
+            let sceneIdentity = ObjectIdentifier(scene)
+            if taaSceneIdentity != sceneIdentity {
+                if taaSceneIdentity != nil { restartTemporalHistory() }
+                taaSceneIdentity = sceneIdentity
+            }
+            if let previousPosition = taaPreviousCameraPosition,
+               (cameraPosition - previousPosition).length() > antiAliasingStorage.temporalCameraTeleportDistance {
+                restartTemporalHistory()
+            }
+            taaPreviousCameraPosition = cameraPosition
+        }
+        if taaActive {
+            // Settle window: re-arm while history is converging (camera or object motion, or a
+            // restart above), decrement once per rendered static frame. Compared on the
+            // *unjittered* matrix so jitter itself never re-arms the window.
+            let cameraMoved = taaPreviousViewProjection.map { $0.m != viewProjectionMatrix.m } ?? true
+            if cameraMoved || velocityPass.hadObjectMotionLastEncode {
+                taaSettleFramesRemaining = Self.taaSettleFrameCount
+            } else if taaSettleFramesRemaining > 0 {
+                taaSettleFramesRemaining -= 1
+            }
+            taaPreviousViewProjection = viewProjectionMatrix
+            taaJitter = MetalTemporalAAPass.jitterOffset(index: taaFrameIndex)
+            taaFrameIndex &+= 1
+        } else {
+            taaSettleFramesRemaining = 0
+            if taaWasActiveLastFrame {
+                // TAA bypassed this frame (mode switch, debug view, missing scene color): drop
+                // the history so a later frame never reprojects stale content.
+                velocityPass.invalidateHistory()
+                temporalAAPass.invalidateHistory()
+                taaPreviousViewProjection = nil
+            }
+        }
+        taaWasActiveLastFrame = taaActive
+        // Jittered projection: an NDC-space translation prepended to the frame's view-projection.
+        // Every pass rendering through the graph shares it (forward/transparent/sky/SSR/
+        // volumetrics/particles and editor chrome), so depth stays self-consistent; the ±½px
+        // chrome wobble under TAA is a documented slice-1 residual. Motion vectors use the
+        // unjittered matrix (jitter-free MVs — PT/MetalFX convention).
+        let frameViewProjectionMatrix: Matrix4x4
+        if taaActive, taaJitter != .zero, renderWidth > 0, renderHeight > 0 {
+            let ndcJitter = Vector3(
+                2 * taaJitter.x / Float(renderWidth),
+                -2 * taaJitter.y / Float(renderHeight),
+                0
+            )
+            frameViewProjectionMatrix = Matrix4x4.translation(ndcJitter) * viewProjectionMatrix
+        } else {
+            frameViewProjectionMatrix = viewProjectionMatrix
+        }
+
         let graphInputs = MetalFrameGraphBuilder.FrameGraphInputs(
             commandBuffer: cmd,
             renderPassDescriptor: rpd,
@@ -1764,8 +1909,8 @@ public final class MetalRenderer: @MainActor Renderer {
             submission: submission,
             shadowFrame: shadowFrame,
             shadowStage: shadowStage,
-            viewProjectionMatrix: viewProjectionMatrix,
-            vp: vp,
+            viewProjectionMatrix: frameViewProjectionMatrix,
+            vp: frameViewProjectionMatrix.metalSIMD,
             cameraPosition: cameraPosition,
             frameSlot: frameSlot,
             drawableSize: drawableSize,
@@ -1785,7 +1930,10 @@ public final class MetalRenderer: @MainActor Renderer {
             renderViewportSize: renderViewportSize,
             chromeDepthTexture: chromeDepthTexture,
             postForwardDepth: postForwardDepth,
-            forwardPipeline: forwardPipeline
+            forwardPipeline: forwardPipeline,
+            taaActive: taaActive,
+            taaFeedback: antiAliasingStorage.temporalFeedback,
+            unjitteredViewProjectionMatrix: viewProjectionMatrix
         )
         let graphBuilder = MetalFrameGraphBuilder(renderer: self, inputs: graphInputs)
         guard let compiledGraph = graphBuilder.build(context: context, statsBox: statsBox) else {
@@ -2495,6 +2643,51 @@ public final class MetalRenderer: @MainActor Renderer {
                         frameSlot: frameSlot,
                         commandBuffer: cmd,
                         stats: &statsBox.stats)
+                }
+            }
+
+            // TAA: velocity target + temporal resolve, after every world-content
+            // writer (forward/transparent/volumetrics/SSR) and before post. The resolve output
+            // (the new history) *becomes* the frame's scene color for the post chain — no copy.
+            // Weighted-OIT layers composite in the post pass and therefore bypass the resolve
+            // (documented residual; the non-OIT transparent path renders into scene color and is
+            // resolved). Both passes write renderer-owned render targets — never uploads.
+            if inputs.taaActive {
+                // Abstract dependency token: orders taa after velocity without allocating.
+                let velocityMotionResource = graph.declareTransient("velocityMotion")
+                graph.addPass("velocity", writes: [velocityMotionResource]) { [self] in
+                    guard context.pipelineFailure == nil else { return }
+                    let opaqueItems = forwardPass.velocityOpaqueItems(in: rasterFrameSnapshot)
+                    velocityPass.encode(
+                        items: opaqueItems,
+                        viewProjection: inputs.unjitteredViewProjectionMatrix,
+                        width: graphWidth,
+                        height: graphHeight,
+                        resourceCache: resourceCache,
+                        hiZCulledObjectIDs: inputs.hiZCulledObjectIDs,
+                        commandBuffer: cmd,
+                        stats: &statsBox.stats
+                    )
+                }
+                graph.addPass("taa", reads: [sceneColorResource, velocityMotionResource], writes: [sceneColorResource]) { [self] in
+                    guard context.pipelineFailure == nil, let graphSceneColor = context.sceneColor else { return }
+                    guard let motion = velocityPass.motionTexture,
+                          let motionDepth = velocityPass.depthTexture,
+                          let resolved = temporalAAPass.encode(
+                              sceneColor: graphSceneColor,
+                              motion: motion,
+                              motionDepth: motionDepth,
+                              width: graphWidth,
+                              height: graphHeight,
+                              feedback: inputs.taaFeedback,
+                              commandBuffer: cmd
+                          ) else {
+                        // No resolve this frame (allocation failure): post reads the unresolved
+                        // scene color — a correct, just unsmoothed, frame.
+                        return
+                    }
+                    context.sceneColor = resolved
+                    statsBox.stats.usedTemporalAntiAliasing = true
                 }
             }
 

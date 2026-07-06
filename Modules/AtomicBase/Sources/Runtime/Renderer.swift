@@ -539,12 +539,84 @@ public struct RendererScreenSpaceReflectionSettings: Equatable, Sendable {
     }
 }
 
+/// Anti-aliasing technique for the **realtime raster** viewport.
+///
+/// The two modes are alternatives — TAA replaces MSAA while it is on (the frame renders
+/// single-sample with a jittered projection and resolves against reprojected history), so exactly
+/// one technique pays its cost per frame. The offscreen still path (`renderImage`) ignores both:
+/// it is always single-sample + supersampled.
+public enum RendererAntiAliasingMode: Equatable, Sendable {
+    /// Hardware multisampling at `samples` per pixel (clamped to the device-supported set
+    /// `{1, 2, 4}`). The historical default (`4`); no temporal history, no ghosting, but shading
+    /// runs per fragment and subpixel detail still shimmers under motion.
+    case msaa(Int)
+    /// Temporal anti-aliasing: single-sample render + per-frame Halton(2,3) projection jitter +
+    /// history reprojection through the raster velocity target, with a YCoCg min-max neighborhood
+    /// clamp against ghosting. Converges over ~a jitter cycle on static content; the renderer
+    /// keeps an on-demand viewport awake for a bounded settle window after camera/content motion
+    /// (see ``Renderer/wantsContinuousRendering``). Editor chrome (grid/gizmos/overlays) draws
+    /// after the resolve and does not ghost, but shares the jittered projection — a bounded
+    /// (±½ px) wobble accepted in this slice.
+    case temporal
+}
+
+/// Anti-aliasing settings for the realtime raster viewport.
+///
+/// Default `.msaa(4)` preserves the historical output byte-for-byte. ``RendererAntiAliasingMode/temporal``
+/// is opt-in this release (promotion to default is a later decision, after soak).
+/// Specular anti-aliasing (``RendererSpecularAntialiasingSettings``) is independent and composes
+/// with both modes — it widens rough specular lobes in the shader, which also reduces the
+/// high-frequency specular flicker TAA would otherwise have to average out.
+public struct RendererAntiAliasingSettings: Equatable, Sendable {
+    /// The active technique. See ``RendererAntiAliasingMode``.
+    public var mode: RendererAntiAliasingMode
+    /// History blend factor for ``RendererAntiAliasingMode/temporal``: the fraction of the
+    /// reprojected (clamped) history kept per frame. Clamped to `0.5...0.98`. Higher = smoother
+    /// and slower to converge; lower = crisper and more shimmer. Default `0.9` (≈10-frame
+    /// convergence time constant).
+    public var temporalFeedback: Float
+    /// Camera teleport heuristic for ``RendererAntiAliasingMode/temporal``: a camera position jump
+    /// larger than this many world units in one frame invalidates the temporal history instead of
+    /// reprojecting across the cut. Clamped to be positive. Default `10`; scale it with your scene
+    /// (interior walkthroughs can lower it, space scales raise it).
+    public var temporalCameraTeleportDistance: Float
+
+    /// Creates sanitized anti-aliasing settings.
+    public init(
+        mode: RendererAntiAliasingMode = .msaa(4),
+        temporalFeedback: Float = 0.9,
+        temporalCameraTeleportDistance: Float = 10
+    ) {
+        switch mode {
+        case .msaa(let samples):
+            self.mode = .msaa(max(1, min(4, samples)))
+        case .temporal:
+            self.mode = .temporal
+        }
+        self.temporalFeedback = max(0.5, min(0.98, temporalFeedback))
+        self.temporalCameraTeleportDistance = max(0.001, temporalCameraTeleportDistance)
+    }
+
+    /// Whether the temporal technique is selected.
+    public var isTemporal: Bool { mode == .temporal }
+
+    /// Returns a sanitized copy of these settings.
+    public func sanitized() -> RendererAntiAliasingSettings {
+        RendererAntiAliasingSettings(
+            mode: mode,
+            temporalFeedback: temporalFeedback,
+            temporalCameraTeleportDistance: temporalCameraTeleportDistance
+        )
+    }
+}
+
 /// Specular anti-aliasing for the realtime raster path.
 ///
 /// High-frequency normal maps can make GGX and clearcoat highlights sparkle under minification
 /// because mipmapped normals average direction, not the specular lobe. Raster specular AA estimates
 /// screen-space normal variance in the forward shader and widens the effective roughness for the
 /// base specular and clearcoat lobes. The path tracer is unaffected because it already supersamples.
+/// Independent of ``RendererAntiAliasingSettings`` — it composes with both MSAA and TAA.
 public struct RendererSpecularAntialiasingSettings: Equatable, Sendable {
     /// Whether realtime raster specular lobes are widened from screen-space normal variance.
     public var isEnabled: Bool
@@ -1454,6 +1526,9 @@ public struct RenderConfiguration {
     public var colorGrading: RendererColorGradeSettings
     /// Live raster screen-space ambient occlusion. Default disabled.
     public var ambientOcclusion: RendererAmbientOcclusionSettings
+    /// Anti-aliasing technique for the realtime raster viewport. Defaults to `.msaa(rasterSampleCount)`;
+    /// an explicit `.msaa(n)` overrides `rasterSampleCount` (one source of truth).
+    public var antiAliasing: RendererAntiAliasingSettings
     /// Realtime raster specular anti-aliasing. Default enabled.
     public var specularAntialiasing: RendererSpecularAntialiasingSettings
     /// Realtime raster foreground mesh layer. Default enabled with world-depth reset.
@@ -1488,7 +1563,8 @@ public struct RenderConfiguration {
         specularAntialiasing: RendererSpecularAntialiasingSettings = RendererSpecularAntialiasingSettings(),
         foregroundLayer: RendererForegroundLayerSettings = RendererForegroundLayerSettings(),
         atmosphere: RendererAtmosphereSettings = RendererAtmosphereSettings(),
-        lightVisual: RendererLightVisualSettings = RendererLightVisualSettings()
+        lightVisual: RendererLightVisualSettings = RendererLightVisualSettings(),
+        antiAliasing: RendererAntiAliasingSettings? = nil
     ) {
         self.clearColor = clearColorEncoding.decodeToLinear(clearColor)
         self.colorPixelFormat = colorPixelFormat
@@ -1524,6 +1600,18 @@ public struct RenderConfiguration {
         self.foregroundLayer = foregroundLayer
         self.atmosphere = atmosphere.sanitized()
         self.lightVisual = lightVisual.sanitized()
+        // `nil` (default) derives the AA settings from `rasterSampleCount` so the two knobs cannot
+        // conflict at configuration time; an explicit value wins (its `.msaa(n)` count also
+        // overrides `rasterSampleCount`, keeping one source of truth).
+        if let antiAliasing {
+            let sanitizedAA = antiAliasing.sanitized()
+            self.antiAliasing = sanitizedAA
+            if case .msaa(let samples) = sanitizedAA.mode {
+                self.rasterSampleCount = samples
+            }
+        } else {
+            self.antiAliasing = RendererAntiAliasingSettings(mode: .msaa(rasterSampleCount))
+        }
     }
 }
 
@@ -1669,6 +1757,10 @@ public struct RendererStats: Equatable, Sendable {
     /// ran at full resolution, or fell back to the inline estimate (no post pass / no readable depth
     /// / debug view / still). Diagnostics only.
     public var usedReducedResolutionAmbientOcclusion = false
+    /// True when this frame ran the raster TAA resolve (velocity target + temporal accumulation —
+    /// ``RendererAntiAliasingMode/temporal``); false when MSAA/no-AA rendered the frame or TAA was
+    /// bypassed (no scene-color intermediate / debug view / still). Diagnostics only.
+    public var usedTemporalAntiAliasing = false
     /// Completed-frame rate reported by the renderer.
     public var framesPerSecond: Double
     /// CPU wall time for the current frame.
@@ -2111,6 +2203,12 @@ public protocol Renderer: AnyObject {
     /// always single-sample + supersampled. `4` (the default where supported) matches historical output.
     /// A default (fixed `1`, no-op) is provided, so only backends with MSAA need to override.
     var rasterSampleCount: Int { get set }
+    /// Anti-aliasing technique for the realtime raster viewport: `.msaa(n)` (default, the
+    /// historical pipeline) or `.temporal` (TAA — single-sample + projection jitter + history
+    /// resolve; replaces MSAA while on). Setting `.msaa(n)` also routes the sample count through
+    /// ``rasterSampleCount``. The offscreen still path ignores both. A default (fixed `.msaa(1)`,
+    /// no-op) is provided, so only backends with an anti-aliasing path need to override.
+    var antiAliasing: RendererAntiAliasingSettings { get set }
     /// Realtime-raster render scale in `0.5...1`. When `< 1` the opaque/forward and raster post passes
     /// render at `scale × native` and upscale to the drawable; editor chrome (grid/gizmo/selection/
     /// overlays/handles) still draws at full drawable resolution on top. `1` (default) is byte-identical
@@ -2455,6 +2553,13 @@ public extension Renderer {
     /// property that clamps to the device-supported set and reconfigures pipelines/targets.
     var rasterSampleCount: Int {
         get { 1 }
+        set {}
+    }
+
+    /// Default: single-sample, no temporal AA. Backends with an anti-aliasing path override this
+    /// with a stored property that reconfigures the live pipeline.
+    var antiAliasing: RendererAntiAliasingSettings {
+        get { RendererAntiAliasingSettings(mode: .msaa(1)) }
         set {}
     }
 
