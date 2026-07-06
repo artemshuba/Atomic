@@ -744,11 +744,21 @@ final class ShaderAlignmentTests: XCTestCase {
     }
 
     func testSceneLightShaderLayout() {
-        XCTAssertEqual(MemoryLayout<SceneLightLayout>.size, 96)
-        XCTAssertEqual(MemoryLayout<SceneLightLayout>.stride, 96)
+        // 128 bytes since the format gained the two area-rect slots (GPU-struct append-only: existing
+        // field offsets are pinned below and must never move).
+        XCTAssertEqual(MemoryLayout<SceneLightLayout>.size, 128)
+        XCTAssertEqual(MemoryLayout<SceneLightLayout>.stride, 128)
         XCTAssertEqual(MemoryLayout<SceneLightLayout>.alignment, 16)
         // The mirror must stay byte-identical to the GPULight the renderer uploads.
         XCTAssertEqual(MemoryLayout<GPULight>.stride, MemoryLayout<SceneLightLayout>.stride)
+        XCTAssertEqual(MemoryLayout<GPULight>.offset(of: \.positionAndType), 0)
+        XCTAssertEqual(MemoryLayout<GPULight>.offset(of: \.directionAndRange), 16)
+        XCTAssertEqual(MemoryLayout<GPULight>.offset(of: \.colorAndIntensity), 32)
+        XCTAssertEqual(MemoryLayout<GPULight>.offset(of: \.shadowData), 48)
+        XCTAssertEqual(MemoryLayout<GPULight>.offset(of: \.volumetricData), 64)
+        XCTAssertEqual(MemoryLayout<GPULight>.offset(of: \.rtShadowData), 80)
+        XCTAssertEqual(MemoryLayout<GPULight>.offset(of: \.areaTangentAndHalfWidth), 96)
+        XCTAssertEqual(MemoryLayout<GPULight>.offset(of: \.areaData), 112)
     }
 }
 
@@ -830,4 +840,7 @@ private struct SceneLightLayout {
     var shadowData: SIMD4<Float>
     var volumetricData: SIMD4<Float>
     var rtShadowData: SIMD4<Float>
+    // Appended for LTC rect area lights (GPU-struct append-only).
+    var areaTangentAndHalfWidth: SIMD4<Float>
+    var areaData: SIMD4<Float>
 }

@@ -245,6 +245,35 @@ final class AtomicSceneAssetLoaderTests: XCTestCase {
         XCTAssertEqual(light.outerConeAngle, 30 * .pi / 180, accuracy: 0.0001)
     }
 
+    func testLoadsAreaLightWithExtentAndSidedness() async throws {
+        let sceneAsset = try await loadSceneAsset(Self.areaLightSceneJSON)
+
+        XCTAssertEqual(sceneAsset.lights.count, 1)
+        let area = sceneAsset.lights[0]
+        XCTAssertEqual(area.type, .area)
+        XCTAssertEqual(area.areaWidth, 2.5, accuracy: 0.0001)
+        XCTAssertEqual(area.areaHeight, 1.25, accuracy: 0.0001)
+        XCTAssertTrue(area.isTwoSided)
+
+        let scene = Scene()
+        scene.addSceneAsset(sceneAsset)
+        let lightNode = try XCTUnwrap(scene.root.children.first { $0.getComponent(LightComponent.self) != nil })
+        let light = try XCTUnwrap(lightNode.getComponent(LightComponent.self))
+        XCTAssertEqual(light.type, .area)
+        XCTAssertEqual(light.areaWidth, 2.5, accuracy: 0.0001)
+        XCTAssertEqual(light.areaHeight, 1.25, accuracy: 0.0001)
+        XCTAssertTrue(light.isTwoSided)
+    }
+
+    func testAreaLightExtentDefaultsWhenAbsent() async throws {
+        // A minimal area light omits extent/sidedness -> 1x1 one-sided defaults.
+        let area = try await loadSceneAsset(Self.minimalAreaLightSceneJSON).lights[0]
+        XCTAssertEqual(area.type, .area)
+        XCTAssertEqual(area.areaWidth, LightComponent.defaultAreaExtent, accuracy: 0.0001)
+        XCTAssertEqual(area.areaHeight, LightComponent.defaultAreaExtent, accuracy: 0.0001)
+        XCTAssertFalse(area.isTwoSided)
+    }
+
     func testLightCastsShadowsDefaultsFalseWhenAbsent() async throws {
         let sceneAsset = try await loadSceneAsset(Self.spotLightSceneJSON)
         // The second light omits castsShadows and cone angles → safe defaults.
@@ -612,7 +641,7 @@ final class AtomicSceneAssetLoaderTests: XCTestCase {
         } catch let error as AtomicSceneAssetLoaderError {
             XCTAssertEqual(
                 error,
-                .unsupportedLightType(path: "lights[0].type", type: "area", name: "Bad Light")
+                .unsupportedLightType(path: "lights[0].type", type: "tube", name: "Bad Light")
             )
         }
     }
@@ -916,6 +945,33 @@ final class AtomicSceneAssetLoaderTests: XCTestCase {
     }
     """
 
+    private static let areaLightSceneJSON = """
+    {
+      "lights": [
+        {
+          "name": "Softbox",
+          "type": "area",
+          "color": [1, 1, 1],
+          "intensity": 4,
+          "range": 15,
+          "areaWidth": 2.5,
+          "areaHeight": 1.25,
+          "isTwoSided": true,
+          "position": [0, 4, 0],
+          "rotation": [-1.5708, 0, 0]
+        }
+      ]
+    }
+    """
+
+    private static let minimalAreaLightSceneJSON = """
+    {
+      "lights": [
+        { "name": "Softbox", "type": "area" }
+      ]
+    }
+    """
+
     private static let directionalNoShadowFlagSceneJSON = """
     {
       "lights": [
@@ -1164,7 +1220,7 @@ final class AtomicSceneAssetLoaderTests: XCTestCase {
       "lights": [
         {
           "name": "Bad Light",
-          "type": "area"
+          "type": "tube"
         }
       ]
     }

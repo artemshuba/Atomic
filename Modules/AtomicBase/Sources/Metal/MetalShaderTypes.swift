@@ -515,6 +515,14 @@ struct GPULight {
     /// shadow map, unchanged), yzw = reserved. Appended field, default -1 so a non-RT light is
     /// byte-identical. Never reorder (append-only GPU-layout rule).
     var rtShadowData: SIMD4<Float> = SIMD4<Float>(-1, 0, 0, 0)
+    /// Rect area light (type 3, LTC): xyz = world-space unit tangent (the axis the rect's width
+    /// spans; the bitangent is `cross(direction, tangent)`), w = half-width in meters. Appended
+    /// field, zero for non-area lights (never read for types 0-2). Never reorder (append-only
+    /// GPU-layout rule).
+    var areaTangentAndHalfWidth: SIMD4<Float> = .zero
+    /// Rect area light (type 3, LTC): x = half-height in meters, y = two-sided flag (0 one-sided /
+    /// 1 both faces emit), zw = reserved. Appended field, zero for non-area lights.
+    var areaData: SIMD4<Float> = .zero
 
     static let empty = GPULight(
         positionAndType: SIMD4<Float>(0, 0, 0, 0),

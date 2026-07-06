@@ -979,6 +979,8 @@ final class MetalForwardRenderPass: @unchecked Sendable {
             type = 1.0
         case .spot:
             type = 2.0
+        case .area:
+            type = 3.0
         default:
             type = 0.0
         }
@@ -987,13 +989,38 @@ final class MetalForwardRenderPass: @unchecked Sendable {
         let cosOuter = cos(outer)
         let cosInner = cos(max(min(light.innerConeAngle, outer), 0))
 
+        // Rect area data (type 3 only; zero otherwise so non-area lights stay byte-identical).
+        // If the baked LTC tables failed to load, submit the area light with zero intensity: the
+        // shader's area branch then exits before touching the (placeholder) LUTs, and index
+        // alignment with the per-light shadow-slice arrays is preserved.
+        var areaTangentAndHalfWidth = SIMD4<Float>.zero
+        var areaData = SIMD4<Float>.zero
+        var intensity = light.intensity
+        if light.type == .area {
+            areaTangentAndHalfWidth = SIMD4<Float>(
+                light.areaTangent.x, light.areaTangent.y, light.areaTangent.z,
+                max(light.areaWidth * 0.5, 0.0001)
+            )
+            areaData = SIMD4<Float>(max(light.areaHeight * 0.5, 0.0001), light.isTwoSided ? 1 : 0, 0, 0)
+            if !ltcTablesAvailable {
+                intensity = 0
+            }
+        }
+
         return GPULight(
             positionAndType: SIMD4<Float>(light.position.x, light.position.y, light.position.z, type),
             directionAndRange: SIMD4<Float>(light.direction.x, light.direction.y, light.direction.z, max(light.range, 0.001)),
-            colorAndIntensity: SIMD4<Float>(light.color.x, light.color.y, light.color.z, light.intensity),
+            colorAndIntensity: SIMD4<Float>(light.color.x, light.color.y, light.color.z, intensity),
             shadowData: SIMD4<Float>(Float(pointShadowSlice), Float(spotShadowSlice), cosInner, cosOuter),
             volumetricData: SIMD4<Float>(light.participatesInVolumetrics ? 1 : 0, 0, 0, 0),
-            rtShadowData: SIMD4<Float>(Float(rtShadowLayer), 0, 0, 0)
+            rtShadowData: SIMD4<Float>(Float(rtShadowLayer), 0, 0, 0),
+            areaTangentAndHalfWidth: areaTangentAndHalfWidth,
+            areaData: areaData
         )
     }
+
+    /// Whether the baked LTC area-light fit tables are available on this device (loaded lazily,
+    /// cached by the pipeline store). When `false`, `.area` lights are submitted dark so the
+    /// forward shader never samples the placeholder LUT bindings.
+    private var ltcTablesAvailable: Bool { pipelines.ltcTables() != nil }
 }

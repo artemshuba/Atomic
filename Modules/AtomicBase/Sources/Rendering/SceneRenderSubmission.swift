@@ -132,6 +132,16 @@ public struct RenderLight: Sendable, Equatable {
     public var innerConeAngle: Float
     /// Outer spot cone half-angle in radians.
     public var outerConeAngle: Float
+    /// Rect width in meters along ``areaTangent`` (only meaningful for `.area`).
+    public var areaWidth: Float
+    /// Rect height in meters along the axis `direction × areaTangent` (only meaningful for `.area`).
+    public var areaHeight: Float
+    /// World-space unit axis the rect's width spans (the owning node's right axis; only meaningful
+    /// for `.area`). Together with ``direction`` (the emitting normal) it fixes the rect's
+    /// orientation.
+    public var areaTangent: Vector3
+    /// Whether an `.area` rect emits from both faces (mirrors ``LightComponent/isTwoSided``).
+    public var isTwoSided: Bool
     /// Stable identity of the light's source node, used as a key for per-light shadow-map caching.
     /// `nil` for lights with no backing node (such lights are never shadow-cached).
     public var nodeID: ObjectIdentifier?
@@ -152,6 +162,10 @@ public struct RenderLight: Sendable, Equatable {
         participatesInVolumetrics: Bool = true,
         innerConeAngle: Float = LightComponent.defaultInnerConeAngle,
         outerConeAngle: Float = LightComponent.defaultOuterConeAngle,
+        areaWidth: Float = LightComponent.defaultAreaExtent,
+        areaHeight: Float = LightComponent.defaultAreaExtent,
+        areaTangent: Vector3 = Vector3(1, 0, 0),
+        isTwoSided: Bool = false,
         nodeID: ObjectIdentifier? = nil
     ) {
         self.type = type
@@ -167,6 +181,10 @@ public struct RenderLight: Sendable, Equatable {
         self.participatesInVolumetrics = participatesInVolumetrics
         self.innerConeAngle = innerConeAngle
         self.outerConeAngle = outerConeAngle
+        self.areaWidth = max(0, areaWidth)
+        self.areaHeight = max(0, areaHeight)
+        self.areaTangent = areaTangent
+        self.isTwoSided = isTwoSided
         self.nodeID = nodeID
     }
 }
@@ -692,13 +710,19 @@ public final class SceneRenderCollector {
         switch lightComponent.type {
         case .ambient:
             submission.ambientLight = submission.ambientLight + lightComponent.color * lightComponent.intensity
-        case .point, .directional, .spot:
+        case .point, .directional, .spot, .area:
             let position = node.worldPosition
-            // Frustum-cull finite (point/spot) lights by their influence range: a light whose range
-            // box does not intersect the camera frustum cannot affect any visible pixel, so skip it.
-            // This also drops its downstream shadow-map render. Directional lights are never culled.
+            // Frustum-cull finite (point/spot/area) lights by their influence range: a light whose
+            // range box does not intersect the camera frustum cannot affect any visible pixel, so
+            // skip it. This also drops its downstream shadow-map render. Directional lights are
+            // never culled. An area rect's half-diagonal widens its box so a rect poking into the
+            // frustum with its center outside is kept.
             if cullsLightsOutsideFrustum, lightComponent.type != .directional {
-                let r = max(lightComponent.range, 0)
+                var r = max(lightComponent.range, 0)
+                if lightComponent.type == .area {
+                    let halfDiagonal = 0.5 * Vector3(lightComponent.areaWidth, lightComponent.areaHeight, 0).length()
+                    r += halfDiagonal
+                }
                 let bounds = AxisAlignedBoundingBox(
                     min: position - Vector3(r, r, r),
                     max: position + Vector3(r, r, r)
@@ -719,6 +743,10 @@ public final class SceneRenderCollector {
                 participatesInVolumetrics: lightComponent.participatesInVolumetrics,
                 innerConeAngle: lightComponent.innerConeAngle,
                 outerConeAngle: lightComponent.outerConeAngle,
+                areaWidth: lightComponent.areaWidth,
+                areaHeight: lightComponent.areaHeight,
+                areaTangent: node.right,
+                isTwoSided: lightComponent.isTwoSided,
                 nodeID: ObjectIdentifier(node)
             )
             collectedLightCandidates.append(LightCandidate(

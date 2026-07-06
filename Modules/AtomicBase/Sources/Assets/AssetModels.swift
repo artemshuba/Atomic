@@ -699,6 +699,12 @@ public struct SceneLightAsset: Sendable {
     public var position: Vector3
     /// Euler rotation in radians.
     public var rotation: Vector3
+    /// Rect width in meters (only meaningful for `.area`).
+    public var areaWidth: Float
+    /// Rect height in meters (only meaningful for `.area`).
+    public var areaHeight: Float
+    /// Whether an `.area` rect emits from both faces.
+    public var isTwoSided: Bool
 
     /// Creates a top-level light asset.
     public init(
@@ -712,7 +718,10 @@ public struct SceneLightAsset: Sendable {
         innerConeAngle: Float = LightComponent.defaultInnerConeAngle,
         outerConeAngle: Float = LightComponent.defaultOuterConeAngle,
         position: Vector3 = .zero,
-        rotation: Vector3 = .zero
+        rotation: Vector3 = .zero,
+        areaWidth: Float = LightComponent.defaultAreaExtent,
+        areaHeight: Float = LightComponent.defaultAreaExtent,
+        isTwoSided: Bool = false
     ) {
         self.name = name
         self.type = type
@@ -725,6 +734,9 @@ public struct SceneLightAsset: Sendable {
         self.outerConeAngle = outerConeAngle
         self.position = position
         self.rotation = rotation
+        self.areaWidth = max(0, areaWidth)
+        self.areaHeight = max(0, areaHeight)
+        self.isTwoSided = isTwoSided
     }
 }
 
@@ -771,6 +783,12 @@ public struct SceneNodeLightAsset: Sendable {
     public var innerConeAngle: Float
     /// Spot outer cone half-angle in radians.
     public var outerConeAngle: Float
+    /// Rect width in meters (only meaningful for `.area`).
+    public var areaWidth: Float
+    /// Rect height in meters (only meaningful for `.area`).
+    public var areaHeight: Float
+    /// Whether an `.area` rect emits from both faces.
+    public var isTwoSided: Bool
 
     /// Creates light data for a hierarchy node.
     public init(
@@ -781,7 +799,10 @@ public struct SceneNodeLightAsset: Sendable {
         sourceRadius: Float = LightComponent.defaultSourceRadius,
         castsShadows: Bool = false,
         innerConeAngle: Float = LightComponent.defaultInnerConeAngle,
-        outerConeAngle: Float = LightComponent.defaultOuterConeAngle
+        outerConeAngle: Float = LightComponent.defaultOuterConeAngle,
+        areaWidth: Float = LightComponent.defaultAreaExtent,
+        areaHeight: Float = LightComponent.defaultAreaExtent,
+        isTwoSided: Bool = false
     ) {
         self.type = type
         self.color = color
@@ -791,6 +812,9 @@ public struct SceneNodeLightAsset: Sendable {
         self.castsShadows = castsShadows
         self.innerConeAngle = innerConeAngle
         self.outerConeAngle = outerConeAngle
+        self.areaWidth = max(0, areaWidth)
+        self.areaHeight = max(0, areaHeight)
+        self.isTwoSided = isTwoSided
     }
 }
 
