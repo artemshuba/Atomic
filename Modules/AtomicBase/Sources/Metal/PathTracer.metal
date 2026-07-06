@@ -35,7 +35,24 @@ struct PathTracerTriangle {
     float4 attenuationAndSubsurface;
     // rgb = linear subsurface color, w = subsurface radius.
     float4 subsurfaceColorAndRadius;
+    // Per-object motion delta = prevWorld * inverse(curWorld), the affine transform that maps this
+    // frame's world-space hit point to where that same surface point sat LAST frame in world space.
+    // Three rows of a 4x4; the affine bottom row is implicit [0,0,0,1]. Identity for a
+    // static object (and for deformers, which fall back to camera-only motion), so a moving-camera-only
+    // frame reprojects exactly as before → the motion-vector AOV stays bit-identical on static scenes.
+    float4 motionRow0;
+    float4 motionRow1;
+    float4 motionRow2;
 };
+
+// Maps a current-frame world-space point to its previous-frame world position via the per-triangle
+// motion delta (identity → returns `point` unchanged, the static / camera-only path).
+static float3 pt_previous_world_position(thread const PathTracerTriangle& triangle, float3 point) {
+    float4 p = float4(point, 1.0);
+    return float3(dot(triangle.motionRow0, p),
+                  dot(triangle.motionRow1, p),
+                  dot(triangle.motionRow2, p));
+}
 
 struct PathTracerBVHNode {
     float4 boundsMin;
@@ -347,24 +364,28 @@ static float preview_fract(float value) {
     return value - floor(value);
 }
 
-// Screen-space motion vector + device depth for the temporal AOVs. `point` is a world-space surface hit
-// (`w = 1`) or a ray direction for the background (`w = 0`, a point at infinity → translation-invariant,
-// rotation still moves it). Both are reprojected through the current and previous view-projection
-// matrices; motion follows the MetalFX convention (points to the pixel's location in the PREVIOUS frame,
-// i.e. prevPixel - curPixel). Depth is clip.z/clip.w in [0,1], matching `f_path_tracer_depth`.
-static void preview_motion_and_depth(float3 point, float w,
+// Screen-space motion vector + device depth for the temporal AOVs. `curPoint` is the CURRENT-frame
+// world-space surface hit (`w = 1`) or a ray direction for the background (`w = 0`, a point at infinity →
+// translation-invariant, rotation still moves it). `prevPoint` is where that same surface point sat LAST
+// frame in world space: for a static object it equals `curPoint` (pure camera reprojection); for a mover
+// it is the current point pushed through the per-object motion delta (see `pt_previous_world_position`),
+// so the AOV captures BOTH camera and object motion. The current point is projected through the current
+// view-projection and the previous point through the previous view-projection; motion follows the MetalFX
+// convention (points to the pixel's location in the PREVIOUS frame, i.e. prevPixel - curPixel). Depth is
+// clip.z/clip.w in [0,1], matching `f_path_tracer_depth`.
+static void preview_motion_and_depth(float3 curPoint, float3 prevPoint, float w,
                                      constant PathTracerUniforms& uniforms,
                                      thread float2& outMotion, thread float& outDepth) {
     outMotion = float2(0.0);
     outDepth = 1.0;
-    float4 curClip = uniforms.viewProjection * float4(point, w);
+    float4 curClip = uniforms.viewProjection * float4(curPoint, w);
     if (fabs(curClip.w) < 1e-6) { return; }
     float2 curNdc = curClip.xy / curClip.w;
     float2 curPixel = float2((curNdc.x * 0.5 + 0.5) * uniforms.viewport.x,
                              (0.5 - curNdc.y * 0.5) * uniforms.viewport.y);
     outDepth = clamp(curClip.z / curClip.w, 0.0, 1.0);
 
-    float4 prevClip = uniforms.previousViewProjection * float4(point, w);
+    float4 prevClip = uniforms.previousViewProjection * float4(prevPoint, w);
     if (fabs(prevClip.w) < 1e-6) { return; }
     float2 prevNdc = prevClip.xy / prevClip.w;
     float2 prevPixel = float2((prevNdc.x * 0.5 + 0.5) * uniforms.viewport.x,
@@ -1469,6 +1490,7 @@ static float3 pt_trace_path(float3 origin,
                             uint pixelSeed,
                             thread float3& outPrimaryNormal,
                             thread float& outPrimaryDistance,
+                            thread float3& outPrimaryPrevPosition,
                             thread float3& outPrimaryDiffuseAlbedo,
                             thread float3& outPrimarySpecularAlbedo,
                             thread float& outPrimaryRoughness,
@@ -1493,6 +1515,7 @@ static float3 pt_trace_path(float3 origin,
     float3 rayDir = normalize(direction);
     outPrimaryNormal = float3(0.0);
     outPrimaryDistance = -1.0;
+    outPrimaryPrevPosition = float3(0.0);
     // Demodulation albedo for the MetalFX denoiser. Neutral (diffuse 1, specular 0) for background / no
     // hit so the sky colour passes through unchanged.
     outPrimaryDiffuseAlbedo = float3(1.0);
@@ -1539,6 +1562,9 @@ static float3 pt_trace_path(float3 origin,
 
         if (bounce == 0u) {
             outPrimaryDistance = hit.distance;
+            // Per-object motion: map the primary hit's current world position back to where that same
+            // surface point sat last frame (identity delta → equals the hit position → camera-only motion).
+            outPrimaryPrevPosition = pt_previous_world_position(hit.triangle, hit.position);
             if (isEmissive || !lightingEnabled) {
                 outPrimaryNormal = normalize(hit.normal);
                 // Emissive/unlit surfaces carry their colour directly — neutral albedo so the denoiser's
@@ -2051,6 +2077,7 @@ static void preview_accumulate_pixel(thread const Scene& scene,
 
     float3 hitNormal = float3(0.0);
     float hitDistance = -1.0;
+    float3 hitPrevPosition = float3(0.0);
     float3 primaryDiffuseAlbedo = float3(1.0);
     float3 primarySpecularAlbedo = float3(0.0);
     float primaryRoughness = 1.0;
@@ -2062,7 +2089,7 @@ static void preview_accumulate_pixel(thread const Scene& scene,
             origin, direction, scene, lights, emissiveLights, uniforms,
             materialTextureAtlas, materialTextureRegions, materialTextureRegionCount, materialSampler,
             frameIndex, tid.x + tid.y * width,
-            hitNormal, hitDistance, primaryDiffuseAlbedo, primarySpecularAlbedo, primaryRoughness,
+            hitNormal, hitDistance, hitPrevPosition, primaryDiffuseAlbedo, primarySpecularAlbedo, primaryRoughness,
             prevReservoir, currentReservoir, tid, width, height);
     }
 
@@ -2080,15 +2107,17 @@ static void preview_accumulate_pixel(thread const Scene& scene,
     attributes.write(float4(hitNormal, hitDistance), tid);
 
     // Motion-vector + depth AOVs for temporal reprojection / the MetalFX temporal denoised upscaler.
-    // A surface hit reprojects its world position; the background reprojects the ray direction (sky moves
-    // under camera rotation only). Camera reprojection covers a moving camera over static geometry;
-    // per-object motion for movers is a later Tier-3 step.
+    // A surface hit reprojects its current world position through the current view-projection and its
+    // PREVIOUS world position (per-object motion delta) through the previous view-projection, so the AOV
+    // captures both camera AND object motion. The background reprojects the ray direction (sky
+    // moves under camera rotation only), with no object motion.
     float2 motionVector;
     float deviceDepth;
     if (hitDistance >= 0.0) {
-        preview_motion_and_depth(origin + direction * hitDistance, 1.0, uniforms, motionVector, deviceDepth);
+        float3 curPoint = origin + direction * hitDistance;
+        preview_motion_and_depth(curPoint, hitPrevPosition, 1.0, uniforms, motionVector, deviceDepth);
     } else {
-        preview_motion_and_depth(direction, 0.0, uniforms, motionVector, deviceDepth);
+        preview_motion_and_depth(direction, direction, 0.0, uniforms, motionVector, deviceDepth);
     }
     motion.write(float4(motionVector, 0.0, 0.0), tid);
     depth.write(float4(deviceDepth, 0.0, 0.0, 0.0), tid);

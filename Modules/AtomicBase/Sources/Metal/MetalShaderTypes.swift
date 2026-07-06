@@ -327,6 +327,14 @@ struct GPUPathTracerTriangle {
     var attenuationAndSubsurface: SIMD4<Float>
     /// rgb = linear subsurface color, w = subsurface radius.
     var subsurfaceColorAndRadius: SIMD4<Float>
+    /// Per-object motion delta `prevWorld * inverse(curWorld)` — the affine transform mapping this frame's
+    /// world-space hit point to that surface point's world position LAST frame (per-object motion
+    /// vectors). Stored as three rows of a 4x4; the affine bottom row is implicit `[0,0,0,1]`. Identity for
+    /// a static object and for deformers (camera-only fallback), so the motion AOV stays bit-identical to
+    /// the camera-only path on static scenes. Appended — GPU-struct layout is append-only.
+    var motionRow0: SIMD4<Float>
+    var motionRow1: SIMD4<Float>
+    var motionRow2: SIMD4<Float>
 }
 
 struct GPUPathTracerBVHNode {
