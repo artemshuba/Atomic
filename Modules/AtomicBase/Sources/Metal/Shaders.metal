@@ -95,6 +95,15 @@ float3 aces_fitted_approximation(float3 color) {
 }
 
 float3 apply_view_transform(float3 linearColor, constant FrameUniforms& frame) {
+    // HDR render-space ordering: when the view transform is deferred to the post
+    // composite (frame.viewTransformOptions.x >= 0.5), world-content writers (forward, sky,
+    // particles, section-cut caps) emit scene-referred linear HDR unchanged. Exposure + tone
+    // mapping are then applied once, at the end of the post composite, after temporal (TAA) and
+    // screen-space GI accumulation and after weighted-OIT compose — so all of those happen in HDR.
+    // With the flag clear (the default) each writer tone-maps inline, byte-identical to before.
+    if (frame.viewTransformOptions.x >= 0.5) {
+        return max(linearColor, float3(0.0));
+    }
     uint toneMappingMode = (uint)round(frame.rendererOptions.z);
     float exposureMultiplier = exp2(clamp(frame.rendererOptions.y, -10.0, 10.0));
     float3 exposedColor = max(linearColor, float3(0.0)) * exposureMultiplier;
@@ -327,6 +336,7 @@ static float4 shade_forward_main(VSOut in,
                                  texture2d_array<float> rtShadowMask,
                                  texture2d<float> ltcMatrixLUT,
                                  texture2d<float> ltcMagnitudeLUT,
+                                 texture2d<float> ssgiTexture,
                                  sampler textureSampler,
                                  sampler shadowSampler,
                                  constant MaterialUniforms& material,
@@ -548,6 +558,9 @@ static float4 shade_forward_main(VSOut in,
     surface.isEmissive = isEmissive;
     surface.lightingEnabled = lightingEnabled;
     surface.hasSpecular = hasSpecular;
+    // Stock forward draws bind the SSGI injection texture (slot 24), so they opt in; the host
+    // surface-shader ABI path opts out (see ForwardSurface.allowsScreenSpaceGI).
+    surface.allowsScreenSpaceGI = true;
 
     return shade_surface(surface,
                          in.worldPos,
@@ -565,6 +578,7 @@ static float4 shade_forward_main(VSOut in,
                          ltcMatrixLUT,
                          ltcMagnitudeLUT,
                          /*ltcTablesBound=*/true,
+                         ssgiTexture,
                          textureSampler,
                          shadowSampler,
                          material,
@@ -619,6 +633,7 @@ fragment float4 f_main(VSOut in [[stage_in]],
                        texture2d_array<float> rtShadowMask [[texture(23)]],
                        texture2d<float> ltcMatrixLUT [[texture(24)]],
                        texture2d<float> ltcMagnitudeLUT [[texture(25)]],
+                       texture2d<float> ssgiTexture [[texture(26)]],
                        sampler textureSampler [[sampler(0)]],
                        sampler shadowSampler [[sampler(1)]],
                        constant MaterialUniforms& material [[buffer(0)]],
@@ -662,6 +677,7 @@ fragment float4 f_main(VSOut in [[stage_in]],
         rtShadowMask,
         ltcMatrixLUT,
         ltcMagnitudeLUT,
+        ssgiTexture,
         textureSampler,
         shadowSampler,
         material,
@@ -700,6 +716,7 @@ fragment OITFragmentOut f_main_oit(VSOut in [[stage_in]],
                                    texture2d_array<float> rtShadowMask [[texture(23)]],
                                    texture2d<float> ltcMatrixLUT [[texture(24)]],
                                    texture2d<float> ltcMagnitudeLUT [[texture(25)]],
+                                   texture2d<float> ssgiTexture [[texture(26)]],
                                    sampler textureSampler [[sampler(0)]],
                                    sampler shadowSampler [[sampler(1)]],
                                    constant MaterialUniforms& material [[buffer(0)]],
@@ -740,6 +757,7 @@ fragment OITFragmentOut f_main_oit(VSOut in [[stage_in]],
         rtShadowMask,
         ltcMatrixLUT,
         ltcMagnitudeLUT,
+        ssgiTexture,
         textureSampler,
         shadowSampler,
         material,

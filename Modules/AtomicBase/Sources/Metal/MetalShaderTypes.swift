@@ -68,6 +68,21 @@ struct GPUFrameUniforms {
     /// count, zw = reserved. When x == 0 the forward path samples no RT mask and is byte-identical to
     /// the shadow-map-only build. Appended slot — never reorder (shared GPU-layout rule).
     var rtShadowOptions: SIMD4<Float> = .zero
+    /// HDR render-space ordering: x = defer view transform (0/1). When x >= 0.5 the
+    /// forward / sky / particle writers emit **scene-referred linear HDR** (skipping exposure +
+    /// tone mapping), and the post composite applies the view transform at the end — so temporal
+    /// (TAA) and screen-space GI accumulation happen in HDR, and weighted-OIT composites before the
+    /// tone map. When x == 0 (the default) each writer tone-maps inline exactly as before, so the
+    /// display-referred post chain is byte-identical. yzw = reserved. Appended slot — never reorder
+    /// (shared GPU-layout rule).
+    var viewTransformOptions: SIMD4<Float> = .zero
+    /// Screen-space GI injection: x = active (0/1), y = intensity, z/w = 1/viewport
+    /// width/height in pixels (to map `fragCoord` to the injection texture's uv). When x >= 0.5 the
+    /// forward shader samples the bound SSGI irradiance texture (texture 24) and, weighted by its
+    /// confidence, replaces the constant-ambient/IBL diffuse irradiance with the gathered bounce.
+    /// `.zero` (the default, every SSGI-off frame) skips the sample — byte-identical. Appended
+    /// slot — never reorder (shared GPU-layout rule).
+    var ssgiOptions: SIMD4<Float> = .zero
 }
 
 /// Uniforms for the raster post pass (`f_raster_bloom_composite`). Carries the color-grade controls
@@ -106,6 +121,13 @@ struct GPURasterPostUniforms {
     /// ``RendererAmbientOcclusionSettings/gpuTechniqueParams``. `.zero` default keeps SSAO, so
     /// pre-item-25 callers are byte-identical. Appended slot — never reorder (shared GPU-layout rule).
     var aoTechniqueParams: SIMD4<Float> = .zero
+    /// HDR render-space ordering: x = view transform deferred to this composite (0/1),
+    /// y = exposure in stops, z = tone-mapping mode (``RendererToneMappingMode`` raw value), w =
+    /// reserved. When x >= 0.5 the scene color sampled by the composite is scene-referred linear HDR
+    /// (the forward writers skipped exposure + tone mapping) and the composite applies
+    /// exposure → tone map after AO/bloom compose and before grading. `.zero` default keeps the
+    /// display-referred path byte-identical. Appended slot — never reorder (shared GPU-layout rule).
+    var viewTransformParams: SIMD4<Float> = .zero
 
     static let identity = GPURasterPostUniforms(
         tintAndSaturation: SIMD4<Float>(1, 1, 1, 1),
@@ -153,8 +175,27 @@ struct GPUVelocityDrawUniforms {
 /// `TAAUniforms`.
 struct GPUTemporalAAUniforms {
     /// x = history feedback (`RendererAntiAliasingSettings/temporalFeedback`), y = history valid
-    /// (0 = output the current frame unblended and restart accumulation), zw = reserved.
+    /// (0 = output the current frame unblended and restart accumulation), z = HDR resolve
+    /// (scene-referred inputs, Karis luminance-weighted blend — HDR ordering), w = reserved.
     var params: SIMD4<Float>
+}
+
+/// Uniforms for the screen-space GI passes (`f_ssgi_gather` / `f_ssgi_temporal` /
+/// `f_ssgi_upsample`). Mirrors the MSL `SSGIUniforms`.
+struct GPUSSGIUniforms {
+    /// Unjittered current view-projection — matches the velocity-pass depth the gather marches.
+    var viewProj: simd_float4x4
+    /// Inverse of ``viewProj`` for world-position reconstruction.
+    var invViewProj: simd_float4x4
+    /// xyz = world camera position.
+    var cameraPos: SIMD4<Float>
+    /// x = gather radius (world metres), y = ray count, z = march step count, w = hit thickness (m).
+    var params0: SIMD4<Float>
+    /// x = temporal jitter frame index, y = history feedback, z = history valid (0/1), w = reserved.
+    var params1: SIMD4<Float>
+    /// x/y = perspective depth→view-distance terms A/B (`viewDistance = B / (depth + A)`),
+    /// z = bilateral upsample depth sigma (view metres), w = reserved.
+    var depthParams: SIMD4<Float>
 }
 
 /// Uniforms for the light-source visual pass (`f_light_visual`). Carries the

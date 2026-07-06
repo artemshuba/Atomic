@@ -325,7 +325,10 @@ final class ShaderAlignmentTests: XCTestCase {
         // share now live on `MetalFrameContext`, so the guard tracks `context.oitTargets`.
         XCTAssertTrue(rendererSource.contains("context.oitTargets = MetalRasterPostProcessPass.WeightedOITTargets("))
         XCTAssertTrue(rendererSource.contains("makeWeightedOITRenderPassDescriptor"))
-        XCTAssertTrue(rendererSource.contains("weightedOITTargets: usesWeightedOIT ? context.oitTargets : nil"))
+        // HDR ordering: post composes OIT only when the `oitCompose` node did not already fold
+        // the transparent layer into the HDR scene color before the TAA resolve.
+        XCTAssertTrue(rendererSource.contains("let postOITTargets = usesWeightedOIT && !context.oitComposedIntoScene"))
+        XCTAssertTrue(rendererSource.contains("weightedOITTargets: postOITTargets"))
     }
 
     func testRasterPostProcessUsesConservativeBloomBeforeEditorOverlays() throws {
@@ -476,8 +479,12 @@ final class ShaderAlignmentTests: XCTestCase {
     }
 
     func testRasterFrameUniformsAlignment() {
-        XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.size, 1008)
-        XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.stride, 1008)
+        // 1008 → 1024: `viewTransformOptions` appended (never reordered) for the HDR
+        // render-space ordering flag; `.zero` default keeps display-referred callers byte-identical.
+        // 1024 → 1040: `ssgiOptions` appended for the screen-space GI injection;
+        // `.zero` default keeps SSGI-off frames byte-identical.
+        XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.size, 1040)
+        XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.stride, 1040)
         XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.alignment, 16)
 
         XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.offset(of: \.viewProj), 0)
@@ -517,6 +524,10 @@ final class ShaderAlignmentTests: XCTestCase {
         XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.offset(of: \.clipPlane), 960)
         XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.offset(of: \.clipCapColorAndEnabled), 976)
         XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.offset(of: \.rtShadowOptions), 992)
+        // HDR ordering appended slot: after rtShadowOptions, never reordered.
+        XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.offset(of: \.viewTransformOptions), 1008)
+        // SSGI appended slot: after viewTransformOptions, never reordered.
+        XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.offset(of: \.ssgiOptions), 1024)
 
         // The mirror must stay byte-identical to the real GPU struct for this test to mean anything.
         XCTAssertEqual(MemoryLayout<GPUFrameUniforms>.stride, MemoryLayout<RasterFrameUniformsLayout>.stride)
@@ -617,8 +628,10 @@ final class ShaderAlignmentTests: XCTestCase {
     func testRasterPostUniformsAlignment() {
         // 128 → 144: `aoTechniqueParams` appended (never reordered) for the SSAO/GTAO
         // technique selector; `.zero` default keeps pre-item-25 callers byte-identical.
-        XCTAssertEqual(MemoryLayout<GPURasterPostUniforms>.size, 144)
-        XCTAssertEqual(MemoryLayout<GPURasterPostUniforms>.stride, 144)
+        // 144 → 160: `viewTransformParams` appended for the deferred view transform
+        // (HDR ordering); `.zero` default keeps the display-referred composite byte-identical.
+        XCTAssertEqual(MemoryLayout<GPURasterPostUniforms>.size, 160)
+        XCTAssertEqual(MemoryLayout<GPURasterPostUniforms>.stride, 160)
         XCTAssertEqual(MemoryLayout<GPURasterPostUniforms>.alignment, 16)
         XCTAssertEqual(MemoryLayout<GPURasterPostUniforms>.offset(of: \.tintAndSaturation), 0)
         XCTAssertEqual(MemoryLayout<GPURasterPostUniforms>.offset(of: \.gradeParams), 16)
@@ -629,6 +642,47 @@ final class ShaderAlignmentTests: XCTestCase {
         XCTAssertEqual(MemoryLayout<GPURasterPostUniforms>.offset(of: \.aoDepthParams), 96)
         XCTAssertEqual(MemoryLayout<GPURasterPostUniforms>.offset(of: \.aoUpsampleParams), 112)
         XCTAssertEqual(MemoryLayout<GPURasterPostUniforms>.offset(of: \.aoTechniqueParams), 128)
+        XCTAssertEqual(MemoryLayout<GPURasterPostUniforms>.offset(of: \.viewTransformParams), 144)
+    }
+
+    func testSSGIUniformsAlignmentAndShaderMirror() throws {
+        // Swift ↔ MSL layout guard for the screen-space GI passes.
+        XCTAssertEqual(MemoryLayout<GPUSSGIUniforms>.size, 192)
+        XCTAssertEqual(MemoryLayout<GPUSSGIUniforms>.stride, 192)
+        XCTAssertEqual(MemoryLayout<GPUSSGIUniforms>.alignment, 16)
+        XCTAssertEqual(MemoryLayout<GPUSSGIUniforms>.offset(of: \.viewProj), 0)
+        XCTAssertEqual(MemoryLayout<GPUSSGIUniforms>.offset(of: \.invViewProj), 64)
+        XCTAssertEqual(MemoryLayout<GPUSSGIUniforms>.offset(of: \.cameraPos), 128)
+        XCTAssertEqual(MemoryLayout<GPUSSGIUniforms>.offset(of: \.params0), 144)
+        XCTAssertEqual(MemoryLayout<GPUSSGIUniforms>.offset(of: \.params1), 160)
+        XCTAssertEqual(MemoryLayout<GPUSSGIUniforms>.offset(of: \.depthParams), 176)
+
+        // The MSL mirror and the algorithm's load-bearing pieces stay present in SSGI.metal:
+        // cosine-weighted hemisphere sampling, velocity reprojection, min-max rectification, the
+        // Karis-weighted feedback, and the depth-aware upsample.
+        let sourceURL = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .appendingPathComponent("../../../Sources/Metal/SSGI.metal")
+            .standardizedFileURL
+        let source = try String(contentsOf: sourceURL, encoding: .utf8)
+        XCTAssertTrue(source.contains("struct SSGIUniforms"))
+        XCTAssertTrue(source.contains("fragment float4 f_ssgi_gather"))
+        XCTAssertTrue(source.contains("fragment float4 f_ssgi_temporal"))
+        XCTAssertTrue(source.contains("fragment float4 f_ssgi_upsample"))
+        XCTAssertTrue(source.contains("sqrt(u2)"), "cosine-weighted hemisphere sampling")
+        XCTAssertTrue(source.contains("motion / float2(motionTexture.get_width()"), "velocity reprojection")
+        XCTAssertTrue(source.contains("clamp(reprojected, minBox, maxBox)"), "temporal rectification")
+        XCTAssertTrue(source.contains("1.0 + ssgi_luminance"), "Karis-weighted HDR feedback")
+        XCTAssertTrue(source.contains("exp(-abs(tapMetric - centerMetric)"), "depth-aware upsample")
+
+        // The forward injection replaces ambient/IBL by confidence (energy fallback contract).
+        let forwardURL = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .appendingPathComponent("../../../Sources/Metal/AtomicForwardShading.h")
+            .standardizedFileURL
+        let forward = try String(contentsOf: forwardURL, encoding: .utf8)
+        XCTAssertTrue(forward.contains("frame.ssgiOptions.x > 0.5"))
+        XCTAssertTrue(forward.contains("diffuseIrradiance = mix(diffuseIrradiance, bounce, saturate(ssgi.a))"))
     }
 
     func testViewportBillboardShaderLayouts() throws {
@@ -799,6 +853,8 @@ private struct RasterFrameUniformsLayout {
     var clipPlane: SIMD4<Float>
     var clipCapColorAndEnabled: SIMD4<Float>
     var rtShadowOptions: SIMD4<Float>
+    var viewTransformOptions: SIMD4<Float>
+    var ssgiOptions: SIMD4<Float>
 }
 
 /// Mirror of the public `ShaderMaterialFrame` (AtomicShaderMaterial.h). The engine binds the full
@@ -825,6 +881,8 @@ private struct ShaderMaterialFrameLayout {
     var clipPlane: SIMD4<Float>
     var clipCapColorAndEnabled: SIMD4<Float>
     var rtShadowOptions: SIMD4<Float>
+    var viewTransformOptions: SIMD4<Float>
+    var ssgiOptions: SIMD4<Float>
 }
 
 private struct RasterDrawUniformsLayout {

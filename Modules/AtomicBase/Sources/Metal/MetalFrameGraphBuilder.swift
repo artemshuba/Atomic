@@ -75,6 +75,21 @@ struct MetalFrameGraphBuilder {
         /// The frame's unjittered view-projection — the velocity pass reprojects with it so
         /// motion vectors stay jitter-free (PT/MetalFX convention).
         let unjitteredViewProjectionMatrix: Matrix4x4
+
+        // HDR ordering
+        /// Whether this frame runs the scene-color pipeline in scene-referred HDR: the scene-color
+        /// (and refraction) transients use ``MetalRenderer/hdrSceneColorFormat``, the forward/sky/
+        /// particle writers defer exposure + tone mapping (`viewTransformOptions` frame-uniform
+        /// flag), weighted OIT composes into the HDR scene color before the TAA resolve, and the
+        /// post composite applies the view transform at the end. `forwardPipeline` then carries the
+        /// format-matched HDR variant. Implies `taaActive` today (SSGI joins later); `false` keeps
+        /// the display-referred pipeline byte-identical.
+        let hdrOrderingActive: Bool
+        /// Whether this frame runs the screen-space GI chain: the `ssgi` graph node
+        /// gathers from the TAA-resolved HDR scene color after the `taa` node, and the forward
+        /// pass injects *last* frame's accumulated output (texture 24 + `ssgiOptions`). Implies
+        /// `taaActive && hdrOrderingActive`; `false` adds no passes/bindings — byte-identical.
+        let ssgiActive: Bool
     }
 
     /// The compiled, ready-to-execute frame graph plus its execution wiring.
