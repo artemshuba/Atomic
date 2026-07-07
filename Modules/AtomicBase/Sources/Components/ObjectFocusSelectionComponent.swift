@@ -76,6 +76,8 @@ public final class ObjectFocusSelectionComponent: Component {
     public var viewportPickOverrideHandler: ((PointerClick, Node) -> ViewportPickOverride)?
     /// Called whenever the selection changes (including to `nil`).
     public var onSelectedNodeChange: ((Node?) -> Void)?
+    /// Called for every primary-click pick resolution, even when the picked node is already selected.
+    public var onSelectionPick: ((Node?, PointerClick) -> Void)?
 
     private var originalMaterial: (node: Node, material: (any Material)?)?
     private weak var boundsHighlightNode: Node?
@@ -123,9 +125,11 @@ public final class ObjectFocusSelectionComponent: Component {
         switch viewportPickOverrideHandler?(click, cameraNode) ?? .useDefault {
         case .hit(let pick):
             select(pick, focusCamera: shouldFocusCamera(for: click))
+            onSelectionPick?(pick.node, click)
             return
         case .miss:
             clearSelection()
+            onSelectionPick?(nil, click)
             return
         case .useDefault:
             break
@@ -133,6 +137,7 @@ public final class ObjectFocusSelectionComponent: Component {
 
         if let pickedNode = viewportPickHandler?(click, cameraNode) {
             select(node: pickedNode, focusCamera: shouldFocusCamera(for: click))
+            onSelectionPick?(pickedNode, click)
             return
         }
 
@@ -143,10 +148,12 @@ public final class ObjectFocusSelectionComponent: Component {
             viewportSize: click.viewportSize
         ) else {
             clearSelection()
+            onSelectionPick?(nil, click)
             return
         }
 
         select(pick, focusCamera: shouldFocusCamera(for: click))
+        onSelectionPick?(pick.node, click)
     }
 
     /// Clears the current selection, restoring the object's material and removing the highlight.

@@ -225,6 +225,32 @@ final class ScenePickingTests: XCTestCase {
     }
 
     @MainActor
+    func testObjectFocusSelectionCallsSelectionPickForRepeatedClick() throws {
+        let (scene, selector, _) = makeSelectorWithCameraController()
+        let cube = scene.addMesh(name: "Cube", mesh: Primitives.cube(), position: Vector3(3, 0, 0))
+        let worldBounds = try XCTUnwrap(cube.getComponent(MeshComponent.self)?.worldBounds)
+        var pickedNodes: [Node?] = []
+
+        selector.viewportPickOverrideHandler = { _, _ in
+            .hit(ScenePickResult(node: cube, distance: 1, worldBounds: worldBounds))
+        }
+        selector.onSelectionPick = { node, _ in
+            pickedNodes.append(node)
+        }
+
+        Input.shared.resetTransientState()
+        Input.shared.addPrimaryClick(position: Vector2(50, 50), viewportSize: Vector2(100, 100))
+        selector.update(deltaTime: 0)
+        Input.shared.resetTransientState()
+        Input.shared.addPrimaryClick(position: Vector2(50, 50), viewportSize: Vector2(100, 100))
+        selector.update(deltaTime: 0)
+
+        XCTAssertEqual(pickedNodes.count, 2)
+        XCTAssertTrue(pickedNodes[0] === cube)
+        XCTAssertTrue(pickedNodes[1] === cube)
+    }
+
+    @MainActor
     func testObjectFocusSelectionCanDisableCameraFocusForPickSelection() throws {
         let scene = Scene()
         let cameraNode = scene.addCamera(position: Vector3(0, 1, 5), lookAt: .zero)
