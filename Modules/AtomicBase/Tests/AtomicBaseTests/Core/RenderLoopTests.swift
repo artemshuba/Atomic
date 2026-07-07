@@ -51,6 +51,29 @@ final class RenderLoopTests: XCTestCase {
     }
 
     @MainActor
+    func testKeepsSteppingContinuouslyReArmsEveryTickUntilCleared() throws {
+        let renderer = try RenderLoopSpyRenderer()
+        let renderLoop = RenderLoop(renderer: renderer)
+        let scene = Scene()
+        renderLoop.setScene(scene)
+        var continuousRequestCount = 0
+        renderLoop.continuousRenderingRequestHandler = { _ in continuousRequestCount += 1 }
+
+        // A host keeping a run playing (the editor while a physics simulation plays): every tick re-arms
+        // the continuous window, so the loop can't stall waiting on a delayed/dropped render-mode change
+        // to the view — the Pause->Resume "sim doesn't resume" failure.
+        renderLoop.keepsSteppingContinuously = true
+        renderLoop.tick(1.0 / 60.0)
+        renderLoop.tick(1.0 / 60.0)
+        XCTAssertEqual(continuousRequestCount, 2)
+
+        // Cleared on pause/stop: the loop stops re-arming so the viewport can idle on-demand again.
+        renderLoop.keepsSteppingContinuously = false
+        renderLoop.tick(1.0 / 60.0)
+        XCTAssertEqual(continuousRequestCount, 2)
+    }
+
+    @MainActor
     func testTickAccumulatesSubFixedDeltasButStillRendersEveryCall() throws {
         let renderer = try RenderLoopSpyRenderer()
         let renderLoop = RenderLoop(renderer: renderer)
