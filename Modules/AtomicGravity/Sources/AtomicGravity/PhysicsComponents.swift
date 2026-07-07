@@ -88,7 +88,8 @@ public enum CollisionShape: Sendable, Equatable {
     case sphere(radius: Float)
     /// A local-space box centered on the owning node plus ``ColliderComponent/center``.
     case box(size: Vector3)
-    /// An infinite plane with equation `dot(normal, point) = offset`.
+    /// An infinite plane in collider-local space with equation `dot(normal, point) = offset`.
+    /// The physics world transforms it by the owning node's pose at sync-in.
     case plane(normal: Vector3 = Vector3(0, 1, 0), offset: Float = 0)
     /// A convex polyhedron centered on the owning node plus ``ColliderComponent/center``.
     case convexHull(ConvexHull)

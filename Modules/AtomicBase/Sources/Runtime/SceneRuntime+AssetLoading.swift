@@ -141,10 +141,11 @@ public extension SceneRuntime {
     /// materialized here on the main actor.
     func makeScene(
         from product: SceneBuildProduct,
+        componentBuilders: SceneComponentBuilderRegistry = SceneComponentBuilderRegistry(),
         configure: LoadedSceneConfigurator? = nil
     ) throws -> Scene {
         let scene = Scene()
-        scene.commitSceneBuildProduct(product)
+        scene.commitSceneBuildProduct(product, componentBuilders: componentBuilders)
         try configure?(scene, product.sceneAsset)
         return scene
     }
@@ -155,6 +156,7 @@ public extension SceneRuntime {
     func makeScene(
         from product: SceneBuildProduct,
         commitOptions: SceneBuildCommitOptions,
+        componentBuilders: SceneComponentBuilderRegistry = SceneComponentBuilderRegistry(),
         configure: LoadedSceneConfigurator? = nil,
         progress: SceneBuildProgressHandler? = nil
     ) async throws -> Scene {
@@ -162,6 +164,7 @@ public extension SceneRuntime {
         await scene.commitSceneBuildProduct(
             product,
             options: commitOptions,
+            componentBuilders: componentBuilders,
             progress: progress
         )
         try configure?(scene, product.sceneAsset)
@@ -173,6 +176,7 @@ public extension SceneRuntime {
         cachePolicy: AssetCachePolicy = .useCached,
         referenceContainmentRootURL: URL? = nil,
         commitOptions: SceneBuildCommitOptions = .responsive,
+        componentBuilders: SceneComponentBuilderRegistry = SceneComponentBuilderRegistry(),
         configure: LoadedSceneConfigurator? = nil,
         progress: SceneBuildProgressHandler? = nil
     ) async throws -> Scene {
@@ -185,6 +189,7 @@ public extension SceneRuntime {
         return try await makeScene(
             from: product,
             commitOptions: commitOptions,
+            componentBuilders: componentBuilders,
             configure: configure,
             progress: progress
         )

@@ -269,6 +269,31 @@ final class StaticNarrowphaseTests: XCTestCase {
         XCTAssertFalse(body.isSleeping, "a body scraping a wall (horizontal normal) must not be parked as stable rest")
     }
 
+    /// Infinite plane colliders are authored in node-local space. Rotating the floor node must rotate the
+    /// contact normal too, so a dynamic box lands on the slope and slides down it instead of colliding with
+    /// an always-horizontal world plane.
+    @MainActor
+    func testPlaneColliderFollowsNodeRotationAndActsAsSlope() {
+        let scene = Scene()
+
+        let floor = Node(name: "Slope")
+        floor.rotation = Vector3(0, 0, Float.pi / 12)
+        floor.addComponent(ColliderComponent(shape: .plane(), material: PhysicsMaterial(friction: 0, restitution: 0)))
+        scene.root.addChild(floor)
+
+        let box = Node(name: "Box")
+        box.position = Vector3(0, 3, 0)
+        box.addComponent(RigidBodyComponent(linearDamping: 0, angularDamping: 0))
+        box.addComponent(ColliderComponent(shape: .box(size: Vector3(1, 1, 1)), material: PhysicsMaterial(friction: 0, restitution: 0)))
+        scene.root.addChild(box)
+
+        let world = PhysicsWorld()
+        step(world, scene: scene, frames: 180)
+
+        XCTAssertLessThan(box.position.x, -0.2, "box should slide down the rotated plane, not rest on a horizontal one")
+        XCTAssertGreaterThan(box.position.y, -5, "rotated infinite plane should constrain the box, not let it free-fall through")
+    }
+
     // MARK: - Helpers
 
     @MainActor

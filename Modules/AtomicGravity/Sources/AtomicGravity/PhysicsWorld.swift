@@ -387,7 +387,7 @@ public final class PhysicsWorld {
         if collider.isTrigger { flags.insert(.trigger) }
         store.flags[slot] = flags
 
-        store.shape[slot] = collider.shape
+        store.shape[slot] = worldCollisionShape(for: collider, on: node)
         store.colliderCenterOffset[slot] = collider.center
         store.material[slot] = collider.material
         store.mass[slot] = body.mass
@@ -463,7 +463,7 @@ public final class PhysicsWorld {
         store.flags[slot] = flags
         store.worldPosition[slot] = node.position
         store.orientation[slot] = node.orientation
-        store.shape[slot] = collider.shape
+        store.shape[slot] = worldCollisionShape(for: collider, on: node)
         store.colliderCenterOffset[slot] = collider.center
         store.material[slot] = collider.material
         store.linearVelocity[slot] = .zero
@@ -474,6 +474,23 @@ public final class PhysicsWorld {
         store.centerOfMassOffset[slot] = .zero
         store.worldInverseInertia[slot] = zeroInertia
         return slot
+    }
+
+    /// Converts any node-relative infinite plane into the world-space plane equation used by the
+    /// dedicated dynamic-vs-plane path. Bounded convex shapes stay local and are transformed by the
+    /// slot pose later in broadphase/narrowphase.
+    private func worldCollisionShape(for collider: ColliderComponent, on node: Node) -> CollisionShape {
+        guard case let .plane(normal, offset) = collider.shape else {
+            return collider.shape
+        }
+
+        let localNormal = normal.normalized()
+        guard localNormal.length() > 0 else {
+            return collider.shape
+        }
+        let worldNormal = rotate(node.orientation, localNormal).normalized()
+        let worldPoint = node.position + rotate(node.orientation, collider.center + localNormal * offset)
+        return .plane(normal: worldNormal, offset: Vector3.dot(worldNormal, worldPoint))
     }
 
     private func slot(for node: Node, seen: inout Set<ObjectIdentifier>) -> Int {
