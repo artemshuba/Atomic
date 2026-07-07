@@ -56,6 +56,11 @@ public final class ObjectFocusSelectionComponent: Component {
     /// Whether click/ray-pick selection should move the orbit camera to the selected object.
     /// Direct callers can still override focus per call with `select(node:focusCamera:)`.
     public var focusesCameraOnSelection: Bool
+    /// When true, selecting re-homes the orbit pivot onto the selection **without moving the camera**
+    /// (no view jump), so a subsequent orbit rotates around the selected object. Independent of
+    /// ``focusesCameraOnSelection`` (which does move the camera); this only applies when the camera is
+    /// not being focused for that selection.
+    public var recentersPivotOnSelection: Bool = false
     /// Optional custom pick: given the click and camera node, return the node to select (or `nil`).
     ///
     /// A `nil` return falls back to the default ``ScenePicker``, so this handler cannot express an
@@ -177,6 +182,8 @@ public final class ObjectFocusSelectionComponent: Component {
         }
         if focusCamera {
             cameraController?.focus(on: pick.focusPoint, animated: focusesCameraAnimated)
+        } else if recentersPivotOnSelection {
+            cameraController?.recenterPivot(on: pick.focusPoint)
         }
     }
 
@@ -205,6 +212,8 @@ public final class ObjectFocusSelectionComponent: Component {
 
         if focusCamera, let selectedFocusPoint {
             cameraController?.focus(on: selectedFocusPoint, animated: focusesCameraAnimated)
+        } else if recentersPivotOnSelection, let selectedFocusPoint {
+            cameraController?.recenterPivot(on: selectedFocusPoint)
         }
     }
 

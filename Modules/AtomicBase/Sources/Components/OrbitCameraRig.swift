@@ -370,6 +370,26 @@ public final class OrbitCameraControllerComponent: Component {
         focus(on: center, distance: fitDistance, animated: animated)
     }
 
+    /// Moves the orbit pivot to `target` **without moving the camera**: the camera keeps its exact world
+    /// position, and yaw/pitch/distance are recomputed so the rig now orbits and zooms around `target`.
+    /// Unlike ``focus(on:)`` (which slides the camera to keep distance), this changes nothing on screen —
+    /// it just re-homes the invisible orbit center. Hosts call it on selection so a later drag orbits
+    /// around the selected object. Cancels in-flight motion. A pivot coincident with the camera is ignored.
+    public func recenterPivot(on target: Vector3) {
+        let camera = rig.cameraPosition
+        let offset = camera - target
+        let distance = offset.length()
+        guard distance > 0.0001 else { return }
+        resetMotion()
+        let horizontal = max(sqrt(offset.x * offset.x + offset.z * offset.z), 0.0001)
+        rig.target = target
+        rig.distance = distance
+        rig.yaw = atan2(offset.x, offset.z)
+        rig.pitch = atan2(offset.y, horizontal)
+        rig.sanitize()
+        applyRigToNode()
+    }
+
     /// Cancels all in-flight motion (orbit/pan momentum, zoom easing, focus animation).
     public func resetMotion() {
         orbitVelocity = .zero

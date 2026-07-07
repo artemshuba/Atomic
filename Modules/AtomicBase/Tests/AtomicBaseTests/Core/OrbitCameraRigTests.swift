@@ -362,6 +362,27 @@ final class OrbitCameraRigTests: XCTestCase {
     }
 
     @MainActor
+    func testRecenterPivotKeepsCameraFixedAndMovesOrbitCenter() {
+        resetInput()
+        let controller = OrbitCameraControllerComponent(
+            rig: OrbitCameraRig(cameraPosition: Vector3(0, 0, 10), target: .zero, minDistance: 0.1, maxDistance: 100),
+            motionSettings: .reduced
+        )
+        let node = Node(name: "Camera")
+        node.addComponent(controller)
+        controller.update(deltaTime: 1.0 / 60.0)
+        let cameraBefore = controller.rig.cameraPosition
+
+        controller.recenterPivot(on: Vector3(2, 0, 0))
+
+        // The camera does not move — only the invisible orbit center changes.
+        assertEqual(controller.rig.cameraPosition, cameraBefore, accuracy: 1e-3)
+        // The pivot is now the requested point, so a later orbit rotates around it.
+        assertEqual(controller.rig.target, Vector3(2, 0, 0), accuracy: 1e-3)
+        resetInput()
+    }
+
+    @MainActor
     private func resetInput() {
         Input.shared.setLeftMouseButtonPressed(false)
         Input.shared.setRightMouseButtonPressed(false)
