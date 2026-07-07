@@ -598,10 +598,54 @@ final class ScenePickingTests: XCTestCase {
         XCTAssertFalse(legacyCalled, "override handler's .hit must short-circuit the legacy handler")
     }
 
+    @MainActor
+    func testSingleClickPickSelectsWithoutFocusingCameraWhenSelectionFocusDisabled() throws {
+        let (scene, selector, cameraController) = makeSelectorWithCameraController()
+        let cube = scene.addMesh(name: "Cube", mesh: Primitives.cube(), position: Vector3(3, 0, 0))
+        let worldBounds = try XCTUnwrap(cube.getComponent(MeshComponent.self)?.worldBounds)
+
+        selector.viewportPickOverrideHandler = { _, _ in
+            .hit(ScenePickResult(node: cube, distance: 1, worldBounds: worldBounds))
+        }
+        Input.shared.resetTransientState()
+        Input.shared.addPrimaryClick(position: Vector2(50, 50), viewportSize: Vector2(100, 100), clickCount: 1)
+        selector.update(deltaTime: 0)
+
+        XCTAssertTrue(selector.selectedNode === cube)
+        assertEqual(cameraController.rig.target, .zero, accuracy: 0.001)
+    }
+
+    @MainActor
+    func testDoubleClickPickFocusesCameraWhenSelectionFocusDisabled() throws {
+        let (scene, selector, cameraController) = makeSelectorWithCameraController()
+        let cube = scene.addMesh(name: "Cube", mesh: Primitives.cube(), position: Vector3(3, 0, 0))
+        let worldBounds = try XCTUnwrap(cube.getComponent(MeshComponent.self)?.worldBounds)
+
+        selector.viewportPickOverrideHandler = { _, _ in
+            .hit(ScenePickResult(node: cube, distance: 1, worldBounds: worldBounds))
+        }
+        Input.shared.resetTransientState()
+        Input.shared.addPrimaryClick(position: Vector2(50, 50), viewportSize: Vector2(100, 100), clickCount: 2)
+        selector.update(deltaTime: 0)
+
+        XCTAssertTrue(selector.selectedNode === cube)
+        assertEqual(cameraController.rig.target, worldBounds.center, accuracy: 0.001)
+    }
+
     // MARK: - Test fixtures
 
     @MainActor
     private func makeSelector() -> (Scene, ObjectFocusSelectionComponent) {
+        let (scene, selector, _) = makeSelectorWithCameraController()
+        return (scene, selector)
+    }
+
+    @MainActor
+    private func makeSelectorWithCameraController() -> (
+        Scene,
+        ObjectFocusSelectionComponent,
+        OrbitCameraControllerComponent
+    ) {
         let scene = Scene()
         let cameraNode = scene.addCamera(position: Vector3(0, 0, 5), lookAt: .zero)
         let cameraController = OrbitCameraControllerComponent(cameraPosition: cameraNode.position, target: .zero)
@@ -612,7 +656,7 @@ final class ScenePickingTests: XCTestCase {
             focusesCameraOnSelection: false
         )
         cameraNode.addComponent(selector)
-        return (scene, selector)
+        return (scene, selector, cameraController)
     }
 
     /// Right triangle filling the lower-left half of the `[-1,1]²` XY plane at `z = 0` (the region

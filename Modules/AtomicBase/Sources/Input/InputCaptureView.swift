@@ -221,15 +221,26 @@ final class InputCaptureNSView: NSView {
         Input.shared.setLeftMouseButtonPressed(false)
         if primaryDragIsCaptured {
             let pointer = pointerPosition(from: point)
-            _ = onPrimaryDrag?(PointerDrag(
+            let didHandleEnd = onPrimaryDrag?(PointerDrag(
                 position: pointer.position,
                 viewportSize: pointer.viewportSize,
                 delta: .zero,
                 phase: .ended
-            ))
+            )) ?? false
+            if !didDragLeftMouse && !didHandleEnd {
+                Input.shared.addPrimaryClick(
+                    position: pointer.position,
+                    viewportSize: pointer.viewportSize,
+                    clickCount: event.clickCount
+                )
+            }
         } else if !didDragLeftMouse {
             let pointer = pointerPosition(from: point)
-            Input.shared.addPrimaryClick(position: pointer.position, viewportSize: pointer.viewportSize)
+            Input.shared.addPrimaryClick(
+                position: pointer.position,
+                viewportSize: pointer.viewportSize,
+                clickCount: event.clickCount
+            )
         }
         leftMouseDownPoint = nil
         lastLeftDragPoint = nil
@@ -258,7 +269,11 @@ final class InputCaptureNSView: NSView {
         Input.shared.setRightMouseButtonPressed(false)
         if !didDragRightMouse {
             let pointer = pointerPosition(from: point)
-            onSecondaryClick?(PointerClick(position: pointer.position, viewportSize: pointer.viewportSize))
+            onSecondaryClick?(PointerClick(
+                position: pointer.position,
+                viewportSize: pointer.viewportSize,
+                clickCount: event.clickCount
+            ))
         }
         rightMouseDownPoint = nil
         lastRightDragPoint = nil
@@ -312,6 +327,7 @@ final class InputCaptureNSView: NSView {
             "mouseDragged delta=(\(delta.x), \(delta.y)) eventDelta=(\(Float(event.deltaX)), \(Float(event.deltaY))) point=(\(Float(point.x)), \(Float(point.y))) eventTime=\(event.timestamp)"
         )
         if primaryDragIsCaptured {
+            guard didDragLeftMouse else { return }
             let pointer = pointerPosition(from: point)
             _ = onPrimaryDrag?(PointerDrag(
                 position: pointer.position,

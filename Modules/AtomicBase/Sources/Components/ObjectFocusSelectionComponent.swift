@@ -122,7 +122,7 @@ public final class ObjectFocusSelectionComponent: Component {
         // picking.
         switch viewportPickOverrideHandler?(click, cameraNode) ?? .useDefault {
         case .hit(let pick):
-            select(pick, focusCamera: focusesCameraOnSelection)
+            select(pick, focusCamera: shouldFocusCamera(for: click))
             return
         case .miss:
             clearSelection()
@@ -132,7 +132,7 @@ public final class ObjectFocusSelectionComponent: Component {
         }
 
         if let pickedNode = viewportPickHandler?(click, cameraNode) {
-            select(node: pickedNode, focusCamera: focusesCameraOnSelection)
+            select(node: pickedNode, focusCamera: shouldFocusCamera(for: click))
             return
         }
 
@@ -146,24 +146,29 @@ public final class ObjectFocusSelectionComponent: Component {
             return
         }
 
-        select(pick, focusCamera: focusesCameraOnSelection)
+        select(pick, focusCamera: shouldFocusCamera(for: click))
     }
 
     /// Clears the current selection, restoring the object's material and removing the highlight.
-    public func clearSelection() {
+    public func clearSelection(notify: Bool = true) {
         let didChange = selectedNode != nil
         restoreOriginalMaterial()
         removeBoundsHighlight()
         selectedNode = nil
         selectedWorldBounds = nil
         selectedFocusPoint = nil
-        if didChange {
+        if didChange, notify {
             onSelectedNodeChange?(nil)
         }
     }
 
     /// Selects the result of a ray pick, highlighting it and optionally focusing the camera.
-    public func select(_ pick: ScenePickResult, focusCamera: Bool = true) {
+    public func select(
+        _ pick: ScenePickResult,
+        focusCamera: Bool = true,
+        recenterPivot: Bool? = nil,
+        notify: Bool = true
+    ) {
         selectedWorldBounds = pick.worldBounds
         selectedFocusPoint = pick.focusPoint
 
@@ -177,19 +182,24 @@ public final class ObjectFocusSelectionComponent: Component {
         if showsBoundsHighlight {
             applyBoundsHighlight(to: pick.worldBounds)
         }
-        if didChange {
+        if didChange, notify {
             onSelectedNodeChange?(pick.node)
         }
         if focusCamera {
             cameraController?.focus(on: pick.focusPoint, animated: focusesCameraAnimated)
-        } else if recentersPivotOnSelection {
+        } else if recenterPivot ?? recentersPivotOnSelection {
             cameraController?.recenterPivot(on: pick.focusPoint)
         }
     }
 
     /// Selects `node` directly (e.g. from a hierarchy panel), highlighting its whole subtree's
     /// bounds and optionally focusing the camera.
-    public func select(node: Node, focusCamera: Bool = true) {
+    public func select(
+        node: Node,
+        focusCamera: Bool = true,
+        recenterPivot: Bool? = nil,
+        notify: Bool = true
+    ) {
         let didChange = selectedNode !== node
         if didChange {
             restoreOriginalMaterial()
@@ -206,13 +216,13 @@ public final class ObjectFocusSelectionComponent: Component {
             removeBoundsHighlight()
         }
 
-        if didChange {
+        if didChange, notify {
             onSelectedNodeChange?(node)
         }
 
         if focusCamera, let selectedFocusPoint {
             cameraController?.focus(on: selectedFocusPoint, animated: focusesCameraAnimated)
-        } else if recentersPivotOnSelection, let selectedFocusPoint {
+        } else if recenterPivot ?? recentersPivotOnSelection, let selectedFocusPoint {
             cameraController?.recenterPivot(on: selectedFocusPoint)
         }
     }
@@ -252,6 +262,10 @@ public final class ObjectFocusSelectionComponent: Component {
         } else if let selectedFocusPoint {
             cameraController.focus(on: selectedFocusPoint, animated: animated)
         }
+    }
+
+    private func shouldFocusCamera(for click: PointerClick) -> Bool {
+        focusesCameraOnSelection || click.clickCount >= 2
     }
 
     private func applyHighlight(to node: Node) {
