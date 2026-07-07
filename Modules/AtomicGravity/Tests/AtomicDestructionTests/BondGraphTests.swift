@@ -199,4 +199,51 @@ final class BondGraphTests: XCTestCase {
         XCTAssertNotNil(node.parent, "a sub-threshold hit does not fracture")
         XCTAssertEqual(node.getComponent(BondedStructureComponent.self)?.members.count, membersBefore)
     }
+
+    /// End-to-end demo path (mirrors the editor's `Create ▸ Simulation ▸ Destructible`): a bottom-anchored
+    /// bonded cube with a heavy sphere dropped onto it, driven by the real `PhysicsSystem` +
+    /// `BondGraphSystem` under gravity. Asserts the structure actually fractures from a *simulated* impact
+    /// (not a synthetic contact) and the supported base survives — the thing a build pass can't prove.
+    @MainActor
+    func testDroppedSphereFracturesStructureAndSupportedBaseSurvives() {
+        let scene = Scene()
+        scene.addSystem(PhysicsSystem())
+        scene.addSystem(BondGraphSystem())
+
+        let size: Float = 2
+        let bake = VoronoiFracture.bakeCube(size: size, chunkCount: 12, color: Vector3(0.7, 0.7, 0.7), seed: 0x0D06_F00D)
+        var supported: Set<Int> = []
+        for (index, chunk) in bake.chunks.enumerated() where chunk.localCenter.y < -size * 0.25 {
+            supported.insert(index)
+        }
+        let origin = Vector3(0, size * 0.5, 0)
+        let structure = BondGraphSystem.makeStructureNode(name: "Wall", bake: bake, profile: .brittle, supported: supported)
+        structure.position = origin
+        scene.root.addChild(structure)
+
+        let impactor = Node(name: "Impactor")
+        impactor.position = origin + Vector3(0, size * 0.5 + 2.5, 0)
+        impactor.addComponent(ColliderComponent(shape: .sphere(radius: 0.5), material: PhysicsMaterial(friction: 0.5, restitution: 0.1)))
+        impactor.addComponent(RigidBodyComponent(bodyType: .dynamic, mass: 8))
+        scene.root.addChild(impactor)
+
+        for _ in 0..<120 { scene.update(1.0 / 60) }
+
+        XCTAssertNil(structure.parent, "the dropped sphere fractured the intact structure")
+        let pieces = scene.root.children.compactMap { $0.getComponent(BondedStructureComponent.self) }
+        XCTAssertGreaterThanOrEqual(pieces.count, 2, "the impact split the structure into pieces")
+        XCTAssertEqual(pieces.reduce(0) { $0 + $1.members.count }, bake.chunks.count, "no chunk lost or duplicated")
+
+        // Robust invariants (independent of how hard the tuning shatters it): the anchored chunks stay in
+        // immovable bodies (a support never falls), and at least one piece broke free as a dynamic body.
+        let anchored = pieces.filter(\.isSupported)
+        XCTAssertGreaterThanOrEqual(anchored.count, 1, "a supported remainder survives")
+        for base in anchored {
+            XCTAssertEqual(base.node?.getComponent(RigidBodyComponent.self)?.bodyType, .static,
+                           "every supported piece is an immovable body — a support never falls")
+        }
+        XCTAssertTrue(pieces.contains { !$0.isSupported }, "at least one unsupported piece broke free")
+        XCTAssertEqual(anchored.reduce(0) { $0 + $1.members.count }, supported.count,
+                       "the supported chunks are exactly conserved across the anchored pieces")
+    }
 }
