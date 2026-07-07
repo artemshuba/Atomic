@@ -126,6 +126,12 @@ public struct OrbitCameraRig: Sendable {
         }
     }
 
+    /// Raises or lowers the whole rig by moving ``target`` vertically — both the pivot and the derived
+    /// camera position shift by `amount`, so the view slides straight up/down in world space.
+    public mutating func elevate(by amount: Float) {
+        target.y += amount
+    }
+
     /// Zooms by a scroll delta, scaling ``distance`` by ``zoomSensitivity`` (clamped).
     public mutating func zoom(scrollDelta: Float) {
         guard scrollDelta != 0 else { return }
@@ -302,6 +308,14 @@ public final class OrbitCameraControllerComponent: Component {
             applyScroll(scrollDelta, deltaTime: simulationDeltaTime)
         } else {
             applyZoomAnimation(deltaTime: simulationDeltaTime)
+        }
+
+        // Shift + scroll elevation: raise/lower the whole rig. Scaled by distance × pan sensitivity so it
+        // feels like the vertical component of a screen-plane pan (consistent screen-space speed).
+        let elevationDelta = input.getElevationDelta()
+        if elevationDelta != 0 {
+            focusAnimation = nil
+            rig.elevate(by: elevationDelta * rig.distance * rig.panSensitivity)
         }
 
         applyRigToNode()

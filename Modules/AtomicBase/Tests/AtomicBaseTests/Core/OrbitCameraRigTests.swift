@@ -254,6 +254,29 @@ final class OrbitCameraRigTests: XCTestCase {
     }
 
     @MainActor
+    func testElevationScrollRaisesRigWithoutZoomingOrStrafing() {
+        resetInput()
+        let controller = OrbitCameraControllerComponent(
+            rig: OrbitCameraRig(target: .zero, distance: 5, panSensitivity: 0.02),
+            motionSettings: .reduced
+        )
+        let node = Node(name: "Camera")
+        node.addComponent(controller)
+        let startDistance = controller.rig.distance
+
+        // Shift + scroll feeds the dedicated elevation channel: the whole rig rises (target Y up), while
+        // distance (zoom) and the horizontal target are untouched.
+        Input.shared.addElevationDelta(6)
+        controller.update(deltaTime: 1.0 / 60.0)
+
+        XCTAssertGreaterThan(controller.rig.target.y, 0, "elevation scroll must raise the rig")
+        XCTAssertEqual(controller.rig.target.x, 0, accuracy: 1e-5, "elevation must not strafe")
+        XCTAssertEqual(controller.rig.target.z, 0, accuracy: 1e-5, "elevation must not move forward/back")
+        XCTAssertEqual(controller.rig.distance, startDistance, accuracy: 1e-5, "elevation must not zoom")
+        resetInput()
+    }
+
+    @MainActor
     private func resetInput() {
         Input.shared.setLeftMouseButtonPressed(false)
         Input.shared.setRightMouseButtonPressed(false)

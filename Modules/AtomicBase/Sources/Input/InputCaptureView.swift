@@ -350,6 +350,18 @@ final class InputCaptureNSView: NSView {
         let point = convert(event.locationInWindow, from: nil)
         updatePointerPosition(point)
 
+        // Shift + scroll raises/lowers the view (elevation) instead of zooming. macOS swaps the scroll
+        // axis while Shift is held (vertical finger motion arrives on `scrollingDeltaX`), so take whichever
+        // axis carries the motion. Routed to a dedicated elevation channel and consumed here (no zoom).
+        if event.modifierFlags.contains(.shift) {
+            let dx = Float(event.scrollingDeltaX)
+            let dy = Float(event.scrollingDeltaY)
+            let elevation = abs(dy) >= abs(dx) ? dy : dx
+            Input.shared.addElevationDelta(elevation)
+            if elevation != 0 { onNavigationInput?() }
+            return
+        }
+
         let isTrackpadPan = event.hasPreciseScrollingDeltas
             && !event.modifierFlags.contains(.command)
             && !event.modifierFlags.contains(.control)

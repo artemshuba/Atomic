@@ -132,6 +132,7 @@ public final class Input {
     private var keysPressed: Set<UInt16> = []
     private var mouseDelta: Vector2 = .zero
     private var scrollDelta: Float = 0
+    private var elevationDelta: Float = 0
     private var primaryClick: PointerClick?
     /// Last known pointer position in viewport points.
     public private(set) var mousePosition: Vector2 = .zero
@@ -192,6 +193,12 @@ public final class Input {
         scrollDelta += delta
     }
 
+    /// Accumulates a vertical (elevation) scroll amount — e.g. Shift + two-finger scroll — consumed by the
+    /// camera controller to raise/lower the view, kept separate from ``scrollDelta`` (zoom/dolly).
+    func addElevationDelta(_ delta: Float) {
+        elevationDelta += delta
+    }
+
     func addPrimaryClick(position: Vector2, viewportSize: Vector2) {
         primaryClick = PointerClick(position: position, viewportSize: viewportSize)
     }
@@ -210,6 +217,13 @@ public final class Input {
         return delta
     }
 
+    /// Returns the accumulated elevation (Shift+scroll) amount since the last call and clears it.
+    public func getElevationDelta() -> Float {
+        let delta = elevationDelta
+        elevationDelta = 0
+        return delta
+    }
+
     /// Returns the pending primary click, if any, and clears it.
     public func getPrimaryClick() -> PointerClick? {
         let click = primaryClick
@@ -221,6 +235,7 @@ public final class Input {
     public func resetTransientState() {
         mouseDelta = .zero
         scrollDelta = 0
+        elevationDelta = 0
         primaryClick = nil
     }
 }
