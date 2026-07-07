@@ -21,6 +21,12 @@ public final class Node {
     /// still inspect a non-selectable node so tools can re-enable it.
     public var isSelectable: Bool = true
 
+    /// Whether this node is an internal, system-generated object hidden from the editor's scene
+    /// hierarchy/navigator (it still renders and simulates). Runtime-only and **not serialized** — it
+    /// marks transient machinery like destruction debris (a fractured structure spawns many island/chunk
+    /// nodes that must not clutter the outliner or tank its SwiftUI list).
+    public var isEditorHidden: Bool = false
+
     /// Local-space position relative to the parent.
     public var position: Vector3 = Vector3(0, 0, 0) { didSet { markLocalTransformDirty() } }
 
@@ -127,7 +133,7 @@ public final class Node {
     private var cachedModelMatrix: Matrix4x4 = .identity()
     private var cachedWorldMatrix: Matrix4x4 = .identity()
     private var cachedWorldNormalMatrix = matrix_identity_float3x3
-    
+
     /// The local transform matrix (`T · Rz · Ry · Rx · S`), recomputed only when the local
     /// transform is dirty.
     public var modelMatrix: Matrix4x4 {
@@ -140,7 +146,7 @@ public final class Node {
         }
         return cachedModelMatrix
     }
-    
+
     /// The world (model-to-world) matrix, composed up the parent chain and cached until this node
     /// or an ancestor is marked dirty.
     public var worldMatrix: Matrix4x4 {
@@ -245,7 +251,7 @@ public final class Node {
         }
         return false
     }
-    
+
     /// Removes `node` from this node's children if present.
     public func removeChild(_ node: Node) {
         if let index = children.firstIndex(where: { $0 === node }) {
@@ -282,7 +288,7 @@ public final class Node {
             attachable.onAttach()
         }
     }
-    
+
     /// Returns the first attached component of type `T`, or `nil` if none is attached.
     public func getComponent<T: Component>(_ type: T.Type) -> T? {
         return components.first(where: { $0 is T }) as? T
@@ -300,14 +306,14 @@ public final class Node {
             Node.bumpContentRevision(for: self)
         }
     }
-    
+
     // MARK: - Update
-    
+
     func update(deltaTime: Float) {
         for component in components {
             component.update(deltaTime: deltaTime)
         }
-        
+
         for child in children {
             child.update(deltaTime: deltaTime)
         }
@@ -319,7 +325,7 @@ public final class Node {
         let transformed = worldMatrix * Vector4(direction.x, direction.y, direction.z, 0)
         return Vector3(transformed.x, transformed.y, transformed.z).normalized()
     }
-    
+
     /// Rotates this unparented node so its local `-Z` axis points at `target` with zero roll.
     ///
     /// Default behavior is byte-identical to the previous Euler implementation: the node keeps zero

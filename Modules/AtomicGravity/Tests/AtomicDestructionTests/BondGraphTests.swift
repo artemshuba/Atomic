@@ -180,6 +180,34 @@ final class BondGraphTests: XCTestCase {
         }
     }
 
+    /// Destruction debris must not flood the editor outliner (Destructible v2, Variant 1): the authored
+    /// structure stays a normal object, but its per-chunk render children and every spawned fracture piece
+    /// are `isEditorHidden` so they render/simulate without cluttering the hierarchy's SwiftUI list.
+    @MainActor
+    func testFractureDebrisIsHiddenFromEditorHierarchy() {
+        let scene = Scene()
+        let bake = VoronoiFracture.bakeCube(size: 2, chunkCount: 12, color: Vector3(1, 1, 1), seed: 5)
+        let node = BondGraphSystem.makeStructureNode(name: "Wall", bake: bake, profile: .brittle)
+        node.position = Vector3(0, 5, 0)
+        scene.root.addChild(node)
+
+        // Intact structure: itself a normal outliner object, but one row — its chunk visuals are hidden.
+        XCTAssertFalse(node.isEditorHidden, "the authored structure is a normal outliner object")
+        XCTAssertFalse(node.children.isEmpty)
+        XCTAssertTrue(node.children.allSatisfy { $0.isEditorHidden }, "chunk render children are hidden")
+
+        let system = BondGraphSystem()
+        let hitPoint = node.position + bake.chunks[0].localCenter
+        scene.publishContact(ContactEvent(
+            nodeA: node, nodeB: nil, point: hitPoint, normal: Vector3(0, 1, 0), penetration: 0, impulse: 500
+        ))
+        system.update(scene: scene, context: SceneUpdateContext(deltaTime: 1.0 / 60, simulationTime: 0, frameIndex: 0))
+
+        let pieces = scene.root.children.filter { $0.getComponent(BondedStructureComponent.self) != nil }
+        XCTAssertGreaterThanOrEqual(pieces.count, 2)
+        XCTAssertTrue(pieces.allSatisfy { $0.isEditorHidden }, "every fracture piece is hidden debris")
+    }
+
     /// A contact below the structure's impact threshold leaves it intact.
     @MainActor
     func testSubThresholdHitLeavesStructureIntact() {

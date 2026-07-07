@@ -161,6 +161,10 @@ public final class BondGraphSystem: SceneSystem {
 
             let worldOffset = rotate(centroidLocal, by: baseOrientation)
             let newNode = Node(name: "\(baseName) Piece \(index + 1)")
+            // Fracture debris is internal, system-spawned machinery: keep it out of the editor outliner
+            // (dozens of pieces would otherwise flood the hierarchy and tank its SwiftUI list). It still
+            // renders and simulates.
+            newNode.isEditorHidden = true
             newNode.position = basePosition + worldOffset
             newNode.orientation = baseOrientation
 
@@ -207,6 +211,9 @@ public final class BondGraphSystem: SceneSystem {
         for member in component.members {
             let render = Node(name: "\(node.name) Chunk \(member)")
             render.position = component.childOffset[member] ?? .zero
+            // Internal render machinery: keep the per-chunk visuals out of the editor outliner so the
+            // structure is one hierarchy row, not N chunk rows.
+            render.isEditorHidden = true
             render.addComponent(MeshComponent(mesh: component.chunks[member].mesh, material: renderMaterial))
             node.addChild(render)
         }
