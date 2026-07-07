@@ -2427,7 +2427,8 @@ public final class MetalRenderer: @MainActor Renderer {
                 viewProjection: viewProjectionMatrix,
                 cameraForward: rasterFrameSnapshot.camera.forward,
                 encoder: enc,
-                targetColorFormat: hdrOrderingActive ? sceneColorFormat : nil
+                targetColorFormat: hdrOrderingActive ? sceneColorFormat : nil,
+                sampleCount: useMSAA ? sampleCount : 1
             )
             particlePass.encode(
                 batches: rasterFrameSnapshot.particleBatches,
@@ -3912,13 +3913,17 @@ public final class MetalRenderer: @MainActor Renderer {
                 sampleCount: 1
             )
             // Light-source visual (offscreen path): same insertion point as the live path so
-            // acceptance is testable offscreen.
+            // acceptance is testable offscreen. The still target is always single-sample and may use a
+            // different pixel format than the live view, so bind the single-sample format-matched
+            // pipeline — never the MSAA `lightVisualPipeline`, which would assert here.
             forwardPass.drawLightVisualIfNeeded(
                 settings: rasterFrameSnapshot.settings.lightVisual,
                 lights: rasterFrameSnapshot.lights,
                 viewProjection: viewProjectionMatrix,
                 cameraForward: rasterFrameSnapshot.camera.forward,
-                encoder: forwardEncoder
+                encoder: forwardEncoder,
+                targetColorFormat: colorFormat,
+                sampleCount: 1
             )
             particlePass.encode(
                 batches: rasterFrameSnapshot.particleBatches,

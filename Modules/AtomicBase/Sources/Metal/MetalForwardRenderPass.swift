@@ -410,12 +410,21 @@ final class MetalForwardRenderPass: @unchecked Sendable {
         viewProjection: Matrix4x4,
         cameraForward: Vector3,
         encoder: MTLRenderCommandEncoder,
-        targetColorFormat: MTLPixelFormat? = nil
+        targetColorFormat: MTLPixelFormat? = nil,
+        sampleCount: Int = 1
     ) {
-        // HDR ordering: bind the format-matched variant when the pass targets the HDR scene
-        // color; `nil` (every display-referred caller) keeps the instance pipeline unchanged.
-        let resolvedPipeline = targetColorFormat.map { pipelines.formatMatchedLightVisualPipeline(colorFormat: $0) }
-            ?? pipelines.lightVisualPipeline
+        // Pick a pipeline whose sample count matches this encoder. `lightVisualPipeline` carries the
+        // on-screen view's MSAA sample count, so the single-sample offscreen still path must use the
+        // single-sample variant instead — binding an MSAA pipeline into a single-sample encoder asserts.
+        // HDR ordering: `targetColorFormat` binds the format-matched variant for the HDR scene color;
+        // `nil` (every display-referred caller) keeps the configured format.
+        let resolvedPipeline: MTLRenderPipelineState?
+        if sampleCount > 1 {
+            resolvedPipeline = targetColorFormat.map { pipelines.formatMatchedLightVisualPipeline(colorFormat: $0) }
+                ?? pipelines.lightVisualPipeline
+        } else {
+            resolvedPipeline = pipelines.singleSampleLightVisualPipeline(colorFormat: targetColorFormat)
+        }
         guard settings.isEnabled,
               let lightVisualPipeline = resolvedPipeline,
               let depthReadOnlyState,

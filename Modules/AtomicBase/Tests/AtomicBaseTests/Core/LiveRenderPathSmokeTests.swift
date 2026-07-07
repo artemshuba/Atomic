@@ -145,6 +145,42 @@ final class LiveRenderPathSmokeTests: XCTestCase {
         }
     }
 
+    // MARK: - Offscreen still export with an attached MSAA viewport
+
+    /// Regression: exporting an offscreen still from a renderer that already has an MSAA viewport
+    /// attached must not assert in `drawLightVisualIfNeeded`. `configureView` rebuilds
+    /// `lightVisualPipeline` at the view's MSAA sample count; the single-sample still path previously
+    /// reused that pipeline and asserted on a sample-count mismatch at `setRenderPipelineState`
+    /// (a host app still-export crash). Must succeed at every supersample factor.
+    func testOffscreenStillWithLightVisualAndAttachedMSAAViewDoesNotCrash() async throws {
+        let view = try makeHostedView()
+        let renderer = try MetalRenderer()
+        try XCTSkipUnless(renderer.rasterSampleCount > 1,
+                          "device does not support MSAA; cannot reproduce the sample-count mismatch")
+        try renderer.attachTo(view: view)
+
+        let scene = Scene(environment: SceneEnvironment(
+            background: .color(Vector3(0, 0, 0), colorEncoding: .linear),
+            ambientLight: .none))
+        let camera = scene.addCamera(position: .zero, lookAt: Vector3(0, 0, -1), fov: 55)
+        // Directional light aimed toward -Z (toward the camera's forward), so the disc is on-screen and
+        // the light-visual pass actually binds its pipeline rather than early-returning.
+        let light = scene.addLight(name: "Key", type: .directional, color: Vector3(1, 1, 1), intensity: 1)
+        light.lookAt(target: light.worldPosition + Vector3(0, 0, 1))
+        renderer.lightVisual = RendererLightVisualSettings(
+            isEnabled: true, angularDiameter: 0.05,
+            discColor: Vector3(1, 1, 1), glareIntensity: 2, glareFalloff: 3)
+
+        for factor in [1, 2] {
+            let image = await renderer.renderImage(
+                scene: scene,
+                camera: camera,
+                size: CGSize(width: 128, height: 96),
+                options: RenderImageOptions(supersampleFactor: factor, includesPostProcessing: false))
+            XCTAssertNotNil(image, "still export must succeed at supersample factor \(factor)")
+        }
+    }
+
     // MARK: - Drawable-acquisition flag permutations
 
     /// The three drawable-acquisition modes the pacer supports, spanning *when* × *where*.

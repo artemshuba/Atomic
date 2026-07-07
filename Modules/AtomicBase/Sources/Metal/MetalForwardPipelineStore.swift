@@ -41,6 +41,8 @@ final class MetalForwardPipelineStore: @unchecked Sendable {
     private var formatMatchedGridPlanePipelineColorFormat: MTLPixelFormat = .invalid
     private var formatMatchedLightVisualPipeline: MTLRenderPipelineState?
     private var formatMatchedLightVisualPipelineColorFormat: MTLPixelFormat = .invalid
+    private var formatMatchedSingleSampleLightVisualPipeline: MTLRenderPipelineState?
+    private var formatMatchedSingleSampleLightVisualPipelineColorFormat: MTLPixelFormat = .invalid
     /// Section-cut cap pipeline (`v_clip_cap`/`f_clip_cap`), lazily built the first time a frame has a
     /// clip plane and cached per `(colorFormat, depthFormat, sampleCount)` so the same target reuses
     /// it. Clip-free scenes never build it, keeping the default path allocation-identical.
@@ -57,6 +59,11 @@ final class MetalForwardPipelineStore: @unchecked Sendable {
     private(set) var singleSampleViewportGridPlanePipeline: MTLRenderPipelineState?
     private(set) var skyboxPipeline: MTLRenderPipelineState?
     private(set) var lightVisualPipeline: MTLRenderPipelineState?
+    /// A guaranteed single-sample light-visual pipeline. `lightVisualPipeline` carries the on-screen
+    /// view's MSAA sample count once a view is attached (`configureView`), so binding it into the
+    /// single-sample offscreen still encoder asserts on a sample-count mismatch. The offscreen path
+    /// uses this variant instead — mirroring `singleSampleViewportGridPlanePipeline`.
+    private(set) var singleSampleLightVisualPipeline: MTLRenderPipelineState?
     private(set) var depthState: MTLDepthStencilState?
     private(set) var depthReadOnlyState: MTLDepthStencilState?
     private(set) var depthAlwaysReadOnlyState: MTLDepthStencilState?
@@ -214,6 +221,32 @@ final class MetalForwardPipelineStore: @unchecked Sendable {
         return variant
     }
 
+    /// The single-sample light-visual pipeline matched to `colorFormat` — the offscreen still path's
+    /// counterpart to ``formatMatchedLightVisualPipeline(colorFormat:)``. `nil` (or a format equal to
+    /// the configured one) returns the stored single-sample pipeline; a distinct format builds and
+    /// caches a single-sample variant. Never returns an MSAA pipeline, so it is always safe to bind
+    /// into the single-sample offscreen encoder.
+    func singleSampleLightVisualPipeline(colorFormat: MTLPixelFormat?) -> MTLRenderPipelineState? {
+        guard let colorFormat, colorFormat != colorPixelFormat else { return singleSampleLightVisualPipeline }
+        if let cached = formatMatchedSingleSampleLightVisualPipeline,
+           formatMatchedSingleSampleLightVisualPipelineColorFormat == colorFormat {
+            return cached
+        }
+        guard let library = defaultLibrary,
+              let variant = try? MetalPipelineFactory.makeLightVisualPipelineState(
+                  device: device,
+                  library: library,
+                  colorPixelFormat: colorFormat,
+                  depthPixelFormat: depthPixelFormat == .invalid ? .depth32Float : depthPixelFormat,
+                  sampleCount: 1
+              ) else {
+            return nil
+        }
+        formatMatchedSingleSampleLightVisualPipeline = variant
+        formatMatchedSingleSampleLightVisualPipelineColorFormat = colorFormat
+        return variant
+    }
+
     /// Returns (lazily building) the cap pipeline matched to the target format and sample count.
     /// Built only when a clip plane is present, so clip-free scenes never allocate it.
     /// `colorFormat` overrides the instance format for the HDR scene-color path; `nil` (every
@@ -273,6 +306,9 @@ final class MetalForwardPipelineStore: @unchecked Sendable {
             colorPixelFormat: configuration.colorPixelFormat,
             depthPixelFormat: .depth32Float
         )
+        // Core (headless) config is already single-sample, so the single-sample variant is the same
+        // pipeline; a later `configureView` replaces the MSAA `lightVisualPipeline` but keeps this one.
+        singleSampleLightVisualPipeline = lightVisualPipeline
         depthState = MetalPipelineFactory.makeDepthState(device: device)
         depthReadOnlyState = MetalPipelineFactory.makeDepthReadOnlyState(device: device)
         depthAlwaysReadOnlyState = MetalPipelineFactory.makeDepthAlwaysReadOnlyState(device: device)
@@ -316,6 +352,15 @@ final class MetalForwardPipelineStore: @unchecked Sendable {
             colorPixelFormat: view.colorPixelFormat,
             depthPixelFormat: view.depthStencilPixelFormat,
             sampleCount: sampleCount
+        )
+        // Always keep a single-sample variant so the offscreen still path (which never uses MSAA) has
+        // a format+sample-count-matched pipeline instead of reusing the MSAA `lightVisualPipeline`.
+        singleSampleLightVisualPipeline = try MetalPipelineFactory.makeLightVisualPipelineState(
+            device: device,
+            library: library,
+            colorPixelFormat: view.colorPixelFormat,
+            depthPixelFormat: view.depthStencilPixelFormat,
+            sampleCount: 1
         )
     }
 
