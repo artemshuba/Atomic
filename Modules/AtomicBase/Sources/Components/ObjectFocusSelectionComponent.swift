@@ -232,6 +232,19 @@ public final class ObjectFocusSelectionComponent: Component {
         return true
     }
 
+    /// Frames the current selection in the camera (the "frame selected" / F action): recenters the orbit
+    /// on the selection and backs off to a distance that fits its bounds. No-op without a selection or a
+    /// camera controller. Falls back to a plain recenter when the selection has no measurable bounds.
+    public func frameSelectionInCamera(animated: Bool = true) {
+        guard let cameraController else { return }
+        if let bounds = selectedWorldBounds {
+            let radius = max((bounds.max - bounds.min).length() * 0.5, 0.05)
+            cameraController.frame(center: bounds.center, radius: radius, animated: animated)
+        } else if let selectedFocusPoint {
+            cameraController.focus(on: selectedFocusPoint, animated: animated)
+        }
+    }
+
     private func applyHighlight(to node: Node) {
         guard let mesh = node.getComponent(MeshComponent.self) else { return }
 

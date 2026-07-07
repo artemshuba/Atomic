@@ -277,6 +277,61 @@ final class OrbitCameraRigTests: XCTestCase {
     }
 
     @MainActor
+    func testFrameCentersTargetAndFitsDistanceToRadius() {
+        resetInput()
+        let scene = Scene()
+        let cameraNode = scene.addCamera(position: Vector3(0, 0, 5), lookAt: .zero)
+        let camera = cameraNode.getComponent(CameraComponent.self)!
+        let controller = OrbitCameraControllerComponent(
+            rig: OrbitCameraRig(target: .zero, distance: 5, minDistance: 0.1, maxDistance: 500),
+            motionSettings: .reduced
+        )
+        cameraNode.addComponent(controller)
+
+        controller.frame(center: Vector3(3, 1, 0), radius: 2, margin: 1.4, animated: false)
+
+        // Recenters on the sphere.
+        XCTAssertEqual(controller.rig.target.x, 3, accuracy: 1e-4)
+        XCTAssertEqual(controller.rig.target.y, 1, accuracy: 1e-4)
+        // Distance fits the sphere into the vertical FOV: r / sin(fovY/2) * margin.
+        let expected = 2 / sin(camera.fieldOfViewYRadians * 0.5) * 1.4
+        XCTAssertEqual(controller.rig.distance, expected, accuracy: expected * 0.02)
+        resetInput()
+    }
+
+    @MainActor
+    func testZoomToCursorSlidesPivotTowardCursorAndFliesThroughMinDistance() {
+        resetInput()
+        let scene = Scene()
+        let cameraNode = scene.addCamera(position: Vector3(0, 0, 5), lookAt: .zero)
+        let controller = OrbitCameraControllerComponent(
+            rig: OrbitCameraRig(target: .zero, distance: 5, minDistance: 2, maxDistance: 50),
+            motionSettings: .reduced,
+            zoomToCursor: true
+        )
+        cameraNode.addComponent(controller)
+        controller.update(deltaTime: 1.0 / 60.0) // sync node pose so the cursor ray is valid
+
+        // Cursor to the right of center: zooming in must slide the pivot toward +X (toward the cursor).
+        Input.shared.setMousePosition(Vector2(90, 50), viewportSize: Vector2(100, 100))
+        Input.shared.addScrollDelta(4)
+        controller.update(deltaTime: 1.0 / 60.0)
+        XCTAssertGreaterThan(controller.rig.target.x, 0, "zoom-to-cursor must move the pivot toward the cursor")
+
+        // Keep zooming in hard at the near limit: distance pins to min, but the pivot keeps advancing
+        // (fly-through) rather than sticking.
+        let targetBefore = controller.rig.target
+        for _ in 0..<40 {
+            Input.shared.setMousePosition(Vector2(90, 50), viewportSize: Vector2(100, 100))
+            Input.shared.addScrollDelta(8)
+            controller.update(deltaTime: 1.0 / 60.0)
+        }
+        XCTAssertEqual(controller.rig.distance, 2, accuracy: 1e-3, "distance clamps at the near limit")
+        XCTAssertGreaterThan((controller.rig.target - targetBefore).length(), 0.01, "pivot keeps advancing past the near limit")
+        resetInput()
+    }
+
+    @MainActor
     private func resetInput() {
         Input.shared.setLeftMouseButtonPressed(false)
         Input.shared.setRightMouseButtonPressed(false)

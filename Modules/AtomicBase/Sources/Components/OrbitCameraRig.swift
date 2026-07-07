@@ -220,6 +220,10 @@ public final class OrbitCameraControllerComponent: Component {
     /// across the ground (world XZ — forward/back + strafe) while right-drag keeps `.screenPlane`
     /// world-up (height) panning, so both movements remain available on distinct gestures.
     public var shiftLeftPanMode: OrbitCameraPanMode
+    /// When true, scroll zoom dollies toward the world point under the cursor (and keeps advancing the
+    /// pivot past the minimum distance — fly-through) instead of always dollying toward the pivot. Needs
+    /// the node to carry a `CameraComponent`; falls back to pivot-dolly when the cursor ray is unavailable.
+    public var zoomToCursor: Bool
     /// Default duration (seconds) for animated ``focus(on:animated:duration:)``.
     public var focusAnimationDuration: Float
 
@@ -241,6 +245,7 @@ public final class OrbitCameraControllerComponent: Component {
         panCanUseShiftLeftMouse: Bool = true,
         panMode: OrbitCameraPanMode = .screenPlane,
         shiftLeftPanMode: OrbitCameraPanMode? = nil,
+        zoomToCursor: Bool = false,
         focusAnimationDuration: Float = 0.3
     ) {
         self.rig = rig
@@ -251,6 +256,7 @@ public final class OrbitCameraControllerComponent: Component {
         self.panCanUseShiftLeftMouse = panCanUseShiftLeftMouse
         self.panMode = panMode
         self.shiftLeftPanMode = shiftLeftPanMode ?? panMode
+        self.zoomToCursor = zoomToCursor
         self.focusAnimationDuration = focusAnimationDuration
     }
 
@@ -328,12 +334,21 @@ public final class OrbitCameraControllerComponent: Component {
     }
 
     /// Recenters the orbit on `target`, optionally easing over `duration` (defaults to
-    /// ``focusAnimationDuration``). Cancels any in-flight momentum first.
+    /// ``focusAnimationDuration``). Distance is preserved. Cancels any in-flight momentum first.
     public func focus(on target: Vector3, animated: Bool = false, duration: Float? = nil) {
+        focus(on: target, distance: rig.distance, animated: animated, duration: duration)
+    }
+
+    /// Recenters the orbit on `target` AND sets the orbit `distance` (clamped), optionally easing both.
+    /// Used by "frame selected" to both center on an object and back off to a distance that fits it.
+    public func focus(on target: Vector3, distance: Float, animated: Bool = false, duration: Float? = nil) {
         resetMotion()
+        let clampedDistance = clamped(distance, rig.minDistance, rig.maxDistance)
         let resolvedDuration = duration ?? focusAnimationDuration
         guard animated, motionSettings.isEnabled, resolvedDuration > 0 else {
             rig.target = target
+            rig.distance = clampedDistance
+            rig.sanitize()
             applyRigToNode()
             return
         }
@@ -341,9 +356,24 @@ public final class OrbitCameraControllerComponent: Component {
         focusAnimation = OrbitCameraFocusAnimation(
             startTarget: rig.target,
             target: target,
+            startDistance: rig.distance,
+            targetDistance: clampedDistance,
             elapsed: 0,
             duration: resolvedDuration
         )
+    }
+
+    /// Frames a bounding sphere (`center`, `radius`) in the view: recenters on it and backs off to a
+    /// distance that fits it into the camera's vertical field of view (with `margin` headroom). Reads
+    /// the field of view from the node's `CameraComponent`, falling back to a 60° default. This is the
+    /// "frame selected" (F) action.
+    public func frame(center: Vector3, radius: Float, margin: Float = 1.4, animated: Bool = false) {
+        let fovY = node?.getComponent(CameraComponent.self)?.fieldOfViewYRadians ?? (60 * .pi / 180)
+        let halfFov = clamped(fovY * 0.5, 0.05, .pi / 2 - 0.01)
+        let safeRadius = max(radius, 0.01)
+        // Distance for a sphere of `safeRadius` to subtend `fovY`: r / sin(halfFov). Margin adds headroom.
+        let fitDistance = safeRadius / sin(halfFov) * max(margin, 1)
+        focus(on: center, distance: fitDistance, animated: animated)
     }
 
     /// Cancels all in-flight motion (orbit/pan momentum, zoom easing, focus animation).
@@ -448,15 +478,27 @@ public final class OrbitCameraControllerComponent: Component {
         let t = min(max(animation.elapsed / animation.duration, 0), 1)
         let eased = t * t * (3 - 2 * t)
         rig.target = animation.startTarget + (animation.target - animation.startTarget) * eased
+        rig.distance = animation.startDistance + (animation.targetDistance - animation.startDistance) * eased
         if t >= 1 {
             rig.target = animation.target
+            rig.distance = animation.targetDistance
             focusAnimation = nil
         } else {
             focusAnimation = animation
         }
+        rig.sanitize()
     }
 
     private func applyScroll(_ scrollDelta: Float, deltaTime: Float) {
+        // Zoom-to-cursor + dolly-through: slide the pivot toward the world point under the cursor by the
+        // same fraction the distance shrinks (`1 - factor`, computed from the unclamped ratio). Because
+        // the slide is independent of the distance clamp, the pivot keeps advancing toward the cursor even
+        // at the minimum distance (fly-through). Centered cursor → focus == pivot → plain dolly.
+        if zoomToCursor, let focus = cursorFocusPoint() {
+            let factor = max(0.1, 1 - scrollDelta * rig.zoomSensitivity)
+            rig.target = rig.target + (focus - rig.target) * (1 - factor)
+        }
+
         guard motionSettings.isEnabled else {
             rig.zoom(scrollDelta: scrollDelta)
             zoomTargetDistance = nil
@@ -466,6 +508,22 @@ public final class OrbitCameraControllerComponent: Component {
         let currentTarget = zoomTargetDistance ?? rig.distance
         zoomTargetDistance = zoomedDistance(from: currentTarget, scrollDelta: scrollDelta)
         applyZoomAnimation(deltaTime: deltaTime)
+    }
+
+    /// The world point under the cursor at pivot depth: the origin of the cursor ray plus its direction
+    /// scaled by the current orbit distance. `nil` when the node has no `CameraComponent` or the viewport
+    /// is degenerate. Uses the same unprojection as click-picking, so zoom aligns with selection.
+    private func cursorFocusPoint() -> Vector3? {
+        guard let node, let camera = node.getComponent(CameraComponent.self) else { return nil }
+        let cursor = Input.shared.mousePosition
+        let viewport = Input.shared.viewportSize
+        guard let ray = ScenePicker.makeRay(
+            cameraNode: node,
+            camera: camera,
+            screenPoint: cursor,
+            viewportSize: viewport
+        ) else { return nil }
+        return ray.origin + ray.direction * rig.distance
     }
 
     private func applyZoomAnimation(deltaTime: Float) {
@@ -520,6 +578,8 @@ private func dampingFactor(deceleration: Float, deltaTime: Float) -> Float {
 private struct OrbitCameraFocusAnimation: Sendable, Equatable {
     var startTarget: Vector3
     var target: Vector3
+    var startDistance: Float
+    var targetDistance: Float
     var elapsed: Float
     var duration: Float
 }
