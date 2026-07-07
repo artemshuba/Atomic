@@ -216,6 +216,43 @@ final class OrbitCameraRigTests: XCTestCase {
         XCTAssertEqual(actual.z, expected.z, accuracy: accuracy, file: file, line: line)
     }
 
+    /// Shift + left-drag pans on the ground plane (forward/back along the grid, no height change) while
+    /// right-drag keeps screen-plane panning (where vertical/height movement lives) — so both remain
+    /// reachable on distinct gestures.
+    @MainActor
+    func testShiftLeftPanUsesGroundPlaneWhileRightDragKeepsHeight() {
+        resetInput()
+        let controller = OrbitCameraControllerComponent(
+            rig: OrbitCameraRig(target: .zero, distance: 5, panSensitivity: 0.02),
+            motionSettings: .reduced,
+            shiftLeftPanMode: .groundPlane
+        )
+        let node = Node(name: "Camera")
+        node.addComponent(controller)
+
+        // Shift + left-drag with a purely vertical cursor motion: ground-plane pan moves the target
+        // forward/back along the grid (world Z at yaw 0) and never changes height (world Y) or strafes.
+        Input.shared.setLeftMouseButtonPressed(true)
+        Input.shared.setKeyPressed(KeyCode.shift, pressed: true)
+        Input.shared.setMouseDelta(Vector2(0, 4))
+        controller.update(deltaTime: 1.0 / 60.0)
+        XCTAssertEqual(controller.rig.target.y, 0, accuracy: 1e-5, "ground pan must not change height")
+        XCTAssertEqual(controller.rig.target.x, 0, accuracy: 1e-5, "a vertical drag must not strafe")
+        XCTAssertNotEqual(controller.rig.target.z, 0, "ground pan must move forward/back along the grid")
+
+        Input.shared.setLeftMouseButtonPressed(false)
+        Input.shared.setKeyPressed(KeyCode.shift, pressed: false)
+        controller.rig.target = .zero
+        Input.shared.resetTransientState()
+
+        // Right-drag with the same vertical cursor motion: screen-plane pan changes height (world Y).
+        Input.shared.setRightMouseButtonPressed(true)
+        Input.shared.setMouseDelta(Vector2(0, 4))
+        controller.update(deltaTime: 1.0 / 60.0)
+        XCTAssertNotEqual(controller.rig.target.y, 0, "right-drag vertical pan must change height")
+        resetInput()
+    }
+
     @MainActor
     private func resetInput() {
         Input.shared.setLeftMouseButtonPressed(false)

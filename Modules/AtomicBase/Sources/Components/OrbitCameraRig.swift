@@ -207,13 +207,21 @@ public final class OrbitCameraControllerComponent: Component {
     public var panRequiresRightMouse: Bool
     /// Allow Shift + left-drag as an alternate pan gesture.
     public var panCanUseShiftLeftMouse: Bool
-    /// Plane used by pointer-driven panning.
+    /// Plane used by right-drag panning (and Shift + left-drag unless ``shiftLeftPanMode`` overrides it).
     public var panMode: OrbitCameraPanMode
+    /// Plane used specifically by the Shift + left-drag pan gesture. Defaults to ``panMode`` so behavior
+    /// is unchanged unless a host sets it. Hosts set `.groundPlane` to make Shift-drag pull the view
+    /// across the ground (world XZ — forward/back + strafe) while right-drag keeps `.screenPlane`
+    /// world-up (height) panning, so both movements remain available on distinct gestures.
+    public var shiftLeftPanMode: OrbitCameraPanMode
     /// Default duration (seconds) for animated ``focus(on:animated:duration:)``.
     public var focusAnimationDuration: Float
 
     private var orbitVelocity: Vector2 = .zero
     private var panVelocity: Vector2 = .zero
+    /// The pan plane of the gesture that produced the current ``panVelocity``, so inertial glide
+    /// continues in the same plane the drag used (ground vs screen).
+    private var panMomentumMode: OrbitCameraPanMode = .screenPlane
     private var zoomTargetDistance: Float?
     private var focusAnimation: OrbitCameraFocusAnimation?
 
@@ -226,6 +234,7 @@ public final class OrbitCameraControllerComponent: Component {
         panRequiresRightMouse: Bool = true,
         panCanUseShiftLeftMouse: Bool = true,
         panMode: OrbitCameraPanMode = .screenPlane,
+        shiftLeftPanMode: OrbitCameraPanMode? = nil,
         focusAnimationDuration: Float = 0.3
     ) {
         self.rig = rig
@@ -235,6 +244,7 @@ public final class OrbitCameraControllerComponent: Component {
         self.panRequiresRightMouse = panRequiresRightMouse
         self.panCanUseShiftLeftMouse = panCanUseShiftLeftMouse
         self.panMode = panMode
+        self.shiftLeftPanMode = shiftLeftPanMode ?? panMode
         self.focusAnimationDuration = focusAnimationDuration
     }
 
@@ -270,7 +280,11 @@ public final class OrbitCameraControllerComponent: Component {
 
         if isPanning {
             focusAnimation = nil
-            rig.pan(mouseDelta: mouseDelta, mode: panMode)
+            // The Shift + left-drag gesture pans in `shiftLeftPanMode` (e.g. `.groundPlane` for a
+            // grab-the-ground pull); right-drag panning stays on `panMode` (e.g. `.screenPlane` height).
+            let gestureMode: OrbitCameraPanMode = canPanWithLeftMouse ? shiftLeftPanMode : panMode
+            rig.pan(mouseDelta: mouseDelta, mode: gestureMode)
+            panMomentumMode = gestureMode
             panVelocity = velocity(from: mouseDelta, deltaTime: simulationDeltaTime)
             orbitVelocity = .zero
         } else if isOrbiting {
@@ -407,7 +421,7 @@ public final class OrbitCameraControllerComponent: Component {
         }
 
         if panVelocity.length() > motionSettings.minimumPanVelocity {
-            rig.pan(mouseDelta: panVelocity * deltaTime, mode: panMode)
+            rig.pan(mouseDelta: panVelocity * deltaTime, mode: panMomentumMode)
             panVelocity = damped(panVelocity, deceleration: motionSettings.panDeceleration, deltaTime: deltaTime)
         } else {
             panVelocity = .zero
