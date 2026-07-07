@@ -16,7 +16,34 @@ struct RasterPostUniforms {
     float4 aoWorldParams;     // x = radius mode (0 pixels / 1 world), y = world radius (m), z = proj P11, w = reserved
     float4 aoDepthParams;     // x/y = depth→view-distance terms A/B (viewDist = B / (depth + A)), zw = reserved
     float4 aoUpsampleParams;  // x = AO source mode (0 inline / 1 reduced bilinear / 2 reduced depth-aware), y = depth sigma (m), zw = reserved
+    float4 aoTechniqueParams; // x = technique (0 SSAO / 1 GTAO), y = GTAO slices, z = GTAO steps/side, w = reserved
+    float4 viewTransformParams; // x = view transform deferred here (0/1), y = exposure stops, z = tone-map mode (1 Reinhard / 2 ACES), w = reserved (HDR ordering)
 };
+
+// Deferred view transform (HDR ordering): exposure + tone mapping applied at the END of the post
+// composite when the forward writers emitted scene-referred linear HDR (viewTransformParams.x >= 0.5).
+// Mirrors `apply_view_transform` in Shaders.metal exactly (same exposure clamp, same Reinhard /
+// Narkowicz-ACES operators), so toggling the deferral moves *where* the transform runs, not *what* it
+// computes. In the linear (no tone map) mode the exposed color is clamped to [0,1] here, matching the
+// implicit store clamp of the display-referred 8-bit path.
+static float3 raster_post_apply_view_transform(float3 linearColor, constant RasterPostUniforms& post) {
+    uint toneMappingMode = (uint)round(post.viewTransformParams.z);
+    float exposureMultiplier = exp2(clamp(post.viewTransformParams.y, -10.0, 10.0));
+    float3 exposedColor = max(linearColor, float3(0.0)) * exposureMultiplier;
+
+    if (toneMappingMode == 1) { // Reinhard
+        return exposedColor / (exposedColor + float3(1.0));
+    }
+    if (toneMappingMode == 2) { // ACES approximation (Narkowicz 2015)
+        const float a = 2.51;
+        const float b = 0.03;
+        const float c = 2.43;
+        const float d = 0.59;
+        const float e = 0.14;
+        return saturate((exposedColor * (a * exposedColor + b)) / (exposedColor * (c * exposedColor + d) + e));
+    }
+    return min(exposedColor, float3(1.0));
+}
 
 vertex RasterPostOut v_raster_post_fullscreen(uint vertexID [[vertex_id]]) {
     float2 positions[3] = {
@@ -155,6 +182,166 @@ static float raster_ssao_factor_world(float2 uv,
     return saturate(1.0 - occlusion * 0.25 * clamp(post.aoParams.y, 0.0, 2.0));
 }
 
+// --- GTAO: horizon-slice AO with cosine-weighted visibility integration ---
+//
+// Ground-truth-based ambient occlusion (Jimenez et al. 2016), depth-only variant: the surface
+// normal is reconstructed from depth differences (no G-buffer normal is available in this post
+// stage), then `sliceCount` screen-space slices through the view vector each march the depth
+// buffer both ways to find the horizon angles, and the visible arc is integrated with cosine
+// (projected-solid-angle) weighting against the projected normal. Compared to the paired-sample
+// SSAO estimator this darkens by the actual unoccluded arc: grazing surfaces do not self-occlude,
+// creases integrate to their true occlusion instead of a saturating contact term, and occlusion
+// falls off physically with distance inside the world radius.
+//
+// Thickness heuristic: while marching outward, a sample BELOW the current horizon decays the
+// horizon slightly toward it (`GTAO_THICKNESS_DECAY`) instead of keeping the maximum forever —
+// distant thin silhouettes (wires, leaves) then stop occluding what is far behind them, the
+// standard thin-occluder approximation.
+//
+// Reuses the world-radius plumbing: `aoWorldParams.y` (radius, metres), `aoWorldParams.z` (P11),
+// `aoDepthParams` (view-distance terms), `aoParams.y` (intensity), and the same per-pixel IGN
+// rotation/step jitter as the SSAO estimator — under TAA the jittered slices accumulate over the
+// history for free; standalone they dither exactly like today's SSAO slot.
+
+#define GTAO_THICKNESS_DECAY 0.1
+
+// Reconstructs the view-space position (right-handed, camera looking down -Z) of a depth sample.
+// `viewZ = B / (depth + A)` is the positive view distance; xy invert the projection's scales
+// (P00 = P11 / aspect).
+static float3 gtao_view_position(float2 uv, float depth, float2 dims,
+                                 constant RasterPostUniforms& post) {
+    float viewZ = post.aoDepthParams.y / (depth + post.aoDepthParams.x);
+    float p11 = post.aoWorldParams.z;
+    float p00 = p11 * (dims.y / dims.x);
+    float2 ndc = float2(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0); // y-down uv -> NDC (y up)
+    return float3(ndc.x * viewZ / p00, ndc.y * viewZ / p11, -viewZ);
+}
+
+static float raster_gtao_factor(float2 uv,
+                                float centerDepth,
+                                depth2d<float> sceneDepth,
+                                constant RasterPostUniforms& post) {
+    constexpr sampler depthSampler(coord::normalized, address::clamp_to_edge, filter::nearest);
+    float2 dims = float2(sceneDepth.get_width(), sceneDepth.get_height());
+    float2 texel = 1.0 / dims;
+    float2 minUV = texel * 0.5;
+    float2 maxUV = float2(1.0) - minUV;
+
+    float3 P = gtao_view_position(uv, centerDepth, dims, post);
+    if (!isfinite(P.z) || P.z >= 0.0) {
+        return 1.0;
+    }
+    float3 V = -normalize(P); // toward the camera
+
+    // Normal from depth differences, picking the flatter side of each axis so silhouette edges
+    // do not smear the reconstruction across depth discontinuities.
+    float3 Pxp = gtao_view_position(clamp(uv + float2(texel.x, 0.0), minUV, maxUV),
+                                    sceneDepth.sample(depthSampler, clamp(uv + float2(texel.x, 0.0), minUV, maxUV)), dims, post);
+    float3 Pxn = gtao_view_position(clamp(uv - float2(texel.x, 0.0), minUV, maxUV),
+                                    sceneDepth.sample(depthSampler, clamp(uv - float2(texel.x, 0.0), minUV, maxUV)), dims, post);
+    float3 Pyp = gtao_view_position(clamp(uv + float2(0.0, texel.y), minUV, maxUV),
+                                    sceneDepth.sample(depthSampler, clamp(uv + float2(0.0, texel.y), minUV, maxUV)), dims, post);
+    float3 Pyn = gtao_view_position(clamp(uv - float2(0.0, texel.y), minUV, maxUV),
+                                    sceneDepth.sample(depthSampler, clamp(uv - float2(0.0, texel.y), minUV, maxUV)), dims, post);
+    float3 dPdx = (fabs(Pxp.z - P.z) < fabs(P.z - Pxn.z)) ? (Pxp - P) : (P - Pxn);
+    float3 dPdy = (fabs(Pyp.z - P.z) < fabs(P.z - Pyn.z)) ? (Pyp - P) : (P - Pyn);
+    float3 n = cross(dPdy, dPdx);
+    float nLength = length(n);
+    if (nLength < 1e-8) {
+        return 1.0;
+    }
+    n /= nLength;
+    if (dot(n, V) < 0.0) {
+        n = -n;
+    }
+
+    // Projected sampling radius (same clamp policy as the SSAO world estimator).
+    float worldRadius = max(post.aoWorldParams.y, 0.01);
+    float viewDistance = -P.z;
+    float projScale = 0.5 * post.aoWorldParams.z * dims.y;
+    float radiusPixels = clamp(worldRadius * projScale / viewDistance, 1.0, 64.0);
+
+    // Per-pixel rotation + step jitter (the SSAO estimator's decorrelated IGN pair).
+    float2 pixel = uv * dims;
+    float noise = fract(52.9829189 * fract(dot(pixel, float2(0.06711056, 0.00583715))));
+    float stepJitter = fract(52.9829189 * fract(dot(pixel + 71.31, float2(0.00583715, 0.06711056))));
+
+    uint sliceCount = max(1u, uint(post.aoTechniqueParams.y));
+    uint stepsPerSide = max(1u, uint(post.aoTechniqueParams.z));
+
+    float occlusionSum = 0.0;
+    for (uint s = 0; s < sliceCount; ++s) {
+        float phi = M_PI_F * (float(s) + noise) / float(sliceCount);
+        float2 dir2 = float2(cos(phi), sin(phi));         // screen space, y-down pixels
+        float3 dirV = float3(dir2.x, -dir2.y, 0.0);       // view space (y up)
+
+        // Slice basis: planeN spans the slice plane's normal; tangent is the in-plane direction
+        // orthogonal to V on the positive-dir side.
+        float3 planeN = normalize(cross(dirV, V));
+        float3 tangent = cross(V, planeN);
+
+        // Projected normal and its signed angle from V (positive toward `tangent`).
+        float3 nProj = n - planeN * dot(n, planeN);
+        float nProjLen = length(nProj);
+        if (nProjLen < 1e-6) {
+            continue;
+        }
+        float cosGamma = clamp(dot(nProj, V) / nProjLen, -1.0, 1.0);
+        float gamma = sign(dot(nProj, tangent)) * acos(cosGamma);
+
+        // Horizon march, both sides of the pixel.
+        float2 horizonCos = float2(-1.0, -1.0);
+        for (uint side = 0; side < 2; ++side) {
+            float sideSign = (side == 0) ? -1.0 : 1.0;
+            for (uint j = 0; j < stepsPerSide; ++j) {
+                float t = (float(j) + 0.5 + 0.5 * stepJitter) / float(stepsPerSide);
+                float2 sampleUV = clamp(uv + sideSign * dir2 * (t * radiusPixels) * texel, minUV, maxUV);
+                float sampleDepth = sceneDepth.sample(depthSampler, sampleUV);
+                if (sampleDepth >= 0.9999) {
+                    continue; // background: no occluder
+                }
+                float3 S = gtao_view_position(sampleUV, sampleDepth, dims, post);
+                float3 delta = S - P;
+                float dist = length(delta);
+                if (dist < 1e-5) {
+                    continue;
+                }
+                float cosH = dot(delta, V) / dist;
+                // Range falloff: full contribution inside 0.75·radius, fading to nothing at the
+                // radius (mixing toward -1 makes an out-of-range sample a no-op under the max()
+                // below). A plateau — not a linear-from-zero ramp — so nearby occluders keep
+                // their full horizon while the radius stays a hard physical bound.
+                float falloff = saturate((worldRadius - dist) / (0.25 * worldRadius));
+                cosH = mix(-1.0, cosH, falloff);
+                if (cosH > horizonCos[side]) {
+                    horizonCos[side] = cosH;
+                } else {
+                    // Thickness heuristic: decay the horizon toward lower *in-range* samples so
+                    // thin occluders do not shadow everything behind them forever. Scaled by the
+                    // sample's falloff — an out-of-range sample (forced to -1 above) must not
+                    // erode a valid horizon.
+                    horizonCos[side] = mix(horizonCos[side], cosH, GTAO_THICKNESS_DECAY * falloff);
+                }
+            }
+        }
+
+        // Horizon angles about V: side 0 marches toward -tangent (negative angles), side 1
+        // toward +tangent. Clamp both to the hemisphere around the projected normal.
+        float h1 = -acos(clamp(horizonCos[0], -1.0, 1.0));
+        float h2 = acos(clamp(horizonCos[1], -1.0, 1.0));
+        h1 = gamma + max(h1 - gamma, -M_PI_2_F);
+        h2 = gamma + min(h2 - gamma, M_PI_2_F);
+
+        // Cosine-weighted visible-arc integral (Jimenez et al. 2016, eq. for inner integral).
+        float a = 0.25 * (-cos(2.0 * h1 - gamma) + cos(gamma) + 2.0 * h1 * sin(gamma))
+                + 0.25 * (-cos(2.0 * h2 - gamma) + cos(gamma) + 2.0 * h2 * sin(gamma));
+        occlusionSum += nProjLen * a;
+    }
+
+    float visibility = saturate(occlusionSum / float(sliceCount));
+    return saturate(1.0 - (1.0 - visibility) * clamp(post.aoParams.y, 0.0, 2.0));
+}
+
 static float raster_ssao_factor(float2 uv,
                                 depth2d<float> sceneDepth,
                                 constant RasterPostUniforms& post) {
@@ -166,6 +353,12 @@ static float raster_ssao_factor(float2 uv,
     float centerDepth = sceneDepth.sample(depthSampler, uv);
     if (centerDepth >= 0.9999 || centerDepth <= 0.0) {
         return 1.0;
+    }
+
+    // GTAO: the technique selector routes to the horizon-slice estimator; `.zero`
+    // technique params (every pre-item-25 caller) keep the historical estimators byte-identical.
+    if (post.aoTechniqueParams.x > 0.5) {
+        return raster_gtao_factor(uv, centerDepth, sceneDepth, post);
     }
 
     if (post.aoWorldParams.x > 0.5) {
@@ -327,11 +520,41 @@ fragment float4 f_raster_bloom_composite(RasterPostOut in [[stage_in]],
         }
     }
 
-    float3 composited = min(centerColor * ao + bloom, float3(1.0));
+    // HDR ordering: with the view transform deferred here, AO/bloom composed above happened in
+    // scene-referred HDR; exposure + tone mapping run now, and grading stays display-referred (after
+    // the transform), matching its display-referred meaning on the classic path. With the deferral
+    // inactive (`viewTransformParams.x == 0`, every display-referred caller) the classic clamp is byte-identical.
+    float3 composited;
+    if (post.viewTransformParams.x >= 0.5) {
+        composited = raster_post_apply_view_transform(centerColor * ao + bloom, post);
+    } else {
+        composited = min(centerColor * ao + bloom, float3(1.0));
+    }
     if (post.gradeParams.x > 0.5) {
         composited = apply_color_grade(composited, post);
     }
     return float4(composited, 1.0);
+}
+
+// Weighted-OIT HDR compose (HDR ordering): folds the transparent layer into the scene color
+// *before* the TAA resolve — so the temporal history sees transparents — instead of inside the final
+// composite. Fullscreen pass over the OIT accumulation/revealage targets; the pipeline blends with
+// sourceFactor = one / destinationFactor = sourceAlpha, so writing premultiplied
+// `(transparent * (1 - revealage), revealage)` yields exactly the classic compose
+// `opaque * revealage + transparent * (1 - revealage)`. Pixels with no transparent coverage output
+// `(0, 0, 0, 1)`, leaving the destination untouched. Encoded only on the HDR-ordering path; the
+// classic display-referred path keeps composing OIT in `f_raster_bloom_composite`.
+fragment float4 f_weighted_oit_compose(RasterPostOut in [[stage_in]],
+                                       texture2d<float> oitAccumulation [[texture(0)]],
+                                       texture2d<float> oitRevealage [[texture(1)]]) {
+    constexpr sampler oitSampler(coord::normalized, address::clamp_to_edge, filter::nearest);
+    float4 accumulation = oitAccumulation.sample(oitSampler, in.uv);
+    float revealage = saturate(oitRevealage.sample(oitSampler, in.uv).r);
+    if (accumulation.a <= 0.00001 || revealage >= 0.9999) {
+        return float4(0.0, 0.0, 0.0, 1.0);
+    }
+    float3 transparentColor = accumulation.rgb / max(accumulation.a, 0.00001);
+    return float4(max(transparentColor, float3(0.0)) * (1.0 - revealage), revealage);
 }
 
 // --- Mip-chain bloom (dual-filter): prefilter → 13-tap downsample chain → 3x3-tent upsample-accumulate ---

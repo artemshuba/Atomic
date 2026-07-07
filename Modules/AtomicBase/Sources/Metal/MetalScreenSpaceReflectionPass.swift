@@ -17,6 +17,12 @@ final class MetalScreenSpaceReflectionPass: @unchecked Sendable {
     private let device: MTLDevice
     private var gBufferPipeline: MTLRenderPipelineState?
     private var ssrPipeline: MTLRenderPipelineState?
+    private var ssrPipelineColorFormat: MTLPixelFormat = .invalid
+    /// HDR ordering: format-matched ray-march variant for when the scene color is the HDR
+    /// transient (`rgba16Float`) instead of the configured format. Lazily built, cached per format.
+    private var formatMatchedSSRPipeline: MTLRenderPipelineState?
+    private var formatMatchedSSRPipelineColorFormat: MTLPixelFormat = .invalid
+    private var library: MTLLibrary?
     private(set) var gBufferTexture: MTLTexture?
     private(set) var gBufferDepthTexture: MTLTexture?
     private var colorSourceTexture: MTLTexture?
@@ -31,6 +37,7 @@ final class MetalScreenSpaceReflectionPass: @unchecked Sendable {
 
     @MainActor
     func configure(library: MTLLibrary, sceneColorPixelFormat: MTLPixelFormat) throws {
+        self.library = library
         gBufferPipeline = try MetalPipelineFactory.makeGBufferPipelineState(
             device: device,
             library: library,
@@ -40,6 +47,27 @@ final class MetalScreenSpaceReflectionPass: @unchecked Sendable {
             device: device,
             library: library,
             colorPixelFormat: sceneColorPixelFormat)
+        ssrPipelineColorFormat = sceneColorPixelFormat
+    }
+
+    /// The ray-march pipeline whose color format matches `colorFormat`: the configured pipeline when
+    /// the formats agree (every display-referred frame), else a lazily built cached variant (the HDR
+    /// scene-color path). Returns `nil` if the variant cannot be built.
+    private func reflectionPipeline(for colorFormat: MTLPixelFormat) -> MTLRenderPipelineState? {
+        if colorFormat == ssrPipelineColorFormat { return ssrPipeline }
+        if let cached = formatMatchedSSRPipeline, formatMatchedSSRPipelineColorFormat == colorFormat {
+            return cached
+        }
+        guard let library,
+              let variant = try? MetalPipelineFactory.makeScreenSpaceReflectionPipelineState(
+                  device: device,
+                  library: library,
+                  colorPixelFormat: colorFormat) else {
+            return nil
+        }
+        formatMatchedSSRPipeline = variant
+        formatMatchedSSRPipelineColorFormat = colorFormat
+        return variant
     }
 
     func reset() {
@@ -130,9 +158,12 @@ final class MetalScreenSpaceReflectionPass: @unchecked Sendable {
         uniforms: GPUSSRUniforms,
         encoder: MTLRenderCommandEncoder
     ) {
-        guard let ssrPipeline, let gBufferTexture, let gBufferDepthTexture else { return }
+        // The bound color attachment is always the texture `colorSource` was copied from, so the
+        // source's format is the target's format — resolve the format-matched pipeline from it.
+        guard let pipeline = reflectionPipeline(for: colorSource.pixelFormat),
+              let gBufferTexture, let gBufferDepthTexture else { return }
         var uniforms = uniforms
-        encoder.setRenderPipelineState(ssrPipeline)
+        encoder.setRenderPipelineState(pipeline)
         encoder.setFragmentTexture(colorSource, index: 0)
         encoder.setFragmentTexture(gBufferTexture, index: 1)
         encoder.setFragmentTexture(gBufferDepthTexture, index: 2)

@@ -1,0 +1,75 @@
+#include <metal_stdlib>
+using namespace metal;
+
+// Raster velocity / motion-vector pass.
+//
+// Re-draws opaque scene geometry into an rg16Float motion target with its own depth buffer
+// (single-sample, independent of the multisampled forward pass — same structure as the SSR
+// G-buffer prepass). Each fragment stores the screen-space pixel delta current→previous
+// (`prevPixel - curPixel`, y-down pixel coordinates), matching the path tracer's motion AOV and
+// the MetalFX convention exactly (see `preview_motion_and_depth` in PathTracer.metal), so the
+// raster and PT lanes agree on one motion encoding. `(0, 0)` for a static scene with a static
+// camera.
+//
+// Coordinate flow: the CURRENT world position is projected through the CURRENT view-projection;
+// the PREVIOUS world position — the current vertex pushed through `prevModel`, the object's
+// previous-frame world transform tracked by stable `RendererObjectID` (`ObjectMotionTracker`) —
+// is projected through the PREVIOUS view-projection. For static objects, new objects, and
+// deformers `prevModel == model`, so motion degrades to pure camera reprojection, and with a
+// static camera to zero. The clear value of the motion target is (0,0): background/sky pixels
+// carry no motion, and TAA treats them as static (the sky is view-ray content; a later slice can
+// reproject it analytically if needed).
+//
+// Uniform layout mirrors the Swift `GPUVelocityFrameUniforms` / `GPUVelocityDrawUniforms`
+// (dedicated structs, so the shared forward `FrameUniforms`/`DrawUniforms` layouts are untouched).
+
+struct VelocityFrameUniforms {
+    float4x4 viewProj;      // current view-projection, JITTER-FREE (motion vectors stay jitter-free
+                            // while TAA jitters the color projection — PT/MetalFX convention)
+    float4x4 prevViewProj;  // previous frame's jitter-free view-projection
+    float4 viewport;        // xy = motion target size in pixels, zw = reserved
+};
+
+struct VelocityDrawUniforms {
+    float4x4 model;     // current object-to-world
+    float4x4 prevModel; // previous-frame object-to-world (== model unless a tracked rigid mover)
+};
+
+struct VelocityVSIn {
+    float3 position [[attribute(0)]];
+};
+
+struct VelocityInOut {
+    float4 position [[position]];
+    // Clip-space positions are interpolated (perspective-correct via the position's w) and
+    // divided per fragment, so motion is exact per pixel rather than per vertex.
+    float4 curClip;
+    float4 prevClip;
+};
+
+vertex VelocityInOut v_velocity(VelocityVSIn in [[stage_in]],
+                                constant VelocityFrameUniforms& frame [[buffer(1)]],
+                                constant VelocityDrawUniforms& draw [[buffer(2)]]) {
+    VelocityInOut out;
+    float4 world = draw.model * float4(in.position, 1.0);
+    float4 prevWorld = draw.prevModel * float4(in.position, 1.0);
+    out.position = frame.viewProj * world;
+    out.curClip = out.position;
+    out.prevClip = frame.prevViewProj * prevWorld;
+    return out;
+}
+
+fragment float4 f_velocity(VelocityInOut in [[stage_in]],
+                           constant VelocityFrameUniforms& frame [[buffer(1)]]) {
+    if (fabs(in.curClip.w) < 1e-6 || fabs(in.prevClip.w) < 1e-6) {
+        return float4(0.0, 0.0, 0.0, 1.0);
+    }
+    float2 curNdc = in.curClip.xy / in.curClip.w;
+    float2 prevNdc = in.prevClip.xy / in.prevClip.w;
+    // NDC → y-down pixel coordinates (identical mapping to the PT motion AOV).
+    float2 curPixel = float2((curNdc.x * 0.5 + 0.5) * frame.viewport.x,
+                             (0.5 - curNdc.y * 0.5) * frame.viewport.y);
+    float2 prevPixel = float2((prevNdc.x * 0.5 + 0.5) * frame.viewport.x,
+                              (0.5 - prevNdc.y * 0.5) * frame.viewport.y);
+    return float4(prevPixel - curPixel, 0.0, 1.0);
+}

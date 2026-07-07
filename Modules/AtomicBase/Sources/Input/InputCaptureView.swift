@@ -9,6 +9,7 @@ import AppKit
 /// (consumed), so the host can fall back to other behavior when it returns `false`.
 public struct InputCaptureView: View {
     private let onInputEvent: (() -> Void)?
+    private let onNavigationInput: (() -> Void)?
     private let onPointerMove: ((PointerHover) -> Bool)?
     private let onCancelGesture: (() -> Bool)?
     private let onSecondaryClick: ((PointerClick) -> Void)?
@@ -28,6 +29,7 @@ public struct InputCaptureView: View {
     ///   `onCancelGesture` and is not delivered here.
     public init(
         onInputEvent: (() -> Void)? = nil,
+        onNavigationInput: (() -> Void)? = nil,
         onPointerMove: ((PointerHover) -> Bool)? = nil,
         onCancelGesture: (() -> Bool)? = nil,
         onSecondaryClick: ((PointerClick) -> Void)? = nil,
@@ -38,6 +40,7 @@ public struct InputCaptureView: View {
         onKeyDown: ((UInt16) -> Bool)? = nil
     ) {
         self.onInputEvent = onInputEvent
+        self.onNavigationInput = onNavigationInput
         self.onPointerMove = onPointerMove
         self.onCancelGesture = onCancelGesture
         self.onSecondaryClick = onSecondaryClick
@@ -52,6 +55,7 @@ public struct InputCaptureView: View {
     public var body: some View {
         PlatformInputCaptureView(
             onInputEvent: onInputEvent,
+            onNavigationInput: onNavigationInput,
             onPointerMove: onPointerMove,
             onCancelGesture: onCancelGesture,
             onSecondaryClick: onSecondaryClick,
@@ -67,6 +71,7 @@ public struct InputCaptureView: View {
 #if os(macOS)
 private struct PlatformInputCaptureView: NSViewRepresentable {
     let onInputEvent: (() -> Void)?
+    let onNavigationInput: (() -> Void)?
     let onPointerMove: ((PointerHover) -> Bool)?
     let onCancelGesture: (() -> Bool)?
     let onSecondaryClick: ((PointerClick) -> Void)?
@@ -79,6 +84,7 @@ private struct PlatformInputCaptureView: NSViewRepresentable {
     func makeNSView(context: Context) -> NSView {
         InputCaptureNSView(
             onInputEvent: onInputEvent,
+            onNavigationInput: onNavigationInput,
             onPointerMove: onPointerMove,
             onCancelGesture: onCancelGesture,
             onSecondaryClick: onSecondaryClick,
@@ -92,6 +98,7 @@ private struct PlatformInputCaptureView: NSViewRepresentable {
 
     func updateNSView(_ nsView: NSView, context: Context) {
         (nsView as? InputCaptureNSView)?.onInputEvent = onInputEvent
+        (nsView as? InputCaptureNSView)?.onNavigationInput = onNavigationInput
         (nsView as? InputCaptureNSView)?.onPointerMove = onPointerMove
         (nsView as? InputCaptureNSView)?.onCancelGesture = onCancelGesture
         (nsView as? InputCaptureNSView)?.onSecondaryClick = onSecondaryClick
@@ -113,6 +120,10 @@ final class InputCaptureNSView: NSView {
     private var didDragRightMouse = false
     private var primaryDragIsCaptured = false
     var onInputEvent: (() -> Void)?
+    /// Fired when an event feeds the shared `Input` camera-navigation state (an uncaptured primary
+    /// drag, a secondary drag, or scroll) — the input the orbit camera consumes. Hosts that maintain
+    /// a "look through camera" mode use this to hand control back to their navigable rig.
+    var onNavigationInput: (() -> Void)?
     var onPointerMove: ((PointerHover) -> Bool)?
     var onCancelGesture: (() -> Bool)?
     var onSecondaryClick: ((PointerClick) -> Void)?
@@ -124,6 +135,7 @@ final class InputCaptureNSView: NSView {
 
     init(
         onInputEvent: (() -> Void)?,
+        onNavigationInput: (() -> Void)?,
         onPointerMove: ((PointerHover) -> Bool)?,
         onCancelGesture: (() -> Bool)?,
         onSecondaryClick: ((PointerClick) -> Void)?,
@@ -134,6 +146,7 @@ final class InputCaptureNSView: NSView {
         onKeyDown: ((UInt16) -> Bool)?
     ) {
         self.onInputEvent = onInputEvent
+        self.onNavigationInput = onNavigationInput
         self.onPointerMove = onPointerMove
         self.onCancelGesture = onCancelGesture
         self.onSecondaryClick = onSecondaryClick
@@ -308,6 +321,7 @@ final class InputCaptureNSView: NSView {
             ))
         } else {
             Input.shared.setMouseDelta(delta)
+            onNavigationInput?()
         }
     }
 
@@ -326,6 +340,7 @@ final class InputCaptureNSView: NSView {
             "rightMouseDragged delta=(\(delta.x), \(delta.y)) eventDelta=(\(Float(event.deltaX)), \(Float(event.deltaY))) eventTime=\(event.timestamp)"
         )
         Input.shared.setMouseDelta(delta)
+        onNavigationInput?()
     }
 
     override func scrollWheel(with event: NSEvent) {
@@ -334,6 +349,16 @@ final class InputCaptureNSView: NSView {
         updateModifierKeys(with: event)
         let point = convert(event.locationInWindow, from: nil)
         updatePointerPosition(point)
+
+        // Shift + scroll pans the view in the screen plane (horizontal = strafe, vertical = height) instead
+        // of zooming. Precise trackpad deltas already carry true 2D finger motion (AppKit only axis-swaps
+        // legacy line-based wheels), so both axes map directly. Consumed here (no zoom).
+        if event.modifierFlags.contains(.shift) {
+            let pan = Vector2(Float(event.scrollingDeltaX), Float(event.scrollingDeltaY))
+            Input.shared.addShiftScrollPan(pan)
+            if pan.x != 0 || pan.y != 0 { onNavigationInput?() }
+            return
+        }
 
         let isTrackpadPan = event.hasPreciseScrollingDeltas
             && !event.modifierFlags.contains(.command)
@@ -352,6 +377,9 @@ final class InputCaptureNSView: NSView {
         }
 
         Input.shared.addScrollDelta(Float(event.scrollingDeltaY))
+        if event.scrollingDeltaY != 0 {
+            onNavigationInput?()
+        }
     }
 
     override func magnify(with event: NSEvent) {

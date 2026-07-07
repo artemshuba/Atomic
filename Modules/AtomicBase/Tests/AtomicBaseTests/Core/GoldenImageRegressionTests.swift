@@ -97,6 +97,55 @@ final class GoldenImageRegressionTests: XCTestCase {
         try assertMatchesGolden(image, named: "pt_transparency_emission_compute")
     }
 
+    /// The engine's default PT display transform (filmic) applied to a brightly-lit enclosed interior with
+    /// **no** host-side tone-mapping/exposure override. Highlights must roll off into range
+    /// rather than clamping to white, so the walls retain shading instead of vanishing into the bright
+    /// background. This golden is recorded WITH the new default, unlike the pinned `.none` integrator
+    /// goldens above.
+    func testGoldenPathTracerBrightInteriorDefaultTransform() async throws {
+        let renderer = try makeBrightInteriorRenderer()
+        let (scene, camera) = makeBrightInteriorScene()
+        let __ptBright = await renderer.renderImage(
+            scene: scene, camera: camera, size: CGSize(width: 192, height: 144), supersampleFactor: 1)
+        let image = try XCTUnwrap(__ptBright)
+        try assertMatchesGolden(image, named: "pt_bright_interior_default_transform")
+    }
+
+    /// Clip-percentage probe (~19% → ~0%): the same
+    /// bright-interior fixture clips a large fraction of pixels to pure white under an explicit `.none`
+    /// resolve, and that fraction collapses to near zero under the engine's default filmic transform. This
+    /// asserts the behavioral win directly, independent of the golden reference.
+    func testPathTracerDefaultTransformEliminatesHighlightClipping() async throws {
+        let (scene, camera) = makeBrightInteriorScene()
+        let size = CGSize(width: 192, height: 144)
+
+        // Baseline: raw HDR resolve (host opts into `.none`) — the pre-0.7 default that clips.
+        let rawRenderer = try makeBrightInteriorRenderer()
+        rawRenderer.pathTracerSettings.pathTracerDisplayTransform = RendererToneMappingMode.none
+        let rawRendered = await rawRenderer.renderImage(
+            scene: scene, camera: camera, size: size, supersampleFactor: 1)
+        let rawImage = try XCTUnwrap(rawRendered)
+        let rawClip = clippedToWhiteFraction(rawImage)
+
+        // Engine default (filmic): no host override.
+        let defaultRenderer = try makeBrightInteriorRenderer()
+        let defaultRendered = await defaultRenderer.renderImage(
+            scene: scene, camera: camera, size: size, supersampleFactor: 1)
+        let defaultImage = try XCTUnwrap(defaultRendered)
+        let defaultClip = clippedToWhiteFraction(defaultImage)
+
+        // The raw resolve clips a substantial region; the default resolve nearly eliminates it.
+        XCTAssertGreaterThan(
+            rawClip, 0.10,
+            "Expected raw `.none` resolve to clip a large fraction to white (got \(rawClip * 100)%)")
+        XCTAssertLessThan(
+            defaultClip, 0.01,
+            "Expected default filmic resolve to nearly eliminate clipping (got \(defaultClip * 100)%)")
+        XCTAssertLessThan(
+            defaultClip, rawClip,
+            "Default transform must reduce clipping vs `.none`")
+    }
+
     // MARK: - Weighted baked-lighting layers
 
     /// A quad lit by two baked-lighting layers on UV1: a warm layer at weight 1 and a cool layer at
@@ -177,6 +226,136 @@ final class GoldenImageRegressionTests: XCTestCase {
             scene: scene, camera: camera, size: CGSize(width: 320, height: 240), supersampleFactor: 1)
         let image = try XCTUnwrap(rendered)
         try assertMatchesGolden(image, named: "rt_shadow_soft")
+    }
+
+    // MARK: - LTC rect area lights
+
+    /// The studio-softbox look: a wide rect area light hovering above-behind a sphere on a glossy
+    /// floor, camera low across the floor. The LTC signature this pins: soft wrap lighting around
+    /// the sphere's terminator (no hard point-light falloff) and the rect's *stretched* specular
+    /// streak along the glossy floor toward the camera — exactly what a point/spot light cannot
+    /// produce. Deterministic (analytic light, procedural geometry, no post).
+    private func makeAreaLightSoftboxScene() -> (Scene, Node) {
+        let scene = Scene(environment: SceneEnvironment(
+            background: .color(Vector3(0.015, 0.018, 0.024)),
+            ambientLight: .color(Vector3(0.03, 0.03, 0.035))
+        ))
+        let camera = scene.addCamera(position: Vector3(0, 0.75, 4.4), lookAt: Vector3(0, 0.45, 0), fov: 50)
+        // Wide softbox hanging overhead, slightly camera-side of the sphere, facing straight down:
+        // the subject gets soft top-front wrap and the glossy floor reflects the rect as a long
+        // streak toward the low camera.
+        scene.addLight(
+            type: .area,
+            color: Vector3(1.0, 0.97, 0.92),
+            intensity: 7,
+            range: 25,
+            areaWidth: 3,
+            areaHeight: 1,
+            position: Vector3(0, 2.5, 0.9),
+            rotation: Vector3(-.pi / 2, 0, 0)
+        )
+        scene.addMesh(
+            name: "Subject",
+            mesh: Primitives.sphere(radius: 0.55),
+            material: BasicMaterial(color: Vector3(0.72, 0.5, 0.42), roughness: 0.5),
+            position: Vector3(0, 0.55, 0)
+        )
+        scene.addMesh(
+            name: "Floor",
+            mesh: Primitives.cube(size: 1),
+            material: BasicMaterial(
+                color: Vector3(0.35, 0.36, 0.38),
+                specularStrength: 1.0,
+                roughness: 0.22,
+                metallic: 0.0
+            ),
+            position: Vector3(0, -0.05, 0),
+            scale: Vector3(14, 0.1, 14)
+        )
+        return (scene, camera)
+    }
+
+    func testGoldenAreaLightSoftbox() async throws {
+        let renderer = try makeRenderer()
+        let (scene, camera) = makeAreaLightSoftboxScene()
+        let rendered = await renderer.renderImage(
+            scene: scene, camera: camera, size: CGSize(width: 320, height: 240), supersampleFactor: 1)
+        let image = try XCTUnwrap(rendered)
+        try assertMatchesGolden(image, named: "area_light_softbox")
+    }
+
+    /// The same softbox with `.rayTraced` shadows: the sphere's shadow on the floor is soft with a
+    /// penumbra shaped by the rect (wide along the rect's width) — rect-sampled shadow rays pairing
+    /// with the LTC shading. Requires hardware ray tracing; skipped otherwise.
+    func testGoldenAreaLightSoftboxRayTracedShadow() async throws {
+        let renderer = try makeRenderer()
+        guard renderer.device.supportsRaytracing else {
+            throw XCTSkip("Device does not support hardware ray tracing")
+        }
+        let (scene, camera) = makeAreaLightSoftboxScene()
+        if let lightNode = scene.root.children.first(where: { $0.getComponent(LightComponent.self) != nil }),
+           let light = lightNode.getComponent(LightComponent.self) {
+            light.castsShadows = true
+            light.shadowTechnique = .rayTraced
+        }
+        let rendered = await renderer.renderImage(
+            scene: scene, camera: camera, size: CGSize(width: 320, height: 240), supersampleFactor: 1)
+        let image = try XCTUnwrap(rendered)
+        try assertMatchesGolden(image, named: "area_light_softbox_rt_shadow")
+    }
+
+    // MARK: - Ambient-occlusion techniques (SSAO vs GTAO comparison pair)
+
+    /// Corner-room fixture (floor, back wall, sphere at the corner) with world-radius AO — the
+    /// comparison pair for the item-25 AO upgrade. `ao_ssao_world` pins the historical estimator
+    /// (the `.ssao` default this release); `ao_gtao_world` pins the opt-in GTAO look: no grazing
+    /// self-occlusion on the floor/wall, cosine-weighted corner/contact darkening.
+    private func makeAmbientOcclusionScene() -> (Scene, Node) {
+        let scene = Scene(environment: SceneEnvironment(
+            background: .color(Vector3(0.02, 0.03, 0.05)),
+            ambientLight: .color(Vector3(0.35, 0.35, 0.38))
+        ))
+        let camera = scene.addCamera(position: Vector3(0.6, 1.2, 3.2), lookAt: Vector3(0, 0.4, 0), fov: 55)
+        scene.addLight(type: .directional, intensity: 0.5, rotation: Vector3(-0.8, 0.4, 0))
+        let grey = BasicMaterial(color: Vector3(0.62, 0.62, 0.64))
+        scene.addMesh(
+            name: "Floor", mesh: Primitives.cube(size: 1), material: grey,
+            position: Vector3(0, -0.05, 0), scale: Vector3(8, 0.1, 8))
+        scene.addMesh(
+            name: "Wall", mesh: Primitives.cube(size: 1), material: grey,
+            position: Vector3(0, 1.5, -1.5), scale: Vector3(8, 3, 0.1))
+        scene.addMesh(
+            name: "Sphere",
+            mesh: Primitives.sphere(radius: 0.45),
+            material: BasicMaterial(color: Vector3(0.7, 0.55, 0.45)),
+            position: Vector3(-0.2, 0.45, -0.7))
+        return (scene, camera)
+    }
+
+    private func renderAmbientOcclusionGolden(technique: RendererAmbientOcclusionTechnique) async throws -> RenderedImage {
+        let renderer = try makeRenderer()
+        renderer.ambientOcclusion = RendererAmbientOcclusionSettings(
+            isEnabled: true,
+            intensity: 1,
+            radiusMode: .world,
+            worldRadius: 0.5,
+            technique: technique
+        )
+        let (scene, camera) = makeAmbientOcclusionScene()
+        let rendered = await renderer.renderImage(
+            scene: scene, camera: camera, size: CGSize(width: 320, height: 240),
+            options: RenderImageOptions(supersampleFactor: 1, includesPostProcessing: true))
+        return try XCTUnwrap(rendered)
+    }
+
+    func testGoldenAmbientOcclusionSSAO() async throws {
+        let image = try await renderAmbientOcclusionGolden(technique: .ssao)
+        try assertMatchesGolden(image, named: "ao_ssao_world")
+    }
+
+    func testGoldenAmbientOcclusionGTAO() async throws {
+        let image = try await renderAmbientOcclusionGolden(technique: .gtao)
+        try assertMatchesGolden(image, named: "ao_gtao_world")
     }
 
     // MARK: - Section-cut clip plane
@@ -378,7 +557,11 @@ final class GoldenImageRegressionTests: XCTestCase {
             denoiseStrength: 0,
             upscalerMode: .native,
             samplingBudget: .fixedSamples(48),
-            lightSampling: .nee
+            lightSampling: .nee,
+            // These integrator goldens exercise sampling/transport math, not the display curve. Pin the
+            // display transform to `.none` so they keep testing the raw HDR resolve and stay byte-identical
+            // to their pinned references after the engine's default PT transform changed to filmic (0.7).
+            pathTracerDisplayTransform: RendererToneMappingMode.none
         )
         return renderer
     }
@@ -474,6 +657,81 @@ final class GoldenImageRegressionTests: XCTestCase {
             castsShadows: false
         )
         return (scene, camera)
+    }
+
+    /// An enclosed, brightly-lit interior: near-white diffuse walls/floor/ceiling forming a box open on
+    /// the camera side, lit by a strong directional light angled in through the opening. The direct sun on
+    /// the white surfaces drives interior radiance well past 1.0 — the exact regime the a host app FR reported,
+    /// where `.none` clamps a large region of wall to pure white and the walls "vanish" into the bright
+    /// background. Procedural + `time = 0`, so deterministic.
+    private func makeBrightInteriorScene() -> (Scene, Node) {
+        let scene = Scene(environment: SceneEnvironment(
+            // A warm-white background, like a studio backdrop, so clipped walls become
+            // indistinguishable from it under `.none`.
+            background: .color(Vector3(0.85, 0.83, 0.8)),
+            ambientLight: .color(Vector3(0.2, 0.2, 0.22))
+        ))
+        let camera = scene.addCamera(position: Vector3(0, 1.4, 4.2), lookAt: Vector3(0, 1.2, 0), fov: 60)
+        // Strong sun angled down and in through the open camera-facing side.
+        scene.addLight(type: .directional, intensity: 4.5, rotation: Vector3(-0.9, 0.35, 0))
+
+        let wall = BasicMaterial(color: Vector3(0.9, 0.89, 0.87))
+        wall.roughness = 0.9
+        // Back wall.
+        scene.addMesh(
+            name: "BackWall", mesh: Primitives.cube(size: 1), material: wall,
+            position: Vector3(0, 1.5, -1.6), scale: Vector3(6, 3, 0.2))
+        // Left wall.
+        scene.addMesh(
+            name: "LeftWall", mesh: Primitives.cube(size: 1), material: wall,
+            position: Vector3(-3, 1.5, 0), scale: Vector3(0.2, 3, 3.4))
+        // Right wall.
+        scene.addMesh(
+            name: "RightWall", mesh: Primitives.cube(size: 1), material: wall,
+            position: Vector3(3, 1.5, 0), scale: Vector3(0.2, 3, 3.4))
+        // Ceiling.
+        scene.addMesh(
+            name: "Ceiling", mesh: Primitives.cube(size: 1), material: wall,
+            position: Vector3(0, 3, 0), scale: Vector3(6, 0.2, 3.4))
+        // Floor.
+        scene.addMesh(
+            name: "Floor", mesh: Primitives.cube(size: 1),
+            material: BasicMaterial(color: Vector3(0.6, 0.58, 0.55)),
+            position: Vector3(0, 0, 0), scale: Vector3(6, 0.2, 3.4), castsShadows: false)
+        return (scene, camera)
+    }
+
+    /// Renderer configured for the bright-interior fixture, honoring the *engine default* PT display
+    /// transform (no host override). Deep-enough convergence for a stable golden.
+    private func makeBrightInteriorRenderer() throws -> MetalRenderer {
+        let renderer = try makeRenderer()
+        renderer.renderMode = .pathTracer
+        renderer.pathTracerBackend = .compute
+        renderer.pathTracerSettings = RendererPathTracerSettings(
+            maxBounces: 4,
+            denoiseStrength: 0,
+            upscalerMode: .native,
+            samplingBudget: .fixedSamples(48),
+            lightSampling: .nee
+            // pathTracerDisplayTransform left nil: exercise the engine default (filmic).
+        )
+        return renderer
+    }
+
+    /// Counts pixels whose R, G, and B are all fully saturated (`>= 254`), i.e. clipped to white.
+    private func clippedToWhiteFraction(_ image: RenderedImage) -> Double {
+        let pixelCount = image.width * image.height
+        guard pixelCount > 0 else { return 0 }
+        var clipped = 0
+        for pixel in 0..<pixelCount {
+            let base = pixel * 4
+            if image.rgba8Pixels[base] >= 254,
+               image.rgba8Pixels[base + 1] >= 254,
+               image.rgba8Pixels[base + 2] >= 254 {
+                clipped += 1
+            }
+        }
+        return Double(clipped) / Double(pixelCount)
     }
 
     // MARK: - Exact pixel comparison (clip opt-out / effect assertions)

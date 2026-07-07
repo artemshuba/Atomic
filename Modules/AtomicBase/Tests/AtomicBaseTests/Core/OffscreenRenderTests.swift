@@ -50,6 +50,41 @@ final class OffscreenRenderTests: XCTestCase {
         XCTAssertLessThan(corner.b, 30)
     }
 
+    func testRenderViewReusesPrivateSurfaceWithoutCPUReadbackContract() throws {
+        let renderer = try makeRenderer()
+        let scene = Scene(environment: SceneEnvironment(
+            background: .color(Vector3(0, 0, 0), colorEncoding: .linear)
+        ))
+        let camera = scene.addCamera(position: Vector3(0, 0, 4), lookAt: .zero, fov: 60)
+        scene.addMesh(
+            name: "Cube",
+            mesh: Primitives.cube(size: 1.4),
+            material: BasicMaterial(color: Vector3(1, 0, 0), isEmissive: true, lightingEnabled: false)
+        )
+
+        let surface = try XCTUnwrap(renderer.makeRenderViewSurface(size: CGSize(width: 64, height: 36)))
+        let originalColorTexture = surface.colorTexture
+        XCTAssertEqual(surface.width, 64)
+        XCTAssertEqual(surface.height, 36)
+        XCTAssertEqual(surface.colorTexture.storageMode, .private)
+        XCTAssertEqual(surface.depthTexture.storageMode, .private)
+        XCTAssertEqual(surface.revision, 0)
+
+        XCTAssertTrue(renderer.renderView(scene: scene, camera: camera, to: surface))
+        XCTAssertEqual(surface.revision, 1)
+        XCTAssertTrue(surface.colorTexture === originalColorTexture)
+
+        let pixels = try readBGRA8(surface: surface)
+        let center = (18 * surface.width + 32) * 4
+        XCTAssertGreaterThan(pixels[center + 2], 180) // red
+        XCTAssertLessThan(pixels[center + 1], 60)
+        XCTAssertLessThan(pixels[center], 60)
+
+        XCTAssertTrue(renderer.renderView(scene: scene, camera: camera, to: surface))
+        XCTAssertEqual(surface.revision, 2)
+        XCTAssertTrue(surface.colorTexture === originalColorTexture)
+    }
+
     func testRegisteredShaderMaterialRendersThroughCustomFragment() async throws {
         let renderer = try makeRenderer()
         try renderer.registerShaderMaterial(MetalShaderMaterialDefinition(
@@ -85,6 +120,47 @@ final class OffscreenRenderTests: XCTestCase {
         XCTAssertGreaterThan(center.g, 180)
         XCTAssertLessThan(center.r, 80)
         XCTAssertLessThan(center.b, 80)
+    }
+
+    private func readBGRA8(surface: RenderViewSurface) throws -> [UInt8] {
+        let descriptor = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: surface.colorTexture.pixelFormat,
+            width: surface.width,
+            height: surface.height,
+            mipmapped: false
+        )
+        descriptor.storageMode = .shared
+        descriptor.usage = [.shaderRead]
+        let readback = try XCTUnwrap(surface.device.makeTexture(descriptor: descriptor))
+        let commandBuffer = try XCTUnwrap(surface.commandQueue.makeCommandBuffer())
+        let blit = try XCTUnwrap(commandBuffer.makeBlitCommandEncoder())
+        blit.copy(
+            from: surface.colorTexture,
+            sourceSlice: 0,
+            sourceLevel: 0,
+            sourceOrigin: MTLOrigin(x: 0, y: 0, z: 0),
+            sourceSize: MTLSize(width: surface.width, height: surface.height, depth: 1),
+            to: readback,
+            destinationSlice: 0,
+            destinationLevel: 0,
+            destinationOrigin: MTLOrigin(x: 0, y: 0, z: 0)
+        )
+        blit.endEncoding()
+        commandBuffer.commit()
+        commandBuffer.waitUntilCompleted()
+
+        let bytesPerRow = surface.width * 4
+        var pixels = [UInt8](repeating: 0, count: bytesPerRow * surface.height)
+        pixels.withUnsafeMutableBytes { bytes in
+            guard let baseAddress = bytes.baseAddress else { return }
+            readback.getBytes(
+                baseAddress,
+                bytesPerRow: bytesPerRow,
+                from: MTLRegionMake2D(0, 0, surface.width, surface.height),
+                mipmapLevel: 0
+            )
+        }
+        return pixels
     }
 
     func testImageOrientationIsNotFlippedOrMirrored() async throws {

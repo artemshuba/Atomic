@@ -75,6 +75,15 @@ final class ShadowCasterSelectionTests: XCTestCase {
         XCTAssertEqual(spotAssignments.map(\.slice).sorted(), [0, 1, 2, 3])
     }
 
+    func testSpotPoolServesAreaCastersThroughMultiTypeAssignment() {
+        // Area lights share the spot budget (their shadow-map fallback is a spot-like projection
+        // from the rect center), so the multi-type pool grants them slices alongside spots.
+        var assigner = MetalShadowSlotAssigner(slotCount: 2)
+        let lights = [light(.spot), light(.area), light(.point)]
+        let assignments = assigner.assign(ofTypes: [.spot, .area], in: lights, cameraPosition: .zero)
+        XCTAssertEqual(assignments.map(\.lightIndex).sorted(), [0, 1])
+    }
+
     func testCasterSelectionExcludesOtherTypes() {
         let lights = [light(.spot), light(.point)]
         var spotAssigner = MetalShadowSlotAssigner(slotCount: 4)

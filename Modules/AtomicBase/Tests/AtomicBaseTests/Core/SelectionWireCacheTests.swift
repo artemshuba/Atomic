@@ -90,6 +90,46 @@ final class SelectionWireCacheTests: XCTestCase {
         )
     }
 
+    /// A `.silhouette` selection must perform NO feature-edge extraction at all — the outline is a
+    /// screen-space contour over the selection mask, so the O(triangles) adjacency build never runs.
+    /// This is the performance win: `.silhouette` is strictly cheaper than `.featureEdges`.
+    /// Uses the same sharp-edged mesh as ``testStaticSelectionWithFeatureEdgesExtractsOnce`` (which
+    /// extracts once), so the difference is purely the style, not the geometry.
+    @MainActor
+    func testSilhouetteSelectionNeverExtractsFeatureEdges() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal device unavailable") }
+        let wirePass = MetalSelectionWirePass(device: device)
+        let preparer = MetalFrameResourcePreparer(
+            resourceCache: MetalResourceCache(device: device),
+            selectionWirePass: wirePass
+        )
+
+        let scene = Scene()
+        let cameraNode = scene.addCamera(position: Vector3(0, 0, 6), lookAt: Vector3(0, 0, 0), fov: 60, far: 50)
+        let camera = try XCTUnwrap(cameraNode.getComponent(CameraComponent.self))
+        // A cube has sharp creases, so `.featureEdges` would extract; `.silhouette` must not.
+        let node = scene.addMesh(name: "Selected", mesh: Primitives.cube(size: 1), position: .zero)
+        let settings = RendererObjectOutlineSettings(
+            isEnabled: true,
+            targetIDs: [RendererObjectID(node: node)],
+            outlineStyle: .silhouette
+        )
+        XCTAssertNil(settings.edgeStyle, "`.silhouette` resolves to no feature-edge overlay.")
+        let collector = SceneRenderCollector()
+
+        for _ in 0..<5 {
+            let submission = collector.collect(scene: scene, camera: camera)
+            let snapshot = RenderFrameSnapshot(submission: submission, camera: camera)
+            preparer.prepareSelectionWireResources(settings: settings, submission: submission, snapshot: snapshot)
+        }
+
+        XCTAssertEqual(
+            wirePass.featureEdgeExtractionCount,
+            0,
+            "A `.silhouette` selection must never extract feature edges — the contour comes from the mask."
+        )
+    }
+
     /// Mutating the mesh in place (host live-resize) bumps `contentVersion`, so the outline must
     /// recompute — the cache entry for the old version is stale.
     @MainActor

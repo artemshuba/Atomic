@@ -97,6 +97,9 @@ public extension Scene {
         participatesInVolumetrics: Bool = true,
         innerConeAngle: Float = LightComponent.defaultInnerConeAngle,
         outerConeAngle: Float = LightComponent.defaultOuterConeAngle,
+        areaWidth: Float = LightComponent.defaultAreaExtent,
+        areaHeight: Float = LightComponent.defaultAreaExtent,
+        isTwoSided: Bool = false,
         position: Vector3 = .zero,
         rotation: Vector3 = .zero,
         parent: Node? = nil
@@ -110,7 +113,9 @@ public extension Scene {
                                          shadowTechnique: shadowTechnique,
                                          angularRadius: angularRadius,
                                          participatesInVolumetrics: participatesInVolumetrics,
-                                         innerConeAngle: innerConeAngle, outerConeAngle: outerConeAngle))
+                                         innerConeAngle: innerConeAngle, outerConeAngle: outerConeAngle,
+                                         areaWidth: areaWidth, areaHeight: areaHeight,
+                                         isTwoSided: isTwoSided))
         (parent ?? root).addChild(node)
         return node
     }

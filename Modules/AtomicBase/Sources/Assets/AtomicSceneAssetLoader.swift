@@ -514,6 +514,10 @@ private struct SceneLightFile: Decodable {
     var outerConeAngle: Float?
     var position: Vector3Value?
     var rotation: Vector3Value?
+    /// Area rect extent in meters (only meaningful for `"area"`; optional v1 additions).
+    var areaWidth: Float?
+    var areaHeight: Float?
+    var isTwoSided: Bool?
 
     func makeLight(path: String) throws -> SceneLightAsset {
         try SceneLightAsset(
@@ -527,7 +531,10 @@ private struct SceneLightFile: Decodable {
             innerConeAngle: makeConeRadians(innerConeAngle, fallback: LightComponent.defaultInnerConeAngle),
             outerConeAngle: makeConeRadians(outerConeAngle, fallback: LightComponent.defaultOuterConeAngle),
             position: position?.makeVector(path: "\(path).position") ?? .zero,
-            rotation: rotation?.makeVector(path: "\(path).rotation") ?? .zero
+            rotation: rotation?.makeVector(path: "\(path).rotation") ?? .zero,
+            areaWidth: max(0, areaWidth ?? LightComponent.defaultAreaExtent),
+            areaHeight: max(0, areaHeight ?? LightComponent.defaultAreaExtent),
+            isTwoSided: isTwoSided ?? false
         )
     }
 }
@@ -809,7 +816,7 @@ private struct SceneNodeFile: Decodable {
             )
         else {
             AtomicLog.logger("SceneAsset").warning(
-                "Ignoring malformed `components` bag on node \(name ?? "<unnamed>", privacy: .public): expected an object."
+                "Ignoring malformed `components` bag on node \(name ?? "<unnamed>"): expected an object."
             )
             return SceneNodeComponentBag()
         }
@@ -822,8 +829,8 @@ private struct SceneNodeFile: Decodable {
                 AtomicLog.logger("SceneAsset").warning(
                     """
                     Skipping malformed component payload for namespace \
-                    \(key.stringValue, privacy: .public) on node \(name ?? "<unnamed>", privacy: .public): \
-                    \(String(describing: error), privacy: .public)
+                    \(key.stringValue) on node \(name ?? "<unnamed>"): \
+                    \(String(describing: error))
                     """
                 )
             }
@@ -1093,6 +1100,10 @@ private struct SceneNodeLightFile: Decodable {
     /// Spot cone half-angles in degrees (ignored by other light types).
     var innerConeAngle: Float?
     var outerConeAngle: Float?
+    /// Area rect extent in meters (only meaningful for `"area"`; optional v1 additions).
+    var areaWidth: Float?
+    var areaHeight: Float?
+    var isTwoSided: Bool?
 
     func makeLight(path: String, name: String?) throws -> SceneNodeLightAsset {
         try SceneNodeLightAsset(
@@ -1103,7 +1114,10 @@ private struct SceneNodeLightFile: Decodable {
             sourceRadius: max(0, sourceRadius ?? LightComponent.defaultSourceRadius),
             castsShadows: castsShadows ?? false,
             innerConeAngle: makeConeRadians(innerConeAngle, fallback: LightComponent.defaultInnerConeAngle),
-            outerConeAngle: makeConeRadians(outerConeAngle, fallback: LightComponent.defaultOuterConeAngle)
+            outerConeAngle: makeConeRadians(outerConeAngle, fallback: LightComponent.defaultOuterConeAngle),
+            areaWidth: max(0, areaWidth ?? LightComponent.defaultAreaExtent),
+            areaHeight: max(0, areaHeight ?? LightComponent.defaultAreaExtent),
+            isTwoSided: isTwoSided ?? false
         )
     }
 }
@@ -1118,6 +1132,8 @@ private func makeLightType(_ type: String?, path: String, name: String?) throws 
         return .point
     case "spot":
         return .spot
+    case "area":
+        return .area
     case let value:
         throw AtomicSceneAssetLoaderError.unsupportedLightType(path: path, type: value, name: name)
     }

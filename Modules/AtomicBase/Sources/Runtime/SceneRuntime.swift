@@ -112,4 +112,14 @@ public final class SceneRuntime {
         let scene = try builder(context)
         setScene(scene)
     }
+
+    /// Releases the runtime's live engine state on host teardown (document/window close): tears down the
+    /// render loop (which drops the scene, the host-view render handlers, every render observer, and the
+    /// renderer's GPU resource caches + path-tracer compute stack). Call this from the owning
+    /// document/store when the last window closes, so the runtime — and the hundreds of MB of GPU caches
+    /// it holds — can deallocate instead of outliving the closed document. After this the runtime is
+    /// inert and must not be rendered again. Idempotent.
+    public func teardown() {
+        renderLoop.teardown()
+    }
 }

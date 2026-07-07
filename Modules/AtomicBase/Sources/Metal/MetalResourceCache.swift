@@ -98,7 +98,7 @@ final class MetalResourceCache: @unchecked Sendable {
             lock.unlock()
             if isFirstFailure {
                 Self.logger.error(
-                    "Texture load failed for \(Self.logName(for: reference), privacy: .public): \(error, privacy: .public)"
+                    "Texture load failed for \(Self.logName(for: reference)): \(error)"
                 )
             }
             return nil

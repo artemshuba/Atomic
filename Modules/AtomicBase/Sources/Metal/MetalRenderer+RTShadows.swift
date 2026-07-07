@@ -20,7 +20,7 @@ extension MetalRenderer {
     ///
     /// A light qualifies when it casts shadows, opts into `.rayTraced`, and the renderer master enable
     /// (`allowsRayTracedShadows`) plus device support are on. The directional light takes layer 0; up
-    /// to `maxRayTracedShadowLights` local (point/spot) lights follow. Everything else — and the whole
+    /// to `maxRayTracedShadowLights` local (point/spot/area) lights follow. Everything else — and the whole
     /// frame on an unsupported device or with the master enable off — keeps the shadow-map path, so the
     /// default (no `.rayTraced` lights) stays byte-identical.
     @MainActor
@@ -56,6 +56,8 @@ extension MetalRenderer {
             let typeValue: Float
             let positionOrDirection: SIMD3<Float>
             let radiusParam: Float
+            var areaTangentAndHalfWidth = SIMD4<Float>.zero
+            var areaBitangentAndHalfHeight = SIMD4<Float>.zero
             switch light.type {
             case .directional:
                 typeValue = 1
@@ -67,6 +69,19 @@ extension MetalRenderer {
                 typeValue = 2
                 positionOrDirection = SIMD3<Float>(light.position.x, light.position.y, light.position.z)
                 radiusParam = max(0, light.sourceRadius)
+            case .area:
+                // Rect area light: the trace kernel samples shadow-ray targets uniformly across the
+                // rect itself, so the penumbra matches the LTC shading's anisotropic footprint.
+                typeValue = 3
+                positionOrDirection = SIMD3<Float>(light.position.x, light.position.y, light.position.z)
+                radiusParam = 0
+                let tangent = simd_normalize(SIMD3<Float>(
+                    light.areaTangent.x, light.areaTangent.y, light.areaTangent.z))
+                let forward = simd_normalize(SIMD3<Float>(
+                    light.direction.x, light.direction.y, light.direction.z))
+                let bitangent = simd_cross(tangent, forward)
+                areaTangentAndHalfWidth = SIMD4<Float>(tangent, max(light.areaWidth * 0.5, 0.0001))
+                areaBitangentAndHalfHeight = SIMD4<Float>(bitangent, max(light.areaHeight * 0.5, 0.0001))
             default:
                 typeValue = 0
                 positionOrDirection = SIMD3<Float>(light.position.x, light.position.y, light.position.z)
@@ -75,7 +90,9 @@ extension MetalRenderer {
 
             packed.append(GPURTShadowLight(
                 positionOrDirectionAndType: SIMD4<Float>(positionOrDirection, typeValue),
-                params: SIMD4<Float>(radiusParam, max(light.range, 0.001), Float(layer), 0)
+                params: SIMD4<Float>(radiusParam, max(light.range, 0.001), Float(layer), 0),
+                areaTangentAndHalfWidth: areaTangentAndHalfWidth,
+                areaBitangentAndHalfHeight: areaBitangentAndHalfHeight
             ))
         }
 

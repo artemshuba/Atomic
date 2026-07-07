@@ -392,6 +392,36 @@ public enum RendererAmbientOcclusionRadiusMode: Int, Sendable, Equatable {
     case world = 1
 }
 
+/// The estimator the screen-space ambient occlusion evaluates.
+public enum RendererAmbientOcclusionTechnique: Int, Sendable, Equatable {
+    /// The historical paired-sample concavity estimator (pixel- or world-radius mode) —
+    /// byte-for-byte the pre-item-25 output. Default this release; GTAO promotion is a later,
+    /// separate decision.
+    case ssao = 0
+    /// Ground-truth-based ambient occlusion: horizon-slice sampling around the view vector with
+    /// cosine-weighted visibility integration over a depth-reconstructed normal, plus a thin-
+    /// occluder (thickness) heuristic. Always world-radius (reads ``RendererAmbientOcclusionSettings/worldRadius``
+    /// regardless of ``RendererAmbientOcclusionSettings/radiusMode``); requires a perspective
+    /// camera. Deliberately different (more physical) darkening than ``ssao`` — grazing surfaces
+    /// stop self-occluding and creases integrate the actual unoccluded arc. With TAA on
+    /// (``RendererAntiAliasingMode/temporal``) the per-pixel sampling noise accumulates over the
+    /// TAA history for free; standalone it dithers like the SSAO slot does today.
+    case gtao = 1
+}
+
+/// Quality tier for ``RendererAmbientOcclusionTechnique/gtao`` (slice/step budget per pixel).
+public enum RendererAmbientOcclusionQuality: Int, Sendable, Equatable {
+    /// 2 horizon slices × 4 steps per side (16 depth taps) — the reduced-resolution default.
+    case balanced = 0
+    /// 3 horizon slices × 6 steps per side (36 depth taps) — for stills or full-resolution AO.
+    case high = 1
+
+    /// GTAO slice count for this tier.
+    var sliceCount: Int { self == .high ? 3 : 2 }
+    /// GTAO horizon-march steps per side for this tier.
+    var stepsPerSide: Int { self == .high ? 6 : 4 }
+}
+
 /// Screen-space ambient occlusion for the realtime raster path. This is a post-process contact
 /// shadow approximation that samples the resolved depth buffer after opaque raster rendering and
 /// before editor/host overlays. Offscreen stills apply AO only when
@@ -441,6 +471,13 @@ public struct RendererAmbientOcclusionSettings: Equatable, Sendable {
     /// ``RendererUpsampleFilter/bilinear`` for a slightly cheaper, softer upsample. Only consulted
     /// when ``resolutionScale`` is below `1`.
     public var upsampleFilter: RendererUpsampleFilter
+    /// The occlusion estimator. Default ``RendererAmbientOcclusionTechnique/ssao`` preserves the
+    /// historical output byte-for-byte; ``RendererAmbientOcclusionTechnique/gtao`` upgrades the
+    /// kernel to horizon-slice sampling with cosine-weighted visibility and reuses the
+    /// same intensity/world-radius/reduced-resolution/upsample plumbing.
+    public var technique: RendererAmbientOcclusionTechnique
+    /// GTAO slice/step budget (``technique`` == `.gtao` only). Default `.balanced`.
+    public var quality: RendererAmbientOcclusionQuality
 
     /// Creates sanitized ambient-occlusion settings.
     public init(
@@ -451,7 +488,9 @@ public struct RendererAmbientOcclusionSettings: Equatable, Sendable {
         radiusMode: RendererAmbientOcclusionRadiusMode = .pixels,
         worldRadius: Float = 0.5,
         resolutionScale: Float = 1,
-        upsampleFilter: RendererUpsampleFilter = .depthAware
+        upsampleFilter: RendererUpsampleFilter = .depthAware,
+        technique: RendererAmbientOcclusionTechnique = .ssao,
+        quality: RendererAmbientOcclusionQuality = .balanced
     ) {
         self.isEnabled = isEnabled
         self.intensity = max(0, min(2, intensity))
@@ -461,6 +500,8 @@ public struct RendererAmbientOcclusionSettings: Equatable, Sendable {
         self.worldRadius = max(0.01, min(10, worldRadius))
         self.resolutionScale = max(0.25, min(1, resolutionScale))
         self.upsampleFilter = upsampleFilter
+        self.technique = technique
+        self.quality = quality
     }
 
     /// Whether AO is evaluated in the reduced-resolution pass this frame (``resolutionScale`` below
@@ -478,7 +519,9 @@ public struct RendererAmbientOcclusionSettings: Equatable, Sendable {
             radiusMode: radiusMode,
             worldRadius: worldRadius,
             resolutionScale: resolutionScale,
-            upsampleFilter: upsampleFilter
+            upsampleFilter: upsampleFilter,
+            technique: technique,
+            quality: quality
         )
     }
 }
@@ -539,12 +582,161 @@ public struct RendererScreenSpaceReflectionSettings: Equatable, Sendable {
     }
 }
 
+/// Anti-aliasing technique for the **realtime raster** viewport.
+///
+/// The two modes are alternatives — TAA replaces MSAA while it is on (the frame renders
+/// single-sample with a jittered projection and resolves against reprojected history), so exactly
+/// one technique pays its cost per frame. The offscreen still path (`renderImage`) ignores both:
+/// it is always single-sample + supersampled.
+public enum RendererAntiAliasingMode: Equatable, Sendable {
+    /// Hardware multisampling at `samples` per pixel (clamped to the device-supported set
+    /// `{1, 2, 4}`). The historical default (`4`); no temporal history, no ghosting, but shading
+    /// runs per fragment and subpixel detail still shimmers under motion.
+    case msaa(Int)
+    /// Temporal anti-aliasing: single-sample render + per-frame Halton(2,3) projection jitter +
+    /// history reprojection through the raster velocity target, with a YCoCg min-max neighborhood
+    /// clamp against ghosting. Converges over ~a jitter cycle on static content; the renderer
+    /// keeps an on-demand viewport awake for a bounded settle window after camera/content motion
+    /// (see ``Renderer/wantsContinuousRendering``). Editor chrome (grid/gizmos/overlays) draws
+    /// after the resolve and does not ghost, but shares the jittered projection — a bounded
+    /// (±½ px) wobble accepted in this slice.
+    case temporal
+}
+
+/// Anti-aliasing settings for the realtime raster viewport.
+///
+/// Default `.msaa(4)` preserves the historical output byte-for-byte. ``RendererAntiAliasingMode/temporal``
+/// is opt-in this release (promotion to default is a later decision, after soak).
+/// Specular anti-aliasing (``RendererSpecularAntialiasingSettings``) is independent and composes
+/// with both modes — it widens rough specular lobes in the shader, which also reduces the
+/// high-frequency specular flicker TAA would otherwise have to average out.
+public struct RendererAntiAliasingSettings: Equatable, Sendable {
+    /// The active technique. See ``RendererAntiAliasingMode``.
+    public var mode: RendererAntiAliasingMode
+    /// History blend factor for ``RendererAntiAliasingMode/temporal``: the fraction of the
+    /// reprojected (clamped) history kept per frame. Clamped to `0.5...0.98`. Higher = smoother
+    /// and slower to converge; lower = crisper and more shimmer. Default `0.9` (≈10-frame
+    /// convergence time constant).
+    public var temporalFeedback: Float
+    /// Camera teleport heuristic for ``RendererAntiAliasingMode/temporal``: a camera position jump
+    /// larger than this many world units in one frame invalidates the temporal history instead of
+    /// reprojecting across the cut. Clamped to be positive. Default `10`; scale it with your scene
+    /// (interior walkthroughs can lower it, space scales raise it).
+    public var temporalCameraTeleportDistance: Float
+
+    /// Creates sanitized anti-aliasing settings.
+    public init(
+        mode: RendererAntiAliasingMode = .msaa(4),
+        temporalFeedback: Float = 0.9,
+        temporalCameraTeleportDistance: Float = 10
+    ) {
+        switch mode {
+        case .msaa(let samples):
+            self.mode = .msaa(max(1, min(4, samples)))
+        case .temporal:
+            self.mode = .temporal
+        }
+        self.temporalFeedback = max(0.5, min(0.98, temporalFeedback))
+        self.temporalCameraTeleportDistance = max(0.001, temporalCameraTeleportDistance)
+    }
+
+    /// Whether the temporal technique is selected.
+    public var isTemporal: Bool { mode == .temporal }
+
+    /// Returns a sanitized copy of these settings.
+    public func sanitized() -> RendererAntiAliasingSettings {
+        RendererAntiAliasingSettings(
+            mode: mode,
+            temporalFeedback: temporalFeedback,
+            temporalCameraTeleportDistance: temporalCameraTeleportDistance
+        )
+    }
+}
+
+/// Quality tier for ``RendererScreenSpaceGISettings`` (ray/step budget per half-resolution pixel).
+public enum RendererScreenSpaceGIQuality: Int, Sendable, Equatable {
+    /// 4 hemisphere rays × 12 march steps — the realtime default.
+    case balanced = 0
+    /// 8 hemisphere rays × 16 march steps — for slower cameras or higher-end devices.
+    case high = 1
+
+    /// Hemisphere rays per pixel for this tier.
+    var rayCount: Int { self == .high ? 8 : 4 }
+    /// Screen-space march steps per ray for this tier.
+    var stepCount: Int { self == .high ? 16 : 12 }
+}
+
+/// Screen-space diffuse global illumination for the realtime raster viewport.
+///
+/// A half-resolution pass gathers one-bounce diffuse irradiance by marching hemisphere rays through
+/// the opaque depth buffer and sampling the **previous frame's TAA-resolved, scene-referred HDR
+/// scene color** where they hit; the result is temporally accumulated and clamped (its own history,
+/// invalidated with the TAA history), upsampled depth-aware to full resolution, and injected into
+/// the forward shader's indirect-diffuse term — where it has data (ray hits) it *replaces* the
+/// constant ambient / IBL irradiance for the occluded part of the hemisphere; on a miss or offscreen
+/// it falls back to ambient/IBL, so a scene with no nearby geometry is unchanged.
+///
+/// - Important: Requires ``RendererAntiAliasingMode/temporal`` — SSGI reads the TAA history and
+///   velocity target and is a no-op under MSAA. It is a **realtime approximation**: offscreen
+///   occluders and hidden emitters contribute nothing, and the injected bounce lags one frame
+///   (standard for forward SSGI; the temporal accumulation absorbs it). The offscreen still path
+///   (`renderImage`) ignores it. Default **off** — output is byte-identical until enabled.
+public struct RendererScreenSpaceGISettings: Equatable, Sendable {
+    /// Whether screen-space diffuse GI is gathered and injected. Default `false`.
+    public var isEnabled: Bool
+    /// Multiplier on the injected bounce irradiance. Clamped to `0...8`. Default `1` (energy from
+    /// the lit scene color, unscaled).
+    public var intensity: Float
+    /// Gather radius in world metres — how far a bounce ray may travel. Clamped to `0.1...100`.
+    /// Default `3` (room-scale bounce).
+    public var radius: Float
+    /// Ray/step budget per half-resolution pixel. Default ``RendererScreenSpaceGIQuality/balanced``.
+    public var quality: RendererScreenSpaceGIQuality
+
+    /// Creates sanitized screen-space GI settings.
+    public init(
+        isEnabled: Bool = false,
+        intensity: Float = 1,
+        radius: Float = 3,
+        quality: RendererScreenSpaceGIQuality = .balanced
+    ) {
+        self.isEnabled = isEnabled
+        self.intensity = max(0, min(8, intensity))
+        self.radius = max(0.1, min(100, radius))
+        self.quality = quality
+    }
+
+    /// Returns a sanitized copy of these settings.
+    public func sanitized() -> RendererScreenSpaceGISettings {
+        RendererScreenSpaceGISettings(isEnabled: isEnabled, intensity: intensity, radius: radius, quality: quality)
+    }
+}
+
+/// Global-illumination techniques for the realtime raster viewport.
+/// Groups the GI approximations that sit on the temporal
+/// foundation (TAA/velocity/HDR ordering); today that is screen-space diffuse GI.
+public struct RendererGlobalIlluminationSettings: Equatable, Sendable {
+    /// Screen-space diffuse GI. Default off.
+    public var screenSpaceGI: RendererScreenSpaceGISettings
+
+    /// Creates sanitized global-illumination settings.
+    public init(screenSpaceGI: RendererScreenSpaceGISettings = RendererScreenSpaceGISettings()) {
+        self.screenSpaceGI = screenSpaceGI.sanitized()
+    }
+
+    /// Returns a sanitized copy of these settings.
+    public func sanitized() -> RendererGlobalIlluminationSettings {
+        RendererGlobalIlluminationSettings(screenSpaceGI: screenSpaceGI)
+    }
+}
+
 /// Specular anti-aliasing for the realtime raster path.
 ///
 /// High-frequency normal maps can make GGX and clearcoat highlights sparkle under minification
 /// because mipmapped normals average direction, not the specular lobe. Raster specular AA estimates
 /// screen-space normal variance in the forward shader and widens the effective roughness for the
 /// base specular and clearcoat lobes. The path tracer is unaffected because it already supersamples.
+/// Independent of ``RendererAntiAliasingSettings`` — it composes with both MSAA and TAA.
 public struct RendererSpecularAntialiasingSettings: Equatable, Sendable {
     /// Whether realtime raster specular lobes are widened from screen-space normal variance.
     public var isEnabled: Bool
@@ -652,6 +844,18 @@ extension RendererAmbientOcclusionSettings {
             mode = 0
         }
         return SIMD4<Float>(mode, 0.1, 0, 0)
+    }
+
+    /// `GPURasterPostUniforms.aoTechniqueParams`: x = technique (0 SSAO / 1 GTAO), y = GTAO slice
+    /// count, z = GTAO steps per horizon side, w = reserved. `.zero` (the appended-slot default)
+    /// selects SSAO, keeping every pre-item-25 caller byte-identical.
+    var gpuTechniqueParams: SIMD4<Float> {
+        SIMD4<Float>(
+            Float(technique.rawValue),
+            Float(quality.sliceCount),
+            Float(quality.stepsPerSide),
+            0
+        )
     }
 }
 
@@ -877,6 +1081,26 @@ public struct RendererPathTracerSettings: Equatable, Sendable {
     /// samples well; a luminance alias table over an HDR environment map is a follow-up once such a map is
     /// bound to the path tracer. Default `true`. Unbiased; deterministic under a fixed seed.
     public var environmentImportanceSampling: Bool
+    /// Display transform applied when resolving the accumulated HDR path-tracer radiance to the display
+    /// target (both `renderImage` stills and the live preview). This is the *path-tracer* display curve;
+    /// it is independent of the renderer-wide ``Renderer/toneMappingMode``, which continues to drive the
+    /// raster path unchanged.
+    ///
+    /// - `nil` (default): the engine picks a sensible filmic default (``RendererToneMappingMode/acesApproximation``)
+    ///   so an untuned host does not get HDR clipped straight to white. The physically-based integrator
+    ///   produces radiance well past `1.0` in normally-lit interiors, and without a curve those highlights
+    ///   clamp to `(255,255,255)` and bright surfaces vanish into a bright background.
+    /// - Non-`nil`: the host has explicitly chosen the path-tracer display transform. Set
+    ///   ``RendererToneMappingMode/none`` to write raw clamped HDR (the pre-0.7 default), or any other
+    ///   operator to override the engine default.
+    ///
+    /// A per-still ``RenderImageOptions/toneMappingMode`` override still takes precedence for that one
+    /// render. Exposure is taken from ``Renderer/exposure`` (default `0` EV) as before.
+    ///
+    /// - Important: This changes the *default* path-tracer look versus pre-0.7 Atomic (which resolved with
+    ///   no tone mapping). Hosts that relied on raw HDR output must set this to
+    ///   ``RendererToneMappingMode/none`` explicitly. The raster path is unaffected.
+    public var pathTracerDisplayTransform: RendererToneMappingMode?
     /// Diagnostic (not public API surface — no init parameter): force uniform emitter selection instead of
     /// the power-weighted alias table. Used only by the convergence probe to A/B the importance-sampling
     /// win against a uniform baseline; leave `false` in production.
@@ -902,7 +1126,8 @@ public struct RendererPathTracerSettings: Equatable, Sendable {
         restirTemporalReuse: Bool = true,
         restirSpatialReuse: Bool = true,
         misMode: RendererMISMode = .balance,
-        environmentImportanceSampling: Bool = true
+        environmentImportanceSampling: Bool = true,
+        pathTracerDisplayTransform: RendererToneMappingMode? = nil
     ) {
         self.maxBounces = min(max(maxBounces, 1), RendererPathTracerSettings.maximumBounces)
         self.denoiseStrength = min(max(denoiseStrength, 0), 1)
@@ -927,6 +1152,18 @@ public struct RendererPathTracerSettings: Equatable, Sendable {
         self.restirSpatialReuse = restirSpatialReuse
         self.misMode = misMode
         self.environmentImportanceSampling = environmentImportanceSampling
+        self.pathTracerDisplayTransform = pathTracerDisplayTransform
+    }
+
+    /// The engine's default path-tracer display transform when the host has not set
+    /// ``pathTracerDisplayTransform``. A filmic curve so untuned hosts get highlight roll-off instead of
+    /// hard clipping to white.
+    public static let defaultDisplayTransform: RendererToneMappingMode = .acesApproximation
+
+    /// The path-tracer display transform to actually apply: the host's explicit
+    /// ``pathTracerDisplayTransform`` when set, otherwise ``defaultDisplayTransform``.
+    public var resolvedDisplayTransform: RendererToneMappingMode {
+        pathTracerDisplayTransform ?? RendererPathTracerSettings.defaultDisplayTransform
     }
 
     /// Returns a sanitized copy of these settings.
@@ -945,7 +1182,8 @@ public struct RendererPathTracerSettings: Equatable, Sendable {
             restirTemporalReuse: restirTemporalReuse,
             restirSpatialReuse: restirSpatialReuse,
             misMode: misMode,
-            environmentImportanceSampling: environmentImportanceSampling
+            environmentImportanceSampling: environmentImportanceSampling,
+            pathTracerDisplayTransform: pathTracerDisplayTransform
         )
         sanitizedCopy.debugUniformEmitterSelection = debugUniformEmitterSelection
         return sanitizedCopy
@@ -1493,6 +1731,9 @@ public struct RenderConfiguration {
     public var colorGrading: RendererColorGradeSettings
     /// Live raster screen-space ambient occlusion. Default disabled.
     public var ambientOcclusion: RendererAmbientOcclusionSettings
+    /// Anti-aliasing technique for the realtime raster viewport. Defaults to `.msaa(rasterSampleCount)`;
+    /// an explicit `.msaa(n)` overrides `rasterSampleCount` (one source of truth).
+    public var antiAliasing: RendererAntiAliasingSettings
     /// Realtime raster specular anti-aliasing. Default enabled.
     public var specularAntialiasing: RendererSpecularAntialiasingSettings
     /// Realtime raster foreground mesh layer. Default enabled with world-depth reset.
@@ -1527,7 +1768,8 @@ public struct RenderConfiguration {
         specularAntialiasing: RendererSpecularAntialiasingSettings = RendererSpecularAntialiasingSettings(),
         foregroundLayer: RendererForegroundLayerSettings = RendererForegroundLayerSettings(),
         atmosphere: RendererAtmosphereSettings = RendererAtmosphereSettings(),
-        lightVisual: RendererLightVisualSettings = RendererLightVisualSettings()
+        lightVisual: RendererLightVisualSettings = RendererLightVisualSettings(),
+        antiAliasing: RendererAntiAliasingSettings? = nil
     ) {
         self.clearColor = clearColorEncoding.decodeToLinear(clearColor)
         self.colorPixelFormat = colorPixelFormat
@@ -1563,6 +1805,18 @@ public struct RenderConfiguration {
         self.foregroundLayer = foregroundLayer
         self.atmosphere = atmosphere.sanitized()
         self.lightVisual = lightVisual.sanitized()
+        // `nil` (default) derives the AA settings from `rasterSampleCount` so the two knobs cannot
+        // conflict at configuration time; an explicit value wins (its `.msaa(n)` count also
+        // overrides `rasterSampleCount`, keeping one source of truth).
+        if let antiAliasing {
+            let sanitizedAA = antiAliasing.sanitized()
+            self.antiAliasing = sanitizedAA
+            if case .msaa(let samples) = sanitizedAA.mode {
+                self.rasterSampleCount = samples
+            }
+        } else {
+            self.antiAliasing = RendererAntiAliasingSettings(mode: .msaa(rasterSampleCount))
+        }
     }
 }
 
@@ -1708,6 +1962,20 @@ public struct RendererStats: Equatable, Sendable {
     /// ran at full resolution, or fell back to the inline estimate (no post pass / no readable depth
     /// / debug view / still). Diagnostics only.
     public var usedReducedResolutionAmbientOcclusion = false
+    /// True when this frame ran the raster TAA resolve (velocity target + temporal accumulation —
+    /// ``RendererAntiAliasingMode/temporal``); false when MSAA/no-AA rendered the frame or TAA was
+    /// bypassed (no scene-color intermediate / debug view / still). Diagnostics only.
+    public var usedTemporalAntiAliasing = false
+    /// True when this frame ran the scene-color pipeline in scene-referred HDR (HDR ordering:
+    /// HDR transient, deferred exposure/tone map in the post composite, OIT composed before the
+    /// TAA resolve). False on the classic display-referred path — including the fallback when the
+    /// format-matched pipeline variants could not be built. Diagnostics only.
+    public var usedHDRSceneColor = false
+    /// True when this frame encoded the screen-space GI chain (gather + temporal + upsample —
+    /// ``RendererGlobalIlluminationSettings/screenSpaceGI``); false when SSGI is disabled, TAA is
+    /// not active (SSGI requires the temporal chain), or the pass could not encode. Diagnostics
+    /// only.
+    public var usedScreenSpaceGI = false
     /// Completed-frame rate reported by the renderer.
     public var framesPerSecond: Double
     /// CPU wall time for the current frame.
@@ -1818,8 +2086,16 @@ public struct RendererStats: Equatable, Sendable {
     public var pathTracerAccelerationInstanceCount: Int
     /// Number of lights submitted to the renderer this frame.
     public var lightCount: Int
-    /// Number of particle/billboard instances drawn this frame.
+    /// Number of particle/billboard instances actually drawn this frame (after any capacity clamp).
     public var particleInstanceCount: Int = 0
+    /// Number of particle/billboard batches (GPU-instanced draws) submitted this frame, after the
+    /// per-frame source-count clamp. One ``ParticleSource`` contributes one batch.
+    public var particleBatchCount: Int = 0
+    /// Number of particle instances dropped this frame because the documented per-frame instance
+    /// budget (8192) was
+    /// exceeded. `0` when the frame stayed within budget. Diagnostics only — a persistently non-zero
+    /// value means an effect is over budget.
+    public var particleDroppedInstanceCount: Int = 0
     /// MSAA sample count the realtime raster path actually used this frame (`Renderer.rasterSampleCount`
     /// after device clamping; `1` when MSAA is disabled or the frame was not a live raster frame).
     /// Diagnostics only.
@@ -2047,6 +2323,71 @@ public struct RenderedImage: Sendable {
     }
 }
 
+/// Persistent GPU target for an interactive secondary camera view.
+///
+/// Unlike ``RenderedImage``, this surface never reads pixels back to the CPU. A renderer writes into
+/// its private color/depth textures and increments ``revision`` after submitting the command buffer;
+/// ``RenderViewSurfaceView`` then presents the latest color texture directly on the GPU.
+///
+/// Surfaces are renderer-owned: create one through ``Renderer/makeRenderViewSurface(size:)`` and only
+/// pass it back to that renderer. Width and height are physical pixels, not SwiftUI points.
+@MainActor
+public final class RenderViewSurface {
+    /// Physical texture width in pixels.
+    public let width: Int
+    /// Physical texture height in pixels.
+    public let height: Int
+    /// Increments after each successfully submitted render.
+    public private(set) var revision: UInt64 = 0
+
+    let device: MTLDevice
+    let commandQueue: MTLCommandQueue
+    let colorTexture: MTLTexture
+    let depthTexture: MTLTexture
+    let presentationPipeline: MTLRenderPipelineState
+    private var submittedCommandBuffer: MTLCommandBuffer?
+
+    /// Whether this surface currently owns the renderer's dedicated interactive offscreen slot.
+    public var isRenderInFlight: Bool {
+        guard let submittedCommandBuffer else { return false }
+        switch submittedCommandBuffer.status {
+        case .completed, .error:
+            return false
+        default:
+            return true
+        }
+    }
+
+    init(
+        width: Int,
+        height: Int,
+        device: MTLDevice,
+        commandQueue: MTLCommandQueue,
+        colorTexture: MTLTexture,
+        depthTexture: MTLTexture,
+        presentationPipeline: MTLRenderPipelineState
+    ) {
+        self.width = width
+        self.height = height
+        self.device = device
+        self.commandQueue = commandQueue
+        self.colorTexture = colorTexture
+        self.depthTexture = depthTexture
+        self.presentationPipeline = presentationPipeline
+    }
+
+    func canSubmitRender() -> Bool {
+        guard !isRenderInFlight else { return false }
+        submittedCommandBuffer = nil
+        return true
+    }
+
+    func markRenderSubmitted(commandBuffer: MTLCommandBuffer) {
+        submittedCommandBuffer = commandBuffer
+        revision &+= 1
+    }
+}
+
 /// Options for renderer-owned offscreen still rendering.
 ///
 /// The legacy `renderImage(..., supersampleFactor:)` API forwards to this contract with
@@ -2150,6 +2491,17 @@ public protocol Renderer: AnyObject {
     /// always single-sample + supersampled. `4` (the default where supported) matches historical output.
     /// A default (fixed `1`, no-op) is provided, so only backends with MSAA need to override.
     var rasterSampleCount: Int { get set }
+    /// Anti-aliasing technique for the realtime raster viewport: `.msaa(n)` (default, the
+    /// historical pipeline) or `.temporal` (TAA — single-sample + projection jitter + history
+    /// resolve; replaces MSAA while on). Setting `.msaa(n)` also routes the sample count through
+    /// ``rasterSampleCount``. The offscreen still path ignores both. A default (fixed `.msaa(1)`,
+    /// no-op) is provided, so only backends with an anti-aliasing path need to override.
+    var antiAliasing: RendererAntiAliasingSettings { get set }
+    /// Raster global-illumination approximations (Raster GI lane): today screen-space diffuse GI
+    /// (``RendererGlobalIlluminationSettings/screenSpaceGI``, default off; requires
+    /// ``RendererAntiAliasingMode/temporal``). The offscreen still path ignores it. A default
+    /// (all-off, no-op) is provided, so only backends with a raster GI path need to override.
+    var globalIllumination: RendererGlobalIlluminationSettings { get set }
     /// Realtime-raster render scale in `0.5...1`. When `< 1` the opaque/forward and raster post passes
     /// render at `scale × native` and upscale to the drawable; editor chrome (grid/gizmo/selection/
     /// overlays/handles) still draws at full drawable resolution on top. `1` (default) is byte-identical
@@ -2252,6 +2604,11 @@ public protocol Renderer: AnyObject {
     func updateDrawableSize(to size: CGSize)
     /// Drops cached GPU resources (mesh buffers, textures); call when switching scenes.
     func clearResourceCache()
+    /// Releases everything the renderer holds for good — GPU resource caches, transient pass state, and
+    /// any bound view — in preparation for the renderer being deallocated (document/window close). After
+    /// this the renderer must not be used again. A default drops the resource caches; view-backed
+    /// renderers override to also detach the view. Idempotent.
+    func teardown()
     /// Sets the HDR environment texture directly, recording its source URL for IBL caching.
     func setEnvironmentTexture(_ texture: MTLTexture?, sourceURL: URL?)
     /// Loads and sets the HDR environment texture from `url`, caching prepared IBL maps under `cacheDirectory`.
@@ -2266,6 +2623,16 @@ public protocol Renderer: AnyObject {
     /// immediately and call `completion` later on the main actor once their worker has submitted the
     /// frame and published `stats`.
     func render(scene: Scene, cameraOverride: Node?, completion: @MainActor @escaping () -> Void)
+
+    /// Allocates a persistent GPU color/depth target for an interactive secondary camera view.
+    /// Returns `nil` when the backend does not support render-to-texture views.
+    func makeRenderViewSurface(size: CGSize) -> RenderViewSurface?
+
+    /// Submits a raster render of `scene` through `camera` into `surface` without CPU readback.
+    /// Returns after command-buffer submission, not GPU completion. The surface and its presenter use
+    /// the renderer's command queue, so a following presentation observes the completed write.
+    @discardableResult
+    func renderView(scene: Scene, camera: Node, to surface: RenderViewSurface) -> Bool
 
     /// Renders `scene` from `camera` to an offscreen RGBA8 image at `size`,
     /// supersampled by `supersampleFactor` and box-downsampled, with no editor
@@ -2383,11 +2750,24 @@ public final class PathTracerStillRender: Sendable {
 }
 
 public extension Renderer {
+    /// Default teardown drops the GPU resource caches. View-backed renderers override to also detach the
+    /// bound view and release transient pass state.
+    func teardown() {
+        clearResourceCache()
+    }
+
     /// Default completion render path for synchronous renderers.
     func render(scene: Scene, cameraOverride: Node?, completion: @MainActor @escaping () -> Void) {
         render(scene: scene, cameraOverride: cameraOverride)
         completion()
     }
+
+    /// Default renderers do not expose interactive render-to-texture views.
+    func makeRenderViewSurface(size: CGSize) -> RenderViewSurface? { nil }
+
+    /// Default renderers do not expose interactive render-to-texture views.
+    @discardableResult
+    func renderView(scene: Scene, camera: Node, to surface: RenderViewSurface) -> Bool { false }
 
     /// Default offscreen image rendering is unsupported.
     func renderImage(scene: Scene, camera: Node, size: CGSize, supersampleFactor: Int) async -> RenderedImage? {
@@ -2494,6 +2874,20 @@ public extension Renderer {
     /// property that clamps to the device-supported set and reconfigures pipelines/targets.
     var rasterSampleCount: Int {
         get { 1 }
+        set {}
+    }
+
+    /// Default: single-sample, no temporal AA. Backends with an anti-aliasing path override this
+    /// with a stored property that reconfigures the live pipeline.
+    var antiAliasing: RendererAntiAliasingSettings {
+        get { RendererAntiAliasingSettings(mode: .msaa(1)) }
+        set {}
+    }
+
+    /// Default: no raster GI approximations. Backends with a raster GI path override this with a
+    /// stored property.
+    var globalIllumination: RendererGlobalIlluminationSettings {
+        get { RendererGlobalIlluminationSettings() }
         set {}
     }
 

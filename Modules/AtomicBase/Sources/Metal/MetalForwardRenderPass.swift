@@ -31,6 +31,11 @@ final class MetalForwardRenderPass: @unchecked Sendable {
         var maxSpecularMip: Float
         /// Atmospheric transmittance LUT for aerial perspective on lit geometry (nil = none).
         var atmosphereTransmittanceLUT: MTLTexture?
+        /// Screen-space GI injection texture: last frame's temporally accumulated,
+        /// full-resolution bounce irradiance + confidence, bound at fragment texture 24. `nil`
+        /// (SSGI off / no history yet) binds a transparent placeholder — with `ssgiOptions.x == 0`
+        /// the shader never samples it.
+        var ssgiTexture: MTLTexture? = nil
     }
 
     struct ShadowBindings {
@@ -139,6 +144,12 @@ final class MetalForwardRenderPass: @unchecked Sendable {
         pipelines.reducedTargetTransparentPipeline(colorFormat: colorFormat)
     }
 
+    /// HDR ordering: the stock opaque forward pipeline matched to `colorFormat`
+    /// (see `MetalForwardPipelineStore.formatMatchedOpaquePipeline(colorFormat:)`).
+    func formatMatchedOpaquePipeline(colorFormat: MTLPixelFormat) -> MTLRenderPipelineState? {
+        pipelines.formatMatchedOpaquePipeline(colorFormat: colorFormat)
+    }
+
     /// Test seam: the registered-material alpha-blend pipeline the reduced pass would bind for
     /// `shaderID` against a target of `colorFormat`. Mirrors the draw encoder's lookup
     /// (`.alphaBlend`, sampleCount 1) so a test can assert the registry builds a variant matching the
@@ -185,6 +196,17 @@ final class MetalForwardRenderPass: @unchecked Sendable {
             return true
         }
         return false
+    }
+
+    /// The opaque world items the raster velocity pass re-draws: the background layer
+    /// plus the non-transparent main-layer items — the same set the forward opaque stage covers.
+    /// Foreground items are post-scene chrome (drawn after the TAA resolve) and transparent
+    /// surfaces have no single-layer motion, so both are excluded.
+    func velocityOpaqueItems(in snapshot: RenderFrameSnapshot) -> [RasterRenderItemSnapshot] {
+        let ranges = drawEncoder.layerRanges(for: snapshot.visibleItems)
+        var items = Array(snapshot.visibleItems[ranges.background])
+        items.append(contentsOf: snapshot.visibleItems[ranges.main].filter { !drawEncoder.isRasterTransparent($0) })
+        return items
     }
 
     func hasRasterShaderAlphaBlendMainItems(in snapshot: RenderFrameSnapshot) -> Bool {
@@ -359,7 +381,8 @@ final class MetalForwardRenderPass: @unchecked Sendable {
         cameraPosition: Vector3,
         atmosphere: RendererAtmosphereSettings,
         atmosphereTransmittanceLUT: MTLTexture?,
-        encoder: MTLRenderCommandEncoder
+        encoder: MTLRenderCommandEncoder,
+        targetColorFormat: MTLPixelFormat? = nil
     ) {
         skyRenderer.drawSkyIfNeeded(
             sceneEnvironment: sceneEnvironment,
@@ -369,7 +392,8 @@ final class MetalForwardRenderPass: @unchecked Sendable {
             cameraPosition: cameraPosition,
             atmosphere: atmosphere,
             atmosphereTransmittanceLUT: atmosphereTransmittanceLUT,
-            encoder: encoder
+            encoder: encoder,
+            targetColorFormat: targetColorFormat
         )
     }
 
@@ -385,10 +409,24 @@ final class MetalForwardRenderPass: @unchecked Sendable {
         lights: [RenderLight],
         viewProjection: Matrix4x4,
         cameraForward: Vector3,
-        encoder: MTLRenderCommandEncoder
+        encoder: MTLRenderCommandEncoder,
+        targetColorFormat: MTLPixelFormat? = nil,
+        sampleCount: Int = 1
     ) {
+        // Pick a pipeline whose sample count matches this encoder. `lightVisualPipeline` carries the
+        // on-screen view's MSAA sample count, so the single-sample offscreen still path must use the
+        // single-sample variant instead — binding an MSAA pipeline into a single-sample encoder asserts.
+        // HDR ordering: `targetColorFormat` binds the format-matched variant for the HDR scene color;
+        // `nil` (every display-referred caller) keeps the configured format.
+        let resolvedPipeline: MTLRenderPipelineState?
+        if sampleCount > 1 {
+            resolvedPipeline = targetColorFormat.map { pipelines.formatMatchedLightVisualPipeline(colorFormat: $0) }
+                ?? pipelines.lightVisualPipeline
+        } else {
+            resolvedPipeline = pipelines.singleSampleLightVisualPipeline(colorFormat: targetColorFormat)
+        }
         guard settings.isEnabled,
-              let lightVisualPipeline = pipelines.lightVisualPipeline,
+              let lightVisualPipeline = resolvedPipeline,
               let depthReadOnlyState,
               let light = lights.first(where: { $0.type == .directional }) else {
             return
@@ -528,9 +566,16 @@ final class MetalForwardRenderPass: @unchecked Sendable {
         encoder.setFragmentTexture(shadows.pointShadowCubeArray ?? pipelines.placeholderPointShadowCubeArray(), index: 11)
         encoder.setFragmentTexture(shadows.spotShadowDepthArray ?? pipelines.placeholderSpotShadowArray(), index: 12)
         encoder.setFragmentTexture(shadows.rtShadowMaskTexture ?? pipelines.placeholderRTShadowMaskArray(), index: 23)
+        encoder.setFragmentTexture(environment.ssgiTexture ?? pipelines.placeholderSSGITexture(), index: 26)
         encoder.setFragmentTexture(pipelines.placeholderEnvironmentTexture(), index: 14)
         encoder.setFragmentTexture(pipelines.placeholderEnvironmentTexture(), index: 15)
         encoder.setFragmentTexture(refractionTexture ?? pipelines.placeholderEnvironmentTexture(), index: 16)
+        // LTC (Linearly Transformed Cosines) fit tables for analytic rect area lights. Bound
+        // every draw; the shader only samples them for `.area` lights, so scenes without any area
+        // light are byte-identical (the placeholder is a harmless 1x1 when the assets are missing).
+        let ltcTables = pipelines.ltcTables()
+        encoder.setFragmentTexture(ltcTables?.matrixTexture ?? pipelines.placeholderEnvironmentTexture(), index: 24)
+        encoder.setFragmentTexture(ltcTables?.magnitudeTexture ?? pipelines.placeholderEnvironmentTexture(), index: 25)
 
         encoder.setViewport(MTLViewport(
             originX: 0,
@@ -618,7 +663,8 @@ final class MetalForwardRenderPass: @unchecked Sendable {
                 encoder: encoder,
                 stats: &stats,
                 basePipeline: pipeline,
-                sampleCount: sampleCount
+                sampleCount: sampleCount,
+                shaderColorFormat: targetColorFormat
             )
             if hasClipPlane {
                 drawEncoder.bindClipPlane(enabled: true, into: &frameUniforms, encoder: encoder)
@@ -626,10 +672,14 @@ final class MetalForwardRenderPass: @unchecked Sendable {
         }
 
         if drawsOpaqueLayers && drawsViewportGrid {
+            // HDR ordering: the grid alpha-blends into the scene color, so it needs the
+            // format-matched variant when the pass targets the HDR transient.
+            let gridPipeline = targetColorFormat.map { pipelines.formatMatchedGridPlanePipeline(colorFormat: $0) }
+                ?? pipelines.viewportGridPlanePipeline
             drawViewportGridIfNeeded(
                 settings: options.viewportGrid,
                 frameUniforms: frameUniforms,
-                pipeline: pipelines.viewportGridPlanePipeline,
+                pipeline: gridPipeline,
                 depthState: depthAlwaysReadOnlyState,
                 encoder: encoder
             )
@@ -652,7 +702,8 @@ final class MetalForwardRenderPass: @unchecked Sendable {
                     encoder: encoder,
                     stats: &stats,
                     sampleCount: sampleCount,
-                    hiZCulledObjectIDs: hiZCulledObjectIDs
+                    hiZCulledObjectIDs: hiZCulledObjectIDs,
+                    shaderColorFormat: targetColorFormat
                 )
             } else if drawsOpaqueLayers {
                 drawEncoder.drawOpaqueMainItemSnapshots(
@@ -661,7 +712,8 @@ final class MetalForwardRenderPass: @unchecked Sendable {
                     encoder: encoder,
                     stats: &stats,
                     basePipeline: pipeline,
-                    sampleCount: sampleCount
+                    sampleCount: sampleCount,
+                    shaderColorFormat: targetColorFormat
                 )
             }
 
@@ -679,7 +731,8 @@ final class MetalForwardRenderPass: @unchecked Sendable {
                     stats: &stats,
                     basePipeline: transparentPipeline,
                     shaderPipelineMode: usesWeightedOIT ? .weightedOIT : .alphaBlend,
-                    sampleCount: usesWeightedOIT ? 1 : sampleCount
+                    sampleCount: usesWeightedOIT ? 1 : sampleCount,
+                    shaderColorFormat: targetColorFormat
                 )
             }
 
@@ -962,6 +1015,8 @@ final class MetalForwardRenderPass: @unchecked Sendable {
             type = 1.0
         case .spot:
             type = 2.0
+        case .area:
+            type = 3.0
         default:
             type = 0.0
         }
@@ -970,13 +1025,38 @@ final class MetalForwardRenderPass: @unchecked Sendable {
         let cosOuter = cos(outer)
         let cosInner = cos(max(min(light.innerConeAngle, outer), 0))
 
+        // Rect area data (type 3 only; zero otherwise so non-area lights stay byte-identical).
+        // If the baked LTC tables failed to load, submit the area light with zero intensity: the
+        // shader's area branch then exits before touching the (placeholder) LUTs, and index
+        // alignment with the per-light shadow-slice arrays is preserved.
+        var areaTangentAndHalfWidth = SIMD4<Float>.zero
+        var areaData = SIMD4<Float>.zero
+        var intensity = light.intensity
+        if light.type == .area {
+            areaTangentAndHalfWidth = SIMD4<Float>(
+                light.areaTangent.x, light.areaTangent.y, light.areaTangent.z,
+                max(light.areaWidth * 0.5, 0.0001)
+            )
+            areaData = SIMD4<Float>(max(light.areaHeight * 0.5, 0.0001), light.isTwoSided ? 1 : 0, 0, 0)
+            if !ltcTablesAvailable {
+                intensity = 0
+            }
+        }
+
         return GPULight(
             positionAndType: SIMD4<Float>(light.position.x, light.position.y, light.position.z, type),
             directionAndRange: SIMD4<Float>(light.direction.x, light.direction.y, light.direction.z, max(light.range, 0.001)),
-            colorAndIntensity: SIMD4<Float>(light.color.x, light.color.y, light.color.z, light.intensity),
+            colorAndIntensity: SIMD4<Float>(light.color.x, light.color.y, light.color.z, intensity),
             shadowData: SIMD4<Float>(Float(pointShadowSlice), Float(spotShadowSlice), cosInner, cosOuter),
             volumetricData: SIMD4<Float>(light.participatesInVolumetrics ? 1 : 0, 0, 0, 0),
-            rtShadowData: SIMD4<Float>(Float(rtShadowLayer), 0, 0, 0)
+            rtShadowData: SIMD4<Float>(Float(rtShadowLayer), 0, 0, 0),
+            areaTangentAndHalfWidth: areaTangentAndHalfWidth,
+            areaData: areaData
         )
     }
+
+    /// Whether the baked LTC area-light fit tables are available on this device (loaded lazily,
+    /// cached by the pipeline store). When `false`, `.area` lights are submitted dark so the
+    /// forward shader never samples the placeholder LUT bindings.
+    private var ltcTablesAvailable: Bool { pipelines.ltcTables() != nil }
 }

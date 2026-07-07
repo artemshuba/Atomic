@@ -86,7 +86,7 @@ public final class RenderLoop {
     public var renderCameraOverride: Node? {
         didSet {
             Self.logger.info(
-                "Render camera override set name='\(self.renderCameraOverride?.name ?? "nil", privacy: .public)' hasCamera=\(self.renderCameraOverride?.getComponent(CameraComponent.self) != nil, privacy: .public)"
+                "Render camera override set name='\(self.renderCameraOverride?.name ?? "nil")' hasCamera=\(self.renderCameraOverride?.getComponent(CameraComponent.self) != nil)"
             )
             applyDrawableSizeToRenderCamera()
             requestRender()
@@ -140,6 +140,19 @@ public final class RenderLoop {
             updateDrawableSize(to: currentDrawableSize)
         }
         requestRender()
+    }
+
+    /// Releases the loop's references on host teardown (document/window close): drops the current scene,
+    /// the render-request handlers (which capture the host view coordinator), the camera override, and
+    /// every frame-rendered observer. Tells the renderer to release its resources too. After this the
+    /// loop is inert and must not be ticked again. Idempotent.
+    public func teardown() {
+        renderRequestHandler = nil
+        continuousRenderingRequestHandler = nil
+        renderCameraOverride = nil
+        scene = nil
+        frameRendered.removeAllObservers()
+        renderer.teardown()
     }
 
     /// Requests one host-view redraw when the attached `SceneView` is in on-demand mode.

@@ -326,7 +326,13 @@ final class MetalForwardLightTiling: @unchecked Sendable {
         let allTiles = (minX: 0, maxX: columns - 1, minY: 0, maxY: rows - 1)
         guard light.type != .directional else { return allTiles }
 
-        let radius = max(light.range, 0.001)
+        // Conservative bounds sphere. An area rect can reach up to `range` from any point of its
+        // surface, so widen the sphere by the rect's half-diagonal (a rect corner is the farthest
+        // emitting point from the center).
+        var radius = max(light.range, 0.001)
+        if light.type == .area {
+            radius += 0.5 * Vector3(light.areaWidth, light.areaHeight, 0).length()
+        }
         guard let pixelBounds = projectedPixelBounds(
             center: light.position,
             radius: radius,

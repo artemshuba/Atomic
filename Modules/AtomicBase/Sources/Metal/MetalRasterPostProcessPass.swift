@@ -15,6 +15,12 @@ final class MetalRasterPostProcessPass: @unchecked Sendable {
     private var bloomPrefilterPipeline: MTLRenderPipelineState?
     private var bloomDownsamplePipeline: MTLRenderPipelineState?
     private var bloomUpsamplePipeline: MTLRenderPipelineState?
+    /// HDR ordering: the weighted-OIT HDR compose pipeline (`f_weighted_oit_compose`), folding
+    /// the transparent layer into the HDR scene color *before* the TAA resolve. Lazily built on the
+    /// first HDR frame, cached per target format; the display-referred path never builds it.
+    private var oitComposePipeline: MTLRenderPipelineState?
+    private var oitComposePipelineColorFormat: MTLPixelFormat = .invalid
+    private var library: MTLLibrary?
     private var sceneColorTexture: MTLTexture?
     private var refractionSourceTexture: MTLTexture?
     private var oitAccumulationTexture: MTLTexture?
@@ -34,6 +40,7 @@ final class MetalRasterPostProcessPass: @unchecked Sendable {
 
     @MainActor
     func configure(library: MTLLibrary, colorPixelFormat: MTLPixelFormat) throws {
+        self.library = library
         bloomCompositePipeline = try MetalPipelineFactory.makeRasterBloomCompositePipelineState(
             device: device,
             library: library,
@@ -309,6 +316,51 @@ final class MetalRasterPostProcessPass: @unchecked Sendable {
     /// drawable.
     /// - Parameter postUniforms: Post controls; ``GPURasterPostUniforms/identity`` leaves the
     ///   composited image unchanged. Passed by value and uploaded with `setFragmentBytes` each frame.
+    /// HDR ordering: composites the weighted-OIT transparent layer into the HDR scene color —
+    /// *before* the TAA resolve, so temporal history covers transparents and the compose happens in
+    /// scene-referred HDR ahead of the deferred tone map. The pipeline blends
+    /// `source * 1 + destination * sourceAlpha` while the fragment outputs premultiplied
+    /// `(transparent * (1 - revealage), revealage)`, which reproduces the classic
+    /// `opaque * revealage + transparent * (1 - revealage)` compose exactly; uncovered pixels output
+    /// `(0, 0, 0, 1)` and leave the scene color untouched. Encoded only on the HDR-ordering path.
+    ///
+    /// - Returns: `false` if the pipeline could not be built or encoding failed (the caller then
+    ///   falls back to composing OIT in the final composite, as the display-referred path does).
+    func encodeWeightedOITCompose(
+        targets: WeightedOITTargets,
+        into sceneColor: MTLTexture,
+        commandBuffer: MTLCommandBuffer
+    ) -> Bool {
+        if oitComposePipeline == nil || oitComposePipelineColorFormat != sceneColor.pixelFormat {
+            guard let library,
+                  let pipeline = try? MetalPipelineFactory.makeWeightedOITComposePipelineState(
+                      device: device,
+                      library: library,
+                      colorPixelFormat: sceneColor.pixelFormat
+                  ) else {
+                return false
+            }
+            oitComposePipeline = pipeline
+            oitComposePipelineColorFormat = sceneColor.pixelFormat
+        }
+        guard let oitComposePipeline else { return false }
+
+        let descriptor = MTLRenderPassDescriptor()
+        descriptor.colorAttachments[0].texture = sceneColor
+        descriptor.colorAttachments[0].loadAction = .load
+        descriptor.colorAttachments[0].storeAction = .store
+        guard let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: descriptor) else {
+            return false
+        }
+        encoder.label = "Weighted OIT HDR Compose"
+        encoder.setRenderPipelineState(oitComposePipeline)
+        encoder.setFragmentTexture(targets.accumulationTexture, index: 0)
+        encoder.setFragmentTexture(targets.revealageTexture, index: 1)
+        encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
+        encoder.endEncoding()
+        return true
+    }
+
     func render(
         sceneColorTexture: MTLTexture,
         drawableTexture: MTLTexture,

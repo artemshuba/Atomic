@@ -131,6 +131,111 @@ final class ParticleRenderTests: XCTestCase {
         XCTAssertLessThan(corner.r, 40, "corner should remain the cleared background")
     }
 
+    /// A deterministic game-style multi-source burst (~2.5k instances across 5 sources — a
+    /// combat worst case) renders in the raster offscreen path with correct depth behavior: the burst
+    /// in front of a wall tints the center green; moved behind the wall it is fully occluded.
+    func testMultiSourceBurstRendersWithDepthOcclusionInRaster() async throws {
+        let renderer = try makeRenderer()
+
+        @MainActor
+        final class FixedBurstSource: Component, ParticleSource {
+            weak var node: Node?
+            let instanceCount: Int
+            init(instanceCount: Int) { self.instanceCount = instanceCount }
+
+            func captureParticleBatch() -> ParticleBatchSnapshot? {
+                guard let origin = node?.worldPosition else { return nil }
+                let side = max(1, Int(Double(instanceCount).squareRoot().rounded(.up)))
+                var instances: [ParticleInstance] = []
+                instances.reserveCapacity(instanceCount)
+                for i in 0..<instanceCount {
+                    let row = Float(i / side) - Float(side) * 0.5
+                    let column = Float(i % side) - Float(side) * 0.5
+                    instances.append(ParticleInstance(
+                        worldPosition: origin + Vector3(column * 0.05, row * 0.05, 0),
+                        size: 0.3,
+                        color: Vector3(0, 4, 0),
+                        alpha: 1
+                    ))
+                }
+                return ParticleBatchSnapshot(instances: instances, blendMode: .alpha, shape: .square)
+            }
+        }
+
+        func render(burstBehindWall: Bool) async throws -> RenderedImage {
+            let scene = Scene(environment: SceneEnvironment(
+                background: .color(Vector3(0, 0, 0), colorEncoding: .linear),
+                ambientLight: .color(Vector3(0.3, 0.3, 0.3))
+            ))
+            let cameraNode = scene.addCamera(position: Vector3(0, 0, 6), lookAt: .zero, fov: 50)
+            scene.addLight(type: .directional, intensity: 2, rotation: Vector3(-0.4, 0.2, 0))
+            scene.addMesh(
+                name: "Wall",
+                mesh: Primitives.cube(size: 1),
+                material: BasicMaterial(color: Vector3(0.5, 0.5, 0.5)),
+                position: .zero,
+                scale: Vector3(4, 4, 0.2)
+            )
+            // 5 concurrent sources, 2560 instances total (combat worst case ~2-4k).
+            for index in 0..<5 {
+                let node = scene.addNode(
+                    name: "Burst\(index)",
+                    position: Vector3(Float(index - 2) * 0.2, 0, burstBehindWall ? -2 : 2)
+                )
+                node.addComponent(FixedBurstSource(instanceCount: 512))
+            }
+            let rendered = await renderer.renderImage(
+                scene: scene, camera: cameraNode,
+                size: CGSize(width: 128, height: 128), supersampleFactor: 1)
+            return try XCTUnwrap(rendered)
+        }
+
+        // Burst in front of the wall: the (green) particles dominate the center.
+        let front = try await render(burstBehindWall: false)
+        let frontCenter = pixel(in: front, x: 64, y: 64)
+        XCTAssertGreaterThan(frontCenter.g, 120, "burst in front should tint the center green")
+        let frontDominance = frontCenter.g - max(frontCenter.r, frontCenter.b)
+        XCTAssertGreaterThan(frontDominance, 40, "front center should be green-dominant")
+
+        // Burst behind the wall: fully occluded, the center stays neutral wall grey.
+        let behind = try await render(burstBehindWall: true)
+        let behindCenter = pixel(in: behind, x: 64, y: 64)
+        let behindDominance = behindCenter.g - max(behindCenter.r, behindCenter.b)
+        XCTAssertLessThan(behindDominance, 20, "burst behind the wall must be occluded")
+        XCTAssertLessThan(behindDominance, frontDominance - 30)
+    }
+
+    /// The `.square` fast-path shape renders a solid tinted quad without a texture bind: it fills the
+    /// center and leaves corners at the background, matching the untextured `texturedQuad` look.
+    func testSquareShapeRendersFlatColoredQuad() async throws {
+        let renderer = try makeRenderer()
+        let scene = Scene(environment: SceneEnvironment(
+            background: .color(Vector3(0, 0, 0), colorEncoding: .linear)
+        ))
+        let cameraNode = scene.addCamera(position: Vector3(0, 0, 4), lookAt: .zero, fov: 60)
+        let node = scene.addNode(name: "Square", position: .zero)
+        node.addComponent(BillboardComponent(
+            size: 3,
+            color: Vector3(0, 0, 1),
+            alpha: 1,
+            blendMode: .alpha,
+            shape: .square
+        ))
+
+        let rendered = await renderer.renderImage(
+            scene: scene, camera: cameraNode,
+            size: CGSize(width: 64, height: 64), supersampleFactor: 1)
+        let image = try XCTUnwrap(rendered)
+
+        let center = pixel(in: image, x: 32, y: 32)
+        XCTAssertGreaterThan(center.b, 120, "square center should be lit blue")
+        XCTAssertGreaterThan(center.b, center.r + 40)
+        XCTAssertGreaterThan(center.b, center.g + 40)
+
+        let corner = pixel(in: image, x: 2, y: 2)
+        XCTAssertLessThan(corner.b, 40, "corner should remain the cleared background")
+    }
+
     /// A transparent billboard does not change the rendered image.
     func testTransparentBillboardLeavesBackgroundUnchanged() async throws {
         let renderer = try makeRenderer()

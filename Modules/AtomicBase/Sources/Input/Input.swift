@@ -132,6 +132,7 @@ public final class Input {
     private var keysPressed: Set<UInt16> = []
     private var mouseDelta: Vector2 = .zero
     private var scrollDelta: Float = 0
+    private var shiftScrollPan: Vector2 = .zero
     private var primaryClick: PointerClick?
     /// Last known pointer position in viewport points.
     public private(set) var mousePosition: Vector2 = .zero
@@ -192,6 +193,12 @@ public final class Input {
         scrollDelta += delta
     }
 
+    /// Accumulates a Shift + two-finger scroll amount (x = horizontal, y = vertical) consumed by the camera
+    /// controller as a screen-plane pan (strafe + height), kept separate from ``scrollDelta`` (zoom/dolly).
+    func addShiftScrollPan(_ delta: Vector2) {
+        shiftScrollPan = shiftScrollPan + delta
+    }
+
     func addPrimaryClick(position: Vector2, viewportSize: Vector2) {
         primaryClick = PointerClick(position: position, viewportSize: viewportSize)
     }
@@ -210,6 +217,13 @@ public final class Input {
         return delta
     }
 
+    /// Returns the accumulated Shift+scroll pan (x = horizontal, y = vertical) since the last call, cleared.
+    public func getShiftScrollPan() -> Vector2 {
+        let delta = shiftScrollPan
+        shiftScrollPan = .zero
+        return delta
+    }
+
     /// Returns the pending primary click, if any, and clears it.
     public func getPrimaryClick() -> PointerClick? {
         let click = primaryClick
@@ -221,6 +235,7 @@ public final class Input {
     public func resetTransientState() {
         mouseDelta = .zero
         scrollDelta = 0
+        shiftScrollPan = .zero
         primaryClick = nil
     }
 }
@@ -251,6 +266,8 @@ public enum KeyCode {
     public static let s: UInt16 = 1
     /// D key.
     public static let d: UInt16 = 2
+    /// F key.
+    public static let f: UInt16 = 3
     /// Space key.
     public static let space: UInt16 = 49
     /// Left Shift key.
