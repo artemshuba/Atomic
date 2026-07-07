@@ -14,6 +14,29 @@ public struct FractureChunk {
     public let volume: Float
 }
 
+/// A breakable link between two baked chunks: they share a fracture face of `area`.
+///
+/// Emitted once per adjacent pair (`chunkA < chunkB`); Phase B3 turns each bond into a breakable
+/// weld with strength proportional to `area`.
+public struct FractureBond: Sendable, Equatable {
+    /// Index into the bake's `chunks` array.
+    public let chunkA: Int
+    /// Index into the bake's `chunks` array; always `> chunkA`.
+    public let chunkB: Int
+    /// Shared-face area, in the source object's local-space units².
+    public let area: Float
+    /// Shared-face centroid, in the source object's local space (same space as `FractureChunk.localCenter`).
+    public let centroid: Vector3
+}
+
+/// The result of a Voronoi fracture bake: the chunks plus the adjacency (bond) graph between them.
+public struct FractureBake {
+    /// The baked chunks, in the order chunk indices referenced by `bonds` mean.
+    public let chunks: [FractureChunk]
+    /// One entry per pair of chunks that share a fracture face, sorted by `(chunkA, chunkB)`.
+    public let bonds: [FractureBond]
+}
+
 /// Procedural convex fracture by clipping a box against per-seed Voronoi bisector planes.
 ///
 /// Each cell is the box clipped by the perpendicular bisector to every other seed, which is always a
@@ -25,6 +48,10 @@ public enum VoronoiFracture {
     /// `anisotropy` > 1 stretches space along a random axis before the Voronoi diagram is computed, so
     /// the cells come out thin along that axis once mapped back — sharp glassy slivers instead of
     /// equiaxed (ceramic-looking) chunks. `anisotropy == 1` gives chunky isotropic pieces.
+    ///
+    /// This is a thin wrapper over ``bakeCube(size:chunkCount:color:seed:anisotropy:)`` that drops the
+    /// bond graph, kept so existing callers (``DestructionSystem``, editor demos, older tests) compile
+    /// unchanged.
     public static func fractureCube(
         size: Float,
         chunkCount: Int,
@@ -32,6 +59,29 @@ public enum VoronoiFracture {
         seed: UInt64 = 0x9E3779B9,
         anisotropy: Float = 1
     ) -> [FractureChunk] {
+        bakeCube(size: size, chunkCount: chunkCount, color: color, seed: seed, anisotropy: anisotropy).chunks
+    }
+
+    /// Fractures an axis-aligned cube of edge `size`, centered at the origin, into convex chunks and
+    /// persists the cell adjacency (bond) graph between them.
+    ///
+    /// Adjacency falls out of the clip exactly: every face of a Voronoi cell is either inherited from
+    /// the source box (no neighbor) or is the cap created by clipping against another seed's bisector
+    /// plane (a neighbor across that face) — see `clip(_:planePoint:planeNormal:source:)`. Persisting
+    /// that tag as each cell is built is exact and free; matching faces by plane equations after the
+    /// fact would be the fragile alternative.
+    ///
+    /// - Parameters mirror ``fractureCube(size:chunkCount:color:seed:anisotropy:)``.
+    /// - Returns: the baked chunks plus one ``FractureBond`` per pair of chunks that share a fracture
+    ///   face, both computed in the *unwarped* (final, source-local) space so bond areas reflect the
+    ///   actual cross-section regardless of `anisotropy`.
+    public static func bakeCube(
+        size: Float,
+        chunkCount: Int,
+        color: Vector3,
+        seed: UInt64 = 0x9E3779B9,
+        anisotropy: Float = 1
+    ) -> FractureBake {
         var rng = SplitMix64(seed: seed)
         let seeds = (0..<max(1, chunkCount)).map { _ in
             Vector3(
@@ -40,22 +90,67 @@ public enum VoronoiFracture {
                 (rng.nextUnit() - 0.5) * size
             )
         }
+        let axis = randomUnitVector(&rng)
+        return bake(size: size, seeds: seeds, color: color, axis: axis, anisotropy: anisotropy)
+    }
 
+    /// Test seam: bakes from explicit seed positions and a fixed warp axis, bypassing the RNG so
+    /// tests can construct exact geometry (e.g. two seeds symmetric about the cube center) instead of
+    /// searching for a lucky `seed`. Not part of the public API — internal, `@testable`-only.
+    static func bake(size: Float, seeds: [Vector3], color: Vector3, axis: Vector3, anisotropy: Float = 1) -> FractureBake {
         // Warp space along a random axis (stretch by `factor`); the inverse maps cells back into the
         // original cube, now sliced thin along that axis.
         let factor = max(1, anisotropy)
-        let axis = randomUnitVector(&rng)
         func warp(_ point: Vector3, by scale: Float) -> Vector3 {
             point + axis * (Vector3.dot(point, axis) * (scale - 1))
         }
 
-        let box = boxPolyhedron(size: Vector3(size, size, size)).map { face in face.map { warp($0, by: factor) } }
+        let box = boxPolyhedron(size: Vector3(size, size, size)).map { face in
+            TaggedFace(vertices: face.map { warp($0, by: factor) }, source: nil)
+        }
         let warpedSeeds = seeds.map { warp($0, by: factor) }
         let inverse = 1 / factor
 
-        return voronoiCells(box: box, seeds: warpedSeeds).compactMap { cell in
-            makeChunk(faces: cell.map { face in face.map { warp($0, by: inverse) } }, color: color)
+        // Indexed by seed index (not compacted): `nil` where a seed's cell degenerated away.
+        let cells = voronoiCells(box: box, seeds: warpedSeeds)
+
+        // Unwarp every cell's faces back into source-local space up front, so both chunk-building and
+        // bond-area/centroid computation work in the same (final) space the spec requires. Tags are
+        // unaffected by the warp (it only moves vertex positions).
+        let unwarpedCells: [[TaggedFace]?] = cells.map { cell in
+            cell.map { face in
+                face.map { f in TaggedFace(vertices: f.vertices.map { warp($0, by: inverse) }, source: f.source) }
+            }
         }
+
+        // Build chunks and bonds from the *same* surviving-cell index mapping: `makeChunk` can return
+        // nil for a degenerate cell, so a plain `compactMap` would silently desync any index computed
+        // from the pre-compaction cell array. Track (seedIndex -> survivingChunkIndex) explicitly and
+        // reuse it for both chunks and bonds so they can never disagree about what index means what.
+        var chunks: [FractureChunk] = []
+        var survivingIndex: [Int: Int] = [:]
+        for (seedIndex, cell) in unwarpedCells.enumerated() {
+            guard let cell, let chunk = makeChunk(faces: cell.map(\.vertices), color: color) else { continue }
+            survivingIndex[seedIndex] = chunks.count
+            chunks.append(chunk)
+        }
+
+        var bonds: [FractureBond] = []
+        for (seedIndex, cell) in unwarpedCells.enumerated() {
+            guard let cell, let chunkA = survivingIndex[seedIndex] else { continue }
+            for face in cell {
+                // Emit each adjacent pair once: only from the lower seed index's cell, and only if the
+                // neighbor's cell also survived compaction.
+                guard let neighborSeed = face.source, neighborSeed > seedIndex else { continue }
+                guard let chunkB = survivingIndex[neighborSeed] else { continue }
+                let (area, centroid) = polygonAreaAndCentroid(face.vertices)
+                guard area > 1e-6 else { continue }
+                bonds.append(FractureBond(chunkA: chunkA, chunkB: chunkB, area: area, centroid: centroid))
+            }
+        }
+        bonds.sort { ($0.chunkA, $0.chunkB) < ($1.chunkA, $1.chunkB) }
+
+        return FractureBake(chunks: chunks, bonds: bonds)
     }
 
     private static func randomUnitVector(_ rng: inout SplitMix64) -> Vector3 {
@@ -67,16 +162,30 @@ public enum VoronoiFracture {
 
     // MARK: - Voronoi cells
 
-    private static func voronoiCells(box: [[Vector3]], seeds: [Vector3]) -> [[[Vector3]]] {
-        var cells: [[[Vector3]]] = []
+    /// A polyhedron face tagged with the seed index that created it, if any: `nil` for faces
+    /// inherited from the source box, or the other seed's index for a bisector clip cap. Clipping an
+    /// existing face only trims its vertex loop — the tag survives unchanged; if a clip fully removes
+    /// a tagged face, that adjacency simply disappears from the result (no cleanup needed).
+    private struct TaggedFace {
+        var vertices: [Vector3]
+        var source: Int?
+    }
+
+    /// Builds one cell per seed by clipping the box against every other seed's bisector plane, tagging
+    /// each bisector's cap face with that seed's index. The result is indexed by seed index (not
+    /// compacted) — index `i` may be `nil` for a seed whose cell degenerated below 4 faces — so a
+    /// tagged `source` always maps directly back into this array; `bakeCube` builds its own
+    /// surviving-chunk remap on top of this instead of assuming the array is already dense.
+    private static func voronoiCells(box: [TaggedFace], seeds: [Vector3]) -> [[TaggedFace]?] {
+        var cells: [[TaggedFace]?] = []
         for (index, seed) in seeds.enumerated() {
-            var cell: [[Vector3]]? = box
+            var cell: [TaggedFace]? = box
             for (other, otherSeed) in seeds.enumerated() where other != index {
                 guard let current = cell else { break }
                 // Keep the half-space closer to `seed`: dot(x - midpoint, otherSeed - seed) <= 0.
-                cell = clip(current, planePoint: (seed + otherSeed) * 0.5, planeNormal: otherSeed - seed)
+                cell = clip(current, planePoint: (seed + otherSeed) * 0.5, planeNormal: otherSeed - seed, source: other)
             }
-            if let cell, cell.count >= 4 { cells.append(cell) }
+            cells.append((cell?.count ?? 0) >= 4 ? cell : nil)
         }
         return cells
     }
@@ -99,21 +208,25 @@ public enum VoronoiFracture {
 
     // MARK: - Convex clipping
 
-    /// Clips a convex polyhedron (faces as ordered loops) by a plane, keeping the side where
-    /// `dot(x - planePoint, planeNormal) <= 0`. Returns `nil` if everything is clipped away.
-    private static func clip(_ faces: [[Vector3]], planePoint: Vector3, planeNormal rawNormal: Vector3) -> [[Vector3]]? {
+    /// Clips a convex polyhedron (tagged faces as ordered loops) by a plane, keeping the side where
+    /// `dot(x - planePoint, planeNormal) <= 0`. Returns `nil` if everything is clipped away. The new
+    /// cap face created by this clip (if any) is tagged with `source`; every trimmed face keeps its
+    /// existing tag.
+    private static func clip(
+        _ faces: [TaggedFace], planePoint: Vector3, planeNormal rawNormal: Vector3, source: Int
+    ) -> [TaggedFace]? {
         let eps: Float = 1e-5
         guard rawNormal.length() > 0 else { return faces }
         let normal = rawNormal.normalized()
-        var result: [[Vector3]] = []
+        var result: [TaggedFace] = []
         var capPoints: [Vector3] = []
 
         for face in faces {
             var clipped: [Vector3] = []
-            let count = face.count
+            let count = face.vertices.count
             for i in 0..<count {
-                let a = face[i]
-                let b = face[(i + 1) % count]
+                let a = face.vertices[i]
+                let b = face.vertices[(i + 1) % count]
                 let da = Vector3.dot(a - planePoint, normal)
                 let db = Vector3.dot(b - planePoint, normal)
                 if da <= eps { clipped.append(a) }
@@ -125,12 +238,12 @@ public enum VoronoiFracture {
                 }
             }
             let cleaned = dedupLoop(clipped)
-            if cleaned.count >= 3 { result.append(cleaned) }
+            if cleaned.count >= 3 { result.append(TaggedFace(vertices: cleaned, source: face.source)) }
         }
 
         if result.isEmpty { return nil }
         let cap = dedupPoints(capPoints)
-        if cap.count >= 3 { result.append(orderConvexPolygon(cap, normal: normal)) }
+        if cap.count >= 3 { result.append(TaggedFace(vertices: orderConvexPolygon(cap, normal: normal), source: source)) }
         return result
     }
 
@@ -253,6 +366,29 @@ public enum VoronoiFracture {
         var sum = Vector3.zero
         for point in points { sum = sum + point }
         return sum / Float(points.count)
+    }
+
+    /// Area and area-weighted centroid of a planar convex polygon loop, via fan triangulation from
+    /// `loop[0]` (the loop is already a deduplicated, angularly-ordered convex cap — see
+    /// `orderConvexPolygon` — so a fan is always valid, same approach `makeChunk` uses for volume).
+    private static func polygonAreaAndCentroid(_ loop: [Vector3]) -> (area: Float, centroid: Vector3) {
+        let cleaned = dedupLoop(loop)
+        guard cleaned.count >= 3 else { return (0, average(cleaned)) }
+        let origin = cleaned[0]
+        var area: Float = 0
+        var weightedCentroid = Vector3.zero
+        for k in 1..<(cleaned.count - 1) {
+            let a = origin
+            let b = cleaned[k]
+            let c = cleaned[k + 1]
+            let triArea = Vector3.cross(b - a, c - a).length() * 0.5
+            guard triArea > 0 else { continue }
+            let triCentroid = (a + b + c) / 3
+            area += triArea
+            weightedCentroid = weightedCentroid + triCentroid * triArea
+        }
+        guard area > 0 else { return (0, average(cleaned)) }
+        return (area, weightedCentroid / area)
     }
 }
 
