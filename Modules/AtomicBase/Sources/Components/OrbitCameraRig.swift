@@ -126,12 +126,6 @@ public struct OrbitCameraRig: Sendable {
         }
     }
 
-    /// Raises or lowers the whole rig by moving ``target`` vertically — both the pivot and the derived
-    /// camera position shift by `amount`, so the view slides straight up/down in world space.
-    public mutating func elevate(by amount: Float) {
-        target.y += amount
-    }
-
     /// Zooms by a scroll delta, scaling ``distance`` by ``zoomSensitivity`` (clamped).
     public mutating func zoom(scrollDelta: Float) {
         guard scrollDelta != 0 else { return }
@@ -316,12 +310,12 @@ public final class OrbitCameraControllerComponent: Component {
             applyZoomAnimation(deltaTime: simulationDeltaTime)
         }
 
-        // Shift + scroll elevation: raise/lower the whole rig. Scaled by distance × pan sensitivity so it
-        // feels like the vertical component of a screen-plane pan (consistent screen-space speed).
-        let elevationDelta = input.getElevationDelta()
-        if elevationDelta != 0 {
+        // Shift + scroll: screen-plane pan (x = strafe along camera-right, y = height along world-up), the
+        // same math as a right-drag pan, so it reads as sliding the view sideways and up/down.
+        let shiftScrollPan = input.getShiftScrollPan()
+        if shiftScrollPan != .zero {
             focusAnimation = nil
-            rig.elevate(by: elevationDelta * rig.distance * rig.panSensitivity)
+            rig.pan(mouseDelta: shiftScrollPan, mode: .screenPlane)
         }
 
         applyRigToNode()
@@ -490,13 +484,9 @@ public final class OrbitCameraControllerComponent: Component {
     }
 
     private func applyScroll(_ scrollDelta: Float, deltaTime: Float) {
-        // Zoom-to-cursor + dolly-through: slide the pivot toward the world point under the cursor by the
-        // same fraction the distance shrinks (`1 - factor`, computed from the unclamped ratio). Because
-        // the slide is independent of the distance clamp, the pivot keeps advancing toward the cursor even
-        // at the minimum distance (fly-through). Centered cursor → focus == pivot → plain dolly.
-        if zoomToCursor, let focus = cursorFocusPoint() {
-            let factor = max(0.1, 1 - scrollDelta * rig.zoomSensitivity)
-            rig.target = rig.target + (focus - rig.target) * (1 - factor)
+        if zoomToCursor {
+            applyCursorZoom(scrollDelta)
+            return
         }
 
         guard motionSettings.isEnabled else {
@@ -508,6 +498,22 @@ public final class OrbitCameraControllerComponent: Component {
         let currentTarget = zoomTargetDistance ?? rig.distance
         zoomTargetDistance = zoomedDistance(from: currentTarget, scrollDelta: scrollDelta)
         applyZoomAnimation(deltaTime: deltaTime)
+    }
+
+    /// Immediate, coherent zoom toward the cursor. Distance and pivot move together in a single step (no
+    /// easing), so the two never fight — that fight was the "wave" where the eased distance chased the
+    /// pivot after it had already slid sideways. Only zoom-IN slides the pivot toward the cursor (and keeps
+    /// advancing past the near limit — fly-through); zoom-OUT is a plain dolly straight back from the
+    /// current pivot (no cursor slide), which reads as pulling away from what you're looking at.
+    private func applyCursorZoom(_ scrollDelta: Float) {
+        zoomTargetDistance = nil
+        let factor = max(0.1, 1 - scrollDelta * rig.zoomSensitivity)
+        let zoomingIn = factor < 1
+        if zoomingIn, let focus = cursorFocusPoint() {
+            rig.target = rig.target + (focus - rig.target) * (1 - factor)
+        }
+        rig.distance = clamped(rig.distance * factor, rig.minDistance, rig.maxDistance)
+        rig.sanitize()
     }
 
     /// The world point under the cursor at pivot depth: the origin of the cursor ray plus its direction

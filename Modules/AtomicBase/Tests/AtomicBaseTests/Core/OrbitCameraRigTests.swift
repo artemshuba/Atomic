@@ -254,7 +254,7 @@ final class OrbitCameraRigTests: XCTestCase {
     }
 
     @MainActor
-    func testElevationScrollRaisesRigWithoutZoomingOrStrafing() {
+    func testShiftScrollPansScreenPlaneHeightAndStrafeWithoutZooming() {
         resetInput()
         let controller = OrbitCameraControllerComponent(
             rig: OrbitCameraRig(target: .zero, distance: 5, panSensitivity: 0.02),
@@ -264,15 +264,20 @@ final class OrbitCameraRigTests: XCTestCase {
         node.addComponent(controller)
         let startDistance = controller.rig.distance
 
-        // Shift + scroll feeds the dedicated elevation channel: the whole rig rises (target Y up), while
-        // distance (zoom) and the horizontal target are untouched.
-        Input.shared.addElevationDelta(6)
+        // Vertical shift-scroll raises the rig (screen-plane up), no strafe, no zoom.
+        Input.shared.addShiftScrollPan(Vector2(0, 6))
         controller.update(deltaTime: 1.0 / 60.0)
+        XCTAssertGreaterThan(controller.rig.target.y, 0, "vertical shift-scroll must raise the rig")
+        XCTAssertEqual(controller.rig.target.x, 0, accuracy: 1e-5, "vertical shift-scroll must not strafe")
+        XCTAssertEqual(controller.rig.distance, startDistance, accuracy: 1e-5, "shift-scroll must not zoom")
 
-        XCTAssertGreaterThan(controller.rig.target.y, 0, "elevation scroll must raise the rig")
-        XCTAssertEqual(controller.rig.target.x, 0, accuracy: 1e-5, "elevation must not strafe")
-        XCTAssertEqual(controller.rig.target.z, 0, accuracy: 1e-5, "elevation must not move forward/back")
-        XCTAssertEqual(controller.rig.distance, startDistance, accuracy: 1e-5, "elevation must not zoom")
+        // Horizontal shift-scroll strafes along camera-right (world X at yaw 0), no height change.
+        controller.rig.target = .zero
+        Input.shared.resetTransientState()
+        Input.shared.addShiftScrollPan(Vector2(6, 0))
+        controller.update(deltaTime: 1.0 / 60.0)
+        XCTAssertNotEqual(controller.rig.target.x, 0, "horizontal shift-scroll must strafe left/right")
+        XCTAssertEqual(controller.rig.target.y, 0, accuracy: 1e-5, "horizontal shift-scroll must not change height")
         resetInput()
     }
 
@@ -328,6 +333,31 @@ final class OrbitCameraRigTests: XCTestCase {
         }
         XCTAssertEqual(controller.rig.distance, 2, accuracy: 1e-3, "distance clamps at the near limit")
         XCTAssertGreaterThan((controller.rig.target - targetBefore).length(), 0.01, "pivot keeps advancing past the near limit")
+        resetInput()
+    }
+
+    @MainActor
+    func testZoomOutDolliesFromPivotNotCursor() {
+        resetInput()
+        let scene = Scene()
+        let cameraNode = scene.addCamera(position: Vector3(0, 0, 5), lookAt: .zero)
+        let controller = OrbitCameraControllerComponent(
+            rig: OrbitCameraRig(target: .zero, distance: 5, minDistance: 2, maxDistance: 50),
+            motionSettings: .reduced,
+            zoomToCursor: true
+        )
+        cameraNode.addComponent(controller)
+        controller.update(deltaTime: 1.0 / 60.0)
+
+        // Cursor off-center, but zooming OUT (negative scroll): the pivot must not slide toward the cursor —
+        // zoom-out is a plain dolly straight back, so only distance grows and the pivot stays put.
+        let targetBefore = controller.rig.target
+        Input.shared.setMousePosition(Vector2(90, 50), viewportSize: Vector2(100, 100))
+        Input.shared.addScrollDelta(-4)
+        controller.update(deltaTime: 1.0 / 60.0)
+
+        XCTAssertGreaterThan(controller.rig.distance, 5, "zoom-out must increase distance")
+        XCTAssertEqual((controller.rig.target - targetBefore).length(), 0, accuracy: 1e-5, "zoom-out must not slide the pivot toward the cursor")
         resetInput()
     }
 
