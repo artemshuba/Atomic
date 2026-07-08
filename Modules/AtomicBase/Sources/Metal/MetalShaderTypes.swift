@@ -128,6 +128,14 @@ struct GPURasterPostUniforms {
     /// exposure → tone map after AO/bloom compose and before grading. `.zero` default keeps the
     /// display-referred path byte-identical. Appended slot — never reorder (shared GPU-layout rule).
     var viewTransformParams: SIMD4<Float> = .zero
+    /// Vignette (shared raster + PT still): x = intensity (0 = off — the appended-slot
+    /// default, so every pre-item-27 caller is byte-identical), y = radius (corner-normalized distance
+    /// where the darkening completes; ~1 reaches the corners), z = softness (smoothstep width inward
+    /// from the radius), w = reserved. Applied at the very end of `f_raster_bloom_composite`, after
+    /// color grade, so it darkens the final image edges independently of whether grading is enabled.
+    /// Packed by ``RendererColorGradeSettings/gpuVignette``. Appended slot — never reorder (shared
+    /// GPU-layout rule).
+    var vignette: SIMD4<Float> = .zero
 
     static let identity = GPURasterPostUniforms(
         tintAndSaturation: SIMD4<Float>(1, 1, 1, 1),

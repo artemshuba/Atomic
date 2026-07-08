@@ -630,8 +630,10 @@ final class ShaderAlignmentTests: XCTestCase {
         // technique selector; `.zero` default keeps pre-item-25 callers byte-identical.
         // 144 → 160: `viewTransformParams` appended for the deferred view transform
         // (HDR ordering); `.zero` default keeps the display-referred composite byte-identical.
-        XCTAssertEqual(MemoryLayout<GPURasterPostUniforms>.size, 160)
-        XCTAssertEqual(MemoryLayout<GPURasterPostUniforms>.stride, 160)
+        // 160 → 176: `vignette` appended (shared raster + PT still); `.zero` (intensity 0)
+        // default is a shader no-op, so the raster path is byte-identical.
+        XCTAssertEqual(MemoryLayout<GPURasterPostUniforms>.size, 176)
+        XCTAssertEqual(MemoryLayout<GPURasterPostUniforms>.stride, 176)
         XCTAssertEqual(MemoryLayout<GPURasterPostUniforms>.alignment, 16)
         XCTAssertEqual(MemoryLayout<GPURasterPostUniforms>.offset(of: \.tintAndSaturation), 0)
         XCTAssertEqual(MemoryLayout<GPURasterPostUniforms>.offset(of: \.gradeParams), 16)
@@ -643,6 +645,7 @@ final class ShaderAlignmentTests: XCTestCase {
         XCTAssertEqual(MemoryLayout<GPURasterPostUniforms>.offset(of: \.aoUpsampleParams), 112)
         XCTAssertEqual(MemoryLayout<GPURasterPostUniforms>.offset(of: \.aoTechniqueParams), 128)
         XCTAssertEqual(MemoryLayout<GPURasterPostUniforms>.offset(of: \.viewTransformParams), 144)
+        XCTAssertEqual(MemoryLayout<GPURasterPostUniforms>.offset(of: \.vignette), 160)
     }
 
     func testSSGIUniformsAlignmentAndShaderMirror() throws {

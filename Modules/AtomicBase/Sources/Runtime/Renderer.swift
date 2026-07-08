@@ -349,6 +349,18 @@ public struct RendererColorGradeSettings: Equatable, Sendable {
     public var contrast: Float
     /// Lift added to all channels after grading, raising the black floor. Clamped to `-1...1`.
     public var lift: Float
+    /// Vignette strength. `0` (the default) is off — the final composite is
+    /// byte-identical to a build without vignette, so the raster path is unchanged. `1` fully darkens
+    /// the corners to black. Clamped to `0...1`. Applied last in the shared post composite (after the
+    /// bloom composite, tone mapping, and grading), so it works on both the raster and path-tracer
+    /// still paths regardless of whether ``isEnabled`` grading is on.
+    public var vignetteIntensity: Float
+    /// Corner-normalized radius where the vignette darkening completes: `1` reaches the image corners,
+    /// smaller values pull the darkening toward the center. Clamped to `0.1...1.5`.
+    public var vignetteRadius: Float
+    /// Smoothstep falloff width inward from ``vignetteRadius`` (larger = softer, wider gradient).
+    /// Clamped to `0.01...1.5`.
+    public var vignetteSoftness: Float
 
     /// Creates sanitized colour-grading settings.
     public init(
@@ -356,13 +368,19 @@ public struct RendererColorGradeSettings: Equatable, Sendable {
         tint: Vector3 = Vector3(1, 1, 1),
         saturation: Float = 1,
         contrast: Float = 1,
-        lift: Float = 0
+        lift: Float = 0,
+        vignetteIntensity: Float = 0,
+        vignetteRadius: Float = 1,
+        vignetteSoftness: Float = 0.6
     ) {
         self.isEnabled = isEnabled
         self.tint = tint
         self.saturation = max(0, min(4, saturation))
         self.contrast = max(0, min(4, contrast))
         self.lift = max(-1, min(1, lift))
+        self.vignetteIntensity = max(0, min(1, vignetteIntensity))
+        self.vignetteRadius = max(0.1, min(1.5, vignetteRadius))
+        self.vignetteSoftness = max(0.01, min(1.5, vignetteSoftness))
     }
 
     /// Returns a sanitized copy of these settings.
@@ -372,7 +390,10 @@ public struct RendererColorGradeSettings: Equatable, Sendable {
             tint: tint,
             saturation: saturation,
             contrast: contrast,
-            lift: lift
+            lift: lift,
+            vignetteIntensity: vignetteIntensity,
+            vignetteRadius: vignetteRadius,
+            vignetteSoftness: vignetteSoftness
         )
     }
 }
@@ -794,6 +815,19 @@ extension RendererColorGradeSettings {
     /// `GPURasterPostUniforms.gradeParams`: x = enabled flag, y = contrast, z = lift, w = reserved.
     var gpuParams: SIMD4<Float> {
         SIMD4<Float>(isEnabled ? 1 : 0, max(0, min(4, contrast)), max(-1, min(1, lift)), 0)
+    }
+
+    /// `GPURasterPostUniforms.vignette`: x = intensity, y = radius, z = softness, w = reserved.
+    /// A `0` intensity is the neutral default — the post shader treats it as a hard
+    /// no-op, so the raster path is byte-identical when vignette is unused. Independent of ``isEnabled``
+    /// (grading): the vignette applies whenever its intensity is positive.
+    var gpuVignette: SIMD4<Float> {
+        SIMD4<Float>(
+            max(0, min(1, vignetteIntensity)),
+            max(0.1, min(1.5, vignetteRadius)),
+            max(0.01, min(1.5, vignetteSoftness)),
+            0
+        )
     }
 }
 
@@ -2397,7 +2431,11 @@ public final class RenderViewSurface {
 public struct RenderImageOptions: Sendable, Equatable {
     /// Supersampling factor for raster stills. Values are clamped by renderers, currently to `1...4`.
     public var supersampleFactor: Int
-    /// Whether the raster still path runs the live raster post stack before readback.
+    /// Whether the still runs the shared beauty post stack before readback. On the raster path this is
+    /// the live raster post pass; on the path-tracer path it is the **same** bloom +
+    /// color-grade + vignette composite over the accumulated HDR frame (driven by the renderer's
+    /// live `bloom`/`colorGrading`). Off by default — the default still is tone-map-only and
+    /// byte-identical.
     public var includesPostProcessing: Bool
     /// Explicit future hook for renderer overlays. The current Metal raster still path does not draw
     /// viewport overlays because depth-tested overlay parity needs a downsampled-depth contract.
@@ -2646,8 +2684,11 @@ public protocol Renderer: AnyObject {
     func renderImage(scene: Scene, camera: Node, size: CGSize, supersampleFactor: Int) async -> RenderedImage?
     /// Renders `scene` from `camera` to an offscreen RGBA8 image with explicit still-render options.
     ///
-    /// `RenderImageOptions.includesPostProcessing` opts into the live raster post stack for visual
-    /// QA parity. The legacy `supersampleFactor` overload keeps the historical no-post output by default.
+    /// `RenderImageOptions.includesPostProcessing` opts into the shared post stack for visual QA/beauty
+    /// parity: the raster path runs the live raster post pass, and the path-tracer still
+    /// runs the **same** bloom + color-grade + vignette composite over its accumulated HDR frame instead
+    /// of tone-mapping raw. The legacy `supersampleFactor` overload keeps the historical no-post output
+    /// by default, so existing callers and goldens are byte-identical.
     ///
     /// - Note: `async` since the render-actor migration; migration: add `await` at the call site.
     func renderImage(scene: Scene, camera: Node, size: CGSize, options: RenderImageOptions) async -> RenderedImage?
@@ -2662,9 +2703,11 @@ public protocol Renderer: AnyObject {
     /// hardware→compute fallback) — the only addition is the per-sample seam.
     ///
     /// - Parameters:
-    ///   - options: still-render options. Only ``RenderImageOptions/supersampleFactor`` and
-    ///     ``RenderImageOptions/toneMappingMode`` apply to the path-tracer path (post-processing and
-    ///     overlays are raster-only); the sample budget/bounces come from the renderer's
+    ///   - options: still-render options. ``RenderImageOptions/supersampleFactor``,
+    ///     ``RenderImageOptions/toneMappingMode``, and ``RenderImageOptions/includesPostProcessing``
+    ///     (the shared bloom + color-grade + vignette beauty stack over the accumulated
+    ///     HDR frame; off by default, so the still is byte-identical) apply to the path-tracer path;
+    ///     overlays are raster-only. The sample budget/bounces come from the renderer's
     ///     ``Renderer/pathTracerSettings``.
     ///   - onSampleProgress: invoked on the calling (main) actor **after each sample lands**, with the
     ///     accumulated ``PathTracerStillProgress``. Return `true` to keep accumulating, or `false` to

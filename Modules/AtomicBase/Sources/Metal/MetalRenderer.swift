@@ -2913,7 +2913,9 @@ public final class MetalRenderer: @MainActor Renderer {
                                        rasterFrameSnapshot.settings.exposure,
                                        Float(rasterFrameSnapshot.settings.toneMappingMode.rawValue),
                                        0)
-                        : .zero
+                        : .zero,
+                    // Vignette: neutral (intensity 0) by default → byte-identical.
+                    vignette: rasterFrameSnapshot.settings.colorGrading.gpuVignette
                 )
                 // With HDR ordering, OIT was already composed into the scene color before the TAA
                 // resolve — hand the composite no OIT targets (it then samples inert placeholders)
@@ -3996,7 +3998,9 @@ public final class MetalRenderer: @MainActor Renderer {
                     projectionMatrix: postProjectionMatrix),
                 aoDepthParams: postSettings.ambientOcclusion.gpuDepthParams(
                     projectionMatrix: postProjectionMatrix),
-                aoTechniqueParams: postSettings.ambientOcclusion.gpuTechniqueParams
+                aoTechniqueParams: postSettings.ambientOcclusion.gpuTechniqueParams,
+                // Vignette: neutral (intensity 0) by default → byte-identical.
+                vignette: postSettings.colorGrading.gpuVignette
             )
             let bloomTexture = postSettings.bloom.usesMipChain
                 ? rasterPostProcessPass.encodeBloomMipChain(
@@ -4093,6 +4097,11 @@ public final class MetalRenderer: @MainActor Renderer {
         let cache = resourceCache
         let device = self.device
         let queue = self.queue
+        // Beauty post-process: built on the main actor from the renderer's live
+        // bloom/color-grade settings, then handed to the render-actor session. `nil` (post off, the
+        // default) keeps the still tone-map-only and byte-identical.
+        let postProcess = makePathTracerStillPostProcess(
+            includesPostProcessing: options.includesPostProcessing, library: library)
 
         let session = await RenderActor.shared.run {
             PathTracerStillSession(
@@ -4107,7 +4116,8 @@ public final class MetalRenderer: @MainActor Renderer {
                 toneMappingMode: stillToneMappingMode,
                 qualitySettings: quality,
                 library: library,
-                resourceCache: cache
+                resourceCache: cache,
+                postProcess: postProcess
             )
         }
         guard let session else {
@@ -4119,6 +4129,37 @@ public final class MetalRenderer: @MainActor Renderer {
             accumulateSample: { await session.accumulateSample() == .accumulated },
             makeImage: { await session.makeImage() }
         )
+    }
+
+    /// Builds the beauty post-process for a path-traced still, or `nil` when
+    /// the still did not opt in (`includesPostProcessing == false`, the default — the still then stays
+    /// tone-map-only and byte-identical to one without post processing). The post pass is a dedicated
+    /// ``MetalRasterPostProcessPass`` instance configured for the `rgba16Float` accumulation format, so
+    /// it reuses the raster post implementation without touching or racing the renderer's live/raster
+    /// post pass. The uniforms come from the renderer's live ``bloom`` / ``colorGrading`` (including the
+    /// shared vignette). AO is left disabled and the deferred view transform off: a still has no raster
+    /// depth to sample, and the accumulation is already tone-mapped (display-referred), so only bloom,
+    /// color grade, and vignette apply — the same beauty a raster still gets.
+    private func makePathTracerStillPostProcess(
+        includesPostProcessing: Bool,
+        library: MTLLibrary
+    ) -> PathTracerStillPostProcess? {
+        guard includesPostProcessing else { return nil }
+        let pass = MetalRasterPostProcessPass(device: device)
+        guard (try? pass.configure(library: library, colorPixelFormat: .rgba16Float)) != nil else {
+            return nil
+        }
+        let uniforms = GPURasterPostUniforms(
+            tintAndSaturation: colorGrading.gpuTintAndSaturation,
+            gradeParams: colorGrading.gpuParams,
+            // AO disabled: a path-traced still has no raster depth buffer for the SSAO estimator.
+            aoParams: SIMD4<Float>(0, 0.35, 4, 0.002),
+            bloomParams: bloom.gpuParams,
+            bloomOptions: bloom.gpuOptions,
+            vignette: colorGrading.gpuVignette
+        )
+        return PathTracerStillPostProcess(
+            pass: pass, uniforms: uniforms, usesMipChain: bloom.usesMipChain)
     }
 
     /// Test seam: runs the live path-tracer preview's image-production stage — the
