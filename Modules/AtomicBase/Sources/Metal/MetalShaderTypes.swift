@@ -477,6 +477,10 @@ struct GPUPathTracerUniforms {
     /// merges neighbouring pixels' previous-frame reservoirs when this and the temporal reservoir state are
     /// both active. y = spatial tap count, z = spatial radius in pixels, w = reserved.
     var restirReuse: SIMD4<Float>
+    /// Thin-lens depth-of-field knobs (appended — GPU-struct append-only). x = lens aperture radius in
+    /// world units (`0` = pinhole, byte-identical to the classic primary ray). y = focus-plane distance in
+    /// world units along the forward axis. zw = reserved. Only the PT primary-ray generator reads these.
+    var cameraLens: SIMD4<Float>
 }
 
 struct GPUSelectionWireVertex {

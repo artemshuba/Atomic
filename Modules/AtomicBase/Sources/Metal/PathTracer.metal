@@ -134,7 +134,22 @@ struct PathTracerUniforms {
     // ReSTIR reuse knobs (appended, GPU-struct append-only). x: spatial reuse enabled (0/1). y: spatial tap
     // count. z: spatial radius (pixels). w: reserved.
     float4 restirReuse;
+    // Thin-lens depth-of-field knobs (appended, GPU-struct append-only). x: lens aperture radius (world
+    // units; 0 = pinhole, byte-identical to the classic primary ray). y: focus-plane distance (world units,
+    // along the forward axis). zw: reserved. Consumed only by the primary-ray generator.
+    float4 cameraLens;
 };
+
+// Normalized pinhole view-ray direction for a pixel's view-plane coordinates (`viewX`/`viewY` already
+// carry the principal-point offset and aspect scale). Shared by the depth reconstruction and the
+// primary-ray generator so both stay in lockstep; the thin-lens path builds on this exact base ray.
+static float3 pt_pinhole_ray_direction(constant PathTracerUniforms& uniforms, float viewX, float viewY) {
+    return normalize(
+        uniforms.cameraForward.xyz +
+        uniforms.cameraRight.xyz * viewX +
+        uniforms.cameraUp.xyz * viewY
+    );
+}
 
 struct PathTracerDepthIn {
     float4 position [[position]];
@@ -175,11 +190,11 @@ fragment PathTracerDepthOut f_path_tracer_depth(
     ndc.y = -ndc.y;
     float viewX = (ndc.x + uniforms.principalPointAndCounts.x) * uniforms.viewport.z * uniforms.viewport.w;
     float viewY = (ndc.y + uniforms.principalPointAndCounts.y) * uniforms.viewport.z;
-    float3 direction = normalize(
-        uniforms.cameraForward.xyz +
-        uniforms.cameraRight.xyz * viewX +
-        uniforms.cameraUp.xyz * viewY
-    );
+    // Reconstructs the hit position along the PINHOLE ray. With depth of field the stored distance is along
+    // a lens-jittered ray, so this is a sub-`aperture`-radius approximation for the depth AOV — the lens
+    // sample for this pixel/frame is not persisted and cannot be recovered here. Identical to the pinhole
+    // reconstruction when `cameraLens.x == 0`.
+    float3 direction = pt_pinhole_ray_direction(uniforms, viewX, viewY);
     float3 worldPosition = uniforms.cameraPosition.xyz + direction * hitDistance;
     float4 clip = uniforms.viewProjection * float4(worldPosition, 1.0);
     if (fabs(clip.w) < 1e-6) {
@@ -2350,6 +2365,62 @@ static float3 pt_trace_path(float3 origin,
     return radiance;
 }
 
+// Maps a unit-square sample to a point on the unit disk via Shirley's concentric mapping. Lower area
+// distortion than the naive `(sqrt(u), 2*pi*v)` polar map, so lens bokeh stays even across the disk.
+static float2 pt_concentric_sample_disk(float2 u) {
+    float2 offset = 2.0 * u - 1.0;
+    if (offset.x == 0.0 && offset.y == 0.0) {
+        return float2(0.0);
+    }
+    float theta;
+    float radius;
+    if (fabs(offset.x) > fabs(offset.y)) {
+        radius = offset.x;
+        theta = (pi / 4.0) * (offset.y / offset.x);
+    } else {
+        radius = offset.y;
+        theta = (pi / 2.0) - (pi / 4.0) * (offset.x / offset.y);
+    }
+    return radius * float2(cos(theta), sin(theta));
+}
+
+// Primary camera ray with optional thin-lens depth of field. `viewX`/`viewY` are the pixel's view-plane
+// coordinates (already principal-point/aspect corrected); `sampleSeed` advances the lens sample across
+// progressive samples (reusing the jitter seed so bokeh converges and stays deterministic under a fixed
+// seed) and `pixelSeed` decorrelates the lens sample per pixel (Cranley-Patterson rotation).
+//
+// When `uniforms.cameraLens.x` (lens radius, world units) is 0 the result is EXACTLY the pinhole ray —
+// origin = camera position, direction = the normalized view direction — with no depth-of-field arithmetic
+// executed, so the default path is byte-identical. When it is > 0 the origin is jittered over the lens
+// disk in the camera right/up basis and re-aimed through the point where the pinhole ray crosses the
+// focus plane at `cameraLens.y` (focus distance) along the forward axis. Standard thin-lens: geometry on
+// the focus plane stays sharp; nearer/farther geometry blurs, converging with samples.
+static void pt_generate_primary_ray(constant PathTracerUniforms& uniforms,
+                                    float viewX, float viewY,
+                                    uint sampleSeed, uint pixelSeed,
+                                    thread float3& outOrigin, thread float3& outDirection) {
+    outOrigin = uniforms.cameraPosition.xyz;
+    outDirection = pt_pinhole_ray_direction(uniforms, viewX, viewY);
+
+    float lensRadius = uniforms.cameraLens.x;
+    if (lensRadius > 0.0) {
+        float focusDistance = uniforms.cameraLens.y;
+        float2 rotation = preview_hash2(pixelSeed * 9781u + 6151u);
+        float2 lensSample = float2(
+            preview_fract(preview_halton(sampleSeed, 11u) + rotation.x),
+            preview_fract(preview_halton(sampleSeed, 13u) + rotation.y)
+        );
+        float2 lensDisk = pt_concentric_sample_disk(lensSample) * lensRadius;
+        float3 lensOffset = uniforms.cameraRight.xyz * lensDisk.x + uniforms.cameraUp.xyz * lensDisk.y;
+        // Divide by the forward-axis cosine so a flat focal PLANE (not a focal sphere) stays sharp.
+        float forwardCosine = dot(outDirection, uniforms.cameraForward.xyz);
+        float focusT = focusDistance / max(forwardCosine, 1e-4);
+        float3 focusPoint = outOrigin + outDirection * focusT;
+        outOrigin += lensOffset;
+        outDirection = normalize(focusPoint - outOrigin);
+    }
+}
+
 // One progressive sample pass, shared by both backends: trace one path per pixel sample via
 // `pt_trace_path` and blend it into the running accumulation. The only per-backend difference is the
 // `Scene` query the kernel hands in.
@@ -2381,8 +2452,12 @@ static void preview_accumulate_pixel(thread const Scene& scene,
     ndc.y = -ndc.y;
     float viewX = (ndc.x + uniforms.principalPointAndCounts.x) * uniforms.viewport.z * uniforms.viewport.w;
     float viewY = (ndc.y + uniforms.principalPointAndCounts.y) * uniforms.viewport.z;
-    float3 origin = uniforms.cameraPosition.xyz;
-    float3 direction = normalize(uniforms.cameraForward.xyz + uniforms.cameraRight.xyz * viewX + uniforms.cameraUp.xyz * viewY);
+    // Pinhole ray when `cameraLens.x == 0` (byte-identical to the classic primary ray); thin-lens depth of
+    // field otherwise. The lens sample reuses the jitter seed (`frameIndex`) so it converges deterministically
+    // and is decorrelated per pixel by `pixelSeed`.
+    float3 origin;
+    float3 direction;
+    pt_generate_primary_ray(uniforms, viewX, viewY, frameIndex, tid.x + tid.y * width, origin, direction);
     uint triangleCount = (uint)round(uniforms.principalPointAndCounts.z);
     uint materialTextureRegionCount = uniforms.accumulation.y;
 

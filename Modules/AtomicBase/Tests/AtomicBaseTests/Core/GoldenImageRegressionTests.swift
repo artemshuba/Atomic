@@ -97,6 +97,84 @@ final class GoldenImageRegressionTests: XCTestCase {
         try assertMatchesGolden(image, named: "pt_transparency_emission_compute")
     }
 
+    // MARK: - Thin-lens depth of field
+
+    /// Three spheres at increasing depth — a foreground sphere (screen-left), a focus-plane sphere
+    /// (centred, at ``CameraComponent/focusDistance``), and a background sphere (screen-right) — rendered
+    /// with a non-zero ``CameraComponent/aperture``. The centre sphere stays sharp while the fore/background
+    /// spheres soften into bokeh. Deterministic (procedural, fixed sample budget, `.compute` backend).
+    func testGoldenPathTracerDepthOfField() async throws {
+        let renderer = try makePathTracerRenderer()
+        let (scene, camera) = makeDepthOfFieldScene(aperture: 0.25)
+        let __ptDof = await renderer.renderImage(
+            scene: scene, camera: camera, size: CGSize(width: 192, height: 144), supersampleFactor: 1)
+        let image = try XCTUnwrap(__ptDof)
+        try assertMatchesGolden(image, named: "dof_bokeh")
+    }
+
+    /// Behavioural proof of the thin-lens model, independent of the golden: rendering the same scene with a
+    /// pinhole (`aperture == 0`) and with a wide aperture must leave the on-focus centre sphere essentially
+    /// unchanged while the off-focus fore/background spheres blur. So the pinhole-vs-DoF difference in the
+    /// left/right screen bands (off focus) must exceed the difference in the centre band (on focus).
+    func testPathTracerDepthOfFieldBlursOffFocusGeometry() async throws {
+        let size = CGSize(width: 192, height: 144)
+
+        let pinholeRenderer = try makePathTracerRenderer()
+        let (pinholeScene, pinholeCamera) = makeDepthOfFieldScene(aperture: 0)
+        let pinholeRendered = await pinholeRenderer.renderImage(
+            scene: pinholeScene, camera: pinholeCamera, size: size, supersampleFactor: 1)
+        let pinhole = try XCTUnwrap(pinholeRendered)
+
+        let dofRenderer = try makePathTracerRenderer()
+        let (dofScene, dofCamera) = makeDepthOfFieldScene(aperture: 0.25)
+        let dofRendered = await dofRenderer.renderImage(
+            scene: dofScene, camera: dofCamera, size: size, supersampleFactor: 1)
+        let dof = try XCTUnwrap(dofRendered)
+
+        // Rows are constrained to the sphere band; the fore/background spheres sit left/right of centre by
+        // construction (world x sign maps to screen side), the focus sphere is on the optical axis (centre).
+        let rows = 0.25...0.75
+        let centreDiff = meanChannelDifference(pinhole, dof, xRange: 0.42...0.58, yRange: rows)
+        let leftDiff = meanChannelDifference(pinhole, dof, xRange: 0.0...0.35, yRange: rows)
+        let rightDiff = meanChannelDifference(pinhole, dof, xRange: 0.65...1.0, yRange: rows)
+
+        // The on-focus centre sphere is essentially unchanged; the off-focus fore/background spheres blur.
+        XCTAssertLessThan(centreDiff, 0.6,
+            "The on-focus centre sphere must stay sharp (near-identical to pinhole); got \(centreDiff)")
+        XCTAssertGreaterThan(leftDiff, 2.0,
+            "The near foreground must blur strongly under aperture; got \(leftDiff)")
+        XCTAssertGreaterThan(rightDiff, 0.35,
+            "The far background must blur under aperture; got \(rightDiff)")
+        // Off-focus geometry must change materially more than the on-focus plane (bokeh vs sharp focus).
+        XCTAssertGreaterThan(leftDiff, centreDiff * 2.0,
+            "Foreground blur (\(leftDiff)) must dominate the on-focus centre change (\(centreDiff))")
+        XCTAssertGreaterThan(rightDiff, centreDiff * 1.5,
+            "Background blur (\(rightDiff)) must exceed the on-focus centre change (\(centreDiff))")
+    }
+
+    /// Depth of field must stay deterministic: the same seed + sample budget yields bit-identical pixels
+    /// across two independent renders (bokeh converges reproducibly, no per-run RNG drift).
+    func testPathTracerDepthOfFieldIsDeterministic() async throws {
+        let size = CGSize(width: 160, height: 120)
+
+        let rendererA = try makePathTracerRenderer()
+        let (sceneA, cameraA) = makeDepthOfFieldScene(aperture: 0.25)
+        let renderedA = await rendererA.renderImage(
+            scene: sceneA, camera: cameraA, size: size, supersampleFactor: 1)
+        let imageA = try XCTUnwrap(renderedA)
+
+        let rendererB = try makePathTracerRenderer()
+        let (sceneB, cameraB) = makeDepthOfFieldScene(aperture: 0.25)
+        let renderedB = await rendererB.renderImage(
+            scene: sceneB, camera: cameraB, size: size, supersampleFactor: 1)
+        let imageB = try XCTUnwrap(renderedB)
+
+        XCTAssertEqual(imageA.width, imageB.width)
+        XCTAssertEqual(imageA.height, imageB.height)
+        XCTAssertEqual(imageA.rgba8Pixels, imageB.rgba8Pixels,
+            "Depth-of-field renders must be bit-identical under a fixed seed and sample budget")
+    }
+
     /// The engine's default PT display transform (filmic) applied to a brightly-lit enclosed interior with
     /// **no** host-side tone-mapping/exposure override. Highlights must roll off into range
     /// rather than clamping to white, so the walls retain shading instead of vanishing into the bright
@@ -657,6 +735,75 @@ final class GoldenImageRegressionTests: XCTestCase {
             castsShadows: false
         )
         return (scene, camera)
+    }
+
+    /// A depth-of-field fixture: three matte spheres at increasing distance against a dark background — a
+    /// foreground sphere to the camera's left, a focus-plane sphere on the optical axis, and a background
+    /// sphere to the right. `aperture` (world-unit lens radius; `0` = pinhole) and the focus distance are set
+    /// on the camera so the centre sphere is sharp and the others blur. No floor, so each sphere's silhouette
+    /// sits cleanly against the background for the blur measurement. Procedural + `time = 0` → deterministic.
+    private func makeDepthOfFieldScene(aperture: Float) -> (Scene, Node) {
+        let focusDistance: Float = 8
+        let scene = Scene(environment: SceneEnvironment(
+            background: .color(Vector3(0.02, 0.02, 0.03), colorEncoding: .linear),
+            ambientLight: .color(Vector3(0.03, 0.03, 0.04))
+        ))
+        let cameraNode = scene.addCamera(position: Vector3(0, 0, focusDistance), lookAt: .zero, fov: 40)
+        if let camera = cameraNode.getComponent(CameraComponent.self) {
+            camera.aperture = aperture
+            camera.focusDistance = focusDistance
+        }
+        scene.addLight(type: .directional, intensity: 2.2, rotation: Vector3(-0.6, 0.5, 0))
+
+        // Foreground (screen-left, well in front of the focus plane).
+        scene.addMesh(
+            name: "Foreground",
+            mesh: Primitives.sphere(radius: 0.55),
+            material: BasicMaterial(color: Vector3(0.95, 0.5, 0.3)),
+            position: Vector3(-1.3, 0, 3.8)
+        )
+        // Focus plane (optical axis, exactly at the focus distance).
+        scene.addMesh(
+            name: "Focus",
+            mesh: Primitives.sphere(radius: 0.7),
+            material: BasicMaterial(color: Vector3(0.4, 0.85, 0.5)),
+            position: Vector3(0, 0, 0)
+        )
+        // Background (screen-right, well behind the focus plane).
+        scene.addMesh(
+            name: "Background",
+            mesh: Primitives.sphere(radius: 1.0),
+            material: BasicMaterial(color: Vector3(0.4, 0.5, 1.0)),
+            position: Vector3(1.5, 0, -4)
+        )
+        return (scene, cameraNode)
+    }
+
+    /// Mean per-channel (RGB) absolute difference (0-255 scale) between two equally-sized images over a
+    /// normalized screen rectangle. Used to compare on-focus vs off-focus screen bands.
+    private func meanChannelDifference(
+        _ a: RenderedImage,
+        _ b: RenderedImage,
+        xRange: ClosedRange<Double>,
+        yRange: ClosedRange<Double>
+    ) -> Double {
+        precondition(a.width == b.width && a.height == b.height, "images must match in size")
+        let x0 = max(0, Int(xRange.lowerBound * Double(a.width)))
+        let x1 = min(a.width, Int(xRange.upperBound * Double(a.width)))
+        let y0 = max(0, Int(yRange.lowerBound * Double(a.height)))
+        let y1 = min(a.height, Int(yRange.upperBound * Double(a.height)))
+        var total = 0.0
+        var samples = 0
+        for y in y0..<y1 {
+            for x in x0..<x1 {
+                let base = (y * a.width + x) * 4
+                for channel in 0..<3 {
+                    total += Double(abs(Int(a.rgba8Pixels[base + channel]) - Int(b.rgba8Pixels[base + channel])))
+                }
+                samples += 3
+            }
+        }
+        return samples == 0 ? 0 : total / Double(samples)
     }
 
     /// An enclosed, brightly-lit interior: near-white diffuse walls/floor/ceiling forming a box open on

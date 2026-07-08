@@ -1220,7 +1220,10 @@ final class MetalPathTracerPass {
                 Float(Self.restirSpatialTapCount),
                 Float(Self.restirSpatialRadius),
                 0
-            )
+            ),
+            // Thin-lens depth of field. `aperture == 0` (default) leaves the primary-ray generator on its
+            // pinhole path (byte-identical). The snapshot camera already sanitizes both values.
+            cameraLens: SIMD4<Float>(camera.aperture, camera.focusDistance, 0, 0)
         )
     }
 
