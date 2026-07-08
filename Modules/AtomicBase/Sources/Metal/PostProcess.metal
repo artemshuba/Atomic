@@ -18,6 +18,7 @@ struct RasterPostUniforms {
     float4 aoUpsampleParams;  // x = AO source mode (0 inline / 1 reduced bilinear / 2 reduced depth-aware), y = depth sigma (m), zw = reserved
     float4 aoTechniqueParams; // x = technique (0 SSAO / 1 GTAO), y = GTAO slices, z = GTAO steps/side, w = reserved
     float4 viewTransformParams; // x = view transform deferred here (0/1), y = exposure stops, z = tone-map mode (1 Reinhard / 2 ACES), w = reserved (HDR ordering)
+    float4 vignette;          // x = intensity (0 = off), y = radius (corner-normalized), z = softness, w = reserved
 };
 
 // Deferred view transform (HDR ordering): exposure + tone mapping applied at the END of the post
@@ -465,6 +466,28 @@ static float3 apply_color_grade(float3 color, constant RasterPostUniforms& post)
     return saturate(graded);
 }
 
+// Post-composite vignette (shared raster + PT still). Darkens the frame toward the
+// corners with a smooth radial falloff. `vignette.x` = intensity in [0,1] (0 = off, a hard no-op so
+// the appended-slot default stays byte-identical), `vignette.y` = radius (corner-normalized distance
+// where the darkening completes; ~1 reaches the corners), `vignette.z` = softness (smoothstep width
+// inward from the radius). The distance is normalized so every corner reads ~1 regardless of aspect,
+// keeping the falloff symmetric on non-square outputs. Applied after color grade so it darkens the
+// final image edges whether or not grading is enabled.
+static float3 raster_apply_vignette(float3 color, float2 uv, constant RasterPostUniforms& post) {
+    float intensity = post.vignette.x;
+    if (intensity <= 0.0) {
+        return color;
+    }
+    float radius = max(post.vignette.y, 1e-3);
+    float softness = max(post.vignette.z, 1e-3);
+    // Corner-normalized radial distance: 0 at the center, ~1 at each corner (0.5*sqrt(2) reciprocal).
+    float dist = length(uv - float2(0.5)) * 1.4142135;
+    // 1 in the center, ramping to 0 past the radius (edge0 > edge1 flips the smoothstep direction).
+    float falloff = smoothstep(radius, radius - softness, dist);
+    float factor = mix(1.0, falloff, clamp(intensity, 0.0, 1.0));
+    return color * factor;
+}
+
 fragment float4 f_raster_bloom_composite(RasterPostOut in [[stage_in]],
                                          texture2d<float> sceneColor [[texture(0)]],
                                          texture2d<float> oitAccumulation [[texture(1)]],
@@ -533,6 +556,9 @@ fragment float4 f_raster_bloom_composite(RasterPostOut in [[stage_in]],
     if (post.gradeParams.x > 0.5) {
         composited = apply_color_grade(composited, post);
     }
+    // Vignette runs last, after grade, so it darkens the final edges independently of
+    // whether grading is enabled. Neutral (intensity 0) is a hard no-op — byte-identical to today.
+    composited = raster_apply_vignette(composited, in.uv, post);
     return float4(composited, 1.0);
 }
 

@@ -146,6 +146,86 @@ final class GoldenImageRegressionTests: XCTestCase {
             "Default transform must reduce clipping vs `.none`")
     }
 
+    // MARK: - Post-process beauty stack on the PT still
+
+    /// The path-traced still runs the shared beauty post stack (bloom on emissives + color grade +
+    /// vignette) when `includesPostProcessing` is set, and is tone-map-only otherwise. The emission
+    /// fixture drives a clear difference between the two, proving the opt-in wiring end-to-end; the two
+    /// post-on renders being byte-identical proves it is deterministic under the fixed seed. Post-off is
+    /// the same code path the pinned PT goldens exercise, so their unchanged pass is the byte-identical
+    /// proof for the default.
+    func testPathTracerStillPostProcessingIsOptInAndDeterministic() async throws {
+        let renderer = try makePathTracerRenderer()
+        renderer.bloom = RendererBloomSettings(isEnabled: true, threshold: 0.6, intensity: 2.5)
+        renderer.colorGrading = RendererColorGradeSettings(
+            isEnabled: true,
+            tint: Vector3(1.06, 1.0, 0.9),
+            saturation: 1.25,
+            contrast: 1.12,
+            vignetteIntensity: 0.6,
+            vignetteRadius: 0.9,
+            vignetteSoftness: 0.7)
+        let (scene, camera) = makeTransparencyEmissionScene()
+        let size = CGSize(width: 192, height: 144)
+
+        let offRendered = await renderer.renderImage(
+            scene: scene, camera: camera, size: size,
+            options: RenderImageOptions(supersampleFactor: 1, includesPostProcessing: false))
+        let on1Rendered = await renderer.renderImage(
+            scene: scene, camera: camera, size: size,
+            options: RenderImageOptions(supersampleFactor: 1, includesPostProcessing: true))
+        let on2Rendered = await renderer.renderImage(
+            scene: scene, camera: camera, size: size,
+            options: RenderImageOptions(supersampleFactor: 1, includesPostProcessing: true))
+        let off = try XCTUnwrap(offRendered)
+        let on1 = try XCTUnwrap(on1Rendered)
+        let on2 = try XCTUnwrap(on2Rendered)
+
+        // Post visibly changes the still (bloom/grade/vignette actually applied), not a rounding wobble.
+        let meanDiff = meanChannelDifference(on1, off)
+        XCTAssertGreaterThan(
+            meanDiff, 3.0,
+            "PT still post stack must visibly change output vs tone-map-only (mean channel diff \(meanDiff))")
+        // Deterministic under the fixed seed: two post-on renders are byte-identical.
+        XCTAssertEqual(on1.rgba8Pixels, on2.rgba8Pixels, "PT still post must be deterministic")
+    }
+
+    /// Vignette: with only the vignette enabled (bloom + grading off), the post-on still is
+    /// darker toward the corners than the tone-map-only still while the center is essentially unchanged —
+    /// a directional check that the shared vignette darkens the edges, and only the edges. Uses the
+    /// bright-interior fixture so every pixel (including the corners) has real brightness for the
+    /// vignette to act on.
+    func testPathTracerStillVignetteDarkensEdgesNotCenter() async throws {
+        let renderer = try makeBrightInteriorRenderer()
+        renderer.bloom = RendererBloomSettings(isEnabled: false)
+        renderer.colorGrading = RendererColorGradeSettings(
+            vignetteIntensity: 0.85, vignetteRadius: 0.85, vignetteSoftness: 0.7)
+        let (scene, camera) = makeBrightInteriorScene()
+        let size = CGSize(width: 192, height: 144)
+
+        let offRendered = await renderer.renderImage(
+            scene: scene, camera: camera, size: size,
+            options: RenderImageOptions(supersampleFactor: 1, includesPostProcessing: false))
+        let onRendered = await renderer.renderImage(
+            scene: scene, camera: camera, size: size,
+            options: RenderImageOptions(supersampleFactor: 1, includesPostProcessing: true))
+        let off = try XCTUnwrap(offRendered)
+        let on = try XCTUnwrap(onRendered)
+
+        let cornerOff = luminanceAt(off, x: 3, y: 3)
+        let cornerOn = luminanceAt(on, x: 3, y: 3)
+        let centerOff = luminanceAt(off, x: off.width / 2, y: off.height / 2)
+        let centerOn = luminanceAt(on, x: on.width / 2, y: on.height / 2)
+
+        // The bright corner is meaningfully darkened by the vignette.
+        XCTAssertGreaterThan(cornerOff, 40, "Fixture corner should be bright enough to test the vignette")
+        XCTAssertLessThan(cornerOn, cornerOff - 20, "Vignette must darken the bright corner")
+        // The center (vignette factor ~1) is essentially unchanged.
+        XCTAssertEqual(
+            centerOn, centerOff, accuracy: 3,
+            "Vignette must leave the center essentially unchanged")
+    }
+
     // MARK: - Weighted baked-lighting layers
 
     /// A quad lit by two baked-lighting layers on UV1: a warm layer at weight 1 and a cool layer at
@@ -772,6 +852,29 @@ final class GoldenImageRegressionTests: XCTestCase {
             .deletingLastPathComponent()          // Core
             .deletingLastPathComponent()          // AtomicBaseTests
             .appendingPathComponent("Resources/GoldenImages", isDirectory: true)
+    }
+
+    /// Mean absolute per-channel (RGB) difference between two same-size images, in 0...255 levels.
+    private func meanChannelDifference(_ a: RenderedImage, _ b: RenderedImage) -> Double {
+        precondition(a.width == b.width && a.height == b.height, "size mismatch")
+        var total = 0.0
+        let count = a.width * a.height
+        for pixel in 0..<count {
+            let base = pixel * 4
+            for channel in 0..<3 {
+                total += Double(abs(Int(a.rgba8Pixels[base + channel]) - Int(b.rgba8Pixels[base + channel])))
+            }
+        }
+        return total / Double(count * 3)
+    }
+
+    /// Rec. 709 luminance (0...255) of one pixel.
+    private func luminanceAt(_ image: RenderedImage, x: Int, y: Int) -> Double {
+        let base = (y * image.width + x) * 4
+        let r = Double(image.rgba8Pixels[base])
+        let g = Double(image.rgba8Pixels[base + 1])
+        let b = Double(image.rgba8Pixels[base + 2])
+        return 0.2126 * r + 0.7152 * g + 0.0722 * b
     }
 
     private func assertMatchesGolden(
