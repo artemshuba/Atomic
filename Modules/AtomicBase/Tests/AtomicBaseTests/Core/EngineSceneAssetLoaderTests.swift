@@ -109,7 +109,12 @@ final class AtomicSceneAssetLoaderTests: XCTestCase {
         XCTAssertEqual(scene.environment.imageBasedLighting, sceneAsset.environment.imageBasedLighting)
         XCTAssertEqual(meshNodes.count, 1)
         XCTAssertEqual(meshNodes[0].name, "Scene Cube")
+        XCTAssertEqual(sceneAsset.cameras.first?.aperture ?? -1, 0.12, accuracy: 0.001)
+        XCTAssertEqual(sceneAsset.cameras.first?.focusDistance ?? -1, 7.5, accuracy: 0.001)
         XCTAssertNotNil(scene.activeCamera)
+        let camera = try XCTUnwrap(scene.activeCamera?.getComponent(CameraComponent.self))
+        XCTAssertEqual(camera.aperture, 0.12, accuracy: 0.001)
+        XCTAssertEqual(camera.focusDistance, 7.5, accuracy: 0.001)
         XCTAssertEqual(scene.root.children.filter { $0.getComponent(LightComponent.self) != nil }.count, 2)
         XCTAssertEqual(scene.root.children.filter { $0.getComponent(CameraComponent.self) != nil }.count, 1)
     }
@@ -206,6 +211,8 @@ final class AtomicSceneAssetLoaderTests: XCTestCase {
         XCTAssertEqual(sceneAsset.nodes[0].children[0].name, "Nested Camera")
         XCTAssertNotNil(sceneAsset.nodes[0].children[0].camera)
         XCTAssertTrue(sceneAsset.nodes[0].children[0].camera?.isActive ?? false)
+        XCTAssertEqual(sceneAsset.nodes[0].children[0].camera?.aperture ?? -1, 0.2, accuracy: 0.001)
+        XCTAssertEqual(sceneAsset.nodes[0].children[0].camera?.focusDistance ?? -1, 5.5, accuracy: 0.001)
         XCTAssertEqual(sceneAsset.nodes[0].children[1].name, "Nested Light")
         XCTAssertEqual(sceneAsset.nodes[0].children[1].light?.type, .point)
         XCTAssertEqual(sceneAsset.nodes[0].children[1].light?.range ?? -1, 7, accuracy: 0.001)
@@ -216,7 +223,9 @@ final class AtomicSceneAssetLoaderTests: XCTestCase {
         let cameraNode = try XCTUnwrap(group.children.first { $0.name == "Nested Camera" })
         let lightNode = try XCTUnwrap(group.children.first { $0.name == "Nested Light" })
 
-        XCTAssertNotNil(cameraNode.getComponent(CameraComponent.self))
+        let camera = try XCTUnwrap(cameraNode.getComponent(CameraComponent.self))
+        XCTAssertEqual(camera.aperture, 0.2, accuracy: 0.001)
+        XCTAssertEqual(camera.focusDistance, 5.5, accuracy: 0.001)
         XCTAssertTrue(scene.activeCamera === cameraNode)
         XCTAssertNotNil(lightNode.getComponent(LightComponent.self))
         XCTAssertTrue(cameraNode.parent === group)
@@ -710,6 +719,25 @@ final class AtomicSceneAssetLoaderTests: XCTestCase {
         )
     }
 
+    func testLoadsSceneRenderSettings() async throws {
+        let sceneAsset = try await loadSceneAsset(Self.renderSettingsSceneJSON)
+
+        XCTAssertEqual(sceneAsset.renderSettings.includesPostProcessing, true)
+        XCTAssertEqual(sceneAsset.renderSettings.exposure, 0.35, accuracy: 0.001)
+        XCTAssertEqual(sceneAsset.renderSettings.toneMappingMode, .acesApproximation)
+        XCTAssertEqual(sceneAsset.renderSettings.bloom.quality, .mipChain)
+        XCTAssertEqual(sceneAsset.renderSettings.bloom.intensity, 1.8, accuracy: 0.001)
+        XCTAssertEqual(sceneAsset.renderSettings.colorGrading.isEnabled, true)
+        XCTAssertEqual(sceneAsset.renderSettings.colorGrading.tint, Vector3(1, 0.94, 0.86))
+        XCTAssertEqual(sceneAsset.renderSettings.colorGrading.vignetteIntensity, 0.22, accuracy: 0.001)
+        XCTAssertEqual(sceneAsset.renderSettings.ambientOcclusion.isEnabled, true)
+        XCTAssertEqual(sceneAsset.renderSettings.ambientOcclusion.technique, .gtao)
+
+        let scene = Scene()
+        scene.addSceneAsset(sceneAsset)
+        XCTAssertEqual(scene.renderSettings, sceneAsset.renderSettings)
+    }
+
     func testProceduralSkyBackgroundFallsBackToDefaultsForMissingFields() async throws {
         let sceneAsset = try await loadSceneAsset(Self.sparseProceduralSkySceneJSON)
 
@@ -837,6 +865,8 @@ final class AtomicSceneAssetLoaderTests: XCTestCase {
           "position": [0, 1.5, 5],
           "lookAt": [0, 0.5, 0],
           "fov": 55,
+          "aperture": 0.12,
+          "focusDistance": 7.5,
           "active": true
         }
       ],
@@ -1030,6 +1060,8 @@ final class AtomicSceneAssetLoaderTests: XCTestCase {
                 "fov": 70,
                 "near": 0.2,
                 "far": 300,
+                "aperture": 0.2,
+                "focusDistance": 5.5,
                 "active": true
               }
             },
@@ -1308,6 +1340,45 @@ final class AtomicSceneAssetLoaderTests: XCTestCase {
       "environment": {
         "background": {
           "type": "proceduralSky"
+        }
+      }
+    }
+    """
+
+    private static let renderSettingsSceneJSON = """
+    {
+      "renderSettings": {
+        "includesPostProcessing": true,
+        "exposure": 0.35,
+        "toneMapping": "aces",
+        "bloom": {
+          "isEnabled": true,
+          "threshold": 0.65,
+          "intensity": 1.8,
+          "radius": 3.2,
+          "softKnee": 0.3,
+          "quality": "mipChain"
+        },
+        "colorGrading": {
+          "isEnabled": true,
+          "tint": [1.0, 0.94, 0.86],
+          "saturation": 1.15,
+          "contrast": 1.08,
+          "lift": 0.02,
+          "vignetteIntensity": 0.22,
+          "vignetteRadius": 1.1,
+          "vignetteSoftness": 0.55
+        },
+        "ambientOcclusion": {
+          "isEnabled": true,
+          "intensity": 0.5,
+          "radius": 9,
+          "bias": 0.01,
+          "radiusMode": "world",
+          "worldRadius": 0.75,
+          "resolutionScale": 0.5,
+          "technique": "gtao",
+          "quality": "high"
         }
       }
     }

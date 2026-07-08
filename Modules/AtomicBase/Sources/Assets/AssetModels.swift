@@ -586,6 +586,8 @@ public struct SceneAssetIssue: Equatable, Sendable {
 public struct SceneAsset: Sendable {
     /// Environment/background information for the scene.
     public var environment: SceneEnvironment
+    /// Scene-authored exposure, tone mapping, and post-processing look controls.
+    public var renderSettings: SceneRenderSettings
     /// Top-level cameras.
     public var cameras: [SceneCameraAsset]
     /// Top-level lights.
@@ -600,6 +602,7 @@ public struct SceneAsset: Sendable {
     /// Creates a scene asset value.
     public init(
         environment: SceneEnvironment = SceneEnvironment(),
+        renderSettings: SceneRenderSettings = SceneRenderSettings(),
         cameras: [SceneCameraAsset] = [],
         lights: [SceneLightAsset] = [],
         meshes: [SceneMeshAsset] = [],
@@ -607,6 +610,7 @@ public struct SceneAsset: Sendable {
         issues: [SceneAssetIssue] = []
     ) {
         self.environment = environment
+        self.renderSettings = renderSettings.sanitized()
         self.cameras = cameras
         self.lights = lights
         self.meshes = meshes
@@ -650,6 +654,10 @@ public struct SceneCameraAsset: Sendable {
     public var near: Float
     /// Far clip distance.
     public var far: Float
+    /// Lens aperture radius in world units. `0` disables path-traced depth of field.
+    public var aperture: Float
+    /// Distance from the camera to the sharp focus plane, in world units.
+    public var focusDistance: Float
     /// Whether this camera should become the scene's active camera.
     public var isActive: Bool
 
@@ -662,6 +670,8 @@ public struct SceneCameraAsset: Sendable {
         fov: Float = 65,
         near: Float = 0.1,
         far: Float = 1000,
+        aperture: Float = CameraComponent.defaultAperture,
+        focusDistance: Float = CameraComponent.defaultFocusDistance,
         isActive: Bool = false
     ) {
         self.name = name
@@ -671,6 +681,8 @@ public struct SceneCameraAsset: Sendable {
         self.fov = fov
         self.near = near
         self.far = far
+        self.aperture = max(0, aperture)
+        self.focusDistance = max(CameraComponent.minimumFocusDistance, focusDistance)
         self.isActive = isActive
     }
 }
@@ -748,6 +760,10 @@ public struct SceneNodeCameraAsset: Sendable {
     public var near: Float
     /// Far clip distance.
     public var far: Float
+    /// Lens aperture radius in world units. `0` disables path-traced depth of field.
+    public var aperture: Float
+    /// Distance from the camera to the sharp focus plane, in world units.
+    public var focusDistance: Float
     /// Whether this camera should become the scene's active camera.
     public var isActive: Bool
 
@@ -756,11 +772,15 @@ public struct SceneNodeCameraAsset: Sendable {
         fov: Float = 65,
         near: Float = 0.1,
         far: Float = 1000,
+        aperture: Float = CameraComponent.defaultAperture,
+        focusDistance: Float = CameraComponent.defaultFocusDistance,
         isActive: Bool = false
     ) {
         self.fov = fov
         self.near = near
         self.far = far
+        self.aperture = max(0, aperture)
+        self.focusDistance = max(CameraComponent.minimumFocusDistance, focusDistance)
         self.isActive = isActive
     }
 }

@@ -58,6 +58,13 @@ public class Scene {
     public var activeCamera: Node?
     /// Background and image-based/ambient lighting configuration for the scene.
     public var environment: SceneEnvironment
+    /// Scene-authored exposure, tone mapping, and post-processing look controls.
+    public var renderSettings: SceneRenderSettings {
+        didSet {
+            renderSettings = renderSettings.sanitized()
+            revisions.bumpContentRevision()
+        }
+    }
 
     /// An optional world-space half-space that cuts scene geometry during raster rendering (a generic
     /// "section cut"). `nil` (default) renders the scene whole — byte-for-byte identical to having no
@@ -98,10 +105,12 @@ public class Scene {
     ///   - environment: Background and lighting environment used when rendering the scene.
     public init(
         root: Node = Node(name: "Root"),
-        environment: SceneEnvironment = SceneEnvironment()
+        environment: SceneEnvironment = SceneEnvironment(),
+        renderSettings: SceneRenderSettings = SceneRenderSettings()
     ) {
         self.root = root
         self.environment = environment
+        self.renderSettings = renderSettings.sanitized()
         root.propagateRevisionClock(revisions)
     }
 

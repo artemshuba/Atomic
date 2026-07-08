@@ -2571,6 +2571,10 @@ public protocol Renderer: AnyObject {
     var volumetric: RendererVolumetricSettings { get set }
     /// Live raster bloom settings.
     var bloom: RendererBloomSettings { get set }
+    /// Final-image color grading and vignette settings.
+    var colorGrading: RendererColorGradeSettings { get set }
+    /// Live raster screen-space ambient occlusion settings.
+    var ambientOcclusion: RendererAmbientOcclusionSettings { get set }
     /// Optional viewport grid overlay settings.
     var viewportGrid: RendererViewportGridSettings? { get set }
     /// Optional viewport overlay/chrome settings.
@@ -2793,6 +2797,16 @@ public final class PathTracerStillRender: Sendable {
 }
 
 public extension Renderer {
+    /// Applies scene-authored look controls to renderer state before viewport/still rendering.
+    func applySceneRenderSettings(_ settings: SceneRenderSettings) {
+        let sanitized = settings.sanitized()
+        exposure = sanitized.exposure
+        toneMappingMode = sanitized.toneMappingMode
+        bloom = sanitized.bloom
+        colorGrading = sanitized.colorGrading
+        ambientOcclusion = sanitized.ambientOcclusion
+    }
+
     /// Default teardown drops the GPU resource caches. View-backed renderers override to also detach the
     /// bound view and release transient pass state.
     func teardown() {
@@ -3010,6 +3024,18 @@ public extension Renderer {
     /// Default bloom settings for simple/stub renderers.
     var bloom: RendererBloomSettings {
         get { RendererBloomSettings() }
+        set {}
+    }
+
+    /// Default color-grading settings for simple/stub renderers.
+    var colorGrading: RendererColorGradeSettings {
+        get { RendererColorGradeSettings() }
+        set {}
+    }
+
+    /// Default ambient-occlusion settings for simple/stub renderers.
+    var ambientOcclusion: RendererAmbientOcclusionSettings {
+        get { RendererAmbientOcclusionSettings() }
         set {}
     }
 

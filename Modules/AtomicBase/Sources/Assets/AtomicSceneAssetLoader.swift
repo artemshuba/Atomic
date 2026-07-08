@@ -9,6 +9,7 @@ public enum AtomicSceneAssetLoaderError: Error, Equatable, Sendable {
     case unsupportedBackgroundType(path: String, type: String)
     case unsupportedColorEncoding(path: String, encoding: String)
     case unsupportedSkyNoiseBlendMode(path: String, mode: String)
+    case unsupportedRenderSetting(path: String, value: String)
     case unsupportedMaterialType(path: String, type: String, name: String?)
     case unsupportedMaterialCullMode(path: String, mode: String, name: String?)
     case unsupportedProceduralType(path: String, type: String, name: String?)
@@ -74,6 +75,7 @@ public final class AtomicSceneAssetLoader: AssetLoader {
         try file.validateVersion()
         let baseURL = request.url.deletingLastPathComponent()
         let environment = try file.environment.makeEnvironment(path: "environment", baseURL: baseURL)
+        let renderSettings = try file.renderSettings.makeRenderSettings(path: "renderSettings")
         let issues = SceneAssetIssueCollector()
 
         let cameras = try file.cameras.enumerated().map { index, camera in
@@ -113,6 +115,7 @@ public final class AtomicSceneAssetLoader: AssetLoader {
 
         return .scene(SceneAsset(
             environment: environment,
+            renderSettings: renderSettings,
             cameras: cameras,
             lights: lights,
             meshes: meshes,
@@ -184,6 +187,7 @@ private struct SceneAssetFile: Decodable {
 
     var version: Int
     var environment: SceneEnvironmentFile
+    var renderSettings: SceneRenderSettingsFile
     var cameras: [SceneCameraFile]
     var lights: [SceneLightFile]
     var meshes: [SceneMeshFile]
@@ -192,6 +196,7 @@ private struct SceneAssetFile: Decodable {
     private enum CodingKeys: String, CodingKey {
         case version
         case environment
+        case renderSettings
         case cameras
         case lights
         case meshes
@@ -202,6 +207,8 @@ private struct SceneAssetFile: Decodable {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         version = try container.decodeIfPresent(Int.self, forKey: .version) ?? Self.currentVersion
         environment = try container.decodeIfPresent(SceneEnvironmentFile.self, forKey: .environment) ?? SceneEnvironmentFile()
+        renderSettings = try container.decodeIfPresent(SceneRenderSettingsFile.self, forKey: .renderSettings)
+            ?? SceneRenderSettingsFile()
         cameras = try container.decodeIfPresent([SceneCameraFile].self, forKey: .cameras) ?? []
         lights = try container.decodeIfPresent([SceneLightFile].self, forKey: .lights) ?? []
         meshes = try container.decodeIfPresent([SceneMeshFile].self, forKey: .meshes) ?? []
@@ -216,6 +223,7 @@ private struct SceneAssetFile: Decodable {
 
     func makeSelfContainedSceneAsset(baseURL: URL) throws -> SceneAsset {
         let environment = try environment.makeEnvironment(path: "environment", baseURL: baseURL)
+        let renderSettings = try renderSettings.makeRenderSettings(path: "renderSettings")
         let cameras = try cameras.enumerated().map { index, camera in
             try camera.makeCamera(path: "cameras[\(index)]")
         }
@@ -252,12 +260,232 @@ private struct SceneAssetFile: Decodable {
 
         return SceneAsset(
             environment: environment,
+            renderSettings: renderSettings,
             cameras: cameras,
             lights: lights,
             meshes: sceneMeshes,
             nodes: sceneNodes,
             issues: issues
         )
+    }
+}
+
+private struct SceneRenderSettingsFile: Decodable {
+    var includesPostProcessing: Bool?
+    var exposure: Float?
+    var toneMapping: String?
+    var bloom: RendererBloomSettingsFile?
+    var colorGrading: RendererColorGradeSettingsFile?
+    var ambientOcclusion: RendererAmbientOcclusionSettingsFile?
+
+    func makeRenderSettings(path: String) throws -> SceneRenderSettings {
+        let defaults = SceneRenderSettings()
+        let bloomSettings: RendererBloomSettings
+        if let bloom {
+            bloomSettings = try bloom.makeBloom(path: "\(path).bloom", defaults: defaults.bloom)
+        } else {
+            bloomSettings = defaults.bloom
+        }
+
+        let colorGradingSettings: RendererColorGradeSettings
+        if let colorGrading {
+            colorGradingSettings = try colorGrading.makeColorGrading(
+                path: "\(path).colorGrading",
+                defaults: defaults.colorGrading
+            )
+        } else {
+            colorGradingSettings = defaults.colorGrading
+        }
+
+        let ambientOcclusionSettings: RendererAmbientOcclusionSettings
+        if let ambientOcclusion {
+            ambientOcclusionSettings = try ambientOcclusion.makeAmbientOcclusion(
+                path: "\(path).ambientOcclusion",
+                defaults: defaults.ambientOcclusion
+            )
+        } else {
+            ambientOcclusionSettings = defaults.ambientOcclusion
+        }
+
+        return try SceneRenderSettings(
+            includesPostProcessing: includesPostProcessing ?? defaults.includesPostProcessing,
+            exposure: exposure ?? defaults.exposure,
+            toneMappingMode: makeToneMapping(path: "\(path).toneMapping"),
+            bloom: bloomSettings,
+            colorGrading: colorGradingSettings,
+            ambientOcclusion: ambientOcclusionSettings
+        )
+    }
+
+    private func makeToneMapping(path: String) throws -> RendererToneMappingMode {
+        switch toneMapping {
+        case nil, "none":
+            return .none
+        case "reinhard":
+            return .reinhard
+        case "aces", "acesApproximation", "aces_approximation":
+            return .acesApproximation
+        case let value?:
+            throw AtomicSceneAssetLoaderError.unsupportedRenderSetting(path: path, value: value)
+        }
+    }
+}
+
+private struct RendererBloomSettingsFile: Decodable {
+    var isEnabled: Bool?
+    var threshold: Float?
+    var intensity: Float?
+    var radius: Float?
+    var softKnee: Float?
+    var quality: String?
+
+    func makeBloom(path: String, defaults: RendererBloomSettings) throws -> RendererBloomSettings {
+        try RendererBloomSettings(
+            isEnabled: isEnabled ?? defaults.isEnabled,
+            threshold: threshold ?? defaults.threshold,
+            intensity: intensity ?? defaults.intensity,
+            radius: radius ?? defaults.radius,
+            softKnee: softKnee ?? defaults.softKnee,
+            quality: makeQuality(path: "\(path).quality", defaultValue: defaults.quality)
+        )
+    }
+
+    private func makeQuality(path: String, defaultValue: BloomQuality) throws -> BloomQuality {
+        switch quality {
+        case nil:
+            return defaultValue
+        case "fixedKernel", "fixed_kernel":
+            return .fixedKernel
+        case "mipChain", "mip_chain":
+            return .mipChain
+        case let value?:
+            throw AtomicSceneAssetLoaderError.unsupportedRenderSetting(path: path, value: value)
+        }
+    }
+}
+
+private struct RendererColorGradeSettingsFile: Decodable {
+    var isEnabled: Bool?
+    var tint: Vector3Value?
+    var saturation: Float?
+    var contrast: Float?
+    var lift: Float?
+    var vignetteIntensity: Float?
+    var vignetteRadius: Float?
+    var vignetteSoftness: Float?
+
+    func makeColorGrading(
+        path: String,
+        defaults: RendererColorGradeSettings
+    ) throws -> RendererColorGradeSettings {
+        try RendererColorGradeSettings(
+            isEnabled: isEnabled ?? defaults.isEnabled,
+            tint: tint?.makeVector(path: "\(path).tint") ?? defaults.tint,
+            saturation: saturation ?? defaults.saturation,
+            contrast: contrast ?? defaults.contrast,
+            lift: lift ?? defaults.lift,
+            vignetteIntensity: vignetteIntensity ?? defaults.vignetteIntensity,
+            vignetteRadius: vignetteRadius ?? defaults.vignetteRadius,
+            vignetteSoftness: vignetteSoftness ?? defaults.vignetteSoftness
+        )
+    }
+}
+
+private struct RendererAmbientOcclusionSettingsFile: Decodable {
+    var isEnabled: Bool?
+    var intensity: Float?
+    var radius: Float?
+    var bias: Float?
+    var radiusMode: String?
+    var worldRadius: Float?
+    var resolutionScale: Float?
+    var upsampleFilter: String?
+    var technique: String?
+    var quality: String?
+
+    func makeAmbientOcclusion(
+        path: String,
+        defaults: RendererAmbientOcclusionSettings
+    ) throws -> RendererAmbientOcclusionSettings {
+        try RendererAmbientOcclusionSettings(
+            isEnabled: isEnabled ?? defaults.isEnabled,
+            intensity: intensity ?? defaults.intensity,
+            radius: radius ?? defaults.radius,
+            bias: bias ?? defaults.bias,
+            radiusMode: makeRadiusMode(path: "\(path).radiusMode", defaultValue: defaults.radiusMode),
+            worldRadius: worldRadius ?? defaults.worldRadius,
+            resolutionScale: resolutionScale ?? defaults.resolutionScale,
+            upsampleFilter: makeUpsampleFilter(
+                path: "\(path).upsampleFilter",
+                defaultValue: defaults.upsampleFilter
+            ),
+            technique: makeTechnique(path: "\(path).technique", defaultValue: defaults.technique),
+            quality: makeQuality(path: "\(path).quality", defaultValue: defaults.quality)
+        )
+    }
+
+    private func makeRadiusMode(
+        path: String,
+        defaultValue: RendererAmbientOcclusionRadiusMode
+    ) throws -> RendererAmbientOcclusionRadiusMode {
+        switch radiusMode {
+        case nil:
+            return defaultValue
+        case "pixels":
+            return .pixels
+        case "world":
+            return .world
+        case let value?:
+            throw AtomicSceneAssetLoaderError.unsupportedRenderSetting(path: path, value: value)
+        }
+    }
+
+    private func makeUpsampleFilter(
+        path: String,
+        defaultValue: RendererUpsampleFilter
+    ) throws -> RendererUpsampleFilter {
+        switch upsampleFilter {
+        case nil:
+            return defaultValue
+        case "bilinear":
+            return .bilinear
+        case "depthAware", "depth_aware":
+            return .depthAware
+        case let value?:
+            throw AtomicSceneAssetLoaderError.unsupportedRenderSetting(path: path, value: value)
+        }
+    }
+
+    private func makeTechnique(
+        path: String,
+        defaultValue: RendererAmbientOcclusionTechnique
+    ) throws -> RendererAmbientOcclusionTechnique {
+        switch technique {
+        case nil:
+            return defaultValue
+        case "ssao":
+            return .ssao
+        case "gtao":
+            return .gtao
+        case let value?:
+            throw AtomicSceneAssetLoaderError.unsupportedRenderSetting(path: path, value: value)
+        }
+    }
+
+    private func makeQuality(
+        path: String,
+        defaultValue: RendererAmbientOcclusionQuality
+    ) throws -> RendererAmbientOcclusionQuality {
+        switch quality {
+        case nil:
+            return defaultValue
+        case "balanced":
+            return .balanced
+        case "high":
+            return .high
+        case let value?:
+            throw AtomicSceneAssetLoaderError.unsupportedRenderSetting(path: path, value: value)
+        }
     }
 }
 
@@ -485,6 +713,8 @@ private struct SceneCameraFile: Decodable {
     var fov: Float?
     var near: Float?
     var far: Float?
+    var aperture: Float?
+    var focusDistance: Float?
     var active: Bool?
 
     func makeCamera(path: String) throws -> SceneCameraAsset {
@@ -496,6 +726,8 @@ private struct SceneCameraFile: Decodable {
             fov: fov ?? 65,
             near: near ?? 0.1,
             far: far ?? 1000,
+            aperture: aperture ?? CameraComponent.defaultAperture,
+            focusDistance: focusDistance ?? CameraComponent.defaultFocusDistance,
             isActive: active ?? false
         )
     }
@@ -1078,6 +1310,8 @@ private struct SceneNodeCameraFile: Decodable {
     var fov: Float?
     var near: Float?
     var far: Float?
+    var aperture: Float?
+    var focusDistance: Float?
     var active: Bool?
 
     func makeCamera(path: String) -> SceneNodeCameraAsset {
@@ -1085,6 +1319,8 @@ private struct SceneNodeCameraFile: Decodable {
             fov: fov ?? 65,
             near: near ?? 0.1,
             far: far ?? 1000,
+            aperture: aperture ?? CameraComponent.defaultAperture,
+            focusDistance: focusDistance ?? CameraComponent.defaultFocusDistance,
             isActive: active ?? false
         )
     }

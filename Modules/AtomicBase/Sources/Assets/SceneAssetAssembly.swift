@@ -41,6 +41,7 @@ public extension Scene {
         componentBuilders: SceneComponentBuilderRegistry = SceneComponentBuilderRegistry()
     ) -> [Node] {
         environment = asset.environment
+        renderSettings = asset.renderSettings
 
         let cameraNodes = asset.cameras.map { camera in
             addCamera(
@@ -50,7 +51,9 @@ public extension Scene {
                 rotation: camera.rotation,
                 fov: camera.fov,
                 near: camera.near,
-                far: camera.far
+                far: camera.far,
+                aperture: camera.aperture,
+                focusDistance: camera.focusDistance
             )
         }
 
@@ -111,6 +114,7 @@ public extension Scene {
         progress: SceneBuildProgressHandler? = nil
     ) async -> [Node] {
         environment = asset.environment
+        renderSettings = asset.renderSettings
         let commitState = SceneAssetCommitState(
             options: commitOptions,
             totalUnitCount: asset.buildUnitCount,
@@ -127,7 +131,9 @@ public extension Scene {
                 rotation: camera.rotation,
                 fov: camera.fov,
                 near: camera.near,
-                far: camera.far
+                far: camera.far,
+                aperture: camera.aperture,
+                focusDistance: camera.focusDistance
             ))
             await commitState.didMaterializeUnit(message: "Committing cameras")
         }
@@ -227,7 +233,9 @@ public extension Scene {
             node.addComponent(CameraComponent(
                 fov: camera.fov,
                 near: camera.near,
-                far: camera.far
+                far: camera.far,
+                aperture: camera.aperture,
+                focusDistance: camera.focusDistance
             ))
             if camera.isActive || activeCamera == nil {
                 activeCamera = node
@@ -284,7 +292,9 @@ public extension Scene {
             node.addComponent(CameraComponent(
                 fov: camera.fov,
                 near: camera.near,
-                far: camera.far
+                far: camera.far,
+                aperture: camera.aperture,
+                focusDistance: camera.focusDistance
             ))
             if camera.isActive || activeCamera == nil {
                 activeCamera = node

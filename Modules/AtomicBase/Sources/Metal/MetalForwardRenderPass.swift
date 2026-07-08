@@ -491,7 +491,7 @@ final class MetalForwardRenderPass: @unchecked Sendable {
         encoder.setVertexBytes(&frameUniforms, length: MemoryLayout<GPUFrameUniforms>.stride, index: 1)
         let ranges = layerRanges(for: snapshot.visibleItems)
         drawEncoder.drawRenderItemSnapshots(
-            snapshot.visibleItems[snapshot.visibleItems.startIndex..<ranges.foreground.lowerBound],
+            snapshot.visibleItems[ranges.main],
             encoder: encoder,
             stats: &stats,
             basePipeline: pipeline,
@@ -654,7 +654,11 @@ final class MetalForwardRenderPass: @unchecked Sendable {
         drawEncoder.activeClipPlaneEquation = frameUniforms.clipPlane
 
         if drawsOpaqueLayers && !backgroundItems.isEmpty {
-            encoder.setDepthStencilState(pipelines.depthState)
+            // Background meshes are sky/backdrop surfaces. They must contribute color but leave the depth
+            // buffer at the clear value so far-plane effects (the light-source visual, atmosphere/sky
+            // post, AO depth fallbacks) still see "empty sky"; main-layer geometry drawn afterwards
+            // writes real depth and naturally occludes the background.
+            encoder.setDepthStencilState(pipelines.depthAlwaysReadOnlyState)
             if hasClipPlane {
                 drawEncoder.bindClipPlane(enabled: false, into: &frameUniforms, encoder: encoder)
             }

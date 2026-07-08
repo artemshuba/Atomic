@@ -249,6 +249,12 @@ public class CameraComponent: Component {
         set { projection.principalPointOffset = newValue }
     }
 
+    /// Default aperture radius: `0` keeps the camera as an ideal pinhole.
+    public nonisolated static let defaultAperture: Float = 0
+
+    /// Default focus distance, in world units.
+    public nonisolated static let defaultFocusDistance: Float = 10
+
     /// Lens aperture **radius, in world units**, driving path-traced depth of field. `0` (the default) is
     /// an ideal pinhole camera: no depth of field, and the path tracer's primary ray is byte-identical to
     /// a classic pinhole ray. Values `> 0` widen the virtual lens disk, so geometry off the focus plane
@@ -271,10 +277,10 @@ public class CameraComponent: Component {
     }
 
     /// Smallest focus distance the lens accepts; guards the thin-lens divide against zero/negative input.
-    public static let minimumFocusDistance: Float = 0.001
+    public nonisolated static let minimumFocusDistance: Float = 0.001
 
-    private var _aperture: Float = 0
-    private var _focusDistance: Float = 10
+    private var _aperture: Float = CameraComponent.defaultAperture
+    private var _focusDistance: Float = CameraComponent.defaultFocusDistance
 
     /// The projection matrix derived from ``projection``.
     public var projectionMatrix: Matrix4x4 {
@@ -292,7 +298,9 @@ public class CameraComponent: Component {
         fieldOfViewYDegrees: Float = CameraProjection.defaultFieldOfViewYDegrees,
         near: Float = CameraProjection.defaultNearClip,
         far: Float = CameraProjection.defaultFarClip,
-        aspect: Float = CameraProjection.defaultAspectRatio
+        aspect: Float = CameraProjection.defaultAspectRatio,
+        aperture: Float = CameraComponent.defaultAperture,
+        focusDistance: Float = CameraComponent.defaultFocusDistance
     ) {
         self.projection = CameraProjection(
             fieldOfViewYDegrees: fieldOfViewYDegrees,
@@ -300,6 +308,8 @@ public class CameraComponent: Component {
             nearClip: near,
             farClip: far
         )
+        self.aperture = aperture
+        self.focusDistance = focusDistance
     }
 
     /// Creates a camera component using the legacy `fov` parameter name.
@@ -307,9 +317,18 @@ public class CameraComponent: Component {
         fov: Float,
         near: Float = CameraProjection.defaultNearClip,
         far: Float = CameraProjection.defaultFarClip,
-        aspect: Float = CameraProjection.defaultAspectRatio
+        aspect: Float = CameraProjection.defaultAspectRatio,
+        aperture: Float = CameraComponent.defaultAperture,
+        focusDistance: Float = CameraComponent.defaultFocusDistance
     ) {
-        self.init(fieldOfViewYDegrees: fov, near: near, far: far, aspect: aspect)
+        self.init(
+            fieldOfViewYDegrees: fov,
+            near: near,
+            far: far,
+            aspect: aspect,
+            aperture: aperture,
+            focusDistance: focusDistance
+        )
     }
 
     /// Sets the projection aspect ratio from a viewport's pixel dimensions.

@@ -30,7 +30,9 @@ public extension Scene {
         rotation: Vector3 = .zero,
         fov: Float = 65,
         near: Float = 0.1,
-        far: Float = 1000
+        far: Float = 1000,
+        aperture: Float = CameraComponent.defaultAperture,
+        focusDistance: Float = CameraComponent.defaultFocusDistance
     ) -> Node {
         let node = Node(name: name)
         node.position = position
@@ -39,7 +41,13 @@ public extension Scene {
             node.lookAt(target: target)
         }
 
-        let camera = CameraComponent(fov: fov, near: near, far: far)
+        let camera = CameraComponent(
+            fov: fov,
+            near: near,
+            far: far,
+            aperture: aperture,
+            focusDistance: focusDistance
+        )
         node.addComponent(camera)
 
         root.addChild(node)
