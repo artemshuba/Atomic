@@ -166,6 +166,64 @@ final class InputCaptureViewContractTests: XCTestCase {
         XCTAssertEqual(Input.shared.getMouseDelta(), Vector2(4, -2))
     }
 
+    func testCapturedPrimaryMouseWithoutDragStillPublishesClickOnMouseUp() throws {
+        resetInputState()
+        defer { resetInputState() }
+        var phases: [PointerDragPhase] = []
+        let view = InputCaptureNSView(
+            onInputEvent: nil,
+            onNavigationInput: nil,
+            onPointerMove: nil,
+            onCancelGesture: nil,
+            onSecondaryClick: nil,
+            onPrimaryDrag: { drag in
+                phases.append(drag.phase)
+                return drag.phase == .began
+            },
+            onTrackpadPan: nil,
+            onMagnify: nil,
+            onRotate: nil,
+            onKeyDown: nil
+        )
+        view.frame = CGRect(x: 0, y: 0, width: 100, height: 80)
+        let down = try XCTUnwrap(mouseEvent(type: .leftMouseDown, point: CGPoint(x: 12, y: 20), clickCount: 2))
+        let up = try XCTUnwrap(mouseEvent(type: .leftMouseUp, point: CGPoint(x: 12, y: 20), clickCount: 2))
+
+        view.mouseDown(with: down)
+        view.mouseUp(with: up)
+
+        let click = try XCTUnwrap(Input.shared.getPrimaryClick())
+        XCTAssertEqual(phases, [.began, .ended])
+        XCTAssertEqual(click.position, Vector2(12, 60))
+        XCTAssertEqual(click.viewportSize, Vector2(100, 80))
+        XCTAssertEqual(click.clickCount, 2)
+    }
+
+    func testCapturedPrimaryMouseWithoutDragDoesNotPublishClickWhenEndConsumesGesture() throws {
+        resetInputState()
+        defer { resetInputState() }
+        let view = InputCaptureNSView(
+            onInputEvent: nil,
+            onNavigationInput: nil,
+            onPointerMove: nil,
+            onCancelGesture: nil,
+            onSecondaryClick: nil,
+            onPrimaryDrag: { _ in true },
+            onTrackpadPan: nil,
+            onMagnify: nil,
+            onRotate: nil,
+            onKeyDown: nil
+        )
+        view.frame = CGRect(x: 0, y: 0, width: 100, height: 80)
+        let down = try XCTUnwrap(mouseEvent(type: .leftMouseDown, point: CGPoint(x: 12, y: 20)))
+        let up = try XCTUnwrap(mouseEvent(type: .leftMouseUp, point: CGPoint(x: 12, y: 20)))
+
+        view.mouseDown(with: down)
+        view.mouseUp(with: up)
+
+        XCTAssertNil(Input.shared.getPrimaryClick())
+    }
+
     func testMouseMovedDoesNotWakeOnDemandRenderingSourceTripwire() throws {
         let source = try String(contentsOf: inputCaptureSourceURL(), encoding: .utf8)
         let mouseMovedRange = try XCTUnwrap(source.range(of: "override func mouseMoved"))
@@ -195,6 +253,16 @@ final class InputCaptureViewContractTests: XCTestCase {
         XCTAssertTrue(scrollBody.contains("onNavigationInput?()"))
     }
 
+    func testCapturedPrimaryDragWaitsForDragThresholdTripwire() throws {
+        let source = try String(contentsOf: inputCaptureSourceURL(), encoding: .utf8)
+        let dragged = try XCTUnwrap(source.range(of: "override func mouseDragged"))
+        let rightDragged = try XCTUnwrap(source.range(of: "override func rightMouseDragged"))
+        let draggedBody = String(source[dragged.lowerBound..<rightDragged.lowerBound])
+
+        XCTAssertTrue(draggedBody.contains("if primaryDragIsCaptured"))
+        XCTAssertTrue(draggedBody.contains("guard didDragLeftMouse else { return }"))
+    }
+
     private func keyEvent(
         type: NSEvent.EventType,
         keyCode: UInt16,
@@ -212,6 +280,25 @@ final class InputCaptureViewContractTests: XCTestCase {
             charactersIgnoringModifiers: "\u{1B}",
             isARepeat: isARepeat,
             keyCode: keyCode
+        )
+    }
+
+    private func mouseEvent(
+        type: NSEvent.EventType,
+        point: CGPoint,
+        clickCount: Int = 1,
+        modifierFlags: NSEvent.ModifierFlags = []
+    ) -> NSEvent? {
+        NSEvent.mouseEvent(
+            with: type,
+            location: point,
+            modifierFlags: modifierFlags,
+            timestamp: 0,
+            windowNumber: 0,
+            context: nil,
+            eventNumber: 0,
+            clickCount: clickCount,
+            pressure: 0
         )
     }
 

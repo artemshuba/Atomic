@@ -56,6 +56,10 @@ struct PathTracerFrameKey: Equatable, Sendable {
         var nearClip: Float
         var farClip: Float
         var principalPointOffset: SIMD2<Float>
+        // Lens params: a depth-of-field change must invalidate the accumulated buffer so the new bokeh
+        // re-converges instead of blending onto stale samples.
+        var aperture: Float
+        var focusDistance: Float
     }
 
     var accelerationKey: PathTracerAccelerationKey
@@ -77,7 +81,9 @@ struct PathTracerFrameKey: Equatable, Sendable {
             aspectRatio: snapshot.camera.aspectRatio,
             nearClip: snapshot.camera.nearClip,
             farClip: snapshot.camera.farClip,
-            principalPointOffset: snapshot.camera.principalPointOffset
+            principalPointOffset: snapshot.camera.principalPointOffset,
+            aperture: snapshot.camera.aperture,
+            focusDistance: snapshot.camera.focusDistance
         )
         self.lights = snapshot.lights
         self.environment = snapshot.environment

@@ -127,6 +127,12 @@ public struct RenderCameraSnapshot: Sendable {
     public let farClip: Float
     /// Principal point offset used by the projection.
     public let principalPointOffset: SIMD2<Float>
+    /// Lens aperture radius in world units for path-traced depth of field (`0` = pinhole). See
+    /// ``CameraComponent/aperture``. Only the path tracer consumes it; the raster path ignores it.
+    public let aperture: Float
+    /// Focus-plane distance in world units for path-traced depth of field. See
+    /// ``CameraComponent/focusDistance``. Ignored while ``aperture`` is `0`.
+    public let focusDistance: Float
 
     /// Captures one live camera component into value data.
     @MainActor
@@ -144,6 +150,8 @@ public struct RenderCameraSnapshot: Sendable {
         self.nearClip = camera.projection.nearClip
         self.farClip = camera.projection.farClip
         self.principalPointOffset = camera.projection.principalPointOffset
+        self.aperture = camera.aperture
+        self.focusDistance = camera.focusDistance
     }
 }
 

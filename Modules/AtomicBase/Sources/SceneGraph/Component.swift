@@ -249,6 +249,33 @@ public class CameraComponent: Component {
         set { projection.principalPointOffset = newValue }
     }
 
+    /// Lens aperture **radius, in world units**, driving path-traced depth of field. `0` (the default) is
+    /// an ideal pinhole camera: no depth of field, and the path tracer's primary ray is byte-identical to
+    /// a classic pinhole ray. Values `> 0` widen the virtual lens disk, so geometry off the focus plane
+    /// (see ``focusDistance``) blurs with physically-based bokeh that converges as more samples accumulate.
+    /// Only the path tracer consumes this — the raster path ignores it. Negative or non-finite inputs are
+    /// sanitized to `0`.
+    public var aperture: Float {
+        get { _aperture }
+        set { _aperture = (newValue.isFinite && newValue > 0) ? newValue : 0 }
+    }
+
+    /// Distance from the camera to the sharp focus plane, **in world units**, measured along the view
+    /// (forward) axis. Geometry at this distance stays sharp; nearer and farther geometry blurs in
+    /// proportion to ``aperture``. Has no effect while ``aperture`` is `0`. Non-positive or non-finite
+    /// inputs are sanitized up to ``minimumFocusDistance`` so the thin-lens focus math never divides by
+    /// zero.
+    public var focusDistance: Float {
+        get { _focusDistance }
+        set { _focusDistance = (newValue.isFinite && newValue > 0) ? newValue : Self.minimumFocusDistance }
+    }
+
+    /// Smallest focus distance the lens accepts; guards the thin-lens divide against zero/negative input.
+    public static let minimumFocusDistance: Float = 0.001
+
+    private var _aperture: Float = 0
+    private var _focusDistance: Float = 10
+
     /// The projection matrix derived from ``projection``.
     public var projectionMatrix: Matrix4x4 {
         projection.matrix

@@ -14,11 +14,14 @@ public struct PointerClick: Sendable, Equatable {
     public var position: Vector2
     /// Viewport size in points at the moment of the click.
     public var viewportSize: Vector2
+    /// Consecutive click count reported by the host platform for this pointer event.
+    public var clickCount: Int
 
     /// Creates a pointer click sample.
-    public init(position: Vector2, viewportSize: Vector2) {
+    public init(position: Vector2, viewportSize: Vector2, clickCount: Int = 1) {
         self.position = position
         self.viewportSize = viewportSize
+        self.clickCount = clickCount
     }
 }
 
@@ -199,8 +202,8 @@ public final class Input {
         shiftScrollPan = shiftScrollPan + delta
     }
 
-    func addPrimaryClick(position: Vector2, viewportSize: Vector2) {
-        primaryClick = PointerClick(position: position, viewportSize: viewportSize)
+    func addPrimaryClick(position: Vector2, viewportSize: Vector2, clickCount: Int = 1) {
+        primaryClick = PointerClick(position: position, viewportSize: viewportSize, clickCount: clickCount)
     }
     
     /// Returns the accumulated mouse movement since the last call and clears it. Call once per frame.
