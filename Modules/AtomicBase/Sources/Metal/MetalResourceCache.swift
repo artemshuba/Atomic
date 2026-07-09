@@ -28,7 +28,19 @@ final class MetalResourceCache: @unchecked Sendable {
     private let textureLoader: TextureLoader
     private let lock = NSLock()
 
-    private var meshBufferCache: [UUID: GPUMeshBuffers] = [:]
+    /// One reusable allocation per live frame slot. A slot is returned by the frame pacer only after
+    /// its command buffer completes, so rewriting that slot cannot race a GPU read from an older frame.
+    /// Static meshes keep using `current` and therefore occupy only the first slot they touch.
+    private struct MeshBufferPool {
+        var current: GPUMeshBuffers
+        var buffersByFrameSlot: [Int: GPUMeshBuffers]
+
+        var memoryByteCount: Int {
+            buffersByFrameSlot.values.reduce(0) { $0 + $1.memoryByteCount }
+        }
+    }
+
+    private var meshBufferCache: [UUID: MeshBufferPool] = [:]
     private var meshBufferCacheIndex = MeshBufferCacheIndex()
     private var textureResourceCache: [TextureReference: MTLTexture] = [:]
     private var failedTextureReferences: Set<TextureReference> = []
@@ -140,44 +152,23 @@ final class MetalResourceCache: @unchecked Sendable {
         stats.texturePruneCount += staleReferences.count
     }
 
-    func buffers(for mesh: Mesh, stats: inout RendererStats) -> GPUMeshBuffers? {
+    func buffers(for mesh: Mesh, frameSlot: Int = 0, stats: inout RendererStats) -> GPUMeshBuffers? {
         lock.lock()
         defer { lock.unlock() }
-        if let cached = meshBufferCache[mesh.id], cached.contentVersion == mesh.contentVersion {
+        if let cached = meshBufferCache[mesh.id], cached.current.contentVersion == mesh.contentVersion {
             stats.meshCacheHitCount += 1
-            return cached
+            return cached.current
         }
         stats.meshCacheMissCount += 1
 
-        guard let vertexBuffer = device.makeBuffer(
-            bytes: mesh.vertices,
-            length: mesh.vertices.count * MemoryLayout<Vertex>.stride,
-            options: .storageModeShared
-        ) else {
-            return nil
-        }
-
-        let indexBuffer: MTLBuffer?
-        if mesh.indices.isEmpty {
-            indexBuffer = nil
-        } else {
-            indexBuffer = device.makeBuffer(
-                bytes: mesh.indices,
-                length: mesh.indices.count * MemoryLayout<UInt32>.stride,
-                options: .storageModeShared
-            )
-        }
-
-        let buffers = GPUMeshBuffers(
-            vertexBuffer: vertexBuffer,
-            indexBuffer: indexBuffer,
-            vertexCount: mesh.vertices.count,
-            indexCount: mesh.indices.count,
-            memoryByteCount: vertexBuffer.length + (indexBuffer?.length ?? 0),
-            contentVersion: mesh.contentVersion
-        )
-        meshBufferCache[mesh.id] = buffers
-        meshBufferCacheIndex.insert(mesh.id, memoryByteCount: buffers.memoryByteCount)
+        let existing = meshBufferCache[mesh.id]?.buffersByFrameSlot[frameSlot]
+        guard let buffers = makeOrUpdateBuffers(
+            vertices: mesh.vertices,
+            indices: mesh.indices,
+            contentVersion: mesh.contentVersion,
+            reusing: existing
+        ) else { return nil }
+        updatePool(meshID: mesh.id, frameSlot: frameSlot, buffers: buffers)
         stats.meshUploadCount += 1
         return buffers
     }
@@ -186,60 +177,41 @@ final class MetalResourceCache: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         guard let cached = meshBufferCache[key.meshID] else { return false }
-        return cached.contentVersion == key.contentVersion
+        return cached.current.contentVersion == key.contentVersion
     }
 
-    func uploadBuffers(for requests: [MetalMeshBufferUploadRequest], stats: inout RendererStats) {
+    func uploadBuffers(
+        for requests: [MetalMeshBufferUploadRequest],
+        frameSlot: Int = 0,
+        stats: inout RendererStats
+    ) {
         for request in requests {
-            _ = uploadBuffers(for: request, stats: &stats)
+            _ = uploadBuffers(for: request, frameSlot: frameSlot, stats: &stats)
         }
     }
 
-    func uploadBuffers(for request: MetalMeshBufferUploadRequest, stats: inout RendererStats) -> GPUMeshBuffers? {
+    func uploadBuffers(
+        for request: MetalMeshBufferUploadRequest,
+        frameSlot: Int = 0,
+        stats: inout RendererStats
+    ) -> GPUMeshBuffers? {
         lock.lock()
         if let cached = meshBufferCache[request.key.meshID],
-           cached.contentVersion == request.key.contentVersion {
+           cached.current.contentVersion == request.key.contentVersion {
             lock.unlock()
-            return cached
+            return cached.current
         }
-        lock.unlock()
-
-        guard let vertexBuffer = device.makeBuffer(
-            bytes: request.vertices,
-            length: request.vertices.count * MemoryLayout<Vertex>.stride,
-            options: .storageModeShared
+        let existing = meshBufferCache[request.key.meshID]?.buffersByFrameSlot[frameSlot]
+        guard let buffers = makeOrUpdateBuffers(
+            vertices: request.vertices,
+            indices: request.indices,
+            contentVersion: request.key.contentVersion,
+            reusing: existing
         ) else {
+            lock.unlock()
             return nil
         }
-
-        let indexBuffer: MTLBuffer?
-        if request.indices.isEmpty {
-            indexBuffer = nil
-        } else {
-            indexBuffer = device.makeBuffer(
-                bytes: request.indices,
-                length: request.indices.count * MemoryLayout<UInt32>.stride,
-                options: .storageModeShared
-            )
-        }
-
-        let buffers = GPUMeshBuffers(
-            vertexBuffer: vertexBuffer,
-            indexBuffer: indexBuffer,
-            vertexCount: request.vertices.count,
-            indexCount: request.indices.count,
-            memoryByteCount: vertexBuffer.length + (indexBuffer?.length ?? 0),
-            contentVersion: request.key.contentVersion
-        )
-
-        lock.lock()
-        if let cached = meshBufferCache[request.key.meshID],
-           cached.contentVersion == request.key.contentVersion {
-            lock.unlock()
-            return cached
-        }
-        meshBufferCache[request.key.meshID] = buffers
-        meshBufferCacheIndex.insert(request.key.meshID, memoryByteCount: buffers.memoryByteCount)
+        updatePool(meshID: request.key.meshID, frameSlot: frameSlot, buffers: buffers)
         lock.unlock()
 
         stats.meshUploadCount += 1
@@ -249,21 +221,21 @@ final class MetalResourceCache: @unchecked Sendable {
     func cachedBuffers(for key: RenderMeshResourceKey, stats: inout RendererStats) -> GPUMeshBuffers? {
         lock.lock()
         defer { lock.unlock() }
-        guard let cached = meshBufferCache[key.meshID], cached.contentVersion == key.contentVersion else {
+        guard let cached = meshBufferCache[key.meshID], cached.current.contentVersion == key.contentVersion else {
             stats.meshCacheMissCount += 1
             return nil
         }
         stats.meshCacheHitCount += 1
-        return cached
+        return cached.current
     }
 
     func cachedBuffers(for key: RenderMeshResourceKey) -> GPUMeshBuffers? {
         lock.lock()
         defer { lock.unlock() }
-        guard let cached = meshBufferCache[key.meshID], cached.contentVersion == key.contentVersion else {
+        guard let cached = meshBufferCache[key.meshID], cached.current.contentVersion == key.contentVersion else {
             return nil
         }
-        return cached
+        return cached.current
     }
 
     func pruneMeshBufferCache(retaining activeMeshIDs: Set<UUID>) {
@@ -273,5 +245,59 @@ final class MetalResourceCache: @unchecked Sendable {
         for id in staleIDs {
             meshBufferCache.removeValue(forKey: id)
         }
+    }
+
+    /// Rewrites a completed frame slot when its allocation still fits, growing only the buffers whose
+    /// capacity is insufficient. The caller holds `lock` for the entire operation.
+    private func makeOrUpdateBuffers(
+        vertices: [Vertex],
+        indices: [UInt32],
+        contentVersion: UInt64,
+        reusing existing: GPUMeshBuffers?
+    ) -> GPUMeshBuffers? {
+        guard let vertexBuffer = makeOrUpdateBuffer(values: vertices, reusing: existing?.vertexBuffer) else {
+            return nil
+        }
+        let indexBuffer: MTLBuffer?
+        if indices.isEmpty {
+            indexBuffer = nil
+        } else {
+            guard let updated = makeOrUpdateBuffer(values: indices, reusing: existing?.indexBuffer) else {
+                return nil
+            }
+            indexBuffer = updated
+        }
+        return GPUMeshBuffers(
+            vertexBuffer: vertexBuffer,
+            indexBuffer: indexBuffer,
+            vertexCount: vertices.count,
+            indexCount: indices.count,
+            memoryByteCount: vertexBuffer.length + (indexBuffer?.length ?? 0),
+            contentVersion: contentVersion
+        )
+    }
+
+    private func makeOrUpdateBuffer<Element>(values: [Element], reusing existing: MTLBuffer?) -> MTLBuffer? {
+        let byteCount = values.count * MemoryLayout<Element>.stride
+        guard byteCount > 0 else { return nil }
+        if let existing, existing.length >= byteCount {
+            values.withUnsafeBytes { bytes in
+                guard let source = bytes.baseAddress else { return }
+                existing.contents().copyMemory(from: source, byteCount: byteCount)
+            }
+            return existing
+        }
+        return values.withUnsafeBytes { bytes in
+            guard let source = bytes.baseAddress else { return nil }
+            return device.makeBuffer(bytes: source, length: byteCount, options: .storageModeShared)
+        }
+    }
+
+    private func updatePool(meshID: UUID, frameSlot: Int, buffers: GPUMeshBuffers) {
+        var pool = meshBufferCache[meshID] ?? MeshBufferPool(current: buffers, buffersByFrameSlot: [:])
+        pool.current = buffers
+        pool.buffersByFrameSlot[frameSlot] = buffers
+        meshBufferCache[meshID] = pool
+        meshBufferCacheIndex.insert(meshID, memoryByteCount: pool.memoryByteCount)
     }
 }

@@ -118,6 +118,22 @@ final class MeshContentVersionTests: XCTestCase {
         XCTAssertEqual(mesh.contentVersion, initialVersion &+ 1)
     }
 
+    func testMutateVerticesCanUseExplicitConservativeBounds() {
+        var mesh = Primitives.cube(size: 1)
+        let initialVersion = mesh.contentVersion
+        let supplied = AxisAlignedBoundingBox(
+            min: Vector3(-10, -10, -10),
+            max: Vector3(10, 10, 10)
+        )
+
+        mesh.mutateVertices(conservativeBounds: supplied) { vertices in
+            vertices[0].position = Vector3(2, 3, 4)
+        }
+
+        XCTAssertEqual(mesh.bounds, supplied)
+        XCTAssertEqual(mesh.contentVersion, initialVersion &+ 1)
+    }
+
     func testMutateIndicesBumpsContentVersionExactlyOnce() {
         var mesh = Primitives.cube(size: 1)
         let initialVersion = mesh.contentVersion
@@ -204,11 +220,60 @@ final class MetalResourceCacheContentVersionTests: XCTestCase {
 
         let rebuiltBuffers = try XCTUnwrap(cache.buffers(for: mesh, stats: &stats))
         XCTAssertEqual(stats.meshUploadCount, 2)
-        XCTAssertFalse(rebuiltBuffers.vertexBuffer === initialBuffers.vertexBuffer)
+        XCTAssertTrue(rebuiltBuffers.vertexBuffer === initialBuffers.vertexBuffer)
+        XCTAssertTrue(rebuiltBuffers.indexBuffer === initialBuffers.indexBuffer)
         XCTAssertEqual(rebuiltBuffers.contentVersion, mesh.contentVersion)
 
         // The rebuilt entry replaces the stale one instead of growing the cache.
         XCTAssertEqual(cache.meshBufferCacheCount, 1)
+    }
+
+    func testStreamingMeshReusesEachFrameSlotAfterWarmup() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            throw XCTSkip("No Metal device available")
+        }
+
+        let cache = MetalResourceCache(device: device)
+        var stats = RendererStats()
+        var mesh = Primitives.cube(size: 1)
+        var warmedVertexBuffers: [MTLBuffer] = []
+        var warmedIndexBuffers: [MTLBuffer] = []
+
+        for frameSlot in 0..<3 {
+            mesh.mutateVertices { $0[0].position.x += Float(frameSlot + 1) * 0.01 }
+            let buffers = try XCTUnwrap(cache.buffers(for: mesh, frameSlot: frameSlot, stats: &stats))
+            warmedVertexBuffers.append(buffers.vertexBuffer)
+            warmedIndexBuffers.append(try XCTUnwrap(buffers.indexBuffer))
+        }
+        let warmedMemory = cache.meshBufferMemoryByteCount
+
+        for frame in 3..<12 {
+            let frameSlot = frame % 3
+            mesh.mutateVertices { $0[0].position.x += 0.01 }
+            let buffers = try XCTUnwrap(cache.buffers(for: mesh, frameSlot: frameSlot, stats: &stats))
+            XCTAssertTrue(buffers.vertexBuffer === warmedVertexBuffers[frameSlot])
+            XCTAssertTrue(buffers.indexBuffer === warmedIndexBuffers[frameSlot])
+            XCTAssertEqual(cache.meshBufferMemoryByteCount, warmedMemory)
+        }
+    }
+
+    func testStreamingMeshGrowsOnlyUndersizedAllocation() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            throw XCTSkip("No Metal device available")
+        }
+
+        let cache = MetalResourceCache(device: device)
+        var stats = RendererStats()
+        var mesh = Primitives.cube(size: 1)
+        let initial = try XCTUnwrap(cache.buffers(for: mesh, stats: &stats))
+
+        let extraVertices = mesh.vertices
+        mesh.mutateVertices { $0.append(contentsOf: extraVertices) }
+        let grown = try XCTUnwrap(cache.buffers(for: mesh, stats: &stats))
+
+        XCTAssertFalse(grown.vertexBuffer === initial.vertexBuffer)
+        XCTAssertTrue(grown.indexBuffer === initial.indexBuffer)
+        XCTAssertGreaterThanOrEqual(grown.vertexBuffer.length, mesh.vertices.count * MemoryLayout<Vertex>.stride)
     }
 
     func testCachedBuffersCanBeReadByRenderMeshResourceKey() throws {

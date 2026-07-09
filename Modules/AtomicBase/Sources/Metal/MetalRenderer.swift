@@ -2056,7 +2056,13 @@ public final class MetalRenderer: @MainActor Renderer {
             context: context,
             framePlan: framePlan,
             async: usesAsyncWorkerSubmission,
-            uploadBuffers: { self.resourceCache.uploadBuffers(for: meshUploadRequests, stats: &statsBox.stats) },
+            uploadBuffers: {
+                self.resourceCache.uploadBuffers(
+                    for: meshUploadRequests,
+                    frameSlot: frameSlot,
+                    stats: &statsBox.stats
+                )
+            },
             runGraph: compiledGraph.execute,
             prune: { self.pruneRendererCachesIfNeeded(scene: scene, submission: submission, stats: &statsBox.stats) },
             finalizeAsyncStats: {

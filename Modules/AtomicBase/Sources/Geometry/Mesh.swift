@@ -89,6 +89,28 @@ public struct Mesh {
         return try body(&storedVertices)
     }
 
+    /// Edits the vertex array in one batch while installing bounds supplied by a streaming geometry
+    /// producer. This avoids an additional O(vertexCount) bounds scan when the producer already has a
+    /// cheap conservative bound (for example, a skinned skeleton's joint bounds expanded by its
+    /// maximum bind radius).
+    ///
+    /// - Important: `conservativeBounds` must enclose every resulting vertex. Bounds that are too
+    ///   small can make culling or picking reject visible geometry. Pass `nil` only when the resulting
+    ///   vertex array is empty.
+    /// - Note: Like ``mutateVertices(_:)``, this bumps ``contentVersion`` exactly once, including when
+    ///   `body` throws.
+    @discardableResult
+    public mutating func mutateVertices<R>(
+        conservativeBounds: AxisAlignedBoundingBox?,
+        _ body: (inout [Vertex]) throws -> R
+    ) rethrows -> R {
+        defer {
+            bounds = conservativeBounds
+            contentVersion &+= 1
+        }
+        return try body(&storedVertices)
+    }
+
     /// Edits the index array in one batch, bumping ``contentVersion`` exactly once after `body`
     /// returns — regardless of how many elements the closure touches.
     ///
