@@ -1,61 +1,9 @@
-#include "ShaderCommon.h"
-#include "PathTracer/PathTracerTypes.h"
-#include "PathTracer/PathTracerSampling.h"
-#include "PathTracer/PathTracerIntersect.h"
-#include "PathTracer/PathTracerMaterial.h"
 #include "PathTracer/PathTracerShading.h"
-#include "PathTracer/PathTracerIntegrator.h"
-using namespace raytracing;
 
 // Portable GPU path-tracer path. It traces a CPU-built linear BVH in Metal compute,
 // accumulates jittered samples in an HDR ping-pong buffer, and resolves through a small
 // normal/depth-aware denoise filter. The goal is progressive still-preview quality on every
 // Apple GPU, with Metal RT available as a backend-specific acceleration path.
-
-fragment PathTracerDepthOut f_path_tracer_depth(
-    PathTracerDepthIn in [[stage_in]],
-    texture2d<float> attributes [[texture(0)]],
-    constant PathTracerUniforms& uniforms [[buffer(0)]]
-) {
-    PathTracerDepthOut out;
-    out.depth = 1.0;
-
-    uint width = attributes.get_width();
-    uint height = attributes.get_height();
-    if (width == 0 || height == 0 ||
-        uniforms.viewport.x <= 0.0 || uniforms.viewport.y <= 0.0) {
-        return out;
-    }
-
-    float2 uv = clamp(in.uv, float2(0.0), float2(1.0));
-    uint2 coord = uint2(
-        min((uint)(uv.x * (float)width), width - 1),
-        min((uint)((1.0 - uv.y) * (float)height), height - 1)
-    );
-    float hitDistance = attributes.read(coord).w;
-    if (hitDistance < 0.0) {
-        return out;
-    }
-
-    float2 pixel = float2(coord) + 0.5;
-    float2 ndc = float2(pixel.x / uniforms.viewport.x, pixel.y / uniforms.viewport.y) * 2.0 - 1.0;
-    ndc.y = -ndc.y;
-    float viewX = (ndc.x + uniforms.principalPointAndCounts.x) * uniforms.viewport.z * uniforms.viewport.w;
-    float viewY = (ndc.y + uniforms.principalPointAndCounts.y) * uniforms.viewport.z;
-    // Reconstructs the hit position along the PINHOLE ray. With depth of field the stored distance is along
-    // a lens-jittered ray, so this is a sub-`aperture`-radius approximation for the depth AOV — the lens
-    // sample for this pixel/frame is not persisted and cannot be recovered here. Identical to the pinhole
-    // reconstruction when `cameraLens.x == 0`.
-    float3 direction = pt_pinhole_ray_direction(uniforms, viewX, viewY);
-    float3 worldPosition = uniforms.cameraPosition.xyz + direction * hitDistance;
-    float4 clip = uniforms.viewProjection * float4(worldPosition, 1.0);
-    if (fabs(clip.w) < 1e-6) {
-        return out;
-    }
-
-    out.depth = clamp(clip.z / clip.w, 0.0, 1.0);
-    return out;
-}
 
 // Resolve one accumulated HDR sample buffer into display output. The filter keeps edges stable by
 // rejecting neighbours whose packed normal/depth attributes do not match the center pixel closely.
@@ -305,80 +253,4 @@ kernel void path_tracer_resolve(texture2d<float, access::write> output [[texture
     resolvedColor += bloomColor;
 
     output.write(float4(preview_apply_view_transform(resolvedColor, uniforms), 1.0), tid);
-}
-
-// Software-BVH progressive sample pass: builds a BVHSceneQuery and accumulates one jittered sample.
-kernel void path_tracer_first_hit(texture2d<float, access::read> previousAccumulation [[texture(0)]],
-                                        texture2d<float, access::write> nextAccumulation [[texture(1)]],
-                                        texture2d<float, access::write> attributes [[texture(2)]],
-                                        texture2d<float, access::write> motion [[texture(4)]],
-                                        texture2d<float, access::write> depth [[texture(5)]],
-                                        texture2d<float, access::write> diffuseAlbedo [[texture(6)]],
-                                        texture2d<float, access::write> specularAlbedo [[texture(7)]],
-                                        texture2d<float, access::write> roughness [[texture(8)]],
-                                        constant PathTracerTriangle* triangles [[buffer(0)]],
-                                        constant PathTracerLight* lights [[buffer(1)]],
-                                        constant PathTracerUniforms& uniforms [[buffer(2)]],
-                                        constant PathTracerBVHNode* nodes [[buffer(3)]],
-                                        texture2d<float> materialTextureAtlas [[texture(3)]],
-                                        constant PathTracerTextureRegion* materialTextureRegions [[buffer(7)]],
-                                        constant PathTracerEmissiveLight* emissiveLights [[buffer(8)]],
-                                        const device PathTracerReservoir* prevReservoir [[buffer(9)]],
-                                        device PathTracerReservoir* currentReservoir [[buffer(10)]],
-                                        sampler materialSampler [[sampler(0)]],
-                                        uint2 tid [[thread_position_in_grid]]) {
-    uint width = nextAccumulation.get_width();
-    uint height = nextAccumulation.get_height();
-    if (tid.x >= width || tid.y >= height) {
-        return;
-    }
-
-    uint triangleCount = (uint)round(uniforms.principalPointAndCounts.z);
-    uint nodeCount = uniforms.acceleration.x;
-    uint rootNodeIndex = uniforms.acceleration.y;
-    BVHSceneQuery scene{triangles, triangleCount, nodes, nodeCount, rootNodeIndex};
-    preview_accumulate_pixel(scene, lights, emissiveLights, uniforms, materialTextureAtlas, materialTextureRegions,
-                             materialSampler, previousAccumulation, nextAccumulation, attributes, motion, depth,
-                             diffuseAlbedo, specularAlbedo, roughness,
-                             prevReservoir, currentReservoir,
-                             tid, width, height);
-}
-
-// Metal RT traversal path. It resolves camera hits, direct-light visibility, reflected specular
-// rays, and the one diffuse bounce through the TLAS.
-kernel void path_tracer_metal_rt_first_hit(texture2d<float, access::read> previousAccumulation [[texture(0)]],
-                                                 texture2d<float, access::write> nextAccumulation [[texture(1)]],
-                                                 texture2d<float, access::write> attributes [[texture(2)]],
-                                                 texture2d<float, access::write> motion [[texture(4)]],
-                                                 texture2d<float, access::write> depth [[texture(5)]],
-                                                 texture2d<float, access::write> diffuseAlbedo [[texture(6)]],
-                                                 texture2d<float, access::write> specularAlbedo [[texture(7)]],
-                                                 texture2d<float, access::write> roughness [[texture(8)]],
-                                                 constant PathTracerTriangle* triangles [[buffer(0)]],
-                                                 constant PathTracerLight* lights [[buffer(1)]],
-                                                 constant PathTracerUniforms& uniforms [[buffer(2)]],
-                                                 constant PathTracerBVHNode* nodes [[buffer(3)]],
-                                                 constant uint* instancePrimitiveOffsets [[buffer(4)]],
-                                                 constant uint* primitiveTriangleIndices [[buffer(5)]],
-                                                 instance_acceleration_structure accelerationStructure [[buffer(6)]],
-                                                 texture2d<float> materialTextureAtlas [[texture(3)]],
-                                                 constant PathTracerTextureRegion* materialTextureRegions [[buffer(7)]],
-                                                 constant PathTracerEmissiveLight* emissiveLights [[buffer(8)]],
-                                                 const device PathTracerReservoir* prevReservoir [[buffer(9)]],
-                                                 device PathTracerReservoir* currentReservoir [[buffer(10)]],
-                                                 sampler materialSampler [[sampler(0)]],
-                                                 uint2 tid [[thread_position_in_grid]]) {
-    uint width = nextAccumulation.get_width();
-    uint height = nextAccumulation.get_height();
-    if (tid.x >= width || tid.y >= height) {
-        return;
-    }
-
-    uint triangleCount = (uint)round(uniforms.principalPointAndCounts.z);
-    RTSceneQuery scene{triangles, triangleCount, instancePrimitiveOffsets, primitiveTriangleIndices, accelerationStructure};
-    preview_accumulate_pixel(scene, lights, emissiveLights, uniforms, materialTextureAtlas, materialTextureRegions,
-                             materialSampler, previousAccumulation, nextAccumulation, attributes, motion, depth,
-                             diffuseAlbedo, specularAlbedo, roughness,
-                             prevReservoir, currentReservoir,
-                             tid, width, height);
 }

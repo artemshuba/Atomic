@@ -2136,7 +2136,10 @@ final class MetalPathTracerPassTests: XCTestCase {
             .deletingLastPathComponent()
             .deletingLastPathComponent()
             .appendingPathComponent("Sources/Metal")
-        var sourceURLs = [metalSourcesURL.appendingPathComponent("PathTracer.metal")]
+        var sourceURLs = try FileManager.default.contentsOfDirectory(
+            at: metalSourcesURL, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles])
+            .filter { $0.pathExtension == "metal" && $0.lastPathComponent.hasPrefix("PathTracer") }
+            .sorted { $0.lastPathComponent < $1.lastPathComponent }
         let splitDirectory = metalSourcesURL.appendingPathComponent("PathTracer", isDirectory: true)
         if FileManager.default.fileExists(atPath: splitDirectory.path) {
             let splitSources = try FileManager.default.contentsOfDirectory(

@@ -25,7 +25,9 @@ let package = Package(
                 .process("Metal/EditorOverlays.metal"),
                 .process("Metal/Sky.metal"),
                 .process("Metal/Shadows.metal"),
-                .process("Metal/PathTracer.metal"),
+                .process("Metal/PathTracerDepth.metal"),
+                .process("Metal/PathTracerDenoise.metal"),
+                .process("Metal/PathTracerKernels.metal"),
                 .process("Metal/PostProcess.metal"),
                 // Public shader-material headers, bundled so hosts compiling a
                 // fragment from a source string (makeLibrary(source:)) can

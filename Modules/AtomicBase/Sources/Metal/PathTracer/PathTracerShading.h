@@ -4,7 +4,7 @@
 constant uint previewToneMappingReinhard = 1;
 constant uint previewToneMappingACESApproximation = 2;
 
-static float3 preview_aces(float3 color) {
+static inline float3 preview_aces(float3 color) {
     const float a = 2.51;
     const float b = 0.03;
     const float c = 2.43;
@@ -13,7 +13,7 @@ static float3 preview_aces(float3 color) {
     return saturate((color * (a * color + b)) / (color * (c * color + d) + e));
 }
 
-static float3 preview_apply_view_transform(float3 linearColor, constant PathTracerUniforms& uniforms) {
+static inline float3 preview_apply_view_transform(float3 linearColor, constant PathTracerUniforms& uniforms) {
     uint toneMappingMode = (uint)round(uniforms.viewOptions.y);
     float exposureMultiplier = exp2(clamp(uniforms.viewOptions.x, -10.0, 10.0));
     float3 exposedColor = max(linearColor, float3(0.0)) * exposureMultiplier;
@@ -26,7 +26,7 @@ static float3 preview_apply_view_transform(float3 linearColor, constant PathTrac
     return exposedColor;
 }
 
-static float3 preview_background(float3 direction, constant PathTracerUniforms& uniforms) {
+static inline float3 preview_background(float3 direction, constant PathTracerUniforms& uniforms) {
     if (uniforms.backgroundZenith.w < 0.5) {
         return uniforms.backgroundZenith.rgb;
     }
@@ -38,7 +38,7 @@ static float3 preview_background(float3 direction, constant PathTracerUniforms& 
     return mix(uniforms.backgroundHorizon.rgb, uniforms.backgroundGround.rgb, t);
 }
 
-static float preview_volumetric_density_at(float3 worldPos, constant PathTracerUniforms& uniforms) {
+static inline float preview_volumetric_density_at(float3 worldPos, constant PathTracerUniforms& uniforms) {
     float heightFalloff = max(uniforms.volumetricOptions.z, 0.0);
     if (heightFalloff <= 0.0) {
         return 1.0;
@@ -47,14 +47,14 @@ static float preview_volumetric_density_at(float3 worldPos, constant PathTracerU
     return exp(-altitude * heightFalloff);
 }
 
-static float preview_volumetric_hg_phase(float cosTheta, float anisotropy) {
+static inline float preview_volumetric_hg_phase(float cosTheta, float anisotropy) {
     float g = clamp(anisotropy, -0.95, 0.95);
     float g2 = g * g;
     float denominator = max(1.0 + g2 - 2.0 * g * clamp(cosTheta, -1.0, 1.0), 0.001);
     return (1.0 - g2) / max(4.0 * pi * pow(denominator, 1.5), 0.0001);
 }
 
-static float3 preview_volumetric_light_radiance(float3 samplePosition,
+static inline float3 preview_volumetric_light_radiance(float3 samplePosition,
                                                 float3 viewRayDirection,
                                                 PathTracerLight light,
                                                 constant PathTracerUniforms& uniforms) {
@@ -101,7 +101,7 @@ static float3 preview_volumetric_light_radiance(float3 samplePosition,
         * phase;
 }
 
-static float3 preview_apply_volumetric_medium(float3 linearColor,
+static inline float3 preview_apply_volumetric_medium(float3 linearColor,
                                               float3 origin,
                                               float3 direction,
                                               float hitDistance,
@@ -158,7 +158,7 @@ static float3 preview_apply_volumetric_medium(float3 linearColor,
 // view-projection and the previous point through the previous view-projection; motion follows the MetalFX
 // convention (points to the pixel's location in the PREVIOUS frame, i.e. prevPixel - curPixel). Depth is
 // clip.z/clip.w in [0,1], matching `f_path_tracer_depth`.
-static void preview_motion_and_depth(float3 curPoint, float3 prevPoint, float w,
+static inline void preview_motion_and_depth(float3 curPoint, float3 prevPoint, float w,
                                      constant PathTracerUniforms& uniforms,
                                      thread float2& outMotion, thread float& outDepth) {
     outMotion = float2(0.0);
@@ -179,7 +179,7 @@ static void preview_motion_and_depth(float3 curPoint, float3 prevPoint, float w,
 }
 
 template<typename Scene>
-static float3 preview_direct_lighting(PreviewHit hit,
+static inline float3 preview_direct_lighting(PreviewHit hit,
                                       float3 baseColor,
                                       float roughness,
                                       float metallic,
@@ -362,11 +362,11 @@ static float3 preview_direct_lighting(PreviewHit hit,
     return color;
 }
 
-static float preview_luminance(float3 color) {
+static inline float preview_luminance(float3 color) {
     return dot(color, float3(0.2126, 0.7152, 0.0722));
 }
 
-static float3 preview_firefly_clamp(float3 color) {
+static inline float3 preview_firefly_clamp(float3 color) {
     float3 safeColor = max(color, float3(0.0));
     float luminance = preview_luminance(safeColor);
     float maximumLuminance = 24.0;
@@ -376,14 +376,14 @@ static float3 preview_firefly_clamp(float3 color) {
     return safeColor * (maximumLuminance / max(luminance, 0.0001));
 }
 
-static float3 preview_bloom_extract(float3 color) {
+static inline float3 preview_bloom_extract(float3 color) {
     float3 safeColor = max(color, float3(0.0));
     float luminance = preview_luminance(safeColor);
     float weight = smoothstep(1.2, 8.0, luminance) * 0.06;
     return safeColor * weight;
 }
 
-static uint2 preview_clamped_coord(uint2 coord, int2 offset, uint width, uint height) {
+static inline uint2 preview_clamped_coord(uint2 coord, int2 offset, uint width, uint height) {
     int2 maximum = int2(int(width) - 1, int(height) - 1);
     int2 resolved = clamp(int2(coord) + offset, int2(0), maximum);
     return uint2(resolved);
@@ -400,7 +400,7 @@ static uint2 preview_clamped_coord(uint2 coord, int2 offset, uint width, uint he
 //             is reconstructed from the hit triangle's luminance*area (matching the CPU-built CDF).
 // Folding the lobe-selection probability into p_bsdf is exactly what an earlier attempt omitted, which
 // under-counted emissive energy. `prevShadingPoint` is the previous vertex's position (the ray origin).
-static float pt_emitter_bsdf_mis_weight(float3 emitterRadiance,
+static inline float pt_emitter_bsdf_mis_weight(float3 emitterRadiance,
                                         float3 triV0, float3 triV1, float3 triV2,
                                         float3 hitPosition,
                                         float3 prevShadingPoint,
@@ -425,7 +425,7 @@ static float pt_emitter_bsdf_mis_weight(float3 emitterRadiance,
 // its target pdf p̂ and geometric terms are recomputed here so combining stays correct at the reusing pixel
 // (a sample that is backfacing or edge-on at this point yields `valid == false` and contributes nothing).
 
-static PathTracerReuseSample pt_evaluate_reuse_sample(
+static inline PathTracerReuseSample pt_evaluate_reuse_sample(
     PathTracerReservoir res,
     constant PathTracerEmissiveLight* emissiveLights,
     uint emissiveCount,

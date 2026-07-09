@@ -1,7 +1,7 @@
 #pragma once
 #include "PathTracerTypes.h"
 
-static float preview_halton(uint index, uint base) {
+static inline float preview_halton(uint index, uint base) {
     float result = 0.0;
     float invBase = 1.0 / float(base);
     float fraction = invBase;
@@ -14,7 +14,7 @@ static float preview_halton(uint index, uint base) {
     return result;
 }
 
-static float2 preview_pixel_jitter(uint sampleIndex) {
+static inline float2 preview_pixel_jitter(uint sampleIndex) {
     if (sampleIndex == 0u) {
         return float2(0.0);
     }
@@ -24,30 +24,30 @@ static float2 preview_pixel_jitter(uint sampleIndex) {
     );
 }
 
-static float preview_fract(float value) {
+static inline float preview_fract(float value) {
     return value - floor(value);
 }
 
-static float preview_hash_unit(uint value) {
+static inline float preview_hash_unit(uint value) {
     uint state = value;
     state = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
     state = (state >> 22u) ^ state;
     return float(state) / float(0xffffffffu);
 }
 
-static float2 preview_hash2(uint value) {
+static inline float2 preview_hash2(uint value) {
     return float2(
         preview_hash_unit(value * 747796405u + 2891336453u),
         preview_hash_unit(value * 277803737u + 1013904223u)
     );
 }
 
-static float3 preview_perpendicular(float3 direction) {
+static inline float3 preview_perpendicular(float3 direction) {
     float3 reference = abs(direction.y) < 0.9 ? float3(0.0, 1.0, 0.0) : float3(1.0, 0.0, 0.0);
     return normalize(cross(reference, direction));
 }
 
-static float3 preview_cosine_weighted_hemisphere_direction(float3 normal,
+static inline float3 preview_cosine_weighted_hemisphere_direction(float3 normal,
                                                            uint sampleIndex,
                                                            uint pixelSeed) {
     float3 N = normalize(normal);
@@ -64,7 +64,7 @@ static float3 preview_cosine_weighted_hemisphere_direction(float3 normal,
     return normalize(tangent * localX + N * localY + bitangent * localZ);
 }
 
-static float3 preview_sampled_directional_light_direction(float3 baseDirection,
+static inline float3 preview_sampled_directional_light_direction(float3 baseDirection,
                                                           uint sampleIndex,
                                                           uint pixelSeed) {
     constexpr float directionalLightAngularRadiusRadians = 0.035;
@@ -84,7 +84,7 @@ static float3 preview_sampled_directional_light_direction(float3 baseDirection,
     return normalize(direction + offset);
 }
 
-static float3 preview_sampled_local_light_position(float3 lightPosition,
+static inline float3 preview_sampled_local_light_position(float3 lightPosition,
                                                    float3 directionToLight,
                                                    float sourceRadius,
                                                    uint sampleIndex,
@@ -109,24 +109,24 @@ static float3 preview_sampled_local_light_position(float3 lightPosition,
 // shadowing is used here — not the raster Schlick-GGX approximation — so the sampling weight is
 // energy-conserving: for VNDF the BRDF*cos/pdf reduces to F * G2(V,L) / G1(V).
 
-static float pt_ggx_lambda(float NdotX, float alpha) {
+static inline float pt_ggx_lambda(float NdotX, float alpha) {
     float cosTheta = clamp(abs(NdotX), 1e-4, 1.0);
     float cos2 = cosTheta * cosTheta;
     float tan2 = max(1.0 - cos2, 0.0) / cos2;
     return 0.5 * (-1.0 + sqrt(1.0 + alpha * alpha * tan2));
 }
 
-static float pt_ggx_g1(float NdotX, float alpha) {
+static inline float pt_ggx_g1(float NdotX, float alpha) {
     return 1.0 / (1.0 + pt_ggx_lambda(NdotX, alpha));
 }
 
 // Height-correlated Smith G2.
-static float pt_ggx_g2(float NdotV, float NdotL, float alpha) {
+static inline float pt_ggx_g2(float NdotV, float NdotL, float alpha) {
     return 1.0 / (1.0 + pt_ggx_lambda(NdotV, alpha) + pt_ggx_lambda(NdotL, alpha));
 }
 
 // Sample a visible microfacet normal in the tangent frame (+Z = surface normal).
-static float3 pt_sample_ggx_vndf(float3 Ve, float alpha, float u1, float u2) {
+static inline float3 pt_sample_ggx_vndf(float3 Ve, float alpha, float u1, float u2) {
     float3 Vh = normalize(float3(alpha * Ve.x, alpha * Ve.y, Ve.z));
     float lensq = Vh.x * Vh.x + Vh.y * Vh.y;
     float3 T1 = lensq > 0.0 ? float3(-Vh.y, Vh.x, 0.0) * rsqrt(lensq) : float3(1.0, 0.0, 0.0);
@@ -143,7 +143,7 @@ static float3 pt_sample_ggx_vndf(float3 Ve, float alpha, float u1, float u2) {
 
 // Unpolarized dielectric Fresnel reflectance (exact), with `etaI`/`etaT` the IORs the ray travels
 // from/into. Returns 1 at total internal reflection.
-static float pt_dielectric_fresnel(float cosThetaI, float etaI, float etaT) {
+static inline float pt_dielectric_fresnel(float cosThetaI, float etaI, float etaT) {
     cosThetaI = clamp(cosThetaI, 0.0, 1.0);
     float sinThetaT = (etaI / etaT) * sqrt(max(0.0, 1.0 - cosThetaI * cosThetaI));
     if (sinThetaT >= 1.0) {
@@ -163,7 +163,7 @@ static float pt_dielectric_fresnel(float cosThetaI, float etaI, float etaT) {
 // bound to the PT kernel — is where an alias table pays off; see the GI design doc's env-IS note).
 // Returns the sampled direction and its solid-angle pdf; the caller evaluates `preview_background(wi)`,
 // shadow-checks, and MIS-combines with the background-miss BSDF partner.
-static float3 pt_sample_environment_direction(float3 normal, uint sampleIndex, uint seed, thread float& pdf) {
+static inline float3 pt_sample_environment_direction(float3 normal, uint sampleIndex, uint seed, thread float& pdf) {
     float3 wi = preview_cosine_weighted_hemisphere_direction(normal, sampleIndex, seed);
     pdf = max(dot(normal, wi), 0.0) * (1.0 / 3.14159265);
     return wi;
@@ -171,7 +171,7 @@ static float3 pt_sample_environment_direction(float3 normal, uint sampleIndex, u
 
 // Maps a unit-square sample to a point on the unit disk via Shirley's concentric mapping. Lower area
 // distortion than the naive `(sqrt(u), 2*pi*v)` polar map, so lens bokeh stays even across the disk.
-static float2 pt_concentric_sample_disk(float2 u) {
+static inline float2 pt_concentric_sample_disk(float2 u) {
     float2 offset = 2.0 * u - 1.0;
     if (offset.x == 0.0 && offset.y == 0.0) {
         return float2(0.0);

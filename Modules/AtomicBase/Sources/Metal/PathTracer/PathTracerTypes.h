@@ -39,7 +39,7 @@ struct PathTracerTriangle {
 
 // Maps a current-frame world-space point to its previous-frame world position via the per-triangle
 // motion delta (identity → returns `point` unchanged, the static / camera-only path).
-static float3 pt_previous_world_position(thread const PathTracerTriangle& triangle, float3 point) {
+static inline float3 pt_previous_world_position(thread const PathTracerTriangle& triangle, float3 point) {
     float4 p = float4(point, 1.0);
     return float3(dot(triangle.motionRow0, p),
                   dot(triangle.motionRow1, p),
@@ -75,7 +75,7 @@ struct PathTracerEmissiveLight {
 
 // Walker alias-table sample: O(1) power-proportional emitter selection. Draw a bucket uniformly, then a
 // second uniform decides whether to keep the bucket's emitter or jump to its alias. `count` must be > 0.
-static uint pt_sample_emitter_alias(constant PathTracerEmissiveLight* emissiveLights,
+static inline uint pt_sample_emitter_alias(constant PathTracerEmissiveLight* emissiveLights,
                                     uint count, float u0, float u1) {
     uint bucket = min((uint)(u0 * (float)count), count - 1u);
     float threshold = emissiveLights[bucket].aliasData.y;
@@ -136,7 +136,7 @@ struct PathTracerUniforms {
 // Normalized pinhole view-ray direction for a pixel's view-plane coordinates (`viewX`/`viewY` already
 // carry the principal-point offset and aspect scale). Shared by the depth reconstruction and the
 // primary-ray generator so both stay in lockstep; the thin-lens path builds on this exact base ray.
-static float3 pt_pinhole_ray_direction(constant PathTracerUniforms& uniforms, float viewX, float viewY) {
+static inline float3 pt_pinhole_ray_direction(constant PathTracerUniforms& uniforms, float viewX, float viewY) {
     return normalize(
         uniforms.cameraForward.xyz +
         uniforms.cameraRight.xyz * viewX +

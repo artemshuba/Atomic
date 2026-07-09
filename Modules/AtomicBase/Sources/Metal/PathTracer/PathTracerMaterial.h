@@ -1,12 +1,12 @@
 #pragma once
 #include "PathTracerSampling.h"
 
-static bool preview_valid_texture_slot(float slot, uint textureRegionCount) {
+static inline bool preview_valid_texture_slot(float slot, uint textureRegionCount) {
     int index = int(round(slot));
     return index >= 0 && index < int(textureRegionCount);
 }
 
-static float3 preview_sample_texture(texture2d<float> materialTextureAtlas,
+static inline float3 preview_sample_texture(texture2d<float> materialTextureAtlas,
                                      constant PathTracerTextureRegion* materialTextureRegions,
                                      uint materialTextureRegionCount,
                                      sampler materialSampler,
@@ -27,7 +27,7 @@ static float3 preview_sample_texture(texture2d<float> materialTextureAtlas,
     return materialTextureAtlas.sample(materialSampler, atlasUV).rgb;
 }
 
-static float3 preview_base_color(PreviewHit hit,
+static inline float3 preview_base_color(PreviewHit hit,
                                  texture2d<float> materialTextureAtlas,
                                  constant PathTracerTextureRegion* materialTextureRegions,
                                  uint materialTextureRegionCount,
@@ -45,11 +45,11 @@ static float3 preview_base_color(PreviewHit hit,
     return baseColor;
 }
 
-static float3 preview_explicit_emission(PathTracerTriangle triangle) {
+static inline float3 preview_explicit_emission(PathTracerTriangle triangle) {
     return max(triangle.emissionColorAndStrength.rgb, float3(0.0)) * max(triangle.emissionColorAndStrength.w, 0.0);
 }
 
-static float3 preview_emission(PreviewHit hit,
+static inline float3 preview_emission(PreviewHit hit,
                                texture2d<float> materialTextureAtlas,
                                constant PathTracerTextureRegion* materialTextureRegions,
                                uint materialTextureRegionCount,
@@ -69,7 +69,7 @@ static float3 preview_emission(PreviewHit hit,
     return emission;
 }
 
-static float3 preview_unlit_surface_radiance(PreviewHit hit,
+static inline float3 preview_unlit_surface_radiance(PreviewHit hit,
                                              texture2d<float> materialTextureAtlas,
                                              constant PathTracerTextureRegion* materialTextureRegions,
                                              uint materialTextureRegionCount,
@@ -78,7 +78,7 @@ static float3 preview_unlit_surface_radiance(PreviewHit hit,
         + preview_emission(hit, materialTextureAtlas, materialTextureRegions, materialTextureRegionCount, materialSampler);
 }
 
-static PreviewTangentFrame preview_tangent_frame(PreviewHit hit, float3 surfaceNormal) {
+static inline PreviewTangentFrame preview_tangent_frame(PreviewHit hit, float3 surfaceNormal) {
     PreviewTangentFrame frame;
     frame.tangent = float3(1.0, 0.0, 0.0);
     frame.bitangent = float3(0.0, 1.0, 0.0);
@@ -118,7 +118,7 @@ static PreviewTangentFrame preview_tangent_frame(PreviewHit hit, float3 surfaceN
     return frame;
 }
 
-static float3 preview_mapped_tangent_normal(float3 tangentNormal,
+static inline float3 preview_mapped_tangent_normal(float3 tangentNormal,
                                             float3 surfaceNormal,
                                             PreviewTangentFrame frame) {
     if (!frame.valid || length(tangentNormal) <= 0.000001) {
@@ -132,7 +132,7 @@ static float3 preview_mapped_tangent_normal(float3 tangentNormal,
     return length(mappedNormal) > 0.000001 ? normalize(mappedNormal) : surfaceNormal;
 }
 
-static float preview_distribution_ggx_anisotropic(float3 N,
+static inline float preview_distribution_ggx_anisotropic(float3 N,
                                                   float3 H,
                                                   float3 T,
                                                   float3 B,
@@ -151,7 +151,7 @@ static float preview_distribution_ggx_anisotropic(float3 N,
     return 1.0 / max(pi * alphaX * alphaY * denominator * denominator, 0.0001);
 }
 
-static void preview_rotated_anisotropy_frame(PreviewHit hit,
+static inline void preview_rotated_anisotropy_frame(PreviewHit hit,
                                              float3 normal,
                                              float rotation,
                                              thread float3& tangent,
@@ -165,7 +165,7 @@ static void preview_rotated_anisotropy_frame(PreviewHit hit,
     bitangent = normalize(-T * s + B * c);
 }
 
-static float3 preview_sheen_brdf(float sheenAmount,
+static inline float3 preview_sheen_brdf(float sheenAmount,
                                  float3 sheenTint,
                                  float sheenRoughness,
                                  float HdotV,
@@ -175,7 +175,7 @@ static float3 preview_sheen_brdf(float sheenAmount,
     return max(sheenTint, float3(0.0)) * saturate(sheenAmount) * glancing * (1.0 - metallic);
 }
 
-static float preview_sample_height(texture2d<float> materialTextureAtlas,
+static inline float preview_sample_height(texture2d<float> materialTextureAtlas,
                                    constant PathTracerTextureRegion* materialTextureRegions,
                                    uint materialTextureRegionCount,
                                    sampler materialSampler,
@@ -192,7 +192,7 @@ static float preview_sample_height(texture2d<float> materialTextureAtlas,
     ).r);
 }
 
-static float3 preview_shading_normal(PreviewHit hit,
+static inline float3 preview_shading_normal(PreviewHit hit,
                                      texture2d<float> materialTextureAtlas,
                                      constant PathTracerTextureRegion* materialTextureRegions,
                                      uint materialTextureRegionCount,
@@ -236,7 +236,7 @@ static float3 preview_shading_normal(PreviewHit hit,
     return preview_mapped_tangent_normal(tangentNormal, surfaceNormal, frame);
 }
 
-static PreviewMaterialSample preview_material_sample(PreviewHit hit,
+static inline PreviewMaterialSample preview_material_sample(PreviewHit hit,
                                                      texture2d<float> materialTextureAtlas,
                                                      constant PathTracerTextureRegion* materialTextureRegions,
                                                      uint materialTextureRegionCount,

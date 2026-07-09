@@ -35,7 +35,7 @@ final class MetalPathTracerPreviewDriver {
 
     /// Sub-pixel jitter offset the megakernel applied for `sampleIndex`, fed to the MetalFX temporal
     /// scaler so it can resolve sub-pixel detail. Mirrors `preview_pixel_jitter`/`preview_halton` in
-    /// PathTracer.metal exactly (Halton base 2/3, centered on the pixel) — keep the two in sync.
+    /// `PathTracerSampling.h` exactly (Halton base 2/3, centered on the pixel) — keep the two in sync.
     /// (Moved from `MetalRenderer` in the item-4 cleanup; the preview driver is its only render-path
     /// caller.)
     static func jitterOffset(sampleIndex: Int) -> SIMD2<Float> {

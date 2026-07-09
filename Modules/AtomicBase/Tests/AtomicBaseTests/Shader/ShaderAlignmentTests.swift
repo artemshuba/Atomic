@@ -790,7 +790,7 @@ final class ShaderAlignmentTests: XCTestCase {
         XCTAssertEqual(MemoryLayout<GPUPathTracerUniforms>.offset(of: \.volumetricOptions), 304)
     }
 
-    /// The ReSTIR DI reservoir mirrors `PathTracerReservoir` in `PathTracer.metal`; the ping-pong buffers are
+    /// The ReSTIR DI reservoir mirrors `PathTracerReservoir` in `PathTracerTypes.h`; the ping-pong buffers are
     /// sized by `MemoryLayout<GPUReservoir>.stride`, so a drift here silently corrupts reuse. 48 bytes since
     /// the format gained the store-time geometry (`geometry`) for the spatial-reuse validity guard.
     func testPathTracerReservoirLayout() {

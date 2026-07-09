@@ -1,4 +1,5 @@
 #pragma once
+#include "PathTracerIntersect.h"
 #include "PathTracerShading.h"
 
 // P0 path-state foundation: trace one full light path for a pixel sample. A bounded loop with
@@ -13,7 +14,7 @@
 // small default). Reports the primary hit's shading normal + distance for the resolve/denoise pass.
 
 template<typename Scene>
-static float3 pt_trace_path(float3 origin,
+static inline float3 pt_trace_path(float3 origin,
                             float3 direction,
                             thread const Scene& scene,
                             constant PathTracerLight* lights,
@@ -629,7 +630,7 @@ static float3 pt_trace_path(float3 origin,
 // disk in the camera right/up basis and re-aimed through the point where the pinhole ray crosses the
 // focus plane at `cameraLens.y` (focus distance) along the forward axis. Standard thin-lens: geometry on
 // the focus plane stays sharp; nearer/farther geometry blurs, converging with samples.
-static void pt_generate_primary_ray(constant PathTracerUniforms& uniforms,
+static inline void pt_generate_primary_ray(constant PathTracerUniforms& uniforms,
                                     float viewX, float viewY,
                                     uint sampleSeed, uint pixelSeed,
                                     thread float3& outOrigin, thread float3& outDirection) {
@@ -659,7 +660,7 @@ static void pt_generate_primary_ray(constant PathTracerUniforms& uniforms,
 // `pt_trace_path` and blend it into the running accumulation. The only per-backend difference is the
 // `Scene` query the kernel hands in.
 template<typename Scene>
-static void preview_accumulate_pixel(thread const Scene& scene,
+static inline void preview_accumulate_pixel(thread const Scene& scene,
                                      constant PathTracerLight* lights,
                                      constant PathTracerEmissiveLight* emissiveLights,
                                      constant PathTracerUniforms& uniforms,

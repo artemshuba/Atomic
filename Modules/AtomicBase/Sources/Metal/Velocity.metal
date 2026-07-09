@@ -7,7 +7,7 @@ using namespace metal;
 // (single-sample, independent of the multisampled forward pass — same structure as the SSR
 // G-buffer prepass). Each fragment stores the screen-space pixel delta current→previous
 // (`prevPixel - curPixel`, y-down pixel coordinates), matching the path tracer's motion AOV and
-// the MetalFX convention exactly (see `preview_motion_and_depth` in PathTracer.metal), so the
+// the MetalFX convention exactly (see `preview_motion_and_depth` in `PathTracerShading.h`), so the
 // raster and PT lanes agree on one motion encoding. `(0, 0)` for a static scene with a static
 // camera.
 //

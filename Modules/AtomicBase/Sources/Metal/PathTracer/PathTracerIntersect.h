@@ -2,7 +2,7 @@
 #include "PathTracerTypes.h"
 using namespace raytracing;
 
-static bool preview_intersect_triangle(float3 origin,
+static inline bool preview_intersect_triangle(float3 origin,
                                        float3 direction,
                                        PathTracerTriangle triangle,
                                        thread float& distance,
@@ -41,7 +41,7 @@ static bool preview_intersect_triangle(float3 origin,
     return true;
 }
 
-static bool preview_intersect_aabb_axis(float origin,
+static inline bool preview_intersect_aabb_axis(float origin,
                                         float direction,
                                         float minimum,
                                         float maximum,
@@ -65,7 +65,7 @@ static bool preview_intersect_aabb_axis(float origin,
     return tMin <= tMax;
 }
 
-static bool preview_intersect_aabb(float3 origin,
+static inline bool preview_intersect_aabb(float3 origin,
                                    float3 direction,
                                    PathTracerBVHNode node,
                                    float closestDistance) {
@@ -83,7 +83,7 @@ static bool preview_intersect_aabb(float3 origin,
     return tMax >= max(tMin, 0.0);
 }
 
-static void preview_accept_triangle_hit(thread PreviewHit& hit,
+static inline void preview_accept_triangle_hit(thread PreviewHit& hit,
                                         float3 origin,
                                         float3 direction,
                                         float distance,
@@ -105,7 +105,7 @@ static void preview_accept_triangle_hit(thread PreviewHit& hit,
     hit.didHit = true;
 }
 
-static PreviewHit preview_intersect_scene_bruteforce(float3 origin,
+static inline PreviewHit preview_intersect_scene_bruteforce(float3 origin,
                                                      float3 direction,
                                                      constant PathTracerTriangle* triangles,
                                                      uint triangleCount,
@@ -130,7 +130,7 @@ static PreviewHit preview_intersect_scene_bruteforce(float3 origin,
     return hit;
 }
 
-static PreviewHit preview_intersect_scene(float3 origin,
+static inline PreviewHit preview_intersect_scene(float3 origin,
                                           float3 direction,
                                           constant PathTracerTriangle* triangles,
                                           uint triangleCount,
@@ -193,7 +193,7 @@ static PreviewHit preview_intersect_scene(float3 origin,
     return hit;
 }
 
-static PreviewHit preview_intersect_scene_metal_rt(float3 origin,
+static inline PreviewHit preview_intersect_scene_metal_rt(float3 origin,
                                                    float3 direction,
                                                    constant PathTracerTriangle* triangles,
                                                    uint triangleCount,
