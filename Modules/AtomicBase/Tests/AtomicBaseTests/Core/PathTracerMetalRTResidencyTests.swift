@@ -1,4 +1,5 @@
 import XCTest
+import Foundation
 import CoreGraphics
 @testable import AtomicBase
 
@@ -137,5 +138,35 @@ final class PathTracerMetalRTResidencyTests: XCTestCase {
             hardware, compute, accuracy: max(8, compute * 0.2),
             "hardware MetalRT must converge to the same image as the compute BVH backend "
             + "(compute \(compute), hardware \(hardware))")
+    }
+
+    /// The engine source under inspection, resolved relative to this test file (same scheme as
+    /// `ShaderMaterialABISource`): `Core/` → `../../../Sources/Metal`.
+    private static let passSourceURL = URL(fileURLWithPath: #filePath)
+        .deletingLastPathComponent()
+        .appendingPathComponent("../../../Sources/Metal/MetalPathTracerPass.swift")
+        .standardizedFileURL
+
+    /// Deterministic complement to the two behavioural tests above. Those only fail on a GPU under enough
+    /// memory pressure to actually evict the BLAS, so on a machine with ample headroom a regression could
+    /// slip through. This source-inspection guard always fails if `renderMetalRT` stops marking the
+    /// bottom-level structures resident, pinning the one line the whole fix hinges on.
+    func testRenderMetalRTMarksBottomLevelStructuresResident() throws {
+        let source = try String(contentsOf: Self.passSourceURL, encoding: .utf8)
+        guard let decl = source.range(of: "func renderMetalRT(") else {
+            return XCTFail("could not find renderMetalRT in MetalPathTracerPass.swift")
+        }
+        // Bound the method body: from its declaration to the next method at the same (4-space) indent.
+        let afterDecl = source[decl.upperBound...]
+        let body = afterDecl.range(of: "\n    func ").map { String(afterDecl[..<$0.lowerBound]) }
+            ?? String(afterDecl)
+        XCTAssertTrue(
+            body.contains("setAccelerationStructure"),
+            "renderMetalRT should bind the top-level acceleration structure")
+        XCTAssertTrue(
+            body.contains("useResource") && body.contains("bottomLevelAccelerationStructures"),
+            "renderMetalRT must mark every bottom-level acceleration structure resident via useResource. "
+            + "Binding only the TLAS lets the driver evict the BLAS under memory pressure, and the "
+            + "path-traced image collapses to the background (see the behavioural tests in this file).")
     }
 }
