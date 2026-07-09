@@ -976,13 +976,7 @@ final class MetalPathTracerPassTests: XCTestCase {
     }
 
     func testPathTracerShaderUsesTextureAtlasInsteadOfStaticTextureArray() throws {
-        let sourceURL = URL(fileURLWithPath: #filePath)
-            .deletingLastPathComponent()
-            .deletingLastPathComponent()
-            .deletingLastPathComponent()
-            .deletingLastPathComponent()
-            .appendingPathComponent("Sources/Metal/PathTracer.metal")
-        let source = try String(contentsOf: sourceURL, encoding: .utf8)
+        let source = try pathTracerShaderSource()
 
         XCTAssertTrue(source.contains("PathTracerTextureRegion"))
         XCTAssertFalse(source.contains("array<texture2d<float>"))
@@ -1010,13 +1004,7 @@ final class MetalPathTracerPassTests: XCTestCase {
     }
 
     func testPathTracerShaderClampsFirefliesAndAddsSmallBloom() throws {
-        let sourceURL = URL(fileURLWithPath: #filePath)
-            .deletingLastPathComponent()
-            .deletingLastPathComponent()
-            .deletingLastPathComponent()
-            .deletingLastPathComponent()
-            .appendingPathComponent("Sources/Metal/PathTracer.metal")
-        let source = try String(contentsOf: sourceURL, encoding: .utf8)
+        let source = try pathTracerShaderSource()
 
         XCTAssertTrue(source.contains("preview_firefly_clamp"))
         // Both backends accumulate through the shared `preview_accumulate_pixel`, so the sample-path
@@ -1027,13 +1015,7 @@ final class MetalPathTracerPassTests: XCTestCase {
     }
 
     func testPathTracerShaderWritesMotionVectorAOV() throws {
-        let sourceURL = URL(fileURLWithPath: #filePath)
-            .deletingLastPathComponent()
-            .deletingLastPathComponent()
-            .deletingLastPathComponent()
-            .deletingLastPathComponent()
-            .appendingPathComponent("Sources/Metal/PathTracer.metal")
-        let source = try String(contentsOf: sourceURL, encoding: .utf8)
+        let source = try pathTracerShaderSource()
 
         // The shared sample path exports the motion-vector AOV (keystone for temporal/MetalFX). Both
         // kernels bind it at texture index 4, and the write appears once in `preview_accumulate_pixel`.
@@ -1042,13 +1024,7 @@ final class MetalPathTracerPassTests: XCTestCase {
     }
 
     func testPathTracerShaderReadsRussianRouletteStartFromUniforms() throws {
-        let sourceURL = URL(fileURLWithPath: #filePath)
-            .deletingLastPathComponent()
-            .deletingLastPathComponent()
-            .deletingLastPathComponent()
-            .deletingLastPathComponent()
-            .appendingPathComponent("Sources/Metal/PathTracer.metal")
-        let source = try String(contentsOf: sourceURL, encoding: .utf8)
+        let source = try pathTracerShaderSource()
 
         // RR start is configured via RendererPathTracerSettings and packed into viewOptions.w; the shader
         // must read it from the uniform, not the old hardcoded constant.
@@ -1123,13 +1099,7 @@ final class MetalPathTracerPassTests: XCTestCase {
     }
 
     func testPathTracerShaderUsesPowerWeightedEmissiveSelection() throws {
-        let sourceURL = URL(fileURLWithPath: #filePath)
-            .deletingLastPathComponent()
-            .deletingLastPathComponent()
-            .deletingLastPathComponent()
-            .deletingLastPathComponent()
-            .appendingPathComponent("Sources/Metal/PathTracer.metal")
-        let source = try String(contentsOf: sourceURL, encoding: .utf8)
+        let source = try pathTracerShaderSource()
 
         // NEE must select emitters power-proportionally: the O(1) Walker alias table
         // (pt_sample_emitter_alias) and weight by the stored selection pdf (light.v1.w), not uniformly.
@@ -1426,13 +1396,7 @@ final class MetalPathTracerPassTests: XCTestCase {
     }
 
     func testPathTracerShaderReprojectsMotionAndDepthFromPreviousViewProjection() throws {
-        let sourceURL = URL(fileURLWithPath: #filePath)
-            .deletingLastPathComponent()
-            .deletingLastPathComponent()
-            .deletingLastPathComponent()
-            .deletingLastPathComponent()
-            .appendingPathComponent("Sources/Metal/PathTracer.metal")
-        let source = try String(contentsOf: sourceURL, encoding: .utf8)
+        let source = try pathTracerShaderSource()
 
         // Motion vectors must be reprojected through the previous frame's matrix (real, not the zero
         // stub), and the device-depth AOV must be written — both inputs to the MetalFX temporal scaler.
@@ -2163,6 +2127,27 @@ final class MetalPathTracerPassTests: XCTestCase {
             _ = atlas.frame(for: references)
         }
         XCTFail("Texture atlas did not become ready", file: file, line: line)
+    }
+
+    private func pathTracerShaderSource() throws -> String {
+        let metalSourcesURL = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent("Sources/Metal")
+        var sourceURLs = [metalSourcesURL.appendingPathComponent("PathTracer.metal")]
+        let splitDirectory = metalSourcesURL.appendingPathComponent("PathTracer", isDirectory: true)
+        if FileManager.default.fileExists(atPath: splitDirectory.path) {
+            let splitSources = try FileManager.default.contentsOfDirectory(
+                at: splitDirectory, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles])
+                .filter { $0.pathExtension == "h" || $0.pathExtension == "metal" }
+                .sorted { $0.lastPathComponent < $1.lastPathComponent }
+            sourceURLs.append(contentsOf: splitSources)
+        }
+        return try sourceURLs
+            .map { try String(contentsOf: $0, encoding: .utf8) }
+            .joined(separator: "\n")
     }
 
     private func makeAtomicBaseLibrary(device: MTLDevice) throws -> MTLLibrary {

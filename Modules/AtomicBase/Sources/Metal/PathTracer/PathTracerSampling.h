@@ -169,6 +169,8 @@ static float3 pt_sample_environment_direction(float3 normal, uint sampleIndex, u
     return wi;
 }
 
+// Maps a unit-square sample to a point on the unit disk via Shirley's concentric mapping. Lower area
+// distortion than the naive `(sqrt(u), 2*pi*v)` polar map, so lens bokeh stays even across the disk.
 static float2 pt_concentric_sample_disk(float2 u) {
     float2 offset = 2.0 * u - 1.0;
     if (offset.x == 0.0 && offset.y == 0.0) {
