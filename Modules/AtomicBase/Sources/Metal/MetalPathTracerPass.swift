@@ -1592,7 +1592,12 @@ final class MetalPathTracerPass {
                     cos(light.innerConeAngle),
                     cos(light.outerConeAngle)
                 ),
-                volumetricData: SIMD4<Float>(light.participatesInVolumetrics ? 1 : 0, 0, 0, 0),
+                volumetricData: SIMD4<Float>(
+                    light.participatesInVolumetrics ? 1 : 0,
+                    light.volumetricMultiplier,
+                    0,
+                    0
+                ),
                 areaTangentAndHalfWidth: light.type == .area
                     ? SIMD4<Float>(light.areaTangent.x, light.areaTangent.y, light.areaTangent.z,
                                    max(light.areaWidth * 0.5, 0.0001))

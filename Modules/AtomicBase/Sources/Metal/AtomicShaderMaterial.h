@@ -62,7 +62,7 @@ struct SceneLight {
     float4 directionAndRange;   // xyz=world direction the light travels, w=range
     float4 colorAndIntensity;   // rgb=color, w=intensity
     float4 shadowData;
-    float4 volumetricData;
+    float4 volumetricData;      // x=participates in volumetrics (0/1), y=volumetric multiplier, zw=reserved
     float4 rtShadowData;        // x=RT shadow-mask layer (-1=none), yzw=reserved (appended, inert for hosts)
     float4 areaTangentAndHalfWidth; // area rect (type 3): xyz=world tangent (width axis), w=half-width (appended, inert for hosts)
     float4 areaData;            // area rect (type 3): x=half-height, y=two-sided (0/1), zw=reserved (appended, inert for hosts)

@@ -254,6 +254,31 @@ final class AtomicSceneAssetLoaderTests: XCTestCase {
         XCTAssertEqual(light.outerConeAngle, 30 * .pi / 180, accuracy: 0.0001)
     }
 
+    func testLoadsHDRPLikeLightAuthoringFields() async throws {
+        let sceneAsset = try await loadSceneAsset(Self.hdrpLikeLightSceneJSON)
+
+        let topLevel = try XCTUnwrap(sceneAsset.lights.first)
+        XCTAssertEqual(topLevel.type, .point)
+        XCTAssertEqual(topLevel.intensity, 600, accuracy: 0.0001)
+        XCTAssertEqual(topLevel.intensityUnit, .lumen)
+        XCTAssertEqual(topLevel.intensityMultiplier, 0.5, accuracy: 0.0001)
+        XCTAssertEqual(topLevel.luxAtDistance, 0.5, accuracy: 0.0001)
+        XCTAssertEqual(topLevel.volumetricMultiplier, 0.25, accuracy: 0.0001)
+
+        let nested = try XCTUnwrap(sceneAsset.nodes.first?.light)
+        XCTAssertEqual(nested.type, .directional)
+        XCTAssertEqual(nested.intensity, -2, accuracy: 0.0001)
+        XCTAssertEqual(nested.intensityUnit, .ev100)
+        XCTAssertEqual(nested.intensityMultiplier, 2, accuracy: 0.0001)
+
+        let scene = Scene()
+        scene.addSceneAsset(sceneAsset)
+        let topLevelLightNode = try XCTUnwrap(scene.root.children.first { $0.name == "Photometric Point" })
+        let topLevelLight = try XCTUnwrap(topLevelLightNode.getComponent(LightComponent.self))
+        XCTAssertEqual(topLevelLight.rendererIntensity, 0.5, accuracy: 0.0001)
+        XCTAssertEqual(topLevelLight.volumetricMultiplier, 0.25, accuracy: 0.0001)
+    }
+
     func testLoadsAreaLightWithExtentAndSidedness() async throws {
         let sceneAsset = try await loadSceneAsset(Self.areaLightSceneJSON)
 
@@ -970,6 +995,34 @@ final class AtomicSceneAssetLoaderTests: XCTestCase {
           "outerConeAngle": 30,
           "position": [0, 4, 0],
           "rotation": [-1.5708, 0, 0]
+        }
+      ]
+    }
+    """
+
+    private static let hdrpLikeLightSceneJSON = """
+    {
+      "lights": [
+        {
+          "name": "Photometric Point",
+          "type": "point",
+          "intensity": 600,
+          "intensityUnit": "lumen",
+          "intensityMultiplier": 0.5,
+          "luxAtDistance": 0.5,
+          "range": 12,
+          "volumetricMultiplier": 0.25
+        }
+      ],
+      "nodes": [
+        {
+          "name": "EV Sun",
+          "light": {
+            "type": "directional",
+            "intensity": -2,
+            "intensityUnit": "ev100",
+            "intensityMultiplier": 2
+          }
         }
       ]
     }

@@ -58,7 +58,8 @@ static inline float3 preview_volumetric_light_radiance(float3 samplePosition,
                                                 float3 viewRayDirection,
                                                 PathTracerLight light,
                                                 constant PathTracerUniforms& uniforms) {
-    if (light.volumetricData.x <= 0.5 || light.colorAndIntensity.w <= 0.0) {
+    float volumetricMultiplier = max(light.volumetricData.y, 0.0);
+    if (light.volumetricData.x <= 0.5 || volumetricMultiplier <= 0.0 || light.colorAndIntensity.w <= 0.0) {
         return float3(0.0);
     }
 
@@ -97,6 +98,7 @@ static inline float3 preview_volumetric_light_radiance(float3 samplePosition,
     float phase = preview_volumetric_hg_phase(dot(lightDirection, -viewRayDirection), uniforms.volumetricParams.w);
     return max(light.colorAndIntensity.rgb, float3(0.0))
         * max(light.colorAndIntensity.w, 0.0)
+        * volumetricMultiplier
         * attenuation
         * phase;
 }

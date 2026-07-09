@@ -1056,7 +1056,12 @@ final class MetalForwardRenderPass: @unchecked Sendable {
             directionAndRange: SIMD4<Float>(light.direction.x, light.direction.y, light.direction.z, max(light.range, 0.001)),
             colorAndIntensity: SIMD4<Float>(light.color.x, light.color.y, light.color.z, intensity),
             shadowData: SIMD4<Float>(Float(pointShadowSlice), Float(spotShadowSlice), cosInner, cosOuter),
-            volumetricData: SIMD4<Float>(light.participatesInVolumetrics ? 1 : 0, 0, 0, 0),
+            volumetricData: SIMD4<Float>(
+                light.participatesInVolumetrics ? 1 : 0,
+                light.volumetricMultiplier,
+                0,
+                0
+            ),
             rtShadowData: SIMD4<Float>(Float(rtShadowLayer), 0, 0, 0),
             areaTangentAndHalfWidth: areaTangentAndHalfWidth,
             areaData: areaData

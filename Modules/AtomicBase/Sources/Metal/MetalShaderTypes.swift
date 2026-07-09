@@ -568,7 +568,7 @@ struct GPULight {
     /// (-1 = none), z = cos(inner cone half-angle), w = cos(outer cone half-angle). z/w are only
     /// meaningful for spot lights.
     var shadowData: SIMD4<Float>
-    /// x = participates in renderer volumetrics (0/1), yzw = reserved.
+    /// x = participates in renderer volumetrics (0/1), y = volumetric multiplier, zw = reserved.
     var volumetricData: SIMD4<Float>
     /// Ray-traced shadows: x = RT shadow-mask layer index (-1 = this light has no RT mask; it uses its
     /// shadow map, unchanged), yzw = reserved. Appended field, default -1 so a non-RT light is

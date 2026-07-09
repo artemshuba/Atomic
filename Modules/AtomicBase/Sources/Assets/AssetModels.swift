@@ -697,8 +697,14 @@ public struct SceneLightAsset: Sendable {
     public var color: Vector3
     /// Light intensity.
     public var intensity: Float
+    /// Unit used to interpret ``intensity``.
+    public var intensityUnit: LightIntensityUnit
+    /// Post-conversion dimmer applied to the light.
+    public var intensityMultiplier: Float
     /// Point/spot influence range.
     public var range: Float
+    /// Distance at which finite lux-authored lights match ``intensity``.
+    public var luxAtDistance: Float
     /// Approximate light source radius.
     public var sourceRadius: Float
     /// Whether this light should cast shadows.
@@ -717,6 +723,8 @@ public struct SceneLightAsset: Sendable {
     public var areaHeight: Float
     /// Whether an `.area` rect emits from both faces.
     public var isTwoSided: Bool
+    /// Per-light volumetric injection multiplier.
+    public var volumetricMultiplier: Float
 
     /// Creates a top-level light asset.
     public init(
@@ -724,7 +732,10 @@ public struct SceneLightAsset: Sendable {
         type: LightType = .point,
         color: Vector3 = Vector3(1, 1, 1),
         intensity: Float = 1,
+        intensityUnit: LightIntensityUnit = .legacy,
+        intensityMultiplier: Float = 1,
         range: Float = 10,
+        luxAtDistance: Float = LightComponent.defaultLuxAtDistance,
         sourceRadius: Float = LightComponent.defaultSourceRadius,
         castsShadows: Bool = false,
         innerConeAngle: Float = LightComponent.defaultInnerConeAngle,
@@ -733,13 +744,17 @@ public struct SceneLightAsset: Sendable {
         rotation: Vector3 = .zero,
         areaWidth: Float = LightComponent.defaultAreaExtent,
         areaHeight: Float = LightComponent.defaultAreaExtent,
-        isTwoSided: Bool = false
+        isTwoSided: Bool = false,
+        volumetricMultiplier: Float = 1
     ) {
         self.name = name
         self.type = type
         self.color = color
-        self.intensity = intensity
+        self.intensityUnit = intensityUnit
+        self.intensity = intensityUnit == .ev100 ? (intensity.isFinite ? intensity : 0) : max(0, intensity)
+        self.intensityMultiplier = max(0, intensityMultiplier)
         self.range = range
+        self.luxAtDistance = luxAtDistance > 0 ? luxAtDistance : LightComponent.defaultLuxAtDistance
         self.sourceRadius = max(0, sourceRadius)
         self.castsShadows = castsShadows
         self.innerConeAngle = innerConeAngle
@@ -749,6 +764,7 @@ public struct SceneLightAsset: Sendable {
         self.areaWidth = max(0, areaWidth)
         self.areaHeight = max(0, areaHeight)
         self.isTwoSided = isTwoSided
+        self.volumetricMultiplier = max(0, volumetricMultiplier)
     }
 }
 
@@ -793,8 +809,14 @@ public struct SceneNodeLightAsset: Sendable {
     public var color: Vector3
     /// Light intensity.
     public var intensity: Float
+    /// Unit used to interpret ``intensity``.
+    public var intensityUnit: LightIntensityUnit
+    /// Post-conversion dimmer applied to the light.
+    public var intensityMultiplier: Float
     /// Point/spot influence range.
     public var range: Float
+    /// Distance at which finite lux-authored lights match ``intensity``.
+    public var luxAtDistance: Float
     /// Approximate light source radius.
     public var sourceRadius: Float
     /// Whether this light should cast shadows.
@@ -809,25 +831,34 @@ public struct SceneNodeLightAsset: Sendable {
     public var areaHeight: Float
     /// Whether an `.area` rect emits from both faces.
     public var isTwoSided: Bool
+    /// Per-light volumetric injection multiplier.
+    public var volumetricMultiplier: Float
 
     /// Creates light data for a hierarchy node.
     public init(
         type: LightType = .point,
         color: Vector3 = Vector3(1, 1, 1),
         intensity: Float = 1,
+        intensityUnit: LightIntensityUnit = .legacy,
+        intensityMultiplier: Float = 1,
         range: Float = 10,
+        luxAtDistance: Float = LightComponent.defaultLuxAtDistance,
         sourceRadius: Float = LightComponent.defaultSourceRadius,
         castsShadows: Bool = false,
         innerConeAngle: Float = LightComponent.defaultInnerConeAngle,
         outerConeAngle: Float = LightComponent.defaultOuterConeAngle,
         areaWidth: Float = LightComponent.defaultAreaExtent,
         areaHeight: Float = LightComponent.defaultAreaExtent,
-        isTwoSided: Bool = false
+        isTwoSided: Bool = false,
+        volumetricMultiplier: Float = 1
     ) {
         self.type = type
         self.color = color
-        self.intensity = intensity
+        self.intensityUnit = intensityUnit
+        self.intensity = intensityUnit == .ev100 ? (intensity.isFinite ? intensity : 0) : max(0, intensity)
+        self.intensityMultiplier = max(0, intensityMultiplier)
         self.range = range
+        self.luxAtDistance = luxAtDistance > 0 ? luxAtDistance : LightComponent.defaultLuxAtDistance
         self.sourceRadius = max(0, sourceRadius)
         self.castsShadows = castsShadows
         self.innerConeAngle = innerConeAngle
@@ -835,6 +866,7 @@ public struct SceneNodeLightAsset: Sendable {
         self.areaWidth = max(0, areaWidth)
         self.areaHeight = max(0, areaHeight)
         self.isTwoSided = isTwoSided
+        self.volumetricMultiplier = max(0, volumetricMultiplier)
     }
 }
 

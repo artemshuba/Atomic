@@ -26,6 +26,39 @@ public enum LightType: Equatable, Sendable {
     case area
 }
 
+/// Authored units for ``LightComponent/intensity``. `legacy` preserves the pre-physical Atomic
+/// multiplier; the other cases follow HDRP-style authoring and are converted to renderer units when a
+/// frame is collected.
+public enum LightIntensityUnit: String, CaseIterable, Codable, Equatable, Sendable {
+    /// Atomic's original unitless multiplier. This is the default for old scenes.
+    case legacy
+    /// Luminous flux in lumens.
+    case lumen
+    /// Luminous intensity in candelas.
+    case candela
+    /// Illuminance in lux. Directional lights use lux directly; finite lights use `luxAtDistance`.
+    case lux
+    /// Luminance in nits (cd/m^2), primarily for area lights.
+    case nits
+    /// Exposure-value authoring at ISO 100. Converted as an artist-facing approximation.
+    case ev100
+
+    /// Stable spelling used in `.ascene` files.
+    public var sceneName: String { rawValue }
+
+    /// Human-readable title for editor UI.
+    public var title: String {
+        switch self {
+        case .legacy: return "Legacy"
+        case .lumen: return "Lumen"
+        case .candela: return "Candela"
+        case .lux: return "Lux"
+        case .nits: return "Nits"
+        case .ev100: return "EV100"
+        }
+    }
+}
+
 /// How a shadow-casting ``LightComponent`` computes its shadow. Technique-neutral and generic.
 public enum LightShadowTechnique: Equatable, Sendable {
     /// Rasterized shadow map (cascaded for directional, cube for point, perspective for spot). The
@@ -48,9 +81,24 @@ public class LightComponent: Component {
     /// Linear RGB color/tint of the emitted light.
     public var color: Vector3
     /// Brightness multiplier applied to ``color``.
-    public var intensity: Float
+    public var intensity: Float {
+        didSet { intensity = Self.sanitizeIntensity(intensity, unit: intensityUnit) }
+    }
+    /// Unit used to interpret ``intensity`` before it is converted to renderer units.
+    public var intensityUnit: LightIntensityUnit {
+        didSet { intensity = Self.sanitizeIntensity(intensity, unit: intensityUnit) }
+    }
+    /// Additional dimmer applied after unit conversion. Useful for fades without changing the
+    /// authored photometric value.
+    public var intensityMultiplier: Float {
+        didSet { intensityMultiplier = Self.sanitizeNonNegative(intensityMultiplier, fallback: 1) }
+    }
     /// Falloff distance in meters for point/spot lights (ignored by directional/ambient).
     public var range: Float
+    /// Distance at which finite lights using ``LightIntensityUnit/lux`` match the authored lux value.
+    public var luxAtDistance: Float {
+        didSet { luxAtDistance = Self.sanitizePositive(luxAtDistance, fallback: Self.defaultLuxAtDistance) }
+    }
     /// Physical radius in meters for progressive path-tracer area-light sampling. Zero keeps
     /// legacy point/spot behavior.
     public var sourceRadius: Float
@@ -71,6 +119,10 @@ public class LightComponent: Component {
     /// enabled. Default `true` keeps direct lights visible in fog/light shafts; ambient lights are
     /// ignored by volumetric light injection regardless of this flag.
     public var participatesInVolumetrics: Bool
+    /// Multiplier applied only to participating-media injection for this light.
+    public var volumetricMultiplier: Float {
+        didSet { volumetricMultiplier = Self.sanitizeNonNegative(volumetricMultiplier, fallback: 1) }
+    }
     /// Spot cone half-angles in radians (ignored by other light types). Full intensity inside
     /// `innerConeAngle`, smoothly fading to zero at `outerConeAngle`. The light points along the
     /// node's forward axis. `outerConeAngle` also sets the spot shadow map's field of view.
@@ -97,17 +149,29 @@ public class LightComponent: Component {
     public nonisolated static let defaultSourceRadius: Float = 0.0
     /// Default edge length in meters for an ``LightType/area`` rect.
     public nonisolated static let defaultAreaExtent: Float = 1.0
+    /// HDRP-style punctual default used to map lumens into Atomic renderer units.
+    public nonisolated static let defaultPunctualLumens: Float = 600.0
+    /// HDRP-style area default used to map lumens into Atomic renderer units.
+    public nonisolated static let defaultAreaLumens: Float = 200.0
+    /// HDRP's default directional value is pi lux, which maps cleanly to Atomic's legacy `1`.
+    public nonisolated static let defaultDirectionalLux: Float = .pi
+    /// Default distance for finite lux-at-distance authoring.
+    public nonisolated static let defaultLuxAtDistance: Float = 1.0
 
     /// Creates a light. Defaults make a white point light that does not cast shadows.
     public init(type: LightType = .point,
                 color: Vector3 = Vector3(1, 1, 1),
                 intensity: Float = 1.0,
+                intensityUnit: LightIntensityUnit = .legacy,
+                intensityMultiplier: Float = 1.0,
                 range: Float = 10.0,
+                luxAtDistance: Float = LightComponent.defaultLuxAtDistance,
                 sourceRadius: Float = LightComponent.defaultSourceRadius,
                 castsShadows: Bool = false,
                 shadowTechnique: LightShadowTechnique = .shadowMap,
                 angularRadius: Float = 0,
                 participatesInVolumetrics: Bool = true,
+                volumetricMultiplier: Float = 1.0,
                 innerConeAngle: Float = LightComponent.defaultInnerConeAngle,
                 outerConeAngle: Float = LightComponent.defaultOuterConeAngle,
                 areaWidth: Float = LightComponent.defaultAreaExtent,
@@ -115,17 +179,141 @@ public class LightComponent: Component {
                 isTwoSided: Bool = false) {
         self.type = type
         self.color = color
-        self.intensity = intensity
+        self.intensityUnit = intensityUnit
+        self.intensity = Self.sanitizeIntensity(intensity, unit: intensityUnit)
+        self.intensityMultiplier = Self.sanitizeNonNegative(intensityMultiplier, fallback: 1)
         self.range = range
+        self.luxAtDistance = Self.sanitizePositive(luxAtDistance, fallback: Self.defaultLuxAtDistance)
         self.sourceRadius = max(0, sourceRadius)
         self.castsShadows = castsShadows
         self.shadowTechnique = shadowTechnique
         self.angularRadius = max(0, angularRadius)
         self.participatesInVolumetrics = participatesInVolumetrics
+        self.volumetricMultiplier = Self.sanitizeNonNegative(volumetricMultiplier, fallback: 1)
         self.innerConeAngle = innerConeAngle
         self.outerConeAngle = outerConeAngle
         self.areaWidth = max(0, areaWidth)
         self.areaHeight = max(0, areaHeight)
         self.isTwoSided = isTwoSided
+    }
+
+    /// Intensity converted to Atomic's renderer units, including ``intensityMultiplier``.
+    public var rendererIntensity: Float {
+        Self.rendererIntensity(
+            type: type,
+            authoredIntensity: intensity,
+            unit: intensityUnit,
+            intensityMultiplier: intensityMultiplier,
+            luxAtDistance: luxAtDistance,
+            areaWidth: areaWidth,
+            areaHeight: areaHeight,
+            isTwoSided: isTwoSided
+        )
+    }
+
+    /// Per-light scale for volumetric injection. `0` means "do not inject this light into media".
+    public var rendererVolumetricMultiplier: Float {
+        participatesInVolumetrics ? volumetricMultiplier : 0
+    }
+
+    /// Converts HDRP-like authored units into Atomic's existing unitless renderer scale. The mapping
+    /// preserves old `legacy` behavior and anchors common HDRP defaults near Atomic's old `1`.
+    public nonisolated static func rendererIntensity(
+        type: LightType,
+        authoredIntensity: Float,
+        unit: LightIntensityUnit,
+        intensityMultiplier: Float,
+        luxAtDistance: Float,
+        areaWidth: Float,
+        areaHeight: Float,
+        isTwoSided: Bool
+    ) -> Float {
+        let multiplier = sanitizeNonNegative(intensityMultiplier, fallback: 1)
+        guard multiplier > 0 else { return 0 }
+
+        if unit == .ev100 {
+            return max(0, ev100ToRendererUnits(authoredIntensity, type: type, luxAtDistance: luxAtDistance,
+                                               areaWidth: areaWidth, areaHeight: areaHeight,
+                                               isTwoSided: isTwoSided)) * multiplier
+        }
+
+        let value = sanitizeNonNegative(authoredIntensity, fallback: 0)
+        guard value > 0 else { return 0 }
+
+        let converted: Float
+        switch unit {
+        case .legacy:
+            converted = value
+        case .lumen:
+            converted = type == .area ? value / defaultAreaLumens : value / defaultPunctualLumens
+        case .candela:
+            converted = candelasToPunctualRendererUnits(value)
+        case .lux:
+            if type == .directional {
+                converted = value / defaultDirectionalLux
+            } else {
+                let distance = sanitizePositive(luxAtDistance, fallback: defaultLuxAtDistance)
+                converted = candelasToPunctualRendererUnits(value * distance * distance)
+            }
+        case .nits:
+            if type == .area {
+                let area = max(0.0001, areaWidth) * max(0.0001, areaHeight)
+                let faces: Float = isTwoSided ? 2 : 1
+                converted = (value * area * .pi * faces) / defaultAreaLumens
+            } else {
+                converted = candelasToPunctualRendererUnits(value)
+            }
+        case .ev100:
+            converted = 0
+        }
+
+        return max(0, converted) * multiplier
+    }
+
+    nonisolated private static func candelasToPunctualRendererUnits(_ candelas: Float) -> Float {
+        candelas * (4 * .pi) / defaultPunctualLumens
+    }
+
+    nonisolated private static func ev100ToRendererUnits(
+        _ ev100: Float,
+        type: LightType,
+        luxAtDistance: Float,
+        areaWidth: Float,
+        areaHeight: Float,
+        isTwoSided: Bool
+    ) -> Float {
+        let clampedEV = min(max(ev100, -16), 32)
+        switch type {
+        case .directional:
+            // EV15 lands around direct sunlight (~80k lux), close enough for artist presets.
+            let lux = pow(2, clampedEV) * 2.5
+            return lux / defaultDirectionalLux
+        case .area:
+            // Approximate EV100 scene luminance in cd/m^2.
+            let nits = pow(2, clampedEV - 3)
+            return rendererIntensity(type: .area, authoredIntensity: nits, unit: .nits,
+                                     intensityMultiplier: 1, luxAtDistance: luxAtDistance,
+                                     areaWidth: areaWidth, areaHeight: areaHeight,
+                                     isTwoSided: isTwoSided)
+        default:
+            let lux = pow(2, clampedEV) * 2.5
+            return rendererIntensity(type: type, authoredIntensity: lux, unit: .lux,
+                                     intensityMultiplier: 1, luxAtDistance: luxAtDistance,
+                                     areaWidth: areaWidth, areaHeight: areaHeight,
+                                     isTwoSided: isTwoSided)
+        }
+    }
+
+    nonisolated private static func sanitizeNonNegative(_ value: Float, fallback: Float) -> Float {
+        value.isFinite ? max(0, value) : fallback
+    }
+
+    nonisolated private static func sanitizePositive(_ value: Float, fallback: Float) -> Float {
+        value.isFinite && value > 0 ? value : fallback
+    }
+
+    nonisolated private static func sanitizeIntensity(_ value: Float, unit: LightIntensityUnit) -> Float {
+        guard value.isFinite else { return 0 }
+        return unit == .ev100 ? value : max(0, value)
     }
 }

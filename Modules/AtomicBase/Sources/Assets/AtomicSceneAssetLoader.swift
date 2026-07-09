@@ -6,6 +6,7 @@ public enum AtomicSceneAssetLoaderError: Error, Equatable, Sendable {
     case invalidVectorLength(path: String, expected: Int, actual: Int)
     case invalidMeshSource(path: String, name: String?)
     case unsupportedLightType(path: String, type: String, name: String?)
+    case unsupportedLightIntensityUnit(path: String, unit: String, name: String?)
     case unsupportedBackgroundType(path: String, type: String)
     case unsupportedColorEncoding(path: String, encoding: String)
     case unsupportedSkyNoiseBlendMode(path: String, mode: String)
@@ -738,7 +739,10 @@ private struct SceneLightFile: Decodable {
     var type: String?
     var color: Vector3Value?
     var intensity: Float?
+    var intensityUnit: String?
+    var intensityMultiplier: Float?
     var range: Float?
+    var luxAtDistance: Float?
     var sourceRadius: Float?
     var castsShadows: Bool?
     /// Spot cone half-angles in degrees (ignored by other light types).
@@ -750,6 +754,7 @@ private struct SceneLightFile: Decodable {
     var areaWidth: Float?
     var areaHeight: Float?
     var isTwoSided: Bool?
+    var volumetricMultiplier: Float?
 
     func makeLight(path: String) throws -> SceneLightAsset {
         try SceneLightAsset(
@@ -757,7 +762,10 @@ private struct SceneLightFile: Decodable {
             type: makeLightType(type, path: "\(path).type", name: name),
             color: color?.makeVector(path: "\(path).color") ?? Vector3(1, 1, 1),
             intensity: intensity ?? 1,
+            intensityUnit: try makeLightIntensityUnit(intensityUnit, path: "\(path).intensityUnit", name: name),
+            intensityMultiplier: max(0, intensityMultiplier ?? 1),
             range: range ?? 10,
+            luxAtDistance: sanitizedLuxAtDistance(luxAtDistance),
             sourceRadius: max(0, sourceRadius ?? LightComponent.defaultSourceRadius),
             castsShadows: castsShadows ?? false,
             innerConeAngle: makeConeRadians(innerConeAngle, fallback: LightComponent.defaultInnerConeAngle),
@@ -766,7 +774,8 @@ private struct SceneLightFile: Decodable {
             rotation: rotation?.makeVector(path: "\(path).rotation") ?? .zero,
             areaWidth: max(0, areaWidth ?? LightComponent.defaultAreaExtent),
             areaHeight: max(0, areaHeight ?? LightComponent.defaultAreaExtent),
-            isTwoSided: isTwoSided ?? false
+            isTwoSided: isTwoSided ?? false,
+            volumetricMultiplier: max(0, volumetricMultiplier ?? 1)
         )
     }
 }
@@ -1330,7 +1339,10 @@ private struct SceneNodeLightFile: Decodable {
     var type: String?
     var color: Vector3Value?
     var intensity: Float?
+    var intensityUnit: String?
+    var intensityMultiplier: Float?
     var range: Float?
+    var luxAtDistance: Float?
     var sourceRadius: Float?
     var castsShadows: Bool?
     /// Spot cone half-angles in degrees (ignored by other light types).
@@ -1340,22 +1352,48 @@ private struct SceneNodeLightFile: Decodable {
     var areaWidth: Float?
     var areaHeight: Float?
     var isTwoSided: Bool?
+    var volumetricMultiplier: Float?
 
     func makeLight(path: String, name: String?) throws -> SceneNodeLightAsset {
         try SceneNodeLightAsset(
             type: makeLightType(type, path: "\(path).type", name: name),
             color: color?.makeVector(path: "\(path).color") ?? Vector3(1, 1, 1),
             intensity: intensity ?? 1,
+            intensityUnit: try makeLightIntensityUnit(intensityUnit, path: "\(path).intensityUnit", name: name),
+            intensityMultiplier: max(0, intensityMultiplier ?? 1),
             range: range ?? 10,
+            luxAtDistance: sanitizedLuxAtDistance(luxAtDistance),
             sourceRadius: max(0, sourceRadius ?? LightComponent.defaultSourceRadius),
             castsShadows: castsShadows ?? false,
             innerConeAngle: makeConeRadians(innerConeAngle, fallback: LightComponent.defaultInnerConeAngle),
             outerConeAngle: makeConeRadians(outerConeAngle, fallback: LightComponent.defaultOuterConeAngle),
             areaWidth: max(0, areaWidth ?? LightComponent.defaultAreaExtent),
             areaHeight: max(0, areaHeight ?? LightComponent.defaultAreaExtent),
-            isTwoSided: isTwoSided ?? false
+            isTwoSided: isTwoSided ?? false,
+            volumetricMultiplier: max(0, volumetricMultiplier ?? 1)
         )
     }
+}
+
+private func makeLightIntensityUnit(_ unit: String?, path: String, name: String?) throws -> LightIntensityUnit {
+    guard let unit else { return .legacy }
+    let normalized = unit.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    if let value = LightIntensityUnit(rawValue: normalized) {
+        return value
+    }
+    switch normalized {
+    case "lumens": return .lumen
+    case "candelas": return .candela
+    case "nit", "cd/m2", "cd/m^2": return .nits
+    case "ev", "ev100": return .ev100
+    default:
+        throw AtomicSceneAssetLoaderError.unsupportedLightIntensityUnit(path: path, unit: unit, name: name)
+    }
+}
+
+private func sanitizedLuxAtDistance(_ value: Float?) -> Float {
+    guard let value, value > 0 else { return LightComponent.defaultLuxAtDistance }
+    return value
 }
 
 private func makeLightType(_ type: String?, path: String, name: String?) throws -> LightType {

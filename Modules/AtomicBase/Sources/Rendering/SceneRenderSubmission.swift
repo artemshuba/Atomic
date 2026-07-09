@@ -112,7 +112,7 @@ public struct RenderLight: Sendable, Equatable {
     public var direction: Vector3
     /// Linear RGB light color.
     public var color: Vector3
-    /// Light intensity in renderer units.
+    /// Light intensity already converted to renderer units.
     public var intensity: Float
     /// Influence range for finite lights.
     public var range: Float
@@ -128,6 +128,8 @@ public struct RenderLight: Sendable, Equatable {
     public var angularRadius: Float
     /// Whether this light contributes to participating media when renderer volumetrics are enabled.
     public var participatesInVolumetrics: Bool
+    /// Per-light multiplier for volumetric injection.
+    public var volumetricMultiplier: Float
     /// Spot cone half-angles in radians (only meaningful for `.spot`).
     public var innerConeAngle: Float
     /// Outer spot cone half-angle in radians.
@@ -160,6 +162,7 @@ public struct RenderLight: Sendable, Equatable {
         shadowTechnique: LightShadowTechnique = .shadowMap,
         angularRadius: Float = 0,
         participatesInVolumetrics: Bool = true,
+        volumetricMultiplier: Float = 1,
         innerConeAngle: Float = LightComponent.defaultInnerConeAngle,
         outerConeAngle: Float = LightComponent.defaultOuterConeAngle,
         areaWidth: Float = LightComponent.defaultAreaExtent,
@@ -179,6 +182,7 @@ public struct RenderLight: Sendable, Equatable {
         self.shadowTechnique = shadowTechnique
         self.angularRadius = max(0, angularRadius)
         self.participatesInVolumetrics = participatesInVolumetrics
+        self.volumetricMultiplier = max(0, volumetricMultiplier)
         self.innerConeAngle = innerConeAngle
         self.outerConeAngle = outerConeAngle
         self.areaWidth = max(0, areaWidth)
@@ -709,7 +713,7 @@ public final class SceneRenderCollector {
     ) {
         switch lightComponent.type {
         case .ambient:
-            submission.ambientLight = submission.ambientLight + lightComponent.color * lightComponent.intensity
+            submission.ambientLight = submission.ambientLight + lightComponent.color * lightComponent.rendererIntensity
         case .point, .directional, .spot, .area:
             let position = node.worldPosition
             // Frustum-cull finite (point/spot/area) lights by their influence range: a light whose
@@ -734,13 +738,14 @@ public final class SceneRenderCollector {
                 position: position,
                 direction: node.forward,
                 color: lightComponent.color,
-                intensity: lightComponent.intensity,
+                intensity: lightComponent.rendererIntensity,
                 range: lightComponent.range,
                 sourceRadius: lightComponent.sourceRadius,
                 castsShadows: lightComponent.castsShadows,
                 shadowTechnique: lightComponent.shadowTechnique,
                 angularRadius: lightComponent.angularRadius,
                 participatesInVolumetrics: lightComponent.participatesInVolumetrics,
+                volumetricMultiplier: lightComponent.rendererVolumetricMultiplier,
                 innerConeAngle: lightComponent.innerConeAngle,
                 outerConeAngle: lightComponent.outerConeAngle,
                 areaWidth: lightComponent.areaWidth,
