@@ -1,0 +1,196 @@
+#pragma once
+#include "../ShaderCommon.h"
+
+// Packed triangle record uploaded from `SceneRenderSnapshot`. Fields are float4-aligned to keep
+// Swift/Metal layout predictable and to make future Metal RT / compute backends share one source
+// snapshot format.
+struct PathTracerTriangle {
+    float4 v0;
+    float4 v1;
+    float4 v2;
+    float4 normalAndLighting;
+    float4 baseColorAndRoughness;
+    float4 material;
+    float4 emissionColorAndStrength;
+    float4 clearcoat;
+    float4 sheen;
+    float4 anisotropy;
+    float4 uv0uv1;
+    float4 uv2AndTexture;
+    float4 textureSlots;
+    float4 textureSlots2;
+    float4 textureSlots3;
+    float4 textureFactors;
+    // x = transmission, y = ior, z = thickness, w = attenuation distance.
+    float4 transmission;
+    // rgb = linear attenuation color, w = subsurface amount.
+    float4 attenuationAndSubsurface;
+    // rgb = linear subsurface color, w = subsurface radius.
+    float4 subsurfaceColorAndRadius;
+    // Per-object motion delta = prevWorld * inverse(curWorld), the affine transform that maps this
+    // frame's world-space hit point to where that same surface point sat LAST frame in world space.
+    // Three rows of a 4x4; the affine bottom row is implicit [0,0,0,1]. Identity for a
+    // static object (and for deformers, which fall back to camera-only motion), so a moving-camera-only
+    // frame reprojects exactly as before → the motion-vector AOV stays bit-identical on static scenes.
+    float4 motionRow0;
+    float4 motionRow1;
+    float4 motionRow2;
+};
+
+// Maps a current-frame world-space point to its previous-frame world position via the per-triangle
+// motion delta (identity → returns `point` unchanged, the static / camera-only path).
+static float3 pt_previous_world_position(thread const PathTracerTriangle& triangle, float3 point) {
+    float4 p = float4(point, 1.0);
+    return float3(dot(triangle.motionRow0, p),
+                  dot(triangle.motionRow1, p),
+                  dot(triangle.motionRow2, p));
+}
+
+struct PathTracerBVHNode {
+    float4 boundsMin;
+    float4 boundsMax;
+    uint4 data;
+};
+
+struct PathTracerLight {
+    float4 positionAndType;
+    float4 directionAndRange;
+    float4 colorAndIntensity;
+    float4 shadowData;
+    float4 volumetricData;
+    float4 rtShadowData; // appended to match GPULight (raster RT-shadow layer); unused by the path tracer
+    float4 areaTangentAndHalfWidth; // appended to match GPULight: area rect world tangent + half-width
+    float4 areaData;                // appended to match GPULight: x=half-height, y=two-sided (0/1)
+};
+
+// One emissive triangle for next-event estimation (P2). World-space and self-contained so it is
+// independent of acceleration-structure triangle ordering (shared by both PT backends).
+struct PathTracerEmissiveLight {
+    float4 v0;              // xyz: world-space triangle vertex 0; w: power CDF upper bound (fallback scan)
+    float4 v1;              // xyz: world-space triangle vertex 1; w: selection pdf (power / totalPower)
+    float4 v2;              // xyz: world-space triangle vertex 2; w: total emissive power (all emitters)
+    float4 emissionAndArea; // rgb: emitted radiance (colour * strength), w: triangle area
+    float4 aliasData;       // x: alias emitter index; y: accept threshold q in [0,1]; zw: reserved (Walker)
+};
+
+// Walker alias-table sample: O(1) power-proportional emitter selection. Draw a bucket uniformly, then a
+// second uniform decides whether to keep the bucket's emitter or jump to its alias. `count` must be > 0.
+static uint pt_sample_emitter_alias(constant PathTracerEmissiveLight* emissiveLights,
+                                    uint count, float u0, float u1) {
+    uint bucket = min((uint)(u0 * (float)count), count - 1u);
+    float threshold = emissiveLights[bucket].aliasData.y;
+    if (u1 < threshold) {
+        return bucket;
+    }
+    return min((uint)(emissiveLights[bucket].aliasData.x), count - 1u);
+}
+
+// Per-pixel ReSTIR DI reservoir (temporal + spatial reuse). Mirrors `GPUReservoir` (MetalShaderTypes.swift).
+struct PathTracerReservoir {
+    float4 sample;   // x: emitter index (float), yz: barycentric (su, b1) sample params, w: M (sample count)
+    float4 weight;   // x: W (contribution weight), y: target pdf at store time, z: valid (0/1), w: reserved
+    float4 geometry; // xyz: store-time world shading normal, w: primary-hit distance (spatial-reuse guard)
+};
+
+struct PathTracerTextureRegion {
+    float4 originAndScale;
+    float4 texelSizeAndFlags;
+};
+
+struct PathTracerUniforms {
+    float4 cameraPosition;
+    float4 cameraForward;
+    float4 cameraRight;
+    float4 cameraUp;
+    float4 viewport;
+    float4 principalPointAndCounts;
+    float4 ambient;
+    float4 backgroundZenith;
+    float4 backgroundHorizon;
+    float4 backgroundGround;
+    float4 viewOptions;
+    uint4 acceleration;
+    uint4 accumulation;
+    float4x4 viewProjection;
+    float4 volumetricParams;
+    float4 volumetricAmbient;
+    float4 volumetricOptions;
+    float4x4 previousViewProjection;
+    // Sampling-quality knobs (appended, GPU-struct append-only). x: MIS mode for the single-sample-NEE
+    // vs BSDF-hit emitter pair (0 = binary lobe-split, 1 = balance heuristic). y: total emissive power
+    // (sum of luminance(radiance)*area over all emitters) — lets a BSDF continuation that hits an emitter
+    // reconstruct that emitter's NEE selection pdf without the emitter-buffer index. z: environment
+    // importance sampling (0/1). w: diagnostic — force UNIFORM emitter selection instead of the
+    // power-weighted alias table (0 = alias/importance, 1 = uniform); test-only A/B baseline.
+    float4 samplingParams;
+    // ReSTIR reuse knobs (appended, GPU-struct append-only). x: spatial reuse enabled (0/1). y: spatial tap
+    // count. z: spatial radius (pixels). w: reserved.
+    float4 restirReuse;
+    // Thin-lens depth-of-field knobs (appended, GPU-struct append-only). x: lens aperture radius (world
+    // units; 0 = pinhole, byte-identical to the classic primary ray). y: focus-plane distance (world units,
+    // along the forward axis). z: keep resolve denoise active past the live-preview early-sample window
+    // (used by still renders). w: reserved.
+    float4 cameraLens;
+};
+
+// Normalized pinhole view-ray direction for a pixel's view-plane coordinates (`viewX`/`viewY` already
+// carry the principal-point offset and aspect scale). Shared by the depth reconstruction and the
+// primary-ray generator so both stay in lockstep; the thin-lens path builds on this exact base ray.
+static float3 pt_pinhole_ray_direction(constant PathTracerUniforms& uniforms, float viewX, float viewY) {
+    return normalize(
+        uniforms.cameraForward.xyz +
+        uniforms.cameraRight.xyz * viewX +
+        uniforms.cameraUp.xyz * viewY
+    );
+}
+
+struct PathTracerDepthIn {
+    float4 position [[position]];
+    float2 uv;
+};
+
+struct PathTracerDepthOut {
+    float depth [[depth(any)]];
+};
+
+struct PreviewHit {
+    float distance;
+    float3 position;
+    float3 normal;
+    float2 uv;
+    PathTracerTriangle triangle;
+    bool didHit;
+};
+
+struct PreviewMaterialSample {
+    float3 baseColor;
+    float roughness;
+    float metallic;
+    float specularStrength;
+    float clearcoat;
+    float clearcoatRoughness;
+    float sheen;
+    float3 sheenTint;
+    float sheenRoughness;
+    float anisotropy;
+    float anisotropyRotation;
+    float ambientOcclusion;
+    float3 emission;
+    float3 normal;
+};
+
+struct PreviewTangentFrame {
+    float3 tangent;
+    float3 bitangent;
+    bool valid;
+};
+
+struct PathTracerReuseSample {
+    bool valid;
+    float3 integrand; // f(x) = diffuseBRDF * cos * Le, unshadowed
+    float target;     // p̂(x) = luminance(f(x)) at the current shading point
+    float3 wi;
+    float dist;
+    uint light;
+    float su, b1;
+};
