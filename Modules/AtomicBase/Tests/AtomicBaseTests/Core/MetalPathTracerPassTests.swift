@@ -667,6 +667,66 @@ final class MetalPathTracerPassTests: XCTestCase {
     }
 
     @MainActor
+    func testGPUPreviewVolumetricInScatterIsShadowedByGeometry() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            throw XCTSkip("Metal device unavailable")
+        }
+        let library = try makeAtomicBaseLibrary(device: device)
+
+        // A directional light shining straight down through a participating medium, with a wide roof
+        // above the horizontal camera ray. Every march sample under the roof is occluded, so the
+        // volumetric in-scatter there must vanish; sliding the same roof far to the side restores it.
+        // Black background + zero volumetric ambient means the center pixel is pure per-light
+        // in-scatter. Regression guard for path-traced light shafts (shadow rays from the medium march).
+        @MainActor
+        func inScatterLuminance(roofOffsetX: Float) throws -> Float {
+            let scene = Scene(environment: SceneEnvironment(
+                background: .color(Vector3(0, 0, 0), colorEncoding: .linear),
+                ambientLight: .none
+            ))
+            let cameraNode = scene.addCamera(position: Vector3(0, 1, 0), lookAt: Vector3(0, 1, -10), fov: 50, far: 50)
+            let camera = try XCTUnwrap(cameraNode.getComponent(CameraComponent.self))
+            scene.addMesh(
+                name: "Roof",
+                mesh: Primitives.plane(width: 40, depth: 40),
+                material: BasicMaterial(color: Vector3(1, 1, 1), colorEncoding: .linear),
+                position: Vector3(roofOffsetX, 3, 0)
+            )
+            scene.addLight(
+                type: .directional,
+                color: Vector3(1, 1, 1),
+                intensity: 4,
+                castsShadows: true,
+                rotation: Vector3(-.pi / 2, 0, 0)
+            )
+            var volumetric = RendererVolumetricSettings()
+            volumetric.isEnabled = true
+            volumetric.scattering = 0.4
+            volumetric.absorption = 0
+            volumetric.anisotropy = 0
+            volumetric.ambientIntensity = 0
+            volumetric.maxDistance = 8
+            volumetric.sampleCount = 16
+            let snapshot = SceneRenderSnapshot.make(scene: scene, camera: camera, volumetric: volumetric)
+            let pixels = try renderPreviewPixels(
+                backend: .compute,
+                snapshot: snapshot,
+                width: 16,
+                height: 16,
+                device: device,
+                library: library
+            )
+            let center = pixels[8 + 8 * 16]
+            return center.x * 0.2126 + center.y * 0.7152 + center.z * 0.0722
+        }
+
+        let occluded = try inScatterLuminance(roofOffsetX: 0)
+        let open = try inScatterLuminance(roofOffsetX: 200)
+        XCTAssertGreaterThan(open, 0.01, "the medium must in-scatter the unoccluded directional light")
+        XCTAssertLessThan(occluded, open * 0.05, "geometry between the medium and the light must shadow the in-scatter")
+    }
+
+    @MainActor
     func testMaterialScalarChangesReusePathTracerTextureAtlas() throws {
         guard let device = MTLCreateSystemDefaultDevice() else {
             throw XCTSkip("Metal device unavailable")

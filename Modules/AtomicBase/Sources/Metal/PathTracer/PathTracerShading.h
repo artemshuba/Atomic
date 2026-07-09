@@ -54,9 +54,16 @@ static inline float preview_volumetric_hg_phase(float cosTheta, float anisotropy
     return (1.0 - g2) / max(4.0 * pi * pow(denominator, 1.5), 0.0001);
 }
 
+// Per-march-sample in-scatter from one analytic light, shadowed by a ray toward the light through the
+// scene query — the path-traced counterpart of the raster march's shadow-map taps, so both renderers
+// carve the same light shafts out of the medium. The shadow ray is gated by the light's castsShadows
+// flag (shadowData.x), matching both the raster volumetrics (only shadow-mapped lights occlude the
+// medium) and the PT direct-lighting loop.
+template<typename Scene>
 static inline float3 preview_volumetric_light_radiance(float3 samplePosition,
                                                 float3 viewRayDirection,
                                                 PathTracerLight light,
+                                                thread const Scene& scene,
                                                 constant PathTracerUniforms& uniforms) {
     float volumetricMultiplier = max(light.volumetricData.y, 0.0);
     if (light.volumetricData.x <= 0.5 || volumetricMultiplier <= 0.0 || light.colorAndIntensity.w <= 0.0) {
@@ -72,6 +79,7 @@ static inline float3 preview_volumetric_light_radiance(float3 samplePosition,
 
     float3 lightDirection;
     float attenuation = 1.0;
+    float shadowMaxDistance = 1.0e6;
     if (isDirectional) {
         lightDirection = normalize(-light.directionAndRange.xyz);
     } else {
@@ -81,6 +89,7 @@ static inline float3 preview_volumetric_light_radiance(float3 samplePosition,
             return float3(0.0);
         }
         lightDirection = toLight / distanceToLight;
+        shadowMaxDistance = max(distanceToLight - 0.002, 0.001);
         float range = max(light.directionAndRange.w, 0.0001);
         float normalizedDistance = saturate(distanceToLight / range);
         attenuation = (1.0 - normalizedDistance) * (1.0 - normalizedDistance);
@@ -95,6 +104,16 @@ static inline float3 preview_volumetric_light_radiance(float3 samplePosition,
         return float3(0.0);
     }
 
+    // Occlusion toward the light. Skipped for an empty scene: the query types read triangles[0]
+    // unconditionally, which is out of bounds when no geometry was uploaded (pt_trace_path never runs
+    // then, so this would be the only query to fire). `visibility` ignores the surface-normal
+    // argument — no medium normal exists anyway.
+    bool hasGeometry = (uint)round(uniforms.principalPointAndCounts.z) > 0u;
+    if (hasGeometry && light.shadowData.x > 0.5
+        && scene.visibility(samplePosition, lightDirection, lightDirection, shadowMaxDistance) <= 0.5) {
+        return float3(0.0);
+    }
+
     float phase = preview_volumetric_hg_phase(dot(lightDirection, -viewRayDirection), uniforms.volumetricParams.w);
     return max(light.colorAndIntensity.rgb, float3(0.0))
         * max(light.colorAndIntensity.w, 0.0)
@@ -103,12 +122,23 @@ static inline float3 preview_volumetric_light_radiance(float3 samplePosition,
         * phase;
 }
 
+// Single-scattering march along the camera ray, applied on top of the traced radiance. Mirrors the
+// raster `integrate_volumetric_medium`: Beer-style extinction, constant ambient in-scatter, per-light
+// shadowed injection (shadow rays here, shadow maps there), optional exponential height falloff. The
+// march offset within each step is jittered per accumulation frame (`frameSeed`) — the sharp shadowed
+// in-scatter would otherwise band at fixed sample centers, and unlike the raster's screen-space dither
+// the jitter here converges through progressive accumulation. Early-out when volumetrics are disabled
+// is unchanged (default-off stays byte-identical).
+template<typename Scene>
 static inline float3 preview_apply_volumetric_medium(float3 linearColor,
                                               float3 origin,
                                               float3 direction,
                                               float hitDistance,
+                                              thread const Scene& scene,
                                               constant PathTracerLight* lights,
-                                              constant PathTracerUniforms& uniforms) {
+                                              constant PathTracerUniforms& uniforms,
+                                              uint frameSeed,
+                                              uint pixelSeed) {
     if (uniforms.volumetricParams.x < 0.5) {
         return linearColor;
     }
@@ -129,9 +159,10 @@ static inline float3 preview_apply_volumetric_medium(float3 linearColor,
     float3 inScatter = float3(0.0);
     float3 ambientScatter = max(uniforms.volumetricAmbient.rgb, float3(0.0)) * max(uniforms.volumetricAmbient.w, 0.0);
     uint lightCount = min((uint)round(uniforms.principalPointAndCounts.w), 8u);
+    float stepOffset = preview_hash_unit(pixelSeed * 9781u + frameSeed * 26699u + 4243u);
 
     for (int i = 0; i < sampleCount; ++i) {
-        float travel = (float(i) + 0.5) * stepLength;
+        float travel = (float(i) + stepOffset) * stepLength;
         float3 samplePosition = origin + rayDirection * travel;
         float density = preview_volumetric_density_at(samplePosition, uniforms);
         if (density <= 0.00001) {
@@ -141,7 +172,7 @@ static inline float3 preview_apply_volumetric_medium(float3 linearColor,
         float transmittance = exp(-extinction * opticalDepth);
         float3 source = ambientScatter;
         for (uint lightIndex = 0; lightIndex < lightCount; ++lightIndex) {
-            source += preview_volumetric_light_radiance(samplePosition, rayDirection, lights[lightIndex], uniforms);
+            source += preview_volumetric_light_radiance(samplePosition, rayDirection, lights[lightIndex], scene, uniforms);
         }
         inScatter += source * scattering * density * transmittance * stepLength;
         opticalDepth += density * stepLength;

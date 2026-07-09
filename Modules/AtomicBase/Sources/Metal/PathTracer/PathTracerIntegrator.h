@@ -714,7 +714,8 @@ static inline void preview_accumulate_pixel(thread const Scene& scene,
             prevReservoir, currentReservoir, tid, width, height);
     }
 
-    color = preview_apply_volumetric_medium(color, origin, direction, hitDistance, lights, uniforms);
+    color = preview_apply_volumetric_medium(color, origin, direction, hitDistance, scene, lights, uniforms,
+                                            frameIndex, tid.x + tid.y * width);
     color = preview_firefly_clamp(color);
 
     float3 accumulatedColor = color;
