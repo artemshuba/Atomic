@@ -1,5 +1,6 @@
 #include "ShaderCommon.h"
 #include "PathTracer/PathTracerTypes.h"
+#include "PathTracer/PathTracerSampling.h"
 using namespace raytracing;
 
 // Portable GPU path-tracer path. It traces a CPU-built linear BVH in Metal compute,
@@ -200,32 +201,8 @@ static float3 preview_apply_volumetric_medium(float3 linearColor,
     return linearColor * surfaceTransmittance + inScatter;
 }
 
-static float preview_halton(uint index, uint base) {
-    float result = 0.0;
-    float invBase = 1.0 / float(base);
-    float fraction = invBase;
-    uint value = index;
-    while (value > 0u) {
-        result += float(value % base) * fraction;
-        value /= base;
-        fraction *= invBase;
-    }
-    return result;
-}
 
-static float2 preview_pixel_jitter(uint sampleIndex) {
-    if (sampleIndex == 0u) {
-        return float2(0.0);
-    }
-    return float2(
-        preview_halton(sampleIndex, 2u) - 0.5,
-        preview_halton(sampleIndex, 3u) - 0.5
-    );
-}
 
-static float preview_fract(float value) {
-    return value - floor(value);
-}
 
 // Screen-space motion vector + device depth for the temporal AOVs. `curPoint` is the CURRENT-frame
 // world-space surface hit (`w = 1`) or a ray direction for the background (`w = 0`, a point at infinity →
@@ -256,81 +233,11 @@ static void preview_motion_and_depth(float3 curPoint, float3 prevPoint, float w,
     outMotion = prevPixel - curPixel;
 }
 
-static float preview_hash_unit(uint value) {
-    uint state = value;
-    state = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
-    state = (state >> 22u) ^ state;
-    return float(state) / float(0xffffffffu);
-}
 
-static float2 preview_hash2(uint value) {
-    return float2(
-        preview_hash_unit(value * 747796405u + 2891336453u),
-        preview_hash_unit(value * 277803737u + 1013904223u)
-    );
-}
 
-static float3 preview_perpendicular(float3 direction) {
-    float3 reference = abs(direction.y) < 0.9 ? float3(0.0, 1.0, 0.0) : float3(1.0, 0.0, 0.0);
-    return normalize(cross(reference, direction));
-}
 
-static float3 preview_cosine_weighted_hemisphere_direction(float3 normal,
-                                                           uint sampleIndex,
-                                                           uint pixelSeed) {
-    float3 N = normalize(normal);
-    float3 tangent = preview_perpendicular(N);
-    float3 bitangent = normalize(cross(N, tangent));
-    float2 rotation = preview_hash2(pixelSeed * 1664525u + sampleIndex * 1013904223u);
-    float u = preview_fract(preview_halton(sampleIndex + 1u, 5u) + rotation.x);
-    float v = preview_fract(preview_halton(sampleIndex + 1u, 7u) + rotation.y);
-    float radius = sqrt(u);
-    float angle = 2.0 * pi * v;
-    float localX = cos(angle) * radius;
-    float localZ = sin(angle) * radius;
-    float localY = sqrt(max(0.0, 1.0 - u));
-    return normalize(tangent * localX + N * localY + bitangent * localZ);
-}
 
-static float3 preview_sampled_directional_light_direction(float3 baseDirection,
-                                                          uint sampleIndex,
-                                                          uint pixelSeed) {
-    constexpr float directionalLightAngularRadiusRadians = 0.035;
-    if (sampleIndex == 0u || directionalLightAngularRadiusRadians <= 0.0) {
-        return normalize(baseDirection);
-    }
 
-    float3 direction = normalize(baseDirection);
-    float3 tangent = preview_perpendicular(direction);
-    float3 bitangent = normalize(cross(direction, tangent));
-    float2 rotation = preview_hash2(pixelSeed);
-    float u = preview_fract(preview_halton(sampleIndex, 2u) + rotation.x);
-    float v = preview_fract(preview_halton(sampleIndex, 3u) + rotation.y);
-    float diskRadius = sqrt(u) * tan(directionalLightAngularRadiusRadians);
-    float angle = 2.0 * pi * v;
-    float3 offset = tangent * (cos(angle) * diskRadius) + bitangent * (sin(angle) * diskRadius);
-    return normalize(direction + offset);
-}
-
-static float3 preview_sampled_local_light_position(float3 lightPosition,
-                                                   float3 directionToLight,
-                                                   float sourceRadius,
-                                                   uint sampleIndex,
-                                                   uint pixelSeed) {
-    if (sampleIndex == 0u || sourceRadius <= 0.0) {
-        return lightPosition;
-    }
-
-    float3 diskNormal = normalize(directionToLight);
-    float3 tangent = preview_perpendicular(diskNormal);
-    float3 bitangent = normalize(cross(diskNormal, tangent));
-    float2 rotation = preview_hash2(pixelSeed);
-    float u = preview_fract(preview_halton(sampleIndex, 5u) + rotation.x);
-    float v = preview_fract(preview_halton(sampleIndex, 7u) + rotation.y);
-    float diskRadius = sqrt(u) * sourceRadius;
-    float angle = 2.0 * pi * v;
-    return lightPosition + tangent * (cos(angle) * diskRadius) + bitangent * (sin(angle) * diskRadius);
-}
 
 static bool preview_intersect_triangle(float3 origin,
                                        float3 direction,
@@ -1420,57 +1327,6 @@ kernel void path_tracer_resolve(texture2d<float, access::write> output [[texture
     output.write(float4(preview_apply_view_transform(resolvedColor, uniforms), 1.0), tid);
 }
 
-// --- P1: GGX microfacet specular via VNDF importance sampling (Heitz 2018) ---------------------
-// `roughness` is the GGX alpha directly (matching distribution_ggx). The exact Smith masking-
-// shadowing is used here — not the raster Schlick-GGX approximation — so the sampling weight is
-// energy-conserving: for VNDF the BRDF*cos/pdf reduces to F * G2(V,L) / G1(V).
-
-static float pt_ggx_lambda(float NdotX, float alpha) {
-    float cosTheta = clamp(abs(NdotX), 1e-4, 1.0);
-    float cos2 = cosTheta * cosTheta;
-    float tan2 = max(1.0 - cos2, 0.0) / cos2;
-    return 0.5 * (-1.0 + sqrt(1.0 + alpha * alpha * tan2));
-}
-
-static float pt_ggx_g1(float NdotX, float alpha) {
-    return 1.0 / (1.0 + pt_ggx_lambda(NdotX, alpha));
-}
-
-// Height-correlated Smith G2.
-static float pt_ggx_g2(float NdotV, float NdotL, float alpha) {
-    return 1.0 / (1.0 + pt_ggx_lambda(NdotV, alpha) + pt_ggx_lambda(NdotL, alpha));
-}
-
-// Sample a visible microfacet normal in the tangent frame (+Z = surface normal).
-static float3 pt_sample_ggx_vndf(float3 Ve, float alpha, float u1, float u2) {
-    float3 Vh = normalize(float3(alpha * Ve.x, alpha * Ve.y, Ve.z));
-    float lensq = Vh.x * Vh.x + Vh.y * Vh.y;
-    float3 T1 = lensq > 0.0 ? float3(-Vh.y, Vh.x, 0.0) * rsqrt(lensq) : float3(1.0, 0.0, 0.0);
-    float3 T2 = cross(Vh, T1);
-    float r = sqrt(u1);
-    float phi = 2.0 * pi * u2;
-    float t1 = r * cos(phi);
-    float t2 = r * sin(phi);
-    float s = 0.5 * (1.0 + Vh.z);
-    t2 = (1.0 - s) * sqrt(max(0.0, 1.0 - t1 * t1)) + s * t2;
-    float3 Nh = t1 * T1 + t2 * T2 + sqrt(max(0.0, 1.0 - t1 * t1 - t2 * t2)) * Vh;
-    return normalize(float3(alpha * Nh.x, alpha * Nh.y, max(1e-6, Nh.z)));
-}
-
-// Unpolarized dielectric Fresnel reflectance (exact), with `etaI`/`etaT` the IORs the ray travels
-// from/into. Returns 1 at total internal reflection.
-static float pt_dielectric_fresnel(float cosThetaI, float etaI, float etaT) {
-    cosThetaI = clamp(cosThetaI, 0.0, 1.0);
-    float sinThetaT = (etaI / etaT) * sqrt(max(0.0, 1.0 - cosThetaI * cosThetaI));
-    if (sinThetaT >= 1.0) {
-        return 1.0;
-    }
-    float cosThetaT = sqrt(max(0.0, 1.0 - sinThetaT * sinThetaT));
-    float Rs = (etaT * cosThetaI - etaI * cosThetaT) / (etaT * cosThetaI + etaI * cosThetaT);
-    float Rp = (etaI * cosThetaI - etaT * cosThetaT) / (etaI * cosThetaI + etaT * cosThetaT);
-    return 0.5 * (Rs * Rs + Rp * Rp);
-}
-
 // Balance-heuristic MIS weight for a BSDF-sampled ray that lands on an emitter triangle. Both the
 // forward light path (BSDF sampling) and the explicit next-event estimate sample this same emitter, so
 // their contributions are combined by the balance heuristic: w_bsdf = p_bsdf / (p_bsdf + p_light), with
@@ -1500,20 +1356,6 @@ static float pt_emitter_bsdf_mis_weight(float3 emitterRadiance,
     float pLight = (cosLight > 1e-4) ? selectionPdf * dist2 / (cosLight * area) : 0.0;
     float denom = prevDiffuseBsdfPdf + pLight;
     return denom > 1e-8 ? (prevDiffuseBsdfPdf / denom) : 1.0;
-}
-
-// Environment (analytic-gradient background) importance sampling for a diffuse surface. The PT background
-// is the zenith/horizon/ground gradient (`preview_background`), not an HDR texture, so a diffuse surface's
-// best importance strategy for it is cosine-weighted hemisphere sampling: the sampling pdf `cos/pi` already
-// matches the diffuse BRDF*cos integrand, so a full luminance alias table over such a smooth analytic
-// gradient adds no meaningful variance reduction for diffuse shading (an HDR environment map — not yet
-// bound to the PT kernel — is where an alias table pays off; see the GI design doc's env-IS note).
-// Returns the sampled direction and its solid-angle pdf; the caller evaluates `preview_background(wi)`,
-// shadow-checks, and MIS-combines with the background-miss BSDF partner.
-static float3 pt_sample_environment_direction(float3 normal, uint sampleIndex, uint seed, thread float& pdf) {
-    float3 wi = preview_cosine_weighted_hemisphere_direction(normal, sampleIndex, seed);
-    pdf = max(dot(normal, wi), 0.0) * (1.0 / 3.14159265);
-    return wi;
 }
 
 // Re-evaluation of a neighbour/history reservoir's stored light sample at the CURRENT shading point — the
@@ -2181,22 +2023,6 @@ static float3 pt_trace_path(float3 origin,
 
 // Maps a unit-square sample to a point on the unit disk via Shirley's concentric mapping. Lower area
 // distortion than the naive `(sqrt(u), 2*pi*v)` polar map, so lens bokeh stays even across the disk.
-static float2 pt_concentric_sample_disk(float2 u) {
-    float2 offset = 2.0 * u - 1.0;
-    if (offset.x == 0.0 && offset.y == 0.0) {
-        return float2(0.0);
-    }
-    float theta;
-    float radius;
-    if (fabs(offset.x) > fabs(offset.y)) {
-        radius = offset.x;
-        theta = (pi / 4.0) * (offset.y / offset.x);
-    } else {
-        radius = offset.y;
-        theta = (pi / 2.0) - (pi / 4.0) * (offset.x / offset.y);
-    }
-    return radius * float2(cos(theta), sin(theta));
-}
 
 // Primary camera ray with optional thin-lens depth of field. `viewX`/`viewY` are the pixel's view-plane
 // coordinates (already principal-point/aspect corrected); `sampleSeed` advances the lens sample across
