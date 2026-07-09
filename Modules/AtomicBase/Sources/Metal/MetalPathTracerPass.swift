@@ -569,6 +569,15 @@ final class MetalPathTracerPass {
                 encoder.setBuffer(metalRTAccelerationFrame.instancePrimitiveOffsetBuffer, offset: 0, index: 4)
                 encoder.setBuffer(primitiveMapBuffer, offset: 0, index: 5)
                 encoder.setAccelerationStructure(metalRTAccelerationFrame.topLevelAccelerationStructure, bufferIndex: 6)
+                // The instance (top-level) structure references the primitive (bottom-level) structures,
+                // but Metal does NOT make those resident from the `setAccelerationStructure` binding alone.
+                // They must be marked used explicitly, or the driver may evict them under memory pressure
+                // (large accumulation/AOV textures at high resolution) — after which the intersector reads
+                // freed memory, primary rays miss all geometry, and the accumulated image collapses to the
+                // background over successive samples. Mark every BLAS resident for this command buffer.
+                for blas in metalRTAccelerationFrame.bottomLevelAccelerationStructures {
+                    encoder.useResource(blas, usage: .read)
+                }
             }
             encoder.setTexture(textureAtlasFrame.texture, index: 3)
             encoder.setBuffer(textureAtlasFrame.regionsBuffer, offset: 0, index: 7)
