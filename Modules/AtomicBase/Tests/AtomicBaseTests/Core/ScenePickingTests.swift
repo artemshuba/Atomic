@@ -186,7 +186,13 @@ final class ScenePickingTests: XCTestCase {
         assertEqual(cameraController.rig.target, Vector3(2, 0, 0), accuracy: 0.001)
         XCTAssertTrue((cube.getComponent(MeshComponent.self)?.material as? BasicMaterial) === originalMaterial)
         let boundsNode = try XCTUnwrap(scene.root.children.first { $0.name == "Selection Bounds" })
-        XCTAssertFalse(try XCTUnwrap(boundsNode.getComponent(MeshComponent.self)).isSelectable)
+        let boundsMesh = try XCTUnwrap(boundsNode.getComponent(MeshComponent.self))
+        XCTAssertFalse(boundsMesh.isSelectable)
+        XCTAssertFalse(boundsMesh.castsShadows)
+        XCTAssertFalse(boundsMesh.contributesToPathTracing)
+        let camera = try XCTUnwrap(cameraNode.getComponent(CameraComponent.self))
+        let submission = SceneRenderCollector().collect(scene: scene, camera: camera)
+        XCTAssertFalse(submission.sceneItems.contains { $0.node === boundsNode })
 
         selector.clearSelection()
 
@@ -393,6 +399,10 @@ final class ScenePickingTests: XCTestCase {
         selector.select(ScenePickResult(node: cube, distance: 1, worldBounds: initialBounds))
         let boundsNode = try XCTUnwrap(scene.root.children.first { $0.name == "Selection Bounds" })
         let initialHighlightMeshID = try XCTUnwrap(boundsNode.getComponent(MeshComponent.self)?.mesh.id)
+        let boundsMesh = try XCTUnwrap(boundsNode.getComponent(MeshComponent.self))
+        boundsMesh.isSelectable = true
+        boundsMesh.castsShadows = true
+        boundsMesh.contributesToPathTracing = true
 
         cube.position = Vector3(2, 0, -1)
         XCTAssertTrue(selector.refreshSelectionBounds())
@@ -400,6 +410,9 @@ final class ScenePickingTests: XCTestCase {
         let updatedHighlightMeshID = try XCTUnwrap(boundsNode.getComponent(MeshComponent.self)?.mesh.id)
         XCTAssertEqual(updatedHighlightMeshID, initialHighlightMeshID)
         assertEqual(boundsNode.position, Vector3(2, 0, -1), accuracy: 0.001)
+        XCTAssertFalse(boundsMesh.isSelectable)
+        XCTAssertFalse(boundsMesh.castsShadows)
+        XCTAssertFalse(boundsMesh.contributesToPathTracing)
     }
 
     // MARK: - Precise (triangle) picking

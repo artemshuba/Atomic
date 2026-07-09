@@ -144,13 +144,15 @@ final class MetalPathTracerPass {
     private let buildsMaterialTextureAtlasSynchronously: Bool
     private var materialSamplerState: MTLSamplerState?
     private var qualitySettings: RendererPathTracerSettings
+    private let keepsResolveDenoiseAfterEarlySamples: Bool
 
     init(
         device: MTLDevice,
         maximumDimension: Int = 720,
         frameSlotCount: Int = 3,
         qualitySettings: RendererPathTracerSettings = RendererPathTracerSettings(),
-        buildsMaterialTextureAtlasSynchronously: Bool = false
+        buildsMaterialTextureAtlasSynchronously: Bool = false,
+        keepsResolveDenoiseAfterEarlySamples: Bool = false
     ) {
         self.device = device
         self.maximumDimension = max(32, maximumDimension)
@@ -158,6 +160,7 @@ final class MetalPathTracerPass {
         self.qualitySettings = qualitySettings.sanitized()
         self.materialTextureAtlas = MetalPathTracerTextureAtlas(device: device)
         self.buildsMaterialTextureAtlasSynchronously = buildsMaterialTextureAtlasSynchronously
+        self.keepsResolveDenoiseAfterEarlySamples = keepsResolveDenoiseAfterEarlySamples
     }
 
     var configuredMaximumDimension: Int { maximumDimension }
@@ -1223,7 +1226,12 @@ final class MetalPathTracerPass {
             ),
             // Thin-lens depth of field. `aperture == 0` (default) leaves the primary-ray generator on its
             // pinhole path (byte-identical). The snapshot camera already sanitizes both values.
-            cameraLens: SIMD4<Float>(camera.aperture, camera.focusDistance, 0, 0)
+            cameraLens: SIMD4<Float>(
+                camera.aperture,
+                camera.focusDistance,
+                keepsResolveDenoiseAfterEarlySamples ? 1 : 0,
+                0
+            )
         )
     }
 

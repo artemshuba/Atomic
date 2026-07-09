@@ -136,7 +136,8 @@ struct PathTracerUniforms {
     float4 restirReuse;
     // Thin-lens depth-of-field knobs (appended, GPU-struct append-only). x: lens aperture radius (world
     // units; 0 = pinhole, byte-identical to the classic primary ray). y: focus-plane distance (world units,
-    // along the forward axis). zw: reserved. Consumed only by the primary-ray generator.
+    // along the forward axis). z: keep resolve denoise active past the live-preview early-sample window
+    // (used by still renders). w: reserved.
     float4 cameraLens;
 };
 
@@ -1540,8 +1541,12 @@ kernel void path_tracer_resolve(texture2d<float, access::write> output [[texture
     float3 resolvedColor = centerColor;
     uint sampleIndex = uniforms.accumulation.x;
     float denoiseStrength = saturate(uniforms.viewOptions.z);
+    bool keepResolveDenoise = uniforms.cameraLens.z > 0.5;
     if (denoiseAlreadyApplied == 0u
-        && sampleIndex > 0u && sampleIndex < 96u && centerDepth >= 0.0 && denoiseStrength > 0.0) {
+        && sampleIndex > 0u
+        && (sampleIndex < 96u || keepResolveDenoise)
+        && centerDepth >= 0.0
+        && denoiseStrength > 0.0) {
         float centerLuminance = preview_luminance(centerColor);
         float colorSigma = mix(0.22, 0.08, saturate(float(sampleIndex) / 64.0));
         float depthSigma = max(centerDepth * 0.015, 0.02);

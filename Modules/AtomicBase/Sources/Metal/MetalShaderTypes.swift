@@ -487,7 +487,8 @@ struct GPUPathTracerUniforms {
     var restirReuse: SIMD4<Float>
     /// Thin-lens depth-of-field knobs (appended — GPU-struct append-only). x = lens aperture radius in
     /// world units (`0` = pinhole, byte-identical to the classic primary ray). y = focus-plane distance in
-    /// world units along the forward axis. zw = reserved. Only the PT primary-ray generator reads these.
+    /// world units along the forward axis. z = keep resolve denoise active past the live-preview early-sample
+    /// window (used by still renders). w = reserved.
     var cameraLens: SIMD4<Float>
 }
 

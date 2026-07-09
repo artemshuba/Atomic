@@ -309,6 +309,7 @@ public final class ObjectFocusSelectionComponent: Component {
                 meshComponent.mesh = makeBoundsHighlightMesh(size: boundsSize)
                 boundsHighlightMeshSize = boundsSize
             }
+            configureBoundsHighlightMesh(meshComponent)
             meshComponent.material = material
             boundsHighlightNode.position = bounds.center
             return
@@ -316,10 +317,22 @@ public final class ObjectFocusSelectionComponent: Component {
 
         let helper = Node(name: "Selection Bounds")
         helper.position = bounds.center
-        helper.addComponent(MeshComponent(mesh: makeBoundsHighlightMesh(size: boundsSize), material: material, isSelectable: false))
+        helper.addComponent(MeshComponent(
+            mesh: makeBoundsHighlightMesh(size: boundsSize),
+            material: material,
+            isSelectable: false,
+            castsShadows: false,
+            contributesToPathTracing: false
+        ))
         sceneRoot.addChild(helper)
         boundsHighlightNode = helper
         boundsHighlightMeshSize = boundsSize
+    }
+
+    private func configureBoundsHighlightMesh(_ meshComponent: MeshComponent) {
+        meshComponent.isSelectable = false
+        meshComponent.castsShadows = false
+        meshComponent.contributesToPathTracing = false
     }
 
     private func removeBoundsHighlight() {

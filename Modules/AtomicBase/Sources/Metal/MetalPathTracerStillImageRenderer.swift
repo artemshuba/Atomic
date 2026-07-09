@@ -156,7 +156,8 @@ final class PathTracerStillSession {
             maximumDimension: max(renderWidth, renderHeight),
             frameSlotCount: 1,
             qualitySettings: qualitySettings,
-            buildsMaterialTextureAtlasSynchronously: true
+            buildsMaterialTextureAtlasSynchronously: true,
+            keepsResolveDenoiseAfterEarlySamples: true
         )
         do {
             try pass.configure(library: library)
