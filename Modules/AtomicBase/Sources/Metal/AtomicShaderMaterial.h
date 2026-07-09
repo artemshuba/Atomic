@@ -54,6 +54,7 @@ struct ShaderMaterialFrame {
     float4 rtShadowOptions;           // x=RT shadow mask active (0/1), y=mask layer count, zw=reserved (appended, inert for hosts)
     float4 viewTransformOptions;      // x=1: engine applies exposure+tone map in post (HDR ordering) — emit scene-referred linear color; x=0: emit final display-referred color. yzw=reserved (appended)
     float4 ssgiOptions;               // engine screen-space GI injection state (appended, inert for hosts)
+    float4 spotShadowAreaRadii;       // engine area-light shadow-map PCSS state (appended, inert for hosts)
 };
 
 struct SceneLight {

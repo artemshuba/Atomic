@@ -94,6 +94,7 @@ struct FrameUniforms {
     float4 rtShadowOptions;          // x=RT shadow mask active (0/1), y=mask layer count, zw=reserved
     float4 viewTransformOptions;     // x=defer view transform to post (1=write scene-referred HDR), yzw=reserved
     float4 ssgiOptions;              // x=SSGI injection active, y=intensity, zw=1/viewport size px (engine forward path; inert in host surface shaders)
+    float4 spotShadowAreaRadii;      // per spot-shadow slice: area-light PCSS source-radius coefficient; inert for host surface shaders today
 };
 
 // -- Leaf helpers: verbatim mirror of the engine forward pass (composition lives in AtomicForwardShading.h) --
@@ -330,6 +331,110 @@ static float sample_spot_shadow(float3 worldPos,
         visibility += spotShadowTexture.sample_compare(shadowSampler, uv + offset, slice, compareDepth);
     }
     visibility /= 16.0;
+
+    return mix(1.0 - saturate(frame.shadowParameters.x), 1.0, visibility);
+}
+
+static float spot_shadow_read_depth(depth2d_array<float> spotShadowTexture,
+                                    float2 uv,
+                                    uint slice) {
+    uint width = max(spotShadowTexture.get_width(), 1u);
+    uint height = max(spotShadowTexture.get_height(), 1u);
+    float2 clampedUV = clamp(uv, float2(0.0), float2(1.0));
+    uint2 coord = uint2(min(clampedUV * float2(float(width), float(height)),
+                           float2(float(width - 1u), float(height - 1u))));
+    return spotShadowTexture.read(coord, slice);
+}
+
+static float sample_spot_shadow_pcss(float3 worldPos,
+                              float3 surfaceNormal,
+                              float3 lightDir,
+                              depth2d_array<float> spotShadowTexture,
+                              sampler shadowSampler,
+                              constant FrameUniforms& frame,
+                              uint slice,
+                              float sourceRadiusCoefficient) {
+    if (sourceRadiusCoefficient <= 0.0) {
+        return sample_spot_shadow(worldPos, surfaceNormal, lightDir, spotShadowTexture,
+                                  shadowSampler, frame, slice);
+    }
+
+    float3 N = normalize(surfaceNormal);
+    float NdotL = dot(N, normalize(lightDir));
+    if (NdotL <= 0.0) {
+        return 1.0;
+    }
+    NdotL = saturate(NdotL);
+    float slopeFactor = min(sqrt(max(1.0 - NdotL * NdotL, 0.0)) / max(NdotL, 0.1), 4.0);
+
+    float3 biasedPos = worldPos + N * frame.spotShadowParams.z;
+    float4 shadowPosition = frame.spotShadowViewProj[slice] * float4(biasedPos, 1.0);
+    if (shadowPosition.w <= 0.0) {
+        return 1.0;
+    }
+    float3 projected = shadowPosition.xyz / shadowPosition.w;
+    if (projected.x < -1.0 || projected.x > 1.0 ||
+        projected.y < -1.0 || projected.y > 1.0 ||
+        projected.z < 0.0 || projected.z > 1.0) {
+        return 1.0;
+    }
+
+    float2 uv = projected.xy * 0.5 + 0.5;
+    uv.y = 1.0 - uv.y;
+
+    float texelSize = max(frame.spotShadowParams.x, 0.000001);
+    float depthBias = frame.shadowOptions.z + frame.shadowOptions.w * slopeFactor;
+    float compareDepth = projected.z - depthBias;
+    if (compareDepth <= 0.0) {
+        return 1.0;
+    }
+
+    float softnessTexels = max(frame.shadowParameters.y, 0.0);
+    float baseRadius = max(softnessTexels, 1.0) * texelSize;
+    float sourceRadiusUV = clamp(sourceRadiusCoefficient / max(shadowPosition.w, 0.001),
+                                 baseRadius, 0.10);
+
+    float searchRadius = max(baseRadius * 2.0, sourceRadiusUV);
+    float blockerDepthSum = 0.0;
+    float blockerCount = 0.0;
+    for (int i = 0; i < 16; ++i) {
+        float2 offset = shadowPoissonDisk[i] * searchRadius;
+        float tapDepth = spot_shadow_read_depth(spotShadowTexture, uv + offset, slice);
+        if (tapDepth < compareDepth) {
+            blockerDepthSum += tapDepth;
+            blockerCount += 1.0;
+        }
+    }
+    for (int i = 0; i < 16; ++i) {
+        float2 rotatedTap = float2(shadowPoissonDisk[i].y, -shadowPoissonDisk[i].x);
+        float2 offset = rotatedTap * (searchRadius * 0.55);
+        float tapDepth = spot_shadow_read_depth(spotShadowTexture, uv + offset, slice);
+        if (tapDepth < compareDepth) {
+            blockerDepthSum += tapDepth;
+            blockerCount += 1.0;
+        }
+    }
+
+    if (blockerCount < 0.5) {
+        return 1.0;
+    }
+
+    float averageBlockerDepth = blockerDepthSum / blockerCount;
+    float receiverBlockerDelta = max(compareDepth - averageBlockerDepth, 0.0);
+    float penumbraRatio = saturate(receiverBlockerDelta / max(1.0 - averageBlockerDepth, 0.02));
+    float radius = clamp(sourceRadiusUV * (0.25 + 1.75 * penumbraRatio), baseRadius, 0.10);
+
+    float visibility = 0.0;
+    for (int i = 0; i < 16; ++i) {
+        float2 offset = shadowPoissonDisk[i] * radius;
+        visibility += spotShadowTexture.sample_compare(shadowSampler, uv + offset, slice, compareDepth);
+    }
+    for (int i = 0; i < 16; ++i) {
+        float2 rotatedTap = float2(shadowPoissonDisk[i].y, -shadowPoissonDisk[i].x);
+        float2 offset = rotatedTap * (radius * 0.55);
+        visibility += spotShadowTexture.sample_compare(shadowSampler, uv + offset, slice, compareDepth);
+    }
+    visibility /= 32.0;
 
     return mix(1.0 - saturate(frame.shadowParameters.x), 1.0, visibility);
 }

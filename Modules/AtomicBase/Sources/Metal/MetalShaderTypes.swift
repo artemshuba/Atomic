@@ -83,6 +83,11 @@ struct GPUFrameUniforms {
     /// `.zero` (the default, every SSGI-off frame) skips the sample — byte-identical. Appended
     /// slot — never reorder (shared GPU-layout rule).
     var ssgiOptions: SIMD4<Float> = .zero
+    /// Rect area-light shadow-map PCSS source radius per spot-shadow slice. Each lane stores the
+    /// rect half-diagonal divided by the spot projection width factor; the shader divides by the
+    /// receiver light-space distance to get a UV footprint. Zero keeps ordinary spot shadows on
+    /// their historical PCF path. Appended slot — never reorder (shared GPU-layout rule).
+    var spotShadowAreaRadii: SIMD4<Float> = .zero
 }
 
 /// Uniforms for the raster post pass (`f_raster_bloom_composite`). Carries the color-grade controls

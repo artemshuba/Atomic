@@ -442,6 +442,22 @@ final class GoldenImageRegressionTests: XCTestCase {
         try assertMatchesGolden(image, named: "area_light_softbox")
     }
 
+    /// The same softbox on the shadow-map fallback: the rect-center projection uses PCSS, so the
+    /// floor shadow has a soft penumbra while still sharing the spot-shadow budget.
+    func testGoldenAreaLightSoftboxShadowMapPCSS() async throws {
+        let renderer = try makeRenderer()
+        let (scene, camera) = makeAreaLightSoftboxScene()
+        if let lightNode = scene.root.children.first(where: { $0.getComponent(LightComponent.self) != nil }),
+           let light = lightNode.getComponent(LightComponent.self) {
+            light.castsShadows = true
+            light.shadowTechnique = .shadowMap
+        }
+        let rendered = await renderer.renderImage(
+            scene: scene, camera: camera, size: CGSize(width: 320, height: 240), supersampleFactor: 1)
+        let image = try XCTUnwrap(rendered)
+        try assertMatchesGolden(image, named: "area_light_softbox_map_shadow")
+    }
+
     /// The same softbox with `.rayTraced` shadows: the sphere's shadow on the floor is soft with a
     /// penumbra shaped by the rect (wide along the rect's width) — rect-sampled shadow rays pairing
     /// with the LTC shading. Requires hardware ray tracing; skipped otherwise.

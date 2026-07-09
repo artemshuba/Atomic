@@ -18,7 +18,8 @@ using namespace metal;
 // (`FrameUniforms`, `MaterialUniforms`, `SceneLight`), the forward constants (`pi`, `maxForwardLights`,
 // `maxForwardLightsPerTile`, `debugView*`, `toneMapping*`) and the leaf helpers (`distribution_ggx`,
 // `geometry_smith`, `fresnel_schlick`, `apply_view_transform`, `cotangent_frame`,
-// `perpendicular_direction`, `sample_directional_shadow`, `sample_point_shadow`, `sample_spot_shadow`).
+// `perpendicular_direction`, `sample_directional_shadow`, `sample_point_shadow`, `sample_spot_shadow`,
+// `sample_spot_shadow_pcss`).
 // The engine provides these via `ShaderCommon.h` + `Shaders.metal`; hosts provide them via
 // `AtomicShaderMaterial.h` before including this file.
 // =============================================================================
@@ -926,9 +927,11 @@ static float4 shade_surface(ForwardSurface surface,
             if (rectRTLayer >= 0) {
                 rectShadowVisibility = rtShadowMask.read(uint2(fragCoord.xy), uint(rectRTLayer)).r;
             } else if (light.shadowData.y >= 0.0) {
+                uint spotSlice = uint(light.shadowData.y);
                 float3 toRectCenter = normalize(rectCenter - worldPos);
-                rectShadowVisibility = sample_spot_shadow(worldPos, N, toRectCenter, spotShadowTexture,
-                                                          shadowSampler, frame, uint(light.shadowData.y));
+                rectShadowVisibility = sample_spot_shadow_pcss(
+                    worldPos, N, toRectCenter, spotShadowTexture, shadowSampler, frame, spotSlice,
+                    frame.spotShadowAreaRadii[spotSlice]);
             }
             if (rectShadowVisibility <= 0.0) {
                 continue;

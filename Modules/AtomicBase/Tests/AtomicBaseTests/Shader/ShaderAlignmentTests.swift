@@ -483,8 +483,10 @@ final class ShaderAlignmentTests: XCTestCase {
         // render-space ordering flag; `.zero` default keeps display-referred callers byte-identical.
         // 1024 → 1040: `ssgiOptions` appended for the screen-space GI injection;
         // `.zero` default keeps SSGI-off frames byte-identical.
-        XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.size, 1040)
-        XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.stride, 1040)
+        // 1040 → 1056 (area-light PCSS): `spotShadowAreaRadii` appended for the
+        // shadow-map fallback; `.zero` keeps ordinary spot shadows byte-identical.
+        XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.size, 1056)
+        XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.stride, 1056)
         XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.alignment, 16)
 
         XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.offset(of: \.viewProj), 0)
@@ -528,6 +530,8 @@ final class ShaderAlignmentTests: XCTestCase {
         XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.offset(of: \.viewTransformOptions), 1008)
         // SSGI appended slot: after viewTransformOptions, never reordered.
         XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.offset(of: \.ssgiOptions), 1024)
+        // Area-light PCSS appended slot: after ssgiOptions, never reordered.
+        XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.offset(of: \.spotShadowAreaRadii), 1040)
 
         // The mirror must stay byte-identical to the real GPU struct for this test to mean anything.
         XCTAssertEqual(MemoryLayout<GPUFrameUniforms>.stride, MemoryLayout<RasterFrameUniformsLayout>.stride)
@@ -551,9 +555,14 @@ final class ShaderAlignmentTests: XCTestCase {
         XCTAssertEqual(MemoryLayout<ShaderMaterialFrameLayout>.offset(of: \.atmosphereRayleigh), 896)
         XCTAssertEqual(MemoryLayout<ShaderMaterialFrameLayout>.offset(of: \.atmosphereMie), 912)
         XCTAssertEqual(MemoryLayout<ShaderMaterialFrameLayout>.offset(of: \.atmospherePlanetCenter), 928)
+        XCTAssertEqual(MemoryLayout<ShaderMaterialFrameLayout>.offset(of: \.spotShadowAreaRadii), 1040)
         XCTAssertEqual(
             MemoryLayout<ShaderMaterialFrameLayout>.offset(of: \.atmosphereEnabledRadii),
             MemoryLayout<RasterFrameUniformsLayout>.offset(of: \.atmosphereEnabledRadii)
+        )
+        XCTAssertEqual(
+            MemoryLayout<ShaderMaterialFrameLayout>.offset(of: \.spotShadowAreaRadii),
+            MemoryLayout<RasterFrameUniformsLayout>.offset(of: \.spotShadowAreaRadii)
         )
     }
 
@@ -575,6 +584,7 @@ final class ShaderAlignmentTests: XCTestCase {
         XCTAssertTrue(abiHeader.contains("float4 atmosphereMie"))
         XCTAssertTrue(abiHeader.contains("float4 atmospherePlanetCenter"))
         XCTAssertTrue(abiHeader.contains("_reservedForwardBlock[49]"))
+        XCTAssertTrue(abiHeader.contains("float4 spotShadowAreaRadii"))
 
         // Public helper is declared and delegates to the shared core (no copy-pasted march).
         XCTAssertTrue(abiHeader.contains("constant ShaderMaterialFrame& frame"))
@@ -860,6 +870,7 @@ private struct RasterFrameUniformsLayout {
     var rtShadowOptions: SIMD4<Float>
     var viewTransformOptions: SIMD4<Float>
     var ssgiOptions: SIMD4<Float>
+    var spotShadowAreaRadii: SIMD4<Float>
 }
 
 /// Mirror of the public `ShaderMaterialFrame` (AtomicShaderMaterial.h). The engine binds the full
@@ -888,6 +899,7 @@ private struct ShaderMaterialFrameLayout {
     var rtShadowOptions: SIMD4<Float>
     var viewTransformOptions: SIMD4<Float>
     var ssgiOptions: SIMD4<Float>
+    var spotShadowAreaRadii: SIMD4<Float>
 }
 
 private struct RasterDrawUniformsLayout {

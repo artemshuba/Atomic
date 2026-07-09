@@ -47,6 +47,9 @@ final class MetalForwardRenderPass: @unchecked Sendable {
         var spotShadowViewProjections: [Matrix4x4]
         var spotShadowTexelSize: Float
         var spotShadowNormalOffset: Float
+        /// Per spot-shadow slice area-light PCSS source-radius coefficient. Zero for ordinary spot
+        /// lights and unused slices, preserving the historical spot-shadow PCF path.
+        var spotShadowAreaRadii: SIMD4<Float> = .zero
         /// Ray-traced shadow-mask layer per light index (-1 = this light uses its shadow map). Empty
         /// (default) when ray-traced shadows are inactive, keeping every light on the shadow-map path.
         var rtShadowLayers: [Int] = []
@@ -356,7 +359,8 @@ final class MetalForwardRenderPass: @unchecked Sendable {
             atmospherePlanetCenter: options.atmosphere.gpuPlanetCenter,
             volumetricRender: options.volumetric.gpuRender,
             clipPlane: snapshot.clipPlane?.equation ?? .zero,
-            clipCapColorAndEnabled: clipCapColorAndEnabled(snapshot)
+            clipCapColorAndEnabled: clipCapColorAndEnabled(snapshot),
+            spotShadowAreaRadii: shadows.spotShadowAreaRadii
         )
     }
 

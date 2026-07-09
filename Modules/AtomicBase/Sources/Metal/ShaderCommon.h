@@ -139,6 +139,7 @@ struct FrameUniforms {
     float4 rtShadowOptions;          // x=RT shadow mask active (0/1), y=mask layer count, zw=reserved
     float4 viewTransformOptions;     // x=defer view transform to post (1=write scene-referred HDR, skip exposure+tonemap), yzw=reserved
     float4 ssgiOptions;              // x=SSGI injection active (0/1), y=intensity, zw=1/viewport size px (texture(26) = irradiance+confidence)
+    float4 spotShadowAreaRadii;      // per spot-shadow slice: area-light PCSS source-radius coefficient; zero = ordinary spot PCF
 };
 
 struct DrawUniforms {
@@ -204,3 +205,14 @@ float sample_spot_shadow(float3 worldPos,
                          sampler shadowSampler,
                          constant FrameUniforms& frame,
                          uint slice);
+
+// Area-light shadow-map fallback: PCSS on the spot-like rect-center projection. Defined in
+// Shadows.metal; called by the area-light branch in f_main / shade_surface.
+float sample_spot_shadow_pcss(float3 worldPos,
+                              float3 surfaceNormal,
+                              float3 lightDir,
+                              depth2d_array<float> spotShadowTexture,
+                              sampler shadowSampler,
+                              constant FrameUniforms& frame,
+                              uint slice,
+                              float sourceRadiusCoefficient);

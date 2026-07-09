@@ -405,6 +405,7 @@ public final class MetalRenderer: @MainActor Renderer {
         var pointShadowSlices: [Int]
         var spotShadowSlices: [Int]
         var spotShadowNormalOffset: Float
+        var spotShadowAreaRadii: SIMD4<Float>
         var needsShadowMeshes: Bool
         var cacheStaticShadows: Bool
     }
@@ -1274,6 +1275,7 @@ public final class MetalRenderer: @MainActor Renderer {
         pointShadowSlices: [Int] = [],
         spotShadowSlices: [Int] = [],
         spotShadowNormalOffset: Float = 0,
+        spotShadowAreaRadii: SIMD4<Float> = .zero,
         rtShadowLayers: [Int] = [],
         rtShadowMaskTexture: MTLTexture? = nil
     ) -> MetalForwardRenderPass.ShadowBindings {
@@ -1286,6 +1288,7 @@ public final class MetalRenderer: @MainActor Renderer {
             spotShadowViewProjections: spotShadowPass.sliceViewProjections,
             spotShadowTexelSize: spotShadowPass.texelSize,
             spotShadowNormalOffset: spotShadowNormalOffset,
+            spotShadowAreaRadii: spotShadowAreaRadii,
             rtShadowLayers: rtShadowLayers,
             rtShadowMaskTexture: rtShadowMaskTexture
         )
@@ -1300,6 +1303,7 @@ public final class MetalRenderer: @MainActor Renderer {
             pointShadowSlices: shadowStage.pointShadowSlices,
             spotShadowSlices: shadowStage.spotShadowSlices,
             spotShadowNormalOffset: shadowStage.spotShadowNormalOffset,
+            spotShadowAreaRadii: shadowStage.spotShadowAreaRadii,
             rtShadowLayers: rtShadowLayers,
             rtShadowMaskTexture: rtShadowMaskTexture
         )
@@ -3178,6 +3182,7 @@ public final class MetalRenderer: @MainActor Renderer {
         var pointShadowSlices = [Int](repeating: -1, count: snapshot.lights.count)
         var spotShadowSlices = [Int](repeating: -1, count: snapshot.lights.count)
         var spotShadowNormalOffset: Float = 0
+        var spotShadowAreaRadii = SIMD4<Float>.zero
         var pointLights: [MetalPointShadowPass.Light] = []
         var spotLights: [MetalSpotShadowPass.Light] = []
 
@@ -3225,6 +3230,12 @@ public final class MetalRenderer: @MainActor Renderer {
                     maxWorldPerTexel,
                     2 * max(light.range, 0.001) * coneTangent * spotShadowPass.texelSize
                 )
+                if light.type == .area, slice >= 0, slice < 4 {
+                    let halfWidth = max(light.areaWidth * 0.5, 0.0001)
+                    let halfHeight = max(light.areaHeight * 0.5, 0.0001)
+                    let halfDiagonal = sqrt(halfWidth * halfWidth + halfHeight * halfHeight)
+                    spotShadowAreaRadii[slice] = halfDiagonal / max(2 * coneTangent, 0.0001)
+                }
                 return MetalSpotShadowPass.Light(
                     position: light.position,
                     direction: light.direction,
@@ -3243,6 +3254,7 @@ public final class MetalRenderer: @MainActor Renderer {
             pointShadowSlices: pointShadowSlices,
             spotShadowSlices: spotShadowSlices,
             spotShadowNormalOffset: spotShadowNormalOffset,
+            spotShadowAreaRadii: spotShadowAreaRadii,
             needsShadowMeshes: settings.isEnabled
                 && (shadowFrame.isEnabled || !spotLights.isEmpty || !pointLights.isEmpty),
             cacheStaticShadows: cacheStaticShadows
