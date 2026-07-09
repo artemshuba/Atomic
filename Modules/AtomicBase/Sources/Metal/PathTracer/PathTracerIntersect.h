@@ -1,0 +1,287 @@
+#pragma once
+#include "PathTracerTypes.h"
+using namespace raytracing;
+
+static bool preview_intersect_triangle(float3 origin,
+                                       float3 direction,
+                                       PathTracerTriangle triangle,
+                                       thread float& distance,
+                                       thread float2& barycentricUV) {
+    float3 v0 = triangle.v0.xyz;
+    float3 v1 = triangle.v1.xyz;
+    float3 v2 = triangle.v2.xyz;
+    float3 edge1 = v1 - v0;
+    float3 edge2 = v2 - v0;
+    float3 p = cross(direction, edge2);
+    float determinant = dot(edge1, p);
+    if (fabs(determinant) <= 0.000001) {
+        return false;
+    }
+
+    float inverseDeterminant = 1.0 / determinant;
+    float3 t = origin - v0;
+    float u = dot(t, p) * inverseDeterminant;
+    if (u < 0.0 || u > 1.0) {
+        return false;
+    }
+
+    float3 q = cross(t, edge1);
+    float v = dot(direction, q) * inverseDeterminant;
+    if (v < 0.0 || u + v > 1.0) {
+        return false;
+    }
+
+    float resolvedDistance = dot(edge2, q) * inverseDeterminant;
+    if (resolvedDistance < 0.0001 || resolvedDistance >= distance) {
+        return false;
+    }
+
+    distance = resolvedDistance;
+    barycentricUV = float2(u, v);
+    return true;
+}
+
+static bool preview_intersect_aabb_axis(float origin,
+                                        float direction,
+                                        float minimum,
+                                        float maximum,
+                                        thread float& tMin,
+                                        thread float& tMax) {
+    if (fabs(direction) < 0.000001) {
+        return origin >= minimum && origin <= maximum;
+    }
+
+    float inverseDirection = 1.0 / direction;
+    float nearDistance = (minimum - origin) * inverseDirection;
+    float farDistance = (maximum - origin) * inverseDirection;
+    if (nearDistance > farDistance) {
+        float swapValue = nearDistance;
+        nearDistance = farDistance;
+        farDistance = swapValue;
+    }
+
+    tMin = max(tMin, nearDistance);
+    tMax = min(tMax, farDistance);
+    return tMin <= tMax;
+}
+
+static bool preview_intersect_aabb(float3 origin,
+                                   float3 direction,
+                                   PathTracerBVHNode node,
+                                   float closestDistance) {
+    float tMin = 0.0;
+    float tMax = closestDistance;
+    if (!preview_intersect_aabb_axis(origin.x, direction.x, node.boundsMin.x, node.boundsMax.x, tMin, tMax)) {
+        return false;
+    }
+    if (!preview_intersect_aabb_axis(origin.y, direction.y, node.boundsMin.y, node.boundsMax.y, tMin, tMax)) {
+        return false;
+    }
+    if (!preview_intersect_aabb_axis(origin.z, direction.z, node.boundsMin.z, node.boundsMax.z, tMin, tMax)) {
+        return false;
+    }
+    return tMax >= max(tMin, 0.0);
+}
+
+static void preview_accept_triangle_hit(thread PreviewHit& hit,
+                                        float3 origin,
+                                        float3 direction,
+                                        float distance,
+                                        float2 barycentricUV,
+                                        PathTracerTriangle triangle) {
+    float3 normal = normalize(triangle.normalAndLighting.xyz);
+    if (dot(normal, direction) > 0.0) {
+        normal = -normal;
+    }
+    hit.distance = distance;
+    hit.position = origin + direction * distance;
+    hit.normal = normal;
+    float w = 1.0 - barycentricUV.x - barycentricUV.y;
+    float2 uv0 = triangle.uv0uv1.xy;
+    float2 uv1 = triangle.uv0uv1.zw;
+    float2 uv2 = triangle.uv2AndTexture.xy;
+    hit.uv = uv0 * w + uv1 * barycentricUV.x + uv2 * barycentricUV.y;
+    hit.triangle = triangle;
+    hit.didHit = true;
+}
+
+static PreviewHit preview_intersect_scene_bruteforce(float3 origin,
+                                                     float3 direction,
+                                                     constant PathTracerTriangle* triangles,
+                                                     uint triangleCount,
+                                                     float maxDistance) {
+    PreviewHit hit;
+    hit.distance = maxDistance;
+    hit.position = float3(0.0);
+    hit.normal = float3(0.0, 1.0, 0.0);
+    hit.uv = float2(0.0);
+    hit.triangle = triangles[0];
+    hit.didHit = false;
+
+    for (uint i = 0; i < triangleCount; ++i) {
+        float candidateDistance = hit.distance;
+        float2 barycentricUV = float2(0.0);
+        PathTracerTriangle triangle = triangles[i];
+        if (preview_intersect_triangle(origin, direction, triangle, candidateDistance, barycentricUV)) {
+            preview_accept_triangle_hit(hit, origin, direction, candidateDistance, barycentricUV, triangle);
+        }
+    }
+
+    return hit;
+}
+
+static PreviewHit preview_intersect_scene(float3 origin,
+                                          float3 direction,
+                                          constant PathTracerTriangle* triangles,
+                                          uint triangleCount,
+                                          constant PathTracerBVHNode* nodes,
+                                          uint nodeCount,
+                                          uint rootNodeIndex,
+                                          float maxDistance) {
+    if (nodeCount == 0 || rootNodeIndex >= nodeCount) {
+        return preview_intersect_scene_bruteforce(origin, direction, triangles, triangleCount, maxDistance);
+    }
+
+    PreviewHit hit;
+    hit.distance = maxDistance;
+    hit.position = float3(0.0);
+    hit.normal = float3(0.0, 1.0, 0.0);
+    hit.uv = float2(0.0);
+    hit.triangle = triangles[0];
+    hit.didHit = false;
+
+    uint stack[64];
+    uint stackCount = 0;
+    stack[stackCount++] = rootNodeIndex;
+
+    while (stackCount > 0) {
+        uint nodeIndex = stack[--stackCount];
+        if (nodeIndex >= nodeCount) {
+            continue;
+        }
+
+        PathTracerBVHNode node = nodes[nodeIndex];
+        if (!preview_intersect_aabb(origin, direction, node, hit.distance)) {
+            continue;
+        }
+
+        uint triangleStart = node.data.z;
+        uint triangleCountInNode = node.data.w;
+        if (triangleCountInNode > 0) {
+            uint triangleEnd = min(triangleStart + triangleCountInNode, triangleCount);
+            for (uint triangleIndex = triangleStart; triangleIndex < triangleEnd; ++triangleIndex) {
+                float candidateDistance = hit.distance;
+                float2 barycentricUV = float2(0.0);
+                PathTracerTriangle triangle = triangles[triangleIndex];
+                if (preview_intersect_triangle(origin, direction, triangle, candidateDistance, barycentricUV)) {
+                    preview_accept_triangle_hit(hit, origin, direction, candidateDistance, barycentricUV, triangle);
+                }
+            }
+            continue;
+        }
+
+        uint leftChild = node.data.x;
+        uint rightChild = node.data.y;
+        if (rightChild < nodeCount && stackCount < 64) {
+            stack[stackCount++] = rightChild;
+        }
+        if (leftChild < nodeCount && stackCount < 64) {
+            stack[stackCount++] = leftChild;
+        }
+    }
+
+    return hit;
+}
+
+static PreviewHit preview_intersect_scene_metal_rt(float3 origin,
+                                                   float3 direction,
+                                                   constant PathTracerTriangle* triangles,
+                                                   uint triangleCount,
+                                                   constant uint* instancePrimitiveOffsets,
+                                                   constant uint* primitiveTriangleIndices,
+                                                   instance_acceleration_structure accelerationStructure,
+                                                   float maxDistance) {
+    PreviewHit hit;
+    hit.distance = maxDistance;
+    hit.position = float3(0.0);
+    hit.normal = float3(0.0, 1.0, 0.0);
+    hit.uv = float2(0.0);
+    hit.triangle = triangles[0];
+    hit.didHit = false;
+
+    ray rtRay;
+    rtRay.origin = origin;
+    rtRay.direction = direction;
+    rtRay.min_distance = 0.0001;
+    rtRay.max_distance = maxDistance;
+
+    intersector<triangle_data, instancing> intersector;
+    intersector.assume_geometry_type(geometry_type::triangle);
+    auto result = intersector.intersect(rtRay, accelerationStructure);
+    if (result.type != intersection_type::triangle) {
+        return hit;
+    }
+
+    uint primitiveMapIndex = instancePrimitiveOffsets[result.instance_id] + result.primitive_id;
+    uint triangleIndex = primitiveTriangleIndices[primitiveMapIndex];
+    if (triangleIndex >= triangleCount) {
+        return hit;
+    }
+
+    preview_accept_triangle_hit(
+        hit,
+        origin,
+        direction,
+        result.distance,
+        result.triangle_barycentric_coord,
+        triangles[triangleIndex]
+    );
+    return hit;
+}
+
+// --- Scene query abstraction -------------------------------------------------------------------
+// One query type per backend, exposing the same two operations so the shading functions can be
+// authored once and parameterized by the query. `closestHit` is the ray/geometry intersection;
+// `visibility` is the derived shadow/occlusion test. `BVHSceneQuery` walks the uploaded software
+// BVH; `RTSceneQuery` uses the hardware instance acceleration structure. The intersector is still
+// constructed locally inside the intersect helpers — only the acceleration-structure handle and
+// the geometry buffers are stored here.
+
+struct BVHSceneQuery {
+    constant PathTracerTriangle* triangles;
+    uint triangleCount;
+    constant PathTracerBVHNode* nodes;
+    uint nodeCount;
+    uint rootNodeIndex;
+
+    PreviewHit closestHit(float3 origin, float3 direction, float maxDistance) const {
+        return preview_intersect_scene(
+            origin, direction, triangles, triangleCount, nodes, nodeCount, rootNodeIndex, maxDistance);
+    }
+
+    float visibility(float3 position, float3 normal, float3 lightDirection, float maxDistance) const {
+        float3 origin = position + lightDirection * 0.001;
+        PreviewHit blocker = closestHit(origin, lightDirection, max(maxDistance, 0.001));
+        return blocker.didHit ? 0.0 : 1.0;
+    }
+};
+
+struct RTSceneQuery {
+    constant PathTracerTriangle* triangles;
+    uint triangleCount;
+    constant uint* instancePrimitiveOffsets;
+    constant uint* primitiveTriangleIndices;
+    instance_acceleration_structure accelerationStructure;
+
+    PreviewHit closestHit(float3 origin, float3 direction, float maxDistance) const {
+        return preview_intersect_scene_metal_rt(
+            origin, direction, triangles, triangleCount,
+            instancePrimitiveOffsets, primitiveTriangleIndices, accelerationStructure, maxDistance);
+    }
+
+    float visibility(float3 position, float3 normal, float3 lightDirection, float maxDistance) const {
+        float3 origin = position + lightDirection * 0.001;
+        PreviewHit blocker = closestHit(origin, lightDirection, max(maxDistance, 0.001));
+        return blocker.didHit ? 0.0 : 1.0;
+    }
+};
