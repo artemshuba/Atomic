@@ -15,6 +15,11 @@ final class MetalForwardDrawEncoder: @unchecked Sendable {
     private let resourceCache: MetalResourceCache
     private let pipelines: MetalForwardPipelineStore
 
+    /// Last-encoded state for the pass encoder currently being filled. The owning pass calls
+    /// `encoderState.begin(_:)` when it starts a fresh encoder; every pipeline/cull/fill-mode/
+    /// fragment-texture set below goes through it so per-item loops don't re-encode current state.
+    let encoderState = MetalEncoderStateCache()
+
     /// Reusable main-layer split buckets, rewritten by `splitMainItemSnapshots` each encode. These
     /// hold hot POD items only; their `coldIndex` reaches the frame's cold material array at draw time.
     private(set) var opaqueMainItemSnapshots: [RasterRenderItemHot] = []
@@ -140,7 +145,8 @@ final class MetalForwardDrawEncoder: @unchecked Sendable {
                                  basePipeline: MTLRenderPipelineState? = nil,
                                  shaderPipelineMode: ShaderPipelineMode = .opaque,
                                  sampleCount: Int = 1,
-                                 shaderColorFormat: MTLPixelFormat? = nil) {
+                                 shaderColorFormat: MTLPixelFormat? = nil,
+                                 bindsMaterial: Bool = true) {
         for item in items {
             drawMesh(
                 item: item,
@@ -150,7 +156,8 @@ final class MetalForwardDrawEncoder: @unchecked Sendable {
                 basePipeline: basePipeline,
                 shaderPipelineMode: shaderPipelineMode,
                 sampleCount: sampleCount,
-                shaderColorFormat: shaderColorFormat
+                shaderColorFormat: shaderColorFormat,
+                bindsMaterial: bindsMaterial
             )
         }
     }
@@ -162,7 +169,8 @@ final class MetalForwardDrawEncoder: @unchecked Sendable {
                                  basePipeline: MTLRenderPipelineState? = nil,
                                  shaderPipelineMode: ShaderPipelineMode = .opaque,
                                  sampleCount: Int = 1,
-                                 shaderColorFormat: MTLPixelFormat? = nil) {
+                                 shaderColorFormat: MTLPixelFormat? = nil,
+                                 bindsMaterial: Bool = true) {
         for item in items {
             drawMesh(
                 item: item,
@@ -172,7 +180,8 @@ final class MetalForwardDrawEncoder: @unchecked Sendable {
                 basePipeline: basePipeline,
                 shaderPipelineMode: shaderPipelineMode,
                 sampleCount: sampleCount,
-                shaderColorFormat: shaderColorFormat
+                shaderColorFormat: shaderColorFormat,
+                bindsMaterial: bindsMaterial
             )
         }
     }
@@ -191,8 +200,8 @@ final class MetalForwardDrawEncoder: @unchecked Sendable {
     ) {
         guard !items.isEmpty else { return }
         var uniformBytes = frameUniforms
-        encoder.setRenderPipelineState(pipeline)
-        encoder.setTriangleFillMode(options.isWireframeModeEnabled ? .lines : .fill)
+        encoderState.setRenderPipelineState(pipeline, on: encoder)
+        encoderState.setTriangleFillMode(options.isWireframeModeEnabled ? .lines : .fill, on: encoder)
         encoder.setVertexBytes(&uniformBytes, length: MemoryLayout<GPUFrameUniforms>.stride, index: 1)
         encoder.setFragmentBytes(&uniformBytes, length: MemoryLayout<GPUFrameUniforms>.stride, index: 1)
         splitMainItemSnapshots(items, cameraPosition: frameUniforms.cameraPositionAndTime)
@@ -213,7 +222,7 @@ final class MetalForwardDrawEncoder: @unchecked Sendable {
         )
 
         guard !transparentMainItemSnapshots.isEmpty, let transparentPipeline else { return }
-        encoder.setRenderPipelineState(transparentPipeline)
+        encoderState.setRenderPipelineState(transparentPipeline, on: encoder)
         encoder.setVertexBytes(&uniformBytes, length: MemoryLayout<GPUFrameUniforms>.stride, index: 1)
         encoder.setFragmentBytes(&uniformBytes, length: MemoryLayout<GPUFrameUniforms>.stride, index: 1)
         switch options.foregroundLayer.depthMode {
@@ -310,7 +319,7 @@ final class MetalForwardDrawEncoder: @unchecked Sendable {
         // Opted-out meshes render whole: disable the cut for their draw, then restore it.
         if !clipExemptOpaqueItems.isEmpty {
             bindClipPlane(enabled: false, into: &frameUniforms, encoder: encoder)
-            encoder.setRenderPipelineState(pipeline)
+            encoderState.setRenderPipelineState(pipeline, on: encoder)
             drawOpaqueMainItemSnapshots(
                 clipExemptOpaqueItems,
                 cold: cold,
@@ -336,7 +345,7 @@ final class MetalForwardDrawEncoder: @unchecked Sendable {
         )
 
         // Restore the standard forward pipeline for any layers drawn after the opaque block.
-        encoder.setRenderPipelineState(pipeline)
+        encoderState.setRenderPipelineState(pipeline, on: encoder)
     }
 
     /// Draws the cap fill for `items` with front-face culling and `f_clip_cap`, filling the interior
@@ -354,8 +363,8 @@ final class MetalForwardDrawEncoder: @unchecked Sendable {
         guard !items.isEmpty,
               let capPipeline = pipelines.clipCapPipeline(sampleCount: sampleCount, colorFormat: shaderColorFormat) else { return }
         var frame = frameUniforms
-        encoder.setRenderPipelineState(capPipeline)
-        encoder.setCullMode(.front) // draw only interior back-faces; their fronts were cut away
+        encoderState.setRenderPipelineState(capPipeline, on: encoder)
+        encoderState.setCullMode(.front, on: encoder) // draw only interior back-faces; their fronts were cut away
         encoder.setDepthStencilState(pipelines.depthState)
         encoder.setVertexBytes(&frame, length: MemoryLayout<GPUFrameUniforms>.stride, index: 1)
         encoder.setFragmentBytes(&frame, length: MemoryLayout<GPUFrameUniforms>.stride, index: 1)
@@ -380,7 +389,7 @@ final class MetalForwardDrawEncoder: @unchecked Sendable {
             }
             stats.drawCallCount += 1
         }
-        encoder.setCullMode(.back)
+        encoderState.setCullMode(.back, on: encoder)
     }
 
     /// Patches the frame uniform's section-cut plane on or off and rebinds it. `enabled == false`
@@ -400,25 +409,29 @@ final class MetalForwardDrawEncoder: @unchecked Sendable {
         basePipeline: MTLRenderPipelineState? = nil,
         shaderPipelineMode: ShaderPipelineMode = .opaque,
         sampleCount: Int = 1,
-        shaderColorFormat: MTLPixelFormat? = nil
+        shaderColorFormat: MTLPixelFormat? = nil,
+        bindsMaterial: Bool = true
     ) {
         guard item.vertexCount > 0 else { return }
 
-        // Reach the cold material only here, at bind time: the cull mode is already projected into the
-        // hot item, so only the shader-pipeline selection and material binding need the full snapshot.
-        let material = cold[item.coldIndex].material
         if let basePipeline {
-            encoder.setRenderPipelineState(basePipeline)
+            encoderState.setRenderPipelineState(basePipeline, on: encoder)
         }
-        encoder.setCullMode(MetalMaterialBinder.metalCullMode(for: item.cullMode))
-        applyShaderMaterialPipelineIfNeeded(
-            material: material,
-            mode: shaderPipelineMode,
-            sampleCount: sampleCount,
-            colorFormat: shaderColorFormat ?? pipelines.colorPixelFormat,
-            encoder: encoder
-        )
-        materialBinder.bind(material, encoder: encoder, stats: &stats)
+        encoderState.setCullMode(MetalMaterialBinder.metalCullMode(for: item.cullMode), on: encoder)
+        // Reach the cold material only at bind time — and not at all for fragmentless targets (the
+        // depth pre-pass): every fragment-stage bind would be dead there, and Metal validation
+        // flags each one as an unused binding.
+        if bindsMaterial {
+            let material = cold[item.coldIndex].material
+            applyShaderMaterialPipelineIfNeeded(
+                material: material,
+                mode: shaderPipelineMode,
+                sampleCount: sampleCount,
+                colorFormat: shaderColorFormat ?? pipelines.colorPixelFormat,
+                encoder: encoder
+            )
+            materialBinder.bind(material, state: encoderState, encoder: encoder, stats: &stats)
+        }
 
         var drawUniforms = GPUDrawUniforms(
             model: item.worldMatrix.metalSIMD,
@@ -478,7 +491,7 @@ final class MetalForwardDrawEncoder: @unchecked Sendable {
             guard let pipeline = pipelines.shaderMaterialOITPipeline(shaderID: shaderID) else {
                 return
             }
-            encoder.setRenderPipelineState(pipeline)
+            encoderState.setRenderPipelineState(pipeline, on: encoder)
         case .opaque, .alphaBlend:
             guard let pipeline = pipelines.shaderMaterialPipeline(
                 shaderID: shaderID,
@@ -488,7 +501,7 @@ final class MetalForwardDrawEncoder: @unchecked Sendable {
             ) else {
                 return
             }
-            encoder.setRenderPipelineState(pipeline)
+            encoderState.setRenderPipelineState(pipeline, on: encoder)
         }
     }
 }
