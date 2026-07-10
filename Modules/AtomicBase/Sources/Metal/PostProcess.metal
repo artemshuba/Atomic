@@ -16,7 +16,7 @@ struct RasterPostUniforms {
     float4 aoWorldParams;     // x = radius mode (0 pixels / 1 world), y = world radius (m), z = proj P11, w = reserved
     float4 aoDepthParams;     // x/y = depth→view-distance terms A/B (viewDist = B / (depth + A)), zw = reserved
     float4 aoUpsampleParams;  // x = AO source mode (0 inline / 1 reduced bilinear / 2 reduced depth-aware), y = depth sigma (m), zw = reserved
-    float4 aoTechniqueParams; // x = technique (0 SSAO / 1 GTAO), y = GTAO slices, z = GTAO steps/side, w = reserved
+    float4 aoTechniqueParams; // x = technique (0 SSAO / 1 GTAO), y = GTAO slices, z = GTAO steps/side, w = GTAO temporal dither frame (0 when TAA is off)
     float4 viewTransformParams; // x = view transform deferred here (0/1), y = exposure stops, z = tone-map mode (1 Reinhard / 2 ACES), w = reserved (HDR ordering)
     float4 vignette;          // x = intensity (0 = off), y = radius (corner-normalized), z = softness, w = reserved
 };
@@ -200,9 +200,10 @@ static float raster_ssao_factor_world(float2 uv,
 // standard thin-occluder approximation.
 //
 // Reuses the world-radius plumbing: `aoWorldParams.y` (radius, metres), `aoWorldParams.z` (P11),
-// `aoDepthParams` (view-distance terms), `aoParams.y` (intensity), and the same per-pixel IGN
-// rotation/step jitter as the SSAO estimator — under TAA the jittered slices accumulate over the
-// history for free; standalone they dither exactly like today's SSAO slot.
+// `aoDepthParams` (view-distance terms), `aoParams.y` (intensity). Slice rotation and step jitter
+// dither with an interleaved-gradient-noise pair evaluated on this pass's own fragment grid,
+// advanced per frame while TAA runs — see the noise block in `raster_gtao_factor` for why the
+// grid choice and the temporal offset matter (grazing-angle banding fix).
 
 #define GTAO_THICKNESS_DECAY 0.1
 
@@ -219,6 +220,7 @@ static float3 gtao_view_position(float2 uv, float depth, float2 dims,
 }
 
 static float raster_gtao_factor(float2 uv,
+                                float2 fragCoord,
                                 float centerDepth,
                                 depth2d<float> sceneDepth,
                                 constant RasterPostUniforms& post) {
@@ -228,6 +230,22 @@ static float raster_gtao_factor(float2 uv,
     float2 minUV = texel * 0.5;
     float2 maxUV = float2(1.0) - minUV;
 
+    // Depth-lattice snap (grazing-angle banding fix): every (position, depth) pair the estimator
+    // builds must come from the same depth texel. The reduced pass evaluates at half-resolution
+    // fragment centers, which land exactly ON full-resolution texel boundaries — the nearest
+    // fetch resolves to a texel whose center is half a texel away from the assumed coordinate, so
+    // the reconstructed point sits off the true surface by the depth gradient across that half
+    // texel. A flat wall at grazing view turns into a per-column zigzag whose sign follows FP
+    // rounding, and the horizon max() below amplifies it into coherent static bands (the SSAO
+    // estimator's paired-sample mean cancels the same zigzag, which is why `.ssao` looks clean).
+    // Snapping the coordinate to the fetched texel's center puts every reconstructed point exactly
+    // on the sampled surface, whichever side of the boundary the fetch resolved to.
+    uv = (floor(uv * dims) + 0.5) * texel;
+    centerDepth = sceneDepth.sample(depthSampler, uv);
+    if (centerDepth >= 0.9999 || centerDepth <= 0.0) {
+        return 1.0;
+    }
+
     float3 P = gtao_view_position(uv, centerDepth, dims, post);
     if (!isfinite(P.z) || P.z >= 0.0) {
         return 1.0;
@@ -235,7 +253,8 @@ static float raster_gtao_factor(float2 uv,
     float3 V = -normalize(P); // toward the camera
 
     // Normal from depth differences, picking the flatter side of each axis so silhouette edges
-    // do not smear the reconstruction across depth discontinuities.
+    // do not smear the reconstruction across depth discontinuities. The snapped center makes the
+    // ±1-texel neighbours land on exact texel centers, so their pairs are consistent too.
     float3 Pxp = gtao_view_position(clamp(uv + float2(texel.x, 0.0), minUV, maxUV),
                                     sceneDepth.sample(depthSampler, clamp(uv + float2(texel.x, 0.0), minUV, maxUV)), dims, post);
     float3 Pxn = gtao_view_position(clamp(uv - float2(texel.x, 0.0), minUV, maxUV),
@@ -262,10 +281,21 @@ static float raster_gtao_factor(float2 uv,
     float projScale = 0.5 * post.aoWorldParams.z * dims.y;
     float radiusPixels = clamp(worldRadius * projScale / viewDistance, 1.0, 64.0);
 
-    // Per-pixel rotation + step jitter (the SSAO estimator's decorrelated IGN pair).
-    float2 pixel = uv * dims;
-    float noise = fract(52.9829189 * fract(dot(pixel, float2(0.06711056, 0.00583715))));
-    float stepJitter = fract(52.9829189 * fract(dot(pixel + 71.31, float2(0.00583715, 0.06711056))));
+    // Per-pixel rotation + step jitter: a decorrelated interleaved-gradient-noise pair over this
+    // pass's own fragment grid. The coordinate must be the render-target pixel index — derived
+    // from the full-resolution depth dims (the pre-fix behavior), the reduced pass evaluated IGN
+    // on a stride-2 lattice where its per-pixel increment folds from ~0.556 to ~0.111, a slow
+    // horizontal sawtooth (~9-texel period) instead of the intended high-frequency dither.
+    // `aoTechniqueParams.w` carries the TAA frame index (0 otherwise): both jitters advance along
+    // an R2 low-discrepancy sequence so the dither realization changes every frame instead of
+    // gliding over surfaces as a static screen-space pattern during camera motion. With w = 0 the
+    // offsets are exact no-ops (fract of an in-range value), so TAA-off output stays deterministic.
+    float2 pixel = floor(fragCoord);
+    float temporalFrame = post.aoTechniqueParams.w;
+    float noise = fract(fract(52.9829189 * fract(dot(pixel, float2(0.06711056, 0.00583715))))
+                        + temporalFrame * 0.7548776662);
+    float stepJitter = fract(fract(52.9829189 * fract(dot(pixel + 71.31, float2(0.00583715, 0.06711056))))
+                             + temporalFrame * 0.5698402910);
 
     uint sliceCount = max(1u, uint(post.aoTechniqueParams.y));
     uint stepsPerSide = max(1u, uint(post.aoTechniqueParams.z));
@@ -297,6 +327,9 @@ static float raster_gtao_factor(float2 uv,
             for (uint j = 0; j < stepsPerSide; ++j) {
                 float t = (float(j) + 0.5 + 0.5 * stepJitter) / float(stepsPerSide);
                 float2 sampleUV = clamp(uv + sideSign * dir2 * (t * radiusPixels) * texel, minUV, maxUV);
+                // Same depth-lattice snap as the center: the reconstructed occluder must sit on
+                // the surface of the texel the fetch actually resolved to.
+                sampleUV = (floor(sampleUV * dims) + 0.5) * texel;
                 float sampleDepth = sceneDepth.sample(depthSampler, sampleUV);
                 if (sampleDepth >= 0.9999) {
                     continue; // background: no occluder
@@ -343,7 +376,11 @@ static float raster_gtao_factor(float2 uv,
     return saturate(1.0 - (1.0 - visibility) * clamp(post.aoParams.y, 0.0, 2.0));
 }
 
+// `fragCoord` is the invoking fragment's render-target position (`[[position]].xy`) — the GTAO
+// dither grid. The SSAO estimators keep deriving their noise from `uv` times the depth dims
+// (byte-identity for every pre-item-25 output).
 static float raster_ssao_factor(float2 uv,
+                                float2 fragCoord,
                                 depth2d<float> sceneDepth,
                                 constant RasterPostUniforms& post) {
     if (post.aoParams.x <= 0.5 || sceneDepth.get_width() <= 1 || sceneDepth.get_height() <= 1) {
@@ -359,7 +396,7 @@ static float raster_ssao_factor(float2 uv,
     // GTAO: the technique selector routes to the horizon-slice estimator; `.zero`
     // technique params (every pre-item-25 caller) keep the historical estimators byte-identical.
     if (post.aoTechniqueParams.x > 0.5) {
-        return raster_gtao_factor(uv, centerDepth, sceneDepth, post);
+        return raster_gtao_factor(uv, fragCoord, centerDepth, sceneDepth, post);
     }
 
     if (post.aoWorldParams.x > 0.5) {
@@ -405,7 +442,7 @@ static float raster_ssao_factor(float2 uv,
 fragment float4 f_raster_ao_reduced(RasterPostOut in [[stage_in]],
                                     depth2d<float> sceneDepth [[texture(0)]],
                                     constant RasterPostUniforms& post [[buffer(0)]]) {
-    return float4(raster_ssao_factor(in.uv, sceneDepth, post), 0.0, 0.0, 1.0);
+    return float4(raster_ssao_factor(in.uv, in.position.xy, sceneDepth, post), 0.0, 0.0, 1.0);
 }
 
 // Reconstructs the full-resolution AO factor from the reduced-resolution pass (aoUpsampleParams.x:
@@ -504,7 +541,7 @@ fragment float4 f_raster_bloom_composite(RasterPostOut in [[stage_in]],
     // otherwise the estimator runs inline here at full resolution (the historical path).
     float ao = post.aoUpsampleParams.x > 0.5
         ? raster_ssao_upsample(in.uv, aoTexture, sceneDepth, post)
-        : raster_ssao_factor(in.uv, sceneDepth, post);
+        : raster_ssao_factor(in.uv, in.position.xy, sceneDepth, post);
 
     float3 bloom;
     if (post.bloomOptions.y > 0.5) {

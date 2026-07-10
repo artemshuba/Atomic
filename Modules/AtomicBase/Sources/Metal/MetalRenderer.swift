@@ -1950,6 +1950,12 @@ public final class MetalRenderer: @MainActor Renderer {
             && globalIlluminationStorage.screenSpaceGI.isEnabled
             && ssgiPass.isReady
         var taaJitter = SIMD2<Float>.zero
+        // GTAO temporal dither frame (grazing-angle banding fix): while TAA runs, the AO noise
+        // advances with the same frame index the projection jitter uses, so the dither realization
+        // changes every frame instead of sticking to the screen. 0 (the deterministic pattern) for
+        // TAA-off frames and stills. Wrapped so the shader-side fract() stays well-conditioned in
+        // float precision.
+        var aoTemporalFrame: Float = 0
         if taaRequested {
             /// Restarts accumulation and re-arms the bounded settle window. SSGI shares the TAA
             /// invalidation triggers (same discontinuities invalidate both histories).
@@ -1990,6 +1996,7 @@ public final class MetalRenderer: @MainActor Renderer {
             }
             taaPreviousViewProjection = viewProjectionMatrix
             taaJitter = MetalTemporalAAPass.jitterOffset(index: taaFrameIndex)
+            aoTemporalFrame = Float(taaFrameIndex % 1024)
             taaFrameIndex &+= 1
         } else {
             taaSettleFramesRemaining = 0
@@ -2052,6 +2059,7 @@ public final class MetalRenderer: @MainActor Renderer {
             forwardPipeline: hdrForwardPipeline ?? forwardPipeline,
             taaActive: taaActive,
             taaFeedback: antiAliasingStorage.temporalFeedback,
+            aoTemporalFrame: aoTemporalFrame,
             unjitteredViewProjectionMatrix: viewProjectionMatrix,
             hdrOrderingActive: hdrOrderingActive,
             ssgiActive: ssgiActive
@@ -2171,6 +2179,7 @@ public final class MetalRenderer: @MainActor Renderer {
         let chromeDepthTexture = inputs.chromeDepthTexture
         let postForwardDepth = inputs.postForwardDepth
         let forwardPipeline = inputs.forwardPipeline
+        let aoTemporalFrame = inputs.aoTemporalFrame
                 let graph = RenderGraph()
         let drawableResource = graph.importResource("drawable")
         // The scene+post colour pipeline runs at the render (reduced) size; every graph transient
@@ -2779,7 +2788,8 @@ public final class MetalRenderer: @MainActor Renderer {
                     bloomOptions: .zero,
                     aoWorldParams: ambientOcclusionSettings.gpuWorldParams(projectionMatrix: projection),
                     aoDepthParams: ambientOcclusionSettings.gpuDepthParams(projectionMatrix: projection),
-                    aoTechniqueParams: ambientOcclusionSettings.gpuTechniqueParams
+                    aoTechniqueParams: ambientOcclusionSettings.gpuTechniqueParams(
+                        temporalFrame: aoTemporalFrame)
                 )
                 ambientOcclusionPass.encode(
                     sceneDepth: aoFullDepth,
@@ -2954,7 +2964,8 @@ public final class MetalRenderer: @MainActor Renderer {
                     // mode 0 keeps the inline full-resolution estimate.
                     aoUpsampleParams: rasterFrameSnapshot.settings.ambientOcclusion.gpuUpsampleParams(
                         reducedActive: usesReducedAO),
-                    aoTechniqueParams: rasterFrameSnapshot.settings.ambientOcclusion.gpuTechniqueParams,
+                    aoTechniqueParams: rasterFrameSnapshot.settings.ambientOcclusion.gpuTechniqueParams(
+                        temporalFrame: aoTemporalFrame),
                     // HDR ordering: the scene color is scene-referred HDR — the composite applies
                     // exposure + tone mapping at the end (after AO/bloom, before grade). `.zero`
                     // keeps the classic display-referred composite byte-identical.

@@ -881,14 +881,23 @@ extension RendererAmbientOcclusionSettings {
     }
 
     /// `GPURasterPostUniforms.aoTechniqueParams`: x = technique (0 SSAO / 1 GTAO), y = GTAO slice
-    /// count, z = GTAO steps per horizon side, w = reserved. `.zero` (the appended-slot default)
-    /// selects SSAO, keeping every pre-item-25 caller byte-identical.
+    /// count, z = GTAO steps per horizon side, w = GTAO temporal dither frame. `.zero` (the
+    /// appended-slot default) selects SSAO, keeping every pre-item-25 caller byte-identical. This
+    /// form packs `w = 0` — the deterministic dither pattern for stills and TAA-off frames.
     var gpuTechniqueParams: SIMD4<Float> {
+        gpuTechniqueParams(temporalFrame: 0)
+    }
+
+    /// Same packing with the GTAO temporal dither frame in `w`: live TAA frames pass the frame
+    /// index (wrapped by the caller) so the shader advances its slice-rotation/step noise along an
+    /// R2 sequence per frame instead of gluing one dither realization to the screen — the
+    /// grazing-angle banding fix. SSAO ignores `w`.
+    func gpuTechniqueParams(temporalFrame: Float) -> SIMD4<Float> {
         SIMD4<Float>(
             Float(technique.rawValue),
             Float(quality.sliceCount),
             Float(quality.stepsPerSide),
-            0
+            temporalFrame
         )
     }
 }

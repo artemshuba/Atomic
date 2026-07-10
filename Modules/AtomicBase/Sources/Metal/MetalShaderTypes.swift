@@ -122,7 +122,8 @@ struct GPURasterPostUniforms {
     /// reorder (shared GPU-layout rule).
     var aoUpsampleParams: SIMD4<Float> = .zero
     /// x = AO technique (0 = SSAO paired-sample estimator, 1 = GTAO horizon-slice),
-    /// y = GTAO slice count, z = GTAO steps per horizon side, w = reserved. Packed by
+    /// y = GTAO slice count, z = GTAO steps per horizon side, w = GTAO temporal dither frame (the
+    /// TAA frame index while TAA is active, 0 otherwise — grazing-angle banding fix). Packed by
     /// ``RendererAmbientOcclusionSettings/gpuTechniqueParams``. `.zero` default keeps SSAO, so
     /// pre-item-25 callers are byte-identical. Appended slot — never reorder (shared GPU-layout rule).
     var aoTechniqueParams: SIMD4<Float> = .zero
