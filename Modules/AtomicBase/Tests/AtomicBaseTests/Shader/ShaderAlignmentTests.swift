@@ -396,11 +396,13 @@ final class ShaderAlignmentTests: XCTestCase {
             .standardizedFileURL
         let shaders = try String(contentsOf: shadersURL, encoding: .utf8)
         // The deferred pass marches the same integral against the resolved opaque depth, writing
-        // premultiplied in-scatter + coverage; sky pixels (depth >= 1) stay untouched.
+        // premultiplied in-scatter + coverage; sky pixels (depth >= 1) unproject at the far plane
+        // and march to the medium's maxDistance so shafts/haze read against openings.
         XCTAssertTrue(shaders.contains("fragment VolumetricFragmentOut f_volumetric("))
         XCTAssertTrue(shaders.contains("integrate_volumetric_medium(worldPos,"))
         XCTAssertTrue(shaders.contains("volumetric_step_offset(in.position.xy, frame)"))
-        XCTAssertTrue(shaders.contains("if (depth >= 1.0 || frame.volumetricParams.x < 0.5)"))
+        XCTAssertTrue(shaders.contains("if (frame.volumetricParams.x < 0.5)"))
+        XCTAssertTrue(shaders.contains("float unprojectedDepth = min(depth, 0.99999)"))
         XCTAssertTrue(shaders.contains("float4(medium.rgb, saturate(1.0 - medium.a))"))
     }
 

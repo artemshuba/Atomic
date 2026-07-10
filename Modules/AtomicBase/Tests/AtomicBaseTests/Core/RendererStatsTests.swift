@@ -767,7 +767,12 @@ final class RendererStatsTests: XCTestCase {
         // The worker-side mesh upload now accumulates into the shared frame stats box
         // (the graph pass closures, which live in MetalFrameGraphBuilder, cannot capture renderFrame's
         // `inout` stats). `graph.execute` moved into `assembleFrameGraph` — still in MetalRenderer.swift.
-        XCTAssertTrue(source.contains("self.resourceCache.uploadBuffers(for: meshUploadRequests, stats: &statsBox.stats)"))
+        // Slot-keyed streaming upload (perf: reuse streaming mesh buffers by frame slot): the worker
+        // upload passes the frame slot through and still accumulates into the shared stats box.
+        XCTAssertTrue(source.contains("self.resourceCache.uploadBuffers("))
+        XCTAssertTrue(source.contains("for: meshUploadRequests,"))
+        XCTAssertTrue(source.contains("frameSlot: frameSlot,"))
+        XCTAssertTrue(source.contains("stats: &statsBox.stats"))
         XCTAssertTrue(source.contains("graph.execute(plan)"))
         XCTAssertTrue(source.contains("let framePlan = renderWorker.makeFramePlan("))
         XCTAssertTrue(source.contains("capabilities: MetalRenderWorker.FrameCapabilities("))
