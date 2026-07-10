@@ -20,12 +20,52 @@ import Metal
 /// (`denoiseStrength > 0`). The estimators dither by design; this is the paired spatial filter that
 /// keeps the dither from reaching the frame at high intensities.
 final class MetalAmbientOcclusionPass {
+    private let device: MTLDevice
     private let pipeline: MTLRenderPipelineState
     private let denoisePipeline: MTLRenderPipelineState
+    private let temporalPipeline: MTLRenderPipelineState
+
+    /// Ping-pong AO history for the temporal accumulation (pass-owned persistents, like the shadow
+    /// pass's depth array). `historyValid` is false until the first accumulated frame after an
+    /// (re)allocation — the shader then passes the current estimate through (feedback 0).
+    private var historyTextures: [MTLTexture] = []
+    private var historyIndex = 0
+    private(set) var historyValid = false
 
     init(device: MTLDevice, library: MTLLibrary) throws {
+        self.device = device
         pipeline = try MetalPipelineFactory.makeAmbientOcclusionReducedPipelineState(device: device, library: library)
         denoisePipeline = try MetalPipelineFactory.makeAmbientOcclusionDenoisePipelineState(device: device, library: library)
+        temporalPipeline = try MetalPipelineFactory.makeAmbientOcclusionTemporalPipelineState(device: device, library: library)
+    }
+
+    /// Invalidates the accumulated AO history (resize, TAA toggle) — the next temporal frame
+    /// passes the current estimate through instead of blending stale data.
+    func resetHistory() {
+        historyValid = false
+    }
+
+    private func ensureHistory(width: Int, height: Int) -> Bool {
+        if historyTextures.count == 2,
+           historyTextures[0].width == width, historyTextures[0].height == height {
+            return true
+        }
+        let descriptor = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: .r16Float, width: width, height: height, mipmapped: false)
+        descriptor.usage = [.renderTarget, .shaderRead]
+        descriptor.storageMode = .private
+        guard let first = device.makeTexture(descriptor: descriptor),
+              let second = device.makeTexture(descriptor: descriptor) else {
+            historyTextures = []
+            historyValid = false
+            return false
+        }
+        first.label = "AO History A"
+        second.label = "AO History B"
+        historyTextures = [first, second]
+        historyIndex = 0
+        historyValid = false
+        return true
     }
 
     /// Encodes the AO estimate into `target` (r16Float, occlusion factor) at the reduced size.
@@ -50,6 +90,53 @@ final class MetalAmbientOcclusionPass {
         encoder.setFragmentBytes(&uniforms, length: MemoryLayout<GPURasterPostUniforms>.stride, index: 0)
         encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
         encoder.endEncoding()
+    }
+
+    /// Encodes the temporal accumulation: blends `current` with the reprojected pass-owned history
+    /// (via `motion`, the full-resolution velocity target) into `target` AND into the other history
+    /// slot for the next frame. Returns false when history storage is unavailable — the caller then
+    /// treats the raw estimate as the temporal output. `feedback` is the history weight (≤ 0.98);
+    /// the first frame after (re)allocation runs with 0 (pass-through) regardless.
+    @discardableResult
+    func encodeTemporal(
+        current: MTLTexture,
+        motion: MTLTexture,
+        target: MTLTexture,
+        feedback: Float,
+        postUniforms: GPURasterPostUniforms,
+        commandBuffer: MTLCommandBuffer
+    ) -> Bool {
+        guard ensureHistory(width: current.width, height: current.height) else { return false }
+        let readIndex = historyIndex
+        let writeIndex = 1 - historyIndex
+
+        var uniforms = postUniforms
+        uniforms.aoUpsampleParams.w = historyValid ? min(max(feedback, 0), 0.98) : 0
+
+        // One accumulation into the next history slot, blitted to the graph target (the graph owns
+        // its transient; history is a pass-owned persistent the graph must not alias).
+        let descriptor = MTLRenderPassDescriptor()
+        descriptor.colorAttachments[0].texture = historyTextures[writeIndex]
+        descriptor.colorAttachments[0].loadAction = .dontCare
+        descriptor.colorAttachments[0].storeAction = .store
+        guard let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: descriptor) else { return false }
+        encoder.label = "AO Temporal"
+        encoder.setRenderPipelineState(temporalPipeline)
+        encoder.setFragmentTexture(current, index: 0)
+        encoder.setFragmentTexture(historyTextures[readIndex], index: 1)
+        encoder.setFragmentTexture(motion, index: 2)
+        encoder.setFragmentBytes(&uniforms, length: MemoryLayout<GPURasterPostUniforms>.stride, index: 0)
+        encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
+        encoder.endEncoding()
+
+        guard let blit = commandBuffer.makeBlitCommandEncoder() else { return false }
+        blit.label = "AO Temporal → Graph"
+        blit.copy(from: historyTextures[writeIndex], to: target)
+        blit.endEncoding()
+
+        historyIndex = writeIndex
+        historyValid = true
+        return true
     }
 
     /// Encodes the depth-aware bilateral blur from `source` into `target` (both r16Float, same

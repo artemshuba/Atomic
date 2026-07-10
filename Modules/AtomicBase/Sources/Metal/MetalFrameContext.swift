@@ -91,6 +91,9 @@ final class MetalFrameContext {
     /// Dedicated AO factor (reduced-resolution estimate and/or denoise input), read by the post
     /// composite unless a denoised copy exists.
     var ambientOcclusion: MTLTexture? = nil
+    /// Temporally accumulated AO factor (TAA frames); feeds the denoise/composite instead of the
+    /// raw estimate so the animated dither converges on the scalar signal.
+    var ambientOcclusionTemporal: MTLTexture? = nil
     /// Depth-aware-blurred AO factor (`denoiseStrength > 0`); the composite prefers it over the
     /// raw estimate.
     var ambientOcclusionDenoised: MTLTexture? = nil

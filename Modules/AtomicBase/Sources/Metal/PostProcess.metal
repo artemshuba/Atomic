@@ -385,6 +385,52 @@ fragment float4 f_raster_ao_reduced(RasterPostOut in [[stage_in]],
     return float4(raster_ssao_factor(in.uv, in.position.xy, sceneDepth, post), 0.0, 0.0, 1.0);
 }
 
+// Temporal accumulation over the AO factor texture (TAA frames only): the animated estimator
+// dither gives every frame a different realization of a high-variance estimate, and the color-space
+// TAA clamp downstream rejects exactly those swings on high-contrast grazing regions — visible as
+// AO shimmer/boiling under camera motion. Accumulating the *scalar AO signal* itself (before it
+// multiplies lighting) converges the dither where color TAA cannot: reproject through the velocity
+// target (same convention as the SSGI/TAA resolves: pixel deltas current→previous, added), clamp
+// the history into the current 3×3 min-max box (bounds disocclusion ghosting to the local range —
+// AO is low-frequency, so it re-converges within ~1/(1−feedback) frames), then blend with
+// `aoUpsampleParams.w` feedback (0 on the first frame after a resize: history invalid → pass
+// through). Runs between the estimate and the spatial denoise, so the blur sees a stable signal.
+fragment float4 f_raster_ao_temporal(RasterPostOut in [[stage_in]],
+                                     texture2d<float> currentAO [[texture(0)]],
+                                     texture2d<float> historyAO [[texture(1)]],
+                                     texture2d<float> motionTexture [[texture(2)]],
+                                     constant RasterPostUniforms& post [[buffer(0)]]) {
+    constexpr sampler pointSampler(coord::normalized, address::clamp_to_edge, filter::nearest);
+    constexpr sampler linearSampler(coord::normalized, address::clamp_to_edge, filter::linear);
+
+    float current = currentAO.sample(pointSampler, in.uv).r;
+    float feedback = clamp(post.aoUpsampleParams.w, 0.0, 0.98);
+    if (feedback <= 0.0) {
+        return float4(current, 0.0, 0.0, 1.0);
+    }
+
+    float2 texel = 1.0 / float2(currentAO.get_width(), currentAO.get_height());
+    float minBox = current;
+    float maxBox = current;
+    for (int dy = -1; dy <= 1; ++dy) {
+        for (int dx = -1; dx <= 1; ++dx) {
+            if (dx == 0 && dy == 0) { continue; }
+            float neighbor = currentAO.sample(pointSampler, in.uv + float2(dx, dy) * texel).r;
+            minBox = min(minBox, neighbor);
+            maxBox = max(maxBox, neighbor);
+        }
+    }
+
+    float2 motion = motionTexture.sample(pointSampler, in.uv).xy;
+    float2 historyUV = in.uv + motion / float2(motionTexture.get_width(), motionTexture.get_height());
+    if (any(historyUV < float2(0.0)) || any(historyUV > float2(1.0))) {
+        return float4(current, 0.0, 0.0, 1.0);
+    }
+
+    float history = clamp(historyAO.sample(linearSampler, historyUV).r, minBox, maxBox);
+    return float4(mix(current, history, feedback), 0.0, 0.0, 1.0);
+}
+
 // Depth-aware bilateral blur over the AO factor texture, run between the AO estimate and the
 // composite when `RendererAmbientOcclusionSettings.denoiseStrength > 0`. The estimators dither by
 // design (IGN rotation/step jitter), and dithered AO is meant to be paired with exactly this

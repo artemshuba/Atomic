@@ -142,8 +142,25 @@ final class ScreenSpaceEstimatorCorrectnessTests: XCTestCase {
         technique: Technique,
         size: Int,
         worldRadius: Float,
-        scene: Scene
+        scene: Scene,
+        temporalFrame: Float = 0
     ) throws -> [Float] {
+        try readFactors(
+            harness: harness,
+            texture: encodeEstimatorTexture(
+                harness: harness, technique: technique, size: size,
+                worldRadius: worldRadius, scene: scene, temporalFrame: temporalFrame),
+            size: size)
+    }
+
+    private func encodeEstimatorTexture(
+        harness: Harness,
+        technique: Technique,
+        size: Int,
+        worldRadius: Float,
+        scene: Scene,
+        temporalFrame: Float = 0
+    ) throws -> MTLTexture {
         let device = harness.device
         let depthDescriptor = MTLTextureDescriptor.texture2DDescriptor(
             pixelFormat: .depth32Float, width: size, height: size, mipmapped: false)
@@ -184,14 +201,17 @@ final class ScreenSpaceEstimatorCorrectnessTests: XCTestCase {
         uniforms.aoParams = settings.gpuParams
         uniforms.aoWorldParams = settings.gpuWorldParams(projectionMatrix: projection)
         uniforms.aoDepthParams = settings.gpuDepthParams(projectionMatrix: projection)
-        uniforms.aoTechniqueParams = settings.gpuTechniqueParams
+        uniforms.aoTechniqueParams = settings.gpuTechniqueParams(temporalFrame: temporalFrame)
 
         let cmd = try XCTUnwrap(harness.queue.makeCommandBuffer())
         harness.pass.encode(sceneDepth: depth, target: factor, postUniforms: uniforms, commandBuffer: cmd)
         cmd.commit()
         cmd.waitUntilCompleted()
+        return factor
+    }
 
-        // Read the whole factor image back.
+    private func readFactors(harness: Harness, texture factor: MTLTexture, size: Int) throws -> [Float] {
+        let device = harness.device
         let outBytesPerRow = size * MemoryLayout<Float16>.stride
         let buffer = try XCTUnwrap(device.makeBuffer(length: outBytesPerRow * size, options: .storageModeShared))
         let readCmd = try XCTUnwrap(harness.queue.makeCommandBuffer())
@@ -392,6 +412,93 @@ final class ScreenSpaceEstimatorCorrectnessTests: XCTestCase {
         // Max is a catastrophe guard: single blocks of a 2-slice dithered estimator legitimately
         // deviate near the crease; the mean is the accuracy metric.
         XCTAssertLessThanOrEqual(maxError, 0.35, "GTAO corner max |error| vs converged reference")
+    }
+
+
+    // MARK: - Temporal stability (shimmer)
+
+    /// Deterministic shimmer metric: on a static grazing plane with the animated dither advancing
+    /// (TAA frames), the per-pixel AO value swings frame to frame — that variance is what reads as
+    /// boiling in the viewport, because the color-space TAA clamp downstream rejects the swings
+    /// instead of averaging them. The AO temporal accumulation must compress the swing on the
+    /// scalar signal itself: this pins the mean per-pixel temporal standard deviation of the
+    /// accumulated output to a fraction of the raw estimator's (static camera -> zero motion;
+    /// exercises `encodeTemporal`'s history path end to end).
+    func testTemporalAccumulationCompressesDitherShimmer() throws {
+        let harness = try makeHarness()
+        let size = 64
+        let frames = 12
+        // The corner: after the ratio-normalization fix, unoccluded planes are temporally stable
+        // by construction — residual shimmer lives where real occlusion exists and each jitter
+        // realization finds different horizons (the crease region).
+        let scene = corner(height: 1.2, wallZ: 5)
+
+        // Zero-motion velocity target (static camera).
+        let motionDescriptor = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: .rg16Float, width: size, height: size, mipmapped: false)
+        motionDescriptor.usage = [.renderTarget, .shaderRead]
+        motionDescriptor.storageMode = .private
+        let motion = try XCTUnwrap(harness.device.makeTexture(descriptor: motionDescriptor))
+        let zeroCmd = try XCTUnwrap(harness.queue.makeCommandBuffer())
+        let clearPass = MTLRenderPassDescriptor()
+        clearPass.colorAttachments[0].texture = motion
+        clearPass.colorAttachments[0].loadAction = .clear
+        clearPass.colorAttachments[0].storeAction = .store
+        try XCTUnwrap(zeroCmd.makeRenderCommandEncoder(descriptor: clearPass)).endEncoding()
+        zeroCmd.commit()
+        zeroCmd.waitUntilCompleted()
+
+        harness.pass.resetHistory()
+        var rawFrames: [[Float]] = []
+        var accumulatedFrames: [[Float]] = []
+        for frame in 0..<frames {
+            let raw = try encodeEstimatorTexture(
+                harness: harness, technique: .gtao, size: size, worldRadius: 1, scene: scene,
+                temporalFrame: Float(frame))
+            rawFrames.append(try readFactors(harness: harness, texture: raw, size: size))
+
+            let targetDescriptor = MTLTextureDescriptor.texture2DDescriptor(
+                pixelFormat: .r16Float, width: size, height: size, mipmapped: false)
+            targetDescriptor.usage = [.renderTarget, .shaderRead]
+            targetDescriptor.storageMode = .private
+            let target = try XCTUnwrap(harness.device.makeTexture(descriptor: targetDescriptor))
+            let cmd = try XCTUnwrap(harness.queue.makeCommandBuffer())
+            harness.pass.encodeTemporal(
+                current: raw, motion: motion, target: target,
+                feedback: 0.9, postUniforms: .identity, commandBuffer: cmd)
+            cmd.commit()
+            cmd.waitUntilCompleted()
+            accumulatedFrames.append(try readFactors(harness: harness, texture: target, size: size))
+        }
+
+        // Temporal stddev per pixel over the settled tail (skips the accumulation ramp).
+        func meanTemporalStdDev(_ series: [[Float]]) -> Float {
+            let tail = Array(series.suffix(6))
+            var total: Float = 0
+            var count = 0
+            // The crease line sits at y ≈ 45 for this corner/projection — sample across it.
+            for y in stride(from: 38, to: 56, by: 2) {
+                for x in stride(from: 16, to: size - 16, by: 2) {
+                    let values = tail.map { $0[y * size + x] }
+                    let mean = values.reduce(0, +) / Float(values.count)
+                    let variance = values.reduce(0) { $0 + ($1 - mean) * ($1 - mean) } / Float(values.count)
+                    total += sqrt(variance)
+                    count += 1
+                }
+            }
+            return total / Float(count)
+        }
+
+        let rawShimmer = meanTemporalStdDev(rawFrames)
+        let accumulatedShimmer = meanTemporalStdDev(accumulatedFrames)
+        XCTAssertGreaterThan(
+            rawShimmer, 0.01,
+            "the raw animated estimator must actually dither (otherwise this test is vacuous)")
+        XCTAssertLessThan(
+            accumulatedShimmer, rawShimmer * 0.4,
+            "temporal accumulation must compress shimmer (raw \(rawShimmer), accumulated \(accumulatedShimmer))")
+        XCTAssertLessThan(
+            accumulatedShimmer, 0.02, "accumulated AO must be temporally stable in absolute terms")
     }
 
     // MARK: - Invariant: world radius is view-distance invariant

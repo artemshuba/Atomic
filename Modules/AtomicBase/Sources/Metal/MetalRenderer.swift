@@ -2289,16 +2289,27 @@ public final class MetalRenderer: @MainActor Renderer {
         // inline estimator already no-ops there). At `resolutionScale == 1` the reduced pass is
         // skipped entirely, so the historical full-resolution path is byte-for-byte unchanged.
         let ambientOcclusionSettings = rasterFrameSnapshot.settings.ambientOcclusion
-        // The dedicated AO pass runs for a reduced-resolution estimate OR for the denoise filter
-        // (which needs a texture to blur, even at resolutionScale == 1). With neither, the
-        // composite keeps the inline full-resolution estimate — the historical byte-identical path.
+        // The dedicated AO pass runs for a reduced-resolution estimate, for the denoise filter
+        // (which needs a texture to blur, even at resolutionScale == 1), or for the temporal
+        // accumulation under TAA (the animated dither needs converging on the scalar AO signal —
+        // the color-space TAA clamp downstream rejects its swings on grazing regions as shimmer).
+        // With none of the three, the composite keeps the inline full-resolution estimate — the
+        // historical byte-identical path (TAA-off frames never take the temporal branch).
         let usesDedicatedAO = ambientOcclusionSettings.isEnabled
-            && (ambientOcclusionSettings.usesReducedResolution || ambientOcclusionSettings.usesDenoise)
+            && (ambientOcclusionSettings.usesReducedResolution
+                || ambientOcclusionSettings.usesDenoise
+                || inputs.taaActive)
             && sceneColorActive
             && ambientOcclusionPass != nil
             && rasterFrameSnapshot.settings.debugViewMode == .shaded
             && postForwardDepth?.usage.contains(.shaderRead) == true
         let aoDenoiseActive = usesDedicatedAO && ambientOcclusionSettings.usesDenoise
+        let aoTemporalActive = usesDedicatedAO && inputs.taaActive
+        if !aoTemporalActive {
+            // TAA toggled off (or AO inactive this frame): stale history must not blend into the
+            // next temporal frame.
+            ambientOcclusionPass?.resetHistory()
+        }
         let aoWidth = max(1, Int((Float(graphWidth) * ambientOcclusionSettings.resolutionScale).rounded()))
         let aoHeight = max(1, Int((Float(graphHeight) * ambientOcclusionSettings.resolutionScale).rounded()))
         let aoTextureDescriptor = RenderGraph.RenderGraphTextureDescriptor(
@@ -2307,8 +2318,16 @@ public final class MetalRenderer: @MainActor Renderer {
         let ambientOcclusionResource: RenderGraph.ResourceHandle? = usesDedicatedAO
             ? graph.declareTransient("ambientOcclusion", descriptor: aoTextureDescriptor)
             : nil
+        let ambientOcclusionTemporalResource: RenderGraph.ResourceHandle? = aoTemporalActive
+            ? graph.declareTransient("ambientOcclusionTemporal", descriptor: aoTextureDescriptor)
+            : nil
         let ambientOcclusionDenoisedResource: RenderGraph.ResourceHandle? = aoDenoiseActive
             ? graph.declareTransient("ambientOcclusionDenoised", descriptor: aoTextureDescriptor)
+            : nil
+        // Declared here (not inside the TAA block) so the AO temporal pass can order itself after
+        // the velocity writer; the TAA/velocity passes reuse this handle.
+        let velocityMotionResource: RenderGraph.ResourceHandle? = inputs.taaActive
+            ? graph.declareTransient("velocityMotion")
             : nil
         let forwardTarget = sceneColorResource ?? drawableResource
         // Abstract dependency marker: the shadows node "writes" the shadow maps, the forward node
@@ -2814,18 +2833,71 @@ public final class MetalRenderer: @MainActor Renderer {
             }
         }
 
-        if aoDenoiseActive,
+        if aoTemporalActive,
            let ambientOcclusionResource,
-           let ambientOcclusionDenoisedResource,
-           let aoFullDepth = postForwardDepth {
+           let ambientOcclusionTemporalResource,
+           let velocityMotionResource {
             graph.addPass(
-                "aoDenoise",
-                reads: [ambientOcclusionResource],
-                writes: [ambientOcclusionDenoisedResource]
+                "aoTemporal",
+                reads: [ambientOcclusionResource, velocityMotionResource],
+                writes: [ambientOcclusionTemporalResource]
             ) { [self] in
                 guard context.pipelineFailure == nil else { return }
                 guard let ambientOcclusionPass,
                       let graphAmbientOcclusion = context.ambientOcclusion,
+                      let graphTemporal = context.ambientOcclusionTemporal else {
+                    context.pipelineFailure = .failedRenderEncoding
+                    return
+                }
+                let projection = rasterFrameSnapshot.camera.projectionMatrix
+                let aoUniforms = GPURasterPostUniforms(
+                    tintAndSaturation: SIMD4<Float>(1, 1, 1, 1),
+                    gradeParams: SIMD4<Float>(0, 1, 0, 0),
+                    aoParams: ambientOcclusionSettings.gpuParams,
+                    bloomParams: .zero,
+                    bloomOptions: .zero,
+                    aoWorldParams: ambientOcclusionSettings.gpuWorldParams(projectionMatrix: projection),
+                    aoDepthParams: ambientOcclusionSettings.gpuDepthParams(projectionMatrix: projection),
+                    aoTechniqueParams: ambientOcclusionSettings.gpuTechniqueParams(
+                        temporalFrame: temporalDitherFrame)
+                )
+                // Missing motion target (first frame edge) → fall back to the raw estimate so the
+                // composite never reads an unwritten transient.
+                let accumulated = velocityPass.motionTexture.map { motion in
+                    ambientOcclusionPass.encodeTemporal(
+                        current: graphAmbientOcclusion,
+                        motion: motion,
+                        target: graphTemporal,
+                        feedback: 0.9,
+                        postUniforms: aoUniforms,
+                        commandBuffer: cmd
+                    )
+                } ?? false
+                if !accumulated, let blit = cmd.makeBlitCommandEncoder() {
+                    blit.label = "AO Temporal Fallback Copy"
+                    blit.copy(from: graphAmbientOcclusion, to: graphTemporal)
+                    blit.endEncoding()
+                }
+            }
+        }
+
+        if aoDenoiseActive,
+           let ambientOcclusionResource,
+           let ambientOcclusionDenoisedResource,
+           let aoFullDepth = postForwardDepth {
+            // The blur runs on the temporally accumulated signal when available (stable input →
+            // stable output); otherwise on the raw estimate.
+            let denoiseSourceResource = ambientOcclusionTemporalResource ?? ambientOcclusionResource
+            graph.addPass(
+                "aoDenoise",
+                reads: [denoiseSourceResource],
+                writes: [ambientOcclusionDenoisedResource]
+            ) { [self] in
+                guard context.pipelineFailure == nil else { return }
+                guard let ambientOcclusionPass,
+                      let denoiseSource = aoTemporalActive
+                          ? context.ambientOcclusionTemporal
+                          : context.ambientOcclusion,
                       let graphDenoised = context.ambientOcclusionDenoised else {
                     context.pipelineFailure = .failedRenderEncoding
                     return
@@ -2844,7 +2916,7 @@ public final class MetalRenderer: @MainActor Renderer {
                 )
                 aoUniforms.aoUpsampleParams = ambientOcclusionSettings.gpuDenoiseParams
                 ambientOcclusionPass.encodeDenoise(
-                    source: graphAmbientOcclusion,
+                    source: denoiseSource,
                     sceneDepth: aoFullDepth,
                     target: graphDenoised,
                     postUniforms: aoUniforms,
@@ -2908,9 +2980,9 @@ public final class MetalRenderer: @MainActor Renderer {
             // (luminance-weighted blend) and weighted OIT was composed into the scene color above;
             // without it (display-referred fallback) OIT still composites in the post pass and
             // bypasses the resolve. Both passes write renderer-owned render targets — never uploads.
-            if inputs.taaActive {
-                // Abstract dependency token: orders taa after velocity without allocating.
-                let velocityMotionResource = graph.declareTransient("velocityMotion")
+            if inputs.taaActive, let velocityMotionResource {
+                // Abstract dependency token (declared with the AO resources): orders taa — and the
+                // AO temporal accumulation — after the velocity writer.
                 graph.addPass("velocity", writes: [velocityMotionResource]) { [self] in
                     guard context.pipelineFailure == nil else { return }
                     let opaqueItems = forwardPass.velocityOpaqueItems(in: rasterFrameSnapshot)
@@ -2980,11 +3052,11 @@ public final class MetalRenderer: @MainActor Renderer {
                 }
             }
 
-            // The denoised AO must be declared read here even though only one of the two AO handles
-            // is bound: an unread write would get the aoDenoise pass culled from the plan.
+            // Every AO stage's output must be declared read here even though only one handle is
+            // bound: an unread write would get its producing pass culled from the plan.
             let postReads = [sceneColorResource]
                 + [oitAccumulationResource, oitRevealageResource, ambientOcclusionResource,
-                   ambientOcclusionDenoisedResource].compactMap { $0 }
+                   ambientOcclusionTemporalResource, ambientOcclusionDenoisedResource].compactMap { $0 }
             // At full scale the post pass writes the drawable directly (and marks the world colour done).
             // Under render scale it writes the reduced-size drawable-format target instead, and a
             // following upscale pass magnifies it to the full-resolution drawable.
@@ -3056,7 +3128,9 @@ public final class MetalRenderer: @MainActor Renderer {
                     depthTexture: rasterPostDepthTexture,
                     bloomTexture: bloomTexture,
                     ambientOcclusionTexture: usesDedicatedAO
-                        ? (aoDenoiseActive ? context.ambientOcclusionDenoised : context.ambientOcclusion)
+                        ? (aoDenoiseActive
+                            ? context.ambientOcclusionDenoised
+                            : (aoTemporalActive ? context.ambientOcclusionTemporal : context.ambientOcclusion))
                         : nil,
                     postUniforms: postUniforms,
                     commandBuffer: cmd
@@ -3229,6 +3303,7 @@ public final class MetalRenderer: @MainActor Renderer {
             context.volumetricScatter = resolve(volumetricScatterResource)
             context.volumetricDepth = resolve(volumetricDepthResource)
             context.ambientOcclusion = resolve(ambientOcclusionResource)
+            context.ambientOcclusionTemporal = resolve(ambientOcclusionTemporalResource)
             context.ambientOcclusionDenoised = resolve(ambientOcclusionDenoisedResource)
             if let accumulation = resolve(oitAccumulationResource),
                let revealage = resolve(oitRevealageResource) {

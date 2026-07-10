@@ -708,6 +708,18 @@ enum MetalPipelineFactory {
         return try device.makeRenderPipelineState(descriptor: descriptor)
     }
 
+    /// Fullscreen `r16Float` pipeline for the AO temporal accumulation (TAA frames only).
+    nonisolated static func makeAmbientOcclusionTemporalPipelineState(
+        device: MTLDevice,
+        library: MTLLibrary
+    ) throws -> MTLRenderPipelineState {
+        let descriptor = MTLRenderPipelineDescriptor()
+        descriptor.vertexFunction = library.makeFunction(name: "v_raster_post_fullscreen")
+        descriptor.fragmentFunction = library.makeFunction(name: "f_raster_ao_temporal")
+        descriptor.colorAttachments[0].pixelFormat = .r16Float
+        return try device.makeRenderPipelineState(descriptor: descriptor)
+    }
+
     /// A fullscreen `rgba16Float` pipeline for a mip-chain bloom pass. `additiveBlending` enables
     /// one-to-one additive blend (used by the upsample-accumulate pass).
     static func makeBloomMipPipelineState(
