@@ -30,11 +30,34 @@ public struct MeshAsset: Sendable {
 
 /// A `Sendable` material description (basic or textured), convertible to a runtime ``Material`` via
 /// `makeMaterial()`.
-public enum MaterialAsset: Sendable {
+///
+/// `Hashable` for content-based deduplication at scene assembly: two descriptors that decode to equal
+/// values key to the same live ``Material`` instance. Equality is exhaustive (synthesized over every
+/// field); `hash(into:)` folds a cheap discriminating subset, so hash collisions between genuinely
+/// different descriptors fall back to `==`.
+public enum MaterialAsset: Sendable, Hashable {
     /// Descriptor for an untextured ``BasicMaterial``.
     case basic(BasicMaterialDescriptor)
     /// Descriptor for a ``TextureMaterial``.
     case textured(TextureMaterialDescriptor)
+
+    public func hash(into hasher: inout Hasher) {
+        switch self {
+        case .basic(let descriptor):
+            hasher.combine(0)
+            hasher.combine(descriptor.surface.baseColor.x)
+            hasher.combine(descriptor.surface.baseColor.y)
+            hasher.combine(descriptor.surface.baseColor.z)
+            hasher.combine(descriptor.surface.roughness)
+            hasher.combine(descriptor.surface.metallic)
+        case .textured(let descriptor):
+            hasher.combine(1)
+            hasher.combine(descriptor.diffuseTexture)
+            hasher.combine(descriptor.normalTexture)
+            hasher.combine(descriptor.surface.roughness)
+            hasher.combine(descriptor.surface.metallic)
+        }
+    }
 
     /// Materializes this descriptor into a live runtime material instance.
     public func makeMaterial() -> any Material {
@@ -71,7 +94,7 @@ public enum MaterialAsset: Sendable {
 }
 
 /// `Sendable` parameters for a ``BasicMaterial`` (see that type for field meanings).
-public struct BasicMaterialDescriptor: Sendable {
+public struct BasicMaterialDescriptor: Sendable, Equatable {
     /// Complete scalar surface parameter set.
     public var surface: SurfaceProperties
     /// Whether the material emits light and ignores scene lighting.
@@ -285,7 +308,7 @@ public struct BasicMaterialDescriptor: Sendable {
 }
 
 /// `Sendable` parameters for a ``TextureMaterial`` (see that type for field meanings).
-public struct TextureMaterialDescriptor: Sendable {
+public struct TextureMaterialDescriptor: Sendable, Equatable {
     /// Complete scalar surface parameter set.
     public var surface: SurfaceProperties
     /// Base-colour texture, normally sRGB encoded.
