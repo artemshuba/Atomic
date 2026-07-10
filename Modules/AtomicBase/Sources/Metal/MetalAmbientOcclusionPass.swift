@@ -1,4 +1,5 @@
 import Metal
+import os
 
 /// Dedicated screen-space ambient-occlusion passes (estimate + denoise).
 ///
@@ -19,7 +20,7 @@ import Metal
 /// **Denoise** — an optional depth-aware bilateral blur between the estimate and the composite
 /// (`denoiseStrength > 0`). The estimators dither by design; this is the paired spatial filter that
 /// keeps the dither from reaching the frame at high intensities.
-final class MetalAmbientOcclusionPass {
+final class MetalAmbientOcclusionPass: @unchecked Sendable {
     private let device: MTLDevice
     private let pipeline: MTLRenderPipelineState
     private let denoisePipeline: MTLRenderPipelineState
@@ -27,10 +28,13 @@ final class MetalAmbientOcclusionPass {
 
     /// Ping-pong AO history for the temporal accumulation (pass-owned persistents, like the shadow
     /// pass's depth array). `historyValid` is false until the first accumulated frame after an
-    /// (re)allocation — the shader then passes the current estimate through (feedback 0).
+    /// (re)allocation — the shader then passes the current estimate through (feedback 0). All
+    /// history state is touched only from the render worker's serial encode; `resetHistory` (main
+    /// thread, frame assembly) communicates through the locked pending flag instead.
     private var historyTextures: [MTLTexture] = []
     private var historyIndex = 0
     private(set) var historyValid = false
+    private let pendingHistoryReset = OSAllocatedUnfairLock(initialState: false)
 
     init(device: MTLDevice, library: MTLLibrary) throws {
         self.device = device
@@ -40,9 +44,11 @@ final class MetalAmbientOcclusionPass {
     }
 
     /// Invalidates the accumulated AO history (resize, TAA toggle) — the next temporal frame
-    /// passes the current estimate through instead of blending stale data.
+    /// passes the current estimate through instead of blending stale data. Callable from frame
+    /// assembly (main) while the worker encodes the previous frame: only the locked flag is
+    /// touched here, the worker consumes it at its next `encodeTemporal`.
     func resetHistory() {
-        historyValid = false
+        pendingHistoryReset.withLock { $0 = true }
     }
 
     private func ensureHistory(width: Int, height: Int) -> Bool {
@@ -106,6 +112,9 @@ final class MetalAmbientOcclusionPass {
         postUniforms: GPURasterPostUniforms,
         commandBuffer: MTLCommandBuffer
     ) -> Bool {
+        if pendingHistoryReset.withLock({ let pending = $0; $0 = false; return pending }) {
+            historyValid = false
+        }
         guard ensureHistory(width: current.width, height: current.height) else { return false }
         let readIndex = historyIndex
         let writeIndex = 1 - historyIndex

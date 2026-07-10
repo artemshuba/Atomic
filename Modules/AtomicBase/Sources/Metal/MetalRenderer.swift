@@ -2862,9 +2862,13 @@ public final class MetalRenderer: @MainActor Renderer {
                         temporalFrame: temporalDitherFrame)
                 )
                 // Missing motion target (first frame edge) → fall back to the raw estimate so the
-                // composite never reads an unwritten transient.
-                let accumulated = velocityPass.motionTexture.map { motion in
-                    ambientOcclusionPass.encodeTemporal(
+                // composite never reads an unwritten transient. Written as direct statements, not
+                // an Optional.map closure: a closure formed inside this @MainActor-typed graph
+                // closure reifies MainActor isolation, and the stdlib's dynamic check then aborts
+                // on the render worker (dispatch_assert_queue_fail — editor crash on scene open).
+                var accumulated = false
+                if let motion = velocityPass.motionTexture {
+                    accumulated = ambientOcclusionPass.encodeTemporal(
                         current: graphAmbientOcclusion,
                         motion: motion,
                         target: graphTemporal,
@@ -2872,7 +2876,7 @@ public final class MetalRenderer: @MainActor Renderer {
                         postUniforms: aoUniforms,
                         commandBuffer: cmd
                     )
-                } ?? false
+                }
                 if !accumulated, let blit = cmd.makeBlitCommandEncoder() {
                     blit.label = "AO Temporal Fallback Copy"
                     blit.copy(from: graphAmbientOcclusion, to: graphTemporal)
