@@ -87,8 +87,8 @@ public extension Scene {
             )
         }
 
-        var nodes = asset.meshes.map { entry in
-            addMesh(
+        var nodes = asset.meshes.map { entry -> Node in
+            let node = addMesh(
                 name: entry.name,
                 meshAsset: entry.mesh,
                 material: entry.material,
@@ -97,6 +97,8 @@ public extension Scene {
                 scale: entry.scale,
                 parent: parent
             )
+            node.setMaterialAssetReference(entry.materialAssetReference)
+            return node
         }
 
         nodes.append(contentsOf: asset.nodes.map { entry in
@@ -176,7 +178,7 @@ public extension Scene {
         var nodes: [Node] = []
         nodes.reserveCapacity(asset.meshes.count + asset.nodes.count)
         for entry in asset.meshes {
-            nodes.append(addMesh(
+            let node = addMesh(
                 name: entry.name,
                 meshAsset: entry.mesh,
                 material: entry.material,
@@ -184,7 +186,9 @@ public extension Scene {
                 rotation: entry.rotation,
                 scale: entry.scale,
                 parent: parent
-            ))
+            )
+            node.setMaterialAssetReference(entry.materialAssetReference)
+            nodes.append(node)
             await commitState.didMaterializeUnit(message: "Committing meshes")
         }
 
@@ -236,6 +240,7 @@ public extension Scene {
         if let mesh = asset.mesh {
             node.addComponent(MeshComponent(mesh: mesh.makeMesh(), material: asset.material?.makeMaterial()))
         }
+        node.setMaterialAssetReference(asset.materialAssetReference)
 
         if let camera = asset.camera {
             node.addComponent(CameraComponent(
@@ -299,6 +304,7 @@ public extension Scene {
         if let mesh = asset.mesh {
             node.addComponent(MeshComponent(mesh: mesh.makeMesh(), material: asset.material?.makeMaterial()))
         }
+        node.setMaterialAssetReference(asset.materialAssetReference)
 
         if let camera = asset.camera {
             node.addComponent(CameraComponent(

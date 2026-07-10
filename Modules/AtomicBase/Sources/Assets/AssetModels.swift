@@ -878,6 +878,10 @@ public struct SceneMeshAsset: Sendable {
     public var mesh: MeshAsset
     /// Optional material value.
     public var material: MaterialAsset?
+    /// Scene-relative path of the material asset (`material.asset`) this mesh's material was resolved
+    /// from, or `nil` for an inline material. Provenance the loader records so a host can restore the
+    /// asset linkage on the live node (see ``SceneNodeMaterialReferenceComponent``).
+    public var materialAssetReference: String?
     /// World-space mesh position.
     public var position: Vector3
     /// Euler rotation in radians.
@@ -890,6 +894,7 @@ public struct SceneMeshAsset: Sendable {
         name: String,
         mesh: MeshAsset,
         material: MaterialAsset? = nil,
+        materialAssetReference: String? = nil,
         position: Vector3 = .zero,
         rotation: Vector3 = .zero,
         scale: Vector3 = Vector3(1, 1, 1)
@@ -897,6 +902,7 @@ public struct SceneMeshAsset: Sendable {
         self.name = name
         self.mesh = mesh
         self.material = material
+        self.materialAssetReference = materialAssetReference
         self.position = position
         self.rotation = rotation
         self.scale = scale
@@ -922,6 +928,10 @@ public struct SceneNodeAsset: Sendable {
     public var mesh: MeshAsset?
     /// Optional material attached to this node's mesh.
     public var material: MaterialAsset?
+    /// Scene-relative path of the material asset (`material.asset`) this node's material was resolved
+    /// from, or `nil` for an inline material. Provenance the loader records so a host can restore the
+    /// asset linkage on the live node (see ``SceneNodeMaterialReferenceComponent``).
+    public var materialAssetReference: String?
     /// Optional camera attached to this node.
     public var camera: SceneNodeCameraAsset?
     /// Optional light attached to this node.
@@ -944,6 +954,7 @@ public struct SceneNodeAsset: Sendable {
         scale: Vector3 = Vector3(1, 1, 1),
         mesh: MeshAsset? = nil,
         material: MaterialAsset? = nil,
+        materialAssetReference: String? = nil,
         camera: SceneNodeCameraAsset? = nil,
         light: SceneNodeLightAsset? = nil,
         components: SceneNodeComponentBag = SceneNodeComponentBag(),
@@ -957,6 +968,7 @@ public struct SceneNodeAsset: Sendable {
         self.scale = scale
         self.mesh = mesh
         self.material = material
+        self.materialAssetReference = materialAssetReference
         self.camera = camera
         self.light = light
         self.components = components
