@@ -143,7 +143,7 @@ final class MetalViewportOverlayPass: @unchecked Sendable {
         // and fill mode are encoded once here and the per-bucket depth state is deduplicated below.
         encodedDepthStateID = nil
         encoder.setCullMode(.none)
-        encoder.setTriangleFillMode(.fill)
+        // No fill-mode set: fresh encoder, .fill is the default (see the selection wire pass).
 
         // Manipulation handles are chrome in the same category as the overlays below; draw them even
         // when `settings` is absent so a host can register handles without a full overlay settings block.

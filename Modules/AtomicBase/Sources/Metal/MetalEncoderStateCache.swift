@@ -22,21 +22,32 @@ final class MetalEncoderStateCache {
     private var pipelineID: ObjectIdentifier?
     private var cullMode: MTLCullMode?
     private var fillMode: MTLTriangleFillMode?
+    private var depthStencilID: ObjectIdentifier?
     /// Outer `nil` = slot untouched on this encoder; inner value = identity of the bound texture
     /// (`.some(nil)` after an explicit nil bind).
     private var fragmentTextures = [ObjectIdentifier??](repeating: nil, count: trackedFragmentSlots)
     private var hasSanitizedStandardMaterialSlots = false
+    /// When set (by a pass whose fragment shader consumes no material textures — the SSR G-buffer
+    /// prepass), `setFragmentTexture` becomes a no-op: the pipeline would never sample the slot,
+    /// and every bind would be an unused-binding validation warning. Reset by `begin(_:)`.
+    var suppressFragmentTextures = false
 
     /// Starts tracking a fresh encoder, dropping all cached state.
     func begin(_ encoder: MTLRenderCommandEncoder) {
         encoderID = ObjectIdentifier(encoder)
         pipelineID = nil
-        cullMode = nil
-        fillMode = nil
+        // Seed the fixed-function state with the fresh encoder's DEFAULTS (fill .fill, cull .none):
+        // encoding the default value onto a fresh encoder is itself a redundant-state validation
+        // warning (feature-sweep debug-view finding), so the first set of a default must dedupe
+        // like any other repeat.
+        cullMode = .none
+        fillMode = .fill
+        depthStencilID = nil
         for index in fragmentTextures.indices {
             fragmentTextures[index] = nil
         }
         hasSanitizedStandardMaterialSlots = false
+        suppressFragmentTextures = false
     }
 
     /// One-shot claim used by the material binder to lay placeholder textures over the standard
@@ -70,8 +81,17 @@ final class MetalEncoderStateCache {
         encoder.setTriangleFillMode(mode)
     }
 
+    func setDepthStencilState(_ state: MTLDepthStencilState?, on encoder: MTLRenderCommandEncoder) {
+        reuseOrBegin(encoder)
+        let id = state.map(ObjectIdentifier.init)
+        if depthStencilID == id, id != nil { return }
+        depthStencilID = id
+        encoder.setDepthStencilState(state)
+    }
+
     func setFragmentTexture(_ texture: MTLTexture?, index: Int, on encoder: MTLRenderCommandEncoder) {
         reuseOrBegin(encoder)
+        if suppressFragmentTextures { return }
         guard index < Self.trackedFragmentSlots else {
             encoder.setFragmentTexture(texture, index: index)
             return

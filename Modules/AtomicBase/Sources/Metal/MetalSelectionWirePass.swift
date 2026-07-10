@@ -165,7 +165,8 @@ final class MetalSelectionWirePass: @unchecked Sendable {
             depthAlwaysReadOnlyState: depthAlwaysReadOnlyState
         ))
         encoder.setCullMode(.none)
-        encoder.setTriangleFillMode(.fill)
+        // No fill-mode set: this is a fresh encoder, whose default is already .fill — a defensive
+        // set here is a redundant-state validation warning (feature-sweep wireframe finding).
         encoder.setViewport(MTLViewport(
             originX: 0,
             originY: 0,

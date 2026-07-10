@@ -1399,7 +1399,10 @@ public final class MetalRenderer: @MainActor Renderer {
                 stats: &stats,
                 frameSlot: frameSlot,
                 layerMode: .opaqueOnly,
-                sampleCount: 1)
+                sampleCount: 1,
+                // f_gbuffer consumes only the vertex transform + MaterialUniforms — the shading
+                // frame resources would all be unused-binding validation warnings here.
+                bindsFragmentResources: false)
             gBufferEncoder.endEncoding()
         }
 

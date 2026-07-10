@@ -470,7 +470,7 @@ final class MetalForwardRenderPass: @unchecked Sendable {
         )
 
         drawEncoder.encoderState.setRenderPipelineState(lightVisualPipeline, on: encoder)
-        encoder.setDepthStencilState(depthReadOnlyState)
+        drawEncoder.encoderState.setDepthStencilState(depthReadOnlyState, on: encoder)
         drawEncoder.encoderState.setCullMode(.none, on: encoder)
         encoder.setFragmentBytes(&uniforms, length: MemoryLayout<GPULightVisualUniforms>.stride, index: 0)
         encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
@@ -503,7 +503,7 @@ final class MetalForwardRenderPass: @unchecked Sendable {
             znear: 0,
             zfar: 1
         ))
-        encoder.setDepthStencilState(pipelines.depthState)
+        drawEncoder.encoderState.setDepthStencilState(pipelines.depthState, on: encoder)
         encoder.setVertexBytes(&frameUniforms, length: MemoryLayout<GPUFrameUniforms>.stride, index: 1)
         let ranges = layerRanges(for: snapshot.visibleItems.hot)
         // The depth-only pipeline has no fragment function, so material binding is skipped whole:
@@ -544,7 +544,8 @@ final class MetalForwardRenderPass: @unchecked Sendable {
         hiZCulledObjectIDs: Set<UInt64>? = nil,
         sampleCount: Int = 1,
         usesWeightedOIT: Bool = false,
-        targetColorFormat: MTLPixelFormat? = nil
+        targetColorFormat: MTLPixelFormat? = nil,
+        bindsFragmentResources: Bool = true
     ) {
         // In the reduced-resolution pass the color attachment is the HDR side target, whose
         // pixel format differs from the drawable-format `pipeline`/`transparentPipeline` the caller
@@ -566,21 +567,28 @@ final class MetalForwardRenderPass: @unchecked Sendable {
             : pipeline
 
         drawEncoder.encoderState.begin(encoder)
+        drawEncoder.encoderState.suppressFragmentTextures = !bindsFragmentResources
+        drawEncoder.bindsFragmentResources = bindsFragmentResources
         encoder.setFrontFacing(.counterClockwise)
         // No pipeline/cull/frame-byte binds here: every draw path below binds its own through the
         // state cache, and prologue state that the first drawer (often the viewport grid, with an
         // empty background layer) replaces unconsumed is itself a validation warning.
 
-        if let sampler = pipelines.defaultSamplerState {
+        // Fragment-stage frame resources (environment/shadow/LTC textures, samplers, light + tile
+        // buffers) bind only for pipelines that shade: the SSR G-buffer prepass reuses this pass
+        // with `f_gbuffer`, which consumes just the vertex transform and MaterialUniforms — every
+        // extra bind there is an unused-binding validation warning (feature-sweep finding).
+        if bindsFragmentResources, let sampler = pipelines.defaultSamplerState {
             encoder.setFragmentSamplerState(sampler, index: 0)
         }
-        if let shadowSamplerState = pipelines.shadowSamplerState {
+        if bindsFragmentResources, let shadowSamplerState = pipelines.shadowSamplerState {
             encoder.setFragmentSamplerState(shadowSamplerState, index: 1)
         }
-        if let shadowDepthTexture = shadows.directionalDepthTexture {
+        if bindsFragmentResources, let shadowDepthTexture = shadows.directionalDepthTexture {
             encoder.setFragmentTexture(shadowDepthTexture, index: 3)
         }
 
+        if bindsFragmentResources {
         encoder.setFragmentTexture(environment.irradianceTexture ?? pipelines.placeholderEnvironmentCubeTexture(), index: 8)
         encoder.setFragmentTexture(environment.prefilteredTexture ?? pipelines.placeholderEnvironmentCubeTexture(), index: 9)
         encoder.setFragmentTexture(environment.brdfLUTTexture ?? pipelines.placeholderEnvironmentTexture(), index: 10)
@@ -600,6 +608,7 @@ final class MetalForwardRenderPass: @unchecked Sendable {
         let ltcTables = pipelines.ltcTables()
         encoder.setFragmentTexture(ltcTables?.matrixTexture ?? pipelines.placeholderEnvironmentTexture(), index: 24)
         encoder.setFragmentTexture(ltcTables?.magnitudeTexture ?? pipelines.placeholderEnvironmentTexture(), index: 25)
+        }
 
         encoder.setViewport(MTLViewport(
             originX: 0,
@@ -609,7 +618,10 @@ final class MetalForwardRenderPass: @unchecked Sendable {
             znear: 0,
             zfar: 1
         ))
-        drawEncoder.encoderState.setTriangleFillMode(options.isWireframeModeEnabled ? .lines : .fill, on: encoder)
+        // No prologue fill-mode set: each drawing block below binds it through the state cache
+        // right before its draws — an empty-layer pass otherwise encodes a fill mode nothing
+        // consumes ("previous setTriangleFillMode was unused", feature-sweep wireframe finding).
+        let itemFillMode: MTLTriangleFillMode = options.isWireframeModeEnabled ? .lines : .fill
 
         if let tileBindings = precomputedTileBindings ?? updateForwardLightTilesCPU(
             layerMode: layerMode,
@@ -619,8 +631,10 @@ final class MetalForwardRenderPass: @unchecked Sendable {
             frameSlot: frameSlot
         ) {
             frameUniforms.forwardTileOptions = tileBindings.options
-            encoder.setFragmentBuffer(tileBindings.headerBuffer, offset: 0, index: 3)
-            encoder.setFragmentBuffer(tileBindings.indexBuffer, offset: 0, index: 4)
+            if bindsFragmentResources {
+                encoder.setFragmentBuffer(tileBindings.headerBuffer, offset: 0, index: 3)
+                encoder.setFragmentBuffer(tileBindings.indexBuffer, offset: 0, index: 4)
+            }
         } else {
             frameUniforms.forwardTileOptions = .zero
         }
@@ -630,7 +644,9 @@ final class MetalForwardRenderPass: @unchecked Sendable {
         var frameUniformBytesCurrent = false
         func bindFrameUniformBytes() {
             encoder.setVertexBytes(&frameUniforms, length: MemoryLayout<GPUFrameUniforms>.stride, index: 1)
-            encoder.setFragmentBytes(&frameUniforms, length: MemoryLayout<GPUFrameUniforms>.stride, index: 1)
+            if bindsFragmentResources {
+                encoder.setFragmentBytes(&frameUniforms, length: MemoryLayout<GPUFrameUniforms>.stride, index: 1)
+            }
             frameUniformBytesCurrent = true
         }
 
@@ -645,7 +661,7 @@ final class MetalForwardRenderPass: @unchecked Sendable {
                     rtShadowLayer: shadows.rtShadowLayers.indices.contains(index) ? shadows.rtShadowLayers[index] : -1
                 )
             }
-        if let lightBuffer = lightTiling.uploadLights(gpuLights, frameSlot: frameSlot) {
+        if bindsFragmentResources, let lightBuffer = lightTiling.uploadLights(gpuLights, frameSlot: frameSlot) {
             encoder.setFragmentBuffer(lightBuffer, offset: 0, index: 2)
         }
 
@@ -690,7 +706,8 @@ final class MetalForwardRenderPass: @unchecked Sendable {
             // buffer at the clear value so far-plane effects (the light-source visual, atmosphere/sky
             // post, AO depth fallbacks) still see "empty sky"; main-layer geometry drawn afterwards
             // writes real depth and naturally occludes the background.
-            encoder.setDepthStencilState(pipelines.depthAlwaysReadOnlyState)
+            drawEncoder.encoderState.setDepthStencilState(pipelines.depthAlwaysReadOnlyState, on: encoder)
+            drawEncoder.encoderState.setTriangleFillMode(itemFillMode, on: encoder)
             if hasClipPlane {
                 drawEncoder.bindClipPlane(enabled: false, into: &frameUniforms, encoder: encoder)
             } else {
@@ -713,9 +730,15 @@ final class MetalForwardRenderPass: @unchecked Sendable {
 
         if drawsOpaqueLayers && drawsViewportGrid {
             // HDR ordering: the grid alpha-blends into the scene color, so it needs the
-            // format-matched variant when the pass targets the HDR transient.
+            // format-matched variant when the pass targets the HDR transient. Without a format
+            // override the variant must still match the pass's *sample count*: a debug view under
+            // requested TAA renders single-sample into the drawable format, where the native grid
+            // pipeline may carry the view's MSAA count (sample-count mismatch assertion — caught
+            // by the feature-sweep self-check on its first run).
             let gridPipeline = targetColorFormat.map { pipelines.formatMatchedGridPlanePipeline(colorFormat: $0) }
-                ?? pipelines.viewportGridPlanePipeline
+                ?? (sampleCount == 1
+                    ? (pipelines.singleSampleViewportGridPlanePipeline ?? pipelines.viewportGridPlanePipeline)
+                    : pipelines.viewportGridPlanePipeline)
             if drawViewportGridIfNeeded(
                 settings: options.viewportGrid,
                 frameUniforms: frameUniforms,
@@ -728,7 +751,7 @@ final class MetalForwardRenderPass: @unchecked Sendable {
         }
 
         if !mainItems.isEmpty {
-            drawEncoder.encoderState.setTriangleFillMode(options.isWireframeModeEnabled ? .lines : .fill, on: encoder)
+            drawEncoder.encoderState.setTriangleFillMode(itemFillMode, on: encoder)
             drawEncoder.splitMainItemSnapshots(mainItems, cameraPosition: frameUniforms.cameraPositionAndTime,
                                                separateReducedResolution: separateReducedResolution)
             // Each segment binds pipeline/frame bytes only when its bucket actually draws — state that
@@ -738,7 +761,7 @@ final class MetalForwardRenderPass: @unchecked Sendable {
                 if !frameUniformBytesCurrent {
                     bindFrameUniformBytes()
                 }
-                encoder.setDepthStencilState(pipelines.depthState)
+                drawEncoder.encoderState.setDepthStencilState(pipelines.depthState, on: encoder)
                 if hasClipPlane {
                     // Draw opted-out opaque meshes (they render whole) with the cut disabled, the rest with
                     // the cut on, then fill the exposed cut faces of the clipped meshes with the cap pass.
@@ -771,10 +794,11 @@ final class MetalForwardRenderPass: @unchecked Sendable {
                let transparentPipeline,
                let depthReadOnlyState {
                 drawEncoder.encoderState.setRenderPipelineState(transparentPipeline, on: encoder)
+                drawEncoder.encoderState.setTriangleFillMode(itemFillMode, on: encoder)
                 if !frameUniformBytesCurrent {
                     bindFrameUniformBytes()
                 }
-                encoder.setDepthStencilState(depthReadOnlyState)
+                drawEncoder.encoderState.setDepthStencilState(depthReadOnlyState, on: encoder)
                 drawEncoder.drawRenderItemSnapshots(
                     drawEncoder.transparentMainItemSnapshots,
                     cold: cold,
@@ -802,10 +826,11 @@ final class MetalForwardRenderPass: @unchecked Sendable {
                let effectiveTransparentPipeline,
                let depthReadOnlyState {
                 drawEncoder.encoderState.setRenderPipelineState(effectiveTransparentPipeline, on: encoder)
+                drawEncoder.encoderState.setTriangleFillMode(itemFillMode, on: encoder)
                 if !frameUniformBytesCurrent {
                     bindFrameUniformBytes()
                 }
-                encoder.setDepthStencilState(depthReadOnlyState)
+                drawEncoder.encoderState.setDepthStencilState(depthReadOnlyState, on: encoder)
                 drawEncoder.drawRenderItemSnapshots(
                     drawEncoder.reducedResolutionMainItemSnapshots,
                     cold: cold,
@@ -949,7 +974,7 @@ final class MetalForwardRenderPass: @unchecked Sendable {
         var frameUniforms = frameUniforms
         var gridUniforms = viewportGridUniforms(for: settings)
         drawEncoder.encoderState.setRenderPipelineState(pipeline, on: encoder)
-        encoder.setDepthStencilState(depthState)
+        drawEncoder.encoderState.setDepthStencilState(depthState, on: encoder)
         drawEncoder.encoderState.setCullMode(.none, on: encoder)
         drawEncoder.encoderState.setTriangleFillMode(.fill, on: encoder)
         encoder.setVertexBuffer(viewportGridPlaneVertexBuffer, offset: 0, index: 0)

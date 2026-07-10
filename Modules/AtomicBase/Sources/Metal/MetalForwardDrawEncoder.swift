@@ -11,6 +11,10 @@ import simd
 /// happens on the frame encoding path (main thread or render worker, never both concurrently for
 /// one frame).
 final class MetalForwardDrawEncoder: @unchecked Sendable {
+    /// Whether draws bind fragment-stage frame/material resources. The SSR G-buffer prepass reuses
+    /// the forward encoding with a fragment shader that consumes only MaterialUniforms — set false
+    /// there so unused fragment binds never reach the encoder (validation-clean under the sweep).
+    var bindsFragmentResources = true
     private let materialBinder: MetalMaterialBinder
     private let resourceCache: MetalResourceCache
     private let pipelines: MetalForwardPipelineStore
@@ -203,14 +207,16 @@ final class MetalForwardDrawEncoder: @unchecked Sendable {
         encoderState.setRenderPipelineState(pipeline, on: encoder)
         encoderState.setTriangleFillMode(options.isWireframeModeEnabled ? .lines : .fill, on: encoder)
         encoder.setVertexBytes(&uniformBytes, length: MemoryLayout<GPUFrameUniforms>.stride, index: 1)
-        encoder.setFragmentBytes(&uniformBytes, length: MemoryLayout<GPUFrameUniforms>.stride, index: 1)
+        if bindsFragmentResources {
+            encoder.setFragmentBytes(&uniformBytes, length: MemoryLayout<GPUFrameUniforms>.stride, index: 1)
+        }
         splitMainItemSnapshots(items, cameraPosition: frameUniforms.cameraPositionAndTime)
 
         switch options.foregroundLayer.depthMode {
         case .clearDepthBeforeLayer:
-            encoder.setDepthStencilState(pipelines.depthState)
+            encoderState.setDepthStencilState(pipelines.depthState, on: encoder)
         case .alwaysPassNoDepthWrite:
-            encoder.setDepthStencilState(pipelines.depthAlwaysReadOnlyState)
+            encoderState.setDepthStencilState(pipelines.depthAlwaysReadOnlyState, on: encoder)
         }
         drawRenderItemSnapshots(
             opaqueMainItemSnapshots,
@@ -224,12 +230,14 @@ final class MetalForwardDrawEncoder: @unchecked Sendable {
         guard !transparentMainItemSnapshots.isEmpty, let transparentPipeline else { return }
         encoderState.setRenderPipelineState(transparentPipeline, on: encoder)
         encoder.setVertexBytes(&uniformBytes, length: MemoryLayout<GPUFrameUniforms>.stride, index: 1)
-        encoder.setFragmentBytes(&uniformBytes, length: MemoryLayout<GPUFrameUniforms>.stride, index: 1)
+        if bindsFragmentResources {
+            encoder.setFragmentBytes(&uniformBytes, length: MemoryLayout<GPUFrameUniforms>.stride, index: 1)
+        }
         switch options.foregroundLayer.depthMode {
         case .clearDepthBeforeLayer:
-            encoder.setDepthStencilState(pipelines.depthReadOnlyState)
+            encoderState.setDepthStencilState(pipelines.depthReadOnlyState, on: encoder)
         case .alwaysPassNoDepthWrite:
-            encoder.setDepthStencilState(pipelines.depthAlwaysReadOnlyState)
+            encoderState.setDepthStencilState(pipelines.depthAlwaysReadOnlyState, on: encoder)
         }
         drawRenderItemSnapshots(
             transparentMainItemSnapshots,
@@ -365,9 +373,11 @@ final class MetalForwardDrawEncoder: @unchecked Sendable {
         var frame = frameUniforms
         encoderState.setRenderPipelineState(capPipeline, on: encoder)
         encoderState.setCullMode(.front, on: encoder) // draw only interior back-faces; their fronts were cut away
-        encoder.setDepthStencilState(pipelines.depthState)
+        encoderState.setDepthStencilState(pipelines.depthState, on: encoder)
         encoder.setVertexBytes(&frame, length: MemoryLayout<GPUFrameUniforms>.stride, index: 1)
-        encoder.setFragmentBytes(&frame, length: MemoryLayout<GPUFrameUniforms>.stride, index: 1)
+        if bindsFragmentResources {
+            encoder.setFragmentBytes(&frame, length: MemoryLayout<GPUFrameUniforms>.stride, index: 1)
+        }
 
         for item in items {
             if let hiZCulledObjectIDs, hiZCulledObjectIDs.contains(item.visibilityObjectID) { continue }
@@ -398,7 +408,9 @@ final class MetalForwardDrawEncoder: @unchecked Sendable {
     func bindClipPlane(enabled: Bool, into frameUniforms: inout GPUFrameUniforms, encoder: MTLRenderCommandEncoder) {
         frameUniforms.clipPlane = enabled ? activeClipPlaneEquation : .zero
         encoder.setVertexBytes(&frameUniforms, length: MemoryLayout<GPUFrameUniforms>.stride, index: 1)
-        encoder.setFragmentBytes(&frameUniforms, length: MemoryLayout<GPUFrameUniforms>.stride, index: 1)
+        if bindsFragmentResources {
+            encoder.setFragmentBytes(&frameUniforms, length: MemoryLayout<GPUFrameUniforms>.stride, index: 1)
+        }
     }
 
     private func drawMesh(
