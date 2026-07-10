@@ -91,19 +91,29 @@ final class MetalVolumetricPassTests: XCTestCase {
         XCTAssertEqual(marched, 0.5, accuracy: 0.001, "the marched depth output feeds the depth-aware upsample")
     }
 
-    /// Sky/background pixels (device depth = 1) must stay untouched — the inline path never fogs
-    /// the sky, and an alpha of 0 makes the source-over composite a no-op there.
-    func testSkyPixelsWriteZeroCoverage() throws {
+    /// Sky/background pixels (device depth = 1) march the camera ray to the medium's `maxDistance`:
+    /// shafts and haze must read against openings instead of cutting off at the geometry silhouette.
+    /// In a homogeneous medium the sky path is at least as long as any geometry path, so its
+    /// in-scatter coverage must be at least the geometry pixel's.
+    func testSkyPixelsGatherInScatterToMaxDistance() throws {
         let harness = try makeHarness()
-        let outputs = try encodeVolumetrics(harness: harness, sceneClearDepth: 1.0, jitterStrength: 0)
+        let geometry = try encodeVolumetrics(harness: harness, sceneClearDepth: 0.5, jitterStrength: 0)
+        let sky = try encodeVolumetrics(harness: harness, sceneClearDepth: 1.0, jitterStrength: 0)
 
         for x in 0..<reducedSize {
-            let pixel = readPixelRGBA16F(outputs.scatter, x, 2, device: harness.device, queue: harness.queue)
-            XCTAssertEqual(pixel.0, 0)
-            XCTAssertEqual(pixel.1, 0)
-            XCTAssertEqual(pixel.2, 0)
-            XCTAssertEqual(pixel.3, 0, "sky must composite as a no-op")
+            let skyPixel = readPixelRGBA16F(sky.scatter, x, 2, device: harness.device, queue: harness.queue)
+            let geometryPixel = readPixelRGBA16F(geometry.scatter, x, 2, device: harness.device, queue: harness.queue)
+            XCTAssertGreaterThan(skyPixel.3, 0, "sky must gather in-scatter, not composite as a no-op")
+            XCTAssertGreaterThanOrEqual(
+                skyPixel.3, geometryPixel.3 - 0.001,
+                "the sky ray marches at least as far as a geometry ray, so it scatters at least as much"
+            )
         }
+
+        // The marched-depth output keeps the raw device depth so the depth-aware upsample still
+        // weights sky against sky.
+        let marched = readPixelR32F(sky.depth, 1, 1, device: harness.device, queue: harness.queue)
+        XCTAssertEqual(marched, 1.0, accuracy: 0.001)
     }
 
     /// Jitter dithers the march start per pixel. A homogeneous medium integrates identically at any

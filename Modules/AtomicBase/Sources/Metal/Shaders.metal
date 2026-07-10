@@ -837,9 +837,13 @@ fragment float4 f_atomic_test_shader_material(VSOut in [[stage_in]],
 // pass, SSR, and tone mapping:
 //   color(0) rgba16Float: rgb = premultiplied in-scattered radiance, a = 1 - transmittance
 //   color(1) r32Float:    device depth the pixel marched to (depth-aware upsample weights)
-// Sky/background pixels (device depth >= 1) write (0, 0, 0, 0), matching the inline path where the
-// sky is never volumetric-fogged. The integral itself is `integrate_volumetric_medium` — the same
-// function the inline forward path applies — so deferred and inline output agree per pixel.
+// Sky/background pixels (device depth >= 1) march the camera ray to the medium's `maxDistance`:
+// the air in front of the sky scatters like any other air, and shafts/haze must read against
+// openings, not cut off at the geometry silhouette. (The inline in-fragment path runs only on
+// geometry fragments and cannot reach the sky — a documented residual of that path; this pass is
+// the one place every pixel is covered.) The integral itself is `integrate_volumetric_medium` —
+// the same function the inline forward path applies — so deferred and inline output agree per
+// pixel on geometry.
 
 struct VolumetricVSOut {
     float4 position [[position]];
@@ -880,12 +884,15 @@ fragment VolumetricFragmentOut f_volumetric(VolumetricVSOut in [[stage_in]],
     float depth = sceneDepth.sample(pointSampler, in.uv);
     out.marchedDepth = depth;
     out.scatterAndCoverage = float4(0.0);
-    if (depth >= 1.0 || frame.volumetricParams.x < 0.5) {
+    if (frame.volumetricParams.x < 0.5) {
         return out;
     }
 
+    // Sky/background pixels: unproject at the far plane — `integrate_volumetric_medium` clamps the
+    // march to `maxDistance`, so the sky ray gathers exactly the medium in front of it.
+    float unprojectedDepth = min(depth, 0.99999);
     float2 ndc = float2(in.uv.x * 2.0 - 1.0, 1.0 - in.uv.y * 2.0);
-    float4 world = U.invViewProj * float4(ndc, depth, 1.0);
+    float4 world = U.invViewProj * float4(ndc, unprojectedDepth, 1.0);
     if (abs(world.w) <= 0.0000001) {
         return out;
     }
