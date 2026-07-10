@@ -192,6 +192,14 @@ public final class MetalRenderer: @MainActor Renderer {
     /// Deferred history invalidation, applied at the top of the next frame — the passes must not
     /// be mutated from a setter while a worker frame may still be encoding them.
     private var taaHistoryInvalidationPending = false
+    /// When set, the live frame path renders into this renderer-owned offscreen texture instead of a
+    /// view drawable (the ``renderAccumulatedImage(scene:camera:size:frames:)`` path): the frame skips
+    /// drawable acquisition, binds this texture into the drawable slots, and commits without
+    /// presenting. Only ever set around synchronous frames (no worker frame in flight).
+    private var accumulatedStillTarget: MTLTexture?
+    /// One-shot latch for the "multiple directional lights request shadows" diagnostics warning;
+    /// re-arms when the scene drops back to a single casting directional.
+    private var warnedDirectionalShadowOversubscription = false
 
     /// Requests a raster temporal-AA history restart (velocity tracking + resolve accumulation),
     /// applied safely at the start of the next live frame.
@@ -1574,7 +1582,9 @@ public final class MetalRenderer: @MainActor Renderer {
         // the default) the drawable is requested only after snapshot/plan/build succeed, so the scarce
         // drawable is held for the shortest possible window; under eager acquisition (fallback) it is
         // requested up front here.
-        let drawableSize = view?.drawableSize ?? .zero
+        let drawableSize = accumulatedStillTarget
+            .map { CGSize(width: $0.width, height: $0.height) }
+            ?? view?.drawableSize ?? .zero
         // Worker-side acquisition: for async frames with late + worker
         // acquisition on, the drawable is born on the render worker via `CAMetalLayer.nextDrawable()`
         // (bound below), never on main — so it never crosses a thread boundary. Otherwise it is acquired
@@ -1604,7 +1614,7 @@ public final class MetalRenderer: @MainActor Renderer {
             return true
         }
 
-        if !framePacer.usesLateDrawableAcquisition {
+        if accumulatedStillTarget == nil, !framePacer.usesLateDrawableAcquisition {
             guard acquireDrawable() else {
                 // Frame abandoned before the drawable existed: release the slot directly.
                 framePacer.abandonSlot()
@@ -1809,7 +1819,11 @@ public final class MetalRenderer: @MainActor Renderer {
         // snapshot/prepare/plan/build under late acquisition, up front under eager — and bind its texture
         // now. Worker acquisition skips this: the drawable is acquired + bound inside the worker body so
         // it never crosses a thread (`acquireDrawableOnWorker` below).
-        if !acquiresDrawableOnWorker {
+        if let stillTarget = accumulatedStillTarget {
+            // Accumulated-still frame: the offscreen target plays the drawable's role; nothing is
+            // acquired or presented (the pacer's `rendersOffscreenTarget` branch commits directly).
+            bindDrawableTexture(stillTarget)
+        } else if !acquiresDrawableOnWorker {
             if framePacer.usesLateDrawableAcquisition, acquiredDrawable == nil {
                 guard acquireDrawable() else {
                     // `cmd` already carries the slot-completion handler, so committing it (empty) releases
@@ -2056,6 +2070,7 @@ public final class MetalRenderer: @MainActor Renderer {
             context: context,
             framePlan: framePlan,
             async: usesAsyncWorkerSubmission,
+            rendersOffscreenTarget: accumulatedStillTarget != nil,
             uploadBuffers: {
                 self.resourceCache.uploadBuffers(
                     for: meshUploadRequests,
@@ -3722,6 +3737,113 @@ public final class MetalRenderer: @MainActor Renderer {
         return renderRasterOutput(scene: scene, camera: cameraNode, size: size, options: options)
     }
 
+    /// Renders a raster still by running the full **live** frame pipeline `frames` times into an
+    /// offscreen target and reading back the last frame — the offline analog of letting the viewport
+    /// settle (Blender-Eevee-style still sampling). Temporal features that accumulate across frames
+    /// (TAA jitter accumulation, SSGI) converge exactly as they do live, and the result has full
+    /// live-path parity: HDR ordering, deferred volumetrics, bloom/grade/vignette, render scale.
+    /// Temporal history is invalidated before the first frame and again after readback, so the still
+    /// never inherits (or pollutes) a live viewport's accumulation.
+    ///
+    /// Use this instead of ``renderImage(scene:camera:size:options:)`` when the renderer is configured
+    /// with `.temporal` anti-aliasing (whose still path would otherwise be a single unaccumulated
+    /// frame); with a non-temporal configuration it is simply `frames` live frames, of which the last
+    /// is returned. Path-tracer mode is unaffected — use
+    /// ``renderPathTracerImage(scene:camera:size:options:onSampleProgress:)`` there.
+    ///
+    /// - Parameters:
+    ///   - frames: live frames to run before readback. For TAA/SSGI convergence use at least the
+    ///     settle window (~32); more frames refine further at linear cost. Clamped to `>= 1`.
+    /// - Returns: the final frame as an RGBA8 image, or `nil` when the renderer is in path-tracer
+    ///   mode, resources are not ready, or an async live frame is currently in flight (drive stills
+    ///   from a renderer that is not concurrently presenting).
+    /// - Note: Intended for export/headless renderers. It temporarily resizes the renderer-owned
+    ///   frame attachments to `size` and restores the view's drawable size afterwards.
+    public func renderAccumulatedImage(
+        scene: Scene,
+        camera cameraNode: Node,
+        size: CGSize,
+        frames: Int
+    ) async -> RenderedImage? {
+        guard renderMode == .realtime else { return nil }
+        guard (try? loadCoreResourcesIfNeeded()) != nil, forwardPass.isReady else { return nil }
+        guard !renderWorker.hasAsyncFrameInFlight else { return nil }
+        guard let camera = cameraNode.getComponent(CameraComponent.self) else { return nil }
+
+        let width = max(1, Int(size.width.rounded()))
+        let height = max(1, Int(size.height.rounded()))
+        let targetDescriptor = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: configuration.colorPixelFormat,
+            width: width,
+            height: height,
+            mipmapped: false
+        )
+        targetDescriptor.storageMode = .private
+        targetDescriptor.usage = [.renderTarget, .shaderRead]
+        guard let target = device.makeTexture(descriptor: targetDescriptor) else { return nil }
+        target.label = "Atomic Accumulated Still Target"
+
+        // Match the projection aspect to the output, and size the renderer-owned frame attachments to
+        // the still; both are restored below so a live viewport is unaffected on its next frame.
+        let savedAspect = camera.aspect
+        camera.setAspect(width: Float(width), height: Float(height))
+        updateDrawableSize(to: CGSize(width: width, height: height))
+        invalidateTemporalAAHistory()
+        accumulatedStillTarget = target
+        defer {
+            accumulatedStillTarget = nil
+            invalidateTemporalAAHistory()
+            camera.aspect = savedAspect
+            if let viewSize = view?.drawableSize, viewSize != .zero {
+                updateDrawableSize(to: viewSize)
+            }
+        }
+
+        for _ in 0..<max(1, frames) {
+            renderFrame(scene: scene, cameraOverride: cameraNode, allowsAsyncWorkerSubmission: false) {}
+        }
+
+        // Read the final frame back through a shared copy. The queue is FIFO, so the blit fences all
+        // accumulation frames.
+        let readbackDescriptor = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: configuration.colorPixelFormat,
+            width: width,
+            height: height,
+            mipmapped: false
+        )
+        readbackDescriptor.storageMode = .shared
+        readbackDescriptor.usage = []
+        guard let readbackTexture = device.makeTexture(descriptor: readbackDescriptor),
+              let readbackBuffer = queue.makeCommandBuffer(),
+              let blit = readbackBuffer.makeBlitCommandEncoder() else { return nil }
+        blit.copy(from: target, to: readbackTexture)
+        blit.endEncoding()
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            readbackBuffer.addCompletedHandler { _ in continuation.resume() }
+            readbackBuffer.commit()
+        }
+
+        let bytesPerRow = width * 4
+        var pixels = [UInt8](repeating: 0, count: bytesPerRow * height)
+        pixels.withUnsafeMutableBytes { buffer in
+            guard let baseAddress = buffer.baseAddress else { return }
+            readbackTexture.getBytes(
+                baseAddress,
+                bytesPerRow: bytesPerRow,
+                from: MTLRegionMake2D(0, 0, width, height),
+                mipmapLevel: 0
+            )
+        }
+        if configuration.colorPixelFormat == .bgra8Unorm || configuration.colorPixelFormat == .bgra8Unorm_srgb {
+            var index = 0
+            while index + 2 < pixels.count {
+                pixels.swapAt(index, index + 2)
+                index += 4
+            }
+        }
+        return RenderedImage(width: width, height: height, rgba8Pixels: pixels, gpuTimeSeconds: nil)
+    }
+
     /// Allocates one persistent private color/depth pair for an interactive camera view.
     public func makeRenderViewSurface(size: CGSize) -> RenderViewSurface? {
         guard (try? loadCoreResourcesIfNeeded()) != nil,
@@ -4366,6 +4488,7 @@ public final class MetalRenderer: @MainActor Renderer {
         let pointRequested = snapshot.lights.reduce(0) { $0 + ($1.type == .point && $1.castsShadows ? 1 : 0) }
         // Area lights share the spot budget (spot-like fallback projection), so count them here.
         let spotRequested = snapshot.lights.reduce(0) { $0 + (($1.type == .spot || $1.type == .area) && $1.castsShadows ? 1 : 0) }
+        let directionalRequested = MetalShadowPass.directionalShadowCasterCount(in: snapshot.lights)
         shadowDiagnostics = ShadowDiagnostics(
             isEnabled: shadowSettings.isEnabled,
             directionalShadowActive: shadowFrame.isEnabled && shadowSettings.isEnabled,
@@ -4377,8 +4500,19 @@ public final class MetalRenderer: @MainActor Renderer {
             spotShadowActiveCount: spotLights.count,
             spotShadowRequestedCount: spotRequested,
             spotShadowMapSize: spotShadowPass.mapResolution,
-            shadowCasterMeshCount: snapshot.shadowItems.count
+            shadowCasterMeshCount: snapshot.shadowItems.count,
+            directionalShadowRequestedCount: directionalRequested
         )
+        // One cascaded map exists: extra casting directionals silently render unshadowed (they light
+        // through walls), which reads as a broken sun. Warn once per oversubscription episode.
+        if directionalRequested > 1, !warnedDirectionalShadowOversubscription {
+            warnedDirectionalShadowOversubscription = true
+            Self.logger.warning(
+                "\(directionalRequested) directional lights request shadows; only the strongest gets the cascaded map — the others render unshadowed. Disable castsShadows on fill directionals."
+            )
+        } else if directionalRequested <= 1 {
+            warnedDirectionalShadowOversubscription = false
+        }
     }
 
     #if DEBUG

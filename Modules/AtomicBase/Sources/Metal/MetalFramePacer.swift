@@ -125,6 +125,10 @@ final class MetalFramePacer {
         /// Submit asynchronously on the worker when true; synchronously (encode on worker, present on
         /// the caller thread) when false.
         let async: Bool
+        /// The frame renders into a renderer-owned offscreen texture instead of a view drawable (the
+        /// accumulated-still path): there is no drawable to acquire and nothing to present, so the
+        /// synchronous path commits the rendered frame directly. Only meaningful with `async == false`.
+        var rendersOffscreenTarget = false
         /// Uploads pending mesh buffers (worker thread, before graph execution).
         let uploadBuffers: () -> Void
         /// Executes the compiled graph.
@@ -225,6 +229,16 @@ final class MetalFramePacer {
         }
         if let pipelineFailure = context.pipelineFailure {
             statsBox.stats.frameStatus = pipelineFailure
+            cmd.commit()
+            return .submittedSynchronously
+        }
+        if request.rendersOffscreenTarget {
+            // Offscreen-target frame (accumulated still): the graph already wrote the renderer-bound
+            // offscreen texture; commit without presenting.
+            request.prune()
+            statsBox.stats.usedRenderGraph = true
+            statsBox.stats.didRenderFrame = true
+            statsBox.stats.frameStatus = .rendered
             cmd.commit()
             return .submittedSynchronously
         }
