@@ -13,6 +13,13 @@ let package = Package(
             name: "AtomicBase",
             type: .dynamic,
             targets: ["AtomicBase"]
+        ),
+        // Headless project/scene validator for hosts and scripts: loads an .atomicproject or
+        // .ascene exactly like the engine does and reports issues, stats, and misconfiguration
+        // warnings (machine-readable with --json). See Tools/AtomicValidate.
+        .executable(
+            name: "atomic-validate",
+            targets: ["AtomicValidate"]
         )
     ],
     targets: [
@@ -43,6 +50,11 @@ let package = Package(
                 .copy("Metal/Resources/ltc_matrix.f32"),
                 .copy("Metal/Resources/ltc_magnitude.f32")
             ]
+        ),
+        .executableTarget(
+            name: "AtomicValidate",
+            dependencies: ["AtomicBase"],
+            path: "Tools/AtomicValidate"
         ),
         .testTarget(
             name: "AtomicBaseTests",
