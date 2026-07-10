@@ -355,7 +355,6 @@ final class MetalShadowPass: @unchecked Sendable {
         let mesh = item.mesh
         guard !mesh.vertices.isEmpty else { return }
 
-        encoder.setCullMode(.none) // Two-sided: thin walls would peter-pan under front-face culling.
         var drawUniforms = GPUDrawUniforms(
             model: item.worldMatrix.metalSIMD,
             normalMatrix: item.normalMatrix,
@@ -388,7 +387,6 @@ final class MetalShadowPass: @unchecked Sendable {
     ) {
         guard item.vertexCount > 0 else { return }
 
-        encoder.setCullMode(.none) // Two-sided: thin walls would peter-pan under front-face culling.
         var drawUniforms = GPUDrawUniforms(
             model: item.worldMatrix.metalSIMD,
             normalMatrix: item.normalMatrix,
@@ -414,19 +412,21 @@ final class MetalShadowPass: @unchecked Sendable {
 
     @MainActor
     private func shadowSceneBounds(from items: [RenderItem]) -> AxisAlignedBoundingBox? {
-        let points = items
-            .filter(castsShadow)
-            .compactMap(\.worldBounds)
-            .flatMap(\.corners)
-        return AxisAlignedBoundingBox.enclosing(points: points)
+        var bounds: AxisAlignedBoundingBox?
+        for item in items where castsShadow(item) {
+            guard let itemBounds = item.worldBounds else { continue }
+            bounds = bounds?.union(itemBounds) ?? itemBounds
+        }
+        return bounds
     }
 
     private func shadowSceneBounds(from items: [RasterRenderItemSnapshot]) -> AxisAlignedBoundingBox? {
-        let points = items
-            .filter(castsShadow)
-            .compactMap(\.worldBounds)
-            .flatMap(\.corners)
-        return AxisAlignedBoundingBox.enclosing(points: points)
+        var bounds: AxisAlignedBoundingBox?
+        for item in items where castsShadow(item) {
+            guard let itemBounds = item.worldBounds else { continue }
+            bounds = bounds?.union(itemBounds) ?? itemBounds
+        }
+        return bounds
     }
 
     @MainActor
