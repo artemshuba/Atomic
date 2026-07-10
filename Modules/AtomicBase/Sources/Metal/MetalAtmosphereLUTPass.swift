@@ -2,15 +2,12 @@ import Metal
 import simd
 
 /// Builds the atmospheric **transmittance LUT** — per-(view-zenith cosine, altitude) extinction to the
-/// top of the atmosphere — with a GPU compute pass. Revision-gated on the ``AtmosphereProfile`` (like
-/// the IBL precompute), so it recomputes only when the profile changes. Consumed by the sky/scattering
-/// shader. See the engine contract "Planetary Atmospheric Scattering", slice 2.
-///
-/// This slice covers Rayleigh + Mie extinction; ozone folds in with the scattering slice.
+/// top of the atmosphere — with a GPU compute pass. Revision-gated on optical parameters only: moving
+/// the planet or changing exposure does not rebuild it. Consumed by the sky/scattering shader.
 @MainActor
 final class MetalAtmosphereLUTPass {
     /// Mirror of `AtmosphereLUTParams` in `Environment.metal`. Packed as `float4`s to avoid `float3`
-    /// layout pitfalls; the stride must stay 48 bytes (asserted by `RendererAtmosphereTransmittanceLUTTests`).
+    /// layout pitfalls; the stride must stay 64 bytes (asserted by `RendererAtmosphereTransmittanceLUTTests`).
     struct AtmosphereLUTParams {
         /// x = bottom radius, y = top radius, z = Rayleigh scale height, w = Mie scale height.
         var radiiAndScaleHeights: SIMD4<Float>
@@ -18,6 +15,8 @@ final class MetalAtmosphereLUTPass {
         var rayleighAndSteps: SIMD4<Float>
         /// x = Mie extinction (scattering + absorption), yzw reserved.
         var mie: SIMD4<Float>
+        /// rgb = ozone-like absorption coefficient; w = atmosphere thickness.
+        var ozone: SIMD4<Float>
     }
 
     /// LUT width — view-zenith cosine axis.
@@ -29,7 +28,10 @@ final class MetalAtmosphereLUTPass {
 
     private let device: MTLDevice
     private var pipeline: MTLComputePipelineState?
-    private var builtProfile: AtmosphereProfile?
+    private var builtOpticalIdentity: AtmosphereOpticalIdentity?
+
+    /// Cumulative number of compute builds. Exposed internally for cache-regression tests and stats.
+    private(set) var buildCount = 0
 
     /// `rgba16Float` transmittance LUT (x = view-zenith cosine, y = altitude); nil before the first build.
     private(set) var transmittanceLUT: MTLTexture?
@@ -47,7 +49,8 @@ final class MetalAtmosphereLUTPass {
     /// a LUT already exists. Returns the LUT, or nil if the pipeline/texture could not be created.
     @discardableResult
     func build(profile: AtmosphereProfile, commandQueue: MTLCommandQueue) -> MTLTexture? {
-        if builtProfile == profile, transmittanceLUT != nil { return transmittanceLUT }
+        let opticalIdentity = AtmosphereOpticalIdentity(profile: profile)
+        if builtOpticalIdentity == opticalIdentity, transmittanceLUT != nil { return transmittanceLUT }
         guard let pipeline else { return nil }
 
         guard let lut = transmittanceLUT ?? makeLUTTexture(),
@@ -68,14 +71,15 @@ final class MetalAtmosphereLUTPass {
         commandBuffer.waitUntilCompleted()
 
         transmittanceLUT = lut
-        builtProfile = profile
+        builtOpticalIdentity = opticalIdentity
+        buildCount += 1
         return lut
     }
 
     /// Drops the cached LUT so the next ``build(profile:commandQueue:)`` recomputes.
     func invalidate() {
         transmittanceLUT = nil
-        builtProfile = nil
+        builtOpticalIdentity = nil
     }
 
     static func makeParams(profile: AtmosphereProfile) -> AtmosphereLUTParams {
@@ -86,7 +90,10 @@ final class MetalAtmosphereLUTPass {
             rayleighAndSteps: SIMD4<Float>(
                 profile.rayleighScattering.x, profile.rayleighScattering.y,
                 profile.rayleighScattering.z, Float(integrationSteps)),
-            mie: SIMD4<Float>(profile.mieScattering + profile.mieAbsorption, 0, 0, 0))
+            mie: SIMD4<Float>(profile.mieScattering + profile.mieAbsorption, 0, 0, 0),
+            ozone: SIMD4<Float>(
+                profile.ozoneAbsorption.x, profile.ozoneAbsorption.y, profile.ozoneAbsorption.z,
+                profile.topRadius - profile.bottomRadius))
     }
 
     private func makeLUTTexture() -> MTLTexture? {

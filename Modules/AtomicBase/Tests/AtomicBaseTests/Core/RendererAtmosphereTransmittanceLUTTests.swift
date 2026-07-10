@@ -7,8 +7,8 @@ import XCTest
 @MainActor
 final class RendererAtmosphereTransmittanceLUTTests: XCTestCase {
     func testParamsLayoutMatchesShader() {
-        // float4 × 3 = 48 bytes; must match `AtmosphereLUTParams` in Environment.metal.
-        XCTAssertEqual(MemoryLayout<MetalAtmosphereLUTPass.AtmosphereLUTParams>.stride, 48)
+        // float4 × 4 = 64 bytes; must match `AtmosphereLUTParams` in Environment.metal.
+        XCTAssertEqual(MemoryLayout<MetalAtmosphereLUTPass.AtmosphereLUTParams>.stride, 64)
     }
 
     func testTransmittanceLUTIsPhysicallyPlausible() async throws {
@@ -69,5 +69,42 @@ final class RendererAtmosphereTransmittanceLUTTests: XCTestCase {
                                  size: CGSize(width: 16, height: 16), supersampleFactor: 1)
         XCTAssertTrue(renderer.atmosphereTransmittanceLUT === first,
                       "an unchanged profile must reuse the cached LUT texture")
+        XCTAssertEqual(renderer.atmosphereLUTBuildCount, 1)
+    }
+
+    func testCacheIdentityExcludesPlacementAndIntensity() async throws {
+        let renderer = try MetalRenderer()
+        renderer.atmosphere = RendererAtmosphereSettings(isEnabled: true)
+        let scene = Scene(environment: SceneEnvironment(background: .proceduralSky(ProceduralSky())))
+        let camera = scene.addCamera(position: Vector3(0, 0, 4), lookAt: Vector3(0, 0, 0), fov: 60)
+
+        _ = await renderer.renderImage(scene: scene, camera: camera,
+                                       size: CGSize(width: 16, height: 16), supersampleFactor: 1)
+        XCTAssertEqual(renderer.atmosphereLUTBuildCount, 1)
+
+        var moved = renderer.atmosphere
+        moved.profile.planetCenter = Vector3(12_000, -4_000, 900)
+        moved.profile.intensity = 7
+        renderer.atmosphere = moved
+        _ = await renderer.renderImage(scene: scene, camera: camera,
+                                       size: CGSize(width: 16, height: 16), supersampleFactor: 1)
+        XCTAssertEqual(renderer.atmosphereLUTBuildCount, 1,
+                       "world placement and exposure do not change optical depth")
+
+        moved.profile.ozoneAbsorption.x *= 2
+        renderer.atmosphere = moved
+        _ = await renderer.renderImage(scene: scene, camera: camera,
+                                       size: CGSize(width: 16, height: 16), supersampleFactor: 1)
+        XCTAssertEqual(renderer.atmosphereLUTBuildCount, 2,
+                       "changing an optical coefficient must invalidate the LUT")
+    }
+
+    func testOzoneParametersReachTheLUTPass() {
+        let profile = AtmosphereProfile(
+            bottomRadius: 100,
+            topRadius: 130,
+            ozoneAbsorption: Vector3(0.1, 0.2, 0.3))
+        let params = MetalAtmosphereLUTPass.makeParams(profile: profile)
+        XCTAssertEqual(params.ozone, SIMD4<Float>(0.1, 0.2, 0.3, 30))
     }
 }

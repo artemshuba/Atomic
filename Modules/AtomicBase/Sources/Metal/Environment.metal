@@ -221,6 +221,8 @@ struct AtmosphereLUTParams {
     float4 rayleighAndSteps;
     // x = Mie extinction (scattering + absorption), yzw reserved.
     float4 mie;
+    // rgb = ozone-like absorption coefficient; w = atmosphere thickness.
+    float4 ozone;
 };
 
 // Radius at distance `t` along a ray starting at radius `r` with view-zenith cosine `mu`.
@@ -230,7 +232,7 @@ static float atmosphere_radius_at(float r, float mu, float t) {
 
 // Optical-depth integral -> transmittance to the top of the atmosphere along a view ray.
 // LUT axes: x = view-zenith cosine mu in [-1, 1], y = altitude r in [bottom, top].
-// Rayleigh + Mie for this slice; ozone folds in with the scattering slice.
+// Rayleigh + Mie + an ozone-like upper-atmosphere absorption layer.
 kernel void atmosphere_transmittance_lut(texture2d<float, access::write> lut [[texture(0)]],
                                          constant AtmosphereLUTParams& params [[buffer(0)]],
                                          uint2 gid [[thread_position_in_grid]]) {
@@ -245,6 +247,8 @@ kernel void atmosphere_transmittance_lut(texture2d<float, access::write> lut [[t
     float3 rayleigh = params.rayleighAndSteps.rgb;
     int steps = max(2, int(params.rayleighAndSteps.w));
     float mieExt = params.mie.x;
+    float3 ozoneAbsorption = params.ozone.rgb;
+    float atmosphereThickness = max(params.ozone.w, 1e-4);
 
     float mu = clamp(2.0 * (float(gid.x) + 0.5) / float(width) - 1.0, -1.0, 1.0);
     float r = mix(bottom, top, (float(gid.y) + 0.5) / float(height));
@@ -258,7 +262,13 @@ kernel void atmosphere_transmittance_lut(texture2d<float, access::write> lut [[t
     for (int i = 0; i < steps; ++i) {
         float t = (float(i) + 0.5) * segment;
         float h = max(0.0, atmosphere_radius_at(r, mu, t) - bottom);
-        opticalDepth += (rayleigh * exp(-h / Hr) + float3(mieExt) * exp(-h / Hm)) * segment;
+        // Broad triangular layer: Earth defaults peak near 25 km, while zero absorption is a free
+        // no-layer representation for planets without ozone-like absorbers.
+        float ozoneDensity = saturate(1.0 - abs(h - atmosphereThickness * 0.42)
+                                           / max(atmosphereThickness * 0.25, 1e-4));
+        opticalDepth += (rayleigh * exp(-h / Hr)
+                       + float3(mieExt) * exp(-h / Hm)
+                       + ozoneAbsorption * ozoneDensity) * segment;
     }
     lut.write(float4(exp(-opticalDepth), 1.0), gid);
 }

@@ -1269,6 +1269,9 @@ public final class MetalRenderer: @MainActor Renderer {
     /// Internal: the atmospheric transmittance LUT for the current profile, or nil when unbuilt.
     var atmosphereTransmittanceLUT: MTLTexture? { environmentCoordinator.transmittanceLUT }
 
+    /// Internal cache-regression counter: moving a planet or changing intensity must not increment it.
+    var atmosphereLUTBuildCount: Int { environmentCoordinator.atmosphere.buildCount }
+
     /// Builds the atmospheric transmittance LUT when atmosphere is enabled (revision-gated on the
     /// profile, so an unchanged profile reuses the cached LUT). Sky/scattering consumes it.
     private func prepareAtmosphereLUTIfNeeded() {
