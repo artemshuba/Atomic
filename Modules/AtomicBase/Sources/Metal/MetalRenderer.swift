@@ -3482,7 +3482,11 @@ public final class MetalRenderer: @MainActor Renderer {
             commandBuffer: commandBuffer
         )
 
-        if let overlayEncoder = makeDrawableLoadRenderCommandEncoder(
+        if viewportOverlayPass.hasWork(
+               settings: snapshot.settings.viewportOverlays,
+               handles: snapshot.settings.handles
+           ),
+           let overlayEncoder = makeDrawableLoadRenderCommandEncoder(
             drawableTexture: drawableTexture,
             depthTexture: depthTexture,
             commandBuffer: commandBuffer

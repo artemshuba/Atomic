@@ -111,6 +111,23 @@ final class MetalViewportOverlayPass: @unchecked Sendable {
         )
     }
 
+    /// Whether `render(...)` would emit any draw call for these inputs. The caller consults this
+    /// before creating the overlay encoder — headless frames with no editor chrome (e.g. offscreen
+    /// CLI rendering) must not end an encoder that encoded no GPU work (a Metal validation warning).
+    /// Mirrors the top-level emptiness guards of the render sub-stages.
+    func hasWork(settings: RendererViewportOverlaySettings?, handles: HandleSet?) -> Bool {
+        if let handles, handles.isActive {
+            return true
+        }
+        guard let settings, settings.isEnabled else { return false }
+        return !settings.lines3D.isEmpty
+            || settings.billboardBatches.contains { !$0.instances.isEmpty }
+            || !settings.icons.isEmpty
+            || !settings.screenLines.isEmpty
+            || !settings.projectedQuads.isEmpty
+            || !settings.projectedLines.isEmpty
+    }
+
     func render(
         settings: RendererViewportOverlaySettings?,
         handles: HandleSet?,
