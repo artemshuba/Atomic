@@ -415,6 +415,9 @@ final class MetalPathTracerTextureAtlas: @unchecked Sendable {
             return loadImage(url: url, colorEncoding: reference.colorEncoding, sourceIndex: sourceIndex)
         case .generated(let asset):
             return loadImage(asset: asset, colorEncoding: reference.colorEncoding, sourceIndex: sourceIndex)
+        case .dynamic(let asset):
+            guard let snapshot = asset.makeTextureAssetSnapshot() else { return nil }
+            return loadImage(asset: snapshot, colorEncoding: reference.colorEncoding, sourceIndex: sourceIndex)
         }
     }
 

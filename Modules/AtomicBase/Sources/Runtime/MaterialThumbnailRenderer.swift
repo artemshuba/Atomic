@@ -197,6 +197,12 @@ public final class MaterialThumbnailRenderer {
                 "generated", asset.id.uuidString, "\(asset.revision)",
                 "\(asset.width)x\(asset.height)", "\(asset.pixelFormat)", "\(reference.colorEncoding)"
             ].joined(separator: ":")
+        case .dynamic(let asset):
+            return [
+                "dynamic", asset.id.uuidString, "\(asset.revision)",
+                "\(asset.width)x\(asset.height)x\(asset.arrayLength)",
+                "\(asset.pixelFormat)", "\(reference.colorEncoding)"
+            ].joined(separator: ":")
         }
     }
 

@@ -946,6 +946,8 @@ public struct TextureReference: Hashable, Sendable {
         case file(URL)
         /// Texture supplied as in-memory pixels by a host app or procedural generator.
         case generated(TextureAsset)
+        /// Persistent in-memory texture with region/slice updates and a stable reference identity.
+        case dynamic(DynamicTextureAsset)
     }
 
     /// Current source used to resolve texture data.
@@ -972,6 +974,8 @@ public struct TextureReference: Hashable, Sendable {
                 return url
             case .generated(let asset):
                 return Self.generatedURL(for: asset)
+            case .dynamic(let asset):
+                return Self.dynamicURL(for: asset)
             }
         }
         set {
@@ -988,6 +992,12 @@ public struct TextureReference: Hashable, Sendable {
     /// Texture asset when this reference is generated in memory.
     public var textureAsset: TextureAsset? {
         guard case .generated(let asset) = source else { return nil }
+        return asset
+    }
+
+    /// Persistent dynamic texture asset when this reference is dynamically updated.
+    public var dynamicTextureAsset: DynamicTextureAsset? {
+        guard case .dynamic(let asset) = source else { return nil }
         return asset
     }
 
@@ -1020,6 +1030,14 @@ public struct TextureReference: Hashable, Sendable {
         TextureReference(source: .generated(asset), colorEncoding: colorEncoding)
     }
 
+    /// Creates a stable reference to persistent, region-updatable texture storage.
+    public static func dynamic(
+        _ asset: DynamicTextureAsset,
+        colorEncoding: ColorEncoding = .sRGB
+    ) -> TextureReference {
+        TextureReference(source: .dynamic(asset), colorEncoding: colorEncoding)
+    }
+
     /// Compares references by their precomputed source identity and encoding.
     public static func == (lhs: TextureReference, rhs: TextureReference) -> Bool {
         lhs.cachedHash == rhs.cachedHash
@@ -1041,6 +1059,8 @@ public struct TextureReference: Hashable, Sendable {
             comparisonKey = "f:" + url.absoluteString
         case .generated(let asset):
             comparisonKey = "g:\(asset.id.uuidString):\(asset.revision):\(asset.width)x\(asset.height):\(asset.pixelFormat):\(asset.bytesPerRow)"
+        case .dynamic(let asset):
+            comparisonKey = "d:\(asset.id.uuidString):\(asset.width)x\(asset.height)x\(asset.arrayLength):\(asset.pixelFormat):\(asset.mipmapped)"
         }
         var hasher = Hasher()
         hasher.combine(comparisonKey)
@@ -1050,6 +1070,10 @@ public struct TextureReference: Hashable, Sendable {
 
     private static func generatedURL(for asset: TextureAsset) -> URL {
         URL(string: "atomic-generated-texture://\(asset.id.uuidString)/\(asset.revision)")!
+    }
+
+    private static func dynamicURL(for asset: DynamicTextureAsset) -> URL {
+        URL(string: "atomic-dynamic-texture://\(asset.id.uuidString)")!
     }
 }
 

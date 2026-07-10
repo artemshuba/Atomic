@@ -43,6 +43,11 @@ final class MetalResourceCache: @unchecked Sendable {
     private var meshBufferCache: [UUID: MeshBufferPool] = [:]
     private var meshBufferCacheIndex = MeshBufferCacheIndex()
     private var textureResourceCache: [TextureReference: MTLTexture] = [:]
+    private struct DynamicTextureResource {
+        var texture: MTLTexture
+        var revision: UInt64
+    }
+    private var dynamicTextureResourceCache: [TextureReference: DynamicTextureResource] = [:]
     private var failedTextureReferences: Set<TextureReference> = []
 
     init(device: MTLDevice) {
@@ -65,13 +70,14 @@ final class MetalResourceCache: @unchecked Sendable {
     var textureResourceCacheCount: Int {
         lock.lock()
         defer { lock.unlock() }
-        return textureResourceCache.count
+        return textureResourceCache.count + dynamicTextureResourceCache.count
     }
 
     func textureResourceMemoryByteCount(additionalByteCount: Int = 0) -> Int {
         lock.lock()
         defer { lock.unlock() }
-        return textureResourceCache.values.reduce(additionalByteCount) { $0 + $1.allocatedSize }
+        let staticBytes = textureResourceCache.values.reduce(additionalByteCount) { $0 + $1.allocatedSize }
+        return dynamicTextureResourceCache.values.reduce(staticBytes) { $0 + $1.texture.allocatedSize }
     }
 
     func clear() {
@@ -80,11 +86,15 @@ final class MetalResourceCache: @unchecked Sendable {
         meshBufferCache.removeAll()
         meshBufferCacheIndex.removeAll()
         textureResourceCache.removeAll()
+        dynamicTextureResourceCache.removeAll()
         failedTextureReferences.removeAll()
     }
 
     func resolveTexture(_ reference: TextureReference?, stats: inout RendererStats) -> MTLTexture? {
         guard let reference else { return nil }
+        if case .dynamic(let asset) = reference.source {
+            return resolveDynamicTexture(reference, asset: asset, stats: &stats)
+        }
         lock.lock()
         guard !failedTextureReferences.contains(reference) else {
             lock.unlock()
@@ -127,12 +137,62 @@ final class MetalResourceCache: @unchecked Sendable {
         return texture
     }
 
+    private func resolveDynamicTexture(
+        _ reference: TextureReference,
+        asset: DynamicTextureAsset,
+        stats: inout RendererStats
+    ) -> MTLTexture? {
+        lock.lock()
+        guard !failedTextureReferences.contains(reference) else {
+            lock.unlock()
+            return nil
+        }
+        if var cached = dynamicTextureResourceCache[reference] {
+            // Serialize updates for this stable allocation. Region replacement and per-slice mip generation
+            // happen only when the asset revision advanced; an unchanged frame is a normal cache hit.
+            let update = textureLoader.updateTexture(cached.texture, from: asset, after: cached.revision)
+            cached.revision = update.revision
+            dynamicTextureResourceCache[reference] = cached
+            lock.unlock()
+            stats.textureCacheHitCount += 1
+            if update.uploadedByteCount > 0 { stats.textureUploadCount += 1 }
+            return cached.texture
+        }
+        lock.unlock()
+
+        stats.textureCacheMissCount += 1
+        guard let created = textureLoader.createTexture(from: asset, colorEncoding: reference.colorEncoding) else {
+            lock.lock()
+            let isFirstFailure = failedTextureReferences.insert(reference).inserted
+            lock.unlock()
+            if isFirstFailure {
+                Self.logger.error("Dynamic texture creation failed for \(asset.id.uuidString)")
+            }
+            return nil
+        }
+
+        lock.lock()
+        if let cached = dynamicTextureResourceCache[reference] {
+            lock.unlock()
+            return cached.texture
+        }
+        dynamicTextureResourceCache[reference] = DynamicTextureResource(
+            texture: created.texture,
+            revision: created.revision
+        )
+        lock.unlock()
+        stats.textureUploadCount += 1
+        return created.texture
+    }
+
     private static func logName(for reference: TextureReference) -> String {
         switch reference.source {
         case .file(let url):
             return url.path
         case .generated:
             return "generated texture"
+        case .dynamic(let asset):
+            return "dynamic texture \(asset.id.uuidString)"
         }
     }
 
@@ -140,7 +200,10 @@ final class MetalResourceCache: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         let staleReferences = textureResourceCache.keys.filter { !activeTextureReferences.contains($0) }
-        guard !staleReferences.isEmpty else {
+        let staleDynamicReferences = dynamicTextureResourceCache.keys.filter {
+            !activeTextureReferences.contains($0)
+        }
+        guard !staleReferences.isEmpty || !staleDynamicReferences.isEmpty else {
             failedTextureReferences = failedTextureReferences.filter { activeTextureReferences.contains($0) }
             return
         }
@@ -148,8 +211,11 @@ final class MetalResourceCache: @unchecked Sendable {
         for reference in staleReferences {
             textureResourceCache.removeValue(forKey: reference)
         }
+        for reference in staleDynamicReferences {
+            dynamicTextureResourceCache.removeValue(forKey: reference)
+        }
         failedTextureReferences = failedTextureReferences.filter { activeTextureReferences.contains($0) }
-        stats.texturePruneCount += staleReferences.count
+        stats.texturePruneCount += staleReferences.count + staleDynamicReferences.count
     }
 
     func buffers(for mesh: Mesh, frameSlot: Int = 0, stats: inout RendererStats) -> GPUMeshBuffers? {

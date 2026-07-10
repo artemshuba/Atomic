@@ -1,0 +1,204 @@
+import Foundation
+
+/// Integer pixel region used by ``DynamicTextureAsset`` updates.
+public struct TextureAssetRegion: Sendable, Equatable {
+    public var x: Int
+    public var y: Int
+    public var width: Int
+    public var height: Int
+
+    public init(x: Int, y: Int, width: Int, height: Int) {
+        self.x = x
+        self.y = y
+        self.width = width
+        self.height = height
+    }
+}
+
+/// Persistent renderer-neutral texture storage for frequently changing CPU-generated pixels.
+///
+/// Unlike a revision-bumped ``TextureAsset``, a dynamic asset keeps one stable ``TextureReference`` and
+/// records bounded region/slice changes. Metal reuses the existing allocation, uploads only those changes,
+/// and regenerates mipmaps only for touched array slices. The full CPU shadow copy is retained so a newly
+/// created renderer—or one that falls behind the bounded change log—can recover without missing updates.
+public final class DynamicTextureAsset: @unchecked Sendable {
+    public let id: UUID
+    public let width: Int
+    public let height: Int
+    public let arrayLength: Int
+    public let pixelFormat: TextureAssetPixelFormat
+    public let mipmapped: Bool
+
+    private struct Change {
+        let revision: UInt64
+        let region: TextureAssetRegion
+        let slice: Int
+        let bytes: [UInt8]
+        let bytesPerRow: Int
+    }
+
+    private struct State {
+        var revision: UInt64 = 0
+        var bytes: [UInt8]
+        var changes: [Change] = []
+    }
+
+    private let lock = NSLock()
+    private var state: State
+    private static let maximumRetainedChanges = 64
+
+    public init(
+        id: UUID = UUID(),
+        width: Int,
+        height: Int,
+        arrayLength: Int = 1,
+        pixelFormat: TextureAssetPixelFormat = .rgba8Unorm,
+        mipmapped: Bool = true,
+        initialBytes: [UInt8]
+    ) {
+        self.id = id
+        self.width = max(1, width)
+        self.height = max(1, height)
+        self.arrayLength = max(1, arrayLength)
+        self.pixelFormat = pixelFormat
+        self.mipmapped = mipmapped
+
+        let required = self.width * self.height * self.arrayLength * pixelFormat.bytesPerPixel
+        var storage = [UInt8](repeating: 0, count: required)
+        storage.replaceSubrange(0..<min(required, initialBytes.count),
+                                with: initialBytes.prefix(required))
+        state = State(bytes: storage)
+    }
+
+    public var revision: UInt64 {
+        lock.withLock { state.revision }
+    }
+
+    public var bytesPerRow: Int { width * pixelFormat.bytesPerPixel }
+    public var bytesPerSlice: Int { bytesPerRow * height }
+    public var byteCount: Int { bytesPerSlice * arrayLength }
+
+    /// Replaces one complete array slice (or the sole image for a 2D texture).
+    @discardableResult
+    public func replaceSlice(_ bytes: [UInt8], slice: Int = 0) -> Bool {
+        replace(
+            region: TextureAssetRegion(x: 0, y: 0, width: width, height: height),
+            slice: slice,
+            bytes: bytes,
+            bytesPerRow: bytesPerRow
+        )
+    }
+
+    /// Replaces a pixel region and appends one monotonic change record for renderer caches.
+    @discardableResult
+    public func replace(
+        region: TextureAssetRegion,
+        slice: Int = 0,
+        bytes: [UInt8],
+        bytesPerRow sourceBytesPerRow: Int
+    ) -> Bool {
+        let pixelBytes = pixelFormat.bytesPerPixel
+        let tightRow = region.width * pixelBytes
+        guard slice >= 0, slice < arrayLength,
+              region.x >= 0, region.y >= 0,
+              region.width > 0, region.height > 0,
+              region.x + region.width <= width,
+              region.y + region.height <= height,
+              sourceBytesPerRow >= tightRow,
+              bytes.count >= sourceBytesPerRow * region.height else {
+            return false
+        }
+
+        lock.withLock {
+            let sliceStart = slice * bytesPerSlice
+            for row in 0..<region.height {
+                let sourceStart = row * sourceBytesPerRow
+                let destinationStart = sliceStart
+                    + (region.y + row) * bytesPerRow
+                    + region.x * pixelBytes
+                state.bytes.replaceSubrange(destinationStart..<(destinationStart + tightRow),
+                                             with: bytes[sourceStart..<(sourceStart + tightRow)])
+            }
+            state.revision &+= 1
+            state.changes.append(Change(
+                revision: state.revision,
+                region: region,
+                slice: slice,
+                bytes: bytes,
+                bytesPerRow: sourceBytesPerRow
+            ))
+            if state.changes.count > Self.maximumRetainedChanges {
+                state.changes.removeFirst(state.changes.count - Self.maximumRetainedChanges)
+            }
+        }
+        return true
+    }
+
+    /// Immutable first-slice snapshot for renderer paths that only understand ordinary 2D textures.
+    public func makeTextureAssetSnapshot(slice: Int = 0) -> TextureAsset? {
+        guard slice >= 0, slice < arrayLength else { return nil }
+        return lock.withLock {
+            let start = slice * bytesPerSlice
+            return TextureAsset(
+                id: id,
+                revision: state.revision,
+                width: width,
+                height: height,
+                pixelFormat: pixelFormat,
+                bytes: Array(state.bytes[start..<(start + bytesPerSlice)]),
+                bytesPerRow: bytesPerRow
+            )
+        }
+    }
+
+    struct FullSnapshot: Sendable {
+        let revision: UInt64
+        let bytes: [UInt8]
+    }
+
+    struct Upload: Sendable {
+        let region: TextureAssetRegion
+        let slice: Int
+        let bytes: [UInt8]
+        let bytesPerRow: Int
+    }
+
+    struct UploadBatch: Sendable {
+        let revision: UInt64
+        let fullBytes: [UInt8]?
+        let updates: [Upload]
+        var uploadedByteCount: Int {
+            fullBytes?.count ?? updates.reduce(0) { $0 + $1.bytes.count }
+        }
+    }
+
+    func fullSnapshot() -> FullSnapshot {
+        lock.withLock { FullSnapshot(revision: state.revision, bytes: state.bytes) }
+    }
+
+    func uploadBatch(after appliedRevision: UInt64) -> UploadBatch {
+        lock.withLock {
+            guard appliedRevision != state.revision else {
+                return UploadBatch(revision: state.revision, fullBytes: nil, updates: [])
+            }
+            guard appliedRevision < state.revision,
+                  let first = state.changes.first,
+                  first.revision <= appliedRevision + 1 else {
+                return UploadBatch(revision: state.revision, fullBytes: state.bytes, updates: [])
+            }
+            let updates = state.changes.lazy
+                .filter { $0.revision > appliedRevision }
+                .map { Upload(region: $0.region, slice: $0.slice,
+                              bytes: $0.bytes, bytesPerRow: $0.bytesPerRow) }
+            return UploadBatch(revision: state.revision, fullBytes: nil, updates: Array(updates))
+        }
+    }
+}
+
+private extension NSLock {
+    func withLock<T>(_ body: () throws -> T) rethrows -> T {
+        lock()
+        defer { unlock() }
+        return try body()
+    }
+}

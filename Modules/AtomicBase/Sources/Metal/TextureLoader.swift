@@ -166,6 +166,11 @@ public class TextureLoader {
                 throw TextureLoaderError.textureCreationFailed
             }
             return texture
+        case .dynamic(let asset):
+            guard let resource = createTexture(from: asset, colorEncoding: reference.colorEncoding) else {
+                throw TextureLoaderError.textureCreationFailed
+            }
+            return resource.texture
         }
     }
     
@@ -210,6 +215,137 @@ public class TextureLoader {
         }
         return texture
     }
+
+    struct DynamicTextureResource {
+        let texture: MTLTexture
+        let revision: UInt64
+    }
+
+    struct DynamicTextureUpdateResult {
+        let revision: UInt64
+        let uploadedByteCount: Int
+    }
+
+    /// Creates one persistent 2D/2D-array allocation from the dynamic asset's latest full snapshot.
+    func createTexture(
+        from asset: DynamicTextureAsset,
+        colorEncoding: ColorEncoding
+    ) -> DynamicTextureResource? {
+        let snapshot = asset.fullSnapshot()
+        let descriptor = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: metalPixelFormat(for: asset.pixelFormat, colorEncoding: colorEncoding),
+            width: asset.width,
+            height: asset.height,
+            mipmapped: asset.mipmapped
+        )
+        if asset.arrayLength > 1 {
+            descriptor.textureType = .type2DArray
+            descriptor.arrayLength = asset.arrayLength
+        }
+        descriptor.usage = [.shaderRead, .pixelFormatView]
+        descriptor.storageMode = .shared
+        guard let texture = device.makeTexture(descriptor: descriptor) else { return nil }
+
+        uploadFull(snapshot.bytes, to: texture, asset: asset)
+        if asset.mipmapped { encodeMipmaps(for: texture, slices: Set(0..<asset.arrayLength)) }
+        return DynamicTextureResource(texture: texture, revision: snapshot.revision)
+    }
+
+    /// Applies only changes newer than `revision` to an existing compatible allocation.
+    func updateTexture(
+        _ texture: MTLTexture,
+        from asset: DynamicTextureAsset,
+        after revision: UInt64
+    ) -> DynamicTextureUpdateResult {
+        let batch = asset.uploadBatch(after: revision)
+        guard batch.revision != revision else {
+            return DynamicTextureUpdateResult(revision: revision, uploadedByteCount: 0)
+        }
+
+        var touchedSlices: Set<Int> = []
+        if let fullBytes = batch.fullBytes {
+            uploadFull(fullBytes, to: texture, asset: asset)
+            touchedSlices = Set(0..<asset.arrayLength)
+        } else {
+            for update in batch.updates {
+                upload(update, to: texture)
+                touchedSlices.insert(update.slice)
+            }
+        }
+        if asset.mipmapped, !touchedSlices.isEmpty {
+            encodeMipmaps(for: texture, slices: touchedSlices)
+        }
+        return DynamicTextureUpdateResult(
+            revision: batch.revision,
+            uploadedByteCount: batch.uploadedByteCount
+        )
+    }
+
+    private func uploadFull(
+        _ bytes: [UInt8],
+        to texture: MTLTexture,
+        asset: DynamicTextureAsset
+    ) {
+        let bytesPerSlice = asset.bytesPerSlice
+        bytes.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else { return }
+            for slice in 0..<asset.arrayLength {
+                replace(
+                    texture: texture,
+                    region: MTLRegionMake2D(0, 0, asset.width, asset.height),
+                    slice: slice,
+                    bytes: base.advanced(by: slice * bytesPerSlice),
+                    bytesPerRow: asset.bytesPerRow,
+                    bytesPerImage: bytesPerSlice
+                )
+            }
+        }
+    }
+
+    private func upload(
+        _ update: DynamicTextureAsset.Upload,
+        to texture: MTLTexture
+    ) {
+        update.bytes.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else { return }
+            replace(
+                texture: texture,
+                region: MTLRegionMake2D(
+                    update.region.x, update.region.y, update.region.width, update.region.height),
+                slice: update.slice,
+                bytes: base,
+                bytesPerRow: update.bytesPerRow,
+                bytesPerImage: update.bytesPerRow * update.region.height
+            )
+        }
+    }
+
+    private func replace(
+        texture: MTLTexture,
+        region: MTLRegion,
+        slice: Int,
+        bytes: UnsafeRawPointer,
+        bytesPerRow: Int,
+        bytesPerImage: Int
+    ) {
+        if texture.textureType == .type2D {
+            texture.replace(
+                region: region,
+                mipmapLevel: 0,
+                withBytes: bytes,
+                bytesPerRow: bytesPerRow
+            )
+        } else {
+            texture.replace(
+                region: region,
+                mipmapLevel: 0,
+                slice: slice,
+                withBytes: bytes,
+                bytesPerRow: bytesPerRow,
+                bytesPerImage: bytesPerImage
+            )
+        }
+    }
     
     /// Creates an RGBA texture from raw tightly packed bytes.
     public func createTexture(from bytes: UnsafeRawPointer, width: Int, height: Int, pixelFormat: MTLPixelFormat = .rgba8Unorm) -> MTLTexture? {
@@ -242,12 +378,25 @@ public class TextureLoader {
         }
     }
 
-    private func encodeMipmaps(for texture: MTLTexture) {
+    private func encodeMipmaps(for texture: MTLTexture, slices: Set<Int>? = nil) {
         guard let commandBuffer = commandQueue?.makeCommandBuffer(),
               let blit = commandBuffer.makeBlitCommandEncoder() else {
             return
         }
-        blit.generateMipmaps(for: texture)
+        if texture.textureType == .type2D {
+            blit.generateMipmaps(for: texture)
+        } else {
+            let requested = slices ?? Set(0..<texture.arrayLength)
+            for slice in requested.sorted() {
+                guard let view = texture.makeTextureView(
+                    pixelFormat: texture.pixelFormat,
+                    textureType: .type2D,
+                    levels: 0..<texture.mipmapLevelCount,
+                    slices: slice..<(slice + 1)
+                ) else { continue }
+                blit.generateMipmaps(for: view)
+            }
+        }
         blit.endEncoding()
         commandBuffer.commit()
         commandBuffer.waitUntilCompleted()
