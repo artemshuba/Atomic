@@ -168,6 +168,14 @@ struct ShaderMaterialParameters {
     float4 vector5;
     float4 vector6;
     float4 vector7;
+    float4 vector8;
+    float4 vector9;
+    float4 vector10;
+    float4 vector11;
+    float4 vector12;
+    float4 vector13;
+    float4 vector14;
+    float4 vector15;
 };
 
 // --- Cross-file functions (defined in one .metal, resolved at metallib link time) ---

@@ -62,8 +62,8 @@ final class ShaderAlignmentTests: XCTestCase {
     }
 
     func testShaderMaterialParametersAlignment() {
-        XCTAssertEqual(MemoryLayout<ShaderMaterialParameters>.size, 128)
-        XCTAssertEqual(MemoryLayout<ShaderMaterialParameters>.stride, 128)
+        XCTAssertEqual(MemoryLayout<ShaderMaterialParameters>.size, 256)
+        XCTAssertEqual(MemoryLayout<ShaderMaterialParameters>.stride, 256)
         XCTAssertEqual(MemoryLayout<ShaderMaterialParameters>.alignment, 16)
 
         XCTAssertEqual(MemoryLayout<ShaderMaterialParameters>.offset(of: \.vector0), 0)
@@ -74,6 +74,14 @@ final class ShaderAlignmentTests: XCTestCase {
         XCTAssertEqual(MemoryLayout<ShaderMaterialParameters>.offset(of: \.vector5), 80)
         XCTAssertEqual(MemoryLayout<ShaderMaterialParameters>.offset(of: \.vector6), 96)
         XCTAssertEqual(MemoryLayout<ShaderMaterialParameters>.offset(of: \.vector7), 112)
+        XCTAssertEqual(MemoryLayout<ShaderMaterialParameters>.offset(of: \.vector8), 128)
+        XCTAssertEqual(MemoryLayout<ShaderMaterialParameters>.offset(of: \.vector9), 144)
+        XCTAssertEqual(MemoryLayout<ShaderMaterialParameters>.offset(of: \.vector10), 160)
+        XCTAssertEqual(MemoryLayout<ShaderMaterialParameters>.offset(of: \.vector11), 176)
+        XCTAssertEqual(MemoryLayout<ShaderMaterialParameters>.offset(of: \.vector12), 192)
+        XCTAssertEqual(MemoryLayout<ShaderMaterialParameters>.offset(of: \.vector13), 208)
+        XCTAssertEqual(MemoryLayout<ShaderMaterialParameters>.offset(of: \.vector14), 224)
+        XCTAssertEqual(MemoryLayout<ShaderMaterialParameters>.offset(of: \.vector15), 240)
     }
 
     func testMaterialUniformsSurfaceEncoding() {

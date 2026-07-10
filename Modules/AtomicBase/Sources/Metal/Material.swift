@@ -1115,7 +1115,7 @@ public struct MaterialTextureFactors: Sendable, Equatable {
 /// shader ID.
 public struct ShaderMaterialParameters: Sendable, Equatable {
     /// Maximum `float4` parameter vectors uploaded for one shader material.
-    public static let maximumVectorCount = 8
+    public static let maximumVectorCount = 16
 
     /// User-defined vector slot 0.
     public var vector0: SIMD4<Float>
@@ -1133,6 +1133,22 @@ public struct ShaderMaterialParameters: Sendable, Equatable {
     public var vector6: SIMD4<Float>
     /// User-defined vector slot 7.
     public var vector7: SIMD4<Float>
+    /// User-defined vector slot 8.
+    public var vector8: SIMD4<Float>
+    /// User-defined vector slot 9.
+    public var vector9: SIMD4<Float>
+    /// User-defined vector slot 10.
+    public var vector10: SIMD4<Float>
+    /// User-defined vector slot 11.
+    public var vector11: SIMD4<Float>
+    /// User-defined vector slot 12.
+    public var vector12: SIMD4<Float>
+    /// User-defined vector slot 13.
+    public var vector13: SIMD4<Float>
+    /// User-defined vector slot 14.
+    public var vector14: SIMD4<Float>
+    /// User-defined vector slot 15.
+    public var vector15: SIMD4<Float>
 
     /// Creates a parameter block from up to ``maximumVectorCount`` `float4` values. Missing slots are
     /// zero-filled; extra values are ignored.
@@ -1149,11 +1165,22 @@ public struct ShaderMaterialParameters: Sendable, Equatable {
         self.vector5 = Self.sanitized(padded[5])
         self.vector6 = Self.sanitized(padded[6])
         self.vector7 = Self.sanitized(padded[7])
+        self.vector8 = Self.sanitized(padded[8])
+        self.vector9 = Self.sanitized(padded[9])
+        self.vector10 = Self.sanitized(padded[10])
+        self.vector11 = Self.sanitized(padded[11])
+        self.vector12 = Self.sanitized(padded[12])
+        self.vector13 = Self.sanitized(padded[13])
+        self.vector14 = Self.sanitized(padded[14])
+        self.vector15 = Self.sanitized(padded[15])
     }
 
     /// Array view of the fixed parameter slots.
     public var vectors: [SIMD4<Float>] {
-        get { [vector0, vector1, vector2, vector3, vector4, vector5, vector6, vector7] }
+        get {
+            [vector0, vector1, vector2, vector3, vector4, vector5, vector6, vector7,
+             vector8, vector9, vector10, vector11, vector12, vector13, vector14, vector15]
+        }
         set { self = ShaderMaterialParameters(newValue) }
     }
 
@@ -1170,6 +1197,14 @@ public struct ShaderMaterialParameters: Sendable, Equatable {
             case 5: return vector5
             case 6: return vector6
             case 7: return vector7
+            case 8: return vector8
+            case 9: return vector9
+            case 10: return vector10
+            case 11: return vector11
+            case 12: return vector12
+            case 13: return vector13
+            case 14: return vector14
+            case 15: return vector15
             default: return .zero
             }
         }
@@ -1184,6 +1219,14 @@ public struct ShaderMaterialParameters: Sendable, Equatable {
             case 5: vector5 = value
             case 6: vector6 = value
             case 7: vector7 = value
+            case 8: vector8 = value
+            case 9: vector9 = value
+            case 10: vector10 = value
+            case 11: vector11 = value
+            case 12: vector12 = value
+            case 13: vector13 = value
+            case 14: vector14 = value
+            case 15: vector15 = value
             default: break
             }
         }

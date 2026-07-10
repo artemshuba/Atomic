@@ -12,7 +12,7 @@ using namespace metal;
 // layouts. For every forward draw the engine binds:
 //   buffer(1)        ShaderMaterialFrame      — leading FrameUniforms fields (viewProj, camera+time, ambient+light count) + atmosphere block
 //   buffer(2)        SceneLight[]             — scene lights; count = uint(frame.ambientColorAndLightCount.w)
-//   buffer(5)        ShaderMaterialParameters — your fixed parameters (8 float4)
+//   buffer(5)        ShaderMaterialParameters — your fixed parameters (16 float4)
 //   texture(18..21)  — your custom textures (ShaderMaterial.textureReferences, in order)
 //   texture(22)      — atmosphere transmittance LUT (for `atomic_aerial_perspective`; placeholder when off)
 //   sampler(0)       — a linear sampler
@@ -69,8 +69,10 @@ struct SceneLight {
 };
 
 struct ShaderMaterialParameters {
-    float4 vector0; float4 vector1; float4 vector2; float4 vector3;
-    float4 vector4; float4 vector5; float4 vector6; float4 vector7;
+    float4 vector0;  float4 vector1;  float4 vector2;  float4 vector3;
+    float4 vector4;  float4 vector5;  float4 vector6;  float4 vector7;
+    float4 vector8;  float4 vector9;  float4 vector10; float4 vector11;
+    float4 vector12; float4 vector13; float4 vector14; float4 vector15;
 };
 
 // --- Reusable shading building blocks (generic; not domain-specific) ---
