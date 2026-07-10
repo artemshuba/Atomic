@@ -15,16 +15,17 @@ final class MetalForwardDrawEncoder: @unchecked Sendable {
     private let resourceCache: MetalResourceCache
     private let pipelines: MetalForwardPipelineStore
 
-    /// Reusable main-layer split buckets, rewritten by `splitMainItemSnapshots` each encode.
-    private(set) var opaqueMainItemSnapshots: [RasterRenderItemSnapshot] = []
-    private(set) var transparentMainItemSnapshots: [RasterRenderItemSnapshot] = []
+    /// Reusable main-layer split buckets, rewritten by `splitMainItemSnapshots` each encode. These
+    /// hold hot POD items only; their `coldIndex` reaches the frame's cold material array at draw time.
+    private(set) var opaqueMainItemSnapshots: [RasterRenderItemHot] = []
+    private(set) var transparentMainItemSnapshots: [RasterRenderItemHot] = []
     /// Transparent main items flagged for reduced-resolution rendering, split out of
     /// `transparentMainItemSnapshots` only when `separateReducedResolution` is set for the pass.
-    private(set) var reducedResolutionMainItemSnapshots: [RasterRenderItemSnapshot] = []
+    private(set) var reducedResolutionMainItemSnapshots: [RasterRenderItemHot] = []
     /// Opaque main items split by clip participation for the section-cut path (opted-out/background
     /// meshes render whole). Reused across frames like the other split buffers.
-    private var clipParticipatingOpaqueItems: [RasterRenderItemSnapshot] = []
-    private var clipExemptOpaqueItems: [RasterRenderItemSnapshot] = []
+    private var clipParticipatingOpaqueItems: [RasterRenderItemHot] = []
+    private var clipExemptOpaqueItems: [RasterRenderItemHot] = []
 
     /// The plane equation captured at the start of the current forward pass, restored by
     /// ``bindClipPlane(enabled:into:encoder:)`` when re-enabling the cut after a whole-mesh group.
@@ -58,7 +59,7 @@ final class MetalForwardDrawEncoder: @unchecked Sendable {
         var foreground: Range<Int>
     }
 
-    func layerRanges(for items: [RasterRenderItemSnapshot]) -> RenderLayerRanges {
+    func layerRanges(for items: [RasterRenderItemHot]) -> RenderLayerRanges {
         let firstMainOrLater = items.firstIndex { $0.renderLayer.rawValue >= MeshRenderLayer.main.rawValue }
             ?? items.endIndex
         let firstForeground = items[firstMainOrLater...].firstIndex { $0.renderLayer == .foreground }
@@ -70,25 +71,24 @@ final class MetalForwardDrawEncoder: @unchecked Sendable {
         )
     }
 
-    func isRasterTransparent(_ item: RasterRenderItemSnapshot) -> Bool {
-        item.material.rasterTransmission > 0.001
+    func isRasterTransparent(_ item: RasterRenderItemHot) -> Bool {
+        item.rasterTransmission > 0.001
     }
 
     /// A transparent shader material flagged for reduced-resolution rendering at `scale < 1`.
-    func isReducedResolutionTransparent(_ item: RasterRenderItemSnapshot) -> Bool {
-        guard case .shader(let material) = item.material else { return false }
-        return material.reducedResolution?.reducesResolution == true
+    func isReducedResolutionTransparent(_ item: RasterRenderItemHot) -> Bool {
+        item.reducesResolution
     }
 
-    func isRasterShaderAlphaBlendWithoutOIT(_ item: RasterRenderItemSnapshot) -> Bool {
-        guard case .shader(let material) = item.material, material.rasterBlendMode == .alphaBlend else {
+    func isRasterShaderAlphaBlendWithoutOIT(_ cold: RasterRenderItemCold) -> Bool {
+        guard case .shader(let material) = cold.material, material.rasterBlendMode == .alphaBlend else {
             return false
         }
         return !pipelines.hasShaderMaterialOITFragment(shaderID: material.shaderID)
     }
 
     func splitMainItemSnapshots(
-        _ items: ArraySlice<RasterRenderItemSnapshot>,
+        _ items: ArraySlice<RasterRenderItemHot>,
         cameraPosition: SIMD4<Float>,
         separateReducedResolution: Bool = false
     ) {
@@ -120,7 +120,7 @@ final class MetalForwardDrawEncoder: @unchecked Sendable {
         }
     }
 
-    private func distanceSquared(from camera: Vector3, to item: RasterRenderItemSnapshot) -> Float {
+    private func distanceSquared(from camera: Vector3, to item: RasterRenderItemHot) -> Float {
         let center = item.worldBounds?.center ?? transformPoint(Vector3(0, 0, 0), by: item.worldMatrix)
         let delta = center - camera
         return Vector3.dot(delta, delta)
@@ -133,7 +133,8 @@ final class MetalForwardDrawEncoder: @unchecked Sendable {
 
     // MARK: - Draw submission
 
-    func drawRenderItemSnapshots(_ items: ArraySlice<RasterRenderItemSnapshot>,
+    func drawRenderItemSnapshots(_ items: ArraySlice<RasterRenderItemHot>,
+                                 cold: [RasterRenderItemCold],
                                  encoder: MTLRenderCommandEncoder,
                                  stats: inout RendererStats,
                                  basePipeline: MTLRenderPipelineState? = nil,
@@ -143,6 +144,7 @@ final class MetalForwardDrawEncoder: @unchecked Sendable {
         for item in items {
             drawMesh(
                 item: item,
+                cold: cold,
                 encoder: encoder,
                 stats: &stats,
                 basePipeline: basePipeline,
@@ -153,7 +155,8 @@ final class MetalForwardDrawEncoder: @unchecked Sendable {
         }
     }
 
-    func drawRenderItemSnapshots(_ items: [RasterRenderItemSnapshot],
+    func drawRenderItemSnapshots(_ items: [RasterRenderItemHot],
+                                 cold: [RasterRenderItemCold],
                                  encoder: MTLRenderCommandEncoder,
                                  stats: inout RendererStats,
                                  basePipeline: MTLRenderPipelineState? = nil,
@@ -163,6 +166,7 @@ final class MetalForwardDrawEncoder: @unchecked Sendable {
         for item in items {
             drawMesh(
                 item: item,
+                cold: cold,
                 encoder: encoder,
                 stats: &stats,
                 basePipeline: basePipeline,
@@ -174,7 +178,8 @@ final class MetalForwardDrawEncoder: @unchecked Sendable {
     }
 
     func drawForegroundItemSnapshots(
-        _ items: ArraySlice<RasterRenderItemSnapshot>,
+        _ items: ArraySlice<RasterRenderItemHot>,
+        cold: [RasterRenderItemCold],
         frameUniforms: GPUFrameUniforms,
         pipeline: MTLRenderPipelineState,
         transparentPipeline: MTLRenderPipelineState?,
@@ -200,6 +205,7 @@ final class MetalForwardDrawEncoder: @unchecked Sendable {
         }
         drawRenderItemSnapshots(
             opaqueMainItemSnapshots,
+            cold: cold,
             encoder: encoder,
             stats: &stats,
             basePipeline: pipeline,
@@ -218,6 +224,7 @@ final class MetalForwardDrawEncoder: @unchecked Sendable {
         }
         drawRenderItemSnapshots(
             transparentMainItemSnapshots,
+            cold: cold,
             encoder: encoder,
             stats: &stats,
             basePipeline: transparentPipeline,
@@ -226,7 +233,8 @@ final class MetalForwardDrawEncoder: @unchecked Sendable {
         )
     }
 
-    func drawOpaqueMainItemSnapshots(_ items: [RasterRenderItemSnapshot],
+    func drawOpaqueMainItemSnapshots(_ items: [RasterRenderItemHot],
+                                     cold: [RasterRenderItemCold],
                                      culledObjectIDs: Set<UInt64>?,
                                      encoder: MTLRenderCommandEncoder,
                                      stats: inout RendererStats,
@@ -236,6 +244,7 @@ final class MetalForwardDrawEncoder: @unchecked Sendable {
         guard let culledObjectIDs, !culledObjectIDs.isEmpty else {
             drawRenderItemSnapshots(
                 items,
+                cold: cold,
                 encoder: encoder,
                 stats: &stats,
                 basePipeline: basePipeline,
@@ -251,6 +260,7 @@ final class MetalForwardDrawEncoder: @unchecked Sendable {
             }
             drawMesh(
                 item: item,
+                cold: cold,
                 encoder: encoder,
                 stats: &stats,
                 basePipeline: basePipeline,
@@ -266,6 +276,7 @@ final class MetalForwardDrawEncoder: @unchecked Sendable {
     /// so a clip-free scene is byte-identical.
     func encodeClippedOpaqueMainItems(
         frameUniforms: inout GPUFrameUniforms,
+        cold: [RasterRenderItemCold],
         pipeline: MTLRenderPipelineState,
         encoder: MTLRenderCommandEncoder,
         stats: inout RendererStats,
@@ -287,6 +298,7 @@ final class MetalForwardDrawEncoder: @unchecked Sendable {
         // Cut geometry first, with the plane active (base bind already uploaded it).
         drawOpaqueMainItemSnapshots(
             clipParticipatingOpaqueItems,
+            cold: cold,
             culledObjectIDs: hiZCulledObjectIDs,
             encoder: encoder,
             stats: &stats,
@@ -301,6 +313,7 @@ final class MetalForwardDrawEncoder: @unchecked Sendable {
             encoder.setRenderPipelineState(pipeline)
             drawOpaqueMainItemSnapshots(
                 clipExemptOpaqueItems,
+                cold: cold,
                 culledObjectIDs: hiZCulledObjectIDs,
                 encoder: encoder,
                 stats: &stats,
@@ -327,9 +340,10 @@ final class MetalForwardDrawEncoder: @unchecked Sendable {
     }
 
     /// Draws the cap fill for `items` with front-face culling and `f_clip_cap`, filling the interior
-    /// back-faces that the forward cut exposed so a sliced closed mesh reads as solid.
+    /// back-faces that the forward cut exposed so a sliced closed mesh reads as solid. The cap draw
+    /// reads only hot geometry, so it needs no cold material lookup.
     private func encodeClipCapPass(
-        items: [RasterRenderItemSnapshot],
+        items: [RasterRenderItemHot],
         frameUniforms: GPUFrameUniforms,
         encoder: MTLRenderCommandEncoder,
         stats: inout RendererStats,
@@ -379,7 +393,8 @@ final class MetalForwardDrawEncoder: @unchecked Sendable {
     }
 
     private func drawMesh(
-        item: RasterRenderItemSnapshot,
+        item: RasterRenderItemHot,
+        cold: [RasterRenderItemCold],
         encoder: MTLRenderCommandEncoder,
         stats: inout RendererStats,
         basePipeline: MTLRenderPipelineState? = nil,
@@ -389,18 +404,21 @@ final class MetalForwardDrawEncoder: @unchecked Sendable {
     ) {
         guard item.vertexCount > 0 else { return }
 
+        // Reach the cold material only here, at bind time: the cull mode is already projected into the
+        // hot item, so only the shader-pipeline selection and material binding need the full snapshot.
+        let material = cold[item.coldIndex].material
         if let basePipeline {
             encoder.setRenderPipelineState(basePipeline)
         }
-        encoder.setCullMode(MetalMaterialBinder.metalCullMode(for: item.material.cullMode))
+        encoder.setCullMode(MetalMaterialBinder.metalCullMode(for: item.cullMode))
         applyShaderMaterialPipelineIfNeeded(
-            material: item.material,
+            material: material,
             mode: shaderPipelineMode,
             sampleCount: sampleCount,
             colorFormat: shaderColorFormat ?? pipelines.colorPixelFormat,
             encoder: encoder
         )
-        materialBinder.bind(item.material, encoder: encoder, stats: &stats)
+        materialBinder.bind(material, encoder: encoder, stats: &stats)
 
         var drawUniforms = GPUDrawUniforms(
             model: item.worldMatrix.metalSIMD,

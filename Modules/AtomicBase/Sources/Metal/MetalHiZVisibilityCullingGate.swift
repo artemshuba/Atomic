@@ -53,16 +53,21 @@ enum MetalHiZVisibilityCullingGate {
     }
 
     private static func renderItemPolicyHash(for snapshot: RenderFrameSnapshot) -> Int {
+        // Reads only the hot POD array: the derived cull/transmission/depth-policy fields are
+        // snapshot-time projections of the cold material, so this per-frame hash never walks the
+        // material enum. The combine order and values match the pre-split hash exactly, so the
+        // signature still changes precisely when these inputs change.
         var itemHasher = Hasher()
-        itemHasher.combine(snapshot.visibleItems.count)
-        for item in snapshot.visibleItems {
+        let items = snapshot.visibleItems.hot
+        itemHasher.combine(items.count)
+        for item in items {
             itemHasher.combine(item.visibilityObjectID)
             itemHasher.combine(item.mesh.meshID)
             itemHasher.combine(item.mesh.contentVersion)
             itemHasher.combine(item.renderLayer.rawValue)
-            itemHasher.combine(item.material.cullMode.rawValue)
-            itemHasher.combine(item.material.rasterTransmission > 0.001)
-            itemHasher.combine(materialDepthPolicyHash(item.material))
+            itemHasher.combine(item.cullMode.rawValue)
+            itemHasher.combine(item.rasterTransmission > 0.001)
+            itemHasher.combine(item.depthPolicyHash)
             itemHasher.combine(item.worldBounds != nil)
             if let bounds = item.worldBounds {
                 combine(bounds.min, into: &itemHasher)
@@ -70,30 +75,6 @@ enum MetalHiZVisibilityCullingGate {
             }
         }
         return itemHasher.finalize()
-    }
-
-    private static func materialDepthPolicyHash(_ material: RasterMaterialSnapshot) -> Int {
-        switch material {
-        case .basic:
-            return 0
-        case .grid:
-            return 1
-        case .texture:
-            return 2
-        case .portalBackdrop:
-            return 3
-        case .shader(let material):
-            var hasher = Hasher()
-            hasher.combine(5)
-            hasher.combine(material.shaderID)
-            hasher.combine(material.rasterBlendMode.rawValue)
-            hasher.combine(material.rasterTransmission.bitPattern)
-            hasher.combine(material.fallback.lightingEnabled)
-            hasher.combine(material.fallback.isEmissive)
-            return hasher.finalize()
-        case .fallback:
-            return 4
-        }
     }
 
     private static func combine(_ vector: Vector3, into hasher: inout Hasher) {

@@ -88,8 +88,12 @@ final class MetalSelectionOutlinePass: @unchecked Sendable {
         updateDrawableSize(to: drawableSize)
         guard let maskTexture else { return }
 
-        let outlineItems = snapshot.visibleItems.filter { item in
-            settings.targetIDs.contains(item.objectID)
+        // Scan the hot POD array to find selected items by ID, materializing the full snapshot façade
+        // only for the (few) matches the mask actually draws.
+        let store = snapshot.visibleItems
+        var outlineItems: [RasterRenderItemSnapshot] = []
+        for (index, item) in store.hot.enumerated() where settings.targetIDs.contains(item.objectID) {
+            outlineItems.append(RasterRenderItemSnapshot(hot: item, cold: store.cold[index]))
         }
         guard !outlineItems.isEmpty else { return }
 

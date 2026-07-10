@@ -32,6 +32,47 @@ final class RenderFrameSnapshotTests: XCTestCase {
     }
 
     @MainActor
+    func testRasterRenderItemStoreKeepsHotDerivedFieldsInSyncWithColdMaterial() throws {
+        let scene = Scene()
+        let cameraNode = scene.addCamera(position: Vector3(0, 0, 5), lookAt: Vector3(0, 0, 0), fov: 90, far: 20)
+        let camera = try XCTUnwrap(cameraNode.getComponent(CameraComponent.self))
+        // A solid caster and a portal backdrop (never a shadow caster) exercise the derived flags.
+        scene.addMesh(name: "Solid", mesh: Primitives.cube(), material: BasicMaterial(color: Vector3(0.2, 0.4, 0.6)))
+        scene.addMesh(name: "Portal", mesh: Primitives.cube(), material: PortalBackdropMaterial())
+
+        let store = RenderFrameSnapshot.make(scene: scene, camera: camera).visibleItems
+        XCTAssertEqual(store.hot.count, store.cold.count, "hot/cold arrays must be parallel")
+        XCTAssertEqual(store.count, store.hot.count)
+        XCTAssertGreaterThan(store.hot.count, 0)
+
+        for index in store.hot.indices {
+            let hot = store.hot[index]
+            let material = store.cold[index].material
+            // Structure-of-arrays parallelism: the hot item's cold cursor must be its own position.
+            XCTAssertEqual(hot.coldIndex, index)
+            // Derived material policy must be a faithful projection of the cold material.
+            XCTAssertEqual(hot.cullMode, material.cullMode)
+            XCTAssertEqual(hot.rasterTransmission, material.rasterTransmission)
+            XCTAssertEqual(hot.materialKind, material.kind)
+            XCTAssertEqual(hot.depthPolicyHash, material.rasterDepthPolicyHash)
+            XCTAssertEqual(hot.reducesResolution, material.reducesRasterResolution)
+            let expectedCastsShadow = material.rasterTransmission <= 0.001 && material.kind != .portalBackdrop
+            XCTAssertEqual(hot.castsShadow, expectedCastsShadow)
+            // The façade recombines the parallel entry without altering the values.
+            let facade = store[index]
+            XCTAssertEqual(facade.objectID, hot.objectID)
+            XCTAssertEqual(facade.mesh, hot.mesh)
+            XCTAssertEqual(facade.nodeName, store.cold[index].nodeName)
+            XCTAssertEqual(facade.material, material)
+        }
+
+        XCTAssertTrue(store.hot.contains { $0.materialKind == .portalBackdrop && !$0.castsShadow },
+                      "portal backdrop must be classified as a non-caster")
+        XCTAssertTrue(store.hot.contains { $0.materialKind != .portalBackdrop && $0.castsShadow },
+                      "solid opaque mesh must be classified as a shadow caster")
+    }
+
+    @MainActor
     func testRasterFrameSnapshotFreezesMaterialValuesButOnlyReferencesMeshVersion() throws {
         let scene = Scene()
         let cameraNode = scene.addCamera(position: Vector3(0, 0, 5), lookAt: Vector3(0, 0, 0), fov: 90, far: 20)

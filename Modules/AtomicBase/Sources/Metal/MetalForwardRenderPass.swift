@@ -196,10 +196,10 @@ final class MetalForwardRenderPass: @unchecked Sendable {
     // MARK: - Snapshot layer queries (delegating to the draw encoder)
 
     func hasRasterTransparentMainItems(in snapshot: RenderFrameSnapshot) -> Bool {
-        let ranges = drawEncoder.layerRanges(for: snapshot.visibleItems)
+        let ranges = drawEncoder.layerRanges(for: snapshot.visibleItems.hot)
         guard !ranges.main.isEmpty else { return false }
 
-        for item in snapshot.visibleItems[ranges.main] where drawEncoder.isRasterTransparent(item) {
+        for item in snapshot.visibleItems.hot[ranges.main] where drawEncoder.isRasterTransparent(item) {
             return true
         }
         return false
@@ -209,18 +209,21 @@ final class MetalForwardRenderPass: @unchecked Sendable {
     /// plus the non-transparent main-layer items — the same set the forward opaque stage covers.
     /// Foreground items are post-scene chrome (drawn after the TAA resolve) and transparent
     /// surfaces have no single-layer motion, so both are excluded.
-    func velocityOpaqueItems(in snapshot: RenderFrameSnapshot) -> [RasterRenderItemSnapshot] {
-        let ranges = drawEncoder.layerRanges(for: snapshot.visibleItems)
-        var items = Array(snapshot.visibleItems[ranges.background])
-        items.append(contentsOf: snapshot.visibleItems[ranges.main].filter { !drawEncoder.isRasterTransparent($0) })
+    func velocityOpaqueItems(in snapshot: RenderFrameSnapshot) -> [RasterRenderItemHot] {
+        let hot = snapshot.visibleItems.hot
+        let ranges = drawEncoder.layerRanges(for: hot)
+        var items = Array(hot[ranges.background])
+        items.append(contentsOf: hot[ranges.main].filter { !drawEncoder.isRasterTransparent($0) })
         return items
     }
 
     func hasRasterShaderAlphaBlendMainItems(in snapshot: RenderFrameSnapshot) -> Bool {
-        let ranges = drawEncoder.layerRanges(for: snapshot.visibleItems)
+        let ranges = drawEncoder.layerRanges(for: snapshot.visibleItems.hot)
         guard !ranges.main.isEmpty else { return false }
 
-        for item in snapshot.visibleItems[ranges.main] where drawEncoder.isRasterShaderAlphaBlendWithoutOIT(item) {
+        // Shader-blend classification lives in the cold material; the main range indexes cold 1:1.
+        let cold = snapshot.visibleItems.cold
+        for index in ranges.main where drawEncoder.isRasterShaderAlphaBlendWithoutOIT(cold[index]) {
             return true
         }
         return false
@@ -229,9 +232,9 @@ final class MetalForwardRenderPass: @unchecked Sendable {
     /// Whether `snapshot` has any transparent main item flagged for reduced-resolution rendering — the
     /// renderer uses this to decide whether to allocate the reduced target + composite.
     func hasReducedResolutionTransparentMainItems(in snapshot: RenderFrameSnapshot) -> Bool {
-        let ranges = drawEncoder.layerRanges(for: snapshot.visibleItems)
+        let ranges = drawEncoder.layerRanges(for: snapshot.visibleItems.hot)
         guard !ranges.main.isEmpty else { return false }
-        for item in snapshot.visibleItems[ranges.main]
+        for item in snapshot.visibleItems.hot[ranges.main]
         where drawEncoder.isRasterTransparent(item) && drawEncoder.isReducedResolutionTransparent(item) {
             return true
         }
@@ -241,11 +244,12 @@ final class MetalForwardRenderPass: @unchecked Sendable {
     /// The largest (coarsest) reduced-resolution scale requested by the flagged transparent items in
     /// `snapshot`, or `nil` if none. Used to size the reduced target.
     func reducedResolutionScale(in snapshot: RenderFrameSnapshot) -> Float? {
-        let ranges = drawEncoder.layerRanges(for: snapshot.visibleItems)
+        let ranges = drawEncoder.layerRanges(for: snapshot.visibleItems.hot)
         guard !ranges.main.isEmpty else { return nil }
+        let cold = snapshot.visibleItems.cold
         var scale: Float?
-        for item in snapshot.visibleItems[ranges.main] where drawEncoder.isRasterTransparent(item) {
-            guard case .shader(let material) = item.material,
+        for item in snapshot.visibleItems.hot[ranges.main] where drawEncoder.isRasterTransparent(item) {
+            guard case .shader(let material) = cold[item.coldIndex].material,
                   let settings = material.reducedResolution, settings.reducesResolution else { continue }
             scale = min(scale ?? settings.scale, settings.scale)
         }
@@ -255,10 +259,11 @@ final class MetalForwardRenderPass: @unchecked Sendable {
     /// The upsample filter of the first flagged reduced-resolution transparent item in `snapshot`
     /// (`.bilinear` if none).
     func reducedResolutionUpsampleFilter(in snapshot: RenderFrameSnapshot) -> RendererUpsampleFilter {
-        let ranges = drawEncoder.layerRanges(for: snapshot.visibleItems)
+        let ranges = drawEncoder.layerRanges(for: snapshot.visibleItems.hot)
         guard !ranges.main.isEmpty else { return .bilinear }
-        for item in snapshot.visibleItems[ranges.main] where drawEncoder.isRasterTransparent(item) {
-            guard case .shader(let material) = item.material,
+        let cold = snapshot.visibleItems.cold
+        for item in snapshot.visibleItems.hot[ranges.main] where drawEncoder.isRasterTransparent(item) {
+            guard case .shader(let material) = cold[item.coldIndex].material,
                   let settings = material.reducedResolution, settings.reducesResolution else { continue }
             return settings.upsample
         }
@@ -267,7 +272,7 @@ final class MetalForwardRenderPass: @unchecked Sendable {
 
     /// Delegate kept so `encodeForwardPass`/`encodeDepthPrepass` read as before the split (and the
     /// light-binding source guard keeps its `let ranges = layerRanges` anchor).
-    private func layerRanges(for items: [RasterRenderItemSnapshot]) -> MetalForwardDrawEncoder.RenderLayerRanges {
+    private func layerRanges(for items: [RasterRenderItemHot]) -> MetalForwardDrawEncoder.RenderLayerRanges {
         drawEncoder.layerRanges(for: items)
     }
 
@@ -499,9 +504,10 @@ final class MetalForwardRenderPass: @unchecked Sendable {
         ))
         encoder.setDepthStencilState(pipelines.depthState)
         encoder.setVertexBytes(&frameUniforms, length: MemoryLayout<GPUFrameUniforms>.stride, index: 1)
-        let ranges = layerRanges(for: snapshot.visibleItems)
+        let ranges = layerRanges(for: snapshot.visibleItems.hot)
         drawEncoder.drawRenderItemSnapshots(
-            snapshot.visibleItems[ranges.main],
+            snapshot.visibleItems.hot[ranges.main],
+            cold: snapshot.visibleItems.cold,
             encoder: encoder,
             stats: &stats,
             basePipeline: pipeline,
@@ -631,10 +637,11 @@ final class MetalForwardRenderPass: @unchecked Sendable {
             encoder.setFragmentBuffer(lightBuffer, offset: 0, index: 2)
         }
 
-        let ranges = layerRanges(for: snapshot.visibleItems)
-        let backgroundItems = snapshot.visibleItems[ranges.background]
-        let mainItems = snapshot.visibleItems[ranges.main]
-        let foregroundItems = snapshot.visibleItems[ranges.foreground]
+        let cold = snapshot.visibleItems.cold
+        let ranges = layerRanges(for: snapshot.visibleItems.hot)
+        let backgroundItems = snapshot.visibleItems.hot[ranges.background]
+        let mainItems = snapshot.visibleItems.hot[ranges.main]
+        let foregroundItems = snapshot.visibleItems.hot[ranges.foreground]
         let drawsOpaqueLayers = layerMode == .all || layerMode == .opaqueOnly
         let drawsTransparentLayer = layerMode == .all || layerMode == .transparentOnly
         let drawsForegroundLayer = layerMode == .foregroundOnly && options.foregroundLayer.isEnabled
@@ -647,6 +654,7 @@ final class MetalForwardRenderPass: @unchecked Sendable {
             foregroundFrameUniforms.clipPlane = .zero
             drawEncoder.drawForegroundItemSnapshots(
                 foregroundItems,
+                cold: cold,
                 frameUniforms: foregroundFrameUniforms,
                 pipeline: pipeline,
                 transparentPipeline: transparentPipeline,
@@ -676,6 +684,7 @@ final class MetalForwardRenderPass: @unchecked Sendable {
             }
             drawEncoder.drawRenderItemSnapshots(
                 backgroundItems,
+                cold: cold,
                 encoder: encoder,
                 stats: &stats,
                 basePipeline: pipeline,
@@ -714,6 +723,7 @@ final class MetalForwardRenderPass: @unchecked Sendable {
                 // the cut on, then fill the exposed cut faces of the clipped meshes with the cap pass.
                 drawEncoder.encodeClippedOpaqueMainItems(
                     frameUniforms: &frameUniforms,
+                    cold: cold,
                     pipeline: pipeline,
                     encoder: encoder,
                     stats: &stats,
@@ -724,6 +734,7 @@ final class MetalForwardRenderPass: @unchecked Sendable {
             } else if drawsOpaqueLayers {
                 drawEncoder.drawOpaqueMainItemSnapshots(
                     drawEncoder.opaqueMainItemSnapshots,
+                    cold: cold,
                     culledObjectIDs: hiZCulledObjectIDs,
                     encoder: encoder,
                     stats: &stats,
@@ -743,6 +754,7 @@ final class MetalForwardRenderPass: @unchecked Sendable {
                 encoder.setDepthStencilState(depthReadOnlyState)
                 drawEncoder.drawRenderItemSnapshots(
                     drawEncoder.transparentMainItemSnapshots,
+                    cold: cold,
                     encoder: encoder,
                     stats: &stats,
                     basePipeline: transparentPipeline,
@@ -772,6 +784,7 @@ final class MetalForwardRenderPass: @unchecked Sendable {
                 encoder.setDepthStencilState(depthReadOnlyState)
                 drawEncoder.drawRenderItemSnapshots(
                     drawEncoder.reducedResolutionMainItemSnapshots,
+                    cold: cold,
                     encoder: encoder,
                     stats: &stats,
                     basePipeline: effectiveTransparentPipeline,

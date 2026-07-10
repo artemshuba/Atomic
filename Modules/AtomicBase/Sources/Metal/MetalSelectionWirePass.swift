@@ -140,8 +140,12 @@ final class MetalSelectionWirePass: @unchecked Sendable {
             return
         }
 
-        let wireItems = snapshot.visibleItems.filter { item in
-            settings.targetIDs.contains(item.objectID)
+        // Scan the hot POD array to find selected items by ID, materializing the full snapshot façade
+        // only for the (few) matches the wireframe pass actually draws.
+        let store = snapshot.visibleItems
+        var wireItems: [RasterRenderItemSnapshot] = []
+        for (index, item) in store.hot.enumerated() where settings.targetIDs.contains(item.objectID) {
+            wireItems.append(RasterRenderItemSnapshot(hot: item, cold: store.cold[index]))
         }
         guard !wireItems.isEmpty else { return }
 

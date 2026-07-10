@@ -24,17 +24,17 @@ final class MetalFrameResourcePreparer {
         requestedKeys: inout Set<RenderMeshResourceKey>,
         stats: inout RendererStats
     ) -> [MetalMeshBufferUploadRequest] {
-        guard !submission.renderItems.isEmpty, !snapshot.visibleItems.isEmpty else { return [] }
+        guard !submission.renderItems.isEmpty, !snapshot.visibleItems.hot.isEmpty else { return [] }
 
         var requests: [MetalMeshBufferUploadRequest] = []
-        for (item, snapshotItem) in zip(submission.renderItems, snapshot.visibleItems) {
+        for (item, snapshotItem) in zip(submission.renderItems, snapshot.visibleItems.hot) {
             guard !item.mesh.vertices.isEmpty else { continue }
             if let targetIDs, !targetIDs.contains(snapshotItem.objectID) {
                 continue
             }
             if let culledObjectIDs,
                snapshotItem.renderLayer == .main,
-               snapshotItem.material.rasterTransmission <= 0.001,
+               snapshotItem.rasterTransmission <= 0.001,
                culledObjectIDs.contains(snapshotItem.visibilityObjectID) {
                 continue
             }
@@ -59,11 +59,11 @@ final class MetalFrameResourcePreparer {
               let edgeStyle = settings.edgeStyle,
               edgeStyle.isEnabled,
               !submission.renderItems.isEmpty,
-              !snapshot.visibleItems.isEmpty else {
+              !snapshot.visibleItems.hot.isEmpty else {
             return
         }
 
-        for (item, snapshotItem) in zip(submission.renderItems, snapshot.visibleItems) {
+        for (item, snapshotItem) in zip(submission.renderItems, snapshot.visibleItems.hot) {
             guard settings.targetIDs.contains(snapshotItem.objectID) else { continue }
             selectionWirePass.prepareBuffers(for: item.mesh, edgeStyle: edgeStyle)
         }
@@ -75,10 +75,10 @@ final class MetalFrameResourcePreparer {
         requestedKeys: inout Set<RenderMeshResourceKey>,
         stats: inout RendererStats
     ) -> [MetalMeshBufferUploadRequest] {
-        guard !submission.shadowItems.isEmpty, !snapshot.shadowItems.isEmpty else { return [] }
+        guard !submission.shadowItems.isEmpty, !snapshot.shadowItems.hot.isEmpty else { return [] }
 
         var requests: [MetalMeshBufferUploadRequest] = []
-        for (item, snapshotItem) in zip(submission.shadowItems, snapshot.shadowItems) {
+        for (item, snapshotItem) in zip(submission.shadowItems, snapshot.shadowItems.hot) {
             guard !item.mesh.vertices.isEmpty, snapshotItem.vertexCount > 0 else { continue }
             appendUploadRequestIfNeeded(
                 for: item.mesh,
