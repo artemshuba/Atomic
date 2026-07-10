@@ -94,6 +94,9 @@ enum AtomicValidateCLI {
         inspect(scene: scene, validation: &validation)
 
         if wantsSmoke {
+            // Render with the scene-authored look (exposure/tonemap/post/volumetrics/shadows) —
+            // the same application step the editor performs on load.
+            renderer.applySceneRenderSettings(scene.renderSettings)
             let camera = scene.activeCamera
             if let camera {
                 let image = await renderer.renderImage(
