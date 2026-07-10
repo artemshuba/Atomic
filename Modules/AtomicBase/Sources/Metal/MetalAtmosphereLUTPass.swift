@@ -115,15 +115,14 @@ final class MetalAtmosphereLUTPass {
             commandBuffer: commandBuffer
         ) else { return nil }
 
-        commandBuffer.commit()
-        commandBuffer.waitUntilCompleted()
-        guard commandBuffer.status == .completed else { return nil }
-
         transmittanceLUT = transmittance
         multipleScatteringLUT = multipleScattering
         builtOpticalIdentity = opticalIdentity
         builtViewIdentity = nil
         buildCount += 1
+        // The render command buffer is submitted to the same queue after this one, so GPU ordering
+        // makes the LUT visible without blocking the main actor on `waitUntilCompleted()`.
+        commandBuffer.commit()
         return transmittance
     }
 
@@ -175,15 +174,13 @@ final class MetalAtmosphereLUTPass {
             commandBuffer: commandBuffer
         ) else { return false }
 
-        commandBuffer.commit()
-        commandBuffer.waitUntilCompleted()
-        guard commandBuffer.status == .completed else { return false }
-
         skyViewLUT = skyView
         aerialRadianceLUT = aerialRadiance
         aerialTransmittanceLUT = aerialTransmittance
         builtViewIdentity = identity
         viewBuildCount += 1
+        // Same-queue submission orders this compute before the consuming render; no CPU/GPU rendezvous.
+        commandBuffer.commit()
         return true
     }
 
