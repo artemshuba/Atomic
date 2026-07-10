@@ -116,9 +116,15 @@ public extension Scene {
     func commitSceneBuildProduct(
         _ product: SceneBuildProduct,
         parent: Node? = nil,
-        componentBuilders: SceneComponentBuilderRegistry = SceneComponentBuilderRegistry()
+        componentBuilders: SceneComponentBuilderRegistry = SceneComponentBuilderRegistry(),
+        deduplicateInlineMaterials: Bool = false
     ) -> [Node] {
-        addSceneAsset(product.sceneAsset, parent: parent, componentBuilders: componentBuilders)
+        addSceneAsset(
+            product.sceneAsset,
+            parent: parent,
+            componentBuilders: componentBuilders,
+            deduplicateInlineMaterials: deduplicateInlineMaterials
+        )
     }
 
     /// Materializes a background-built scene product into the live scene graph in batches.
@@ -133,6 +139,7 @@ public extension Scene {
         parent: Node? = nil,
         options: SceneBuildCommitOptions,
         componentBuilders: SceneComponentBuilderRegistry = SceneComponentBuilderRegistry(),
+        deduplicateInlineMaterials: Bool = false,
         progress: SceneBuildProgressHandler? = nil
     ) async -> [Node] {
         await addSceneAsset(
@@ -140,6 +147,7 @@ public extension Scene {
             parent: parent,
             commitOptions: options,
             componentBuilders: componentBuilders,
+            deduplicateInlineMaterials: deduplicateInlineMaterials,
             progress: progress
         )
     }

@@ -34,14 +34,22 @@ public extension Scene {
     ///   live component; unregistered namespaces are left untouched. The complete bag (registered or
     ///   not) is retained on each node via ``SceneNodeComponentsComponent`` so a serializer can
     ///   round-trip every entry. The default empty registry reproduces legacy behavior exactly.
+    /// - Parameter deduplicateInlineMaterials: When `true`, nodes/meshes whose inline material
+    ///   descriptors are content-equal share a single live ``Material`` instance (asset-referenced
+    ///   materials are left per-node — they dedupe through the ``AssetRegistry`` cache / host store).
+    ///   Defaults to `false` so all callers stay behavior-identical. It must stay off for hosts that
+    ///   mutate a node's inline material *in place* (e.g. the editor's surface editing), because a
+    ///   shared instance would bleed one node's edits onto every content-equal sibling.
     @discardableResult
     func addSceneAsset(
         _ asset: SceneAsset,
         parent: Node? = nil,
-        componentBuilders: SceneComponentBuilderRegistry = SceneComponentBuilderRegistry()
+        componentBuilders: SceneComponentBuilderRegistry = SceneComponentBuilderRegistry(),
+        deduplicateInlineMaterials: Bool = false
     ) -> [Node] {
         environment = asset.environment
         renderSettings = asset.renderSettings
+        let materialCache = deduplicateInlineMaterials ? InlineMaterialInstanceCache() : nil
 
         let cameraNodes = asset.cameras.map { camera in
             addCamera(
@@ -87,20 +95,26 @@ public extension Scene {
             )
         }
 
-        var nodes = asset.meshes.map { entry in
-            addMesh(
+        var nodes = asset.meshes.map { entry -> Node in
+            let node = addMesh(
                 name: entry.name,
-                meshAsset: entry.mesh,
-                material: entry.material,
+                mesh: entry.mesh.makeMesh(),
+                material: materializeMeshMaterial(
+                    entry.material,
+                    reference: entry.materialAssetReference,
+                    cache: materialCache
+                ),
                 position: entry.position,
                 rotation: entry.rotation,
                 scale: entry.scale,
                 parent: parent
             )
+            node.setMaterialAssetReference(entry.materialAssetReference)
+            return node
         }
 
         nodes.append(contentsOf: asset.nodes.map { entry in
-            addSceneNode(entry, parent: parent, componentBuilders: componentBuilders)
+            addSceneNode(entry, parent: parent, componentBuilders: componentBuilders, materialCache: materialCache)
         })
 
         return nodes
@@ -115,10 +129,12 @@ public extension Scene {
         parent: Node? = nil,
         commitOptions: SceneBuildCommitOptions,
         componentBuilders: SceneComponentBuilderRegistry = SceneComponentBuilderRegistry(),
+        deduplicateInlineMaterials: Bool = false,
         progress: SceneBuildProgressHandler? = nil
     ) async -> [Node] {
         environment = asset.environment
         renderSettings = asset.renderSettings
+        let materialCache = deduplicateInlineMaterials ? InlineMaterialInstanceCache() : nil
         let commitState = SceneAssetCommitState(
             options: commitOptions,
             totalUnitCount: asset.buildUnitCount,
@@ -176,15 +192,21 @@ public extension Scene {
         var nodes: [Node] = []
         nodes.reserveCapacity(asset.meshes.count + asset.nodes.count)
         for entry in asset.meshes {
-            nodes.append(addMesh(
+            let node = addMesh(
                 name: entry.name,
-                meshAsset: entry.mesh,
-                material: entry.material,
+                mesh: entry.mesh.makeMesh(),
+                material: materializeMeshMaterial(
+                    entry.material,
+                    reference: entry.materialAssetReference,
+                    cache: materialCache
+                ),
                 position: entry.position,
                 rotation: entry.rotation,
                 scale: entry.scale,
                 parent: parent
-            ))
+            )
+            node.setMaterialAssetReference(entry.materialAssetReference)
+            nodes.append(node)
             await commitState.didMaterializeUnit(message: "Committing meshes")
         }
 
@@ -193,6 +215,7 @@ public extension Scene {
                 entry,
                 parent: parent,
                 componentBuilders: componentBuilders,
+                materialCache: materialCache,
                 commitState: commitState
             ))
         }
@@ -207,13 +230,15 @@ public extension Scene {
         _ asset: SceneAsset,
         parent: Node? = nil,
         yieldEvery: Int = 64,
-        componentBuilders: SceneComponentBuilderRegistry = SceneComponentBuilderRegistry()
+        componentBuilders: SceneComponentBuilderRegistry = SceneComponentBuilderRegistry(),
+        deduplicateInlineMaterials: Bool = false
     ) async -> [Node] {
         await addSceneAsset(
             asset,
             parent: parent,
             commitOptions: SceneBuildCommitOptions(batchSize: yieldEvery),
-            componentBuilders: componentBuilders
+            componentBuilders: componentBuilders,
+            deduplicateInlineMaterials: deduplicateInlineMaterials
         )
     }
 
@@ -221,7 +246,8 @@ public extension Scene {
     private func addSceneNode(
         _ asset: SceneNodeAsset,
         parent: Node?,
-        componentBuilders: SceneComponentBuilderRegistry
+        componentBuilders: SceneComponentBuilderRegistry,
+        materialCache: InlineMaterialInstanceCache?
     ) -> Node {
         let node = addNode(
             name: asset.name,
@@ -234,8 +260,16 @@ public extension Scene {
         node.isSelectable = asset.isSelectable
 
         if let mesh = asset.mesh {
-            node.addComponent(MeshComponent(mesh: mesh.makeMesh(), material: asset.material?.makeMaterial()))
+            node.addComponent(MeshComponent(
+                mesh: mesh.makeMesh(),
+                material: materializeMeshMaterial(
+                    asset.material,
+                    reference: asset.materialAssetReference,
+                    cache: materialCache
+                )
+            ))
         }
+        node.setMaterialAssetReference(asset.materialAssetReference)
 
         if let camera = asset.camera {
             node.addComponent(CameraComponent(
@@ -273,7 +307,7 @@ public extension Scene {
         applySceneComponentBag(asset.components, to: node, componentBuilders: componentBuilders)
 
         for child in asset.children {
-            addSceneNode(child, parent: node, componentBuilders: componentBuilders)
+            addSceneNode(child, parent: node, componentBuilders: componentBuilders, materialCache: materialCache)
         }
 
         return node
@@ -284,6 +318,7 @@ public extension Scene {
         _ asset: SceneNodeAsset,
         parent: Node?,
         componentBuilders: SceneComponentBuilderRegistry,
+        materialCache: InlineMaterialInstanceCache?,
         commitState: SceneAssetCommitState
     ) async -> Node {
         let node = addNode(
@@ -297,8 +332,16 @@ public extension Scene {
         node.isSelectable = asset.isSelectable
 
         if let mesh = asset.mesh {
-            node.addComponent(MeshComponent(mesh: mesh.makeMesh(), material: asset.material?.makeMaterial()))
+            node.addComponent(MeshComponent(
+                mesh: mesh.makeMesh(),
+                material: materializeMeshMaterial(
+                    asset.material,
+                    reference: asset.materialAssetReference,
+                    cache: materialCache
+                )
+            ))
         }
+        node.setMaterialAssetReference(asset.materialAssetReference)
 
         if let camera = asset.camera {
             node.addComponent(CameraComponent(
@@ -338,10 +381,29 @@ public extension Scene {
         await commitState.didMaterializeUnit(message: "Committing hierarchy")
 
         for child in asset.children {
-            await addSceneNode(child, parent: node, componentBuilders: componentBuilders, commitState: commitState)
+            await addSceneNode(
+                child,
+                parent: node,
+                componentBuilders: componentBuilders,
+                materialCache: materialCache,
+                commitState: commitState
+            )
         }
 
         return node
+    }
+
+    /// Resolves the live material for a mesh, sharing a single instance across content-equal inline
+    /// materials when a `cache` is supplied. Asset-referenced materials (`reference != nil`) and the
+    /// no-cache path always build a fresh instance, preserving legacy per-node behavior.
+    private func materializeMeshMaterial(
+        _ material: MaterialAsset?,
+        reference: String?,
+        cache: InlineMaterialInstanceCache?
+    ) -> (any Material)? {
+        guard let material else { return nil }
+        guard let cache, reference == nil else { return material.makeMaterial() }
+        return cache.instance(for: material)
     }
 
     /// Retains the node's opaque component bag for round-trip and runs any registered builders.
@@ -377,6 +439,24 @@ public extension Scene {
                 )
             }
         }
+    }
+}
+
+/// Per-`addSceneAsset`-call cache mapping content-equal inline ``MaterialAsset`` descriptors to a single
+/// shared live ``Material`` instance, so a scene with many identical inline materials assembles to one
+/// instance rather than one per node. Scoped to a single assembly pass; not shared across loads.
+@MainActor
+final class InlineMaterialInstanceCache {
+    private var instances: [MaterialAsset: any Material] = [:]
+
+    /// The shared instance for `descriptor`, materializing and caching it on first use.
+    func instance(for descriptor: MaterialAsset) -> any Material {
+        if let existing = instances[descriptor] {
+            return existing
+        }
+        let material = descriptor.makeMaterial()
+        instances[descriptor] = material
+        return material
     }
 }
 

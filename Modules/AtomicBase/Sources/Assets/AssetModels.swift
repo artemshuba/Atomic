@@ -30,11 +30,34 @@ public struct MeshAsset: Sendable {
 
 /// A `Sendable` material description (basic or textured), convertible to a runtime ``Material`` via
 /// `makeMaterial()`.
-public enum MaterialAsset: Sendable {
+///
+/// `Hashable` for content-based deduplication at scene assembly: two descriptors that decode to equal
+/// values key to the same live ``Material`` instance. Equality is exhaustive (synthesized over every
+/// field); `hash(into:)` folds a cheap discriminating subset, so hash collisions between genuinely
+/// different descriptors fall back to `==`.
+public enum MaterialAsset: Sendable, Hashable {
     /// Descriptor for an untextured ``BasicMaterial``.
     case basic(BasicMaterialDescriptor)
     /// Descriptor for a ``TextureMaterial``.
     case textured(TextureMaterialDescriptor)
+
+    public func hash(into hasher: inout Hasher) {
+        switch self {
+        case .basic(let descriptor):
+            hasher.combine(0)
+            hasher.combine(descriptor.surface.baseColor.x)
+            hasher.combine(descriptor.surface.baseColor.y)
+            hasher.combine(descriptor.surface.baseColor.z)
+            hasher.combine(descriptor.surface.roughness)
+            hasher.combine(descriptor.surface.metallic)
+        case .textured(let descriptor):
+            hasher.combine(1)
+            hasher.combine(descriptor.diffuseTexture)
+            hasher.combine(descriptor.normalTexture)
+            hasher.combine(descriptor.surface.roughness)
+            hasher.combine(descriptor.surface.metallic)
+        }
+    }
 
     /// Materializes this descriptor into a live runtime material instance.
     public func makeMaterial() -> any Material {
@@ -71,7 +94,7 @@ public enum MaterialAsset: Sendable {
 }
 
 /// `Sendable` parameters for a ``BasicMaterial`` (see that type for field meanings).
-public struct BasicMaterialDescriptor: Sendable {
+public struct BasicMaterialDescriptor: Sendable, Equatable {
     /// Complete scalar surface parameter set.
     public var surface: SurfaceProperties
     /// Whether the material emits light and ignores scene lighting.
@@ -285,7 +308,7 @@ public struct BasicMaterialDescriptor: Sendable {
 }
 
 /// `Sendable` parameters for a ``TextureMaterial`` (see that type for field meanings).
-public struct TextureMaterialDescriptor: Sendable {
+public struct TextureMaterialDescriptor: Sendable, Equatable {
     /// Complete scalar surface parameter set.
     public var surface: SurfaceProperties
     /// Base-colour texture, normally sRGB encoded.
@@ -878,6 +901,10 @@ public struct SceneMeshAsset: Sendable {
     public var mesh: MeshAsset
     /// Optional material value.
     public var material: MaterialAsset?
+    /// Scene-relative path of the material asset (`material.asset`) this mesh's material was resolved
+    /// from, or `nil` for an inline material. Provenance the loader records so a host can restore the
+    /// asset linkage on the live node (see ``SceneNodeMaterialReferenceComponent``).
+    public var materialAssetReference: String?
     /// World-space mesh position.
     public var position: Vector3
     /// Euler rotation in radians.
@@ -890,6 +917,7 @@ public struct SceneMeshAsset: Sendable {
         name: String,
         mesh: MeshAsset,
         material: MaterialAsset? = nil,
+        materialAssetReference: String? = nil,
         position: Vector3 = .zero,
         rotation: Vector3 = .zero,
         scale: Vector3 = Vector3(1, 1, 1)
@@ -897,6 +925,7 @@ public struct SceneMeshAsset: Sendable {
         self.name = name
         self.mesh = mesh
         self.material = material
+        self.materialAssetReference = materialAssetReference
         self.position = position
         self.rotation = rotation
         self.scale = scale
@@ -922,6 +951,10 @@ public struct SceneNodeAsset: Sendable {
     public var mesh: MeshAsset?
     /// Optional material attached to this node's mesh.
     public var material: MaterialAsset?
+    /// Scene-relative path of the material asset (`material.asset`) this node's material was resolved
+    /// from, or `nil` for an inline material. Provenance the loader records so a host can restore the
+    /// asset linkage on the live node (see ``SceneNodeMaterialReferenceComponent``).
+    public var materialAssetReference: String?
     /// Optional camera attached to this node.
     public var camera: SceneNodeCameraAsset?
     /// Optional light attached to this node.
@@ -944,6 +977,7 @@ public struct SceneNodeAsset: Sendable {
         scale: Vector3 = Vector3(1, 1, 1),
         mesh: MeshAsset? = nil,
         material: MaterialAsset? = nil,
+        materialAssetReference: String? = nil,
         camera: SceneNodeCameraAsset? = nil,
         light: SceneNodeLightAsset? = nil,
         components: SceneNodeComponentBag = SceneNodeComponentBag(),
@@ -957,6 +991,7 @@ public struct SceneNodeAsset: Sendable {
         self.scale = scale
         self.mesh = mesh
         self.material = material
+        self.materialAssetReference = materialAssetReference
         self.camera = camera
         self.light = light
         self.components = components

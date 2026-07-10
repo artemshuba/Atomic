@@ -926,6 +926,7 @@ private struct SceneMeshFile: Decodable {
             name: name ?? defaultName,
             mesh: meshAsset,
             material: materialAsset,
+            materialAssetReference: material?.asset,
             position: position?.makeVector(path: "\(path).position") ?? .zero,
             rotation: rotation?.makeVector(path: "\(path).rotation") ?? .zero,
             scale: scale?.makeVector(path: "\(path).scale") ?? Vector3(1, 1, 1)
@@ -1038,6 +1039,7 @@ private struct SceneMeshFile: Decodable {
             name: name ?? defaultName,
             mesh: meshAsset,
             material: materialAsset,
+            materialAssetReference: material?.asset,
             position: position?.makeVector(path: "\(path).position") ?? .zero,
             rotation: rotation?.makeVector(path: "\(path).rotation") ?? .zero,
             scale: scale?.makeVector(path: "\(path).scale") ?? Vector3(1, 1, 1)
@@ -1230,6 +1232,7 @@ private struct SceneNodeFile: Decodable {
             scale: scale?.makeVector(path: "\(path).scale") ?? Vector3(1, 1, 1),
             mesh: meshAsset,
             material: materialAsset,
+            materialAssetReference: meshAsset == nil ? nil : material?.asset,
             camera: camera?.makeCamera(path: "\(path).camera"),
             light: light?.makeLight(path: "\(path).light", name: name),
             components: components,
@@ -1364,6 +1367,7 @@ private struct SceneNodeFile: Decodable {
             scale: scale?.makeVector(path: "\(path).scale") ?? Vector3(1, 1, 1),
             mesh: meshAsset,
             material: materialAsset,
+            materialAssetReference: meshAsset == nil ? nil : material?.asset,
             camera: camera?.makeCamera(path: "\(path).camera"),
             light: light?.makeLight(path: "\(path).light", name: name),
             components: components,

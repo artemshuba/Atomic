@@ -258,12 +258,18 @@ public struct AtomicMaterialAssetDocument: Codable, Equatable, Sendable {
 
     /// Creates a document from a runtime material, preserving supported Atomic material families.
     ///
-    /// - Important: This captures surface scalars only — it does **not** serialize texture references
-    ///   (diffuse, normal, emission, lightmap, …), because relativizing a texture's file URL needs the
-    ///   target `.amaterial` directory, which this value-only initializer does not have. There is no
-    ///   caller today (documents are authored field-by-field or via the scene serializer, which does
-    ///   relativize). If a live→document texture path is needed, add a `baseURL`-aware variant.
-    public init(material: any Material) {
+    /// - Parameter targetDirectoryURL: The directory the resulting `.amaterial` will live in. When
+    ///   supplied, a ``TextureMaterial``'s **file-backed** texture references are serialized as paths
+    ///   relative to that directory (the same convention scenes and ``makeMaterialAsset(baseURL:)`` use),
+    ///   so a promote / product snapshot round-trips its texture set. Pass `nil` (the legacy default) to
+    ///   capture surface scalars only — textures are dropped because there is no directory to relativize
+    ///   against.
+    /// - Important: **Generated (in-memory) textures cannot round-trip.** A ``TextureReference`` backed by
+    ///   `.generated` pixels has no file on disk, so it is serialized as `nil` rather than an
+    ///   unresolvable path — a host that needs it preserved must first write it to a file next to the
+    ///   document and rebind the reference. File-backed references always survive when `targetDirectoryURL`
+    ///   is supplied.
+    public init(material: any Material, targetDirectoryURL: URL? = nil) {
         switch material {
         case let basic as BasicMaterial:
             self.init(
@@ -316,6 +322,7 @@ public struct AtomicMaterialAssetDocument: Codable, Equatable, Sendable {
             )
         case let textured as TextureMaterial:
             self.init(
+                type: "textured",
                 color: [
                     textured.surface.baseColor.x,
                     textured.surface.baseColor.y,
@@ -359,11 +366,75 @@ public struct AtomicMaterialAssetDocument: Codable, Equatable, Sendable {
                 ],
                 subsurfaceRadius: textured.surface.subsurfaceRadius,
                 lightingEnabled: textured.lightingEnabled,
-                cullMode: textured.cullMode
+                usesVertexColor: textured.usesVertexColor,
+                cullMode: textured.cullMode,
+                diffuseTexture: Self.relativeTexturePath(textured.diffuseTexture, from: targetDirectoryURL),
+                specularTexture: Self.relativeTexturePath(textured.specularTexture, from: targetDirectoryURL),
+                normalTexture: Self.relativeTexturePath(textured.normalTexture, from: targetDirectoryURL),
+                roughnessTexture: Self.relativeTexturePath(textured.roughnessTexture, from: targetDirectoryURL),
+                metallicTexture: Self.relativeTexturePath(textured.metallicTexture, from: targetDirectoryURL),
+                ambientOcclusionTexture: Self.relativeTexturePath(textured.ambientOcclusionTexture, from: targetDirectoryURL),
+                occlusionRoughnessMetallicTexture: Self.relativeTexturePath(
+                    textured.occlusionRoughnessMetallicTexture, from: targetDirectoryURL
+                ),
+                emissionTexture: Self.relativeTexturePath(textured.emissionTexture, from: targetDirectoryURL),
+                lightmapTexture: Self.relativeTexturePath(textured.lightmapTexture, from: targetDirectoryURL),
+                displacementTexture: Self.relativeTexturePath(textured.displacementTexture, from: targetDirectoryURL),
+                uvTransform: Self.uvTransformDocument(textured.uvTransform),
+                textureFactors: Self.textureFactorsDocument(textured.textureFactors)
             )
         default:
             self.init()
         }
+    }
+
+    /// Relativizes a **file-backed** texture reference to a path relative to `baseDirectoryURL` (the
+    /// target `.amaterial` file's directory). Returns nil for a generated/in-memory texture (no file to
+    /// point at) or when no base directory is supplied — such references cannot round-trip and are
+    /// dropped rather than written as an unresolvable path.
+    private static func relativeTexturePath(_ reference: TextureReference?, from baseDirectoryURL: URL?) -> String? {
+        guard let reference, let baseDirectoryURL else { return nil }
+        guard case .file(let textureURL) = reference.source else { return nil }
+        return relativePath(from: baseDirectoryURL, to: textureURL)
+    }
+
+    /// A path for `targetURL` relative to `baseDirectoryURL`, using `..` to ascend to a common ancestor,
+    /// so `baseDirectoryURL.appendingPathComponent(result).standardizedFileURL == targetURL`. Nil when the
+    /// two share no common path prefix.
+    private static func relativePath(from baseDirectoryURL: URL, to targetURL: URL) -> String? {
+        let baseComponents = baseDirectoryURL.standardizedFileURL.pathComponents
+        let targetComponents = targetURL.standardizedFileURL.pathComponents
+        var common = 0
+        while common < baseComponents.count,
+              common < targetComponents.count,
+              baseComponents[common] == targetComponents[common] {
+            common += 1
+        }
+        guard common > 0 else { return nil }
+        let ascend = Array(repeating: "..", count: baseComponents.count - common)
+        let descend = targetComponents.dropFirst(common)
+        return (ascend + descend).joined(separator: "/")
+    }
+
+    /// Serializes a UV transform only when it differs from the identity, so a promoted material with no
+    /// tiling stays free of a redundant `uvTransform` block.
+    private static func uvTransformDocument(_ transform: MaterialUVTransform) -> TextureUVTransform? {
+        guard transform != MaterialUVTransform() else { return nil }
+        return TextureUVTransform(
+            offset: [transform.offset.x, transform.offset.y],
+            scale: [transform.scale.x, transform.scale.y]
+        )
+    }
+
+    /// Serializes per-map scalar factors only when they differ from the defaults.
+    private static func textureFactorsDocument(_ factors: MaterialTextureFactors) -> TextureFactors? {
+        guard factors != MaterialTextureFactors() else { return nil }
+        return TextureFactors(
+            roughness: factors.roughness,
+            metallic: factors.metallic,
+            ambientOcclusionStrength: factors.ambientOcclusionStrength,
+            displacementScale: factors.displacementScale
+        )
     }
 
     /// - Parameter baseURL: directory the texture paths resolve against (the `.amaterial`
