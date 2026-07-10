@@ -31,6 +31,10 @@ final class MetalForwardRenderPass: @unchecked Sendable {
         var maxSpecularMip: Float
         /// Atmospheric transmittance LUT for aerial perspective on lit geometry (nil = none).
         var atmosphereTransmittanceLUT: MTLTexture?
+        var atmosphereMultipleScatteringLUT: MTLTexture? = nil
+        var atmosphereSkyViewLUT: MTLTexture? = nil
+        var atmosphereAerialRadianceLUT: MTLTexture? = nil
+        var atmosphereAerialTransmittanceLUT: MTLTexture? = nil
         /// Screen-space GI injection texture: last frame's temporally accumulated,
         /// full-resolution bounce irradiance + confidence, bound at fragment texture 24. `nil`
         /// (SSGI off / no history yet) binds a transparent placeholder — with `ssgiOptions.x == 0`
@@ -383,6 +387,7 @@ final class MetalForwardRenderPass: @unchecked Sendable {
         frameUniforms: GPUFrameUniforms,
         viewProjection: Matrix4x4,
         cameraPosition: Vector3,
+        lights: [RenderLight],
         atmosphere: RendererAtmosphereSettings,
         atmosphereTransmittanceLUT: MTLTexture?,
         encoder: MTLRenderCommandEncoder,
@@ -394,6 +399,7 @@ final class MetalForwardRenderPass: @unchecked Sendable {
             frameUniforms: frameUniforms,
             viewProjection: viewProjection,
             cameraPosition: cameraPosition,
+            lights: lights,
             atmosphere: atmosphere,
             atmosphereTransmittanceLUT: atmosphereTransmittanceLUT,
             encoder: encoder,
@@ -567,6 +573,8 @@ final class MetalForwardRenderPass: @unchecked Sendable {
         encoder.setFragmentTexture(environment.prefilteredTexture ?? pipelines.placeholderEnvironmentCubeTexture(), index: 9)
         encoder.setFragmentTexture(environment.brdfLUTTexture ?? pipelines.placeholderEnvironmentTexture(), index: 10)
         encoder.setFragmentTexture(environment.atmosphereTransmittanceLUT ?? pipelines.placeholderEnvironmentTexture(), index: 22)
+        encoder.setFragmentTexture(environment.atmosphereAerialRadianceLUT ?? pipelines.placeholderVolumeTexture(), index: 27)
+        encoder.setFragmentTexture(environment.atmosphereAerialTransmittanceLUT ?? pipelines.placeholderVolumeTexture(), index: 28)
         encoder.setFragmentTexture(shadows.pointShadowCubeArray ?? pipelines.placeholderPointShadowCubeArray(), index: 11)
         encoder.setFragmentTexture(shadows.spotShadowDepthArray ?? pipelines.placeholderSpotShadowArray(), index: 12)
         encoder.setFragmentTexture(shadows.rtShadowMaskTexture ?? pipelines.placeholderRTShadowMaskArray(), index: 23)

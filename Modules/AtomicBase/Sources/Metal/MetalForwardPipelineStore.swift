@@ -78,6 +78,7 @@ final class MetalForwardPipelineStore: @unchecked Sendable {
     private var dummySpotShadowArray: MTLTexture?
     private var dummyRTShadowMaskArray: MTLTexture?
     private var dummySSGITexture: MTLTexture?
+    private var dummyVolumeTexture: MTLTexture?
 
     /// Baked LTC (Linearly Transformed Cosines) fit tables for analytic area lights. Loaded once
     /// on first use and reused for the store's lifetime; `nil` if the assets are missing (area lights
@@ -439,6 +440,33 @@ final class MetalForwardPipelineStore: @unchecked Sendable {
             bytesPerRow: 4 * MemoryLayout<Float16>.size
         )
         dummyEnvironmentTexture = texture
+        return texture
+    }
+
+    /// 1³ RGBA16F stand-in for optional atmosphere froxel volumes.
+    func placeholderVolumeTexture() -> MTLTexture? {
+        if let dummyVolumeTexture { return dummyVolumeTexture }
+        let descriptor = MTLTextureDescriptor()
+        descriptor.textureType = .type3D
+        descriptor.pixelFormat = .rgba16Float
+        descriptor.width = 1
+        descriptor.height = 1
+        descriptor.depth = 1
+        descriptor.usage = [.shaderRead]
+        descriptor.storageMode = .shared
+        let texture = device.makeTexture(descriptor: descriptor)
+        var pixel: [Float16] = [0, 0, 0, 1]
+        texture?.replace(
+            region: MTLRegion(
+                origin: MTLOrigin(x: 0, y: 0, z: 0),
+                size: MTLSize(width: 1, height: 1, depth: 1)),
+            mipmapLevel: 0,
+            slice: 0,
+            withBytes: &pixel,
+            bytesPerRow: 4 * MemoryLayout<Float16>.size,
+            bytesPerImage: 4 * MemoryLayout<Float16>.size
+        )
+        dummyVolumeTexture = texture
         return texture
     }
 

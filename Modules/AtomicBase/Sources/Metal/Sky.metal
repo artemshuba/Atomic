@@ -204,12 +204,41 @@ static float3 atmosphere_sky_radiance(float3 rayDir, constant SkyUniforms& sky,
     return max(radiance, float3(0.0));
 }
 
+// Samples the camera/Sun-relative sky-view LUT. The LUT is normalized for a unit white Sun; live
+// light color/intensity and atmosphere exposure are applied here, so neither invalidates precompute.
+static float3 atmosphere_sky_view_radiance(float3 rayDir, constant SkyUniforms& sky,
+                                           texture2d<float> skyViewLUT) {
+    if (sky.atmosphereEnabledRadii.x < 0.5
+        || skyViewLUT.get_width() <= 1 || skyViewLUT.get_height() <= 1) {
+        return float3(0.0);
+    }
+    constexpr sampler lutSampler(coord::normalized, address::repeat, filter::linear);
+    float3 relativeCamera = sky.cameraPosition.xyz - sky.atmospherePlanetCenter.xyz;
+    float cameraRadius = length(relativeCamera);
+    if (cameraRadius <= 1e-5) { return float3(0.0); }
+    float3 up = relativeCamera / cameraRadius;
+    float3 sunDir = normalize(sky.sunDirection.xyz);
+    float3 sunTangent = sunDir - up * dot(sunDir, up);
+    if (dot(sunTangent, sunTangent) < 1e-6) {
+        sunTangent = normalize(cross(abs(up.y) < 0.99 ? float3(0.0, 1.0, 0.0)
+                                                       : float3(1.0, 0.0, 0.0), up));
+    } else {
+        sunTangent = normalize(sunTangent);
+    }
+    float3 bitangent = normalize(cross(up, sunTangent));
+    float azimuth = atan2(dot(rayDir, bitangent), dot(rayDir, sunTangent));
+    float2 uv = float2(azimuth / (2.0 * pi) + 0.5, dot(rayDir, up) * 0.5 + 0.5);
+    float3 normalizedRadiance = skyViewLUT.sample(lutSampler, uv).rgb;
+    return normalizedRadiance * sky.sunColor.rgb * sky.sunColor.w * sky.atmosphereEnabledRadii.w;
+}
+
 fragment float4 f_sky(SkyOut in [[stage_in]],
                       constant FrameUniforms& frame [[buffer(0)]],
                       constant SkyUniforms& sky [[buffer(1)]],
                       texture2d<float> environmentTexture [[texture(0)]],
                       texturecube<float> environmentCubeTexture [[texture(1)]],
-                      texture2d<float> atmosphereTransmittanceLUT [[texture(2)]]) {
+                      texture2d<float> atmosphereTransmittanceLUT [[texture(2)]],
+                      texture2d<float> atmosphereSkyViewLUT [[texture(3)]]) {
     // Reconstruct the world-space view ray for this pixel from its NDC position.
     float4 farPoint = sky.inverseViewProj * float4(in.ndc, 1.0, 1.0);
     farPoint /= farPoint.w;
@@ -262,8 +291,12 @@ fragment float4 f_sky(SkyOut in [[stage_in]],
     );
     color += procedural_sky_stars(skyUV, sky);
 
-    // Planetary atmosphere (single scattering) over the background where the view ray crosses it.
-    color += atmosphere_sky_radiance(dir, sky, atmosphereTransmittanceLUT);
+    // Atmosphere V2 sky-view LUT; retain the inline march only as a safe precompute fallback.
+    if (atmosphereSkyViewLUT.get_width() > 1) {
+        color += atmosphere_sky_view_radiance(dir, sky, atmosphereSkyViewLUT);
+    } else {
+        color += atmosphere_sky_radiance(dir, sky, atmosphereTransmittanceLUT);
+    }
 
     // Match the scene's exposure + tone mapping so the background and geometry agree.
     return float4(apply_view_transform(color, frame), 1.0);

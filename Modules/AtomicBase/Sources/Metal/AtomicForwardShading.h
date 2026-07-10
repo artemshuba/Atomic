@@ -365,14 +365,18 @@ static float3 atmosphere_aerial_perspective(float3 camPos, float3 worldPos,
                                             constant FrameUniforms& frame,
                                             float3 sunDir, float3 sunRadiance,
                                             texture2d<float> transmittanceLUT,
+                                            texture3d<float> aerialRadianceLUT,
+                                            texture3d<float> aerialTransmittanceLUT,
                                             thread float3& outTransmittance) {
     // Delegates to the shared, struct-free integration in AtomicAerialPerspective.h so the engine forward
     // path and the public ShaderMaterial ABI helper (`atomic_aerial_perspective`) stay bit-for-bit
     // identical.
-    return atomic_aerial_perspective_core(camPos, worldPos,
-                                          frame.atmosphereEnabledRadii, frame.atmosphereRayleigh,
-                                          frame.atmosphereMie, frame.atmospherePlanetCenter.xyz,
-                                          sunDir, sunRadiance, transmittanceLUT, outTransmittance);
+    return atomic_aerial_perspective_lut_core(
+        camPos, worldPos,
+        frame.atmosphereEnabledRadii, frame.atmosphereRayleigh,
+        frame.atmosphereMie, frame.atmospherePlanetCenter.xyz,
+        sunDir, sunRadiance, transmittanceLUT,
+        aerialRadianceLUT, aerialTransmittanceLUT, outTransmittance);
 }
 
 // Primary (first) directional light. Shared by aerial perspective and light-gated emission so they
@@ -650,6 +654,8 @@ static float4 shade_surface(ForwardSurface surface,
                             depth2d_array<float> spotShadowTexture,
                             texture2d<float> refractiveSceneTexture,
                             texture2d<float> atmosphereTransmittanceLUT,
+                            texture3d<float> atmosphereAerialRadianceLUT,
+                            texture3d<float> atmosphereAerialTransmittanceLUT,
                             texture2d_array<float> rtShadowMask,
                             texture2d<float> ltcMatrixLUT,
                             texture2d<float> ltcMagnitudeLUT,
@@ -1099,7 +1105,9 @@ static float4 shade_surface(ForwardSurface surface,
         float3 apTransmittance;
         float3 apInscatter = atmosphere_aerial_perspective(
             frame.cameraPositionAndTime.xyz, worldPos, frame,
-            apSunDir, apSunRadiance, atmosphereTransmittanceLUT, apTransmittance);
+            apSunDir, apSunRadiance, atmosphereTransmittanceLUT,
+            atmosphereAerialRadianceLUT, atmosphereAerialTransmittanceLUT,
+            apTransmittance);
         shaded = shaded * apTransmittance + apInscatter;
     }
     float3 outputColor = apply_view_transform(shaded, frame);

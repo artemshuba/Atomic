@@ -1272,10 +1272,22 @@ public final class MetalRenderer: @MainActor Renderer {
     /// Internal cache-regression counter: moving a planet or changing intensity must not increment it.
     var atmosphereLUTBuildCount: Int { environmentCoordinator.atmosphere.buildCount }
 
+    var atmosphereViewLUTBuildCount: Int { environmentCoordinator.atmosphere.viewBuildCount }
+    var atmosphereMultipleScatteringLUT: MTLTexture? { environmentCoordinator.multipleScatteringLUT }
+    var atmosphereSkyViewLUT: MTLTexture? { environmentCoordinator.skyViewLUT }
+    var atmosphereAerialRadianceLUT: MTLTexture? { environmentCoordinator.aerialRadianceLUT }
+    var atmosphereAerialTransmittanceLUT: MTLTexture? { environmentCoordinator.aerialTransmittanceLUT }
+
     /// Builds the atmospheric transmittance LUT when atmosphere is enabled (revision-gated on the
     /// profile, so an unchanged profile reuses the cached LUT). Sky/scattering consumes it.
-    private func prepareAtmosphereLUTIfNeeded() {
-        environmentCoordinator.prepareAtmosphereLUTIfNeeded(settings: atmosphere, commandQueue: queue)
+    private func prepareAtmosphereLUTIfNeeded(cameraPosition: Vector3, lights: [RenderLight]) {
+        let sunDirection = lights.first(where: { $0.type == .directional })
+            .map { (-$0.direction).normalized() } ?? Vector3(0, 1, 0)
+        environmentCoordinator.prepareAtmosphereLUTIfNeeded(
+            settings: atmosphere,
+            cameraPosition: cameraPosition,
+            sunDirection: sunDirection,
+            commandQueue: queue)
     }
 
     func forwardEnvironmentBindings() -> MetalForwardRenderPass.EnvironmentBindings {
@@ -1887,7 +1899,7 @@ public final class MetalRenderer: @MainActor Renderer {
 
         // Rebuild or restore the IBL maps if the HDR environment changed (cheap no-op otherwise).
         prepareEnvironmentIBLIfNeeded()
-        prepareAtmosphereLUTIfNeeded()
+        prepareAtmosphereLUTIfNeeded(cameraPosition: cameraPosition, lights: submission.lights)
 
         // The realtime raster colour pipeline is assembled by MetalFrameGraphBuilder
         // (transient declarations + named render-graph nodes) instead of an inline closure wall, then
@@ -2407,6 +2419,7 @@ public final class MetalRenderer: @MainActor Renderer {
                 frameUniforms: context.frameUniforms,
                 viewProjection: viewProjectionMatrix,
                 cameraPosition: cameraPosition,
+                lights: rasterFrameSnapshot.lights,
                 atmosphere: rasterFrameSnapshot.settings.atmosphere,
                 atmosphereTransmittanceLUT: environmentCoordinator.transmittanceLUT,
                 encoder: enc,
@@ -3936,7 +3949,7 @@ public final class MetalRenderer: @MainActor Renderer {
             let shadowFrame = shadowPass.makeFrame(from: rasterFrameSnapshot)
             // Rebuild or restore the IBL maps if the HDR environment changed (cheap no-op otherwise).
             prepareEnvironmentIBLIfNeeded()
-            prepareAtmosphereLUTIfNeeded()
+            prepareAtmosphereLUTIfNeeded(cameraPosition: cameraPosition, lights: submission.lights)
 
             // Offscreen stills use the same snapshot shadow stage as the live path, but render point
             // shadows fresh so exports never reuse the live viewport's cached shadow slices, and
@@ -4038,6 +4051,7 @@ public final class MetalRenderer: @MainActor Renderer {
                 frameUniforms: frameU,
                 viewProjection: viewProjectionMatrix,
                 cameraPosition: cameraPosition,
+                lights: rasterFrameSnapshot.lights,
                 atmosphere: rasterFrameSnapshot.settings.atmosphere,
                 atmosphereTransmittanceLUT: environmentCoordinator.transmittanceLUT,
                 encoder: forwardEncoder

@@ -9,6 +9,7 @@ final class RendererAtmosphereTransmittanceLUTTests: XCTestCase {
     func testParamsLayoutMatchesShader() {
         // float4 × 4 = 64 bytes; must match `AtmosphereLUTParams` in Environment.metal.
         XCTAssertEqual(MemoryLayout<MetalAtmosphereLUTPass.AtmosphereLUTParams>.stride, 64)
+        XCTAssertEqual(MemoryLayout<MetalAtmosphereLUTPass.AtmosphereScatteringParams>.stride, 96)
     }
 
     func testTransmittanceLUTIsPhysicallyPlausible() async throws {
@@ -106,5 +107,81 @@ final class RendererAtmosphereTransmittanceLUTTests: XCTestCase {
             ozoneAbsorption: Vector3(0.1, 0.2, 0.3))
         let params = MetalAtmosphereLUTPass.makeParams(profile: profile)
         XCTAssertEqual(params.ozone, SIMD4<Float>(0.1, 0.2, 0.3, 30))
+    }
+
+    func testRenderBuildsCompleteAtmosphereLUTSet() async throws {
+        let renderer = try MetalRenderer()
+        renderer.atmosphere = RendererAtmosphereSettings(
+            isEnabled: true,
+            profile: AtmosphereProfile(
+                bottomRadius: 2,
+                topRadius: 3,
+                rayleighScaleHeight: 0.2,
+                mieScaleHeight: 0.08))
+        let scene = Scene(environment: SceneEnvironment(background: .proceduralSky(ProceduralSky())))
+        let camera = scene.addCamera(position: Vector3(0, 0, 4), lookAt: .zero, fov: 60)
+
+        _ = await renderer.renderImage(scene: scene, camera: camera,
+                                       size: CGSize(width: 16, height: 16), supersampleFactor: 1)
+
+        let multiple = try XCTUnwrap(renderer.atmosphereMultipleScatteringLUT)
+        XCTAssertEqual(multiple.width, MetalAtmosphereLUTPass.multipleScatteringWidth)
+        XCTAssertEqual(multiple.height, MetalAtmosphereLUTPass.multipleScatteringHeight)
+        let sky = try XCTUnwrap(renderer.atmosphereSkyViewLUT)
+        XCTAssertEqual(sky.width, MetalAtmosphereLUTPass.skyViewWidth)
+        XCTAssertEqual(sky.height, MetalAtmosphereLUTPass.skyViewHeight)
+        let aerialRadiance = try XCTUnwrap(renderer.atmosphereAerialRadianceLUT)
+        let aerialTransmittance = try XCTUnwrap(renderer.atmosphereAerialTransmittanceLUT)
+        XCTAssertEqual(aerialRadiance.textureType, .type3D)
+        XCTAssertEqual(aerialRadiance.depth, MetalAtmosphereLUTPass.aerialDepth)
+        XCTAssertEqual(aerialTransmittance.depth, MetalAtmosphereLUTPass.aerialDepth)
+        XCTAssertEqual(renderer.atmosphereViewLUTBuildCount, 1)
+
+        let multiplePixels = readHalfTexture2D(multiple)
+        XCTAssertTrue(multiplePixels.allSatisfy { $0.isFinite && $0 >= 0 })
+        XCTAssertGreaterThan(multiplePixels.max() ?? 0, 0,
+                             "multiple scattering must contain transported energy")
+        let transmittancePixels = readHalfTexture3D(aerialTransmittance)
+        XCTAssertTrue(transmittancePixels.allSatisfy { $0.isFinite && $0 >= 0 && $0 <= 1.001 })
+
+        _ = await renderer.renderImage(scene: scene, camera: camera,
+                                       size: CGSize(width: 16, height: 16), supersampleFactor: 1)
+        XCTAssertEqual(renderer.atmosphereViewLUTBuildCount, 1,
+                       "a settled planet-relative view must reuse sky/aerial LUTs")
+    }
+
+    private func readHalfTexture2D(_ texture: MTLTexture) -> [Float] {
+        let components = 4
+        let bytesPerRow = texture.width * components * MemoryLayout<Float16>.size
+        var half = [Float16](repeating: 0, count: texture.width * texture.height * components)
+        half.withUnsafeMutableBytes { bytes in
+            texture.getBytes(
+                bytes.baseAddress!,
+                bytesPerRow: bytesPerRow,
+                from: MTLRegionMake2D(0, 0, texture.width, texture.height),
+                mipmapLevel: 0)
+        }
+        return half.map(Float.init)
+    }
+
+    private func readHalfTexture3D(_ texture: MTLTexture) -> [Float] {
+        let components = 4
+        let bytesPerRow = texture.width * components * MemoryLayout<Float16>.size
+        let bytesPerImage = bytesPerRow * texture.height
+        var half = [Float16](
+            repeating: 0,
+            count: texture.width * texture.height * texture.depth * components)
+        half.withUnsafeMutableBytes { bytes in
+            texture.getBytes(
+                bytes.baseAddress!,
+                bytesPerRow: bytesPerRow,
+                bytesPerImage: bytesPerImage,
+                from: MTLRegion(
+                    origin: MTLOrigin(x: 0, y: 0, z: 0),
+                    size: MTLSize(width: texture.width, height: texture.height, depth: texture.depth)),
+                mipmapLevel: 0,
+                slice: 0)
+        }
+        return half.map(Float.init)
     }
 }

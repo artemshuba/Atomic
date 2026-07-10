@@ -1,89 +1,205 @@
 import Metal
 import simd
 
-/// Builds the atmospheric **transmittance LUT** — per-(view-zenith cosine, altitude) extinction to the
-/// top of the atmosphere — with a GPU compute pass. Revision-gated on optical parameters only: moving
-/// the planet or changing exposure does not rebuild it. Consumed by the sky/scattering shader.
+/// Per-planet atmosphere precomputation. Optical LUTs are cached by coefficients only; view LUTs are
+/// cached by quantized planet-relative camera altitude and Sun zenith, never world translation or light
+/// intensity. All radiance LUTs are normalized for a unit white Sun and are tinted at composition time.
 @MainActor
 final class MetalAtmosphereLUTPass {
-    /// Mirror of `AtmosphereLUTParams` in `Environment.metal`. Packed as `float4`s to avoid `float3`
-    /// layout pitfalls; the stride must stay 64 bytes (asserted by `RendererAtmosphereTransmittanceLUTTests`).
+    /// Mirror of `AtmosphereLUTParams` in `Environment.metal` (`float4 × 4`).
     struct AtmosphereLUTParams {
-        /// x = bottom radius, y = top radius, z = Rayleigh scale height, w = Mie scale height.
         var radiiAndScaleHeights: SIMD4<Float>
-        /// rgb = Rayleigh scattering coefficient (per world unit), w = integration step count.
         var rayleighAndSteps: SIMD4<Float>
-        /// x = Mie extinction (scattering + absorption), yzw reserved.
         var mie: SIMD4<Float>
-        /// rgb = ozone-like absorption coefficient; w = atmosphere thickness.
         var ozone: SIMD4<Float>
     }
 
-    /// LUT width — view-zenith cosine axis.
+    /// Mirror of `AtmosphereScatteringParams` in `Environment.metal` (`float4 × 6`).
+    struct AtmosphereScatteringParams {
+        var radiiAndScaleHeights: SIMD4<Float>
+        var rayleighAndSteps: SIMD4<Float>
+        /// x=scattering, y=extinction, z=anisotropy, w=integration steps.
+        var mie: SIMD4<Float>
+        /// rgb=absorption, w=atmosphere thickness.
+        var ozone: SIMD4<Float>
+        /// rgb=linear ground albedo.
+        var groundAlbedo: SIMD4<Float>
+        /// x=canonical camera radius, y=Sun zenith cosine.
+        var view: SIMD4<Float>
+    }
+
+    private struct ViewIdentity: Equatable {
+        var optical: AtmosphereOpticalIdentity
+        var altitudeBin: Int
+        var sunZenithBin: Int
+    }
+
     static let width = 256
-    /// LUT height — altitude axis (bottom → top radius).
     static let height = 64
-    /// Ray-march samples per texel.
     static let integrationSteps = 40
+    static let multipleScatteringWidth = 32
+    static let multipleScatteringHeight = 32
+    static let skyViewWidth = 192
+    static let skyViewHeight = 108
+    static let aerialWidth = 32
+    static let aerialHeight = 32
+    static let aerialDepth = 16
+    static let scatteringSteps = 24
 
     private let device: MTLDevice
-    private var pipeline: MTLComputePipelineState?
+    private var transmittancePipeline: MTLComputePipelineState?
+    private var multipleScatteringPipeline: MTLComputePipelineState?
+    private var skyViewPipeline: MTLComputePipelineState?
+    private var aerialPerspectivePipeline: MTLComputePipelineState?
     private var builtOpticalIdentity: AtmosphereOpticalIdentity?
+    private var builtViewIdentity: ViewIdentity?
 
-    /// Cumulative number of compute builds. Exposed internally for cache-regression tests and stats.
     private(set) var buildCount = 0
-
-    /// `rgba16Float` transmittance LUT (x = view-zenith cosine, y = altitude); nil before the first build.
+    private(set) var viewBuildCount = 0
     private(set) var transmittanceLUT: MTLTexture?
+    private(set) var multipleScatteringLUT: MTLTexture?
+    private(set) var skyViewLUT: MTLTexture?
+    private(set) var aerialRadianceLUT: MTLTexture?
+    private(set) var aerialTransmittanceLUT: MTLTexture?
 
     init(device: MTLDevice) {
         self.device = device
     }
 
     func configure(library: MTLLibrary) throws {
-        pipeline = try MetalPipelineFactory.makeComputePipelineState(
+        transmittancePipeline = try MetalPipelineFactory.makeComputePipelineState(
             device: device, library: library, function: "atmosphere_transmittance_lut")
+        multipleScatteringPipeline = try MetalPipelineFactory.makeComputePipelineState(
+            device: device, library: library, function: "atmosphere_multiple_scattering_lut")
+        skyViewPipeline = try MetalPipelineFactory.makeComputePipelineState(
+            device: device, library: library, function: "atmosphere_sky_view_lut")
+        aerialPerspectivePipeline = try MetalPipelineFactory.makeComputePipelineState(
+            device: device, library: library, function: "atmosphere_aerial_perspective_lut")
     }
 
-    /// Builds (or reuses) the transmittance LUT for `profile`. No-op when the profile is unchanged and
-    /// a LUT already exists. Returns the LUT, or nil if the pipeline/texture could not be created.
+    /// Builds the view-independent transmittance and multiple-scattering LUTs.
     @discardableResult
     func build(profile: AtmosphereProfile, commandQueue: MTLCommandQueue) -> MTLTexture? {
         let opticalIdentity = AtmosphereOpticalIdentity(profile: profile)
-        if builtOpticalIdentity == opticalIdentity, transmittanceLUT != nil { return transmittanceLUT }
-        guard let pipeline else { return nil }
+        if builtOpticalIdentity == opticalIdentity,
+           transmittanceLUT != nil, multipleScatteringLUT != nil {
+            return transmittanceLUT
+        }
+        guard let transmittancePipeline, let multipleScatteringPipeline,
+              let transmittance = transmittanceLUT ?? make2DTexture(
+                width: Self.width, height: Self.height, label: "Atmosphere Transmittance LUT"),
+              let multipleScattering = multipleScatteringLUT ?? make2DTexture(
+                width: Self.multipleScatteringWidth,
+                height: Self.multipleScatteringHeight,
+                label: "Atmosphere Multiple Scattering LUT"),
+              let commandBuffer = commandQueue.makeCommandBuffer() else { return nil }
 
-        guard let lut = transmittanceLUT ?? makeLUTTexture(),
-              let commandBuffer = commandQueue.makeCommandBuffer(),
-              let encoder = commandBuffer.makeComputeCommandEncoder() else { return nil }
+        var transmittanceParams = Self.makeParams(profile: profile)
+        guard encode2D(
+            pipeline: transmittancePipeline,
+            output: transmittance,
+            input: nil,
+            params: &transmittanceParams,
+            commandBuffer: commandBuffer
+        ) else { return nil }
 
-        var params = Self.makeParams(profile: profile)
-        encoder.setComputePipelineState(pipeline)
-        encoder.setTexture(lut, index: 0)
-        encoder.setBytes(&params, length: MemoryLayout<AtmosphereLUTParams>.stride, index: 0)
-        let tgWidth = pipeline.threadExecutionWidth
-        let tgHeight = max(1, pipeline.maxTotalThreadsPerThreadgroup / tgWidth)
-        encoder.dispatchThreads(
-            MTLSize(width: Self.width, height: Self.height, depth: 1),
-            threadsPerThreadgroup: MTLSize(width: tgWidth, height: tgHeight, depth: 1))
-        encoder.endEncoding()
+        var scatteringParams = Self.makeScatteringParams(
+            profile: profile,
+            cameraRadius: profile.bottomRadius,
+            sunZenithCosine: 1)
+        guard encode2D(
+            pipeline: multipleScatteringPipeline,
+            output: multipleScattering,
+            input: transmittance,
+            params: &scatteringParams,
+            commandBuffer: commandBuffer
+        ) else { return nil }
+
         commandBuffer.commit()
         commandBuffer.waitUntilCompleted()
+        guard commandBuffer.status == .completed else { return nil }
 
-        transmittanceLUT = lut
+        transmittanceLUT = transmittance
+        multipleScatteringLUT = multipleScattering
         builtOpticalIdentity = opticalIdentity
+        builtViewIdentity = nil
         buildCount += 1
-        return lut
+        return transmittance
     }
 
-    /// Drops the cached LUT so the next ``build(profile:commandQueue:)`` recomputes.
+    /// Builds camera/Sun-relative sky-view and aerial-perspective LUTs after the optical set is ready.
+    @discardableResult
+    func buildView(
+        profile: AtmosphereProfile,
+        cameraPosition: Vector3,
+        sunDirection: Vector3,
+        commandQueue: MTLCommandQueue
+    ) -> Bool {
+        guard build(profile: profile, commandQueue: commandQueue) != nil,
+              let transmittanceLUT, let multipleScatteringLUT,
+              let skyViewPipeline, let aerialPerspectivePipeline else { return false }
+
+        let identity = Self.makeViewIdentity(
+            profile: profile, cameraPosition: cameraPosition, sunDirection: sunDirection)
+        if builtViewIdentity == identity,
+           skyViewLUT != nil, aerialRadianceLUT != nil, aerialTransmittanceLUT != nil {
+            return true
+        }
+
+        guard let skyView = skyViewLUT ?? make2DTexture(
+                width: Self.skyViewWidth, height: Self.skyViewHeight, label: "Atmosphere Sky View LUT"),
+              let aerialRadiance = aerialRadianceLUT ?? make3DTexture(label: "Atmosphere Aerial Radiance LUT"),
+              let aerialTransmittance = aerialTransmittanceLUT
+                ?? make3DTexture(label: "Atmosphere Aerial Transmittance LUT"),
+              let commandBuffer = commandQueue.makeCommandBuffer() else { return false }
+
+        let view = Self.quantizedView(profile: profile, identity: identity)
+        var params = Self.makeScatteringParams(
+            profile: profile,
+            cameraRadius: view.cameraRadius,
+            sunZenithCosine: view.sunZenithCosine)
+        guard encode2D(
+            pipeline: skyViewPipeline,
+            output: skyView,
+            input: transmittanceLUT,
+            secondaryInput: multipleScatteringLUT,
+            params: &params,
+            commandBuffer: commandBuffer
+        ), encode3D(
+            pipeline: aerialPerspectivePipeline,
+            radiance: aerialRadiance,
+            transmittance: aerialTransmittance,
+            transmittanceInput: transmittanceLUT,
+            multipleScatteringInput: multipleScatteringLUT,
+            params: &params,
+            commandBuffer: commandBuffer
+        ) else { return false }
+
+        commandBuffer.commit()
+        commandBuffer.waitUntilCompleted()
+        guard commandBuffer.status == .completed else { return false }
+
+        skyViewLUT = skyView
+        aerialRadianceLUT = aerialRadiance
+        aerialTransmittanceLUT = aerialTransmittance
+        builtViewIdentity = identity
+        viewBuildCount += 1
+        return true
+    }
+
     func invalidate() {
         transmittanceLUT = nil
+        multipleScatteringLUT = nil
+        skyViewLUT = nil
+        aerialRadianceLUT = nil
+        aerialTransmittanceLUT = nil
         builtOpticalIdentity = nil
+        builtViewIdentity = nil
     }
 
     static func makeParams(profile: AtmosphereProfile) -> AtmosphereLUTParams {
-        AtmosphereLUTParams(
+        let profile = profile.sanitized()
+        return AtmosphereLUTParams(
             radiiAndScaleHeights: SIMD4<Float>(
                 profile.bottomRadius, profile.topRadius,
                 profile.rayleighScaleHeight, profile.mieScaleHeight),
@@ -96,11 +212,143 @@ final class MetalAtmosphereLUTPass {
                 profile.topRadius - profile.bottomRadius))
     }
 
-    private func makeLUTTexture() -> MTLTexture? {
+    static func makeScatteringParams(
+        profile: AtmosphereProfile,
+        cameraRadius: Float,
+        sunZenithCosine: Float
+    ) -> AtmosphereScatteringParams {
+        let profile = profile.sanitized()
+        return AtmosphereScatteringParams(
+            radiiAndScaleHeights: SIMD4<Float>(
+                profile.bottomRadius, profile.topRadius,
+                profile.rayleighScaleHeight, profile.mieScaleHeight),
+            rayleighAndSteps: SIMD4<Float>(
+                profile.rayleighScattering.x, profile.rayleighScattering.y,
+                profile.rayleighScattering.z, Float(scatteringSteps)),
+            mie: SIMD4<Float>(
+                profile.mieScattering, profile.mieScattering + profile.mieAbsorption,
+                profile.mieAnisotropy, Float(scatteringSteps)),
+            ozone: SIMD4<Float>(
+                profile.ozoneAbsorption.x, profile.ozoneAbsorption.y, profile.ozoneAbsorption.z,
+                profile.topRadius - profile.bottomRadius),
+            groundAlbedo: SIMD4<Float>(
+                profile.groundAlbedo.x, profile.groundAlbedo.y, profile.groundAlbedo.z, 0),
+            view: SIMD4<Float>(cameraRadius, max(-1, min(1, sunZenithCosine)), 0, 0))
+    }
+
+    private static func makeViewIdentity(
+        profile: AtmosphereProfile,
+        cameraPosition: Vector3,
+        sunDirection: Vector3
+    ) -> ViewIdentity {
+        let profile = profile.sanitized()
+        let relativeCamera = cameraPosition - profile.planetCenter
+        let cameraRadius = relativeCamera.length()
+        let up = cameraRadius > 1e-6 ? relativeCamera / cameraRadius : Vector3(0, 1, 0)
+        let normalizedSun = sunDirection.length() > 1e-6 ? sunDirection.normalized() : Vector3(0, 1, 0)
+        let thickness = max(profile.topRadius - profile.bottomRadius, 1e-4)
+        return ViewIdentity(
+            optical: AtmosphereOpticalIdentity(profile: profile),
+            altitudeBin: Int(((cameraRadius - profile.bottomRadius) / thickness * 256).rounded()),
+            sunZenithBin: Int((max(-1, min(1, Vector3.dot(up, normalizedSun))) * 512).rounded()))
+    }
+
+    private static func quantizedView(
+        profile: AtmosphereProfile,
+        identity: ViewIdentity
+    ) -> (cameraRadius: Float, sunZenithCosine: Float) {
+        let thickness = max(profile.topRadius - profile.bottomRadius, 1e-4)
+        return (
+            profile.bottomRadius + Float(identity.altitudeBin) * thickness / 256,
+            max(-1, min(1, Float(identity.sunZenithBin) / 512))
+        )
+    }
+
+    private func encode2D<Params>(
+        pipeline: MTLComputePipelineState,
+        output: MTLTexture,
+        input: MTLTexture?,
+        secondaryInput: MTLTexture? = nil,
+        params: inout Params,
+        commandBuffer: MTLCommandBuffer
+    ) -> Bool {
+        guard let encoder = commandBuffer.makeComputeCommandEncoder() else { return false }
+        encoder.setComputePipelineState(pipeline)
+        encoder.setTexture(output, index: 0)
+        encoder.setTexture(input, index: 1)
+        encoder.setTexture(secondaryInput, index: 2)
+        withUnsafeBytes(of: &params) { bytes in
+            encoder.setBytes(bytes.baseAddress!, length: bytes.count, index: 0)
+        }
+        dispatch(pipeline: pipeline, width: output.width, height: output.height, depth: 1, encoder: encoder)
+        encoder.endEncoding()
+        return true
+    }
+
+    private func encode3D<Params>(
+        pipeline: MTLComputePipelineState,
+        radiance: MTLTexture,
+        transmittance: MTLTexture,
+        transmittanceInput: MTLTexture,
+        multipleScatteringInput: MTLTexture,
+        params: inout Params,
+        commandBuffer: MTLCommandBuffer
+    ) -> Bool {
+        guard let encoder = commandBuffer.makeComputeCommandEncoder() else { return false }
+        encoder.setComputePipelineState(pipeline)
+        encoder.setTexture(radiance, index: 0)
+        encoder.setTexture(transmittance, index: 1)
+        encoder.setTexture(transmittanceInput, index: 2)
+        encoder.setTexture(multipleScatteringInput, index: 3)
+        withUnsafeBytes(of: &params) { bytes in
+            encoder.setBytes(bytes.baseAddress!, length: bytes.count, index: 0)
+        }
+        dispatch(
+            pipeline: pipeline,
+            width: radiance.width,
+            height: radiance.height,
+            depth: radiance.depth,
+            encoder: encoder)
+        encoder.endEncoding()
+        return true
+    }
+
+    private func dispatch(
+        pipeline: MTLComputePipelineState,
+        width: Int,
+        height: Int,
+        depth: Int,
+        encoder: MTLComputeCommandEncoder
+    ) {
+        let threadWidth = pipeline.threadExecutionWidth
+        let threadHeight = max(1, min(8, pipeline.maxTotalThreadsPerThreadgroup / threadWidth))
+        encoder.dispatchThreads(
+            MTLSize(width: width, height: height, depth: depth),
+            threadsPerThreadgroup: MTLSize(width: threadWidth, height: threadHeight, depth: 1))
+    }
+
+    private func make2DTexture(width: Int, height: Int, label: String) -> MTLTexture? {
         let descriptor = MTLTextureDescriptor.texture2DDescriptor(
-            pixelFormat: .rgba16Float, width: Self.width, height: Self.height, mipmapped: false)
+            pixelFormat: .rgba16Float, width: width, height: height, mipmapped: false)
         descriptor.storageMode = .shared
         descriptor.usage = [.shaderRead, .shaderWrite]
-        return device.makeTexture(descriptor: descriptor)
+        let texture = device.makeTexture(descriptor: descriptor)
+        texture?.label = label
+        return texture
+    }
+
+    private func make3DTexture(label: String) -> MTLTexture? {
+        let descriptor = MTLTextureDescriptor()
+        descriptor.textureType = .type3D
+        descriptor.pixelFormat = .rgba16Float
+        descriptor.width = Self.aerialWidth
+        descriptor.height = Self.aerialHeight
+        descriptor.depth = Self.aerialDepth
+        descriptor.mipmapLevelCount = 1
+        descriptor.storageMode = .shared
+        descriptor.usage = [.shaderRead, .shaderWrite]
+        let texture = device.makeTexture(descriptor: descriptor)
+        texture?.label = label
+        return texture
     }
 }

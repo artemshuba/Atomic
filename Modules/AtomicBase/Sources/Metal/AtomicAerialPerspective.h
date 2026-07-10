@@ -86,4 +86,84 @@ static inline float3 atomic_aerial_perspective_core(float3 camPos, float3 worldP
     return max(rad, float3(0.0));
 }
 
+/// Atmosphere V2 froxel lookup. The paired 3D LUTs contain unit-white-Sun radiance and RGB segment
+/// transmittance in camera-relative spherical coordinates. A 1³ placeholder falls back to the bounded
+/// inline integrator above, keeping disabled/unprepared frames safe.
+static inline float3 atomic_aerial_perspective_lut_core(
+    float3 camPos, float3 worldPos,
+    float4 enabledRadii, float4 rayleigh, float4 mie, float3 planetCenter,
+    float3 sunDir, float3 sunRadiance,
+    texture2d<float> transmittanceLUT,
+    texture3d<float> aerialRadianceLUT,
+    texture3d<float> aerialTransmittanceLUT,
+    thread float3& outTransmittance) {
+    if (enabledRadii.x < 0.5) {
+        outTransmittance = float3(1.0);
+        return float3(0.0);
+    }
+    if (aerialRadianceLUT.get_width() <= 1 || aerialTransmittanceLUT.get_width() <= 1) {
+        return atomic_aerial_perspective_core(
+            camPos, worldPos, enabledRadii, rayleigh, mie, planetCenter,
+            sunDir, sunRadiance, transmittanceLUT, outTransmittance);
+    }
+
+    float3 relativeCamera = camPos - planetCenter;
+    float cameraRadius = length(relativeCamera);
+    float3 toFragment = worldPos - camPos;
+    float fragmentDistance = length(toFragment);
+    if (cameraRadius <= 1e-5 || fragmentDistance <= 1e-5) {
+        outTransmittance = float3(1.0);
+        return float3(0.0);
+    }
+    float3 up = relativeCamera / cameraRadius;
+    float3 rayDir = toFragment / fragmentDistance;
+    sunDir = normalize(sunDir);
+
+    float b = dot(relativeCamera, rayDir);
+    float top = enabledRadii.z;
+    float discTop = b * b - (dot(relativeCamera, relativeCamera) - top * top);
+    if (discTop <= 0.0) {
+        outTransmittance = float3(1.0);
+        return float3(0.0);
+    }
+    float rootTop = sqrt(discTop);
+    float tStart = max(0.0, -b - rootTop);
+    float tExit = -b + rootTop;
+    if (fragmentDistance <= tStart || tExit <= tStart) {
+        outTransmittance = float3(1.0);
+        return float3(0.0);
+    }
+    float bottom = enabledRadii.y;
+    float discGround = b * b - (dot(relativeCamera, relativeCamera) - bottom * bottom);
+    if (discGround > 0.0) {
+        float rootGround = sqrt(discGround);
+        float nearGround = -b - rootGround;
+        float farGround = -b + rootGround;
+        float groundHit = nearGround > tStart ? nearGround : farGround;
+        if (groundHit > tStart) { tExit = min(tExit, groundHit); }
+    }
+    float depthFraction = saturate((min(fragmentDistance, tExit) - tStart) / max(tExit - tStart, 1e-5));
+
+    float3 sunTangent = sunDir - up * dot(sunDir, up);
+    if (dot(sunTangent, sunTangent) < 1e-6) {
+        sunTangent = normalize(cross(abs(up.y) < 0.99 ? float3(0.0, 1.0, 0.0)
+                                                       : float3(1.0, 0.0, 0.0), up));
+    } else {
+        sunTangent = normalize(sunTangent);
+    }
+    float3 bitangent = normalize(cross(up, sunTangent));
+    float azimuth = atan2(dot(rayDir, bitangent), dot(rayDir, sunTangent));
+    float3 uvw = float3(azimuth / (2.0 * 3.14159265359) + 0.5,
+                        dot(rayDir, up) * 0.5 + 0.5,
+                        depthFraction);
+    constexpr sampler froxelSampler(coord::normalized,
+                                     s_address::repeat,
+                                     t_address::clamp_to_edge,
+                                     r_address::clamp_to_edge,
+                                     filter::linear);
+    float3 normalizedRadiance = aerialRadianceLUT.sample(froxelSampler, uvw).rgb;
+    outTransmittance = clamp(aerialTransmittanceLUT.sample(froxelSampler, uvw).rgb, 0.0, 1.0);
+    return max(normalizedRadiance * sunRadiance * enabledRadii.w, float3(0.0));
+}
+
 #endif // ATOMIC_AERIAL_PERSPECTIVE_H

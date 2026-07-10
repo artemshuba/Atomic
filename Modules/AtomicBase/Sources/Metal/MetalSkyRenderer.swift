@@ -24,6 +24,7 @@ final class MetalSkyRenderer: @unchecked Sendable {
         frameUniforms: GPUFrameUniforms,
         viewProjection: Matrix4x4,
         cameraPosition: Vector3,
+        lights: [RenderLight],
         atmosphere: RendererAtmosphereSettings,
         atmosphereTransmittanceLUT: MTLTexture?,
         encoder: MTLRenderCommandEncoder,
@@ -51,8 +52,13 @@ final class MetalSkyRenderer: @unchecked Sendable {
         let zenith = sky.colorEncoding.decodeToLinear(sky.zenithColor)
         let horizon = sky.colorEncoding.decodeToLinear(sky.horizonColor)
         let ground = sky.colorEncoding.decodeToLinear(sky.groundColor)
-        let sun = sky.colorEncoding.decodeToLinear(sky.sunColor)
-        let sunDir = sky.sunDirection.normalized()
+        let authoredSun = sky.colorEncoding.decodeToLinear(sky.sunColor)
+        let directionalSun = lights.first(where: { $0.type == .directional })
+        let sun = atmosphere.isEnabled ? (directionalSun?.color ?? authoredSun) : authoredSun
+        let sunIntensity = atmosphere.isEnabled ? (directionalSun?.intensity ?? sky.sunIntensity) : sky.sunIntensity
+        let sunDir = atmosphere.isEnabled
+            ? directionalSun.map { (-$0.direction).normalized() } ?? sky.sunDirection.normalized()
+            : sky.sunDirection.normalized()
         let starColor = sky.colorEncoding.decodeToLinear(sky.stars.color)
         let layer0 = packedSkyNoiseLayer(sky.noiseLayers.indices.contains(0) ? sky.noiseLayers[0] : nil, sky: sky)
         let layer1 = packedSkyNoiseLayer(sky.noiseLayers.indices.contains(1) ? sky.noiseLayers[1] : nil, sky: sky)
@@ -65,7 +71,7 @@ final class MetalSkyRenderer: @unchecked Sendable {
             horizonColor: SIMD4<Float>(horizon.x, horizon.y, horizon.z, 1),
             groundColor: SIMD4<Float>(ground.x, ground.y, ground.z, 1),
             sunDirection: SIMD4<Float>(sunDir.x, sunDir.y, sunDir.z, sky.sunGlowExponent),
-            sunColor: SIMD4<Float>(sun.x, sun.y, sun.z, sky.sunIntensity),
+            sunColor: SIMD4<Float>(sun.x, sun.y, sun.z, sunIntensity),
             environment: SIMD4<Float>(
                 (environment.equirectTexture != nil || environment.environmentCubeTexture != nil) ? 1 : 0,
                 environment.intensity,
@@ -128,6 +134,10 @@ final class MetalSkyRenderer: @unchecked Sendable {
         encoder.setFragmentTexture(
             atmosphereTransmittanceLUT ?? pipelines.placeholderEnvironmentTexture(),
             index: 2
+        )
+        encoder.setFragmentTexture(
+            environment.atmosphereSkyViewLUT ?? pipelines.placeholderEnvironmentTexture(),
+            index: 3
         )
         encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
     }

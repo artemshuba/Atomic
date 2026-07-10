@@ -14,7 +14,8 @@ using namespace metal;
 //   buffer(2)        SceneLight[]             — scene lights; count = uint(frame.ambientColorAndLightCount.w)
 //   buffer(5)        ShaderMaterialParameters — your fixed parameters (16 float4)
 //   texture(18..21)  — your custom textures (ShaderMaterial.textureReferences, in order)
-//   texture(22)      — atmosphere transmittance LUT (for `atomic_aerial_perspective`; placeholder when off)
+//   texture(22)      — atmosphere transmittance LUT
+//   texture(27)/(28) — atmosphere aerial radiance/transmittance froxel LUTs
 //   sampler(0)       — a linear sampler
 // Your fragment receives `ShaderMaterialVertex` via [[stage_in]].
 //
@@ -274,6 +275,24 @@ static inline float3 atomic_aerial_perspective(float3 camPos, float3 worldPos,
                                           frame.atmosphereEnabledRadii, frame.atmosphereRayleigh,
                                           frame.atmosphereMie, frame.atmospherePlanetCenter.xyz,
                                           sunDir, sunRadiance, transmittanceLUT, outTransmittance);
+}
+
+/// Atmosphere V2 segment transport for custom final-color shaders. Declare the engine-bound froxel
+/// textures at slots 27/28 and prefer this helper; 1³ placeholders fall back to the inline integration.
+static inline float3 atomic_aerial_perspective_lut(
+    float3 camPos, float3 worldPos,
+    constant ShaderMaterialFrame& frame,
+    float3 sunDir, float3 sunRadiance,
+    texture2d<float> transmittanceLUT,
+    texture3d<float> aerialRadianceLUT,
+    texture3d<float> aerialTransmittanceLUT,
+    thread float3& outTransmittance) {
+    return atomic_aerial_perspective_lut_core(
+        camPos, worldPos,
+        frame.atmosphereEnabledRadii, frame.atmosphereRayleigh,
+        frame.atmosphereMie, frame.atmospherePlanetCenter.xyz,
+        sunDir, sunRadiance, transmittanceLUT,
+        aerialRadianceLUT, aerialTransmittanceLUT, outTransmittance);
 }
 
 // --- Weighted order-independent transparency (OIT) output ---

@@ -502,7 +502,8 @@ struct AtomicSurface {
 ///   buffer(0) MaterialUniforms  buffer(1) FrameUniforms  buffer(2) SceneLight[]  buffer(3)/(4) light tiles
 ///   texture(1) specular  texture(3) directional-shadow  texture(8) irradiance  texture(9) prefiltered
 ///   texture(10) BRDF LUT  texture(11) point-shadow cube  texture(12) spot-shadow  texture(16) refraction
-///   texture(22) atmosphere-transmittance LUT  texture(23) ray-traced shadow mask  sampler(0) texture  sampler(1) shadow
+///   texture(22) atmosphere transmittance  texture(23) ray-traced shadow mask
+///   texture(27)/(28) atmosphere aerial radiance/transmittance  sampler(0) texture  sampler(1) shadow
 /// (Your custom ShaderMaterial params stay at buffer(5) and custom textures at 18..21.)
 static inline float4 atomic_shade_surface(thread const AtomicSurface& surface,
                                           ShaderMaterialVertex in,
@@ -515,6 +516,8 @@ static inline float4 atomic_shade_surface(thread const AtomicSurface& surface,
                                           depth2d_array<float> spotShadowTexture,
                                           texture2d<float> refractiveSceneTexture,
                                           texture2d<float> atmosphereTransmittanceLUT,
+                                          texture3d<float> atmosphereAerialRadianceLUT,
+                                          texture3d<float> atmosphereAerialTransmittanceLUT,
                                           texture2d_array<float> rtShadowMask,
                                           sampler textureSampler,
                                           sampler shadowSampler,
@@ -567,7 +570,9 @@ static inline float4 atomic_shade_surface(thread const AtomicSurface& surface,
     return shade_surface(s, in.worldPos, in.position,
                          specularTexture, shadowTexture, irradianceTexture, prefilteredTexture,
                          brdfLUT, pointShadowTexture, spotShadowTexture, refractiveSceneTexture,
-                         atmosphereTransmittanceLUT, rtShadowMask,
+                         atmosphereTransmittanceLUT,
+                         atmosphereAerialRadianceLUT, atmosphereAerialTransmittanceLUT,
+                         rtShadowMask,
                          nullLTCMatrixLUT, nullLTCMagnitudeLUT, /*ltcTablesBound=*/false,
                          refractiveSceneTexture,
                          textureSampler, shadowSampler,

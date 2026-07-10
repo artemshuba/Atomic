@@ -150,15 +150,30 @@ final class MetalEnvironmentCoordinator {
         )
     }
 
-    /// Builds the atmospheric transmittance LUT when atmosphere is enabled (revision-gated on the
-    /// profile, so an unchanged profile reuses the cached LUT).
-    func prepareAtmosphereLUTIfNeeded(settings: RendererAtmosphereSettings, commandQueue: MTLCommandQueue) {
+    /// Builds the optical LUTs and, when a camera/Sun pair is available, the quantized view LUTs.
+    func prepareAtmosphereLUTIfNeeded(
+        settings: RendererAtmosphereSettings,
+        cameraPosition: Vector3? = nil,
+        sunDirection: Vector3? = nil,
+        commandQueue: MTLCommandQueue
+    ) {
         guard settings.isEnabled else { return }
         atmosphere.build(profile: settings.profile, commandQueue: commandQueue)
+        if let cameraPosition, let sunDirection {
+            atmosphere.buildView(
+                profile: settings.profile,
+                cameraPosition: cameraPosition,
+                sunDirection: sunDirection,
+                commandQueue: commandQueue)
+        }
     }
 
     /// The atmospheric transmittance LUT for the current profile, or `nil` when unbuilt.
     var transmittanceLUT: MTLTexture? { atmosphere.transmittanceLUT }
+    var multipleScatteringLUT: MTLTexture? { atmosphere.multipleScatteringLUT }
+    var skyViewLUT: MTLTexture? { atmosphere.skyViewLUT }
+    var aerialRadianceLUT: MTLTexture? { atmosphere.aerialRadianceLUT }
+    var aerialTransmittanceLUT: MTLTexture? { atmosphere.aerialTransmittanceLUT }
 
     /// Forward-pass environment bindings for the current environment + prepared IBL/LUT. A `.typeCube`
     /// environment is sampled directly by the sky pass; any other texture type is treated as an
@@ -177,7 +192,11 @@ final class MetalEnvironmentCoordinator {
             hasDiffuseIBL: ibl.hasDiffuseIBL,
             hasSpecularIBL: ibl.hasSpecularIBL,
             maxSpecularMip: ibl.maxSpecularMip,
-            atmosphereTransmittanceLUT: atmosphere.transmittanceLUT
+            atmosphereTransmittanceLUT: atmosphere.transmittanceLUT,
+            atmosphereMultipleScatteringLUT: atmosphere.multipleScatteringLUT,
+            atmosphereSkyViewLUT: atmosphere.skyViewLUT,
+            atmosphereAerialRadianceLUT: atmosphere.aerialRadianceLUT,
+            atmosphereAerialTransmittanceLUT: atmosphere.aerialTransmittanceLUT
         )
     }
 
