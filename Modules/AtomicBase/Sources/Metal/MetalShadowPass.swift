@@ -141,7 +141,7 @@ final class MetalShadowPass: @unchecked Sendable {
 
     func makeFrame(from snapshot: RenderFrameSnapshot) -> MetalShadowFrame {
         guard let lightIndex = Self.directionalShadowCasterIndex(in: snapshot.lights),
-              let sceneBounds = shadowSceneBounds(from: snapshot.shadowItems)
+              let sceneBounds = shadowSceneBounds(from: snapshot.shadowItems.hot)
         else {
             return .disabled
         }
@@ -304,7 +304,7 @@ final class MetalShadowPass: @unchecked Sendable {
             var clipEquation = clipPlaneEquation(snapshot.clipPlane)
             encoder.setVertexBytes(&clipEquation, length: MemoryLayout<SIMD4<Float>>.stride, index: 3)
 
-            for item in snapshot.shadowItems where castsShadow(item) {
+            for item in snapshot.shadowItems.hot where item.castsShadow {
                 drawShadowMesh(
                     item: item,
                     participatesInClip: shadowItemParticipatesInClip(item, hasClipPlane: snapshot.clipPlane != nil),
@@ -330,7 +330,7 @@ final class MetalShadowPass: @unchecked Sendable {
         hasClipPlane && !item.ignoresClipPlane && item.renderLayer != .background
     }
 
-    private func shadowItemParticipatesInClip(_ item: RasterRenderItemSnapshot, hasClipPlane: Bool) -> Bool {
+    private func shadowItemParticipatesInClip(_ item: RasterRenderItemHot, hasClipPlane: Bool) -> Bool {
         hasClipPlane && !item.ignoresClipPlane && item.renderLayer != .background
     }
 
@@ -355,7 +355,6 @@ final class MetalShadowPass: @unchecked Sendable {
         let mesh = item.mesh
         guard !mesh.vertices.isEmpty else { return }
 
-        encoder.setCullMode(.none) // Two-sided: thin walls would peter-pan under front-face culling.
         var drawUniforms = GPUDrawUniforms(
             model: item.worldMatrix.metalSIMD,
             normalMatrix: item.normalMatrix,
@@ -380,7 +379,7 @@ final class MetalShadowPass: @unchecked Sendable {
     }
 
     private func drawShadowMesh(
-        item: RasterRenderItemSnapshot,
+        item: RasterRenderItemHot,
         participatesInClip: Bool,
         encoder: MTLRenderCommandEncoder,
         resourceCache: MetalResourceCache,
@@ -388,7 +387,6 @@ final class MetalShadowPass: @unchecked Sendable {
     ) {
         guard item.vertexCount > 0 else { return }
 
-        encoder.setCullMode(.none) // Two-sided: thin walls would peter-pan under front-face culling.
         var drawUniforms = GPUDrawUniforms(
             model: item.worldMatrix.metalSIMD,
             normalMatrix: item.normalMatrix,
@@ -414,19 +412,21 @@ final class MetalShadowPass: @unchecked Sendable {
 
     @MainActor
     private func shadowSceneBounds(from items: [RenderItem]) -> AxisAlignedBoundingBox? {
-        let points = items
-            .filter(castsShadow)
-            .compactMap(\.worldBounds)
-            .flatMap(\.corners)
-        return AxisAlignedBoundingBox.enclosing(points: points)
+        var bounds: AxisAlignedBoundingBox?
+        for item in items where castsShadow(item) {
+            guard let itemBounds = item.worldBounds else { continue }
+            bounds = bounds?.union(itemBounds) ?? itemBounds
+        }
+        return bounds
     }
 
-    private func shadowSceneBounds(from items: [RasterRenderItemSnapshot]) -> AxisAlignedBoundingBox? {
-        let points = items
-            .filter(castsShadow)
-            .compactMap(\.worldBounds)
-            .flatMap(\.corners)
-        return AxisAlignedBoundingBox.enclosing(points: points)
+    private func shadowSceneBounds(from items: [RasterRenderItemHot]) -> AxisAlignedBoundingBox? {
+        var bounds: AxisAlignedBoundingBox?
+        for item in items where item.castsShadow {
+            guard let itemBounds = item.worldBounds else { continue }
+            bounds = bounds?.union(itemBounds) ?? itemBounds
+        }
+        return bounds
     }
 
     @MainActor
@@ -438,16 +438,6 @@ final class MetalShadowPass: @unchecked Sendable {
             return false
         }
         return !(item.material is PortalBackdropMaterial)
-    }
-
-    private func castsShadow(_ item: RasterRenderItemSnapshot) -> Bool {
-        if item.material.rasterTransmission > 0.001 {
-            return false
-        }
-        if case .portalBackdrop = item.material {
-            return false
-        }
-        return true
     }
 
 }

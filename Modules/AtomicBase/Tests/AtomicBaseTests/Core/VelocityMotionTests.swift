@@ -154,7 +154,7 @@ final class VelocityMotionTests: XCTestCase {
         }
         let cmd = try XCTUnwrap(harness.queue.makeCommandBuffer())
         let encoded = harness.pass.encode(
-            items: snapshot.visibleItems,
+            items: snapshot.visibleItems.hot,
             viewProjection: snapshot.camera.viewProjectionMatrix,
             width: targetSize,
             height: targetSize,

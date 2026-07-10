@@ -143,7 +143,7 @@ final class MetalVelocityPass: @unchecked Sendable {
     /// - Returns: `true` if the pass encoded (targets + pipeline ready), `false` otherwise.
     @discardableResult
     func encode(
-        items: [RasterRenderItemSnapshot],
+        items: [RasterRenderItemHot],
         viewProjection: Matrix4x4,
         width: Int,
         height: Int,
@@ -199,12 +199,17 @@ final class MetalVelocityPass: @unchecked Sendable {
         encoder.setVertexBytes(&frameUniforms, length: MemoryLayout<GPUVelocityFrameUniforms>.stride, index: 1)
         encoder.setFragmentBytes(&frameUniforms, length: MemoryLayout<GPUVelocityFrameUniforms>.stride, index: 1)
 
+        var encodedCullMode: MTLCullMode?
         for (index, item) in items.enumerated() {
             if let hiZCulledObjectIDs, hiZCulledObjectIDs.contains(item.visibilityObjectID) { continue }
             guard item.vertexCount > 0,
                   let buffers = resourceCache.cachedBuffers(for: item.mesh) else { continue }
 
-            encoder.setCullMode(MetalMaterialBinder.metalCullMode(for: item.material.cullMode))
+            let cullMode = MetalMaterialBinder.metalCullMode(for: item.cullMode)
+            if cullMode != encodedCullMode {
+                encoder.setCullMode(cullMode)
+                encodedCullMode = cullMode
+            }
             // prevModel = delta * model reconstructs the previous world transform for tracked
             // rigid movers; everything else reprojects with its current transform (camera-only).
             let model = item.worldMatrix

@@ -228,7 +228,7 @@ final class MetalPointShadowPass: @unchecked Sendable {
                 encoder.setVertexBytes(&clipEquation, length: MemoryLayout<SIMD4<Float>>.stride, index: 3)
                 let hasClipPlane = snapshot.clipPlane != nil
 
-                for item in snapshot.shadowItems where castsShadow(item) {
+                for item in snapshot.shadowItems.hot where item.castsShadow {
                     drawMesh(
                         item: item,
                         participatesInClip: participatesInClip(item, hasClipPlane: hasClipPlane),
@@ -302,23 +302,13 @@ final class MetalPointShadowPass: @unchecked Sendable {
         return !(item.material is PortalBackdropMaterial)
     }
 
-    private func castsShadow(_ item: RasterRenderItemSnapshot) -> Bool {
-        if item.material.rasterTransmission > 0.001 {
-            return false
-        }
-        if case .portalBackdrop = item.material {
-            return false
-        }
-        return true
-    }
-
     /// Whether a caster is cut by the plane: a plane exists, the item is not opted out, and it is not
     /// a background-layer mesh (background is excluded from the cut by default).
     private func participatesInClip(_ item: RenderItem, hasClipPlane: Bool) -> Bool {
         hasClipPlane && !item.ignoresClipPlane && item.renderLayer != .background
     }
 
-    private func participatesInClip(_ item: RasterRenderItemSnapshot, hasClipPlane: Bool) -> Bool {
+    private func participatesInClip(_ item: RasterRenderItemHot, hasClipPlane: Bool) -> Bool {
         hasClipPlane && !item.ignoresClipPlane && item.renderLayer != .background
     }
 
@@ -353,7 +343,7 @@ final class MetalPointShadowPass: @unchecked Sendable {
     }
 
     private func drawMesh(
-        item: RasterRenderItemSnapshot,
+        item: RasterRenderItemHot,
         participatesInClip: Bool,
         encoder: MTLRenderCommandEncoder,
         resourceCache: MetalResourceCache,

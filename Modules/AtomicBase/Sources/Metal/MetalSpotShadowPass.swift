@@ -189,7 +189,10 @@ final class MetalSpotShadowPass: @unchecked Sendable {
             encoder.setVertexBytes(&clipEquation, length: MemoryLayout<SIMD4<Float>>.stride, index: 3)
             let hasClipPlane = snapshot.clipPlane != nil
 
-            for item in snapshot.shadowItems where castsShadow(item) {
+            // Spot casters are filtered by lighting/emissive policy, which lives in the cold material;
+            // iterate the hot array and consult the parallel cold entry by index.
+            let shadowItems = snapshot.shadowItems
+            for item in shadowItems.hot where castsShadow(shadowItems.cold[item.coldIndex].material) {
                 drawMesh(
                     item: item,
                     participatesInClip: participatesInClip(item, hasClipPlane: hasClipPlane),
@@ -269,11 +272,11 @@ final class MetalSpotShadowPass: @unchecked Sendable {
         }
     }
 
-    private func castsShadow(_ item: RasterRenderItemSnapshot) -> Bool {
-        if item.material.rasterTransmission > 0.001 {
+    private func castsShadow(_ material: RasterMaterialSnapshot) -> Bool {
+        if material.rasterTransmission > 0.001 {
             return false
         }
-        switch item.material {
+        switch material {
         case .basic(let material):
             return material.lightingEnabled && !material.isEmissive
         case .texture(let material):
@@ -295,7 +298,7 @@ final class MetalSpotShadowPass: @unchecked Sendable {
         hasClipPlane && !item.ignoresClipPlane && item.renderLayer != .background
     }
 
-    private func participatesInClip(_ item: RasterRenderItemSnapshot, hasClipPlane: Bool) -> Bool {
+    private func participatesInClip(_ item: RasterRenderItemHot, hasClipPlane: Bool) -> Bool {
         hasClipPlane && !item.ignoresClipPlane && item.renderLayer != .background
     }
 
@@ -330,7 +333,7 @@ final class MetalSpotShadowPass: @unchecked Sendable {
     }
 
     private func drawMesh(
-        item: RasterRenderItemSnapshot,
+        item: RasterRenderItemHot,
         participatesInClip: Bool,
         encoder: MTLRenderCommandEncoder,
         resourceCache: MetalResourceCache,

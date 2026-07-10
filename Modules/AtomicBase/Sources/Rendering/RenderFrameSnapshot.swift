@@ -18,17 +18,28 @@ public struct RenderMeshResourceKey: Sendable, Hashable, Equatable {
     }
 }
 
-/// Lightweight, `Sendable` per-object input for live raster rendering.
+/// Coarse discriminator of a ``RasterMaterialSnapshot`` case, precomputed so hot per-frame passes
+/// can branch on the material family without walking the multi-payload snapshot enum (and its
+/// texture-reference arrays) each frame.
+public enum RasterMaterialKind: UInt8, Sendable, Equatable {
+    case basic, grid, texture, portalBackdrop, shader, fallback
+}
+
+/// Hot, contiguous per-object render data read by every per-frame raster pass.
 ///
-/// This captures only immutable value data and GPU-resource keys for one frame. It intentionally
-/// does not retain live ``Node``, ``Mesh``, or ``Material`` objects and does not copy mesh
-/// vertices/indices every frame.
-public struct RasterRenderItemSnapshot: Sendable {
+/// This is a plain-old-data value: it holds no `String`, class reference, or array, so a
+/// ``RasterRenderItemStore`` of these copies and iterates without ARC traffic. The heavy material
+/// snapshot and diagnostic name live in the parallel ``RasterRenderItemCold`` array, reached by
+/// ``coldIndex`` only where a pass genuinely needs them (material binding during draw encoding).
+///
+/// The derived material-policy fields (``cullMode``, ``rasterTransmission``, ``materialKind``,
+/// ``depthPolicyHash``, ``castsShadow``, ``reducesResolution``) are snapshot-time projections of the
+/// cold material, so the hot passes never touch the cold enum: policy hashing, transparent/shadow
+/// classification, and the layer split all read this struct alone.
+public struct RasterRenderItemHot: Sendable {
     /// Stable renderer object identity used by overlays, outlines, and visibility systems.
     public let objectID: RendererObjectID
     let visibilityObjectID: UInt64
-    /// Node name captured for diagnostics and debug overlays.
-    public let nodeName: String
     /// GPU resource cache key for the mesh used by this item.
     public let mesh: RenderMeshResourceKey
     /// Number of mesh vertices at snapshot time.
@@ -49,15 +60,28 @@ public struct RasterRenderItemSnapshot: Sendable {
     public let renderLayer: MeshRenderLayer
     /// Whether this item opts out of the scene clip plane (see ``MeshComponent/ignoresClipPlane``).
     public let ignoresClipPlane: Bool
-    /// Value-type material snapshot consumed by the raster path.
-    public let material: RasterMaterialSnapshot
+    /// Cull mode the raster pipeline should use for this item's material.
+    public let cullMode: MaterialCullMode
+    /// Transmission value used by realtime transparent sorting and raster shading.
+    public let rasterTransmission: Float
+    /// Coarse material family used by depth-policy and portal checks without touching the cold enum.
+    public let materialKind: RasterMaterialKind
+    /// Precomputed depth-policy hash (see ``RasterMaterialSnapshot/rasterDepthPolicyHash``), folded
+    /// into the Hi-Z visibility signature so it changes exactly when the depth policy does.
+    let depthPolicyHash: Int
+    /// Whether this item can cast an opaque shadow: not transmissive and not a portal backdrop.
+    let castsShadow: Bool
+    /// Whether this item is a shader shell flagged for reduced-resolution transparent rendering.
+    let reducesResolution: Bool
+    /// Index of this item's ``RasterRenderItemCold`` sibling in the owning store. Travels with the
+    /// hot value when passes reshuffle items into draw buckets, so cold material data stays reachable.
+    let coldIndex: Int
 
-    /// Captures one live ``RenderItem`` into a worker-safe value.
+    /// Projects a live ``RenderItem`` (plus its already-captured material snapshot) into hot data.
     @MainActor
-    public init(item: RenderItem) {
+    init(item: RenderItem, material: RasterMaterialSnapshot, coldIndex: Int) {
         self.objectID = RendererObjectID(node: item.node)
         self.visibilityObjectID = item.node.visibilityID
-        self.nodeName = item.node.name
         self.mesh = RenderMeshResourceKey(meshID: item.mesh.id, contentVersion: item.mesh.contentVersion)
         self.vertexCount = item.mesh.vertices.count
         self.triangleCount = item.mesh.indices.isEmpty
@@ -70,7 +94,145 @@ public struct RasterRenderItemSnapshot: Sendable {
         self.traversalIndex = item.traversalIndex
         self.renderLayer = item.renderLayer
         self.ignoresClipPlane = item.ignoresClipPlane
-        self.material = RasterMaterialSnapshot(material: item.material)
+        let transmission = material.rasterTransmission
+        let kind = material.kind
+        self.cullMode = material.cullMode
+        self.rasterTransmission = transmission
+        self.materialKind = kind
+        self.depthPolicyHash = material.rasterDepthPolicyHash
+        self.castsShadow = transmission <= 0.001 && kind != .portalBackdrop
+        self.reducesResolution = material.reducesRasterResolution
+        self.coldIndex = coldIndex
+    }
+}
+
+/// Cold per-object render data reached by index from ``RasterRenderItemHot/coldIndex`` only where a
+/// pass genuinely needs it: material binding during draw encoding, and diagnostics/overlays.
+///
+/// Kept out of the hot array so per-frame classification and sorting never copy the material enum or
+/// the node name.
+public struct RasterRenderItemCold: Sendable {
+    /// Node name captured for diagnostics and debug overlays.
+    public let nodeName: String
+    /// Value-type material snapshot consumed by the raster path when binding a draw.
+    public let material: RasterMaterialSnapshot
+
+    /// Creates cold data directly from value payloads.
+    public init(nodeName: String, material: RasterMaterialSnapshot) {
+        self.nodeName = nodeName
+        self.material = material
+    }
+}
+
+/// Lightweight, `Sendable` per-object input for live raster rendering.
+///
+/// This is the value-façade over a hot/cold item pair (see ``RasterRenderItemHot`` and
+/// ``RasterRenderItemCold``), preserving the flat per-item read surface for diagnostics, tests, and
+/// non-hot passes. Per-frame hot loops read ``RasterRenderItemStore/hot`` directly instead of
+/// materializing this façade, so they stay ARC-free.
+///
+/// It intentionally does not retain live ``Node``, ``Mesh``, or ``Material`` objects and does not
+/// copy mesh vertices/indices every frame.
+public struct RasterRenderItemSnapshot: Sendable {
+    /// Hot per-item data.
+    public let hot: RasterRenderItemHot
+    /// Cold per-item data.
+    public let cold: RasterRenderItemCold
+
+    /// Stable renderer object identity used by overlays, outlines, and visibility systems.
+    public var objectID: RendererObjectID { hot.objectID }
+    var visibilityObjectID: UInt64 { hot.visibilityObjectID }
+    /// Node name captured for diagnostics and debug overlays.
+    public var nodeName: String { cold.nodeName }
+    /// GPU resource cache key for the mesh used by this item.
+    public var mesh: RenderMeshResourceKey { hot.mesh }
+    /// Number of mesh vertices at snapshot time.
+    public var vertexCount: Int { hot.vertexCount }
+    /// Number of mesh triangles at snapshot time.
+    public var triangleCount: Int { hot.triangleCount }
+    /// Local-space mesh bounds when available.
+    public var localBounds: AxisAlignedBoundingBox? { hot.localBounds }
+    /// World-space mesh bounds when available.
+    public var worldBounds: AxisAlignedBoundingBox? { hot.worldBounds }
+    /// Object-to-world transform matrix.
+    public var worldMatrix: Matrix4x4 { hot.worldMatrix }
+    /// Normal transform matrix derived from ``worldMatrix``.
+    public var normalMatrix: simd_float3x3 { hot.normalMatrix }
+    /// Stable traversal order for deterministic sorting and tie-breaking.
+    public var traversalIndex: Int { hot.traversalIndex }
+    /// Render layer this item belongs to.
+    public var renderLayer: MeshRenderLayer { hot.renderLayer }
+    /// Whether this item opts out of the scene clip plane (see ``MeshComponent/ignoresClipPlane``).
+    public var ignoresClipPlane: Bool { hot.ignoresClipPlane }
+    /// Value-type material snapshot consumed by the raster path.
+    public var material: RasterMaterialSnapshot { cold.material }
+
+    /// Pairs an already-captured hot/cold item.
+    init(hot: RasterRenderItemHot, cold: RasterRenderItemCold) {
+        self.hot = hot
+        self.cold = cold
+    }
+
+    /// Captures one live ``RenderItem`` into a worker-safe value.
+    @MainActor
+    public init(item: RenderItem) {
+        let material = RasterMaterialSnapshot(material: item.material)
+        self.hot = RasterRenderItemHot(item: item, material: material, coldIndex: 0)
+        self.cold = RasterRenderItemCold(nodeName: item.node.name, material: material)
+    }
+}
+
+/// Structure-of-arrays storage for one frame's raster render items.
+///
+/// The ``hot`` array is contiguous plain-old data that every per-frame pass traverses without ARC
+/// traffic; the parallel ``cold`` array (same count and order) carries the material snapshot and
+/// node name, reached by ``RasterRenderItemHot/coldIndex`` only where a pass binds a material or
+/// reports diagnostics. Conforms to `RandomAccessCollection` over the façade element so incidental
+/// call sites (tests, selection overlays) keep the flat per-item read surface.
+public struct RasterRenderItemStore: Sendable, RandomAccessCollection {
+    /// Contiguous hot per-item data.
+    public let hot: [RasterRenderItemHot]
+    /// Parallel cold per-item data, 1:1 with ``hot`` by index.
+    public let cold: [RasterRenderItemCold]
+
+    /// Creates an empty store.
+    public init() {
+        self.hot = []
+        self.cold = []
+    }
+
+    /// Creates a store from parallel hot/cold arrays. The arrays must have equal counts and matching
+    /// order; ``RasterRenderItemHot/coldIndex`` of each hot item must equal its position.
+    public init(hot: [RasterRenderItemHot], cold: [RasterRenderItemCold]) {
+        precondition(hot.count == cold.count, "hot/cold render item arrays must be parallel")
+        self.hot = hot
+        self.cold = cold
+    }
+
+    /// Captures live render items into parallel hot/cold storage.
+    @MainActor
+    init(items: [RenderItem]) {
+        var hot: [RasterRenderItemHot] = []
+        var cold: [RasterRenderItemCold] = []
+        hot.reserveCapacity(items.count)
+        cold.reserveCapacity(items.count)
+        for (index, item) in items.enumerated() {
+            let material = RasterMaterialSnapshot(material: item.material)
+            hot.append(RasterRenderItemHot(item: item, material: material, coldIndex: index))
+            cold.append(RasterRenderItemCold(nodeName: item.node.name, material: material))
+        }
+        self.hot = hot
+        self.cold = cold
+    }
+
+    public var startIndex: Int { hot.startIndex }
+    public var endIndex: Int { hot.endIndex }
+    public func index(after i: Int) -> Int { hot.index(after: i) }
+    public func index(before i: Int) -> Int { hot.index(before: i) }
+
+    /// Materializes the façade for one item. Hot passes read ``hot`` directly instead.
+    public subscript(position: Int) -> RasterRenderItemSnapshot {
+        RasterRenderItemSnapshot(hot: hot[position], cold: cold[position])
     }
 }
 
@@ -125,6 +287,53 @@ public enum RasterMaterialSnapshot: Sendable, Equatable {
             return material.rasterTransmission
         case .portalBackdrop, .fallback:
             return 0
+        }
+    }
+
+    /// Coarse material family, precomputed into ``RasterRenderItemHot/materialKind`` so hot passes
+    /// branch on it without re-walking this enum's payloads.
+    public var kind: RasterMaterialKind {
+        switch self {
+        case .basic: return .basic
+        case .grid: return .grid
+        case .texture: return .texture
+        case .portalBackdrop: return .portalBackdrop
+        case .shader: return .shader
+        case .fallback: return .fallback
+        }
+    }
+
+    /// Whether this is a shader shell flagged for reduced-resolution transparent rendering.
+    var reducesRasterResolution: Bool {
+        guard case .shader(let material) = self else { return false }
+        return material.reducedResolution?.reducesResolution == true
+    }
+
+    /// Stable hash of the fields that decide this material's depth-write / opacity policy, folded
+    /// into the Hi-Z visibility signature. The value distinguishes the material families and, for a
+    /// registered shader, the policy-relevant shader state, so the signature changes exactly when the
+    /// depth policy does.
+    var rasterDepthPolicyHash: Int {
+        switch self {
+        case .basic:
+            return 0
+        case .grid:
+            return 1
+        case .texture:
+            return 2
+        case .portalBackdrop:
+            return 3
+        case .shader(let material):
+            var hasher = Hasher()
+            hasher.combine(5)
+            hasher.combine(material.shaderID)
+            hasher.combine(material.rasterBlendMode.rawValue)
+            hasher.combine(material.rasterTransmission.bitPattern)
+            hasher.combine(material.fallback.lightingEnabled)
+            hasher.combine(material.fallback.isEmissive)
+            return hasher.finalize()
+        case .fallback:
+            return 4
         }
     }
 
@@ -390,10 +599,10 @@ public struct RenderFrameSnapshot: Sendable {
     public let target: RenderFrameTargetSnapshot
     /// Scene time value captured for this frame.
     public let time: Float
-    /// Visible main-pass items to render.
-    public let visibleItems: [RasterRenderItemSnapshot]
-    /// Items that may cast shadows for this frame.
-    public let shadowItems: [RasterRenderItemSnapshot]
+    /// Visible main-pass items to render, in hot/cold structure-of-arrays storage.
+    public let visibleItems: RasterRenderItemStore
+    /// Items that may cast shadows for this frame, in hot/cold structure-of-arrays storage.
+    public let shadowItems: RasterRenderItemStore
     /// Lights visible to the renderer for this frame.
     public let lights: [RenderLight]
     /// Camera-facing particle/billboard batches captured for this frame.
@@ -433,8 +642,8 @@ public struct RenderFrameSnapshot: Sendable {
         self.settings = settings ?? RenderFrameSettingsSnapshot(volumetric: volumetric)
         self.target = target
         self.time = time.isFinite ? max(0, time) : 0
-        self.visibleItems = submission.renderItems.map(RasterRenderItemSnapshot.init(item:))
-        self.shadowItems = submission.shadowItems.map(RasterRenderItemSnapshot.init(item:))
+        self.visibleItems = RasterRenderItemStore(items: submission.renderItems)
+        self.shadowItems = RasterRenderItemStore(items: submission.shadowItems)
         self.lights = submission.lights
         self.particleBatches = submission.particleBatches
         self.environment = submission.environment

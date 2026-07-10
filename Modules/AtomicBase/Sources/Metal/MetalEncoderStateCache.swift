@@ -1,0 +1,90 @@
+import Metal
+
+/// Per-encoder cache of the last-encoded render state, so per-item draw loops skip state the
+/// encoder already holds.
+///
+/// Metal flags redundant state sets as API-validation performance warnings, and in loops over
+/// hundreds of items the redundant calls also cost real driver time. The forward path routes its
+/// pipeline/cull/fill-mode/fragment-texture sets through this cache; anything not routed here
+/// (viewports, depth-stencil states, buffers, bytes) is either set once per pass or carries
+/// per-draw payloads, so caching it would buy nothing.
+///
+/// One instance tracks exactly one `MTLRenderCommandEncoder` lifetime. `begin(_:)` must be called
+/// when a pass starts encoding into a fresh encoder; as a safety net, every setter re-checks the
+/// encoder identity and resets the cache if it doesn't match, so a missed `begin` degrades to
+/// "no dedupe" rather than to skipped state on a new encoder.
+final class MetalEncoderStateCache {
+    /// Fragment texture slots tracked for dedupe. Slots at or above this index are set through
+    /// unconditionally (none exist in the forward path today).
+    private static let trackedFragmentSlots = 32
+
+    private var encoderID: ObjectIdentifier?
+    private var pipelineID: ObjectIdentifier?
+    private var cullMode: MTLCullMode?
+    private var fillMode: MTLTriangleFillMode?
+    /// Outer `nil` = slot untouched on this encoder; inner value = identity of the bound texture
+    /// (`.some(nil)` after an explicit nil bind).
+    private var fragmentTextures = [ObjectIdentifier??](repeating: nil, count: trackedFragmentSlots)
+    private var hasSanitizedStandardMaterialSlots = false
+
+    /// Starts tracking a fresh encoder, dropping all cached state.
+    func begin(_ encoder: MTLRenderCommandEncoder) {
+        encoderID = ObjectIdentifier(encoder)
+        pipelineID = nil
+        cullMode = nil
+        fillMode = nil
+        for index in fragmentTextures.indices {
+            fragmentTextures[index] = nil
+        }
+        hasSanitizedStandardMaterialSlots = false
+    }
+
+    /// One-shot claim used by the material binder to lay placeholder textures over the standard
+    /// material slots once per encoder instead of once per draw.
+    func claimStandardMaterialSanitize(on encoder: MTLRenderCommandEncoder) -> Bool {
+        reuseOrBegin(encoder)
+        if hasSanitizedStandardMaterialSlots { return false }
+        hasSanitizedStandardMaterialSlots = true
+        return true
+    }
+
+    func setRenderPipelineState(_ pipeline: MTLRenderPipelineState, on encoder: MTLRenderCommandEncoder) {
+        reuseOrBegin(encoder)
+        let id = ObjectIdentifier(pipeline)
+        guard pipelineID != id else { return }
+        pipelineID = id
+        encoder.setRenderPipelineState(pipeline)
+    }
+
+    func setCullMode(_ mode: MTLCullMode, on encoder: MTLRenderCommandEncoder) {
+        reuseOrBegin(encoder)
+        guard cullMode != mode else { return }
+        cullMode = mode
+        encoder.setCullMode(mode)
+    }
+
+    func setTriangleFillMode(_ mode: MTLTriangleFillMode, on encoder: MTLRenderCommandEncoder) {
+        reuseOrBegin(encoder)
+        guard fillMode != mode else { return }
+        fillMode = mode
+        encoder.setTriangleFillMode(mode)
+    }
+
+    func setFragmentTexture(_ texture: MTLTexture?, index: Int, on encoder: MTLRenderCommandEncoder) {
+        reuseOrBegin(encoder)
+        guard index < Self.trackedFragmentSlots else {
+            encoder.setFragmentTexture(texture, index: index)
+            return
+        }
+        let id = texture.map(ObjectIdentifier.init)
+        if case .some(let cached) = fragmentTextures[index], cached == id { return }
+        fragmentTextures[index] = .some(id)
+        encoder.setFragmentTexture(texture, index: index)
+    }
+
+    private func reuseOrBegin(_ encoder: MTLRenderCommandEncoder) {
+        if encoderID != ObjectIdentifier(encoder) {
+            begin(encoder)
+        }
+    }
+}

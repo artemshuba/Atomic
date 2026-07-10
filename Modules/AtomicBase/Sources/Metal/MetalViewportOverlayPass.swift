@@ -54,6 +54,20 @@ final class MetalViewportOverlayPass: @unchecked Sendable {
     private var cachedLineDepthTestedCount = 0
     private var cachedLineAlwaysVisibleCount = 0
 
+    /// Depth-stencil state last encoded on the current overlay encoder. The sub-stages flip between
+    /// the read-only and always-pass states per bucket; deduplicating here keeps a stage from
+    /// re-encoding the state the previous stage already left bound (a validation warning). Reset at
+    /// every `render(...)` — one call encodes exactly one encoder.
+    private var encodedDepthStateID: ObjectIdentifier?
+
+    private func setDepthStencilState(_ state: MTLDepthStencilState?, on encoder: MTLRenderCommandEncoder) {
+        guard let state else { return }
+        let id = ObjectIdentifier(state)
+        guard id != encodedDepthStateID else { return }
+        encodedDepthStateID = id
+        encoder.setDepthStencilState(state)
+    }
+
     init(device: MTLDevice, frameSlotCount: Int) {
         self.device = device
         self.frameSlotCount = frameSlotCount
@@ -108,6 +122,12 @@ final class MetalViewportOverlayPass: @unchecked Sendable {
         depthAlwaysReadOnlyState: MTLDepthStencilState?,
         encoder: MTLRenderCommandEncoder
     ) {
+        // One encoder per render() call: every overlay stage draws two-sided filled geometry, so cull
+        // and fill mode are encoded once here and the per-bucket depth state is deduplicated below.
+        encodedDepthStateID = nil
+        encoder.setCullMode(.none)
+        encoder.setTriangleFillMode(.fill)
+
         // Manipulation handles are chrome in the same category as the overlays below; draw them even
         // when `settings` is absent so a host can register handles without a full overlay settings block.
         drawHandlesIfNeeded(
@@ -206,17 +226,15 @@ final class MetalViewportOverlayPass: @unchecked Sendable {
 
         var frameUniforms = frameUniforms
         encoder.setRenderPipelineState(linePipeline)
-        encoder.setCullMode(.none)
-        encoder.setTriangleFillMode(.fill)
         encoder.setVertexBytes(&frameUniforms, length: MemoryLayout<GPUFrameUniforms>.stride, index: 1)
 
         if depthTestedCount > 0 {
-            encoder.setDepthStencilState(depthReadOnlyState)
+            setDepthStencilState(depthReadOnlyState, on: encoder)
             encoder.setVertexBuffer(buffer, offset: 0, index: 0)
             encoder.drawPrimitives(type: .line, vertexStart: 0, vertexCount: depthTestedCount)
         }
         if alwaysVisibleCount > 0 {
-            encoder.setDepthStencilState(depthAlwaysReadOnlyState)
+            setDepthStencilState(depthAlwaysReadOnlyState, on: encoder)
             encoder.setVertexBuffer(buffer, offset: depthTestedCount * vertexStride, index: 0)
             encoder.drawPrimitives(type: .line, vertexStart: 0, vertexCount: alwaysVisibleCount)
         }
@@ -280,9 +298,7 @@ final class MetalViewportOverlayPass: @unchecked Sendable {
             }
         }
 
-        encoder.setDepthStencilState(depthAlwaysReadOnlyState)
-        encoder.setCullMode(.none)
-        encoder.setTriangleFillMode(.fill)
+        setDepthStencilState(depthAlwaysReadOnlyState, on: encoder)
         encoder.setRenderPipelineState(iconPipeline)
         encoder.setVertexBuffer(buffer, offset: 0, index: 0)
         encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: vertices.count)
@@ -313,9 +329,7 @@ final class MetalViewportOverlayPass: @unchecked Sendable {
             drawableSize: drawableSize
         )
 
-        encoder.setDepthStencilState(depthAlwaysReadOnlyState)
-        encoder.setCullMode(.none)
-        encoder.setTriangleFillMode(.fill)
+        setDepthStencilState(depthAlwaysReadOnlyState, on: encoder)
 
         // CPU-built geometry: screen/projected lines + the (rare) highlighted icons.
         if !geometry.lineVertices.isEmpty {
@@ -382,11 +396,10 @@ final class MetalViewportOverlayPass: @unchecked Sendable {
         pruneBillboardCaches(keepingBatchCount: batches.count)
 
         var frameUniforms = frameUniforms
-        encoder.setCullMode(.none)
-        encoder.setTriangleFillMode(.fill)
         encoder.setVertexBuffer(template.buffer, offset: 0, index: 0)
         encoder.setVertexBytes(&frameUniforms, length: MemoryLayout<GPUFrameUniforms>.stride, index: 2)
 
+        var encodedPipelineID: ObjectIdentifier?
         for (batchIndex, batch) in batches.enumerated() where !batch.instances.isEmpty {
             guard let instanceBuffer = billboardInstanceBuffer(
                 for: batch,
@@ -405,11 +418,14 @@ final class MetalViewportOverlayPass: @unchecked Sendable {
                 )
             )
 
-            encoder.setRenderPipelineState(
-                batch.blendMode == .additive ? billboardAdditivePipeline : billboardAlphaPipeline
-            )
-            encoder.setDepthStencilState(
-                batch.depthMode == .alwaysVisible ? depthAlwaysReadOnlyState : depthReadOnlyState
+            let pipeline = batch.blendMode == .additive ? billboardAdditivePipeline : billboardAlphaPipeline
+            if ObjectIdentifier(pipeline) != encodedPipelineID {
+                encodedPipelineID = ObjectIdentifier(pipeline)
+                encoder.setRenderPipelineState(pipeline)
+            }
+            setDepthStencilState(
+                batch.depthMode == .alwaysVisible ? depthAlwaysReadOnlyState : depthReadOnlyState,
+                on: encoder
             )
             encoder.setVertexBuffer(instanceBuffer, offset: 0, index: 1)
             encoder.setVertexBytes(

@@ -3372,8 +3372,8 @@ public final class MetalRenderer: @MainActor Renderer {
             value = (value ^ UInt64(column.w.bitPattern)) &* prime
             return value
         }
-        var generation = UInt64(snapshot.shadowItems.count)
-        for item in snapshot.shadowItems {
+        var generation = UInt64(snapshot.shadowItems.hot.count)
+        for item in snapshot.shadowItems.hot {
             var hash: UInt64 = 14695981039346656037
             hash = (hash ^ item.visibilityObjectID) &* prime
             let columns = item.worldMatrix.simdMatrix.columns
@@ -4400,7 +4400,7 @@ public final class MetalRenderer: @MainActor Renderer {
 
     private nonisolated static func hasForegroundLayerItems(in snapshot: RenderFrameSnapshot) -> Bool {
         snapshot.settings.foregroundLayer.isEnabled
-            && snapshot.visibleItems.contains { $0.renderLayer == .foreground }
+            && snapshot.visibleItems.hot.contains { $0.renderLayer == .foreground }
     }
 
     private nonisolated static func encodeForegroundLayer(
@@ -4537,7 +4537,7 @@ public final class MetalRenderer: @MainActor Renderer {
             spotShadowActiveCount: spotLights.count,
             spotShadowRequestedCount: spotRequested,
             spotShadowMapSize: spotShadowPass.mapResolution,
-            shadowCasterMeshCount: snapshot.shadowItems.count,
+            shadowCasterMeshCount: snapshot.shadowItems.hot.count,
             directionalShadowRequestedCount: directionalRequested
         )
         // One cascaded map exists: extra casting directionals silently render unshadowed (they light
