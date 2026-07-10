@@ -415,7 +415,7 @@ public enum RendererAmbientOcclusionRadiusMode: Int, Sendable, Equatable {
 }
 
 /// The estimator the screen-space ambient occlusion evaluates.
-public enum RendererAmbientOcclusionTechnique: Int, Sendable, Equatable {
+public enum RendererAmbientOcclusionTechnique: Int, CaseIterable, Sendable, Equatable {
     /// The historical paired-sample concavity estimator (pixel- or world-radius mode) —
     /// byte-for-byte the pre-item-25 output. Default this release; GTAO promotion is a later,
     /// separate decision.
