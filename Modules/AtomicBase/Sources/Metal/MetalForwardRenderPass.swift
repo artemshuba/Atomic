@@ -566,9 +566,10 @@ final class MetalForwardRenderPass: @unchecked Sendable {
             : pipeline
 
         drawEncoder.encoderState.begin(encoder)
-        drawEncoder.encoderState.setRenderPipelineState(effectivePipeline, on: encoder)
         encoder.setFrontFacing(.counterClockwise)
-        drawEncoder.encoderState.setCullMode(.back, on: encoder)
+        // No pipeline/cull/frame-byte binds here: every draw path below binds its own through the
+        // state cache, and prologue state that the first drawer (often the viewport grid, with an
+        // empty background layer) replaces unconsumed is itself a validation warning.
 
         if let sampler = pipelines.defaultSamplerState {
             encoder.setFragmentSamplerState(sampler, index: 0)
@@ -624,8 +625,14 @@ final class MetalForwardRenderPass: @unchecked Sendable {
             frameUniforms.forwardTileOptions = .zero
         }
 
-        encoder.setVertexBytes(&frameUniforms, length: MemoryLayout<GPUFrameUniforms>.stride, index: 1)
-        encoder.setFragmentBytes(&frameUniforms, length: MemoryLayout<GPUFrameUniforms>.stride, index: 1)
+        // Frame-uniform bytes bind lazily: the first layer block that actually draws binds them, and
+        // the grid invalidates them (it overwrites both slots with its own payloads).
+        var frameUniformBytesCurrent = false
+        func bindFrameUniformBytes() {
+            encoder.setVertexBytes(&frameUniforms, length: MemoryLayout<GPUFrameUniforms>.stride, index: 1)
+            encoder.setFragmentBytes(&frameUniforms, length: MemoryLayout<GPUFrameUniforms>.stride, index: 1)
+            frameUniformBytesCurrent = true
+        }
 
         let shaderLights = snapshot.lights.prefix(MetalRenderer.maxRasterForwardLights)
         let gpuLights = shaderLights.isEmpty
@@ -686,6 +693,8 @@ final class MetalForwardRenderPass: @unchecked Sendable {
             encoder.setDepthStencilState(pipelines.depthAlwaysReadOnlyState)
             if hasClipPlane {
                 drawEncoder.bindClipPlane(enabled: false, into: &frameUniforms, encoder: encoder)
+            } else {
+                bindFrameUniformBytes()
             }
             drawEncoder.drawRenderItemSnapshots(
                 backgroundItems,
@@ -698,60 +707,63 @@ final class MetalForwardRenderPass: @unchecked Sendable {
             )
             if hasClipPlane {
                 drawEncoder.bindClipPlane(enabled: true, into: &frameUniforms, encoder: encoder)
+                frameUniformBytesCurrent = true
             }
         }
 
-        var frameUniformBytesOverwritten = false
         if drawsOpaqueLayers && drawsViewportGrid {
             // HDR ordering: the grid alpha-blends into the scene color, so it needs the
             // format-matched variant when the pass targets the HDR transient.
             let gridPipeline = targetColorFormat.map { pipelines.formatMatchedGridPlanePipeline(colorFormat: $0) }
                 ?? pipelines.viewportGridPlanePipeline
-            frameUniformBytesOverwritten = drawViewportGridIfNeeded(
+            if drawViewportGridIfNeeded(
                 settings: options.viewportGrid,
                 frameUniforms: frameUniforms,
                 pipeline: gridPipeline,
                 depthState: depthAlwaysReadOnlyState,
                 encoder: encoder
-            )
+            ) {
+                frameUniformBytesCurrent = false
+            }
         }
 
         if !mainItems.isEmpty {
-            drawEncoder.encoderState.setRenderPipelineState(effectivePipeline, on: encoder)
             drawEncoder.encoderState.setTriangleFillMode(options.isWireframeModeEnabled ? .lines : .fill, on: encoder)
-            // The base bind at the top of the pass already holds these bytes; rebinding them while
-            // still unconsumed (empty background, no grid) is itself a validation warning.
-            if frameUniformBytesOverwritten {
-                encoder.setVertexBytes(&frameUniforms, length: MemoryLayout<GPUFrameUniforms>.stride, index: 1)
-                encoder.setFragmentBytes(&frameUniforms, length: MemoryLayout<GPUFrameUniforms>.stride, index: 1)
-            }
-            encoder.setDepthStencilState(pipelines.depthState)
             drawEncoder.splitMainItemSnapshots(mainItems, cameraPosition: frameUniforms.cameraPositionAndTime,
                                                separateReducedResolution: separateReducedResolution)
-            if drawsOpaqueLayers && hasClipPlane {
-                // Draw opted-out opaque meshes (they render whole) with the cut disabled, the rest with
-                // the cut on, then fill the exposed cut faces of the clipped meshes with the cap pass.
-                drawEncoder.encodeClippedOpaqueMainItems(
-                    frameUniforms: &frameUniforms,
-                    cold: cold,
-                    pipeline: pipeline,
-                    encoder: encoder,
-                    stats: &stats,
-                    sampleCount: sampleCount,
-                    hiZCulledObjectIDs: hiZCulledObjectIDs,
-                    shaderColorFormat: targetColorFormat
-                )
-            } else if drawsOpaqueLayers {
-                drawEncoder.drawOpaqueMainItemSnapshots(
-                    drawEncoder.opaqueMainItemSnapshots,
-                    cold: cold,
-                    culledObjectIDs: hiZCulledObjectIDs,
-                    encoder: encoder,
-                    stats: &stats,
-                    basePipeline: pipeline,
-                    sampleCount: sampleCount,
-                    shaderColorFormat: targetColorFormat
-                )
+            // Each segment binds pipeline/frame bytes only when its bucket actually draws — state that
+            // the next segment would replace unconsumed is a validation warning.
+            if drawsOpaqueLayers && !drawEncoder.opaqueMainItemSnapshots.isEmpty {
+                drawEncoder.encoderState.setRenderPipelineState(effectivePipeline, on: encoder)
+                if !frameUniformBytesCurrent {
+                    bindFrameUniformBytes()
+                }
+                encoder.setDepthStencilState(pipelines.depthState)
+                if hasClipPlane {
+                    // Draw opted-out opaque meshes (they render whole) with the cut disabled, the rest with
+                    // the cut on, then fill the exposed cut faces of the clipped meshes with the cap pass.
+                    drawEncoder.encodeClippedOpaqueMainItems(
+                        frameUniforms: &frameUniforms,
+                        cold: cold,
+                        pipeline: pipeline,
+                        encoder: encoder,
+                        stats: &stats,
+                        sampleCount: sampleCount,
+                        hiZCulledObjectIDs: hiZCulledObjectIDs,
+                        shaderColorFormat: targetColorFormat
+                    )
+                } else {
+                    drawEncoder.drawOpaqueMainItemSnapshots(
+                        drawEncoder.opaqueMainItemSnapshots,
+                        cold: cold,
+                        culledObjectIDs: hiZCulledObjectIDs,
+                        encoder: encoder,
+                        stats: &stats,
+                        basePipeline: pipeline,
+                        sampleCount: sampleCount,
+                        shaderColorFormat: targetColorFormat
+                    )
+                }
             }
 
             if drawsTransparentLayer,
@@ -759,8 +771,9 @@ final class MetalForwardRenderPass: @unchecked Sendable {
                let transparentPipeline,
                let depthReadOnlyState {
                 drawEncoder.encoderState.setRenderPipelineState(transparentPipeline, on: encoder)
-                encoder.setVertexBytes(&frameUniforms, length: MemoryLayout<GPUFrameUniforms>.stride, index: 1)
-                encoder.setFragmentBytes(&frameUniforms, length: MemoryLayout<GPUFrameUniforms>.stride, index: 1)
+                if !frameUniformBytesCurrent {
+                    bindFrameUniformBytes()
+                }
                 encoder.setDepthStencilState(depthReadOnlyState)
                 drawEncoder.drawRenderItemSnapshots(
                     drawEncoder.transparentMainItemSnapshots,
@@ -789,8 +802,9 @@ final class MetalForwardRenderPass: @unchecked Sendable {
                let effectiveTransparentPipeline,
                let depthReadOnlyState {
                 drawEncoder.encoderState.setRenderPipelineState(effectiveTransparentPipeline, on: encoder)
-                encoder.setVertexBytes(&frameUniforms, length: MemoryLayout<GPUFrameUniforms>.stride, index: 1)
-                encoder.setFragmentBytes(&frameUniforms, length: MemoryLayout<GPUFrameUniforms>.stride, index: 1)
+                if !frameUniformBytesCurrent {
+                    bindFrameUniformBytes()
+                }
                 encoder.setDepthStencilState(depthReadOnlyState)
                 drawEncoder.drawRenderItemSnapshots(
                     drawEncoder.reducedResolutionMainItemSnapshots,
