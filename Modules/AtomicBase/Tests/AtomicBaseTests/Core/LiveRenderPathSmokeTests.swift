@@ -93,7 +93,7 @@ final class LiveRenderPathSmokeTests: XCTestCase {
     ) -> RendererStats {
         let frameDone = expectation(description: "frame completion")
         driver.onDraw = { [weak renderer] in
-            renderer?.render(scene: scene, cameraOverride: nil) {
+            renderer?.render(scene: scene, cameraOverride: nil) { _ in
                 frameDone.fulfill()
             }
         }
@@ -266,7 +266,7 @@ final class LiveRenderPathSmokeTests: XCTestCase {
         let allDone = expectation(description: "burst completions (worker acquisition)")
         allDone.expectedFulfillmentCount = burst
         driver.onDraw = { [weak renderer] in
-            renderer?.render(scene: scene, cameraOverride: nil) {
+            renderer?.render(scene: scene, cameraOverride: nil) { _ in
                 allDone.fulfill()
             }
         }
@@ -296,7 +296,7 @@ final class LiveRenderPathSmokeTests: XCTestCase {
         let allDone = expectation(description: "burst completions (eager)")
         allDone.expectedFulfillmentCount = burst
         driver.onDraw = { [weak renderer] in
-            renderer?.render(scene: scene, cameraOverride: nil) {
+            renderer?.render(scene: scene, cameraOverride: nil) { _ in
                 allDone.fulfill()
             }
         }
@@ -471,7 +471,7 @@ final class LiveRenderPathSmokeTests: XCTestCase {
         let allDone = expectation(description: "burst completions")
         allDone.expectedFulfillmentCount = burst
         driver.onDraw = { [weak renderer] in
-            renderer?.render(scene: scene, cameraOverride: nil) {
+            renderer?.render(scene: scene, cameraOverride: nil) { _ in
                 allDone.fulfill()
             }
         }

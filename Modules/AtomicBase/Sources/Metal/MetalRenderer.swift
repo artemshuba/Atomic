@@ -1475,11 +1475,12 @@ public final class MetalRenderer: @MainActor Renderer {
 
     /// Renders one synchronous live frame for `scene` using an optional camera override.
     public func render(scene: Scene, cameraOverride: Node?) {
-        renderFrame(scene: scene, cameraOverride: cameraOverride, allowsAsyncWorkerSubmission: false) {}
+        renderFrame(scene: scene, cameraOverride: cameraOverride, allowsAsyncWorkerSubmission: false) { _ in }
     }
 
-    /// Renders one live frame and calls `completion` after presentation work is queued.
-    public func render(scene: Scene, cameraOverride: Node?, completion: @MainActor @escaping () -> Void) {
+    /// Renders one live frame and calls `completion` after presentation work is queued, reporting
+    /// whether this call actually produced a frame (see ``RenderFrameOutcome``).
+    public func render(scene: Scene, cameraOverride: Node?, completion: @MainActor @escaping (RenderFrameOutcome) -> Void) {
         renderFrame(scene: scene, cameraOverride: cameraOverride, allowsAsyncWorkerSubmission: true, completion: completion)
     }
 
@@ -1487,7 +1488,7 @@ public final class MetalRenderer: @MainActor Renderer {
         scene: Scene,
         cameraOverride: Node?,
         allowsAsyncWorkerSubmission: Bool,
-        completion: @MainActor @escaping () -> Void
+        completion: @MainActor @escaping (RenderFrameOutcome) -> Void
     ) {
         applySceneBackgroundEnvironment(scene.environment.background)
         let usesAsyncWorkerSubmission = allowsAsyncWorkerSubmission && usesAsyncRenderWorker
@@ -1498,12 +1499,16 @@ public final class MetalRenderer: @MainActor Renderer {
         // (coalesced frame → `skipPublish`, worker-submitted frame → `deferToAsyncCompletion`).
         var (frameStats, statsRecording) = statsRecorder.begin()
         let previousStats = statsRecording.previousStats
+        // What this call did, reported to `completion` for every path that finishes synchronously
+        // (worker-submitted frames report `.presented` from the worker completion instead). Every
+        // early exit below downgrades this before returning.
+        var frameOutcome = RenderFrameOutcome.presented
         defer {
             statsRecording.finish(&frameStats) { [self] frameStats, previousStats in
                 finalizeFrameStats(&frameStats, previousStats: previousStats, frameStart: frameStart)
             }
             if !statsRecording.finishedAsynchronously {
-                completion()
+                completion(frameOutcome)
             }
         }
 
@@ -1515,11 +1520,13 @@ public final class MetalRenderer: @MainActor Renderer {
                 )
             }
             frameStats.frameStatus = .skippedNoActiveCamera
+            frameOutcome = .skipped
             return
         }
 
         guard forwardPass.isReady else {
             frameStats.frameStatus = .skippedRendererNotReady
+            frameOutcome = .skipped
             return
         }
 
@@ -1528,6 +1535,7 @@ public final class MetalRenderer: @MainActor Renderer {
             // Coalesce that request without publishing a synthetic "not ready" frame: replacing the
             // last real stats row makes diagnostics flicker and can cause SwiftUI overlay churn.
             statsRecording.skipPublish()
+            frameOutcome = .coalesced
             return
         }
 
@@ -1564,7 +1572,7 @@ public final class MetalRenderer: @MainActor Renderer {
                 previousStats: previousStats,
                 frameStart: frameStart,
                 stats: &frameStats,
-                completion: completion
+                completion: { completion(.presented) }
             )
             if scheduledAsynchronously {
                 statsRecording.deferToAsyncCompletion()
@@ -2100,7 +2108,7 @@ public final class MetalRenderer: @MainActor Renderer {
                     finalizeFrameStats(&frameStats, previousStats: previousStats, frameStart: frameStart)
                 }
             },
-            completion: completion
+            completion: { completion(.presented) }
         )
         switch framePacer.submit(submitRequest, renderWorker: renderWorker) {
         case .submittedSynchronously:
@@ -2111,6 +2119,7 @@ public final class MetalRenderer: @MainActor Renderer {
             statsRecording.deferToAsyncCompletion()
         case .coalesced:
             frameStats.frameStatus = .skippedRendererNotReady
+            frameOutcome = .coalesced
         }
     }
 
@@ -3816,7 +3825,7 @@ public final class MetalRenderer: @MainActor Renderer {
         }
 
         for _ in 0..<max(1, frames) {
-            renderFrame(scene: scene, cameraOverride: cameraNode, allowsAsyncWorkerSubmission: false) {}
+            renderFrame(scene: scene, cameraOverride: cameraNode, allowsAsyncWorkerSubmission: false) { _ in }
         }
 
         // Read the final frame back through a shared copy. The queue is FIFO, so the blit fences all

@@ -193,7 +193,7 @@ public final class RenderLoop {
             didLogMissingRenderCamera = false
         }
         
-        renderer.render(scene: scene, cameraOverride: renderCameraOverride) { [weak self] in
+        renderer.render(scene: scene, cameraOverride: renderCameraOverride) { [weak self] outcome in
             guard let self else { return }
             // Keep on-demand hosts awake while the renderer is loading resources or while a progressive
             // preview is still converging (sample accumulation, denoise, upscale). Each still-unconverged
@@ -202,7 +202,12 @@ public final class RenderLoop {
                 requestContinuousRendering(for: RenderLoop.defaultContinuousRenderDuration)
             }
 
-            frameRendered.send()
+            // Only frames that actually reached presentation count as "rendered": coalesced ticks
+            // (display link running ahead of the render worker) used to fire this too, which made
+            // the viewport FPS readout show the display refresh rate instead of the frame rate.
+            if outcome == .presented {
+                frameRendered.send()
+            }
         }
     }
 

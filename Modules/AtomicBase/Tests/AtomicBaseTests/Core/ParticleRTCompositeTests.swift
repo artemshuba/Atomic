@@ -89,7 +89,7 @@ final class ParticleRTCompositeTests: XCTestCase {
     ) -> RendererStats {
         let frameDone = expectation(description: "frame completion")
         driver.onDraw = { [weak renderer] in
-            renderer?.render(scene: scene, cameraOverride: nil) {
+            renderer?.render(scene: scene, cameraOverride: nil) { _ in
                 frameDone.fulfill()
             }
         }

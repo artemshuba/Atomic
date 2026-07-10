@@ -69,7 +69,7 @@ final class ScaleBaselineTests: XCTestCase {
     ) -> RendererStats {
         let frameDone = expectation(description: "frame completion")
         driver.onDraw = { [weak renderer] in
-            renderer?.render(scene: scene, cameraOverride: nil) {
+            renderer?.render(scene: scene, cameraOverride: nil) { _ in
                 frameDone.fulfill()
             }
         }

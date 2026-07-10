@@ -260,6 +260,23 @@ final class RenderLoopTests: XCTestCase {
         renderer.completePendingRender()
 
         XCTAssertEqual(frameRenderedCount, 1)
+
+        // Coalesced and skipped ticks are not presented frames: the observer must not fire for
+        // them, or the viewport FPS readout reports the display-link rate instead of the real
+        // frame rate (120 instead of 30 FPS).
+        renderer.hasPendingRenderResources = false   // keep the continuous-render expectation exact
+        renderer.nextFrameOutcome = .coalesced
+        renderLoop.tick(1.0 / 60.0)
+        renderer.completePendingRender()
+        XCTAssertEqual(frameRenderedCount, 1, "a coalesced tick must not count as a presented frame")
+        renderer.nextFrameOutcome = .skipped
+        renderLoop.tick(1.0 / 60.0)
+        renderer.completePendingRender()
+        XCTAssertEqual(frameRenderedCount, 1, "a skipped tick must not count as a presented frame")
+        renderer.nextFrameOutcome = .presented
+        renderLoop.tick(1.0 / 60.0)
+        renderer.completePendingRender()
+        XCTAssertEqual(frameRenderedCount, 2)
         XCTAssertEqual(requestedDurations, [RenderLoop.defaultContinuousRenderDuration])
         withExtendedLifetime(subscription) {}
     }
@@ -356,12 +373,16 @@ private final class RenderLoopSpyRenderer: Renderer {
         renderedCameraOverrides.append(cameraOverride)
     }
 
-    func render(scene: Scene, cameraOverride: Node?, completion: @MainActor @escaping () -> Void) {
+    /// Outcome the stub reports for each completed frame (tests flip it to `.coalesced`).
+    var nextFrameOutcome: RenderFrameOutcome = .presented
+
+    func render(scene: Scene, cameraOverride: Node?, completion: @MainActor @escaping (RenderFrameOutcome) -> Void) {
         render(scene: scene, cameraOverride: cameraOverride)
+        let outcome = nextFrameOutcome
         if defersRenderCompletion {
-            pendingRenderCompletions.append(completion)
+            pendingRenderCompletions.append { completion(outcome) }
         } else {
-            completion()
+            completion(outcome)
         }
     }
 

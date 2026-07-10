@@ -194,37 +194,54 @@ enum AtomicValidateCLI {
     }
 
     /// JSON-level texture existence pass: any "...Texture" string value is a path relative to the
-    /// scene file. Catches missing files regardless of loader fallbacks.
+    /// file that references it. Follows `.amaterial`/`.ascene` asset references one level deep, so
+    /// packages that factor materials into assets are checked end to end regardless of loader
+    /// fallbacks.
     private static func checkTextureReferences(sceneURL: URL, validation: inout Validation) {
-        guard let data = try? Data(contentsOf: sceneURL),
-              let root = try? JSONSerialization.jsonObject(with: data) else {
-            return  // the loader will report the parse failure with a better path
-        }
-        let baseURL = sceneURL.deletingLastPathComponent()
         var missing = Set<String>()
         var referenced = 0
+        var scannedDocuments = Set<String>()
 
-        func walk(_ value: Any) {
-            if let object = value as? [String: Any] {
-                for (key, entry) in object {
-                    if key.hasSuffix("Texture") || key == "diffuse" || key == "normal",
-                       let path = entry as? String {
-                        referenced += 1
-                        if !FileManager.default.fileExists(atPath: baseURL.appendingPathComponent(path).path) {
-                            missing.insert(path)
-                        }
-                    } else {
-                        walk(entry)
-                    }
-                }
-            } else if let array = value as? [Any] {
-                for entry in array { walk(entry) }
+        func scan(documentURL: URL) {
+            guard scannedDocuments.insert(documentURL.standardizedFileURL.path).inserted,
+                  let data = try? Data(contentsOf: documentURL),
+                  let root = try? JSONSerialization.jsonObject(with: data) else {
+                return  // the loader will report the parse failure with a better path
             }
+            let baseURL = documentURL.deletingLastPathComponent()
+
+            func walk(_ value: Any) {
+                if let object = value as? [String: Any] {
+                    for (key, entry) in object {
+                        if key.hasSuffix("Texture") || key == "diffuse" || key == "normal",
+                           let path = entry as? String {
+                            referenced += 1
+                            if !FileManager.default.fileExists(atPath: baseURL.appendingPathComponent(path).path) {
+                                missing.insert(path)
+                            }
+                        } else if key == "asset", let path = entry as? String,
+                                  path.hasSuffix(".amaterial") || path.hasSuffix(".ascene") {
+                            let assetURL = baseURL.appendingPathComponent(path)
+                            if FileManager.default.fileExists(atPath: assetURL.path) {
+                                scan(documentURL: assetURL)
+                            } else {
+                                missing.insert(path)
+                            }
+                        } else {
+                            walk(entry)
+                        }
+                    }
+                } else if let array = value as? [Any] {
+                    for entry in array { walk(entry) }
+                }
+            }
+            walk(root)
         }
-        walk(root)
+
+        scan(documentURL: sceneURL)
         validation.stats["textureReferences"] = referenced
         for path in missing.sorted() {
-            validation.errors.append("missing texture file: \(path)")
+            validation.errors.append("missing texture or asset file: \(path)")
         }
     }
 

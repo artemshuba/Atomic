@@ -908,6 +908,17 @@ extension RendererSpecularAntialiasingSettings {
 /// High-level renderer path requested by a host. `pathTracer` is the public contract
 /// for a future progressive path-traced mode; renderers that do not support it must fall
 /// back to the realtime path without changing scene semantics.
+/// What one live `render(scene:cameraOverride:completion:)` call actually did.
+public enum RenderFrameOutcome: Sendable, Equatable {
+    /// A frame was encoded and its presentation queued (synchronously or via the render worker).
+    case presented
+    /// The tick was absorbed without producing a frame: the worker was still encoding the previous
+    /// frame (or the pacer coalesced the request). Nothing new reaches the display for this call.
+    case coalesced
+    /// Rendering was skipped entirely (no active camera, renderer not ready, allocation failure).
+    case skipped
+}
+
 public enum RendererMode: String, Codable, CaseIterable, Sendable, Equatable {
     case realtime
     case pathTracer
@@ -2674,12 +2685,15 @@ public protocol Renderer: AnyObject {
     func render(scene: Scene)
     /// Renders `scene`, overriding the camera with `cameraOverride` (e.g. the editor viewport camera).
     func render(scene: Scene, cameraOverride: Node?)
-    /// Renders `scene` and invokes `completion` after the frame's renderer stats are ready.
+    /// Renders `scene` and invokes `completion` after the frame's renderer stats are ready, with
+    /// what the call actually did (``RenderFrameOutcome``): hosts must not treat a `.coalesced` or
+    /// `.skipped` tick as a presented frame (the viewport FPS readout counted coalesced ticks and
+    /// showed the display-link rate instead of the real frame rate).
     ///
     /// Synchronous renderers call `completion` before returning. Off-main renderers may return
     /// immediately and call `completion` later on the main actor once their worker has submitted the
     /// frame and published `stats`.
-    func render(scene: Scene, cameraOverride: Node?, completion: @MainActor @escaping () -> Void)
+    func render(scene: Scene, cameraOverride: Node?, completion: @MainActor @escaping (RenderFrameOutcome) -> Void)
 
     /// Allocates a persistent GPU color/depth target for an interactive secondary camera view.
     /// Returns `nil` when the backend does not support render-to-texture views.
@@ -2832,9 +2846,9 @@ public extension Renderer {
     }
 
     /// Default completion render path for synchronous renderers.
-    func render(scene: Scene, cameraOverride: Node?, completion: @MainActor @escaping () -> Void) {
+    func render(scene: Scene, cameraOverride: Node?, completion: @MainActor @escaping (RenderFrameOutcome) -> Void) {
         render(scene: scene, cameraOverride: cameraOverride)
-        completion()
+        completion(.presented)
     }
 
     /// Default renderers do not expose interactive render-to-texture views.

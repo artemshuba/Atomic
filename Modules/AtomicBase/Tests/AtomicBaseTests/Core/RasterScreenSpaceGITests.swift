@@ -84,7 +84,7 @@ final class RasterScreenSpaceGITests: XCTestCase {
         for _ in 0..<count {
             let frameDone = expectation(description: "frame")
             driver.onDraw = { [weak renderer] in
-                renderer?.render(scene: scene, cameraOverride: nil) { frameDone.fulfill() }
+                renderer?.render(scene: scene, cameraOverride: nil) { _ in frameDone.fulfill() }
             }
             view.draw()
             wait(for: [frameDone], timeout: 15)
@@ -228,7 +228,7 @@ final class RasterScreenSpaceGITests: XCTestCase {
         for frame in 0..<24 {
             let frameDone = expectation(description: "frame")
             driver.onDraw = { [weak renderer] in
-                renderer?.render(scene: scene, cameraOverride: nil) { frameDone.fulfill() }
+                renderer?.render(scene: scene, cameraOverride: nil) { _ in frameDone.fulfill() }
             }
             view.draw()
             wait(for: [frameDone], timeout: 15)

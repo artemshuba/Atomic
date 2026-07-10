@@ -324,7 +324,7 @@ final class RasterTemporalStabilityProbeTests: XCTestCase {
         for _ in 0..<6 {
             let frameDone = expectation(description: "frame")
             driver.onDraw = { [weak renderer] in
-                renderer?.render(scene: scene, cameraOverride: nil) { frameDone.fulfill() }
+                renderer?.render(scene: scene, cameraOverride: nil) { _ in frameDone.fulfill() }
             }
             view.draw()
             wait(for: [frameDone], timeout: 15)

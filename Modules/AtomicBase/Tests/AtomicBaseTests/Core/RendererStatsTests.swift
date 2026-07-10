@@ -860,7 +860,9 @@ final class RendererStatsTests: XCTestCase {
         // coalesces a busy frame via `skipPublish()`, and defers to the worker completion via
         // `deferToAsyncCompletion()`; the `defer` finalizes+publishes only when the token still opts in.
         XCTAssertTrue(source.contains("var (frameStats, statsRecording) = statsRecorder.begin()"))
-        XCTAssertTrue(source.contains("statsRecording.skipPublish()\n            return"))
+        // The coalesced tick also downgrades the completion outcome (the honest-FPS fix) before
+        // returning, so the guard pins the full three-line sequence.
+        XCTAssertTrue(source.contains("statsRecording.skipPublish()\n            frameOutcome = .coalesced\n            return"))
         XCTAssertTrue(source.contains("statsRecording.deferToAsyncCompletion()"))
         XCTAssertTrue(source.contains("statsRecording.finish(&frameStats)"))
         // The async completion finalizes the shared frame stats box (the graph pass
