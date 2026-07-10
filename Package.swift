@@ -69,6 +69,11 @@ let package = Package(
             path: "Tools/AtomicValidate"
         ),
         .testTarget(
+            name: "AtomicPlanDomainTests",
+            dependencies: ["AtomicPlanDomain"],
+            path: "Modules/AtomicRoom/Tests/AtomicPlanDomainTests"
+        ),
+        .testTarget(
             name: "AtomicBaseTests",
             dependencies: ["AtomicBase"],
             path: "Modules/AtomicBase/Tests/AtomicBaseTests",
