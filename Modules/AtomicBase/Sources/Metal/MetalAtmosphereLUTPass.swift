@@ -28,7 +28,10 @@ final class MetalAtmosphereLUTPass {
         var view: SIMD4<Float>
     }
 
-    private struct ViewIdentity: Equatable {
+    /// Quantized camera/Sun view key for the sky-view + aerial LUTs. `internal` (not `private`) only so
+    /// the altitude-clamp policy in ``makeViewIdentity(profile:cameraPosition:sunDirection:)`` is unit
+    /// testable, matching how ``makeParams(profile:)`` exposes its layout helper.
+    struct ViewIdentity: Equatable {
         var optical: AtmosphereOpticalIdentity
         var altitudeBin: Int
         var sunZenithBin: Int
@@ -233,7 +236,9 @@ final class MetalAtmosphereLUTPass {
             view: SIMD4<Float>(cameraRadius, max(-1, min(1, sunZenithCosine)), 0, 0))
     }
 
-    private static func makeViewIdentity(
+    /// Quantizes the planet-relative camera altitude and Sun-zenith into the sky-view/aerial LUT cache
+    /// key. `internal` for `@testable` access to the altitude-clamp policy below.
+    static func makeViewIdentity(
         profile: AtmosphereProfile,
         cameraPosition: Vector3,
         sunDirection: Vector3
@@ -244,9 +249,19 @@ final class MetalAtmosphereLUTPass {
         let up = cameraRadius > 1e-6 ? relativeCamera / cameraRadius : Vector3(0, 1, 0)
         let normalizedSun = sunDirection.length() > 1e-6 ? sunDirection.normalized() : Vector3(0, 1, 0)
         let thickness = max(profile.topRadius - profile.bottomRadius, 1e-4)
+        // Clamp the altitude fraction to the shell [bottom, top] before binning into 0...256. An
+        // exo-atmospheric camera (e.g. planet-from-orbit at several planet radii) otherwise yields bins
+        // in the tens of thousands, so every ~thickness/256 of altitude change flips the identity and
+        // re-bakes the sky-view + two aerial 3D LUTs while the camera zooms — wasted per-frame work for
+        // LUTs a space camera must not sample anyway (the froxel parameterization is endo-atmospheric;
+        // the aerial shader delegates exo cameras to the per-sample integrator). Clamping first also
+        // keeps the Int conversion in range for arbitrarily distant cameras. Via `quantizedView` this
+        // pins the baked camera radius to at most `topRadius`; inside the shell the bin still tracks
+        // altitude so endo cameras vary as before.
+        let altitudeFraction = min(1, max(0, (cameraRadius - profile.bottomRadius) / thickness))
         return ViewIdentity(
             optical: AtmosphereOpticalIdentity(profile: profile),
-            altitudeBin: Int(((cameraRadius - profile.bottomRadius) / thickness * 256).rounded()),
+            altitudeBin: Int((altitudeFraction * 256).rounded()),
             sunZenithBin: Int((max(-1, min(1, Vector3.dot(up, normalizedSun))) * 512).rounded()))
     }
 

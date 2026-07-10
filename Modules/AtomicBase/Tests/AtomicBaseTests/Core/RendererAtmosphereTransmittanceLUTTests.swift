@@ -100,6 +100,44 @@ final class RendererAtmosphereTransmittanceLUTTests: XCTestCase {
                        "changing an optical coefficient must invalidate the LUT")
     }
 
+    func testViewIdentityClampsExoAtmosphericAltitudeToStopChurn() {
+        // Regression for the exo-atmospheric aerial-perspective fix: an unclamped altitude bin let a
+        // space camera churn the sky-view + aerial 3D LUTs every ~thickness/256 of altitude change,
+        // re-baking LUTs it must not even sample. The bin must saturate at the shell top (256).
+        let profile = AtmosphereProfile(bottomRadius: 6_360, topRadius: 6_420)
+        let sun = Vector3(0, 1, 0)
+
+        // Two very different orbital radii along the same radial direction. Unclamped their bins would
+        // be tens of thousands apart; clamped, both pin to the top shell and share one identity.
+        let atTop = MetalAtmosphereLUTPass.makeViewIdentity(
+            profile: profile, cameraPosition: Vector3(0, profile.topRadius, 0), sunDirection: sun)
+        let lowOrbit = MetalAtmosphereLUTPass.makeViewIdentity(
+            profile: profile, cameraPosition: Vector3(0, profile.topRadius * 1.5, 0), sunDirection: sun)
+        let highOrbit = MetalAtmosphereLUTPass.makeViewIdentity(
+            profile: profile, cameraPosition: Vector3(0, profile.topRadius * 3.4, 0), sunDirection: sun)
+
+        XCTAssertEqual(atTop.altitudeBin, 256, "an exo-atmospheric camera pins to the shell top (bin 256)")
+        XCTAssertEqual(lowOrbit, atTop,
+                       "exo-atmospheric altitude must not churn the view identity")
+        XCTAssertEqual(highOrbit, atTop,
+                       "two different orbital radii must produce one identity (no per-frame re-bake)")
+
+        // Inside the shell the bin still tracks altitude, so endo-atmospheric cameras vary as before.
+        let thickness = profile.topRadius - profile.bottomRadius
+        let lowEndo = MetalAtmosphereLUTPass.makeViewIdentity(
+            profile: profile,
+            cameraPosition: Vector3(0, profile.bottomRadius + thickness * 0.25, 0),
+            sunDirection: sun)
+        let highEndo = MetalAtmosphereLUTPass.makeViewIdentity(
+            profile: profile,
+            cameraPosition: Vector3(0, profile.bottomRadius + thickness * 0.75, 0),
+            sunDirection: sun)
+        XCTAssertEqual(lowEndo.altitudeBin, 64)
+        XCTAssertEqual(highEndo.altitudeBin, 192)
+        XCTAssertNotEqual(lowEndo, highEndo,
+                          "an endo-atmospheric camera must still vary the identity by altitude")
+    }
+
     func testOzoneParametersReachTheLUTPass() {
         let profile = AtmosphereProfile(
             bottomRadius: 100,

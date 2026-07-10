@@ -89,6 +89,15 @@ static inline float3 atomic_aerial_perspective_core(float3 camPos, float3 worldP
 /// Atmosphere V2 froxel lookup. The paired 3D LUTs contain unit-white-Sun radiance and RGB segment
 /// transmittance in camera-relative spherical coordinates. A 1³ placeholder falls back to the bounded
 /// inline integrator above, keeping disabled/unprepared frames safe.
+///
+/// The froxel parameterization is endo-atmospheric only: rays are indexed by azimuth about camera-up
+/// and elevation μ = dot(ray, up), and the LUTs are baked for one quantized camera radius and one
+/// Sun-zenith angle. That is valid near/inside the shell but degenerate from orbit — the whole planet
+/// disk collapses into a fraction of one μ row (a cone converging at nadir) and the single baked
+/// Sun-zenith erases the day/night terminator. At/above the atmosphere top this delegates to
+/// `atomic_aerial_perspective_core`, which integrates per sample at the actual world positions and is
+/// correct from space. A thin blend band just above the top cross-fades the two so a descending camera
+/// does not pop as it crosses the shell.
 static inline float3 atomic_aerial_perspective_lut_core(
     float3 camPos, float3 worldPos,
     float4 enabledRadii, float4 rayleigh, float4 mie, float3 planetCenter,
@@ -121,6 +130,21 @@ static inline float3 atomic_aerial_perspective_lut_core(
 
     float b = dot(relativeCamera, rayDir);
     float top = enabledRadii.z;
+
+    // Exo-atmosphere gate. The froxel LUTs are endo-atmospheric only (see the function comment): from
+    // orbit their azimuth/μ parameterization degenerates into a nadir cone and a single baked
+    // Sun-zenith, so above the shell we hand off to the per-sample core integrator instead. Blend over
+    // a thin band [top, top·1.15] — LUT weight 1 at the top shell, 0 at 1.15·top, smoothstep between —
+    // so a descending camera crosses in without a seam. The LUT bake clamps its baked camera radius to
+    // the atmosphere top, so inside the band the LUT side reads "as seen from the top shell", which is
+    // approximately right there and keeps the cross-fade sane. Above the band: core path only, exactly.
+    float lutWeight = 1.0 - smoothstep(top, top * 1.15, cameraRadius);
+    if (lutWeight <= 0.0) {
+        return atomic_aerial_perspective_core(
+            camPos, worldPos, enabledRadii, rayleigh, mie, planetCenter,
+            sunDir, sunRadiance, transmittanceLUT, outTransmittance);
+    }
+
     float discTop = b * b - (dot(relativeCamera, relativeCamera) - top * top);
     if (discTop <= 0.0) {
         outTransmittance = float3(1.0);
@@ -162,8 +186,24 @@ static inline float3 atomic_aerial_perspective_lut_core(
                                      r_address::clamp_to_edge,
                                      filter::linear);
     float3 normalizedRadiance = aerialRadianceLUT.sample(froxelSampler, uvw).rgb;
-    outTransmittance = clamp(aerialTransmittanceLUT.sample(froxelSampler, uvw).rgb, 0.0, 1.0);
-    return max(normalizedRadiance * sunRadiance * enabledRadii.w, float3(0.0));
+    float3 lutTransmittance = clamp(aerialTransmittanceLUT.sample(froxelSampler, uvw).rgb, 0.0, 1.0);
+    float3 lutRadiance = max(normalizedRadiance * sunRadiance * enabledRadii.w, float3(0.0));
+
+    // Inside the blend band (0 < lutWeight < 1) cross-fade the froxel lookup with the per-sample core
+    // path so the endo→exo hand-off is seamless. Blend BOTH the in-scatter radiance and the view
+    // extinction. (The degenerate early-outs above return zero inscatter / unit transmittance, which is
+    // exactly what the core path yields when the ray misses the shell, so they need no blend.)
+    if (lutWeight < 1.0) {
+        float3 coreTransmittance;
+        float3 coreRadiance = atomic_aerial_perspective_core(
+            camPos, worldPos, enabledRadii, rayleigh, mie, planetCenter,
+            sunDir, sunRadiance, transmittanceLUT, coreTransmittance);
+        outTransmittance = mix(coreTransmittance, lutTransmittance, lutWeight);
+        return mix(coreRadiance, lutRadiance, lutWeight);
+    }
+
+    outTransmittance = lutTransmittance;
+    return lutRadiance;
 }
 
 #endif // ATOMIC_AERIAL_PERSPECTIVE_H
