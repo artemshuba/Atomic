@@ -19,8 +19,8 @@ let package = Package(
         // CoreGraphics only) — the shared core consumed by a host app and the editor's plan tooling.
         // AtomicBase stays domain-agnostic; this is an optional capability module beside it.
         .library(
-            name: "PlanDomain",
-            targets: ["PlanDomain"]
+            name: "AtomicPlanDomain",
+            targets: ["AtomicPlanDomain"]
         ),
         // Headless project/scene validator for hosts and scripts: loads an .atomicproject or
         // .ascene exactly like the engine does and reports issues, stats, and misconfiguration
@@ -60,8 +60,8 @@ let package = Package(
             ]
         ),
         .target(
-            name: "PlanDomain",
-            path: "Modules/AtomicRoom/Sources/PlanDomain"
+            name: "AtomicPlanDomain",
+            path: "Modules/AtomicRoom/Sources/AtomicPlanDomain"
         ),
         .executableTarget(
             name: "AtomicValidate",
