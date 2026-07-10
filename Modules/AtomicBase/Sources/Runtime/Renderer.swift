@@ -1553,6 +1553,11 @@ public struct ShadowDiagnostics: Equatable, Sendable {
     public var spotShadowMapSize: Int
     /// Mesh items eligible to cast shadows (lit, non-emissive) submitted this frame.
     public var shadowCasterMeshCount: Int
+    /// Directional lights that asked to cast (`castsShadows`) this frame. Only **one** cascaded
+    /// shadow map exists; the strongest caster owns it and any other casting directional renders
+    /// unshadowed — hosts should surface a warning when this exceeds 1 (see
+    /// ``isOverDirectionalShadowBudget``).
+    public var directionalShadowRequestedCount: Int
 
     /// Creates a shadow diagnostics snapshot.
     public init(isEnabled: Bool = false,
@@ -1565,7 +1570,8 @@ public struct ShadowDiagnostics: Equatable, Sendable {
                 spotShadowActiveCount: Int = 0,
                 spotShadowRequestedCount: Int = 0,
                 spotShadowMapSize: Int = 0,
-                shadowCasterMeshCount: Int = 0) {
+                shadowCasterMeshCount: Int = 0,
+                directionalShadowRequestedCount: Int = 0) {
         self.isEnabled = isEnabled
         self.directionalShadowActive = directionalShadowActive
         self.directionalCascadeCount = directionalCascadeCount
@@ -1577,11 +1583,18 @@ public struct ShadowDiagnostics: Equatable, Sendable {
         self.spotShadowRequestedCount = spotShadowRequestedCount
         self.spotShadowMapSize = spotShadowMapSize
         self.shadowCasterMeshCount = shadowCasterMeshCount
+        self.directionalShadowRequestedCount = directionalShadowRequestedCount
     }
 
     /// More shadow-casting point or spot lights were requested than the renderer could service.
     public var isOverLocalShadowBudget: Bool {
         pointShadowRequestedCount > pointShadowActiveCount || spotShadowRequestedCount > spotShadowActiveCount
+    }
+
+    /// More than one directional light requested shadows: only the strongest gets the cascaded map,
+    /// the rest render unshadowed (they light through walls).
+    public var isOverDirectionalShadowBudget: Bool {
+        directionalShadowRequestedCount > 1
     }
 }
 

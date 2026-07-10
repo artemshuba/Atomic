@@ -51,9 +51,30 @@ final class MetalShadowPass: @unchecked Sendable {
     /// opts in via `castsShadows`, else the first directional at all. The fallback keeps existing
     /// single-sun scenes (which never set the flag) working, while letting a scene with several
     /// directional lights choose which one casts — consistent with how point/spot honor `castsShadows`.
+    /// The directional light that owns the (single) cascaded shadow map this frame: the **strongest**
+    /// shadow-casting directional by perceived power (`intensity × max color channel`), falling back
+    /// to the first directional when none casts. Strongest-wins is deterministic and order-independent
+    /// — with "first casting in submission order" a dim casting fill added after the sun silently
+    /// stole the sun's shadows. Ties keep the earlier light, so a
+    /// scene with equal-power casters stays stable frame to frame.
     static func directionalShadowCasterIndex(in lights: [RenderLight]) -> Int? {
-        lights.firstIndex(where: { $0.type == .directional && $0.castsShadows })
-            ?? lights.firstIndex(where: { $0.type == .directional })
+        var strongestIndex: Int?
+        var strongestPower = -Float.greatestFiniteMagnitude
+        for (index, light) in lights.enumerated() where light.type == .directional && light.castsShadows {
+            let power = light.intensity * max(light.color.x, max(light.color.y, light.color.z))
+            if power > strongestPower {
+                strongestPower = power
+                strongestIndex = index
+            }
+        }
+        return strongestIndex ?? lights.firstIndex(where: { $0.type == .directional })
+    }
+
+    /// Shadow-casting directionals submitted this frame. Only one can own the cascaded map (see
+    /// ``directionalShadowCasterIndex(in:)``); the rest render **unshadowed**, so diagnostics surface
+    /// this count for hosts to warn on.
+    static func directionalShadowCasterCount(in lights: [RenderLight]) -> Int {
+        lights.reduce(0) { $0 + ($1.type == .directional && $1.castsShadows ? 1 : 0) }
     }
 
     @MainActor
