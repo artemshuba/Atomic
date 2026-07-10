@@ -98,9 +98,12 @@ final class WorldSpaceAmbientOcclusionTests: XCTestCase {
         let junctionBase = averageLuma(baseline, junction.x, junction.y)
         let junctionAO = averageLuma(occluded, junction.x, junction.y)
         XCTAssertGreaterThan(junctionBase, 60, "corner scene must not start black")
+        // ≥7%: presence guard. The horizon kernel's ~9% here matches the converged reference
+        // (ScreenSpaceEstimatorCorrectnessTests corner test); the old ≥10% bar was calibrated to
+        // the removed paired-sample heuristic, whose saturating contact term exaggerated junctions.
         XCTAssertLessThan(
-            junctionAO, junctionBase * 0.9,
-            "world-radius AO must darken the wall/floor junction by at least 10%")
+            junctionAO, junctionBase * 0.93,
+            "world-radius AO must darken the wall/floor junction")
 
         let openBase = averageLuma(baseline, openFloor.x, openFloor.y)
         let openAO = averageLuma(occluded, openFloor.x, openFloor.y)
@@ -130,8 +133,11 @@ final class WorldSpaceAmbientOcclusionTests: XCTestCase {
             ratios.append(averageLuma(occluded, junction.x, junction.y) / base)
         }
 
+        // Presence at the miniature size: at 96 px the projected radius sits near the texel-fade
+        // floor (the fade that kills far-distance false occlusion), so the junction softens to
+        // ~7% — production viewports are an order of magnitude larger.
         XCTAssertLessThan(
-            ratios[0], 0.9, "junction darkening must be present at the smaller resolution")
+            ratios[0], 0.95, "junction darkening must be present at the smaller resolution")
         XCTAssertEqual(
             ratios[0], ratios[1], accuracy: 0.15,
             "metre-based occlusion reach must give a comparable junction darkening ratio when the output resolution doubles")

@@ -436,10 +436,11 @@ final class ShaderAlignmentTests: XCTestCase {
         XCTAssertTrue(metalSource.contains("float raster_ssao_factor("))
         XCTAssertTrue(metalSource.contains("depth2d<float> sceneDepth [[texture(3)]]"))
         XCTAssertTrue(metalSource.contains("post.aoParams.x <= 0.5"))
-        // World-radius AO mode branches off the appended aoWorldParams flag and projects the
-        // metre radius through the depth terms in aoDepthParams.
+        // World-radius AO mode branches off the appended aoWorldParams flag and routes to the
+        // horizon-slice kernel (the paired-sample world heuristic failed view-distance invariance
+        // and was removed; pixel mode keeps the legacy estimator for byte identity).
         XCTAssertTrue(metalSource.contains("post.aoWorldParams.x > 0.5"))
-        XCTAssertTrue(metalSource.contains("float raster_ssao_factor_world("))
+        XCTAssertTrue(metalSource.contains("float raster_gtao_factor("))
         XCTAssertTrue(metalSource.contains("float3 apply_color_grade("))
         XCTAssertTrue(metalSource.contains("post.gradeParams.x > 0.5"))
         // AO is applied before the bloom-composited color is optionally graded.
