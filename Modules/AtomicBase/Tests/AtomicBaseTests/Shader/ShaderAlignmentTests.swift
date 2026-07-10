@@ -604,7 +604,10 @@ final class ShaderAlignmentTests: XCTestCase {
         // The march lives once, in the shared struct-free header, and the engine path delegates to it too.
         XCTAssertTrue(sharedHeader.contains("atomic_aerial_perspective_core("))
         XCTAssertTrue(sharedHeader.contains("for (int i = 0; i < kSteps"))
-        XCTAssertTrue(engineHeader.contains("return atomic_aerial_perspective_core("))
+        // V2 LUT transport (ad616393): the engine delegates to the froxel-LUT core, which itself
+        // falls back to the inline march core when the LUTs are 1x1x1 placeholders — same math, no
+        // drift. The guard tracks the delegation, not the pre-V2 core name.
+        XCTAssertTrue(engineHeader.contains("return atomic_aerial_perspective_lut_core("))
         XCTAssertFalse(engineHeader.contains("float phaseR = (3.0 / (16.0 * pi))"))
     }
 
