@@ -61,7 +61,7 @@ let package = Package(
         ),
         .target(
             name: "PlanDomain",
-            path: "Modules/AtomicPlan/Sources/PlanDomain"
+            path: "Modules/AtomicRoom/Sources/PlanDomain"
         ),
         .executableTarget(
             name: "AtomicValidate",
