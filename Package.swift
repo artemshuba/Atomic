@@ -14,6 +14,14 @@ let package = Package(
             type: .dynamic,
             targets: ["AtomicBase"]
         ),
+        // Plan-authoring domain: metric floor plans (walls/openings/rooms/objects), topology
+        // commands, validation, and document-package path containment. Engine-free (Foundation +
+        // CoreGraphics only) — the shared core consumed by a host app and the editor's plan tooling.
+        // AtomicBase stays domain-agnostic; this is an optional capability module beside it.
+        .library(
+            name: "PlanDomain",
+            targets: ["PlanDomain"]
+        ),
         // Headless project/scene validator for hosts and scripts: loads an .atomicproject or
         // .ascene exactly like the engine does and reports issues, stats, and misconfiguration
         // warnings (machine-readable with --json). See Tools/AtomicValidate.
@@ -50,6 +58,10 @@ let package = Package(
                 .copy("Metal/Resources/ltc_matrix.f32"),
                 .copy("Metal/Resources/ltc_magnitude.f32")
             ]
+        ),
+        .target(
+            name: "PlanDomain",
+            path: "Modules/AtomicPlan/Sources/PlanDomain"
         ),
         .executableTarget(
             name: "AtomicValidate",
