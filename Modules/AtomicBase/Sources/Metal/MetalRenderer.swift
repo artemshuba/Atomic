@@ -2289,18 +2289,26 @@ public final class MetalRenderer: @MainActor Renderer {
         // inline estimator already no-ops there). At `resolutionScale == 1` the reduced pass is
         // skipped entirely, so the historical full-resolution path is byte-for-byte unchanged.
         let ambientOcclusionSettings = rasterFrameSnapshot.settings.ambientOcclusion
-        let usesReducedAO = ambientOcclusionSettings.isEnabled
-            && ambientOcclusionSettings.usesReducedResolution
+        // The dedicated AO pass runs for a reduced-resolution estimate OR for the denoise filter
+        // (which needs a texture to blur, even at resolutionScale == 1). With neither, the
+        // composite keeps the inline full-resolution estimate — the historical byte-identical path.
+        let usesDedicatedAO = ambientOcclusionSettings.isEnabled
+            && (ambientOcclusionSettings.usesReducedResolution || ambientOcclusionSettings.usesDenoise)
             && sceneColorActive
             && ambientOcclusionPass != nil
             && rasterFrameSnapshot.settings.debugViewMode == .shaded
             && postForwardDepth?.usage.contains(.shaderRead) == true
+        let aoDenoiseActive = usesDedicatedAO && ambientOcclusionSettings.usesDenoise
         let aoWidth = max(1, Int((Float(graphWidth) * ambientOcclusionSettings.resolutionScale).rounded()))
         let aoHeight = max(1, Int((Float(graphHeight) * ambientOcclusionSettings.resolutionScale).rounded()))
-        let ambientOcclusionResource: RenderGraph.ResourceHandle? = usesReducedAO
-            ? graph.declareTransient("ambientOcclusion", descriptor: RenderGraph.RenderGraphTextureDescriptor(
-                width: aoWidth, height: aoHeight, format: MTLPixelFormat.r16Float.rawValue,
-                usage: MTLTextureUsage([.renderTarget, .shaderRead]).rawValue))
+        let aoTextureDescriptor = RenderGraph.RenderGraphTextureDescriptor(
+            width: aoWidth, height: aoHeight, format: MTLPixelFormat.r16Float.rawValue,
+            usage: MTLTextureUsage([.renderTarget, .shaderRead]).rawValue)
+        let ambientOcclusionResource: RenderGraph.ResourceHandle? = usesDedicatedAO
+            ? graph.declareTransient("ambientOcclusion", descriptor: aoTextureDescriptor)
+            : nil
+        let ambientOcclusionDenoisedResource: RenderGraph.ResourceHandle? = aoDenoiseActive
+            ? graph.declareTransient("ambientOcclusionDenoised", descriptor: aoTextureDescriptor)
             : nil
         let forwardTarget = sceneColorResource ?? drawableResource
         // Abstract dependency marker: the shadows node "writes" the shadow maps, the forward node
@@ -2774,9 +2782,10 @@ public final class MetalRenderer: @MainActor Renderer {
         // Reduced-resolution SSAO: estimate occlusion at `ambientOcclusion.resolutionScale × native`
         // against the resolved opaque depth. The post composite reads this factor and upsamples it,
         // so it must be ordered before the post pass (the read edge below enforces that).
-        if usesReducedAO,
+        if usesDedicatedAO,
            let ambientOcclusionResource,
            let aoFullDepth = postForwardDepth {
+            let usesReducedResolution = ambientOcclusionSettings.usesReducedResolution
             graph.addPass("ambientOcclusion", reads: [forwardDepthResource], writes: [ambientOcclusionResource]) { [self] in
                 guard context.pipelineFailure == nil else { return }
                 guard let ambientOcclusionPass, let graphAmbientOcclusion = context.ambientOcclusion else {
@@ -2801,7 +2810,46 @@ public final class MetalRenderer: @MainActor Renderer {
                     postUniforms: aoUniforms,
                     commandBuffer: cmd
                 )
-                statsBox.stats.usedReducedResolutionAmbientOcclusion = true
+                statsBox.stats.usedReducedResolutionAmbientOcclusion = usesReducedResolution
+            }
+        }
+
+        if aoDenoiseActive,
+           let ambientOcclusionResource,
+           let ambientOcclusionDenoisedResource,
+           let aoFullDepth = postForwardDepth {
+            graph.addPass(
+                "aoDenoise",
+                reads: [ambientOcclusionResource],
+                writes: [ambientOcclusionDenoisedResource]
+            ) { [self] in
+                guard context.pipelineFailure == nil else { return }
+                guard let ambientOcclusionPass,
+                      let graphAmbientOcclusion = context.ambientOcclusion,
+                      let graphDenoised = context.ambientOcclusionDenoised else {
+                    context.pipelineFailure = .failedRenderEncoding
+                    return
+                }
+                let projection = rasterFrameSnapshot.camera.projectionMatrix
+                var aoUniforms = GPURasterPostUniforms(
+                    tintAndSaturation: SIMD4<Float>(1, 1, 1, 1),
+                    gradeParams: SIMD4<Float>(0, 1, 0, 0),
+                    aoParams: ambientOcclusionSettings.gpuParams,
+                    bloomParams: .zero,
+                    bloomOptions: .zero,
+                    aoWorldParams: ambientOcclusionSettings.gpuWorldParams(projectionMatrix: projection),
+                    aoDepthParams: ambientOcclusionSettings.gpuDepthParams(projectionMatrix: projection),
+                    aoTechniqueParams: ambientOcclusionSettings.gpuTechniqueParams(
+                        temporalFrame: temporalDitherFrame)
+                )
+                aoUniforms.aoUpsampleParams = ambientOcclusionSettings.gpuDenoiseParams
+                ambientOcclusionPass.encodeDenoise(
+                    source: graphAmbientOcclusion,
+                    sceneDepth: aoFullDepth,
+                    target: graphDenoised,
+                    postUniforms: aoUniforms,
+                    commandBuffer: cmd
+                )
             }
         }
 
@@ -2932,8 +2980,11 @@ public final class MetalRenderer: @MainActor Renderer {
                 }
             }
 
+            // The denoised AO must be declared read here even though only one of the two AO handles
+            // is bound: an unread write would get the aoDenoise pass culled from the plan.
             let postReads = [sceneColorResource]
-                + [oitAccumulationResource, oitRevealageResource, ambientOcclusionResource].compactMap { $0 }
+                + [oitAccumulationResource, oitRevealageResource, ambientOcclusionResource,
+                   ambientOcclusionDenoisedResource].compactMap { $0 }
             // At full scale the post pass writes the drawable directly (and marks the world colour done).
             // Under render scale it writes the reduced-size drawable-format target instead, and a
             // following upscale pass magnifies it to the full-resolution drawable.
@@ -2964,10 +3015,11 @@ public final class MetalRenderer: @MainActor Renderer {
                         projectionMatrix: rasterFrameSnapshot.camera.projectionMatrix),
                     aoDepthParams: rasterFrameSnapshot.settings.ambientOcclusion.gpuDepthParams(
                         projectionMatrix: rasterFrameSnapshot.camera.projectionMatrix),
-                    // Reduced AO active this frame → composite upsamples the reduced factor; otherwise
-                    // mode 0 keeps the inline full-resolution estimate.
+                    // Dedicated AO texture active this frame (reduced estimate and/or denoise) →
+                    // composite reads/upsamples it; otherwise mode 0 keeps the inline full-resolution
+                    // estimate. At resolutionScale 1 the "upsample" is a texel-aligned identity read.
                     aoUpsampleParams: rasterFrameSnapshot.settings.ambientOcclusion.gpuUpsampleParams(
-                        reducedActive: usesReducedAO),
+                        reducedActive: usesDedicatedAO),
                     aoTechniqueParams: rasterFrameSnapshot.settings.ambientOcclusion.gpuTechniqueParams(
                         temporalFrame: temporalDitherFrame),
                     // HDR ordering: the scene color is scene-referred HDR — the composite applies
@@ -3003,7 +3055,9 @@ public final class MetalRenderer: @MainActor Renderer {
                     weightedOITTargets: postOITTargets,
                     depthTexture: rasterPostDepthTexture,
                     bloomTexture: bloomTexture,
-                    ambientOcclusionTexture: usesReducedAO ? context.ambientOcclusion : nil,
+                    ambientOcclusionTexture: usesDedicatedAO
+                        ? (aoDenoiseActive ? context.ambientOcclusionDenoised : context.ambientOcclusion)
+                        : nil,
                     postUniforms: postUniforms,
                     commandBuffer: cmd
                 ) {
@@ -3175,6 +3229,7 @@ public final class MetalRenderer: @MainActor Renderer {
             context.volumetricScatter = resolve(volumetricScatterResource)
             context.volumetricDepth = resolve(volumetricDepthResource)
             context.ambientOcclusion = resolve(ambientOcclusionResource)
+            context.ambientOcclusionDenoised = resolve(ambientOcclusionDenoisedResource)
             if let accumulation = resolve(oitAccumulationResource),
                let revealage = resolve(oitRevealageResource) {
                 context.oitTargets = MetalRasterPostProcessPass.WeightedOITTargets(

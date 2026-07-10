@@ -445,6 +445,57 @@ fragment float4 f_raster_ao_reduced(RasterPostOut in [[stage_in]],
     return float4(raster_ssao_factor(in.uv, in.position.xy, sceneDepth, post), 0.0, 0.0, 1.0);
 }
 
+// Depth-aware bilateral blur over the AO factor texture, run between the AO estimate and the
+// composite when `RendererAmbientOcclusionSettings.denoiseStrength > 0`. The estimators dither by
+// design (IGN rotation/step jitter), and dithered AO is meant to be paired with exactly this
+// filter — raw noise at high intensity is otherwise visible even under TAA, whose neighborhood
+// clamp keeps rejecting a high-variance history. Uniforms contract (this pass's own uniforms
+// instance — the composite never sees it): aoUpsampleParams.y = bilateral depth sigma in view
+// metres, aoUpsampleParams.z = kernel radius in AO-target texels (1..3); aoDepthParams linearizes
+// sampled depth exactly like the composite's upsample, so edge behavior matches. Each tap weighs a
+// spatial gaussian against the view-depth difference to the center — occlusion smears across flat
+// surfaces (where the noise lives) but not across silhouettes.
+fragment float4 f_raster_ao_denoise(RasterPostOut in [[stage_in]],
+                                    texture2d<float> aoTexture [[texture(0)]],
+                                    depth2d<float> sceneDepth [[texture(1)]],
+                                    constant RasterPostUniforms& post [[buffer(0)]]) {
+    constexpr sampler pointSampler(coord::normalized, address::clamp_to_edge, filter::nearest);
+    float2 dims = float2(aoTexture.get_width(), aoTexture.get_height());
+    float2 texel = 1.0 / dims;
+
+    float depthA = post.aoDepthParams.x;
+    float depthB = post.aoDepthParams.y;
+    bool linearDepth = depthB != 0.0;
+    float centerDepth = sceneDepth.sample(pointSampler, in.uv);
+    float centerMetric = linearDepth ? depthB / (centerDepth + depthA) : centerDepth;
+    float sigmaDepth = max(post.aoUpsampleParams.y, 1e-4);
+
+    int radius = clamp(int(post.aoUpsampleParams.z), 1, 3);
+    // Spatial gaussian scaled to the kernel so the outermost ring still contributes (~0.32 weight).
+    float sigmaSpatial = max(float(radius) * 0.66, 1e-3);
+    float invTwoSigmaSq = 1.0 / (2.0 * sigmaSpatial * sigmaSpatial);
+
+    float aoAccum = 0.0;
+    float weightSum = 0.0;
+    for (int oy = -radius; oy <= radius; ++oy) {
+        for (int ox = -radius; ox <= radius; ++ox) {
+            float2 tapUV = clamp(in.uv + float2(float(ox), float(oy)) * texel,
+                                 texel * 0.5, float2(1.0) - texel * 0.5);
+            float tapDepth = sceneDepth.sample(pointSampler, tapUV);
+            float tapMetric = linearDepth ? depthB / (tapDepth + depthA) : tapDepth;
+            float spatial = exp(-float(ox * ox + oy * oy) * invTwoSigmaSq);
+            float bilateral = exp(-fabs(tapMetric - centerMetric) / sigmaDepth);
+            float weight = spatial * bilateral;
+            aoAccum += aoTexture.sample(pointSampler, tapUV).r * weight;
+            weightSum += weight;
+        }
+    }
+    float filtered = weightSum > 1e-4
+        ? aoAccum / weightSum
+        : aoTexture.sample(pointSampler, in.uv).r;
+    return float4(filtered, 0.0, 0.0, 1.0);
+}
+
 // Reconstructs the full-resolution AO factor from the reduced-resolution pass (aoUpsampleParams.x:
 // 1 = bilinear, 2 = depth-aware bilateral). The bilateral weights the four nearest reduced texels by
 // how well their representative depth — the full-resolution depth at the reduced texel center, the

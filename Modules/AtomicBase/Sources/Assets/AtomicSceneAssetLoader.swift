@@ -500,6 +500,7 @@ private struct RendererAmbientOcclusionSettingsFile: Decodable {
     var worldRadius: Float?
     var resolutionScale: Float?
     var upsampleFilter: String?
+    var denoise: Float?
     var technique: String?
     var quality: String?
 
@@ -519,6 +520,7 @@ private struct RendererAmbientOcclusionSettingsFile: Decodable {
                 path: "\(path).upsampleFilter",
                 defaultValue: defaults.upsampleFilter
             ),
+            denoiseStrength: denoise ?? defaults.denoiseStrength,
             technique: makeTechnique(path: "\(path).technique", defaultValue: defaults.technique),
             quality: makeQuality(path: "\(path).quality", defaultValue: defaults.quality)
         )

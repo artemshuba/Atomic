@@ -88,8 +88,12 @@ final class MetalFrameContext {
     var volumetricScatter: MTLTexture? = nil
     /// Marched device depth for the volumetric depth-aware upsample.
     var volumetricDepth: MTLTexture? = nil
-    /// Reduced-resolution SSAO factor, upsampled by the post composite.
+    /// Dedicated AO factor (reduced-resolution estimate and/or denoise input), read by the post
+    /// composite unless a denoised copy exists.
     var ambientOcclusion: MTLTexture? = nil
+    /// Depth-aware-blurred AO factor (`denoiseStrength > 0`); the composite prefers it over the
+    /// raw estimate.
+    var ambientOcclusionDenoised: MTLTexture? = nil
     /// Ray-traced-shadow plan for this frame (which lights trace + mask-layer assignment), built by
     /// the shadows node and consumed by the `rtShadows` node. Inactive → the frame keeps shadow maps.
     var rtShadowPlan: MetalRenderer.RTShadowPlan = .inactive

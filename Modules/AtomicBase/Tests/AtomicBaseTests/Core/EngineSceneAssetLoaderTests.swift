@@ -757,6 +757,7 @@ final class AtomicSceneAssetLoaderTests: XCTestCase {
         XCTAssertEqual(sceneAsset.renderSettings.colorGrading.vignetteIntensity, 0.22, accuracy: 0.001)
         XCTAssertEqual(sceneAsset.renderSettings.ambientOcclusion.isEnabled, true)
         XCTAssertEqual(sceneAsset.renderSettings.ambientOcclusion.technique, .gtao)
+        XCTAssertEqual(sceneAsset.renderSettings.ambientOcclusion.denoiseStrength, 0.6, accuracy: 0.001)
 
         // World-look blocks (volumetric/fog/shadow) ride along so the editor reproduces the
         // authored image; omitted fields keep renderer defaults.
@@ -1443,6 +1444,7 @@ final class AtomicSceneAssetLoaderTests: XCTestCase {
           "radiusMode": "world",
           "worldRadius": 0.75,
           "resolutionScale": 0.5,
+          "denoise": 0.6,
           "technique": "gtao",
           "quality": "high"
         },

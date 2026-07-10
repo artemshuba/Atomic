@@ -493,6 +493,15 @@ public struct RendererAmbientOcclusionSettings: Equatable, Sendable {
     /// ``RendererUpsampleFilter/bilinear`` for a slightly cheaper, softer upsample. Only consulted
     /// when ``resolutionScale`` is below `1`.
     public var upsampleFilter: RendererUpsampleFilter
+    /// Depth-aware spatial denoise applied to the AO factor before the composite, clamped to
+    /// `0...1`. `0` (default) skips the filter entirely — the estimator's raw interleaved-gradient
+    /// noise reaches the frame, byte-for-byte the historical output. Above `0`, AO is evaluated
+    /// into its own target (even at `resolutionScale == 1`) and a bilateral blur runs over it —
+    /// the strength widens the spatial kernel, while depth weighting keeps contact edges crisp.
+    /// The estimators are dithered by design (games always pair them with exactly this filter);
+    /// without it, high `intensity` values expose raw noise TAA alone cannot settle, because the
+    /// neighborhood clamp keeps rejecting a high-variance history.
+    public var denoiseStrength: Float
     /// The occlusion estimator. Default ``RendererAmbientOcclusionTechnique/ssao`` preserves the
     /// historical output byte-for-byte; ``RendererAmbientOcclusionTechnique/gtao`` upgrades the
     /// kernel to horizon-slice sampling with cosine-weighted visibility and reuses the
@@ -511,6 +520,7 @@ public struct RendererAmbientOcclusionSettings: Equatable, Sendable {
         worldRadius: Float = 0.5,
         resolutionScale: Float = 1,
         upsampleFilter: RendererUpsampleFilter = .depthAware,
+        denoiseStrength: Float = 0,
         technique: RendererAmbientOcclusionTechnique = .ssao,
         quality: RendererAmbientOcclusionQuality = .balanced
     ) {
@@ -522,6 +532,7 @@ public struct RendererAmbientOcclusionSettings: Equatable, Sendable {
         self.worldRadius = max(0.01, min(10, worldRadius))
         self.resolutionScale = max(0.25, min(1, resolutionScale))
         self.upsampleFilter = upsampleFilter
+        self.denoiseStrength = max(0, min(1, denoiseStrength))
         self.technique = technique
         self.quality = quality
     }
@@ -530,6 +541,10 @@ public struct RendererAmbientOcclusionSettings: Equatable, Sendable {
     /// `1`). At `resolutionScale == 1` the estimator runs inline in the post composite at full
     /// resolution (the historical path).
     public var usesReducedResolution: Bool { resolutionScale < 1 }
+
+    /// Whether the depth-aware spatial denoise runs on the AO factor this frame. Forces the
+    /// dedicated AO target even at ``resolutionScale`` `1` (the filter needs a texture to read).
+    public var usesDenoise: Bool { isEnabled && denoiseStrength > 0 }
 
     /// Returns a sanitized copy of these settings.
     public func sanitized() -> RendererAmbientOcclusionSettings {
@@ -542,6 +557,7 @@ public struct RendererAmbientOcclusionSettings: Equatable, Sendable {
             worldRadius: worldRadius,
             resolutionScale: resolutionScale,
             upsampleFilter: upsampleFilter,
+            denoiseStrength: denoiseStrength,
             technique: technique,
             quality: quality
         )
@@ -879,6 +895,14 @@ extension RendererAmbientOcclusionSettings {
             mode = 0
         }
         return SIMD4<Float>(mode, 0.1, 0, 0)
+    }
+
+    /// `GPURasterPostUniforms.aoUpsampleParams` packing for the AO **denoise** pass (the pass has
+    /// its own uniforms instance; the composite never sees these): y = bilateral depth sigma in
+    /// view metres (same metric as the upsample), z = kernel radius in AO-target texels —
+    /// `denoiseStrength` widens it from 1 (tight 3×3) to 3 (7×7). x/w unused by the filter.
+    var gpuDenoiseParams: SIMD4<Float> {
+        SIMD4<Float>(0, 0.1, (1 + 2 * denoiseStrength).rounded(), 0)
     }
 
     /// `GPURasterPostUniforms.aoTechniqueParams`: x = technique (0 SSAO / 1 GTAO), y = GTAO slice
@@ -2842,12 +2866,25 @@ public final class PathTracerStillRender: Sendable {
 
 public extension Renderer {
     /// Applies scene-authored look controls to renderer state before viewport/still rendering.
+    ///
+    /// `includesPostProcessing == false` applies the *neutral* look subset instead of the authored
+    /// exposure/tone-map/bloom/grade: the live path's post composite is structural (it tonemaps the
+    /// HDR scene color and cannot be skipped), so "post off" means "no look applied" — matching what
+    /// a still without post opts out of. AO, volumetrics, fog, and shadow settings are scene
+    /// lighting, not look, and always apply.
     func applySceneRenderSettings(_ settings: SceneRenderSettings) {
         let sanitized = settings.sanitized()
-        exposure = sanitized.exposure
-        toneMappingMode = sanitized.toneMappingMode
-        bloom = sanitized.bloom
-        colorGrading = sanitized.colorGrading
+        if sanitized.includesPostProcessing {
+            exposure = sanitized.exposure
+            toneMappingMode = sanitized.toneMappingMode
+            bloom = sanitized.bloom
+            colorGrading = sanitized.colorGrading
+        } else {
+            exposure = 0
+            toneMappingMode = .none
+            bloom = RendererBloomSettings(isEnabled: false)
+            colorGrading = RendererColorGradeSettings(isEnabled: false)
+        }
         ambientOcclusion = sanitized.ambientOcclusion
         volumetric = sanitized.volumetric
         fog = sanitized.fog

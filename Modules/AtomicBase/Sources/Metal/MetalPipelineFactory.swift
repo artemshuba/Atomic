@@ -695,6 +695,19 @@ enum MetalPipelineFactory {
         return try device.makeRenderPipelineState(descriptor: descriptor)
     }
 
+    /// Fullscreen `r16Float` pipeline for the depth-aware AO denoise blur (runs between the AO
+    /// estimate pass and the composite when `denoiseStrength > 0`).
+    nonisolated static func makeAmbientOcclusionDenoisePipelineState(
+        device: MTLDevice,
+        library: MTLLibrary
+    ) throws -> MTLRenderPipelineState {
+        let descriptor = MTLRenderPipelineDescriptor()
+        descriptor.vertexFunction = library.makeFunction(name: "v_raster_post_fullscreen")
+        descriptor.fragmentFunction = library.makeFunction(name: "f_raster_ao_denoise")
+        descriptor.colorAttachments[0].pixelFormat = .r16Float
+        return try device.makeRenderPipelineState(descriptor: descriptor)
+    }
+
     /// A fullscreen `rgba16Float` pipeline for a mip-chain bloom pass. `additiveBlending` enables
     /// one-to-one additive blend (used by the upsample-accumulate pass).
     static func makeBloomMipPipelineState(
