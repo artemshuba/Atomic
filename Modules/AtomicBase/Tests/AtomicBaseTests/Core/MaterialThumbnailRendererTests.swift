@@ -58,5 +58,20 @@ final class MaterialThumbnailRendererTests: XCTestCase {
             MaterialThumbnailRenderer.signature(for: base),
             MaterialThumbnailRenderer.signature(for: differentTexture)
         )
+
+        let lightmapped = TextureMaterial()
+        let beforeLightmap = MaterialThumbnailRenderer.signature(for: lightmapped)
+        lightmapped.lightmapTexture = .file(URL(fileURLWithPath: "/tmp/Lightmap.exr"), colorEncoding: .linear)
+        XCTAssertNotEqual(beforeLightmap, MaterialThumbnailRenderer.signature(for: lightmapped))
+
+        let grid = GridMaterial()
+        let beforeGrid = MaterialThumbnailRenderer.signature(for: grid)
+        grid.surface.roughness = 0.2
+        XCTAssertNotEqual(beforeGrid, MaterialThumbnailRenderer.signature(for: grid))
+
+        let shader = ShaderMaterial(shaderID: "preview")
+        let beforeFallback = MaterialThumbnailRenderer.signature(for: shader)
+        shader.fallbackSurface.metallic = 0.8
+        XCTAssertNotEqual(beforeFallback, MaterialThumbnailRenderer.signature(for: shader))
     }
 }

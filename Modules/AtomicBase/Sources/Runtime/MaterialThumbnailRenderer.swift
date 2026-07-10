@@ -13,6 +13,7 @@ public final class MaterialThumbnailRenderer {
     private let cacheLimit: Int
     private var cache: [Key: CGImage] = [:]
     private var lruOrder: [Key] = []
+    private var isTornDown = false
 
     /// Creates a thumbnail renderer with its own offscreen runtime.
     /// - Parameter cacheLimit: Maximum number of cached thumbnails (LRU-evicted beyond this).
@@ -31,6 +32,7 @@ public final class MaterialThumbnailRenderer {
     /// - Note: `async` since the render-actor migration — it `await`s ``Renderer/renderImage`` (a raster
     ///   still here, one hop). Migration: add `await` at the call site.
     public func thumbnail(for material: any Material, size: CGSize, scale: CGFloat = 2) async -> CGImage? {
+        guard !isTornDown else { return nil }
         let pixelWidth = max(1, Int((size.width * scale).rounded()))
         let pixelHeight = max(1, Int((size.height * scale).rounded()))
         let key = Key(signature: Self.signature(for: material), width: pixelWidth, height: pixelHeight)
@@ -40,7 +42,8 @@ public final class MaterialThumbnailRenderer {
             return cached
         }
 
-        guard let image = await render(material: material, pixelWidth: pixelWidth, pixelHeight: pixelHeight) else {
+        guard let image = await render(material: material, pixelWidth: pixelWidth, pixelHeight: pixelHeight),
+              !isTornDown else {
             return nil
         }
         store(key, image)
@@ -51,6 +54,16 @@ public final class MaterialThumbnailRenderer {
     public func clearCache() {
         cache.removeAll()
         lruOrder.removeAll()
+    }
+
+    /// Releases the renderer and its GPU caches. Hosts that retain a thumbnail renderer for a document
+    /// lifetime must call this when that document closes; clearing the image cache alone does not release
+    /// the off-screen `SceneRuntime`.
+    public func teardown() {
+        guard !isTornDown else { return }
+        isTornDown = true
+        clearCache()
+        runtime.teardown()
     }
 
     private func render(material: any Material, pixelWidth: Int, pixelHeight: Int) async -> CGImage? {
@@ -156,12 +169,34 @@ public final class MaterialThumbnailRenderer {
                 "ao:" + tex(textured.ambientOcclusionTexture),
                 "orm:" + tex(textured.occlusionRoughnessMetallicTexture),
                 "eTex:" + tex(textured.emissionTexture),
+                "lm:" + tex(textured.lightmapTexture),
+                "lmLayers:" + textured.lightmapLayerTextures.map { tex($0) }.joined(separator: ","),
+                "lmWeights:" + textured.lightLayerWeights.map { String($0) }.joined(separator: ","),
                 "disp:" + tex(textured.displacementTexture),
                 "uv:\(textured.uvTransform.offset.x),\(textured.uvTransform.offset.y),"
                     + "\(textured.uvTransform.scale.x),\(textured.uvTransform.scale.y)",
                 "f:\(textured.textureFactors.roughness),\(textured.textureFactors.metallic),"
                     + "\(textured.textureFactors.ambientOcclusionStrength),"
                     + "\(textured.textureFactors.displacementScale)"
+            ].joined(separator: "|")
+        case let grid as GridMaterial:
+            let g = grid.grid
+            return [
+                "grid", surfaceSignature(grid.surface), "\(grid.lightingEnabled)", "\(grid.cullMode)",
+                "enabled:\(g.isEnabled)", "spacing:\(g.spacing)", "majorEvery:\(g.majorLineEvery)",
+                "minor:\(color(g.minorColor)),\(g.minorAlpha)",
+                "major:\(color(g.majorColor)),\(g.majorAlpha)",
+                "axes:\(color(g.xAxisColor)),\(color(g.zAxisColor)),\(g.axisAlpha)",
+                "widths:\(g.minorLineWidthPixels),\(g.majorLineWidthPixels),\(g.axisLineWidthPixels)",
+                "fade:\(g.fadeStartDistance),\(g.fadeEndDistance)", "\(g.colorEncoding)"
+            ].joined(separator: "|")
+        case let shader as ShaderMaterial:
+            // The thumbnail runtime does not register editor graph definitions, so ShaderMaterial draws
+            // through its fallback surface. Key exactly the state that fallback renderer consumes.
+            return [
+                "shader-fallback", surfaceSignature(shader.fallbackSurface),
+                "\(shader.fallbackIsEmissive)", "\(shader.fallbackLightingEnabled)",
+                "\(shader.fallbackUsesVertexColor)", "\(shader.rasterBlendMode)", "\(shader.cullMode)"
             ].joined(separator: "|")
         case let backdrop as PortalBackdropMaterial:
             let layerSignature = backdrop.layers.map { layer in
@@ -185,6 +220,20 @@ public final class MaterialThumbnailRenderer {
 
     private static func color(_ value: Vector3) -> String {
         "\(value.x),\(value.y),\(value.z)"
+    }
+
+    private static func surfaceSignature(_ surface: SurfaceProperties) -> String {
+        [
+            color(surface.baseColor), "\(surface.colorEncoding)",
+            "\(surface.roughness)", "\(surface.metallic)", "\(surface.specularStrength)",
+            "e:\(color(surface.emissionColor)),\(surface.emissionStrength)",
+            "cc:\(surface.clearcoat),\(surface.clearcoatRoughness)",
+            "sh:\(surface.sheen),\(color(surface.sheenTint)),\(surface.sheenRoughness)",
+            "an:\(surface.anisotropy),\(surface.anisotropyRotation)",
+            "tr:\(surface.transmission),\(surface.ior),\(surface.thickness),"
+                + "\(color(surface.attenuationColor)),\(surface.attenuationDistance)",
+            "ss:\(surface.subsurface),\(color(surface.subsurfaceColor)),\(surface.subsurfaceRadius)"
+        ].joined(separator: "|")
     }
 
     private static func tex(_ reference: TextureReference?) -> String {

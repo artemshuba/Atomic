@@ -123,6 +123,10 @@ public extension Scene {
     /// Async variant of ``addSceneAsset(_:parent:)`` that materializes live scene objects in
     /// batches. It preserves the same final scene state as the synchronous overload, but yields to
     /// the main runloop after each batch so large commits do not freeze host UI.
+    ///
+    /// - Parameter onSubtreeRootAdded: Called exactly once for every independently attached subtree
+    ///   root created by this assembly pass, including top-level cameras and lights that are omitted
+    ///   from the legacy return value. Hosts can use these identities to build a complete rollback.
     @discardableResult
     func addSceneAsset(
         _ asset: SceneAsset,
@@ -130,6 +134,7 @@ public extension Scene {
         commitOptions: SceneBuildCommitOptions,
         componentBuilders: SceneComponentBuilderRegistry = SceneComponentBuilderRegistry(),
         deduplicateInlineMaterials: Bool = false,
+        onSubtreeRootAdded: ((Node) -> Void)? = nil,
         progress: SceneBuildProgressHandler? = nil
     ) async -> [Node] {
         environment = asset.environment
@@ -144,7 +149,7 @@ public extension Scene {
         var cameraNodes: [Node] = []
         cameraNodes.reserveCapacity(asset.cameras.count)
         for camera in asset.cameras {
-            cameraNodes.append(addCamera(
+            let node = addCamera(
                 name: camera.name,
                 position: camera.position,
                 lookAt: camera.lookAt,
@@ -154,7 +159,9 @@ public extension Scene {
                 far: camera.far,
                 aperture: camera.aperture,
                 focusDistance: camera.focusDistance
-            ))
+            )
+            cameraNodes.append(node)
+            onSubtreeRootAdded?(node)
             await commitState.didMaterializeUnit(message: "Committing cameras")
         }
 
@@ -165,7 +172,7 @@ public extension Scene {
         }
 
         for light in asset.lights {
-            addLight(
+            let node = addLight(
                 name: light.name,
                 type: light.type,
                 color: light.color,
@@ -186,6 +193,7 @@ public extension Scene {
                 rotation: light.rotation,
                 parent: parent
             )
+            onSubtreeRootAdded?(node)
             await commitState.didMaterializeUnit(message: "Committing lights")
         }
 
@@ -207,38 +215,45 @@ public extension Scene {
             )
             node.setMaterialAssetReference(entry.materialAssetReference)
             nodes.append(node)
+            onSubtreeRootAdded?(node)
             await commitState.didMaterializeUnit(message: "Committing meshes")
         }
 
         for entry in asset.nodes {
-            nodes.append(await addSceneNode(
+            let node = await addSceneNode(
                 entry,
                 parent: parent,
                 componentBuilders: componentBuilders,
                 materialCache: materialCache,
                 commitState: commitState
-            ))
+            )
+            nodes.append(node)
+            onSubtreeRootAdded?(node)
         }
 
         await commitState.finishIfNeeded()
         return nodes
     }
 
-    /// Compatibility wrapper for callers that only need cooperative main-actor yielding.
+    /// Compatibility wrapper for callers that only need cooperative main-actor yielding. See
+    /// ``addSceneAsset(_:parent:commitOptions:componentBuilders:deduplicateInlineMaterials:onSubtreeRootAdded:progress:)``
+    /// for the subtree callback's semantics.
     @discardableResult
     func addSceneAssetYielding(
         _ asset: SceneAsset,
         parent: Node? = nil,
         yieldEvery: Int = 64,
         componentBuilders: SceneComponentBuilderRegistry = SceneComponentBuilderRegistry(),
-        deduplicateInlineMaterials: Bool = false
+        deduplicateInlineMaterials: Bool = false,
+        onSubtreeRootAdded: ((Node) -> Void)? = nil
     ) async -> [Node] {
         await addSceneAsset(
             asset,
             parent: parent,
             commitOptions: SceneBuildCommitOptions(batchSize: yieldEvery),
             componentBuilders: componentBuilders,
-            deduplicateInlineMaterials: deduplicateInlineMaterials
+            deduplicateInlineMaterials: deduplicateInlineMaterials,
+            onSubtreeRootAdded: onSubtreeRootAdded
         )
     }
 
