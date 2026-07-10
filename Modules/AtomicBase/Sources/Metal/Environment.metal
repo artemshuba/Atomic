@@ -360,10 +360,12 @@ kernel void atmosphere_multiple_scattering_lut(
         lutSampler, float2(muSun * 0.5 + 0.5, altitude01)).rgb;
     float3 escaped = 1.0 - transSun;
     float groundWeight = (1.0 - altitude01) * smoothstep(-0.2, 0.5, muSun);
-    float3 groundBounce = params.groundAlbedo.rgb * groundWeight * 0.28;
-    float3 energy = escaped * albedo * (0.18 + groundBounce);
-    float3 multiple = energy / max(float3(1.0) - albedo * 0.45, float3(0.1));
-    output.write(float4(clamp(multiple, 0.0, 4.0), 1.0), gid);
+    // This LUT feeds another path integral, so it stores a conservative higher-order source term,
+    // not accumulated display radiance. Large coefficients here veil the terminator at solar lux.
+    float3 groundBounce = params.groundAlbedo.rgb * groundWeight * 0.015;
+    float3 energy = escaped * albedo * (0.008 + groundBounce);
+    float3 multiple = energy / max(float3(1.0) - albedo * 0.15, float3(0.35));
+    output.write(float4(clamp(multiple, 0.0, 0.08), 1.0), gid);
 }
 
 static void atmosphere_integrate_segment(

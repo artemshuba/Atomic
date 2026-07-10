@@ -139,8 +139,13 @@ final class RendererAtmosphereTransmittanceLUTTests: XCTestCase {
 
         let multiplePixels = readHalfTexture2D(multiple)
         XCTAssertTrue(multiplePixels.allSatisfy { $0.isFinite && $0 >= 0 })
-        XCTAssertGreaterThan(multiplePixels.max() ?? 0, 0,
+        let multipleRGB = multiplePixels.enumerated().compactMap { index, value in
+            index % 4 == 3 ? nil : value
+        }
+        XCTAssertGreaterThan(multipleRGB.max() ?? 0, 0,
                              "multiple scattering must contain transported energy")
+        XCTAssertLessThanOrEqual(multipleRGB.max() ?? 0, 0.081,
+                                 "the higher-order source must not veil the terminator")
         let transmittancePixels = readHalfTexture3D(aerialTransmittance)
         XCTAssertTrue(transmittancePixels.allSatisfy { $0.isFinite && $0 >= 0 && $0 <= 1.001 })
 
