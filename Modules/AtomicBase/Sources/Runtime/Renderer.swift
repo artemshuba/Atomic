@@ -2582,6 +2582,8 @@ public protocol Renderer: AnyObject {
     var lightVisual: RendererLightVisualSettings { get set }
     /// Volumetric media settings.
     var volumetric: RendererVolumetricSettings { get set }
+    /// Atmospheric distance fog settings.
+    var fog: RendererFogSettings { get set }
     /// Live raster bloom settings.
     var bloom: RendererBloomSettings { get set }
     /// Final-image color grading and vignette settings.
@@ -2818,6 +2820,9 @@ public extension Renderer {
         bloom = sanitized.bloom
         colorGrading = sanitized.colorGrading
         ambientOcclusion = sanitized.ambientOcclusion
+        volumetric = sanitized.volumetric
+        fog = sanitized.fog
+        shadowSettings = sanitized.shadow
     }
 
     /// Default teardown drops the GPU resource caches. View-backed renderers override to also detach the
@@ -3031,6 +3036,12 @@ public extension Renderer {
     /// Default disabled volumetric settings for simple/stub renderers.
     var volumetric: RendererVolumetricSettings {
         get { RendererVolumetricSettings() }
+        set {}
+    }
+
+    /// Default disabled fog settings for simple/stub renderers.
+    var fog: RendererFogSettings {
+        get { RendererFogSettings() }
         set {}
     }
 

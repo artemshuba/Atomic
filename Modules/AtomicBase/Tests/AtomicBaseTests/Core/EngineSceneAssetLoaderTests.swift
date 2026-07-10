@@ -758,6 +758,19 @@ final class AtomicSceneAssetLoaderTests: XCTestCase {
         XCTAssertEqual(sceneAsset.renderSettings.ambientOcclusion.isEnabled, true)
         XCTAssertEqual(sceneAsset.renderSettings.ambientOcclusion.technique, .gtao)
 
+        // World-look blocks (volumetric/fog/shadow) ride along so the editor reproduces the
+        // authored image; omitted fields keep renderer defaults.
+        XCTAssertEqual(sceneAsset.renderSettings.volumetric.isEnabled, true)
+        XCTAssertEqual(sceneAsset.renderSettings.volumetric.scattering, 0.01, accuracy: 0.0001)
+        XCTAssertEqual(sceneAsset.renderSettings.volumetric.sampleCount, 32)
+        XCTAssertEqual(sceneAsset.renderSettings.volumetric.resolutionScale, 1, accuracy: 0.0001)
+        XCTAssertEqual(sceneAsset.renderSettings.fog.isEnabled, true)
+        XCTAssertEqual(sceneAsset.renderSettings.fog.density, 0.02, accuracy: 0.0001)
+        XCTAssertEqual(sceneAsset.renderSettings.shadow.strength, 1.0, accuracy: 0.0001)
+        XCTAssertEqual(sceneAsset.renderSettings.shadow.mapSize, 4096)
+        XCTAssertEqual(sceneAsset.renderSettings.shadow.cascadeCount, 4)
+        XCTAssertEqual(sceneAsset.renderSettings.shadow.softness, 1.5, accuracy: 0.0001)
+
         let scene = Scene()
         scene.addSceneAsset(sceneAsset)
         XCTAssertEqual(scene.renderSettings, sceneAsset.renderSettings)
@@ -1432,6 +1445,33 @@ final class AtomicSceneAssetLoaderTests: XCTestCase {
           "resolutionScale": 0.5,
           "technique": "gtao",
           "quality": "high"
+        },
+        "volumetric": {
+          "isEnabled": true,
+          "scattering": 0.01,
+          "absorption": 0.0012,
+          "anisotropy": 0.3,
+          "ambientColor": [0.5, 0.56, 0.66],
+          "ambientIntensity": 0.0025,
+          "maxDistance": 120,
+          "sampleCount": 32,
+          "heightFalloff": 0.045,
+          "height": 0,
+          "resolutionScale": 1,
+          "jitterStrength": 1
+        },
+        "fog": {
+          "isEnabled": true,
+          "color": [0.2, 0.22, 0.25],
+          "density": 0.02,
+          "startDistance": 8,
+          "maxOpacity": 0.9
+        },
+        "shadow": {
+          "mapSize": 4096,
+          "strength": 1.0,
+          "softness": 1.5,
+          "cascadeCount": 4
         }
       }
     }

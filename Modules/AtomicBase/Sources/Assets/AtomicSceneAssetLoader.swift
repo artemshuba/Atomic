@@ -278,6 +278,9 @@ private struct SceneRenderSettingsFile: Decodable {
     var bloom: RendererBloomSettingsFile?
     var colorGrading: RendererColorGradeSettingsFile?
     var ambientOcclusion: RendererAmbientOcclusionSettingsFile?
+    var volumetric: RendererVolumetricSettingsFile?
+    var fog: RendererFogSettingsFile?
+    var shadow: RendererShadowSettingsFile?
 
     func makeRenderSettings(path: String) throws -> SceneRenderSettings {
         let defaults = SceneRenderSettings()
@@ -308,13 +311,35 @@ private struct SceneRenderSettingsFile: Decodable {
             ambientOcclusionSettings = defaults.ambientOcclusion
         }
 
+        let volumetricSettings: RendererVolumetricSettings
+        if let volumetric {
+            volumetricSettings = try volumetric.makeVolumetric(
+                path: "\(path).volumetric",
+                defaults: defaults.volumetric
+            )
+        } else {
+            volumetricSettings = defaults.volumetric
+        }
+
+        let fogSettings: RendererFogSettings
+        if let fog {
+            fogSettings = try fog.makeFog(path: "\(path).fog", defaults: defaults.fog)
+        } else {
+            fogSettings = defaults.fog
+        }
+
+        let shadowSettings = shadow?.makeShadow(defaults: defaults.shadow) ?? defaults.shadow
+
         return try SceneRenderSettings(
             includesPostProcessing: includesPostProcessing ?? defaults.includesPostProcessing,
             exposure: exposure ?? defaults.exposure,
             toneMappingMode: makeToneMapping(path: "\(path).toneMapping"),
             bloom: bloomSettings,
             colorGrading: colorGradingSettings,
-            ambientOcclusion: ambientOcclusionSettings
+            ambientOcclusion: ambientOcclusionSettings,
+            volumetric: volumetricSettings,
+            fog: fogSettings,
+            shadow: shadowSettings
         )
     }
 
@@ -329,6 +354,80 @@ private struct SceneRenderSettingsFile: Decodable {
         case let value?:
             throw AtomicSceneAssetLoaderError.unsupportedRenderSetting(path: path, value: value)
         }
+    }
+}
+
+private struct RendererVolumetricSettingsFile: Decodable {
+    var isEnabled: Bool?
+    var scattering: Float?
+    var absorption: Float?
+    var anisotropy: Float?
+    var ambientColor: Vector3Value?
+    var ambientIntensity: Float?
+    var maxDistance: Float?
+    var sampleCount: Int?
+    var heightFalloff: Float?
+    var height: Float?
+    var resolutionScale: Float?
+    var jitterStrength: Float?
+
+    func makeVolumetric(path: String, defaults: RendererVolumetricSettings) throws -> RendererVolumetricSettings {
+        RendererVolumetricSettings(
+            isEnabled: isEnabled ?? defaults.isEnabled,
+            scattering: scattering ?? defaults.scattering,
+            absorption: absorption ?? defaults.absorption,
+            anisotropy: anisotropy ?? defaults.anisotropy,
+            ambientColor: try ambientColor.map { try $0.makeVector(path: "\(path).ambientColor") } ?? defaults.ambientColor,
+            ambientIntensity: ambientIntensity ?? defaults.ambientIntensity,
+            maxDistance: maxDistance ?? defaults.maxDistance,
+            sampleCount: sampleCount ?? defaults.sampleCount,
+            heightFalloff: heightFalloff ?? defaults.heightFalloff,
+            height: height ?? defaults.height,
+            resolutionScale: resolutionScale ?? defaults.resolutionScale,
+            jitterStrength: jitterStrength ?? defaults.jitterStrength
+        )
+    }
+}
+
+private struct RendererFogSettingsFile: Decodable {
+    var isEnabled: Bool?
+    var color: Vector3Value?
+    var density: Float?
+    var startDistance: Float?
+    var maxOpacity: Float?
+
+    func makeFog(path: String, defaults: RendererFogSettings) throws -> RendererFogSettings {
+        RendererFogSettings(
+            isEnabled: isEnabled ?? defaults.isEnabled,
+            color: try color.map { try $0.makeVector(path: "\(path).color") } ?? defaults.color,
+            density: density ?? defaults.density,
+            startDistance: startDistance ?? defaults.startDistance,
+            maxOpacity: maxOpacity ?? defaults.maxOpacity
+        )
+    }
+}
+
+private struct RendererShadowSettingsFile: Decodable {
+    var isEnabled: Bool?
+    var mapSize: Int?
+    var bias: Float?
+    var slopeBias: Float?
+    var strength: Float?
+    var softness: Float?
+    var cascadeCount: Int?
+    var normalBias: Float?
+
+    func makeShadow(defaults: RendererShadowSettings) -> RendererShadowSettings {
+        RendererShadowSettings(
+            isEnabled: isEnabled ?? defaults.isEnabled,
+            mapSize: mapSize ?? defaults.mapSize,
+            bias: bias ?? defaults.bias,
+            slopeBias: slopeBias ?? defaults.slopeBias,
+            strength: strength ?? defaults.strength,
+            softness: softness ?? defaults.softness,
+            cascadeCount: cascadeCount ?? defaults.cascadeCount,
+            normalBias: normalBias ?? defaults.normalBias
+        )
     }
 }
 

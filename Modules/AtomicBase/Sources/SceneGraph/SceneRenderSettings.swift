@@ -18,6 +18,16 @@ public struct SceneRenderSettings: Sendable, Equatable {
     public var colorGrading: RendererColorGradeSettings
     /// Screen-space contact shadowing in the raster post stack.
     public var ambientOcclusion: RendererAmbientOcclusionSettings
+    /// Participating media / volumetric scattering the scene's lighting was authored against
+    /// (light shafts, haze). Default disabled — matching the renderer default, so scenes that never
+    /// authored volumetrics stay byte-identical.
+    public var volumetric: RendererVolumetricSettings
+    /// Atmospheric distance fog. Default disabled.
+    public var fog: RendererFogSettings
+    /// Shadow-map quality/strength the scene's lighting was authored against (e.g. hard-light
+    /// scenes want `strength` 1.0 instead of the preview-friendly 0.85 default). The renderer's
+    /// init-time budgets (point/spot slice counts) are unaffected by applying these.
+    public var shadow: RendererShadowSettings
 
     /// Creates sanitized scene render settings.
     public init(
@@ -26,7 +36,10 @@ public struct SceneRenderSettings: Sendable, Equatable {
         toneMappingMode: RendererToneMappingMode = .none,
         bloom: RendererBloomSettings = RendererBloomSettings(),
         colorGrading: RendererColorGradeSettings = RendererColorGradeSettings(),
-        ambientOcclusion: RendererAmbientOcclusionSettings = RendererAmbientOcclusionSettings()
+        ambientOcclusion: RendererAmbientOcclusionSettings = RendererAmbientOcclusionSettings(),
+        volumetric: RendererVolumetricSettings = RendererVolumetricSettings(),
+        fog: RendererFogSettings = RendererFogSettings(),
+        shadow: RendererShadowSettings = RendererShadowSettings()
     ) {
         self.includesPostProcessing = includesPostProcessing
         self.exposure = Self.sanitizedExposure(exposure)
@@ -34,6 +47,9 @@ public struct SceneRenderSettings: Sendable, Equatable {
         self.bloom = bloom.sanitized()
         self.colorGrading = colorGrading.sanitized()
         self.ambientOcclusion = ambientOcclusion.sanitized()
+        self.volumetric = volumetric
+        self.fog = fog
+        self.shadow = shadow
     }
 
     /// Returns a sanitized copy of these settings.
@@ -44,7 +60,10 @@ public struct SceneRenderSettings: Sendable, Equatable {
             toneMappingMode: toneMappingMode,
             bloom: bloom,
             colorGrading: colorGrading,
-            ambientOcclusion: ambientOcclusion
+            ambientOcclusion: ambientOcclusion,
+            volumetric: volumetric,
+            fog: fog,
+            shadow: shadow
         )
     }
 
