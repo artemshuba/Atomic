@@ -154,8 +154,12 @@ static inline float interleaved_gradient_noise(float2 pixel) {
 
 // Volumetric march-start offset within one step, in [0,1): 0.5 = centered (the original unjittered
 // behavior), otherwise interleaved gradient noise blended in by `frame.volumetricRender.x`.
+// `frame.volumetricRender.y` is the temporal dither frame (Jimenez's animated IGN): non-zero only
+// under TAA, it slides the pattern each frame so the history averages the march noise away; zero
+// keeps the pattern static (and TAA-off output byte-identical).
 static inline float volumetric_step_offset(float2 pixel, constant FrameUniforms& frame) {
     float strength = clamp(frame.volumetricRender.x, 0.0, 1.0);
+    pixel += 5.588238 * frame.volumetricRender.y;
     return mix(0.5, interleaved_gradient_noise(pixel), strength);
 }
 

@@ -1955,7 +1955,7 @@ public final class MetalRenderer: @MainActor Renderer {
         // changes every frame instead of sticking to the screen. 0 (the deterministic pattern) for
         // TAA-off frames and stills. Wrapped so the shader-side fract() stays well-conditioned in
         // float precision.
-        var aoTemporalFrame: Float = 0
+        var temporalDitherFrame: Float = 0
         if taaRequested {
             /// Restarts accumulation and re-arms the bounded settle window. SSGI shares the TAA
             /// invalidation triggers (same discontinuities invalidate both histories).
@@ -1996,7 +1996,7 @@ public final class MetalRenderer: @MainActor Renderer {
             }
             taaPreviousViewProjection = viewProjectionMatrix
             taaJitter = MetalTemporalAAPass.jitterOffset(index: taaFrameIndex)
-            aoTemporalFrame = Float(taaFrameIndex % 1024)
+            temporalDitherFrame = Float(taaFrameIndex % 1024)
             taaFrameIndex &+= 1
         } else {
             taaSettleFramesRemaining = 0
@@ -2059,7 +2059,7 @@ public final class MetalRenderer: @MainActor Renderer {
             forwardPipeline: hdrForwardPipeline ?? forwardPipeline,
             taaActive: taaActive,
             taaFeedback: antiAliasingStorage.temporalFeedback,
-            aoTemporalFrame: aoTemporalFrame,
+            temporalDitherFrame: temporalDitherFrame,
             unjitteredViewProjectionMatrix: viewProjectionMatrix,
             hdrOrderingActive: hdrOrderingActive,
             ssgiActive: ssgiActive
@@ -2179,7 +2179,7 @@ public final class MetalRenderer: @MainActor Renderer {
         let chromeDepthTexture = inputs.chromeDepthTexture
         let postForwardDepth = inputs.postForwardDepth
         let forwardPipeline = inputs.forwardPipeline
-        let aoTemporalFrame = inputs.aoTemporalFrame
+        let temporalDitherFrame = inputs.temporalDitherFrame
                 let graph = RenderGraph()
         let drawableResource = graph.importResource("drawable")
         // The scene+post colour pipeline runs at the render (reduced) size; every graph transient
@@ -2356,6 +2356,10 @@ public final class MetalRenderer: @MainActor Renderer {
                 // linear HDR; the post composite applies exposure + tone mapping at the end.
                 context.frameUniforms.viewTransformOptions = SIMD4<Float>(1, 0, 0, 0)
             }
+            // Animated volumetric dither: slide the march's gradient-noise pattern per frame so the
+            // TAA history averages it out (a static pattern converges to the same noise — the
+            // viewport shimmer). Zero when TAA is off, keeping TAA-off frames byte-identical.
+            context.frameUniforms.volumetricRender.y = inputs.temporalDitherFrame
             // SSGI injection: bind *last* frame's accumulated bounce (the `ssgi` node writes
             // this frame's output after the TAA resolve, for the next frame). No output yet
             // (first frame, post-invalidation) leaves the flag zero — ambient/IBL only.
@@ -2789,7 +2793,7 @@ public final class MetalRenderer: @MainActor Renderer {
                     aoWorldParams: ambientOcclusionSettings.gpuWorldParams(projectionMatrix: projection),
                     aoDepthParams: ambientOcclusionSettings.gpuDepthParams(projectionMatrix: projection),
                     aoTechniqueParams: ambientOcclusionSettings.gpuTechniqueParams(
-                        temporalFrame: aoTemporalFrame)
+                        temporalFrame: temporalDitherFrame)
                 )
                 ambientOcclusionPass.encode(
                     sceneDepth: aoFullDepth,
@@ -2965,7 +2969,7 @@ public final class MetalRenderer: @MainActor Renderer {
                     aoUpsampleParams: rasterFrameSnapshot.settings.ambientOcclusion.gpuUpsampleParams(
                         reducedActive: usesReducedAO),
                     aoTechniqueParams: rasterFrameSnapshot.settings.ambientOcclusion.gpuTechniqueParams(
-                        temporalFrame: aoTemporalFrame),
+                        temporalFrame: temporalDitherFrame),
                     // HDR ordering: the scene color is scene-referred HDR — the composite applies
                     // exposure + tone mapping at the end (after AO/bloom, before grade). `.zero`
                     // keeps the classic display-referred composite byte-identical.

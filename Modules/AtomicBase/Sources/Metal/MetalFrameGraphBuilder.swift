@@ -72,9 +72,11 @@ struct MetalFrameGraphBuilder {
         let taaActive: Bool
         /// History blend factor (``RendererAntiAliasingSettings/temporalFeedback``).
         let taaFeedback: Float
-        /// GTAO temporal dither frame for `aoTechniqueParams.w` (grazing-angle banding fix): the
-        /// TAA frame index (wrapped) while TAA is active, 0 otherwise — the deterministic pattern.
-        let aoTemporalFrame: Float
+        /// Temporal dither frame shared by every screen-space dither that TAA history should
+        /// average out (GTAO's `aoTechniqueParams.w`, the volumetric march's animated gradient
+        /// noise): the TAA frame index (wrapped) while TAA is active, 0 otherwise — without
+        /// history an animated pattern would just shimmer, so TAA-off keeps the deterministic one.
+        let temporalDitherFrame: Float
         /// The frame's unjittered view-projection — the velocity pass reprojects with it so
         /// motion vectors stay jitter-free (PT/MetalFX convention).
         let unjitteredViewProjectionMatrix: Matrix4x4
