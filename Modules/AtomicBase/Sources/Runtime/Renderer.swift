@@ -2107,6 +2107,9 @@ public struct RendererStats: Equatable, Sendable {
     public var meshCacheMissCount: Int
     /// Mesh buffer uploads this frame.
     public var meshUploadCount: Int
+    /// Index-buffer writes this frame. A fixed-topology streaming mesh uploads new vertices while
+    /// this stays at `0` after each frame slot has warmed.
+    public var meshIndexUploadCount: Int
     /// Number of mesh buffers retained by the renderer cache.
     public var meshBufferCacheCount: Int
     /// Bytes retained by mesh buffer cache.
@@ -2225,9 +2228,9 @@ public struct RendererStats: Equatable, Sendable {
     /// (`bottomLevelBuildCount == 0` and the frame was not fully reused). Diagnostics only.
     public var pathTracerTopLevelOnlyRebuild: Bool = false
     /// Spatial-index (``SceneRenderIndex``) entries re-snapshotted this frame because their transform
-    /// advanced (a moved renderable). A scene with N movers in an M-entry world drives this to ≈N, not
-    /// M — the whole point of the incremental index: a static/camera-only frame stays at `0`. Only the
-    /// spatial-index collect path populates it. See host engine request `005-*`.
+    /// or stable-ID mesh generation advanced. A scene with N movers/deformers in an M-entry world
+    /// drives this to ≈N, not M; a static/camera-only frame stays at `0`. Only the spatial-index collect
+    /// path populates it. See host engine request `005-*`.
     public var indexEntriesUpdatedCount: Int = 0
     /// Full ``SceneRenderIndex`` rebuilds this frame (`0` or `1`). A warm index rebuilds only on a
     /// *content* change (add/remove/visibility/component) or a rare refit-quality fallback; a
@@ -2291,6 +2294,7 @@ public struct RendererStats: Equatable, Sendable {
         meshCacheHitCount: Int = 0,
         meshCacheMissCount: Int = 0,
         meshUploadCount: Int = 0,
+        meshIndexUploadCount: Int = 0,
         meshBufferCacheCount: Int = 0,
         meshBufferMemoryByteCount: Int = 0,
         textureCacheHitCount: Int = 0,
@@ -2338,6 +2342,7 @@ public struct RendererStats: Equatable, Sendable {
         self.meshCacheHitCount = meshCacheHitCount
         self.meshCacheMissCount = meshCacheMissCount
         self.meshUploadCount = meshUploadCount
+        self.meshIndexUploadCount = meshIndexUploadCount
         self.meshBufferCacheCount = meshBufferCacheCount
         self.meshBufferMemoryByteCount = meshBufferMemoryByteCount
         self.textureCacheHitCount = textureCacheHitCount

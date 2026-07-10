@@ -12,6 +12,7 @@ final class SceneRenderIndexTests: XCTestCase {
         index.isValid(
             scene: scene,
             contentRevision: scene.revisions.contentRevision,
+            geometryRevision: scene.revisions.geometryRevision,
             renderTransformRevision: scene.revisions.renderTransformRevision
         )
     }
@@ -32,6 +33,7 @@ final class SceneRenderIndexTests: XCTestCase {
         index.rebuild(
             scene: sceneA,
             contentRevision: sceneA.revisions.contentRevision,
+            geometryRevision: sceneA.revisions.geometryRevision,
             renderTransformRevision: sceneA.revisions.renderTransformRevision
         )
         XCTAssertTrue(valid(index, scene: sceneA))
@@ -49,6 +51,7 @@ final class SceneRenderIndexTests: XCTestCase {
         index.rebuild(
             scene: oldScene!,
             contentRevision: oldScene!.revisions.contentRevision,
+            geometryRevision: oldScene!.revisions.geometryRevision,
             renderTransformRevision: oldScene!.revisions.renderTransformRevision
         )
         XCTAssertTrue(valid(index, scene: oldScene!))
@@ -69,6 +72,7 @@ final class SceneRenderIndexTests: XCTestCase {
         index.rebuild(
             scene: scene,
             contentRevision: scene.revisions.contentRevision,
+            geometryRevision: scene.revisions.geometryRevision,
             renderTransformRevision: scene.revisions.renderTransformRevision
         )
         XCTAssertEqual(index.entries.count, 2)
@@ -89,6 +93,7 @@ final class SceneRenderIndexTests: XCTestCase {
         index.rebuild(
             scene: scene,
             contentRevision: scene.revisions.contentRevision,
+            geometryRevision: scene.revisions.geometryRevision,
             renderTransformRevision: scene.revisions.renderTransformRevision
         )
         XCTAssertTrue(valid(index, scene: scene))
@@ -108,6 +113,7 @@ final class SceneRenderIndexTests: XCTestCase {
         index.rebuild(
             scene: scene,
             contentRevision: scene.revisions.contentRevision,
+            geometryRevision: scene.revisions.geometryRevision,
             renderTransformRevision: scene.revisions.renderTransformRevision
         )
         let frustum = Frustum(viewProjectionMatrix: camera.projectionMatrix * camera.viewMatrix)

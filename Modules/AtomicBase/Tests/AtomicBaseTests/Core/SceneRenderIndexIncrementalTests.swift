@@ -37,6 +37,7 @@ final class SceneRenderIndexIncrementalTests: XCTestCase {
         index.rebuildIfNeeded(
             scene: scene,
             contentRevision: scene.revisions.contentRevision,
+            geometryRevision: scene.revisions.geometryRevision,
             renderTransformRevision: scene.revisions.renderTransformRevision)
     }
 

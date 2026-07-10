@@ -77,7 +77,13 @@ public class MeshComponent: Component {
             cachedWorldBoundsNode = nil
             cachedWorldBoundsMeshID = nil
             cachedWorldBoundsTransformVersion = nil
-            Node.bumpContentRevision(for: node)
+            if mesh.id == oldValue.id {
+                // A stable-ID mesh is an in-place geometry generation, not a structural scene edit.
+                // Keep the render-index topology and refresh only this entry's mesh/bounds.
+                Node.bumpGeometryRevision(for: node)
+            } else {
+                Node.bumpContentRevision(for: node)
+            }
         }
     }
     /// Surface material; `nil` falls back to the renderer's default material.

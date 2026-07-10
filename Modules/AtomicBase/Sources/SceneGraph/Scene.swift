@@ -20,6 +20,11 @@ public final class SceneRevisionClock {
     /// but NOT node/camera transforms (those are tracked per node via `Node.worldTransformVersion`).
     public private(set) var contentRevision: UInt64 = 0
 
+    /// Bumped when a mesh keeps its stable identity but its geometry content changes. This is
+    /// separate from ``contentRevision`` because a streaming deformation does not change scene
+    /// structure, visibility, materials, or the set of render-index entries.
+    public private(set) var geometryRevision: UInt64 = 0
+
     /// Bumped when a *renderable* node (one carrying a mesh/light component) changes its world
     /// transform. Camera-only movement does not bump it, so a cached spatial index survives
     /// free-look navigation.
@@ -27,6 +32,10 @@ public final class SceneRevisionClock {
 
     func bumpContentRevision() {
         contentRevision &+= 1
+    }
+
+    func bumpGeometryRevision() {
+        geometryRevision &+= 1
     }
 
     func bumpRenderTransformRevision() {

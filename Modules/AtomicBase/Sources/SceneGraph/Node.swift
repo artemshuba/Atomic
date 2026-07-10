@@ -96,6 +96,15 @@ public final class Node {
         node?.revisionClock?.bumpContentRevision()
     }
 
+    /// Legacy process-global geometry revision. Stable-ID mesh updates use the per-scene counterpart
+    /// to refresh cached geometry and bounds without invalidating the render-index entry set.
+    public private(set) static var geometryRevision: UInt64 = 0
+
+    static func bumpGeometryRevision(for node: Node?) {
+        geometryRevision &+= 1
+        node?.revisionClock?.bumpGeometryRevision()
+    }
+
     /// Legacy process-global render-transform revision. Prefer ``Scene/revisions`` (see
     /// ``contentRevision`` for why). Bumped when a *renderable* node (one carrying a mesh/light
     /// component) changes its world transform; camera-only movement does not bump it.

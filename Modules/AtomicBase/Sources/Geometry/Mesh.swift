@@ -8,7 +8,7 @@
 import Foundation
 
 /// Geometry data: a vertex buffer with optional `UInt32` indices. Identified by a stable ``id``
-/// and a ``contentVersion`` so the renderer can cache GPU buffers and detect in-place edits.
+/// and monotonic content versions so the renderer can cache GPU buffers and detect in-place edits.
 public struct Mesh {
     /// Stable identity used as the GPU buffer cache key.
     public let id: UUID
@@ -37,7 +37,7 @@ public struct Mesh {
         get { storedIndices }
         set {
             storedIndices = newValue
-            contentVersion &+= 1
+            refreshAfterTopologyChange()
         }
     }
     /// Object-space bounds enclosing the current vertices, or `nil` when empty.
@@ -45,6 +45,12 @@ public struct Mesh {
     /// Cache key component for GPU resources: `id` is stable mesh identity, while
     /// `contentVersion` changes whenever vertices or indices are mutated in place.
     public private(set) var contentVersion: UInt64 = 0
+    /// Changes only when vertex data changes. Render backends use this to avoid rewriting an
+    /// unchanged vertex buffer when only topology is edited.
+    public private(set) var vertexContentVersion: UInt64 = 0
+    /// Changes only when the index array changes. Streaming meshes commonly deform every frame while
+    /// retaining fixed topology; this lets a renderer keep their index buffers byte-for-byte intact.
+    public private(set) var topologyContentVersion: UInt64 = 0
 
     /// Backing storage for ``vertices``; edited directly by the batch API so element-wise mutation
     /// does not run the ``vertices`` setter's recompute/bump per element.
@@ -63,6 +69,13 @@ public struct Mesh {
     /// Recomputes ``bounds`` from the current vertices and bumps ``contentVersion`` once.
     private mutating func refreshAfterGeometryChange() {
         bounds = AxisAlignedBoundingBox.enclosing(vertices: storedVertices)
+        vertexContentVersion &+= 1
+        contentVersion &+= 1
+    }
+
+    /// Bumps the aggregate and topology-only versions after an index edit.
+    private mutating func refreshAfterTopologyChange() {
+        topologyContentVersion &+= 1
         contentVersion &+= 1
     }
 
@@ -106,6 +119,7 @@ public struct Mesh {
     ) rethrows -> R {
         defer {
             bounds = conservativeBounds
+            vertexContentVersion &+= 1
             contentVersion &+= 1
         }
         return try body(&storedVertices)
@@ -126,7 +140,7 @@ public struct Mesh {
     @discardableResult
     public mutating func mutateIndices<R>(_ body: (inout [UInt32]) throws -> R) rethrows -> R {
         // Edit the backing store directly; bump the content version exactly once after `body` returns.
-        defer { contentVersion &+= 1 }
+        defer { refreshAfterTopologyChange() }
         return try body(&storedIndices)
     }
 }

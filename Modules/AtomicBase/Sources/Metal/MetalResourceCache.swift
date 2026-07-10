@@ -9,11 +9,15 @@ struct MetalMeshBufferUploadRequest: Sendable {
     let key: RenderMeshResourceKey
     let vertices: [Vertex]
     let indices: [UInt32]
+    let vertexContentVersion: UInt64
+    let topologyContentVersion: UInt64
 
     init(mesh: Mesh) {
         self.key = RenderMeshResourceKey(meshID: mesh.id, contentVersion: mesh.contentVersion)
         self.vertices = mesh.vertices
         self.indices = mesh.indices
+        self.vertexContentVersion = mesh.vertexContentVersion
+        self.topologyContentVersion = mesh.topologyContentVersion
     }
 }
 
@@ -232,7 +236,10 @@ final class MetalResourceCache: @unchecked Sendable {
             vertices: mesh.vertices,
             indices: mesh.indices,
             contentVersion: mesh.contentVersion,
-            reusing: existing
+            vertexContentVersion: mesh.vertexContentVersion,
+            topologyContentVersion: mesh.topologyContentVersion,
+            reusing: existing,
+            stats: &stats
         ) else { return nil }
         updatePool(meshID: mesh.id, frameSlot: frameSlot, buffers: buffers)
         stats.meshUploadCount += 1
@@ -272,7 +279,10 @@ final class MetalResourceCache: @unchecked Sendable {
             vertices: request.vertices,
             indices: request.indices,
             contentVersion: request.key.contentVersion,
-            reusing: existing
+            vertexContentVersion: request.vertexContentVersion,
+            topologyContentVersion: request.topologyContentVersion,
+            reusing: existing,
+            stats: &stats
         ) else {
             lock.unlock()
             return nil
@@ -319,19 +329,36 @@ final class MetalResourceCache: @unchecked Sendable {
         vertices: [Vertex],
         indices: [UInt32],
         contentVersion: UInt64,
-        reusing existing: GPUMeshBuffers?
+        vertexContentVersion: UInt64,
+        topologyContentVersion: UInt64,
+        reusing existing: GPUMeshBuffers?,
+        stats: inout RendererStats
     ) -> GPUMeshBuffers? {
-        guard let vertexBuffer = makeOrUpdateBuffer(values: vertices, reusing: existing?.vertexBuffer) else {
-            return nil
+        let vertexBuffer: MTLBuffer
+        if let existing,
+           existing.vertexContentVersion == vertexContentVersion,
+           existing.vertexCount == vertices.count {
+            vertexBuffer = existing.vertexBuffer
+        } else {
+            guard let updated = makeOrUpdateBuffer(values: vertices, reusing: existing?.vertexBuffer) else {
+                return nil
+            }
+            vertexBuffer = updated
         }
         let indexBuffer: MTLBuffer?
         if indices.isEmpty {
             indexBuffer = nil
+        } else if let existing,
+                  existing.topologyContentVersion == topologyContentVersion,
+                  existing.indexCount == indices.count,
+                  let cached = existing.indexBuffer {
+            indexBuffer = cached
         } else {
             guard let updated = makeOrUpdateBuffer(values: indices, reusing: existing?.indexBuffer) else {
                 return nil
             }
             indexBuffer = updated
+            stats.meshIndexUploadCount += 1
         }
         return GPUMeshBuffers(
             vertexBuffer: vertexBuffer,
@@ -339,7 +366,9 @@ final class MetalResourceCache: @unchecked Sendable {
             vertexCount: vertices.count,
             indexCount: indices.count,
             memoryByteCount: vertexBuffer.length + (indexBuffer?.length ?? 0),
-            contentVersion: contentVersion
+            contentVersion: contentVersion,
+            vertexContentVersion: vertexContentVersion,
+            topologyContentVersion: topologyContentVersion
         )
     }
 

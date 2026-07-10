@@ -414,6 +414,7 @@ public final class SceneRenderCollector {
             sceneRenderIndex.rebuildIfNeeded(
                 scene: scene,
                 contentRevision: scene.revisions.contentRevision,
+                geometryRevision: scene.revisions.geometryRevision,
                 renderTransformRevision: scene.revisions.renderTransformRevision)
             reusableSubmission.indexEntriesUpdated = sceneRenderIndex.updateStats.entriesUpdated
             reusableSubmission.indexRebuildCount = sceneRenderIndex.updateStats.rebuildCount
@@ -523,7 +524,7 @@ public final class SceneRenderCollector {
     /// Index path: reads geometry data from the cached ``SceneRenderIndex/Entry`` snapshot, avoiding
     /// the per-mesh live `MeshComponent.worldBounds` / `node.worldMatrix` getters (weak-ref load + ARC
     /// churn that dominated `collect` on large scenes). The snapshot is kept correct by
-    /// `renderTransformRevision` invalidation: a moved renderable rebuilds the index.
+    /// transform/geometry revision invalidation: moved or deformed renderables refresh their entry.
     private func collectMesh(
         from entry: SceneRenderIndex.Entry,
         frustum: Frustum,
