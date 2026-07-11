@@ -309,6 +309,56 @@ final class LiveRenderPathSmokeTests: XCTestCase {
         XCTAssertEqual(stats.frameStatus, .rendered)
     }
 
+    // MARK: - Settings mutation during worker encode (decomposition Slice −1)
+
+    /// Concurrency anchor for the MetalRenderer decomposition: hammers the *immediate-mutation*
+    /// settings setters from the main actor while a burst of live frames encodes on the render worker.
+    /// `globalIllumination`'s setter calls `ssgiPass.invalidateHistory()` and `pathTracerSettings`'
+    /// `didSet` calls `pathTracerCoordinator.setQualitySettings(...)` **synchronously** — mutating pass
+    /// state the off-main worker frame may be reading/writing at the same instant. (TAA invalidation is
+    /// already deferred to frame top via `taaHistoryInvalidationPending`; SSGI/PT are not — the exact
+    /// inconsistency Slice 1 removes by making settings pure data applied by one frame-top diff.)
+    ///
+    /// Today this asserts the functional invariant only — no crash, no deadlock, frames still render.
+    /// Its data-race teeth need a ThreadSanitizer lane (`swift test --sanitize thread`); the next test adds
+    /// a *deterministic* assertion (a setting mutation must not synchronously touch pass state) so the
+    /// gate no longer depends on TSan timing.
+    func testSettingsMutationDuringWorkerEncodeKeepsRendering() throws {
+        let view = try makeHostedView(size: 256)
+        let renderer = try MetalRenderer()
+        try renderer.attachTo(view: view)
+        renderer.updateDrawableSize(to: view.drawableSize)
+        // Temporal AA so the worker actually encodes SSGI (which requires `.temporal`); that makes the
+        // globalIllumination setter's `ssgiPass.invalidateHistory()` genuinely race the live encode.
+        renderer.antiAliasing = RendererAntiAliasingSettings(mode: .temporal)
+        var gi = renderer.globalIllumination
+        gi.screenSpaceGI.isEnabled = true
+        renderer.globalIllumination = gi
+        let driver = DrawDriver()
+        view.delegate = driver
+        let scene = makeStaticScene(meshCount: 3)
+
+        let burst = 16
+        let allDone = expectation(description: "burst completions under concurrent setting mutation")
+        allDone.expectedFulfillmentCount = burst
+        driver.onDraw = { [weak renderer] in
+            renderer?.render(scene: scene, cameraOverride: nil) { _ in allDone.fulfill() }
+        }
+        for index in 0..<burst {
+            view.draw()
+            // Main-actor mutations landing while a worker frame may be mid-encode: the exact race window.
+            var toggled = renderer.globalIllumination
+            toggled.screenSpaceGI.isEnabled = index.isMultiple(of: 2)
+            renderer.globalIllumination = toggled                // → ssgiPass.invalidateHistory() (immediate)
+            renderer.pathTracerSettings.maxBounces = 2 + index % 4  // → setQualitySettings() (immediate)
+        }
+        wait(for: [allDone], timeout: 30)
+
+        // Invariant: concurrent mutation never corrupted the pipeline into a non-rendering state.
+        let stats = renderFrame(renderer: renderer, scene: scene, view: view, driver: driver)
+        XCTAssertEqual(stats.frameStatus, .rendered)
+    }
+
     // MARK: - Deferred volumetrics engage on the live path
 
     /// Reduced-resolution jittered volumetrics: a live frame with volumetrics
