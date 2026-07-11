@@ -36,26 +36,8 @@ final class ShaderMaterialSurfaceShaderTests: XCTestCase {
     /// declaring the full lighting binding set the engine binds for a forward draw.
     private static let surfaceFragment = """
     fragment float4 f_surface_test(ShaderMaterialVertex in [[stage_in]],
-        constant ShaderMaterialParameters& params [[buffer(5)]],
-        constant MaterialUniforms& material [[buffer(0)]],
-        constant FrameUniforms& frame [[buffer(1)]],
-        constant SceneLight* lights [[buffer(2)]],
-        constant uint4* lightTileHeaders [[buffer(3)]],
-        constant uint* lightTileIndices [[buffer(4)]],
-        texture2d<float> specularTexture [[texture(1)]],
-        depth2d_array<float> shadowTexture [[texture(3)]],
-        texturecube<float> irradianceTexture [[texture(8)]],
-        texturecube<float> prefilteredTexture [[texture(9)]],
-        texture2d<float> brdfLUT [[texture(10)]],
-        texturecube_array<float> pointShadowTexture [[texture(11)]],
-        depth2d_array<float> spotShadowTexture [[texture(12)]],
-        texture2d<float> refractiveSceneTexture [[texture(16)]],
-        texture2d<float> atmosphereTransmittanceLUT [[texture(22)]],
-        texture2d_array<float> rtShadowMask [[texture(23)]],
-        texture3d<float> atmosphereAerialRadianceLUT [[texture(27)]],
-        texture3d<float> atmosphereAerialTransmittanceLUT [[texture(28)]],
-        sampler textureSampler [[sampler(0)]],
-        sampler shadowSampler [[sampler(1)]]) {
+        constant ShaderMaterialParameters& params [[buffer(5)]]
+        ATOMIC_SURFACE_LIGHTING_BINDINGS) {
         AtomicSurface s;
         s.baseColor = params.vector0.rgb;
         s.opacity = 1.0;
@@ -67,12 +49,7 @@ final class ShaderMaterialSurfaceShaderTests: XCTestCase {
         s.clearcoatRoughness = 0.1;
         s.ambientOcclusion = 1.0;
         s.emission = float3(0.0);
-        return atomic_shade_surface(s, in, specularTexture, shadowTexture, irradianceTexture,
-            prefilteredTexture, brdfLUT, pointShadowTexture, spotShadowTexture, refractiveSceneTexture,
-            atmosphereTransmittanceLUT, atmosphereAerialRadianceLUT,
-            atmosphereAerialTransmittanceLUT, rtShadowMask,
-            textureSampler, shadowSampler, material, frame, lights,
-            lightTileHeaders, lightTileIndices);
+        return atomic_shade_surface(s, in ATOMIC_SURFACE_LIGHTING_ARGS);
     }
     """
 
@@ -166,5 +143,47 @@ final class ShaderMaterialSurfaceShaderTests: XCTestCase {
         }
         XCTAssertTrue(header.contains("float4 atomic_shade_surface("),
                       "the engine lighting entry point must be public")
+    }
+
+    /// Structural gate for the forward-lighting binding ABI. Every surface-shader host (hand-written or
+    /// graph-generated) binds this exact set of textures; the list lives once in the header's
+    /// `ATOMIC_FORWARD_LIGHTING_TEXTURE_LIST` X-macro, and the fragment signature, `atomic_shade_surface`,
+    /// and its `shade_surface` forward all expand from it. Any change to the list is an ABI change with a
+    /// ~12-app blast radius, so it must land deliberately: update this golden AND add a `CHANGELOG.md` line
+    /// (the signature gate). Pinning order+slot+type also catches the silent-miswire this refactor removes
+    /// — swapping two same-typed textures (e.g. specular ↔ brdfLUT) trips it.
+    func testForwardLightingTextureBindingListIsPinned() throws {
+        let header = try String(contentsOf: metalDirectory.appendingPathComponent("AtomicSurfaceShader.h"), encoding: .utf8)
+        XCTAssertEqual(Self.parseLightingTextureList(header), [
+            "texture2d<float> specularTexture @1",
+            "depth2d_array<float> shadowTexture @3",
+            "texturecube<float> irradianceTexture @8",
+            "texturecube<float> prefilteredTexture @9",
+            "texture2d<float> brdfLUT @10",
+            "texturecube_array<float> pointShadowTexture @11",
+            "depth2d_array<float> spotShadowTexture @12",
+            "texture2d<float> refractiveSceneTexture @16",
+            "texture2d<float> atmosphereTransmittanceLUT @22",
+            "texture3d<float> atmosphereAerialRadianceLUT @27",
+            "texture3d<float> atmosphereAerialTransmittanceLUT @28",
+            "texture2d_array<float> rtShadowMask @23",
+        ], "forward-lighting binding ABI changed — update this golden and add a CHANGELOG.md entry (the signature gate)")
+    }
+
+    /// Extracts the `X(type, name, slot)` rows from the `ATOMIC_FORWARD_LIGHTING_TEXTURE_LIST` macro block,
+    /// as "type name @slot" in declaration order. Scoped to the macro's continued lines so nothing else in
+    /// the header can contribute rows.
+    private static func parseLightingTextureList(_ header: String) -> [String] {
+        guard let start = header.range(of: "#define ATOMIC_FORWARD_LIGHTING_TEXTURE_LIST(X)") else { return [] }
+        var block = ""
+        for line in header[start.lowerBound...].components(separatedBy: "\n") {
+            block += line + "\n"
+            if !line.hasSuffix("\\") { break } // the last continued line ends the macro
+        }
+        let regex = try! NSRegularExpression(pattern: #"X\(\s*([^,]+?)\s*,\s*(\w+)\s*,\s*(\d+)\s*\)"#)
+        let ns = block as NSString
+        return regex.matches(in: block, range: NSRange(location: 0, length: ns.length)).map { match in
+            "\(ns.substring(with: match.range(at: 1))) \(ns.substring(with: match.range(at: 2))) @\(ns.substring(with: match.range(at: 3)))"
+        }
     }
 }

@@ -477,6 +477,64 @@ static float sample_point_shadow(float3 worldPos,
 
 #include "AtomicForwardShading.h"
 
+// =============================================================================
+// Single source of truth for the engine's forward-lighting resource bindings.
+//
+// The engine binds the same set of textures/uniforms/samplers for every surface-shader draw. Rather
+// than have each host fragment (and the material-graph codegen, and the tests) hand-copy that list —
+// where a wrong slot or a reordered same-typed texture compiles clean and renders wrong — the list
+// lives here once, as an X-macro. A host fragment declares the whole engine block with one token and
+// forwards it with one token; `atomic_shade_surface` builds its own signature and its `shade_surface`
+// call from the same list. Adding a lighting texture is a one-line row here (+ the CHANGELOG line and
+// golden-test update the gate forces); no consumer signature changes, and misordering is impossible
+// because there is exactly one order. This mirrors how Unity URP hosts pull the engine binding set from
+// a shared `#include` rather than re-declaring it — adapted to MSL, whose fragment resource arguments
+// must live on the entry point.
+//
+// Each row is X(metalType, argumentName, textureSlot). Order == `shade_surface`'s texture-argument
+// order, so the forwarding expander below feeds them in the right positions.
+#define ATOMIC_FORWARD_LIGHTING_TEXTURE_LIST(X) \
+    X(texture2d<float>,         specularTexture,                  1)  \
+    X(depth2d_array<float>,     shadowTexture,                    3)  \
+    X(texturecube<float>,       irradianceTexture,                8)  \
+    X(texturecube<float>,       prefilteredTexture,               9)  \
+    X(texture2d<float>,         brdfLUT,                          10) \
+    X(texturecube_array<float>, pointShadowTexture,               11) \
+    X(depth2d_array<float>,     spotShadowTexture,                12) \
+    X(texture2d<float>,         refractiveSceneTexture,           16) \
+    X(texture2d<float>,         atmosphereTransmittanceLUT,       22) \
+    X(texture3d<float>,         atmosphereAerialRadianceLUT,      27) \
+    X(texture3d<float>,         atmosphereAerialTransmittanceLUT, 28) \
+    X(texture2d_array<float>,   rtShadowMask,                     23)
+
+// Per-shape expanders. Each emits a *leading* comma so the block appends cleanly after a caller's own
+// leading arguments (`in [[stage_in]]`, `params [[buffer(5)]]`, custom textures, `in.position`, …).
+#define ATOMIC_FWD_TEX_DECL(type, name, slot)  , type name [[texture(slot)]] // fragment entry-point param
+#define ATOMIC_FWD_TEX_PARAM(type, name, slot) , type name                   // plain-function param (no attr)
+#define ATOMIC_FWD_TEX_ARG(type, name, slot)   , name                        // call-site argument
+
+// The full engine lighting binding block for a host **fragment** entry point: uniform buffers, the
+// texture list (with [[texture(N)]] slots), and the two samplers. Drop it in after your own leading
+// parameters (your params at buffer(5), any custom textures at 18..21):
+//   fragment float4 my_surface(ShaderMaterialVertex in [[stage_in]],
+//                              constant ShaderMaterialParameters& params [[buffer(5)]]
+//                              ATOMIC_SURFACE_LIGHTING_BINDINGS) { … }
+#define ATOMIC_SURFACE_LIGHTING_BINDINGS \
+    , constant MaterialUniforms& material [[buffer(0)]] \
+    , constant FrameUniforms& frame [[buffer(1)]] \
+    , constant SceneLight* lights [[buffer(2)]] \
+    , constant uint4* lightTileHeaders [[buffer(3)]] \
+    , constant uint* lightTileIndices [[buffer(4)]] \
+    ATOMIC_FORWARD_LIGHTING_TEXTURE_LIST(ATOMIC_FWD_TEX_DECL) \
+    , sampler textureSampler [[sampler(0)]] \
+    , sampler shadowSampler [[sampler(1)]]
+
+// Forward every bound name into `atomic_shade_surface`, in its parameter order. Use right after `in`:
+//   return atomic_shade_surface(surface, in ATOMIC_SURFACE_LIGHTING_ARGS);
+#define ATOMIC_SURFACE_LIGHTING_ARGS \
+    ATOMIC_FORWARD_LIGHTING_TEXTURE_LIST(ATOMIC_FWD_TEX_ARG) \
+    , textureSampler, shadowSampler, material, frame, lights, lightTileHeaders, lightTileIndices
+
 // --- Public procedural surface descriptor + engine lighting entry point ---
 
 /// A host-authored PBR surface. Fill these channels procedurally in your `ShaderMaterial` fragment and
@@ -498,7 +556,9 @@ struct AtomicSurface {
 
 /// Applies Atomic's standard forward PBR lighting to a host-authored `AtomicSurface` and returns the final
 /// shaded color — the surface-output evolution of a final-color `ShaderMaterial`. Declare the lighting set
-/// the engine binds for a surface-shader draw and forward it here (slots documented on `shade_surface`):
+/// the engine binds for a surface-shader draw with `ATOMIC_SURFACE_LIGHTING_BINDINGS` and forward it with
+/// `ATOMIC_SURFACE_LIGHTING_ARGS` — both expand from the single-source list above so you never hand-order
+/// the slots. The bindings, for reference:
 ///   buffer(0) MaterialUniforms  buffer(1) FrameUniforms  buffer(2) SceneLight[]  buffer(3)/(4) light tiles
 ///   texture(1) specular  texture(3) directional-shadow  texture(8) irradiance  texture(9) prefiltered
 ///   texture(10) BRDF LUT  texture(11) point-shadow cube  texture(12) spot-shadow  texture(16) refraction
@@ -506,26 +566,15 @@ struct AtomicSurface {
 ///   texture(27)/(28) atmosphere aerial radiance/transmittance  sampler(0) texture  sampler(1) shadow
 /// (Your custom ShaderMaterial params stay at buffer(5) and custom textures at 18..21.)
 static inline float4 atomic_shade_surface(thread const AtomicSurface& surface,
-                                          ShaderMaterialVertex in,
-                                          texture2d<float> specularTexture,
-                                          depth2d_array<float> shadowTexture,
-                                          texturecube<float> irradianceTexture,
-                                          texturecube<float> prefilteredTexture,
-                                          texture2d<float> brdfLUT,
-                                          texturecube_array<float> pointShadowTexture,
-                                          depth2d_array<float> spotShadowTexture,
-                                          texture2d<float> refractiveSceneTexture,
-                                          texture2d<float> atmosphereTransmittanceLUT,
-                                          texture3d<float> atmosphereAerialRadianceLUT,
-                                          texture3d<float> atmosphereAerialTransmittanceLUT,
-                                          texture2d_array<float> rtShadowMask,
-                                          sampler textureSampler,
-                                          sampler shadowSampler,
-                                          constant MaterialUniforms& material,
-                                          constant FrameUniforms& frame,
-                                          constant SceneLight* lights,
-                                          constant uint4* lightTileHeaders,
-                                          constant uint* lightTileIndices) {
+                                          ShaderMaterialVertex in
+                                          ATOMIC_FORWARD_LIGHTING_TEXTURE_LIST(ATOMIC_FWD_TEX_PARAM)
+                                          , sampler textureSampler
+                                          , sampler shadowSampler
+                                          , constant MaterialUniforms& material
+                                          , constant FrameUniforms& frame
+                                          , constant SceneLight* lights
+                                          , constant uint4* lightTileHeaders
+                                          , constant uint* lightTileIndices) {
     ForwardSurface s;
     s.baseColor = float4(max(surface.baseColor, float3(0.0)), saturate(surface.opacity));
     s.N = normalize(surface.normal);
@@ -567,16 +616,12 @@ static inline float4 atomic_shade_surface(thread const AtomicSurface& surface,
     // analytic area lights (documented residuals). The refraction texture stands in for the
     // never-sampled `ssgiTexture` argument.
     s.allowsScreenSpaceGI = false;
-    return shade_surface(s, in.worldPos, in.position,
-                         specularTexture, shadowTexture, irradianceTexture, prefilteredTexture,
-                         brdfLUT, pointShadowTexture, spotShadowTexture, refractiveSceneTexture,
-                         atmosphereTransmittanceLUT,
-                         atmosphereAerialRadianceLUT, atmosphereAerialTransmittanceLUT,
-                         rtShadowMask,
-                         nullLTCMatrixLUT, nullLTCMagnitudeLUT, /*ltcTablesBound=*/false,
-                         refractiveSceneTexture,
-                         textureSampler, shadowSampler,
-                         material, frame, lights, lightTileHeaders, lightTileIndices);
+    return shade_surface(s, in.worldPos, in.position
+                         ATOMIC_FORWARD_LIGHTING_TEXTURE_LIST(ATOMIC_FWD_TEX_ARG)
+                         , nullLTCMatrixLUT, nullLTCMagnitudeLUT, /*ltcTablesBound=*/false
+                         , refractiveSceneTexture  // stands in for the never-sampled ssgiTexture (opted out above)
+                         , textureSampler, shadowSampler
+                         , material, frame, lights, lightTileHeaders, lightTileIndices);
 }
 
 #endif // ATOMIC_SURFACE_SHADER_H
