@@ -889,6 +889,54 @@ final class MetalPathTracerPassTests: XCTestCase {
         XCTAssertTrue(atlas.isReady(for: [latestReference]))
     }
 
+    func testTextureAtlasResetCannotBeOverwrittenByConcurrentAcceptedCompletion() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            throw XCTSkip("Metal device unavailable")
+        }
+        let completionEntered = DispatchSemaphore(value: 0)
+        let releaseCompletion = DispatchSemaphore(value: 0)
+        let resetStarted = DispatchSemaphore(value: 0)
+        let resetFinished = DispatchSemaphore(value: 0)
+        let completionQueue = DispatchQueue(
+            label: "AtomicTests.MetalPathTracerTextureAtlasCompletion")
+        let atlas = MetalPathTracerTextureAtlas(
+            device: device,
+            completionQueue: completionQueue,
+            testHooks: MetalPathTracerTextureAtlasTestHooks {
+                completionEntered.signal()
+                releaseCompletion.wait()
+            })
+        let reference = TextureReference.generated(
+            .rgba8Unorm(
+                width: 2,
+                height: 2,
+                bytes: [
+                    255, 0, 0, 255, 0, 255, 0, 255,
+                    0, 0, 255, 255, 255, 255, 255, 255,
+                ]),
+            colorEncoding: .linear)
+
+        XCTAssertNotNil(atlas.frame(for: [reference]))
+        XCTAssertEqual(completionEntered.wait(timeout: .now() + 5), .success)
+
+        DispatchQueue.global(qos: .userInitiated).async {
+            resetStarted.signal()
+            atlas.reset()
+            resetFinished.signal()
+        }
+        XCTAssertEqual(resetStarted.wait(timeout: .now() + 5), .success)
+        XCTAssertEqual(
+            resetFinished.wait(timeout: .now() + 0.1),
+            .timedOut,
+            "reset must serialize behind an accepted completion's state publication")
+
+        releaseCompletion.signal()
+        XCTAssertEqual(resetFinished.wait(timeout: .now() + 5), .success)
+        XCTAssertFalse(atlas.isReady(for: [reference]))
+        XCTAssertFalse(atlas.hasScheduledBuild)
+        XCTAssertEqual(atlas.rebuildCount, 0)
+    }
+
     @MainActor
     func testTextureAtlasReusesReadyPrefixWhileAppendingReferences() throws {
         guard let device = MTLCreateSystemDefaultDevice() else {
@@ -1115,6 +1163,19 @@ final class MetalPathTracerPassTests: XCTestCase {
         XCTAssertEqual(decodedSRGB.y, 1, accuracy: 0.001)
         XCTAssertEqual(decodedSRGB.z, 1, accuracy: 0.001)
         XCTAssertEqual(decodedSRGB.w, 0.75, accuracy: 0.001)
+
+        XCTAssertTrue(dynamicAsset.replaceSlice(bytes([0.25, 0.5, 0.75, 0.125])))
+        let updatedReference = TextureReference.dynamic(
+            dynamicAsset,
+            colorEncoding: .sRGB).pinDynamicTextureForRenderFrame()
+        let updatedFrame = try XCTUnwrap(atlas.frame(
+            for: [updatedReference],
+            allowsSynchronousBuild: true))
+        let updatedSRGB = atlasPixel(in: updatedFrame, referenceIndex: 0)
+        XCTAssertEqual(updatedSRGB.x, ColorEncoding.sRGB.decodeToLinear(0.25), accuracy: 0.001)
+        XCTAssertEqual(updatedSRGB.y, ColorEncoding.sRGB.decodeToLinear(0.5), accuracy: 0.001)
+        XCTAssertEqual(updatedSRGB.z, ColorEncoding.sRGB.decodeToLinear(0.75), accuracy: 0.001)
+        XCTAssertEqual(updatedSRGB.w, 0.125, accuracy: 0.001)
     }
 
     func testPathTracerShaderUsesTextureAtlasInsteadOfStaticTextureArray() throws {

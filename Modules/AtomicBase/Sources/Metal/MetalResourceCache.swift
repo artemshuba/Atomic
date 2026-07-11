@@ -245,6 +245,7 @@ final class MetalResourceCache: @unchecked Sendable {
                 from: asset,
                 after: cached.revision ?? UInt64.max,
                 through: targetSnapshot,
+                colorEncoding: reference.colorEncoding,
                 commandBuffer: commandBuffer
             )
             let isCompletionGated: Bool

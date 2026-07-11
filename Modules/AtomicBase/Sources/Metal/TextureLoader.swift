@@ -205,7 +205,14 @@ public class TextureLoader {
         descriptor.storageMode = .shared
 
         guard let texture = device.makeTexture(descriptor: descriptor) else { return nil }
-        asset.bytes.withUnsafeBytes { raw in
+        let uploadBytes = preparedUploadBytes(
+            asset.bytes,
+            pixelFormat: asset.pixelFormat,
+            colorEncoding: colorEncoding,
+            pixelWidth: asset.width,
+            rowCount: asset.height,
+            bytesPerRow: asset.bytesPerRow)
+        uploadBytes.withUnsafeBytes { raw in
             guard let baseAddress = raw.baseAddress else { return }
             texture.replace(
                 region: MTLRegionMake2D(0, 0, asset.width, asset.height),
@@ -252,12 +259,19 @@ public class TextureLoader {
         descriptor.storageMode = .shared
         guard let texture = device.makeTexture(descriptor: descriptor) else { return nil }
 
+        let uploadBytes = preparedUploadBytes(
+            snapshot.bytes,
+            pixelFormat: asset.pixelFormat,
+            colorEncoding: colorEncoding,
+            pixelWidth: asset.width,
+            rowCount: asset.height * asset.arrayLength,
+            bytesPerRow: asset.bytesPerRow)
         if let commandBuffer {
-            if !encodeFullUpload(snapshot.bytes, to: texture, asset: asset, on: commandBuffer) {
-                uploadFull(snapshot.bytes, to: texture, asset: asset)
+            if !encodeFullUpload(uploadBytes, to: texture, asset: asset, on: commandBuffer) {
+                uploadFull(uploadBytes, to: texture, asset: asset)
             }
         } else {
-            uploadFull(snapshot.bytes, to: texture, asset: asset)
+            uploadFull(uploadBytes, to: texture, asset: asset)
         }
         if asset.mipmapped {
             encodeMipmaps(
@@ -275,6 +289,7 @@ public class TextureLoader {
         from asset: DynamicTextureAsset,
         after revision: UInt64,
         through snapshot: DynamicTextureAsset.FullSnapshot? = nil,
+        colorEncoding: ColorEncoding,
         commandBuffer: MTLCommandBuffer? = nil
     ) -> DynamicTextureUpdateResult {
         let batch = asset.uploadBatch(
@@ -287,28 +302,48 @@ public class TextureLoader {
 
         var touchedSlices: Set<Int> = []
         if let fullBytes = batch.fullBytes {
+            let uploadBytes = preparedUploadBytes(
+                fullBytes,
+                pixelFormat: asset.pixelFormat,
+                colorEncoding: colorEncoding,
+                pixelWidth: asset.width,
+                rowCount: asset.height * asset.arrayLength,
+                bytesPerRow: asset.bytesPerRow)
             if let commandBuffer {
-                if !encodeFullUpload(fullBytes, to: texture, asset: asset, on: commandBuffer) {
-                    uploadFull(fullBytes, to: texture, asset: asset)
+                if !encodeFullUpload(uploadBytes, to: texture, asset: asset, on: commandBuffer) {
+                    uploadFull(uploadBytes, to: texture, asset: asset)
                 }
             } else {
-                uploadFull(fullBytes, to: texture, asset: asset)
+                uploadFull(uploadBytes, to: texture, asset: asset)
             }
             touchedSlices = Set(0..<asset.arrayLength)
         } else {
+            let uploads = batch.updates.map { update in
+                DynamicTextureAsset.Upload(
+                    region: update.region,
+                    slice: update.slice,
+                    bytes: preparedUploadBytes(
+                        update.bytes,
+                        pixelFormat: asset.pixelFormat,
+                        colorEncoding: colorEncoding,
+                        pixelWidth: update.region.width,
+                        rowCount: update.region.height,
+                        bytesPerRow: update.bytesPerRow),
+                    bytesPerRow: update.bytesPerRow)
+            }
             if let commandBuffer {
                 if !encodeUploads(
-                    batch.updates,
+                    uploads,
                     to: texture,
                     bytesPerPixel: asset.pixelFormat.bytesPerPixel,
                     on: commandBuffer
                 ) {
-                    for update in batch.updates { upload(update, to: texture) }
+                    for update in uploads { upload(update, to: texture) }
                 }
             } else {
-                for update in batch.updates { upload(update, to: texture) }
+                for update in uploads { upload(update, to: texture) }
             }
-            for update in batch.updates {
+            for update in uploads {
                 touchedSlices.insert(update.slice)
             }
         }
@@ -319,6 +354,56 @@ public class TextureLoader {
             revision: batch.revision,
             uploadedByteCount: batch.uploadedByteCount
         )
+    }
+
+    /// Metal has no sRGB half-float pixel format. RGBA8 references keep using hardware sRGB decode,
+    /// while half-float color references are decoded once on the CPU before upload so realtime raster
+    /// and the path-tracer atlas both sample linear RGB. Alpha is data and is sanitized but never gamma
+    /// decoded; `.linear` half-float uploads remain bit-for-bit untouched, including finite HDR values.
+    private func preparedUploadBytes(
+        _ bytes: [UInt8],
+        pixelFormat: TextureAssetPixelFormat,
+        colorEncoding: ColorEncoding,
+        pixelWidth: Int,
+        rowCount: Int,
+        bytesPerRow: Int
+    ) -> [UInt8] {
+        guard pixelFormat == .rgba16Float,
+              colorEncoding == .sRGB,
+              pixelWidth > 0,
+              rowCount > 0,
+              bytesPerRow >= pixelWidth * TextureAssetPixelFormat.rgba16Float.bytesPerPixel,
+              bytes.count >= bytesPerRow * rowCount else {
+            return bytes
+        }
+
+        let halfStride = MemoryLayout<Float16>.stride
+        let pixelStride = TextureAssetPixelFormat.rgba16Float.bytesPerPixel
+        var linearBytes = bytes
+        linearBytes.withUnsafeMutableBytes { raw in
+            for row in 0..<rowCount {
+                let rowOffset = row * bytesPerRow
+                for column in 0..<pixelWidth {
+                    let pixelOffset = rowOffset + column * pixelStride
+                    for channel in 0..<4 {
+                        let offset = pixelOffset + channel * halfStride
+                        let bits = raw.loadUnaligned(fromByteOffset: offset, as: UInt16.self)
+                        let encoded = Float(Float16(bitPattern: bits))
+                        let decoded = channel < 3
+                            ? ColorEncoding.sRGB.decodeToLinear(encoded)
+                            : encoded
+                        let linear = decoded.isFinite
+                            ? min(max(decoded, 0), Float(Float16.greatestFiniteMagnitude))
+                            : 1
+                        raw.storeBytes(
+                            of: Float16(linear).bitPattern,
+                            toByteOffset: offset,
+                            as: UInt16.self)
+                    }
+                }
+            }
+        }
+        return linearBytes
     }
 
     private func uploadFull(

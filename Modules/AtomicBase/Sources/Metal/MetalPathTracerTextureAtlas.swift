@@ -10,8 +10,19 @@ struct MetalPathTracerTextureAtlasFrame {
     var contentRevision: UInt64
 }
 
-// Access is serialized on the renderer's frame thread; the internal background build only reads value-typed
-// references and re-applies its result via `DispatchQueue.main.async`, so no field is mutated concurrently.
+/// Test-only scheduling controls used to make cross-thread state transitions reproducible without relying
+/// on Thread Sanitizer or a probabilistic stress loop.
+struct MetalPathTracerTextureAtlasTestHooks: Sendable {
+    var acceptedAsyncBuild: (@Sendable () -> Void)?
+
+    init(acceptedAsyncBuild: (@Sendable () -> Void)? = nil) {
+        self.acceptedAsyncBuild = acceptedAsyncBuild
+    }
+}
+
+// `frame(for:)` runs on `MetalRenderWorker`, while an asynchronous build normally completes on the main
+// queue. Every mutable field below is therefore protected by `stateLock`; the CPU pack itself stays outside
+// the lock and only carries immutable value snapshots across queues.
 final class MetalPathTracerTextureAtlas: @unchecked Sendable {
     private struct SourceImage: Sendable {
         var sourceIndex: Int
@@ -55,6 +66,9 @@ final class MetalPathTracerTextureAtlas: @unchecked Sendable {
 
     private let device: MTLDevice
     private let buildQueue = DispatchQueue(label: "Atomic.MetalPathTracerTextureAtlas", qos: .userInitiated)
+    private let completionQueue: DispatchQueue
+    private let testHooks: MetalPathTracerTextureAtlasTestHooks
+    private let stateLock = NSLock()
     private var requestedReferencesKey: [TextureReferenceContentKey] = []
     private var activeBuild: AsyncBuildMetadata?
     private var queuedBuild: AsyncBuildRequest?
@@ -71,97 +85,94 @@ final class MetalPathTracerTextureAtlas: @unchecked Sendable {
     private var fallbackRegionCount = -1
     private var partialRegionsKey: [TextureReferenceContentKey]?
     private var partialRegionsBuffer: MTLBuffer?
-    private(set) var rebuildCount = 0
+    private var storedRebuildCount = 0
 
-    init(device: MTLDevice) {
+    init(
+        device: MTLDevice,
+        completionQueue: DispatchQueue = .main,
+        testHooks: MetalPathTracerTextureAtlasTestHooks = .init()
+    ) {
         self.device = device
+        self.completionQueue = completionQueue
+        self.testHooks = testHooks
     }
 
     var memoryByteCount: Int {
-        (texture?.allocatedSize ?? 0)
-            + (regionsBuffer?.length ?? 0)
-            + (partialRegionsBuffer?.length ?? 0)
+        withStateLock {
+            (texture?.allocatedSize ?? 0)
+                + (regionsBuffer?.length ?? 0)
+                + (partialRegionsBuffer?.length ?? 0)
+        }
     }
 
     var hasPendingBuild: Bool {
-        let activeMatches = activeBuild.map {
-            $0.epoch == buildEpoch && $0.key == requestedReferencesKey
-        } ?? false
-        let queuedMatches = queuedBuild.map {
-            $0.metadata.epoch == buildEpoch && $0.metadata.key == requestedReferencesKey
-        } ?? false
-        return activeMatches || queuedMatches
+        withStateLock {
+            let activeMatches = activeBuild.map {
+                $0.epoch == buildEpoch && $0.key == requestedReferencesKey
+            } ?? false
+            let queuedMatches = queuedBuild.map {
+                $0.metadata.epoch == buildEpoch && $0.metadata.key == requestedReferencesKey
+            } ?? false
+            return activeMatches || queuedMatches
+        }
     }
 
     var hasScheduledBuild: Bool {
-        activeBuild != nil || queuedBuild != nil
+        withStateLock { activeBuild != nil || queuedBuild != nil }
     }
 
     /// Physical active payload plus the one latest queued payload. Exposed internally for the burst
     /// regression test that guards against accidentally reintroducing unbounded build retention.
     var retainedAsyncBuildRequestCount: Int {
-        (activeBuild == nil ? 0 : 1) + (queuedBuild == nil ? 0 : 1)
+        withStateLock {
+            (activeBuild == nil ? 0 : 1) + (queuedBuild == nil ? 0 : 1)
+        }
+    }
+
+    var rebuildCount: Int {
+        withStateLock { storedRebuildCount }
     }
 
     func isReady(for references: [TextureReference]) -> Bool {
-        referencesKey == Self.contentKey(for: references) && texture != nil && regionsBuffer != nil
+        let key = Self.contentKey(for: references)
+        return withStateLock {
+            referencesKey == key && texture != nil && regionsBuffer != nil
+        }
     }
 
     func reset() {
-        buildEpoch &+= 1
-        requestedReferencesKey = []
-        queuedBuild = nil
-        referencesKey = nil
-        texture = nil
-        regionsBuffer = nil
-        regions = []
-        regionCount = 0
-        contentRevision = 0
-        fallbackTexture = nil
-        fallbackRegionsBuffer = nil
-        fallbackRegionCount = -1
-        partialRegionsKey = nil
-        partialRegionsBuffer = nil
-        rebuildCount = 0
+        withStateLock {
+            buildEpoch &+= 1
+            requestedReferencesKey = []
+            queuedBuild = nil
+            referencesKey = nil
+            texture = nil
+            regionsBuffer = nil
+            regions = []
+            regionCount = 0
+            contentRevision = 0
+            fallbackTexture = nil
+            fallbackRegionsBuffer = nil
+            fallbackRegionCount = -1
+            partialRegionsKey = nil
+            partialRegionsBuffer = nil
+            storedRebuildCount = 0
+        }
     }
 
     func frame(
         for references: [TextureReference],
         allowsSynchronousBuild: Bool = false
     ) -> MetalPathTracerTextureAtlasFrame? {
-        let key = Self.contentKey(for: references)
-        requestedReferencesKey = key
-        if referencesKey == key,
-           let texture,
-           let regionsBuffer {
-            // A physically active stale request may finish, but no superseded queued payload should
-            // survive once the latest requested content is already resident.
-            queuedBuild = nil
-            return MetalPathTracerTextureAtlasFrame(
-                texture: texture,
-                regionsBuffer: regionsBuffer,
-                regionCount: regionCount,
-                contentRevision: contentRevision
-            )
-        }
-
-        if references.isEmpty {
-            queuedBuild = nil
-            partialRegionsKey = nil
-            partialRegionsBuffer = nil
-            return fallbackFrame(referenceCount: 0)
-        }
-
-        if allowsSynchronousBuild {
-            // Invalidate any physically active async result without pretending its task disappeared.
-            // The task remains `activeBuild` until its completion callback drains it, preserving the
-            // active+one-latest backpressure invariant.
-            buildEpoch &+= 1
-            queuedBuild = nil
-            buildSynchronously(for: references, key: key)
+        withStateLock {
+            let key = Self.contentKey(for: references)
+            requestedReferencesKey = key
             if referencesKey == key,
                let texture,
                let regionsBuffer {
+                // A physically active stale request may finish, but no superseded queued payload should
+                // survive once the latest requested content is already resident.
+                queuedBuild = nil
                 return MetalPathTracerTextureAtlasFrame(
                     texture: texture,
                     regionsBuffer: regionsBuffer,
@@ -169,14 +180,40 @@ final class MetalPathTracerTextureAtlas: @unchecked Sendable {
                     contentRevision: contentRevision
                 )
             }
+
+            if references.isEmpty {
+                queuedBuild = nil
+                partialRegionsKey = nil
+                partialRegionsBuffer = nil
+                return fallbackFrame(referenceCount: 0)
+            }
+
+            if allowsSynchronousBuild {
+                // Invalidate any physically active async result without pretending its task disappeared.
+                // The task remains `activeBuild` until its completion callback drains it, preserving the
+                // active+one-latest backpressure invariant.
+                buildEpoch &+= 1
+                queuedBuild = nil
+                buildSynchronously(for: references, key: key)
+                if referencesKey == key,
+                   let texture,
+                   let regionsBuffer {
+                    return MetalPathTracerTextureAtlasFrame(
+                        texture: texture,
+                        regionsBuffer: regionsBuffer,
+                        regionCount: regionCount,
+                        contentRevision: contentRevision
+                    )
+                }
+                return fallbackFrame(referenceCount: references.count)
+            }
+
+            scheduleBuildIfNeeded(for: references, key: key)
+            if let reusableFrame = partiallyReusableFrame(for: references, key: key) {
+                return reusableFrame
+            }
             return fallbackFrame(referenceCount: references.count)
         }
-
-        scheduleBuildIfNeeded(for: references, key: key)
-        if let reusableFrame = partiallyReusableFrame(for: references, key: key) {
-            return reusableFrame
-        }
-        return fallbackFrame(referenceCount: references.count)
     }
 
     private func partiallyReusableFrame(
@@ -237,7 +274,7 @@ final class MetalPathTracerTextureAtlas: @unchecked Sendable {
         for references: [TextureReference],
         key: [TextureReferenceContentKey]
     ) {
-        rebuildCount += 1
+        storedRebuildCount += 1
         let atlas = Self.makePackedAtlas(references: references)
         guard let atlas,
               let texture = makeAtlasTexture(atlas),
@@ -298,13 +335,15 @@ final class MetalPathTracerTextureAtlas: @unchecked Sendable {
     private func startAsyncBuild(_ request: AsyncBuildRequest) {
         precondition(activeBuild == nil, "only one texture-atlas build may be active")
         activeBuild = request.metadata
-        rebuildCount += 1
+        storedRebuildCount += 1
         let buildQueue = buildQueue
+        let completionQueue = completionQueue
         buildQueue.async { [request, weak self] in
             let atlas = MetalPathTracerTextureAtlas.makePackedAtlas(
                 references: request.references)
-            DispatchQueue.main.async {
-                self?.completeBuild(atlas, request: request)
+            let owner = self
+            completionQueue.async { [owner] in
+                owner?.completeBuild(atlas, request: request)
             }
         }
     }
@@ -313,30 +352,42 @@ final class MetalPathTracerTextureAtlas: @unchecked Sendable {
         _ atlas: PackedAtlas?,
         request: AsyncBuildRequest
     ) {
-        guard activeBuild?.id == request.metadata.id else { return }
-        activeBuild = nil
+        withStateLock {
+            guard activeBuild?.id == request.metadata.id else { return }
+            activeBuild = nil
 
-        if request.metadata.epoch == buildEpoch,
-           requestedReferencesKey == request.metadata.key {
-            if let atlas,
-               let texture = makeAtlasTexture(atlas),
-               let regionsBuffer = makeRegionsBuffer(regions: atlas.regions) {
-                referencesKey = request.metadata.key
-                regionCount = request.references.count
-                contentRevision &+= 1
-                self.texture = texture
-                self.regionsBuffer = regionsBuffer
-                self.regions = atlas.regions
-                partialRegionsKey = nil
-                partialRegionsBuffer = nil
-            } else {
-                installFallbackAtlas(
-                    for: request.references,
-                    key: request.metadata.key)
+            if request.metadata.epoch == buildEpoch,
+               requestedReferencesKey == request.metadata.key {
+                // Invoked after acceptance and before publication while holding `stateLock`. Tests can
+                // deterministically prove that a concurrent reset cannot return and then be overwritten
+                // by this older completion.
+                testHooks.acceptedAsyncBuild?()
+                if let atlas,
+                   let texture = makeAtlasTexture(atlas),
+                   let regionsBuffer = makeRegionsBuffer(regions: atlas.regions) {
+                    referencesKey = request.metadata.key
+                    regionCount = request.references.count
+                    contentRevision &+= 1
+                    self.texture = texture
+                    self.regionsBuffer = regionsBuffer
+                    self.regions = atlas.regions
+                    partialRegionsKey = nil
+                    partialRegionsBuffer = nil
+                } else {
+                    installFallbackAtlas(
+                        for: request.references,
+                        key: request.metadata.key)
+                }
             }
-        }
 
-        startLatestQueuedBuildIfNeeded()
+            startLatestQueuedBuildIfNeeded()
+        }
+    }
+
+    private func withStateLock<T>(_ body: () throws -> T) rethrows -> T {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return try body()
     }
 
     private func startLatestQueuedBuildIfNeeded() {

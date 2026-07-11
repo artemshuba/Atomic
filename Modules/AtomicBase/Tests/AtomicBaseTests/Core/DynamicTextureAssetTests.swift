@@ -24,6 +24,104 @@ private final class ConcurrentDynamicTextureResults: @unchecked Sendable {
 }
 
 final class DynamicTextureAssetTests: XCTestCase {
+    func testGeneratedRGBA16FloatSRGBDecodesRGBButKeepsLinearAlphaAndHDRLinearData() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            throw XCTSkip("Metal unavailable")
+        }
+        let loader = TextureLoader(device: device)
+        let srgbAsset = TextureAsset(
+            width: 1,
+            height: 1,
+            pixelFormat: .rgba16Float,
+            bytes: halfBytes([0.5, 0.25, 2, 0.75]))
+        let srgbTexture = try XCTUnwrap(loader.createTexture(
+            from: srgbAsset,
+            colorEncoding: .sRGB,
+            generateMipmaps: false))
+        let decoded = readRGBA16FloatPixel(srgbTexture)
+        XCTAssertEqual(decoded.x, ColorEncoding.sRGB.decodeToLinear(0.5), accuracy: 0.001)
+        XCTAssertEqual(decoded.y, ColorEncoding.sRGB.decodeToLinear(0.25), accuracy: 0.001)
+        XCTAssertEqual(decoded.z, 1, accuracy: 0.001)
+        XCTAssertEqual(decoded.w, 0.75, accuracy: 0.001)
+
+        let linearAsset = TextureAsset(
+            width: 1,
+            height: 1,
+            pixelFormat: .rgba16Float,
+            bytes: halfBytes([4, 2, 0.5, 1.5]))
+        let linearTexture = try XCTUnwrap(loader.createTexture(
+            from: linearAsset,
+            colorEncoding: .linear,
+            generateMipmaps: false))
+        XCTAssertEqual(
+            readRGBA16FloatPixel(linearTexture),
+            SIMD4<Float>(4, 2, 0.5, 1.5))
+
+        let rgba8Texture = try XCTUnwrap(loader.createTexture(
+            from: .rgba8Unorm(width: 1, height: 1, bytes: [128, 64, 32, 255]),
+            colorEncoding: .sRGB,
+            generateMipmaps: false))
+        XCTAssertEqual(
+            rgba8Texture.pixelFormat,
+            .rgba8Unorm_srgb,
+            "RGBA8 color references must keep hardware sRGB decoding")
+    }
+
+    func testDynamicRGBA16FloatSRGBCreateAndOrderedUpdateStoreLinearRGB() throws {
+        guard let device = MTLCreateSystemDefaultDevice(),
+              let queue = device.makeCommandQueue(),
+              let createCommand = queue.makeCommandBuffer() else {
+            throw XCTSkip("Metal unavailable")
+        }
+        let loader = TextureLoader(device: device)
+        let asset = DynamicTextureAsset(
+            width: 1,
+            height: 1,
+            pixelFormat: .rgba16Float,
+            mipmapped: false,
+            initialBytes: halfBytes([0.5, 0.25, 2, 0.75]))
+        let resource = try XCTUnwrap(loader.createTexture(
+            from: asset,
+            colorEncoding: .sRGB,
+            commandBuffer: createCommand))
+        createCommand.commit()
+        createCommand.waitUntilCompleted()
+        XCTAssertEqual(createCommand.status, .completed)
+        var pixel = readRGBA16FloatPixel(resource.texture)
+        XCTAssertEqual(pixel.x, ColorEncoding.sRGB.decodeToLinear(0.5), accuracy: 0.001)
+        XCTAssertEqual(pixel.y, ColorEncoding.sRGB.decodeToLinear(0.25), accuracy: 0.001)
+        XCTAssertEqual(pixel.z, 1, accuracy: 0.001)
+        XCTAssertEqual(pixel.w, 0.75, accuracy: 0.001)
+
+        XCTAssertTrue(asset.replaceSlice(halfBytes([0.25, 0.5, 0.75, 0.125])))
+        let updatedSnapshot = asset.fullSnapshot()
+        let updateCommand = try XCTUnwrap(queue.makeCommandBuffer())
+        let update = loader.updateTexture(
+            resource.texture,
+            from: asset,
+            after: resource.revision,
+            through: updatedSnapshot,
+            colorEncoding: .sRGB,
+            commandBuffer: updateCommand)
+        XCTAssertEqual(update.revision, updatedSnapshot.revision)
+        XCTAssertEqual(update.uploadedByteCount, asset.byteCount)
+        pixel = readRGBA16FloatPixel(resource.texture)
+        XCTAssertEqual(
+            pixel.x,
+            ColorEncoding.sRGB.decodeToLinear(0.5),
+            accuracy: 0.001,
+            "command-buffer upload must not become visible before submission")
+
+        updateCommand.commit()
+        updateCommand.waitUntilCompleted()
+        XCTAssertEqual(updateCommand.status, .completed)
+        pixel = readRGBA16FloatPixel(resource.texture)
+        XCTAssertEqual(pixel.x, ColorEncoding.sRGB.decodeToLinear(0.25), accuracy: 0.001)
+        XCTAssertEqual(pixel.y, ColorEncoding.sRGB.decodeToLinear(0.5), accuracy: 0.001)
+        XCTAssertEqual(pixel.z, ColorEncoding.sRGB.decodeToLinear(0.75), accuracy: 0.001)
+        XCTAssertEqual(pixel.w, 0.125, accuracy: 0.001)
+    }
+
     func testRGBA16FloatDynamicTextureKeepsEightBytePixelStrideAndMetalFormat() throws {
         guard let device = MTLCreateSystemDefaultDevice() else {
             throw XCTSkip("Metal unavailable")
@@ -837,5 +935,25 @@ final class DynamicTextureAssetTests: XCTestCase {
             )
         }
         return bytes
+    }
+
+    private func halfBytes(_ values: [Float16]) -> [UInt8] {
+        values.withUnsafeBytes { Array($0) }
+    }
+
+    private func readRGBA16FloatPixel(_ texture: MTLTexture) -> SIMD4<Float> {
+        var halves = [Float16](repeating: 0, count: 4)
+        halves.withUnsafeMutableBytes { raw in
+            texture.getBytes(
+                raw.baseAddress!,
+                bytesPerRow: 4 * MemoryLayout<Float16>.stride,
+                from: MTLRegionMake2D(0, 0, 1, 1),
+                mipmapLevel: 0)
+        }
+        return SIMD4<Float>(
+            Float(halves[0]),
+            Float(halves[1]),
+            Float(halves[2]),
+            Float(halves[3]))
     }
 }
