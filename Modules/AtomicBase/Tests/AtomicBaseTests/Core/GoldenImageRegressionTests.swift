@@ -5,8 +5,13 @@ import UniformTypeIdentifiers
 import XCTest
 @testable import AtomicBase
 
-/// Pixel-level visual regression for the offscreen raster paths (`renderImage`), replacing the
-/// manual "look at the viewport / compare screenshots by eye" step.
+/// Pixel-level visual regression for the raster image paths, replacing the manual "look at the
+/// viewport / compare screenshots by eye" step. Covers both the offscreen still path (`renderImage`)
+/// and — via ``testGoldenLiveAccumulatedForwardPath`` — the *live* frame path
+/// (`renderAccumulatedImage` drives `renderFrame`/`assembleFrameGraph`/`renderRasterOutput` into a
+/// readable target). The live anchor is the MetalRenderer-decomposition Slice −1 safety net: the
+/// offscreen goldens are a sibling pipeline and would stay green even if a decomposition slice moved
+/// live-path pixels.
 ///
 /// References live in `Tests/AtomicBaseTests/Resources/GoldenImages/`. To (re)record them after an
 /// *intentional* visual change:
@@ -69,6 +74,28 @@ final class GoldenImageRegressionTests: XCTestCase {
             scene: scene, camera: camera, size: CGSize(width: 320, height: 240), supersampleFactor: 1)
         let image = try XCTUnwrap(__pt10)
         try assertMatchesGolden(image, named: "procedural_sky_forward")
+    }
+
+    // MARK: - Live raster path anchor (decomposition Slice −1)
+
+    /// Renders the same kitchen-sink scene as ``testGoldenKitchenSinkForward`` but through the *live*
+    /// raster frame path: `renderAccumulatedImage` runs the full `renderFrame` →
+    /// `assembleFrameGraph` → `renderRasterOutput` pipeline N times into a renderer-owned readable
+    /// target (no view, no drawable, no present). That is precisely the ~2400-line hot path the
+    /// MetalRenderer decomposition moves, and which the `renderImage` goldens above
+    /// never touch — so this is the pixel gate that makes "byte-identical" real for it.
+    ///
+    /// Non-temporal (default MSAA, no TAA jitter) so the last accumulated frame is byte-stable across
+    /// runs. Its own golden, distinct from the offscreen kitchen-sink reference (the two pipelines
+    /// resolve differently by design: MSAA vs single-sample supersample).
+    func testGoldenLiveAccumulatedForwardPath() async throws {
+        let renderer = try makeRenderer()
+        let (scene, camera) = makeKitchenSinkScene()
+        let rendered = await renderer.renderAccumulatedImage(
+            scene: scene, camera: camera, size: CGSize(width: 320, height: 240), frames: 3)
+        let image = try XCTUnwrap(
+            rendered, "the live accumulated raster path must render into a readable target")
+        try assertMatchesGolden(image, named: "kitchen_sink_live_forward")
     }
 
     // MARK: - Path-tracer goldens
