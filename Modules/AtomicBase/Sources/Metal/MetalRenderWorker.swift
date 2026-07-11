@@ -153,6 +153,17 @@ final class MetalRenderWorker: @unchecked Sendable {
         return asyncFrameInFlight
     }
 
+    /// Waits until every encoding job already submitted to the serial worker queue has finished.
+    ///
+    /// Runtime renderer reconfiguration uses this as a short CPU-side barrier before replacing
+    /// pipelines or attachment state that an asynchronous frame may still be reading. It does not
+    /// wait for GPU completion: once command encoding returns, Metal retains the resources referenced
+    /// by the command buffer. Calling it while already on the worker queue is a no-op through
+    /// ``runOnWorkerQueue`` and therefore cannot self-deadlock.
+    func waitUntilIdleEncoding() {
+        runOnWorkerQueue {}
+    }
+
     private func runOnWorkerQueue<T>(_ body: @escaping () -> T) -> T {
         if isOnWorkerQueue {
             return body()

@@ -859,6 +859,15 @@ public final class MetalRenderer: @MainActor Renderer {
     private func setRasterSampleCount(_ requested: Int) {
         let clamped = Self.supportedRasterSampleCount(requested, device: device)
         guard clamped != sampleCount else { return }
+
+        // A live async frame has already frozen its attachments/sample count, but several forward
+        // sub-passes (sky, transparent, grid, light visual) resolve pipeline state from the shared
+        // store while encoding on `MetalRenderWorker`. Reconfiguring that store here without a
+        // boundary can therefore bind a newly-built N× pipeline into the previous frame's M×
+        // encoder. Drain only the worker's CPU encoding queue before replacing the generation; the
+        // GPU command buffer retains every old resource it references, so no GPU wait is required.
+        renderWorker.waitUntilIdleEncoding()
+
         sampleCount = clamped
         rasterTargets.sampleCount = clamped
         // Rebuild the forward pass's MSAA-dependent pipelines against the new sample count. Requires the
