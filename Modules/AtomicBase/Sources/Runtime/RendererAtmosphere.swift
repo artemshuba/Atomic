@@ -173,6 +173,11 @@ extension RendererAtmosphereSettings {
         SIMD4<Float>(profile.mieScattering, profile.mieScaleHeight, profile.mieAnisotropy,
                      profile.mieScattering + profile.mieAbsorption)
     }
+    /// rgb = ozone-like absorption, w = atmosphere shell thickness.
+    var gpuOzone: SIMD4<Float> {
+        SIMD4<Float>(profile.ozoneAbsorption.x, profile.ozoneAbsorption.y,
+                     profile.ozoneAbsorption.z, profile.topRadius - profile.bottomRadius)
+    }
     /// xyz = planet center (world), w unused.
     var gpuPlanetCenter: SIMD4<Float> {
         SIMD4<Float>(profile.planetCenter.x, profile.planetCenter.y, profile.planetCenter.z, 0)

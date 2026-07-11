@@ -504,8 +504,9 @@ final class ShaderAlignmentTests: XCTestCase {
         // `.zero` default keeps SSGI-off frames byte-identical.
         // 1040 → 1056 (area-light PCSS): `spotShadowAreaRadii` appended for the
         // shadow-map fallback; `.zero` keeps ordinary spot shadows byte-identical.
-        XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.size, 1056)
-        XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.stride, 1056)
+        // Ozone absorption/shell thickness is append-only after every established frame field.
+        XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.size, 1072)
+        XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.stride, 1072)
         XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.alignment, 16)
 
         XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.offset(of: \.viewProj), 0)
@@ -551,6 +552,7 @@ final class ShaderAlignmentTests: XCTestCase {
         XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.offset(of: \.ssgiOptions), 1024)
         // Area-light PCSS appended slot: after ssgiOptions, never reordered.
         XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.offset(of: \.spotShadowAreaRadii), 1040)
+        XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.offset(of: \.atmosphereOzone), 1056)
 
         // The mirror must stay byte-identical to the real GPU struct for this test to mean anything.
         XCTAssertEqual(MemoryLayout<GPUFrameUniforms>.stride, MemoryLayout<RasterFrameUniformsLayout>.stride)
@@ -575,6 +577,7 @@ final class ShaderAlignmentTests: XCTestCase {
         XCTAssertEqual(MemoryLayout<ShaderMaterialFrameLayout>.offset(of: \.atmosphereMie), 912)
         XCTAssertEqual(MemoryLayout<ShaderMaterialFrameLayout>.offset(of: \.atmospherePlanetCenter), 928)
         XCTAssertEqual(MemoryLayout<ShaderMaterialFrameLayout>.offset(of: \.spotShadowAreaRadii), 1040)
+        XCTAssertEqual(MemoryLayout<ShaderMaterialFrameLayout>.offset(of: \.atmosphereOzone), 1056)
         XCTAssertEqual(
             MemoryLayout<ShaderMaterialFrameLayout>.offset(of: \.atmosphereEnabledRadii),
             MemoryLayout<RasterFrameUniformsLayout>.offset(of: \.atmosphereEnabledRadii)
@@ -602,8 +605,10 @@ final class ShaderAlignmentTests: XCTestCase {
         XCTAssertTrue(abiHeader.contains("float4 atmosphereRayleigh"))
         XCTAssertTrue(abiHeader.contains("float4 atmosphereMie"))
         XCTAssertTrue(abiHeader.contains("float4 atmospherePlanetCenter"))
+        XCTAssertTrue(abiHeader.contains("float4 atmosphereOzone"))
         XCTAssertTrue(abiHeader.contains("_reservedForwardBlock[49]"))
         XCTAssertTrue(abiHeader.contains("float4 spotShadowAreaRadii"))
+        XCTAssertTrue(abiHeader.contains("texture(29)"))
 
         // Public helper is declared and delegates to the shared core (no copy-pasted march).
         XCTAssertTrue(abiHeader.contains("constant ShaderMaterialFrame& frame"))
@@ -613,6 +618,12 @@ final class ShaderAlignmentTests: XCTestCase {
         // The march lives once, in the shared struct-free header, and the engine path delegates to it too.
         XCTAssertTrue(sharedHeader.contains("atomic_aerial_perspective_core("))
         XCTAssertTrue(sharedHeader.contains("for (int i = 0; i < kSteps"))
+        XCTAssertTrue(sharedHeader.contains("ozoneAbsorption * dO"))
+        XCTAssertTrue(sharedHeader.contains("multipleScatteringLUT.sample"))
+        XCTAssertTrue(sharedHeader.contains("multipleDaylight"))
+        let environmentSource = try String(
+            contentsOf: metalDirectory.appendingPathComponent("Environment.metal"), encoding: .utf8)
+        XCTAssertTrue(environmentSource.contains("float multipleDaylight = smoothstep(-0.08, 0.08"))
         // V2 LUT transport (ad616393): the engine delegates to the froxel-LUT core, which itself
         // falls back to the inline march core when the LUTs are 1x1x1 placeholders — same math, no
         // drift. The guard tracks the delegation, not the pre-V2 core name.
@@ -621,8 +632,8 @@ final class ShaderAlignmentTests: XCTestCase {
     }
 
     func testSkyUniformsAlignmentAndProceduralLayerShader() throws {
-        XCTAssertEqual(MemoryLayout<GPUSkyUniforms>.size, 368)
-        XCTAssertEqual(MemoryLayout<GPUSkyUniforms>.stride, 368)
+        XCTAssertEqual(MemoryLayout<GPUSkyUniforms>.size, 384)
+        XCTAssertEqual(MemoryLayout<GPUSkyUniforms>.stride, 384)
         XCTAssertEqual(MemoryLayout<GPUSkyUniforms>.alignment, 16)
         XCTAssertEqual(MemoryLayout<GPUSkyUniforms>.offset(of: \.inverseViewProj), 0)
         XCTAssertEqual(MemoryLayout<GPUSkyUniforms>.offset(of: \.cameraPosition), 64)
@@ -644,6 +655,7 @@ final class ShaderAlignmentTests: XCTestCase {
         XCTAssertEqual(MemoryLayout<GPUSkyUniforms>.offset(of: \.atmosphereRayleigh), 320)
         XCTAssertEqual(MemoryLayout<GPUSkyUniforms>.offset(of: \.atmosphereMie), 336)
         XCTAssertEqual(MemoryLayout<GPUSkyUniforms>.offset(of: \.atmospherePlanetCenter), 352)
+        XCTAssertEqual(MemoryLayout<GPUSkyUniforms>.offset(of: \.atmosphereOzone), 368)
 
         let sourceURL = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent()
@@ -655,6 +667,9 @@ final class ShaderAlignmentTests: XCTestCase {
         XCTAssertTrue(source.contains("float3 procedural_sky_noise_layer"))
         XCTAssertTrue(source.contains("sky_fbm(animatedUV * max(params.y, 0.1)"))
         XCTAssertTrue(source.contains("color += procedural_sky_stars(skyUV, sky)"))
+        XCTAssertTrue(source.contains("float4 atmosphereOzone;"))
+        XCTAssertTrue(source.contains("atmosphereMultipleScatteringLUT [[texture(4)]]"))
+        XCTAssertTrue(source.contains("float multipleDaylight = smoothstep(-0.08, 0.08, muSun)"))
     }
 
     func testRasterPostUniformsAlignment() {
@@ -928,6 +943,7 @@ private struct RasterFrameUniformsLayout {
     var viewTransformOptions: SIMD4<Float>
     var ssgiOptions: SIMD4<Float>
     var spotShadowAreaRadii: SIMD4<Float>
+    var atmosphereOzone: SIMD4<Float>
 }
 
 /// Mirror of the public `ShaderMaterialFrame` (AtomicShaderMaterial.h). The engine binds the full
@@ -957,6 +973,7 @@ private struct ShaderMaterialFrameLayout {
     var viewTransformOptions: SIMD4<Float>
     var ssgiOptions: SIMD4<Float>
     var spotShadowAreaRadii: SIMD4<Float>
+    var atmosphereOzone: SIMD4<Float>
 }
 
 private struct RasterDrawUniformsLayout {

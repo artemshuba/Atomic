@@ -1067,9 +1067,25 @@ public final class MetalRenderer: @MainActor Renderer {
 
     /// Builds the atmospheric transmittance LUT when atmosphere is enabled (revision-gated on the
     /// profile, so an unchanged profile reuses the cached LUT). Sky/scattering consumes it.
-    private func prepareAtmosphereLUTIfNeeded(cameraPosition: Vector3, lights: [RenderLight]) {
+    private func prepareAtmosphereLUTIfNeeded(
+        cameraPosition: Vector3,
+        lights: [RenderLight],
+        sceneEnvironment: SceneEnvironment
+    ) {
+        let authoredSunDirection: Vector3
+        switch sceneEnvironment.background {
+        case .proceduralSky(let sky):
+            authoredSunDirection = sky.sunDirection.length() > 1e-6
+                ? sky.sunDirection.normalized() : Vector3(0, 1, 0)
+        case .cubemap:
+            authoredSunDirection = ProceduralSky().sunDirection.normalized()
+        case .rendererDefault, .color:
+            authoredSunDirection = Vector3(0, 1, 0)
+        }
+        // Match MetalSkyRenderer: a directional light overrides the authored procedural Sun; when
+        // there is no light, the view LUT must use the same authored direction as the inline path.
         let sunDirection = lights.first(where: { $0.type == .directional })
-            .map { (-$0.direction).normalized() } ?? Vector3(0, 1, 0)
+            .map { (-$0.direction).normalized() } ?? authoredSunDirection
         environmentCoordinator.prepareAtmosphereLUTIfNeeded(
             settings: atmosphere,
             cameraPosition: cameraPosition,
@@ -1703,7 +1719,10 @@ public final class MetalRenderer: @MainActor Renderer {
 
         // Rebuild or restore the IBL maps if the HDR environment changed (cheap no-op otherwise).
         prepareEnvironmentIBLIfNeeded()
-        prepareAtmosphereLUTIfNeeded(cameraPosition: cameraPosition, lights: submission.lights)
+        prepareAtmosphereLUTIfNeeded(
+            cameraPosition: cameraPosition,
+            lights: submission.lights,
+            sceneEnvironment: submission.environment)
 
         // The realtime raster colour pipeline is assembled by MetalFrameGraphBuilder
         // (transient declarations + named render-graph nodes) instead of an inline closure wall, then
@@ -2838,7 +2857,10 @@ public final class MetalRenderer: @MainActor Renderer {
             let shadowFrame = shadowPass.makeFrame(from: rasterFrameSnapshot)
             // Rebuild or restore the IBL maps if the HDR environment changed (cheap no-op otherwise).
             prepareEnvironmentIBLIfNeeded()
-            prepareAtmosphereLUTIfNeeded(cameraPosition: cameraPosition, lights: submission.lights)
+            prepareAtmosphereLUTIfNeeded(
+                cameraPosition: cameraPosition,
+                lights: submission.lights,
+                sceneEnvironment: submission.environment)
 
             // Offscreen stills use the same snapshot shadow stage as the live path, but render point
             // shadows fresh so exports never reuse the live viewport's cached shadow slices, and

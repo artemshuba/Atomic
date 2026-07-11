@@ -374,7 +374,8 @@ final class MetalForwardRenderPass: @unchecked Sendable {
             volumetricRender: options.volumetric.gpuRender,
             clipPlane: snapshot.clipPlane?.equation ?? .zero,
             clipCapColorAndEnabled: clipCapColorAndEnabled(snapshot),
-            spotShadowAreaRadii: shadows.spotShadowAreaRadii
+            spotShadowAreaRadii: shadows.spotShadowAreaRadii,
+            atmosphereOzone: options.atmosphere.gpuOzone
         )
     }
 
@@ -623,6 +624,7 @@ final class MetalForwardRenderPass: @unchecked Sendable {
         encoder.setFragmentTexture(environment.atmosphereTransmittanceLUT ?? pipelines.placeholderEnvironmentTexture(), index: 22)
         encoder.setFragmentTexture(environment.atmosphereAerialRadianceLUT ?? pipelines.placeholderVolumeTexture(), index: 27)
         encoder.setFragmentTexture(environment.atmosphereAerialTransmittanceLUT ?? pipelines.placeholderVolumeTexture(), index: 28)
+        encoder.setFragmentTexture(environment.atmosphereMultipleScatteringLUT ?? pipelines.placeholderEnvironmentTexture(), index: 29)
         encoder.setFragmentTexture(shadows.pointShadowCubeArray ?? pipelines.placeholderPointShadowCubeArray(), index: 11)
         encoder.setFragmentTexture(shadows.spotShadowDepthArray ?? pipelines.placeholderSpotShadowArray(), index: 12)
         encoder.setFragmentTexture(shadows.rtShadowMaskTexture ?? pipelines.placeholderRTShadowMaskArray(), index: 23)

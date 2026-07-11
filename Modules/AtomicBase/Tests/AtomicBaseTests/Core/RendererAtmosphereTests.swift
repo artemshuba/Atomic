@@ -66,4 +66,12 @@ final class RendererAtmosphereTests: XCTestCase {
         XCTAssertTrue(snapshot.atmosphere.isEnabled,
                       "the per-frame settings snapshot must carry atmosphere to the off-main worker")
     }
+
+    func testOzoneFramePackingIncludesShellThickness() {
+        let profile = AtmosphereProfile(
+            bottomRadius: 10, topRadius: 13,
+            ozoneAbsorption: Vector3(0.1, 0.2, 0.3))
+        let settings = RendererAtmosphereSettings(isEnabled: true, profile: profile)
+        XCTAssertEqual(settings.gpuOzone, SIMD4<Float>(0.1, 0.2, 0.3, 3))
+    }
 }

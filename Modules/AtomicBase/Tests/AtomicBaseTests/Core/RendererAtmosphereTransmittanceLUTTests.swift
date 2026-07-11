@@ -100,27 +100,31 @@ final class RendererAtmosphereTransmittanceLUTTests: XCTestCase {
                        "changing an optical coefficient must invalidate the LUT")
     }
 
-    func testViewIdentityClampsExoAtmosphericAltitudeToStopChurn() {
-        // Regression for the exo-atmospheric aerial-perspective fix: an unclamped altitude bin let a
-        // space camera churn the sky-view + aerial 3D LUTs every ~thickness/256 of altitude change,
-        // re-baking LUTs it must not even sample. The bin must saturate at the shell top (256).
+    func testViewIdentityClampsCoreOnlyExoViewToStopOrbitChurn() {
+        // Regression for the exo-atmospheric sky/aerial fix: altitude and camera-up changes must not make
+        // a space camera churn the sky-view + aerial 3D LUTs after both consumers have handed off to their
+        // per-ray integrators. The core-only identity pins altitude and Sun zenith canonically.
         let profile = AtmosphereProfile(bottomRadius: 6_360, topRadius: 6_420)
-        let sun = Vector3(0, 1, 0)
+        let sun = Vector3(0.70, 0.28, 0.42).normalized()
 
-        // Two very different orbital radii along the same radial direction. Unclamped their bins would
-        // be tens of thousands apart; clamped, both pin to the top shell and share one identity.
+        // The shell top and blend band still key the live Sun zenith because a LUT contributes there.
         let atTop = MetalAtmosphereLUTPass.makeViewIdentity(
             profile: profile, cameraPosition: Vector3(0, profile.topRadius, 0), sunDirection: sun)
-        let lowOrbit = MetalAtmosphereLUTPass.makeViewIdentity(
-            profile: profile, cameraPosition: Vector3(0, profile.topRadius * 1.5, 0), sunDirection: sun)
-        let highOrbit = MetalAtmosphereLUTPass.makeViewIdentity(
-            profile: profile, cameraPosition: Vector3(0, profile.topRadius * 3.4, 0), sunDirection: sun)
-
         XCTAssertEqual(atTop.altitudeBin, 256, "an exo-atmospheric camera pins to the shell top (bin 256)")
-        XCTAssertEqual(lowOrbit, atTop,
-                       "exo-atmospheric altitude must not churn the view identity")
-        XCTAssertEqual(highOrbit, atTop,
-                       "two different orbital radii must produce one identity (no per-frame re-bake)")
+        XCTAssertNotEqual(atTop.sunZenithBin, 0, "the blend boundary still represents the live Sun zenith")
+
+        // Different radii and radial directions in core-only orbit all share one identity. Before this
+        // fix yawing by a fraction of a degree could change sunZenithBin and dispatch all view LUTs again.
+        let orbitY = MetalAtmosphereLUTPass.makeViewIdentity(
+            profile: profile, cameraPosition: Vector3(0, profile.topRadius * 1.5, 0), sunDirection: sun)
+        let orbitZ = MetalAtmosphereLUTPass.makeViewIdentity(
+            profile: profile, cameraPosition: Vector3(0, 0, profile.topRadius * 3.4), sunDirection: sun)
+        let orbitX = MetalAtmosphereLUTPass.makeViewIdentity(
+            profile: profile, cameraPosition: Vector3(profile.topRadius * 8, 0, 0), sunDirection: sun)
+        XCTAssertEqual(orbitY.altitudeBin, 256)
+        XCTAssertEqual(orbitY.sunZenithBin, 0)
+        XCTAssertEqual(orbitZ, orbitY, "orbit yaw/pitch must not churn an invisible LUT identity")
+        XCTAssertEqual(orbitX, orbitY, "different core-only orbital radii must share one identity")
 
         // Inside the shell the bin still tracks altitude, so endo-atmospheric cameras vary as before.
         let thickness = profile.topRadius - profile.bottomRadius
@@ -136,6 +140,117 @@ final class RendererAtmosphereTransmittanceLUTTests: XCTestCase {
         XCTAssertEqual(highEndo.altitudeBin, 192)
         XCTAssertNotEqual(lowEndo, highEndo,
                           "an endo-atmospheric camera must still vary the identity by altitude")
+    }
+
+    func testCoreOnlyOrbitReusesViewLUTWhileCameraDirectionChanges() async throws {
+        let renderer = try MetalRenderer()
+        renderer.atmosphere = RendererAtmosphereSettings(
+            isEnabled: true,
+            profile: AtmosphereProfile(bottomRadius: 2, topRadius: 3))
+        let scene = Scene(environment: SceneEnvironment(background: .proceduralSky(ProceduralSky())))
+        let camera = scene.addCamera(position: Vector3(0, 0, 10), lookAt: .zero, fov: 60)
+
+        _ = await renderer.renderImage(scene: scene, camera: camera,
+                                       size: CGSize(width: 16, height: 16), supersampleFactor: 1)
+        XCTAssertEqual(renderer.atmosphereViewLUTBuildCount, 1)
+
+        camera.position = Vector3(10, 0, 0)
+        camera.lookAt(target: .zero)
+        _ = await renderer.renderImage(scene: scene, camera: camera,
+                                       size: CGSize(width: 16, height: 16), supersampleFactor: 1)
+        camera.position = Vector3(0, 10, 0)
+        camera.lookAt(target: .zero)
+        _ = await renderer.renderImage(scene: scene, camera: camera,
+                                       size: CGSize(width: 16, height: 16), supersampleFactor: 1)
+
+        XCTAssertEqual(renderer.atmosphereViewLUTBuildCount, 1,
+                       "core-only orbit must not rebuild view LUTs as camera-up changes")
+    }
+
+    func testSkyLUTToInlineHandoffIsRadiometricallyContinuous() async throws {
+        // Keep world-space rays fixed while moving their origins through vacuum. Their atmosphere segments
+        // are identical at every radius, so any color excursion is caused by the LUT/inline handoff rather
+        // than parallax, animation, or image comparison noise. The oblique chord catches transport-model
+        // drift; the radial chord also catches the LUT's under-resolved polar row. This exercises the shipped
+        // Metal fragment path and actual RGBA8 presentation transform; no golden screenshot is involved.
+        let profile = AtmosphereProfile(
+            bottomRadius: 2,
+            topRadius: 3,
+            rayleighScattering: Vector3(0.30, 0.70, 1.60),
+            rayleighScaleHeight: 0.16,
+            mieScattering: 0.10,
+            mieAbsorption: 0.02,
+            mieScaleHeight: 0.04,
+            mieAnisotropy: 0.72,
+            ozoneAbsorption: Vector3(0.035, 0.105, 0.006),
+            groundAlbedo: Vector3(0.1, 0.1, 0.1),
+            intensity: 1)
+        let sky = ProceduralSky(
+            zenithColor: .zero,
+            horizonColor: .zero,
+            groundColor: .zero,
+            colorEncoding: .linear,
+            // No directional light: the LUT and inline paths must both use this authored Sun direction.
+            sunDirection: Vector3(0.78, 0.22, 0.59).normalized(),
+            sunColor: Vector3(1, 1, 1),
+            sunIntensity: 4,
+            sunGlowExponent: 2_000)
+        let scene = Scene(environment: SceneEnvironment(background: .proceduralSky(sky)))
+        let topEntry = Vector3(0, 0, profile.topRadius)
+        let rays = [
+            (name: "oblique", direction: Vector3(0.6, 0, -0.8)),
+            (name: "radial", direction: Vector3(0, 0, -1)),
+        ]
+        let rayDirection = rays[0].direction
+        let camera = scene.addCamera(position: topEntry,
+                                     lookAt: topEntry + rayDirection, fov: 45)
+        let renderer = try MetalRenderer()
+        renderer.atmosphere = RendererAtmosphereSettings(isEnabled: true, profile: profile)
+
+        let size = CGSize(width: 17, height: 17)
+        let centerPixel = (8 * 17 + 8) * 4
+        for ray in rays {
+            var samples: [SIMD3<Int>] = []
+            for step in 0...30 {
+                let fraction = Float(step) / 30
+                let radius = profile.topRadius * (1 + 0.15 * fraction)
+                // Move backwards along the ray so its atmosphere entry/chord remain exactly fixed while
+                // the camera radius traverses the handoff band.
+                let entryDotRay = Vector3.dot(topEntry, ray.direction)
+                let vacuumDistance = entryDotRay
+                    + sqrt(entryDotRay * entryDotRay + radius * radius
+                           - profile.topRadius * profile.topRadius)
+                camera.position = topEntry - ray.direction * vacuumDistance
+                camera.lookAt(target: camera.position + ray.direction)
+                let result = await renderer.renderImage(
+                    scene: scene, camera: camera, size: size, supersampleFactor: 1)
+                let rendered = try XCTUnwrap(result)
+                samples.append(SIMD3<Int>(
+                    Int(rendered.rgba8Pixels[centerPixel]),
+                    Int(rendered.rgba8Pixels[centerPixel + 1]),
+                    Int(rendered.rgba8Pixels[centerPixel + 2])))
+            }
+
+            let adjacentDeltas = zip(samples, samples.dropFirst()).map { lhs, rhs in
+                max(abs(rhs.x - lhs.x), abs(rhs.y - lhs.y), abs(rhs.z - lhs.z))
+            }
+            let channelExcursion = (0..<3).map { channel in
+                let values = samples.map { $0[channel] }
+                return (values.max() ?? 0) - (values.min() ?? 0)
+            }.max() ?? 0
+            let peakSignal = samples.reduce(0) { peak, sample in
+                max(peak, max(sample.x, max(sample.y, sample.z)))
+            }
+            XCTAssertGreaterThan(
+                peakSignal, 4,
+                "\(ray.name) handoff rendered no atmosphere signal; an all-black sequence cannot prove continuity")
+            XCTAssertLessThanOrEqual(
+                adjacentDeltas.max() ?? 0, 2,
+                "\(ray.name) LUT/inline blend introduced a visible one-step color jump: \(samples)")
+            XCTAssertLessThanOrEqual(
+                channelExcursion, 3,
+                "unchanged \(ray.name) atmosphere ray changed color through the handoff: \(samples)")
+        }
     }
 
     func testOzoneParametersReachTheLUTPass() {

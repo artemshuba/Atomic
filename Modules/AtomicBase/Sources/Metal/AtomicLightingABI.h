@@ -83,4 +83,5 @@ struct FrameUniforms {
     float4 viewTransformOptions;     // x=defer view transform to post (1=write scene-referred HDR, skip exposure+tonemap), yzw=reserved
     float4 ssgiOptions;              // x=SSGI injection active (0/1), y=intensity, zw=1/viewport size px (texture(26) = irradiance+confidence)
     float4 spotShadowAreaRadii;      // per spot-shadow slice: area-light PCSS source-radius coefficient; zero = ordinary spot PCF
+    float4 atmosphereOzone;          // rgb=ozone-like absorption, w=atmosphere shell thickness (append-only)
 };

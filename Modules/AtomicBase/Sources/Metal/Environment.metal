@@ -406,7 +406,11 @@ static void atmosphere_integrate_segment(
         float3 transSun = transmittanceLUT.sample(lutSampler, sunUV).rgb;
         float3 multiple = multipleScatteringLUT.sample(lutSampler, sunUV).rgb;
         float3 singleSource = transSun * (betaR * dR * phaseR + float3(betaMScat * dM * phaseM));
-        float3 multipleSource = multiple * (betaR * dR + float3(betaMScat * dM));
+        // The precomputed source is daylight scattered through the atmosphere, not an emissive night
+        // term. Match the inline aerial-perspective path so the froxel LUT cannot relight the dark side.
+        float multipleDaylight = smoothstep(-0.08, 0.08, dot(p / max(radius, 1e-4), sunDirection));
+        float3 multipleSource = multipleDaylight * multiple
+                              * (betaR * dR + float3(betaMScat * dM));
         radiance += transView * (singleSource + multipleSource) * segment;
     }
     transmittance = exp(-opticalDepth);

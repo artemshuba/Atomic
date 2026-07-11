@@ -237,7 +237,7 @@ final class MetalAtmosphereLUTPass {
     }
 
     /// Quantizes the planet-relative camera altitude and Sun-zenith into the sky-view/aerial LUT cache
-    /// key. `internal` for `@testable` access to the altitude-clamp policy below.
+    /// key. `internal` for `@testable` access to the exo-camera clamp policy below.
     static func makeViewIdentity(
         profile: AtmosphereProfile,
         cameraPosition: Vector3,
@@ -259,10 +259,19 @@ final class MetalAtmosphereLUTPass {
         // pins the baked camera radius to at most `topRadius`; inside the shell the bin still tracks
         // altitude so endo cameras vary as before.
         let altitudeFraction = min(1, max(0, (cameraRadius - profile.bottomRadius) / thickness))
+        let coreOnlyExoCamera = cameraRadius >= profile.topRadius * 1.15
+        // Above the LUT->inline blend band both sky and aerial perspective use their per-ray integrators.
+        // The view LUTs are therefore invisible there. Pin Sun zenith as well as altitude to one canonical
+        // identity so orbiting around the planet cannot re-dispatch the 2D sky LUT plus both 3D aerial LUTs
+        // on every quantized camera-up change. Inside the blend band the live Sun zenith remains part of the
+        // key because the LUT still contributes to the image.
+        let sunZenithCosine = coreOnlyExoCamera
+            ? Float.zero
+            : max(-1, min(1, Vector3.dot(up, normalizedSun)))
         return ViewIdentity(
             optical: AtmosphereOpticalIdentity(profile: profile),
             altitudeBin: Int((altitudeFraction * 256).rounded()),
-            sunZenithBin: Int((max(-1, min(1, Vector3.dot(up, normalizedSun))) * 512).rounded()))
+            sunZenithBin: Int((sunZenithCosine * 512).rounded()))
     }
 
     private static func quantizedView(

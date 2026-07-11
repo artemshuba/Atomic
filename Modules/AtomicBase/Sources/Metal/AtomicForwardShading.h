@@ -381,6 +381,7 @@ static float3 atmosphere_aerial_perspective(float3 camPos, float3 worldPos,
                                             constant FrameUniforms& frame,
                                             float3 sunDir, float3 sunRadiance,
                                             texture2d<float> transmittanceLUT,
+                                            texture2d<float> multipleScatteringLUT,
                                             texture3d<float> aerialRadianceLUT,
                                             texture3d<float> aerialTransmittanceLUT,
                                             thread float3& outTransmittance) {
@@ -390,8 +391,8 @@ static float3 atmosphere_aerial_perspective(float3 camPos, float3 worldPos,
     return atomic_aerial_perspective_lut_core(
         camPos, worldPos,
         frame.atmosphereEnabledRadii, frame.atmosphereRayleigh,
-        frame.atmosphereMie, frame.atmospherePlanetCenter.xyz,
-        sunDir, sunRadiance, transmittanceLUT,
+        frame.atmosphereMie, frame.atmosphereOzone, frame.atmospherePlanetCenter.xyz,
+        sunDir, sunRadiance, transmittanceLUT, multipleScatteringLUT,
         aerialRadianceLUT, aerialTransmittanceLUT, outTransmittance);
 }
 
@@ -653,6 +654,7 @@ struct ForwardSurface {
 //   texture(1) specular  texture(3) directional-shadow  texture(8) irradiance  texture(9) prefiltered
 //   texture(10) BRDF LUT  texture(11) point-shadow cube  texture(12) spot-shadow  texture(16) refraction
 //   texture(22) atmosphere-transmittance LUT  texture(24)/(25) LTC matrix/magnitude LUTs
+//   texture(29) atmosphere multiple-scattering LUT
 //   sampler(0) texture  sampler(1) shadow
 //   buffer(0) MaterialUniforms  buffer(1) FrameUniforms  buffer(2) lights  buffer(3)/(4) light tiles
 // `ltcTablesBound` gates analytic rect area lights: the engine forward pass binds the baked LTC fit
@@ -670,6 +672,7 @@ static float4 shade_surface(ForwardSurface surface,
                             depth2d_array<float> spotShadowTexture,
                             texture2d<float> refractiveSceneTexture,
                             texture2d<float> atmosphereTransmittanceLUT,
+                            texture2d<float> atmosphereMultipleScatteringLUT,
                             texture3d<float> atmosphereAerialRadianceLUT,
                             texture3d<float> atmosphereAerialTransmittanceLUT,
                             texture2d_array<float> rtShadowMask,
@@ -1122,6 +1125,7 @@ static float4 shade_surface(ForwardSurface surface,
         float3 apInscatter = atmosphere_aerial_perspective(
             frame.cameraPositionAndTime.xyz, worldPos, frame,
             apSunDir, apSunRadiance, atmosphereTransmittanceLUT,
+            atmosphereMultipleScatteringLUT,
             atmosphereAerialRadianceLUT, atmosphereAerialTransmittanceLUT,
             apTransmittance);
         shaded = shaded * apTransmittance + apInscatter;

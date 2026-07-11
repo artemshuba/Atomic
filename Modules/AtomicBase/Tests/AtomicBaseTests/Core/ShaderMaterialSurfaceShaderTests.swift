@@ -208,6 +208,7 @@ final class ShaderMaterialSurfaceShaderTests: XCTestCase {
             "depth2d_array<float> spotShadowTexture @12",
             "texture2d<float> refractiveSceneTexture @16",
             "texture2d<float> atmosphereTransmittanceLUT @22",
+            "texture2d<float> atmosphereMultipleScatteringLUT @29",
             "texture3d<float> atmosphereAerialRadianceLUT @27",
             "texture3d<float> atmosphereAerialTransmittanceLUT @28",
             "texture2d_array<float> rtShadowMask @23",

@@ -438,6 +438,7 @@ static float sample_point_shadow(float3 worldPos,
     X(depth2d_array<float>,     spotShadowTexture,                12) \
     X(texture2d<float>,         refractiveSceneTexture,           16) \
     X(texture2d<float>,         atmosphereTransmittanceLUT,       22) \
+    X(texture2d<float>,         atmosphereMultipleScatteringLUT,  29) \
     X(texture3d<float>,         atmosphereAerialRadianceLUT,      27) \
     X(texture3d<float>,         atmosphereAerialTransmittanceLUT, 28) \
     X(texture2d_array<float>,   rtShadowMask,                     23)
@@ -498,6 +499,7 @@ struct AtomicSurface {
 ///   texture(1) specular  texture(3) directional-shadow  texture(8) irradiance  texture(9) prefiltered
 ///   texture(10) BRDF LUT  texture(11) point-shadow cube  texture(12) spot-shadow  texture(16) refraction
 ///   texture(22) atmosphere transmittance  texture(23) ray-traced shadow mask
+///   texture(29) atmosphere multiple scattering
 ///   texture(27)/(28) atmosphere aerial radiance/transmittance  sampler(0) texture  sampler(1) shadow
 /// (Your custom ShaderMaterial params stay at buffer(5) and custom textures at 18..21.)
 static inline float4 atomic_shade_surface(thread const AtomicSurface& surface,

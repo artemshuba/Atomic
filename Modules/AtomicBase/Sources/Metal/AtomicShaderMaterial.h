@@ -16,6 +16,7 @@ using namespace metal;
 //   texture(18..21)  — your custom textures (ShaderMaterial.textureReferences, in order)
 //   texture(22)      — atmosphere transmittance LUT
 //   texture(27)/(28) — atmosphere aerial radiance/transmittance froxel LUTs
+//   texture(29)      — atmosphere multiple-scattering LUT
 //   sampler(0)       — a linear sampler
 // Your fragment receives `ShaderMaterialVertex` via [[stage_in]].
 //
@@ -56,6 +57,7 @@ struct ShaderMaterialFrame {
     float4 viewTransformOptions;      // x=1: engine applies exposure+tone map in post (HDR ordering) — emit scene-referred linear color; x=0: emit final display-referred color. yzw=reserved (appended)
     float4 ssgiOptions;               // engine screen-space GI injection state (appended, inert for hosts)
     float4 spotShadowAreaRadii;       // engine area-light shadow-map PCSS state (appended, inert for hosts)
+    float4 atmosphereOzone;           // rgb=ozone-like absorption, w=shell thickness (appended)
 };
 
 struct SceneLight {
@@ -261,37 +263,44 @@ static inline void atomic_volume_integrate_step(thread float3& color, thread flo
 /// as the opaque surface beneath it, instead of reading as a crisp decal. Composite as:
 ///   float3 transmittance;
 ///   float3 inscatter = atomic_aerial_perspective(camPos, in.worldPos, frame,
-///                                                sunDir, sunRadiance, transmittanceLUT, transmittance);
+///                                                sunDir, sunRadiance, transmittanceLUT,
+///                                                multipleScatteringLUT, transmittance);
 ///   color.rgb = color.rgb * transmittance + inscatter;
 /// `camPos` = `frame.cameraPositionAndTime.xyz`; `sunDir`/`sunRadiance` come from
-/// `atomic_primary_directional_light`. `transmittanceLUT` is bound at `texture(22)`. When the atmosphere is
-/// disabled this returns zero inscatter and transmittance 1, leaving `color` byte-identical.
+/// `atomic_primary_directional_light`. `transmittanceLUT`/`multipleScatteringLUT` are bound at
+/// `texture(22)`/`texture(29)`. When the atmosphere is disabled this returns zero inscatter and
+/// transmittance 1, leaving `color` byte-identical.
 static inline float3 atomic_aerial_perspective(float3 camPos, float3 worldPos,
                                                constant ShaderMaterialFrame& frame,
                                                float3 sunDir, float3 sunRadiance,
                                                texture2d<float> transmittanceLUT,
+                                               texture2d<float> multipleScatteringLUT,
                                                thread float3& outTransmittance) {
     return atomic_aerial_perspective_core(camPos, worldPos,
                                           frame.atmosphereEnabledRadii, frame.atmosphereRayleigh,
-                                          frame.atmosphereMie, frame.atmospherePlanetCenter.xyz,
-                                          sunDir, sunRadiance, transmittanceLUT, outTransmittance);
+                                          frame.atmosphereMie, frame.atmosphereOzone,
+                                          frame.atmospherePlanetCenter.xyz,
+                                          sunDir, sunRadiance, transmittanceLUT,
+                                          multipleScatteringLUT, outTransmittance);
 }
 
-/// Atmosphere V2 segment transport for custom final-color shaders. Declare the engine-bound froxel
-/// textures at slots 27/28 and prefer this helper; 1³ placeholders fall back to the inline integration.
+/// Atmosphere V2 segment transport for custom final-color shaders. Declare the engine-bound transport
+/// textures at slots 22/27/28/29 and prefer this helper; 1³ froxel placeholders fall back to the inline
+/// integration using the 2D transport LUTs.
 static inline float3 atomic_aerial_perspective_lut(
     float3 camPos, float3 worldPos,
     constant ShaderMaterialFrame& frame,
     float3 sunDir, float3 sunRadiance,
     texture2d<float> transmittanceLUT,
+    texture2d<float> multipleScatteringLUT,
     texture3d<float> aerialRadianceLUT,
     texture3d<float> aerialTransmittanceLUT,
     thread float3& outTransmittance) {
     return atomic_aerial_perspective_lut_core(
         camPos, worldPos,
         frame.atmosphereEnabledRadii, frame.atmosphereRayleigh,
-        frame.atmosphereMie, frame.atmospherePlanetCenter.xyz,
-        sunDir, sunRadiance, transmittanceLUT,
+        frame.atmosphereMie, frame.atmosphereOzone, frame.atmospherePlanetCenter.xyz,
+        sunDir, sunRadiance, transmittanceLUT, multipleScatteringLUT,
         aerialRadianceLUT, aerialTransmittanceLUT, outTransmittance);
 }
 

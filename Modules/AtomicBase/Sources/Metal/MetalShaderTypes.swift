@@ -88,6 +88,10 @@ struct GPUFrameUniforms {
     /// receiver light-space distance to get a UV footprint. Zero keeps ordinary spot shadows on
     /// their historical PCF path. Appended slot — never reorder (shared GPU-layout rule).
     var spotShadowAreaRadii: SIMD4<Float> = .zero
+    /// Atmosphere transport parity: rgb = ozone-like absorption, w = atmosphere shell thickness.
+    /// Appended (rather than inserted beside the original atmosphere fields) so every established
+    /// `ShaderMaterialFrame` offset remains stable. A zero slot is the no-ozone legacy behavior.
+    var atmosphereOzone: SIMD4<Float> = .zero
 }
 
 /// Uniforms for the raster post pass (`f_raster_bloom_composite`). Carries the color-grade controls
@@ -337,6 +341,8 @@ struct GPUSkyUniforms {
     var atmosphereMie: SIMD4<Float>
     /// xyz = planet center (world), w unused.
     var atmospherePlanetCenter: SIMD4<Float>
+    /// rgb = ozone-like absorption coefficient, w = atmosphere thickness (append-only).
+    var atmosphereOzone: SIMD4<Float>
 }
 
 struct GPUDownsampleUniforms {

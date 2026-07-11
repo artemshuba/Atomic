@@ -115,7 +115,12 @@ final class MetalSkyRenderer: @unchecked Sendable {
                 atmosphere.profile.planetCenter.x,
                 atmosphere.profile.planetCenter.y,
                 atmosphere.profile.planetCenter.z,
-                0)
+                0),
+            atmosphereOzone: SIMD4<Float>(
+                atmosphere.profile.ozoneAbsorption.x,
+                atmosphere.profile.ozoneAbsorption.y,
+                atmosphere.profile.ozoneAbsorption.z,
+                atmosphere.profile.topRadius - atmosphere.profile.bottomRadius)
         )
 
         encoder.setRenderPipelineState(skyboxPipeline)
@@ -138,6 +143,10 @@ final class MetalSkyRenderer: @unchecked Sendable {
         encoder.setFragmentTexture(
             environment.atmosphereSkyViewLUT ?? pipelines.placeholderEnvironmentTexture(),
             index: 3
+        )
+        encoder.setFragmentTexture(
+            environment.atmosphereMultipleScatteringLUT ?? pipelines.placeholderEnvironmentTexture(),
+            index: 4
         )
         encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
     }
