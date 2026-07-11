@@ -295,6 +295,12 @@ public final class MetalRenderer: @MainActor Renderer {
         set { statsRecorder.publish(newValue) }
     }
     private let statsRecorder = MetalFrameStatsRecorder()
+    /// Internal deterministic A/B and emergency fallback switch. Captured into each immutable raster
+    /// frame snapshot before worker encoding; production defaults to the instanced path.
+    var usesInstancedMeshDrawing = true
+    /// Test/diagnostic seam for the most recent synchronous raster still. Offscreen output does not
+    /// publish the live stats row, so parity tests read its exact physical/logical draw counters here.
+    private(set) var lastOffscreenRasterStats = RendererStats()
     /// Encode live raster frames on the render worker when the host uses the completion-based render
     /// entry point (e.g. `SceneRuntime`/`RenderLoop`). Direct `render(scene:)` calls remain
     /// synchronous for source-compatible host behavior. Enabled by default; disable as an escape hatch
@@ -1240,6 +1246,10 @@ public final class MetalRenderer: @MainActor Renderer {
                 - frameStats.cpuDrawableWaitTimeSeconds
                 - frameStats.cpuFrameThrottleTimeSeconds
         )
+        frameStats.cpuActiveFrameTimeSeconds = max(
+            0,
+            frameStats.cpuMainPreparationTimeSeconds + frameStats.cpuWorkerEncodeTimeSeconds
+        )
         // Track when the current path-traced convergence began so `.timeBudget` can pace by wall-clock.
         // Sample 1 is a fresh convergence (camera/scene changed → accumulation reset); 0 means no
         // preview, so there is no window to time.
@@ -1348,7 +1358,8 @@ public final class MetalRenderer: @MainActor Renderer {
             foregroundLayer: settings.foregroundLayer,
             shadowSettings: settings.shadowSettings,
             viewportGrid: settings.viewportGrid,
-            isWireframeModeEnabled: settings.isWireframeModeEnabled
+            isWireframeModeEnabled: settings.isWireframeModeEnabled,
+            usesInstancedMeshDrawing: settings.usesInstancedMeshDrawing
         )
     }
 
@@ -1438,7 +1449,7 @@ public final class MetalRenderer: @MainActor Renderer {
     }
 
     private func forwardRenderSettingsSnapshot() -> RenderFrameSettingsSnapshot {
-        RenderFrameSettingsSnapshot(
+        var settings = RenderFrameSettingsSnapshot(
             debugViewMode: debugViewMode,
             exposure: exposure,
             toneMappingMode: toneMappingMode,
@@ -1459,6 +1470,8 @@ public final class MetalRenderer: @MainActor Renderer {
             objectOutlines: objectOutlines,
             isWireframeModeEnabled: isWireframeModeEnabled
         )
+        settings.usesInstancedMeshDrawing = usesInstancedMeshDrawing
+        return settings
     }
 
     private func forwardRenderTargetSnapshot(drawableSize: CGSize) -> RenderFrameTargetSnapshot {
@@ -2092,6 +2105,13 @@ public final class MetalRenderer: @MainActor Renderer {
             acquireDrawableOnWorker = nil
         }
 
+        statsBox.stats.cpuMainPreparationTimeSeconds = max(
+            0,
+            CACurrentMediaTime() - frameStart
+                - statsBox.stats.cpuDrawableWaitTimeSeconds
+                - statsBox.stats.cpuFrameThrottleTimeSeconds
+        )
+
         // Hand the built frame to the pacer, which owns the worker-vs-main submission policy and
         // present/commit-on-worker. The renderer supplies only the frame-specific hooks (buffer upload,
         // drawable acquisition, cache prune, async stats finalize) as closures; the pacer commits `cmd`
@@ -2417,6 +2437,7 @@ public final class MetalRenderer: @MainActor Renderer {
                 viewProjection: vp,
                 width: graphWidth,
                 height: graphHeight,
+                frameSlot: frameSlot,
                 commandBuffer: cmd,
                 stats: &statsBox.stats
             ) else {
@@ -3249,7 +3270,8 @@ public final class MetalRenderer: @MainActor Renderer {
                     pipeline: forwardDepthOnlyPipeline,
                     viewportSize: drawableSize,
                     encoder: depthEncoder,
-                    stats: &statsBox.stats
+                    stats: &statsBox.stats,
+                    frameSlot: frameSlot
                 )
                 depthEncoder.endEncoding()
             }
@@ -3794,6 +3816,7 @@ public final class MetalRenderer: @MainActor Renderer {
                 depthOnlyPipeline: forwardDepthOnlyPipeline,
                 drawableTexture: drawable.texture,
                 drawableSize: drawableSize,
+                frameSlot: frameSlot,
                 commandBuffer: cmd,
                 stats: &ptStats
             )
@@ -4061,6 +4084,8 @@ public final class MetalRenderer: @MainActor Renderer {
         renderViewSurface: RenderViewSurface? = nil
     ) -> RenderedImage? {
 
+        lastOffscreenRasterStats = RendererStats()
+
         guard (try? loadCoreResourcesIfNeeded()) != nil,
               let pipeline = forwardPass.singleSamplePipeline,
               let downsamplePipeline,
@@ -4095,6 +4120,14 @@ public final class MetalRenderer: @MainActor Renderer {
             sceneRenderCollector.collectsSceneItems = true
             let submission = sceneRenderCollector.collect(scene: scene, camera: camera)
             var frameSettings = forwardRenderSettingsSnapshot()
+            if renderViewSurface != nil {
+                // Render-view command buffers are intentionally committed without a CPU wait and
+                // multiple surfaces may therefore be outstanding together. The synchronous still
+                // path owns one dedicated instance-buffer slot safely because it waits for GPU
+                // completion; render views must keep copy-safe scalar `setVertexBytes` submission
+                // until they gain their own acquired/fenced offscreen-slot pool.
+                frameSettings.usesInstancedMeshDrawing = false
+            }
             if let toneMappingMode = options.toneMappingMode {
                 frameSettings.toneMappingMode = toneMappingMode
             }
@@ -4187,6 +4220,7 @@ public final class MetalRenderer: @MainActor Renderer {
                 viewProjection: viewProjectionMatrix.metalSIMD,
                 width: target.renderWidth,
                 height: target.renderHeight,
+                frameSlot: Self.offscreenFrameSlot,
                 commandBuffer: commandBuffer,
                 stats: &stats
             ) {
@@ -4303,6 +4337,7 @@ public final class MetalRenderer: @MainActor Renderer {
             ) else {
                 return false
             }
+            lastOffscreenRasterStats = stats
             return true
         } encodePostProcessing: { [self] commandBuffer, sourceTexture, targetTexture, depthTexture in
             let postSettings = forwardRenderSettingsSnapshot()

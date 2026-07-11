@@ -18,6 +18,23 @@ final class MetalForwardDrawEncoder: @unchecked Sendable {
     private let materialBinder: MetalMaterialBinder
     private let resourceCache: MetalResourceCache
     private let pipelines: MetalForwardPipelineStore
+    private let drawUniformRing: MetalDrawUniformRing
+
+    /// Planner output is reused per caller-owned frame slot. Live worker frames and the dedicated
+    /// offscreen slot may encode concurrently, but never mutate the same slot before GPU completion.
+    private final class InstancePlanningSlot: @unchecked Sendable {
+        var runs: [RasterInstanceBatchRun] = []
+    }
+    private let instancePlanningSlots: [InstancePlanningSlot]
+
+    /// Immutable whole-snapshot draw-uniform binding used by every encode group in one pass call.
+    /// When a clip plane is active a second, non-overlapping N-record region carries cap controls.
+    struct InstanceFrameBinding {
+        let ringBinding: MetalDrawUniformRing.Binding
+        let capBaseInstance: Int?
+
+        var buffer: MTLBuffer { ringBinding.buffer }
+    }
 
     /// Last-encoded state for the pass encoder currently being filled. The owning pass calls
     /// `encoderState.begin(_:)` when it starts a fresh encoder; every pipeline/cull/fill-mode/
@@ -40,10 +57,19 @@ final class MetalForwardDrawEncoder: @unchecked Sendable {
     /// ``bindClipPlane(enabled:into:encoder:)`` when re-enabling the cut after a whole-mesh group.
     var activeClipPlaneEquation: SIMD4<Float> = .zero
 
-    init(materialBinder: MetalMaterialBinder, resourceCache: MetalResourceCache, pipelines: MetalForwardPipelineStore) {
+    init(
+        device: MTLDevice,
+        materialBinder: MetalMaterialBinder,
+        resourceCache: MetalResourceCache,
+        pipelines: MetalForwardPipelineStore,
+        frameSlotCount: Int
+    ) {
         self.materialBinder = materialBinder
         self.resourceCache = resourceCache
         self.pipelines = pipelines
+        let slotCount = max(1, frameSlotCount)
+        self.drawUniformRing = MetalDrawUniformRing(device: device, frameSlotCount: slotCount)
+        self.instancePlanningSlots = (0..<slotCount).map { _ in InstancePlanningSlot() }
     }
 
     enum ShaderPipelineMode {
@@ -140,53 +166,237 @@ final class MetalForwardDrawEncoder: @unchecked Sendable {
         return Vector3(transformed.x, transformed.y, transformed.z)
     }
 
+    /// Uploads one immutable draw-uniform array for the complete visible snapshot. Every pass-local
+    /// batch uses the item's stable `instanceBufferIndex` as its `baseInstance`; filtered holes split
+    /// runs rather than compacting this array. A clip frame reserves a second whole-snapshot region
+    /// up front so cap draws never overwrite normal uniforms or trigger a mid-command-buffer growth.
+    func prepareInstanceFrame(
+        items: [RasterRenderItemHot],
+        frameSlot: Int,
+        includesClipCapRegion: Bool,
+        usesInstancing: Bool,
+        stats: inout RendererStats
+    ) -> InstanceFrameBinding? {
+        guard usesInstancing, !items.isEmpty else { return nil }
+        var hasEligibleItem = false
+        for (index, item) in items.enumerated() {
+            guard item.instanceBufferIndex == index else {
+                // A manually assembled/corrupt snapshot cannot safely index one immutable upload.
+                // The scalar path still draws every item instead of guessing offsets.
+                return nil
+            }
+            hasEligibleItem = hasEligibleItem || item.isInstanceBatchEligible
+        }
+        guard hasEligibleItem else { return nil }
+
+        let regionCount = includesClipCapRegion ? 2 : 1
+        let (uniformCount, overflow) = items.count.multipliedReportingOverflow(by: regionCount)
+        guard !overflow,
+              let binding = drawUniformRing.prepare(instanceCount: uniformCount, frameSlot: frameSlot) else {
+            return nil
+        }
+
+        let destination = binding.buffer.contents().assumingMemoryBound(to: GPUDrawUniforms.self)
+        let capBaseInstance = includesClipCapRegion ? items.count : nil
+        for item in items {
+            destination[item.instanceBufferIndex] = GPUDrawUniforms(
+                model: item.worldMatrix.metalSIMD,
+                normalMatrix: item.normalMatrix
+            )
+            if let capBaseInstance {
+                destination[capBaseInstance + item.instanceBufferIndex] = GPUDrawUniforms(
+                    model: item.worldMatrix.metalSIMD,
+                    normalMatrix: item.normalMatrix,
+                    clipControl: SIMD4<Float>(1, 1, 0, 0)
+                )
+            }
+        }
+        stats.instanceBufferByteCount = max(stats.instanceBufferByteCount, binding.usedByteCount)
+        return InstanceFrameBinding(ringBinding: binding, capBaseInstance: capBaseInstance)
+    }
+
+    private func planningSlot(for frameSlot: Int) -> InstancePlanningSlot {
+        let index = ((frameSlot % instancePlanningSlots.count) + instancePlanningSlots.count)
+            % instancePlanningSlots.count
+        return instancePlanningSlots[index]
+    }
+
     // MARK: - Draw submission
 
     func drawRenderItemSnapshots(_ items: ArraySlice<RasterRenderItemHot>,
                                  cold: [RasterRenderItemCold],
                                  encoder: MTLRenderCommandEncoder,
                                  stats: inout RendererStats,
+                                 frameSlot: Int,
+                                 instanceFrame: InstanceFrameBinding?,
                                  basePipeline: MTLRenderPipelineState? = nil,
                                  shaderPipelineMode: ShaderPipelineMode = .opaque,
                                  sampleCount: Int = 1,
                                  shaderColorFormat: MTLPixelFormat? = nil,
-                                 bindsMaterial: Bool = true) {
-        for item in items {
-            drawMesh(
-                item: item,
-                cold: cold,
-                encoder: encoder,
-                stats: &stats,
-                basePipeline: basePipeline,
-                shaderPipelineMode: shaderPipelineMode,
-                sampleCount: sampleCount,
-                shaderColorFormat: shaderColorFormat,
-                bindsMaterial: bindsMaterial
-            )
-        }
+                                 bindsMaterial: Bool = true,
+                                 excludedObjectIDs: Set<UInt64>? = nil,
+                                 instanceBaseOffset: Int = 0,
+                                 bindsCullMode: Bool = true,
+                                 scalarClipControl: SIMD4<Float> = .zero) {
+        drawPlannedItemSnapshots(
+            items,
+            cold: cold,
+            encoder: encoder,
+            stats: &stats,
+            frameSlot: frameSlot,
+            instanceFrame: instanceFrame,
+            basePipeline: basePipeline,
+            shaderPipelineMode: shaderPipelineMode,
+            sampleCount: sampleCount,
+            shaderColorFormat: shaderColorFormat,
+            bindsMaterial: bindsMaterial,
+            excludedObjectIDs: excludedObjectIDs,
+            instanceBaseOffset: instanceBaseOffset,
+            bindsCullMode: bindsCullMode,
+            scalarClipControl: scalarClipControl
+        )
     }
 
     func drawRenderItemSnapshots(_ items: [RasterRenderItemHot],
                                  cold: [RasterRenderItemCold],
                                  encoder: MTLRenderCommandEncoder,
                                  stats: inout RendererStats,
+                                 frameSlot: Int,
+                                 instanceFrame: InstanceFrameBinding?,
                                  basePipeline: MTLRenderPipelineState? = nil,
                                  shaderPipelineMode: ShaderPipelineMode = .opaque,
                                  sampleCount: Int = 1,
                                  shaderColorFormat: MTLPixelFormat? = nil,
-                                 bindsMaterial: Bool = true) {
-        for item in items {
-            drawMesh(
-                item: item,
-                cold: cold,
-                encoder: encoder,
-                stats: &stats,
-                basePipeline: basePipeline,
-                shaderPipelineMode: shaderPipelineMode,
-                sampleCount: sampleCount,
-                shaderColorFormat: shaderColorFormat,
-                bindsMaterial: bindsMaterial
-            )
+                                 bindsMaterial: Bool = true,
+                                 excludedObjectIDs: Set<UInt64>? = nil,
+                                 instanceBaseOffset: Int = 0,
+                                 bindsCullMode: Bool = true,
+                                 scalarClipControl: SIMD4<Float> = .zero) {
+        drawPlannedItemSnapshots(
+            items,
+            cold: cold,
+            encoder: encoder,
+            stats: &stats,
+            frameSlot: frameSlot,
+            instanceFrame: instanceFrame,
+            basePipeline: basePipeline,
+            shaderPipelineMode: shaderPipelineMode,
+            sampleCount: sampleCount,
+            shaderColorFormat: shaderColorFormat,
+            bindsMaterial: bindsMaterial,
+            excludedObjectIDs: excludedObjectIDs,
+            instanceBaseOffset: instanceBaseOffset,
+            bindsCullMode: bindsCullMode,
+            scalarClipControl: scalarClipControl
+        )
+    }
+
+    private func drawPlannedItemSnapshots<Items: RandomAccessCollection>(
+        _ items: Items,
+        cold: [RasterRenderItemCold],
+        encoder: MTLRenderCommandEncoder,
+        stats: inout RendererStats,
+        frameSlot: Int,
+        instanceFrame: InstanceFrameBinding?,
+        basePipeline: MTLRenderPipelineState?,
+        shaderPipelineMode: ShaderPipelineMode,
+        sampleCount: Int,
+        shaderColorFormat: MTLPixelFormat?,
+        bindsMaterial: Bool,
+        excludedObjectIDs: Set<UInt64>?,
+        instanceBaseOffset: Int,
+        bindsCullMode: Bool,
+        scalarClipControl: SIMD4<Float>
+    ) where Items.Element == RasterRenderItemHot, Items.Index == Int {
+        guard !items.isEmpty else { return }
+        guard let instanceFrame else {
+            for item in items where excludedObjectIDs?.contains(item.visibilityObjectID) != true {
+                drawMesh(
+                    item: item,
+                    cold: cold,
+                    encoder: encoder,
+                    stats: &stats,
+                    basePipeline: basePipeline,
+                    shaderPipelineMode: shaderPipelineMode,
+                    sampleCount: sampleCount,
+                    shaderColorFormat: shaderColorFormat,
+                    bindsMaterial: bindsMaterial,
+                    bindsCullMode: bindsCullMode,
+                    clipControl: scalarClipControl,
+                    isInstancingFallback: true
+                )
+            }
+            return
+        }
+
+        let slot = planningSlot(for: frameSlot)
+        RasterInstanceBatchPlanner.fillRuns(
+            items: items,
+            excludedObjectIDs: excludedObjectIDs,
+            into: &slot.runs
+        )
+        for run in slot.runs {
+            switch run.mode {
+            case .scalar:
+                for index in run.itemRange {
+                    drawMesh(
+                        item: items[index],
+                        cold: cold,
+                        encoder: encoder,
+                        stats: &stats,
+                        basePipeline: basePipeline,
+                        shaderPipelineMode: shaderPipelineMode,
+                        sampleCount: sampleCount,
+                        shaderColorFormat: shaderColorFormat,
+                        bindsMaterial: bindsMaterial,
+                        bindsCullMode: bindsCullMode,
+                        clipControl: scalarClipControl,
+                        isInstancingFallback: true
+                    )
+                }
+            case .instanced:
+                let (baseInstance, baseOverflow) = instanceBaseOffset.addingReportingOverflow(run.firstInstance)
+                let (endInstance, endOverflow) = baseInstance.addingReportingOverflow(run.instanceCount)
+                guard baseInstance >= 0,
+                      !baseOverflow,
+                      !endOverflow,
+                      endInstance >= baseInstance,
+                      endInstance <= instanceFrame.ringBinding.instanceCount else {
+                    // A malformed offset can never drop geometry; degrade the complete run.
+                    for index in run.itemRange {
+                        drawMesh(
+                            item: items[index],
+                            cold: cold,
+                            encoder: encoder,
+                            stats: &stats,
+                            basePipeline: basePipeline,
+                            shaderPipelineMode: shaderPipelineMode,
+                            sampleCount: sampleCount,
+                            shaderColorFormat: shaderColorFormat,
+                            bindsMaterial: bindsMaterial,
+                            bindsCullMode: bindsCullMode,
+                            clipControl: scalarClipControl,
+                            isInstancingFallback: true
+                        )
+                    }
+                    continue
+                }
+                drawInstancedMesh(
+                    item: items[run.itemRange.lowerBound],
+                    instanceCount: run.instanceCount,
+                    baseInstance: baseInstance,
+                    instanceBuffer: instanceFrame.buffer,
+                    cold: cold,
+                    encoder: encoder,
+                    stats: &stats,
+                    basePipeline: basePipeline,
+                    shaderPipelineMode: shaderPipelineMode,
+                    sampleCount: sampleCount,
+                    shaderColorFormat: shaderColorFormat,
+                    bindsMaterial: bindsMaterial,
+                    bindsCullMode: bindsCullMode
+                )
+            }
         }
     }
 
@@ -199,6 +409,8 @@ final class MetalForwardDrawEncoder: @unchecked Sendable {
         encoder: MTLRenderCommandEncoder,
         stats: inout RendererStats,
         options: MetalForwardRenderPass.RenderOptions,
+        frameSlot: Int,
+        instanceFrame: InstanceFrameBinding?,
         sampleCount: Int,
         usesWeightedOIT: Bool
     ) {
@@ -223,6 +435,8 @@ final class MetalForwardDrawEncoder: @unchecked Sendable {
             cold: cold,
             encoder: encoder,
             stats: &stats,
+            frameSlot: frameSlot,
+            instanceFrame: instanceFrame,
             basePipeline: pipeline,
             sampleCount: sampleCount
         )
@@ -244,6 +458,8 @@ final class MetalForwardDrawEncoder: @unchecked Sendable {
             cold: cold,
             encoder: encoder,
             stats: &stats,
+            frameSlot: frameSlot,
+            instanceFrame: instanceFrame,
             basePipeline: transparentPipeline,
             shaderPipelineMode: usesWeightedOIT ? .weightedOIT : .alphaBlend,
             sampleCount: usesWeightedOIT ? 1 : sampleCount
@@ -255,36 +471,28 @@ final class MetalForwardDrawEncoder: @unchecked Sendable {
                                      culledObjectIDs: Set<UInt64>?,
                                      encoder: MTLRenderCommandEncoder,
                                      stats: inout RendererStats,
+                                     frameSlot: Int,
+                                     instanceFrame: InstanceFrameBinding?,
                                      basePipeline: MTLRenderPipelineState,
                                      sampleCount: Int,
                                      shaderColorFormat: MTLPixelFormat? = nil) {
-        guard let culledObjectIDs, !culledObjectIDs.isEmpty else {
-            drawRenderItemSnapshots(
-                items,
-                cold: cold,
-                encoder: encoder,
-                stats: &stats,
-                basePipeline: basePipeline,
-                sampleCount: sampleCount,
-                shaderColorFormat: shaderColorFormat
-            )
-            return
-        }
-        for item in items {
-            if culledObjectIDs.contains(item.visibilityObjectID) {
+        if let culledObjectIDs, !culledObjectIDs.isEmpty {
+            for item in items where culledObjectIDs.contains(item.visibilityObjectID) {
                 stats.hizCulledDrawCount += 1
-                continue
             }
-            drawMesh(
-                item: item,
-                cold: cold,
-                encoder: encoder,
-                stats: &stats,
-                basePipeline: basePipeline,
-                sampleCount: sampleCount,
-                shaderColorFormat: shaderColorFormat
-            )
         }
+        drawRenderItemSnapshots(
+            items,
+            cold: cold,
+            encoder: encoder,
+            stats: &stats,
+            frameSlot: frameSlot,
+            instanceFrame: instanceFrame,
+            basePipeline: basePipeline,
+            sampleCount: sampleCount,
+            shaderColorFormat: shaderColorFormat,
+            excludedObjectIDs: culledObjectIDs
+        )
     }
 
     /// Section-cut opaque main layer: draws opted-out opaque meshes whole (clip disabled), the
@@ -297,6 +505,8 @@ final class MetalForwardDrawEncoder: @unchecked Sendable {
         pipeline: MTLRenderPipelineState,
         encoder: MTLRenderCommandEncoder,
         stats: inout RendererStats,
+        frameSlot: Int,
+        instanceFrame: InstanceFrameBinding?,
         sampleCount: Int,
         hiZCulledObjectIDs: Set<UInt64>?,
         shaderColorFormat: MTLPixelFormat? = nil
@@ -319,6 +529,8 @@ final class MetalForwardDrawEncoder: @unchecked Sendable {
             culledObjectIDs: hiZCulledObjectIDs,
             encoder: encoder,
             stats: &stats,
+            frameSlot: frameSlot,
+            instanceFrame: instanceFrame,
             basePipeline: pipeline,
             sampleCount: sampleCount,
             shaderColorFormat: shaderColorFormat
@@ -334,6 +546,8 @@ final class MetalForwardDrawEncoder: @unchecked Sendable {
                 culledObjectIDs: hiZCulledObjectIDs,
                 encoder: encoder,
                 stats: &stats,
+                frameSlot: frameSlot,
+                instanceFrame: instanceFrame,
                 basePipeline: pipeline,
                 sampleCount: sampleCount,
                 shaderColorFormat: shaderColorFormat
@@ -347,6 +561,8 @@ final class MetalForwardDrawEncoder: @unchecked Sendable {
             frameUniforms: frameUniforms,
             encoder: encoder,
             stats: &stats,
+            frameSlot: frameSlot,
+            instanceFrame: instanceFrame,
             sampleCount: sampleCount,
             hiZCulledObjectIDs: hiZCulledObjectIDs,
             shaderColorFormat: shaderColorFormat
@@ -364,6 +580,8 @@ final class MetalForwardDrawEncoder: @unchecked Sendable {
         frameUniforms: GPUFrameUniforms,
         encoder: MTLRenderCommandEncoder,
         stats: inout RendererStats,
+        frameSlot: Int,
+        instanceFrame: InstanceFrameBinding?,
         sampleCount: Int,
         hiZCulledObjectIDs: Set<UInt64>?,
         shaderColorFormat: MTLPixelFormat? = nil
@@ -379,26 +597,24 @@ final class MetalForwardDrawEncoder: @unchecked Sendable {
             encoder.setFragmentBytes(&frame, length: MemoryLayout<GPUFrameUniforms>.stride, index: 1)
         }
 
-        for item in items {
-            if let hiZCulledObjectIDs, hiZCulledObjectIDs.contains(item.visibilityObjectID) { continue }
-            guard item.vertexCount > 0,
-                  let buffers = resourceCache.cachedBuffers(for: item.mesh) else { continue }
-            var drawUniforms = GPUDrawUniforms(
-                model: item.worldMatrix.metalSIMD,
-                normalMatrix: item.normalMatrix,
-                clipControl: SIMD4<Float>(1, 1, 0, 0)
-            )
-            encoder.setVertexBytes(&drawUniforms, length: MemoryLayout<GPUDrawUniforms>.stride, index: 2)
-            encoder.setVertexBuffer(buffers.vertexBuffer, offset: 0, index: 0)
-            if let indexBuffer = buffers.indexBuffer {
-                encoder.drawIndexedPrimitives(
-                    type: .triangle, indexCount: buffers.indexCount, indexType: .uint32,
-                    indexBuffer: indexBuffer, indexBufferOffset: 0)
-            } else {
-                encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: buffers.vertexCount)
-            }
-            stats.drawCallCount += 1
-        }
+        let capBaseInstance = instanceFrame?.capBaseInstance ?? 0
+        let capInstanceFrame = instanceFrame?.capBaseInstance == nil ? nil : instanceFrame
+        drawRenderItemSnapshots(
+            items,
+            cold: [],
+            encoder: encoder,
+            stats: &stats,
+            frameSlot: frameSlot,
+            instanceFrame: capInstanceFrame,
+            shaderPipelineMode: .disabled,
+            sampleCount: sampleCount,
+            shaderColorFormat: shaderColorFormat,
+            bindsMaterial: false,
+            excludedObjectIDs: hiZCulledObjectIDs,
+            instanceBaseOffset: capBaseInstance,
+            bindsCullMode: false,
+            scalarClipControl: SIMD4<Float>(1, 1, 0, 0)
+        )
         encoderState.setCullMode(.back, on: encoder)
     }
 
@@ -422,14 +638,19 @@ final class MetalForwardDrawEncoder: @unchecked Sendable {
         shaderPipelineMode: ShaderPipelineMode = .opaque,
         sampleCount: Int = 1,
         shaderColorFormat: MTLPixelFormat? = nil,
-        bindsMaterial: Bool = true
+        bindsMaterial: Bool = true,
+        bindsCullMode: Bool = true,
+        clipControl: SIMD4<Float> = .zero,
+        isInstancingFallback: Bool
     ) {
         guard item.vertexCount > 0 else { return }
 
         if let basePipeline {
             encoderState.setRenderPipelineState(basePipeline, on: encoder)
         }
-        encoderState.setCullMode(MetalMaterialBinder.metalCullMode(for: item.cullMode), on: encoder)
+        if bindsCullMode {
+            encoderState.setCullMode(MetalMaterialBinder.metalCullMode(for: item.cullMode), on: encoder)
+        }
         // Reach the cold material only at bind time — and not at all for fragmentless targets (the
         // depth pre-pass): every fragment-stage bind would be dead there, and Metal validation
         // flags each one as an unused binding.
@@ -447,7 +668,8 @@ final class MetalForwardDrawEncoder: @unchecked Sendable {
 
         var drawUniforms = GPUDrawUniforms(
             model: item.worldMatrix.metalSIMD,
-            normalMatrix: item.normalMatrix
+            normalMatrix: item.normalMatrix,
+            clipControl: clipControl
         )
         encoder.setVertexBytes(&drawUniforms, length: MemoryLayout<GPUDrawUniforms>.stride, index: 2)
 
@@ -465,9 +687,122 @@ final class MetalForwardDrawEncoder: @unchecked Sendable {
         } else {
             encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: buffers.vertexCount)
         }
+        recordGeometryDraw(
+            item: item,
+            instanceCount: 1,
+            isInstanced: false,
+            isInstancingFallback: isInstancingFallback,
+            stats: &stats
+        )
+    }
+
+    private func drawInstancedMesh(
+        item: RasterRenderItemHot,
+        instanceCount: Int,
+        baseInstance: Int,
+        instanceBuffer: MTLBuffer,
+        cold: [RasterRenderItemCold],
+        encoder: MTLRenderCommandEncoder,
+        stats: inout RendererStats,
+        basePipeline: MTLRenderPipelineState?,
+        shaderPipelineMode: ShaderPipelineMode,
+        sampleCount: Int,
+        shaderColorFormat: MTLPixelFormat?,
+        bindsMaterial: Bool,
+        bindsCullMode: Bool
+    ) {
+        guard item.vertexCount > 0, instanceCount > 1 else { return }
+
+        if let basePipeline {
+            encoderState.setRenderPipelineState(basePipeline, on: encoder)
+        }
+        if bindsCullMode {
+            encoderState.setCullMode(MetalMaterialBinder.metalCullMode(for: item.cullMode), on: encoder)
+        }
+        if bindsMaterial {
+            let material = cold[item.coldIndex].material
+            applyShaderMaterialPipelineIfNeeded(
+                material: material,
+                mode: shaderPipelineMode,
+                sampleCount: sampleCount,
+                colorFormat: shaderColorFormat ?? pipelines.colorPixelFormat,
+                encoder: encoder
+            )
+            materialBinder.bind(material, state: encoderState, encoder: encoder, stats: &stats)
+        }
+
+        guard let buffers = resourceCache.cachedBuffers(for: item.mesh) else { return }
+        encoder.setVertexBuffer(buffers.vertexBuffer, offset: 0, index: 0)
+        encoder.setVertexBuffer(instanceBuffer, offset: 0, index: 2)
+        if let indexBuffer = buffers.indexBuffer {
+            encoder.drawIndexedPrimitives(
+                type: .triangle,
+                indexCount: buffers.indexCount,
+                indexType: .uint32,
+                indexBuffer: indexBuffer,
+                indexBufferOffset: 0,
+                instanceCount: instanceCount,
+                baseVertex: 0,
+                baseInstance: baseInstance
+            )
+        } else {
+            encoder.drawPrimitives(
+                type: .triangle,
+                vertexStart: 0,
+                vertexCount: buffers.vertexCount,
+                instanceCount: instanceCount,
+                baseInstance: baseInstance
+            )
+        }
+        recordGeometryDraw(
+            item: item,
+            instanceCount: instanceCount,
+            isInstanced: true,
+            isInstancingFallback: false,
+            stats: &stats
+        )
+    }
+
+    private func recordGeometryDraw(
+        item: RasterRenderItemHot,
+        instanceCount: Int,
+        isInstanced: Bool,
+        isInstancingFallback: Bool,
+        stats: inout RendererStats
+    ) {
         stats.drawCallCount += 1
-        stats.drawnVertexCount += item.vertexCount
-        stats.drawnTriangleCount += item.triangleCount
+        stats.forwardMeshDrawCallCount += 1
+        if isInstanced {
+            stats.instancedDrawCallCount += 1
+        }
+        stats.drawnMeshInstanceCount += instanceCount
+        stats.largestInstanceBatch = max(stats.largestInstanceBatch, instanceCount)
+        if isInstancingFallback {
+            stats.instancingFallbackCount += instanceCount
+        }
+        stats.drawnVertexCount = saturatingGeometryCount(
+            current: stats.drawnVertexCount,
+            perInstance: item.vertexCount,
+            instanceCount: instanceCount
+        )
+        stats.drawnTriangleCount = saturatingGeometryCount(
+            current: stats.drawnTriangleCount,
+            perInstance: item.triangleCount,
+            instanceCount: instanceCount
+        )
+    }
+
+    /// Renderer diagnostics must not turn an otherwise valid large instanced draw into an integer
+    /// overflow trap. Normal workloads remain exact; only an unrepresentable diagnostic total clamps.
+    private func saturatingGeometryCount(
+        current: Int,
+        perInstance: Int,
+        instanceCount: Int
+    ) -> Int {
+        let (contribution, multiplyOverflow) = perInstance.multipliedReportingOverflow(by: instanceCount)
+        guard !multiplyOverflow else { return Int.max }
+        let (total, addOverflow) = current.addingReportingOverflow(contribution)
+        return addOverflow ? Int.max : total
     }
 
     private func applyShaderMaterialPipelineIfNeeded(

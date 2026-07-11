@@ -228,6 +228,7 @@ final class MetalPathTracerPreviewDriver {
         depthOnlyPipeline: MTLRenderPipelineState?,
         drawableTexture: MTLTexture,
         drawableSize: CGSize,
+        frameSlot: Int,
         commandBuffer cmd: MTLCommandBuffer,
         stats: inout RendererStats
     ) -> MTLTexture? {
@@ -246,7 +247,8 @@ final class MetalPathTracerPreviewDriver {
                     pipeline: depthOnlyPipeline,
                     viewportSize: drawableSize,
                     encoder: depthEncoder,
-                    stats: &stats
+                    stats: &stats,
+                    frameSlot: frameSlot
                 )
                 depthEncoder.endEncoding()
             }

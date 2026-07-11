@@ -103,18 +103,45 @@ final class ScaleBaselineTests: XCTestCase {
         let driver = DrawDriver()
         view.delegate = driver
 
-        // Warm-up: resource uploads, pipeline/IBL fallbacks, Hi-Z gate + shadow-cache settling.
-        let warmupFrames = perfReportEnabled ? 12 : 4
-        for _ in 0..<warmupFrames {
+        // Warm-up: resource uploads, pipeline/IBL fallbacks, Hi-Z gate + shadow-cache settling. The
+        // full T1 A/B gives each side exactly 12 interleaved warm-ups in the same renderer session.
+        let isGrid10k = kind == .grid10k
+        let warmupFrames = perfReportEnabled ? (isGrid10k ? 24 : 12) : 4
+        for index in 0..<warmupFrames {
+            if perfReportEnabled && isGrid10k {
+                renderer.usesInstancedMeshDrawing = index.isMultiple(of: 2)
+            }
             renderFrame(renderer: renderer, scene: scene, view: view, driver: driver)
         }
 
         // Functional correctness — asserted in both modes, but the *only* assertions in CI.
+        renderer.usesInstancedMeshDrawing = true
         let stats = renderFrame(renderer: renderer, scene: scene, view: view, driver: driver)
         XCTAssertEqual(stats.frameStatus, .rendered, "\(kind.rawValue) did not render (status \(stats.frameStatus))")
         XCTAssertTrue(stats.didRenderFrame, "\(kind.rawValue) produced no frame")
+        XCTAssertEqual(
+            stats.rasterSampleCount,
+            renderer.device.supportsTextureSampleCount(4) ? 4 : renderer.rasterSampleCount,
+            "live fixture must exercise the renderer's deterministic default MSAA contract"
+        )
+        if isGrid10k {
+            assertGrid10kFixtureContract(info, scale: scale)
+            assertGrid10kInstancedStats(stats, info: info)
+        }
 
         guard perfReportEnabled else { return }
+
+        if isGrid10k {
+            runGrid10kInterleavedAB(
+                renderer: renderer,
+                scene: scene,
+                view: view,
+                driver: driver,
+                info: info,
+                viewSize: viewSize
+            )
+            return
+        }
 
         // Settled-frame measurement.
         let measuredFrames = 30
@@ -133,6 +160,7 @@ final class ScaleBaselineTests: XCTestCase {
 
         print("PERF fixture \(kind.rawValue) @\(Int(viewSize))x\(Int(viewSize)) "
             + "[instances \(info.meshInstances), uniqueMeshes \(info.uniqueMeshes), "
+            + "uniqueMaterials \(info.uniqueMaterials), meshMaterialPairs \(info.meshMaterialCombinations), "
             + "triangles \(info.triangles), lights \(info.lights), nodes \(info.nodes)]: "
             + "CPU avg \(String(format: "%.3f", avgMs)) ms, max \(String(format: "%.3f", maxMs)) ms "
             + "over \(cpuTimes.count) frames")
@@ -144,6 +172,226 @@ final class ScaleBaselineTests: XCTestCase {
                 .joined(separator: ", ")
             print("PERF fixture \(kind.rawValue) GPU per-pass: \(passes)")
         }
+    }
+
+    private struct GridPerfSample {
+        let workerEncode: Double
+        let activeCPU: Double
+        let totalCPU: Double
+    }
+
+    /// `RendererStats.gpuFrameTimeSeconds` describes the previously completed frame. This helper
+    /// assigns each reported value to the mode submitted on the prior measured iteration; the first
+    /// report is discarded and one drain frame supplies the final measured iteration's GPU value.
+    private struct OneFrameLateGPUAttributor {
+        private var previousMeasuredMode: Bool?
+
+        mutating func consume(
+            reportedSeconds: Double,
+            currentModeUsesInstancing: Bool
+        ) -> (usesInstancing: Bool, seconds: Double)? {
+            defer { previousMeasuredMode = currentModeUsesInstancing }
+            guard let previousMeasuredMode, reportedSeconds > 0 else { return nil }
+            return (previousMeasuredMode, reportedSeconds)
+        }
+    }
+
+    private func runGrid10kInterleavedAB(
+        renderer: MetalRenderer,
+        scene: Scene,
+        view: MTKView,
+        driver: DrawDriver,
+        info: StressSceneFactory.FixtureInfo,
+        viewSize: CGFloat
+    ) {
+        let measuredFramesPerSide = 30
+        var instanced: [GridPerfSample] = []
+        var scalar: [GridPerfSample] = []
+        var instancedGPUSeconds: [Double] = []
+        var scalarGPUSeconds: [Double] = []
+        var gpuAttributor = OneFrameLateGPUAttributor()
+        instanced.reserveCapacity(measuredFramesPerSide)
+        scalar.reserveCapacity(measuredFramesPerSide)
+
+        for index in 0..<(measuredFramesPerSide * 2) {
+            let usesInstancing = index.isMultiple(of: 2)
+            renderer.usesInstancedMeshDrawing = usesInstancing
+            let frameStats = renderFrame(renderer: renderer, scene: scene, view: view, driver: driver)
+            if usesInstancing {
+                assertGrid10kInstancedStats(frameStats, info: info)
+            } else {
+                assertGrid10kScalarStats(frameStats, info: info)
+            }
+            let sample = GridPerfSample(
+                workerEncode: frameStats.cpuWorkerEncodeTimeSeconds,
+                activeCPU: frameStats.cpuActiveFrameTimeSeconds,
+                totalCPU: frameStats.cpuFrameTimeSeconds
+            )
+            if let gpu = gpuAttributor.consume(
+                reportedSeconds: frameStats.gpuFrameTimeSeconds,
+                currentModeUsesInstancing: usesInstancing
+            ) {
+                if gpu.usesInstancing {
+                    instancedGPUSeconds.append(gpu.seconds)
+                } else {
+                    scalarGPUSeconds.append(gpu.seconds)
+                }
+            }
+            if usesInstancing {
+                instanced.append(sample)
+            } else {
+                scalar.append(sample)
+            }
+        }
+        // Drain the one-frame-late GPU diagnostic for measured frame 60. The drain frame's own CPU
+        // values are intentionally excluded from both A/B samples.
+        renderer.usesInstancedMeshDrawing = true
+        let drainStats = renderFrame(renderer: renderer, scene: scene, view: view, driver: driver)
+        if let gpu = gpuAttributor.consume(
+            reportedSeconds: drainStats.gpuFrameTimeSeconds,
+            currentModeUsesInstancing: true
+        ) {
+            if gpu.usesInstancing {
+                instancedGPUSeconds.append(gpu.seconds)
+            } else {
+                scalarGPUSeconds.append(gpu.seconds)
+            }
+        }
+        func values(_ samples: [GridPerfSample], _ keyPath: KeyPath<GridPerfSample, Double>) -> [Double] {
+            samples.map { $0[keyPath: keyPath] * 1000 }
+        }
+        func summary(_ values: [Double]) -> (average: Double, median: Double, p95: Double) {
+            let sorted = values.sorted()
+            let average = sorted.reduce(0, +) / Double(max(1, sorted.count))
+            let median: Double
+            if sorted.isEmpty {
+                median = 0
+            } else if sorted.count.isMultiple(of: 2) {
+                median = (sorted[sorted.count / 2 - 1] + sorted[sorted.count / 2]) * 0.5
+            } else {
+                median = sorted[sorted.count / 2]
+            }
+            let p95Index = max(0, min(sorted.count - 1, Int(ceil(Double(sorted.count) * 0.95)) - 1))
+            return (average, median, sorted.isEmpty ? 0 : sorted[p95Index])
+        }
+        func format(_ value: Double) -> String { String(format: "%.3f", value) }
+
+        let instancedWorker = summary(values(instanced, \.workerEncode))
+        let scalarWorker = summary(values(scalar, \.workerEncode))
+        let instancedActive = summary(values(instanced, \.activeCPU))
+        let scalarActive = summary(values(scalar, \.activeCPU))
+        let instancedTotal = summary(values(instanced, \.totalCPU))
+        let scalarTotal = summary(values(scalar, \.totalCPU))
+        let instancedGPU = summary(instancedGPUSeconds.map { $0 * 1000 })
+        let scalarGPU = summary(scalarGPUSeconds.map { $0 * 1000 })
+        let workerSpeedup = instancedWorker.average > 0
+            ? scalarWorker.average / instancedWorker.average
+            : 0
+        let gpuChangePercent = scalarGPU.average > 0
+            ? (instancedGPU.average / scalarGPU.average - 1) * 100
+            : 0
+
+        print("PERF fixture grid10k @\(Int(viewSize))x\(Int(viewSize)) "
+            + "[instances \(info.meshInstances), uniqueMeshes \(info.uniqueMeshes), "
+            + "uniqueMaterials \(info.uniqueMaterials), meshMaterialPairs \(info.meshMaterialCombinations), "
+            + "triangles \(info.triangles)]: interleaved A/B, 12 warmup + 30 measured frames/side")
+        print("PERF grid10k worker encode ms avg/median/p95: instanced "
+            + "\(format(instancedWorker.average))/\(format(instancedWorker.median))/\(format(instancedWorker.p95)), "
+            + "scalar \(format(scalarWorker.average))/\(format(scalarWorker.median))/\(format(scalarWorker.p95)), "
+            + "speedup \(format(workerSpeedup))x")
+        print("PERF grid10k active CPU ms avg/median/p95: instanced "
+            + "\(format(instancedActive.average))/\(format(instancedActive.median))/\(format(instancedActive.p95)), "
+            + "scalar \(format(scalarActive.average))/\(format(scalarActive.median))/\(format(scalarActive.p95))")
+        print("PERF grid10k total CPU ms avg/median/p95: instanced "
+            + "\(format(instancedTotal.average))/\(format(instancedTotal.median))/\(format(instancedTotal.p95)), "
+            + "scalar \(format(scalarTotal.average))/\(format(scalarTotal.median))/\(format(scalarTotal.p95))")
+        if instancedGPUSeconds.isEmpty && scalarGPUSeconds.isEmpty {
+            print("PERF grid10k GPU: unavailable on this device")
+        } else {
+            print("PERF grid10k GPU ms avg/median/p95 (attributed to previous submitted mode): instanced "
+                + "\(format(instancedGPU.average))/\(format(instancedGPU.median))/\(format(instancedGPU.p95)) "
+                + "[\(instancedGPUSeconds.count)/\(measuredFramesPerSide)], scalar "
+                + "\(format(scalarGPU.average))/\(format(scalarGPU.median))/\(format(scalarGPU.p95)) "
+                + "[\(scalarGPUSeconds.count)/\(measuredFramesPerSide)], change \(format(gpuChangePercent))%")
+        }
+        print("PERF grid10k exact counters: instanced forward draws \(info.meshMaterialCombinations), "
+            + "logical instances \(info.meshInstances), triangles \(info.triangles), "
+            + "largest batch \(Int(ceil(Double(info.meshInstances) / Double(info.meshMaterialCombinations)))), "
+            + "ring bytes \(info.meshInstances * 128); scalar forward draws \(info.meshInstances)")
+    }
+
+    func testOneFrameLateGPUAttributionTracksPreviousModeExactly() {
+        var attributor = OneFrameLateGPUAttributor()
+        XCTAssertNil(attributor.consume(reportedSeconds: 0.010, currentModeUsesInstancing: true))
+        let first = attributor.consume(reportedSeconds: 0.020, currentModeUsesInstancing: false)
+        XCTAssertEqual(first?.usesInstancing, true)
+        XCTAssertEqual(first?.seconds, 0.020)
+        let second = attributor.consume(reportedSeconds: 0.030, currentModeUsesInstancing: true)
+        XCTAssertEqual(second?.usesInstancing, false)
+        XCTAssertEqual(second?.seconds, 0.030)
+    }
+
+    func testOneFrameLateGPUAttributionTreatsUnavailableSamplesAsMissingWithoutLosingMode() {
+        var attributor = OneFrameLateGPUAttributor()
+        XCTAssertNil(attributor.consume(reportedSeconds: 0, currentModeUsesInstancing: true))
+        XCTAssertNil(attributor.consume(reportedSeconds: 0, currentModeUsesInstancing: false))
+
+        let recovered = attributor.consume(reportedSeconds: 0.012, currentModeUsesInstancing: true)
+        XCTAssertEqual(recovered?.usesInstancing, false)
+        XCTAssertEqual(recovered?.seconds, 0.012)
+    }
+
+    private func assertGrid10kFixtureContract(
+        _ info: StressSceneFactory.FixtureInfo,
+        scale: StressSceneFactory.Scale,
+        file: StaticString = #filePath,
+        line: UInt = #line
+    ) {
+        if scale == .full {
+            XCTAssertEqual(info.meshInstances, 10_000, file: file, line: line)
+            XCTAssertEqual(info.uniqueMeshes, 100, file: file, line: line)
+            XCTAssertEqual(info.uniqueMaterials, 16, file: file, line: line)
+            XCTAssertEqual(info.meshMaterialCombinations, 1_600, file: file, line: line)
+            XCTAssertEqual(info.triangles, 516_000, file: file, line: line)
+        } else {
+            XCTAssertEqual(info.meshInstances, 200, file: file, line: line)
+            XCTAssertEqual(info.uniqueMeshes, 4, file: file, line: line)
+            XCTAssertEqual(info.uniqueMaterials, 16, file: file, line: line)
+            XCTAssertEqual(info.meshMaterialCombinations, 64, file: file, line: line)
+            XCTAssertEqual(info.triangles, 8_400, file: file, line: line)
+        }
+    }
+
+    private func assertGrid10kInstancedStats(
+        _ stats: RendererStats,
+        info: StressSceneFactory.FixtureInfo,
+        file: StaticString = #filePath,
+        line: UInt = #line
+    ) {
+        XCTAssertEqual(stats.drawnMeshInstanceCount, info.meshInstances, file: file, line: line)
+        XCTAssertEqual(stats.drawnTriangleCount, info.triangles, file: file, line: line)
+        XCTAssertEqual(stats.forwardMeshDrawCallCount, info.meshMaterialCombinations, file: file, line: line)
+        XCTAssertEqual(stats.instancedDrawCallCount, info.meshMaterialCombinations, file: file, line: line)
+        XCTAssertEqual(stats.largestInstanceBatch,
+                       Int(ceil(Double(info.meshInstances) / Double(info.meshMaterialCombinations))),
+                       file: file, line: line)
+        XCTAssertEqual(stats.instanceBufferByteCount, info.meshInstances * 128, file: file, line: line)
+        XCTAssertEqual(stats.instancingFallbackCount, 0, file: file, line: line)
+    }
+
+    private func assertGrid10kScalarStats(
+        _ stats: RendererStats,
+        info: StressSceneFactory.FixtureInfo,
+        file: StaticString = #filePath,
+        line: UInt = #line
+    ) {
+        XCTAssertEqual(stats.drawnMeshInstanceCount, info.meshInstances, file: file, line: line)
+        XCTAssertEqual(stats.drawnTriangleCount, info.triangles, file: file, line: line)
+        XCTAssertEqual(stats.forwardMeshDrawCallCount, info.meshInstances, file: file, line: line)
+        XCTAssertEqual(stats.instancedDrawCallCount, 0, file: file, line: line)
+        XCTAssertEqual(stats.largestInstanceBatch, 1, file: file, line: line)
+        XCTAssertEqual(stats.instanceBufferByteCount, 0, file: file, line: line)
+        XCTAssertEqual(stats.instancingFallbackCount, info.meshInstances, file: file, line: line)
     }
 
     // MARK: - Movers fixture (incremental SceneRenderIndex)

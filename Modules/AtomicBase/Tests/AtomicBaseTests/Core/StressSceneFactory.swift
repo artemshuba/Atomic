@@ -76,6 +76,8 @@ enum StressSceneFactory {
     struct FixtureInfo: Equatable {
         var meshInstances: Int = 0
         var uniqueMeshes: Int = 0
+        var uniqueMaterials: Int = 0
+        var meshMaterialCombinations: Int = 0
         var triangles: Int = 0
         var lights: Int = 0
         var nodes: Int = 0
@@ -150,21 +152,24 @@ enum StressSceneFactory {
         return MoverFixture(fixture: built, movers: movers)
     }
 
-    // MARK: grid10k (T1) — ~10,000 instances, ~100 unique meshes, mixed materials
+    // MARK: grid10k (T1) — ~10,000 instances, ~100 unique meshes, 16 shared materials
 
     private static func makeGrid10k(scale: Scale) -> Fixture {
         let instanceCount = scale.count(10_000)
         // Keep ~100 unique meshes at full scale; scale the palette down with the instance count but
         // never below a handful so materials/meshes stay genuinely "mixed".
         let uniqueMeshes = max(4, min(100, scale.count(100)))
+        let uniqueMaterials = min(16, instanceCount)
         var rng = SplitMix64(seed: 0xA70_10_10)
 
         let scene = Scene(environment: SceneEnvironment(
             background: .color(Vector3(0.02, 0.03, 0.05)),
             ambientLight: .color(Vector3(0.05, 0.05, 0.06))
         ))
-        // Camera high and back so most of the grid is in-frustum (the T1 gate is *visible* instances).
-        _ = scene.addCamera(position: Vector3(0, 60, 130), lookAt: Vector3(0, 0, 0), fov: 60, far: 4000)
+        // Camera high and back with enough vertical/horizontal coverage for every grid corner. T1 is
+        // explicitly 10,000 *visible* instances, so the full fixture must not silently benchmark only
+        // the central subset while reporting the total scene count.
+        _ = scene.addCamera(position: Vector3(0, 160, 240), lookAt: Vector3(0, 0, 0), fov: 75, far: 4000)
         scene.addLight(type: .directional, intensity: 1, rotation: Vector3(-0.9, 0.6, 0))
 
         // A small palette of low-poly meshes (cube / sphere / low-res sphere) shared across instances.
@@ -181,17 +186,34 @@ enum StressSceneFactory {
             meshPalette.append(mesh)
         }
 
-        // Lay instances out on a near-square grid so the whole set is on-screen.
-        let columns = Int(Double(instanceCount).squareRoot().rounded(.up))
-        let spacing: Float = 2.0
-        for index in 0..<instanceCount {
-            let mesh = meshPalette[index % uniqueMeshes]
+        // T1 is specifically a draw-submission fixture: material identities are shared deliberately
+        // so the scene contains a fixed, finite render-state vocabulary instead of 10,000 unique
+        // identities that no identity-safe batcher may merge. Material values remain varied, but are
+        // generated once from the fixed seed and then reused by reference.
+        var materialPalette: [BasicMaterial] = []
+        materialPalette.reserveCapacity(uniqueMaterials)
+        for materialIndex in 0..<uniqueMaterials {
             let material = BasicMaterial(color: Vector3(
                 randomFloat(in: 0.2...0.9, using: &rng),
                 randomFloat(in: 0.2...0.9, using: &rng),
                 randomFloat(in: 0.2...0.9, using: &rng)))
             material.roughness = randomFloat(in: 0.1...0.9, using: &rng)
-            material.metallic = (index % 4 == 0) ? 0.9 : 0.0
+            material.metallic = (materialIndex % 4 == 0) ? 0.9 : 0.0
+            materialPalette.append(material)
+        }
+
+        // Lay instances out on a near-square grid so the whole set is on-screen.
+        let columns = Int(Double(instanceCount).squareRoot().rounded(.up))
+        let spacing: Float = 2.0
+        var occupiedCombinations = Set<Int>()
+        for index in 0..<instanceCount {
+            let meshIndex = index % uniqueMeshes
+            // Advance the material once per complete mesh palette so full-size grid10k covers all
+            // 100 x 16 combinations exactly and each combination remains a contiguous sorted run.
+            let materialIndex = (index / uniqueMeshes) % uniqueMaterials
+            let mesh = meshPalette[meshIndex]
+            let material = materialPalette[materialIndex]
+            occupiedCombinations.insert(materialIndex * uniqueMeshes + meshIndex)
 
             let col = index % columns
             let row = index / columns
@@ -208,6 +230,8 @@ enum StressSceneFactory {
 
         let info = FixtureInfo(
             meshInstances: instanceCount, uniqueMeshes: uniqueMeshes,
+            uniqueMaterials: uniqueMaterials,
+            meshMaterialCombinations: occupiedCombinations.count,
             triangles: triangleTotal, lights: 1, nodes: instanceCount + 2)
         return Fixture(scene: scene, info: info)
     }

@@ -40,7 +40,7 @@ final class MetalEncoderStateCache {
         // encoding the default value onto a fresh encoder is itself a redundant-state validation
         // warning (feature-sweep debug-view finding), so the first set of a default must dedupe
         // like any other repeat.
-        cullMode = .none
+        cullMode = MTLCullMode.none
         fillMode = .fill
         depthStencilID = nil
         for index in fragmentTextures.indices {
