@@ -39,6 +39,7 @@ let package = Package(
                 // Public shader-material headers, bundled so hosts compiling a
                 // fragment from a source string (makeLibrary(source:)) can
                 // inline them at runtime (ShaderMaterialSourceSupport).
+                .copy("Metal/AtomicLightingABI.h"),
                 .copy("Metal/AtomicShaderMaterial.h"),
                 .copy("Metal/AtomicSurfaceShader.h"),
                 .copy("Metal/AtomicForwardShading.h"),

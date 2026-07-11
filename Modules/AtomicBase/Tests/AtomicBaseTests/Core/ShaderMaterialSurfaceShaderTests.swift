@@ -24,6 +24,7 @@ final class ShaderMaterialSurfaceShaderTests: XCTestCase {
             try String(contentsOf: metalDirectory.appendingPathComponent(name), encoding: .utf8)
         }
         var source = try read("AtomicSurfaceShader.h")
+        source = source.replacingOccurrences(of: "#include \"AtomicLightingABI.h\"", with: try read("AtomicLightingABI.h"))
         source = source.replacingOccurrences(of: "#include \"AtomicShaderMaterial.h\"", with: try read("AtomicShaderMaterial.h"))
         source = source.replacingOccurrences(of: "#include \"AtomicForwardShading.h\"", with: try read("AtomicForwardShading.h"))
         // Both of the above pull in the shared aerial-perspective header; inline it too (the include guard
