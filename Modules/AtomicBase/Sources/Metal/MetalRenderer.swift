@@ -1374,7 +1374,7 @@ public final class MetalRenderer: @MainActor Renderer {
 
         guard let cmd = queue.makeCommandBuffer() else {
             // No command buffer: release the slot directly (drawable not yet touched).
-            framePacer.abandonSlot()
+            framePacer.abandonSlot(frameSlot)
             frameStats.frameStatus = .skippedDrawableUnavailable
             return
         }
@@ -1424,7 +1424,7 @@ public final class MetalRenderer: @MainActor Renderer {
         if accumulatedStillTarget == nil, !framePacer.usesLateDrawableAcquisition {
             guard acquireDrawable() else {
                 // Frame abandoned before the drawable existed: release the slot directly.
-                framePacer.abandonSlot()
+                framePacer.abandonSlot(frameSlot)
                 frameStats.cpuDrawableWaitTimeSeconds += cpuDrawableWaitSeconds
                 frameStats.frameStatus = .skippedDrawableUnavailable
                 return
@@ -1434,7 +1434,10 @@ public final class MetalRenderer: @MainActor Renderer {
         // Every path past this point must commit `cmd` so the completion handler
         // releases the acquired frame slot.
         let gpuFrameTime = self.gpuFrameTime
-        framePacer.installSlotCompletionHandler(on: cmd, gpuFrameTime: gpuFrameTime)
+        framePacer.installSlotCompletionHandler(
+            on: cmd,
+            frameSlot: frameSlot,
+            gpuFrameTime: gpuFrameTime)
         let capturedRasterFrameSnapshot = RenderFrameSnapshot(
             submission: submission,
             camera: camera,
@@ -1905,8 +1908,17 @@ public final class MetalRenderer: @MainActor Renderer {
                     frameSlot: frameSlot,
                     stats: &statsBox.stats
                 )
+                self.resourceCache.prepareDynamicTextures(
+                    retaining: rasterFrameSnapshot.activeTextureReferences,
+                    commandBuffer: cmd,
+                    scope: .liveFrameSlot(frameSlot),
+                    stats: &statsBox.stats
+                )
             },
-            runGraph: compiledGraph.execute,
+            runGraph: {
+                defer { self.resourceCache.finishDynamicTexturePreparation() }
+                compiledGraph.execute()
+            },
             prune: { self.pruneRendererCachesIfNeeded(scene: scene, submission: submission, stats: &statsBox.stats) },
             finalizeAsyncStats: {
                 statsRecording.finishFromAsyncCompletion(&statsBox.stats) { [self] frameStats, previousStats in
@@ -2273,14 +2285,17 @@ public final class MetalRenderer: @MainActor Renderer {
         guard let drawable = view.currentDrawable,
               let ptCommandBuffer = queue.makeCommandBuffer(),
               let cmd = queue.makeCommandBuffer() else {
-            framePacer.abandonSlot()
+            framePacer.abandonSlot(frameSlot)
             stats.frameStatus = .skippedDrawableUnavailable
             return false
         }
         stats.cpuDrawableWaitTimeSeconds += CACurrentMediaTime() - drawableWaitStart
         // The slot-completion handler (GPU frame time + frames-in-flight release) rides the chrome buffer,
         // the last one committed, so the slot is released only after the full frame's GPU work completes.
-        framePacer.installSlotCompletionHandler(on: cmd, gpuFrameTime: gpuFrameTime)
+        framePacer.installSlotCompletionHandler(
+            on: cmd,
+            frameSlot: frameSlot,
+            gpuFrameTime: gpuFrameTime)
 
         let drawableSize = view.drawableSize
         let requestedWidth = max(1, Int(drawableSize.width.rounded()))
@@ -2308,6 +2323,15 @@ public final class MetalRenderer: @MainActor Renderer {
             target: forwardRenderTargetSnapshot(drawableSize: drawableSize),
             time: Float(time)
         )
+        // The PT image owns material texturing through its atlas. Raster chrome binds only transient
+        // particle textures; preflighting the full scene set here would upload large cloud atlases into
+        // every live frame slot even though neither the depth prelude nor outlines sample them.
+        let particleTextureIdentities = Set(
+            rasterChromeSnapshot.particleBatches.compactMap(\.texture))
+        let chromeDynamicTextureReferences = Set(
+            rasterChromeSnapshot.activeTextureReferences.filter {
+                particleTextureIdentities.contains($0)
+            })
         var chromeFrameUniforms = forwardPass.makeFrameUniforms(
             snapshot: rasterChromeSnapshot,
             viewProjection: snapshot.camera.viewProjectionMatrix.metalSIMD,
@@ -2391,6 +2415,16 @@ public final class MetalRenderer: @MainActor Renderer {
         let encodePreviewFrame = { [self] in
             encodePathTracedImage()
             guard !encodingFailed else { return }
+            // Chrome (especially particle textures) shares the exact raster snapshot contract. Prepare
+            // its dynamic references on the chrome command buffer and on this encoding thread so material
+            // binding never falls back to an immediate cross-queue update. The live frame-slot allocation
+            // is safe to rewrite because the pacer returned this slot only after its prior GPU completion.
+            resourceCache.prepareDynamicTextures(
+                retaining: chromeDynamicTextureReferences,
+                commandBuffer: cmd,
+                scope: .liveFrameSlot(frameSlot),
+                stats: &ptStats)
+            defer { resourceCache.finishDynamicTexturePreparation() }
             // PT-specific chrome depth prelude (depth-only pre-pass + viewport grid) — owned by the
             // driver; see `MetalPathTracerPreviewDriver.encodeChromeDepthPrelude`. Returns the depth
             // texture the shared chrome composite depth-tests against.
@@ -2639,11 +2673,15 @@ public final class MetalRenderer: @MainActor Renderer {
               let downsamplePipeline else {
             return nil
         }
-        return offscreenImageRenderer.makeRenderViewSurface(
+        guard let surface = offscreenImageRenderer.makeRenderViewSurface(
             size: size,
             colorPixelFormat: configuration.colorPixelFormat,
             presentationPipeline: downsamplePipeline
-        )
+        ) else { return nil }
+        surface.releaseDynamicTextureResourceScope = { [weak resourceCache] surfaceID in
+            resourceCache?.releaseSerialSurface(surfaceID)
+        }
+        return surface
     }
 
     /// Renders an interactive view through the raster path regardless of the main viewport's active
@@ -2683,6 +2721,12 @@ public final class MetalRenderer: @MainActor Renderer {
 
         applySceneBackgroundEnvironment(scene.environment.background)
         let colorFormat = configuration.colorPixelFormat
+        let dynamicTextureScope: DynamicTexturePreparationScope
+        if let renderViewSurface {
+            dynamicTextureScope = .serialSurface(renderViewSurface.dynamicTextureResourceScopeID)
+        } else {
+            dynamicTextureScope = .isolated
+        }
 
         return offscreenImageRenderer.renderImage(
             size: size,
@@ -2729,6 +2773,16 @@ public final class MetalRenderer: @MainActor Renderer {
                 ),
                 time: Float(time)
             )
+            // Resolve the exact dynamic revisions retained by this still snapshot, not whichever live
+            // revisions happen to exist when encoding begins. Upload + mip generation remain ordered on
+            // the still's command buffer, and material binding reuses this prepared allocation throughout.
+            resourceCache.prepareDynamicTextures(
+                retaining: rasterFrameSnapshot.activeTextureReferences,
+                commandBuffer: commandBuffer,
+                scope: dynamicTextureScope,
+                stats: &stats
+            )
+            defer { resourceCache.finishDynamicTexturePreparation() }
             let shadowFrame = shadowPass.makeFrame(from: rasterFrameSnapshot)
             // Rebuild or restore the IBL maps if the HDR environment changed (cheap no-op otherwise).
             prepareEnvironmentIBLIfNeeded()

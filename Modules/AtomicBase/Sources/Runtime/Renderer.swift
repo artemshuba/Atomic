@@ -2470,7 +2470,13 @@ public final class RenderViewSurface {
     let colorTexture: MTLTexture
     let depthTexture: MTLTexture
     let presentationPipeline: MTLRenderPipelineState
+    let dynamicTextureResourceScopeID = UUID()
+    var releaseDynamicTextureResourceScope: (@Sendable (UUID) -> Void)?
     private var submittedCommandBuffer: MTLCommandBuffer?
+
+    deinit {
+        releaseDynamicTextureResourceScope?(dynamicTextureResourceScopeID)
+    }
 
     /// Whether this surface currently owns the renderer's dedicated interactive offscreen slot.
     public var isRenderInFlight: Bool {

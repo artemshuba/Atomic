@@ -167,7 +167,11 @@ public class TextureLoader {
             }
             return texture
         case .dynamic(let asset):
-            guard let resource = createTexture(from: asset, colorEncoding: reference.colorEncoding) else {
+            guard let resource = createTexture(
+                from: asset,
+                snapshot: reference.dynamicFrameSnapshot,
+                colorEncoding: reference.colorEncoding
+            ) else {
                 throw TextureLoaderError.textureCreationFailed
             }
             return resource.texture
@@ -226,12 +230,14 @@ public class TextureLoader {
         let uploadedByteCount: Int
     }
 
-    /// Creates one persistent 2D/2D-array allocation from the dynamic asset's latest full snapshot.
+    /// Creates one persistent 2D/2D-array allocation from an exact retained snapshot (or latest when nil).
     func createTexture(
         from asset: DynamicTextureAsset,
-        colorEncoding: ColorEncoding
+        snapshot: DynamicTextureAsset.FullSnapshot? = nil,
+        colorEncoding: ColorEncoding,
+        commandBuffer: MTLCommandBuffer? = nil
     ) -> DynamicTextureResource? {
-        let snapshot = asset.fullSnapshot()
+        let snapshot = snapshot ?? asset.fullSnapshot()
         let descriptor = MTLTextureDescriptor.texture2DDescriptor(
             pixelFormat: metalPixelFormat(for: asset.pixelFormat, colorEncoding: colorEncoding),
             width: asset.width,
@@ -246,34 +252,68 @@ public class TextureLoader {
         descriptor.storageMode = .shared
         guard let texture = device.makeTexture(descriptor: descriptor) else { return nil }
 
-        uploadFull(snapshot.bytes, to: texture, asset: asset)
-        if asset.mipmapped { encodeMipmaps(for: texture, slices: Set(0..<asset.arrayLength)) }
+        if let commandBuffer {
+            if !encodeFullUpload(snapshot.bytes, to: texture, asset: asset, on: commandBuffer) {
+                uploadFull(snapshot.bytes, to: texture, asset: asset)
+            }
+        } else {
+            uploadFull(snapshot.bytes, to: texture, asset: asset)
+        }
+        if asset.mipmapped {
+            encodeMipmaps(
+                for: texture,
+                slices: Set(0..<asset.arrayLength),
+                commandBuffer: commandBuffer
+            )
+        }
         return DynamicTextureResource(texture: texture, revision: snapshot.revision)
     }
 
-    /// Applies only changes newer than `revision` to an existing compatible allocation.
+    /// Materializes the requested retained snapshot in an existing compatible allocation.
     func updateTexture(
         _ texture: MTLTexture,
         from asset: DynamicTextureAsset,
-        after revision: UInt64
+        after revision: UInt64,
+        through snapshot: DynamicTextureAsset.FullSnapshot? = nil,
+        commandBuffer: MTLCommandBuffer? = nil
     ) -> DynamicTextureUpdateResult {
-        let batch = asset.uploadBatch(after: revision)
+        let batch = asset.uploadBatch(
+            after: revision,
+            through: snapshot ?? asset.fullSnapshot()
+        )
         guard batch.revision != revision else {
             return DynamicTextureUpdateResult(revision: revision, uploadedByteCount: 0)
         }
 
         var touchedSlices: Set<Int> = []
         if let fullBytes = batch.fullBytes {
-            uploadFull(fullBytes, to: texture, asset: asset)
+            if let commandBuffer {
+                if !encodeFullUpload(fullBytes, to: texture, asset: asset, on: commandBuffer) {
+                    uploadFull(fullBytes, to: texture, asset: asset)
+                }
+            } else {
+                uploadFull(fullBytes, to: texture, asset: asset)
+            }
             touchedSlices = Set(0..<asset.arrayLength)
         } else {
+            if let commandBuffer {
+                if !encodeUploads(
+                    batch.updates,
+                    to: texture,
+                    bytesPerPixel: asset.pixelFormat.bytesPerPixel,
+                    on: commandBuffer
+                ) {
+                    for update in batch.updates { upload(update, to: texture) }
+                }
+            } else {
+                for update in batch.updates { upload(update, to: texture) }
+            }
             for update in batch.updates {
-                upload(update, to: texture)
                 touchedSlices.insert(update.slice)
             }
         }
         if asset.mipmapped, !touchedSlices.isEmpty {
-            encodeMipmaps(for: texture, slices: touchedSlices)
+            encodeMipmaps(for: texture, slices: touchedSlices, commandBuffer: commandBuffer)
         }
         return DynamicTextureUpdateResult(
             revision: batch.revision,
@@ -318,6 +358,142 @@ public class TextureLoader {
                 bytesPerImage: update.bytesPerRow * update.region.height
             )
         }
+    }
+
+    private struct StagedTextureUpload {
+        let buffer: MTLBuffer
+        let bytesPerRow: Int
+        let bytesPerImage: Int
+        let region: TextureAssetRegion
+        let slice: Int
+    }
+
+    /// Encodes a complete dynamic texture upload onto the caller's frame command buffer. A retained
+    /// staging buffer avoids mutating a shared texture while an older frame may still sample it and
+    /// establishes explicit queue order before the following mip-generation encoder and render passes.
+    private func encodeFullUpload(
+        _ bytes: [UInt8],
+        to texture: MTLTexture,
+        asset: DynamicTextureAsset,
+        on commandBuffer: MTLCommandBuffer
+    ) -> Bool {
+        let region = TextureAssetRegion(x: 0, y: 0, width: asset.width, height: asset.height)
+        let rowAlignment = max(1, device.minimumLinearTextureAlignment(for: texture.pixelFormat))
+        var uploads: [StagedTextureUpload] = []
+        uploads.reserveCapacity(asset.arrayLength)
+        for slice in 0..<asset.arrayLength {
+            guard let upload = makeStagedUpload(
+                bytes: bytes,
+                sourceOffset: slice * asset.bytesPerSlice,
+                sourceBytesPerRow: asset.bytesPerRow,
+                region: region,
+                slice: slice,
+                bytesPerPixel: asset.pixelFormat.bytesPerPixel,
+                rowAlignment: rowAlignment
+            ) else { return false }
+            uploads.append(upload)
+        }
+        return encode(uploads, to: texture, on: commandBuffer)
+    }
+
+    /// Encodes only the changed regions/slices. Each staging row is padded to Metal's portable
+    /// buffer-to-texture alignment; source rows may be tightly packed or caller-padded.
+    private func encodeUploads(
+        _ updates: [DynamicTextureAsset.Upload],
+        to texture: MTLTexture,
+        bytesPerPixel: Int,
+        on commandBuffer: MTLCommandBuffer
+    ) -> Bool {
+        guard !updates.isEmpty else { return true }
+        var uploads: [StagedTextureUpload] = []
+        uploads.reserveCapacity(updates.count)
+        let rowAlignment = max(1, device.minimumLinearTextureAlignment(for: texture.pixelFormat))
+        for update in updates {
+            guard let upload = makeStagedUpload(
+                bytes: update.bytes,
+                sourceOffset: 0,
+                sourceBytesPerRow: update.bytesPerRow,
+                region: update.region,
+                slice: update.slice,
+                bytesPerPixel: bytesPerPixel,
+                rowAlignment: rowAlignment
+            ) else { return false }
+            uploads.append(upload)
+        }
+        return encode(uploads, to: texture, on: commandBuffer)
+    }
+
+    private func makeStagedUpload(
+        bytes: [UInt8],
+        sourceOffset: Int,
+        sourceBytesPerRow: Int,
+        region: TextureAssetRegion,
+        slice: Int,
+        bytesPerPixel: Int,
+        rowAlignment: Int
+    ) -> StagedTextureUpload? {
+        let tightBytesPerRow = region.width * bytesPerPixel
+        let stagedBytesPerRow = ((tightBytesPerRow + rowAlignment - 1) / rowAlignment) * rowAlignment
+        let stagedBytesPerImage = stagedBytesPerRow * region.height
+        guard sourceOffset >= 0,
+              sourceBytesPerRow >= tightBytesPerRow,
+              sourceOffset + sourceBytesPerRow * region.height <= bytes.count else { return nil }
+
+        var staging = [UInt8](repeating: 0, count: stagedBytesPerImage)
+        bytes.withUnsafeBytes { source in
+            staging.withUnsafeMutableBytes { destination in
+                guard let sourceBase = source.baseAddress,
+                      let destinationBase = destination.baseAddress else { return }
+                for row in 0..<region.height {
+                    destinationBase.advanced(by: row * stagedBytesPerRow).copyMemory(
+                        from: sourceBase.advanced(by: sourceOffset + row * sourceBytesPerRow),
+                        byteCount: tightBytesPerRow
+                    )
+                }
+            }
+        }
+        guard let buffer = staging.withUnsafeBytes({ raw -> MTLBuffer? in
+            guard let baseAddress = raw.baseAddress else { return nil }
+            return device.makeBuffer(
+                bytes: baseAddress,
+                length: raw.count,
+                options: .storageModeShared
+            )
+        }) else { return nil }
+        return StagedTextureUpload(
+            buffer: buffer,
+            bytesPerRow: stagedBytesPerRow,
+            bytesPerImage: stagedBytesPerImage,
+            region: region,
+            slice: slice
+        )
+    }
+
+    private func encode(
+        _ uploads: [StagedTextureUpload],
+        to texture: MTLTexture,
+        on commandBuffer: MTLCommandBuffer
+    ) -> Bool {
+        guard let blit = commandBuffer.makeBlitCommandEncoder() else { return false }
+        for upload in uploads {
+            blit.copy(
+                from: upload.buffer,
+                sourceOffset: 0,
+                sourceBytesPerRow: upload.bytesPerRow,
+                sourceBytesPerImage: upload.bytesPerImage,
+                sourceSize: MTLSize(
+                    width: upload.region.width,
+                    height: upload.region.height,
+                    depth: 1
+                ),
+                to: texture,
+                destinationSlice: upload.slice,
+                destinationLevel: 0,
+                destinationOrigin: MTLOrigin(x: upload.region.x, y: upload.region.y, z: 0)
+            )
+        }
+        blit.endEncoding()
+        return true
     }
 
     private func replace(
@@ -375,14 +551,37 @@ public class TextureLoader {
         switch pixelFormat {
         case .rgba8Unorm:
             return colorEncoding == .sRGB ? .rgba8Unorm_srgb : .rgba8Unorm
+        case .rgba16Float:
+            return .rgba16Float
         }
     }
 
-    private func encodeMipmaps(for texture: MTLTexture, slices: Set<Int>? = nil) {
-        guard let commandBuffer = commandQueue?.makeCommandBuffer(),
-              let blit = commandBuffer.makeBlitCommandEncoder() else {
+    /// Encodes mip generation onto the caller's frame command buffer when one is supplied. Dynamic
+    /// textures use this route during renderer preflight so their base-level upload, mip generation,
+    /// and sampling render passes are ordered by one command buffer without a CPU/GPU wait. Callers
+    /// outside frame submission retain the synchronous private-command-buffer fallback.
+    private func encodeMipmaps(
+        for texture: MTLTexture,
+        slices: Set<Int>? = nil,
+        commandBuffer providedCommandBuffer: MTLCommandBuffer? = nil
+    ) {
+        if let providedCommandBuffer {
+            encodeMipmaps(for: texture, slices: slices, on: providedCommandBuffer)
             return
         }
+        guard let commandBuffer = commandQueue?.makeCommandBuffer() else { return }
+        guard encodeMipmaps(for: texture, slices: slices, on: commandBuffer) else { return }
+        commandBuffer.commit()
+        commandBuffer.waitUntilCompleted()
+    }
+
+    @discardableResult
+    private func encodeMipmaps(
+        for texture: MTLTexture,
+        slices: Set<Int>?,
+        on commandBuffer: MTLCommandBuffer
+    ) -> Bool {
+        guard let blit = commandBuffer.makeBlitCommandEncoder() else { return false }
         if texture.textureType == .type2D {
             blit.generateMipmaps(for: texture)
         } else {
@@ -398,7 +597,6 @@ public class TextureLoader {
             }
         }
         blit.endEncoding()
-        commandBuffer.commit()
-        commandBuffer.waitUntilCompleted()
+        return true
     }
 }

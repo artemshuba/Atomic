@@ -127,6 +127,8 @@ final class MetalPathTracerPass {
     /// versions, and emission). The emissive light list + alias table are rebuilt only when this changes,
     /// so a static many-emitter scene (`lights512` shape) does not pay the O(n) build every frame.
     private var emissiveLightsRevision: UInt64?
+    /// Exact current triangle/atlas build payload. Unlike renderer cache keys, this intentionally keeps
+    /// pinned pixels until the atlas accepts the request; atlas backpressure bounds retained generations.
     private var textureReferences: [TextureReference] = []
     private let materialTextureAtlas: MetalPathTracerTextureAtlas
     private var materialTextureAtlasContentRevision: UInt64 = 0

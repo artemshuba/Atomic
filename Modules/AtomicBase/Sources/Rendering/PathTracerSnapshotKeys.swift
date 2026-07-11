@@ -9,6 +9,10 @@ struct PathTracerAccelerationKey: Equatable, Sendable {
         var meshContentVersion: UInt64
         var worldMatrix: [Float]
         var material: RenderMaterialSnapshot
+        /// Allocation-stable TextureReference equality intentionally ignores dynamic revisions. The path
+        /// tracer, however, must rebuild texture atlases/triangle bindings and reset accumulation when a
+        /// captured dynamic source advances, so those revisions participate through explicit content keys.
+        var materialTextureContentKeys: [TextureReferenceContentKey]
     }
 
     var items: [Item]
@@ -19,9 +23,32 @@ struct PathTracerAccelerationKey: Equatable, Sendable {
                 meshID: item.meshID,
                 meshContentVersion: item.meshContentVersion,
                 worldMatrix: item.worldMatrix.m,
-                material: item.material
+                material: item.material.unpinnedTextureIdentity,
+                materialTextureContentKeys: Self.textureContentKeys(in: item.material)
             )
         }
+    }
+
+    private static func textureContentKeys(
+        in material: RenderMaterialSnapshot
+    ) -> [TextureReferenceContentKey] {
+        guard case .texture(let texture) = material else { return [] }
+        var references: [TextureReference] = [
+            texture.diffuseTexture,
+            texture.specularTexture,
+            texture.normalTexture,
+            texture.roughnessTexture,
+            texture.metallicTexture,
+            texture.ambientOcclusionTexture,
+            texture.occlusionRoughnessMetallicTexture,
+            texture.emissionTexture,
+            texture.lightmapTexture,
+        ].compactMap { $0 }
+        references.append(contentsOf: texture.lightmapLayerTextures)
+        if let displacement = texture.displacementTexture {
+            references.append(displacement)
+        }
+        return references.map(\.contentKey)
     }
 }
 

@@ -13,10 +13,12 @@ final class MetalFramesInFlightTests: XCTestCase {
     func testSlotsWrapAfterCompletedFrames() {
         let framesInFlight = MetalFramesInFlight(maxFramesInFlight: 3)
 
-        XCTAssertEqual(framesInFlight.beginFrame(), 0)
-        XCTAssertEqual(framesInFlight.beginFrame(), 1)
-        framesInFlight.signalFrameCompleted()
-        framesInFlight.signalFrameCompleted()
+        let slot0 = framesInFlight.beginFrame()
+        let slot1 = framesInFlight.beginFrame()
+        XCTAssertEqual(slot0, 0)
+        XCTAssertEqual(slot1, 1)
+        framesInFlight.signalFrameCompleted(slot: slot0)
+        framesInFlight.signalFrameCompleted(slot: slot1)
 
         XCTAssertEqual(framesInFlight.beginFrame(), 2)
         XCTAssertEqual(framesInFlight.beginFrame(), 0)
@@ -25,14 +27,15 @@ final class MetalFramesInFlightTests: XCTestCase {
     func testSingleFrameInFlightReusesSlotAfterCompletion() {
         let framesInFlight = MetalFramesInFlight(maxFramesInFlight: 1)
 
-        XCTAssertEqual(framesInFlight.beginFrame(), 0)
-        framesInFlight.signalFrameCompleted()
+        let slot = framesInFlight.beginFrame()
+        XCTAssertEqual(slot, 0)
+        framesInFlight.signalFrameCompleted(slot: slot)
         XCTAssertEqual(framesInFlight.beginFrame(), 0)
     }
 
     func testBeginFrameWaitsForCompletionSignal() {
         let framesInFlight = MetalFramesInFlight(maxFramesInFlight: 2)
-        _ = framesInFlight.beginFrame()
+        let firstSlot = framesInFlight.beginFrame()
         _ = framesInFlight.beginFrame()
 
         let unblocked = expectation(description: "third beginFrame proceeds after a frame completes")
@@ -41,9 +44,27 @@ final class MetalFramesInFlightTests: XCTestCase {
             unblocked.fulfill()
         }
         DispatchQueue.global().asyncAfter(deadline: .now() + 0.05) {
-            framesInFlight.signalFrameCompleted()
+            framesInFlight.signalFrameCompleted(slot: firstSlot)
         }
 
         wait(for: [unblocked], timeout: 2.0)
+    }
+
+    func testOutOfOrderReleaseReturnsOnlyTheActuallyFreedSlot() {
+        let framesInFlight = MetalFramesInFlight(maxFramesInFlight: 3)
+        let slot0 = framesInFlight.beginFrame()
+        let slot1 = framesInFlight.beginFrame()
+        let slot2 = framesInFlight.beginFrame()
+        XCTAssertEqual([slot0, slot1, slot2], [0, 1, 2])
+
+        // Slot 0 and 2 still model committed GPU work. Abandoning/completing slot 1 must never make the
+        // old round-robin cursor hand out in-flight slot 0.
+        framesInFlight.signalFrameCompleted(slot: slot1)
+        let reused = framesInFlight.beginFrame()
+        XCTAssertEqual(reused, slot1)
+
+        framesInFlight.signalFrameCompleted(slot: reused)
+        framesInFlight.signalFrameCompleted(slot: slot0)
+        framesInFlight.signalFrameCompleted(slot: slot2)
     }
 }

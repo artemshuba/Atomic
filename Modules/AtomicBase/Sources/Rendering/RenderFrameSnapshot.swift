@@ -1,6 +1,32 @@
 import Foundation
 import simd
 
+/// One render-frame-local revision choice for every stable dynamic texture identity.
+///
+/// A ``DynamicTextureAsset`` may publish from any thread while the main actor is walking materials.
+/// Reusing the first pinned reference prevents two materials, a particle batch, and the preflight
+/// residency set from observing different revisions of the same logical texture in one frame.
+struct DynamicTextureFramePinRegistry {
+    private var pinnedReferences: [TextureReference: TextureReference] = [:]
+
+    mutating func pin(_ reference: TextureReference) -> TextureReference {
+        if let pinned = pinnedReferences[reference] {
+            return pinned
+        }
+        let pinned = reference.pinDynamicTextureForRenderFrame()
+        pinnedReferences[reference] = pinned
+        return pinned
+    }
+
+    mutating func pin(_ reference: TextureReference?) -> TextureReference? {
+        reference.map { pin($0) }
+    }
+
+    var references: Set<TextureReference> {
+        Set(pinnedReferences.values)
+    }
+}
+
 /// Stable key for a mesh resource already owned by the renderer's resource cache.
 ///
 /// Unlike ``RenderGeometrySnapshot``, this key does not copy vertex or index data. A raster worker
@@ -192,7 +218,8 @@ public struct RasterRenderItemSnapshot: Sendable {
     /// Captures one live ``RenderItem`` into a worker-safe value.
     @MainActor
     public init(item: RenderItem) {
-        let material = RasterMaterialSnapshot(material: item.material)
+        var texturePins = DynamicTextureFramePinRegistry()
+        let material = RasterMaterialSnapshot(material: item.material, pinningWith: &texturePins)
         self.hot = RasterRenderItemHot(item: item, material: material, coldIndex: 0)
         self.cold = RasterRenderItemCold(nodeName: item.node.name, material: material)
     }
@@ -228,12 +255,20 @@ public struct RasterRenderItemStore: Sendable, RandomAccessCollection {
     /// Captures live render items into parallel hot/cold storage.
     @MainActor
     init(items: [RenderItem]) {
+        var texturePins = DynamicTextureFramePinRegistry()
+        self.init(items: items, pinningWith: &texturePins)
+    }
+
+    /// Captures live render items while sharing one dynamic-texture revision registry with the rest
+    /// of the owning frame snapshot.
+    @MainActor
+    init(items: [RenderItem], pinningWith texturePins: inout DynamicTextureFramePinRegistry) {
         var hot: [RasterRenderItemHot] = []
         var cold: [RasterRenderItemCold] = []
         hot.reserveCapacity(items.count)
         cold.reserveCapacity(items.count)
         for (index, item) in items.enumerated() {
-            let material = RasterMaterialSnapshot(material: item.material)
+            let material = RasterMaterialSnapshot(material: item.material, pinningWith: &texturePins)
             hot.append(RasterRenderItemHot(item: item, material: material, coldIndex: index))
             cold.append(RasterRenderItemCold(nodeName: item.node.name, material: material))
         }
@@ -355,17 +390,33 @@ public enum RasterMaterialSnapshot: Sendable, Equatable {
 
     /// Captures supported runtime material types into raster-safe value data.
     public init(material: (any Material)?) {
+        var texturePins = DynamicTextureFramePinRegistry()
+        self.init(material: material, pinningWith: &texturePins)
+    }
+
+    /// Captures supported runtime material types using the owning frame's first-observation wins
+    /// dynamic-texture registry.
+    init(
+        material: (any Material)?,
+        pinningWith texturePins: inout DynamicTextureFramePinRegistry
+    ) {
         switch material {
         case let material as BasicMaterial:
             self = .basic(RenderBasicMaterialSnapshot(material: material))
         case let material as GridMaterial:
             self = .grid(RenderGridMaterialSnapshot(material: material))
         case let material as TextureMaterial:
-            self = .texture(RenderTextureMaterialSnapshot(material: material))
+            self = .texture(RenderTextureMaterialSnapshot(
+                material: material,
+                pinningWith: &texturePins))
         case let material as PortalBackdropMaterial:
-            self = .portalBackdrop(RasterPortalBackdropMaterialSnapshot(material: material))
+            self = .portalBackdrop(RasterPortalBackdropMaterialSnapshot(
+                material: material,
+                pinningWith: &texturePins))
         case let material as ShaderMaterial:
-            self = .shader(RasterShaderMaterialSnapshot(material: material))
+            self = .shader(RasterShaderMaterialSnapshot(
+                material: material,
+                pinningWith: &texturePins))
         case .some(let material):
             self = .fallback(cullMode: material.cullMode)
         case nil:
@@ -395,15 +446,23 @@ public struct RasterShaderMaterialSnapshot: Sendable, Equatable {
 
     /// Captures a live shader material.
     public init(material: ShaderMaterial) {
-        self.init(
-            shaderID: material.shaderID,
-            parameters: material.parameters,
-            textures: material.textures,
-            fallback: RenderBasicMaterialSnapshot(shaderFallback: material),
-            rasterBlendMode: material.rasterBlendMode,
-            cullMode: material.cullMode,
-            reducedResolution: material.reducedResolution
-        )
+        var texturePins = DynamicTextureFramePinRegistry()
+        self.init(material: material, pinningWith: &texturePins)
+    }
+
+    init(
+        material: ShaderMaterial,
+        pinningWith texturePins: inout DynamicTextureFramePinRegistry
+    ) {
+        self.shaderID = material.shaderID
+        self.parameters = material.parameters
+        self.textures = material.textures.prefix(ShaderMaterial.maximumTextureCount).map {
+            texturePins.pin($0)
+        }
+        self.fallback = RenderBasicMaterialSnapshot(shaderFallback: material)
+        self.rasterBlendMode = material.rasterBlendMode
+        self.cullMode = material.cullMode
+        self.reducedResolution = material.reducedResolution
     }
 
     /// Creates a shader material snapshot directly from value data.
@@ -416,9 +475,12 @@ public struct RasterShaderMaterialSnapshot: Sendable, Equatable {
         cullMode: MaterialCullMode = .back,
         reducedResolution: RendererReducedResolutionSettings? = nil
     ) {
+        var texturePins = DynamicTextureFramePinRegistry()
         self.shaderID = shaderID
         self.parameters = parameters
-        self.textures = Array(textures.prefix(ShaderMaterial.maximumTextureCount))
+        self.textures = textures.prefix(ShaderMaterial.maximumTextureCount).map {
+            texturePins.pin($0)
+        }
         self.fallback = fallback
         self.rasterBlendMode = rasterBlendMode
         self.cullMode = cullMode
@@ -454,7 +516,15 @@ public struct RasterPortalBackdropMaterialSnapshot: Sendable, Equatable {
 
     /// Captures a live portal backdrop material.
     public init(material: PortalBackdropMaterial) {
-        self.layers = Array(material.layers.prefix(PortalBackdropMaterial.maximumLayerCount))
+        var texturePins = DynamicTextureFramePinRegistry()
+        self.init(material: material, pinningWith: &texturePins)
+    }
+
+    init(
+        material: PortalBackdropMaterial,
+        pinningWith texturePins: inout DynamicTextureFramePinRegistry
+    ) {
+        self.layers = Self.pinDynamicTextures(in: material.layers, pinningWith: &texturePins)
         self.projection = material.projection
         self.depthBehavior = material.depthBehavior
         self.fallbackColor = material.fallbackColor
@@ -471,12 +541,24 @@ public struct RasterPortalBackdropMaterialSnapshot: Sendable, Equatable {
         colorEncoding: ColorEncoding = .sRGB,
         cullMode: MaterialCullMode = .none
     ) {
-        self.layers = Array(layers.prefix(PortalBackdropMaterial.maximumLayerCount))
+        var texturePins = DynamicTextureFramePinRegistry()
+        self.layers = Self.pinDynamicTextures(in: layers, pinningWith: &texturePins)
         self.projection = projection
         self.depthBehavior = depthBehavior
         self.fallbackColor = fallbackColor
         self.colorEncoding = colorEncoding
         self.cullMode = cullMode
+    }
+
+    private static func pinDynamicTextures(
+        in layers: [PortalBackdropLayer],
+        pinningWith texturePins: inout DynamicTextureFramePinRegistry
+    ) -> [PortalBackdropLayer] {
+        layers.prefix(PortalBackdropMaterial.maximumLayerCount).map { layer in
+            var pinned = layer
+            pinned.texture = texturePins.pin(layer.texture)
+            return pinned
+        }
     }
 }
 
@@ -622,6 +704,10 @@ public struct RenderFrameSnapshot: Sendable {
     public let visibleItems: RasterRenderItemStore
     /// Items that may cast shadows for this frame, in hot/cold structure-of-arrays storage.
     public let shadowItems: RasterRenderItemStore
+    /// Texture references captured at the same main-actor instant as the material parameters above.
+    /// Dynamic references retain an immutable COW revision snapshot for worker-side preflight; their
+    /// stable hash identity remains unchanged so the renderer continues reusing one GPU allocation.
+    let activeTextureReferences: Set<TextureReference>
     /// Lights visible to the renderer for this frame.
     public let lights: [RenderLight]
     /// Camera-facing particle/billboard batches captured for this frame.
@@ -661,10 +747,26 @@ public struct RenderFrameSnapshot: Sendable {
         self.settings = settings ?? RenderFrameSettingsSnapshot(volumetric: volumetric)
         self.target = target
         self.time = time.isFinite ? max(0, time) : 0
-        self.visibleItems = RasterRenderItemStore(items: submission.renderItems)
-        self.shadowItems = RasterRenderItemStore(items: submission.shadowItems)
+        var texturePins = DynamicTextureFramePinRegistry()
+        self.visibleItems = RasterRenderItemStore(
+            items: submission.renderItems,
+            pinningWith: &texturePins)
+        self.shadowItems = RasterRenderItemStore(
+            items: submission.shadowItems,
+            pinningWith: &texturePins)
+        self.particleBatches = submission.particleBatches.map { batch in
+            var pinned = batch
+            pinned.texture = texturePins.pin(batch.texture)
+            return pinned
+        }
+        // Collect any residency-only references after material and particle capture. References used
+        // for binding therefore choose the revision, and the preflight set derives from that exact
+        // frame-local choice rather than independently re-snapshotting the live asset.
+        for reference in submission.activeTextureReferences {
+            _ = texturePins.pin(reference)
+        }
+        self.activeTextureReferences = texturePins.references
         self.lights = submission.lights
-        self.particleBatches = submission.particleBatches
         self.environment = submission.environment
         self.ambientLight = submission.ambientLight
         self.clipPlane = submission.clipPlane

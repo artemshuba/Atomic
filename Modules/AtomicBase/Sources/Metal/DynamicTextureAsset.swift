@@ -136,19 +136,7 @@ public final class DynamicTextureAsset: @unchecked Sendable {
 
     /// Immutable first-slice snapshot for renderer paths that only understand ordinary 2D textures.
     public func makeTextureAssetSnapshot(slice: Int = 0) -> TextureAsset? {
-        guard slice >= 0, slice < arrayLength else { return nil }
-        return lock.withLock {
-            let start = slice * bytesPerSlice
-            return TextureAsset(
-                id: id,
-                revision: state.revision,
-                width: width,
-                height: height,
-                pixelFormat: pixelFormat,
-                bytes: Array(state.bytes[start..<(start + bytesPerSlice)]),
-                bytesPerRow: bytesPerRow
-            )
-        }
+        makeTextureAssetSnapshot(from: fullSnapshot(), slice: slice)
     }
 
     struct FullSnapshot: Sendable {
@@ -176,21 +164,69 @@ public final class DynamicTextureAsset: @unchecked Sendable {
         lock.withLock { FullSnapshot(revision: state.revision, bytes: state.bytes) }
     }
 
+    /// Projects an exact retained revision into the ordinary 2D texture representation used by
+    /// non-raster snapshot consumers such as the path-tracer atlas.
+    func makeTextureAssetSnapshot(from snapshot: FullSnapshot, slice: Int = 0) -> TextureAsset? {
+        guard slice >= 0, slice < arrayLength else { return nil }
+        let start = slice * bytesPerSlice
+        guard snapshot.bytes.count >= start + bytesPerSlice else { return nil }
+        return TextureAsset(
+            id: id,
+            revision: snapshot.revision,
+            width: width,
+            height: height,
+            pixelFormat: pixelFormat,
+            bytes: Array(snapshot.bytes[start..<(start + bytesPerSlice)]),
+            bytesPerRow: bytesPerRow
+        )
+    }
+
     func uploadBatch(after appliedRevision: UInt64) -> UploadBatch {
+        uploadBatch(after: appliedRevision, through: fullSnapshot())
+    }
+
+    /// Returns the exact updates needed to materialize a previously captured frame snapshot.
+    ///
+    /// The producer may already have advanced beyond `snapshot.revision` by the time a render worker
+    /// preflights the frame. When the bounded change log still spans the requested interval, only those
+    /// changes are returned. Otherwise the immutable COW bytes retained by the frame are used as a full
+    /// fallback. In particular, this never substitutes the asset's newer live revision for the captured
+    /// one, so material parameters and pixels remain from one frame generation.
+    func uploadBatch(after appliedRevision: UInt64, through snapshot: FullSnapshot) -> UploadBatch {
         lock.withLock {
-            guard appliedRevision != state.revision else {
-                return UploadBatch(revision: state.revision, fullBytes: nil, updates: [])
+            let targetRevision = snapshot.revision
+            guard appliedRevision != targetRevision else {
+                return UploadBatch(revision: targetRevision, fullBytes: nil, updates: [])
             }
-            guard appliedRevision < state.revision,
-                  let first = state.changes.first,
-                  first.revision <= appliedRevision + 1 else {
-                return UploadBatch(revision: state.revision, fullBytes: state.bytes, updates: [])
+
+            // A renderer can be asked for an older captured frame after its stable allocation has already
+            // advanced (for example an offscreen request racing a live frame). The retained bytes make that
+            // rollback deterministic without allocating a second GPU texture.
+            guard appliedRevision < targetRevision, targetRevision <= state.revision else {
+                return UploadBatch(revision: targetRevision, fullBytes: snapshot.bytes, updates: [])
             }
-            let updates = state.changes.lazy
-                .filter { $0.revision > appliedRevision }
+
+            let changes = state.changes.filter {
+                $0.revision > appliedRevision && $0.revision <= targetRevision
+            }
+            var expectedRevision = appliedRevision
+            for change in changes {
+                expectedRevision &+= 1
+                guard change.revision == expectedRevision else {
+                    return UploadBatch(
+                        revision: targetRevision,
+                        fullBytes: snapshot.bytes,
+                        updates: [])
+                }
+            }
+            guard expectedRevision == targetRevision else {
+                return UploadBatch(revision: targetRevision, fullBytes: snapshot.bytes, updates: [])
+            }
+
+            let updates = changes.lazy
                 .map { Upload(region: $0.region, slice: $0.slice,
                               bytes: $0.bytes, bytesPerRow: $0.bytesPerRow) }
-            return UploadBatch(revision: state.revision, fullBytes: nil, updates: Array(updates))
+            return UploadBatch(revision: targetRevision, fullBytes: nil, updates: Array(updates))
         }
     }
 }

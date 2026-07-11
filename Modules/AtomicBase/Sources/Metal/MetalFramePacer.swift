@@ -70,24 +70,29 @@ final class MetalFramePacer {
     // MARK: Frames-in-flight slot
 
     /// Waits for a free frames-in-flight slot and returns its index. Every `beginSlot()` must be paired
-    /// with exactly one release: either ``abandonSlot()`` (frame dropped before a committed command
-    /// buffer) or the completion handler installed by ``installSlotCompletionHandler(on:gpuFrameTime:)``.
+    /// with exactly one release: either ``abandonSlot(_:)`` (frame dropped before a committed command
+    /// buffer) or the completion handler installed by
+    /// ``installSlotCompletionHandler(on:frameSlot:gpuFrameTime:)``.
     func beginSlot() -> Int {
         framesInFlight.beginFrame()
     }
 
     /// Releases a slot for a frame abandoned before any command buffer was committed.
-    func abandonSlot() {
-        framesInFlight.signalFrameCompleted()
+    func abandonSlot(_ frameSlot: Int) {
+        framesInFlight.signalFrameCompleted(slot: frameSlot)
     }
 
     /// Installs the command-buffer completion handler that records GPU frame time and releases the
     /// frame's slot. Every committed live-frame command buffer must carry this so the slot is returned.
-    func installSlotCompletionHandler(on commandBuffer: MTLCommandBuffer, gpuFrameTime: MetalGPUFrameTimeStore) {
+    func installSlotCompletionHandler(
+        on commandBuffer: MTLCommandBuffer,
+        frameSlot: Int,
+        gpuFrameTime: MetalGPUFrameTimeStore
+    ) {
         let framesInFlight = self.framesInFlight
         commandBuffer.addCompletedHandler { completedBuffer in
             gpuFrameTime.record(seconds: completedBuffer.gpuEndTime - completedBuffer.gpuStartTime)
-            framesInFlight.signalFrameCompleted()
+            framesInFlight.signalFrameCompleted(slot: frameSlot)
         }
     }
 

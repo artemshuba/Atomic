@@ -35,15 +35,32 @@ final class MetalPathTracerTextureAtlas: @unchecked Sendable {
         var regions: [GPUPathTracerTextureRegion]
     }
 
+    /// Metadata kept while one background build is physically running. Content keys are normalized
+    /// and therefore never retain a frame's historical pixel array.
+    private struct AsyncBuildMetadata: Sendable {
+        var id: UInt64
+        var epoch: UInt64
+        var key: [TextureReferenceContentKey]
+    }
+
+    /// The single latest request allowed to wait behind the active build. Its references intentionally
+    /// retain exact pinned pixels; replacing this value immediately releases the superseded generation.
+    private struct AsyncBuildRequest: Sendable {
+        var metadata: AsyncBuildMetadata
+        var references: [TextureReference]
+    }
+
     private nonisolated static let borderPixels = 1
     private nonisolated static let maxAtlasDimension = 16_384
 
     private let device: MTLDevice
     private let buildQueue = DispatchQueue(label: "Atomic.MetalPathTracerTextureAtlas", qos: .userInitiated)
-    private var requestedReferencesKey: [TextureReference] = []
-    private var pendingReferencesKey: [TextureReference]?
-    private var buildGeneration: UInt64 = 0
-    private var referencesKey: [TextureReference]?
+    private var requestedReferencesKey: [TextureReferenceContentKey] = []
+    private var activeBuild: AsyncBuildMetadata?
+    private var queuedBuild: AsyncBuildRequest?
+    private var buildEpoch: UInt64 = 0
+    private var nextAsyncBuildID: UInt64 = 0
+    private var referencesKey: [TextureReferenceContentKey]?
     private var texture: MTLTexture?
     private var regionsBuffer: MTLBuffer?
     private var regions: [GPUPathTracerTextureRegion] = []
@@ -52,7 +69,7 @@ final class MetalPathTracerTextureAtlas: @unchecked Sendable {
     private var fallbackTexture: MTLTexture?
     private var fallbackRegionsBuffer: MTLBuffer?
     private var fallbackRegionCount = -1
-    private var partialRegionsKey: [TextureReference]?
+    private var partialRegionsKey: [TextureReferenceContentKey]?
     private var partialRegionsBuffer: MTLBuffer?
     private(set) var rebuildCount = 0
 
@@ -67,21 +84,33 @@ final class MetalPathTracerTextureAtlas: @unchecked Sendable {
     }
 
     var hasPendingBuild: Bool {
-        pendingReferencesKey == requestedReferencesKey
+        let activeMatches = activeBuild.map {
+            $0.epoch == buildEpoch && $0.key == requestedReferencesKey
+        } ?? false
+        let queuedMatches = queuedBuild.map {
+            $0.metadata.epoch == buildEpoch && $0.metadata.key == requestedReferencesKey
+        } ?? false
+        return activeMatches || queuedMatches
     }
 
     var hasScheduledBuild: Bool {
-        pendingReferencesKey != nil
+        activeBuild != nil || queuedBuild != nil
+    }
+
+    /// Physical active payload plus the one latest queued payload. Exposed internally for the burst
+    /// regression test that guards against accidentally reintroducing unbounded build retention.
+    var retainedAsyncBuildRequestCount: Int {
+        (activeBuild == nil ? 0 : 1) + (queuedBuild == nil ? 0 : 1)
     }
 
     func isReady(for references: [TextureReference]) -> Bool {
-        referencesKey == references && texture != nil && regionsBuffer != nil
+        referencesKey == Self.contentKey(for: references) && texture != nil && regionsBuffer != nil
     }
 
     func reset() {
-        buildGeneration &+= 1
+        buildEpoch &+= 1
         requestedReferencesKey = []
-        pendingReferencesKey = nil
+        queuedBuild = nil
         referencesKey = nil
         texture = nil
         regionsBuffer = nil
@@ -100,10 +129,14 @@ final class MetalPathTracerTextureAtlas: @unchecked Sendable {
         for references: [TextureReference],
         allowsSynchronousBuild: Bool = false
     ) -> MetalPathTracerTextureAtlasFrame? {
-        requestedReferencesKey = references
-        if referencesKey == references,
+        let key = Self.contentKey(for: references)
+        requestedReferencesKey = key
+        if referencesKey == key,
            let texture,
            let regionsBuffer {
+            // A physically active stale request may finish, but no superseded queued payload should
+            // survive once the latest requested content is already resident.
+            queuedBuild = nil
             return MetalPathTracerTextureAtlasFrame(
                 texture: texture,
                 regionsBuffer: regionsBuffer,
@@ -113,18 +146,20 @@ final class MetalPathTracerTextureAtlas: @unchecked Sendable {
         }
 
         if references.isEmpty {
-            if pendingReferencesKey != nil {
-                buildGeneration &+= 1
-                pendingReferencesKey = nil
-            }
+            queuedBuild = nil
             partialRegionsKey = nil
             partialRegionsBuffer = nil
             return fallbackFrame(referenceCount: 0)
         }
 
         if allowsSynchronousBuild {
-            buildSynchronously(for: references)
-            if referencesKey == references,
+            // Invalidate any physically active async result without pretending its task disappeared.
+            // The task remains `activeBuild` until its completion callback drains it, preserving the
+            // active+one-latest backpressure invariant.
+            buildEpoch &+= 1
+            queuedBuild = nil
+            buildSynchronously(for: references, key: key)
+            if referencesKey == key,
                let texture,
                let regionsBuffer {
                 return MetalPathTracerTextureAtlasFrame(
@@ -137,21 +172,24 @@ final class MetalPathTracerTextureAtlas: @unchecked Sendable {
             return fallbackFrame(referenceCount: references.count)
         }
 
-        scheduleBuildIfNeeded(for: references)
-        if let reusableFrame = partiallyReusableFrame(for: references) {
+        scheduleBuildIfNeeded(for: references, key: key)
+        if let reusableFrame = partiallyReusableFrame(for: references, key: key) {
             return reusableFrame
         }
         return fallbackFrame(referenceCount: references.count)
     }
 
-    private func partiallyReusableFrame(for references: [TextureReference]) -> MetalPathTracerTextureAtlasFrame? {
+    private func partiallyReusableFrame(
+        for references: [TextureReference],
+        key: [TextureReferenceContentKey]
+    ) -> MetalPathTracerTextureAtlasFrame? {
         guard let referencesKey,
               let texture,
               !regions.isEmpty else {
             return nil
         }
 
-        if partialRegionsKey == references,
+        if partialRegionsKey == key,
            let partialRegionsBuffer {
             return MetalPathTracerTextureAtlasFrame(
                 texture: texture,
@@ -161,7 +199,7 @@ final class MetalPathTracerTextureAtlas: @unchecked Sendable {
             )
         }
 
-        var regionsByReference: [TextureReference: GPUPathTracerTextureRegion] = [:]
+        var regionsByReference: [TextureReferenceContentKey: GPUPathTracerTextureRegion] = [:]
         regionsByReference.reserveCapacity(min(referencesKey.count, regions.count))
         for (index, reference) in referencesKey.enumerated() where regions.indices.contains(index) {
             let region = regions[index]
@@ -171,7 +209,7 @@ final class MetalPathTracerTextureAtlas: @unchecked Sendable {
 
         var partialRegions = Array(repeating: Self.invalidRegion, count: max(references.count, 1))
         var didReuseRegion = false
-        for (index, reference) in references.enumerated() {
+        for (index, reference) in key.enumerated() {
             guard let region = regionsByReference[reference] else { continue }
             partialRegions[index] = region
             didReuseRegion = true
@@ -185,7 +223,7 @@ final class MetalPathTracerTextureAtlas: @unchecked Sendable {
             return nil
         }
 
-        partialRegionsKey = references
+        partialRegionsKey = key
         partialRegionsBuffer = partialBuffer
         return MetalPathTracerTextureAtlasFrame(
             texture: texture,
@@ -195,18 +233,19 @@ final class MetalPathTracerTextureAtlas: @unchecked Sendable {
         )
     }
 
-    private func buildSynchronously(for references: [TextureReference]) {
-        buildGeneration &+= 1
-        pendingReferencesKey = nil
+    private func buildSynchronously(
+        for references: [TextureReference],
+        key: [TextureReferenceContentKey]
+    ) {
         rebuildCount += 1
         let atlas = Self.makePackedAtlas(references: references)
         guard let atlas,
               let texture = makeAtlasTexture(atlas),
               let regionsBuffer = makeRegionsBuffer(regions: atlas.regions) else {
-            installFallbackAtlas(for: references)
+            installFallbackAtlas(for: references, key: key)
             return
         }
-        referencesKey = references
+        referencesKey = key
         regionCount = references.count
         contentRevision &+= 1
         self.texture = texture
@@ -216,50 +255,101 @@ final class MetalPathTracerTextureAtlas: @unchecked Sendable {
         partialRegionsBuffer = nil
     }
 
-    private func scheduleBuildIfNeeded(for references: [TextureReference]) {
-        guard pendingReferencesKey != references else { return }
-        buildGeneration &+= 1
-        let generation = buildGeneration
-        pendingReferencesKey = references
+    private func scheduleBuildIfNeeded(
+        for references: [TextureReference],
+        key: [TextureReferenceContentKey]
+    ) {
+        precondition(
+            key.allSatisfy { $0.reference.dynamicFrameSnapshot == nil },
+            "path-tracer content keys must not retain frame-pinned pixels")
+
+        // Returning to the generation already being built makes that active request the latest again;
+        // discard any superseded waiter instead of building it afterward.
+        if let activeBuild,
+           activeBuild.epoch == buildEpoch,
+           activeBuild.key == key {
+            queuedBuild = nil
+            return
+        }
+        if let queuedBuild,
+           queuedBuild.metadata.epoch == buildEpoch,
+           queuedBuild.metadata.key == key {
+            return
+        }
+
+        nextAsyncBuildID &+= 1
+        let request = AsyncBuildRequest(
+            metadata: AsyncBuildMetadata(
+                id: nextAsyncBuildID,
+                epoch: buildEpoch,
+                key: key),
+            references: references)
+        guard activeBuild != nil else {
+            startAsyncBuild(request)
+            return
+        }
+
+        // Latest-wins bounded coalescing: replacing this single value releases the previous queued
+        // request and its pinned full snapshots immediately. At most the active request and this one
+        // latest waiter can retain historical pixels.
+        queuedBuild = request
+    }
+
+    private func startAsyncBuild(_ request: AsyncBuildRequest) {
+        precondition(activeBuild == nil, "only one texture-atlas build may be active")
+        activeBuild = request.metadata
         rebuildCount += 1
         let buildQueue = buildQueue
-        buildQueue.async { [references, generation, weak self] in
-            let atlas = MetalPathTracerTextureAtlas.makePackedAtlas(references: references)
+        buildQueue.async { [request, weak self] in
+            let atlas = MetalPathTracerTextureAtlas.makePackedAtlas(
+                references: request.references)
             DispatchQueue.main.async {
-                self?.completeBuild(atlas, references: references, generation: generation)
+                self?.completeBuild(atlas, request: request)
             }
         }
     }
 
     private func completeBuild(
         _ atlas: PackedAtlas?,
-        references: [TextureReference],
-        generation: UInt64
+        request: AsyncBuildRequest
     ) {
-        guard generation == buildGeneration,
-              pendingReferencesKey == references else {
-            return
-        }
-        pendingReferencesKey = nil
-        guard requestedReferencesKey == references else {
-            return
+        guard activeBuild?.id == request.metadata.id else { return }
+        activeBuild = nil
+
+        if request.metadata.epoch == buildEpoch,
+           requestedReferencesKey == request.metadata.key {
+            if let atlas,
+               let texture = makeAtlasTexture(atlas),
+               let regionsBuffer = makeRegionsBuffer(regions: atlas.regions) {
+                referencesKey = request.metadata.key
+                regionCount = request.references.count
+                contentRevision &+= 1
+                self.texture = texture
+                self.regionsBuffer = regionsBuffer
+                self.regions = atlas.regions
+                partialRegionsKey = nil
+                partialRegionsBuffer = nil
+            } else {
+                installFallbackAtlas(
+                    for: request.references,
+                    key: request.metadata.key)
+            }
         }
 
-        guard let atlas,
-              let texture = makeAtlasTexture(atlas),
-              let regionsBuffer = makeRegionsBuffer(regions: atlas.regions) else {
-            installFallbackAtlas(for: references)
+        startLatestQueuedBuildIfNeeded()
+    }
+
+    private func startLatestQueuedBuildIfNeeded() {
+        guard activeBuild == nil, let request = queuedBuild else { return }
+        queuedBuild = nil
+        guard request.metadata.epoch == buildEpoch,
+              requestedReferencesKey == request.metadata.key else { return }
+        if referencesKey == request.metadata.key,
+           texture != nil,
+           regionsBuffer != nil {
             return
         }
-
-        referencesKey = references
-        regionCount = references.count
-        contentRevision &+= 1
-        self.texture = texture
-        self.regionsBuffer = regionsBuffer
-        self.regions = atlas.regions
-        partialRegionsKey = nil
-        partialRegionsBuffer = nil
+        startAsyncBuild(request)
     }
 
     private func fallbackFrame(referenceCount: Int) -> MetalPathTracerTextureAtlasFrame? {
@@ -282,8 +372,11 @@ final class MetalPathTracerTextureAtlas: @unchecked Sendable {
         )
     }
 
-    private func installFallbackAtlas(for references: [TextureReference]) {
-        referencesKey = references
+    private func installFallbackAtlas(
+        for references: [TextureReference],
+        key: [TextureReferenceContentKey]
+    ) {
+        referencesKey = key
         regionCount = references.count
         contentRevision &+= 1
         guard let fallback = fallbackFrame(referenceCount: references.count) else {
@@ -330,6 +423,12 @@ final class MetalPathTracerTextureAtlas: @unchecked Sendable {
         }
         guard !images.isEmpty else { return nil }
         return makePackedAtlas(images: images, referenceCount: references.count)
+    }
+
+    private nonisolated static func contentKey(
+        for references: [TextureReference]
+    ) -> [TextureReferenceContentKey] {
+        references.map(\.contentKey)
     }
 
     private nonisolated static func makePackedAtlas(
@@ -416,7 +515,8 @@ final class MetalPathTracerTextureAtlas: @unchecked Sendable {
         case .generated(let asset):
             return loadImage(asset: asset, colorEncoding: reference.colorEncoding, sourceIndex: sourceIndex)
         case .dynamic(let asset):
-            guard let snapshot = asset.makeTextureAssetSnapshot() else { return nil }
+            let retained = reference.dynamicFrameSnapshot ?? asset.fullSnapshot()
+            guard let snapshot = asset.makeTextureAssetSnapshot(from: retained) else { return nil }
             return loadImage(asset: snapshot, colorEncoding: reference.colorEncoding, sourceIndex: sourceIndex)
         }
     }
@@ -472,17 +572,23 @@ final class MetalPathTracerTextureAtlas: @unchecked Sendable {
         colorEncoding: ColorEncoding,
         sourceIndex: Int
     ) -> SourceImage? {
-        guard asset.pixelFormat == .rgba8Unorm,
-              let sourcePixels = asset.makeTightlyPackedBytes() else {
-            return nil
+        guard let sourcePixels = asset.makeTightlyPackedBytes() else { return nil }
+        switch asset.pixelFormat {
+        case .rgba8Unorm:
+            return makeSourceImage(
+                sourcePixels: sourcePixels,
+                width: asset.width,
+                height: asset.height,
+                colorEncoding: colorEncoding,
+                sourceIndex: sourceIndex)
+        case .rgba16Float:
+            return makeHalfFloatSourceImage(
+                sourceBytes: sourcePixels,
+                width: asset.width,
+                height: asset.height,
+                colorEncoding: colorEncoding,
+                sourceIndex: sourceIndex)
         }
-        return makeSourceImage(
-            sourcePixels: sourcePixels,
-            width: asset.width,
-            height: asset.height,
-            colorEncoding: colorEncoding,
-            sourceIndex: sourceIndex
-        )
     }
 
     private nonisolated static func makeSourceImage(
@@ -512,6 +618,49 @@ final class MetalPathTracerTextureAtlas: @unchecked Sendable {
         }
 
         return SourceImage(sourceIndex: sourceIndex, width: width, height: height, pixels: pixels)
+    }
+
+    /// Converts native-endian IEEE-754 binary16 RGBA pixels to the atlas' linear half-float storage.
+    /// Linear references preserve finite HDR values above one; sRGB references use the same channel
+    /// decode as RGBA8 assets (including its authored-space 0...1 clamp). Alpha remains linear data.
+    private nonisolated static func makeHalfFloatSourceImage(
+        sourceBytes: [UInt8],
+        width: Int,
+        height: Int,
+        colorEncoding: ColorEncoding,
+        sourceIndex: Int
+    ) -> SourceImage? {
+        let pixelCount = width * height
+        let componentCount = pixelCount * 4
+        guard width > 0,
+              height > 0,
+              sourceBytes.count >= componentCount * MemoryLayout<Float16>.stride else {
+            return nil
+        }
+
+        var pixels = [Float16](repeating: 0, count: componentCount)
+        sourceBytes.withUnsafeBytes { raw in
+            for pixelIndex in 0..<pixelCount {
+                let componentIndex = pixelIndex * 4
+                func value(_ channel: Int) -> Float {
+                    let bitPattern = raw.loadUnaligned(
+                        fromByteOffset: (componentIndex + channel) * MemoryLayout<Float16>.stride,
+                        as: UInt16.self)
+                    return Float(Float16(bitPattern: bitPattern))
+                }
+                let linear = colorEncoding.decodeToLinear(Vector3(
+                    value(0), value(1), value(2)))
+                pixels[componentIndex] = Float16(clampedFinite(linear.x))
+                pixels[componentIndex + 1] = Float16(clampedFinite(linear.y))
+                pixels[componentIndex + 2] = Float16(clampedFinite(linear.z))
+                pixels[componentIndex + 3] = Float16(clampedFinite(value(3)))
+            }
+        }
+        return SourceImage(
+            sourceIndex: sourceIndex,
+            width: width,
+            height: height,
+            pixels: pixels)
     }
 
     private nonisolated static func pack(

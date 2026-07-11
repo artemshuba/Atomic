@@ -821,12 +821,16 @@ public class PortalBackdropMaterial: Material {
 public enum TextureAssetPixelFormat: String, Sendable, Hashable, Codable {
     /// Four 8-bit channels in RGBA byte order.
     case rgba8Unorm
+    /// Four IEEE-754 binary16 channels in native-endian RGBA order.
+    case rgba16Float
 
     /// Number of bytes required by one pixel in this CPU-side format.
     public var bytesPerPixel: Int {
         switch self {
         case .rgba8Unorm:
             return 4
+        case .rgba16Float:
+            return 8
         }
     }
 }
@@ -952,7 +956,10 @@ public struct TextureReference: Hashable, Sendable {
 
     /// Current source used to resolve texture data.
     public var source: Source {
-        didSet { updateIdentity() }
+        didSet {
+            dynamicFrameSnapshot = nil
+            updateIdentity()
+        }
     }
     /// Encoding intent for this texture reference.
     public var colorEncoding: ColorEncoding {
@@ -965,6 +972,12 @@ public struct TextureReference: Hashable, Sendable {
     /// Recomputed only when `source` or `colorEncoding` changes.
     private var cachedHash = 0
     private var comparisonKey = ""
+    /// Immutable CPU pixels captured with a render-frame material snapshot. This payload deliberately
+    /// does not participate in texture identity: every revision reuses the same renderer-owned MTLTexture
+    /// allocation, while preflight uploads exactly these bytes (or their retained change-log delta).
+    /// Swift Array copy-on-write makes capture O(1); producer mutation pays at most one copy per published
+    /// asset generation rather than one deep copy per rendered frame.
+    var dynamicFrameSnapshot: DynamicTextureAsset.FullSnapshot? = nil
 
     /// Compatibility accessor for file-backed references. Assigning replaces the source with `.file`.
     public var url: URL {
@@ -1038,6 +1051,27 @@ public struct TextureReference: Hashable, Sendable {
         TextureReference(source: .dynamic(asset), colorEncoding: colorEncoding)
     }
 
+    /// Pins a dynamic reference to the revision visible while its owning render snapshot is captured.
+    /// An already pinned reference stays pinned so composing snapshots cannot silently advance it.
+    func pinDynamicTextureForRenderFrame() -> TextureReference {
+        guard dynamicFrameSnapshot == nil, case .dynamic(let asset) = source else { return self }
+        var pinned = self
+        pinned.dynamicFrameSnapshot = asset.fullSnapshot()
+        return pinned
+    }
+
+    /// Allocation/cache identity without frame-owned historical pixels.
+    ///
+    /// ``TextureReference`` equality deliberately ignores ``dynamicFrameSnapshot``. Long-lived maps
+    /// must therefore store this normalized form; otherwise a dictionary key can retain a whole old
+    /// cloud generation even though every lookup compares equal without it.
+    var unpinnedIdentity: TextureReference {
+        guard dynamicFrameSnapshot != nil else { return self }
+        var identity = self
+        identity.dynamicFrameSnapshot = nil
+        return identity
+    }
+
     /// Compares references by their precomputed source identity and encoding.
     public static func == (lhs: TextureReference, rhs: TextureReference) -> Bool {
         lhs.cachedHash == rhs.cachedHash
@@ -1075,6 +1109,28 @@ public struct TextureReference: Hashable, Sendable {
     private static func dynamicURL(for asset: DynamicTextureAsset) -> URL {
         URL(string: "atomic-dynamic-texture://\(asset.id.uuidString)")!
     }
+}
+
+/// Snapshot-content identity used by renderers whose cached output must rebuild when dynamic pixels
+/// advance. `TextureReference` itself deliberately remains allocation-stable so realtime Metal resource
+/// pools reuse their MTLTexture objects across revisions; this parallel key adds the captured revision
+/// without changing that allocation contract.
+struct TextureReferenceContentKey: Hashable, Sendable {
+    let reference: TextureReference
+    let dynamicRevision: UInt64?
+
+    init(_ reference: TextureReference) {
+        self.reference = reference.unpinnedIdentity
+        if case .dynamic(let asset) = reference.source {
+            self.dynamicRevision = reference.dynamicFrameSnapshot?.revision ?? asset.revision
+        } else {
+            self.dynamicRevision = nil
+        }
+    }
+}
+
+extension TextureReference {
+    var contentKey: TextureReferenceContentKey { TextureReferenceContentKey(self) }
 }
 
 /// A per-material UV remap applied to texture lookups: `uv * scale + offset` (tiling and offset).

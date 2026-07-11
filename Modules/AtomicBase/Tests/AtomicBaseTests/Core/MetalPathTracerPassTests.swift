@@ -851,6 +851,45 @@ final class MetalPathTracerPassTests: XCTestCase {
     }
 
     @MainActor
+    func testTextureAtlasCoalescesDynamicRevisionBurstToActiveAndLatestBuild() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            throw XCTSkip("Metal device unavailable")
+        }
+        let width = 64
+        let height = 64
+        let byteCount = width * height * 4
+        let asset = DynamicTextureAsset(
+            width: width,
+            height: height,
+            mipmapped: false,
+            initialBytes: [UInt8](repeating: 0, count: byteCount))
+        let liveReference = TextureReference.dynamic(asset, colorEncoding: .linear)
+        let atlas = MetalPathTracerTextureAtlas(device: device)
+
+        var latestReference = liveReference.pinDynamicTextureForRenderFrame()
+        XCTAssertNotNil(atlas.frame(for: [latestReference]))
+        for revision in 1...48 {
+            XCTAssertTrue(asset.replaceSlice(
+                [UInt8](repeating: UInt8(revision), count: byteCount)))
+            latestReference = liveReference.pinDynamicTextureForRenderFrame()
+            XCTAssertNotNil(atlas.frame(for: [latestReference]))
+            XCTAssertLessThanOrEqual(
+                atlas.retainedAsyncBuildRequestCount,
+                2,
+                "only the active build and one latest waiter may retain pinned pixels")
+        }
+
+        // Main-queue completions cannot run during the synchronous burst above. Exactly one build is
+        // active and all 48 superseded requests have collapsed into the one latest waiter.
+        XCTAssertEqual(atlas.rebuildCount, 1)
+        XCTAssertEqual(atlas.retainedAsyncBuildRequestCount, 2)
+        try waitForTextureAtlasReady(atlas, references: [latestReference])
+        XCTAssertEqual(atlas.rebuildCount, 2)
+        XCTAssertEqual(atlas.retainedAsyncBuildRequestCount, 0)
+        XCTAssertTrue(atlas.isReady(for: [latestReference]))
+    }
+
+    @MainActor
     func testTextureAtlasReusesReadyPrefixWhileAppendingReferences() throws {
         guard let device = MTLCreateSystemDefaultDevice() else {
             throw XCTSkip("Metal device unavailable")
@@ -1034,6 +1073,48 @@ final class MetalPathTracerPassTests: XCTestCase {
         XCTAssertEqual(frame.regionCount, 1)
         XCTAssertTrue(isValidAtlasRegion(atlasRegions(in: frame)[0]))
         XCTAssertEqual(atlas.rebuildCount, 1)
+    }
+
+    @MainActor
+    func testTextureAtlasBuildsGeneratedAndDynamicRGBA16FloatReferences() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            throw XCTSkip("Metal device unavailable")
+        }
+        func bytes(_ values: [Float16]) -> [UInt8] {
+            values.withUnsafeBytes { Array($0) }
+        }
+
+        let generatedAsset = TextureAsset(
+            width: 1,
+            height: 1,
+            pixelFormat: .rgba16Float,
+            bytes: bytes([2, 0.5, 0.25, 1]))
+        let dynamicAsset = DynamicTextureAsset(
+            width: 1,
+            height: 1,
+            pixelFormat: .rgba16Float,
+            mipmapped: false,
+            initialBytes: bytes([0.5, 1, 2, 0.75]))
+        let references: [TextureReference] = [
+            .generated(generatedAsset, colorEncoding: .linear),
+            .dynamic(dynamicAsset, colorEncoding: .sRGB).pinDynamicTextureForRenderFrame(),
+        ]
+        let atlas = MetalPathTracerTextureAtlas(device: device)
+        let frame = try XCTUnwrap(atlas.frame(
+            for: references,
+            allowsSynchronousBuild: true))
+
+        let linearHDR = atlasPixel(in: frame, referenceIndex: 0)
+        XCTAssertEqual(linearHDR.x, 2, accuracy: 0.001)
+        XCTAssertEqual(linearHDR.y, 0.5, accuracy: 0.001)
+        XCTAssertEqual(linearHDR.z, 0.25, accuracy: 0.001)
+        XCTAssertEqual(linearHDR.w, 1, accuracy: 0.001)
+
+        let decodedSRGB = atlasPixel(in: frame, referenceIndex: 1)
+        XCTAssertEqual(decodedSRGB.x, ColorEncoding.sRGB.decodeToLinear(0.5), accuracy: 0.001)
+        XCTAssertEqual(decodedSRGB.y, 1, accuracy: 0.001)
+        XCTAssertEqual(decodedSRGB.z, 1, accuracy: 0.001)
+        XCTAssertEqual(decodedSRGB.w, 0.75, accuracy: 0.001)
     }
 
     func testPathTracerShaderUsesTextureAtlasInsteadOfStaticTextureArray() throws {
@@ -2308,6 +2389,33 @@ final class MetalPathTracerPassTests: XCTestCase {
             capacity: max(frame.regionCount, 1)
         )
         return Array(UnsafeBufferPointer(start: regions, count: max(frame.regionCount, 1)))
+    }
+
+    @MainActor
+    private func atlasPixel(
+        in frame: MetalPathTracerTextureAtlasFrame,
+        referenceIndex: Int
+    ) -> SIMD4<Float> {
+        let region = atlasRegions(in: frame)[referenceIndex]
+        let x = min(
+            frame.texture.width - 1,
+            max(0, Int((region.originAndScale.x * Float(frame.texture.width)).rounded())))
+        let y = min(
+            frame.texture.height - 1,
+            max(0, Int((region.originAndScale.y * Float(frame.texture.height)).rounded())))
+        var pixel = [Float16](repeating: 0, count: 4)
+        pixel.withUnsafeMutableBytes { raw in
+            frame.texture.getBytes(
+                raw.baseAddress!,
+                bytesPerRow: 4 * MemoryLayout<Float16>.stride,
+                from: MTLRegionMake2D(x, y, 1, 1),
+                mipmapLevel: 0)
+        }
+        return SIMD4<Float>(
+            Float(pixel[0]),
+            Float(pixel[1]),
+            Float(pixel[2]),
+            Float(pixel[3]))
     }
 
     private func isValidAtlasRegion(_ region: GPUPathTracerTextureRegion) -> Bool {

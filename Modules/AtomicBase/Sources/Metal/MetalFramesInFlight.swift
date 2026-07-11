@@ -4,7 +4,7 @@ import Foundation
 ///
 /// The CPU must not rewrite a per-frame buffer while the GPU may still read it for an
 /// earlier in-flight frame. `beginFrame()` blocks until a frame slot is free and returns
-/// the slot index to use for per-frame resources. Exactly one `signalFrameCompleted()`
+/// the slot index to use for per-frame resources. Exactly one `signalFrameCompleted(slot:)`
 /// must follow every `beginFrame()`: from the command buffer completion handler after
 /// commit, or directly if the frame is abandoned before commit.
 final class MetalFramesInFlight: @unchecked Sendable {
@@ -12,19 +12,20 @@ final class MetalFramesInFlight: @unchecked Sendable {
 
     private let semaphore: DispatchSemaphore
     private let slotLock = NSLock()
-    private var nextSlot = 0
-    private var outstandingFrames = 0
+    private var freeSlots: [Int]
+    private var leasedSlots: Set<Int> = []
 
     init(maxFramesInFlight: Int = 3) {
         precondition(maxFramesInFlight > 0)
         self.maxFramesInFlight = maxFramesInFlight
         self.semaphore = DispatchSemaphore(value: maxFramesInFlight)
+        self.freeSlots = Array(0..<maxFramesInFlight)
     }
 
     deinit {
         // DispatchSemaphore traps on deallocation below its initial value; rebalance
         // for frames that never signaled (for example a renderer torn down mid-flight).
-        for _ in 0..<outstandingFrames {
+        for _ in 0..<leasedSlots.count {
             semaphore.signal()
         }
     }
@@ -34,16 +35,20 @@ final class MetalFramesInFlight: @unchecked Sendable {
         slotLock.lock()
         defer { slotLock.unlock() }
 
-        outstandingFrames += 1
-        let slot = nextSlot
-        nextSlot = (nextSlot + 1) % maxFramesInFlight
+        precondition(!freeSlots.isEmpty, "semaphore admitted a frame without a free resource slot")
+        let slot = freeSlots.removeFirst()
+        precondition(leasedSlots.insert(slot).inserted, "frame slot was leased twice")
         return slot
     }
 
-    func signalFrameCompleted() {
+    func signalFrameCompleted(slot: Int) {
         slotLock.lock()
-        outstandingFrames -= 1
+        let wasLeased = leasedSlots.remove(slot) != nil
+        if wasLeased {
+            freeSlots.append(slot)
+        }
         slotLock.unlock()
+        precondition(wasLeased, "frame slot \(slot) was completed or abandoned twice")
         semaphore.signal()
     }
 }
