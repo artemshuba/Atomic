@@ -1013,15 +1013,19 @@ public final class MetalRenderer: @MainActor Renderer {
             frameStats.transientRenderMemory = transientMemory
             frameStats.transientRenderMemoryByteCount = transientMemory.totalByteCount
         }
-        frameStats.cpuEncodeTimeSeconds = max(
-            0,
-            frameStats.cpuFrameTimeSeconds
-                - frameStats.cpuDrawableWaitTimeSeconds
-                - frameStats.cpuFrameThrottleTimeSeconds
+        frameStats.cpuEncodeTimeSeconds = MetalFrameTiming.cpuEncodeTime(
+            frameTime: frameStats.cpuFrameTimeSeconds,
+            mainDrawableWait: frameStats.cpuDrawableWaitTimeSeconds,
+            frameThrottleWait: frameStats.cpuFrameThrottleTimeSeconds,
+            mainPreparation: frameStats.cpuMainPreparationTimeSeconds,
+            mainCompletion: frameStats.cpuMainCompletionTimeSeconds,
+            workerEncode: frameStats.cpuWorkerEncodeTimeSeconds
         )
         frameStats.cpuActiveFrameTimeSeconds = max(
             0,
-            frameStats.cpuMainPreparationTimeSeconds + frameStats.cpuWorkerEncodeTimeSeconds
+            frameStats.cpuMainPreparationTimeSeconds
+                + frameStats.cpuMainCompletionTimeSeconds
+                + frameStats.cpuWorkerEncodeTimeSeconds
         )
         // Track when the current path-traced convergence began so `.timeBudget` can pace by wall-clock.
         // Sample 1 is a fresh convergence (camera/scene changed → accumulation reset); 0 means no

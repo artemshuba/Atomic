@@ -2105,18 +2105,27 @@ public struct RendererStats: Equatable, Sendable {
     public var cpuDrawableWaitTimeSeconds: Double
     /// CPU time spent waiting for the renderer frame-in-flight semaphore in the current frame.
     public var cpuFrameThrottleTimeSeconds: Double
-    /// CPU frame time excluding drawable wait and frame-throttle time.
+    /// Total active renderer CPU work for a submitted frame. Explicitly phased live-raster frames sum
+    /// main preparation, worker encoding, and main completion; legacy/early-exit paths fall back to
+    /// frame wall time minus known main drawable/throttle waits.
     public var cpuEncodeTimeSeconds: Double
-    /// Main-actor raster preparation time before worker submission, excluding drawable and
-    /// frame-throttle waits. Includes scene collection, immutable snapshot creation, resource
-    /// preparation, and render-graph compilation. `0` for paths that do not publish this split.
+    /// Active main-actor raster preparation before worker submission, excluding drawable and
+    /// frame-throttle waits. Includes scene collection, immutable snapshot/resource planning, and
+    /// render-graph compilation. `0` for paths that do not publish this split.
     public var cpuMainPreparationTimeSeconds: Double = 0
-    /// Time spent on the render worker uploading prepared mesh buffers and encoding the live raster
-    /// graph. Excludes worker-side drawable acquisition and GPU execution. `0` for non-raster or
-    /// unsupported paths.
+    /// Active main-actor work after worker encoding. Includes cache pruning and, on the synchronous
+    /// path, status bookkeeping plus `present`/`commit`; excludes the async dispatch back to main,
+    /// stats finalization, and the host completion callback.
+    public var cpuMainCompletionTimeSeconds: Double = 0
+    /// Time the asynchronous render worker spent waiting in `CAMetalLayer.nextDrawable()`. Kept
+    /// separate from ``cpuDrawableWaitTimeSeconds``, which remains an honest main-thread stall metric.
+    public var cpuWorkerDrawableWaitTimeSeconds: Double = 0
+    /// Active render-worker time spent preparing GPU resources, encoding the live raster graph, and
+    /// calling `present`/`commit` on the asynchronous path. Excludes worker drawable wait, queueing,
+    /// GPU execution, and the main completion hop. `0` for unsupported paths.
     public var cpuWorkerEncodeTimeSeconds: Double = 0
-    /// Sum of ``cpuMainPreparationTimeSeconds`` and ``cpuWorkerEncodeTimeSeconds`` for the live raster
-    /// frame. This excludes drawable/throttle waits and async callback latency.
+    /// Sum of the three active CPU phases for a submitted live-raster frame. This excludes drawable/
+    /// throttle waits, async queue latency, GPU execution, and callback latency.
     public var cpuActiveFrameTimeSeconds: Double = 0
     /// GPU execution time of the most recently completed frame's command buffer.
     /// Reported one frame late because completion is asynchronous; `0` until the
@@ -2350,6 +2359,11 @@ public struct RendererStats: Equatable, Sendable {
         cpuDrawableWaitTimeSeconds: Double = 0,
         cpuFrameThrottleTimeSeconds: Double = 0,
         cpuEncodeTimeSeconds: Double = 0,
+        cpuMainPreparationTimeSeconds: Double = 0,
+        cpuMainCompletionTimeSeconds: Double = 0,
+        cpuWorkerDrawableWaitTimeSeconds: Double = 0,
+        cpuWorkerEncodeTimeSeconds: Double = 0,
+        cpuActiveFrameTimeSeconds: Double = 0,
         gpuFrameTimeSeconds: Double = 0,
         visitedNodeCount: Int = 0,
         drawCallCount: Int = 0,
@@ -2398,6 +2412,11 @@ public struct RendererStats: Equatable, Sendable {
         self.cpuDrawableWaitTimeSeconds = cpuDrawableWaitTimeSeconds
         self.cpuFrameThrottleTimeSeconds = cpuFrameThrottleTimeSeconds
         self.cpuEncodeTimeSeconds = cpuEncodeTimeSeconds
+        self.cpuMainPreparationTimeSeconds = cpuMainPreparationTimeSeconds
+        self.cpuMainCompletionTimeSeconds = cpuMainCompletionTimeSeconds
+        self.cpuWorkerDrawableWaitTimeSeconds = cpuWorkerDrawableWaitTimeSeconds
+        self.cpuWorkerEncodeTimeSeconds = cpuWorkerEncodeTimeSeconds
+        self.cpuActiveFrameTimeSeconds = cpuActiveFrameTimeSeconds
         self.gpuFrameTimeSeconds = gpuFrameTimeSeconds
         self.visitedNodeCount = visitedNodeCount
         self.drawCallCount = drawCallCount

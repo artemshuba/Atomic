@@ -104,6 +104,31 @@ final class LiveRenderPathSmokeTests: XCTestCase {
 
     // MARK: - Static-scene settle contract (live raster path)
 
+    func testLiveFramePublishesHonestCPUPhaseBreakdown() throws {
+        let view = try makeHostedView(size: 256)
+        let renderer = try MetalRenderer()
+        try renderer.attachTo(view: view)
+        renderer.updateDrawableSize(to: view.drawableSize)
+        let driver = DrawDriver()
+        view.delegate = driver
+        let scene = makeStaticScene()
+
+        _ = renderFrame(renderer: renderer, scene: scene, view: view, driver: driver)
+        let stats = renderFrame(renderer: renderer, scene: scene, view: view, driver: driver)
+
+        XCTAssertEqual(stats.frameStatus, .rendered)
+        XCTAssertGreaterThan(stats.cpuMainPreparationTimeSeconds, 0)
+        XCTAssertGreaterThan(stats.cpuWorkerEncodeTimeSeconds, 0)
+        XCTAssertGreaterThan(stats.cpuMainCompletionTimeSeconds, 0)
+        XCTAssertGreaterThanOrEqual(stats.cpuWorkerDrawableWaitTimeSeconds, 0)
+        let activeSum = stats.cpuMainPreparationTimeSeconds
+            + stats.cpuWorkerEncodeTimeSeconds
+            + stats.cpuMainCompletionTimeSeconds
+        XCTAssertEqual(stats.cpuActiveFrameTimeSeconds, activeSum, accuracy: 1e-12)
+        XCTAssertEqual(stats.cpuEncodeTimeSeconds, activeSum, accuracy: 1e-12)
+        XCTAssertLessThanOrEqual(activeSum, stats.cpuFrameTimeSeconds)
+    }
+
     func testLiveRasterFramePathSettlesOnStaticScene() throws {
         let view = try makeHostedView()
         let renderer = try MetalRenderer()

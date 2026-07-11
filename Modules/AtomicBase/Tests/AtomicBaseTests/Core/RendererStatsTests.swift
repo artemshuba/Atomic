@@ -359,6 +359,8 @@ final class RendererStatsTests: XCTestCase {
         XCTAssertEqual(stats.cpuFrameThrottleTimeSeconds, 0)
         XCTAssertEqual(stats.cpuEncodeTimeSeconds, 0)
         XCTAssertEqual(stats.cpuMainPreparationTimeSeconds, 0)
+        XCTAssertEqual(stats.cpuMainCompletionTimeSeconds, 0)
+        XCTAssertEqual(stats.cpuWorkerDrawableWaitTimeSeconds, 0)
         XCTAssertEqual(stats.cpuWorkerEncodeTimeSeconds, 0)
         XCTAssertEqual(stats.cpuActiveFrameTimeSeconds, 0)
         XCTAssertEqual(stats.gpuFrameTimeSeconds, 0)
@@ -1026,6 +1028,11 @@ final class RendererStatsTests: XCTestCase {
             cpuDrawableWaitTimeSeconds: 0.0002,
             cpuFrameThrottleTimeSeconds: 0.0003,
             cpuEncodeTimeSeconds: 0.0005,
+            cpuMainPreparationTimeSeconds: 0.00025,
+            cpuMainCompletionTimeSeconds: 0.00005,
+            cpuWorkerDrawableWaitTimeSeconds: 0.0004,
+            cpuWorkerEncodeTimeSeconds: 0.00020,
+            cpuActiveFrameTimeSeconds: 0.00050,
             gpuFrameTimeSeconds: 0.003,
             visitedNodeCount: 4,
             drawCallCount: 2,
@@ -1084,6 +1091,11 @@ final class RendererStatsTests: XCTestCase {
         XCTAssertEqual(erased.stats.cpuDrawableWaitTimeSeconds, 0.0002)
         XCTAssertEqual(erased.stats.cpuFrameThrottleTimeSeconds, 0.0003)
         XCTAssertEqual(erased.stats.cpuEncodeTimeSeconds, 0.0005)
+        XCTAssertEqual(erased.stats.cpuMainPreparationTimeSeconds, 0.00025)
+        XCTAssertEqual(erased.stats.cpuMainCompletionTimeSeconds, 0.00005)
+        XCTAssertEqual(erased.stats.cpuWorkerDrawableWaitTimeSeconds, 0.0004)
+        XCTAssertEqual(erased.stats.cpuWorkerEncodeTimeSeconds, 0.00020)
+        XCTAssertEqual(erased.stats.cpuActiveFrameTimeSeconds, 0.00050)
         XCTAssertEqual(erased.stats.gpuFrameTimeSeconds, 0.003)
         XCTAssertEqual(erased.stats.drawCallCount, 2)
         XCTAssertEqual(erased.stats.culledMeshCount, 3)

@@ -188,7 +188,13 @@ final class MetalFramePacer {
                     // is already set and the graph's drawable texture was bound on main.
                     let presentable: (any CAMetalDrawable)?
                     if let acquireOnWorker = request.acquireDrawableOnWorker {
-                        guard let workerDrawable = acquireOnWorker() else {
+                        let drawableWaitStart = CACurrentMediaTime()
+                        let workerDrawable = acquireOnWorker()
+                        statsBox.stats.cpuWorkerDrawableWaitTimeSeconds += max(
+                            0,
+                            CACurrentMediaTime() - drawableWaitStart
+                        )
+                        guard let workerDrawable else {
                             statsBox.stats.frameStatus = .skippedDrawableUnavailable
                             cmd.commit()
                             return
@@ -200,10 +206,6 @@ final class MetalFramePacer {
                     let workerEncodeStart = CACurrentMediaTime()
                     request.uploadBuffers()
                     request.runGraph()
-                    statsBox.stats.cpuWorkerEncodeTimeSeconds = max(
-                        0,
-                        CACurrentMediaTime() - workerEncodeStart
-                    )
                     if context.pipelineFailure == nil, let presentable {
                         statsBox.stats.usedRenderGraph = true
                         statsBox.stats.didRenderFrame = true
@@ -213,8 +215,13 @@ final class MetalFramePacer {
                     } else {
                         cmd.commit()
                     }
+                    statsBox.stats.cpuWorkerEncodeTimeSeconds += max(
+                        0,
+                        CACurrentMediaTime() - workerEncodeStart
+                    )
                 },
                 completion: {
+                    let mainCompletionStart = CACurrentMediaTime()
                     if let pipelineFailure = context.pipelineFailure {
                         statsBox.stats.frameStatus = pipelineFailure
                     } else if statsBox.stats.frameStatus == .skippedDrawableUnavailable {
@@ -222,6 +229,10 @@ final class MetalFramePacer {
                     } else {
                         request.prune()
                     }
+                    statsBox.stats.cpuMainCompletionTimeSeconds += max(
+                        0,
+                        CACurrentMediaTime() - mainCompletionStart
+                    )
                     request.finalizeAsyncStats()
                     request.completion()
                 }
@@ -237,9 +248,16 @@ final class MetalFramePacer {
             let workerEncodeStart = CACurrentMediaTime()
             request.uploadBuffers()
             request.runGraph()
-            statsBox.stats.cpuWorkerEncodeTimeSeconds = max(
+            statsBox.stats.cpuWorkerEncodeTimeSeconds += max(
                 0,
                 CACurrentMediaTime() - workerEncodeStart
+            )
+        }
+        let mainCompletionStart = CACurrentMediaTime()
+        defer {
+            statsBox.stats.cpuMainCompletionTimeSeconds += max(
+                0,
+                CACurrentMediaTime() - mainCompletionStart
             )
         }
         if let pipelineFailure = context.pipelineFailure {

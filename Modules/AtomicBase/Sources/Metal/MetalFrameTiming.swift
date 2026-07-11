@@ -86,6 +86,27 @@ struct MetalFrameTiming {
     private var cpuFrameTimeSamples: [(timestamp: CFTimeInterval, duration: Double)] = []
     private let cpuFrameTimeSampleWindowSeconds: CFTimeInterval = 1.0
 
+    /// Resolves the public active-encode metric. Submitted raster frames publish explicit main/worker
+    /// phases so asynchronous queueing, worker-side drawable availability, and the main completion hop
+    /// cannot masquerade as command-encoding work. Early exits and non-phased paths retain the historical
+    /// wall-minus-known-waits fallback.
+    static func cpuEncodeTime(
+        frameTime: Double,
+        mainDrawableWait: Double,
+        frameThrottleWait: Double,
+        mainPreparation: Double,
+        mainCompletion: Double,
+        workerEncode: Double
+    ) -> Double {
+        let mainPreparation = max(0, mainPreparation)
+        let mainCompletion = max(0, mainCompletion)
+        let workerEncode = max(0, workerEncode)
+        if mainPreparation > 0 || mainCompletion > 0 || workerEncode > 0 {
+            return mainPreparation + mainCompletion + workerEncode
+        }
+        return max(0, frameTime - mainDrawableWait - frameThrottleWait)
+    }
+
     mutating func updateCPUFrameTimeAggregate(
         for stats: inout RendererStats,
         previousStats: RendererStats,
