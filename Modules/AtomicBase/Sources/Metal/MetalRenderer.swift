@@ -4120,6 +4120,14 @@ public final class MetalRenderer: @MainActor Renderer {
             sceneRenderCollector.collectsSceneItems = true
             let submission = sceneRenderCollector.collect(scene: scene, camera: camera)
             var frameSettings = forwardRenderSettingsSnapshot()
+            if renderViewSurface != nil {
+                // Render-view command buffers are intentionally committed without a CPU wait and
+                // multiple surfaces may therefore be outstanding together. The synchronous still
+                // path owns one dedicated instance-buffer slot safely because it waits for GPU
+                // completion; render views must keep copy-safe scalar `setVertexBytes` submission
+                // until they gain their own acquired/fenced offscreen-slot pool.
+                frameSettings.usesInstancedMeshDrawing = false
+            }
             if let toneMappingMode = options.toneMappingMode {
                 frameSettings.toneMappingMode = toneMappingMode
             }

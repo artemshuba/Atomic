@@ -2767,6 +2767,8 @@ public protocol Renderer: AnyObject {
     /// Submits a raster render of `scene` through `camera` into `surface` without CPU readback.
     /// Returns after command-buffer submission, not GPU completion. The surface and its presenter use
     /// the renderer's command queue, so a following presentation observes the completed write.
+    /// The Metal backend currently uses copy-safe scalar mesh submission for this asynchronous path;
+    /// automatic mesh instancing remains enabled for live frames and synchronous raster stills.
     @discardableResult
     func renderView(scene: Scene, camera: Node, to surface: RenderViewSurface) -> Bool
 
