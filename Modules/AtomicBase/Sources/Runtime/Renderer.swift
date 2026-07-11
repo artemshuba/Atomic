@@ -241,6 +241,9 @@ public enum RendererUpsampleFilter: Sendable, Equatable {
     /// Plain bilinear magnification. Cheapest; can soften edges against opaque geometry.
     case bilinear
     /// Bilateral upsample weighted by full-resolution depth, so edges against opaque geometry stay crisp.
+    /// Dedicated renderer effects use this when they own valid reduced- and full-resolution depth inputs.
+    /// The generic ``ShaderMaterial/reducedResolution`` path currently resolves this request to
+    /// ``bilinear`` because its side target does not provide that complete depth contract.
     case depthAware
 }
 
@@ -248,31 +251,39 @@ public enum RendererUpsampleFilter: Sendable, Equatable {
 public enum RendererTemporalReconstructionMode: Sendable, Equatable {
     /// Plain spatial reduced-resolution: render at `scale`, upsample, composite. No history.
     case off
-    /// Reconstruct a full-resolution-looking result by updating a rotating subset of pixels per frame and
-    /// reprojecting history via camera motion. `sampleFraction` is the fraction of pixels refreshed each
-    /// frame (e.g. `1/16`); `historyReprojection` enables motion/depth reprojection of the previous frame.
+    /// Reserved reconstruction policy. The current Metal reduced-material path falls back to its spatial
+    /// render+upsample path; no temporal history is allocated yet. `sampleFraction` and
+    /// `historyReprojection` describe the future history implementation without silently enabling it.
     case reconstruct(sampleFraction: Float, historyReprojection: Bool)
 }
 
-/// Opt-in reduced-resolution + optional temporal reconstruction for a host-flagged expensive fragment pass
-/// or `ShaderMaterial`. **Generic**: the engine renders the flagged work at a lower
-/// spatial (and optionally temporal) resolution into an HDR side target and composites it back before tone
-/// mapping, while opaque geometry, bloom, and UI stay at full native resolution. `scale = 1, temporal = .off`
-/// is the identity (byte-identical to full-res).
+/// Opt-in reduced-resolution settings for a host-flagged expensive fragment pass or `ShaderMaterial`.
+/// **Generic**: the current Metal backend renders the flagged work into a lower-
+/// resolution HDR side target and spatially composites it before tone mapping, while opaque geometry,
+/// bloom, and UI stay full native resolution. `scale = 1` is the identity. The temporal field is reserved
+/// for a future history implementation.
+///
+/// For a `ShaderMaterial`, the reduced target is composited as an outer post-transparent layer. Reduced
+/// draws are sorted back-to-front among themselves, but they cannot interleave with ordinary transparent
+/// draws. The current generic material path always uses bilinear upsampling; dedicated volumetric/AO
+/// effects may use ``RendererUpsampleFilter/depthAware`` because they supply their own valid depth inputs.
 public struct RendererReducedResolutionSettings: Equatable, Sendable {
     /// Fraction of native resolution to render the flagged work at (e.g. `0.5` = half res). Clamped to
     /// `(0, 1]`; `1` disables the reduction (identity path).
     public var scale: Float
     /// Temporal reconstruction mode (`.off` = plain spatial reduced res).
     public var temporal: RendererTemporalReconstructionMode
-    /// Filter used to composite the reduced side target back to full resolution.
+    /// Requested filter for compositing the reduced side target back to full resolution. The generic
+    /// `ShaderMaterial` path currently uses bilinear even when this is explicitly
+    /// ``RendererUpsampleFilter/depthAware``; the value remains representable for source compatibility
+    /// and for renderer-owned passes with valid reduced/full-resolution depth.
     public var upsample: RendererUpsampleFilter
 
     /// Creates reduced-resolution settings. `scale` is clamped to `(0, 1]`.
     public init(
         scale: Float,
         temporal: RendererTemporalReconstructionMode = .off,
-        upsample: RendererUpsampleFilter = .depthAware
+        upsample: RendererUpsampleFilter = .bilinear
     ) {
         self.scale = min(1, max(0.0001, scale))
         self.temporal = temporal
@@ -282,6 +293,11 @@ public struct RendererReducedResolutionSettings: Equatable, Sendable {
     /// Whether these settings actually reduce resolution (`scale < 1`). At `scale == 1` the flagged work
     /// renders at full res and the mechanism is the identity path.
     public var reducesResolution: Bool { scale < 1 }
+
+    /// Effective filter for the generic `ShaderMaterial` side-target path. Depth-aware reconstruction
+    /// must not be enabled until that path supplies both reduced-layer depth and full-resolution opaque
+    /// depth with a defined sampling/occlusion contract.
+    var effectiveShaderMaterialUpsampleFilter: RendererUpsampleFilter { .bilinear }
 }
 
 public struct RendererBloomSettings: Equatable, Sendable {
@@ -2537,6 +2553,10 @@ public struct RenderImageOptions: Sendable, Equatable {
     /// Explicit future hook for renderer overlays. The current Metal raster still path does not draw
     /// viewport overlays because depth-tested overlay parity needs a downsampled-depth contract.
     public var includesViewportOverlays: Bool
+    /// Whether raster stills honor transparent materials' ``ShaderMaterial/reducedResolution`` hints.
+    /// When enabled, flagged shells render into their requested smaller target and composite back before
+    /// post processing. Off by default to preserve the historical full-resolution still path.
+    public var honorsReducedResolutionMaterials: Bool
     /// Optional tone-mapping override for this still render. `nil` uses the renderer's current
     /// ``Renderer/toneMappingMode``.
     public var toneMappingMode: RendererToneMappingMode?
@@ -2545,20 +2565,28 @@ public struct RenderImageOptions: Sendable, Equatable {
     /// unchanged and reports `nil` stats. Backends that cannot measure GPU time report `nil` even when
     /// this is `true`.
     public var collectStats: Bool
+    /// Optional exact shader-frame time for a raster offscreen render. `nil` uses the renderer's live
+    /// accumulated clock. A finite override makes dynamic numeric/golden sequences deterministic without
+    /// sleeping or mutating the live clock; path-traced stills currently ignore it.
+    public var shaderTimeOverride: Float?
 
     /// Creates offscreen render options.
     public init(
         supersampleFactor: Int = 1,
         includesPostProcessing: Bool = false,
         includesViewportOverlays: Bool = false,
+        honorsReducedResolutionMaterials: Bool = false,
         toneMappingMode: RendererToneMappingMode? = nil,
-        collectStats: Bool = false
+        collectStats: Bool = false,
+        shaderTimeOverride: Float? = nil
     ) {
         self.supersampleFactor = max(1, min(supersampleFactor, 4))
         self.includesPostProcessing = includesPostProcessing
         self.includesViewportOverlays = includesViewportOverlays
+        self.honorsReducedResolutionMaterials = honorsReducedResolutionMaterials
         self.toneMappingMode = toneMappingMode
         self.collectStats = collectStats
+        self.shaderTimeOverride = shaderTimeOverride.flatMap { $0.isFinite ? $0 : nil }
     }
 }
 

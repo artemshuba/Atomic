@@ -26,6 +26,11 @@ public enum MetalRendererError: Error {
 /// completion-based realtime path may encode supported work on the render worker.
 @MainActor
 public final class MetalRenderer: @MainActor Renderer {
+    /// Exact accumulated time written to `FrameUniforms.cameraPositionAndTime.w` for live shader frames.
+    /// Hosts can timestamp immutable presentation data in the renderer's clock domain instead of assuming
+    /// another monotonic clock shares its origin or bounded-gap policy.
+    public var shaderTimeSeconds: Double { time }
+
     static let logger = AtomicLog.logger("MetalRenderer")
 
     /// Whether main scene geometry should be rendered as wireframe.
@@ -2771,7 +2776,7 @@ public final class MetalRenderer: @MainActor Renderer {
                     colorPixelFormatRawValue: colorFormat.rawValue,
                     depthStencilPixelFormatRawValue: MTLPixelFormat.depth32Float.rawValue
                 ),
-                time: Float(time)
+                time: options.shaderTimeOverride ?? Float(time)
             )
             // Resolve the exact dynamic revisions retained by this still snapshot, not whichever live
             // revisions happen to exist when encoding begins. Upload + mip generation remain ordered on
@@ -2783,6 +2788,49 @@ public final class MetalRenderer: @MainActor Renderer {
                 stats: &stats
             )
             defer { resourceCache.finishDynamicTexturePreparation() }
+            // Beauty exports may opt into the same material-directed reduced-resolution shell split as
+            // the live graph. The legacy offscreen path remains full-resolution by default.
+            let reducedScale = options.honorsReducedResolutionMaterials
+                ? forwardPass.reducedResolutionScale(in: rasterFrameSnapshot)
+                : nil
+            let reducedUpsampleFilter = reducedScale != nil
+                ? forwardPass.reducedResolutionUpsampleFilter(in: rasterFrameSnapshot)
+                : .bilinear
+            let reducedWidth = max(1, Int((Float(target.renderWidth) * (reducedScale ?? 1)).rounded()))
+            let reducedHeight = max(1, Int((Float(target.renderHeight) * (reducedScale ?? 1)).rounded()))
+            let reducedColorTexture: MTLTexture? = {
+                guard reducedScale != nil else { return nil }
+                let descriptor = MTLTextureDescriptor.texture2DDescriptor(
+                    pixelFormat: .rgba16Float,
+                    width: reducedWidth,
+                    height: reducedHeight,
+                    mipmapped: false
+                )
+                descriptor.storageMode = .private
+                descriptor.usage = [.renderTarget, .shaderRead]
+                let texture = device.makeTexture(descriptor: descriptor)
+                texture?.label = "Atomic Offscreen Reduced Shell Color"
+                return texture
+            }()
+            let reducedDepthTexture: MTLTexture? = {
+                guard reducedScale != nil else { return nil }
+                let descriptor = MTLTextureDescriptor.texture2DDescriptor(
+                    pixelFormat: .depth32Float,
+                    width: reducedWidth,
+                    height: reducedHeight,
+                    mipmapped: false
+                )
+                descriptor.storageMode = .private
+                descriptor.usage = [.renderTarget, .shaderRead]
+                let texture = device.makeTexture(descriptor: descriptor)
+                texture?.label = "Atomic Offscreen Reduced Shell Depth"
+                return texture
+            }()
+            let usesReducedResolution = reducedScale != nil
+                && reducedResolutionCompositePass != nil
+                && reducedColorTexture != nil
+                && reducedDepthTexture != nil
+            if reducedScale != nil && !usesReducedResolution { return false }
             let shadowFrame = shadowPass.makeFrame(from: rasterFrameSnapshot)
             // Rebuild or restore the IBL maps if the HDR environment changed (cheap no-op otherwise).
             prepareEnvironmentIBLIfNeeded()
@@ -2901,6 +2949,7 @@ public final class MetalRenderer: @MainActor Renderer {
                 transparentPipeline: forwardPass.transparentPipelineForRenderPass(useMSAA: false),
                 viewportSize: CGSize(width: target.renderWidth, height: target.renderHeight),
                 drawsViewportGrid: false,
+                separateReducedResolution: usesReducedResolution,
                 environment: forwardEnvironment,
                 shadows: forwardShadows,
                 options: forwardOptions,
@@ -2935,6 +2984,82 @@ public final class MetalRenderer: @MainActor Renderer {
                 encoder: forwardEncoder
             )
             forwardEncoder.endEncoding()
+
+            if usesReducedResolution,
+               let reducedColorTexture,
+               let reducedDepthTexture,
+               let transparentPipeline = forwardPass.transparentPipelineForRenderPass(useMSAA: false),
+               let forwardDepthOnlyPipeline {
+                // Metal requires the transparent side pass to test against depth at the same pixel grid,
+                // so re-rasterize only opaque main-layer geometry into a reduced depth attachment.
+                let reducedDepthDescriptor = MTLRenderPassDescriptor()
+                reducedDepthDescriptor.depthAttachment.texture = reducedDepthTexture
+                reducedDepthDescriptor.depthAttachment.loadAction = .clear
+                reducedDepthDescriptor.depthAttachment.storeAction = .store
+                reducedDepthDescriptor.depthAttachment.clearDepth = 1.0
+                guard let reducedDepthEncoder = commandBuffer.makeRenderCommandEncoder(
+                    descriptor: reducedDepthDescriptor
+                ) else {
+                    return false
+                }
+                var reducedDepthFrameU = frameU
+                forwardPass.encodeDepthPrepass(
+                    snapshot: rasterFrameSnapshot,
+                    frameUniforms: &reducedDepthFrameU,
+                    pipeline: forwardDepthOnlyPipeline,
+                    viewportSize: CGSize(width: reducedWidth, height: reducedHeight),
+                    encoder: reducedDepthEncoder,
+                    stats: &stats,
+                    frameSlot: Self.offscreenFrameSlot
+                )
+                reducedDepthEncoder.endEncoding()
+
+                let reducedDescriptor = MTLRenderPassDescriptor()
+                reducedDescriptor.colorAttachments[0].texture = reducedColorTexture
+                reducedDescriptor.colorAttachments[0].loadAction = .clear
+                reducedDescriptor.colorAttachments[0].storeAction = .store
+                reducedDescriptor.colorAttachments[0].clearColor = MTLClearColor(
+                    red: 0, green: 0, blue: 0, alpha: 0)
+                reducedDescriptor.depthAttachment.texture = reducedDepthTexture
+                reducedDescriptor.depthAttachment.loadAction = .load
+                // Generic ShaderMaterial reduction currently resolves to bilinear, so composite does
+                // not sample side depth after this pass.
+                reducedDescriptor.depthAttachment.storeAction = .dontCare
+                guard let reducedEncoder = commandBuffer.makeRenderCommandEncoder(
+                    descriptor: reducedDescriptor
+                ) else {
+                    return false
+                }
+                var reducedFrameU = frameU
+                forwardPass.encodeForwardPass(
+                    snapshot: rasterFrameSnapshot,
+                    frameUniforms: &reducedFrameU,
+                    pipeline: transparentPipeline,
+                    transparentPipeline: transparentPipeline,
+                    viewportSize: CGSize(width: reducedWidth, height: reducedHeight),
+                    drawsViewportGrid: false,
+                    separateReducedResolution: true,
+                    environment: forwardEnvironment,
+                    shadows: forwardShadows,
+                    options: forwardOptions,
+                    encoder: reducedEncoder,
+                    stats: &stats,
+                    frameSlot: Self.offscreenFrameSlot,
+                    layerMode: .reducedResolutionOnly,
+                    sampleCount: 1,
+                    targetColorFormat: reducedColorTexture.pixelFormat
+                )
+                reducedEncoder.endEncoding()
+                reducedResolutionCompositePass?.encode(
+                    source: reducedColorTexture,
+                    sourceDepth: reducedDepthTexture,
+                    fullDepth: target.depthTexture,
+                    target: target.colorTexture,
+                    filter: reducedUpsampleFilter,
+                    depthSigma: 0.01,
+                    commandBuffer: commandBuffer
+                )
+            }
 
             encodeScreenSpaceReflections(
                 snapshot: rasterFrameSnapshot,

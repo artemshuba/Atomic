@@ -446,7 +446,8 @@ final class SceneRenderCollectorTests: XCTestCase {
         // The forward pass is snapshot-only now; the reusable buckets are the snapshot ones.
         XCTAssertTrue(source.contains("opaqueMainItemSnapshots.removeAll(keepingCapacity: true)"))
         XCTAssertTrue(source.contains("transparentMainItemSnapshots.removeAll(keepingCapacity: true)"))
-        XCTAssertTrue(source.contains("transparentMainItemSnapshots.sort"))
+        XCTAssertTrue(source.contains("sortTransparentBackToFront(&transparentMainItemSnapshots"))
+        XCTAssertTrue(source.contains("sortTransparentBackToFront(&reducedResolutionMainItemSnapshots"))
         XCTAssertTrue(source.contains("depthReadOnlyState"))
         XCTAssertTrue(source.contains("transparentPipeline"))
     }

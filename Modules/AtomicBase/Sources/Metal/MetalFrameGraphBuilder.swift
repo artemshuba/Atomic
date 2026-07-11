@@ -240,9 +240,11 @@ struct MetalFrameGraphBuilder {
                 width: reducedWidth, height: reducedHeight, format: MTLPixelFormat.rgba16Float.rawValue,
                 usage: MTLTextureUsage([.renderTarget, .shaderRead]).rawValue))
             : nil
-        // The composite's `.depthAware` upsample samples the reduced depth in the fragment, so the
-        // texture needs `.shaderRead` on top of `.renderTarget` (follow-up: render-target-only
-        // usage tripped Metal's draw validation on the live path).
+        // Opaque geometry is re-rasterized into this side depth at the reduced grid before the
+        // reduced transparent layer. The layer then loads it read-only, preserving ordinary forward
+        // occlusion even though color is evaluated in a separate side target. Keep it shader-readable
+        // because the shared composite shader declares a source-depth input (the generic material path
+        // currently resolves to bilinear and does not sample it).
         let reducedDepthResource: RenderGraph.ResourceHandle? = usesReducedResolution
             ? graph.declareTransient("reducedResolutionDepth", descriptor: RenderGraph.RenderGraphTextureDescriptor(
                 width: reducedWidth, height: reducedHeight, format: MTLPixelFormat.depth32Float.rawValue,
@@ -704,13 +706,49 @@ struct MetalFrameGraphBuilder {
             }
         }
 
-        // Draw the reduced-resolution-flagged shells into the smaller HDR target, then composite the
-        // result source-over into scene color at full resolution (before SSR/post/tone-map).
+        // Populate reduced-grid opaque depth, draw reduced-resolution-flagged shells into the
+        // smaller HDR target, then composite source-over into scene color before SSR/post/tone-map.
+        // Re-rasterizing opaque depth is required: clearing a private side depth lets shells behind
+        // foreground geometry overlay it during composite.
         if usesReducedResolution,
            let reducedColorResource,
            let reducedDepthResource,
            let sceneColorResource {
-            graph.addPass("reducedResolutionTransparent", writes: [reducedColorResource, reducedDepthResource]) {
+            graph.addPass(
+                "reducedResolutionOpaqueDepth",
+                reads: [forwardDepthResource],
+                writes: [reducedDepthResource]
+            ) {
+                guard context.pipelineFailure == nil else { return }
+                guard let graphReducedDepth = context.reducedDepth,
+                      let forwardDepthOnlyPipeline else {
+                    context.pipelineFailure = .failedRenderEncoding
+                    return
+                }
+                let depthDescriptor = MTLRenderPassDescriptor()
+                depthDescriptor.depthAttachment.texture = graphReducedDepth
+                depthDescriptor.depthAttachment.loadAction = .clear
+                depthDescriptor.depthAttachment.storeAction = .store
+                depthDescriptor.depthAttachment.clearDepth = 1.0
+                guard let depthEncoder = cmd.makeRenderCommandEncoder(descriptor: depthDescriptor) else {
+                    context.pipelineFailure = .failedRenderEncoding
+                    return
+                }
+                var reducedDepthFrameU = context.frameUniforms!
+                forwardPass.encodeDepthPrepass(
+                    snapshot: rasterFrameSnapshot,
+                    frameUniforms: &reducedDepthFrameU,
+                    pipeline: forwardDepthOnlyPipeline,
+                    viewportSize: CGSize(width: reducedWidth, height: reducedHeight),
+                    encoder: depthEncoder,
+                    stats: &statsBox.stats,
+                    frameSlot: frameSlot
+                )
+                depthEncoder.endEncoding()
+            }
+            graph.addPass("reducedResolutionTransparent",
+                          reads: [reducedDepthResource],
+                          writes: [reducedColorResource]) {
                 guard context.pipelineFailure == nil else { return }
                 guard let graphReducedColor = context.reducedColor,
                       let graphReducedDepth = context.reducedDepth,
@@ -738,11 +776,11 @@ struct MetalFrameGraphBuilder {
                 rpd.colorAttachments[0].storeAction = .store
                 rpd.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 0)
                 rpd.depthAttachment.texture = graphReducedDepth
-                rpd.depthAttachment.loadAction = .clear
-                // The `.depthAware` composite samples this depth after the pass — `.dontCare` would
-                // leave it undefined (follow-up; bilinear never reads it, so skip the store).
+                rpd.depthAttachment.loadAction = .load
+                // Generic ShaderMaterial reduction is effectively bilinear, so its composite never
+                // samples side depth and the attachment needs no store. Keep this conditional as the
+                // safety invariant if a future path supplies a complete depth-aware contract.
                 rpd.depthAttachment.storeAction = reducedUpsampleFilter == .depthAware ? .store : .dontCare
-                rpd.depthAttachment.clearDepth = 1.0
                 guard let reducedEncoder = cmd.makeRenderCommandEncoder(descriptor: rpd) else {
                     context.pipelineFailure = .failedRenderEncoding
                     return

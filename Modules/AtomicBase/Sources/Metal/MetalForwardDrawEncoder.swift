@@ -143,9 +143,20 @@ final class MetalForwardDrawEncoder: @unchecked Sendable {
             }
         }
 
-        guard transparentMainItemSnapshots.count > 1 else { return }
         let camera = Vector3(cameraPosition.x, cameraPosition.y, cameraPosition.z)
-        transparentMainItemSnapshots.sort { lhs, rhs in
+        sortTransparentBackToFront(&transparentMainItemSnapshots, camera: camera)
+        // The reduced bucket is rendered with ordinary source-over blending into its own side target.
+        // It therefore needs the same deterministic back-to-front order even when the normal transparent
+        // bucket is empty.
+        sortTransparentBackToFront(&reducedResolutionMainItemSnapshots, camera: camera)
+    }
+
+    private func sortTransparentBackToFront(
+        _ items: inout [RasterRenderItemHot],
+        camera: Vector3
+    ) {
+        guard items.count > 1 else { return }
+        items.sort { lhs, rhs in
             let lhsDistance = distanceSquared(from: camera, to: lhs)
             let rhsDistance = distanceSquared(from: camera, to: rhs)
             if lhsDistance != rhsDistance {

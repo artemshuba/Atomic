@@ -22,7 +22,15 @@ final class ReducedResolutionSettingsTests: XCTestCase {
     func testDefaults() {
         let settings = RendererReducedResolutionSettings(scale: 0.5)
         XCTAssertEqual(settings.temporal, .off)
+        XCTAssertEqual(settings.upsample, .bilinear)
+        XCTAssertEqual(settings.effectiveShaderMaterialUpsampleFilter, .bilinear)
+    }
+
+    func testShaderMaterialDepthAwareRequestFallsBackToValidBilinearPath() {
+        let settings = RendererReducedResolutionSettings(scale: 0.5, upsample: .depthAware)
+
         XCTAssertEqual(settings.upsample, .depthAware)
+        XCTAssertEqual(settings.effectiveShaderMaterialUpsampleFilter, .bilinear)
     }
 
     func testShaderMaterialDefaultsToFullResolution() {

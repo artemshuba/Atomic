@@ -259,8 +259,10 @@ final class MetalForwardRenderPass: @unchecked Sendable {
         return scale
     }
 
-    /// The upsample filter of the first flagged reduced-resolution transparent item in `snapshot`
-    /// (`.bilinear` if none).
+    /// Effective upsample filter for the generic reduced-resolution transparent layer. The current
+    /// ShaderMaterial side target has no complete reduced/full-resolution opaque-depth contract, so an
+    /// authored `.depthAware` preference resolves to `.bilinear` rather than sampling invalid side depth.
+    /// Dedicated renderer effects select their filters independently and are unaffected.
     func reducedResolutionUpsampleFilter(in snapshot: RenderFrameSnapshot) -> RendererUpsampleFilter {
         let ranges = drawEncoder.layerRanges(for: snapshot.visibleItems.hot)
         guard !ranges.main.isEmpty else { return .bilinear }
@@ -268,7 +270,7 @@ final class MetalForwardRenderPass: @unchecked Sendable {
         for item in snapshot.visibleItems.hot[ranges.main] where drawEncoder.isRasterTransparent(item) {
             guard case .shader(let material) = cold[item.coldIndex].material,
                   let settings = material.reducedResolution, settings.reducesResolution else { continue }
-            return settings.upsample
+            return settings.effectiveShaderMaterialUpsampleFilter
         }
         return .bilinear
     }
@@ -481,7 +483,7 @@ final class MetalForwardRenderPass: @unchecked Sendable {
 
     // MARK: - Pass encoding
 
-    /// Depth-only pre-pass over the scene geometry for the path-tracer viewport. Editor chrome (grid,
+    /// Depth-only pre-pass over opaque main-layer scene geometry. Editor chrome (grid,
     /// gizmos, selection) then depth-tests against real rasterized depth — identical to the raster
     /// path — instead of a synthetic depth reconstructed from ray hits. `pipeline` is the forward
     /// vertex shader with no fragment, so each mesh's depth is written with the same transform `v_main`
@@ -517,10 +519,14 @@ final class MetalForwardRenderPass: @unchecked Sendable {
             stats: &stats
         )
         let ranges = layerRanges(for: snapshot.visibleItems.hot)
+        drawEncoder.splitMainItemSnapshots(
+            snapshot.visibleItems.hot[ranges.main],
+            cameraPosition: frameUniforms.cameraPositionAndTime
+        )
         // The depth-only pipeline has no fragment function, so material binding is skipped whole:
         // every fragment-stage bind would be dead weight (and an unused-binding validation warning).
         drawEncoder.drawRenderItemSnapshots(
-            snapshot.visibleItems.hot[ranges.main],
+            drawEncoder.opaqueMainItemSnapshots,
             cold: snapshot.visibleItems.cold,
             encoder: encoder,
             stats: &stats,

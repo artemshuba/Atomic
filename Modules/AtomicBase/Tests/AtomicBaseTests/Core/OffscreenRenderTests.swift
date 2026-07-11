@@ -204,6 +204,66 @@ final class OffscreenRenderTests: XCTestCase {
         XCTAssertLessThan(center.b, 80)
     }
 
+    func testExactShaderTimeOverrideReachesMaterialWithoutAdvancingLiveClock() async throws {
+        XCTAssertNil(RenderImageOptions(shaderTimeOverride: .nan).shaderTimeOverride)
+        XCTAssertNil(RenderImageOptions(shaderTimeOverride: .infinity).shaderTimeOverride)
+
+        let renderer = try makeRenderer()
+        let header = try ShaderMaterialABISource.header()
+        let source = header + """
+
+        fragment float4 f_atomic_test_exact_time(
+            ShaderMaterialVertex in [[stage_in]],
+            constant ShaderMaterialFrame& frame [[buffer(1)]]) {
+            return float4(frame.cameraPositionAndTime.w, 0.0, 0.0, 1.0);
+        }
+        """
+        let library = try await renderer.device.makeLibrary(source: source, options: nil)
+        try renderer.registerShaderMaterial(MetalShaderMaterialDefinition(
+            shaderID: "atomic.test.exact-time",
+            fragmentFunctionName: "f_atomic_test_exact_time",
+            library: library
+        ))
+
+        let scene = Scene(environment: SceneEnvironment(
+            background: .color(.zero, colorEncoding: .linear)
+        ))
+        let camera = scene.addCamera(position: Vector3(0, 0, 4), lookAt: .zero, fov: 60)
+        scene.addMesh(
+            name: "Clock Probe",
+            mesh: Primitives.cube(size: 1.4),
+            material: ShaderMaterial(
+                shaderID: "atomic.test.exact-time",
+                fallbackSurface: SurfaceProperties(baseColor: .zero),
+                fallbackIsEmissive: true,
+                fallbackLightingEnabled: false
+            )
+        )
+
+        let liveTimeBefore = renderer.shaderTimeSeconds
+        let earlyCandidate = await renderer.renderImage(
+            scene: scene,
+            camera: camera,
+            size: CGSize(width: 32, height: 32),
+            options: RenderImageOptions(shaderTimeOverride: 0.2)
+        )
+        let early = try XCTUnwrap(earlyCandidate)
+        let lateCandidate = await renderer.renderImage(
+            scene: scene,
+            camera: camera,
+            size: CGSize(width: 32, height: 32),
+            options: RenderImageOptions(shaderTimeOverride: 0.8)
+        )
+        let late = try XCTUnwrap(lateCandidate)
+
+        let earlyPixel = pixel(in: early, x: 16, y: 16)
+        let latePixel = pixel(in: late, x: 16, y: 16)
+        XCTAssertGreaterThan(latePixel.r, earlyPixel.r + 80,
+                             "the material must receive each exact requested frame time")
+        XCTAssertEqual(renderer.shaderTimeSeconds, liveTimeBefore, accuracy: 1e-12,
+                       "offscreen exact-time probes must not mutate the live renderer clock")
+    }
+
     private func readBGRA8(surface: RenderViewSurface) throws -> [UInt8] {
         let descriptor = MTLTextureDescriptor.texture2DDescriptor(
             pixelFormat: surface.colorTexture.pixelFormat,
