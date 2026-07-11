@@ -159,7 +159,10 @@ public final class MetalRenderer: @MainActor Renderer {
             let enableChanged = sanitized.screenSpaceGI.isEnabled != globalIlluminationStorage.screenSpaceGI.isEnabled
             globalIlluminationStorage = sanitized
             if enableChanged {
-                ssgiPass.invalidateHistory()
+                // Deferred to frame top: calling into `ssgiPass` from this setter races a worker
+                // frame that may be encoding SSGI off-main. TAA already defers the same way via
+                // `taaHistoryInvalidationPending`; this closes the matching SSGI/PT inconsistency.
+                ssgiHistoryInvalidationPending = true
             }
         }
     }
@@ -192,6 +195,10 @@ public final class MetalRenderer: @MainActor Renderer {
     /// Deferred history invalidation, applied at the top of the next frame — the passes must not
     /// be mutated from a setter while a worker frame may still be encoding them.
     private var taaHistoryInvalidationPending = false
+    /// Deferred SSGI-history invalidation from a `globalIllumination` enable toggle, applied at frame
+    /// top for the same reason as ``taaHistoryInvalidationPending``: a setter must not touch
+    /// ``ssgiPass`` while a worker frame may be encoding it off-main.
+    private var ssgiHistoryInvalidationPending = false
     /// When set, the live frame path renders into this renderer-owned offscreen texture instead of a
     /// view drawable (the ``renderAccumulatedImage(scene:camera:size:frames:)`` path): the frame skips
     /// drawable acquisition, binds this texture into the drawable slots, and commits without
@@ -213,6 +220,10 @@ public final class MetalRenderer: @MainActor Renderer {
     func screenSpaceGIInjectionTextureForTesting() -> MTLTexture? {
         ssgiPass.injectionTexture
     }
+
+    /// Test seam: whether a `globalIllumination` enable toggle deferred its SSGI-history reset to the
+    /// next frame top (the fixed, race-free path) instead of mutating ``ssgiPass`` from the setter.
+    var ssgiHistoryInvalidationIsPendingForTesting: Bool { ssgiHistoryInvalidationPending }
     /// Realtime raster foreground mesh layer settings.
     public var foregroundLayer: RendererForegroundLayerSettings
     /// Optional shader-generated viewport grid settings.
@@ -1985,6 +1996,12 @@ public final class MetalRenderer: @MainActor Renderer {
             if taaHistoryInvalidationPending {
                 taaHistoryInvalidationPending = false
                 restartTemporalHistory()
+            }
+            // SSGI enable toggled since the last frame: drop only its history here (frame top, no
+            // worker in flight), matching the old setter's SSGI-only semantics without the race.
+            if ssgiHistoryInvalidationPending {
+                ssgiHistoryInvalidationPending = false
+                ssgiPass.invalidateHistory()
             }
             // Content discontinuities: a different scene object or a camera teleport restarts
             // accumulation instead of reprojecting across the cut (per-pixel off-screen rejection

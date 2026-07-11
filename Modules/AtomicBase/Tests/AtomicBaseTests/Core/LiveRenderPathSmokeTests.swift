@@ -359,6 +359,22 @@ final class LiveRenderPathSmokeTests: XCTestCase {
         XCTAssertEqual(stats.frameStatus, .rendered)
     }
 
+    /// Deterministic seam assertion for a fixed race: toggling `globalIllumination`'s
+    /// SSGI enable must *defer* its history reset to the next frame top (a pending flag) instead of
+    /// calling `ssgiPass.invalidateHistory()` synchronously from the setter — the synchronous call is
+    /// what raced a worker frame encoding SSGI off-main. No threads, no GPU frame: this pins the
+    /// setter's contract directly, so the gate no longer depends on ThreadSanitizer timing.
+    func testGlobalIlluminationEnableToggleDefersSSGIHistoryReset() throws {
+        let renderer = try MetalRenderer()
+        renderer.antiAliasing = RendererAntiAliasingSettings(mode: .temporal)
+        var gi = renderer.globalIllumination
+        gi.screenSpaceGI.isEnabled = true
+        renderer.globalIllumination = gi
+        XCTAssertTrue(
+            renderer.ssgiHistoryInvalidationIsPendingForTesting,
+            "the SSGI enable toggle must defer its history reset to frame top, not touch ssgiPass in the setter")
+    }
+
     // MARK: - Deferred volumetrics engage on the live path
 
     /// Reduced-resolution jittered volumetrics: a live frame with volumetrics
