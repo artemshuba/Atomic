@@ -64,6 +64,49 @@ final class ShaderMaterialSurfaceShaderTests: XCTestCase {
             "a surface-shader fragment that fills AtomicSurface and calls atomic_shade_surface must register")
     }
 
+    /// The shape the material-graph codegen emits: `params [[buffer(5)]]`, then one or more custom textures
+    /// at 18.., then the `ATOMIC_SURFACE_LIGHTING_BINDINGS` token — reproduced byte-for-byte from
+    /// `MaterialCodeGenerator.assembleSource`. Custom textures precede the token with a *leading* comma, so
+    /// this is the case where the macro's leading-comma convention actually has to compose with preceding
+    /// arguments; the token-less fixtures above never exercise it. See `testGeneratedShapeWithCustomTextureCompiles`.
+    private static let generatedShapeFragment = """
+    fragment float4 f_generated_shape_test(ShaderMaterialVertex in [[stage_in]],
+        constant ShaderMaterialParameters& params [[buffer(5)]]
+        , texture2d<float> customTexture0 [[texture(18)]]
+        ATOMIC_SURFACE_LIGHTING_BINDINGS) {
+        AtomicSurface s;
+        s.baseColor = customTexture0.sample(textureSampler, in.uv).rgb * params.vector0.rgb;
+        s.opacity = 1.0;
+        s.normal = in.normal;
+        s.roughness = material.surface.x;
+        s.metallic = material.surface.y;
+        s.specular = material.surface.z;
+        s.clearcoat = material.clearcoat.x;
+        s.clearcoatRoughness = material.clearcoat.y;
+        s.ambientOcclusion = 1.0;
+        s.emission = material.emission.rgb * material.emission.w;
+        return atomic_shade_surface(s, in ATOMIC_SURFACE_LIGHTING_ARGS);
+    }
+    """
+
+    /// Downstream compile-smoke for the codegen's output shape. `MaterialCodeGeneratorTests` pins that the
+    /// generator *emits* the `ATOMIC_SURFACE_LIGHTING_BINDINGS`/`ATOMIC_SURFACE_LIGHTING_ARGS` tokens with
+    /// custom textures ahead of them; this compiles that exact shape via Metal, closing the loop — a malformed
+    /// binding block (or a macro that breaks when a leading-comma custom texture precedes it) fails the engine's
+    /// own tests instead of only surfacing at runtime in a consuming app. (`MaterialGraphDomain` is deliberately
+    /// Metal-free, so it cannot compile its own output; the full graph→generate→compile integration belongs to
+    /// the app layer that wires both together.)
+    func testGeneratedShapeWithCustomTextureCompiles() throws {
+        let renderer = try MetalRenderer()
+        let source = try surfaceShaderSource(fragmentBody: Self.generatedShapeFragment)
+        let library = try renderer.device.makeLibrary(source: source, options: nil)
+        XCTAssertNoThrow(try renderer.registerShaderMaterial(MetalShaderMaterialDefinition(
+            shaderID: "atomic.test.surface.generated.shape",
+            fragmentFunctionName: "f_generated_shape_test",
+            library: library)),
+            "the codegen-emitted host shape (custom texture + lighting-binding tokens) must compile and register")
+    }
+
     /// The core promise: a registered surface-shader fragment is lit by the engine's forward PBR
     /// path — it responds to the key light (bright toward it, dark away from it) and matches a `BasicMaterial`
     /// with the same channels — rather than returning a flat host-authored color. A side directional light
