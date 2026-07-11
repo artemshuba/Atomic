@@ -806,7 +806,7 @@ final class RendererStatsTests: XCTestCase {
         let source = try String(contentsOf: sourceURL, encoding: .utf8)
 
         XCTAssertTrue(source.contains("let drawsForegroundLayer = Self.hasForegroundLayerItems(in: rasterFrameSnapshot)"))
-        XCTAssertTrue(source.contains("let foregroundDepthTexture = drawsForegroundLayer\n            ? updateForegroundDepthTexture(to: drawableSize)\n            : nil"))
+        XCTAssertTrue(source.contains("let foregroundDepthTexture = drawsForegroundLayer\n            ? rasterTargets.updateForegroundDepthTexture(to: drawableSize)\n            : nil"))
         XCTAssertTrue(source.contains("private nonisolated static func hasForegroundLayerItems(in snapshot: RenderFrameSnapshot) -> Bool"))
         XCTAssertTrue(source.contains("private nonisolated static func encodeForegroundLayer("))
         XCTAssertTrue(source.contains("private nonisolated static func makeForegroundLayerRenderPassDescriptor("))
