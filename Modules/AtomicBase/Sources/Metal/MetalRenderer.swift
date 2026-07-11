@@ -1942,11 +1942,57 @@ public final class MetalRenderer: @MainActor Renderer {
     ///
     /// - Returns: the compiled graph + its execute closure, or `nil` if compile / transient allocation
     ///   failed (the reason is written to `statsBox.stats.frameStatus`; the caller commits the buffer).
+    /// Bundles the renderer-owned raster passes for the frame-graph assembler (decomposition Slice 5
+    /// dependency-injection surface). Built fresh per assembly so lazily-configured optional passes
+    /// reflect their current value. See ``RasterPassBundle``.
+    var rasterPasses: RasterPassBundle {
+        RasterPassBundle(
+            forwardPass: forwardPass,
+            hiZPyramidPass: hiZPyramidPass,
+            hiZVisibilityPass: hiZVisibilityPass,
+            hiZCullingCoordinator: hiZCullingCoordinator,
+            velocityPass: velocityPass,
+            temporalAAPass: temporalAAPass,
+            ssgiPass: ssgiPass,
+            ambientOcclusionPass: ambientOcclusionPass,
+            volumetricPass: volumetricPass,
+            reducedResolutionCompositePass: reducedResolutionCompositePass,
+            rasterPostProcessPass: rasterPostProcessPass,
+            particlePass: particlePass,
+            environmentCoordinator: environmentCoordinator,
+            rasterTargets: rasterTargets,
+            resourceCache: resourceCache,
+            graphTransientPool: graphTransientPool,
+            passTimingSampler: passTimingSampler
+        )
+    }
+
     func assembleFrameGraph(
         inputs: MetalFrameGraphBuilder.FrameGraphInputs,
         context: MetalFrameContext,
         statsBox: MetalFrameStatsBox
     ) -> MetalFrameGraphBuilder.CompiledFrameGraph? {
+        // Slice 5 DI: source the renderer-owned passes from the injected bundle rather than `self`, so
+        // this body can move into MetalFrameGraphBuilder without reaching back into private renderer
+        // state. These locals shadow the members the node bodies below reference by bare name.
+        let passes = rasterPasses
+        let forwardPass = passes.forwardPass
+        let hiZPyramidPass = passes.hiZPyramidPass
+        let hiZVisibilityPass = passes.hiZVisibilityPass
+        let hiZCullingCoordinator = passes.hiZCullingCoordinator
+        let velocityPass = passes.velocityPass
+        let temporalAAPass = passes.temporalAAPass
+        let ssgiPass = passes.ssgiPass
+        let ambientOcclusionPass = passes.ambientOcclusionPass
+        let volumetricPass = passes.volumetricPass
+        let reducedResolutionCompositePass = passes.reducedResolutionCompositePass
+        let rasterPostProcessPass = passes.rasterPostProcessPass
+        let particlePass = passes.particlePass
+        let environmentCoordinator = passes.environmentCoordinator
+        let rasterTargets = passes.rasterTargets
+        let resourceCache = passes.resourceCache
+        let graphTransientPool = passes.graphTransientPool
+        let passTimingSampler = passes.passTimingSampler
         // Alias the frame-planning inputs back to the local names the moved node bodies use, so the
         // relocated graph code stays byte-identical to its former inline form.
         let cmd = inputs.commandBuffer
@@ -2342,7 +2388,7 @@ public final class MetalRenderer: @MainActor Renderer {
             // it marks hizBuild as a graph output so the compiler never culls it as a dead pass when
             // the pyramid is built without classification.
             let hizPyramidResource = graph.importResource("hizPyramid")
-            graph.addPass("hizBuild", reads: [forwardDepthResource], writes: [hizPyramidResource]) { [self] in
+            graph.addPass("hizBuild", reads: [forwardDepthResource], writes: [hizPyramidResource]) {
                 guard context.pipelineFailure == nil else { return }
                 hiZPyramidPass.build(source: hizDepth, commandBuffer: cmd)
                 statsBox.stats.hizPyramidWidth = hiZPyramidPass.width
@@ -2356,7 +2402,7 @@ public final class MetalRenderer: @MainActor Renderer {
                 // imported output so the compiler keeps it. This only runs when culling consumes
                 // previous-frame visibility; standalone pyramid builds stay cheap otherwise.
                 let hizVisibilityResource = graph.importResource("hizVisibility")
-                graph.addPass("hizVisibility", reads: [hizPyramidResource], writes: [hizVisibilityResource]) { [self] in
+                graph.addPass("hizVisibility", reads: [hizPyramidResource], writes: [hizVisibilityResource]) {
                     guard context.pipelineFailure == nil, let pyramid = hiZPyramidPass.pyramidTexture else { return }
                     let projector = ScreenSpaceProjector(
                         viewProjectionMatrix: viewProjectionMatrix,
@@ -2388,7 +2434,7 @@ public final class MetalRenderer: @MainActor Renderer {
            let volumetricDepthResource,
            let sceneColorResource,
            let volumetricFullDepth = postForwardDepth {
-            graph.addPass("volumetrics", reads: [shadowMapsResource, forwardDepthResource], writes: [volumetricScatterResource, volumetricDepthResource]) { [self] in
+            graph.addPass("volumetrics", reads: [shadowMapsResource, forwardDepthResource], writes: [volumetricScatterResource, volumetricDepthResource]) {
                 guard context.pipelineFailure == nil else { return }
                 guard let volumetricPass,
                       let graphVolumetricScatter = context.volumetricScatter,
@@ -2415,7 +2461,7 @@ public final class MetalRenderer: @MainActor Renderer {
                 )
                 statsBox.stats.usedDeferredVolumetrics = true
             }
-            graph.addPass("volumetricComposite", reads: [volumetricScatterResource, volumetricDepthResource], writes: [sceneColorResource]) { [self] in
+            graph.addPass("volumetricComposite", reads: [volumetricScatterResource, volumetricDepthResource], writes: [sceneColorResource]) {
                 guard context.pipelineFailure == nil else { return }
                 guard let graphVolumetricScatter = context.volumetricScatter,
                       let graphVolumetricDepth = context.volumetricDepth,
@@ -2579,7 +2625,7 @@ public final class MetalRenderer: @MainActor Renderer {
                 )
                 reducedEncoder.endEncoding()
             }
-            graph.addPass("reducedResolutionComposite", reads: [reducedColorResource], writes: [sceneColorResource]) { [self] in
+            graph.addPass("reducedResolutionComposite", reads: [reducedColorResource], writes: [sceneColorResource]) {
                 guard context.pipelineFailure == nil else { return }
                 guard let graphReducedColor = context.reducedColor,
                       let graphReducedDepth = context.reducedDepth,
@@ -2603,7 +2649,7 @@ public final class MetalRenderer: @MainActor Renderer {
            let ambientOcclusionResource,
            let aoFullDepth = postForwardDepth {
             let usesReducedResolution = ambientOcclusionSettings.usesReducedResolution
-            graph.addPass("ambientOcclusion", reads: [forwardDepthResource], writes: [ambientOcclusionResource]) { [self] in
+            graph.addPass("ambientOcclusion", reads: [forwardDepthResource], writes: [ambientOcclusionResource]) {
                 guard context.pipelineFailure == nil else { return }
                 guard let ambientOcclusionPass, let graphAmbientOcclusion = context.ambientOcclusion else {
                     context.pipelineFailure = .failedRenderEncoding
@@ -2639,7 +2685,7 @@ public final class MetalRenderer: @MainActor Renderer {
                 "aoTemporal",
                 reads: [ambientOcclusionResource, velocityMotionResource],
                 writes: [ambientOcclusionTemporalResource]
-            ) { [self] in
+            ) {
                 guard context.pipelineFailure == nil else { return }
                 guard let ambientOcclusionPass,
                       let graphAmbientOcclusion = context.ambientOcclusion,
@@ -2694,7 +2740,7 @@ public final class MetalRenderer: @MainActor Renderer {
                 "aoDenoise",
                 reads: [denoiseSourceResource],
                 writes: [ambientOcclusionDenoisedResource]
-            ) { [self] in
+            ) {
                 guard context.pipelineFailure == nil else { return }
                 guard let ambientOcclusionPass,
                       let denoiseSource = aoTemporalActive
@@ -2763,7 +2809,7 @@ public final class MetalRenderer: @MainActor Renderer {
             // on failure the frame falls back to the classic in-composite compose, still correct.
             if hdrOrderingActive, usesWeightedOIT,
                let oitAccumulationResource, let oitRevealageResource {
-                graph.addPass("oitCompose", reads: [oitAccumulationResource, oitRevealageResource, sceneColorResource], writes: [sceneColorResource]) { [self] in
+                graph.addPass("oitCompose", reads: [oitAccumulationResource, oitRevealageResource, sceneColorResource], writes: [sceneColorResource]) {
                     guard context.pipelineFailure == nil,
                           let graphSceneColor = context.sceneColor,
                           let graphOITTargets = context.oitTargets else { return }
@@ -2785,7 +2831,7 @@ public final class MetalRenderer: @MainActor Renderer {
             if inputs.taaActive, let velocityMotionResource {
                 // Abstract dependency token (declared with the AO resources): orders taa — and the
                 // AO temporal accumulation — after the velocity writer.
-                graph.addPass("velocity", writes: [velocityMotionResource]) { [self] in
+                graph.addPass("velocity", writes: [velocityMotionResource]) {
                     guard context.pipelineFailure == nil else { return }
                     let opaqueItems = forwardPass.velocityOpaqueItems(in: rasterFrameSnapshot)
                     velocityPass.encode(
@@ -2799,7 +2845,7 @@ public final class MetalRenderer: @MainActor Renderer {
                         stats: &statsBox.stats
                     )
                 }
-                graph.addPass("taa", reads: [sceneColorResource, velocityMotionResource], writes: [sceneColorResource]) { [self] in
+                graph.addPass("taa", reads: [sceneColorResource, velocityMotionResource], writes: [sceneColorResource]) {
                     guard context.pipelineFailure == nil, let graphSceneColor = context.sceneColor else { return }
                     guard let motion = velocityPass.motionTexture,
                           let motionDepth = velocityPass.depthTexture,
@@ -2831,7 +2877,7 @@ public final class MetalRenderer: @MainActor Renderer {
                 // uploads (the zero-upload idle assertions hold).
                 if inputs.ssgiActive {
                     let ssgiOutputResource = graph.importResource("ssgiOutput")
-                    graph.addPass("ssgi", reads: [sceneColorResource, velocityMotionResource], writes: [ssgiOutputResource]) { [self] in
+                    graph.addPass("ssgi", reads: [sceneColorResource, velocityMotionResource], writes: [ssgiOutputResource]) {
                         guard context.pipelineFailure == nil,
                               let resolvedColor = context.sceneColor,
                               let motion = velocityPass.motionTexture,
@@ -2865,7 +2911,7 @@ public final class MetalRenderer: @MainActor Renderer {
             let postWrites: [RenderGraph.ResourceHandle] = usesRasterRenderScale
                 ? [scaledPostOutputResource!]
                 : [drawableResource, worldColorCompleteResource]
-            graph.addPass("post", reads: postReads, writes: postWrites) { [self] in
+            graph.addPass("post", reads: postReads, writes: postWrites) {
                 guard context.pipelineFailure == nil else { return }
                 guard let graphSceneColor = context.sceneColor else {
                     context.pipelineFailure = .failedRenderEncoding
@@ -2947,7 +2993,7 @@ public final class MetalRenderer: @MainActor Renderer {
             // then draws crisp at full resolution on top. This is the single scene/chrome resolution
             // boundary: scene + post reduced, everything after it full-res.
             if usesRasterRenderScale, let scaledPostOutputResource {
-                graph.addPass("rasterScaleUpscale", reads: [scaledPostOutputResource], writes: [drawableResource, worldColorCompleteResource]) { [self] in
+                graph.addPass("rasterScaleUpscale", reads: [scaledPostOutputResource], writes: [drawableResource, worldColorCompleteResource]) {
                     guard context.pipelineFailure == nil else { return }
                     guard let graphScaledPostOutput = context.scaledPostOutput,
                           let drawableTexture = context.drawableTexture else {
@@ -3026,7 +3072,7 @@ public final class MetalRenderer: @MainActor Renderer {
         if usesRasterRenderScale, let chromeDepthTexture, let forwardDepthOnlyPipeline {
             let resource = graph.declareTransient("chromeDepthPrepass")
             chromeDepthResource = resource
-            graph.addPass("chromeDepthPrepass", reads: [worldColorCompleteResource], writes: [resource]) { [self] in
+            graph.addPass("chromeDepthPrepass", reads: [worldColorCompleteResource], writes: [resource]) {
                 guard context.pipelineFailure == nil else { return }
                 let depthDescriptor = MTLRenderPassDescriptor()
                 depthDescriptor.depthAttachment.texture = chromeDepthTexture
