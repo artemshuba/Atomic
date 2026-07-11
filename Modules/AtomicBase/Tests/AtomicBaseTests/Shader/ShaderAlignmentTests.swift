@@ -22,6 +22,9 @@ final class ShaderAlignmentTests: XCTestCase {
         source += "\n" + (try String(contentsOf: metalDirectory.appendingPathComponent("AtomicForwardShading.h"), encoding: .utf8))
         if includeCommon {
             source += "\n" + (try String(contentsOf: metalDirectory.appendingPathComponent("ShaderCommon.h"), encoding: .utf8))
+            // ShaderCommon.h now single-sources the shared ABI structs (MaterialUniforms/FrameUniforms)
+            // from AtomicLightingABI.h; include it too so the raw-text field-layout checks resolve.
+            source += "\n" + (try String(contentsOf: metalDirectory.appendingPathComponent("AtomicLightingABI.h"), encoding: .utf8))
         }
         return source
     }

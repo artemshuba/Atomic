@@ -51,6 +51,12 @@ final class ShaderMaterialHelperHeaderTests: XCTestCase {
     func testHeaderAbiStaysInSyncWithEngineLayouts() throws {
         let header = try String(contentsOf: headerURL, encoding: .utf8)
         let shaderCommon = try String(contentsOf: shaderCommonURL, encoding: .utf8)
+        // FrameUniforms/MaterialUniforms were single-sourced into AtomicLightingABI.h (ShaderCommon.h
+        // now #includes it), so the engine-layout assertions read that ABI header directly.
+        let lightingABI = try String(
+            contentsOf: shaderCommonURL.deletingLastPathComponent()
+                .appendingPathComponent("AtomicLightingABI.h"),
+            encoding: .utf8)
 
         // SceneLight bound at buffer(2): every field the host reads must match the engine's struct.
         for field in ["positionAndType", "directionAndRange", "colorAndIntensity", "shadowData", "volumetricData"] {
@@ -60,7 +66,7 @@ final class ShaderMaterialHelperHeaderTests: XCTestCase {
         // ShaderMaterialFrame mirrors the leading FrameUniforms fields the host relies on, in order.
         for field in ["float4x4 viewProj", "float4 cameraPositionAndTime", "float4 ambientColorAndLightCount"] {
             XCTAssertTrue(header.contains(field), "header ShaderMaterialFrame missing \(field)")
-            XCTAssertTrue(shaderCommon.contains(field), "engine FrameUniforms no longer has \(field) — header drifted")
+            XCTAssertTrue(lightingABI.contains(field), "engine FrameUniforms no longer has \(field) — header drifted")
         }
 
         // The custom-texture / params binding indices the header documents must match the engine ABI.
