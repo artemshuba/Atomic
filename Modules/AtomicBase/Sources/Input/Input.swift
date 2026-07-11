@@ -271,6 +271,14 @@ public enum KeyCode {
     public static let d: UInt16 = 2
     /// F key.
     public static let f: UInt16 = 3
+    /// C key.
+    public static let c: UInt16 = 8
+    /// V key.
+    public static let v: UInt16 = 9
+    /// R key.
+    public static let r: UInt16 = 15
+    /// M key.
+    public static let m: UInt16 = 46
     /// Space key.
     public static let space: UInt16 = 49
     /// Left Shift key.

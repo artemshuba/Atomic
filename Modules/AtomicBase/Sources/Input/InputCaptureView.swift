@@ -18,6 +18,10 @@ public struct InputCaptureView: View {
     private let onMagnify: ((PointerMagnification) -> Bool)?
     private let onRotate: ((PointerRotation) -> Bool)?
     private let onKeyDown: ((UInt16) -> Bool)?
+    private let onCopyCommand: (() -> Void)?
+    private let onPasteCommand: (() -> Void)?
+    private let canCopy: (() -> Bool)?
+    private let canPaste: (() -> Bool)?
 
     /// Creates an input-capture view. Each closure is optional; omit the gestures you don't need.
     ///
@@ -27,6 +31,11 @@ public struct InputCaptureView: View {
     ///   treat WASD-style camera controls as invalid text input; unhandled Command-modified events
     ///   still forward to the responder chain for menu shortcuts. `Escape` is handled by
     ///   `onCancelGesture` and is not delivered here.
+    /// - Parameters onCopyCommand/onPasteCommand: Wired to the responder-chain `copy:`/`paste:` actions
+    ///   so the host's standard Edit ▸ Copy / Paste menu items (and ⌘C / ⌘V) drive a viewport clipboard
+    ///   while the capture view is first responder — without stealing those shortcuts from text fields,
+    ///   which sit closer in the responder chain. `canCopy`/`canPaste` back the menu-item validation
+    ///   (enabled/greyed state).
     public init(
         onInputEvent: (() -> Void)? = nil,
         onNavigationInput: (() -> Void)? = nil,
@@ -37,7 +46,11 @@ public struct InputCaptureView: View {
         onTrackpadPan: ((PointerDrag) -> Bool)? = nil,
         onMagnify: ((PointerMagnification) -> Bool)? = nil,
         onRotate: ((PointerRotation) -> Bool)? = nil,
-        onKeyDown: ((UInt16) -> Bool)? = nil
+        onKeyDown: ((UInt16) -> Bool)? = nil,
+        onCopyCommand: (() -> Void)? = nil,
+        onPasteCommand: (() -> Void)? = nil,
+        canCopy: (() -> Bool)? = nil,
+        canPaste: (() -> Bool)? = nil
     ) {
         self.onInputEvent = onInputEvent
         self.onNavigationInput = onNavigationInput
@@ -49,6 +62,10 @@ public struct InputCaptureView: View {
         self.onMagnify = onMagnify
         self.onRotate = onRotate
         self.onKeyDown = onKeyDown
+        self.onCopyCommand = onCopyCommand
+        self.onPasteCommand = onPasteCommand
+        self.canCopy = canCopy
+        self.canPaste = canPaste
     }
 
     /// SwiftUI body that installs the platform input-capture view.
@@ -63,7 +80,11 @@ public struct InputCaptureView: View {
             onTrackpadPan: onTrackpadPan,
             onMagnify: onMagnify,
             onRotate: onRotate,
-            onKeyDown: onKeyDown
+            onKeyDown: onKeyDown,
+            onCopyCommand: onCopyCommand,
+            onPasteCommand: onPasteCommand,
+            canCopy: canCopy,
+            canPaste: canPaste
         )
     }
 }
@@ -80,6 +101,10 @@ private struct PlatformInputCaptureView: NSViewRepresentable {
     let onMagnify: ((PointerMagnification) -> Bool)?
     let onRotate: ((PointerRotation) -> Bool)?
     let onKeyDown: ((UInt16) -> Bool)?
+    let onCopyCommand: (() -> Void)?
+    let onPasteCommand: (() -> Void)?
+    let canCopy: (() -> Bool)?
+    let canPaste: (() -> Bool)?
 
     func makeNSView(context: Context) -> NSView {
         InputCaptureNSView(
@@ -92,7 +117,11 @@ private struct PlatformInputCaptureView: NSViewRepresentable {
             onTrackpadPan: onTrackpadPan,
             onMagnify: onMagnify,
             onRotate: onRotate,
-            onKeyDown: onKeyDown
+            onKeyDown: onKeyDown,
+            onCopyCommand: onCopyCommand,
+            onPasteCommand: onPasteCommand,
+            canCopy: canCopy,
+            canPaste: canPaste
         )
     }
 
@@ -107,10 +136,14 @@ private struct PlatformInputCaptureView: NSViewRepresentable {
         (nsView as? InputCaptureNSView)?.onMagnify = onMagnify
         (nsView as? InputCaptureNSView)?.onRotate = onRotate
         (nsView as? InputCaptureNSView)?.onKeyDown = onKeyDown
+        (nsView as? InputCaptureNSView)?.onCopyCommand = onCopyCommand
+        (nsView as? InputCaptureNSView)?.onPasteCommand = onPasteCommand
+        (nsView as? InputCaptureNSView)?.canCopy = canCopy
+        (nsView as? InputCaptureNSView)?.canPaste = canPaste
     }
 }
 
-final class InputCaptureNSView: NSView {
+final class InputCaptureNSView: NSView, NSMenuItemValidation {
     private var leftMouseDownPoint: CGPoint?
     private var rightMouseDownPoint: CGPoint?
     private var lastPointerMovePoint: CGPoint?
@@ -132,6 +165,12 @@ final class InputCaptureNSView: NSView {
     var onMagnify: ((PointerMagnification) -> Bool)?
     var onRotate: ((PointerRotation) -> Bool)?
     var onKeyDown: ((UInt16) -> Bool)?
+    /// Responder-chain `copy:` / `paste:` handlers (see ``InputCaptureView``). Present only for the host
+    /// that wants the standard Edit ▸ Copy/Paste menu items routed to a viewport clipboard.
+    var onCopyCommand: (() -> Void)?
+    var onPasteCommand: (() -> Void)?
+    var canCopy: (() -> Bool)?
+    var canPaste: (() -> Bool)?
 
     init(
         onInputEvent: (() -> Void)?,
@@ -143,7 +182,11 @@ final class InputCaptureNSView: NSView {
         onTrackpadPan: ((PointerDrag) -> Bool)?,
         onMagnify: ((PointerMagnification) -> Bool)?,
         onRotate: ((PointerRotation) -> Bool)?,
-        onKeyDown: ((UInt16) -> Bool)?
+        onKeyDown: ((UInt16) -> Bool)?,
+        onCopyCommand: (() -> Void)? = nil,
+        onPasteCommand: (() -> Void)? = nil,
+        canCopy: (() -> Bool)? = nil,
+        canPaste: (() -> Bool)? = nil
     ) {
         self.onInputEvent = onInputEvent
         self.onNavigationInput = onNavigationInput
@@ -155,6 +198,10 @@ final class InputCaptureNSView: NSView {
         self.onMagnify = onMagnify
         self.onRotate = onRotate
         self.onKeyDown = onKeyDown
+        self.onCopyCommand = onCopyCommand
+        self.onPasteCommand = onPasteCommand
+        self.canCopy = canCopy
+        self.canPaste = canPaste
         super.init(frame: .zero)
     }
 
@@ -182,6 +229,31 @@ final class InputCaptureNSView: NSView {
     override func keyUp(with event: NSEvent) {
         notifyInputEvent()
         Input.shared.setKeyPressed(event.keyCode, pressed: false)
+    }
+
+    // MARK: - Clipboard (responder chain)
+
+    // `copy:` / `paste:` fire from the host's standard Edit menu items (and their ⌘C / ⌘V key
+    // equivalents) only while this view is first responder. A focused text field sits closer in the
+    // responder chain and keeps its own copy/paste, so the viewport clipboard never shadows text editing.
+
+    @objc func copy(_ sender: Any?) {
+        onCopyCommand?()
+    }
+
+    @objc func paste(_ sender: Any?) {
+        onPasteCommand?()
+    }
+
+    func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
+        switch menuItem.action {
+        case #selector(copy(_:)):
+            return canCopy?() ?? (onCopyCommand != nil)
+        case #selector(paste(_:)):
+            return canPaste?() ?? (onPasteCommand != nil)
+        default:
+            return true
+        }
     }
 
     override func flagsChanged(with event: NSEvent) {
