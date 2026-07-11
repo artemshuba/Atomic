@@ -74,6 +74,7 @@ final class MetalForwardRenderPass: @unchecked Sendable {
         var shadowSettings: RendererShadowSettings
         var viewportGrid: RendererViewportGridSettings?
         var isWireframeModeEnabled: Bool
+        var usesInstancedMeshDrawing: Bool = true
     }
 
     enum LayerMode {
@@ -119,9 +120,11 @@ final class MetalForwardRenderPass: @unchecked Sendable {
         self.pipelines = pipelines
         self.skyRenderer = MetalSkyRenderer(pipelines: pipelines)
         self.drawEncoder = MetalForwardDrawEncoder(
+            device: device,
             materialBinder: materialBinder,
             resourceCache: resourceCache,
-            pipelines: pipelines
+            pipelines: pipelines,
+            frameSlotCount: frameSlotCount
         )
     }
 
@@ -490,7 +493,8 @@ final class MetalForwardRenderPass: @unchecked Sendable {
         pipeline: MTLRenderPipelineState,
         viewportSize: CGSize,
         encoder: MTLRenderCommandEncoder,
-        stats: inout RendererStats
+        stats: inout RendererStats,
+        frameSlot: Int
     ) {
         drawEncoder.encoderState.begin(encoder)
         drawEncoder.encoderState.setRenderPipelineState(pipeline, on: encoder)
@@ -505,6 +509,13 @@ final class MetalForwardRenderPass: @unchecked Sendable {
         ))
         drawEncoder.encoderState.setDepthStencilState(pipelines.depthState, on: encoder)
         encoder.setVertexBytes(&frameUniforms, length: MemoryLayout<GPUFrameUniforms>.stride, index: 1)
+        let instanceFrame = drawEncoder.prepareInstanceFrame(
+            items: snapshot.visibleItems.hot,
+            frameSlot: frameSlot,
+            includesClipCapRegion: false,
+            usesInstancing: snapshot.settings.usesInstancedMeshDrawing,
+            stats: &stats
+        )
         let ranges = layerRanges(for: snapshot.visibleItems.hot)
         // The depth-only pipeline has no fragment function, so material binding is skipped whole:
         // every fragment-stage bind would be dead weight (and an unused-binding validation warning).
@@ -513,6 +524,8 @@ final class MetalForwardRenderPass: @unchecked Sendable {
             cold: snapshot.visibleItems.cold,
             encoder: encoder,
             stats: &stats,
+            frameSlot: frameSlot,
+            instanceFrame: instanceFrame,
             basePipeline: pipeline,
             shaderPipelineMode: .disabled,
             bindsMaterial: false
@@ -569,6 +582,15 @@ final class MetalForwardRenderPass: @unchecked Sendable {
         drawEncoder.encoderState.begin(encoder)
         drawEncoder.encoderState.suppressFragmentTextures = !bindsFragmentResources
         drawEncoder.bindsFragmentResources = bindsFragmentResources
+        let instanceFrame = drawEncoder.prepareInstanceFrame(
+            items: snapshot.visibleItems.hot,
+            frameSlot: frameSlot,
+            includesClipCapRegion: snapshot.clipPlane != nil,
+            usesInstancing: options.usesInstancedMeshDrawing
+                && layerMode != .transparentOnly
+                && layerMode != .reducedResolutionOnly,
+            stats: &stats
+        )
         encoder.setFrontFacing(.counterClockwise)
         // No pipeline/cull/frame-byte binds here: every draw path below binds its own through the
         // state cache, and prologue state that the first drawer (often the viewport grid, with an
@@ -689,6 +711,8 @@ final class MetalForwardRenderPass: @unchecked Sendable {
                 encoder: encoder,
                 stats: &stats,
                 options: options,
+                frameSlot: frameSlot,
+                instanceFrame: instanceFrame,
                 sampleCount: sampleCount,
                 usesWeightedOIT: usesWeightedOIT
             )
@@ -718,6 +742,8 @@ final class MetalForwardRenderPass: @unchecked Sendable {
                 cold: cold,
                 encoder: encoder,
                 stats: &stats,
+                frameSlot: frameSlot,
+                instanceFrame: instanceFrame,
                 basePipeline: pipeline,
                 sampleCount: sampleCount,
                 shaderColorFormat: targetColorFormat
@@ -771,6 +797,8 @@ final class MetalForwardRenderPass: @unchecked Sendable {
                         pipeline: pipeline,
                         encoder: encoder,
                         stats: &stats,
+                        frameSlot: frameSlot,
+                        instanceFrame: instanceFrame,
                         sampleCount: sampleCount,
                         hiZCulledObjectIDs: hiZCulledObjectIDs,
                         shaderColorFormat: targetColorFormat
@@ -782,6 +810,8 @@ final class MetalForwardRenderPass: @unchecked Sendable {
                         culledObjectIDs: hiZCulledObjectIDs,
                         encoder: encoder,
                         stats: &stats,
+                        frameSlot: frameSlot,
+                        instanceFrame: instanceFrame,
                         basePipeline: pipeline,
                         sampleCount: sampleCount,
                         shaderColorFormat: targetColorFormat
@@ -804,6 +834,8 @@ final class MetalForwardRenderPass: @unchecked Sendable {
                     cold: cold,
                     encoder: encoder,
                     stats: &stats,
+                    frameSlot: frameSlot,
+                    instanceFrame: instanceFrame,
                     basePipeline: transparentPipeline,
                     shaderPipelineMode: usesWeightedOIT ? .weightedOIT : .alphaBlend,
                     sampleCount: usesWeightedOIT ? 1 : sampleCount,
@@ -836,6 +868,8 @@ final class MetalForwardRenderPass: @unchecked Sendable {
                     cold: cold,
                     encoder: encoder,
                     stats: &stats,
+                    frameSlot: frameSlot,
+                    instanceFrame: instanceFrame,
                     basePipeline: effectiveTransparentPipeline,
                     shaderPipelineMode: .alphaBlend,
                     sampleCount: 1,

@@ -13,8 +13,10 @@
 
 vertex VSOut v_main(VSIn in                  [[stage_in]],
                     constant FrameUniforms& F [[buffer(1)]],
-                    constant DrawUniforms&  D [[buffer(2)]])
+                    device const DrawUniforms* draws [[buffer(2)]],
+                    uint instanceID [[instance_id]])
 {
+    device const DrawUniforms& D = draws[instanceID];
     VSOut out;
     float4 worldPos = D.model * float4(in.position, 1.0);
     out.position = F.viewProj * worldPos;
@@ -800,8 +802,10 @@ struct ClipCapVSOut {
 
 vertex ClipCapVSOut v_clip_cap(VSIn in                  [[stage_in]],
                                constant FrameUniforms& F [[buffer(1)]],
-                               constant DrawUniforms&  D [[buffer(2)]])
+                               device const DrawUniforms* draws [[buffer(2)]],
+                               uint instanceID [[instance_id]])
 {
+    device const DrawUniforms& D = draws[instanceID];
     ClipCapVSOut out;
     float4 worldPos = D.model * float4(in.position, 1.0);
     out.position = F.viewProj * worldPos;

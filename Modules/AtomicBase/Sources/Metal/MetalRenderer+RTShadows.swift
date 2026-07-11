@@ -113,6 +113,7 @@ extension MetalRenderer {
         viewProjection: simd_float4x4,
         width: Int,
         height: Int,
+        frameSlot: Int,
         commandBuffer: MTLCommandBuffer,
         stats: inout RendererStats
     ) -> (mask: MTLTexture, layerCount: Int)? {
@@ -159,7 +160,8 @@ extension MetalRenderer {
             pipeline: depthPipeline,
             viewportSize: CGSize(width: width, height: height),
             encoder: depthEncoder,
-            stats: &stats
+            stats: &stats,
+            frameSlot: frameSlot
         )
         depthEncoder.endEncoding()
 

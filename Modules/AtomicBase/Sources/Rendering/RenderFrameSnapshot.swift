@@ -40,8 +40,13 @@ public struct RasterRenderItemHot: Sendable {
     /// Stable renderer object identity used by overlays, outlines, and visibility systems.
     public let objectID: RendererObjectID
     let visibilityObjectID: UInt64
+    /// Immutable position in the owning frame snapshot's draw-uniform array. Every raster pass uses
+    /// this same index as `baseInstance`, so a single upload can be reused for the whole frame.
+    let instanceBufferIndex: Int
     /// GPU resource cache key for the mesh used by this item.
     public let mesh: RenderMeshResourceKey
+    /// Whether this mesh uses an index buffer or sequential vertex triples.
+    let geometryKind: RasterGeometryKind
     /// Number of mesh vertices at snapshot time.
     public let vertexCount: Int
     /// Number of mesh triangles at snapshot time.
@@ -66,6 +71,11 @@ public struct RasterRenderItemHot: Sendable {
     public let rasterTransmission: Float
     /// Coarse material family used by depth-policy and portal checks without touching the cold enum.
     public let materialKind: RasterMaterialKind
+    /// Dense material identity assigned by the collector for this frame (0 means no material).
+    let materialIdentitySlot: UInt32
+    /// Whether the collector supplied a complete compatibility key and the material is safe for
+    /// automatic opaque batching. Transparent and reduced-resolution items are always ineligible.
+    let isInstanceBatchEligible: Bool
     /// Precomputed depth-policy hash (see ``RasterMaterialSnapshot/rasterDepthPolicyHash``), folded
     /// into the Hi-Z visibility signature so it changes exactly when the depth policy does.
     let depthPolicyHash: Int
@@ -82,7 +92,9 @@ public struct RasterRenderItemHot: Sendable {
     init(item: RenderItem, material: RasterMaterialSnapshot, coldIndex: Int) {
         self.objectID = RendererObjectID(node: item.node)
         self.visibilityObjectID = item.node.visibilityID
+        self.instanceBufferIndex = coldIndex
         self.mesh = RenderMeshResourceKey(meshID: item.mesh.id, contentVersion: item.mesh.contentVersion)
+        self.geometryKind = item.mesh.indices.isEmpty ? .nonIndexed : .indexed
         self.vertexCount = item.mesh.vertices.count
         self.triangleCount = item.mesh.indices.isEmpty
             ? item.mesh.vertices.count / 3
@@ -99,6 +111,10 @@ public struct RasterRenderItemHot: Sendable {
         self.cullMode = material.cullMode
         self.rasterTransmission = transmission
         self.materialKind = kind
+        self.materialIdentitySlot = item.materialIdentitySlot
+        self.isInstanceBatchEligible = item.isInstanceBatchEligible
+            && transmission <= 0.001
+            && !material.reducesRasterResolution
         self.depthPolicyHash = material.rasterDepthPolicyHash
         self.castsShadow = transmission <= 0.001 && kind != .portalBackdrop
         self.reducesResolution = material.reducesRasterResolution
@@ -508,6 +524,9 @@ public struct RenderFrameSettingsSnapshot: Sendable, Equatable {
     public var objectOutlines: RendererObjectOutlineSettings?
     /// Whether the raster path should force wireframe rendering.
     public var isWireframeModeEnabled: Bool
+    /// Internal per-frame A/B capture for automatic opaque mesh instancing. Kept out of the public
+    /// renderer contract; tests and emergency fallback toggle it on `MetalRenderer` before capture.
+    var usesInstancedMeshDrawing = true
 
     /// Creates a sanitized settings snapshot for one frame.
     public init(

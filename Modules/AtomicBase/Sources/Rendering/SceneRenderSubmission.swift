@@ -73,6 +73,13 @@ public struct RenderItem {
     public var renderLayer: MeshRenderLayer
     /// Whether this mesh opts out of the scene clip plane (see ``MeshComponent/ignoresClipPlane``).
     public var ignoresClipPlane: Bool
+    /// Dense identity of the resolved material within this collector invocation (0 means no
+    /// material). Kept outside the packed sort key so the raster snapshot can build exact instance
+    /// compatibility keys without retaining the live material object.
+    var materialIdentitySlot: UInt32
+    /// Explicit opt-in for automatic instance batching. Publicly/manual-created items default to
+    /// `false`; only the collector turns this on after resolving all render-state metadata.
+    var isInstanceBatchEligible: Bool
     /// Precomputed render-state sort key, compared during sorting to avoid per-comparison work.
     var renderSortKey: RenderItemSortKey
 
@@ -97,6 +104,8 @@ public struct RenderItem {
         self.traversalIndex = traversalIndex
         self.renderLayer = renderLayer
         self.ignoresClipPlane = ignoresClipPlane
+        self.materialIdentitySlot = 0
+        self.isInstanceBatchEligible = false
         self.renderSortKey = .traversal(renderLayer: renderLayer, traversalIndex: traversalIndex)
     }
 }
@@ -579,6 +588,8 @@ public final class SceneRenderCollector {
 
         let traversalIndex = meshCollectionIndex
         meshCollectionIndex += 1
+        let materialKey = materialSortKey(for: material)
+        let materialIdentitySlot = materialSortSlot(for: materialKey.identity)
         var renderItem = RenderItem(
             node: node,
             mesh: mesh,
@@ -590,9 +601,13 @@ public final class SceneRenderCollector {
             renderLayer: renderLayer,
             ignoresClipPlane: ignoresClipPlane
         )
+        renderItem.materialIdentitySlot = materialIdentitySlot
+        renderItem.isInstanceBatchEligible = true
         renderItem.renderSortKey = makeRenderSortKey(
             mesh: mesh,
-            material: material,
+            materialKindRank: materialKey.kindRank,
+            materialIdentitySlot: materialIdentitySlot,
+            cullMode: material?.cullMode ?? .back,
             renderLayer: renderLayer,
             traversalIndex: renderItem.traversalIndex
         )
@@ -617,7 +632,9 @@ public final class SceneRenderCollector {
         visibleRenderItem.traversalIndex = submission.renderItems.count
         visibleRenderItem.renderSortKey = makeRenderSortKey(
             mesh: mesh,
-            material: material,
+            materialKindRank: materialKey.kindRank,
+            materialIdentitySlot: materialIdentitySlot,
+            cullMode: material?.cullMode ?? .back,
             renderLayer: renderLayer,
             traversalIndex: visibleRenderItem.traversalIndex
         )
@@ -835,16 +852,17 @@ public final class SceneRenderCollector {
 
     private func makeRenderSortKey(
         mesh: Mesh,
-        material: (any Material)?,
+        materialKindRank: Int,
+        materialIdentitySlot: UInt32,
+        cullMode: MaterialCullMode,
         renderLayer: MeshRenderLayer,
         traversalIndex: Int
     ) -> RenderItemSortKey {
-        let materialKey = materialSortKey(for: material)
         return RenderItemSortKey.packed(
             renderLayerRank: renderLayer.rawValue,
-            cullRank: cullRank(for: material?.cullMode ?? .back),
-            materialKindRank: materialKey.kindRank,
-            materialSlot: materialSortSlot(for: materialKey.identity),
+            cullRank: cullRank(for: cullMode),
+            materialKindRank: materialKindRank,
+            materialSlot: materialIdentitySlot,
             meshSlot: meshSortSlot(for: mesh.id),
             traversalIndex: traversalIndex
         )

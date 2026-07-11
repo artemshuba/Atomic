@@ -748,6 +748,41 @@ final class ShaderAlignmentTests: XCTestCase {
         XCTAssertEqual(MemoryLayout<GPUDrawUniforms>.stride, MemoryLayout<RasterDrawUniformsLayout>.stride)
     }
 
+    func testForwardAndClipCapShadersIndexDrawUniformArrayByInstanceID() throws {
+        let metalDirectory = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .appendingPathComponent("../../../Sources/Metal")
+            .standardizedFileURL
+        let shaderSource = try String(
+            contentsOf: metalDirectory.appendingPathComponent("Shaders.metal"), encoding: .utf8)
+
+        // Both geometry entry points use the same array ABI. A legacy one-instance draw made with
+        // `setVertexBytes` remains valid because its sole vertex invocation reads `draws[0]`.
+        XCTAssertEqual(
+            shaderSource.components(separatedBy: "device const DrawUniforms* draws [[buffer(2)]]").count - 1,
+            2
+        )
+        XCTAssertEqual(
+            shaderSource.components(separatedBy: "uint instanceID [[instance_id]]").count - 1,
+            2
+        )
+        XCTAssertEqual(
+            shaderSource.components(separatedBy: "device const DrawUniforms& D = draws[instanceID];").count - 1,
+            2
+        )
+
+        let encoderSource = try String(
+            contentsOf: metalDirectory.appendingPathComponent("MetalForwardDrawEncoder.swift"),
+            encoding: .utf8
+        )
+        XCTAssertTrue(
+            encoderSource.contains(
+                "setVertexBytes(&drawUniforms, length: MemoryLayout<GPUDrawUniforms>.stride, index: 2)"
+            ),
+            "the scalar allocation-failure/unbatchable fallback must retain its buffer(2) binding"
+        )
+    }
+
 
     func testPathTracerShaderLayouts() {
         // 19 float4 = 304; +3 float4 motion-delta rows (appended) = 352.

@@ -2091,6 +2091,17 @@ public struct RendererStats: Equatable, Sendable {
     public var cpuFrameThrottleTimeSeconds: Double
     /// CPU frame time excluding drawable wait and frame-throttle time.
     public var cpuEncodeTimeSeconds: Double
+    /// Main-actor raster preparation time before worker submission, excluding drawable and
+    /// frame-throttle waits. Includes scene collection, immutable snapshot creation, resource
+    /// preparation, and render-graph compilation. `0` for paths that do not publish this split.
+    public var cpuMainPreparationTimeSeconds: Double = 0
+    /// Time spent on the render worker uploading prepared mesh buffers and encoding the live raster
+    /// graph. Excludes worker-side drawable acquisition and GPU execution. `0` for non-raster or
+    /// unsupported paths.
+    public var cpuWorkerEncodeTimeSeconds: Double = 0
+    /// Sum of ``cpuMainPreparationTimeSeconds`` and ``cpuWorkerEncodeTimeSeconds`` for the live raster
+    /// frame. This excludes drawable/throttle waits and async callback latency.
+    public var cpuActiveFrameTimeSeconds: Double = 0
     /// GPU execution time of the most recently completed frame's command buffer.
     /// Reported one frame late because completion is asynchronous; `0` until the
     /// first frame completes or when the backend cannot measure GPU time.
@@ -2099,6 +2110,21 @@ public struct RendererStats: Equatable, Sendable {
     public var visitedNodeCount: Int
     /// Number of draw calls submitted for the frame.
     public var drawCallCount: Int
+    /// Number of physical raster mesh draws submitted with `instanceCount > 1` this frame.
+    public var instancedDrawCallCount: Int = 0
+    /// Number of physical mesh draws submitted by the shared forward/depth/G-buffer encoder. Unlike
+    /// ``drawCallCount``, this excludes fullscreen post, sky, particles, and auxiliary shadow passes.
+    public var forwardMeshDrawCallCount: Int = 0
+    /// Number of logical raster mesh instances represented by submitted geometry draws. Scalar mesh
+    /// draws contribute one; an instanced draw contributes its `instanceCount`.
+    public var drawnMeshInstanceCount: Int = 0
+    /// Largest logical instance count represented by one physical raster mesh draw this frame.
+    public var largestInstanceBatch: Int = 0
+    /// Bytes of the frame-slot draw-uniform ring populated for raster instancing this frame.
+    public var instanceBufferByteCount: Int = 0
+    /// Logical mesh instances that used scalar submission because batching was disabled/ineligible or
+    /// the draw-uniform upload could not be represented or allocated.
+    public var instancingFallbackCount: Int = 0
     /// Number of meshes culled before drawing.
     public var culledMeshCount: Int
     /// Number of vertices submitted for drawing.
