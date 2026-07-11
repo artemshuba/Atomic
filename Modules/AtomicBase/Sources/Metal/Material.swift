@@ -284,12 +284,19 @@ public struct SurfaceProperties: Sendable, Equatable {
 }
 
 /// Which triangle faces the rasterizer discards.
+///
+/// A face is *front* when its triangle is wound **counter-clockwise** in screen space (the renderer
+/// sets `frontFacing = .counterClockwise`), which for correctly authored geometry is the side its
+/// outward normal points toward. So the default ``back`` keeps the outward-facing surface and culls
+/// the inside. If a closed mesh renders inside-out or vanishes, the triangle winding is reversed —
+/// fix the winding (see ``Mesh``) rather than switching to ``none``; use ``none`` only for genuinely
+/// two-sided surfaces such as thin walls, foliage, or helper grids.
 public enum MaterialCullMode: String, Sendable, Equatable, Codable {
     /// Draw both faces (two-sided).
     case none
-    /// Cull front faces.
+    /// Cull front (counter-clockwise) faces.
     case front
-    /// Cull back faces (the default).
+    /// Cull back (clockwise) faces (the default).
     case back
 }
 

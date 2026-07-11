@@ -9,6 +9,14 @@ import Foundation
 
 /// Geometry data: a vertex buffer with optional `UInt32` indices. Identified by a stable ``id``
 /// and monotonic content versions so the renderer can cache GPU buffers and detect in-place edits.
+///
+/// - Important: **Triangle winding is counter-clockwise = front-facing.** The renderer sets
+///   `frontFacing = .counterClockwise` and materials default to ``MaterialCullMode/back``, so wind
+///   each triangle counter-clockwise as seen from *outside* the surface — i.e. from the side its
+///   geometric/vertex normal points toward. Clockwise triangles are treated as back faces and culled,
+///   which makes a closed solid render inside-out or disappear. See ``Primitives`` for reference
+///   outward-facing geometry, and ``MaterialCullMode`` to opt a genuinely two-sided surface out of
+///   culling instead of fighting the winding.
 public struct Mesh {
     /// Stable identity used as the GPU buffer cache key.
     public let id: UUID
@@ -28,7 +36,9 @@ public struct Mesh {
             refreshAfterGeometryChange()
         }
     }
-    /// Triangle indices into ``vertices``; empty means non-indexed (sequential triples).
+    /// Triangle indices into ``vertices``; empty means non-indexed (sequential triples). Each triangle
+    /// must be wound **counter-clockwise as seen from outside** (see the winding note on ``Mesh``);
+    /// clockwise triangles are back faces and are culled by the default ``MaterialCullMode/back``.
     ///
     /// - Important: Like ``vertices``, this `didSet` fires on every assignment, including element-wise
     ///   writes. To edit many indices in one pass without bumping ``contentVersion`` per element, use

@@ -13,7 +13,10 @@ public struct Vertex: Sendable, Equatable {
     public var position: Vector3
     /// Per-vertex color, used when a material enables vertex coloring.
     public var color: Vector3
-    /// Object-space vertex normal.
+    /// Object-space vertex normal. Should point *outward* and agree with the triangle's
+    /// counter-clockwise front-face winding (see ``Mesh``); shading uses this normal directly, so it
+    /// can look plausible even when the winding is reversed — check the winding, not just the normal,
+    /// when a surface culls wrong.
     public var normal: Vector3
     /// Primary texture coordinates (albedo / material maps).
     public var uv: Vector2
