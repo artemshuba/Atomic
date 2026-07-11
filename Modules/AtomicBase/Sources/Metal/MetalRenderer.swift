@@ -480,42 +480,46 @@ public final class MetalRenderer: @MainActor Renderer {
     /// Depth-only raster pipeline that fills the chrome depth buffer with real scene-geometry depth in
     /// the path-tracer viewport, so editor chrome occludes against rasterized depth like the raster path.
     var forwardDepthOnlyPipeline: MTLRenderPipelineState?
-    /// Single-sample depth resolved from the MSAA forward pass, so the post-resolve passes
-    /// (selection mask/outline, wire, overlays) keep their single-sample pipelines and depth.
-    private var resolvedDepthTexture: MTLTexture?
-    /// Renderer-owned full-drawable-size forward colour attachment for the native (full-scale) live
-    /// raster path: the MSAA colour target the forward pass renders into (its
-    /// resolve target is the drawable), or — single-sample — the colour attachment when the frame writes
-    /// the drawable directly (in which case the drawable is the attachment texture, so this stays `nil`).
-    /// Owning it here severs the live path's dependency on `MTKView.currentRenderPassDescriptor`, which
-    /// bundled this attachment with the drawable and blocked worker-side `nextDrawable()`. Reused across
-    /// frames; re-allocated when the drawable size or sample count changes. The render-scale path uses
-    /// ``scaledForwardColorTexture`` instead.
-    private var forwardColorTexture: MTLTexture?
-    /// Renderer-owned full-drawable-size forward depth attachment for the native live raster path
-    /// (paired with ``forwardColorTexture``). Replaces the view's depth attachment. Reused across frames;
-    /// re-allocated when the drawable size or sample count changes.
-    private var forwardDepthTexture: MTLTexture?
-    /// Renderer-owned MSAA colour attachment used by the forward pass when the realtime render scale is
-    /// `< 1` (`rasterResolutionScale`). At full scale the view's own drawable-tied MSAA colour attachment
-    /// is used, so this stays `nil`. Reused across frames; re-allocated when the reduced size changes.
-    private var scaledForwardColorTexture: MTLTexture?
-    /// Renderer-owned reduced-size MSAA depth attachment for the render-scale path (paired with
-    /// ``scaledForwardColorTexture``). `nil` at full scale.
-    private var scaledForwardDepthTexture: MTLTexture?
-    /// Reduced-size single-sample depth the render-scale MSAA forward pass resolves into (the analog of
-    /// ``resolvedDepthTexture`` at the reduced size). `nil` at full scale or single-sample.
-    private var scaledResolvedDepthTexture: MTLTexture?
-    /// Full-drawable-size single-sample depth used only by the render-scale path so editor chrome
-    /// (foreground layer, selection outline/wire, overlays) depth-tests at full resolution over the
-    /// upscaled scene. Filled by a full-size depth-only pre-pass; `nil` at full scale (chrome then uses
-    /// the native forward depth directly). Mirrors the path-tracer preview's chrome-depth prelude.
-    private var scaledChromeDepthTexture: MTLTexture?
-    /// Single-sample depth used only by the foreground layer after the world image is composed.
-    private var foregroundDepthTexture: MTLTexture?
-    /// Shader-readable forward depth target used as the conservative Hi-Z source. Under MSAA this keeps
-    /// all samples so `MetalHiZPyramidPass` can max-resolve them instead of relying on sample0 depth.
-    private var hiZForwardDepthTexture: MTLTexture?
+    /// Live-raster attachment allocation extracted into ``RasterTargetSet``. The
+    /// forwarders below keep every read/write site (`self.forwardDepthTexture`, …) unchanged; the 7
+    /// allocation methods now live on `rasterTargets` and are called through it.
+    private let rasterTargets: RasterTargetSet
+    private var resolvedDepthTexture: MTLTexture? {
+        get { rasterTargets.resolvedDepthTexture }
+        set { rasterTargets.resolvedDepthTexture = newValue }
+    }
+    private var forwardColorTexture: MTLTexture? {
+        get { rasterTargets.forwardColorTexture }
+        set { rasterTargets.forwardColorTexture = newValue }
+    }
+    private var forwardDepthTexture: MTLTexture? {
+        get { rasterTargets.forwardDepthTexture }
+        set { rasterTargets.forwardDepthTexture = newValue }
+    }
+    private var scaledForwardColorTexture: MTLTexture? {
+        get { rasterTargets.scaledForwardColorTexture }
+        set { rasterTargets.scaledForwardColorTexture = newValue }
+    }
+    private var scaledForwardDepthTexture: MTLTexture? {
+        get { rasterTargets.scaledForwardDepthTexture }
+        set { rasterTargets.scaledForwardDepthTexture = newValue }
+    }
+    private var scaledResolvedDepthTexture: MTLTexture? {
+        get { rasterTargets.scaledResolvedDepthTexture }
+        set { rasterTargets.scaledResolvedDepthTexture = newValue }
+    }
+    private var scaledChromeDepthTexture: MTLTexture? {
+        get { rasterTargets.scaledChromeDepthTexture }
+        set { rasterTargets.scaledChromeDepthTexture = newValue }
+    }
+    private var foregroundDepthTexture: MTLTexture? {
+        get { rasterTargets.foregroundDepthTexture }
+        set { rasterTargets.foregroundDepthTexture = newValue }
+    }
+    private var hiZForwardDepthTexture: MTLTexture? {
+        get { rasterTargets.hiZForwardDepthTexture }
+        set { rasterTargets.hiZForwardDepthTexture = newValue }
+    }
     private static let maxFramesInFlight = 3
     /// Per-frame buffer slot reserved for synchronous offscreen renders (`renderImage`). Those encode
     /// on the main actor while previously committed live frames may still be executing on the GPU, so
@@ -624,6 +628,8 @@ public final class MetalRenderer: @MainActor Renderer {
         // device-supported value in {1, 2, 4}. Default `4` (universal on Apple silicon) matches the
         // historical hardcoded behavior where supported.
         self.sampleCount = Self.supportedRasterSampleCount(configuration.rasterSampleCount, device: device)
+        self.rasterTargets = RasterTargetSet(
+            device: device, colorPixelFormat: configuration.colorPixelFormat, sampleCount: self.sampleCount)
         self.rasterResolutionScaleStorage = max(0.5, min(1, configuration.rasterResolutionScale))
         // Per-pass GPU timing: create the timestamp-counter sampler once (nil when unsupported). The
         // opt-in flag defaults from the configuration; sampling still only happens when the sampler exists.
@@ -849,6 +855,7 @@ public final class MetalRenderer: @MainActor Renderer {
         let clamped = Self.supportedRasterSampleCount(requested, device: device)
         guard clamped != sampleCount else { return }
         sampleCount = clamped
+        rasterTargets.sampleCount = clamped
         // Rebuild the forward pass's MSAA-dependent pipelines against the new sample count. Requires the
         // library + an attached view; if either is missing, `attachTo` applies the current sampleCount.
         if let library, let view {
@@ -857,7 +864,7 @@ public final class MetalRenderer: @MainActor Renderer {
             // Resolved depth is only allocated under MSAA; re-allocate at the current drawable size so
             // the post-resolve passes have a matching single-sample depth (or drop it at 1×).
             resolvedDepthTexture = nil
-            updateResolvedDepthTexture(to: view.drawableSize)
+            rasterTargets.updateResolvedDepthTexture(to: view.drawableSize)
             hiZForwardDepthTexture = nil
             // The native forward attachments are sample-count-dependent; drop them so the next frame
             // re-allocates against the new sample count.
@@ -869,8 +876,8 @@ public final class MetalRenderer: @MainActor Renderer {
     /// Notifies the renderer that the drawable size changed.
     public func updateDrawableSize(to size: CGSize) {
         selectionOutlinePass.updateDrawableSize(to: size)
-        updateResolvedDepthTexture(to: size)
-        updateForegroundDepthTexture(to: size)
+        rasterTargets.updateResolvedDepthTexture(to: size)
+        rasterTargets.updateForegroundDepthTexture(to: size)
         hiZForwardDepthTexture = nil
         // The renderer-owned native forward attachments are sized from the drawable; drop them so they
         // re-allocate at the new size on the next full-scale frame.
@@ -882,270 +889,6 @@ public final class MetalRenderer: @MainActor Renderer {
         scaledForwardDepthTexture = nil
         scaledResolvedDepthTexture = nil
         scaledChromeDepthTexture = nil
-    }
-
-    /// Allocates the single-sample depth target that the MSAA forward pass resolves into,
-    /// so the post-resolve passes can depth-test against a matching single-sample texture.
-    private func updateResolvedDepthTexture(to size: CGSize) {
-        guard sampleCount > 1, size.width > 0, size.height > 0 else {
-            resolvedDepthTexture = nil
-            return
-        }
-
-        let width = Int(size.width.rounded())
-        let height = Int(size.height.rounded())
-        guard width > 0, height > 0,
-              resolvedDepthTexture?.width != width || resolvedDepthTexture?.height != height else {
-            return
-        }
-
-        let descriptor = MTLTextureDescriptor.texture2DDescriptor(
-            pixelFormat: .depth32Float,
-            width: width,
-            height: height,
-            mipmapped: false
-        )
-        descriptor.storageMode = .private
-        descriptor.usage = [.renderTarget, .shaderRead]
-        resolvedDepthTexture = device.makeTexture(descriptor: descriptor)
-    }
-
-    @discardableResult
-    private func updateForegroundDepthTexture(to size: CGSize) -> MTLTexture? {
-        guard size.width > 0, size.height > 0 else {
-            foregroundDepthTexture = nil
-            return nil
-        }
-
-        let width = Int(size.width.rounded())
-        let height = Int(size.height.rounded())
-        guard width > 0, height > 0,
-              foregroundDepthTexture?.width != width || foregroundDepthTexture?.height != height else {
-            return foregroundDepthTexture
-        }
-
-        let descriptor = MTLTextureDescriptor.texture2DDescriptor(
-            pixelFormat: .depth32Float,
-            width: width,
-            height: height,
-            mipmapped: false
-        )
-        descriptor.storageMode = .private
-        descriptor.usage = [.renderTarget]
-        foregroundDepthTexture = device.makeTexture(descriptor: descriptor)
-        foregroundDepthTexture?.label = "Foreground Layer Depth"
-        return foregroundDepthTexture
-    }
-
-    /// The renderer-owned forward-pass attachments the realtime render-scale path (`rasterResolutionScale
-    /// < 1`) renders into: a reduced-size colour attachment, its paired depth attachment, and (under
-    /// MSAA) the reduced single-sample resolved depth the post-resolve passes read.
-    private struct ScaledForwardTargets {
-        var color: MTLTexture
-        var depth: MTLTexture
-        /// The single-sample depth the post/chrome passes consume: the reduced resolved depth under MSAA,
-        /// else the reduced depth attachment itself.
-        var resolvedDepth: MTLTexture
-    }
-
-    /// Allocates (and caches) the reduced-size forward-pass attachments for the render-scale path at the
-    /// given `width`/`height` and `sampleCount`, matching the drawable colour format. Reuses the cached
-    /// textures when the size/sample count is unchanged; returns `nil` if allocation fails.
-    private func scaledForwardTargets(width: Int, height: Int, sampleCount: Int) -> ScaledForwardTargets? {
-        guard width > 0, height > 0 else { return nil }
-        let isMSAA = sampleCount > 1
-        let textureType: MTLTextureType = isMSAA ? .type2DMultisample : .type2D
-
-        if scaledForwardColorTexture?.width != width
-            || scaledForwardColorTexture?.height != height
-            || scaledForwardColorTexture?.sampleCount != sampleCount {
-            let colorDescriptor = MTLTextureDescriptor.texture2DDescriptor(
-                pixelFormat: configuration.colorPixelFormat, width: width, height: height, mipmapped: false)
-            colorDescriptor.textureType = textureType
-            colorDescriptor.sampleCount = sampleCount
-            colorDescriptor.storageMode = .private
-            colorDescriptor.usage = [.renderTarget]
-            scaledForwardColorTexture = device.makeTexture(descriptor: colorDescriptor)
-            scaledForwardColorTexture?.label = "Scaled Forward Color"
-
-            let depthDescriptor = MTLTextureDescriptor.texture2DDescriptor(
-                pixelFormat: .depth32Float, width: width, height: height, mipmapped: false)
-            depthDescriptor.textureType = textureType
-            depthDescriptor.sampleCount = sampleCount
-            depthDescriptor.storageMode = .private
-            // `.shaderRead` so the depth-aware volumetric/reduced composites and SSAO can sample it at the
-            // reduced size (single-sample only; MSAA depth resolves into `scaledResolvedDepthTexture`).
-            depthDescriptor.usage = isMSAA ? [.renderTarget] : [.renderTarget, .shaderRead]
-            scaledForwardDepthTexture = device.makeTexture(descriptor: depthDescriptor)
-            scaledForwardDepthTexture?.label = "Scaled Forward Depth"
-
-            if isMSAA {
-                let resolvedDescriptor = MTLTextureDescriptor.texture2DDescriptor(
-                    pixelFormat: .depth32Float, width: width, height: height, mipmapped: false)
-                resolvedDescriptor.storageMode = .private
-                resolvedDescriptor.usage = [.renderTarget, .shaderRead]
-                scaledResolvedDepthTexture = device.makeTexture(descriptor: resolvedDescriptor)
-                scaledResolvedDepthTexture?.label = "Scaled Forward Resolved Depth"
-            } else {
-                scaledResolvedDepthTexture = nil
-            }
-        }
-
-        guard let color = scaledForwardColorTexture, let depth = scaledForwardDepthTexture else { return nil }
-        let resolvedDepth = isMSAA ? scaledResolvedDepthTexture : depth
-        guard let resolvedDepth else { return nil }
-        return ScaledForwardTargets(color: color, depth: depth, resolvedDepth: resolvedDepth)
-    }
-
-    /// The renderer-owned forward attachments for the native (full-scale) live raster path.
-    private struct NativeForwardTargets {
-        /// The MSAA colour attachment the forward pass renders into (its resolve target is the drawable);
-        /// `nil` for the single-sample path, where the drawable is the colour attachment itself.
-        var color: MTLTexture?
-        /// The forward depth attachment (MSAA under MSAA, single-sample otherwise).
-        var depth: MTLTexture
-    }
-
-    /// Allocates (and caches) the renderer-owned forward colour + depth attachments for the native
-    /// (full-scale) live raster path at the given full-drawable `width`/`height` and `sampleCount`.
-    ///
-    /// Owning these here replaces `MTKView.currentRenderPassDescriptor`, which bundled the view's MSAA
-    /// colour + depth attachments *with* the drawable and so forced main-actor drawable acquisition. The
-    /// colour attachment is allocated only under MSAA (its resolve target is the drawable, bound late);
-    /// at single-sample the drawable is the colour attachment directly, so `color` is `nil`. Depth is
-    /// always renderer-owned. Byte-identical to the former view-owned attachments: same pixel formats
-    /// (`configuration.colorPixelFormat` / `.depth32Float`), sample count, and `.private` storage.
-    ///
-    /// Reuses the cached textures when size/sample count are unchanged; returns `nil` if allocation fails.
-    ///
-    /// - Performance: allocates only when the drawable size or sample count changes; reused every other
-    ///   frame. `updateDrawableSize`/`setRasterSampleCount` drop the cache so the next frame re-allocates.
-    private func nativeForwardTargets(width: Int, height: Int, sampleCount forwardSampleCount: Int) -> NativeForwardTargets? {
-        guard width > 0, height > 0 else { return nil }
-        let isMSAA = forwardSampleCount > 1
-
-        // MSAA colour attachment (nil at single-sample: the drawable is the attachment directly).
-        if isMSAA {
-            if forwardColorTexture?.width != width
-                || forwardColorTexture?.height != height
-                || forwardColorTexture?.sampleCount != forwardSampleCount {
-                let colorDescriptor = MTLTextureDescriptor.texture2DDescriptor(
-                    pixelFormat: configuration.colorPixelFormat, width: width, height: height, mipmapped: false)
-                colorDescriptor.textureType = .type2DMultisample
-                colorDescriptor.sampleCount = forwardSampleCount
-                colorDescriptor.storageMode = .private
-                colorDescriptor.usage = [.renderTarget]
-                forwardColorTexture = device.makeTexture(descriptor: colorDescriptor)
-                forwardColorTexture?.label = "Forward Color (MSAA)"
-            }
-        } else {
-            forwardColorTexture = nil
-        }
-
-        let textureType: MTLTextureType = isMSAA ? .type2DMultisample : .type2D
-        if forwardDepthTexture?.width != width
-            || forwardDepthTexture?.height != height
-            || forwardDepthTexture?.sampleCount != forwardSampleCount {
-            let depthDescriptor = MTLTextureDescriptor.texture2DDescriptor(
-                pixelFormat: .depth32Float, width: width, height: height, mipmapped: false)
-            depthDescriptor.textureType = textureType
-            depthDescriptor.sampleCount = forwardSampleCount
-            depthDescriptor.storageMode = .private
-            depthDescriptor.usage = [.renderTarget, .shaderRead]
-            forwardDepthTexture = device.makeTexture(descriptor: depthDescriptor)
-            forwardDepthTexture?.label = "Forward Depth"
-        }
-
-        if isMSAA, forwardColorTexture == nil { return nil }
-        guard let depth = forwardDepthTexture else { return nil }
-        return NativeForwardTargets(color: isMSAA ? forwardColorTexture : nil, depth: depth)
-    }
-
-    /// Builds the live raster path's forward render-pass descriptor from renderer-owned attachments,
-    /// with the drawable-tied slot left unbound.
-    ///
-    /// Replaces `MTKView.currentRenderPassDescriptor`. The descriptor is complete except for the single
-    /// drawable-dependent slot — the MSAA colour `resolveTexture` (MSAA) or the colour `texture`
-    /// (single-sample) — which stays `nil` here and is bound just before execution once the drawable is
-    /// acquired (main or worker). This lets the whole snapshot/plan/build stage run without a drawable.
-    /// Byte-identical load/store policy to the former view descriptor: colour `clear`→`store` (or
-    /// `multisampleResolve` under MSAA), depth `clear`→`store`, `clearDepth` 1.0.
-    private func makeLiveForwardRenderPassDescriptor(
-        targets: NativeForwardTargets,
-        useMSAA: Bool,
-        background: SceneBackground
-    ) -> MTLRenderPassDescriptor {
-        let descriptor = MTLRenderPassDescriptor()
-        descriptor.colorAttachments[0].loadAction = .clear
-        descriptor.colorAttachments[0].clearColor = clearColor(for: background)
-        if useMSAA, let color = targets.color {
-            descriptor.colorAttachments[0].texture = color
-            // Resolve target (the drawable) bound late.
-            descriptor.colorAttachments[0].storeAction = .multisampleResolve
-        } else {
-            // Colour attachment texture (the drawable) bound late.
-            descriptor.colorAttachments[0].storeAction = .store
-        }
-        descriptor.depthAttachment.texture = targets.depth
-        descriptor.depthAttachment.loadAction = .clear
-        descriptor.depthAttachment.clearDepth = 1.0
-        descriptor.depthAttachment.storeAction = .store
-        return descriptor
-    }
-
-    /// Allocates (and caches) the full-drawable-size single-sample depth target the render-scale path
-    /// uses for editor chrome + the foreground layer, so they depth-test at full resolution over the
-    /// upscaled scene. Single-sample (chrome/foreground draw single-sample). Returns `nil` on failure.
-    private func scaledChromeDepthTexture(width: Int, height: Int) -> MTLTexture? {
-        guard width > 0, height > 0 else { return nil }
-        if scaledChromeDepthTexture?.width != width || scaledChromeDepthTexture?.height != height {
-            let descriptor = MTLTextureDescriptor.texture2DDescriptor(
-                pixelFormat: .depth32Float, width: width, height: height, mipmapped: false)
-            descriptor.storageMode = .private
-            descriptor.usage = [.renderTarget]
-            scaledChromeDepthTexture = device.makeTexture(descriptor: descriptor)
-            scaledChromeDepthTexture?.label = "Scaled Chrome Depth"
-        }
-        return scaledChromeDepthTexture
-    }
-
-    /// Allocates a depth target that the forward pass can render into and the Hi-Z builder can read.
-    /// This is separate from `resolvedDepthTexture`: post/chrome still consume the sample0-resolved
-    /// single-sample depth, while Hi-Z consumes this conservative source (MSAA max over samples).
-    private func updateHiZForwardDepthTexture(matching source: MTLTexture?, sampleCount depthSampleCount: Int) -> MTLTexture? {
-        guard let source, source.width > 0, source.height > 0 else {
-            hiZForwardDepthTexture = nil
-            return nil
-        }
-
-        let depthSampleCount = max(1, depthSampleCount)
-        let textureType: MTLTextureType = depthSampleCount > 1 ? .type2DMultisample : .type2D
-        if let texture = hiZForwardDepthTexture,
-           texture.width == source.width,
-           texture.height == source.height,
-           texture.pixelFormat == source.pixelFormat,
-           texture.sampleCount == depthSampleCount,
-           texture.textureType == textureType {
-            return texture
-        }
-
-        let descriptor = MTLTextureDescriptor.texture2DDescriptor(
-            pixelFormat: source.pixelFormat,
-            width: source.width,
-            height: source.height,
-            mipmapped: false
-        )
-        descriptor.textureType = textureType
-        descriptor.sampleCount = depthSampleCount
-        descriptor.storageMode = .private
-        descriptor.usage = [.renderTarget, .shaderRead]
-        guard let texture = device.makeTexture(descriptor: descriptor) else {
-            hiZForwardDepthTexture = nil
-            return nil
-        }
-        texture.label = depthSampleCount > 1 ? "Hi-Z Forward MSAA Depth" : "Hi-Z Forward Depth"
-        hiZForwardDepthTexture = texture
-        return texture
     }
 
     /// Releases everything the renderer holds so it can deallocate on document/window close: drops the
@@ -1783,12 +1526,12 @@ public final class MetalRenderer: @MainActor Renderer {
         let drawableHeight = rasterFrameSnapshot.target.height
         let scaledRenderWidth = max(1, Int((Float(drawableWidth) * rasterScale).rounded()))
         let scaledRenderHeight = max(1, Int((Float(drawableHeight) * rasterScale).rounded()))
-        let scaledTargets: ScaledForwardTargets? = (
+        let scaledTargets: RasterTargetSet.ScaledForwardTargets? = (
             rasterScale < 1
             && sceneColorActive
             && reducedResolutionCompositePass != nil
             && (scaledRenderWidth < drawableWidth || scaledRenderHeight < drawableHeight)
-        ) ? scaledForwardTargets(width: scaledRenderWidth, height: scaledRenderHeight, sampleCount: useMSAA ? sampleCount : 1)
+        ) ? rasterTargets.scaledForwardTargets(width: scaledRenderWidth, height: scaledRenderHeight, sampleCount: useMSAA ? sampleCount : 1)
           : nil
         let usesRasterRenderScale = scaledTargets != nil
         if !usesRasterRenderScale {
@@ -1815,7 +1558,7 @@ public final class MetalRenderer: @MainActor Renderer {
         // resolved depth would trip Metal's attachment-size validation. A full-size depth-only pre-pass
         // (below) fills this; at full scale chrome uses the native forward depth directly.
         let chromeDepthTexture: MTLTexture? = usesRasterRenderScale
-            ? scaledChromeDepthTexture(width: drawableWidth, height: drawableHeight)
+            ? rasterTargets.scaledChromeDepthTexture(width: drawableWidth, height: drawableHeight)
             : nil
 
         // Build the forward render-pass descriptor from renderer-owned attachments
@@ -1841,7 +1584,7 @@ public final class MetalRenderer: @MainActor Renderer {
             rpd.depthAttachment.storeAction = .store
             nativeForwardColor = nil
         } else {
-            guard let targets = nativeForwardTargets(
+            guard let targets = rasterTargets.nativeForwardTargets(
                 width: drawableWidth,
                 height: drawableHeight,
                 sampleCount: useMSAA ? sampleCount : 1
@@ -1850,10 +1593,10 @@ public final class MetalRenderer: @MainActor Renderer {
                 cmd.commit()
                 return
             }
-            rpd = makeLiveForwardRenderPassDescriptor(
+            rpd = rasterTargets.makeLiveForwardRenderPassDescriptor(
                 targets: targets,
                 useMSAA: useMSAA,
-                background: submission.environment.background
+                clearColor: clearColor(for: submission.environment.background)
             )
             nativeForwardColor = targets.color
         }
@@ -1920,7 +1663,7 @@ public final class MetalRenderer: @MainActor Renderer {
         let forwardResolvedDepth = usesRasterRenderScale ? scaledTargets?.resolvedDepth : resolvedDepthTexture
         let hiZDepthSource: MTLTexture?
         if needsHiZDepthSource {
-            let hiZForwardDepth = updateHiZForwardDepthTexture(
+            let hiZForwardDepth = rasterTargets.updateHiZForwardDepthTexture(
                 matching: rpd.depthAttachment.texture,
                 sampleCount: useMSAA ? sampleCount : 1
             )
@@ -2248,7 +1991,7 @@ public final class MetalRenderer: @MainActor Renderer {
             ? foregroundForwardPass.transparentPipelineForRenderPass(useMSAA: false)
             : nil
         let foregroundDepthTexture = drawsForegroundLayer
-            ? updateForegroundDepthTexture(to: drawableSize)
+            ? rasterTargets.updateForegroundDepthTexture(to: drawableSize)
             : nil
         func transientDescriptor(_ format: MTLPixelFormat, _ usage: MTLTextureUsage) -> RenderGraph.RenderGraphTextureDescriptor {
             RenderGraph.RenderGraphTextureDescriptor(
@@ -4347,7 +4090,7 @@ public final class MetalRenderer: @MainActor Renderer {
             let foregroundDrawableSize = CGSize(width: target.renderWidth, height: target.renderHeight)
             let drawsForegroundLayer = Self.hasForegroundLayerItems(in: rasterFrameSnapshot)
             let foregroundDepthTexture = drawsForegroundLayer
-                ? updateForegroundDepthTexture(to: foregroundDrawableSize)
+                ? rasterTargets.updateForegroundDepthTexture(to: foregroundDrawableSize)
                 : nil
             guard Self.encodeForegroundLayer(
                 snapshot: rasterFrameSnapshot,
